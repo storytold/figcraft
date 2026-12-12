@@ -1090,6 +1090,127 @@ pub fn image_alts(ui: &Ui, doc: &figcraft_doc::Document, root: figcraft_doc::Nod
     }
 }
 
+/// A board's objects as nodes a screen reader reads in reading order: stickies, shapes, text,
+/// connectors (and what they join) and code blocks, each named by its text, said as what it is,
+/// selected or not, and "locked" when it is. Sections are regions named by their name, holding
+/// their objects (none while their contents are hidden). Hidden and fully transparent objects
+/// aren't read. `to_screen` places a page rectangle.
+pub fn board_objects(
+    ui: &Ui,
+    doc: &figcraft_doc::Document,
+    page: figcraft_doc::NodeId,
+    selection: &[figcraft_doc::NodeId],
+    to_screen: impl Fn(figcraft_geom::Rect) -> Rect,
+) {
+    board_level(ui, doc, page, ui.unique_id(), selection, &to_screen);
+}
+
+/// `parent`'s readable children, in reading order, as nodes in `container`.
+fn board_level(
+    ui: &Ui,
+    doc: &figcraft_doc::Document,
+    parent: figcraft_doc::NodeId,
+    container: Id,
+    selection: &[figcraft_doc::NodeId],
+    to_screen: &dyn Fn(figcraft_geom::Rect) -> Rect,
+) {
+    let Some(p) = doc.node(parent) else { return };
+    let shown = p.children.iter().filter_map(|&c| {
+        let n = doc.node(c).filter(|n| n.visible && n.opacity > 0.0)?;
+        Some((c, board_object(doc, c, n)?, doc.world_bounds(c)?))
+    });
+    for (id, (role, kind, name, description), b) in reading_order(shown.collect()) {
+        let node = ui.scope_id().with(("board_object", id));
+        let (selected, locked) = (selection.contains(&id), doc.node(id).is_some_and(|n| n.locked));
+        let description = match (description.is_empty(), locked) {
+            (_, false) => description,
+            (true, true) => tr("locked").to_string(),
+            (false, true) => format!("{description}, {}", tr("locked")),
+        };
+        ui.ctx().register_accesskit_parent(node, container);
+        ui.ctx().accesskit_node_builder(node, |n| {
+            n.set_role(role);
+            n.set_label(name);
+            n.set_bounds(bounds(to_screen(b)));
+            n.set_selected(selected);
+            if !kind.is_empty() {
+                n.set_role_description(kind);
+            }
+            if !description.is_empty() {
+                n.set_description(description);
+            }
+        });
+        if role == Role::Region && matches!(doc.node(id).map(|n| &n.kind), Some(figcraft_doc::NodeKind::Section { contents_hidden: false })) {
+            board_level(ui, doc, id, node, selection, to_screen);
+        }
+    }
+}
+
+/// How a screen reader reads board layer `id`: its role, what it is (empty: the role says it), its
+/// name (its text, else what it is) and description. None: not a board object that is read.
+fn board_object(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId, n: &figcraft_doc::Node) -> Option<(Role, &'static str, String, String)> {
+    use figcraft_doc::{BoardItem, End, NodeKind};
+    let text = shown_text(doc, id);
+    let (role, kind, description) = match (&n.board, &n.kind) {
+        (Some(BoardItem::Sticky { author }), _) => {
+            (Role::Note, tr("Sticky note"), if author.is_empty() { String::new() } else { crate::i18n::trf("by {name}", &[("name", author)]) })
+        }
+        (Some(BoardItem::Shape { shape, .. }), _) => (Role::Group, tr("Shape"), tr(shape.label()).to_string()),
+        (Some(BoardItem::CodeBlock { language }), _) => (Role::Code, tr("Code block"), tr(language.label()).to_string()),
+        (Some(BoardItem::Connector(c)), _) => {
+            let end = |e: &End| match e {
+                End::Node { node, .. } => {
+                    Some(shown_text(doc, *node)).filter(|t| !t.is_empty()).or_else(|| doc.node(*node).map(|n| n.name.clone())).unwrap_or_default()
+                }
+                End::Point { .. } => tr("a point").to_string(),
+            };
+            let (from, to) = (end(&c.from), end(&c.to));
+            let label = figcraft_engine::board::label_of(doc, id).map(|l| shown_text(doc, l)).unwrap_or_default();
+            let description = crate::i18n::trf("from {from} to {to}", &[("from", &from), ("to", &to)]);
+            return Some((Role::Group, tr("Connector"), if label.is_empty() { tr("Connector").to_string() } else { label }, description));
+        }
+        (None, NodeKind::Section { contents_hidden }) => {
+            let hidden = if *contents_hidden { tr("contents hidden").to_string() } else { String::new() };
+            return Some((Role::Region, "", n.name.clone(), hidden));
+        }
+        // An empty text shows nothing.
+        (None, NodeKind::Text(_)) if !text.is_empty() => (Role::Label, "", String::new()),
+        _ => return None,
+    };
+    let name = if text.is_empty() { kind.to_string() } else { text };
+    Some((role, kind, name, description))
+}
+
+/// The text board layer `id` shows: its own characters for a text, else its object's text (a
+/// sticky's note, a shape's or label's text); empty when it has none.
+fn shown_text(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId) -> String {
+    let t = figcraft_engine::board::text_of(doc, id).unwrap_or(id);
+    match doc.node(t).map(|n| &n.kind) {
+        Some(figcraft_doc::NodeKind::Text(d)) => d.characters.trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// `items` in reading order: rows top to bottom, each left to right. An item whose top is above the
+/// middle of its row's first item reads in that row, so a sticky a little lower than the one beside
+/// it still reads after it.
+fn reading_order<T>(mut items: Vec<(figcraft_doc::NodeId, T, figcraft_geom::Rect)>) -> Vec<(figcraft_doc::NodeId, T, figcraft_geom::Rect)> {
+    items.sort_by(|a, b| a.2.y0.total_cmp(&b.2.y0));
+    let mut rows: Vec<Vec<_>> = vec![];
+    for item in items {
+        match rows.last_mut() {
+            Some(row) if row.first().is_some_and(|f: &(_, _, figcraft_geom::Rect)| item.2.y0 < (f.2.y0 + f.2.y1) / 2.0) => row.push(item),
+            _ => rows.push(vec![item]),
+        }
+    }
+    rows.into_iter()
+        .flat_map(|mut row| {
+            row.sort_by(|a, b| a.2.x0.total_cmp(&b.2.x0));
+            row
+        })
+        .collect()
+}
+
 /// A slider over `min`..=`max` at `value` (None = mixed).
 pub fn slider(resp: &Response, label: &str, value: Option<f64>, min: f64, max: f64) {
     node(resp, label, |n| {
