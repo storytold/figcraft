@@ -126,6 +126,44 @@ fn manual_themes_ignore_the_colour_scheme_services() {
     assert_eq!(Tokens::get(&ctx), Tokens::dark());
 }
 
+/// Services that keep the preferences last saved.
+struct Saves(std::sync::Arc<std::sync::Mutex<Option<Prefs>>>);
+impl Services for Saves {
+    fn save_prefs(&mut self, prefs: &Prefs) {
+        *self.0.lock().unwrap() = Some(prefs.clone());
+    }
+}
+
+#[test]
+fn enhanced_contrast_restyles_both_themes_is_kept_and_announced() {
+    for manual in ["view.themeLight", "view.themeDark"] {
+        let saved = std::sync::Arc::default();
+        let ctx = crate::framework::headless_context();
+        ctx.enable_accesskit();
+        let mut app = FigApp::new(Session::empty(), Box::new(Saves(std::sync::Arc::clone(&saved))));
+        app.session.execute(manual, &json!({})).unwrap();
+        frame(&ctx, &mut app, Some(Theme::Light));
+        let before = Tokens::get(&ctx);
+        assert!(!before.contrast);
+        app.run("pref.enhancedContrast", json!({"on": true}));
+        app.before_input(&ctx);
+        let mut out = ctx.run_ui(RawInput { system_theme: Some(Theme::Light), ..Default::default() }, |ui| app.ui(ui));
+        out.textures_delta.clear();
+        // Every panel reads the tokens and egui's visuals: both changed, the theme kept.
+        let after = Tokens::get(&ctx);
+        assert!(after.contrast && after.dark == before.dark, "{manual}: the same theme, enhanced");
+        assert_ne!(after.border, before.border, "{manual}: stronger dividers");
+        assert_eq!(ctx.global_style().visuals.widgets.noninteractive.bg_stroke.color, after.border, "{manual}: egui's visuals follow");
+        assert!(saved.lock().unwrap().as_ref().is_some_and(|p: &Prefs| p.enhanced_contrast), "{manual}: kept at once");
+        // Said in a polite live region, so a screen reader reads it out where the focus is.
+        let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        let said = nodes.iter().any(|(_, n)| {
+            n.role() == egui::accesskit::Role::Status && n.label() == Some("Enhanced contrast on") && n.live() == Some(egui::accesskit::Live::Polite)
+        });
+        assert!(said, "{manual}: the change is announced");
+    }
+}
+
 /// Checks that the test graph enables egui's `default_fonts` and `monochrome_emoji_fonts`
 /// features by asserting both a Latin and an emoji glyph are available.
 #[test]

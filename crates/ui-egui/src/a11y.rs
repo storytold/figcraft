@@ -970,6 +970,15 @@ pub fn status(resp: &Response, label: &str, description: &str) {
     });
 }
 
+/// A message shown away from the focus (a toast): a polite live region, so a screen reader reads it
+/// out without moving the focus.
+pub fn live_status(resp: &Response, text: &str) {
+    node(resp, text, |n| {
+        n.set_role(Role::Status);
+        n.set_live(accesskit::Live::Polite);
+    });
+}
+
 /// A tab, selected when it's the one shown.
 pub fn tab(resp: &Response, label: &str, selected: bool) {
     node(resp, label, |n| {

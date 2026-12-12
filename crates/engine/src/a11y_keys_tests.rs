@@ -57,6 +57,21 @@ fn reduce_motion_is_a_preference_that_persists() {
 }
 
 #[test]
+fn enhanced_contrast_is_a_preference_kept_at_once() {
+    let mut s = Session::new();
+    assert!(!s.prefs.enhanced_contrast && !s.prefs_unsaved);
+    assert_eq!(s.execute("pref.enhancedContrast", &json!({})).unwrap()["on"], true);
+    assert!(s.prefs.enhanced_contrast && s.prefs_unsaved, "turned on and kept at once");
+    assert_eq!(crate::cmd::view::checked(&s, "pref.enhancedContrast"), Some(true), "its check mark follows it");
+    assert_eq!(s.execute("pref.enhancedContrast", &json!({"on": false})).unwrap()["on"], false);
+    s.prefs.enhanced_contrast = true;
+    let v = serde_json::to_value(&s.prefs).unwrap();
+    assert_eq!(v["enhanced_contrast"], true);
+    let old: crate::Prefs = serde_json::from_value(json!({"theme": "dark"})).unwrap();
+    assert!(!old.enhanced_contrast, "older settings files read as off");
+}
+
+#[test]
 fn interface_size_is_relative_to_the_system_and_persists() {
     let mut s = Session::new();
     assert_eq!(s.prefs.ui_scale, 1.0, "the system's own size by default");

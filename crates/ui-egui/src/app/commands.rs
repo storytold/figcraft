@@ -18,6 +18,7 @@ pub(crate) const TOGGLE_NOTES: &[(&str, &str, &str)] = &[
     ("view.snapPixel", tr_noop("Snap to pixel grid on"), tr_noop("Snap to pixel grid off")),
     ("component.multiEditVariants", tr_noop("Editing matching layers in all variants"), tr_noop("Editing one variant at a time")),
     ("pref.liveDrag", tr_noop("Redraw layers while dragging on"), tr_noop("Redraw layers while dragging off: only the outline moves")),
+    ("pref.enhancedContrast", tr_noop("Enhanced contrast on"), tr_noop("Enhanced contrast off")),
 ];
 
 impl FigApp {
@@ -54,6 +55,7 @@ impl FigApp {
     /// Settings whose change may not show on the canvas at once say which way they went at the
     /// bottom: snapping and Redraw layers while dragging act on the next drag, the pixel grid shows
     /// only zoomed in, and the outline settings only where there is something for them to outline.
+    /// Enhanced contrast changes the whole window, so a screen reader is told which way it went.
     fn note_toggle(&mut self, id: &str, result: &Value) {
         let Some(on) = result.get("on").and_then(Value::as_bool) else { return };
         if let Some((_, on_msg, off_msg)) = TOGGLE_NOTES.iter().find(|(k, ..)| *k == id) {

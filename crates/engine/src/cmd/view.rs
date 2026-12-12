@@ -84,6 +84,7 @@ const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("pref.invertZoom", |p| p.invert_zoom),
     ("pref.wheelStepsFields", |p| p.wheel_steps_fields),
     ("pref.reduceMotion", |p| p.reduce_motion),
+    ("pref.enhancedContrast", |p| p.enhanced_contrast),
     ("pref.autoSave", |p| p.auto_save),
     ("pref.startOnHome", |p| p.start_on_home),
     ("pref.keepUnsaved", |p| p.keep_unsaved),
@@ -602,6 +603,16 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| pref(s, p, |x| &mut x.wheel_steps_fields)
         ),
         spec!("pref.reduceMotion", "Reduce motion", "{on?}", false, |s, p| pref(s, p, |x| &mut x.reduce_motion)),
+        spec!(
+            "pref.enhancedContrast",
+            "Enhanced contrast",
+            "{on?}  the Light and Dark themes (and System's choice of them) draw text, controls and dividers with stronger contrast; off by default; kept at once → {on}",
+            false,
+            |s, p| {
+                s.prefs_unsaved = true;
+                pref(s, p, |x| &mut x.enhanced_contrast)
+            }
+        ),
         spec!(
             "pref.uiScale",
             "Interface size",

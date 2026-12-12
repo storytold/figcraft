@@ -8,6 +8,9 @@ use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Font
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
     pub dark: bool,
+    /// The enhanced-contrast set (Preferences ▸ Enhanced contrast): text at least 4.5:1, controls
+    /// and dividers at least 3:1, on the panels, fields and rows.
+    pub contrast: bool,
     pub bg: Color32,
     pub panel: Color32,
     pub canvas: Color32,
@@ -105,6 +108,7 @@ impl Tokens {
     pub fn light() -> Self {
         Self {
             dark: false,
+            contrast: false,
             bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             panel: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             canvas: Color32::from_rgb(0xF5, 0xF5, 0xF5),
@@ -154,6 +158,7 @@ impl Tokens {
     pub fn dark() -> Self {
         Self {
             dark: true,
+            contrast: false,
             bg: Color32::from_rgb(0x2C, 0x2C, 0x2C),
             panel: Color32::from_rgb(0x2C, 0x2C, 0x2C),
             canvas: Color32::from_rgb(0x1E, 0x1E, 0x1E),
@@ -196,6 +201,64 @@ impl Tokens {
             menu_hover: ACCENT,
             menu_dim: Color32::from_rgb(0x9A, 0x9A, 0x9A),
             focus: BRAND,
+        }
+    }
+
+    /// The light theme with enhanced contrast: darker dividers, control edges, secondary and dim
+    /// text and icons (the surfaces stay the light theme's).
+    pub fn light_contrast() -> Self {
+        let ink = Color32::from_rgb(0x47, 0x47, 0x47);
+        let green = Color32::from_rgb(0x00, 0x66, 0x4A);
+        Self {
+            contrast: true,
+            // Dividers 3.2:1 on fields and hovered rows; strong ones and hovered field edges 4.6:1 and more.
+            border: Color32::from_rgb(0x85, 0x85, 0x85),
+            border_strong: Color32::from_rgb(0x6B, 0x6B, 0x6B),
+            text: Color32::BLACK,
+            // 7.8:1 or more on every row; dim text 5.2:1, still dimmer.
+            text_secondary: ink,
+            text_tertiary: Color32::from_rgb(0x61, 0x61, 0x61),
+            icon: Color32::BLACK,
+            icon_secondary: ink,
+            hover: Color32::from_rgb(0xF0, 0xF0, 0xF0),
+            pressed: Color32::from_rgb(0xE0, 0xE0, 0xE0),
+            field: Color32::from_rgb(0xF0, 0xF0, 0xF0),
+            field_hover_border: Color32::from_rgb(0x5C, 0x5C, 0x5C),
+            accent_text: green,
+            component: Color32::from_rgb(0x70, 0x29, 0xD6),
+            tab_bar: Color32::from_rgb(0xF0, 0xF0, 0xF0),
+            menu_dim: Color32::from_rgb(0xB3, 0xB3, 0xB3),
+            focus: green,
+            ..Self::light()
+        }
+    }
+
+    /// The dark theme with enhanced contrast: lighter dividers, control edges, secondary and dim
+    /// text and icons (the surfaces stay the dark theme's).
+    pub fn dark_contrast() -> Self {
+        let ink = Color32::from_rgb(0xE6, 0xE6, 0xE6);
+        Self {
+            contrast: true,
+            border: Color32::from_rgb(0x8F, 0x8F, 0x8F),
+            border_strong: Color32::from_rgb(0xA6, 0xA6, 0xA6),
+            text_secondary: ink,
+            text_tertiary: Color32::from_rgb(0xB8, 0xB8, 0xB8),
+            icon_secondary: ink,
+            field_hover_border: Color32::from_rgb(0xBD, 0xBD, 0xBD),
+            accent_text: Color32::from_rgb(0x5C, 0xF0, 0xC0),
+            component: Color32::from_rgb(0xDC, 0x9A, 0xFF),
+            menu_dim: Color32::from_rgb(0xB3, 0xB3, 0xB3),
+            ..Self::dark()
+        }
+    }
+
+    /// The tokens of the light or dark theme, with enhanced contrast or without.
+    pub fn new(dark: bool, contrast: bool) -> Self {
+        match (dark, contrast) {
+            (false, false) => Self::light(),
+            (true, false) => Self::dark(),
+            (false, true) => Self::light_contrast(),
+            (true, true) => Self::dark_contrast(),
         }
     }
 
@@ -283,7 +346,8 @@ fn visuals(t: Tokens) -> Visuals {
     v.widgets.noninteractive.bg_fill = t.panel;
     v.widgets.inactive.bg_fill = t.field;
     v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    v.widgets.inactive.bg_stroke = Stroke::NONE;
+    // Enhanced contrast outlines egui's own buttons and fields at rest as well.
+    v.widgets.inactive.bg_stroke = if t.contrast { Stroke::new(1.0, t.border) } else { Stroke::NONE };
     v.widgets.hovered.bg_fill = t.hover;
     v.widgets.hovered.weak_bg_fill = t.hover;
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.field_hover_border);
@@ -296,12 +360,12 @@ fn visuals(t: Tokens) -> Visuals {
     v
 }
 
-/// Draw `f` with the dark tokens and visuals: controls on the dark popovers (the style browser's
-/// style editor), whichever theme the app shows.
+/// Draw `f` with the dark tokens and visuals (with enhanced contrast when it is on): controls on the
+/// dark popovers (the style browser's style editor), whichever theme the app shows.
 pub fn on_dark<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let ctx = ui.ctx().clone();
     let saved = Tokens::get(&ctx);
-    let dark = Tokens::dark();
+    let dark = Tokens::new(true, saved.contrast);
     ctx.data_mut(|d| d.insert_temp(tokens_id(), dark));
     let r = ui
         .scope(|ui| {
@@ -586,9 +650,66 @@ mod tests {
         Color32::from_rgb(mix(fill.r(), bg.r()), mix(fill.g(), bg.g()), mix(fill.b(), bg.b()))
     }
 
+    /// Every token set: light and dark, with enhanced contrast and without.
+    fn all_sets() -> [Tokens; 4] {
+        [Tokens::light(), Tokens::dark(), Tokens::light_contrast(), Tokens::dark_contrast()]
+    }
+
+    #[test]
+    fn enhanced_contrast_reaches_aa_for_text_and_3_to_1_for_controls() {
+        for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
+            let theme = if t.dark { "dark" } else { "light" };
+            let rows =
+                [t.panel, t.field, t.hover, t.pressed, t.tab_bar, t.selected_row, t.selected_row_child, t.component_row, t.component_row_child];
+            let pairs = [
+                ("text", t.text, &rows[..]),
+                ("secondary text", t.text_secondary, &rows[..]),
+                ("dim text", t.text_tertiary, &rows[..]),
+                ("green text", t.accent_text, &[t.panel, t.field, t.hover, t.selected_row, t.selected_row_child][..]),
+                ("component text", t.component, &[t.panel, t.hover, t.component_row, t.component_row_child][..]),
+                ("menu text", t.menu_text, &[t.menu, t.menu_hover][..]),
+                ("dim menu text", t.menu_dim, &[t.menu][..]),
+            ];
+            for (name, fg, bgs) in pairs {
+                for bg in bgs {
+                    let ratio = c(fg).contrast(c(*bg));
+                    assert!(ratio >= 4.5, "{theme}: {name} {fg:?} on {bg:?} is {ratio:.2}:1");
+                }
+            }
+            // Dividers, control edges, the focus ring and icons, on what they edge or sit on.
+            let surfaces = [t.panel, t.field, t.hover, t.tab_bar];
+            for (name, fg) in [
+                ("divider", t.border),
+                ("strong divider", t.border_strong),
+                ("hovered field edge", t.field_hover_border),
+                ("focus ring", t.focus),
+                ("icon", t.icon),
+                ("secondary icon", t.icon_secondary),
+            ] {
+                for bg in surfaces {
+                    let ratio = c(fg).contrast(c(bg));
+                    assert!(ratio >= 3.0, "{theme}: {name} {fg:?} on {bg:?} is {ratio:.2}:1");
+                }
+            }
+            // Stronger than the theme it enhances, and still a hierarchy.
+            let base = Tokens::new(t.dark, false);
+            for (name, now, was) in [
+                ("divider", t.border, base.border),
+                ("strong divider", t.border_strong, base.border_strong),
+                ("secondary text", t.text_secondary, base.text_secondary),
+                ("dim text", t.text_tertiary, base.text_tertiary),
+            ] {
+                assert!(c(now).contrast(c(t.panel)) > c(was).contrast(c(base.panel)), "{theme}: {name} stands out more than without");
+            }
+            assert!(c(t.text_tertiary).contrast(c(t.panel)) < c(t.text_secondary).contrast(c(t.panel)), "{theme}: dim text dimmer");
+            assert!(visuals(t).widgets.inactive.bg_stroke.width > 0.0, "{theme}: egui's controls are outlined at rest");
+            assert_eq!(visuals(base).widgets.inactive.bg_stroke, Stroke::NONE);
+        }
+    }
+
     #[test]
     fn disabled_and_selected_text_stay_readable_in_both_themes() {
-        for t in [Tokens::light(), Tokens::dark()] {
+        for t in all_sets() {
             let theme = if t.dark { "dark" } else { "light" };
             // Disabled text (a disabled button's label, placeholders) on panels, fields and
             // selected rows, still dimmer than secondary text.
@@ -609,17 +730,18 @@ mod tests {
 
     #[test]
     fn dark_theme_labels_and_icons_stand_out() {
-        let t = Tokens::dark();
         // Secondary labels and icons reach AAA on every surface they sit on, and stay a step
         // below primary text so the hierarchy still reads.
-        for bg in [t.panel, t.field, t.hover, t.selected_row, t.selected_row_child, t.component_row, t.component_row_child] {
-            for (name, fg) in [("secondary text", t.text_secondary), ("secondary icon", t.icon_secondary)] {
-                let ratio = c(fg).contrast(c(bg));
-                assert!(ratio >= 7.0, "{name} {fg:?} on {bg:?} is {ratio:.2}:1");
-                assert!(ratio < c(t.text).contrast(c(bg)), "{name} reads dimmer than text");
+        for t in [Tokens::dark(), Tokens::dark_contrast()] {
+            for bg in [t.panel, t.field, t.hover, t.selected_row, t.selected_row_child, t.component_row, t.component_row_child] {
+                for (name, fg) in [("secondary text", t.text_secondary), ("secondary icon", t.icon_secondary)] {
+                    let ratio = c(fg).contrast(c(bg));
+                    assert!(ratio >= 7.0, "{name} {fg:?} on {bg:?} is {ratio:.2}:1");
+                    assert!(ratio < c(t.text).contrast(c(bg)), "{name} reads dimmer than text");
+                }
+                // Primary icons are as bright as primary text.
+                assert!(c(t.icon).contrast(c(bg)) >= c(t.text).contrast(c(bg)), "icons on {bg:?} match the text");
             }
-            // Primary icons are as bright as primary text.
-            assert!(c(t.icon).contrast(c(bg)) >= c(t.text).contrast(c(bg)), "icons on {bg:?} match the text");
         }
     }
 

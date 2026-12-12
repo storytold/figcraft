@@ -1586,6 +1586,10 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   (#1569). Returns `{on}`.
 - `pref.reduceMotion {on?}`: reduced motion (the interface's own animations off; the system's
   accessibility setting turns it on too). Prototype transitions still play.
+- `pref.enhancedContrast {on?}`: enhanced contrast (Preferences ▸ Enhanced contrast): the Light and
+  Dark themes, and the one System picks, draw text at 4.5:1 or more and controls, dividers and
+  icons at 3:1 or more on the panels, fields and rows. Off by default; toggles without `on`; kept
+  at once. Returns `{on}`.
 - `pref.uiScale {scale?}`: how large the whole interface is drawn, relative to the system's display
   scale: 1 (the default) is the system's own size on every screen, 1.25 means 125 %, not 125; from
   0.75 to 3 (outside the range it stops at the nearest end; `"auto"` is 1). Omit `scale` to read it.

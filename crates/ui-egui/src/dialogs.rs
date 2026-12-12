@@ -388,6 +388,9 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                         }
                     }
                 });
+                if crate::widgets::checkbox(ui, prefs.enhanced_contrast, tr("Enhanced contrast")) {
+                    app.run("pref.enhancedContrast", json!({}));
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label(tr("Language"));
