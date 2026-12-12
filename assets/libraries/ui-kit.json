@@ -149,6 +149,20 @@
   }
  },
  {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "colours"
+   },
+   "name": "color/toggle-thumb",
+   "type": "color",
+   "values": {
+    "Light": "#FFFFFF",
+    "Dark": "#111827"
+   }
+  }
+ },
+ {
   "command": "variable.createCollection",
   "params": {
    "name": "Kit sizes"
@@ -1048,7 +1062,9 @@
    "width": 20,
    "height": 20,
    "props": {
-    "fill": "#FFFFFF"
+    "fill": {
+     "$var": "color/toggle-thumb"
+    }
    }
   },
   "as": "n19"
@@ -1096,7 +1112,9 @@
    "width": 20,
    "height": 20,
    "props": {
-    "fill": "#FFFFFF"
+    "fill": {
+     "$var": "color/toggle-thumb"
+    }
    }
   },
   "as": "n21"

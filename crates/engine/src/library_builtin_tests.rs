@@ -92,8 +92,12 @@ fn a_saved_file_keeps_the_kit_as_a_built_in_link() {
 #[test]
 fn naming_the_kit_without_copying_anything_leaves_the_file_alone() {
     let mut s = Session::new();
+    // A frame waiting for a library component the kit doesn't have, so relink reads the kit.
+    let frame = id_of(&ex(&mut s, "node.create", json!({"type": "frame", "width": 10, "height": 10}))["id"]).unwrap();
+    s.doc_mut().unwrap().node_mut(frame).unwrap().plugin_data.insert(figcraft_doc::FIGMA_MAIN_KEY.into(), "not-in-the-kit".into());
     let before = s.doc().unwrap().clone();
     ex(&mut s, "library.acceptUpdates", json!({"ids": [KIT]}));
-    ex(&mut s, "library.relink", json!({"library": KIT}));
+    let out = ex(&mut s, "library.relink", json!({"library": KIT}));
+    assert_eq!((out["linked"].as_u64(), out["unlinked"].as_u64()), (Some(0), Some(1)), "{out}");
     assert_eq!(s.doc().unwrap(), &before, "the kit is enabled only when something of it is copied in");
 }
