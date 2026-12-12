@@ -2,7 +2,7 @@
 //! (#1571): the document must come out exactly as a full normalisation leaves it, for any set of
 //! layers moved, in the example files and during a drag.
 
-use figcraft_doc::{Document, NodeId};
+use figcraft_doc::{Document, NodeGuid, NodeId};
 use figcraft_geom::kurbo::Affine;
 use serde_json::json;
 
@@ -131,12 +131,23 @@ fn drag_preview(shortcut: bool, to: &[(f64, f64)]) -> (Document, Document) {
     (preview, s.doc().unwrap().clone())
 }
 
+/// The document with every layer's token cleared: the two drags build their layers separately,
+/// so their tokens differ by construction and only the design can be compared.
+fn tokenless(mut doc: Document) -> Document {
+    for id in doc.ids().collect::<Vec<NodeId>>() {
+        if let Some(n) = doc.node_mut(id) {
+            n.guid = NodeGuid::ZERO;
+        }
+    }
+    doc
+}
+
 #[test]
 fn a_drag_previews_and_drops_as_with_a_full_normalise() {
     let path = [(30.0, 25.0), (61.0, 47.0), (44.0, 90.0)];
     let (preview, dropped) = drag_preview(true, &path);
     let (full_preview, full_dropped) = drag_preview(false, &path);
-    assert!(preview == full_preview, "the preview");
-    assert!(dropped == full_dropped, "the drop");
+    assert!(tokenless(preview.clone()) == tokenless(full_preview), "the preview");
+    assert!(tokenless(dropped.clone()) == tokenless(full_dropped), "the drop");
     assert!(preview.ids().count() > 8);
 }

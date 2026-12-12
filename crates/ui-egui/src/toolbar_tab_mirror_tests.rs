@@ -15,11 +15,15 @@ use crate::layers_drag_tests::Ui;
 fn nodes(u: &mut Ui, role: Role) -> Vec<(String, Rect)> {
     u.ctx.enable_accesskit();
     u.frame(vec![]);
-    let out = u.frame_output(vec![]);
-    let update = out.platform_output.accesskit_update.expect("an AccessKit update");
+    nodes_in(&u.frame_output(vec![]), role)
+}
+
+/// Every AccessKit node of the frame that gave `out` with `role`: its label and bounds.
+fn nodes_in(out: &egui::FullOutput, role: Role) -> Vec<(String, Rect)> {
+    let update = out.platform_output.accesskit_update.as_ref().expect("an AccessKit update");
     update
         .nodes
-        .into_iter()
+        .iter()
         .filter(|(_, n)| n.role() == role)
         .filter_map(|(_, n)| {
             let b = n.bounds()?;
@@ -156,6 +160,263 @@ fn the_toolbar_runs_from_the_right_when_mirrored() {
         let canvas = u.app.canvas.rect;
         let middle = (xs[0] + xs[xs.len() - 1]) / 2.0;
         assert!((middle - canvas.center().x).abs() < 20.0, "mirrored: {mirrored}, {middle} vs {}", canvas.center().x);
+    }
+}
+
+/// Between two open sidebars a canvas narrower than the toolbar doesn't shrink it: the pill keeps
+/// its width, reaching over the sidebars, and a tool drawn over a sidebar takes the click.
+#[test]
+fn the_toolbar_reaches_over_the_sidebars() {
+    for mirrored in [false, true] {
+        let mut u = design_file(mirrored);
+        u.screen = egui::vec2(800.0, 900.0);
+        u.frame(vec![]);
+        u.frame(vec![]);
+        let (bar, canvas) = (crate::toolbar::bar_width(&u.app), u.app.canvas.rect);
+        assert!(!u.app.ui.narrow && bar > canvas.width() && bar < u.screen.x, "a {bar} toolbar over a {canvas:?} canvas");
+        let labels = ["Move", "Frame", "Rectangle", "Pen", "Text", "Comment", "Actions", "Draw", "Design", "Inspect"];
+        let xs = tool_xs(&mut u, &labels);
+        let (first, last) = (xs.iter().copied().fold(f32::MAX, f32::min), xs.iter().copied().fold(f32::MIN, f32::max));
+        assert!(first < canvas.min.x && last > canvas.max.x, "mirrored: {mirrored}, tools {first}..{last} over the sidebars of {canvas:?}");
+        assert!(first > 0.0 && last < u.screen.x, "mirrored: {mirrored}, inside the window: {xs:?}");
+        // A tool over a sidebar, not the canvas, is picked by a click.
+        let (label, x) = labels
+            .iter()
+            .zip(&xs)
+            .find(|(l, x)| ["Frame", "Rectangle", "Pen", "Text"].contains(l) && !canvas.x_range().contains(**x))
+            .expect("a tool over a sidebar");
+        let at = pos2(*x, bounds(&mut u, Role::Button, label).center().y);
+        u.button(at, true);
+        u.button(at, false);
+        u.frame(vec![]);
+        assert_ne!(u.app.session.tool.tool, figcraft_engine::ToolId::Move, "mirrored: {mirrored}, the click on {label} at {at:?} picked it");
+        // The sidebar's edge stops above the pill: a drag across the pill there sizes no sidebar.
+        let widths = (u.app.ui.left_width, u.app.ui.right_width);
+        let edge = pos2(canvas.min.x, at.y);
+        u.drag_to(edge, edge + egui::vec2(40.0, 0.0));
+        u.button(edge + egui::vec2(40.0, 0.0), false);
+        u.frame(vec![]);
+        assert_eq!((u.app.ui.left_width, u.app.ui.right_width), widths, "mirrored: {mirrored}, a drag on the pill at the edge");
+    }
+}
+
+/// `s` in a window 800 wide with both sidebars open, where the toolbar reaches over the left one,
+/// after `open` (a tab of the left sidebar); and what the toolbar covers.
+fn sidebar_under_the_toolbar(s: Session, open: impl FnOnce(&mut crate::FigApp)) -> (Ui, Rect) {
+    let mut u = Ui::new(s);
+    u.screen = egui::vec2(800.0, 900.0);
+    open(&mut u.app);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let bar = covered(&u);
+    assert!(bar.min.x < u.app.canvas.rect.min.x - 40.0, "the toolbar {bar:?} reaches over the left sidebar");
+    (u, bar)
+}
+
+/// What the toolbar covers in the frame just drawn.
+fn covered(u: &Ui) -> Rect {
+    crate::toolbar::covered(crate::toolbar::kind(&u.app), &u.app, &u.ctx, u.app.canvas.rect)
+}
+
+/// Version History scrolled to its end: the oldest version's More button is clear of the toolbar
+/// reaching over the sidebar, and opens its menu.
+#[test]
+fn the_oldest_versions_menu_opens_clear_of_the_toolbar() {
+    let mut s = Session::new();
+    for i in 0..20 {
+        s.execute("shape.rectangle", &json!({"x": i * 50, "y": 0, "width": 40, "height": 40})).unwrap();
+        s.execute("file.saveVersion", &json!({"name": format!("Version {i}")})).unwrap();
+    }
+    let (mut u, bar) = sidebar_under_the_toolbar(s, crate::versions::open);
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -10000.0),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    u.frame(vec![Event::PointerMoved(pos2(150.0, 400.0)), wheel]);
+    for _ in 0..30 {
+        u.frame(vec![]);
+    }
+    let more = nodes(&mut u, Role::Button).into_iter().filter(|(l, _)| l == "More").map(|(_, r)| r).max_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    let more = more.expect("the versions' More buttons");
+    assert!(more.max.y < bar.min.y, "the oldest version's More {more:?} is above the toolbar {bar:?}");
+    u.button(more.center(), true);
+    u.button(more.center(), false);
+    u.frame(vec![]);
+    assert!(egui::Popup::is_any_open(&u.ctx), "the oldest version's menu opened");
+}
+
+/// A local model endpoint: it lists no models, and answers a chat request with an event stream it
+/// never sends anything on, so the turn runs until it is stopped. `requests` hears of each request.
+/// Dropped, it stops listening, closes the streams it holds open and ends its thread.
+struct SilentEndpoint {
+    url: String,
+    requests: std::sync::mpsc::Receiver<()>,
+    addr: std::net::SocketAddr,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SilentEndpoint {
+    fn start() -> Self {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a local port");
+        let addr = listener.local_addr().expect("its address");
+        let (heard, requests) = std::sync::mpsc::channel();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ending = done.clone();
+        let thread = std::thread::spawn(move || {
+            // The streams answered stay open until the endpoint is dropped.
+            let mut open = Vec::new();
+            for stream in listener.incoming() {
+                if ending.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                // A request that stalls can't hold up the drop's join for long.
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let (request, _) = crate::chat_tests::read_request(&stream);
+                if request.starts_with("GET") {
+                    let models = r#"{"data": []}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{models}",
+                        models.len()
+                    );
+                } else {
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
+                    let _ = stream.flush();
+                    let _ = heard.send(());
+                    open.push(stream);
+                }
+            }
+        });
+        Self { url: format!("http://{addr}/v1"), requests, addr, done, thread: Some(thread) }
+    }
+}
+
+impl Drop for SilentEndpoint {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        // A connection of its own wakes the listener to see that it is done.
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The Agent sidebar's composer, pinned to its bottom, stays clear of the toolbar reaching over
+/// the sidebar: a click on Send starts a request, and one on Stop then ends the turn.
+#[test]
+fn the_agent_composers_send_and_stop_take_the_click_beside_the_toolbar() {
+    let endpoint = SilentEndpoint::start();
+    let base = endpoint.url.clone();
+    let (mut u, bar) = sidebar_under_the_toolbar(Session::new(), |app| {
+        app.ui.left_tab = crate::LeftTab::Agent;
+        let mut p = figcraft_agent::Provider::new("Local", figcraft_agent::ApiKind::OpenAiCompletions, &base);
+        p.model = "m".into();
+        p.api_key = "k".into();
+        app.chat.agents.providers = vec![p];
+        app.chat.draft = "Make a button".into();
+    });
+    let send = bounds(&mut u, Role::Button, "Send");
+    assert!(bar.x_range().contains(send.center().x), "the toolbar {bar:?} reaches Send's column {send:?}");
+    assert!(send.max.y < bar.min.y, "Send {send:?} is above the toolbar {bar:?}");
+    u.button(send.center(), true);
+    u.button(send.center(), false);
+    u.frame(vec![]);
+    endpoint.requests.recv_timeout(std::time::Duration::from_secs(10)).expect("the click on Send started a request");
+    assert!(u.app.chat.running, "the turn runs");
+    let stop = bounds(&mut u, Role::Button, "Stop");
+    assert!(stop.max.y < bar.min.y, "Stop {stop:?} is above the toolbar {bar:?}");
+    u.button(stop.center(), true);
+    u.button(stop.center(), false);
+    for _ in 0..200 {
+        if !u.app.chat.running {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        u.frame(vec![]);
+    }
+    assert!(!u.app.chat.running, "the click on Stop ended the turn");
+    assert!(u.app.chat.entries.iter().any(|e| matches!(e, crate::chat::Entry::Note(n) if n == "Stopped.")), "the turn says it stopped");
+}
+
+/// The first frame after the window gets shorter, the sidebars already keep clear of where the
+/// toolbar is now, not of where it was the frame before.
+#[test]
+fn a_shorter_window_keeps_the_sidebar_clear_of_the_toolbar_at_once() {
+    let (mut u, before) = sidebar_under_the_toolbar(Session::new(), |app| app.ui.left_tab = crate::LeftTab::Agent);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    u.screen = egui::vec2(800.0, 700.0);
+    let out = u.frame_output(vec![]);
+    let bar = covered(&u);
+    assert!(bar.max.y < before.min.y, "the toolbar {bar:?} moved up from {before:?}");
+    let send = nodes_in(&out, Role::Button).into_iter().find(|(l, _)| l == "Send").map(|(_, r)| r).expect("Send on screen");
+    assert!(send.max.y < bar.min.y, "in the first frame, Send {send:?} is above the toolbar {bar:?}");
+}
+
+/// Leaving vector edit swaps its narrower pill for the main toolbar, which reaches over the
+/// sidebar: by command, or by a double-click on the empty canvas, which the canvas takes in the
+/// middle of a frame. In every frame the sidebar keeps clear of the pill drawn in it.
+#[test]
+fn leaving_vector_edit_keeps_the_sidebar_clear_of_the_wider_toolbar_at_once() {
+    for by_double_click in [false, true] {
+        let mut s = Session::new();
+        let shape = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [shape]})).unwrap();
+        let mut u = Ui::new(s);
+        u.screen = egui::vec2(960.0, 900.0);
+        u.app.ui.left_tab = crate::LeftTab::Agent;
+        u.app.run("vector.edit.begin", json!({"id": shape}));
+        u.ctx.enable_accesskit();
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        // The pill drawn and Send: the toolbar's node takes the pill's bounds.
+        let drawn = |out: &egui::FullOutput| {
+            let pill = nodes_in(out, Role::Toolbar).into_iter().find(|(l, _)| l == "Tools").map(|(_, r)| r).expect("the toolbar");
+            let send = nodes_in(out, Role::Button).into_iter().find(|(l, _)| l == "Send").map(|(_, r)| r).expect("Send on screen");
+            assert!(
+                !pill.x_range().contains(send.center().x) || send.max.y < pill.min.y,
+                "double-click: {by_double_click}, Send {send:?} is above the toolbar {pill:?} reaching its column"
+            );
+            pill
+        };
+        let canvas = u.app.canvas.rect;
+        let editing = drawn(&u.frame_output(vec![]));
+        assert!(canvas.x_range().contains(editing.min.x), "the vector edit pill {editing:?} fits the canvas {canvas:?}");
+        let mut outs = Vec::new();
+        if by_double_click {
+            // Empty canvas, well clear of the shape.
+            let shape = Rect::from_two_pos(u.app.to_screen(0.0, 0.0), u.app.to_screen(100.0, 100.0));
+            let p = pos2(canvas.max.x - 40.0, canvas.min.y + 120.0);
+            assert!(!shape.expand(40.0).contains(p), "{p:?} is off the shape at {shape:?}");
+            u.frame(vec![Event::PointerMoved(p)]);
+            for _ in 0..2 {
+                for pressed in [true, false] {
+                    let press = Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                    outs.push(u.frame_output(vec![press]));
+                }
+            }
+        } else {
+            u.app.run("vector.edit.end", json!({}));
+        }
+        outs.push(u.frame_output(vec![]));
+        for out in &outs {
+            drawn(out);
+        }
+        assert!(u.app.session.ds().unwrap().vector_edit.is_none(), "double-click: {by_double_click}, vector edit ended");
+        let bar = drawn(&outs[outs.len() - 1]);
+        assert!(
+            bar.width() > editing.width() && bar.min.x < canvas.min.x,
+            "double-click: {by_double_click}, the main toolbar {bar:?} reaches over the sidebar"
+        );
     }
 }
 

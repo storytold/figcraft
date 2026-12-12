@@ -16,6 +16,9 @@ const MUSIC_KEY: &str = "figcraft.timerMusic";
 /// The local storage key your own keyboard shortcuts are kept under ([`crate::kept`]): a shortcuts
 /// file, as Save… in the Keyboard shortcuts panel writes it.
 const SHORTCUTS_KEY: &str = "figcraft.shortcuts";
+/// The local storage key whether a spotlight takes your view along is kept under
+/// ([`crate::kept`]): `"true"` or `"false"`.
+const FOLLOW_SPOTLIGHT_KEY: &str = "figcraft.followSpotlight";
 /// The local storage key the recovery copies are kept under ([`crate::recovery`]): a JSON list of
 /// base64 `.figcraft` files.
 const RECOVERY_KEY: &str = "figcraft.recovery";
@@ -107,6 +110,10 @@ pub fn start() {
                     }
                     crate::kept::restore_name(&mut session, local_storage().and_then(|s| s.get_item(NAME_KEY).ok().flatten()));
                     crate::kept::restore_timer_music(&mut session, local_storage().and_then(|s| s.get_item(MUSIC_KEY).ok().flatten()));
+                    crate::kept::restore_follow_spotlight(
+                        &mut session,
+                        local_storage().and_then(|s| s.get_item(FOLLOW_SPOTLIGHT_KEY).ok().flatten()),
+                    );
                     // Before the app is made, so the menus and the canvas start with your keys.
                     let shortcuts_left_out =
                         crate::kept::restore_shortcuts(&mut session, local_storage().and_then(|s| s.get_item(SHORTCUTS_KEY).ok().flatten()));
@@ -121,6 +128,7 @@ pub fn start() {
                     session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(move || ctx.request_repaint()))));
                     let shortcuts = crate::kept::KeptShortcuts::new(&session.prefs);
                     let music = crate::kept::KeptTimerMusic::new(&session.prefs);
+                    let follow_spotlight = session.prefs.follow_spotlight;
                     let mut fig = FigApp::new(
                         session,
                         Box::new(WebServices {
@@ -129,6 +137,7 @@ pub fn start() {
                             host: app_bridge.clone(),
                             shortcuts,
                             music,
+                            follow_spotlight,
                             sound: crate::sound::WebSound::new(),
                         }),
                     );
@@ -153,8 +162,12 @@ pub fn start() {
                     }
                     // An embed joins its view link at once; `#present=`: open the file and present it;
                     // `#join=<link>`: join that session, as opening an invite link does on the desktop.
+                    let mut prototype = None;
                     if let Some(embed) = embed {
                         let (link, play, start) = embed.map_or((None, false, None), |(link, play, start)| (Some(link), play, start));
+                        if play {
+                            prototype = crate::embed_messages::Bridge::connect(cc.egui_ctx.clone());
+                        }
                         figcraft_ui_egui::view_only::embed(&mut fig, link.as_deref(), play, start);
                     } else if let Some((file, start)) = present {
                         let (name, read) = fetch_prototype(&file);
@@ -174,7 +187,7 @@ pub fn start() {
                     if let Some(bridge) = &app_bridge {
                         bridge.listen(cc.egui_ctx.clone());
                     }
-                    Ok(Box::new(WebShell { fig, host: app_bridge, workspace }))
+                    Ok(Box::new(WebShell { fig, host: app_bridge, prototype, workspace }))
                 }),
             )
             .await;
@@ -302,6 +315,7 @@ struct WebShell {
     fig: FigApp,
     /// The host bridge, when the page hosts the app (`?host=parent` or `data-host="page"`).
     host: Option<crate::host::Bridge>,
+    prototype: Option<crate::embed_messages::Bridge>,
     /// Workspace mode: new files go to the page's server (`crate::workspace`).
     workspace: Option<crate::workspace::Workspace>,
 }
@@ -357,7 +371,17 @@ impl eframe::App for WebShell {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.fig.control_queue.extend(crate::api::take_requests());
+        if ui.ctx().current_pass_index() == 0
+            && let Some(bridge) = &self.prototype
+        {
+            bridge.navigate(self.fig.ui.present.as_mut(), ui.ctx());
+        }
         self.fig.ui(ui);
+        if !ui.ctx().will_discard()
+            && let Some(bridge) = &mut self.prototype
+        {
+            bridge.shown(self.fig.ui.present.as_ref());
+        }
         // The fonts on this computer that text asked for this frame are read; once one is in,
         // auto-sizing text measured in a fallback fits it.
         crate::local_fonts::load_wanted(ui.ctx());
@@ -382,6 +406,9 @@ struct WebServices {
     shortcuts: crate::kept::KeptShortcuts,
     /// The timer music the storage holds as far as this page knows: only a change here is written.
     music: crate::kept::KeptTimerMusic,
+    /// Whether a spotlight takes your view along, as the storage holds it as far as this page
+    /// knows: only a change here is written.
+    follow_spotlight: bool,
     /// The board timer's music ([`crate::sound`]).
     sound: crate::sound::WebSound,
 }
@@ -484,15 +511,21 @@ impl Services for WebServices {
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.as_ref().is_some_and(web_sys::MediaQueryList::matches)
     }
-    /// Only your name, your timer music and your own shortcuts are kept ([`crate::kept`]): the rest
-    /// starts afresh with each page.
+    /// Only your name, your timer music, your own shortcuts and whether you follow spotlights are
+    /// kept ([`crate::kept`]): the rest starts afresh with each page.
     fn save_prefs(&mut self, prefs: &figcraft_engine::Prefs) {
         let Some(storage) = local_storage() else { return };
         if let Err(e) = storage.set_item(NAME_KEY, &prefs.user_name) {
             log::warn!("couldn't keep your name: {e:?}");
         }
-        // The music and the shortcuts only when they changed in this page: another tab may have
-        // kept newer ones.
+        // The music, the spotlight choice and the shortcuts only when they changed in this page:
+        // another tab may have kept newer ones.
+        if prefs.follow_spotlight != self.follow_spotlight {
+            match storage.set_item(FOLLOW_SPOTLIGHT_KEY, &prefs.follow_spotlight.to_string()) {
+                Ok(()) => self.follow_spotlight = prefs.follow_spotlight,
+                Err(e) => log::warn!("couldn't keep whether you follow spotlights: {e:?}"),
+            }
+        }
         if let Some(music) = self.music.changed(prefs) {
             match storage.set_item(MUSIC_KEY, &music) {
                 Ok(()) => self.music.written(music),

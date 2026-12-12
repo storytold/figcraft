@@ -295,6 +295,7 @@ fn is_branch_journal(j: &figcraft_collab::Journal) -> bool {
             | figcraft_collab::Journal::BranchVersionSave { .. }
             | figcraft_collab::Journal::BranchVersionRename { .. }
             | figcraft_collab::Journal::BranchVersionDelete { .. }
+            | figcraft_collab::Journal::BranchCreateDeletedGuids { .. }
     )
 }
 

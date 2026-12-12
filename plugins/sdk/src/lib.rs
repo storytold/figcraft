@@ -59,7 +59,7 @@ pub type Result<T> = core::result::Result<T, String>;
 pub struct Input {
     /// The manifest command the user picked.
     pub command: String,
-    /// Its parameters, with defaults filled in.
+    /// Its parameters, with defaults filled in. An API 15 code generator receives the inspected layer in `params["layer"]`.
     pub params: Value,
     /// The selected layer ids.
     pub selection: Vec<u64>,

@@ -29,7 +29,7 @@ fn signals(out: &[Outgoing], to: u32) -> Vec<(u32, Signal)> {
 /// What a client of this version hears about itself after its welcome: signals may be sent, and
 /// high-fives too.
 fn readies(id: u32) -> Vec<(u32, Signal)> {
-    vec![(id, Signal::ready()), (id, Signal::ready_for(Signal::HIGH_FIVE))]
+    vec![(id, Signal::ready()), (id, Signal::ready_for(Signal::NODE_GUID)), (id, Signal::ready_for(Signal::HIGH_FIVE))]
 }
 
 #[test]
@@ -184,9 +184,10 @@ fn a_hand_raised_to_someone_who_left_never_meets() {
 fn high_fives_reach_only_clients_that_announce_them() {
     let mut s = server();
     let (a, _) = s.join(hello(&client_version())).unwrap();
-    // A client from after signals but before high-fives: told signals may be sent, nothing more.
+    // A client from after signals but before high-fives: told signals (and layer tokens) may be
+    // sent, nothing more.
     let (older, out) = s.join(hello("0.4.0 signals")).unwrap();
-    assert_eq!(signals(&out, older), vec![(older, Signal::ready())]);
+    assert_eq!(signals(&out, older), vec![(older, Signal::ready()), (older, Signal::ready_for(Signal::NODE_GUID))]);
     // One from before signals hears nothing.
     let (oldest, out) = s.join(hello("0.3.1")).unwrap();
     assert!(signals(&out, oldest).is_empty());

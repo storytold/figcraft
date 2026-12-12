@@ -133,7 +133,8 @@ fn legacy_welcome_is_view_only_and_reconnects_with_a_fresh_hello() {
     *access = figcraft_collab::Access::View;
     *secret = 0;
     let mut legacy = encode(&w);
-    assert_eq!(legacy.pop(), Some(0));
+    assert_eq!(legacy.pop(), Some(1), "omit the final token-capability flag");
+    assert_eq!(legacy.pop(), Some(0), "and the reconnect secret after it");
 
     let t0 = Instant::now();
     let (mut d, inbox) = start(Script::default(), t0);

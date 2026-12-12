@@ -594,8 +594,9 @@ fn names(f: &skrifa::FontRef) -> (Option<String>, Option<String>) {
 /// so a web build that embeds one (`FIGCRAFT_EMBED_SCRIPTS`, #1902) draws that script in an Inter
 /// document: the browser has no other fonts. The symbol fonts come last: Apple Symbols (macOS),
 /// Segoe UI Symbol (Windows) and the Noto symbol and math fonts (Linux), for signs such as ⌖ and ⤒
-/// that no text face has.
-const FALLBACK_FAMILIES: [&str; 42] = [
+/// that no text face has. Last is SF Pro (installed, else the macOS system font it names): Apple's
+/// symbols are private-use characters (U+100000 on) that a face such as SF Compact may lack (#3567).
+const FALLBACK_FAMILIES: [&str; 43] = [
     "Inter",
     "Helvetica Neue",
     "Arial",
@@ -638,6 +639,7 @@ const FALLBACK_FAMILIES: [&str; 42] = [
     "Noto Sans Symbols 2",
     "Noto Sans Symbols2",
     "Noto Sans Math",
+    "SF Pro",
 ];
 
 /// A system font file entry not yet loaded.

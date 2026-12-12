@@ -612,7 +612,7 @@ pub fn connection_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) ->
 pub fn spotlight_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
     let live = app.session.live();
     let (text, button, cmd, params) = if live.spotlighting {
-        (tr("You're spotlighting: everyone follows your view").to_string(), tr("Stop"), "collab.spotlight", json!({"on": false}))
+        (tr("You're spotlighting: others are asked to follow your view").to_string(), tr("Stop"), "collab.spotlight", json!({"on": false}))
     } else if let Some(p) = live.spotlight.filter(|p| live.follow != Some(*p)).and_then(|p| live.peers.get(&p)) {
         (trf("{name} is spotlighting", &[("name", &p.name)]), tr("Follow"), "collab.follow", json!({"client": p.client_id}))
     } else {
@@ -1073,9 +1073,12 @@ pub fn join_status(app: &FigApp, ui: &mut Ui, t: &Tokens, session: SessionId) {
     }
 }
 
-/// Why a live session failed, in the UI language when it is a reason the UI knows (the transport's
-/// English otherwise).
+/// Why a live session failed, or someone starting a spotlight you don't follow, in the UI language
+/// when it is a message the UI knows (the transport's English otherwise).
 pub(crate) fn failure_text(reason: &str) -> Cow<'_, str> {
+    if let Some(name) = reason.strip_suffix(figcraft_engine::live::SPOTLIGHTING_SUFFIX) {
+        return Cow::Owned(trf("{name} is spotlighting", &[("name", &name)]));
+    }
     let mb = TOO_LARGE_TO_JOIN.split_once("{mb}").and_then(|(before, after)| reason.strip_prefix(before)?.strip_suffix(after));
     mb.map_or(Cow::Borrowed(reason), |mb| Cow::Owned(trf(TOO_LARGE_TO_JOIN, &[("mb", &mb)])))
 }

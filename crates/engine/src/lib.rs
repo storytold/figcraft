@@ -33,6 +33,7 @@ mod selection;
 mod sharing;
 pub use assets::components;
 pub use assets::library;
+pub use assets::library_builtin;
 pub use assets::library_relink;
 pub use assets::library_server;
 pub use assets::library_swap;
@@ -570,6 +571,8 @@ mod lazy_image_save_tests;
 mod library_asset_counts_tests;
 #[cfg(test)]
 mod library_beacon_tests;
+#[cfg(test)]
+mod library_builtin_tests;
 #[cfg(test)]
 mod library_mode_counts_tests;
 #[cfg(test)]

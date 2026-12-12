@@ -37,6 +37,7 @@ fn reset_for_reconnect(live: &mut Live) {
     live.chats.clear();
     live.chat.clear();
     live.high_fives = false;
+    live.server_reads_guid = false;
     live.hands.clear();
     live.spotlight = None;
     // What the dropped connection had waiting goes again once it is back.
@@ -177,6 +178,20 @@ impl Session {
         if events.is_empty() && !sliced {
             return false;
         }
+        // A ready_for(nodeGuid) anywhere in this batch proves the server reads tokens on this
+        // connection: apply it before anything flushes (a welcome below may merge offline work
+        // and send it straight out), whatever order the batch lists the messages in. The signal
+        // itself is still handled in order below (it flags the current client too).
+        for (id, e) in &events {
+            if let Event::Signal(peer, sig) = e
+                && sig.kind == Signal::READY
+                && sig.text == Signal::NODE_GUID
+                && let Some(live) = self.live.sessions.get_mut(id)
+                && live.info.as_ref().is_none_or(|i| i.me == *peer)
+            {
+                live.server_reads_guid = true;
+            }
+        }
         for (id, e) in events {
             self.live_event(id, e);
         }
@@ -307,6 +322,15 @@ impl Session {
             (Signal::READY, _) if sig.text == Signal::HIGH_FIVE && live.info.as_ref().is_some_and(|i| i.me == peer) => {
                 live.high_fives = true;
             }
+            // The host reads layer tokens: this session's client may send them from now on (it
+            // strips them until told, so an older host never chokes on the property), and a
+            // client created by a welcome later in this same poll inherits the session flag.
+            (Signal::READY, _) if sig.text == Signal::NODE_GUID && live.info.as_ref().is_some_and(|i| i.me == peer) => {
+                live.server_reads_guid = true;
+                if let Some(c) = live.client.as_mut() {
+                    c.note_server_reads_guid();
+                }
+            }
             (Signal::READY, _) if sig.text.is_empty() && live.info.as_ref().is_some_and(|i| i.me == peer) => {
                 live.signals = true;
                 if live.spotlighting {
@@ -338,10 +362,26 @@ impl Session {
             }
             (Signal::SPOTLIGHT, Some(name)) if sig.on() => {
                 // Theirs takes over from yours or anyone else's.
+                let outgoing = live.spotlight.filter(|p| *p != peer);
+                let new = live.spotlight != Some(peer);
                 live.spotlight = Some(peer);
                 live.spotlighting = false;
+                // `pref.followSpotlight` off: your view stays; the banner offers to follow. A follow
+                // of them you already had is yours, so it outlasts their spotlight; one taken up from
+                // the spotlight they take over from ends with it.
+                if !self.prefs.follow_spotlight {
+                    if outgoing.is_some() && live.follow == outgoing && !live.follow_kept {
+                        live.unfollow();
+                    }
+                    if new {
+                        live.follow_kept = live.follow == Some(peer);
+                    }
+                    self.message = Some(format!("{name}{}", super::SPOTLIGHTING_SUFFIX));
+                    return;
+                }
                 live.follow = Some(peer);
                 live.followed = None;
+                live.follow_kept = false;
                 // Their view takes over from an AI agent's in the same file.
                 if live.tab.is_some_and(|t| crate::agent::follows_in(self.agent_follow.as_ref(), t)) {
                     self.agent_follow = None;
@@ -350,7 +390,7 @@ impl Session {
             }
             (Signal::SPOTLIGHT, Some(name)) if live.spotlight == Some(peer) => {
                 live.spotlight = None;
-                if live.follow == Some(peer) {
+                if live.follow == Some(peer) && !std::mem::take(&mut live.follow_kept) {
                     live.unfollow();
                 }
                 self.message = Some(format!("{name} stopped spotlighting"));
@@ -465,6 +505,13 @@ impl Session {
             Ok(c) => c,
             Err(e) => return self.live_fail(id, format!("Couldn't open the shared file: {e}")),
         };
+        // This connection already proved it reads layer tokens (a signal from this poll or an
+        // earlier one): hand that to the fresh client now, before anything it sends — including
+        // offline work merged below, whose first flush would otherwise strip the tokens and let
+        // the server derive different ones than the ones shown here.
+        if self.live.sessions.get(&id).is_some_and(|l| l.server_reads_guid) {
+            client.note_server_reads_guid();
+        }
         let mut merged = None;
         let Some(live) = self.live.sessions.get(&id) else { return };
         let existing = live.doc_uid.filter(|u| self.docs.iter().any(|d| d.uid == *u));

@@ -369,7 +369,7 @@ fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) 
 /// Whether `file.import` places the file `name` as an image layer (pictures, camera raw files and
 /// videos), not as an SVG frame or a design file's pages.
 fn places_as_image(name: &str) -> bool {
-    !matches!(ext(name).as_str(), "svg" | "figcraft" | "json" | "fig" | "jam" | "sketch" | "penpot" | "xd")
+    !matches!(ext(name).as_str(), "csv" | "svg" | "figcraft" | "json" | "fig" | "jam" | "sketch" | "penpot" | "xd")
 }
 
 /// Space between the files `file.import {files}` places side by side.
@@ -424,13 +424,18 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let path = string(p, "path");
     let variables = variables_param("file.import", p, false)?;
     let (bytes, name) = if let Some(path) = &path {
-        (read(path)?, path.clone())
+        let bytes = if ext(path) == "csv" { super::load::read_capped(path, crate::board_table::MAX_CSV_BYTES)? } else { read(path)? };
+        (bytes, path.clone())
     } else if let Some(d) = string(p, "data") {
         let d = d.split_once(',').map(|(_, b)| b.to_string()).unwrap_or(d);
-        (
-            base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| bad("file.import", e.to_string()))?,
-            string(p, "name").unwrap_or_else(|| "import.png".into()),
-        )
+        let name = string(p, "name").unwrap_or_else(|| "import.png".into());
+        // Every 4 base64 characters decode to 3 bytes, less the final padding: a CSV too large isn't decoded.
+        let t = d.trim();
+        let padding = t.bytes().rev().take(2).filter(|&b| b == b'=').count() as u64;
+        if ext(&name) == "csv" && (t.len() as u64 / 4 * 3).saturating_sub(padding) > crate::board_table::MAX_CSV_BYTES {
+            return Err(crate::board_table::csv_too_large());
+        }
+        (base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|e| bad("file.import", e.to_string()))?, name)
     } else {
         return Err(bad("file.import", "pass `path` or `data`"));
     };
@@ -441,6 +446,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("file.import", "`target`, `width` and `drag` are for images"));
     }
     match ext(&name).as_str() {
+        "csv" => crate::board_table::import_csv(s, &bytes, p),
         "svg" => {
             let doc = s.doc_mut()?;
             let (x, y) = (x.unwrap_or(center.0), y.unwrap_or(center.1));

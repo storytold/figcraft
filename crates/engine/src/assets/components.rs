@@ -36,8 +36,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::{
-    ChildLayout, ContentAlign, CrossAlign, DocError, Document, MainAlign, Node, NodeId, NodeKind, PropDef, Sizing, SlotSettings, TextAutoResize,
-    TextData,
+    ChildLayout, ContentAlign, CrossAlign, DocError, Document, MainAlign, Node, NodeGuid, NodeId, NodeKind, PropDef, Sizing, SlotSettings,
+    TextAutoResize, TextData,
 };
 use figcraft_geom::Affine;
 use serde_json::Value;

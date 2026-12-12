@@ -6,7 +6,7 @@ use egui::RichText;
 use serde_json::{Value, json};
 
 use crate::FigApp;
-use crate::i18n::{tr, trn, try_tr};
+use crate::i18n::{tr, trf, trn, try_tr};
 use crate::theme::{Tokens, regular};
 
 /// A report stays small even when a damaged input produces many or very long notes.
@@ -134,6 +134,10 @@ impl Report {
 /// The stored notes are lower-case fragments; a known note is shown as a sentence, so its first
 /// letter is capitalised here. Other notes (SVG's, say) are shown as they are.
 pub(crate) fn note_text(note: &str) -> String {
+    use figcraft_engine::board_table::{MAX_COLUMNS, MAX_ROWS, csv_truncated_note};
+    if note == csv_truncated_note() {
+        return trf("Only the first {rows} rows and {columns} columns were imported.", &[("rows", &MAX_ROWS), ("columns", &MAX_COLUMNS)]);
+    }
     let translated = |base: &str| try_tr(base).map_or_else(|| base.to_owned(), sentence);
     match note.rsplit_once(" (×") {
         Some((base, count)) if count.strip_suffix(')').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) => {

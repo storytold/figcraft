@@ -8,7 +8,7 @@
 
 use figcraft_collab::sim::Rng;
 use figcraft_doc::ids::{COLLECTION_ID_PREFIX, STYLE_ID_PREFIX, VARIABLE_ID_PREFIX, id_number, id_space, space_of};
-use figcraft_doc::{Document, NodeId};
+use figcraft_doc::{Document, NodeGuid, NodeId};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -118,6 +118,41 @@ fn update_from_main_takes_in_peers_edits_and_shows_in_the_branch_history() {
     room.check();
     let doc = room.server.document();
     assert_eq!((doc.node(f).unwrap().name.as_str(), doc.node(r).unwrap().name.as_str()), ("Peer 2", "Branch"));
+}
+
+/// Layers main deleted before the branch was made and restored after (branch never held them,
+/// so no branch tombstone knows their tokens): updating the branch from main brings them in
+/// with their source tokens — the explicit zero stays zero and the minted token is exact — in
+/// the author's branch, on the server's copy a peer opens, and not derived anywhere on the way.
+#[test]
+fn update_from_main_keeps_tokens_of_layers_the_branch_never_held() {
+    let mut initial = base();
+    let (f, zero_layer) = frame_and_rect(&initial);
+    let minted_layer = initial.node(f).unwrap().children[1];
+    initial.node_mut(zero_layer).unwrap().guid = NodeGuid::ZERO;
+    let minted = initial.node(minted_layer).unwrap().guid;
+    assert!(!minted.is_zero(), "two known tokens to track");
+    let mut room = Room::new(initial, 2, 37);
+    room.settle();
+    ok(room.s(0), "edit.delete", json!({"ids": [zero_layer, minted_layer]}));
+    room.settle();
+    let main0 = room.s(0).active;
+    let id = ok(room.s(0), "branch.create", json!({}))["id"].as_str().unwrap().to_string();
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    // Main restores both layers; the branch (made without them) updates from main.
+    assert_eq!(ok(room.s(0), "edit.undo", json!({}))["undone"], true);
+    room.settle();
+    assert_eq!(room.server.document().node(zero_layer).unwrap().guid, NodeGuid::ZERO, "main restored the zero");
+    assert_eq!(room.server.document().node(minted_layer).unwrap().guid, minted, "main restored the minted token");
+    assert_eq!(ok(room.s(0), "branch.updateFromMain", json!({"id": id}))["updated"], true);
+    room.settle();
+    room.check();
+    ok(room.s(0), "branch.open", json!({"id": id}));
+    assert_eq!(room.s(0).doc().unwrap().node(zero_layer).unwrap().guid, NodeGuid::ZERO, "the author's branch head kept the explicit zero");
+    assert_eq!(room.s(0).doc().unwrap().node(minted_layer).unwrap().guid, minted, "and the minted token");
+    ok(room.s(1), "branch.open", json!({"id": id}));
+    assert_eq!(room.s(1).doc().unwrap().node(zero_layer).unwrap().guid, NodeGuid::ZERO, "the server's branch copy kept the zero");
+    assert_eq!(room.s(1).doc().unwrap().node(minted_layer).unwrap().guid, minted, "and the minted token");
 }
 
 #[test]
@@ -429,11 +464,18 @@ fn updating_an_offline_branch_leaves_its_saved_versions_designs_as_they_were() {
     room.settle();
     ok(room.s(0), "branch.updateFromMain", json!({"id": id}));
     ok(room.s(0), "branch.open", json!({"id": id}));
-    assert_ne!(room.s(0).doc().unwrap().node(r), base().node(r), "the branch has main's colour");
+    // Independently built documents mint their own tokens; what is compared is the design.
+    let expected = base().node(r).cloned().unwrap();
+    let as_in_base = |n: &figcraft_doc::Node| {
+        let mut n = n.clone();
+        n.guid = expected.guid;
+        n
+    };
+    assert_ne!(Some(&as_in_base(room.s(0).doc().unwrap().node(r).unwrap())), Some(&expected), "the branch has main's colour");
     let versions = ok(room.s(0), "version.list", json!({}));
     let saved = versions.as_array().unwrap().iter().find(|v| v["name"] == "Before main changed").unwrap()["id"].clone();
     ok(room.s(0), "version.restore", json!({"id": saved}));
-    assert_eq!(room.s(0).doc().unwrap().node(r), base().node(r), "the version keeps the colour it was saved with");
+    assert_eq!(Some(&as_in_base(room.s(0).doc().unwrap().node(r).unwrap())), Some(&expected), "the version keeps the colour it was saved with");
 }
 
 #[test]
@@ -966,6 +1008,55 @@ fn versions_saved_at_once_end_in_the_same_order_everywhere() {
         let kept: Vec<&str> = state.branch_versions[0].versions.iter().map(|v| v.name.as_str()).collect();
         assert_eq!(a, kept, "seed {seed}: the server's order");
     }
+}
+
+/// The version an update-from-main saves automatically holds the branch's layers with their
+/// exact tokens: main deleted a legacy zero-token layer and a minted one, the branch kept
+/// both through the conflicts, and the saved version (diffed from the new base, which has
+/// neither) carries the zero explicitly instead of letting the server derive a fresh token
+/// for the saved copy.
+#[test]
+fn an_update_from_main_version_keeps_the_tokens_of_layers_main_deleted() {
+    let mut initial = base();
+    let (f, zero_layer) = frame_and_rect(&initial);
+    let minted_layer = initial.node(f).unwrap().children[1];
+    initial.node_mut(zero_layer).unwrap().guid = NodeGuid::ZERO;
+    let minted = initial.node(minted_layer).unwrap().guid;
+    assert!(!minted.is_zero(), "a known minted token to track");
+    let mut room = Room::new(initial, 2, 71);
+    room.settle();
+    let main0 = room.s(0).active;
+    let id = ok(room.s(0), "branch.create", json!({"name": "Keep"}))["id"].as_str().unwrap().to_string();
+    ok(room.s(0), "node.set", json!({"id": zero_layer, "props": {"name": "Kept zero"}}));
+    ok(room.s(0), "node.set", json!({"id": minted_layer, "props": {"name": "Kept minted"}}));
+    room.settle();
+    ok(room.s(1), "edit.delete", json!({"ids": [zero_layer, minted_layer]}));
+    room.settle();
+    let resolutions: Map<String, Value> = [zero_layer, minted_layer].iter().map(|l| (format!("{l}/layer"), json!("branch"))).collect();
+    assert_eq!(ok(room.s(0), "branch.updateFromMain", json!({"id": id, "resolutions": resolutions}))["updated"], true);
+    room.settle();
+    assert_eq!(room.s(0).doc().unwrap().node(zero_layer).unwrap().guid, NodeGuid::ZERO, "the live branch kept the zero");
+    assert_eq!(room.s(0).doc().unwrap().node(minted_layer).unwrap().guid, minted);
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    room.settle();
+    room.check();
+    for who in [0, 1] {
+        let v = branch_versions(room.s(who), &id)
+            .into_iter()
+            .find(|v| v.name == "Updated from main")
+            .unwrap_or_else(|| panic!("person {who} holds the update's version"));
+        let doc = v.document().unwrap();
+        assert_eq!(doc.node(zero_layer).unwrap().guid, NodeGuid::ZERO, "person {who}'s saved version kept the explicit zero");
+        assert_eq!(doc.node(minted_layer).unwrap().guid, minted, "person {who}'s saved version kept the minted token");
+    }
+    // The server's own kept copy agrees (its diff from the branch base applied).
+    let state = room.server.state().unwrap();
+    let kept = state.branch_versions.iter().find(|h| h.branch == id).unwrap().versions.iter().find(|v| v.name == "Updated from main").unwrap();
+    let mut rep = room.server.replica().clone();
+    rep.apply(&state.branches[0].base_diff, figcraft_collab::Mode::Lenient).unwrap();
+    rep.apply(&kept.diff, figcraft_collab::Mode::Lenient).unwrap();
+    assert_eq!(rep.document().node(zero_layer).unwrap().guid, NodeGuid::ZERO, "server's saved version kept the zero");
+    assert_eq!(rep.document().node(minted_layer).unwrap().guid, minted, "and the minted token");
 }
 
 #[test]

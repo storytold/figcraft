@@ -33,7 +33,7 @@ fn the_eraser_bar_picks_the_mode_and_the_point_erasers_size() {
     u.frame(vec![]);
     u.frame(vec![]);
     let stroke_bar = eraser_bar(&u).expect("the bar shows with the Eraser");
-    assert!(stroke_bar.max.y < crate::toolbar::pill_rect(u.app.canvas.rect, crate::toolbar::bar_width(&u.app)).min.y, "above the toolbar");
+    assert!(stroke_bar.max.y < crate::toolbar::bar_rect(&u.app, &u.ctx).min.y, "above the toolbar");
     // The point eraser: the sizes join the bar.
     click(&mut u, eraser_cell(stroke_bar, 1).center());
     u.frame(vec![]);

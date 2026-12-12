@@ -403,6 +403,7 @@ fn serialize_paint_and_layout_fields<S: SerializeMap>(map: &mut S, n: &Node) -> 
 }
 
 fn serialize_component_and_meta_fields<S: SerializeMap>(map: &mut S, n: &Node) -> Result<(), S::Error> {
+    emit_if(map, "guid", !n.guid.is_zero(), &n.guid)?;
     emit_if(map, "bound", !n.bound.is_empty(), &n.bound)?;
     emit_if(map, "var_modes", !n.var_modes.is_empty(), &n.var_modes)?;
     emit_if(map, "scale_factor", n.scale_factor != 1.0, &n.scale_factor)?;
