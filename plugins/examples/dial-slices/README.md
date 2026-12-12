@@ -69,6 +69,15 @@ Notes on the mapping:
 - `pivotCandidate` is the local-bounds centre only. The slice-internal Rotate
   Point is entered separately in Theme Studio (it cannot be derived here); the
   (233,233) canvas centre is a Position value, not a copy-paste pivot.
+- Container `tightBoundsEstimate` values are built bottom-up like the
+  exporter's painted-bounds walk: visible children's estimates are unioned
+  per paint run (a visible mask plus the siblings above it), each run's union
+  is intersected once with the mask's tight area (a shown mask contributes
+  itself instead), invisible and paintless children contribute nothing, and
+  the container's own effects grow the result. `placementReliable: false`
+  also flags non-rectangular mask geometry (rectangle intersection is then
+  only an approximation) and containers whose traversal was cut short by a
+  layer cap.
 
 ## Limits
 
@@ -83,5 +92,8 @@ Notes on the mapping:
 - `aodTwin` reflects only the frames this run discovered (selection or page
   scan) — a twin that was neither selected nor on the scanned page reads
   `false`.
+- Mask runs are intersected as rectangles (the mask's tight AABB): exact only
+  for axis-aligned rectangular masks — rotated masks are AABB approximations,
+  and non-rectangular mask geometry is flagged `placementReliable: false`.
 - The manifest records intent, not the exported PNGs: file sizes, tight-crop
   and set-uniformity gates are checked on the actual exports (pipeline Step 4).

@@ -99,20 +99,22 @@ fn read_node(engine: EngineCall, id: u64) -> Result<NodeRead> {
     let paints = |key: &str| node[key].as_array().is_some_and(|a| a.iter().any(|p| p["visible"].as_bool() != Some(false)));
     let stroke_weight = node["strokeWeight"].as_f64().filter(|w| w.is_finite());
     let sides_positive = node["strokeSides"].as_array().is_some_and(|a| a.iter().any(|v| v.as_f64().is_some_and(|w| w > 0.0)));
-    let stroke_shows = paints("strokes") && (stroke_weight.is_some_and(|w| w > 0.0) || sides_positive);
     let effects_show = node["effects"].as_array().is_some_and(|a| a.iter().any(|e| e["visible"].as_bool() != Some(false)));
     // Region-/run-painted kinds can paint without any node-level fill paint
     // (the host serializes only the node's own paints into `fills`): their
     // paint cannot be ruled out from plugin-readable fields, so they are never
     // classified paintless — they stay in unions, flagged unreliable.
     let paint_unknown = matches!(node["type"].as_str(), Some("VECTOR" | "TEXT" | "BOOLEAN_OPERATION")) && !paints("fills");
-    let draws_nothing = kids.is_empty() && !paint_unknown && !paints("fills") && !stroke_shows && !effects_show;
     // The exporter's stroke condition (`has_visible_stroke`): any visible
     // stroke paint *and* a positive weight (per-side weights count only on
-    // cornered kinds). All-hidden stroke paints draw no outline at all.
+    // cornered kinds). All-hidden stroke paints draw no outline at all. The
+    // paintless classification below uses this same narrowed rule — a
+    // paintless ellipse with recorded side widths is still paintless, exactly
+    // as the exporter skips it.
     let ty = node["type"].as_str().unwrap_or_default();
     let rect_like = matches!(ty, "RECTANGLE" | "FRAME" | "COMPONENT" | "COMPONENT_SET" | "INSTANCE");
     let stroke_visible = paints("strokes") && (stroke_weight.is_some_and(|w| w > 0.0) || (rect_like && sides_positive));
+    let draws_nothing = kids.is_empty() && !paint_unknown && !paints("fills") && !stroke_visible && !effects_show;
     Ok((
         node["name"].as_str().unwrap_or_default().to_string(),
         node["type"].as_str().unwrap_or_default().to_string(),
@@ -1010,6 +1012,28 @@ mod tests {
                     }),
                 );
             }
+            21 => {
+                // Paintless ellipse (71) with recorded side widths but no stroke
+                // paint at all — exporter draws no per-side stroke on ellipses,
+                // so it must not grow the group crop (mode 7's rect counterpart).
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(70, ("cluster".to_string(), "GROUP".to_string(), (110.0, 210.0, 50.0, 50.0)));
+                nodes.insert(71, ("oval".to_string(), "ELLIPSE".to_string(), (160.0, 210.0, 20.0, 20.0)));
+                nodes.insert(72, ("comp_a".to_string(), "RECTANGLE".to_string(), (115.0, 215.0, 10.0, 10.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![70]);
+                kids.insert(70, vec![71, 72]);
+                extras.insert(
+                    71,
+                    figcraft_plugin_sdk::json!({
+                        "fills": [],
+                        "strokes": [{"visible": true}],
+                        "strokeWeight": 0,
+                        "strokeAlign": "outside",
+                        "strokeSides": [0, 0, 0, 4],
+                    }),
+                );
+            }
             _ => {
                 // The selected dial frame (mode 0).
                 nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
@@ -1400,6 +1424,18 @@ mod tests {
         let layer = &saved_json()["frames"][0]["layers"][0];
         assert_eq!(layer["tightBoundsEstimate"]["x"], -4.0, "any visible stroke paint draws the outline");
         assert_eq!(layer["tightBoundsEstimate"]["width"], 24.0);
+    }
+
+    #[test]
+    fn a_paintless_ellipse_with_side_widths_does_not_grow_the_group() {
+        let _guard = test_lock();
+        fake_seed(21);
+        run_fake(fake_engine, fake_save, &[60], true);
+        let layers = saved_json()["frames"][0]["layers"].as_array().expect("layers array").clone();
+        let group = layers.iter().find(|l| l["layer"] == "cluster").expect("group layer");
+        assert_eq!(group["tightBoundsEstimate"]["x"], 15.0, "only the filled rect contributes");
+        assert_eq!(group["tightBoundsEstimate"]["width"], 10.0, "the paintless ellipse (sides recorded, no stroke on this kind) is excluded");
+        assert_eq!(group["placementReliable"], true);
     }
 
     #[test]
