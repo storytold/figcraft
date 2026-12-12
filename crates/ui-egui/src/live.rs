@@ -612,7 +612,7 @@ pub fn connection_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) ->
 pub fn spotlight_banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
     let live = app.session.live();
     let (text, button, cmd, params) = if live.spotlighting {
-        (tr("You're spotlighting: everyone follows your view").to_string(), tr("Stop"), "collab.spotlight", json!({"on": false}))
+        (tr("You're spotlighting: others are asked to follow your view").to_string(), tr("Stop"), "collab.spotlight", json!({"on": false}))
     } else if let Some(p) = live.spotlight.filter(|p| live.follow != Some(*p)).and_then(|p| live.peers.get(&p)) {
         (trf("{name} is spotlighting", &[("name", &p.name)]), tr("Follow"), "collab.follow", json!({"client": p.client_id}))
     } else {

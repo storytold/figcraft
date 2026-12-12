@@ -278,4 +278,15 @@ fn a_guest_who_does_not_follow_spotlights_keeps_its_view() {
         let ds = g.ds().unwrap();
         ds.page == second && (ds.view.cx - 777.0).abs() < 1e-6
     });
+    // A follow taken up from the spotlight ends with it.
+    host.execute("collab.spotlight", &json!({"on": false})).unwrap();
+    pump(&mut host, &mut guest, "the spotlight ending", |_, g| g.live().spotlight.is_none());
+    assert_eq!(guest.live().follow, None);
+    // A follow chosen before the spotlight started outlasts it.
+    guest.execute("collab.follow", &json!({"client": hana})).unwrap();
+    host.execute("collab.spotlight", &json!({"on": true})).unwrap();
+    pump(&mut host, &mut guest, "the second spotlight", |_, g| g.live().spotlight == Some(hana));
+    host.execute("collab.spotlight", &json!({"on": false})).unwrap();
+    pump(&mut host, &mut guest, "the second spotlight ending", |_, g| g.live().spotlight.is_none());
+    assert_eq!(guest.live().follow, Some(hana), "still following by hand");
 }

@@ -643,7 +643,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "Follow when someone spotlights",
             "{on?}  on (the default), a spotlight someone starts in a live session takes your view and page along; off, they stay where they are and the spotlight's banner offers to follow → {on}",
             false,
-            |s, p| pref(s, p, |x| &mut x.follow_spotlight)
+            |s, p| {
+                // Only an omitted `on` toggles: a value that isn't on or off changes nothing.
+                if get(p, "on").is_some() && boolean(p, "on").is_none() {
+                    return Err(bad("pref.followSpotlight", "`on` must be true or false"));
+                }
+                // Kept at once: the browser keeps it across reloads.
+                s.prefs_unsaved = true;
+                pref(s, p, |x| &mut x.follow_spotlight)
+            }
         ),
         spec!("pref.nudge", "Nudge amount", "{small?, big?}", false, |s, p| {
             s.prefs.nudge_small = num(p, "small").unwrap_or(s.prefs.nudge_small).clamp(0.01, 1000.0);
@@ -1026,6 +1034,18 @@ mod start_on_home_tests {
         assert_eq!(super::checked(&s, "pref.keepUnsaved"), Some(false));
         let old: crate::Prefs = serde_json::from_value(json!({"theme": "dark"})).unwrap();
         assert!(!old.keep_unsaved);
+    }
+
+    #[test]
+    fn follow_spotlight_refuses_a_bad_value_and_asks_to_be_kept() {
+        let mut s = Session::new();
+        assert!(s.prefs.follow_spotlight, "on by default");
+        for bad in [json!({"on": {}}), json!({"on": "maybe"}), json!({"on": [true]})] {
+            assert!(s.execute("pref.followSpotlight", &bad).is_err(), "{bad}");
+            assert!(s.prefs.follow_spotlight && !s.prefs_unsaved, "{bad} changed nothing");
+        }
+        assert_eq!(s.execute("pref.followSpotlight", &json!({})).unwrap()["on"], false);
+        assert!(s.prefs_unsaved, "a change is kept at once");
     }
 
     #[test]

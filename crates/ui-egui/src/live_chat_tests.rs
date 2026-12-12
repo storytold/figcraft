@@ -112,10 +112,10 @@ fn spotlight_banner_and_your_avatar_menu() {
     assert!(h.app.session.live().spotlighting);
     assert_eq!(h.app.session.live().follow, None);
     let shapes = h.frames(2);
-    assert!(has_text(&shapes, "You're spotlighting: everyone follows your view"));
+    assert!(has_text(&shapes, "You're spotlighting: others are asked to follow your view"));
     h.click(text_center(&shapes, "Stop"));
     assert!(!h.app.session.live().spotlighting);
-    assert!(!has_text(&h.frames(2), "You're spotlighting: everyone follows your view"));
+    assert!(!has_text(&h.frames(2), "You're spotlighting: others are asked to follow your view"));
 }
 
 #[test]

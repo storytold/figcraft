@@ -338,15 +338,21 @@ impl Session {
             }
             (Signal::SPOTLIGHT, Some(name)) if sig.on() => {
                 // Theirs takes over from yours or anyone else's.
+                let new = live.spotlight != Some(peer);
                 live.spotlight = Some(peer);
                 live.spotlighting = false;
-                // `pref.followSpotlight` off: your view stays; the banner offers to follow.
+                // `pref.followSpotlight` off: your view stays; the banner offers to follow. A follow
+                // of them you already had is yours, so it outlasts their spotlight.
                 if !self.prefs.follow_spotlight {
+                    if new {
+                        live.follow_kept = live.follow == Some(peer);
+                    }
                     self.message = Some(format!("{name} is spotlighting: Follow to see their view"));
                     return;
                 }
                 live.follow = Some(peer);
                 live.followed = None;
+                live.follow_kept = false;
                 // Their view takes over from an AI agent's in the same file.
                 if live.tab.is_some_and(|t| crate::agent::follows_in(self.agent_follow.as_ref(), t)) {
                     self.agent_follow = None;
@@ -355,7 +361,7 @@ impl Session {
             }
             (Signal::SPOTLIGHT, Some(name)) if live.spotlight == Some(peer) => {
                 live.spotlight = None;
-                if live.follow == Some(peer) {
+                if live.follow == Some(peer) && !std::mem::take(&mut live.follow_kept) {
                     live.unfollow();
                 }
                 self.message = Some(format!("{name} stopped spotlighting"));

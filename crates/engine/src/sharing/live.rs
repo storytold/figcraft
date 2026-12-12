@@ -147,6 +147,9 @@ pub struct Live {
     pub spotlight: Option<u32>,
     /// You spotlight: everyone follows you.
     pub spotlighting: bool,
+    /// You already followed the spotlighter by hand when their spotlight started (with
+    /// `pref.followSpotlight` off): that follow outlasts the spotlight.
+    follow_kept: bool,
     /// The host passes high-fives on (it said so after its `ready`; a host that reads signals but
     /// is older than high-fives doesn't).
     pub high_fives: bool,
@@ -214,6 +217,7 @@ impl Live {
     /// Stop following. False when you weren't following anyone.
     fn unfollow(&mut self) -> bool {
         self.followed = None;
+        self.follow_kept = false;
         self.follow.take().is_some()
     }
 
