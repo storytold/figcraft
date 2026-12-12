@@ -132,6 +132,8 @@ pub struct DevUi {
     /// The menu a right-click on a callout or measurement opened: where, for what (and which of a
     /// measurement's lines), and the frame it opened in.
     menu: Option<(Pos2, Picked, usize, u64)>,
+    /// A right press the overlay took: its release is the overlay's too, wherever the pointer went.
+    right_held: bool,
     /// The document what the canvas holds belongs to: another one lets it all go.
     held_in: Option<u64>,
     /// The file as what the canvas holds was last checked against it (or last edited from here).
@@ -643,10 +645,18 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
     }
     // Only the Move tool takes a press or the hover: every other tool (a shape, the pen, a new
     // measurement, the hand) keeps its press, even over a callout or a kept measurement, and lets
-    // go of the picked one all the same. A right-click on one still opens its menu with any tool
-    // (its release kept from the canvas, whose own menu opens then).
-    let right = secondary || ctx.input(|i| i.pointer.button_released(egui::PointerButton::Secondary));
-    if app.session.tool.tool != figcraft_engine::ToolId::Move && (pressed || !right) {
+    // go of the picked one all the same. A right-click on one still opens its menu with any tool.
+    // The release of a right press taken here is kept from the canvas (whose own menu opens then),
+    // even when the pointer slipped off what was pressed.
+    let (right_released, right_down) =
+        ctx.input(|i| (i.pointer.button_released(egui::PointerButton::Secondary), i.pointer.button_down(egui::PointerButton::Secondary)));
+    if app.ui.dev.right_held && (right_released || !right_down) {
+        app.ui.dev.right_held = false;
+        if right_released {
+            return true;
+        }
+    }
+    if app.session.tool.tool != figcraft_engine::ToolId::Move && (pressed || !secondary) {
         if pressed {
             (app.ui.dev.picked, app.ui.dev.gone) = (None, None);
         }
@@ -665,6 +675,7 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
     };
     if (pressed || secondary) && stale_under(app, pos) {
         (app.ui.dev.picked, app.ui.dev.gone) = (None, Some(app.session.selection()));
+        app.ui.dev.right_held = secondary && !pressed;
         return true;
     }
     let Some((LineOf { what, line, across }, origin)) = hit(app, pos) else {
@@ -682,6 +693,7 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
         app.ui.dev.press = Some(Press { what, from: pos, at: pos, origin, line, across, moved: false });
     } else if secondary {
         app.ui.dev.menu = Some((pos, what, line, ctx.cumulative_frame_nr()));
+        app.ui.dev.right_held = true;
     }
     true
 }

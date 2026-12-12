@@ -924,16 +924,22 @@ fn the_measurement_tool_starts_a_new_one_on_an_edge_already_measured() {
     // The tool still chosen, a right-click on the new one's line opens its menu, not the canvas's,
     // and leaves the selection as it was.
     assert_eq!(u.app.session.tool.tool, figcraft_engine::ToolId::Measure);
-    let new = crate::dev_mode::saved_lines(&u.app)
+    let (a_end, b_end) = crate::dev_mode::saved_lines(&u.app)
         .find(|(l, g)| g.label.is_some() && !matches!(l.what, crate::dev_mode::Picked::Measurement(from, 0, _) if from == a))
-        .map(|(_, g)| u.app.to_screen((g.x0 + g.x1) / 2.0, (g.y0 + g.y1) / 2.0))
+        .map(|(_, g)| (u.app.to_screen(g.x0, g.y0), u.app.to_screen(g.x1, g.y1)))
         .expect("the new one's line");
+    // Pressed 4 points off a quarter of the way along the line (inside its reach), let go 2 points
+    // further off (outside it, still a click).
+    let off = (b_end - a_end).normalized().rot90();
+    let along = a_end + (b_end - a_end) * 0.25;
+    let (down_at, up_at) = (along + off * 4.0, along + off * 6.0);
     let selected = u.app.session.selection();
-    let right = |pressed| egui::Event::PointerButton { pos: new, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
-    u.frame(vec![egui::Event::PointerMoved(new), right(true)]);
-    u.frame(vec![right(false)]);
+    let right = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+    u.frame(vec![egui::Event::PointerMoved(down_at), right(down_at, true)]);
+    u.frame(vec![egui::Event::PointerMoved(up_at), right(up_at, false)]);
     let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
     assert!(crate::live_tests::has_text(&shapes, "Remove measurement"), "its menu is open");
+    assert!(u.app.ui.context_menu.is_none(), "the canvas's menu is not");
     assert_eq!(u.app.session.selection(), selected, "the selection is unchanged");
 }
 
