@@ -813,7 +813,7 @@ again from each call back.
 
 `plugins/` in the repository is a workspace of its own: `plugins/sdk` (the crate
 `figcraft-plugin-sdk`, `no_std` with `alloc`) wraps the ABI with serde_json, and
-`plugins/examples` has five plugins:
+`plugins/examples` has six plugins:
 
 - **Tidy names** (`tidy-names`): cleans up the selected layers' names (extra spaces, the "copy" left
   by duplicating) and optionally their letter case, inside the selection too. Two commands: one
@@ -838,6 +838,10 @@ again from each call back.
   listing each layer's intended slice file, its Theme Studio role by naming prefix, frame-relative
   bounds, centre offset and a pivot candidate for hands. Read-only: it exports no PNGs and renames
   nothing; the manifest is the handoff document the slice PNGs are exported by hand from.
+- **Tick ring** (`tick-ring`, API 2): makes a radial tick ring around the selected frame (or
+  centred on the selected layer): 60 minute ticks (`mtick_0..59`, majors every fifth) and 12 hour
+  batons (`idx_1..12`, the 12 o'clock baton as an offset pair), created rotated in place in one
+  undo step, with radii and sizes in the parameters form.
 
 `cargo xtask plugins` (part of `cargo xtask wasm` and `cargo xtask ci`; it needs the
 `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`) checks, tests and

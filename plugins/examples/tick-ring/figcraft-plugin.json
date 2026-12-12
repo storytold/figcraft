@@ -1,0 +1,31 @@
+{
+  "id": "org.figcraft.examples.tick-ring",
+  "name": "Tick ring",
+  "version": "0.1.0",
+  "description": "Makes a radial tick ring and hour batons around the selected frame (or centred on the selected layer): 60 minute ticks (mtick_0..59, majors every fifth) and 12 hour batons (idx_1..12, the 12 o'clock baton as an offset pair), created rotated in place in one undo step.",
+  "main": "tick_ring.wasm",
+  "api": 2,
+  "permissions": {
+    "access": "write",
+    "commands": ["node.get", "command.batch", "shape.rectangle"]
+  },
+  "commands": [
+    {
+      "id": "tick-ring",
+      "label": "Tick ring…",
+      "params": [
+        { "name": "tickRadius", "label": "Minute tick orbit radius", "type": "number", "default": 204, "min": 1, "max": 2000 },
+        { "name": "tickMajorRadius", "label": "Major tick orbit radius (every 5th)", "type": "number", "default": 204, "min": 1, "max": 2000 },
+        { "name": "batonRadius", "label": "Hour baton orbit radius", "type": "number", "default": 178, "min": 1, "max": 2000 },
+        { "name": "baton12Offset", "label": "12 o'clock baton pair offset (px, tangential)", "type": "number", "default": 0, "min": 0, "max": 100 },
+        { "name": "tickWidth", "label": "Minute tick width", "type": "number", "default": 2, "min": 0.25, "max": 256 },
+        { "name": "tickHeight", "label": "Minute tick length", "type": "number", "default": 14, "min": 0.25, "max": 1024 },
+        { "name": "majorTickWidth", "label": "Major tick width", "type": "number", "default": 3, "min": 0.25, "max": 256 },
+        { "name": "majorTickHeight", "label": "Major tick length", "type": "number", "default": 18, "min": 0.25, "max": 1024 },
+        { "name": "batonWidth", "label": "Hour baton width", "type": "number", "default": 4, "min": 0.25, "max": 256 },
+        { "name": "batonHeight", "label": "Hour baton length", "type": "number", "default": 22, "min": 0.25, "max": 1024 },
+        { "name": "skip15", "label": "Skip the 3 o'clock tick (mtick_15, e.g. for a date window)", "type": "boolean", "default": false }
+      ]
+    }
+  ]
+}
