@@ -173,14 +173,15 @@ fn a_file_larger_than_a_pdf_may_be_is_refused_before_it_is_read() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// A PDF of `n` pages 1024 points square, each showing a different picture of noise (which no
-/// compression shrinks), so its pages' pictures together pass what one placement adds.
+/// A PDF of `n` pages 560 points square, each showing a different picture of noise (which no
+/// compression shrinks) at the pixels it is drawn at: about 3.5 MB of picture a page, so two fit in
+/// what one edit of a session on a public server adds and three don't.
 fn heavy_pdf(n: u64, seed: u64) -> String {
     let mut d = Document::new("scans");
     let page = d.first_page().unwrap();
     let frames: Vec<NodeId> = (0..n)
         .map(|i| {
-            let mut p = figcraft_render::Pixmap::new(1024, 1024).unwrap();
+            let mut p = figcraft_render::Pixmap::new(1120, 1120).unwrap();
             let mut x = (seed * 1000 + i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             for px in p.data_mut().chunks_exact_mut(4) {
                 x ^= x << 13;
@@ -189,7 +190,7 @@ fn heavy_pdf(n: u64, seed: u64) -> String {
                 px.copy_from_slice(&[x as u8, (x >> 8) as u8, (x >> 16) as u8, 255]);
             }
             let (hash, _, _) = figcraft_format::add_image(&mut d, figcraft_render::encode_png(&p).unwrap()).unwrap();
-            let f = d.create(page, NodeKind::Frame, "F", i as f64 * 1100.0, 0.0, 1024.0, 1024.0).unwrap();
+            let f = d.create(page, NodeKind::Frame, "F", i as f64 * 600.0, 0.0, 560.0, 560.0).unwrap();
             d.get_mut(f).unwrap().fills = vec![Paint::image(hash, figcraft_color::ImageScaleMode::Fill)];
             f
         })
@@ -198,6 +199,9 @@ fn heavy_pdf(n: u64, seed: u64) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// The largest message a public server takes with its default settings.
+const OPEN_SERVER_MESSAGE: usize = 17 << 20;
+
 #[test]
 fn an_image_heavy_pdf_places_no_more_than_one_live_message_carries() {
     let mut room = Room::new(board().doc().unwrap().clone(), 2, 32);
@@ -205,9 +209,8 @@ fn an_image_heavy_pdf_places_no_more_than_one_live_message_carries() {
     let placed = ids(&out);
     assert!(!placed.is_empty() && placed.len() < 6, "stopped at the budget: {out}");
     assert!(out["warnings"][0].as_str().unwrap().contains("MB"), "{out}");
-    let limit = figcraft_collab::Limits::default().max_message_bytes;
     let largest = room.largest_unsent();
-    assert!(largest > 0 && largest <= limit, "{largest} bytes against a limit of {limit}");
+    assert!(largest > 0 && largest <= OPEN_SERVER_MESSAGE, "{largest} bytes against a public server's {OPEN_SERVER_MESSAGE}");
     room.settle();
     room.check();
     let doc = room.server.document();
@@ -216,17 +219,17 @@ fn an_image_heavy_pdf_places_no_more_than_one_live_message_carries() {
 
 #[test]
 fn place_all_shares_one_picture_budget_across_its_pdfs() {
-    // Each page's picture is about 12 MB: the first PDF's one page leaves room for one of the second's three.
+    // The first PDF's one page leaves room for one of the second's three.
     let mut room = Room::new(board().doc().unwrap().clone(), 2, 33);
     let files = json!([{"data": heavy_pdf(1, 1), "name": "a.pdf"}, {"data": heavy_pdf(3, 2), "name": "b.pdf"}]);
     let out = room.s(0).execute("file.import", &json!({"files": files, "x": 0, "y": 0})).unwrap();
     assert_eq!(ids(&out).len(), 2, "{out}");
     assert!(out["warnings"][0].as_str().unwrap().contains("1 of 3"), "{out}");
     let added: usize = room.s(0).doc().unwrap().images.values().filter_map(|d| d.bytes()).map(|b| b.len()).sum();
-    assert!(added <= crate::board_pdf::MAX_PICTURE_BYTES, "{added} bytes of pictures in one edit");
-    let limit = figcraft_collab::Limits::default().max_message_bytes;
+    let budget = crate::board_pdf::picture_budget(room.s(0));
+    assert!(added <= budget, "{added} bytes of pictures in one edit");
     let largest = room.largest_unsent();
-    assert!(largest > 0 && largest <= limit, "{largest} bytes against a limit of {limit}");
+    assert!(largest > 0 && largest <= OPEN_SERVER_MESSAGE, "{largest} bytes against a public server's {OPEN_SERVER_MESSAGE}");
     room.settle();
     room.check();
     // Two pages first leave too little for any page of the next: the whole edit is refused.
@@ -235,6 +238,24 @@ fn place_all_shares_one_picture_budget_across_its_pdfs() {
     let err = room.s(0).execute("file.import", &json!({"files": files, "x": 0, "y": 0})).unwrap_err().to_string();
     assert!(err.contains("place fewer at a time"), "{err}");
     assert!(*room.s(0).doc().unwrap() == before, "nothing placed");
+}
+
+#[test]
+fn the_picture_budget_follows_what_the_server_takes() {
+    use crate::board_pdf::{MAX_PICTURE_BYTES, picture_budget};
+    use figcraft_collab::message::HostInfo;
+    let mut room = Room::new(board().doc().unwrap().clone(), 1, 34);
+    let unknown = picture_budget(room.s(0));
+    let mut with = |hosting: HostInfo| {
+        room.s(0).live_mut().unwrap().hosting = Some(hosting);
+        picture_budget(room.s(0))
+    };
+    let public = with(HostInfo { open: true, max_file_mb: 16, ..Default::default() });
+    let small = with(HostInfo { open: true, max_file_mb: 4, ..Default::default() });
+    let private = with(HostInfo { open: false, max_file_mb: 16, ..Default::default() });
+    assert!(small < public && public == unknown && public < private, "{small} {public} {unknown} {private}");
+    assert!(public * 2 <= OPEN_SERVER_MESSAGE && private <= MAX_PICTURE_BYTES);
+    assert_eq!(picture_budget(&board()), MAX_PICTURE_BYTES, "not live: what the core carries");
 }
 
 #[test]

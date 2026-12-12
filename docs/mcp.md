@@ -1287,9 +1287,12 @@ one undo step and returns the ids it made:
   pixels a point, at most 4096 pixels on its longer side) and placed as an image layer at the
   page's size, in a row from left to right in page order 40 apart, the first page's top-left at
   `x`, `y` (the row centred in the view without them), selected, in one undo step. At most 50
-  pages, and no more than 32 MB of their pictures (so the edit fits one live-session message),
-  come in: `total` counts them all and `warnings` says how many were left out and why. In
-  `file.import {files}` with a PDF among them, the pictures of all the files share those 32 MB,
+  pages, and no more than 32 MB of their pictures, come in. In a live session the edit has to fit
+  one message the server takes, so the pictures get at most half of it: on a server open to the
+  public with its default settings (16 MB files), about 8.5 MB, and as much when the server
+  hasn't said what it takes. `total` counts the pages and `warnings` says how many were left out
+  and why. In `file.import {files}` with a PDF among them, the pictures of all the files share
+  that one budget,
   and a list that leaves a PDF no room for a page is refused. A damaged or encrypted file (with
   or without a password), and one with a page that can't be drawn whole (a picture that fails to
   decode, or content it names but lacks), is refused with the reason; a file over 512 MB is refused

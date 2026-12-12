@@ -144,9 +144,12 @@ fn a_page_whose_content_is_missing_is_refused_and_a_blank_one_placed() {
     let dangling = pdf_from(&one_page("/Contents 4 0 R", vec![]), "");
     assert_eq!(page_pictures(&dangling, 5, NO_BUDGET).unwrap_err(), PagesError::Incomplete(1));
     // Content in two streams draws whole; a page with no content entry is a blank page.
-    let red = b"1 0 0 rg 0 0 10 10 re f".to_vec();
-    let split = pdf_from(&one_page("/Contents[4 0 R 5 0 R]", vec![stream(b"q"), stream(&[red, b" Q".to_vec()].concat())]), "");
+    let red = || vec![stream(b"q"), stream(b"1 0 0 rg 0 0 10 10 re f Q")];
+    let split = pdf_from(&one_page("/Contents[4 0 R 5 0 R]", red()), "");
     assert_eq!(middle(&page_pictures(&split, 5, NO_BUDGET).unwrap().pages[0].png), [255, 0, 0, 255]);
+    // The same with a missing stream between the two.
+    let gap = pdf_from(&one_page("/Contents[4 0 R 9 0 R 5 0 R]", red()), "");
+    assert_eq!(page_pictures(&gap, 5, NO_BUDGET).unwrap_err(), PagesError::Incomplete(1));
     let blank = pdf_from(&one_page("", vec![]), "");
     assert_eq!(middle(&page_pictures(&blank, 5, NO_BUDGET).unwrap().pages[0].png), [255, 255, 255, 255]);
 }

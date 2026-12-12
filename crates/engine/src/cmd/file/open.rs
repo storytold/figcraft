@@ -400,26 +400,29 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     let (mut ids, mut warnings) = (Vec::new(), Vec::new());
     // A live session sends the whole edit in one message: with a PDF in the list, the pictures
     // all the files add share one budget, and the PDFs take what the files before them left.
-    const BUDGET: usize = crate::board_pdf::MAX_PICTURE_BYTES;
+    let budget = crate::board_pdf::picture_budget(s);
     let name_of = |f: &Value| string(f, "path").or_else(|| string(f, "name")).unwrap_or_default();
     let has_pdf = files.iter().any(|f| ext(&name_of(f)) == "pdf");
-    let known: std::collections::BTreeSet<String> = s.doc()?.images.keys().cloned().collect();
+    // The images there before: `added` is only asked with a PDF in the list.
+    let known: std::collections::BTreeSet<String> = if has_pdf { s.doc()?.images.keys().cloned().collect() } else { Default::default() };
     let added = |s: &Session| -> Result<usize> {
         Ok(s.doc()?.images.iter().filter(|(k, _)| !known.contains(*k)).map(|(_, d)| d.bytes().map_or(0, |b| b.len())).sum())
     };
-    let too_much = || bad(CMD, format!("these files' pictures together pass the {} MB placed at once: place fewer at a time", BUDGET >> 20));
+    let too_much = || {
+        bad(CMD, format!("these files' pictures together pass the {} MB placed at once: place fewer at a time", crate::board_pdf::megabytes(budget)))
+    };
     for f in files {
         let mut one = f.clone();
         one["x"] = json!(x);
         one["y"] = json!(y);
         let name = name_of(f);
         let out = if ext(&name) == "pdf" {
-            let left = BUDGET.checked_sub(added(s)?).filter(|l| *l > 0).ok_or_else(too_much)?;
+            let left = budget.checked_sub(added(s)?).filter(|l| *l > 0).ok_or_else(too_much)?;
             import_pdf(s, &one, &name, left)?
         } else {
             import(s, &one)?
         };
-        if has_pdf && added(s)? > BUDGET {
+        if has_pdf && added(s)? > budget {
             return Err(too_much());
         }
         warnings.extend(out.get("warnings").and_then(Value::as_array).into_iter().flatten().cloned());
@@ -459,7 +462,8 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let path = string(p, "path");
     let variables = variables_param("file.import", p, false)?;
     if let Some(name) = path.clone().or_else(|| string(p, "name")).filter(|n| ext(n) == "pdf") {
-        return import_pdf(s, p, &name, crate::board_pdf::MAX_PICTURE_BYTES);
+        let budget = crate::board_pdf::picture_budget(s);
+        return import_pdf(s, p, &name, budget);
     }
     let (bytes, name) = if let Some(path) = &path {
         (read(path)?, path.clone())

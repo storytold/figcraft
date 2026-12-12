@@ -45,6 +45,18 @@ pub enum PagesError {
     PageTooLarge(usize),
 }
 
+/// Whether every content stream page `dict` names is there: one the reader can't find would draw
+/// as a blank or partial page. A page without `/Contents` is blank on purpose. Only resolves the
+/// streams; drawing decodes them.
+fn contents_found(dict: &craft_pdf::syntax::object::Dict) -> bool {
+    use craft_pdf::syntax::object::{Array, Stream};
+    const CONTENTS: &[u8] = b"Contents";
+    if !dict.contains_key(CONTENTS) || dict.get::<Stream>(CONTENTS).is_some() {
+        return true;
+    }
+    dict.get::<Array>(CONTENTS).is_some_and(|a| a.iter::<Stream>().count() == a.raw_iter().count())
+}
+
 /// The first pages of PDF `bytes` as pictures, in order: at most `max_pages` of them, and no more
 /// than fit in `max_bytes` of PNG together (a first page that alone doesn't fit is refused).
 pub fn page_pictures(bytes: &[u8], max_pages: usize, max_bytes: usize) -> Result<PdfPages, PagesError> {
@@ -71,9 +83,7 @@ pub fn page_pictures(bytes: &[u8], max_pages: usize, max_bytes: usize) -> Result
         if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
             return Err(PagesError::Page(n));
         }
-        // Content the page names but the reader can't find would draw as a blank page; a page
-        // without `/Contents` is blank on purpose.
-        if page.raw().contains_key(b"Contents") && page.page_stream().is_none() {
+        if !contents_found(page.raw()) {
             return Err(PagesError::Incomplete(n));
         }
         let scale = SCALE.min(MAX_SIDE_PX / w.max(h));

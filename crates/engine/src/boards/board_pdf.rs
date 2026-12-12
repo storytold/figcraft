@@ -1,11 +1,13 @@
 //! A PDF placed on a board comes in as its pages, the way boards exported from other whiteboard
 //! tools come in: each page is drawn to a picture ([`figcraft_pdf::pages`]) and placed as an image
 //! layer at the page's size, in a row from left to right in page order, in one undo step. At most
-//! [`MAX_PAGES`] pages, and no more than [`MAX_PICTURE_BYTES`] of their pictures, come in; past
-//! that the result says how many were left out. Damaged, encrypted and partly undrawable files are
-//! refused with the reason, and a file over the reader's limit before it is read. `board.placePdf`
-//! places one, and so do `file.import` and dropping or placing a `.pdf` on a board.
+//! [`MAX_PAGES`] pages, and no more of their pictures than one edit may add ([`picture_budget`]),
+//! come in; past that the result says how many were left out. Damaged, encrypted and partly
+//! undrawable files are refused with the reason, and a file over the reader's limit before it is
+//! read. `board.placePdf` places one, and so do `file.import` and dropping or placing a `.pdf` on
+//! a board.
 
+use figcraft_collab::message::HostInfo;
 use figcraft_color::{ImageScaleMode, Paint};
 use figcraft_doc::{Node, NodeKind};
 use figcraft_geom::Affine;
@@ -19,10 +21,14 @@ use crate::{EngineError, Result, Session, bad, spec};
 
 /// The most pages a PDF places.
 pub const MAX_PAGES: usize = 50;
-/// The most bytes of page pictures one placement adds. A live session sends an edit's new images
-/// in one message, at most 64 MiB by default (`figcraft_collab::Limits`); half of that leaves room
-/// for their encoding and the layers.
+/// The most bytes of page pictures one edit adds: half the collaboration core's 64 MiB message
+/// (`figcraft_collab::Limits`), as a live session sends an edit's new images in one message and
+/// their encoding and the layers ride along.
 pub const MAX_PICTURE_BYTES: usize = 32 << 20;
+/// The largest message a FigCraft server open to the public takes with its default settings: a
+/// 16 MB file and a margin (figcraft-server's `Config::open_message`). Assumed for a session
+/// whose server hasn't said what it takes.
+const OPEN_SERVER_MESSAGE: usize = 17 << 20;
 /// Space between two pages in the row.
 const GAP: f64 = 40.0;
 
@@ -30,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "board.placePdf",
         "Place PDF",
-        "{path | data (base64), name? (names the layers; default the path's file name), x?, y? (the first page's top-left; default the row centred in the view)} → {ids, total, warnings?}  one image layer per page, in order, in a row and selected; at most 50 pages and 32 MB of their pictures, `total` counts them all and `warnings` says how many were left out",
+        "{path | data (base64), name? (names the layers; default the path's file name), x?, y? (the first page's top-left; default the row centred in the view)} → {ids, total, warnings?}  one image layer per page, in order, in a row and selected; at most 50 pages, and in a live session no more of their pictures than half the largest message its server takes (32 MB at most), `total` counts them all and `warnings` says how many were left out",
         true,
         place_cmd
     )]
@@ -44,7 +50,33 @@ fn place_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let name = string(p, "name")
         .or_else(|| string(p, "path"))
         .and_then(|n| std::path::Path::new(&n).file_stem().and_then(|s| s.to_str()).map(str::to_string));
-    place(s, cmd, &bytes, name.as_deref().unwrap_or("PDF"), num(p, "x"), num(p, "y"), MAX_PICTURE_BYTES)
+    let budget = picture_budget(s);
+    place(s, cmd, &bytes, name.as_deref().unwrap_or("PDF"), num(p, "x"), num(p, "y"), budget)
+}
+
+/// The largest message the server of `hosting` takes from a client, as figcraft-server sets it:
+/// a whole file and a margin, and on a private server never less than the core's 64 MiB.
+fn server_message(hosting: &HostInfo) -> usize {
+    let file = usize::try_from(hosting.max_file_mb.saturating_add(1).saturating_mul(1 << 20)).unwrap_or(usize::MAX);
+    if hosting.open { file } else { file.max(figcraft_collab::Limits::default().max_message_bytes) }
+}
+
+/// The most bytes of pictures one edit of the file in front may add: half the largest message its
+/// live session carries (the server's, as its hosting says; with no word from it, what a public
+/// server takes by default), and never more than
+/// [`MAX_PICTURE_BYTES`].
+pub(crate) fn picture_budget(s: &Session) -> usize {
+    let live = s.live();
+    if !live.syncing() {
+        return MAX_PICTURE_BYTES;
+    }
+    (live.hosting.as_ref().map_or(OPEN_SERVER_MESSAGE, server_message) / 2).min(MAX_PICTURE_BYTES)
+}
+
+/// `bytes` in megabytes for a person: "32", "8.5".
+pub(crate) fn megabytes(bytes: usize) -> String {
+    let mb = (bytes as f64 / f64::from(1u32 << 20) * 10.0).floor() / 10.0;
+    format!("{mb}")
 }
 
 /// How many bytes base64 `b64` decodes to, its final padding left out (for a malformed length,
@@ -74,18 +106,22 @@ pub(crate) fn pdf_bytes(cmd: &str, p: &Value) -> Result<Vec<u8>> {
 
 /// Place the pages of PDF `bytes` for `cmd`, the first page's top-left at `x`, `y` (default: the
 /// row centred in the view); their layers are named after `name`, their pictures within `budget`
-/// bytes together.
+/// bytes together (less than the edit's [`picture_budget`] when files placed with it took some).
 pub(crate) fn place(s: &mut Session, cmd: &str, bytes: &[u8], name: &str, x: Option<f64>, y: Option<f64>, budget: usize) -> Result<Value> {
     require(s, cmd)?;
+    let whole = picture_budget(s);
     let got = figcraft_pdf::pages::page_pictures(bytes, MAX_PAGES, budget).map_err(|e| match e {
         // Files placed with it took part of the budget: say so, not that the page is too large.
-        figcraft_pdf::pages::PagesError::PageTooLarge(_) if budget < MAX_PICTURE_BYTES => bad(
+        figcraft_pdf::pages::PagesError::PageTooLarge(_) if budget < whole => bad(
             cmd,
             format!(
                 "the files placed with this PDF leave too little of the {} MB placed at once for its pages: place fewer at a time",
-                MAX_PICTURE_BYTES >> 20
+                megabytes(whole)
             ),
         ),
+        figcraft_pdf::pages::PagesError::PageTooLarge(n) => {
+            bad(cmd, format!("page {n} of this PDF makes a picture larger than the {} MB placed at once", megabytes(whole)))
+        }
         e => bad(cmd, e.to_string()),
     })?;
     let row_w = got.pages.iter().map(|p| p.width + GAP).sum::<f64>() - GAP;
@@ -114,7 +150,7 @@ pub(crate) fn place(s: &mut Session, cmd: &str, bytes: &[u8], name: &str, x: Opt
         let why = if ids.len() == MAX_PAGES {
             format!("a PDF places at most {MAX_PAGES}")
         } else {
-            format!("the pictures of more would pass the {} MB placed at once", MAX_PICTURE_BYTES >> 20)
+            format!("the pictures of more would pass the {} MB placed at once", megabytes(whole))
         };
         let note = format!("placed the first {} of {} pages: {why}", ids.len(), got.total);
         s.message = Some(format!("{name}: {note}"));
