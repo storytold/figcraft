@@ -1013,9 +1013,13 @@ mod tests {
                 );
             }
             21 => {
-                // Paintless ellipse (71) with recorded side widths but no stroke
-                // paint at all — exporter draws no per-side stroke on ellipses,
-                // so it must not grow the group crop (mode 7's rect counterpart).
+                // Paintless ellipse (71) *despite* a visible stroke paint:
+                // fills are empty, the uniform weight is 0, and per-side strokes
+                // are not drawn on ellipses — so `has_visible_stroke` is false
+                // and the exporter skips it. Keeping the paint visible is what
+                // the old any-kind sides check caught (it counted the recorded
+                // side width as showing). Must not grow the group crop (mode 7's
+                // rect counterpart).
                 nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
                 nodes.insert(70, ("cluster".to_string(), "GROUP".to_string(), (110.0, 210.0, 50.0, 50.0)));
                 nodes.insert(71, ("oval".to_string(), "ELLIPSE".to_string(), (160.0, 210.0, 20.0, 20.0)));
