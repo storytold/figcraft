@@ -189,23 +189,44 @@ fn opencode_auth_list(program: &Path) -> Option<String> {
 /// again, for an install that skipped it (npm 12 does unless allowed); installing the same version
 /// again would leave the package as it is. Only for a launcher in the global folder `npm_prefix`
 /// names, the one `npm rebuild -g` works on: other package managers (pnpm, for one) also write
-/// launchers that lead into a `node_modules`, and npm wouldn't find their package.
+/// launchers that lead into a `node_modules`, and npm wouldn't find their package. Every path the
+/// launcher runs must lie in the package npm would rebuild, as a launcher in a folder npm shares
+/// with another package manager may lead into that one's copy.
 fn npm_repair(program: &Path, npm_prefix: impl FnOnce() -> Option<PathBuf>) -> Option<String> {
     // On Windows npm writes a `.cmd` launcher naming the package's folder; elsewhere a link to it.
-    let target = if is_batch(program) {
-        String::from_utf8_lossy(&std::fs::read(program).ok()?).into_owned()
+    let targets = if is_batch(program) {
+        launcher_targets(program, &String::from_utf8_lossy(&std::fs::read(program).ok()?))?
     } else {
-        std::fs::canonicalize(program).ok()?.to_string_lossy().into_owned()
+        vec![std::fs::canonicalize(program).ok()?]
     };
-    let target = target.replace('\\', "/");
-    let package = ["@opencode/cli", "opencode-ai"].into_iter().find(|p| target.contains(&format!("node_modules/{p}/")))?;
+    let names: Vec<String> = targets.iter().map(|t| t.to_string_lossy().replace('\\', "/")).collect();
+    let package = ["@opencode/cli", "opencode-ai"].into_iter().find(|p| names.iter().any(|t| t.contains(&format!("node_modules/{p}/"))))?;
     // npm's global layout: launchers in the prefix and packages in `node_modules` on Windows,
     // elsewhere in `bin` and `lib/node_modules`.
     let prefix = npm_prefix()?;
     let (bin, modules) =
         if cfg!(windows) { (prefix.clone(), prefix.join("node_modules")) } else { (prefix.join("bin"), prefix.join("lib/node_modules")) };
-    let same = |a: &Path, b: &Path| std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b));
-    (same(program.parent()?, &bin) && modules.join(package).is_dir()).then(|| format!("npm rebuild -g --allow-scripts={package} {package}"))
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let in_bin = real(program.parent()?).is_some_and(|d| real(&bin) == Some(d));
+    let package_dir = real(&modules.join(package))?;
+    let owned = targets.iter().all(|t| real(t).is_some_and(|t| t.starts_with(&package_dir)));
+    (in_bin && owned).then(|| format!("npm rebuild -g --allow-scripts={package} {package}"))
+}
+
+/// The paths into a `node_modules` that the Windows launcher `program` runs, read from its quoted
+/// paths: relative to the launcher's folder (`%dp0%`, `%~dp0`) or absolute. `None` when one of them
+/// can't be placed.
+fn launcher_targets(program: &Path, text: &str) -> Option<Vec<PathBuf>> {
+    let dir = program.parent()?;
+    text.split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|s| s.contains("node_modules"))
+        .map(|s| match ["%dp0%", "%~dp0"].iter().find_map(|v| s.find(v).map(|i| i + v.len())) {
+            Some(rest) => s.get(rest..).map(|r| dir.join(r.trim_start_matches(['\\', '/']))),
+            None => s.find(":\\").and_then(|i| s.get(i.checked_sub(1)?..)).map(PathBuf::from),
+        })
+        .collect()
 }
 
 /// The global folder npm installs into (`npm prefix -g`), from the npm on `PATH`.
@@ -1198,8 +1219,11 @@ $w = [N.W]::GetConsoleWindow()
     fn the_repair_rebuilds_the_npm_package_that_owns_the_launcher() {
         let root = std::env::temp_dir().join(format!("figcraft-cli-repair-{}", std::process::id()));
         let (npm, pnpm) = (root.join("npm"), root.join("pnpm"));
+        // A launcher in `dir` for the program in `package` (under `dir`), which is put in place.
         let shim = |dir: &Path, name: &str, package: &str| {
-            std::fs::create_dir_all(dir.join(package.replace('/', "\\"))).expect("dir");
+            let bin = dir.join(package.replace('/', "\\")).join("bin");
+            std::fs::create_dir_all(&bin).expect("dir");
+            std::fs::write(bin.join("opencode.exe"), "").expect("write");
             let p = dir.join(name);
             std::fs::write(&p, format!("\"%dp0%\\{}\\bin\\opencode.exe\" %*", package.replace('/', "\\"))).expect("write");
             p
@@ -1217,6 +1241,17 @@ $w = [N.W]::GetConsoleWindow()
         let by_pnpm = shim(&pnpm, "opencode.cmd", "global/5/node_modules/@opencode/cli");
         assert_eq!(npm_repair(&by_pnpm, in_npm), None, "pnpm's launcher, npm's prefix");
         assert_eq!(npm_repair(&by_pnpm, || Some(pnpm.clone())), None, "pnpm's launcher, npm prefix set to pnpm's folder");
+        // pnpm writing its launcher into npm's folder, next to npm's own copy of the package: a
+        // rebuild would mend npm's copy and leave the launcher's broken.
+        let shared = npm.join("opencode.cmd");
+        let pnpm_program = pnpm.join("global\\5\\node_modules\\@opencode\\cli\\bin\\opencode.exe");
+        std::fs::write(&shared, format!("\"{}\" %*", pnpm_program.display())).expect("write");
+        assert!(npm.join("node_modules\\@opencode\\cli").is_dir(), "npm has its own copy");
+        assert_eq!(npm_repair(&shared, in_npm), None, "pnpm's launcher in npm's folder");
+        std::fs::write(&shared, "\"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe\" %*").expect("write");
+        assert!(npm_repair(&shared, in_npm).is_some(), "npm's own launcher there");
+        std::fs::write(&shared, "\"%dp0%\\node_modules\\@opencode\\cli\\bin\\missing.exe\" %*").expect("write");
+        assert_eq!(npm_repair(&shared, in_npm), None, "a target that isn't there");
         let _ = std::fs::remove_dir_all(&root);
     }
 

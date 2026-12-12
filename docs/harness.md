@@ -180,8 +180,8 @@ lists an integration (OpenCode 2), or, from an OpenCode that refuses `--format`,
 lines; OpenCode 2's rows, which end with the type `stored` or `environment`). When that question
 fails (OpenCode didn't start, exited with an error or took too long) the card says it didn't
 answer. If the program is a launcher for `@opencode/cli` (OpenCode 2) or `opencode-ai` (OpenCode
-1) in the global folder `npm prefix -g` names, with the package in that folder's `node_modules`,
-the card shows the command that runs that package's install script again, such as `npm rebuild -g
+1) in the global folder `npm prefix -g` names, and every path it runs lies in that package in the
+folder's `node_modules`, the card shows the command that runs that package's install script again, such as `npm rebuild -g
 --allow-scripts=@opencode/cli @opencode/cli` (installing the same version again would leave it as
 it is). Otherwise, as for a launcher pnpm wrote, it asks the person to reinstall OpenCode and check
 again. A card then shows **Connect**, or the install or sign-in command with a Copy button; the
