@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use figcraft_doc::{BoardItem, BoardShape, Connector, End, NodeId, NodeKind, Side};
 use serde_json::{Value, json};
 
-use crate::board_mermaid::{Direction, Layout, Line, Place, layout, parse};
-use crate::board_tests::{board, connector, drawn, id, node};
+use crate::board_mermaid::{Direction, Layout, Line, Place, layout, parse, place_chart};
+use crate::board_tests::{board, connector, drawn, id, node, size_label};
 use crate::{EngineError, Session};
 
 fn nodes(v: &Value) -> HashMap<String, NodeId> {
@@ -171,6 +171,37 @@ fn links_between_the_same_shapes_keep_their_labels_apart_when_a_shape_moves() {
 }
 
 #[test]
+fn sentence_long_labels_on_three_links_between_two_shapes_stay_apart() {
+    for dir in ["TD", "LR"] {
+        let mut s = board();
+        let src =
+            format!("graph {dir}\nA -->|yes, carry on to the next step| B\nA -->|no, stop and ask again| B\nB -.->|go back and try once more| A");
+        let chart = parse(&src).unwrap();
+        // Labels as large as fonts draw these sentences (tests may have none).
+        let size = (230.0, 24.0);
+        let r = place_chart(&mut s, &json!({"x": 0, "y": 0}), &chart, &[Some(size); 3]).unwrap();
+        let cs: Vec<NodeId> = r["connectors"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
+        for c in &cs {
+            size_label(&mut s, *c, size);
+        }
+        let n = nodes(&r);
+        let check = |s: &Session, when: &str| {
+            let ls: Vec<_> = cs.iter().map(|c| label_bounds(s, *c)).collect();
+            assert!(ls.iter().all(|l| l.width() >= size.0), "{dir} {when}: labels at their size: {ls:?}");
+            for (i, a) in ls.iter().enumerate() {
+                assert!(ls.iter().skip(i + 1).all(|b| apart(*a, *b)), "{dir} {when}: labels overlap: {ls:?}");
+                assert!(n.values().all(|v| apart(*a, bounds(s, *v))), "{dir} {when}: a label covers a shape: {ls:?}");
+            }
+        };
+        // As imported: both shapes moved together, so the labels are placed again at their size.
+        s.execute("transform.move", &json!({"ids": [n["A"], n["B"]], "dx": 10, "dy": 10})).unwrap();
+        check(&s, "on import");
+        s.execute("transform.move", &json!({"ids": [n["B"]], "dx": 240, "dy": 180})).unwrap();
+        check(&s, "after B moved");
+    }
+}
+
+#[test]
 fn links_between_the_same_shapes_keep_their_labels_apart_past_a_shape_in_the_way() {
     let mut s = board();
     let r = s.execute("board.mermaid", &json!({"source": "graph TD\nA -->|yes| B\nA -->|no| B", "x": 0, "y": 0})).unwrap();
@@ -181,8 +212,7 @@ fn links_between_the_same_shapes_keep_their_labels_apart_past_a_shape_in_the_way
     // Labels as wide as text draws them with fonts (tests may have none): wider than the room
     // between a route and the shape it goes around.
     for c in &cs {
-        let l = crate::board::label_of(s.doc().unwrap(), *c).unwrap();
-        s.doc_mut().unwrap().node_mut(l).unwrap().width = 90.0;
+        size_label(&mut s, *c, (90.0, 24.0));
     }
     s.execute("transform.move", &json!({"ids": [nodes(&r)["B"]], "dx": 0, "dy": 400})).unwrap();
     let block = bounds(&s, block);
@@ -213,9 +243,7 @@ fn a_long_label_on_a_link_that_skips_a_rank_runs_clear_of_the_shapes_it_passes()
         let link = NodeId(r["connectors"].as_array().unwrap().last().unwrap().as_u64().unwrap());
         // The native label as large as fonts draw its three lines (tests may have none), placed
         // again on the link's own route by nudging C along the flow.
-        let l = crate::board::label_of(s.doc().unwrap(), link).unwrap();
-        let frame = s.doc_mut().unwrap().node_mut(l).unwrap();
-        (frame.width, frame.height) = (120.0, 60.0);
+        size_label(&mut s, link, (120.0, 60.0));
         let (dx, dy) = if dir == "LR" { (10, 0) } else { (0, 10) };
         s.execute("transform.move", &json!({"ids": [n["C"]], "dx": dx, "dy": dy})).unwrap();
         let label = label_bounds(&s, link);

@@ -244,7 +244,10 @@ pub(crate) fn settle_routes(doc: &mut Document, before: &Document, touched: &BTr
         }
     }
     for (label, connector) in labels {
-        if rerouted.contains(&connector) || touched.contains(&connector) || hit(doc, label) {
+        // An object moved onto (or off) a label slides it along its elbow, even when the
+        // connector itself didn't move.
+        let covered = doc.world_bounds(label).is_some_and(|b| moved.iter().any(|m| m.overlaps(b)));
+        if rerouted.contains(&connector) || touched.contains(&connector) || hit(doc, label) || covered {
             place_label(doc, label, connector);
         }
     }

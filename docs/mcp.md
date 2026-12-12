@@ -1301,8 +1301,10 @@ one undo step and returns the ids it made:
   spaces it crosses; when its two ends share a line it runs straight along it, through a channel
   kept clear in each rank it skips (other skipping links route around shapes as any elbow does).
   Links joining the same two shapes leave and arrive by their own sides: with two, one on each
-  side; with three, the middle one between the facing sides. They route around objects like any
-  elbow connector, so their labels stay apart and off other shapes when the shapes move; more than
+  side; with three, the middle one between the facing sides. The two shapes are made wide enough
+  for those links' labels side by side. They route around objects like any elbow connector, and a
+  label that a shape covers slides along its route to a clear place, so their labels stay apart
+  and off other shapes when the shapes move; more than
   three links between two shapes are refused. `<br>` breaks a line, `%%` comments and front
   matter are skipped. Other diagram kinds, subgraphs, `classDef`/`class`/`style`/`:::`,
   `linkStyle`, `click`, outlines a board has no shape for (double circle `((( )))`, upside-down

@@ -28,6 +28,8 @@ const RANK_GAP: f64 = 100.0;
 const CROSS_GAP: f64 = 60.0;
 /// Space kept clear between a label and the shapes either side of it.
 const LABEL_CLEAR: f64 = 24.0;
+/// Space kept clear between the labels of links joining the same two nodes.
+const PARALLEL_GAP: f64 = 16.0;
 /// The most links joining the same two nodes: one by their facing sides, one by each side along
 /// the flow.
 const MAX_PARALLEL: usize = 3;
@@ -113,8 +115,14 @@ fn mermaid_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let source = string(p, "source").ok_or_else(|| bad(cmd, "`source` is the Mermaid flowchart's text"))?;
     let chart = parse(&source).map_err(|e| bad(cmd, e))?;
     let labels: Vec<Option<(f64, f64)>> = chart.edges.iter().map(|e| e.label.as_deref().map(crate::board::label_size)).collect();
-    let parallel = parallels(&chart);
-    let Layout { boxes, size, through } = layout(&chart, &labels);
+    place_chart(s, p, &chart, &labels)
+}
+
+/// Board `chart` with its links' labels measured at `labels`, placed as `p` asks.
+pub(crate) fn place_chart(s: &mut Session, p: &Value, chart: &Flowchart, labels: &[Option<(f64, f64)>]) -> Result<Value> {
+    let cmd = "board.mermaid";
+    let parallel = parallels(chart);
+    let Layout { boxes, size, through } = layout(chart, labels);
     let at = top_left(cmd, s, p, size)?;
     let mut layers = Vec::with_capacity(chart.nodes.len());
     let mut connectors = Vec::with_capacity(chart.edges.len());
@@ -263,7 +271,27 @@ pub(crate) fn layout(chart: &Flowchart, labels: &[Option<(f64, f64)>]) -> Layout
     let across = chart.direction.across();
     // (along, cross): along the direction and across it.
     let flip = |(w, h): (f64, f64)| if across { (w, h) } else { (h, w) };
-    let sizes: Vec<(f64, f64)> = chart.nodes.iter().map(node_size).collect();
+    let mut sizes: Vec<(f64, f64)> = chart.nodes.iter().map(node_size).collect();
+    // Links joining the same two nodes run by the nodes' sides (and the middle one through their
+    // middles), so their labels sit side by side across the flow at least half a node apart: both
+    // nodes are made wide enough to keep the labels clear of one another.
+    let mut groups: HashMap<(usize, usize), Vec<f64>> = HashMap::new();
+    for ((e, label), (j, _)) in chart.edges.iter().zip(labels).zip(&parallel) {
+        let g = groups.entry((e.from.min(e.to), e.from.max(e.to))).or_default();
+        g.resize(g.len().max(j + 1), 0.0);
+        g[*j] = label.map_or(0.0, |l| flip(l).1);
+    }
+    for ((a, b), ls) in groups {
+        let need = match ls[..] {
+            [l0, l1] => (l0 + l1) / 2.0 + PARALLEL_GAP,
+            [l0, l1, l2] => l0 + l1.max(l2) + 2.0 * PARALLEL_GAP,
+            _ => continue,
+        };
+        for n in [a, b] {
+            let (along, cross) = flip(sizes[n]);
+            sizes[n] = flip((along, cross.max(need.ceil())));
+        }
+    }
     let ranks = rank.iter().max().map_or(0, |r| r + 1);
     let mut depth = vec![0.0f64; ranks];
     let mut members = vec![Vec::new(); ranks];
