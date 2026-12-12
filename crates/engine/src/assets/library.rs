@@ -956,6 +956,9 @@ pub fn import_styles(doc: &mut Document, lib: &PublishedLibrary, keys: &BTreeSet
         }
     }
     copy_images(doc, &lib.doc, &hashes);
+    if !out.is_empty() {
+        crate::library_builtin::enable(doc, &lib.manifest.id);
+    }
     out
 }
 
@@ -1055,6 +1058,9 @@ pub fn import_variables(
             None => doc.variables.variables.push(copy),
         }
         set_record(&mut doc.libraries_mut().variables, ImportedRecord { library: from.to_string(), key: from_key.to_string(), local, version });
+    }
+    if out != VariableMap::default() {
+        crate::library_builtin::enable(doc, &m.id);
     }
     out
 }
@@ -1208,6 +1214,7 @@ pub fn import(doc: &mut Document, lib: &PublishedLibrary, keys: &[NodeId], updat
             None => libs.components.push(rec),
         }
     }
+    crate::library_builtin::enable(doc, &lid);
     Ok(map)
 }
 

@@ -1,12 +1,12 @@
 //! Built-in libraries: published libraries that ship inside the app, so every file lists them (in
 //! `library.list` and the Assets panel) without enabling anything. Their path is a `builtin:` name
 //! in place of a library file's path or a server link, and they are enabled in a file the first
-//! time something of theirs is used, so updates and removal work as for any library. They are read
+//! time something of theirs is copied in, so updates and removal work as for any library. They are read
 //! from the app, never from a file: nobody edits them in place.
 
 use std::sync::{Arc, OnceLock};
 
-use figcraft_doc::{LibraryLink, PublishedLibrary};
+use figcraft_doc::{Document, LibraryLink, PublishedLibrary};
 
 /// What starts a built-in library's path.
 const SCHEME: &str = "builtin:";
@@ -56,6 +56,16 @@ pub fn links() -> impl Iterator<Item = &'static LibraryLink> + Clone {
 /// The built-in library at `path`; `None` when `path` names none.
 pub fn get(path: &str) -> Option<Result<&'static Arc<PublishedLibrary>, &'static str>> {
     loaded().iter().find(|(l, _)| l.path == path).map(|(_, lib)| lib.as_ref().map_err(String::as_str))
+}
+
+/// Enable built-in library `id` in `doc` (something of it was just copied in); any other id is
+/// left alone, as is a library `doc` already enabled.
+pub(crate) fn enable(doc: &mut Document, id: &str) {
+    if doc.libraries.link(id).is_none()
+        && let Some(l) = links().find(|l| l.id == id)
+    {
+        doc.libraries_mut().enabled.push(l.clone());
+    }
 }
 
 /// [`get`] for a `builtin:` path, as loading a library answers.

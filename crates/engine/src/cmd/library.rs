@@ -202,17 +202,13 @@ fn with(p: &Value, keys: &[&str], mut base: Value) -> Value {
     base
 }
 
-/// An enabled library of the active document (`library` param), read from its file. A built-in
-/// library is enabled by its first use.
+/// An enabled (or built-in) library of the active document (`library` param), read from its file.
 pub(crate) fn library(s: &mut Session, cmd: &str, p: &Value) -> Result<(LibraryLink, Arc<PublishedLibrary>)> {
     let key = req_string(cmd, p, "library")?;
     let link = find_link(s.doc()?, &key)
         .cloned()
         .ok_or_else(|| bad(cmd, format!("no enabled library `{key}` (library.list shows them; library.add enables one)")))?;
     let lib = s.load_library(&link.path)?;
-    if is_builtin_link(&link.path) && s.doc()?.libraries.link(&link.id).is_none() {
-        s.doc_mut()?.libraries_mut().enabled.push(link.clone());
-    }
     if lib.manifest.id != link.id {
         return Err(EngineError::Other(format!(
             "{} now holds another library (\"{}\"): remove \"{}\" and add the file again",

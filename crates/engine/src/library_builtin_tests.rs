@@ -88,3 +88,12 @@ fn a_saved_file_keeps_the_kit_as_a_built_in_link() {
     ex(&mut t, "library.place", json!({"library": KIT, "component": "Card"}));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn naming_the_kit_without_copying_anything_leaves_the_file_alone() {
+    let mut s = Session::new();
+    let before = s.doc().unwrap().clone();
+    ex(&mut s, "library.acceptUpdates", json!({"ids": [KIT]}));
+    ex(&mut s, "library.relink", json!({"library": KIT}));
+    assert_eq!(s.doc().unwrap(), &before, "the kit is enabled only when something of it is copied in");
+}

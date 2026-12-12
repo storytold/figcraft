@@ -135,6 +135,20 @@
   }
  },
  {
+  "command": "variable.create",
+  "params": {
+   "collection": {
+    "$ref": "colours"
+   },
+   "name": "color/control-border",
+   "type": "color",
+   "values": {
+    "Light": "#6B7280",
+    "Dark": "#9CA3AF"
+   }
+  }
+ },
+ {
   "command": "variable.createCollection",
   "params": {
    "name": "Kit sizes"
@@ -626,7 +640,7 @@
      "$var": "color/surface"
     },
     "stroke": {
-     "$var": "color/border"
+     "$var": "color/control-border"
     },
     "strokeWeight": 1
    }
@@ -874,7 +888,7 @@
      "$var": "color/surface"
     },
     "stroke": {
-     "$var": "color/border"
+     "$var": "color/control-border"
     },
     "strokeWeight": 1
    }
@@ -1014,7 +1028,7 @@
    "props": {
     "cornerRadius": 12,
     "fill": {
-     "$var": "color/border"
+     "$var": "color/control-border"
     }
    }
   },
@@ -1420,12 +1434,8 @@
      0,
      24
     ],
-    "fill": {
-     "$var": "color/surface"
-    },
-    "stroke": {
-     "$var": "color/border"
-    },
+    "fill": "#FFFFFF",
+    "stroke": "#D1D5DB",
     "strokeSides": [
      0,
      0,
