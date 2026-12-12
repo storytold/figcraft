@@ -83,3 +83,68 @@ fn a_boards_objects_read_in_order_within_their_sections_and_follow_edits() {
     assert!(!t.iter().any(|(_, n)| n.label() == Some("Second") && n.role() == Role::Note), "the old text is gone");
     assert_eq!(order(&t, *section, &["First", "Moved"]), ["Moved", "First"], "the moved sticky now reads first");
 }
+
+#[test]
+fn objects_in_groups_and_frames_read_with_the_board_and_say_when_selected() {
+    let mut s = Session::new();
+    ex(&mut s, "file.newBoard", json!({"name": "Ideas"}));
+    let grouped = id(&ex(&mut s, "board.sticky", json!({"x": 0, "y": 0, "text": "Grouped"})));
+    ex(&mut s, "object.group", json!({"ids": [grouped]}));
+    let frame = id(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 400, "height": 400, "name": "Box"})));
+    ex(&mut s, "board.shape", json!({"x": 450, "y": 50, "text": "Framed", "parent": frame}));
+    ex(&mut s, "board.sticky", json!({"x": 0, "y": 600, "text": "After"}));
+    ex(&mut s, "select.set", json!({"ids": [grouped]}));
+
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    let t = tree(&mut u);
+    let (g, sticky) = named(&t, "Grouped");
+    let (f, _) = named(&t, "Framed");
+    let (a, _) = named(&t, "After");
+    let top = parent_of(&t, *a);
+    assert!(parent_of(&t, *g) == top && parent_of(&t, *f) == top, "a group's and a frame's objects read with the board");
+    assert_eq!(order(&t, top, &["Grouped", "Framed", "After"]), ["Grouped", "Framed", "After"]);
+    let said = sticky.description().unwrap_or_default();
+    assert!(said.contains("selected"), "the selection is said, not only flagged: {said:?}");
+    assert!(!named(&t, "After").1.description().unwrap_or_default().contains("selected"));
+}
+
+#[test]
+fn a_tall_object_beside_two_rows_keeps_them_apart() {
+    let mut s = Session::new();
+    ex(&mut s, "file.newBoard", json!({"name": "Ideas"}));
+    ex(&mut s, "board.shape", json!({"x": 0, "y": 0, "width": 100, "height": 1000, "text": "Tall"}));
+    ex(&mut s, "board.sticky", json!({"x": 600, "y": 0, "text": "Upper"}));
+    // Below "Upper" (a sticky is 200 high), but further left and above the tall shape's middle.
+    ex(&mut s, "board.sticky", json!({"x": 300, "y": 400, "text": "Lower"}));
+
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    let t = tree(&mut u);
+    let top = parent_of(&t, named(&t, "Tall").0);
+    assert_eq!(order(&t, top, &["Tall", "Upper", "Lower"]), ["Tall", "Upper", "Lower"], "the upper sticky reads before the lower one");
+}
+
+#[test]
+fn hidden_text_is_not_read() {
+    let mut s = Session::new();
+    ex(&mut s, "file.newBoard", json!({"name": "Ideas"}));
+    let secret = ex(&mut s, "board.sticky", json!({"x": 0, "y": 0, "text": "Secret"}));
+    let (sticky, text) = (secret["id"].clone(), secret["text"].clone());
+    ex(&mut s, "node.set", json!({"id": text, "props": {"visible": false}}));
+    let f = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 400, "width": 400, "height": 400, "name": "Folded"})));
+    ex(&mut s, "object.convertToSection", json!({"ids": [f]}));
+    let inside = ex(&mut s, "board.sticky", json!({"x": 40, "y": 440, "text": "Tucked", "parent": f}))["id"].clone();
+    ex(&mut s, "board.connector", json!({"from": sticky, "to": inside, "style": "straight"}));
+    ex(&mut s, "node.set", json!({"ids": [f], "props": {"sectionContentsHidden": true}}));
+
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    let t = tree(&mut u);
+    let said = |n: &Node| format!("{:?} {:?}", n.label(), n.description());
+    assert!(
+        !t.iter().filter(|(_, n)| n.role() != Role::TreeItem).any(|(_, n)| said(n).contains("Secret") || said(n).contains("Tucked")),
+        "hidden text isn't read"
+    );
+    assert!(t.iter().any(|(_, n)| n.role() == Role::Note && n.label() == Some("Sticky note")), "a sticky with hidden text is read as a sticky");
+}

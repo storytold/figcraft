@@ -1114,19 +1114,17 @@ fn board_level(
     selection: &[figcraft_doc::NodeId],
     to_screen: &dyn Fn(figcraft_geom::Rect) -> Rect,
 ) {
-    let Some(p) = doc.node(parent) else { return };
-    let shown = p.children.iter().filter_map(|&c| {
-        let n = doc.node(c).filter(|n| n.visible && n.opacity > 0.0)?;
-        Some((c, board_object(doc, c, n)?, doc.world_bounds(c)?))
-    });
-    for (id, (role, kind, name, description), b) in reading_order(shown.collect()) {
+    let mut shown = vec![];
+    readable(doc, parent, &mut shown);
+    for (id, (role, kind, name, description), b) in reading_order(shown) {
         let node = ui.scope_id().with(("board_object", id));
         let (selected, locked) = (selection.contains(&id), doc.node(id).is_some_and(|n| n.locked));
-        let description = match (description.is_empty(), locked) {
-            (_, false) => description,
-            (true, true) => tr("locked").to_string(),
-            (false, true) => format!("{description}, {}", tr("locked")),
-        };
+        // Platform adapters report selection only for list and tree items, so it's also said.
+        let description = [description.as_str(), if selected { tr("selected") } else { "" }, if locked { tr("locked") } else { "" }]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
         ui.ctx().register_accesskit_parent(node, container);
         ui.ctx().accesskit_node_builder(node, |n| {
             n.set_role(role);
@@ -1146,6 +1144,26 @@ fn board_level(
     }
 }
 
+/// A board object as it's read: its layer, how it reads, and where it is on the page.
+type Readable = (figcraft_doc::NodeId, (Role, &'static str, String, String), figcraft_geom::Rect);
+
+/// Adds `parent`'s shown board objects to `out`, with those in its shown groups and frames, which
+/// read as part of `parent`.
+fn readable(doc: &figcraft_doc::Document, parent: figcraft_doc::NodeId, out: &mut Vec<Readable>) {
+    use figcraft_doc::NodeKind;
+    let Some(p) = doc.node(parent) else { return };
+    for &c in &p.children {
+        let Some(n) = doc.node(c).filter(|n| n.visible && n.opacity > 0.0) else { continue };
+        if let Some(object) = board_object(doc, c, n) {
+            if let Some(b) = doc.world_bounds(c) {
+                out.push((c, object, b));
+            }
+        } else if n.board.is_none() && matches!(n.kind, NodeKind::Group | NodeKind::Frame) {
+            readable(doc, c, out);
+        }
+    }
+}
+
 /// How a screen reader reads board layer `id`: its role, what it is (empty: the role says it), its
 /// name (its text, else what it is) and description. None: not a board object that is read.
 fn board_object(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId, n: &figcraft_doc::Node) -> Option<(Role, &'static str, String, String)> {
@@ -1159,6 +1177,7 @@ fn board_object(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId, n: &figc
         (Some(BoardItem::CodeBlock { language }), _) => (Role::Code, tr("Code block"), tr(language.label()).to_string()),
         (Some(BoardItem::Connector(c)), _) => {
             let end = |e: &End| match e {
+                End::Node { node, .. } if !is_shown(doc, *node) => tr("a hidden object").to_string(),
                 End::Node { node, .. } => {
                     Some(shown_text(doc, *node)).filter(|t| !t.is_empty()).or_else(|| doc.node(*node).map(|n| n.name.clone())).unwrap_or_default()
                 }
@@ -1182,24 +1201,36 @@ fn board_object(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId, n: &figc
 }
 
 /// The text board layer `id` shows: its own characters for a text, else its object's text (a
-/// sticky's note, a shape's or label's text); empty when it has none.
+/// sticky's note, a shape's or label's text); empty when it has none or it's hidden.
 fn shown_text(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId) -> String {
     let t = figcraft_engine::board::text_of(doc, id).unwrap_or(id);
-    match doc.node(t).map(|n| &n.kind) {
+    match doc.node(t).filter(|_| is_shown(doc, t)).map(|n| &n.kind) {
         Some(figcraft_doc::NodeKind::Text(d)) => d.characters.trim().to_string(),
         _ => String::new(),
     }
 }
 
+/// Whether layer `id` shows: it and its parents are visible and not fully transparent, and no
+/// section it is in hides its contents.
+fn is_shown(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId) -> bool {
+    let shows = |n: &figcraft_doc::Node| n.visible && n.opacity > 0.0;
+    doc.node(id).is_some_and(shows)
+        && doc
+            .ancestors(id)
+            .into_iter()
+            .all(|a| doc.node(a).is_some_and(|n| shows(n) && !matches!(n.kind, figcraft_doc::NodeKind::Section { contents_hidden: true })))
+}
+
 /// `items` in reading order: rows top to bottom, each left to right. An item whose top is above the
-/// middle of its row's first item reads in that row, so a sticky a little lower than the one beside
-/// it still reads after it.
+/// middle of every item already in its row reads in that row, so a sticky a little lower than the
+/// one beside it still reads after it, while two stickies one above the other stay in separate rows
+/// even when a tall object beside them spans both.
 fn reading_order<T>(mut items: Vec<(figcraft_doc::NodeId, T, figcraft_geom::Rect)>) -> Vec<(figcraft_doc::NodeId, T, figcraft_geom::Rect)> {
     items.sort_by(|a, b| a.2.y0.total_cmp(&b.2.y0));
     let mut rows: Vec<Vec<_>> = vec![];
     for item in items {
         match rows.last_mut() {
-            Some(row) if row.first().is_some_and(|f: &(_, _, figcraft_geom::Rect)| item.2.y0 < (f.2.y0 + f.2.y1) / 2.0) => row.push(item),
+            Some(row) if row.iter().all(|f: &(_, _, figcraft_geom::Rect)| item.2.y0 < (f.2.y0 + f.2.y1) / 2.0) => row.push(item),
             _ => rows.push(vec![item]),
         }
     }
