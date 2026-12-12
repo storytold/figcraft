@@ -312,6 +312,8 @@ mod board_route_around_tests;
 #[cfg(test)]
 mod board_shape_fit_tests;
 #[cfg(test)]
+mod board_sort_tests;
+#[cfg(test)]
 mod board_stack_tests;
 #[cfg(test)]
 mod board_sticker_tests;

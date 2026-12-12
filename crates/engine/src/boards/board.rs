@@ -33,6 +33,7 @@ mod link;
 mod mindmap;
 mod pens;
 mod reshape;
+mod sort;
 mod stack;
 mod sticker;
 mod tape;
@@ -408,6 +409,7 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             link::open_cmd
         ),
+        spec!("board.sort", "Sort stickies", "{by: color|author|stamps, ids?} → {id}  group stickies in a new section", true, sort::sort_cmd),
         spec!(
             "board.stack",
             "Stack stickies",

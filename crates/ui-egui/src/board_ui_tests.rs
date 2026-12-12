@@ -940,3 +940,23 @@ fn outline_of(b: &Option<BoardItem>) -> Option<BoardShape> {
         _ => None,
     }
 }
+
+#[test]
+fn board_sort_menu_groups_the_selected_stickies() {
+    let mut u = board();
+    let a = id(&u.app.session.execute("board.sticky", &json!({})).unwrap());
+    let b = id(&u.app.session.execute("board.sticky", &json!({"x": 240})).unwrap());
+    select(&mut u, &[a]);
+    assert!(!has_text(&flat(&u.frame_output(vec![]).shapes), "Sort"));
+    select(&mut u, &[a, b]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    click(&mut u, text_center(&shapes, "Sort"));
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    for label in ["    Color", "    Author", "    Stamp count"] {
+        assert!(has_text(&shapes, label));
+    }
+    click(&mut u, text_center(&shapes, "    Stamp count"));
+    let section = u.app.session.selection()[0];
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.is_ancestor(section, a) && doc.is_ancestor(section, b));
+}

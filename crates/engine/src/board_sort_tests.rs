@@ -1,0 +1,94 @@
+use figcraft_doc::NodeKind;
+use serde_json::json;
+
+use crate::board_tests::{board, id, node};
+use crate::collab_live_tests::Room;
+
+#[test]
+fn board_sort_groups_original_notes_and_stamps_and_undoes_once() {
+    let mut s = board();
+    let mut ids = Vec::new();
+    for (i, (author, color)) in [("Ada", "blue"), ("Bea", "yellow"), ("Ada", "blue")].into_iter().enumerate() {
+        let note = s.execute("board.sticky", &json!({"x": i * 400, "author": author, "color": color, "text": "Idea"})).unwrap();
+        ids.push(id(&note, "id"));
+    }
+    let stamp = id(&s.execute("board.stamp", &json!({"x": 40, "y": 40})).unwrap(), "id");
+    let before = s.doc().unwrap().clone();
+    for (by, first, second) in [("color", "blue", "yellow"), ("author", "Ada", "Bea"), ("stamps", "1 stamp", "0 stamps")] {
+        s.set_selection(ids.clone());
+        let section = id(&s.execute("board.sort", &json!({"by": by})).unwrap(), "id");
+        let doc = s.doc().unwrap();
+        let n = doc.get(section).unwrap();
+        assert!(matches!(n.kind, NodeKind::Section { .. }));
+        assert_eq!(n.children.len(), 2);
+        assert!(doc.world_bounds(section).unwrap().x0 > before.bounds_of(&ids).unwrap().x1);
+        for (index, note) in ids.iter().enumerate() {
+            let group = doc.get(doc.get(*note).unwrap().parent.unwrap()).unwrap();
+            assert!(n.children.contains(&group.id));
+            let expected = if index == 0 || (index == 2 && by != "stamps") { first } else { second };
+            assert_eq!(group.name, expected);
+            assert!(group.children.iter().any(|id| doc.get(*id).unwrap().kind.text().is_some_and(|t| t.characters == expected)));
+            let text = crate::board::text_of(doc, *note).unwrap();
+            assert_eq!(doc.get(text).unwrap().kind.text().unwrap().characters, "Idea");
+        }
+        assert_eq!(doc.get(stamp).unwrap().board, before.get(stamp).unwrap().board);
+        let center = doc.world_bounds(stamp).unwrap().center();
+        let bounds = doc.world_bounds(ids[0]).unwrap();
+        assert!((center.x - bounds.x0 - 40.0).abs() < 0.01 && (center.y - bounds.y0 - 40.0).abs() < 0.01);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(!s.doc().unwrap().contains(section));
+        for id in ids.iter().chain([&stamp]) {
+            assert_eq!(node(&s, *id), *before.get(*id).unwrap());
+        }
+    }
+}
+
+#[test]
+fn board_sort_wraps_groups_in_rows_and_keeps_tall_notes_inside() {
+    let mut s = board();
+    let mut ids = Vec::new();
+    for (i, author) in ["A", "A", "A", "B", "C"].into_iter().enumerate() {
+        let text = if i == 0 { "tall note\n".repeat(20) } else { "note".into() };
+        let params = json!({"x": i * 400, "author": author, "text": text});
+        ids.push(id(&s.execute("board.sticky", &params).unwrap(), "id"));
+    }
+    let section = id(&s.execute("board.sort", &json!({"by":"author", "ids":ids})).unwrap(), "id");
+    let doc = s.doc().unwrap();
+    let bounds = |id| doc.world_bounds(id).unwrap();
+    let groups = &doc.get(section).unwrap().children;
+    assert_eq!(groups.len(), 3);
+    assert!(bounds(groups[0]).x1 < bounds(groups[1]).x0);
+    assert!(bounds(groups[0]).y1 < bounds(groups[2]).y0);
+    assert!(bounds(ids[0]).y1 < bounds(ids[2]).y0);
+    for note in ids {
+        let group = bounds(doc.get(note).unwrap().parent.unwrap());
+        assert_eq!(group.union(bounds(note)), group);
+        assert_eq!(bounds(section).union(group), bounds(section));
+    }
+}
+
+#[test]
+fn board_sort_validates_targets_and_syncs_the_section() {
+    let mut s = board();
+    let a = id(&s.execute("board.sticky", &json!({"author": false})).unwrap(), "id");
+    let b = id(&s.execute("board.sticky", &json!({"x": 400, "author": false})).unwrap(), "id");
+    let stamp = id(&s.execute("board.stamp", &json!({"x": 36, "y": 50})).unwrap(), "id");
+    let count = s.doc().unwrap().nodes().count();
+    for params in [json!({"by": "author", "ids": [a, stamp]}), json!({"by": "color", "ids": [a,a]}), json!({"by":"size","ids":[a,b]})] {
+        assert!(s.execute("board.sort", &params).is_err());
+        assert_eq!(s.doc().unwrap().nodes().count(), count);
+    }
+    let mut room = Room::new(s.doc().unwrap().clone(), 2, 11);
+    let section = id(&room.s(0).execute("board.sort", &json!({"by": "author", "ids": [a,b]})).unwrap(), "id");
+    room.settle();
+    room.check();
+    let doc = room.s(1).doc().unwrap();
+    let groups = &doc.get(section).unwrap().children;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(doc.get(groups[0]).unwrap().name, "No author");
+    assert_eq!(doc.get(stamp).unwrap().parent, Some(groups[0]));
+    assert_eq!(doc.get(stamp).unwrap().board, s.doc().unwrap().get(stamp).unwrap().board);
+    for note in [a, b] {
+        assert_eq!(doc.get(note).unwrap().parent, Some(groups[0]));
+    }
+}
