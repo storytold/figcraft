@@ -283,7 +283,9 @@ pub fn csv_import_limits(rows: &[Vec<String>], bytes: usize) -> Vec<String> {
     if bytes as u64 > MAX_CSV_BYTES {
         notes.push(format!("The file is larger than {} MiB: the CSV import refuses it.", MAX_CSV_BYTES >> 20));
     }
-    if rows.iter().flatten().any(|c| c.chars().nth(MAX_CSV_CELL_CHARS).is_some()) {
+    // The import measures only the cells it keeps: a long cell past them is cut, not refused.
+    let kept = rows.iter().take(MAX_ROWS).flat_map(|r| r.iter().take(MAX_COLUMNS));
+    if kept.into_iter().any(|c| c.chars().nth(MAX_CSV_CELL_CHARS).is_some()) {
         notes.push(format!("A cell is longer than {MAX_CSV_CELL_CHARS} characters: the CSV import refuses the file."));
     }
     if rows.len() > MAX_ROWS || rows.iter().any(|r| r.len() > MAX_COLUMNS) {

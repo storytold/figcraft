@@ -107,9 +107,11 @@ fn passing_the_import_limits_is_reported_and_nothing_is_cut() {
     // Stickies at the row limit: the header takes a row, so one sticky fewer fits.
     let mut s = board();
     let mut ids = Vec::new();
+    let mut last_note = Value::Null;
     for i in 0..crate::board_table::MAX_ROWS {
         let st = s.execute("board.sticky", &json!({"x": 300 * i, "y": 0, "text": format!("n{i}")})).unwrap();
         ids.push(st["id"].clone());
+        last_note = st["text"].clone();
     }
     let fits = json!({"format": "csv", "ids": ids[1..]});
     assert!(warnings(&mut s, fits.clone()).is_empty(), "a header and 49 stickies import back");
@@ -117,8 +119,15 @@ fn passing_the_import_limits_is_reported_and_nothing_is_cut() {
     assert_eq!(reimported(&mut s, &csv).len(), crate::board_table::MAX_ROWS);
     let over = json!({"format": "csv", "ids": ids});
     assert_eq!(warnings(&mut s, over.clone()).len(), 1, "a 50th sticky is past the limit");
-    let rows = String::from_utf8(exported(&mut s, over)).unwrap().matches("\r\n").count();
+    let rows = String::from_utf8(exported(&mut s, over.clone())).unwrap().matches("\r\n").count();
     assert_eq!(rows, crate::board_table::MAX_ROWS + 1, "the file still holds every sticky");
+
+    // A long cell only in the row the import leaves out: the import cuts that row and doesn't
+    // refuse the file, and the export says only that.
+    s.execute("text.set", &json!({"id": last_note, "characters": long})).unwrap();
+    assert_eq!(warnings(&mut s, over.clone()).len(), 1, "only the row limit is passed");
+    let data = base64::engine::general_purpose::STANDARD.encode(exported(&mut s, over));
+    assert!(s.execute("file.import", &json!({"name": "out.csv", "data": data})).is_ok(), "the import takes the file");
 }
 
 #[test]
