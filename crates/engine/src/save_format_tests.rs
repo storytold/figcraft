@@ -282,11 +282,10 @@ fn fig_copy_write_failure_keeps_save_state() {
     s.execute("version.preview", &json!({"index": 0})).unwrap();
     let before = s.ds().unwrap().clone();
     for command in ["file.save", "file.saveAs"] {
-        for path in [&blocked] {
-            assert!(s.execute(command, &json!({"path": path.to_string_lossy()})).is_err());
-            assert_save_state_unchanged(&s, &before, &[]);
-            assert!(!PathBuf::from(format!("{}.tmp-figcraft", path.display())).exists());
-        }
+        let path = &blocked;
+        assert!(s.execute(command, &json!({"path": path.to_string_lossy()})).is_err());
+        assert_save_state_unchanged(&s, &before, &[]);
+        assert!(!PathBuf::from(format!("{}.tmp-figcraft", path.display())).exists());
     }
 }
 
