@@ -128,7 +128,12 @@ pub(crate) fn drag_box(from: Pos2, to: Pos2, aspect: Option<f32>) -> Rect {
 fn place_next(app: &mut FigApp, from: Pos2, to: Pos2) {
     let target = shape_at(app, from);
     let Some(mut file) = app.canvas.placing.as_ref().and_then(|q| q.files.front().cloned()) else { return };
-    if from.distance(to) > DRAG_PX {
+    if is_pdf(&file) {
+        // A PDF places its pages at their own size, their row starting where the press began.
+        let at = app.to_page(from);
+        file["x"] = json!(at.x);
+        file["y"] = json!(at.y);
+    } else if from.distance(to) > DRAG_PX {
         let (at, end) = (app.to_page(from), app.to_page(to));
         file["x"] = json!(at.x);
         file["y"] = json!(at.y);
@@ -150,6 +155,13 @@ fn place_next(app: &mut FigApp, from: Pos2, to: Pos2) {
             app.canvas.placing = None;
         }
     }
+}
+
+/// Whether queued `file` is a PDF, which places as a row of pages: no shape takes it as a fill and
+/// a drag doesn't size it.
+fn is_pdf(file: &Value) -> bool {
+    let name = file["path"].as_str().or(file["name"].as_str());
+    name.and_then(|n| std::path::Path::new(n).extension()).is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
 
 /// The layer under `at` (screen) that a click fills with the next image: one that takes an image
@@ -206,9 +218,11 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
     let Some(at) = ctx.input(|i| i.pointer.hover_pos()).filter(|p| app.canvas.rect.contains(*p)) else { return };
     let (thumb, aspect) = thumb(app, &ctx);
     let Some(q) = app.canvas.placing.as_ref() else { return };
-    let (n, press) = (q.files.len(), q.press);
+    let (n, press, pdf) = (q.files.len(), q.press, q.files.front().is_some_and(is_pdf));
     let accent = crate::theme::canvas_accent(&ctx);
     match press.filter(|p| p.distance(at) > DRAG_PX) {
+        // A PDF neither fills a shape nor takes a dragged size.
+        _ if pdf => {}
         Some(from) => {
             painter.rect_stroke(drag_box(from, at, aspect), CornerRadius::ZERO, Stroke::new(1.0, accent), StrokeKind::Inside);
         }

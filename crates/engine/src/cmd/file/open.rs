@@ -419,12 +419,29 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// `file.import` of PDF `name`: its pages placed on the board from `x`, `y` (default the view's
+/// centre), the file refused before it is read when it's no board or larger than a PDF may be.
+fn import_pdf(s: &mut Session, p: &Value, name: &str) -> Result<Value> {
+    const CMD: &str = "file.import";
+    if ["target", "width"].iter().any(|k| p.get(*k).is_some()) {
+        return Err(bad(CMD, "a PDF is placed as its pages: `target` and `width` are for images"));
+    }
+    crate::board::require(s, CMD)?;
+    let bytes = crate::board_pdf::pdf_bytes(CMD, p)?;
+    let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
+    let (x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
+    crate::board_pdf::place(s, CMD, &bytes, &file_stem(name), Some(x), Some(y))
+}
+
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(files) = p.get("files") {
         return import_all(s, p, files);
     }
     let path = string(p, "path");
     let variables = variables_param("file.import", p, false)?;
+    if let Some(name) = path.clone().or_else(|| string(p, "name")).filter(|n| ext(n) == "pdf") {
+        return import_pdf(s, p, &name);
+    }
     let (bytes, name) = if let Some(path) = &path {
         (read(path)?, path.clone())
     } else if let Some(d) = string(p, "data") {
@@ -487,13 +504,6 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 out["retryWithHigherFigLimits"] = json!(true);
             }
             Ok(out)
-        }
-        "pdf" => {
-            if ["target", "width"].iter().any(|k| p.get(*k).is_some()) {
-                return Err(bad("file.import", "a PDF is placed as its pages: `target` and `width` are for images"));
-            }
-            let (x, y) = (x.unwrap_or(center.0), y.unwrap_or(center.1));
-            crate::board_pdf::place(s, "file.import", &bytes, &file_stem(&name), Some(x), Some(y))
         }
         _ => {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);

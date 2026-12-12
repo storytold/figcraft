@@ -44,3 +44,25 @@ fn a_file_dropped_with_no_pointer_position_lands_in_the_middle_of_the_view() {
     let under = u.app.to_page(at);
     assert_eq!(drop_photo(&mut u, vec![Event::PointerMoved(at)]), (under.x.round(), under.y.round()));
 }
+
+#[test]
+fn a_file_dropped_after_a_pdf_lands_past_all_its_pages() {
+    let mut u = Ui::new(Session::new());
+    u.app.run("file.newBoard", serde_json::json!({})).unwrap();
+    let deck = crate::place_queue_tests::pdf(&[(200, 100), (200, 100), (200, 100)]);
+    let files = vec![
+        std::sync::Arc::new(DroppedBytes("figcraft-drop-position/Deck.pdf".into(), deck)) as egui::DroppedFileHandle,
+        std::sync::Arc::new(DroppedBytes("figcraft-drop-position/Photo.png".into(), png())) as egui::DroppedFileHandle,
+    ];
+    let at = u.app.canvas.rect.min + egui::vec2(100.0, 80.0);
+    u.frame_raw(RawInput { events: vec![Event::PointerMoved(at)], dropped_files: files, ..Default::default() });
+    for _ in 0..6 {
+        u.frame(vec![]);
+    }
+    let doc = u.app.session.doc().unwrap();
+    let page = doc.node(u.app.session.page().unwrap()).unwrap();
+    let bounds: Vec<_> = page.children.iter().map(|c| doc.world_bounds(*c).unwrap()).collect();
+    let (photo, pages) = bounds.split_last().expect("everything placed");
+    assert_eq!(pages.len(), 3, "a layer per page, then the photo");
+    assert!(pages.iter().all(|p| photo.x0 >= p.x1), "the photo clears the whole row: {photo:?} {pages:?}");
+}

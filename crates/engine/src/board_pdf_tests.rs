@@ -147,3 +147,69 @@ fn placed_pages_save_and_reach_everyone_in_a_live_session() {
         }
     }
 }
+
+#[test]
+fn the_pdf_bytes_are_kept_out_of_the_command_log() {
+    let mut s = board();
+    let data = pdf(&[(40.0, 40.0)]);
+    s.execute("board.placePdf", &json!({"data": data})).unwrap();
+    let step = json!({"command": "board.placePdf", "params": {"data": data, "x": 100}});
+    s.execute("command.batch", &json!({"commands": [step]})).unwrap();
+    assert!(!s.journal.iter().any(|(_, p)| p.to_string().contains(&data)), "the journal keeps no copy of the file");
+}
+
+#[test]
+fn a_file_larger_than_a_pdf_may_be_is_refused_before_it_is_read() {
+    let dir = std::env::temp_dir().join(format!("figcraft-pdf-limit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("huge.pdf");
+    // Sized past the limit without writing it: a read would take the whole of it.
+    std::fs::File::create(&path).unwrap().set_len(figcraft_pdf::pages::MAX_INPUT_BYTES as u64 + 1).unwrap();
+    let mut s = board();
+    for cmd in ["board.placePdf", "file.import"] {
+        let err = s.execute(cmd, &json!({"path": path.to_string_lossy()})).unwrap_err().to_string();
+        assert!(err.contains("more than"), "{cmd}: {err}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A PDF of `n` pages 1024 points square, each showing a different picture of noise (which no
+/// compression shrinks), so its pages' pictures together pass what one placement adds.
+fn heavy_pdf(n: u64) -> String {
+    let mut d = Document::new("scans");
+    let page = d.first_page().unwrap();
+    let frames: Vec<NodeId> = (0..n)
+        .map(|i| {
+            let mut p = figcraft_render::Pixmap::new(1024, 1024).unwrap();
+            let mut x = (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for px in p.data_mut().chunks_exact_mut(4) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                px.copy_from_slice(&[x as u8, (x >> 8) as u8, (x >> 16) as u8, 255]);
+            }
+            let (hash, _, _) = figcraft_format::add_image(&mut d, figcraft_render::encode_png(&p).unwrap()).unwrap();
+            let f = d.create(page, NodeKind::Frame, "F", i as f64 * 1100.0, 0.0, 1024.0, 1024.0).unwrap();
+            d.get_mut(f).unwrap().fills = vec![Paint::image(hash, figcraft_color::ImageScaleMode::Fill)];
+            f
+        })
+        .collect();
+    let bytes = figcraft_pdf::export_pdf(&d, &frames, &figcraft_pdf::PdfOptions::default()).unwrap();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+#[test]
+fn an_image_heavy_pdf_places_no_more_than_one_live_message_carries() {
+    let mut room = Room::new(board().doc().unwrap().clone(), 2, 32);
+    let out = room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(6)})).unwrap();
+    let placed = ids(&out);
+    assert!(!placed.is_empty() && placed.len() < 6, "stopped at the budget: {out}");
+    assert!(out["warnings"][0].as_str().unwrap().contains("MB"), "{out}");
+    let limit = figcraft_collab::Limits::default().max_message_bytes;
+    let largest = room.largest_unsent();
+    assert!(largest > 0 && largest <= limit, "{largest} bytes against a limit of {limit}");
+    room.settle();
+    room.check();
+    let doc = room.server.document();
+    assert!(placed.iter().all(|id| doc.images.get(&image_of(doc, *id)).and_then(|d| d.bytes()).is_some()), "every page's picture arrived");
+}

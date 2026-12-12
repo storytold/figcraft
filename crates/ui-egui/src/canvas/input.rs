@@ -144,7 +144,9 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| crate::colorpicker::IMAGE_FILES.contains(&e.to_ascii_lowercase().as_str()));
-        let (command, mut params) = match (well.take(), node.filter(|_| picture)) {
+        // A PDF places as its pages: it leaves the picker's image well to a picture after it.
+        let pdf = std::path::Path::new(&name).extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        let (command, mut params) = match (if pdf { None } else { well.take() }, node.filter(|_| picture)) {
             (Some(params), _) => ("image.replace", params),
             (None, Some(n)) => {
                 node = None;

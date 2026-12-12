@@ -3306,6 +3306,7 @@ dependencies = [
  "flate2",
  "krilla",
  "log",
+ "md-5",
  "thiserror 2.0.21",
  "tiny-skia 0.12.0",
 ]

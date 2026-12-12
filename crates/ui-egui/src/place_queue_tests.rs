@@ -350,3 +350,64 @@ fn several_images_picked_in_the_browser_wait_in_the_queue() {
     assert_eq!(crate::place_queue::waiting(&app), 3);
     assert_eq!(app.ui.last_error.as_deref(), Some("Couldn't read big.png."));
 }
+
+/// A PDF of blank pages `w` × `h` points each, as bytes.
+pub(crate) fn pdf(pages: &[(u32, u32)]) -> Vec<u8> {
+    let kids: Vec<String> = (0..pages.len()).map(|i| format!("{} 0 R", i + 3)).collect();
+    let mut objects = vec!["<</Type/Catalog/Pages 2 0 R>>".to_string(), format!("<</Type/Pages/Kids[{}]/Count {}>>", kids.join(" "), pages.len())];
+    objects.extend(pages.iter().map(|(w, h)| format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 {w} {h}]>>")));
+    let mut out = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    for (i, o) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{o}\nendobj\n", i + 1));
+    }
+    let xref = out.len();
+    out.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1));
+    for o in offsets {
+        out.push_str(&format!("{o:010} 00000 n \n"));
+    }
+    out.push_str(&format!("trailer\n<</Size {}/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1));
+    out.into_bytes()
+}
+
+/// On a board: a PDF of two 120 × 80 pages, then a picture, waiting; and a rectangle in the middle.
+fn setup_with_a_pdf() -> (Ui, NodeId) {
+    let mut u = Ui::new(Session::new());
+    u.app.run("file.newBoard", json!({})).unwrap();
+    let c = u.app.to_page(u.app.canvas.rect.center());
+    let rect = u.app.run("shape.rectangle", json!({"x": c.x - 50.0, "y": c.y - 50.0, "width": 100, "height": 100})).unwrap();
+    let deck = base64::engine::general_purpose::STANDARD.encode(pdf(&[(120, 80), (120, 80)]));
+    crate::place_queue::start(&mut u.app, vec![json!({"data": deck, "name": "deck.pdf"}), json!({"data": png(), "name": "p.png"})]);
+    u.frame(vec![]);
+    (u, NodeId(rect["id"].as_u64().unwrap()))
+}
+
+#[test]
+fn a_queued_pdf_clicked_on_a_shape_places_its_pages_there_and_fills_nothing() {
+    let (mut u, rect) = setup_with_a_pdf();
+    let before = layers(&u);
+    let middle = u.app.canvas.rect.center();
+    click(&mut u, middle);
+    assert_eq!(layers(&u), before + 2, "a layer per page");
+    let images = u.app.session.doc().unwrap().node(rect).unwrap().fills.iter().filter(|f| matches!(f.kind, PaintKind::Image(_))).count();
+    assert_eq!(images, 0, "the shape isn't filled");
+    let at = u.app.to_page(middle);
+    let ds = u.app.session.ds().unwrap();
+    let first = ds.doc.node(ds.page).unwrap().children[before];
+    let b = ds.doc.world_bounds(first).unwrap();
+    assert!((b.x0 - at.x).abs() < 1.0 && (b.y0 - at.y).abs() < 1.0, "the row starts where it was clicked: {b:?} {at:?}");
+    assert_eq!(crate::place_queue::waiting(&u.app), 1, "the picture is next");
+}
+
+#[test]
+fn a_queued_pdf_dragged_places_its_pages_at_their_size_from_the_drag_start() {
+    let (mut u, _) = setup_with_a_pdf();
+    let (from, to) = (spot(&u, 0), spot(&u, 0) + vec2(300.0, 40.0));
+    drag(&mut u, from, to);
+    let b = last_placed(&u);
+    assert!((b.width() - 120.0).abs() < 0.5 && (b.height() - 80.0).abs() < 0.5, "not sized by the drag: {b:?}");
+    let at = u.app.to_page(from);
+    assert!((b.y0 - at.y).abs() < 1.0 && b.x0 > at.x, "the second page, right of the first from the drag start: {b:?}");
+    assert_eq!(crate::place_queue::waiting(&u.app), 1);
+}

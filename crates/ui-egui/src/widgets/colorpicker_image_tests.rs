@@ -62,9 +62,13 @@ fn open_picker(u: &mut Ui, id: NodeId, index: usize) -> PickerTarget {
 
 /// Drop a PNG with the pointer at `at` (`None`: the platform doesn't say), and let it go through.
 fn drop_png(u: &mut Ui, at: Option<Pos2>, bytes: Vec<u8>) {
+    drop_file(u, at, "new.png", bytes);
+}
+
+fn drop_file(u: &mut Ui, at: Option<Pos2>, name: &str, bytes: Vec<u8>) {
     let events: Vec<Event> = at.map_or(vec![Event::PointerGone], |p| vec![Event::PointerMoved(p)]);
     u.frame_raw(RawInput { events: events.clone(), ..Default::default() });
-    let file = Arc::new(Dropped(Path::new("figcraft-picker-drop").join("new.png"), bytes)) as egui::DroppedFileHandle;
+    let file = Arc::new(Dropped(Path::new("figcraft-picker-drop").join(name), bytes)) as egui::DroppedFileHandle;
     u.frame_raw(RawInput { events, dropped_files: vec![file], ..Default::default() });
     for _ in 0..6 {
         u.frame(vec![]);
@@ -103,6 +107,18 @@ fn a_file_dropped_on_the_picker_replaces_the_image_and_keeps_its_settings() {
     assert_eq!(u.app.ui.picker, Some(target), "the picker stays open");
     u.app.session.undo().unwrap();
     assert_eq!(top_image(&u, id, 1).image, before.image, "one undo step");
+}
+
+#[test]
+fn a_pdf_dropped_while_the_picker_is_open_goes_to_the_canvas_not_the_image() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let before = top_image(&u, id, 1);
+    drop_file(&mut u, None, "deck.pdf", crate::place_queue_tests::pdf(&[(100, 100)]));
+    assert_eq!(top_image(&u, id, 1).image, before.image, "the image stays");
+    // Placed as pages, which a design file refuses for boards: no image decode error.
+    let error = u.app.ui.last_error.clone().unwrap_or_default();
+    assert!(error.contains("board"), "{error}");
 }
 
 #[test]

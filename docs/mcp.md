@@ -1287,8 +1287,11 @@ one undo step and returns the ids it made:
   pixels a point, at most 4096 pixels on its longer side) and placed as an image layer at the
   page's size, in a row from left to right in page order 40 apart, the first page's top-left at
   `x`, `y` (the row centred in the view without them), selected, in one undo step. At most 50
-  pages come in: `total` counts them all and `warnings` says how many were left out. A damaged
-  or password-protected file is refused with the reason, and a design file refuses it.
+  pages, and no more than 32 MB of their pictures (so the edit fits one live-session message),
+  come in: `total` counts them all and `warnings` says how many were left out and why. A damaged
+  or encrypted file (with or without a password), and one with a page that can't be drawn whole
+  (a picture that fails to decode), is refused with the reason; a file over 512 MB is refused
+  before it is read or decoded; a design file refuses it.
   `file.import` of a `.pdf` on a board, dropping one on a board and Place image do the same.
 - `board.table {rows?, columns?, cells?, x?, y?}` → `{id, rows, columns, cells}`: a table (default
   3 × 3, at most 50 × 20; `cells` is `[["Name", "Role"], …]` row by row and sets the size when

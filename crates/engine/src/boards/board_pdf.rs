@@ -1,9 +1,10 @@
 //! A PDF placed on a board comes in as its pages, the way boards exported from other whiteboard
 //! tools come in: each page is drawn to a picture ([`figcraft_pdf::pages`]) and placed as an image
 //! layer at the page's size, in a row from left to right in page order, in one undo step. At most
-//! [`MAX_PAGES`] pages come in; past that the result says how many were left out. Damaged and
-//! password-protected files are refused with the reason. `board.placePdf` places one, and so do
-//! `file.import` and dropping or placing a `.pdf` on a board.
+//! [`MAX_PAGES`] pages, and no more than [`MAX_PICTURE_BYTES`] of their pictures, come in; past
+//! that the result says how many were left out. Damaged, encrypted and partly undrawable files are
+//! refused with the reason, and a file over the reader's limit before it is read. `board.placePdf`
+//! places one, and so do `file.import` and dropping or placing a `.pdf` on a board.
 
 use figcraft_color::{ImageScaleMode, Paint};
 use figcraft_doc::{Node, NodeKind};
@@ -12,12 +13,16 @@ use serde_json::{Value, json};
 
 use crate::board::require;
 use crate::cmd::CommandSpec;
-use crate::cmd::create::{add_readable_image, image_bytes};
+use crate::cmd::create::add_readable_image;
 use crate::params::{num, string};
 use crate::{EngineError, Result, Session, bad, spec};
 
 /// The most pages a PDF places.
 pub const MAX_PAGES: usize = 50;
+/// The most bytes of page pictures one placement adds. A live session sends an edit's new images
+/// in one message, at most 64 MiB by default (`figcraft_collab::Limits`); half of that leaves room
+/// for their encoding and the layers.
+pub const MAX_PICTURE_BYTES: usize = 32 << 20;
 /// Space between two pages in the row.
 const GAP: f64 = 40.0;
 
@@ -25,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "board.placePdf",
         "Place PDF",
-        "{path | data (base64), name? (names the layers; default the path's file name), x?, y? (the first page's top-left; default the row centred in the view)} → {ids, total, warnings?}  one image layer per page, in order, in a row and selected; at most 50 pages, `total` counts them all and `warnings` says how many were left out",
+        "{path | data (base64), name? (names the layers; default the path's file name), x?, y? (the first page's top-left; default the row centred in the view)} → {ids, total, warnings?}  one image layer per page, in order, in a row and selected; at most 50 pages and 32 MB of their pictures, `total` counts them all and `warnings` says how many were left out",
         true,
         place_cmd
     )]
@@ -35,18 +40,36 @@ fn place_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "board.placePdf";
     // Refused before the file is read.
     require(s, cmd)?;
-    let bytes = image_bytes(cmd, p)?;
+    let bytes = pdf_bytes(cmd, p)?;
     let name = string(p, "name")
         .or_else(|| string(p, "path"))
         .and_then(|n| std::path::Path::new(&n).file_stem().and_then(|s| s.to_str()).map(str::to_string));
     place(s, cmd, &bytes, name.as_deref().unwrap_or("PDF"), num(p, "x"), num(p, "y"))
 }
 
+/// The PDF `cmd` was given as `data` (base64) or a `path`: one larger than the reader takes is
+/// refused before it is decoded or read.
+pub(crate) fn pdf_bytes(cmd: &str, p: &Value) -> Result<Vec<u8>> {
+    const MAX: usize = figcraft_pdf::pages::MAX_INPUT_BYTES;
+    if let Some(path) = string(p, "path") {
+        crate::file_access::read_capped(&path, MAX as u64)
+    } else if let Some(b64) = string(p, "data") {
+        use base64::Engine as _;
+        let b64 = b64.split_once(',').map_or(b64.as_str(), |(_, d)| d).trim();
+        if b64.len() / 4 * 3 > MAX {
+            return Err(bad(cmd, format!("this PDF is larger than the {} MB a PDF may be", MAX >> 20)));
+        }
+        base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| bad(cmd, format!("`data`: {e}")))
+    } else {
+        Err(bad(cmd, "pass `data` (base64) or `path`"))
+    }
+}
+
 /// Place the pages of PDF `bytes` for `cmd`, the first page's top-left at `x`, `y` (default: the
 /// row centred in the view); their layers are named after `name`.
 pub(crate) fn place(s: &mut Session, cmd: &str, bytes: &[u8], name: &str, x: Option<f64>, y: Option<f64>) -> Result<Value> {
     require(s, cmd)?;
-    let got = figcraft_pdf::pages::page_pictures(bytes, MAX_PAGES).map_err(|e| bad(cmd, e.to_string()))?;
+    let got = figcraft_pdf::pages::page_pictures(bytes, MAX_PAGES, MAX_PICTURE_BYTES).map_err(|e| bad(cmd, e.to_string()))?;
     let row_w = got.pages.iter().map(|p| p.width + GAP).sum::<f64>() - GAP;
     let row_h = got.pages.iter().map(|p| p.height).fold(0.0, f64::max);
     let view = &s.ds()?.view;
@@ -70,7 +93,12 @@ pub(crate) fn place(s: &mut Session, cmd: &str, bytes: &[u8], name: &str, x: Opt
     s.set_selection(ids.clone());
     let mut out = json!({"ids": ids, "total": got.total});
     if got.total > ids.len() {
-        let note = format!("placed the first {} of {} pages: a PDF places at most {MAX_PAGES}", ids.len(), got.total);
+        let why = if ids.len() == MAX_PAGES {
+            format!("a PDF places at most {MAX_PAGES}")
+        } else {
+            format!("the pictures of more would pass the {} MB placed at once", MAX_PICTURE_BYTES >> 20)
+        };
+        let note = format!("placed the first {} of {} pages: {why}", ids.len(), got.total);
         s.message = Some(format!("{name}: {note}"));
         out["warnings"] = json!([note]);
     }
