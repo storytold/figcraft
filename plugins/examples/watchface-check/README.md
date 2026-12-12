@@ -11,7 +11,7 @@ Per frame:
 | Check | Rule |
 |---|---|
 | `size` | The frame is exactly 466×466 (warn otherwise). |
-| `aod-twin` | The `_ACTIVE` ↔ `_AOD` twin frame was among the discovered frames (warn if missing; skipped for non-`S*` names). |
+| `aod-twin` | The `_ACTIVE` ↔ `_AOD` twin frame was among the discovered frames (warn if missing). The check is suffix-based: it applies whenever the frame name ends in `_ACTIVE` or `_AOD` (any prefix — `Promo_ACTIVE` expects `Promo_AOD`) and is skipped only when the name carries neither suffix. |
 | `overflow-fail` | A visible non-text layer's farthest corner radius from the dial centre exceeds **r219** (the bezel-safe radius). `bg_*`, `prog_*`/`*_arc` layers are exempt, as in the production audit. |
 | `overflow-warn` | Past the **r205** content boundary: per-layer warnings, with dial furniture (`mtick_`, `idx_`, `h24_tick_`, `hand_`, tracks) aggregated into one line. Text boxes warn past r221 (box corners are not glyphs). |
 | `hands` | At least one `hand_*` layer is present. |

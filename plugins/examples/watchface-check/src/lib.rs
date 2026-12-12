@@ -40,6 +40,7 @@ struct RootInfo {
     name: String,
     bounds: Option<Bounds>,
     kids: Vec<u64>,
+    visible: bool,
 }
 
 /// One walked layer, bounds already frame-relative.
@@ -116,9 +117,9 @@ fn discover_roots(engine: EngineCall, selection: &[u64]) -> Result<(Vec<RootInfo
         let mut roots = Vec::new();
         let mut skipped_non_frame = 0;
         for &id in selection {
-            let (name, ty, bounds, kids, _) = read_light(engine, id)?;
+            let (name, ty, bounds, kids, visible) = read_light(engine, id)?;
             if ty == "FRAME" {
-                roots.push(RootInfo { id, name, bounds, kids });
+                roots.push(RootInfo { id, name, bounds, kids, visible });
             } else {
                 skipped_non_frame += 1;
             }
@@ -130,41 +131,48 @@ fn discover_roots(engine: EngineCall, selection: &[u64]) -> Result<(Vec<RootInfo
     let discovery_truncated = found["total"].as_u64().is_some_and(|total| total > ids.len() as u64);
     let mut roots = Vec::new();
     for id in ids {
-        let (name, ty, bounds, kids, _) = read_light(engine, id)?;
+        let (name, ty, bounds, kids, visible) = read_light(engine, id)?;
         if ty == "FRAME" && is_dial_frame_name(&name) {
-            roots.push(RootInfo { id, name, bounds, kids });
+            roots.push(RootInfo { id, name, bounds, kids, visible });
         }
     }
     Ok((roots, discovery_truncated, 0))
 }
 
 /// Walks one frame's layers depth-first with targeted light reads, until the
-/// run-wide layer budget fills (`truncated`).
-fn collect_layers(engine: EngineCall, root: &RootInfo, inside: bool, budget: &mut usize, truncated: &mut bool) -> Result<Vec<LayerInfo>> {
+/// run-wide layer budget fills (`truncated`), returning whether the walk
+/// *completed* (`inside` off, or a budget cut, is not an examined frame).
+/// Visibility is effective visibility: a layer under a hidden ancestor paints
+/// nothing (the renderer stops at hidden parents), so it carries the AND of
+/// the whole chain — overflow checks skip it, presence checks still see it.
+fn collect_layers(engine: EngineCall, root: &RootInfo, inside: bool, budget: &mut usize, truncated: &mut bool) -> Result<(Vec<LayerInfo>, bool)> {
     let mut layers = Vec::new();
     if !inside {
-        return Ok(layers);
+        return Ok((layers, false));
     }
     let mut seen: HashSet<u64> = HashSet::from([root.id]);
-    let mut stack: Vec<u64> = root.kids.iter().rev().copied().collect();
-    while let Some(id) = stack.pop() {
+    let mut stack: Vec<(u64, bool)> = root.kids.iter().rev().map(|&id| (id, root.visible)).collect();
+    let mut complete = true;
+    while let Some((id, parent_visible)) = stack.pop() {
         if !seen.insert(id) {
             continue;
         }
         if *budget == 0 {
             *truncated = true;
+            complete = false;
             break;
         }
         *budget -= 1;
         let (name, ty, bounds, kids, visible) = read_light(engine, id)?;
+        let effective_visible = parent_visible && visible;
         let rel = match (root.bounds, bounds) {
             (Some((fx, fy, _, _)), Some((x, y, w, h))) => Some((x - fx, y - fy, w, h)),
             _ => None,
         };
-        layers.push(LayerInfo { name, ty, bounds: rel, visible });
-        stack.extend(kids.iter().rev().copied());
+        layers.push(LayerInfo { name, ty, bounds: rel, visible: effective_visible });
+        stack.extend(kids.iter().rev().map(|&kid| (kid, effective_visible)));
     }
-    Ok(layers)
+    Ok((layers, complete))
 }
 
 /// The farthest corner radius of a frame-relative box from the dial centre —
@@ -191,8 +199,10 @@ fn name_list(names: &[String]) -> String {
 }
 
 /// The checks for one frame: size, AOD twin, dial overflow (fail/warn bands),
-/// hand presence, baton presence.
-fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, variant: &str) -> Vec<Check> {
+/// hand presence, baton presence. Layer-dependent checks are `skipped` (not
+/// pass/fail) when the frame's layers were not examined — children off, or the
+/// walk cut short by the layer budget: partial never reads as success.
+fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, variant: &str, examined: bool) -> Vec<Check> {
     let mut checks = Vec::new();
     let size_ok = matches!(root.bounds, Some((_, _, w, h)) if w == DIAL_SIZE && h == DIAL_SIZE);
     checks.push(if size_ok {
@@ -246,7 +256,9 @@ fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, varia
             }
         }
     }
-    checks.push(if fails.is_empty() {
+    checks.push(if !examined {
+        Check { id: "overflow-fail", status: "skipped", detail: "not examined (children off or layer cap reached)".to_string() }
+    } else if fails.is_empty() {
         Check { id: "overflow-fail", status: "pass", detail: format!("no element past r{DIAL_R:.0}") }
     } else {
         let names: Vec<String> = fails.clone();
@@ -255,19 +267,25 @@ fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, varia
     if let Some((max_reach, max_name)) = furniture.iter().max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)) {
         warns.push(format!("dial furniture past r{DIAL_CONTENT_R:.0}: {} element(s) (max r={max_reach:.1}: {max_name})", furniture.len()));
     }
-    checks.push(if warns.is_empty() {
+    checks.push(if !examined {
+        Check { id: "overflow-warn", status: "skipped", detail: "not examined (children off or layer cap reached)".to_string() }
+    } else if warns.is_empty() {
         Check { id: "overflow-warn", status: "pass", detail: format!("nothing past r{DIAL_CONTENT_R:.0}") }
     } else {
         Check { id: "overflow-warn", status: "warn", detail: name_list(&warns) }
     });
     let has_hand = layers.iter().any(|l| l.name.starts_with("hand_"));
-    checks.push(if has_hand {
+    checks.push(if !examined {
+        Check { id: "hands", status: "skipped", detail: "not examined (children off or layer cap reached)".to_string() }
+    } else if has_hand {
         Check { id: "hands", status: "pass", detail: "hand_* layers present".to_string() }
     } else {
         Check { id: "hands", status: "warn", detail: "no hand_* layer found".to_string() }
     });
     let has_idx = layers.iter().any(|l| l.name.starts_with("idx_"));
-    checks.push(if has_idx {
+    checks.push(if !examined {
+        Check { id: "batons", status: "skipped", detail: "not examined (children off or layer cap reached)".to_string() }
+    } else if has_idx {
         Check { id: "batons", status: "pass", detail: "idx_* layers present".to_string() }
     } else {
         Check { id: "batons", status: "warn", detail: "no idx_* layer found".to_string() }
@@ -290,8 +308,8 @@ fn collect(engine: EngineCall, selection: &[u64], inside: bool) -> Result<(Vec<F
     for root in &roots {
         let (variant, twin) = variant_of(&root.name);
         let twin_present = twin.as_deref().is_some_and(|t| names.contains(t));
-        let layers = collect_layers(engine, root, inside, &mut budget, &mut truncated)?;
-        let checks = frame_checks(root, &layers, twin_present, variant);
+        let (layers, examined) = collect_layers(engine, root, inside, &mut budget, &mut truncated)?;
+        let checks = frame_checks(root, &layers, twin_present, variant, examined);
         frames.push((root.clone(), checks, twin_present));
     }
     Ok((frames, truncated, skipped_non_frame))
@@ -299,8 +317,41 @@ fn collect(engine: EngineCall, selection: &[u64], inside: bool) -> Result<(Vec<F
 
 impl Clone for RootInfo {
     fn clone(&self) -> Self {
-        RootInfo { id: self.id, name: self.name.clone(), bounds: self.bounds, kids: self.kids.clone() }
+        RootInfo { id: self.id, name: self.name.clone(), bounds: self.bounds, kids: self.kids.clone(), visible: self.visible }
     }
+}
+
+/// Detail log lines must stay under the sandbox log cap (1,000 lines — the
+/// 1,001st aborts the run before notify/result): emit at most this many check
+/// lines, then one disclosure line naming how many were omitted. The full
+/// detail always survives in the result JSON.
+const MAX_CHECK_LOG_LINES: usize = 900;
+
+/// Builds the per-check log lines for a run, capped: detail lines first, then
+/// the partial-manifest line, then (when anything was omitted) one disclosure
+/// line — at most `MAX_CHECK_LOG_LINES + 1` lines in total.
+fn check_log_lines(frames: &[FrameReport], truncated: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut omitted = 0usize;
+    let push = |line: String, lines: &mut Vec<String>, omitted: &mut usize| {
+        if lines.len() < MAX_CHECK_LOG_LINES {
+            lines.push(line);
+        } else {
+            *omitted += 1;
+        }
+    };
+    for (root, checks, _) in frames {
+        for check in checks {
+            push(format!("watchface-check: {} {} [{}] {}", root.name, check.id, check.status, check.detail), &mut lines, &mut omitted);
+        }
+    }
+    if truncated {
+        push("watchface-check: partial — discovery or layer cap reached; results may be incomplete".to_string(), &mut lines, &mut omitted);
+    }
+    if omitted > 0 {
+        lines.push(format!("watchface-check: …and {omitted} more check line(s) not logged (full detail in the result JSON)"));
+    }
+    lines
 }
 
 fn run_with(engine: EngineCall, selection: &[u64], inside: bool) -> Result<Value> {
@@ -308,6 +359,9 @@ fn run_with(engine: EngineCall, selection: &[u64], inside: bool) -> Result<Value
     let mut fails = 0usize;
     let mut warns = 0usize;
     let mut frame_values = Vec::new();
+    for line in check_log_lines(&frames, truncated) {
+        log(&line);
+    }
     for (root, checks, twin_present) in &frames {
         for check in checks {
             match check.status {
@@ -315,7 +369,6 @@ fn run_with(engine: EngineCall, selection: &[u64], inside: bool) -> Result<Value
                 "warn" => warns += 1,
                 _ => {}
             }
-            log(&format!("watchface-check: {} {} [{}] {}", root.name, check.id, check.status, check.detail));
         }
         frame_values.push(json!({
             "name": root.name,
@@ -325,9 +378,6 @@ fn run_with(engine: EngineCall, selection: &[u64], inside: bool) -> Result<Value
             "aodTwin": twin_present,
             "checks": checks.iter().map(|c| json!({"id": c.id, "status": c.status, "detail": c.detail})).collect::<Vec<_>>(),
         }));
-    }
-    if truncated {
-        log("watchface-check: partial — discovery or layer cap reached; results may be incomplete");
     }
     let partial_note = if truncated { " — partial: discovery or layer cap reached" } else { "" };
     let skipped_note = if skipped_non_frame > 0 { format!(" ({skipped_non_frame} non-frame selection(s) skipped)") } else { String::new() };
@@ -369,10 +419,14 @@ mod tests {
 
     static FAKE_NODES: std::sync::LazyLock<Mutex<HashMap<u64, FakeNode>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
     static FAKE_KIDS: std::sync::LazyLock<Mutex<HashMap<u64, Vec<u64>>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    /// Extra `node.get` reply fields per layer (visibility fixtures), merged
+    /// into that layer's reply object.
+    static FAKE_EXTRAS: std::sync::LazyLock<Mutex<HashMap<u64, Value>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
     fn fake_seed(mode: u8) {
         let mut nodes: HashMap<u64, FakeNode> = HashMap::new();
         let mut kids: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut extras: HashMap<u64, Value> = HashMap::new();
         nodes.insert(77, ("Watch A".to_string(), "PAGE".to_string(), (0.0, 0.0, 0.0, 0.0)));
         // Frame-local coordinates below are absolute already offset by the frame
         // origin (100,200): frame 60 at (100,200,466,466), centre (333,433).
@@ -386,6 +440,24 @@ mod tests {
                 nodes.insert(63, ("idx_12".to_string(), "RECTANGLE".to_string(), (328.0, 220.0, 10.0, 20.0)));
                 kids.insert(77, vec![60, 70]);
                 kids.insert(60, vec![61, 62, 63]);
+            }
+            2 => {
+                // Hidden group 70 holding a corner rect that would overflow if shown.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(70, ("cluster".to_string(), "GROUP".to_string(), (110.0, 210.0, 50.0, 50.0)));
+                nodes.insert(71, ("comp_steps".to_string(), "RECTANGLE".to_string(), (100.0, 200.0, 30.0, 30.0)));
+                nodes.insert(62, ("hand_hour".to_string(), "RECTANGLE".to_string(), (320.0, 280.0, 10.0, 120.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![70, 62]);
+                kids.insert(70, vec![71]);
+                extras.insert(70, figcraft_plugin_sdk::json!({"visible": false}));
+            }
+            3 => {
+                // 200 sibling dial frames (log-cap fixture): ids 1000..1200.
+                for id in 1000..1200u64 {
+                    nodes.insert(id, (format!("S{}_ACTIVE", id - 999), "FRAME".to_string(), (0.0, 0.0, 466.0, 466.0)));
+                }
+                kids.insert(77, (1000..1200).collect());
             }
             _ => {
                 // Clean dial: bg (exempt), hands, a baton near the rim, text.
@@ -405,6 +477,9 @@ mod tests {
         }
         if let Ok(mut guard) = FAKE_KIDS.lock() {
             *guard = kids
+        }
+        if let Ok(mut guard) = FAKE_EXTRAS.lock() {
+            *guard = extras
         }
     }
 
@@ -437,11 +512,21 @@ mod tests {
                 let found = FAKE_NODES.lock().map(|g| g.get(&id).cloned()).unwrap_or_default();
                 let kids = FAKE_KIDS.lock().map(|g| g.get(&id).cloned().unwrap_or_default()).unwrap_or_default();
                 match found {
-                    Some((name, ty, (x, y, w, h))) => Ok(figcraft_plugin_sdk::json!({
-                        "id": id, "name": name, "type": ty, "visible": true,
-                        "absoluteBounds": {"x": x, "y": y, "width": w, "height": h},
-                        "children": kids.iter().map(|k| figcraft_plugin_sdk::json!({"id": k})).collect::<Vec<_>>(),
-                    })),
+                    Some((name, ty, (x, y, w, h))) => {
+                        let mut reply = figcraft_plugin_sdk::json!({
+                            "id": id, "name": name, "type": ty, "visible": true,
+                            "absoluteBounds": {"x": x, "y": y, "width": w, "height": h},
+                            "children": kids.iter().map(|k| figcraft_plugin_sdk::json!({"id": k})).collect::<Vec<_>>(),
+                        });
+                        if let Ok(guard) = FAKE_EXTRAS.lock()
+                            && let Some(extra) = guard.get(&id).and_then(Value::as_object)
+                        {
+                            for (key, value) in extra {
+                                reply[key] = value.clone();
+                            }
+                        }
+                        Ok(reply)
+                    }
                     None => Ok(Value::Null),
                 }
             }
@@ -493,5 +578,76 @@ mod tests {
         assert_eq!(frame["variant"], "active");
         assert_eq!(check(frame, "aod-twin")["status"], "warn", "selecting only the active frame discovers no twin");
         assert!(result["warnings"].as_u64().unwrap_or(0) >= 1);
+    }
+
+    #[test]
+    fn a_hidden_group_suppresses_its_child_overflow() {
+        let _guard = test_lock();
+        fake_seed(2);
+        let result = run_fake(fake_engine, &[60], true);
+        let frame = &result["frames"][0];
+        assert_eq!(check(frame, "overflow-fail")["status"], "pass", "the corner rect paints nothing under a hidden group");
+    }
+
+    #[test]
+    fn children_off_marks_layer_checks_skipped_not_missing() {
+        let _guard = test_lock();
+        fake_seed(0);
+        let result = run_fake(fake_engine, &[60, 70], false);
+        let frame = &result["frames"][0];
+        assert_eq!(check(frame, "size")["status"], "pass", "size still examined");
+        assert_eq!(check(frame, "aod-twin")["status"], "pass", "twin still examined");
+        for id in ["overflow-fail", "overflow-warn", "hands", "batons"] {
+            assert_eq!(check(frame, id)["status"], "skipped", "{id} must not pass/miss on unexamined layers");
+        }
+        assert_eq!(result["fails"].as_u64(), Some(0));
+        assert_eq!(result["warnings"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn many_frames_stay_under_the_log_cap_with_full_result() {
+        let _guard = test_lock();
+        fake_seed(3);
+        let selection: Vec<u64> = (1000..1200).collect();
+        let result = run_fake(fake_engine, &selection, true);
+        assert_eq!(result["frames"].as_array().map(Vec::len), Some(200), "result JSON keeps every frame and check");
+        let lines = super::check_log_lines(
+            &result["frames"]
+                .as_array()
+                .expect("frames array")
+                .iter()
+                .map(|f| {
+                    (
+                        super::RootInfo { id: 0, name: f["name"].as_str().expect("name").to_string(), bounds: None, kids: Vec::new(), visible: true },
+                        f["checks"]
+                            .as_array()
+                            .expect("checks array")
+                            .iter()
+                            .map(|c| super::Check {
+                                id: match c["id"].as_str() {
+                                    Some("size") => "size",
+                                    Some("aod-twin") => "aod-twin",
+                                    Some("overflow-fail") => "overflow-fail",
+                                    Some("overflow-warn") => "overflow-warn",
+                                    Some("hands") => "hands",
+                                    _ => "batons",
+                                },
+                                status: match c["status"].as_str() {
+                                    Some("fail") => "fail",
+                                    Some("warn") => "warn",
+                                    Some("skipped") => "skipped",
+                                    _ => "pass",
+                                },
+                                detail: c["detail"].as_str().expect("detail").to_string(),
+                            })
+                            .collect(),
+                        false,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            false,
+        );
+        assert!(lines.len() <= 901, "log lines capped under the sandbox limit: {}", lines.len());
+        assert!(lines.last().expect("disclosure line").contains("not logged"), "omitted detail is disclosed: {}", lines.last().expect("last line"));
     }
 }
