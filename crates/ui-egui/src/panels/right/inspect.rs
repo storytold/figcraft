@@ -343,7 +343,21 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
         pending_or_failed => {
             let error = pending_or_failed.and_then(Result::err);
             let message = error.as_ref().map_or(tr("Generating code…"), |message| message.as_str());
-            widgets::note(ui, &snippet_preview(message, 1024), t.text);
+            let message = snippet_preview(message, 1024);
+            // Keep one live region across pending and failure, including repaints of the cached error.
+            let region = egui::UiBuilder::new().scope_id(ui.make_persistent_id("inspect_codegen_status"));
+            let status = ui
+                .scope_builder(region, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(PAD as i8, 6))
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(message.as_ref()).font(regular(11.0)).color(t.text)).wrap().selectable(false))
+                        })
+                        .inner
+                })
+                .inner;
+            a11y::status(&status, &message, "");
+            ui.ctx().accesskit_node_builder(status.id, |n| n.set_live(egui::accesskit::Live::Polite));
             crate::dev_mode::plugins_section(app, ui);
             return;
         }

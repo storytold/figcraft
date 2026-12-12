@@ -330,19 +330,7 @@ pub fn plugin_code(app: &mut FigApp, ctx: &egui::Context, id: NodeId, plugin: &s
             return Err(tr("Code generators run in the desktop app").to_owned());
         }
         let job = figcraft_engine::codegen::plugin_code_job(&app.session, id, plugin).map_err(|e| e.to_string())?;
-        let (tx, rx) = mpsc::channel();
-        let repaint = ctx.clone();
-        let run = move || {
-            let result = figcraft_engine::guard::run("inspect.code", job).map(|(code, _)| Arc::new(code)).map_err(|e| Arc::new(e.to_string()));
-            let _ = tx.send(result);
-            repaint.request_repaint();
-        };
-        std::thread::Builder::new()
-            .name("figcraft-codegen".into())
-            .stack_size(figcraft_render::RENDER_STACK)
-            .spawn(run)
-            .map_err(|e| e.to_string())?;
-        Ok(rx)
+        spawn_codegen(ctx, job)
     };
     match start() {
         Ok(rx) => {
@@ -355,6 +343,53 @@ pub fn plugin_code(app: &mut FigApp, ctx: &egui::Context, id: NodeId, plugin: &s
             Some(result)
         }
     }
+}
+
+fn spawn_codegen(
+    ctx: &egui::Context,
+    job: impl FnOnce() -> figcraft_engine::Result<(String, String)> + Send + 'static,
+) -> Result<mpsc::Receiver<Snippet>, String> {
+    let (tx, rx) = mpsc::channel();
+    let repaint = ctx.clone();
+    let viewport = ctx.viewport_id();
+    let run = move || {
+        let result = figcraft_engine::guard::run("inspect.code", job).map(|(code, _)| Arc::new(code)).map_err(|e| Arc::new(e.to_string()));
+        let _ = tx.send(result);
+        repaint.request_repaint_of(viewport);
+    };
+    std::thread::Builder::new().name("figcraft-codegen".into()).stack_size(figcraft_render::RENDER_STACK).spawn(run).map_err(|e| e.to_string())?;
+    Ok(rx)
+}
+
+#[cfg(test)]
+#[test]
+fn codegen_wakes_the_inspect_viewport_after_its_pass() {
+    let ctx = crate::framework::headless_context();
+    let child = egui::ViewportId::from_hash_of("inspect window");
+    ctx.set_embed_viewports(false);
+    ctx.run_ui(Default::default(), |ui| {
+        ui.ctx().show_viewport_deferred(child, Default::default(), |_, _| {});
+    })
+    .drop_without_applying_deltas();
+    let mut input = egui::RawInput { viewport_id: child, ..Default::default() };
+    input.viewports.entry(child).or_default();
+    ctx.begin_pass(input);
+    let (release, gate) = mpsc::channel();
+    let done = spawn_codegen(&ctx, move || {
+        gate.recv().unwrap();
+        Ok(("code".into(), "txt".into()))
+    })
+    .unwrap();
+    ctx.end_pass().drop_without_applying_deltas();
+
+    assert_eq!(ctx.viewport_id(), egui::ViewportId::ROOT);
+    let (wake, woken) = mpsc::channel();
+    ctx.set_repaint_observer(move |info| {
+        let _ = wake.send(info.viewport_id);
+    });
+    release.send(()).unwrap();
+    assert_eq!(woken.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), child);
+    assert_eq!(done.try_recv().unwrap().unwrap().as_str(), "code");
 }
 
 /// Where the template being edited in Connect to code keeps its draft.

@@ -827,8 +827,9 @@ Import the Export names example, select a layer, and choose **Rust** in the Insp
 Code menu. The snippet declares a string constant containing the layer name. Select another
 layer to see the value change.
 
-The host calls the usual entry point with `command: "codegen"`, one id in `selection`, and that
-layer's `node.get` data in `params.layer`. Return the snippet as a JSON string (in the Rust SDK,
+The host calls the usual entry point with `command: "codegen"`, one id in `selection`, and a
+shallow layer object in `params.layer`. A layer with children includes `childCount`. The callback
+omits the `children` array and its child records. Return the snippet as a JSON string (in the Rust SDK,
 `Ok(json!(text))`). Each callback starts with fresh memory and an instruction budget. The
 generator can read its input and return text. Engine commands, settings, files and network
 requests are unavailable during generation. The panel shows a generation error if the call fails. Long snippets end with an ellipsis in the preview. Copy and `inspect.code` return the full snippet.

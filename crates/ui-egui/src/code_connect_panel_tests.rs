@@ -103,6 +103,19 @@ fn codegen_menu_selects_a_generator_and_shows_its_trap() {
     let (mut u, _) = choose_generator(r#"(module (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32) unreachable))"#);
     let nodes = wait_for_snippet(&mut u, "the plugin crashed");
     assert!(!nodes.iter().any(|n| n.label() == Some("Copy Rust")));
+    // A cached failure keeps the same live-region identity and label on subsequent frames.
+    let live_error = |u: &mut Ui| {
+        let update = u.frame_output(vec![]).platform_output.accesskit_update.unwrap();
+        let mut errors = update.nodes.iter().filter(|(_, n)| {
+            n.role() == egui::accesskit::Role::Status
+                && n.live() == Some(egui::accesskit::Live::Polite)
+                && n.label().is_some_and(|s| s.contains("the plugin crashed"))
+        });
+        let (id, n) = errors.next().expect("polite generator error");
+        assert!(errors.next().is_none());
+        (*id, n.label().unwrap().to_owned())
+    };
+    assert_eq!(live_error(&mut u), live_error(&mut u));
 }
 
 #[test]
