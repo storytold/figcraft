@@ -2,11 +2,11 @@
 
 use std::collections::HashMap;
 
-use figcraft_doc::{BoardItem, BoardShape, End, NodeId, NodeKind};
+use figcraft_doc::{BoardItem, BoardShape, Connector, End, NodeId, NodeKind, Side};
 use serde_json::{Value, json};
 
-use crate::board_mermaid::{Direction, Line, Place, layout, parallels, parse};
-use crate::board_tests::{board, connector, node};
+use crate::board_mermaid::{Direction, Layout, Line, Place, layout, parse};
+use crate::board_tests::{board, connector, drawn, id, node};
 use crate::{EngineError, Session};
 
 fn nodes(v: &Value) -> HashMap<String, NodeId> {
@@ -175,45 +175,100 @@ fn links_between_the_same_shapes_keep_their_labels_apart_past_a_shape_in_the_way
     let mut s = board();
     let r = s.execute("board.mermaid", &json!({"source": "graph TD\nA -->|yes| B\nA -->|no| B", "x": 0, "y": 0})).unwrap();
     let cs: Vec<NodeId> = r["connectors"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
-    // A shape between them, then B moved past it: the links don't detour onto one route.
-    s.execute("board.shape", &json!({"x": 35, "y": 298, "width": 320, "height": 96})).unwrap();
+    // A shape between them, then B moved past it: both links still go around it, on their own
+    // sides, and their labels keep off it and off each other.
+    let block = id(&s.execute("board.shape", &json!({"x": 35, "y": 298, "width": 320, "height": 96})).unwrap(), "id");
+    // Labels as wide as text draws them with fonts (tests may have none): wider than the room
+    // between a route and the shape it goes around.
+    for c in &cs {
+        let l = crate::board::label_of(s.doc().unwrap(), *c).unwrap();
+        s.doc_mut().unwrap().node_mut(l).unwrap().width = 90.0;
+    }
     s.execute("transform.move", &json!({"ids": [nodes(&r)["B"]], "dx": 0, "dy": 400})).unwrap();
+    let block = bounds(&s, block);
+    for c in &cs {
+        assert!(!crosses(&drawn(&s, *c), block), "the route goes around the shape: {:?}", drawn(&s, *c));
+        assert!(apart(label_bounds(&s, *c), block), "the label keeps off the shape: {:?}", label_bounds(&s, *c));
+    }
     assert!(apart(label_bounds(&s, cs[0]), label_bounds(&s, cs[1])), "{:?} {:?}", label_bounds(&s, cs[0]), label_bounds(&s, cs[1]));
 }
 
-#[test]
-fn links_leaving_a_diamond_side_by_side_start_on_its_outline() {
-    let mut s = board();
-    let r = s.execute("board.mermaid", &json!({"source": "graph TD\nA{Pick} -->|one| B\nA -->|two| B", "x": 0, "y": 0})).unwrap();
-    for c in r["connectors"].as_array().unwrap() {
-        let c = connector(&s, NodeId(c.as_u64().unwrap()));
-        let (End::Node { at: Some([x, y]), .. }, End::Node { at: Some([_, to_y]), .. }) = (c.from, c.to) else { panic!("spread ends") };
-        assert!(x != 0.5 && ((x - 0.5f64).abs() + (y - 0.5f64).abs() - 0.5).abs() < 1e-6, "on the diamond: {x}, {y}");
-        assert_eq!(to_y, 0.0, "on the rectangle's top");
-    }
-}
-
-/// The box a label of `size` takes centred on `at`.
-fn label_box(at: (f64, f64), (w, h): (f64, f64)) -> figcraft_geom::Rect {
-    figcraft_geom::Rect::new(at.0 - w / 2.0, at.1 - h / 2.0, at.0 + w / 2.0, at.1 + h / 2.0)
+/// Whether the line through `pts` passes through the inside of `r`.
+fn crosses(pts: &[figcraft_geom::Point], r: figcraft_geom::Rect) -> bool {
+    let inside = r.inset(-1.0);
+    pts.windows(2).any(|w| {
+        // Sampled along the run: routes here are made of short straight runs.
+        (0..=64).any(|i| inside.contains(w[0].lerp(w[1], i as f64 / 64.0)))
+    })
 }
 
 #[test]
-fn a_long_label_on_a_link_that_skips_a_rank_clears_every_shape() {
-    // Laid out with a label sized as fonts would draw it (tests may have no fonts).
+fn a_long_label_on_a_link_that_skips_a_rank_runs_clear_of_the_shapes_it_passes() {
+    // A and C share their ranks with X and Y, so the link's line isn't the ranks' middle.
     for dir in ["LR", "TD"] {
-        let chart = parse(&format!("graph {dir}\nA --> B & D\nB --> C\nA -->|long| C")).unwrap();
-        let label = (420.0, 24.0);
-        let labels: Vec<_> = chart.edges.iter().map(|e| e.label.as_ref().map(|_| label)).collect();
-        let (boxes, _) = layout(&chart, &labels, &parallels(&chart));
-        let rect = |(x, y, w, h): Place| figcraft_geom::Rect::new(x, y, x + w, y + h);
-        let (a, c) = (rect(boxes[0]), rect(boxes[3]));
-        // The link runs straight from A's facing side to C's, and its label sits in the middle.
-        let middle = if dir == "LR" { ((a.x1 + c.x0) / 2.0, a.center().y) } else { (a.center().x, (a.y1 + c.y0) / 2.0) };
-        let l = label_box(middle, label);
-        assert_eq!(if dir == "LR" { a.center().y } else { a.center().x }, if dir == "LR" { c.center().y } else { c.center().x }, "{dir}: in line");
-        assert!(boxes.iter().all(|b| apart(l, rect(*b))), "{dir}: {l:?} {boxes:?}");
+        let mut s = board();
+        let src = format!("graph {dir}\nA{{Ask}} --> B & D\nB --> C & Y\nX\nA -->|a long label<br>over<br>three lines| C");
+        let r = s.execute("board.mermaid", &json!({"source": src, "x": 0, "y": 0})).unwrap();
+        let n = nodes(&r);
+        let link = NodeId(r["connectors"].as_array().unwrap().last().unwrap().as_u64().unwrap());
+        // The native label as large as fonts draw its three lines (tests may have none), placed
+        // again on the link's own route by nudging C along the flow.
+        let l = crate::board::label_of(s.doc().unwrap(), link).unwrap();
+        let frame = s.doc_mut().unwrap().node_mut(l).unwrap();
+        (frame.width, frame.height) = (120.0, 60.0);
+        let (dx, dy) = if dir == "LR" { (10, 0) } else { (0, 10) };
+        s.execute("transform.move", &json!({"ids": [n["C"]], "dx": dx, "dy": dy})).unwrap();
+        let label = label_bounds(&s, link);
+        assert!(label.width() >= 120.0 && label.height() >= 60.0, "{dir}: {label:?}");
+        for (id, shape) in &n {
+            assert!(apart(label, bounds(&s, *shape)), "{dir}: the label clears {id}: {label:?} {:?}", bounds(&s, *shape));
+        }
+        for skipped in ["B", "D"] {
+            assert!(!crosses(&drawn(&s, link), bounds(&s, n[skipped])), "{dir}: the link passes {skipped}");
+        }
+        // It starts on the diamond's outline.
+        let End::Node { at: Some([x, y]), .. } = connector(&s, link).from else { panic!("a placed end") };
+        assert!(((x - 0.5f64).abs() + (y - 0.5f64).abs() - 0.5).abs() < 1e-6, "{dir}: on the diamond: {x}, {y}");
     }
+}
+
+#[test]
+fn a_skipping_links_channel_fits_a_label_drawn_with_fonts() {
+    // Laid out with a label sized as fonts would draw it: tall and wide (tests may have no fonts).
+    for dir in ["LR", "TD"] {
+        let chart = parse(&format!("graph {dir}\nA --> B & D\nB --> C & Y\nX\nA -->|long| C")).unwrap();
+        let label = (420.0, 60.0);
+        let labels: Vec<_> = chart.edges.iter().map(|e| e.label.as_ref().map(|_| label)).collect();
+        let Layout { boxes, through, .. } = layout(&chart, &labels);
+        let rect = |(x, y, w, h): Place| figcraft_geom::Rect::new(x, y, x + w, y + h);
+        let by = |id: &str| rect(boxes[chart.nodes.iter().position(|n| n.id == id).unwrap()]);
+        let c = through.last().copied().flatten().expect("a channel");
+        let (a, z) = (by("A"), by("C"));
+        // Straight from A's facing side to C's along line `c`, the label in the middle.
+        let middle = if dir == "LR" { ((a.x1 + z.x0) / 2.0, c) } else { (c, (a.y1 + z.y0) / 2.0) };
+        let l = figcraft_geom::Rect::new(middle.0 - label.0 / 2.0, middle.1 - label.1 / 2.0, middle.0 + label.0 / 2.0, middle.1 + label.1 / 2.0);
+        for id in ["A", "B", "C", "D", "X", "Y"] {
+            assert!(apart(l, by(id)), "{dir}: the label clears {id}: {l:?} {:?}", by(id));
+        }
+    }
+}
+
+#[test]
+fn links_joining_the_same_two_shapes_leave_by_their_own_sides() {
+    let f = parse("graph TD\nA --> B\nA --> B\nB --> A\nB --> A").unwrap_err();
+    assert!(f.contains("more than 3 links"), "{f}");
+    let mut s = board();
+    let r = s.execute("board.mermaid", &json!({"source": "graph TD\nA -->|one| B\nA -->|two| B\nA -->|three| B", "x": 0, "y": 0})).unwrap();
+    let sides: Vec<(Side, Side)> = r["connectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| match connector(&s, NodeId(c.as_u64().unwrap())) {
+            Connector { from: End::Node { side: a, .. }, to: End::Node { side: b, .. }, .. } => (a, b),
+            c => panic!("joined: {c:?}"),
+        })
+        .collect();
+    assert_eq!(sides, [(Side::Auto, Side::Auto), (Side::Left, Side::Left), (Side::Right, Side::Right)]);
 }
 
 #[test]

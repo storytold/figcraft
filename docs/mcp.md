@@ -1298,10 +1298,12 @@ one undo step and returns the ids it made:
   refused, not closed by the next statement's link; open text links close with three or more
   (`-- text ---`, `== text ===`), so `-- text --` is refused. The space between two ranks fits the
   labels of the links crossing it; a labelled link that skips ranks gets that room spread over the
-  spaces it crosses, and a clear channel through the middle of each rank it skips. Links joining
-  the same two shapes are straight connectors that leave and arrive side by side, on the shapes'
-  outlines, so their labels stay apart when the shapes move, even past a shape in the way (straight
-  connectors don't go around objects as elbows do). `<br>` breaks a line, `%%` comments and front
+  spaces it crosses; when its two ends share a line it runs straight along it, through a channel
+  kept clear in each rank it skips (other skipping links route around shapes as any elbow does).
+  Links joining the same two shapes leave and arrive by their own sides: with two, one on each
+  side; with three, the middle one between the facing sides. They route around objects like any
+  elbow connector, so their labels stay apart and off other shapes when the shapes move; more than
+  three links between two shapes are refused. `<br>` breaks a line, `%%` comments and front
   matter are skipped. Other diagram kinds, subgraphs, `classDef`/`class`/`style`/`:::`,
   `linkStyle`, `click`, outlines a board has no shape for (double circle `((( )))`, upside-down
   trapezoid `[\ /]`, flag `>…]`), shapes given as data (`@{…}`), crossed ends (`--x`) and a node

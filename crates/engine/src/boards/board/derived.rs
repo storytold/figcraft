@@ -359,13 +359,34 @@ fn carry_free_ends(doc: &Document, before: &Document, touched: &BTreeSet<NodeId>
     moved
 }
 
-/// Label `label` at the middle of connector `connector`; gone with it when it is gone.
+/// Label `label` at the middle of connector `connector`; gone with it when it is gone. On an elbow
+/// that goes around objects, a label that would cover one slides along the route to the nearest
+/// place clear of them.
 fn place_label(doc: &mut Document, label: NodeId, connector: NodeId) {
-    let Some(mid) = doc.node(connector).and_then(|_| route_mid(doc, connector)) else {
+    let pts = doc.node(connector).and_then(|_| route_page_points(doc, connector)).unwrap_or_default();
+    let total: f64 = pts.windows(2).map(|s| (s[1] - s[0]).hypot()).sum();
+    let Some(mid) = point_along(&pts, total / 2.0) else {
         let _ = doc.remove(label);
         return;
     };
     let Some(n) = doc.node(label) else { return };
+    let blocks = match &doc.node(connector).and_then(|c| c.board.as_ref()) {
+        Some(BoardItem::Connector(c)) if c.routing == Routing::Elbow && c.path.is_none() => obstacles(doc, c),
+        _ => Vec::new(),
+    };
+    let size = (n.width, n.height);
+    let clear = |p: Point| {
+        let r = Rect::from_center_size(p, size);
+        !blocks.iter().any(|b| b.intersect(r).area() > 0.0)
+    };
+    const TRIES: usize = 256;
+    let step = total / (2 * TRIES) as f64;
+    let mid = (0..=TRIES)
+        .flat_map(|i| [total / 2.0 - i as f64 * step, total / 2.0 + i as f64 * step])
+        .filter(|d| (0.0..=total).contains(d))
+        .filter_map(|d| point_along(&pts, d))
+        .find(|p| clear(*p))
+        .unwrap_or(mid);
     let pw = n.parent.map_or(Affine::IDENTITY, |p| doc.world_transform(p));
     let local = pw.inverse() * mid;
     let t = Affine::translate((local.x - n.width / 2.0, local.y - n.height / 2.0));
@@ -383,8 +404,8 @@ pub(super) fn ends_now(doc: &Document, id: NodeId) -> Option<(Point, Point)> {
     Some((w * network.vertices.first()?.point(), w * network.vertices.last()?.point()))
 }
 
-/// The middle of connector `id`'s route by length, on the page.
-fn route_mid(doc: &Document, id: NodeId) -> Option<Point> {
+/// Connector `id`'s route as drawn, flattened to points on the page.
+fn route_page_points(doc: &Document, id: NodeId) -> Option<Vec<Point>> {
     let NodeKind::Vector { network } = &doc.node(id)?.kind else { return None };
     let w = doc.world_transform(id);
     let mut pts: Vec<Point> = Vec::new();
@@ -393,8 +414,11 @@ fn route_mid(doc: &Document, id: NodeId) -> Option<Point> {
             pts.push(w * p);
         }
     });
-    let total: f64 = pts.windows(2).map(|s| (s[1] - s[0]).hypot()).sum();
-    let mut left = total / 2.0;
+    Some(pts)
+}
+
+/// The point `left` (from 0 to its length) along the line through `pts`.
+fn point_along(pts: &[Point], mut left: f64) -> Option<Point> {
     for s in pts.windows(2) {
         let (a, b) = (s[0], s[1]);
         let l = (b - a).hypot();
@@ -403,7 +427,7 @@ fn route_mid(doc: &Document, id: NodeId) -> Option<Point> {
         }
         left -= l;
     }
-    pts.first().copied()
+    pts.last().copied()
 }
 
 /// The path through a route's page points `pts` (see [`route`]): one curve for a curved
