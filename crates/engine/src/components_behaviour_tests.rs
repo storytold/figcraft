@@ -434,6 +434,125 @@ fn alt_dragging_a_variant_onto_a_component_it_uses_lands_on_the_page() {
 }
 
 #[test]
+fn alt_dragging_mixed_cycle_or_swap_onto_component_lands_on_page() {
+    use crate::tools::{PointerEvent, PointerKind};
+    let ev = |kind, x, y| PointerEvent { alt: true, ..PointerEvent::at(kind, x, y, 1.0) };
+
+    // Case 1: frame containing an instance of B alongside a variant, dropped onto B.
+    let mut s = Session::new();
+    let (_, _, hover) = button_set(&mut s);
+    let page = s.page().unwrap();
+    let bf = idv(&ex(&mut s, "frame.create", json!({"x": 500, "y": 0, "width": 200, "height": 120, "props": {"name": "B"}})));
+    let b = idv(&ex(&mut s, "component.create", json!({"ids": [bf]})));
+    let holder = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 300, "width": 80, "height": 40, "props": {"name": "Holder"}})));
+    ex(&mut s, "instance.create", json!({"component": b, "parent": holder, "x": 4, "y": 4}));
+
+    ex(&mut s, "select.set", json!({"ids": [hover, holder]}));
+    let hc = s.doc().unwrap().world_bounds(hover).unwrap().center();
+    let bc = s.doc().unwrap().world_bounds(b).unwrap().center();
+    s.pointer(&ev(PointerKind::Down, hc.x, hc.y)).unwrap();
+    s.pointer(&ev(PointerKind::Move, bc.x, bc.y)).unwrap();
+    s.pointer(&ev(PointerKind::Up, bc.x, bc.y)).unwrap();
+    let copies = s.selection();
+    assert_eq!(copies.len(), 2);
+    for c in &copies {
+        assert_eq!(node(&s, *c).parent, Some(page));
+        assert!(!s.doc().unwrap().is_ancestor(b, *c));
+    }
+    assert_eq!(component_of(&s, copies[0]), hover);
+    assert!(crate::components::component_cycle(s.doc().unwrap()).is_none());
+    healthy(&s);
+
+    // Case 2: instance with an instance-swap property pointing to B alongside a variant, dropped onto B.
+    let mut s = Session::new();
+    let (_, _, hover) = button_set(&mut s);
+    let page = s.page().unwrap();
+    let bf = idv(&ex(&mut s, "frame.create", json!({"x": 500, "y": 0, "width": 200, "height": 120, "props": {"name": "B"}})));
+    let b = idv(&ex(&mut s, "component.create", json!({"ids": [bf]})));
+    let icon_f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 500, "width": 20, "height": 20, "props": {"name": "Icon"}})));
+    let icon = idv(&ex(&mut s, "component.create", json!({"ids": [icon_f]})));
+    let card_f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 300, "width": 80, "height": 40, "props": {"name": "Card"}})));
+    let card = idv(&ex(&mut s, "component.create", json!({"ids": [card_f]})));
+    let in_card = idv(&ex(&mut s, "instance.create", json!({"component": icon, "parent": card, "x": 4, "y": 4})));
+    ex(&mut s, "component.addProperty", json!({"id": card, "name": "Icon", "type": "instanceSwap", "default": icon, "layer": in_card}));
+    let card_inst = idv(&ex(&mut s, "instance.create", json!({"component": card, "x": 150, "y": 300})));
+    ex(&mut s, "instance.setProperties", json!({"ids": [card_inst], "properties": {"Icon": b}}));
+
+    ex(&mut s, "select.set", json!({"ids": [hover, card_inst]}));
+    let hc = s.doc().unwrap().world_bounds(hover).unwrap().center();
+    let bc = s.doc().unwrap().world_bounds(b).unwrap().center();
+    s.pointer(&ev(PointerKind::Down, hc.x, hc.y)).unwrap();
+    s.pointer(&ev(PointerKind::Move, bc.x, bc.y)).unwrap();
+    s.pointer(&ev(PointerKind::Up, bc.x, bc.y)).unwrap();
+    let copies = s.selection();
+    assert_eq!(copies.len(), 2);
+    for c in &copies {
+        assert_eq!(node(&s, *c).parent, Some(page));
+        assert!(!s.doc().unwrap().is_ancestor(b, *c));
+    }
+    assert_eq!(component_of(&s, copies[0]), hover);
+    assert!(crate::components::component_cycle(s.doc().unwrap()).is_none());
+    healthy(&s);
+}
+
+#[test]
+fn alt_dragging_cycle_with_variant_over_sibling_extracts_instance_to_page() {
+    use crate::tools::{PointerEvent, PointerKind};
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let bf = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 500, "height": 400, "props": {"name": "B"}})));
+    let b = idv(&ex(&mut s, "component.create", json!({"ids": [bf]})));
+    let v1f =
+        idv(&ex(&mut s, "frame.create", json!({"x": 20, "y": 20, "width": 100, "height": 50, "parent": b, "props": {"name": "State=Default"}})));
+    let v2f = idv(&ex(&mut s, "frame.create", json!({"x": 20, "y": 100, "width": 100, "height": 50, "parent": b, "props": {"name": "State=Hover"}})));
+    let set = idv(&ex(&mut s, "component.createSet", json!({"ids": [v1f, v2f]})));
+    let [v1, v2] = kids(&s, set)[..] else { panic!("two variants") };
+    let b_inst = idv(&ex(&mut s, "instance.create", json!({"component": b, "x": 600, "y": 0})));
+
+    ex(&mut s, "select.set", json!({"ids": [b_inst, v1]}));
+    let ic = s.doc().unwrap().world_bounds(b_inst).unwrap().center();
+    let v2c = s.doc().unwrap().world_bounds(v2).unwrap().center();
+    let ev = |kind, x, y| PointerEvent { alt: true, ..PointerEvent::at(kind, x, y, 1.0) };
+    s.pointer(&ev(PointerKind::Down, ic.x, ic.y)).unwrap();
+    s.pointer(&ev(PointerKind::Move, v2c.x, v2c.y)).unwrap();
+    s.pointer(&ev(PointerKind::Up, v2c.x, v2c.y)).unwrap();
+
+    let [b_copy, v1_copy] = s.selection()[..] else { panic!("two copies selected") };
+    assert_eq!(node(&s, b_copy).parent, Some(page));
+    assert_eq!(node(&s, v1_copy).parent, Some(page));
+    assert_eq!(component_of(&s, v1_copy), v1, "extracted as a linked instance, not an independent main");
+    assert_eq!(kids(&s, set).len(), 2);
+    assert!(crate::components::component_cycle(s.doc().unwrap()).is_none());
+    healthy(&s);
+}
+
+#[test]
+fn alt_dragging_variant_with_pinned_absolute_child_extracts_instance() {
+    use crate::tools::{PointerEvent, PointerKind};
+    let mut s = Session::new();
+    let (set, _, hover) = button_set(&mut s);
+    let page = s.page().unwrap();
+    let al =
+        idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 300, "width": 200, "height": 120, "props": {"name": "AL", "layout": "horizontal"}})));
+    let abs_child = idv(&ex(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40, "parent": al})));
+    ex(&mut s, "node.set", json!({"id": abs_child, "props": {"absolute": true}}));
+
+    ex(&mut s, "select.set", json!({"ids": [hover, abs_child]}));
+    let hc = s.doc().unwrap().world_bounds(hover).unwrap().center();
+    let ev = |kind, x, y| PointerEvent { alt: true, ..PointerEvent::at(kind, x, y, 1.0) };
+    s.pointer(&ev(PointerKind::Down, hc.x, hc.y)).unwrap();
+    s.pointer(&ev(PointerKind::Move, hc.x, hc.y + 500.0)).unwrap();
+    s.pointer(&ev(PointerKind::Up, hc.x, hc.y + 500.0)).unwrap();
+
+    let [hover_copy, abs_copy] = s.selection()[..] else { panic!("two copies selected") };
+    assert_eq!(component_of(&s, hover_copy), hover);
+    assert_eq!(node(&s, hover_copy).parent, Some(page));
+    assert_eq!(node(&s, abs_copy).parent, Some(al));
+    assert_eq!(kids(&s, set).len(), 2);
+    healthy(&s);
+}
+
+#[test]
 fn pasting_a_variant_with_its_set_selected_adds_a_variant_below_the_others() {
     let mut s = Session::new();
     let (set, _, hover) = button_set(&mut s);
@@ -541,10 +660,11 @@ fn a_variant_pasted_with_its_own_set_as_an_explicit_parent_is_an_instance() {
 fn a_variant_pasted_at_a_point_with_its_set_selected_is_an_instance() {
     let mut s = Session::new();
     let (set, _, hover) = button_set(&mut s);
+    let page = s.page().unwrap();
     let pasted = copy_then(&mut s, hover, &[set], "edit.paste", json!({"x": 500, "y": 400}));
     assert_eq!(component_of(&s, pasted), hover);
-    assert_eq!(node(&s, pasted).parent, Some(set));
-    assert_eq!(kids(&s, set).len(), 3);
+    assert_eq!(node(&s, pasted).parent, Some(page));
+    assert_eq!(kids(&s, set).len(), 2);
     let b = s.doc().unwrap().world_bounds(pasted).unwrap();
     assert_eq!((b.x0, b.y0), (500.0, 400.0));
     healthy(&s);

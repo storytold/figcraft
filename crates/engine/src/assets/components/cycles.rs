@@ -96,6 +96,31 @@ pub fn would_contain_itself(doc: &Document, component: NodeId, parent: NodeId) -
     reachable_host(&graph(doc), component, &hosts)
 }
 
+/// Whether dropping `roots` into `parent` (or Alt-duplicating them there when `dup`) would close a
+/// component cycle: checks every copied component and every nested instance or swap property.
+pub fn drop_would_cycle(doc: &Document, roots: &[NodeId], parent: NodeId, dup: bool) -> bool {
+    let hosts = hosts(doc, parent);
+    if hosts.is_empty() {
+        return false;
+    }
+    let g = graph(doc);
+    for &root in roots {
+        if dup && is_component(doc, root) && reachable_host(&g, root, &hosts) {
+            return true;
+        }
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if shown(doc, id).into_iter().any(|c| reachable_host(&g, c, &hosts)) {
+                return true;
+            }
+            if let Some(n) = doc.node(id) {
+                stack.extend(n.children.iter().copied());
+            }
+        }
+    }
+    false
+}
+
 fn reachable_host(g: &Graph, component: NodeId, hosts: &BTreeSet<NodeId>) -> bool {
     let mut seen = BTreeSet::new();
     let mut todo = vec![component];

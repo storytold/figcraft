@@ -346,14 +346,18 @@ impl Session {
                         doc.node(*i)
                             .is_some_and(|n| n.child_layout.absolute && n.parent.and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()))
                     };
-                    let flow = !ids.iter().any(pinned_abs) && !home.is_some_and(|h| crate::drop::keeps_layers(doc, h));
-                    let mut target = if flow && !ev.space { crate::drop::drag_parent(doc, page, p, &ids) } else { home.unwrap_or(page) };
+                    let kept = home.is_some_and(|h| crate::drop::keeps_layers(doc, h));
+                    let flow = !ids.iter().any(pinned_abs) && !kept;
+                    let mut target = if !kept && !ev.space { crate::drop::drag_parent(doc, page, p, &ids) } else { home.unwrap_or(page) };
                     if let Some(set) = ids
                         .iter()
                         .filter_map(|i| doc.node(*i).and_then(|n| n.parent))
                         .find(|p| doc.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::ComponentSet { .. })) && doc.is_ancestor(*p, target))
                     {
                         target = set;
+                    }
+                    if !ev.space && target != page && crate::components::drop_would_cycle(doc, &ids, target, dup) {
+                        target = page;
                     }
                     let moving = if dup {
                         let copies = duplicate_for_drag(doc, page, &ids, target, ev.space)?;
@@ -362,16 +366,6 @@ impl Session {
                     } else {
                         ids.clone()
                     };
-                    if target != page
-                        && moving.iter().any(|m| {
-                            matches!(
-                                doc.node(*m).map(|n| &n.kind),
-                                Some(NodeKind::Instance { component, .. }) if crate::components::would_contain_itself(doc, *component, target)
-                            )
-                        })
-                    {
-                        target = page;
-                    }
                     let home = moving.first().and_then(|i| doc.node(*i)).and_then(|n| n.parent);
                     // With Space, layers from different parents each keep their own: none is placed
                     // in another's auto layout frame.
