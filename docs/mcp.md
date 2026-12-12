@@ -3250,7 +3250,18 @@ through the outlines of its layers.
   length; medium pressure, 0.5, draws the stroke weight, from a tenth of it to twice it); without
   pressure (a mouse) the stroke stays uniform. `pointer` takes `pressure` and, for drags,
   `pressureTo`. `tool.pencilBrush {preset?, …}` sets the brush new Pencil strokes get (`null`
-  clears it; no `preset` reads it). The desktop app reads pressure from pen input on Windows; in the
+  clears it; no `preset` reads it). A Cmd/Ctrl-click with the Pencil on a layer's stroke (`pointer`
+  with `cmd`) draws nothing and picks up its style instead: its weight (kept to the Pencil's 0.1 to
+  100 range), the colour of its top visible solid stroke paint (a stroke painted only with
+  gradients or images leaves the Pencil's colour as it is) and its brush (none for a plain stroke)
+  become the Pencil's (`tool.ink` and `tool.pencilBrush` read them back). It takes the stroke the
+  canvas shows on top where it is painted (only the sides a border has, a boolean group's around
+  its result, a frame's border over its layers, nothing a mask or a clipping frame's outline leaves
+  out): a click inside a filled shape away from its border, or on a stroke the canvas doesn't show
+  there (under an opaque fill, gradient or image, behind a mask, with no opacity), draws as usual.
+  Whether a stroke shows is the renderer's answer: the canvas around the pointer (only the focused
+  layer in the focus view) changes when the stroke's colours change or it is taken away. A mask
+  that isn't shown never gives its stroke. The desktop app reads pressure from pen input on Windows; in the
   browser from stylus touch events that report a force; macOS and Linux tablets report none.
 
 ### Selection colors
