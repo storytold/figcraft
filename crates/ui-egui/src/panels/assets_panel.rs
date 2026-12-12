@@ -2,7 +2,8 @@
 //! them, then the slashes in their names; a folder folds away), searched, clicked to place or
 //! dragged onto the canvas to drop an instance into the frame or auto layout slot under the pointer
 //! (with Alt held, onto an instance to swap it), and styles (click to apply to the selection), for
-//! this file and for every enabled library, with a "Library updates available" banner. The
+//! this file, for every enabled library and for the built-in ones (under a heading of their own),
+//! with a "Library updates available" banner. The
 //! libraries view publishes this file as a library (to the file, or to its server for the team,
 //! with how other files use it), enables library files and team libraries (by a share link), and
 //! swaps one library for another. The design-system map view ([`super::design_map`]) shows which
@@ -19,6 +20,7 @@ use std::sync::Arc;
 use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind};
 use figcraft_engine::library;
+use figcraft_engine::library_builtin::is_builtin_link;
 use figcraft_engine::library_server::{is_server_link, shown_path};
 use serde_json::{Value, json};
 
@@ -130,11 +132,12 @@ impl StyleRow {
     }
 }
 
-/// An enabled library as listed: its snapshot (when it could be read) and matching assets.
+/// An enabled or built-in library as listed: its snapshot (when it could be read) and matching assets.
 #[derive(Clone)]
 struct Section {
     id: String,
     name: String,
+    builtin: bool,
     doc: Option<Arc<Document>>,
     error: Option<String>,
     tiles: Vec<Folder>,
@@ -261,10 +264,10 @@ fn matches(name: &str, q: &str) -> bool {
     q.is_empty() || name.to_lowercase().contains(q)
 }
 
-/// A fingerprint of what the session read for the enabled libraries.
+/// A fingerprint of what the session read for the listed libraries.
 fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for l in &doc.libraries.enabled {
+    for l in library::listed_links(doc) {
         l.id.hash(&mut h);
         match app.session.libraries.cached(&l.path) {
             Some(Ok(lib)) => (Arc::as_ptr(lib) as usize).hash(&mut h),
@@ -285,8 +288,9 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64))
     let local_styles = library::local_styles(doc).filter(|s| matches(&s.name, q)).map(StyleRow::of).collect();
     let mut updates = 0;
     let mut libraries = Vec::new();
-    for l in &doc.libraries.enabled {
-        let mut sec = Section { id: l.id.clone(), name: l.name.clone(), doc: None, error: None, tiles: Vec::new(), styles: Vec::new() };
+    for l in library::listed_links(doc) {
+        let builtin = is_builtin_link(&l.path);
+        let mut sec = Section { id: l.id.clone(), name: l.name.clone(), builtin, doc: None, error: None, tiles: Vec::new(), styles: Vec::new() };
         match app.session.libraries.cached(&l.path) {
             Some(Ok(lib)) if lib.manifest.id == l.id => {
                 updates += library::pending(doc, lib).count();
@@ -734,9 +738,14 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             hint(ui, if q.is_empty() { tr("No styles yet.") } else { tr("No matching styles") });
         }
         style_rows(ui, w, &Source::Local, &listing.local_styles, &mut act);
+        let mut builtin_titled = false;
         for sec in &listing.libraries {
             crate::widgets::separator(ui);
             ui.add_space(4.0);
+            if sec.builtin && !builtin_titled {
+                builtin_titled = true;
+                title(ui, w, tr("Built-in libraries"));
+            }
             let open = !q.is_empty() || !collapsed.contains(&sec.id);
             if fold_title(ui, w, &sec.name, open, false) {
                 act = Some(Act::Toggle(sec.id.clone()));
