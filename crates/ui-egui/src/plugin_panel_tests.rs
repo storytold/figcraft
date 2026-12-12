@@ -89,6 +89,27 @@ fn layers(u: &Ui) -> usize {
 }
 
 #[test]
+fn repainting_a_detached_file_does_not_notify_another_windows_panel() {
+    let mut u = Ui::new(session_with_api(15));
+    u.ctx.set_embed_viewports(false);
+    let win = crate::windows::open(&mut u.app, &u.ctx, None, None, None).unwrap();
+    let vp = crate::windows::viewport(win);
+    for _ in 0..2 {
+        let mut input = egui::RawInput { viewport_id: vp, ..Default::default() };
+        input.viewports.insert(vp, egui::ViewportInfo::default());
+        let mut out = u.ctx.run_ui(input, |ui| crate::windows::draw(&mut u.app, win, ui));
+        out.textures_delta.clear();
+        u.frame(vec![]);
+    }
+    for ds in &u.app.session.docs {
+        assert!(ds.doc.node(ds.page).unwrap().children.is_empty());
+    }
+    u.app.run("shape.rectangle", json!({"x":0,"y":0,"width":10,"height":10})).unwrap();
+    u.frame(vec![]);
+    assert_eq!(layers(&u), 2, "the owner's real edit still runs the callback");
+}
+
+#[test]
 fn editor_changes_call_the_panel_once_after_the_pointer_is_released() {
     let mut u = Ui::new(session_with_api(15));
     u.frame(vec![]);

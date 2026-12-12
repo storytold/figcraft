@@ -127,6 +127,7 @@ impl Session {
         }
         ds.clean_selection();
         ds.revision += 1;
+        crate::plugins::remote_panel_events(&mut self.plugins.panels, ds, &old);
     }
 
     /// Your presence in the active document's session now: its page, selection, viewport and

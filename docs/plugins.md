@@ -586,12 +586,13 @@ same instance (its memory as the last call left it) with the event and every fie
 ```
 
 **Editor changes (API 15).** While a panel is open, the editor calls it back automatically when
-the selection, current page or document changes. Changes since the last delivery arrive together
+the selection, current page or document changes in its window. Changes since the last delivery arrive together
 in `event.changes`, an array containing any of `"selection"`, `"page"` and `"document"`. A drag
 settles before delivery, and temporary previews defer delivery until editing resumes. A panel that
 edits from a change handler receives the next user edit, but undo, redo and another handler finishing
-the same notification cycle do not replay its edit. Panels that only observe changes receive the
-resulting state. Read `selection` and `values` from the input as in a control callback.
+the same notification cycle do not replay its edit. Callbacks that observe undo, redo or edits
+received from collaborators can refresh the panel. Any edits they attempt to the editor state are
+rolled back. A server acknowledgement of identical content does not trigger a document event. Read `selection` and `values` from the input as in a control callback.
 For example, renaming the selected layer sends `{"changes":["document"]}` even though its selection
 ID stays the same. Older manifests receive only their existing callbacks.
 

@@ -321,15 +321,20 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         import_confirm_window(app, ctx);
     }
     if !ctx.input(|i| i.pointer.any_down()) {
-        for id in figcraft_engine::plugins::pending_panel_events(&app.session) {
+        let pending: Vec<_> = window_panels(app).filter(|p| p.has_pending_event(&app.session)).map(|p| p.manifest.id.clone()).collect();
+        for id in pending {
             app.run("plugin.event", json!({"id": id, "changes": true}));
             ctx.request_repaint();
         }
     }
     show_docked_tab(app);
-    if app.session.plugins.panels.iter().any(|p| !is_docked(p)) {
+    if window_panels(app).any(|p| !is_docked(p)) {
         panel_windows(app, ctx);
     }
+}
+
+fn window_panels(app: &FigApp) -> impl Iterator<Item = &OpenPanel> {
+    app.session.plugins.panels.iter().filter(|p| p.opening_file.is_none_or(|uid| app.windows.of(uid) == app.windows.current))
 }
 
 fn is_docked(p: &OpenPanel) -> bool {
@@ -338,12 +343,12 @@ fn is_docked(p: &OpenPanel) -> bool {
 
 /// Some plugin's panel is docked in the sidebar: the rail shows the Plugins tab.
 pub fn any_docked(app: &FigApp) -> bool {
-    app.session.plugins.panels.iter().any(is_docked)
+    window_panels(app).any(is_docked)
 }
 
 /// A panel newly docked in the sidebar shows its tab; the tab gives way to File once none is.
 fn show_docked_tab(app: &mut FigApp) {
-    let docked: Vec<String> = app.session.plugins.panels.iter().filter(|p| is_docked(p)).map(|p| p.manifest.id.clone()).collect();
+    let docked: Vec<String> = window_panels(app).filter(|p| is_docked(p)).map(|p| p.manifest.id.clone()).collect();
     if docked.iter().any(|id| !app.ui.docked_plugins.contains(id)) {
         app.ui.left_tab = crate::LeftTab::Plugins;
         app.ui.versions = Default::default();
@@ -362,7 +367,7 @@ fn panel_windows(app: &mut FigApp, ctx: &Context) {
     let right = ctx.content_rect().right() - 252.0;
     // (plugin, what was used, in order; None: closed)
     let mut actions: Vec<(String, Option<Used>)> = Vec::new();
-    for (i, open) in app.session.plugins.panels.iter().filter(|p| !is_docked(p)).enumerate() {
+    for (i, open) in window_panels(app).filter(|p| !is_docked(p)).enumerate() {
         let id = open.manifest.id.as_str();
         let mut keep = true;
         let mut used = Vec::new();
@@ -390,7 +395,7 @@ pub fn docked(app: &mut FigApp, ui: &mut Ui) {
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
             // The fields take what the captions leave, up to a window's width.
             let field_w = (ui.available_width() * 0.6).clamp(100.0, FIELD_W);
-            for open in app.session.plugins.panels.iter().filter(|p| is_docked(p)) {
+            for open in window_panels(app).filter(|p| is_docked(p)) {
                 let id = open.manifest.id.as_str();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(open.title()).font(semibold(12.0)).color(t.text));

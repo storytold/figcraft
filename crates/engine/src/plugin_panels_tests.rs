@@ -188,6 +188,51 @@ fn writing_panels_settle_and_history_keeps_observers_informed() {
 }
 
 #[test]
+fn a_first_history_notification_cannot_replace_the_redo_step() {
+    let mut s = Session::new();
+    rect(&mut s, 1.0);
+    watch(&mut s, "writer", true);
+    watch(&mut s, "observer", false);
+    for (command, count) in [("edit.undo", 0), ("edit.redo", 1)] {
+        ex(&mut s, command, json!({}));
+        assert!(event_err(&mut s, json!({"id": "writer", "changes": true})).contains("read-only"));
+        let seen = ex(&mut s, "plugin.event", json!({"id": "observer", "changes": true}));
+        assert!(seen["output"]["event"]["changes"].as_array().unwrap().contains(&json!("document")));
+        assert_eq!(layer_count(&s), count);
+        assert!(crate::plugins::pending_panel_events(&s).is_empty());
+    }
+}
+
+#[test]
+fn live_confirmations_and_peer_notifications_settle() {
+    let mut room = crate::collab_live_tests::Room::new(figcraft_doc::Document::new("Shared"), 2, 35);
+    for peer in 0..2 {
+        watch(room.s(peer), "writer", true);
+        watch(room.s(peer), "observer", false);
+    }
+    let notify = |s: &mut Session, id: &str| ex(s, "plugin.event", json!({"id": id, "changes": true}));
+    for author in 0..2 {
+        let other = 1 - author;
+        rect(room.s(author), 10.0);
+        notify(room.s(author), "writer");
+        notify(room.s(author), "observer");
+        room.settle();
+        assert!(crate::plugins::pending_panel_events(room.s(author)).is_empty(), "acknowledging the local edit is silent");
+        if author == 0 {
+            assert!(event_err(room.s(other), json!({"id": "writer", "changes": true})).contains("read-only"));
+        }
+        let seen = notify(room.s(other), "observer");
+        assert!(seen["output"]["event"]["changes"].as_array().unwrap().contains(&json!("document")));
+        room.settle();
+        room.check();
+        for peer in 0..2 {
+            assert!(crate::plugins::pending_panel_events(room.s(peer)).is_empty());
+            assert_eq!(layer_count(room.s(peer)), 2 * (author + 1));
+        }
+    }
+}
+
+#[test]
 fn explicit_notifications_leave_previews_open() {
     let mut s = Session::new();
     watch(&mut s, "observer", false);
