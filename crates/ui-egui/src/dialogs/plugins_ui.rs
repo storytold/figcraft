@@ -320,6 +320,12 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     if app.ui.plugins_manage.import.is_some() {
         import_confirm_window(app, ctx);
     }
+    if !ctx.input(|i| i.pointer.any_down()) {
+        for id in figcraft_engine::plugins::pending_panel_events(&app.session) {
+            app.run("plugin.event", json!({"id": id, "changes": true}));
+            ctx.request_repaint();
+        }
+    }
     show_docked_tab(app);
     if app.session.plugins.panels.iter().any(|p| !is_docked(p)) {
         panel_windows(app, ctx);

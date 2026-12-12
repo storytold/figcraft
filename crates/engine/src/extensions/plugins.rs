@@ -94,8 +94,45 @@ pub struct OpenPanel {
     pub panel: Panel,
     pub values: Map<String, Value>,
     instance: Instance,
+    observed: Option<PanelContext>,
     /// API 5: the widget whose callback opened the panel; its callbacks can redraw it.
     pub widget: Option<figcraft_doc::NodeId>,
+}
+
+/// State last seen by an API 15 panel. The weak reference identifies the copy-on-write
+/// document across edits and undo without keeping old documents alive.
+#[derive(Debug)]
+struct PanelContext {
+    file: u64,
+    page: figcraft_doc::NodeId,
+    selection: Vec<figcraft_doc::NodeId>,
+    doc: std::sync::Weak<figcraft_doc::Document>,
+}
+
+impl PanelContext {
+    fn new(ds: &crate::DocState) -> Self {
+        Self { file: ds.uid, page: ds.page, selection: ds.selection.clone(), doc: Arc::downgrade(&ds.doc) }
+    }
+
+    fn changes(&self, ds: &crate::DocState) -> impl Iterator<Item = &'static str> {
+        let switched = self.file != ds.uid;
+        [
+            (switched || self.selection != ds.selection, "selection"),
+            (switched || self.page != ds.page, "page"),
+            (switched || self.doc.as_ptr() != Arc::as_ptr(&ds.doc), "document"),
+        ]
+        .into_iter()
+        .filter_map(|(changed, kind)| changed.then_some(kind))
+    }
+}
+
+/// Panels with editor changes waiting. A gesture's intermediate states settle together.
+pub fn pending_panel_events(s: &Session) -> Vec<String> {
+    let Ok(ds) = s.ds() else { return Vec::new() };
+    if ds.interaction.is_some() || ds.preview.is_some() || ds.text_preview.is_some() {
+        return Vec::new();
+    }
+    s.plugins.panels.iter().filter(|p| p.changes(ds).next().is_some()).map(|p| p.manifest.id.clone()).collect()
 }
 
 /// Show `panel` as plugin `m`'s one open panel (replacing any it has), keeping `instance` loaded
@@ -111,10 +148,16 @@ pub(crate) fn open_panel(
     let (command, params, label) = opener;
     let values = panel.values(&Map::new());
     close_panel(s, &m.id);
-    s.plugins.panels.push(OpenPanel { manifest: m.clone(), command: command.into(), params, label, panel, values, instance, widget });
+    let observed = s.ds().ok().filter(|_| m.api >= 15).map(PanelContext::new);
+    s.plugins.panels.push(OpenPanel { manifest: m.clone(), command: command.into(), params, label, panel, values, instance, observed, widget });
 }
 
 impl OpenPanel {
+    fn changes(&self, ds: &crate::DocState) -> impl Iterator<Item = &'static str> {
+        // A widget's node id is local to its file.
+        self.observed.iter().filter(move |seen| self.widget.is_none() || seen.file == ds.uid).flat_map(move |seen| seen.changes(ds))
+    }
+
     /// The panel's title: its own, else the plugin's name.
     pub fn title(&self) -> &str {
         if self.panel.title.is_empty() { &self.manifest.name } else { &self.panel.title }
@@ -932,14 +975,25 @@ fn ui(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(open.map_or(Value::Null, OpenPanel::describe))
 }
 
-/// A button press or a changed value in a plugin's panel: the plugin is called back with the
-/// event and every value, as one undo step.
+/// Deliver a panel control interaction or pending editor changes, with every field's value.
 fn event(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "plugin.event";
     let id = string(p, "id").ok_or_else(|| bad(cmd, "`id` required (the plugin whose panel is open)"))?;
-    let control = string(p, "control").ok_or_else(|| bad(cmd, "`control` required (a control's name)"))?;
     let at = s.plugins.panels.iter().position(|o| o.manifest.id == id).ok_or_else(|| bad(cmd, format!("`{id}` has no panel open")))?;
     let open = s.plugins.panels.get(at).ok_or_else(|| bad(cmd, "no panel is open"))?;
+    if p.get("changes") == Some(&Value::Bool(true)) {
+        if open.manifest.api < 15 {
+            return Err(bad(cmd, "editor changes need plugin API 15"));
+        }
+        let ds = s.ds()?;
+        let changes: Vec<_> = open.changes(ds).collect();
+        if changes.is_empty() || ds.interaction.is_some() {
+            return Ok(Value::Null);
+        }
+        let open = s.plugins.panels.remove(at);
+        return panel_callback(s, at, open, json!({"changes": changes}));
+    }
+    let control = string(p, "control").ok_or_else(|| bad(cmd, "`control` required (a control's name)"))?;
     let c = open
         .panel
         .control(&control)
@@ -951,8 +1005,12 @@ fn event(s: &mut Session, p: &Value) -> Result<Value> {
     if field {
         open.values.insert(control.clone(), value.clone());
     }
+    panel_callback(s, at, open, json!({"control": control, "value": value}))
+}
+
+fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value) -> Result<Value> {
+    let id = open.manifest.id.clone();
     let command = open.command.clone();
-    let event = json!({"control": control, "value": value});
     let input = with_clock(
         open.manifest.api,
         json!({"api": open.manifest.api, "command": open.command, "params": open.params, "selection": s.selection(), "event": event, "values": open.values}),
@@ -966,6 +1024,10 @@ fn event(s: &mut Session, p: &Value) -> Result<Value> {
         Err((e, usable)) => {
             // A plugin that returned an error keeps its panel; one that crashed loses it.
             if usable {
+                // Consume a failed notification too, so an idle panel does not retry it each frame.
+                if event.get("changes").is_some() {
+                    open.observed = s.ds().ok().map(PanelContext::new);
+                }
                 keep(s, at, open);
             }
             return Err(e);
@@ -981,6 +1043,14 @@ fn event(s: &mut Session, p: &Value) -> Result<Value> {
         None => keep(s, at, open),
     }
     Ok(report(s, &id, &command, out))
+}
+
+/// Include the callback's own edits after the outer command has normalized them.
+pub(crate) fn settle_panel_event(s: &mut Session, id: &str) {
+    let Some(ds) = s.docs.get(s.active) else { return };
+    if let Some(panel) = s.plugins.panels.iter_mut().find(|p| p.manifest.id == id) {
+        panel.observed = Some(PanelContext::new(ds));
+    }
 }
 
 /// Put a panel taken out for a callback back in its place among the open ones.
@@ -1048,7 +1118,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.event",
             "Use plugin panel control",
-            "{id, control, value? (a field's new value)} presses a button (with API 10, a named image too) or sets a field in the plugin's open panel; the plugin is called back as one undo step → like plugin.run",
+            "{id, control?, value?, changes?} presses a control, sets a field or delivers pending editor changes (changes: true, API 15) as one undo step → like plugin.run",
             false,
             event
         ),

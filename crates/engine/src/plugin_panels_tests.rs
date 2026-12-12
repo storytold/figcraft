@@ -117,6 +117,40 @@ fn event_err(s: &mut Session, p: Value) -> String {
 }
 
 #[test]
+fn editor_changes_coalesce_per_panel_and_require_api_15() {
+    let mut s = Session::new();
+    for (id, api) in [("old", 14), ("current", 15)] {
+        let mut m = v2(id);
+        m["api"] = json!(api);
+        let mut w = Wat::default();
+        let show = w.show(&panel("Watching"));
+        install(&mut s, m, &w.build(&[show]));
+        ex(&mut s, "plugin.run", json!({"id": id}));
+    }
+    let drain = json!({"id": "current", "changes": true});
+    assert!(ex(&mut s, "plugin.event", drain.clone()).is_null());
+    let first = rect(&mut s, 0.0);
+    let second = rect(&mut s, 20.0);
+    s.set_selection(vec![second]);
+    assert_eq!(crate::plugins::pending_panel_events(&s), ["current"]);
+    let out = ex(&mut s, "plugin.event", drain.clone());
+    assert_eq!(out["output"]["event"]["changes"], json!(["selection", "document"]));
+    assert_eq!(out["output"]["selection"], json!([second]));
+    assert!(ex(&mut s, "plugin.event", drain.clone()).is_null());
+    s.set_selection(vec![first]);
+    assert_eq!(ex(&mut s, "plugin.event", drain.clone())["output"]["event"]["changes"], json!(["selection"]));
+    ex(&mut s, "page.add", json!({"name": "Next"}));
+    let out = ex(&mut s, "plugin.event", drain.clone());
+    assert_eq!(out["output"]["event"]["changes"], json!(["selection", "page", "document"]));
+    ex(&mut s, "page.select", json!({"index": 0}));
+    assert_eq!(ex(&mut s, "plugin.event", drain.clone())["output"]["event"]["changes"], json!(["page"]));
+    ex(&mut s, "page.rename", json!({"name": "Renamed"}));
+    assert_eq!(ex(&mut s, "plugin.event", drain)["output"]["event"]["changes"], json!(["document"]));
+    assert!(event_err(&mut s, json!({"id": "old", "changes": true})).contains("API 15"));
+    assert!(crate::plugins::pending_panel_events(&s).is_empty());
+}
+
+#[test]
 fn a_panel_round_trip_keeps_state_and_edits_are_one_undo_step_per_callback() {
     let mut s = Session::new();
     let mut w = Wat::default();

@@ -119,6 +119,13 @@ impl Session {
         let result = self.execute_one(id, params);
         self.exec_depth -= 1;
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
+        if id == "plugin.event"
+            && params["changes"] == true
+            && result.as_ref().is_ok_and(|v| !v.is_null())
+            && let Some(plugin) = params["id"].as_str()
+        {
+            crate::plugins::settle_panel_event(self, plugin);
+        }
         result
     }
 

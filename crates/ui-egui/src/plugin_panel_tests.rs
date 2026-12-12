@@ -71,8 +71,12 @@ fn png(w: u32, h: u32) -> String {
 
 /// A session with that plugin's panel open.
 fn session() -> Session {
+    session_with_api(2)
+}
+
+fn session_with_api(api: u32) -> Session {
     let wasm = panel_module();
-    let manifest = json!({"id": "org.test.panel", "name": "Panel test", "main": "p.wasm", "api": 2, "permissions": {"access": "write"}});
+    let manifest = json!({"id": "org.test.panel", "name": "Panel test", "main": "p.wasm", "api": api, "permissions": {"access": "write"}});
     let mut s = Session::new();
     s.execute("plugin.import", &json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(wasm)})).unwrap();
     s.execute("plugin.run", &json!({"id": "org.test.panel"})).unwrap();
@@ -82,6 +86,25 @@ fn session() -> Session {
 fn layers(u: &Ui) -> usize {
     let ds = u.app.session.ds().unwrap();
     ds.doc.node(ds.page).unwrap().children.len()
+}
+
+#[test]
+fn editor_changes_call_the_panel_once_after_the_pointer_is_released() {
+    let mut u = Ui::new(session_with_api(15));
+    u.frame(vec![]);
+    let at = Pos2::new(4.0, 4.0);
+    u.button(at, true);
+    for x in [0, 20, 40] {
+        u.app.run("shape.rectangle", json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap();
+        u.frame(vec![]);
+    }
+    let before = layers(&u);
+    assert_eq!(before, 3, "no callbacks during the drag");
+    u.button(at, false);
+    u.frame(vec![]);
+    assert_eq!(layers(&u), before + 1, "one callback after release, including its own edit");
+    u.frame(vec![]);
+    assert_eq!(layers(&u), before + 1, "the callback's edit does not wake it again");
 }
 
 #[test]
