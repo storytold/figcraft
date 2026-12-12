@@ -2,9 +2,10 @@
   "id": "org.figcraft.examples.export-names",
   "name": "Export names",
   "version": "1.0.0",
-  "description": "Saves the names of the selected layers as a text file, one per line.",
+  "description": "Exports layer names as a text file and generates a Rust string constant for the inspected layer.",
   "main": "export_names.wasm",
-  "api": 4,
+  "api": 15,
+  "codegen": { "language": "Rust", "extension": "rs" },
   "permissions": {
     "access": "read",
     "commands": ["node.get"],

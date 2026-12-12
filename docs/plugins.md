@@ -467,15 +467,16 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `main` | Required. The module, a `.wasm` path relative to the manifest, inside its folder. |
 | `icon` | Optional: an `.svg` or `.png` file in the plugin's `assets` folder (`"icon.svg"`; `"assets/icon.svg"` reads the same), 256 KB at most, drawn in the plugin's 18 pt tile in the Actions palette (Plugins & widgets, Recents) and Manage plugins, fitted and with rounded corners. Without one, or when it can't be read or drawn, the tile shows the name's first letter. A plugin published to a directory must ship the icon it names, within 256 KB. The browser build keeps no plugin folder, so there a plugin's tile always shows the letter (on its `color`). |
 | `color` | Optional: the tile's background, `#RRGGBB`. It shows behind the letter (in black or white, whichever reads better) and behind a transparent icon. |
-| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships), `9` (reading the web), `10` (clickable panel images), `11` (team libraries), `12` (sending data to the web), `13` (widget timers) or `14` (widget field settings). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries`, `network` or `teamLibraries` fails clearly on an older FigCraft. |
+| `api` | The plugin API version the plugin was written for: `1` (the default), `2` (panels and settings), `3` (widgets), `4` (saving files, widget fields and property menus), `5` (panels from widgets), `6` (widget lines and SVG), `7` (the time), `8` (libraries it ships), `9` (reading the web), `10` (clickable panel images), `11` (team libraries), `12` (sending data to the web), `13` (widget timers), `14` (widget field settings) or `15` (code generators). A manifest asking for a newer one than FigCraft runs is refused, so a plugin that needs panels, widgets, `saveFile`, `libraries`, `network` or `teamLibraries` fails clearly on an older FigCraft. |
 | `permissions.saveFile` | API 4: `true` lets the plugin offer a file to save (an exporter's output). FigCraft asks the user where it goes with its own Save dialog (a download in the browser); the plugin never gets a path. Manage plugins lists it ("can save files"). A plugin directory's entries don't carry it (their wire format stays as it is), so installing any API 4 plugin from one says it may offer files to save. |
+| `codegen` | API 15. Declares the language label and file extension for a [code generator](#code-generators-api-15). |
 | `widget` | API 3: `true` when the plugin draws a widget (it's listed in Plugins ▸ Widgets). |
 | `permissions.access` | `read` (the default): commands that leave the document as it is; such plugins also run from Developer Mode's Inspect tab. `write`: edits too. |
 | `permissions.commands` | Optional allowlist: exact command ids or prefixes ending in `*` (`node.*`). Empty: any command the access allows. |
 | `permissions.libraries` | API 8, with `write` access: up to 32 `.figcraft` file names in the plugin's `assets` folder (plain names, no folders) that it may enable with `library.add` (see [Libraries a plugin ships](#using-plugins)). |
 | `permissions.network` | API 9: `{allowedDomains, methods?}`, the exact hosts (1–16) the plugin may read from over HTTPS and the methods it uses (`GET`, `HEAD`; `GET` by default; from API 12 with `write` access also `POST`, `PUT`, `PATCH`, `DELETE`, see [Sending data to the web](#using-plugins)). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Reading the web](#using-plugins)). |
 | `permissions.teamLibraries` | API 11: up to 16 team libraries the plugin may enable with `library.add` (with `write` access) and check for updates with `library.check`, each a share link of the library's file on a `figcraft-server` or the server's address alone (`host:port`, `ws://…`, `wss://…`: any library there). Importing it, or installing it from a [directory](#plugin-directories), needs the user's approval (see [Team libraries](#using-plugins)). |
-| `commands` | The menu commands, each `{id, label, params?}`. Without any, the plugin has one, `run`, unless it's a widget (a widget needs no command). |
+| `commands` | The menu commands, each `{id, label, params?}`. Without any, the plugin has one, `run`, unless it declares a widget or a code generator. |
 | `params[]` | `{name, label?, type, default?, options?, min?, max?}`; `type` is `text`, `number` (clamped to `min`/`max`), `boolean`, `select` (one of `options`, a menu), `list` (one of `options`, shown as a list), `slider` (a number between `min` and `max`, both required, shown as a slider with its value beside it) or `color` (hex, `#RRGGBB` or `#RRGGBBAA`). A default that doesn't fit is dropped. |
 
 ## Reading images
@@ -560,11 +561,11 @@ allocation or copy. This also applies when the configured per-call overhead is z
 read is charged for the bytes actually returned, not the requested buffer size. `calls` counts
 every ABI import, including calls which only query the reply length.
 
-## ABI (version 14)
+## ABI (version 15)
 
 Version 2 adds panels and settings to version 1, version 3 adds widgets, version 4 adds
 `save_file` and widget fields and property menus (new keys in the widget description and new
-widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`, version 10 makes a panel's named images call the plugin back (no new imports or keys), version 11 lets `library.add` take a team library's link (no new imports), version 12 lets `http_request` send headers and a body (no new imports), version 13 adds `widget_timer` and the timer event, version 14 adds a field's `placeholder`, `maxLength` and `singleLine` to the widget description (no new imports); a module written for an older version runs unchanged and gets the input it always
+widget events), version 5 lets a widget open its plugin's panel (no new imports), and version 6 adds lines and SVG to the widget description, version 9 adds `http_request`, version 10 makes a panel's named images call the plugin back (no new imports or keys), version 11 lets `library.add` take a team library's link (no new imports), version 12 lets `http_request` send headers and a body (no new imports), version 13 adds `widget_timer` and the timer event, version 14 adds a field's `placeholder`, `maxLength` and `singleLine` to the widget description, and version 15 adds a code generation callback using the same entry point. A module written for an older version runs unchanged and gets the input it always
 got. A widget description with a field or a menu from a plugin whose manifest says `3` is refused, as
 is one with a line or an SVG from a manifest that says less than `6`, and one with a field setting from a manifest that says less than `14`,
 and a FigCraft that runs an older API refuses a manifest that asks for `4` when it's imported. Strings are UTF-8 `(ptr, len)` pairs in the plugin's linear memory; all values
@@ -806,7 +807,7 @@ again from each call back.
   menu resets the count, counts in tens or colours it; its **Set count…** opens a panel whose Set
   button redraws the widget with the count entered, and **Count by itself** adds a step every
   second with a timer while it's on. It only reads the document.
-- **Export names** (`export-names`, API 4): saves the names of the selected layers (optionally the
+- **Export names** (`export-names`, API 15) offers **Rust** in Developer Mode and saves the names of the selected layers (optionally the
   layers inside them too) as `layer-names.txt`. It reads the document and offers the file with
   `save_file`; FigCraft asks where it goes.
 
@@ -818,7 +819,26 @@ builds them, and leaves each example's manifest and module side by side in
 same Cargo target directory; wasm modules are built under its `wasm32-unknown-unknown/release/`
 directory. The plugin workspace keeps its own lockfile and release profile.
 
-A plugin of your own:
+### Code generators (API 15)
+
+Add `"codegen": {"language": "Rust", "extension": "rs"}` to the manifest. The language
+is the menu label. Give the extension without a dot. A generator can also declare menu commands.
+Import the Export names example, select a layer, and choose **Rust** in the Inspect tab's
+Code menu. The snippet declares a string constant containing the layer name. Select another
+layer to see the value change.
+
+The host calls the usual entry point with `command: "codegen"`, one id in `selection`, and a
+shallow layer object in `params.layer`. A layer with children includes `childCount`. The callback
+omits the `children` array and its child records. Return the snippet as a JSON string (in the Rust SDK,
+`Ok(json!(text))`). Each callback starts with fresh memory and an instruction budget. The
+generator can read its input and return text. Engine commands, settings, files and network
+requests are unavailable during generation. The panel shows a generation error if the call fails. Long snippets end with an ellipsis in the preview. Copy and `inspect.code` return the full snippet.
+
+For automation, `inspect.code {"listLanguages": true}` returns language ids and labels, including
+each generator's extension. Pass its id as `language`, for example
+`{"language": "plugin:org.figcraft.examples.export-names"}`. A unique language label also works unless it names a built-in language or begins with `plugin:`. For either case, use the generator’s listed ID. Supply `id` to inspect a specific layer.
+
+### Writing your own plugin
 
 ```toml
 # Cargo.toml
