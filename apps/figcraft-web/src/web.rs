@@ -362,11 +362,15 @@ impl eframe::App for WebShell {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.fig.control_queue.extend(crate::api::take_requests());
-        if let Some(bridge) = &self.prototype {
+        if ui.ctx().current_pass_index() == 0
+            && let Some(bridge) = &self.prototype
+        {
             bridge.navigate(self.fig.ui.present.as_mut(), ui.ctx());
         }
         self.fig.ui(ui);
-        if let Some(bridge) = &mut self.prototype {
+        if !ui.ctx().will_discard()
+            && let Some(bridge) = &mut self.prototype
+        {
             bridge.shown(self.fig.ui.present.as_ref());
         }
         // The fonts on this computer that text asked for this frame are read; once one is in,

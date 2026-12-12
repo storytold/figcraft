@@ -22,6 +22,15 @@ fn from_parent(is_parent: bool, sender: &str, parent_origin: &str) -> bool {
     is_parent && sender == parent_origin
 }
 
+fn frame_change(last: &mut Option<u64>, player: Option<&figcraft_ui_egui::present::Presenter>) -> Option<u64> {
+    let shown = player.and_then(|p| p.shown_frame()).map(|id| id.0);
+    if *last == shown {
+        return None;
+    }
+    *last = shown;
+    shown
+}
+
 #[cfg(target_arch = "wasm32")]
 pub use browser::Bridge;
 
@@ -96,12 +105,7 @@ mod browser {
         }
 
         pub fn shown(&mut self, player: Option<&Presenter>) {
-            let frame = player.map(|p| p.current.0);
-            if frame == self.last_frame {
-                return;
-            }
-            self.last_frame = frame;
-            if let Some(id) = frame {
+            if let Some(id) = super::frame_change(&mut self.last_frame, player) {
                 let message = js_sys::Object::new();
                 if js_sys::Reflect::set(&message, &"type".into(), &"figcraft:prototype-frame-change".into()).is_ok()
                     && js_sys::Reflect::set(&message, &"frameId".into(), &id.to_string().into()).is_ok()
@@ -122,6 +126,42 @@ mod browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_buttons_announce_the_destination_on_its_draw() {
+        use egui::{Event, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+        use figcraft_ui_egui::{FigApp, NoServices};
+        use serde_json::json;
+
+        let ctx = figcraft_ui_egui::framework::headless_context();
+        ctx.enable_accesskit();
+        let mut app = FigApp::new(figcraft_engine::Session::new(), Box::new(NoServices));
+        let [a, b] = [0, 300].map(|x| app.run("frame.create", json!({"x": x, "y": 0, "width": 200, "height": 200})).unwrap()["id"].as_u64().unwrap());
+        app.run("proto.present", json!({"start": a})).unwrap();
+        let mut last = None;
+        assert_eq!(frame_change(&mut last, app.ui.present.as_ref()), None, "nothing drawn yet");
+        let mut draw = |events| {
+            let input = RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))), ..Default::default() };
+            app.before_input(&ctx);
+            let mut output = ctx.run_ui(input, |ui| app.ui(ui));
+            output.textures_delta.clear();
+            let player = app.ui.present.as_ref().unwrap();
+            (frame_change(&mut last, Some(player)), player.current.0, output)
+        };
+        assert_eq!(draw(vec![]).0, Some(a));
+        for (label, from, to) in [("Next frame", a, b), ("Previous frame", b, a)] {
+            let tree = draw(vec![]).2.platform_output.accesskit_update.unwrap();
+            let bounds = tree.nodes.iter().find(|(_, n)| n.label() == Some(label)).unwrap().1.bounds().unwrap();
+            let pos = pos2((bounds.x0 + bounds.x1) as f32 / 2.0, (bounds.y0 + bounds.y1) as f32 / 2.0);
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            draw(vec![Event::PointerMoved(pos), button(true)]);
+            let (event, destination, _) = draw(vec![button(false)]);
+            assert_eq!(destination, to, "{label} selected its destination");
+            assert_eq!(event, None, "the click pass still drew frame {from}");
+            assert_eq!(draw(vec![]).0, Some(to), "the destination is now on screen");
+            assert_eq!(draw(vec![]).0, None, "an unchanged draw is silent");
+        }
+    }
 
     #[test]
     fn only_the_parent_at_its_original_origin_can_navigate() {
