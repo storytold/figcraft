@@ -65,9 +65,13 @@ pub(crate) fn hosting_error(server: &Endpoint, e: String) -> String {
     }
 }
 
-/// The request that keeps `doc` on a server as a new file named `name`.
+/// The request that keeps `doc` on a server as a new file named `name`. The upload goes out
+/// before any session exists to negotiate on (the admin handshake carries no capability), so
+/// token properties are always stripped: a server from before tokens couldn't decode the
+/// property at all, and a current one derives tokens for the tokenless creations on apply.
 pub(crate) fn upload(name: &str, doc: &Document) -> Result<Admin, String> {
     let snapshot = Replica::new(doc.clone()).snapshot().map_err(|e| e.to_string())?;
+    let snapshot = figcraft_collab::change::strip_guid_changes(snapshot);
     Ok(Admin::Publish { name: name.to_string(), snapshot })
 }
 
@@ -197,5 +201,27 @@ mod key_tests {
         // Browsing or publishing as anyone sends no key, so plain is fine.
         assert!(key_over_tls(&at("ws://share.example:9000/"), None).is_ok());
         assert!(key_over_tls(&at("ws://share.example:9000/"), Some(" ")).is_ok());
+    }
+
+    /// Publishing goes out before any session (and its negotiation) exists, so the upload
+    /// snapshot never carries token properties — a server from before tokens couldn't decode
+    /// the property, and a current one derives tokens for the tokenless creations.
+    #[test]
+    fn an_upload_carries_no_token_properties() {
+        use figcraft_collab::change::Prop;
+        use figcraft_doc::NodeKind;
+        let mut doc = Document::new("Up");
+        let page = doc.first_page().unwrap();
+        doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc).unwrap() else { panic!("publish") };
+        assert!(
+            snapshot.iter().all(|c| match c {
+                figcraft_collab::Change::Create { props, .. } => props.iter().all(|(p, _)| *p != Prop::Guid),
+                figcraft_collab::Change::Set { prop, .. } => *prop != Prop::Guid,
+                _ => true,
+            }),
+            "no token property in the upload: {snapshot:?}"
+        );
+        assert!(snapshot.iter().any(|c| matches!(c, figcraft_collab::Change::Create { .. })), "the layers still upload: {snapshot:?}");
     }
 }

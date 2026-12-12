@@ -836,9 +836,10 @@ impl Server {
             .copied()
             .map(|id| {
                 let mut sent = acc.clone();
-                if id != acc.author {
-                    sent.changes = self.reads(id).keep(sent.changes);
-                }
+                // Every recipient gets only what it can decode — the author included: a batch
+                // the server itself amended (a tombstone token rejoined into a restoration) can
+                // carry more than the author's build reads, and its ack is a copy like any other.
+                sent.changes = self.reads(id).keep(sent.changes);
                 Outgoing::To(id, ServerMsg::Changes(sent))
             })
             .collect()
@@ -894,19 +895,26 @@ impl Server {
             }
         }
         // Remember the tokens of what this batch deletes, read before it applies (see
-        // `deleted_guids`): a restoration that arrives tokenless rejoins this identity. A root
-        // already covered by an earlier delete's subtree walk is skipped, so a batch deleting a
-        // deep chain node by node stays linear.
+        // `deleted_guids`): a restoration that arrives tokenless rejoins this identity. One
+        // visited-set walk over every delete root: each deleted node is visited once whatever
+        // order the batch lists the deletes in (root-first walks stay linear, and leaf-first
+        // ones don't re-walk every ancestor's subtree).
         let mut tombstones: BTreeMap<NodeId, NodeGuid> = BTreeMap::new();
-        for c in changes {
-            if let Change::Delete { id } = c
-                && !tombstones.contains_key(id)
-            {
-                for d in self.state.document().subtree(*id) {
-                    if let Some(n) = self.state.document().node(d) {
-                        tombstones.insert(d, n.guid);
-                    }
+        {
+            let doc = self.state.document();
+            let mut stack: Vec<NodeId> = changes
+                .iter()
+                .filter_map(|c| match c {
+                    Change::Delete { id } => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            while let Some(id) = stack.pop() {
+                let Some(n) = doc.node(id) else { continue };
+                if tombstones.insert(id, n.guid).is_some() {
+                    continue;
                 }
+                stack.extend(n.children.iter().copied());
             }
         }
         let mut next = self.state.clone();

@@ -6,9 +6,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use figcraft_doc::{Document, ImageData, NodeId};
 
-use crate::change::{Change, Prop, Reads};
+use crate::change::{Change, Prop, strip_guid_changes};
 use crate::history::{BACK, BatchKind, FWD, Notice, Step, Touches};
-use crate::message::{Accepted, Access, CatchUp, ClientMsg, Hello, ImageRef, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg, Signal};
+use crate::message::{
+    Accepted, Access, BranchReq, BranchVersionReq, CatchUp, ClientMsg, Hello, ImageRef, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg,
+    Signal,
+};
 use crate::replica::{Mode, Replica};
 use crate::{Diff, Error, NoRecompute, Recompute, diff};
 
@@ -446,6 +449,49 @@ impl Client {
         self.pending.push_back(Pending { batch_id, base_seq: self.seq, changes, kind, step, rebased: false, sent: false });
     }
 
+    /// The server said it reads layer tokens ([`Signal::NODE_GUID`]): batches may carry token
+    /// properties again. Transport paths that never hand signals to [`receive`](Self::receive)
+    /// (the engine's live events) report it here.
+    pub fn note_server_reads_guid(&mut self) {
+        self.server_reads_guid = true;
+    }
+
+    /// `msg` as this client may send it to its server: until the server said it reads layer
+    /// tokens, token properties are stripped from every change-carrying message — document
+    /// batches ([`flush`](Self::flush) included), branch create/edit/update diffs and
+    /// branch-version saves alike — as the server strips them for peers that don't announce
+    /// `node-guid`. Everything else goes whole.
+    pub fn outgoing(&self, msg: ClientMsg) -> ClientMsg {
+        if self.server_reads_guid {
+            return msg;
+        }
+        match msg {
+            ClientMsg::Changes { base_seq, batch_id, changes } => ClientMsg::Changes { base_seq, batch_id, changes: strip_guid_changes(changes) },
+            ClientMsg::Branch(mut req) => {
+                match &mut *req {
+                    BranchReq::Create { base_diff, head_diff, .. } => {
+                        *base_diff = strip_guid_changes(std::mem::take(base_diff));
+                        *head_diff = strip_guid_changes(std::mem::take(head_diff));
+                    }
+                    BranchReq::Edit { changes, .. } => *changes = strip_guid_changes(std::mem::take(changes)),
+                    BranchReq::UpdateFromMain { base_changes, head_changes, .. } => {
+                        *base_changes = strip_guid_changes(std::mem::take(base_changes));
+                        *head_changes = strip_guid_changes(std::mem::take(head_changes));
+                    }
+                    BranchReq::SetState { .. } => {}
+                }
+                ClientMsg::Branch(req)
+            }
+            ClientMsg::BranchVersion(mut req) => {
+                if let BranchVersionReq::Save { version, .. } = &mut *req {
+                    version.diff = strip_guid_changes(std::mem::take(&mut version.diff));
+                }
+                ClientMsg::BranchVersion(req)
+            }
+            other => other,
+        }
+    }
+
     /// The waiting batches that can go now, in order (see [`Pending::sent`]).
     fn flush(&mut self, recompute: &dyn Recompute) -> Vec<ClientMsg> {
         let mut out = Vec::new();
@@ -467,21 +513,17 @@ impl Client {
                     continue;
                 }
             }
-            let Some(p) = self.pending.get_mut(i) else { break };
-            if p.changes.is_empty() {
-                // A follow-up with nothing to bring up to date.
-                self.pending.remove(i);
-                continue;
-            }
-            p.sent = true;
-            // Until the server said it reads layer tokens, they don't ride along (an older
-            // server couldn't decode the property at all); everything else goes whole.
-            let changes = if self.server_reads_guid {
-                p.changes.clone()
-            } else {
-                Reads { design_review: true, plugin_data: true, node_guid: false }.keep(p.changes.clone())
+            let (base_seq, batch_id, changes) = {
+                let Some(p) = self.pending.get_mut(i) else { break };
+                if p.changes.is_empty() {
+                    // A follow-up with nothing to bring up to date.
+                    self.pending.remove(i);
+                    continue;
+                }
+                p.sent = true;
+                (p.base_seq, p.batch_id, p.changes.clone())
             };
-            out.push(ClientMsg::Changes { base_seq: p.base_seq, batch_id: p.batch_id, changes });
+            out.push(self.outgoing(ClientMsg::Changes { base_seq, batch_id, changes }));
             i += 1;
         }
         out

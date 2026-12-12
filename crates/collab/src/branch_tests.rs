@@ -55,8 +55,10 @@ fn a_zero_token_branch_survives_state_and_restore() {
     }
     let mut s = Server::new(d.clone(), "tok", Limits::default());
     let editor = join_editor(&mut s, "Ada");
-    // The branch head adds a tokenless layer to the legacy document.
+    // The branch head adds a tokenless layer to the legacy document, in the editor's id space
+    // (as a real branch edit from that client would allocate it).
     let mut head_doc = d.clone();
+    head_doc.set_client_id(editor);
     let added = head_doc.create(frame, NodeKind::Rectangle, "BranchRect", 0.0, 0.0, 10.0, 10.0).unwrap();
     head_doc.node_mut(added).unwrap().guid = NodeGuid::ZERO;
     let head_diff = crate::diff::diff_restoring(&Replica::new(d.clone()), &head_doc).unwrap().changes;
@@ -66,7 +68,17 @@ fn a_zero_token_branch_survives_state_and_restore() {
         "explicit zero in the branch diff: {head_diff:?}"
     );
     let out = s.receive(editor, create_req("b1", "B", s.seq(), Vec::new(), head_diff));
-    assert!(out.iter().all(|o| !matches!(o, Outgoing::To(_, ServerMsg::Refused { .. }))), "branch created: {out:?}");
+    // A branch rejection arrives as BranchEvent::Rejected, which a Refused-only check would
+    // wave through — require the Created event itself (and no rejection either way).
+    let branch_events: Vec<&BranchEvent> = out
+        .iter()
+        .filter_map(|o| match o {
+            Outgoing::All(ServerMsg::Branch(ev)) | Outgoing::To(_, ServerMsg::Branch(ev)) | Outgoing::Others(_, ServerMsg::Branch(ev)) => Some(&**ev),
+            _ => None,
+        })
+        .collect();
+    assert!(branch_events.iter().any(|ev| matches!(ev, BranchEvent::Created { .. })), "the branch was created: {out:?}");
+    assert!(branch_events.iter().all(|ev| !matches!(ev, BranchEvent::Rejected { .. })), "and not rejected: {out:?}");
     let saved = s.state().unwrap();
     let restored = Server::restore(saved.clone(), "tok", Limits::default()).unwrap();
     assert_eq!(restored.state().unwrap(), saved, "branch serialization round-trips identity-exactly (zero tokens included)");

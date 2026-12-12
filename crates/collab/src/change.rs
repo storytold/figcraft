@@ -422,6 +422,13 @@ impl Reads {
     }
 }
 
+/// `changes` without layer-token properties: what a sender hands a server that hasn't said it
+/// reads them (and what publishing uploads, which go out before any session exists to negotiate
+/// on). Creations stay, token-only sets drop, order kept.
+pub fn strip_guid_changes(changes: Vec<Change>) -> Vec<Change> {
+    Reads { design_review: true, plugin_data: true, node_guid: false }.keep(changes)
+}
+
 impl Entry {
     /// The synced list this entry belongs to (`None` for entries kept in maps).
     pub(crate) fn family(&self) -> Option<Family> {

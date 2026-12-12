@@ -181,6 +181,22 @@ struct SessionStateV2 {
     branches: Vec<figcraft_collab::SharedBranch>,
 }
 
+/// Snapshot state before deleted layers' tokens were tracked (the layout before
+/// `deleted_guids` joined `SessionState`): decodes with empty tombstones.
+#[derive(serde::Deserialize)]
+struct SessionStateV3 {
+    session: u64,
+    snapshot: Vec<figcraft_collab::Change>,
+    seq: u64,
+    next_client: u32,
+    issued: std::collections::BTreeMap<u32, figcraft_collab::Processed>,
+    deleted: std::collections::BTreeSet<figcraft_collab::NodeId>,
+    removed: std::collections::BTreeSet<figcraft_collab::Entry>,
+    log: Vec<figcraft_collab::Accepted>,
+    branches: Vec<figcraft_collab::SharedBranch>,
+    branch_versions: Vec<figcraft_collab::BranchHistory>,
+}
+
 /// A snapshot file's bytes.
 pub fn encode_snapshot(generation: u64, state: &SessionState) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(SNAP_HEADER);
@@ -221,33 +237,50 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
     let (generation, body) = snapshot_body(bytes)?;
     let state = match message::decode::<SessionState>(body, body.len()) {
         Ok(state) => state,
-        Err(err) => match message::decode::<SessionStateV2>(body, body.len()) {
-            Ok(v2) => SessionState {
-                session: v2.session,
-                snapshot: v2.snapshot,
-                seq: v2.seq,
-                next_client: v2.next_client,
-                issued: v2.issued,
-                deleted: v2.deleted,
-                removed: v2.removed,
-                log: v2.log,
-                branches: v2.branches,
-                branch_versions: Vec::new(),
+        Err(err) => match message::decode::<SessionStateV3>(body, body.len()) {
+            Ok(v3) => SessionState {
+                session: v3.session,
+                snapshot: v3.snapshot,
+                seq: v3.seq,
+                next_client: v3.next_client,
+                issued: v3.issued,
+                deleted: v3.deleted,
+                removed: v3.removed,
+                log: v3.log,
+                branches: v3.branches,
+                branch_versions: v3.branch_versions,
+                deleted_guids: std::collections::BTreeMap::new(),
             },
-            Err(_) => match message::decode::<SessionStateV1>(body, body.len()) {
-                Ok(v1) => SessionState {
-                    session: v1.session,
-                    snapshot: v1.snapshot,
-                    seq: v1.seq,
-                    next_client: v1.next_client,
-                    issued: v1.issued,
-                    deleted: v1.deleted,
-                    removed: v1.removed,
-                    log: v1.log,
-                    branches: Vec::new(),
+            Err(_) => match message::decode::<SessionStateV2>(body, body.len()) {
+                Ok(v2) => SessionState {
+                    session: v2.session,
+                    snapshot: v2.snapshot,
+                    seq: v2.seq,
+                    next_client: v2.next_client,
+                    issued: v2.issued,
+                    deleted: v2.deleted,
+                    removed: v2.removed,
+                    log: v2.log,
+                    branches: v2.branches,
                     branch_versions: Vec::new(),
+                    deleted_guids: std::collections::BTreeMap::new(),
                 },
-                Err(_) => return Err(format!("the snapshot can't be read: {err}")),
+                Err(_) => match message::decode::<SessionStateV1>(body, body.len()) {
+                    Ok(v1) => SessionState {
+                        session: v1.session,
+                        snapshot: v1.snapshot,
+                        seq: v1.seq,
+                        next_client: v1.next_client,
+                        issued: v1.issued,
+                        deleted: v1.deleted,
+                        removed: v1.removed,
+                        log: v1.log,
+                        branches: Vec::new(),
+                        branch_versions: Vec::new(),
+                        deleted_guids: std::collections::BTreeMap::new(),
+                    },
+                    Err(_) => return Err(format!("the snapshot can't be read: {err}")),
+                },
             },
         },
     };
@@ -414,5 +447,48 @@ mod tests {
         let (_, state) = decode_snapshot(&legacy_snapshot(&v2)).unwrap();
         assert_eq!(state.branches, [branch], "the shared branches are kept");
         assert!(state.branch_versions.is_empty());
+    }
+
+    /// The layout before deleted layers' tokens were tracked (branch histories present,
+    /// `deleted_guids` absent): branch histories survive the decode, tombstones come up empty.
+    #[derive(serde::Serialize)]
+    struct LegacySessionStateV3 {
+        session: u64,
+        snapshot: Vec<figcraft_collab::Change>,
+        seq: u64,
+        next_client: u32,
+        issued: BTreeMap<u32, figcraft_collab::Processed>,
+        deleted: BTreeSet<figcraft_collab::NodeId>,
+        removed: BTreeSet<figcraft_collab::Entry>,
+        log: Vec<figcraft_collab::Accepted>,
+        branches: Vec<figcraft_collab::SharedBranch>,
+        branch_versions: Vec<figcraft_collab::BranchHistory>,
+    }
+
+    #[test]
+    fn decode_snapshot_reads_snapshots_from_before_deleted_guids() {
+        let v3 = LegacySessionStateV3 {
+            session: 42,
+            snapshot: Vec::new(),
+            seq: 7,
+            next_client: 3,
+            issued: BTreeMap::new(),
+            deleted: BTreeSet::new(),
+            removed: BTreeSet::new(),
+            log: Vec::new(),
+            branches: Vec::new(),
+            branch_versions: vec![figcraft_collab::BranchHistory { branch: "b1".into(), versions: Vec::new() }],
+        };
+        let (_, state) = decode_snapshot(&legacy_snapshot(&v3)).unwrap();
+        assert_eq!(state.branch_versions.len(), 1, "branch histories are kept");
+        assert_eq!(state.branch_versions[0].branch, "b1");
+        assert!(state.deleted_guids.is_empty(), "tombstones start empty");
+        // And a current-layout snapshot (with tombstones) round-trips through the same reader.
+        let mut current = state;
+        current.deleted_guids.insert(figcraft_collab::NodeId(9), figcraft_doc::NodeGuid(7));
+        let (generation, back) = decode_snapshot(&encode_snapshot(9, &current).unwrap()).unwrap();
+        assert_eq!(generation, 9);
+        assert_eq!(back.deleted_guids.get(&figcraft_collab::NodeId(9)), Some(&figcraft_doc::NodeGuid(7)));
+        assert_eq!(back.branch_versions.len(), 1);
     }
 }
