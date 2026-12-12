@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "figcraft"
 version.workspace = true
 edition.workspace = true
@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 figcraft-engine = { workspace = true }
 figcraft-ui-egui = { workspace = true }
+# The canvas's GPU rasterizer: installed with the window's device (`src/main.rs`).
+figcraft-gpu = { workspace = true }
 figcraft-collab-net = { workspace = true }
 figcraft-format = { workspace = true }
 figcraft-text = { workspace = true }

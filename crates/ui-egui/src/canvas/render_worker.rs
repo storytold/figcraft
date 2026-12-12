@@ -1,4 +1,4 @@
-//! Canvas rendering off the UI thread (desktop) or inline (web). The latest request wins (queued
+﻿//! Canvas rendering off the UI thread (desktop) or inline (web). The latest request wins (queued
 //! older ones are skipped); the UI shows each finished image, re-projected to the current view,
 //! until the next one arrives.
 //! The renderer keeps its last image ([`figcraft_render::Retained`]): a pan renders only the
@@ -79,6 +79,9 @@ pub struct Job {
     /// A coarse preview may come first when the zoom changes (not in pixel preview, whose pixels
     /// are the point).
     pub zoom_preview: bool,
+    /// Whether the GPU canvas may draw this frame (`Prefs::gpu_canvas`, desktop only): the CPU
+    /// renderer is the reference and the fallback.
+    pub gpu: bool,
     /// When the UI asked for it: how long the image took to reach the screen.
     pub at: Instant,
 }
@@ -105,8 +108,12 @@ impl Pixels {
 }
 
 pub struct Done {
-    /// The image, ready for a texture (converted off the UI thread).
+    /// The image, ready for a texture (converted off the UI thread). Empty when [`Self::gpu`] drew
+    /// the frame.
     pub image: Pixels,
+    /// The GPU canvas's texture for this frame (desktop; `None` when the CPU renderer drew it).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub gpu: Option<figcraft_gpu::canvas::Frame>,
     /// Which image of the worker's this is, numbered as they are drawn (0: a preview, or a
     /// worker that doesn't number them): what the canvas reports back as its texture's.
     pub frame: u64,
@@ -216,6 +223,8 @@ fn done(job: &Job, view: View, pix: &Pixmap, work: Work, ms: f64, coarse: bool, 
     };
     Done {
         image,
+        #[cfg(not(target_arch = "wasm32"))]
+        gpu: None,
         frame: 0,
         view,
         ms,
@@ -502,8 +511,33 @@ impl Renders {
         done
     }
 
-    /// [`Self::refine`] for about `budget_ms` at a time (the browser): a full render is drawn band by
-    /// band over several calls, the kept image (re-projected) or the preview showing meanwhile.
+    /// The GPU canvas's frame for `job` at its own resolution, when the page is in its feature set.
+    /// `None` leaves the frame to the CPU renderer (and to the previews it keeps for slow zoom
+    /// changes); what the GPU can't draw exactly makes it return `None` too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn gpu(&mut self, job: &Job) -> Option<Done> {
+        let t0 = Instant::now();
+        let frame = gpu_frame(job, &job.view)?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.last = Some((job.uid, job.page, job.view.scale));
+        self.full_ms = ms;
+        Some(Done {
+            image: Pixels::Whole(egui::ColorImage::default()),
+            gpu: Some(frame),
+            frame: 0,
+            view: job.view.clone(),
+            ms,
+            work: Work::Full,
+            uid: job.uid,
+            page: job.page,
+            highlighter_generation: job.highlighter_generation,
+            coarse: false,
+            skipped: false,
+            at: job.at,
+            seq: 0,
+        })
+    }
+
     ///
     /// `holds` is the number of the image the canvas's texture holds ([`Done::frame`]), if it is
     /// one of these: a render that only patches that image hands over the patches.
@@ -631,6 +665,37 @@ impl Renders {
 pub fn preview_with(job: &Job, retained: &mut Retained) -> Option<Done> {
     let view = coarse_view(&job.view);
     guarded(retained, |r| run(job, &view, r, true))
+}
+
+/// Whether the GPU canvas may draw this job: the preference is on, and the editor's outline modes,
+/// skipped layers (a drag's base render), the focus view, soft proof, a Motion preview (`live`) and
+/// non-sRGB documents are the CPU renderer's.
+///
+/// What the GPU can't draw exactly — effects, masks, some paints and strokes — makes
+/// [`figcraft_gpu::canvas::present`] return `None`, and the CPU draws that frame instead.
+#[cfg(not(target_arch = "wasm32"))]
+fn gpu_job(job: &Job) -> bool {
+    job.gpu
+        && !job.outline
+        && job.outlined.is_empty()
+        && job.skip.is_empty()
+        && job.solo.is_none()
+        && !job.proof
+        && job.live == figcraft_render::Live::default()
+        && job.highlighter_generation.is_none()
+        && job.doc.color_profile.is_srgb()
+}
+
+/// The GPU canvas's frame for `job`, if it can draw the page and this job asks nothing of it that
+/// it doesn't do yet.
+#[cfg(not(target_arch = "wasm32"))]
+fn gpu_frame(job: &Job, view: &View) -> Option<figcraft_gpu::canvas::Frame> {
+    if !gpu_job(job) {
+        return None;
+    }
+    // The canvas keeps the window's own size: a preview fills its top-left part (the frame says
+    // which), so alternating previews and full frames reallocate nothing.
+    figcraft_gpu::canvas::present(&job.doc, job.page, view, (job.view.width, job.view.height))
 }
 
 /// `d` numbered as the answer to request `seq`.
@@ -770,6 +835,18 @@ impl Worker {
                 // Skip to the newest queued job.
                 while let Ok(newer) = jobs.try_recv() {
                     (seq, job) = newer;
+                }
+                // A page the GPU canvas draws goes there, at the view's own resolution. What the
+                // CPU is needed for (effects, masks, the editor's own modes) makes `gpu` return
+                // `None`, and the CPU draws the frame below — the reference and the fallback.
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(d) = renders.gpu(&job) {
+                    if done_tx.send(answering(d, seq)).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint_of(viewport);
+                    done_with.store(seq, std::sync::atomic::Ordering::Release);
+                    continue;
                 }
                 if let Some(d) = renders.preview(&job) {
                     if done_tx.send(answering(d, seq)).is_err() {
@@ -981,4 +1058,46 @@ impl Inline {
 /// Render synchronously from scratch (tests, screenshots).
 pub fn render_now(job: &Job) -> Option<Done> {
     run(job, &job.view, &mut Retained::default(), false)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod gpu_job_tests {
+    use super::*;
+
+    fn job(doc: Document, page: NodeId) -> Job {
+        Job {
+            doc: Arc::new(doc),
+            page,
+            view: View { origin: (0.0, 0.0), scale: 1.0, width: 400, height: 300 },
+            outline: false,
+            outline_extras: figcraft_render::Outline::default(),
+            outlined: Vec::new(),
+            skip: Vec::new(),
+            solo: None,
+            proof: false,
+            dots: None,
+            dark_sections: false,
+            uid: 1,
+            highlighter_generation: None,
+            live: figcraft_render::Live::default(),
+            zoom_preview: true,
+            gpu: false,
+            at: Instant::now(),
+        }
+    }
+
+    /// The GPU canvas draws only when the preference asks for it: off by default, and the editor's
+    /// own modes and a Motion preview go to the CPU renderer.
+    #[test]
+    fn the_gpu_canvas_draws_only_when_the_preference_asks_and_the_cpu_is_not_needed() {
+        let d = Document::new("gpu preference");
+        let p = d.first_page().unwrap();
+        assert!(!gpu_job(&job(d.clone(), p)), "off by default");
+        assert!(gpu_job(&Job { gpu: true, ..job(d.clone(), p) }), "the preference asks for the GPU");
+        assert!(!gpu_job(&Job { gpu: true, outline: true, ..job(d.clone(), p) }), "outline mode is the CPU renderer's");
+        assert!(!gpu_job(&Job { gpu: true, proof: true, ..job(d.clone(), p) }), "soft proof is the CPU renderer's");
+        assert!(!gpu_job(&Job { gpu: true, solo: Some(p), ..job(d.clone(), p) }), "the focus view is the CPU renderer's");
+        let motion = figcraft_render::Live { time: 1.0, pointer: None };
+        assert!(!gpu_job(&Job { gpu: true, live: motion, ..job(d, p) }), "a Motion preview is the CPU renderer's");
+    }
 }

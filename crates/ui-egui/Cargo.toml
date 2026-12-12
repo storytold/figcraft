@@ -59,6 +59,11 @@ cpal = "0.18"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 craft-update = { workspace = true }
+# The canvas's GPU rasterizer (`crates/gpu`): desktop only, since the browser draws on the CPU.
+figcraft-gpu = { workspace = true }
+# The window's wgpu render state, so the GPU canvas's texture is registered with egui and shown.
+egui-wgpu = { workspace = true }
+wgpu = { workspace = true }
 # The in-app agent: HTTP providers and a worker thread, so desktop only (the browser build shows
 # the panel's setup card through the stub in `panels/layers.rs`).
 figcraft-agent = { workspace = true }

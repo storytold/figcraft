@@ -37,6 +37,7 @@ figcraft-mcp = { path = "crates/mcp" }
 figcraft-collab-net = { path = "crates/collab-net" }
 figcraft-plugin = { path = "crates/plugin" }
 figcraft-agent = { path = "crates/agent" }
+figcraft-gpu = { path = "crates/gpu" }
 
 # Keep every craft-libs crate on one rev.
 # Which paths stored in a document may be followed (craft-libs).
@@ -128,6 +129,9 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 
 # rendering / formats
 tiny-skia = "0.12"
+# The canvas's GPU rasterizer draws into a texture egui samples (see `crates/gpu`): the same wgpu
+# major version as `egui-wgpu`, so the two hand textures to each other.
+wgpu = "30"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
 # Already built for `image`: embedded ICC profiles (moxcms) and PNG colour chunks (png).
 moxcms = "0.8"
@@ -173,6 +177,9 @@ tar = { version = "0.4", default-features = false }
 # ui
 egui = "0.37"
 egui_extras = { version = "0.37", default-features = false }
+# The window's wgpu backend and render state: the canvas registers its GPU texture with egui
+# through it (`crates/ui-egui`). Same version as `egui` (patched to the reviewed fork below).
+egui-wgpu = { version = "0.37", default-features = false }
 eframe = { version = "0.37", default-features = false }
 rfd = "0.17"
 arboard = { version = "3.6", default-features = false }

@@ -243,6 +243,7 @@ fn a_finished_background_render_wakes_the_ui() {
         highlighter_generation: None,
         live: Default::default(),
         zoom_preview: false,
+        gpu: false,
         at: web_time::Instant::now(),
     });
     let start = Instant::now();

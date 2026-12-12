@@ -22,6 +22,9 @@ const TABLE: &[(&str, u8)] = &[
     ("engine", 5),
     ("ui-egui", 6),
     ("mcp", 6),
+    // The canvas's GPU rasterizer (vello + wgpu): above the renderer, drawn for the UI. Nothing
+    // below L6 builds it, and the browser's canvas doesn't use it.
+    ("gpu", 6),
     // The in-app agent: providers, the tool loop and the bridge to the open window.
     ("agent", 6),
     // Live sessions over the network (WebSockets): above the engine, beside the UI.
@@ -81,5 +84,6 @@ fn same_layer_ok(from: &str, to: &str) -> bool {
             | ("figcraft-mcp", "figcraft-collab-net")
             | ("figcraft-agent", "figcraft-mcp")
             | ("figcraft-ui-egui", "figcraft-agent")
+            | ("figcraft-ui-egui", "figcraft-gpu")
     )
 }

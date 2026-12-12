@@ -1,4 +1,4 @@
-//! The canvas: the rendered page plus selection, hover, guides, labels and text-editing overlays.
+﻿//! The canvas: the rendered page plus selection, hover, guides, labels and text-editing overlays.
 
 use std::sync::Arc;
 
@@ -61,9 +61,24 @@ pub mod stamp_wheel;
 pub mod variant_add;
 pub mod widget_bar;
 
+/// A GPU canvas buffer registered with egui: its generation, egui's id, its pixel size and the
+/// filter it was registered with.
+#[cfg(not(target_arch = "wasm32"))]
+type GpuTexture = (u64, egui::TextureId, (u32, u32), wgpu::FilterMode);
+
 pub struct CanvasState {
     pub rect: Rect,
     texture: Option<egui::TextureHandle>,
+    /// The window's wgpu state, for showing the GPU canvas's texture instead of an egui one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub render_state: Option<egui_wgpu::RenderState>,
+    /// The texture the GPU canvas drew the last frame into; shown instead of `texture` when set.
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_tex: Option<egui::TextureId>,
+    /// The textures registered with egui, by canvas buffer (its generation, egui's id, its size and
+    /// the filter it was registered with).
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_ids: [Option<GpuTexture>; 2],
     tex_pixels: Option<Arc<egui::ColorImage>>,
     tex_view: Option<figcraft_render::View>,
     /// The file ([`figcraft_engine::DocState::uid`]) and page the texture shows: it is drawn only
@@ -207,6 +222,12 @@ impl Default for CanvasState {
         Self {
             rect: Rect::NOTHING,
             texture: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            render_state: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu_tex: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu_ids: [None, None],
             tex_pixels: None,
             tex_view: None,
             tex_of: None,
@@ -308,12 +329,22 @@ impl CanvasState {
         self.highlighter.as_ref().filter(|preview| Some(preview.generation) == self.requested_highlighter())
     }
 
-    fn shown_texture(&self, shown: Option<(u64, NodeId)>) -> Option<(&egui::TextureHandle, &figcraft_render::View)> {
+    fn shown_texture(&self, shown: Option<(u64, NodeId)>) -> Option<(egui::TextureId, &figcraft_render::View)> {
         let shown = shown?;
         if let Some(preview) = self.shown_highlighter().filter(|preview| preview.of == shown) {
-            return Some((&preview.texture, &preview.view));
+            return Some((preview.texture.id(), &preview.view));
         }
-        (self.tex_of == Some(shown)).then(|| self.texture.as_ref().zip(self.tex_view.as_ref())).flatten()
+        if self.tex_of != Some(shown) {
+            return None;
+        }
+        let view = self.tex_view.as_ref()?;
+        // A GPU frame is shown from the texture the canvas drew it into (desktop); otherwise from
+        // egui's own texture of the image.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(id) = self.gpu_tex {
+            return Some((id, view));
+        }
+        Some((self.texture.as_ref()?.id(), view))
     }
 
     pub(crate) fn shown_coarse(&self) -> bool {
@@ -357,7 +388,7 @@ impl CanvasState {
 
     /// Show a finished render. A coarse preview over a refined image sets that image aside
     /// ([`Self::sharp`]) on a texture of its own; a refined image drops it.
-    fn take_render(&mut self, ctx: &egui::Context, done: render_worker::Done, filter: egui::TextureOptions) {
+    fn take_render(&mut self, ctx: &egui::Context, done: render_worker::Done, filter: egui::TextureOptions, gpu_tex: Option<egui::TextureId>) {
         if !done.coarse {
             self.sharp = None;
         } else if !self.tex_coarse
@@ -365,8 +396,19 @@ impl CanvasState {
         {
             self.sharp = Some((texture, view));
         }
-        self.take_pixels(ctx, done.image, filter);
-        self.tex_frame = (done.frame != 0 && !done.coarse).then_some(done.frame);
+        match &done.image {
+            // A GPU frame carries no image (its texture is registered instead); what is drawn when
+            // its registration fails is the frame before, on the view this frame updates below.
+            render_worker::Pixels::Whole(image) if image.pixels.is_empty() => {}
+            _ => self.take_pixels(ctx, done.image, filter),
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.gpu_tex = gpu_tex;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = gpu_tex;
+        self.tex_frame = (done.frame != 0 && !done.coarse && gpu_tex.is_none()).then_some(done.frame);
         self.tex_view = Some(done.view);
         self.tex_of = Some((done.uid, done.page));
         self.tex_coarse = done.coarse;
@@ -686,7 +728,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
         let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0);
         let pixel_preview = app.session.ds().ok().and_then(|ds| ds.view.pixel_preview_scale()) == Some(v.scale);
         let image_rect = presented_image_rect(tl, v, zoom, ppp, pixel_preview);
-        Some((tex.id(), image_rect))
+        Some((tex, image_rect))
     } else {
         None
     };
@@ -808,8 +850,47 @@ fn accept_render(app: &mut FigApp, ctx: &egui::Context, done: Done, shown: Optio
         return;
     }
     let (done_at, coarse) = (done.at, done.coarse);
-    app.canvas.take_render(ctx, done, filter);
+    // A GPU frame hands over its texture instead of an image: register it (once per buffer and
+    // generation) and show that; the CPU renderer's image goes up as egui's own texture otherwise.
+    #[cfg(not(target_arch = "wasm32"))]
+    let gpu_tex = match done.gpu.as_ref() {
+        Some(frame) => register_gpu_texture(
+            app,
+            frame,
+            if filter == egui::TextureOptions::NEAREST { wgpu::FilterMode::Nearest } else { wgpu::FilterMode::Linear },
+        ),
+        None => None,
+    };
+    #[cfg(target_arch = "wasm32")]
+    let gpu_tex: Option<egui::TextureId> = None;
+    app.canvas.take_render(ctx, done, filter, gpu_tex);
     drag_sprite::arrived(&mut app.canvas, done_at, coarse);
+}
+
+/// Register the GPU canvas's buffer with egui (once per buffer and generation), freeing the
+/// texture it replaces (which the canvas has already reallocated).
+#[cfg(not(target_arch = "wasm32"))]
+fn register_gpu_texture(app: &mut FigApp, frame: &figcraft_gpu::canvas::Frame, filter: wgpu::FilterMode) -> Option<egui::TextureId> {
+    let state = app.canvas.render_state.clone()?;
+    let slot = usize::from(frame.slot).min(app.canvas.gpu_ids.len().saturating_sub(1));
+    // The texture's own size, not the frame's: one canvas buffer, registered once per generation.
+    let size = frame.texture_size;
+    if let Some((generation, id, cached, cached_filter)) = app.canvas.gpu_ids.get(slot).copied().flatten()
+        && generation == frame.generation
+        && cached == size
+        && cached_filter == filter
+    {
+        return Some(id);
+    }
+    let mut renderer = state.renderer.write();
+    if let Some((_, old, _, _)) = app.canvas.gpu_ids.get(slot).copied().flatten() {
+        renderer.free_texture(&old);
+    }
+    let id = renderer.register_native_texture(&state.device, &frame.texture, filter);
+    if let Some(slot) = app.canvas.gpu_ids.get_mut(slot) {
+        *slot = Some((frame.generation, id, size, filter));
+    }
+    Some(id)
 }
 
 /// The image's screen rect; align native-density renders to device pixels to avoid linear filtering

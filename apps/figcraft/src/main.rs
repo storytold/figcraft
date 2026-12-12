@@ -151,6 +151,13 @@ impl eframe::App for App {
                 *slot = Some(ctx.clone());
             }
         }
+        static GPU_INSTALLED: std::sync::Once = std::sync::Once::new();
+        GPU_INSTALLED.call_once(|| {
+            if let Some(state) = frame.wgpu_render_state() {
+                let _ = figcraft_gpu::install(&state.device, &state.queue);
+                with_app(|fig| fig.set_render_state(state.clone()));
+            }
+        });
         let title = with_app(|fig| {
             // Before the first frame draws: restored windows open on the screens there are.
             let now = fig.now_secs();

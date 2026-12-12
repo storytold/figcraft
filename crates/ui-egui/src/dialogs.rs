@@ -305,6 +305,17 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 if app.services.reduce_motion() {
                     crate::widgets::label(ui, tr("Your system asks for reduced motion: animations stay off."), t.text_secondary);
                 }
+                // The browser has no GPU canvas: it always draws on the CPU.
+                if !cfg!(target_arch = "wasm32") && crate::widgets::checkbox(ui, prefs.gpu_canvas, tr("Draw the canvas on the GPU")) {
+                    toggles.push("pref.gpuCanvas");
+                }
+                if !cfg!(target_arch = "wasm32") && prefs.gpu_canvas {
+                    crate::widgets::label(
+                        ui,
+                        tr("The GPU draws layers and their fills: effects, masks and the other cases fall back to the CPU renderer for that frame."),
+                        t.text_secondary,
+                    );
+                }
                 // The browser has no files to save to.
                 if !cfg!(target_arch = "wasm32") && crate::widgets::checkbox(ui, prefs.auto_save, tr("Save files automatically")) {
                     toggles.push("pref.autoSave");

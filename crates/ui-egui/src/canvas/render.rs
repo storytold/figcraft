@@ -19,6 +19,8 @@ pub(super) struct JobKey {
     dark_sections: bool,
     pub(super) highlighter_generation: Option<u64>,
     live: figcraft_render::Live,
+    /// Whether the GPU canvas may draw this frame (`Prefs::gpu_canvas`): a change re-renders.
+    gpu: bool,
 }
 
 /// Whether a finished render goes on screen: an image of the file and page shown (`shown`), and
@@ -97,6 +99,7 @@ pub(super) fn request_render(
     // A drag's sprite renders the document the drag started from, without the dragged layers;
     // otherwise the edited text (an IME composition included) or a highlighter stroke is drawn live.
     // Motion hands the page evaluated at the playhead here, for the pixels only.
+    let motion_preview = preview.is_some();
     let (doc, skip, highlighter_generation) = match (sprite, preview) {
         (Some((doc, skip)), _) => (doc, skip, None),
         // Text being composed with Motion open is evaluated too, or the letters follow the
@@ -130,6 +133,15 @@ pub(super) fn request_render(
     let proof = ds.view.proof_srgb && !doc.color_profile.is_srgb();
     let outline_extras = figcraft_render::Outline { hidden: ds.view.outline_hidden, bounds: ds.view.outline_bounds, light: false };
     let dark_sections = crate::theme::Tokens::get(ctx).dark;
+    // The GPU canvas draws only where this window's canvas has the wgpu state to register its
+    // texture with egui. Child windows never get it (they share the main window's device but not
+    // its registration), so they draw on the CPU rather than producing a blank or a buffer another
+    // window still shows.
+    #[cfg(not(target_arch = "wasm32"))]
+    let has_gpu_state = app.canvas.render_state.is_some();
+    #[cfg(target_arch = "wasm32")]
+    let has_gpu_state = false;
+    let gpu = has_gpu_state && app.session.prefs.gpu_canvas && !motion_preview && ds.view.pixel_preview_scale().is_none();
     // Render beyond the visible viewport. During a pan the previous texture then still covers
     // the screen while the worker renders newly exposed content. Request a new buffer before the
     // visible area reaches its edge, rather than exposing an empty strip each pointer move.
@@ -155,6 +167,7 @@ pub(super) fn request_render(
         dark_sections,
         highlighter_generation,
         live,
+        gpu,
     };
     if let Some(previous) = &app.canvas.submitted {
         let previous_origin = (previous.origin.0 as f64 / 1000.0, previous.origin.1 as f64 / 1000.0);
@@ -183,6 +196,7 @@ pub(super) fn request_render(
         highlighter_generation,
         live,
         zoom_preview: ds.view.pixel_preview_scale().is_none(),
+        gpu,
         at: web_time::Instant::now(),
     };
     app.canvas.want_view = Some(job.view.clone());

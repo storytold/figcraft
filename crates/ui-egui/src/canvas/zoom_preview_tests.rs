@@ -96,6 +96,7 @@ pub(super) fn job(doc: &Arc<Document>, page: NodeId, uid: u64, view: View) -> Jo
         highlighter_generation: None,
         live: Default::default(),
         zoom_preview: true,
+        gpu: false,
         at: Instant::now(),
     }
 }

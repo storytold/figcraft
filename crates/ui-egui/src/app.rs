@@ -1,4 +1,4 @@
-use super::clock::{AUTO_SAVE_RETRY_SECS, AUTO_SAVE_SECS, AUTOSAVE_SECS, CJK_CHANGES, FrameClock, TOAST_SECS, ToastClock, repaint_in};
+﻿use super::clock::{AUTO_SAVE_RETRY_SECS, AUTO_SAVE_SECS, AUTOSAVE_SECS, CJK_CHANGES, FrameClock, TOAST_SECS, ToastClock, repaint_in};
 use super::open::open_extensions;
 use super::services::{DialogFuture, PickFuture, Picked, RepaintWaker, Services};
 use super::state::{LEFT_PANEL, LeftTab, MOBILE_STRIP, MobilePanel, NARROW_WIDTH, PANEL_DEFAULT, RIGHT_PANEL, RightTab, TitleBar, fit_panels};
@@ -677,6 +677,14 @@ impl FigApp {
         let evaluated = Arc::new(figcraft_doc::anim::motion::evaluate_measured(doc, page, self.ui.motion.playhead_ms, &measure));
         self.ui.motion.preview = Some((key, evaluated.clone()));
         Some(evaluated)
+    }
+
+    /// Give the canvas the window's wgpu state, so a frame the GPU rasterizer drew (see
+    /// [`figcraft_gpu::canvas::present`]) is registered with egui and shown. Called once the
+    /// window's device exists; the browser has none and always draws on the CPU.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_render_state(&mut self, state: egui_wgpu::RenderState) {
+        self.canvas.render_state = Some(state);
     }
 
     /// What code shaders on the page read while Motion is open: the playhead as their `time`, and

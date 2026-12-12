@@ -10,7 +10,7 @@ use super::zoom_preview_tests::{document, job, view_at};
 use crate::render_worker::{Done, preview_with, render_now};
 
 fn show(c: &mut CanvasState, ctx: &egui::Context, d: Done) {
-    c.take_render(ctx, d, egui::TextureOptions::LINEAR);
+    c.take_render(ctx, d, egui::TextureOptions::LINEAR, None);
 }
 
 fn sharper_scale(c: &CanvasState) -> Option<f64> {
