@@ -290,6 +290,7 @@ pub(crate) fn layer(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, root: 
         let kids = children(cx, l, world, (w, h), depth, false);
         node.insert("children".into(), Value::Array(kids));
         super::stack::apply(l, &mut node);
+        super::stack::apply_smart(cx, l, &mut node);
     }
     Some(fade(cx, l, node, world, w, h))
 }
