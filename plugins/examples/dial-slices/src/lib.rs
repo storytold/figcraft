@@ -25,8 +25,9 @@ type Bounds = (f64, f64, f64, f64);
 
 /// One `node.get` as this plugin reads it: (name, type, local bounds, child ids,
 /// stroke weight, stroke align, effects, stroke sides, clip, visible, is-mask,
-/// show-mask, draws-nothing, paint-unknown).
-type NodeRead = (String, String, Option<Bounds>, Vec<u64>, Option<f64>, Option<String>, Value, Value, Option<bool>, bool, bool, bool, bool, bool);
+/// show-mask, draws-nothing, paint-unknown, stroke-visible).
+type NodeRead =
+    (String, String, Option<Bounds>, Vec<u64>, Option<f64>, Option<String>, Value, Value, Option<bool>, bool, bool, bool, bool, bool, bool);
 
 /// One engine command call, as a function: the real host call in production, a
 /// fake in tests.
@@ -106,6 +107,12 @@ fn read_node(engine: EngineCall, id: u64) -> Result<NodeRead> {
     // classified paintless — they stay in unions, flagged unreliable.
     let paint_unknown = matches!(node["type"].as_str(), Some("VECTOR" | "TEXT" | "BOOLEAN_OPERATION")) && !paints("fills");
     let draws_nothing = kids.is_empty() && !paint_unknown && !paints("fills") && !stroke_shows && !effects_show;
+    // The exporter's stroke condition (`has_visible_stroke`): any visible
+    // stroke paint *and* a positive weight (per-side weights count only on
+    // cornered kinds). All-hidden stroke paints draw no outline at all.
+    let ty = node["type"].as_str().unwrap_or_default();
+    let rect_like = matches!(ty, "RECTANGLE" | "FRAME" | "COMPONENT" | "COMPONENT_SET" | "INSTANCE");
+    let stroke_visible = paints("strokes") && (stroke_weight.is_some_and(|w| w > 0.0) || (rect_like && sides_positive));
     Ok((
         node["name"].as_str().unwrap_or_default().to_string(),
         node["type"].as_str().unwrap_or_default().to_string(),
@@ -121,6 +128,7 @@ fn read_node(engine: EngineCall, id: u64) -> Result<NodeRead> {
         node["showMask"].as_bool().unwrap_or(false),
         draws_nothing,
         paint_unknown,
+        stroke_visible,
     ))
 }
 
@@ -145,6 +153,7 @@ fn tight_estimate(
     sides: &Value,
     clip: Option<bool>,
     effects: &Value,
+    stroke_visible: bool,
 ) -> (Bounds, bool) {
     let inflate = |b: Bounds, g: f64| (b.0 - g, b.1 - g, b.2 + 2.0 * g, b.3 + 2.0 * g);
     let union = |a: Bounds, b: Bounds| {
@@ -157,13 +166,18 @@ fn tight_estimate(
     let reach = |r: f64| if r.is_finite() { r.clamp(0.0, 1e100) } else { 0.0 };
     let mut reliable = true;
     let w = stroke_weight.map_or(0.0, |w| w.max(0.0));
-    let stroke_grow = match stroke_align {
-        Some("outside") => w,
-        Some("center") => w / 2.0,
-        Some("inside") | None => 0.0,
-        Some(_) => {
-            reliable = false;
-            w
+    let stroke_grow = if !stroke_visible {
+        // Exporter draws no stroke outline when every stroke paint is hidden.
+        0.0
+    } else {
+        match stroke_align {
+            Some("outside") => w,
+            Some("center") => w / 2.0,
+            Some("inside") | None => 0.0,
+            Some(_) => {
+                reliable = false;
+                w
+            }
         }
     };
     // Per-side stroke widths (`strokeSides`: [top, right, bottom, left], drawn
@@ -191,7 +205,7 @@ fn tight_estimate(
         }
     };
     let base = match parsed_sides {
-        Some([t, r, b, l]) if rect_like => {
+        Some([t, r, b, l]) if rect_like && stroke_visible => {
             let out = match stroke_align {
                 Some("outside") => 1.0,
                 Some("center") => 0.5,
@@ -418,15 +432,30 @@ fn collect_layers(
             break;
         }
         *budget -= 1;
-        let (name, ty, bounds, kids, stroke_weight, stroke_align, effects, sides, clip, visible, is_mask, show_mask, draws_nothing, paint_unknown) =
-            read_node(engine, id)?;
+        let (
+            name,
+            ty,
+            bounds,
+            kids,
+            stroke_weight,
+            stroke_align,
+            effects,
+            sides,
+            clip,
+            visible,
+            is_mask,
+            show_mask,
+            draws_nothing,
+            paint_unknown,
+            stroke_visible,
+        ) = read_node(engine, id)?;
         let rel = match (root.bounds, bounds) {
             (Some((fx, fy, _, _)), Some((x, y, w, h))) => Some((x - fx, y - fy, w, h)),
             _ => None,
         };
         let (tight, placement_reliable) = match rel {
             Some(local) => {
-                let (tight, reliable) = tight_estimate(local, &ty, stroke_weight, stroke_align.as_deref(), &sides, clip, &effects);
+                let (tight, reliable) = tight_estimate(local, &ty, stroke_weight, stroke_align.as_deref(), &sides, clip, &effects, stroke_visible);
                 (Some(tight), reliable && !paint_unknown)
             }
             None => (None, false),
@@ -482,37 +511,46 @@ fn collect_layers(
             layers[i].placement_reliable = false;
         }
         if kid_idxs.is_empty() {
-            if !complete[i] {
-                layers[i].placement_reliable = false;
-            }
             continue;
         }
         let frame_like = matches!(layers[i].ty.as_str(), "FRAME" | "COMPONENT" | "COMPONENT_SET" | "INSTANCE");
         if frame_like && own_clips[i] == Some(true) {
-            if !complete[i] {
-                layers[i].placement_reliable = false;
-            }
             continue;
         }
-        // Masked-run union over the visible, painting children in paint order.
+        // Masked runs over the visible, painting children in paint order, the
+        // way the exporter does it: each run's painted bounds are unioned
+        // first and intersected with the mask's tight area once at run end
+        // (intersecting per child shifts the crop whenever a run sibling lies
+        // partly outside the mask). A run ends at the next mask, visible or
+        // not; a shown mask contributes itself and its run contributes nothing.
         let mut kids_union: Option<Bounds> = None;
+        let mut run_union: Option<Bounds> = None;
         let mut mask_rect: Option<Bounds> = None;
         let mut mask_shown = false;
         let mut mask_reliable = true;
         let mut contributors_reliable = true;
+        let flush = |kids_union: &mut Option<Bounds>, run_union: Option<Bounds>, mask_rect: Option<Bounds>, mask_shown: bool| {
+            if mask_shown {
+                return;
+            }
+            if let (Some(run), Some(mask_bounds)) = (run_union, mask_rect) {
+                if let Some(clipped) = intersect(run, mask_bounds) {
+                    *kids_union = Some(kids_union.map_or(clipped, |u| union(u, clipped)));
+                }
+            } else if let Some(run) = run_union {
+                *kids_union = Some(kids_union.map_or(run, |u| union(u, run)));
+            }
+        };
         for &j in kid_idxs {
-            if is_masks[j] && !visibles[j] {
-                // An invisible mask still ends the run (exporter paint_runs:
-                // a run reaches up to the next mask, visible or not) — the
-                // following siblings are unmasked again.
-                mask_rect = None;
-                mask_shown = false;
-                continue;
-            }
-            if !visibles[j] {
-                continue;
-            }
             if is_masks[j] {
+                flush(&mut kids_union, run_union.take(), mask_rect.take(), mask_shown);
+                if !visibles[j] {
+                    // An invisible mask still ends the run (exporter
+                    // paint_runs: a run reaches up to the next mask, visible
+                    // or not) — the following siblings are unmasked again.
+                    mask_shown = false;
+                    continue;
+                }
                 // A new run starts at each visible mask; the mask itself joins
                 // the union only when shown. Non-rectangular mask geometry is
                 // not a rectangle intersection — flag it (the rect estimate
@@ -530,7 +568,7 @@ fn collect_layers(
                 }
                 continue;
             }
-            if draws_nothings[j] {
+            if !visibles[j] || draws_nothings[j] {
                 continue;
             }
             if !layers[j].placement_reliable {
@@ -540,25 +578,19 @@ fn collect_layers(
                 contributors_reliable = false;
                 continue;
             };
-            let contribution = if mask_shown {
+            if mask_shown {
                 continue;
-            } else if let Some(mask_bounds) = mask_rect {
-                match intersect(child_tight, mask_bounds) {
-                    Some(clipped) => clipped,
-                    None => continue,
-                }
-            } else {
-                child_tight
-            };
-            kids_union = Some(kids_union.map_or(contribution, |u| union(u, contribution)));
+            }
+            run_union = Some(run_union.map_or(child_tight, |u| union(u, child_tight)));
         }
+        flush(&mut kids_union, run_union, mask_rect, mask_shown);
         let Some(kids_union) = kids_union else {
             if kid_idxs.iter().any(|&j| visibles[j] && !draws_nothings[j]) {
                 layers[i].placement_reliable = false;
             }
             continue;
         };
-        let (grown, grow_reliable) = tight_estimate(kids_union, &layers[i].ty, None, None, &Value::Null, own_clips[i], &own_effects[i]);
+        let (grown, grow_reliable) = tight_estimate(kids_union, &layers[i].ty, None, None, &Value::Null, own_clips[i], &own_effects[i], false);
         layers[i].tight = Some(match layers[i].ty.as_str() {
             "GROUP" => grown,
             _ => layers[i].tight.map_or(grown, |own| union(own, grown)),
@@ -929,6 +961,55 @@ mod tests {
                 kids.insert(70, vec![71, 72]);
                 extras.insert(71, figcraft_plugin_sdk::json!({"visible": false}));
             }
+            18 => {
+                // Maintainer mask-run example: 20px mask over siblings at
+                // x=0..10, 20..25, 50..60 (frame-relative) — the run's union
+                // intersected once with the mask crops to x=20..40.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(70, ("cluster".to_string(), "GROUP".to_string(), (100.0, 200.0, 70.0, 20.0)));
+                nodes.insert(71, ("mask_rect".to_string(), "RECTANGLE".to_string(), (120.0, 200.0, 20.0, 20.0)));
+                nodes.insert(72, ("comp_a".to_string(), "RECTANGLE".to_string(), (100.0, 200.0, 10.0, 20.0)));
+                nodes.insert(73, ("comp_b".to_string(), "RECTANGLE".to_string(), (120.0, 200.0, 5.0, 20.0)));
+                nodes.insert(74, ("comp_c".to_string(), "RECTANGLE".to_string(), (150.0, 200.0, 10.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![70]);
+                kids.insert(70, vec![71, 72, 73, 74]);
+                extras.insert(71, figcraft_plugin_sdk::json!({"isMask": true, "showMask": false}));
+            }
+            19 => {
+                // Fully hidden outside stroke (left side 4px): exporter draws no
+                // stroke outline at all, so the crop is the local box exactly.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(61, ("hand_hour".to_string(), "RECTANGLE".to_string(), (100.0, 200.0, 20.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![61]);
+                extras.insert(
+                    61,
+                    figcraft_plugin_sdk::json!({
+                        "strokeWeight": 4,
+                        "strokeAlign": "outside",
+                        "strokeSides": [0, 0, 0, 4],
+                        "strokes": [{"visible": false}],
+                    }),
+                );
+            }
+            20 => {
+                // One visible stroke paint among hidden ones: the exporter draws
+                // the stroke outline, so the left side grows by 4.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(61, ("hand_hour".to_string(), "RECTANGLE".to_string(), (100.0, 200.0, 20.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![61]);
+                extras.insert(
+                    61,
+                    figcraft_plugin_sdk::json!({
+                        "strokeWeight": 4,
+                        "strokeAlign": "outside",
+                        "strokeSides": [0, 0, 0, 4],
+                        "strokes": [{"visible": false}, {"visible": true}],
+                    }),
+                );
+            }
             _ => {
                 // The selected dial frame (mode 0).
                 nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
@@ -990,6 +1071,7 @@ mod tests {
                             "id": id, "name": name, "type": ty,
                             "absoluteBounds": {"x": x, "y": y, "width": w, "height": h},
                             "fills": [{"visible": true}],
+                            "strokes": [{"visible": true}],
                             "children": kids.iter().map(|k| figcraft_plugin_sdk::json!({"id": k})).collect::<Vec<_>>(),
                         });
                         if let Ok(guard) = FAKE_EXTRAS.lock()
@@ -1125,7 +1207,7 @@ mod tests {
         // origin, drop shadow blur 8 offset +10x, spread 0. The exporter frames
         // the crop at 1.0x radius — x = 0..38 — and so must the estimate.
         let effects = figcraft_plugin_sdk::json!([{"type": "dropShadow", "visible": true, "offset": [10, 0], "radius": 8, "spread": 0}]);
-        let (tight, reliable) = super::tight_estimate((0.0, 0.0, 20.0, 20.0), "RECTANGLE", None, None, &Value::Null, None, &effects);
+        let (tight, reliable) = super::tight_estimate((0.0, 0.0, 20.0, 20.0), "RECTANGLE", None, None, &Value::Null, None, &effects, false);
         assert_eq!(tight, (0.0, -8.0, 38.0, 36.0));
         assert!(reliable, "the exporter formula accounts for this shadow exactly");
     }
@@ -1282,6 +1364,42 @@ mod tests {
         let layers = saved_json()["frames"][0]["layers"].as_array().expect("layers array").clone();
         let group = layers.iter().find(|l| l["layer"] == "cluster").expect("group layer");
         assert_eq!(group["placementReliable"], false, "the unvisited rect makes the group incomplete");
+    }
+
+    #[test]
+    fn a_masked_run_crops_its_union_once() {
+        let _guard = test_lock();
+        fake_seed(18);
+        run_fake(fake_engine, fake_save, &[60], true);
+        let layers = saved_json()["frames"][0]["layers"].as_array().expect("layers array").clone();
+        let group = layers.iter().find(|l| l["layer"] == "cluster").expect("group layer");
+        assert_eq!(group["tightBoundsEstimate"]["x"], 20.0);
+        assert_eq!(group["tightBoundsEstimate"]["y"], 0.0);
+        assert_eq!(group["tightBoundsEstimate"]["width"], 20.0, "run union x=0..60 intersected once with the mask x=20..40");
+        assert_eq!(group["tightBoundsEstimate"]["height"], 20.0);
+        assert_eq!(group["placementReliable"], true);
+        assert_eq!(group["offsetFromCenter"]["dx"], -203.0, "centre follows the cropped tight box (30 vs 233)");
+    }
+
+    #[test]
+    fn a_fully_hidden_stroke_grows_nothing() {
+        let _guard = test_lock();
+        fake_seed(19);
+        run_fake(fake_engine, fake_save, &[60], true);
+        let layer = &saved_json()["frames"][0]["layers"][0];
+        assert_eq!(layer["tightBoundsEstimate"]["x"], 0.0, "exporter omits the outline when every stroke paint is hidden");
+        assert_eq!(layer["tightBoundsEstimate"]["width"], 20.0);
+        assert_eq!(layer["placementReliable"], true);
+    }
+
+    #[test]
+    fn a_partly_visible_stroke_still_draws() {
+        let _guard = test_lock();
+        fake_seed(20);
+        run_fake(fake_engine, fake_save, &[60], true);
+        let layer = &saved_json()["frames"][0]["layers"][0];
+        assert_eq!(layer["tightBoundsEstimate"]["x"], -4.0, "any visible stroke paint draws the outline");
+        assert_eq!(layer["tightBoundsEstimate"]["width"], 24.0);
     }
 
     #[test]
