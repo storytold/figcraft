@@ -16,7 +16,7 @@ use crate::message::{
     reads_delta_snapshot, reads_high_fives, reads_image_cache, reads_signals,
 };
 use crate::replica::{Mode, Replica, create_change_restoring};
-use crate::{Error, Limits, diff, docprops, same_secret};
+use crate::{Error, Limits, docprops, same_secret};
 
 /// A message for the transport to deliver.
 #[derive(Clone, Debug, PartialEq)]
@@ -1959,7 +1959,7 @@ fn branch_from_wire(main: &Replica, wb: SharedBranch, infer_tombstones: bool) ->
     // the same deletions it would live, each side in its own map. Current snapshots record
     // their tombstones separately, and those are authoritative — a base_diff deletion can be
     // main having gained a layer after the branch was made, which the branch never deleted.
-    let (mut deleted, mut base_deleted_guids, mut head_deleted_guids) = if infer_tombstones {
+    let (deleted, base_deleted_guids, head_deleted_guids) = if infer_tombstones {
         let mut deleted: BTreeSet<NodeId> = base_applied.deleted.iter().copied().collect();
         deleted.extend(head_applied.deleted.iter().copied());
         let mut base_deleted_guids: BTreeMap<NodeId, NodeGuid> = BTreeMap::new();
