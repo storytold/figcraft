@@ -369,7 +369,7 @@ fn open_data(s: &mut Session, data: &str, p: &Value, variables: Option<&Value>) 
 /// Whether `file.import` places the file `name` as an image layer (pictures, camera raw files and
 /// videos), not as an SVG frame or a design file's pages.
 fn places_as_image(name: &str) -> bool {
-    !matches!(ext(name).as_str(), "svg" | "figcraft" | "json" | "fig" | "jam" | "sketch" | "penpot" | "xd")
+    !matches!(ext(name).as_str(), "csv" | "svg" | "figcraft" | "json" | "fig" | "jam" | "sketch" | "penpot" | "xd")
 }
 
 /// Space between the files `file.import {files}` places side by side.
@@ -441,6 +441,7 @@ pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("file.import", "`target`, `width` and `drag` are for images"));
     }
     match ext(&name).as_str() {
+        "csv" => crate::board_table::import_csv(s, &bytes, p),
         "svg" => {
             let doc = s.doc_mut()?;
             let (x, y) = (x.unwrap_or(center.0), y.unwrap_or(center.1));

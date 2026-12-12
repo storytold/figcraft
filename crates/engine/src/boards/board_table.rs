@@ -78,46 +78,87 @@ pub fn spreadsheet_cells(text: &str) -> Option<(Vec<Vec<String>>, bool)> {
     if !text.contains('\t') {
         return None;
     }
-    // A spreadsheet ends its copy with a line break: no empty row after the last.
-    let text = text.strip_suffix("\r\n").or_else(|| text.strip_suffix(['\n', '\r'])).unwrap_or(text);
-    let (mut rows, mut row, mut cell) = (Vec::new(), Vec::new(), String::new());
-    let (mut quoted, mut cell_start) = (false, true);
+    let (cells, more, multiple_columns) = delimited_cells(text, '\t').ok()?;
+    multiple_columns.then_some((cells, more))
+}
+
+/// Keep only cells that fit in a board table, even while reading a wide row.
+/// The last flag detects spreadsheet clipboard data even beyond the retained rows.
+fn delimited_cells(text: &str, separator: char) -> Result<(Vec<Vec<String>>, bool, bool)> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut cell = String::new();
+    let (mut quoted, mut closed_quote, mut cell_start, mut row_ended) = (false, false, true, false);
+    let (mut more, mut multiple_columns) = (false, false);
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
+        let keep = rows.len() < MAX_ROWS && row.len() < MAX_COLUMNS;
+        more |= !keep;
+        row_ended = false;
         if quoted {
-            match c {
-                '"' if chars.peek() == Some(&'"') => {
-                    chars.next();
-                    cell.push('"');
-                }
-                '"' => quoted = false,
-                c => cell.push(c),
+            if c == '"' && chars.next_if_eq(&'"').is_none() {
+                quoted = false;
+                closed_quote = true;
+                continue;
             }
-            continue;
-        }
-        match c {
-            '"' if cell_start => quoted = true,
-            '\t' => row.push(std::mem::take(&mut cell)),
-            '\r' if chars.peek() == Some(&'\n') => continue,
-            '\n' | '\r' => {
+            if keep {
+                cell.push(c);
+            }
+        } else if c == separator || matches!(c, '\r' | '\n') {
+            if keep {
                 row.push(std::mem::take(&mut cell));
-                rows.push(std::mem::take(&mut row));
             }
-            c => cell.push(c),
+            if c == separator {
+                multiple_columns = true;
+            } else {
+                if c == '\r' {
+                    chars.next_if_eq(&'\n');
+                }
+                if rows.len() < MAX_ROWS {
+                    rows.push(std::mem::take(&mut row));
+                }
+                row_ended = true;
+            }
+            cell_start = true;
+            closed_quote = false;
+        } else {
+            if c == '"' && cell_start {
+                quoted = true;
+            } else if separator == ',' && (closed_quote || c == '"') {
+                return Err(bad("file.import", "unexpected text or quote in CSV field"));
+            } else if keep {
+                cell.push(c);
+            }
+            cell_start = false;
         }
-        cell_start = matches!(c, '\t' | '\n' | '\r');
     }
-    row.push(cell);
-    rows.push(row);
-    if !rows.iter().any(|r| r.len() > 1) {
-        return None;
+    if quoted && separator == ',' {
+        return Err(bad("file.import", "unterminated quoted CSV field"));
     }
-    let more = rows.len() > MAX_ROWS || rows.iter().any(|r| r.len() > MAX_COLUMNS);
-    rows.truncate(MAX_ROWS);
-    for r in &mut rows {
-        r.truncate(MAX_COLUMNS);
+    if !row_ended && rows.len() < MAX_ROWS {
+        if row.len() < MAX_COLUMNS {
+            row.push(cell);
+        } else {
+            more = true;
+        }
+        rows.push(row);
     }
-    Some((rows, more))
+    Ok((rows, more, multiple_columns))
+}
+
+pub(crate) fn import_csv(s: &mut Session, bytes: &[u8], p: &Value) -> Result<Value> {
+    require(s, "file.import")?;
+    let text = std::str::from_utf8(bytes).map_err(|_| bad("file.import", "CSV must be UTF-8 text"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.is_empty() {
+        return Err(bad("file.import", "the CSV file is empty"));
+    }
+    let (cells, more, _) = delimited_cells(text, ',')?;
+    let mut out = build_table(s, &json!({"x": p["x"], "y": p["y"]}), &cells, "file.import")?;
+    if more {
+        out["warnings"] = json!([format!("Only the first {MAX_ROWS} rows and {MAX_COLUMNS} columns were imported.")]);
+    }
+    Ok(out)
 }
 
 /// A count from 1 to `max` (`default` when missing).
@@ -329,6 +370,10 @@ fn table_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             .collect::<Result<_>>()?,
         Some(_) => return Err(bad(cmd, "`cells` is a list of rows, each a list of texts")),
     };
+    build_table(s, p, &given, cmd)
+}
+
+fn build_table(s: &mut Session, p: &Value, given: &[Vec<String>], cmd: &str) -> Result<Value> {
     let widest = given.iter().map(Vec::len).max().unwrap_or(0);
     let rows = count(cmd, p, "rows", if given.is_empty() { 3 } else { given.len() }, MAX_ROWS)?;
     let columns = count(cmd, p, "columns", if widest == 0 { 3 } else { widest }, MAX_COLUMNS)?;

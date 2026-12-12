@@ -72,8 +72,10 @@ fn pasted_cells_make_a_board_table() {
 
 #[test]
 fn junk_never_panics() {
-    let parts = ["\t", "\n", "\r", "\r\n", "\"", "\"\"", "a", "é", "漢", " "];
+    let parts = ["\t", ",", "\n", "\r", "\r\n", "\"", "\"\"", "a", "é", "漢", " "];
     let mut seed = 7u64;
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
     for _ in 0..2000 {
         let mut text = String::new();
         for _ in 0..(seed % 24) {
@@ -84,5 +86,61 @@ fn junk_never_panics() {
             assert!(cells.len() <= MAX_ROWS && cells.iter().all(|r| r.len() <= MAX_COLUMNS));
             assert!(cells.iter().any(|r| r.len() > 1), "{text:?}");
         }
+        if let Ok(r) = s.execute("file.import", &csv_params(text.as_bytes())) {
+            assert!(r["rows"].as_u64() <= Some(MAX_ROWS as u64) && r["columns"].as_u64() <= Some(MAX_COLUMNS as u64));
+        }
+    }
+}
+
+fn csv_params(bytes: &[u8]) -> serde_json::Value {
+    use base64::Engine as _;
+    json!({"name": "records.CSV", "data": base64::engine::general_purpose::STANDARD.encode(bytes), "x": 12, "y": 34})
+}
+
+#[test]
+fn csv_import_preserves_cell_text_and_undoes_as_one_table() {
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    let before = s.doc().unwrap().node_count();
+    let csv = "\u{feff}\"last, first\",\"two\r\nlines\"\r\n\"say \"\"yes\"\"\",\r\n";
+    let result = s.execute("file.import", &csv_params(csv.as_bytes())).unwrap();
+    assert!(result.get("warnings").is_none());
+    assert_eq!((result["rows"].as_u64(), result["columns"].as_u64()), (Some(2), Some(2)));
+    for (row, expected) in [["last, first", "two\nlines"], ["say \"yes\"", ""]].iter().enumerate() {
+        for (column, text) in expected.iter().enumerate() {
+            let id = crate::params::id_of(&result["cells"][row][column]).unwrap();
+            assert_eq!(&s.doc().unwrap().node(id).unwrap().kind.text().unwrap().characters, text);
+        }
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().node_count(), before);
+}
+
+#[test]
+fn csv_import_warns_only_when_a_row_or_column_is_lost() {
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    for (csv, rows, cols, truncated) in [
+        ("one\n".repeat(MAX_ROWS), MAX_ROWS, 1, false),
+        ("one\n".repeat(MAX_ROWS + 1), MAX_ROWS, 1, true),
+        (",".repeat(MAX_COLUMNS - 1), 1, MAX_COLUMNS, false),
+        (",".repeat(MAX_COLUMNS), 1, MAX_COLUMNS, true),
+    ] {
+        let r = s.execute("file.import", &csv_params(csv.as_bytes())).unwrap();
+        assert_eq!(r["rows"], rows);
+        assert_eq!(r["columns"], cols);
+        assert_eq!(r["warnings"].as_array().is_some_and(|w| !w.is_empty()), truncated);
+    }
+}
+
+#[test]
+fn invalid_csv_and_csv_outside_a_board_leave_the_document_intact() {
+    let mut s = Session::new();
+    assert!(s.execute("file.import", &csv_params(b"a,b")).is_err());
+    s.execute("file.newBoard", &json!({})).unwrap();
+    let before = s.doc().unwrap().node_count();
+    for bytes in [b"".as_slice(), b"a,\"no end", b"\"a\"b", b"stray\"quote", b"\xff"] {
+        assert!(s.execute("file.import", &csv_params(bytes)).is_err());
+        assert_eq!(s.doc().unwrap().node_count(), before);
     }
 }
