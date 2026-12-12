@@ -93,3 +93,35 @@ fn a_session_this_app_hosts_uploads_nothing() {
     s.execute("collab.host", &json!({})).unwrap();
     assert!(s.live_summary()["upload"].is_null());
 }
+
+#[test]
+fn oversized_live_comment_upload_is_refused_before_sending_and_the_next_post_syncs() {
+    use base64::Engine as _;
+    let (mut s, script) = session();
+    let mut doc = figcraft_doc::Document::new("Team file");
+    doc.repair();
+    let (mut server, me, welcome) = serve(&doc);
+    s.execute("collab.join", &json!({"link": "figcraft://join?host=a:1&file=f&token=t"})).unwrap();
+    push(&script, vec![Event::Welcome { info: info(Role::Guest, me), peers: vec![] }, welcome]);
+    s.live_poll();
+
+    // A complete single-pixel GIF, with 13 MiB of valid GIF comment data.
+    let mut gif = b"GIF89a".to_vec();
+    gif.extend_from_slice(&[1, 0, 1, 0, 0x80, 0, 0, 40, 0, 0, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x21, 0xfe]);
+    while gif.len() < 13 << 20 {
+        gif.extend_from_slice(&[255; 256]);
+    }
+    gif.extend_from_slice(&[0, 0x3b]);
+    let attachment = json!({"data": base64::engine::general_purpose::STANDARD.encode(gif), "name": "large.gif"});
+    let error = s.execute("comment.add", &json!({"x": 0, "y": 0, "attachments": [attachment]})).unwrap_err();
+    assert!(error.to_string().contains("17 MiB live upload limit"), "{error}");
+    assert!(s.doc().unwrap().comments.is_empty() && s.doc().unwrap().images.is_empty());
+    s.live_sync();
+    assert!(!script.lock().unwrap().msgs.iter().any(|m| matches!(m, figcraft_collab::ClientMsg::Changes { .. })));
+    s.execute("comment.add", &json!({"x": 0, "y": 0, "text": "Still connected"})).unwrap();
+    s.live_sync();
+    push(&script, relay(&script, &mut server, me));
+    s.live_poll();
+    assert_eq!(stage(&s), "saved");
+    assert_eq!(server.document().comments[0].first.text, "Still connected");
+}

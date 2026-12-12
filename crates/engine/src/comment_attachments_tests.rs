@@ -77,6 +77,11 @@ fn too_large_damaged_or_too_many_files_are_refused_and_nothing_changes() {
     let e = add(&mut s, vec![item(&jpeg, "cut.jpg")]).unwrap_err().to_string();
     assert!(e.contains("cut.jpg") && e.contains("truncated"), "{e}");
 
+    let mut bad_end = png.clone();
+    *bad_end.last_mut().unwrap() ^= 1;
+    let e = add(&mut s, vec![item(&bad_end, "end.png")]).unwrap_err().to_string();
+    assert!(e.contains("end.png") && e.contains("damaged PNG"), "{e}");
+
     let damaged = png[..png.len() - 12].to_vec();
     let e = add(&mut s, vec![item(&damaged, "broken.png")]).unwrap_err().to_string();
     assert!(e.contains("broken.png"), "{e}");

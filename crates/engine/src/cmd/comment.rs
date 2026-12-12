@@ -856,7 +856,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 c.id = s.doc_mut()?.new_comment_id();
                 c.touched_by(&who);
                 let id = c.id;
+                let has_images = !c.first.attachments.is_empty();
                 s.doc_mut()?.comments.push(c);
+                if has_images {
+                    s.check_comment_upload("comment.add")?;
+                }
                 Ok(json!({"id": id, "link": link(id)}))
             }
         ),
@@ -872,10 +876,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 let text = new_text("comment.reply", p, &attached)?;
                 let r = Message { attachments: attached, ..new_message(s, who.clone(), text) };
                 let c = s.doc_mut()?.comment_mut(id).ok_or_else(|| bad("comment.reply", "no comment"))?;
+                let has_images = !r.attachments.is_empty();
                 c.replies.push(r);
                 c.resolved = false;
                 c.touched_by(&who);
-                Ok(json!({"reply": c.replies.len() - 1}))
+                let reply = c.replies.len() - 1;
+                if has_images {
+                    s.check_comment_upload("comment.reply")?;
+                }
+                Ok(json!({"reply": reply}))
             }
         ),
         spec!(

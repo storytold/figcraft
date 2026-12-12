@@ -2004,6 +2004,11 @@ pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, Error> {
     encode_into(msg, Vec::new())
 }
 
+/// Size of the version byte and postcard payload without allocating an output buffer.
+pub fn encoded_size<T: Serialize>(msg: &T) -> Result<usize, Error> {
+    postcard::experimental::serialized_size(msg).map(|n| n + 1).map_err(|e| Error::Encode(e.to_string()))
+}
+
 /// Append the binary form of `msg` to an owned prefix, without a second payload-sized buffer.
 pub fn encode_into<T: Serialize>(msg: &T, mut prefix: Vec<u8>) -> Result<Vec<u8>, Error> {
     prefix.push(WIRE_VERSION);

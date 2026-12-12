@@ -38,6 +38,37 @@ impl Session {
         self.live.doc(uid).is_some_and(Live::syncing)
     }
 
+    /// Check the outgoing post before the command commits its document or queues a live edit.
+    pub(crate) fn check_comment_upload(&self, cmd: &str) -> Result<()> {
+        use figcraft_collab::message::{BranchReq, ClientMsg, encoded_size};
+        let ds = self.ds()?;
+        let uid = ds.branch_of.as_ref().map_or(ds.uid, |(main, _)| *main);
+        let Some(live) = self.live.doc(uid) else { return Ok(()) };
+        let Some(client) = &live.client else { return Ok(()) };
+        let size = if let Some((_, id)) = &ds.branch_of {
+            let Some(branch) = live.branch_replicas.get(id) else { return Ok(()) };
+            figcraft_collab::diff(&branch.view, &ds.doc)
+                .and_then(|d| encoded_size(&ClientMsg::Branch(Box::new(BranchReq::Edit { id: id.clone(), changes: d.changes }))))
+        } else {
+            client.edit_size(&ds.doc)
+        }
+        .map_err(|e| bad(cmd, e.to_string()))?;
+        // Public servers allow the advertised file size plus a MiB for its envelope. Until
+        // hosting info arrives, a guest uses the default public file budget.
+        let private_limit = figcraft_collab::Limits::default().max_message_bytes as u64;
+        let limit = live.hosting.as_ref().map_or_else(
+            || if live.role() == Some(super::Role::Host) { private_limit } else { 17 << 20 },
+            |host| {
+                let limit = host.max_file_mb.saturating_add(1).saturating_mul(1 << 20);
+                if host.open { limit } else { limit.max(private_limit) }
+            },
+        );
+        if size as u64 > limit {
+            return Err(bad(cmd, format!("this post exceeds the {} MiB live upload limit after encoding; use smaller images", limit >> 20)));
+        }
+        Ok(())
+    }
+
     /// Sync the edits of session document `uid` as one batch: one step of the user's undo history
     /// called `label`, or not undoable (`None`: also what changed it outside a command). Nothing
     /// while a gesture or preview shows, or inside a group (it syncs when the group ends).

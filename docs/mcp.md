@@ -2362,7 +2362,7 @@ an area comment's rectangle moves along with its pin, unchanged on the page).
 `comment.add` and `comment.reply` also take `attachments: [{data (base64) | path, name?}]`: images
 and GIFs that go with the message, up to 10 images totaling at most 20 MB, kept in the file as its images
 (they save, reopen and sync to a live session, a comment link's guests included); `text` may then be
-left out. Desktop-only image formats such as HEIC and AVIF are stored as PNG so browser participants can view them. A file that is too large, a video, or one that isn't an image FigCraft reads or is
+left out. In a live session the encoded post must also fit the server upload limit. Desktop-only image formats such as HEIC and AVIF are stored as PNG so browser participants can view them. A file that is too large, a video, or one that isn't an image FigCraft reads or is
 damaged refuses the command, naming the file and saying why, and nothing is added. Only a `path`'s
 file name is kept as the attachment's name.
 An agent comments under its own name, never the user's: every command an MCP client runs acts as

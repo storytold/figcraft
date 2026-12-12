@@ -7,7 +7,47 @@ use figcraft_doc::{Attachment, Document};
 use crate::Error;
 use crate::change::{Change, DocProp, Entry};
 
-pub(crate) fn validate(before: &Document, doc: &Document, changes: &[Change], comment_link: bool, reads_attachments: bool) -> Result<(), Error> {
+/// Older peers send a whole thread for a read receipt and omit its attachments.
+pub(crate) fn merge_legacy_receipts(doc: &Document, changes: &mut [Change]) -> Result<(), Error> {
+    let incompatible = || Error::Invalid("update your app to change a thread with image attachments".into());
+    for change in changes {
+        match change {
+            Change::Put { entry: Entry::Comment(id), value } => {
+                let Some(thread) = doc.comment(*id).filter(|c| c.messages().any(|m| !m.attachments.is_empty())) else { continue };
+                let incoming: figcraft_doc::Comment = value.read("comment")?;
+                let mut projected = thread.clone();
+                projected.first.attachments.clear();
+                for reply in &mut projected.replies {
+                    reply.attachments.clear();
+                }
+                projected.read_by.clone_from(&incoming.read_by);
+                if incoming != projected {
+                    return Err(incompatible());
+                }
+                let mut merged = thread.clone();
+                let readers = incoming.read_by.as_ref().ok_or_else(incompatible)?;
+                let mut seen: BTreeSet<_> = thread.read_by.iter().flatten().collect();
+                let added: Vec<_> = readers.iter().filter(|r| seen.insert(*r)).cloned().collect();
+                if added.is_empty() && thread.read_by != incoming.read_by {
+                    return Err(incompatible());
+                }
+                if let Some(read_by) = &mut merged.read_by {
+                    read_by.extend(added);
+                } else {
+                    return Err(incompatible());
+                }
+                *value = crate::change::Json::of(&merged)?;
+            }
+            Change::SetDoc { prop: DocProp::Comments, .. } if doc.comments.iter().any(|c| c.messages().any(|m| !m.attachments.is_empty())) => {
+                return Err(incompatible());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate(before: &Document, doc: &Document, changes: &[Change], comment_link: bool) -> Result<(), Error> {
     let mut threads = BTreeSet::new();
     let mut images = BTreeSet::new();
     let mut all_threads = false;
@@ -27,11 +67,6 @@ pub(crate) fn validate(before: &Document, doc: &Document, changes: &[Change], co
         return Ok(());
     }
     let previous: BTreeMap<_, _> = before.comments.iter().filter(|c| all_threads || threads.contains(&c.id)).map(|c| (c.id, c)).collect();
-    // A legacy peer replaces the whole thread even for a read receipt. It cannot
-    // distinguish an omitted attachment list from one intentionally cleared.
-    if !reads_attachments && previous.values().any(|thread| thread.messages().any(|m| !m.attachments.is_empty())) {
-        return Err(Error::Invalid("update your app to change a thread with image attachments".into()));
-    }
     let mut decoded = BTreeMap::new();
     for thread in &doc.comments {
         let changed = all_threads || threads.contains(&thread.id);

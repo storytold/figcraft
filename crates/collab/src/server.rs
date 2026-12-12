@@ -700,14 +700,19 @@ impl Server {
             // A batch already processed (a copy sent again around a reconnect) is ignored: the
             // client learned what happened to it from the catch-up.
             ClientMsg::Changes { batch_id, .. } if self.issued.get(&from).is_some_and(|p| batch_id <= p.last_batch) => Vec::new(),
-            ClientMsg::Changes { base_seq, batch_id, changes } => {
+            ClientMsg::Changes { base_seq, batch_id, mut changes } => {
                 let mut denied = true;
                 let result = match self.limited.get(&from) {
                     Some(Access::View) => Err(Error::Invalid(VIEW_ONLY.into())),
                     Some(Access::Comment) if !Change::only_comments(self.document(), &changes) => Err(Error::Invalid(COMMENT_ONLY.into())),
                     _ => {
                         denied = false;
-                        self.accept(from, base_seq, &changes)
+                        let merged = if self.reads(from).comment_attachments {
+                            Ok(())
+                        } else {
+                            crate::attachments::merge_legacy_receipts(self.document(), &mut changes)
+                        };
+                        merged.and_then(|()| self.accept(from, base_seq, &changes))
                     }
                 };
                 if let Some(p) = self.issued.get_mut(&from) {
@@ -858,13 +863,7 @@ impl Server {
         }
         let mut next = self.state.clone();
         let applied = next.apply(changes, Mode::Strict)?;
-        crate::attachments::validate(
-            self.document(),
-            next.document(),
-            changes,
-            self.limited.get(&from) == Some(&Access::Comment),
-            self.reads(from).comment_attachments,
-        )?;
+        crate::attachments::validate(self.document(), next.document(), changes, self.limited.get(&from) == Some(&Access::Comment))?;
         if next.document().node_count() > self.limits.max_nodes {
             return Err(Error::Invalid(format!("more than {} layers", self.limits.max_nodes)));
         }
@@ -1217,6 +1216,14 @@ impl Server {
     }
 
     fn apply_branch(&self, from: u32, replica: &Replica, changes: &[Change]) -> Result<(Replica, Vec<NodeId>), Error> {
+        let mut legacy;
+        let changes = if self.reads(from).comment_attachments {
+            changes
+        } else {
+            legacy = changes.to_vec();
+            crate::attachments::merge_legacy_receipts(replica.document(), &mut legacy)?;
+            &legacy
+        };
         for c in changes {
             if matches!(c, Change::Put { entry: Entry::Image(_), .. }) {
                 let mut probe = replica.clone();
@@ -1229,7 +1236,7 @@ impl Server {
         if next.document().node_count() > self.limits.max_nodes {
             return Err(Error::Invalid(format!("more than {} layers", self.limits.max_nodes)));
         }
-        crate::attachments::validate(replica.document(), next.document(), changes, false, self.reads(from).comment_attachments)?;
+        crate::attachments::validate(replica.document(), next.document(), changes, false)?;
         Ok((next, applied.deleted))
     }
 

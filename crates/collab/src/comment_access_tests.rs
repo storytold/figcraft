@@ -218,10 +218,14 @@ fn live_attachment_validation_rejects_the_whole_batch_with_a_reason() {
     }
     large.extend_from_slice(&[0, 0x3b]);
     let solid = craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgb, vec![20, 40, 60]).unwrap();
+    let mut png = craft_image_codecs::encode(&solid, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    *png.last_mut().unwrap() ^= 1;
+    assert_eq!(craft_image_codecs::decode(&png).unwrap().dimensions(), (1, 1));
     let mut jpeg = craft_image_codecs::encode(&solid, craft_image_codecs::Format::Jpeg, &Default::default()).unwrap();
     jpeg.pop();
     assert_eq!(craft_image_codecs::decode(&jpeg).unwrap().dimensions(), (1, 1));
     for (count, bytes, existing, access, reason) in [
+        (1, png, false, Access::Comment, "damaged PNG"),
         (1, jpeg, false, Access::Comment, "truncated"),
         (1, b"broken".to_vec(), false, Access::Comment, "unreadable image"),
         (1, b"broken".to_vec(), true, Access::Edit, "unreadable image"),
@@ -267,15 +271,33 @@ fn legacy_read_receipt_cannot_remove_comment_attachments() {
     let image = crate::image_tests::sha256_hex(&bytes);
     doc.images.insert(image.clone(), figcraft_doc::ImageData::new(std::sync::Arc::new(bytes), 1, 1));
     thread.first.attachments.push(figcraft_doc::Attachment { image, width: 1, height: 1, name: "idea.gif".into() });
+    thread.read_by = Some(vec!["Cy".into()]);
     doc.comments.push(thread.clone());
     let mut server = Server::new(doc, "", Limits::default());
     let mut old = join_as(&mut server, Access::Comment, "0.12.1 comments");
+    let mut current = join_as(&mut server, Access::Edit, &message::client_version());
     let out = send(
         &mut server,
         &mut old,
         |doc| {
             doc.comments[0].read_by = Some(vec!["Ada".into()]);
             doc.comments[0].first.attachments.clear();
+        },
+        &mut [&mut current],
+    );
+    assert!(accepted(&out), "{out:?}");
+    thread.set_read("Ada", true);
+    assert_eq!(current.document().comments[0], thread);
+    assert_eq!(server.document().comments[0], thread);
+    let mut reopened = old.document().clone();
+    assert!(!reopened.comments[0].set_read("Ada", true));
+    assert!(old.edit(&reopened).unwrap().is_none());
+    let out = send(
+        &mut server,
+        &mut old,
+        |d| {
+            d.comments[0].first.attachments.clear();
+            d.comments[0].first.text.push('!');
         },
         &mut [],
     );

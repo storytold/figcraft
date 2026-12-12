@@ -267,6 +267,12 @@ impl Client {
         self.edit_with(doc, Some(""))
     }
 
+    /// The wire size an edit would queue, including any other changes since the last batch.
+    pub fn edit_size(&self, doc: &Document) -> Result<usize, Error> {
+        let changes = diff(self.view(), doc)?.changes;
+        crate::message::encoded_size(&ClientMsg::Changes { base_seq: self.seq, batch_id: self.next_batch, changes })
+    }
+
     /// [`edit`](Self::edit) with the undo step's label (`None`: not undoable, e.g. a change no
     /// command made; the redo steps stay).
     pub fn edit_with(&mut self, doc: &Document, undo_label: Option<&str>) -> Result<Option<ClientMsg>, Error> {
