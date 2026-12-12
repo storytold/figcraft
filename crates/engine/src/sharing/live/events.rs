@@ -322,17 +322,11 @@ impl Session {
             (Signal::READY, _) if sig.text == Signal::HIGH_FIVE && live.info.as_ref().is_some_and(|i| i.me == peer) => {
                 live.high_fives = true;
             }
-            // The host reads layer tokens: this session's client may send them from now on (and
-            // a client created by a welcome later in this same poll inherits the flag).
+            // The host reads layer tokens: this session's client may send them from now on (it
+            // strips them until told, so an older host never chokes on the property), and a
+            // client created by a welcome later in this same poll inherits the session flag.
             (Signal::READY, _) if sig.text == Signal::NODE_GUID && live.info.as_ref().is_some_and(|i| i.me == peer) => {
                 live.server_reads_guid = true;
-                if let Some(c) = live.client.as_mut() {
-                    c.note_server_reads_guid();
-                }
-            }
-            // The host reads layer tokens: this session's client may send them from now on
-            // (it strips them until told, so an older host never chokes on the property).
-            (Signal::READY, _) if sig.text == Signal::NODE_GUID && live.info.as_ref().is_some_and(|i| i.me == peer) => {
                 if let Some(c) = live.client.as_mut() {
                     c.note_server_reads_guid();
                 }
