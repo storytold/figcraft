@@ -974,10 +974,22 @@ pub(crate) fn as_window<R>(app: &mut FigApp, id: u64, f: impl FnOnce(&mut FigApp
 }
 
 /// Run `f` as the window that last had the focus, outside its frame: what a menu outside the
-/// windows (the macOS menu bar) acts on and shows.
-pub fn as_focused<R>(app: &mut FigApp, f: impl FnOnce(&mut FigApp) -> R) -> Option<R> {
+/// windows (the macOS menu bar) acts on and shows. A file of another window it shows comes to the
+/// front in that window, as after a frame.
+pub fn as_focused<R>(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp) -> R) -> Option<R> {
     let id = if app.windows.exists(app.windows.focused) { app.windows.focused } else { 0 };
-    as_window(app, id, f)
+    let files_before = app.session.docs.len();
+    if id == 0 {
+        let r = f(app);
+        settle(app, ctx, files_before);
+        return Some(r);
+    }
+    let e = enter(app, id)?;
+    let r = f(app);
+    adopt(app, &e);
+    settle(app, ctx, files_before);
+    leave(app, e, None);
+    Some(r)
 }
 
 /// One frame of window `id`, with its state swapped in.

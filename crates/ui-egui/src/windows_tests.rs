@@ -911,3 +911,27 @@ fn another_window_drawing_keeps_return_to_instance() {
     app.run("component.returnToInstance", json!({}));
     assert_eq!(app.session.ds().unwrap().selection, vec![inst]);
 }
+
+/// Asserts a menu outside the windows (the macOS menu bar) that, as the focused window, shows
+/// another window's file leaves that file shown there, as a frame does.
+#[test]
+fn a_file_of_another_window_chosen_outside_a_frame_stays_shown() {
+    let mut s = Session::empty();
+    for n in ["A1", "A2", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 2})).unwrap()["window"].as_u64().unwrap();
+    frame(&ctx, &mut app, false);
+    app.session.active = 0;
+    frame(&ctx, &mut app, false);
+    let a2 = app.session.docs[1].uid;
+    assert_ne!(app.session.ds().unwrap().uid, a2);
+    app.windows.focused = w;
+    crate::windows::as_focused(&mut app, &ctx, |app| app.session.active = 1);
+    assert_eq!(app.session.ds().unwrap().uid, a2, "the main window shows A2");
+    assert_eq!(app.windows.focused, 0, "and has the focus");
+}

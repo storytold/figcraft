@@ -169,20 +169,17 @@ impl eframe::App for App {
             #[cfg(target_os = "macos")]
             if let Some(menu) = self.native_menu.as_mut() {
                 use figcraft_ui_egui::{menus, windows};
-                // A menu opening has the recent files looked at again, off this thread.
-                if menu.take_opened() {
-                    windows::guard(fig, ctx, |fig| menus::read_recent_files(fig, ctx));
-                }
-                menus::poll_recent_files(fig, ctx);
-                let modal = ctx.memory(|m| m.top_modal_layer().is_some());
+                let opened = menu.take_opened();
                 // As the window with the focus, whose document the menus act on and show, and in
                 // the guard, under the file roots the in-window menu reads with.
                 windows::guard(fig, ctx, |fig| {
-                    let _ = windows::as_focused(fig, |fig| {
-                        // A text field or a text being edited takes Edit's Cut, Copy, Paste, Select
-                        // all, Undo and Redo as their keys, clicked or pressed.
-                        let editing = ctx.egui_wants_keyboard_input() || mac_menu::editing_text(fig);
-                        menu.set_gate(craft_menu::Gate::default().modal(modal).text_editing(editing));
+                    let _ = windows::as_focused(fig, ctx, |fig| {
+                        // A menu opening has its recent files looked at again, off this thread.
+                        if opened {
+                            menus::read_recent_files(fig, ctx);
+                        }
+                        menus::poll_recent_files(fig, ctx);
+                        menu.set_gate(mac_menu::gate(fig));
                         for cmd in menu.take_clicks(ctx) {
                             mac_menu::run(fig, &cmd);
                         }

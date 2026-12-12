@@ -2,6 +2,7 @@
 //! model, with the labels, shortcuts, states, recent files and plugins the in-window main menu
 //! shows (`figcraft_ui_egui::menus`), so the system bar and the window's menu list the same commands.
 
+use craft_keymap::{Key, Mods};
 use craft_menu::{Chord, CommandRef, Item, ItemRole, Layout, LayoutOptions, Menu, MenuBar, MenuRole, Node};
 use figcraft_engine::catalog::{MENU, SEP};
 use figcraft_ui_egui::FigApp;
@@ -58,10 +59,28 @@ fn keymap_keys_only(nodes: &mut [Node]) {
     }
 }
 
-/// Whether a text layer is being edited on the canvas, which takes the text-editing keys as a
-/// text field does.
-pub fn editing_text(app: &FigApp) -> bool {
-    app.session.ds().is_ok_and(|d| d.text_edit.is_some())
+/// What the menus may do now, for `app` as the focused window: with a dialog up only the system's
+/// items; while a shortcut is recorded every key goes to the recorder; while a text field of the
+/// window or a text layer on the canvas is edited, the text-editing keys go to the text.
+pub fn gate(app: &FigApp) -> craft_menu::Gate {
+    let recording = app.ui.shortcut_rebind.as_ref().is_some_and(|r| r.recording);
+    craft_menu::Gate::default().modal(app.ui.modal_up).recording_shortcut(recording).text_editing(editing(app))
+}
+
+fn editing(app: &FigApp) -> bool {
+    app.ui.keyboard_taken || app.session.ds().is_ok_and(|d| d.text_edit.is_some())
+}
+
+/// The Edit commands a text being edited takes as its own.
+const TEXT_COMMANDS: [&str; 6] = ["edit.undo", "edit.redo", "edit.cut", "edit.copy", "edit.paste", "select.all"];
+
+/// Whether `it` is greyed while text is edited: craft-menu sends a click on one of
+/// [`TEXT_COMMANDS`] to the text as its key when that key is one a text field reads; without such
+/// a key (none, or one the person changed it to) the click would act on the document instead.
+fn greyed_while_editing(it: &Item) -> bool {
+    const CLIPBOARD: [Chord; 3] = [Chord::new(Mods::CMD, Key::C), Chord::new(Mods::CMD, Key::X), Chord::new(Mods::CMD, Key::V)];
+    let text_key = |c: &Chord| CLIPBOARD.contains(c) || craft_keymap::text_editing_chords(craft_keymap::Platform::Mac).contains(c);
+    TEXT_COMMANDS.contains(&it.command.id.as_str()) && !it.shortcut.as_ref().is_some_and(text_key)
 }
 
 /// Run a chosen item.
@@ -120,6 +139,9 @@ fn item(app: &FigApp, id: &str, english: &str) -> Item {
     // A bare key (a tool's letter) shows beside the label; craft-menu makes only ⌘ and ⌃ chords key equivalents.
     if let Some(chord) = figcraft_ui_egui::shortcuts::shortcut(id).and_then(|spec| Chord::parse(spec).ok()) {
         it = it.shortcut(chord);
+    }
+    if editing(app) && greyed_while_editing(&it) {
+        it = it.enabled(false);
     }
     if let Some(on) = figcraft_engine::cmd::view::checked(&app.session, id) {
         it = it.check(on);
@@ -219,6 +241,25 @@ mod tests {
             let in_main_menu = figcraft_ui_egui::menus::TOP_MENUS.contains(&top) && (figcraft_ui_egui::menus::PLUGINS_RUN || top != "Plugins");
             assert_eq!(shown.iter().any(|id| id == m.id), in_main_menu, "{} ({}) in the system bar", m.id, m.menu);
         }
+    }
+
+    /// While text is edited, Edit's text commands stay available only with a key a text field reads,
+    /// which craft-menu sends to the text; without one a click would act on the document.
+    #[test]
+    fn edit_text_commands_without_a_text_key_are_greyed_while_editing() {
+        use craft_keymap::{Key, Mods};
+        use craft_menu::{Chord, Item};
+        let cut = |key: Option<Chord>| {
+            let it = Item::new("edit.cut", "Cut");
+            super::greyed_while_editing(&match key {
+                Some(c) => it.shortcut(c),
+                None => it,
+            })
+        };
+        assert!(!cut(Some(Chord::new(Mods::CMD, Key::X))), "⌘X reaches the text");
+        assert!(cut(None), "no key: greyed");
+        assert!(cut(Some(Chord::new(Mods::CMD, Key::U))), "a key a text field doesn't read: greyed");
+        assert!(!super::greyed_while_editing(&Item::new("edit.duplicate", "Duplicate")), "not a text command");
     }
 
     /// Preferences… shows ⌘, while the keymap gives it that key, and no key once the person removed it:

@@ -102,6 +102,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # Native macOS app menu (whose Quit (⌘Q) asks the app first via the guarded close path, issue
 # #857) and Window menu (so AppKit registers `windowsMenu` and Move & Resize window tiling).
 craft-menu = { workspace = true }
+# Which keys a text field reads, for the Edit items the menu bar sends to the text.
+craft-keymap = { workspace = true }
 
 [dev-dependencies]
 wat = { workspace = true }

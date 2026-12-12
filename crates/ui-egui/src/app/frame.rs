@@ -150,6 +150,8 @@ impl FigApp {
     /// Finish the frame that applies an injected batch: acknowledge it once the pass is presented,
     /// and stop fencing the system clipboard. Only the viewport whose batch this frame took acts.
     pub(crate) fn end_input_frame(&mut self, ctx: &egui::Context) {
+        self.ui.keyboard_taken = ctx.egui_wants_keyboard_input();
+        self.ui.modal_up = ctx.memory(|m| m.top_modal_layer().is_some());
         if self.applied_frame != Some(ctx.viewport_id()) {
             // Only the viewport the click was sent to counts its frames down: another window's
             // frames don't end it early.

@@ -671,13 +671,15 @@ pub(crate) struct Menu<'a> {
 pub fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> usize {
     let searching = !query.is_empty();
     // A search reaches every recent file; the files shown without one stay known through it.
-    let paths: Vec<String> = listed(&app.session.prefs.recent_files).take(if searching { usize::MAX } else { SHOWN }).cloned().collect();
+    // Every recent file (at most `MAX_RECENT`) is kept looked at, for File ▸ Open recent too.
+    let all: Vec<String> = listed(&app.session.prefs.recent_files).cloned().collect();
+    let paths: Vec<String> = all.iter().take(if searching { usize::MAX } else { SHOWN }).cloned().collect();
     let time = ui.input(|i| i.time);
     let now = figcraft_engine::cmd::comment::now_secs();
     let reduce_motion = app.reduce_motion();
     let (view, sort) = (View::of(&app.session.prefs), Sort::of(&app.session.prefs));
     let state = &mut app.ui.home_view.recents;
-    state.refresh(ui.ctx(), &paths, time);
+    state.refresh(ui.ctx(), &all, time);
     let mut files = sorted(state.shown(&paths), sort);
     if searching {
         let docs = &app.session.docs;
