@@ -247,20 +247,7 @@ fn follow(app: &mut FigApp) {
     let edited = !std::ptr::eq(dev.doc_seen.as_ptr(), Arc::as_ptr(&ds.doc));
     dev.doc_seen = Arc::downgrade(&ds.doc);
     let (filter, measured) = (&dev.categories, &dev.measured);
-    let find = |w: Picked| {
-        w.find(doc).filter(|w| match *w {
-            Picked::Annotation(id, k, _) => {
-                shows.0
-                    && doc.page_of(id) == Some(ds.page)
-                    && ds.focused().is_none_or(|f| doc.is_ancestor(f, id))
-                    && drawn(doc, id)
-                    && doc.node(id).is_some_and(|n| {
-                        n.annotations.get(k).is_some_and(|a| filter.shows(doc, a)) && !(edited && Picked::twinned(&n.annotations, k))
-                    })
-            }
-            Picked::Measurement(..) => shows.1 && measured.iter().any(|m| placed_pick(m) == *w && measurement_shown(ds, m)),
-        })
-    };
+    let find = |w: Picked| w.find(doc).filter(|w| shows_now(ds, filter, measured, shows, edited, *w));
     let picked = dev.picked.take().map(|(w, sel)| (find(w), sel));
     let press = dev.press.take().and_then(|p| Some(Press { what: find(p.what)?, ..p }));
     let menu = dev.menu.take().and_then(|(at, w, line, frame)| Some((at, find(w)?, line, frame)));
@@ -273,6 +260,25 @@ fn follow(app: &mut FigApp) {
     (dev.press, dev.menu, dev.label_edit) = (press, menu, label_edit);
     if dev.press.is_none() {
         dev.preview.clear();
+    }
+}
+
+/// Whether `w` shows on the canvas now: its overlay on (`shows`: annotations, measurements), its
+/// layers drawn on the current page (in the focus view, inside its frame), a note in the category
+/// filter and, after an `edited` file, without a twin that could have taken its place.
+fn shows_now(ds: &figcraft_engine::DocState, filter: &CategoryFilter, measured: &[Placed], shows: (bool, bool), edited: bool, w: Picked) -> bool {
+    let doc = &ds.doc;
+    match w {
+        Picked::Annotation(id, k, _) => {
+            shows.0
+                && doc.page_of(id) == Some(ds.page)
+                && ds.focused().is_none_or(|f| doc.is_ancestor(f, id))
+                && drawn(doc, id)
+                && doc
+                    .node(id)
+                    .is_some_and(|n| n.annotations.get(k).is_some_and(|a| filter.shows(doc, a)) && !(edited && Picked::twinned(&n.annotations, k)))
+        }
+        Picked::Measurement(..) => shows.1 && measured.iter().any(|m| placed_pick(m) == w && measurement_shown(ds, m)),
     }
 }
 
@@ -525,19 +531,24 @@ fn hit(app: &FigApp, pos: Pos2) -> Option<(LineOf, Pos2)> {
     })
 }
 
-/// Whether `pos` is over a callout or label drawn before an edit to its layer's notes or
-/// measurements (one that hasn't been drawn again since).
+/// Whether `pos` is over a callout or label drawn before an edit that it hasn't been drawn again
+/// since: one to its layer's notes or measurements, or one that hid it (its layer or a frame
+/// around it hidden, another page, the category filter).
 fn stale_under(app: &FigApp, pos: Pos2) -> bool {
     let dev = &app.ui.dev;
     let (Some(then), Ok(ds)) = (&dev.painted, app.session.ds()) else { return false };
     if Arc::ptr_eq(then, &ds.doc) {
         return false;
     }
-    let changed = |w: Picked| match w {
-        Picked::Annotation(id, ..) => then.node(id).map(|n| &n.annotations) != ds.doc.node(id).map(|n| &n.annotations),
-        Picked::Measurement(id, ..) => then.node(id).map(|n| &n.measurements) != ds.doc.node(id).map(|n| &n.measurements),
+    let shows = (shows_annotations(app), shows_measurements(app));
+    let stale = |w: Picked| {
+        let changed = match w {
+            Picked::Annotation(id, ..) => then.node(id).map(|n| &n.annotations) != ds.doc.node(id).map(|n| &n.annotations),
+            Picked::Measurement(id, ..) => then.node(id).map(|n| &n.measurements) != ds.doc.node(id).map(|n| &n.measurements),
+        };
+        changed || !shows_now(ds, &dev.categories, &dev.measured, shows, false, w)
     };
-    dev.callouts.iter().any(|(r, w)| r.contains(pos) && changed(*w)) || dev.labels.borrow().iter().any(|(r, l)| r.contains(pos) && changed(l.what))
+    dev.callouts.iter().any(|(r, w)| r.contains(pos) && stale(*w)) || dev.labels.borrow().iter().any(|(r, l)| r.contains(pos) && stale(l.what))
 }
 
 /// Where a primary button went up this frame, if it did.
@@ -604,8 +615,11 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
         return true;
     }
     // A press on a callout or label drawn from the file before an edit that just landed waits for
-    // them to be drawn again, rather than pick what may now be another one in its place.
+    // them to be drawn again, rather than pick what may now be another one in its place. It lets
+    // go of what was picked, and the next Delete, Backspace or Escape is still the canvas's while
+    // the selection stands, so it reaches neither a layer nor another overlay.
     if (pressed || secondary) && stale_under(app, pos) {
+        (app.ui.dev.picked, app.ui.dev.gone) = (None, Some(app.session.selection()));
         return true;
     }
     let Some((LineOf { what, line, across }, origin)) = hit(app, pos) else {

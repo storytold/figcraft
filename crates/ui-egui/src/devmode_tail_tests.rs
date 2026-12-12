@@ -543,29 +543,70 @@ fn a_press_on_a_callout_before_it_is_drawn_again_picks_no_twin() {
     let mut s = Session::new();
     let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
     let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
+    let c = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 300, "width": 120, "height": 40, "parent": f})).unwrap());
     let mut u = Ui::new(s);
     let note = |y: f64| json!({"id": b, "label": "Same", "position": {"x": 40.0, "y": y}});
-    for y in [0.0, 120.0] {
-        u.run("annotation.add", note(y));
-    }
-    u.run("select.none", json!({}));
-    u.frames(2, Vec::new);
+    u.run("devMode.addMeasurement", json!({"from": c, "side": "bottom"}));
     let bounds = u.app.session.doc().unwrap().world_bounds(b).unwrap();
     let first = u.app.to_screen(bounds.x1 + 40.0, bounds.y0) + egui::vec2(10.0, 10.0);
     // An agent's batch lands (the first note goes, the same comes back last, in the same place),
-    // then the press comes before the callouts are drawn again.
+    // then the press comes before the callouts are drawn again; Delete follows. First with layer c
+    // selected, then with c's measurement picked too: neither c, its measurement nor a note goes.
     let batch = json!({"commands": [
         {"command": "annotation.remove", "params": {"id": b, "index": 0}},
         {"command": "annotation.add", "params": note(0.0)},
     ]});
-    u.app.session.execute("command.batch", &batch).unwrap();
-    u.button(first, true);
-    u.button(first, false);
-    u.key(first, egui::Key::Delete);
-    assert!(u.app.session.doc().unwrap().contains(b));
-    let positions: Vec<_> = u.app.session.doc().unwrap().node(b).unwrap().annotations.iter().map(|a| a.position).collect();
-    assert_eq!(positions.len(), 2, "neither note is removed");
-    assert!(positions.contains(&Some([40.0, 120.0])), "the note below stays");
+    for overlay_picked in [false, true] {
+        // The two notes, the top one first, drawn.
+        while !u.app.session.doc().unwrap().node(b).unwrap().annotations.is_empty() {
+            u.run("annotation.remove", json!({"id": b, "index": 0}));
+        }
+        for y in [0.0, 120.0] {
+            u.run("annotation.add", note(y));
+        }
+        u.run("select.set", json!({"ids": [c]}));
+        u.frames(2, Vec::new);
+        let line = kept_line(&u, |_| true);
+        if overlay_picked {
+            u.button(line, true);
+            u.button(line, false);
+            assert!(u.app.ui.dev.picked.is_some());
+        }
+        u.app.session.execute("command.batch", &batch).unwrap();
+        u.button(first, true);
+        u.button(first, false);
+        assert_eq!(u.app.session.selection(), [c], "the press selects nothing ({overlay_picked})");
+        u.key(first, egui::Key::Delete);
+        let doc = u.app.session.doc().unwrap();
+        assert!(doc.contains(b) && doc.contains(c), "no layer is deleted ({overlay_picked})");
+        assert_eq!(doc.node(c).unwrap().measurements.len(), 1, "the measurement stays ({overlay_picked})");
+        let positions: Vec<_> = doc.node(b).unwrap().annotations.iter().map(|a| a.position).collect();
+        assert_eq!(positions.len(), 2, "neither note is removed ({overlay_picked})");
+        assert!(positions.contains(&Some([40.0, 120.0])), "the note below stays ({overlay_picked})");
+    }
+}
+
+#[test]
+fn a_press_on_a_callout_its_frame_just_hid_selects_nothing() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40, "parent": f})).unwrap());
+    let g = id(&s.execute("shape.rectangle", &json!({"x": 400, "y": 500, "width": 50, "height": 50})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("annotation.add", json!({"id": b, "label": "Note", "position": {"x": 40.0, "y": 0.0}}));
+    u.run("select.set", json!({"ids": [g]}));
+    u.frames(2, Vec::new);
+    let bounds = u.app.session.doc().unwrap().world_bounds(b).unwrap();
+    let callout = u.app.to_screen(bounds.x1 + 40.0, bounds.y0) + egui::vec2(10.0, 10.0);
+    // The frame around b is hidden, and the press on its callout comes before it is drawn again.
+    u.app.session.execute("node.set", &json!({"id": f, "props": {"visible": false}})).unwrap();
+    u.button(callout, true);
+    u.button(callout, false);
+    assert_eq!(u.app.session.selection(), [g], "the hidden layer is not selected");
+    u.key(callout, egui::Key::Delete);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.contains(g), "the selected layer stays");
+    assert_eq!(doc.node(b).unwrap().annotations.len(), 1);
 }
 
 #[test]
