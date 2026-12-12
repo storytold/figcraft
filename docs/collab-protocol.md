@@ -117,6 +117,12 @@ fit FigCraft's architecture:
   Merging an offline or earlier-session branch whose new layers, styles, variables or comments lie
   in another id space is still refused by the app before anything is sent (see
   `crates/engine/src/sharing/branches.rs` and `crates/engine/src/sharing/live/branches.rs`).
+- **Branch reviews** sync for peers that announce both `branches` and `branch-reviews`.
+  After the branch list or a branch creation, `BranchEvent::Reviews` carries that branch's
+  reviewer names, decisions and notes. Editors send `BranchReq::Review` to invite a name or
+  respond under their own session display name. The server broadcasts accepted decisions as
+  `Reviewed` and sends `ReviewRejected` to the sender on refusal. Each branch keeps up to
+  64 reviewers. Confirmed decisions survive reconnects and server restarts.
 - **A shared branch's version history** (versions saved by hand or autosaved on its tab, and its
   own entries for its creation and updates from main) syncs too when the client also announces
   `branch-versions` (and its server answers): after `ServerMsg::Branches` the server sends

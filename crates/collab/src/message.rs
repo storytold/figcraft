@@ -65,6 +65,9 @@ pub const LIBRARY_NOTICES: &str = "library-notices";
 /// clients that say so (older ones keep a branch's history on their own computer).
 pub const BRANCH_VERSIONS: &str = "branch-versions";
 
+/// A peer can read shared branch review decisions.
+pub const BRANCH_REVIEWS: &str = "branch-reviews";
+
 /// The word a client puts in its managing or hosting connection's `client_version` when it reads
 /// [`AdminReply::LinksWithExpiry`] and [`AdminReply::LinkWithExpiry`]: a server tells a link's
 /// expiry ([`LinkInfo::expires`]) only to clients that say so (older ones get the link without it).
@@ -120,7 +123,7 @@ pub const NO_PLUGIN_RATINGS: &str = "this server's plugin directory doesn't keep
 /// The `client_version` this build announces: its version, then what it reads beyond the protocol.
 pub fn client_version() -> String {
     format!(
-        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES}",
+        "{} {SIGNALS} {HOSTING} {COMMENTS} {PACKED} {DESIGN_REVIEW} {BRANCHES} {DELTA_SNAPSHOT} {LIBRARY_NOTICES} {BRANCH_VERSIONS} {BRANCH_REVIEWS} {PLUGIN_HOSTS} {PLUGIN_TEAM_LIBRARIES} {PLUGIN_RATINGS} {PLUGIN_DATA} {LINK_EXPIRY} {HIGH_FIVES}",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -1626,13 +1629,24 @@ pub enum BranchReq {
     Edit { id: String, changes: Vec<Change> },
     UpdateFromMain { id: String, base_changes: Vec<Change>, head_changes: Vec<Change> },
     SetState { id: String, status: BranchStatus },
+    Review { id: String, reviewer: String, review: figcraft_doc::branch_review::BranchReview },
 }
 
 impl BranchReq {
+    /// A refused review leaves any pending design edits on the branch alone.
+    pub fn rejected(&self, reason: String) -> BranchEvent {
+        let id = self.id().to_string();
+        if matches!(self, Self::Review { .. }) { BranchEvent::ReviewRejected { id, reason } } else { BranchEvent::Rejected { id, reason } }
+    }
+
     /// The branch id this request targets.
     pub fn id(&self) -> &str {
         match self {
-            BranchReq::Create { id, .. } | BranchReq::Edit { id, .. } | BranchReq::UpdateFromMain { id, .. } | BranchReq::SetState { id, .. } => id,
+            BranchReq::Create { id, .. }
+            | BranchReq::Edit { id, .. }
+            | BranchReq::UpdateFromMain { id, .. }
+            | BranchReq::SetState { id, .. }
+            | BranchReq::Review { id, .. } => id,
         }
     }
 }
@@ -1669,6 +1683,20 @@ pub enum BranchEvent {
         id: String,
         reason: String,
     },
+    Reviews {
+        id: String,
+        reviewers: figcraft_doc::branch_review::Reviewers,
+    },
+    Reviewed {
+        id: String,
+        author: u32,
+        reviewer: String,
+        review: figcraft_doc::branch_review::BranchReview,
+    },
+    ReviewRejected {
+        id: String,
+        reason: String,
+    },
 }
 
 impl BranchEvent {
@@ -1679,6 +1707,9 @@ impl BranchEvent {
             BranchEvent::Edited { id, .. }
             | BranchEvent::UpdatedFromMain { id, .. }
             | BranchEvent::State { id, .. }
+            | BranchEvent::Reviewed { id, .. }
+            | BranchEvent::ReviewRejected { id, .. }
+            | BranchEvent::Reviews { id, .. }
             | BranchEvent::Rejected { id, .. } => id,
         }
     }

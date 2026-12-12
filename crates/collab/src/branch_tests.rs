@@ -403,3 +403,35 @@ fn branch_messages_leave_plugin_data_out_for_older_peers() {
     let new_list = list(join_as(&mut server, hello("New"), Access::Edit).1);
     assert!(!has(&old_list[0].head_diff) && has(&new_list[0].head_diff));
 }
+
+#[test]
+fn review_responses_belong_to_the_invited_editor() {
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let (doc, ..) = doc();
+    let mut server = Server::new(doc, "tok", Limits::default());
+    let owner = join_editor(&mut server, "Owner");
+    let lee = join_editor(&mut server, "Lee");
+    let (viewer, _) = join_as(&mut server, hello("Lee"), Access::View);
+    server.receive(owner, create_req("b", "Branch", server.seq(), vec![], vec![]));
+    let request = |decision| {
+        ClientMsg::Branch(Box::new(BranchReq::Review {
+            id: "b".into(),
+            reviewer: "Lee".into(),
+            review: BranchReview { decision, note: String::new() },
+        }))
+    };
+    server.receive(owner, request(Decision::Requested));
+    let pending = server.state().unwrap();
+    for peer in [owner, viewer] {
+        let out = server.receive(peer, request(Decision::Approved));
+        assert!(matches!(&out[..], [Outgoing::To(to, ServerMsg::Branch(ev))] if *to == peer && matches!(**ev, BranchEvent::ReviewRejected { .. })));
+        assert_eq!(server.state().unwrap(), pending);
+    }
+    server.journaling(true);
+    server.receive(lee, request(Decision::Approved));
+    let mut restored = Server::restore(pending, "tok", Limits::default()).unwrap();
+    for entry in server.take_journal() {
+        restored.replay(entry).unwrap();
+    }
+    assert_eq!(restored.state().unwrap().reviews["b"]["Lee"].decision, Decision::Approved);
+}

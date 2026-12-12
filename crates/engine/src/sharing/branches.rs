@@ -20,6 +20,7 @@ use std::sync::Arc;
 pub use figcraft_collab::merge::Side;
 use figcraft_collab::merge::{self, Conflict, Key, Plan};
 use figcraft_collab::{Change, Entry, Prop, Target};
+use figcraft_doc::branch_review::{BranchReview, Decision, Reviewers};
 use figcraft_doc::ids::space_of;
 use figcraft_doc::{Document, NodeId};
 use figcraft_format::Branch;
@@ -56,10 +57,25 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "branch.review",
             "Review branch",
-            "{id? (default: the branch tab shown)}  what changed on the branch and on the main file since the branch was made or last updated from main, and where they conflict (the same property changed on both sides, or a layer deleted on one side and edited on the other) → {id, name, state, branch: {layers, document, truncated}, main: {…}, conflicts: [{key, id?, name, property, branch, main, deletedBy?}]}",
+            "{id? (default: the branch tab shown)}  what changed on the branch and on the main file since the branch was made or last updated from main, and where they conflict (the same property changed on both sides, or a layer deleted on one side and edited on the other) → {id, name, state, reviewers, branch: {layers, document, truncated}, main: {…}, conflicts: [{key, id?, name, property, branch, main, deletedBy?}]}",
             false,
             |s, p| serde_json::to_value(review(s, string(p, "id").as_deref())?).map_err(|e| EngineError::Other(e.to_string()))
         ),
+        spec!("branch.requestReview", "Request branch review", "{id?, reviewer, note?}  ask a display name to review the branch", false, |s, p| {
+            set_review(s, p, "branch.requestReview", Decision::Requested)
+        }),
+        spec!("branch.approve", "Approve branch", "{id?, note?}  approve as the current reviewer", false, |s, p| set_review(
+            s,
+            p,
+            "branch.approve",
+            Decision::Approved
+        )),
+        spec!("branch.requestChanges", "Request branch changes", "{id?, note?}  request changes as the current reviewer", false, |s, p| set_review(
+            s,
+            p,
+            "branch.requestChanges",
+            Decision::ChangesRequested
+        )),
         spec!(
             "branch.updateFromMain",
             "Update from main",
@@ -70,7 +86,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "branch.merge",
             "Merge branch",
-            "{id?, resolutions? ({<conflict key>: \"branch\" | \"main\"})}  merge the branch into the main file as one undo step (in a live session one edit everyone gets; refused on a view link), then archive it and show the main file; refused while a conflict has no resolution → {merged, changes, conflicts, index}",
+            "{id?, confirmChangesRequested?, resolutions? ({<conflict key>: \"branch\" | \"main\"})}  merge the branch into the main file as one undo step (in a live session one edit everyone gets; refused on a view link), then archive it and show the main file; refused while a conflict has no resolution → {merged, changes, conflicts, index}",
             false,
             |s, p| combine(s, p, Side::Branch)
         ),
@@ -91,6 +107,7 @@ pub struct Review {
     pub id: String,
     pub name: String,
     pub state: BranchState,
+    pub reviewers: Reviewers,
     /// What changed on the branch since its base.
     pub branch: SideChanges,
     /// What changed on the main file since the branch's base.
@@ -345,8 +362,17 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let id = crate::cmd::file::unique_id(|id| ds.branches.iter().any(|b| b.id == id));
     let uid = ds.uid;
     let time = crate::cmd::comment::now_secs();
-    let branch =
-        Branch { id: id.clone(), name: name.clone(), time, client, state: BranchState::Active, base, head: Arc::new(head), versions: Vec::new() };
+    let branch = Branch {
+        reviewers: Default::default(),
+        id: id.clone(),
+        name: name.clone(),
+        time,
+        client,
+        state: BranchState::Active,
+        base,
+        head: Arc::new(head),
+        versions: Vec::new(),
+    };
     s.ds_mut()?.branches_mut().push(branch.clone());
     if live.is_some() {
         s.live_branch_base(uid, &id);
@@ -410,6 +436,33 @@ fn list(s: &Session) -> Result<Value> {
     ))
 }
 
+fn set_review(s: &mut Session, p: &Value, cmd: &str, decision: Decision) -> Result<Value> {
+    let (mi, bi) = locate(s, cmd, string(p, "id").as_deref())?;
+    let main = &s.docs[mi];
+    let uid = main.uid;
+    if let Some(reason) = s.live_read_only(uid) {
+        return Err(disabled(cmd, reason));
+    }
+    let branch = &main.branches[bi];
+    if branch.state != BranchState::Active {
+        return Err(disabled(cmd, "the branch was merged or archived"));
+    }
+    let reviewer = if decision == Decision::Requested {
+        p.get("reviewer").and_then(Value::as_str).unwrap_or_default().trim().to_owned()
+    } else {
+        s.branch_reviewer_name(uid)
+    };
+    let note = p.get("note").map(|v| v.as_str().ok_or_else(|| bad(cmd, "note must be text"))).transpose()?.unwrap_or_default().to_owned();
+    let review = BranchReview { decision, note };
+    review.validate(&reviewer, &branch.reviewers).map_err(|why| bad(cmd, why))?;
+    let id = branch.id.clone();
+    let pending = s.send_branch_review(uid, &id, &reviewer, &review).map_err(|why| disabled(cmd, why))?;
+    if !pending {
+        s.docs[mi].branches_mut()[bi].reviewers.insert(reviewer.clone(), review);
+    }
+    Ok(json!({"reviewer": reviewer, "decision": decision, "pending": pending}))
+}
+
 fn archive(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "branch.archive";
     let (mi, bi) = locate(s, CMD, string(p, "id").as_deref())?;
@@ -449,6 +502,12 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     if state != BranchState::Active {
         return Err(disabled(cmd, "the branch was merged or archived"));
     }
+    if from == Side::Branch
+        && m.branches[bi].reviewers.values().any(|r| r.decision == Decision::ChangesRequested)
+        && p.get("confirmChangesRequested").and_then(Value::as_bool) != Some(true)
+    {
+        return Err(disabled(cmd, "changes have been requested. Set confirmChangesRequested to true to merge anyway"));
+    }
     // The main file itself, not a version shown in its place.
     m.end_preview();
     // Merging edits the session document, which a view link (or a file on its way) can't.
@@ -459,6 +518,9 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     }
     let live = s.live_client_id(cmd, main_uid)?;
     let picks = resolutions(cmd, p)?;
+    if from == Side::Branch && s.branch_reviews_pending(main_uid, &id) {
+        return Err(disabled(cmd, "waiting for the server to confirm the branch review"));
+    }
     // Flush any local edits on a shared branch before merging into main so the server already
     // holds every node/entry the merge brings in.
     if from == Side::Branch {
@@ -648,6 +710,7 @@ pub fn review_with_documents(s: &Session, mi: usize, bi: usize) -> Result<(Revie
         id: b.id.clone(),
         name: b.name.clone(),
         state: b.state,
+        reviewers: b.reviewers.clone(),
         branch: side_changes(&plan, Side::Branch, &base, &head),
         main: side_changes(&plan, Side::Main, &base, &main),
         conflicts: plan.conflicts.iter().map(|c| conflict_row(&plan, c, &base, &head, &main)).collect(),

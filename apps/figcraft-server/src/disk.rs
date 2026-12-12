@@ -221,8 +221,10 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
     let (generation, body) = snapshot_body(bytes)?;
     let state = match message::decode::<SessionState>(body, body.len()) {
         Ok(state) => state,
-        Err(err) => match message::decode::<SessionStateV2>(body, body.len()) {
-            Ok(v2) => SessionState {
+        Err(err) => match message::decode::<(SessionStateV2, Vec<figcraft_collab::BranchHistory>)>(body, body.len())
+            .or_else(|_| message::decode::<SessionStateV2>(body, body.len()).map(|v2| (v2, Vec::new())))
+        {
+            Ok((v2, histories)) => SessionState {
                 session: v2.session,
                 snapshot: v2.snapshot,
                 seq: v2.seq,
@@ -232,7 +234,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 removed: v2.removed,
                 log: v2.log,
                 branches: v2.branches,
-                branch_versions: Vec::new(),
+                branch_versions: histories,
+                reviews: Default::default(),
             },
             Err(_) => match message::decode::<SessionStateV1>(body, body.len()) {
                 Ok(v1) => SessionState {
@@ -246,6 +249,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                     log: v1.log,
                     branches: Vec::new(),
                     branch_versions: Vec::new(),
+                    reviews: Default::default(),
                 },
                 Err(_) => return Err(format!("the snapshot can't be read: {err}")),
             },
@@ -414,5 +418,10 @@ mod tests {
         let (_, state) = decode_snapshot(&legacy_snapshot(&v2)).unwrap();
         assert_eq!(state.branches, [branch], "the shared branches are kept");
         assert!(state.branch_versions.is_empty());
+
+        let histories = vec![figcraft_collab::BranchHistory { branch: "b1".into(), versions: Vec::new() }];
+        let (_, state) = decode_snapshot(&legacy_snapshot(&(v2, &histories))).unwrap();
+        assert_eq!(state.branch_versions, histories, "pre-review snapshots keep their branch history");
+        assert!(state.reviews.is_empty());
     }
 }

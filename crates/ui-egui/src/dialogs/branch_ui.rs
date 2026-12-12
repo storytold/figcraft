@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use egui::{Align2, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
+use figcraft_doc::branch_review::{Decision, Reviewers};
 use figcraft_doc::{Document, NodeId};
 use figcraft_engine::branches::{self, BranchState, Review, Side, SideChanges};
 use figcraft_engine::devcompare::ChangeKind;
@@ -31,12 +32,25 @@ pub struct ReviewView {
     /// The layer whose frame the images show.
     selected: Option<NodeId>,
     hovered: Option<NodeId>,
+    reviewer: String,
+    note: String,
     cache: Option<Cached>,
 }
 
 impl ReviewView {
     pub fn new(main: u64, id: String) -> Self {
-        Self { main, id, mode: Mode::default(), split: 0.5, picks: BTreeMap::new(), selected: None, hovered: None, cache: None }
+        Self {
+            main,
+            id,
+            mode: Mode::default(),
+            split: 0.5,
+            picks: BTreeMap::new(),
+            selected: None,
+            hovered: None,
+            reviewer: String::new(),
+            note: String::new(),
+            cache: None,
+        }
     }
 }
 
@@ -96,6 +110,7 @@ pub fn banner(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
 enum Action {
     Show(NodeId),
     Pick(String, Side),
+    Review(&'static str),
     Update,
     Merge,
     Close,
@@ -147,6 +162,11 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             cache.shots = frame.map(|f| (f, shot(ctx, main, f, &r.main, &conflicts), shot(ctx, head, f, &r.branch, &conflicts)));
         }
     }
+    let branch = &app.session.docs[mi].branches[bi];
+    let reviewers = &branch.reviewers;
+    let writable = branch.state == BranchState::Active && app.session.live_read_only(view.main).is_none();
+    let me = app.session.branch_reviewer_name(view.main);
+    let warning = reviewers.values().any(|r| r.decision == Decision::ChangesRequested);
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     let size = vec2(1120.0_f32.min(screen.width() - 64.0).max(560.0), 700.0_f32.min(screen.height() - 96.0).max(320.0));
@@ -182,7 +202,9 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                 ui.painter().rect_filled(line, CornerRadius::ZERO, t.border);
                 ui.allocate_ui_with_layout(vec2(LIST_W, body_h), egui::Layout::top_down(egui::Align::Min), |ui| match &cache.review {
                     Ok(r) => {
-                        if let Some(a) = list(ui, &t, r, &view.picks, view.selected, &mut view.hovered) {
+                        if let Some(a) = list(ui, &t, r, &view.picks, view.selected, &mut view.hovered, |ui| {
+                            review_controls(ui, reviewers, &me, writable, &mut view.reviewer, &mut view.note)
+                        }) {
                             action = Some(a);
                         }
                     }
@@ -190,7 +212,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                 });
             });
             if let Ok(r) = &cache.review
-                && let Some(a) = footer(ui, &t, r, &view.picks)
+                && let Some(a) = footer(ui, &t, r, &view.picks, warning)
             {
                 action = Some(a);
             }
@@ -201,6 +223,18 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         Some(Action::Pick(key, side)) => {
             view.picks.insert(key, side);
         }
+        Some(Action::Review(cmd)) => {
+            let mut params = json!({"id": view.id, "note": view.note});
+            if cmd == "branch.requestReview" {
+                params["reviewer"] = json!(view.reviewer);
+            }
+            if app.run(cmd, params).is_some() {
+                view.note.clear();
+                if cmd == "branch.requestReview" {
+                    view.reviewer.clear();
+                }
+            }
+        }
         Some(Action::Update) => {
             if app.run("branch.updateFromMain", json!({"id": view.id, "resolutions": resolutions()})).is_some() {
                 app.toast(tr("Branch updated from main"));
@@ -208,7 +242,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             }
         }
         Some(Action::Merge) => {
-            if app.run("branch.merge", json!({"id": view.id, "resolutions": resolutions()})).is_some() {
+            if app.run("branch.merge", json!({"id": view.id, "resolutions": resolutions(), "confirmChangesRequested": warning})).is_some() {
                 app.toast(tr("Branch merged"));
                 open = false;
             }
@@ -235,11 +269,13 @@ fn list(
     picks: &BTreeMap<String, Side>,
     selected: Option<NodeId>,
     hovered: &mut Option<NodeId>,
+    reviewers: impl FnOnce(&mut Ui) -> Option<Action>,
 ) -> Option<Action> {
     let mut out = None;
     let mut now_hovered = None;
     egui::ScrollArea::vertical().id_salt("branch_review_list").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        out = reviewers(ui);
         if !r.conflicts.is_empty() {
             title(ui, t, tr("Conflicts"), r.conflicts.len());
             for c in &r.conflicts {
@@ -315,13 +351,52 @@ fn list(
     out
 }
 
-fn footer(ui: &mut Ui, t: &Tokens, r: &Review, picks: &BTreeMap<String, Side>) -> Option<Action> {
+fn review_controls(ui: &mut Ui, rows: &Reviewers, me: &str, editable: bool, reviewer: &mut String, note: &mut String) -> Option<Action> {
+    let t = Tokens::get(ui.ctx());
+    title(ui, &t, tr("Reviewers"), rows.len());
+    for (name, review) in rows {
+        let state = match review.decision {
+            Decision::Requested => tr("Awaiting review"),
+            Decision::Approved => tr("Approved"),
+            Decision::ChangesRequested => tr("Changes requested"),
+        };
+        ui.label(format!("{name} · {state}"));
+        if !review.note.is_empty() {
+            ui.label(&review.note);
+        }
+    }
+    let mut action = None;
+    if editable {
+        let name_label = ui.label(tr("Reviewer display name"));
+        widgets::text_input(ui, ui.make_persistent_id("reviewer_display_name"), reviewer, ui.available_width(), "").labelled_by(name_label.id);
+        let note_label = ui.label(tr("Review note"));
+        ui.add(egui::TextEdit::multiline(note).desired_rows(2).desired_width(ui.available_width())).labelled_by(note_label.id);
+        if widgets::button(ui, tr("Request review"), false, !reviewer.trim().is_empty()).clicked() {
+            action = Some(Action::Review("branch.requestReview"));
+        }
+        if rows.contains_key(me) {
+            ui.horizontal_wrapped(|ui| {
+                if widgets::button(ui, tr("Approve"), false, true).clicked() {
+                    action = Some(Action::Review("branch.approve"));
+                }
+                if widgets::button(ui, tr("Request changes"), false, true).clicked() {
+                    action = Some(Action::Review("branch.requestChanges"));
+                }
+            });
+        }
+    }
+    widgets::separator(ui);
+    action
+}
+
+fn footer(ui: &mut Ui, t: &Tokens, r: &Review, picks: &BTreeMap<String, Side>, warning: bool) -> Option<Action> {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_H + 1.0), Sense::hover());
     ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(rect.width(), 1.0)), CornerRadius::ZERO, t.border);
     let left = r.conflicts.iter().filter(|c| !picks.contains_key(&c.key)).count();
     let active = r.state == BranchState::Active;
     let status = match (active, left) {
         (false, _) => tr("This branch was merged or archived.").to_string(),
+        (true, 0) if warning => tr("Changes requested").to_string(),
         (true, 0) if r.conflicts.is_empty() => tr("No conflicts.").to_string(),
         (true, 0) => tr("Every conflict has a choice.").to_string(),
         (true, n) => trn("{n} conflicts to resolve", n, &[]),
@@ -338,7 +413,7 @@ fn footer(ui: &mut Ui, t: &Tokens, r: &Review, picks: &BTreeMap<String, Side>) -
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let ready = active && left == 0;
-        if widgets::button(ui, tr("Merge into main"), true, ready)
+        if widgets::button(ui, if warning { tr("Merge anyway") } else { tr("Merge into main") }, true, ready)
             .on_hover_text(tr("Merge the branch into the main file (one undo step) and archive it"))
             .clicked()
         {

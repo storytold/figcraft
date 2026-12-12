@@ -369,7 +369,7 @@ impl<B: Backend> Hub<B> {
             && let Some(room) = self.rooms.get(file)
             && let Err(reason) = self.backend.room(file, &room.server, n)
         {
-            let reject = ServerMsg::Branch(Box::new(figcraft_collab::BranchEvent::Rejected { id: req.id().to_string(), reason }));
+            let reject = ServerMsg::Branch(Box::new(req.rejected(reason)));
             return self.queue(file, vec![Outgoing::To(id, reject)]);
         }
         if let (ClientMsg::BranchVersion(req), Some(n)) = (&msg, bytes)

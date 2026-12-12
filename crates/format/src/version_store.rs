@@ -283,6 +283,10 @@ pub(crate) fn write_archive<W: Write + Seek>(
             }
             write_json_entry(z, &format!("branches/{}/base.json", b.id), &b.base, allow_compact)?;
             write_json_entry(z, &format!("branches/{}/head.json", b.id), &b.head, allow_compact)?;
+            if !b.reviewers.is_empty() {
+                let bytes = serde_json::to_vec(&b.reviewers).map_err(io_err)?;
+                write_deflated_bytes(z, &format!("branches/{}/reviews.json", b.id), &bytes)?;
+            }
             write_versions(z, &format!("branches/{}/versions", b.id), &b.versions, allow_compact)?;
             let images = |d: &Document| d.images.keys().cloned().collect::<Vec<String>>();
             index.push(NativeBranchEntry {

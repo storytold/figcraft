@@ -208,6 +208,20 @@ it and duplicate it:
 {"id":4,"method":"engine.execute","params":{"command":"command.batch","params":{"commands":[{"command":"node.create","as":"card","params":{"type":"frame","width":200,"height":100}},{"command":"node.create","params":{"type":"rectangle","parent":{"$ref":"card"},"width":20,"height":20}},{"command":"edit.duplicate","as":"copy","params":{"ids":[{"$ref":"card"}]}},{"command":"node.set","params":{"ids":[{"$ref":"copy","field":"ids/0"}],"props":{"name":"Card copy"}}}]}}}
 ```
 
+#### Branch review requests
+
+In **Review and merge**, enter a reviewer's display name and choose **Request review**.
+An invited reviewer can approve or request changes and leave a note. The list shows each
+person's latest decision. Requesting another review from the same person returns them to
+awaiting review. Decisions save with the branch and sync between editors on servers that
+support branch reviews.
+
+Use `branch.requestReview {"reviewer":"Lee"}` to invite Lee. As Lee, use
+`branch.requestChanges {"note":"Check spacing"}` or `branch.approve {"note":"Ready"}`.
+Each command accepts a branch `id` or uses the current branch tab. Read decisions with
+`branch.review`. While anyone requests changes, choose **Merge anyway** or pass
+`"confirmChangesRequested": true` to `branch.merge`. Merge conflicts still require resolutions.
+
 ### `engine.commands {}`
 
 Every command: `[{id, label, params, menu, shortcut, undoable}]`.

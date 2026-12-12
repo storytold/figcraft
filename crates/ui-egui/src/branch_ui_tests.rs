@@ -250,3 +250,24 @@ fn detached_branch_window_focuses_main_window_and_omits_create_branch() {
     assert_eq!(u.app.windows.focused, 0, "clicking Main focuses the window that owns Main");
     assert_eq!(u.app.windows.active_doc(&u.app.session, 0), Some(main_uid), "Main becomes active in its owning window");
 }
+
+#[test]
+fn review_dialog_shows_decisions_and_updates_the_merge_warning() {
+    let mut s = Session::new();
+    s.prefs.user_name = "Lee".into();
+    s.execute("branch.create", &json!({"name":"Review"})).unwrap();
+    s.execute("branch.requestReview", &json!({"reviewer":"Lee"})).unwrap();
+    s.execute("branch.requestChanges", &json!({"note":"Check spacing"})).unwrap();
+    let mut u = Ui::new(s);
+    crate::branch_ui::open(&mut u.app, None);
+    u.frames(2, Vec::new);
+    let out = u.frame_output(vec![]);
+    assert!(find_text(&out, "Lee · Changes requested").is_some());
+    assert!(find_text(&out, "Check spacing").is_some());
+    assert!(find_text(&out, "Merge anyway").is_some());
+    let approve = find_text(&out, "Approve").unwrap();
+    click(&mut u, approve);
+    let out = u.frame_output(vec![]);
+    assert!(find_text(&out, "Lee · Approved").is_some());
+    assert!(find_text(&out, "Merge into main").is_some());
+}

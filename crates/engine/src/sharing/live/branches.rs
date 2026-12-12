@@ -28,6 +28,8 @@ pub(super) struct SyncedBranch {
     pub(super) confirmed_on_server: bool,
     /// Original create request while awaiting server confirmation.
     pub(super) pending_create: Option<BranchReq>,
+    reviews_ready: bool,
+    pending_reviews: usize,
 }
 
 impl SyncedBranch {
@@ -60,6 +62,35 @@ impl Session {
     /// Whether branch `id` of document `uid` is synced with the live session's server.
     pub(crate) fn live_branch_shared(&self, uid: u64, id: &str) -> bool {
         self.live.doc(uid).is_some_and(|l| l.syncing() && l.shared_branches && l.branch_replicas.contains_key(id))
+    }
+
+    pub fn branch_reviewer_name(&self, main: u64) -> String {
+        self.live.doc(main).and_then(|l| l.info.as_ref()).map(|i| i.name.clone()).unwrap_or_else(|| crate::cmd::comment::acting_name(self))
+    }
+
+    /// Shared decisions become visible on server confirmation, in the same order for all peers.
+    pub(crate) fn send_branch_review(
+        &mut self,
+        main: u64,
+        id: &str,
+        reviewer: &str,
+        review: &figcraft_doc::branch_review::BranchReview,
+    ) -> Result<bool, &'static str> {
+        let Some(live) = self.live.doc_mut(main) else { return Ok(false) };
+        let connected = live.shared_branches && !live.disconnected();
+        let Some(branch) = live.branch_replicas.get_mut(id) else { return Ok(false) };
+        if !branch.reviews_ready || !connected {
+            return Err("branch reviews require a connected server with review support");
+        }
+        let req = BranchReq::Review { id: id.to_owned(), reviewer: reviewer.to_owned(), review: review.clone() };
+        let session_id = live.id;
+        branch.pending_reviews += 1;
+        self.live.send(session_id, [ClientMsg::Branch(Box::new(req))]);
+        Ok(true)
+    }
+
+    pub(crate) fn branch_reviews_pending(&self, main: u64, id: &str) -> bool {
+        self.live.doc(main).and_then(|l| l.branch_replicas.get(id)).is_some_and(|b| b.pending_reviews > 0)
     }
 
     /// Share a newly created branch of live document `uid` with the server.
@@ -95,6 +126,8 @@ impl Session {
                     pending: Vec::new(),
                     synced,
                     confirmed_on_server: false,
+                    reviews_ready: false,
+                    pending_reviews: 0,
                     pending_create: Some(req.clone()),
                 },
             );
@@ -322,6 +355,8 @@ impl Session {
                     pending,
                     synced: head_doc.clone(),
                     confirmed_on_server: true,
+                    reviews_ready: false,
+                    pending_reviews: 0,
                     pending_create: None,
                 },
             );
@@ -334,6 +369,7 @@ impl Session {
                 existing.head = head_doc.clone();
             } else {
                 m.branches.push(Branch {
+                    reviewers: Default::default(),
                     id: wb.id,
                     name: wb.name,
                     time: wb.time,
@@ -357,6 +393,35 @@ impl Session {
             return;
         };
         match ev {
+            BranchEvent::ReviewRejected { id, reason } => {
+                self.finish_branch_review(main_uid, &id);
+                self.message = Some(format!("Branch review refused: {reason}"));
+            }
+            BranchEvent::Reviewed { id, author, reviewer, review } => {
+                if author == me {
+                    self.finish_branch_review(main_uid, &id);
+                }
+                if let Some(m) = self.docs.iter_mut().find(|d| d.uid == main_uid)
+                    && let Some(i) = m.branches.iter().position(|b| b.id == id)
+                    && review.validate(&reviewer, &m.branches[i].reviewers).is_ok()
+                {
+                    let branches = if author == me { m.branches_mut() } else { &mut m.branches };
+                    branches[i].reviewers.insert(reviewer, review);
+                }
+            }
+            BranchEvent::Reviews { id, reviewers } => {
+                if !figcraft_doc::branch_review::valid_reviewers(&reviewers) {
+                    return;
+                }
+                if let Some(branch) = self.live.doc_mut(main_uid).and_then(|l| l.branch_replicas.get_mut(&id)) {
+                    branch.reviews_ready = true;
+                }
+                if let Some(m) = self.docs.iter_mut().find(|d| d.uid == main_uid)
+                    && let Some(i) = m.branches.iter().position(|b| b.id == id && b.reviewers != reviewers)
+                {
+                    m.branches[i].reviewers = reviewers;
+                }
+            }
             BranchEvent::Created { author, branch } => {
                 let (id, name) = (branch.id.clone(), branch.name.clone());
                 // The base as the server made it: the history's versions are diffs from it.
@@ -409,6 +474,12 @@ impl Session {
             BranchEvent::Rejected { id, reason } => {
                 self.handle_branch_rejected(session_id, main_uid, &id, &reason);
             }
+        }
+    }
+
+    fn finish_branch_review(&mut self, main: u64, id: &str) {
+        if let Some(b) = self.live.doc_mut(main).and_then(|l| l.branch_replicas.get_mut(id)) {
+            b.pending_reviews = b.pending_reviews.saturating_sub(1);
         }
     }
 
@@ -490,6 +561,8 @@ impl Session {
                     pending: Vec::new(),
                     synced: head_doc.clone(),
                     confirmed_on_server: true,
+                    reviews_ready: false,
+                    pending_reviews: 0,
                     pending_create: None,
                 },
             );
@@ -503,6 +576,7 @@ impl Session {
                 existing.head = head_doc.clone();
             } else {
                 m.branches.push(Branch {
+                    reviewers: Default::default(),
                     id: wb.id,
                     name: wb.name,
                     time: wb.time,

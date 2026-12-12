@@ -16,6 +16,7 @@ use crate::message::{
 };
 use crate::replica::{Mode, Replica, create_change};
 use crate::{Error, Limits, diff, docprops, same_secret};
+use figcraft_doc::branch_review::{BranchReview, Decision, Reviewers};
 
 /// A message for the transport to deliver.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +67,8 @@ pub enum Journal {
     BranchVersionRename { branch: String, id: String, name: String, description: String },
     /// A version was deleted from a shared branch's history.
     BranchVersionDelete { branch: String, id: String },
+    /// An invitation or the named reviewer's latest decision.
+    BranchReview { id: String, reviewer: String, review: BranchReview },
 }
 
 /// A shared branch's version history as saved with the session's state: each version's `diff`
@@ -161,6 +164,8 @@ pub struct Server {
     signals: BTreeSet<u32>,
     /// The connected clients that read shared branches.
     branches_capable: BTreeSet<u32>,
+    review_capable: BTreeSet<u32>,
+    reviews: BTreeMap<String, Reviewers>,
     /// Shared branches kept by this session, oldest first.
     branches: Vec<BranchData>,
     /// The connected clients that read shared branches' version histories.
@@ -248,6 +253,9 @@ pub struct SessionState {
     /// Absent in states saved before shared branch histories.
     #[serde(default)]
     pub branch_versions: Vec<BranchHistory>,
+    /// Decisions by branch id and reviewer display name.
+    #[serde(default)]
+    pub reviews: BTreeMap<String, Reviewers>,
 }
 
 impl Server {
@@ -277,6 +285,8 @@ impl Server {
             journal: None,
             signals: BTreeSet::new(),
             branches_capable: BTreeSet::new(),
+            review_capable: Default::default(),
+            reviews: Default::default(),
             branches: Vec::new(),
             branch_versions_capable: BTreeSet::new(),
             reads: BTreeMap::new(),
@@ -301,6 +311,7 @@ impl Server {
             removed: self.removed.clone(),
             log: self.log.iter().cloned().collect(),
             branches: self.wire_branches(),
+            reviews: self.reviews.clone(),
             branch_versions: self.branches.iter().map(|b| BranchHistory { branch: b.id.clone(), versions: wire_versions(b) }).collect(),
         })
     }
@@ -347,6 +358,11 @@ impl Server {
                 server.branches.push(b);
             }
         }
+        server.reviews = state
+            .reviews
+            .into_iter()
+            .filter(|(id, rows)| server.branches.iter().any(|b| b.id == *id) && figcraft_doc::branch_review::valid_reviewers(rows))
+            .collect();
         for h in state.branch_versions {
             if let Some(b) = server.branches.iter_mut().find(|b| b.id == h.branch) {
                 for v in h.versions {
@@ -443,6 +459,10 @@ impl Server {
                     b.status = status;
                     b.rev = rev;
                 }
+                Ok(())
+            }
+            Journal::BranchReview { id, reviewer, review } => {
+                self.reviews.entry(id).or_default().insert(reviewer, review);
                 Ok(())
             }
             Journal::BranchVersionSave { branch, version } => {
@@ -621,6 +641,14 @@ impl Server {
         } else {
             self.branches_capable.remove(&id);
         }
+        if branches && hello_version.split_whitespace().any(|w| w == crate::message::BRANCH_REVIEWS) {
+            self.review_capable.insert(id);
+            for b in &self.branches {
+                outs.push(Outgoing::To(id, self.review_snapshot(&b.id)));
+            }
+        } else {
+            self.review_capable.remove(&id);
+        }
         if branch_versions {
             self.branch_versions_capable.insert(id);
             outs.push(Outgoing::To(id, ServerMsg::BranchVersion(Box::new(BranchVersionEvent::Ready))));
@@ -656,6 +684,7 @@ impl Server {
         self.limited.remove(&id);
         self.signals.remove(&id);
         self.high_five_capable.remove(&id);
+        self.review_capable.remove(&id);
         self.branches_capable.remove(&id);
         self.branch_versions_capable.remove(&id);
         self.reads.remove(&id);
@@ -1161,16 +1190,56 @@ impl Server {
     fn branch_request(&mut self, from: u32, req: BranchReq) -> Vec<Outgoing> {
         if let Some(access) = self.limited.get(&from) {
             let why = if *access == Access::View { VIEW_ONLY } else { COMMENT_ONLY };
-            return self.branch_reject(from, req.id(), why);
+            if !self.branches_capable.contains(&from) {
+                return Vec::new();
+            }
+            return vec![Outgoing::To(from, ServerMsg::Branch(Box::new(req.rejected(why.to_owned()))))];
         }
         match req {
             BranchReq::Create { id, name, time, base_seq: _, base_diff, head_diff } => {
                 self.branch_create(from, NewBranch { id, name, time, base_diff, head_diff })
             }
+            BranchReq::Review { id, reviewer, review } => self.branch_review(from, id, reviewer, review),
             BranchReq::Edit { id, changes } => self.branch_edit(from, &id, &changes),
             BranchReq::UpdateFromMain { id, base_changes, head_changes } => self.branch_update_from_main(from, &id, &base_changes, &head_changes),
             BranchReq::SetState { id, status } => self.branch_set_state(from, &id, status),
         }
+    }
+
+    fn review_snapshot(&self, id: &str) -> ServerMsg {
+        ServerMsg::Branch(Box::new(BranchEvent::Reviews { id: id.to_owned(), reviewers: self.reviews.get(id).cloned().unwrap_or_default() }))
+    }
+
+    fn broadcast_reviews(&self, id: &str) -> Vec<Outgoing> {
+        self.review_capable.iter().map(|peer| Outgoing::To(*peer, self.review_snapshot(id))).collect()
+    }
+
+    fn branch_review(&mut self, from: u32, id: String, reviewer: String, review: BranchReview) -> Vec<Outgoing> {
+        if !self.review_capable.contains(&from) {
+            return Vec::new();
+        }
+        let reject = |reason: &str| {
+            vec![Outgoing::To(from, ServerMsg::Branch(Box::new(BranchEvent::ReviewRejected { id: id.clone(), reason: reason.to_owned() })))]
+        };
+        if !self.branches.iter().any(|b| b.id == id && b.status == BranchStatus::Active) {
+            return reject("reviews require an active shared branch");
+        }
+        if review.decision != Decision::Requested && self.peers.get(&from).is_none_or(|p| p.name != reviewer) {
+            return reject("respond using your own display name");
+        }
+        let mut rows = self.reviews.get(&id).cloned().unwrap_or_default();
+        if let Err(reason) = review.validate(&reviewer, &rows) {
+            return reject(reason);
+        }
+        rows.insert(reviewer.clone(), review.clone());
+        let snapshot = ServerMsg::Branch(Box::new(BranchEvent::Reviews { id: id.clone(), reviewers: rows }));
+        if !crate::message::encode(&snapshot).is_ok_and(|msg| msg.len() <= self.limits.max_message_bytes) {
+            return reject("these reviews exceed the session message limit");
+        }
+        self.reviews.entry(id.clone()).or_default().insert(reviewer.clone(), review.clone());
+        self.note(Journal::BranchReview { id: id.clone(), reviewer: reviewer.clone(), review: review.clone() });
+        let event = ServerMsg::Branch(Box::new(BranchEvent::Reviewed { id, author: from, reviewer, review }));
+        self.review_capable.iter().map(|peer| Outgoing::To(*peer, event.clone())).collect()
     }
 
     fn branch_node_ids_ok(&self, from: u32, changes: &[Change], existing: &[&Document], deleted: Option<&BTreeSet<NodeId>>) -> bool {
@@ -1279,7 +1348,10 @@ impl Server {
         };
         self.branches.push(candidate);
         self.note(Journal::BranchCreate(wb.clone()));
-        self.broadcast_branch(None, BranchEvent::Created { author: from, branch: wb })
+        let mut out = self.broadcast_reviews(&wb.id);
+        let mut created = self.broadcast_branch(None, BranchEvent::Created { author: from, branch: wb });
+        created.append(&mut out);
+        created
     }
 
     fn branch_edit(&mut self, from: u32, id: &str, changes: &[Change]) -> Vec<Outgoing> {
@@ -1800,7 +1872,11 @@ fn readable(mut msg: ServerMsg, reads: Reads) -> ServerMsg {
                 keep(base_changes);
                 keep(head_changes);
             }
-            BranchEvent::State { .. } | BranchEvent::Rejected { .. } => {}
+            BranchEvent::Reviewed { .. }
+            | BranchEvent::ReviewRejected { .. }
+            | BranchEvent::Reviews { .. }
+            | BranchEvent::State { .. }
+            | BranchEvent::Rejected { .. } => {}
         },
         ServerMsg::BranchVersion(ev) => match ev.as_mut() {
             BranchVersionEvent::History { versions, .. } => versions.iter_mut().for_each(|v| keep(&mut v.diff)),

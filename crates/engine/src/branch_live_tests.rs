@@ -1084,3 +1084,24 @@ fn versions_too_large_for_a_lowered_limit_stay_with_everyone_after_a_restart() {
     let kept = room.server.state().unwrap();
     assert_eq!(kept.branch_versions[0].versions.len(), 3, "the server didn't lose it either");
 }
+
+#[test]
+fn reviewer_decisions_reach_the_branch_owner() {
+    let mut room = Room::new(base(), 2, 23);
+    room.settle();
+    let id = ok(room.s(0), "branch.create", json!({"name":"Review"}))["id"].clone();
+    room.settle();
+    // The room routes document and branch messages. Enable its negotiated rename signal too.
+    room.s(1).live_mut().unwrap().signals = true;
+    ok(room.s(1), "pref.userName", json!({"name":"Lee"}));
+    room.settle();
+    ok(room.s(0), "branch.requestReview", json!({"reviewer":"Lee"}));
+    room.settle();
+    ok(room.s(1), "branch.requestChanges", json!({"id":id,"note":"Check spacing"}));
+    room.settle();
+    room.restart();
+    room.settle();
+    let review = ok(room.s(0), "branch.review", json!({"id":id}));
+    assert_eq!(review["reviewers"]["Lee"], json!({"decision":"changesRequested","note":"Check spacing"}));
+    ok(room.s(0), "branch.merge", json!({"id":id,"confirmChangesRequested":true}));
+}

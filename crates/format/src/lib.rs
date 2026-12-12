@@ -168,6 +168,8 @@ pub struct Branch {
     /// clash with ids made on the main file or on other branches.
     pub client: u32,
     pub state: BranchState,
+    /// Latest decision and note from each invited display name.
+    pub reviewers: figcraft_doc::branch_review::Reviewers,
     pub base: Arc<Document>,
     pub head: Arc<Document>,
     /// The branch's own version history, oldest first.
@@ -923,7 +925,27 @@ fn read_branches<R: std::io::Read + std::io::Seek>(
                 continue;
             }
         };
+        let path = format!("branches/{id}/reviews.json");
+        let reviewers = if z.contains(&path) {
+            match unpacked
+                .read(z, &path, 2 * 1024 * 1024)
+                .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| FormatError::Corrupt(e.to_string())))
+            {
+                Ok(rows) if figcraft_doc::branch_review::valid_reviewers(&rows) => rows,
+                Ok(_) => {
+                    issues.push(format!("invalid reviews for branch `{id}` were skipped"));
+                    Default::default()
+                }
+                Err(err) => {
+                    issues.push(format!("reviews for branch `{id}` were skipped: {err}"));
+                    Default::default()
+                }
+            }
+        } else {
+            Default::default()
+        };
         out.push(Branch {
+            reviewers,
             id: id.to_string(),
             name: clip(&e.name, MAX_VERSION_NAME),
             time: e.time,

@@ -431,3 +431,22 @@ fn random_edits_on_both_sides_merge() {
     }
     assert!(disjoint >= 10 && conflicted >= 5 && lists >= 3, "{disjoint} disjoint, {conflicted} with conflicts, {lists} lists merged item by item");
 }
+
+#[test]
+fn named_decisions_warn_before_merge_and_can_be_revised() {
+    let (mut s, _, _) = branched();
+    s.prefs.user_name = "Lee".into();
+    assert!(s.execute("branch.approve", &json!({})).is_err());
+    ok(&mut s, "branch.requestReview", json!({"reviewer":"Sam"}));
+    s.prefs.user_name = "Sam".into();
+    ok(&mut s, "branch.approve", json!({"note":"Looks good"}));
+    s.prefs.user_name = "Lee".into();
+    ok(&mut s, "branch.requestReview", json!({"reviewer":"Lee"}));
+    ok(&mut s, "branch.requestChanges", json!({"note":"Align the headings"}));
+    assert!(s.execute("branch.merge", &json!({})).is_err());
+    let review = ok(&mut s, "branch.review", json!({}));
+    assert_eq!(review["reviewers"]["Sam"]["decision"], "approved");
+    assert_eq!(review["reviewers"]["Lee"], json!({"decision":"changesRequested","note":"Align the headings"}));
+    ok(&mut s, "branch.approve", json!({"note":"Ready"}));
+    ok(&mut s, "branch.merge", json!({}));
+}
