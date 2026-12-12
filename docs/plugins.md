@@ -813,7 +813,7 @@ again from each call back.
 
 `plugins/` in the repository is a workspace of its own: `plugins/sdk` (the crate
 `figcraft-plugin-sdk`, `no_std` with `alloc`) wraps the ABI with serde_json, and
-`plugins/examples` has five plugins:
+`plugins/examples` has six plugins:
 
 - **Tidy names** (`tidy-names`): cleans up the selected layers' names (extra spaces, the "copy" left
   by duplicating) and optionally their letter case, inside the selection too. Two commands: one
@@ -838,6 +838,11 @@ again from each call back.
   listing each layer's intended slice file, its Theme Studio role by naming prefix, frame-relative
   bounds, centre offset and a pivot candidate for hands. Read-only: it exports no PNGs and renames
   nothing; the manifest is the handoff document the slice PNGs are exported by hand from.
+- **Watchface check** (`watchface-check`, API 4): read-only dial audit for the selected frame(s) — or
+  every `S*_ACTIVE` frame on the page: 466×466 size, AOD twin presence, layers reaching past the r219
+  bezel-safe radius (fail) or r205 content boundary (warn) from the dial centre, and `hand_*`/`idx_*`
+  presence. The full dial flow (starter, naming, checks, AOD twin) is described in a separate
+  guide (`watchfaces.md`) landing in its own PR; a link can be added here once it merges.
 
 `cargo xtask plugins` (part of `cargo xtask wasm` and `cargo xtask ci`; it needs the
 `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`) checks, tests and
