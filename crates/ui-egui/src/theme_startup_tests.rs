@@ -134,9 +134,20 @@ impl Services for Saves {
     }
 }
 
+/// Turn Enhanced contrast on or off from the window (Preferences, the menus).
+fn by_window(app: &mut FigApp, _: &Context, on: bool) {
+    app.run("pref.enhancedContrast", json!({"on": on}));
+}
+
+/// Turn Enhanced contrast on or off from automation attached to the window (`engine.execute`).
+fn by_automation(app: &mut FigApp, ctx: &Context, on: bool) {
+    crate::control::handle(app, ctx, "engine.execute", &json!({"command": "pref.enhancedContrast", "params": {"on": on}})).unwrap();
+}
+
 #[test]
 fn enhanced_contrast_restyles_both_themes_is_kept_and_announced() {
-    for manual in ["view.themeLight", "view.themeDark"] {
+    let ways: [fn(&mut FigApp, &Context, bool); 2] = [by_window, by_automation];
+    for (manual, set) in ["view.themeLight", "view.themeDark"].into_iter().flat_map(|m| ways.map(|w| (m, w))) {
         let saved = std::sync::Arc::default();
         let ctx = crate::framework::headless_context();
         ctx.enable_accesskit();
@@ -145,7 +156,7 @@ fn enhanced_contrast_restyles_both_themes_is_kept_and_announced() {
         frame(&ctx, &mut app, Some(Theme::Light));
         let before = Tokens::get(&ctx);
         assert!(!before.contrast);
-        app.run("pref.enhancedContrast", json!({"on": true}));
+        set(&mut app, &ctx, true);
         let said_on = announced(&ctx, &mut app, "Enhanced contrast on");
         // Every panel reads the tokens and egui's visuals: both changed, the theme kept.
         let after = Tokens::get(&ctx);
@@ -154,7 +165,7 @@ fn enhanced_contrast_restyles_both_themes_is_kept_and_announced() {
         assert_eq!(ctx.global_style().visuals.widgets.noninteractive.bg_stroke.color, after.border, "{manual}: egui's visuals follow");
         assert!(saved.lock().unwrap().as_ref().is_some_and(|p: &Prefs| p.enhanced_contrast), "{manual}: kept at once");
         assert!(said_on, "{manual}: turning it on is announced");
-        app.run("pref.enhancedContrast", json!({"on": false}));
+        set(&mut app, &ctx, false);
         assert!(announced(&ctx, &mut app, "Enhanced contrast off"), "{manual}: turning it off is announced");
         assert_eq!(Tokens::get(&ctx), before, "{manual}: back to the plain theme");
         assert!(saved.lock().unwrap().as_ref().is_some_and(|p: &Prefs| !p.enhanced_contrast), "{manual}: off is kept too");

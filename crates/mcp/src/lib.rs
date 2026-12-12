@@ -24,7 +24,7 @@ mod tools;
 mod gradient_tests;
 
 pub use backend::{Attached, Backend, decode_data, page_children};
-pub use headless::Headless;
+pub use headless::{HEADLESS_PREFS_FILE, Headless};
 pub use prompts::{PROMPTS, PromptArg, PromptDef};
 pub use resources::{COMMAND_TEMPLATE, COMMANDS_URI, DOC_URI, DesignDocument, MARKDOWN_TEMPLATE, NODE_TEMPLATE, design_documents};
 pub use server::{INSTRUCTIONS, PROTOCOL_VERSION, SUPPORTED_VERSIONS, Server};

@@ -235,7 +235,7 @@ fn mcp(plan: McpPlan, io: &mut Io) -> CliResult<i32> {
             };
             (Box::new(b), None)
         }
-        McpPlan::Headless(roots) => (Box::new(figcraft_mcp::Headless::new()), Some(roots)),
+        McpPlan::Headless(roots) => (Box::new(live::headless()), Some(roots)),
         // Each route confines itself: the window by the app's own roots, a headless session by its folders.
         McpPlan::Live(options) => (Box::new(live::LiveBackend::new(options)), None),
     };

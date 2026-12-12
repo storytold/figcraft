@@ -43,6 +43,15 @@ pub fn settings_dir() -> Option<PathBuf> {
     resolved.dir
 }
 
+/// A session without a window that keeps its own settings (Enhanced contrast) between runs, beside
+/// the app's in its settings folder; without one, for the run only.
+pub fn headless() -> Headless {
+    match settings_dir() {
+        Some(dir) => Headless::new().with_prefs_file(dir.join(figcraft_mcp::HEADLESS_PREFS_FILE)),
+        None => Headless::new(),
+    }
+}
+
 /// The platform's config folder, read from the environment as the app reads it.
 fn platform_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
@@ -119,7 +128,7 @@ fn session(folders: &HeadlessFolders, more_write: &[PathBuf], servers: &[String]
     let commands = folders.write.is_some() && folders.write.as_ref() == more_write.first();
     let write: Vec<String> = if commands { more_write.iter().map(text).collect() } else { folders.write.iter().map(text).collect() };
     let roots = Roots::new(&read, &write)?.with_allowed_servers(servers.to_vec());
-    Ok(Session(Arc::new(Mutex::new(Headless::new())), Arc::new(roots)))
+    Ok(Session(Arc::new(Mutex::new(headless())), Arc::new(roots)))
 }
 
 /// What `figcraft-cli mcp` was given.

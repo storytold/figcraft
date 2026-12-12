@@ -1,6 +1,7 @@
 //! What the page keeps across reloads, in the browser's local storage: your name (Preferences ▸
 //! Your name), so a reload or a later visit joins live sessions and comments as you, the keys you
-//! chose in the Keyboard shortcuts panel, and your board timer music (which loop, how loud, muted).
+//! chose in the Keyboard shortcuts panel, your board timer music (which loop, how loud, muted) and
+//! Enhanced contrast.
 
 use figcraft_engine::timer_music::TimerMusic;
 use figcraft_engine::{Prefs, Session};
@@ -54,6 +55,46 @@ impl KeptTimerMusic {
 
     /// The storage holds `kept` now.
     pub fn written(&mut self, kept: String) {
+        self.last = kept;
+    }
+}
+
+/// Enhanced contrast (Preferences ▸ Enhanced contrast) as the page keeps it.
+pub fn contrast(prefs: &Prefs) -> &'static str {
+    if prefs.enhanced_contrast { "on" } else { "off" }
+}
+
+/// Put back the Enhanced contrast the page kept, before the first frame draws; anything but `on`
+/// or `off` leaves the default.
+pub fn restore_contrast(session: &mut Session, kept: Option<String>) {
+    match kept.as_deref() {
+        Some("on") => session.prefs.enhanced_contrast = true,
+        Some("off") => session.prefs.enhanced_contrast = false,
+        Some(other) => log::warn!("the kept enhanced contrast wasn't used: {other:?}"),
+        None => {}
+    }
+}
+
+/// The Enhanced contrast this page last read from the storage or wrote to it: only a change here
+/// is written, as with the music.
+pub struct KeptContrast {
+    last: &'static str,
+}
+
+impl KeptContrast {
+    /// What the page has once it put back the kept setting.
+    pub fn new(prefs: &Prefs) -> Self {
+        Self { last: contrast(prefs) }
+    }
+
+    /// What to write now: `None` when nothing changed here.
+    pub fn changed(&self, prefs: &Prefs) -> Option<&'static str> {
+        let now = contrast(prefs);
+        (now != self.last).then_some(now)
+    }
+
+    /// The storage holds `kept` now.
+    pub fn written(&mut self, kept: &'static str) {
         self.last = kept;
     }
 }
@@ -116,7 +157,10 @@ mod tests {
     use figcraft_engine::{Session, keymap};
     use serde_json::json;
 
-    use super::{KeptShortcuts, KeptTimerMusic, restore_name, restore_shortcuts, restore_timer_music, shortcuts, timer_music};
+    use super::{
+        KeptContrast, KeptShortcuts, KeptTimerMusic, contrast, restore_contrast, restore_name, restore_shortcuts, restore_timer_music, shortcuts,
+        timer_music,
+    };
 
     /// The keymap's own keys are one table for the whole process here: tests that change them take
     /// turns.
@@ -159,6 +203,32 @@ mod tests {
         let mine = kept.changed(&stale.prefs).expect("the volume changed here");
         kept.written(mine);
         assert_eq!(kept.changed(&stale.prefs), None, "written once");
+    }
+
+    /// Enhanced contrast turned on in one page is on in the next before it draws, and off is kept
+    /// too; junk in the storage leaves the default. Only a change in this page is written.
+    #[test]
+    fn enhanced_contrast_survives_a_reload() {
+        let reload = |before: &Session| {
+            let mut after = Session::new();
+            restore_contrast(&mut after, Some(contrast(&before.prefs).to_string()));
+            after.prefs.enhanced_contrast
+        };
+        let mut page = Session::new();
+        let mut kept = KeptContrast::new(&page.prefs);
+        assert_eq!(kept.changed(&page.prefs), None, "nothing changed yet");
+        page.execute("pref.enhancedContrast", &json!({"on": true})).unwrap();
+        let now = kept.changed(&page.prefs).expect("turned on here");
+        kept.written(now);
+        assert_eq!(kept.changed(&page.prefs), None, "written once");
+        assert!(reload(&page), "on after a reload");
+        page.execute("pref.enhancedContrast", &json!({"on": false})).unwrap();
+        assert!(!reload(&page), "off after a reload");
+        for junk in ["", "yes", "true", "{}"] {
+            let mut fresh = Session::new();
+            restore_contrast(&mut fresh, Some(junk.into()));
+            assert!(!fresh.prefs.enhanced_contrast, "{junk}");
+        }
     }
 
     /// What one page kept, the next one restores; junk in the storage is cleaned like typing.

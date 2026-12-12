@@ -287,7 +287,7 @@ pub fn variable_row(ui: &mut Ui, vars: &Variables, v: &Variable, width: f32, cur
     let name_r = widgets::flip_rect(rtl, r, Rect::from_min_max(pos2(r.min.x + 26.0, r.min.y), pos2(end, r.max.y)));
     if let Some(val) = value.filter(|v| !matches!(v, VariableValue::Color(_))) {
         let align = if rtl { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER };
-        ui.painter().text(pos2(widgets::flip_x(rtl, r, end), r.center().y), align, val.display(), regular(11.0), t.menu_dim);
+        ui.painter().text(pos2(widgets::flip_x(rtl, r, end), r.center().y), align, val.display(), regular(11.0), t.menu_dim_on(resp.hovered()));
     }
     let start = if rtl { name_r.right_center() } else { name_r.left_center() };
     ui.painter().with_clip_rect(name_r).text(start, widgets::start_align(rtl), &v.name, regular(11.0), t.menu_text);

@@ -16,6 +16,8 @@ const MUSIC_KEY: &str = "figcraft.timerMusic";
 /// The local storage key your own keyboard shortcuts are kept under ([`crate::kept`]): a shortcuts
 /// file, as Save… in the Keyboard shortcuts panel writes it.
 const SHORTCUTS_KEY: &str = "figcraft.shortcuts";
+/// The local storage key Enhanced contrast is kept under ([`crate::kept`]): `on` or `off`.
+const CONTRAST_KEY: &str = "figcraft.enhancedContrast";
 /// The local storage key the recovery copies are kept under ([`crate::recovery`]): a JSON list of
 /// base64 `.figcraft` files.
 const RECOVERY_KEY: &str = "figcraft.recovery";
@@ -107,6 +109,8 @@ pub fn start() {
                     }
                     crate::kept::restore_name(&mut session, local_storage().and_then(|s| s.get_item(NAME_KEY).ok().flatten()));
                     crate::kept::restore_timer_music(&mut session, local_storage().and_then(|s| s.get_item(MUSIC_KEY).ok().flatten()));
+                    // Before the first frame, so the page never draws the plain palette first.
+                    crate::kept::restore_contrast(&mut session, local_storage().and_then(|s| s.get_item(CONTRAST_KEY).ok().flatten()));
                     // Before the app is made, so the menus and the canvas start with your keys.
                     let shortcuts_left_out =
                         crate::kept::restore_shortcuts(&mut session, local_storage().and_then(|s| s.get_item(SHORTCUTS_KEY).ok().flatten()));
@@ -121,6 +125,7 @@ pub fn start() {
                     session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(move || ctx.request_repaint()))));
                     let shortcuts = crate::kept::KeptShortcuts::new(&session.prefs);
                     let music = crate::kept::KeptTimerMusic::new(&session.prefs);
+                    let contrast = crate::kept::KeptContrast::new(&session.prefs);
                     let mut fig = FigApp::new(
                         session,
                         Box::new(WebServices {
@@ -129,6 +134,7 @@ pub fn start() {
                             host: app_bridge.clone(),
                             shortcuts,
                             music,
+                            contrast,
                             sound: crate::sound::WebSound::new(),
                         }),
                     );
@@ -382,6 +388,8 @@ struct WebServices {
     shortcuts: crate::kept::KeptShortcuts,
     /// The timer music the storage holds as far as this page knows: only a change here is written.
     music: crate::kept::KeptTimerMusic,
+    /// Enhanced contrast as the storage holds it as far as this page knows: only a change here is written.
+    contrast: crate::kept::KeptContrast,
     /// The board timer's music ([`crate::sound`]).
     sound: crate::sound::WebSound,
 }
@@ -484,7 +492,7 @@ impl Services for WebServices {
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.as_ref().is_some_and(web_sys::MediaQueryList::matches)
     }
-    /// Only your name, your timer music and your own shortcuts are kept ([`crate::kept`]): the rest
+    /// Only your name, your timer music, Enhanced contrast and your own shortcuts are kept ([`crate::kept`]): the rest
     /// starts afresh with each page.
     fn save_prefs(&mut self, prefs: &figcraft_engine::Prefs) {
         let Some(storage) = local_storage() else { return };
@@ -497,6 +505,12 @@ impl Services for WebServices {
             match storage.set_item(MUSIC_KEY, &music) {
                 Ok(()) => self.music.written(music),
                 Err(e) => log::warn!("couldn't keep the timer music: {e:?}"),
+            }
+        }
+        if let Some(contrast) = self.contrast.changed(prefs) {
+            match storage.set_item(CONTRAST_KEY, contrast) {
+                Ok(()) => self.contrast.written(contrast),
+                Err(e) => log::warn!("couldn't keep enhanced contrast: {e:?}"),
             }
         }
         let Some(now) = self.shortcuts.changed(prefs) else { return };

@@ -268,6 +268,18 @@ impl Tokens {
         }
     }
 
+    /// The colour of a value or note drawn dim on a menu row: on a hovered row (the green highlight)
+    /// enhanced contrast draws it as the row's text, which reads on the highlight.
+    pub fn menu_dim_on(&self, hovered: bool) -> Color32 {
+        if hovered && self.contrast { self.menu_text } else { self.menu_dim }
+    }
+
+    /// The edge of a control filled with the accent (a primary button): none, or with enhanced
+    /// contrast the focus colour, which stands 3:1 apart from the panel around the fill.
+    pub fn filled_edge(&self) -> Option<Color32> {
+        self.contrast.then_some(self.focus)
+    }
+
     pub fn get(ctx: &Context) -> Tokens {
         ctx.data(|d| d.get_temp::<Tokens>(tokens_id())).unwrap_or_else(Tokens::light)
     }
@@ -359,11 +371,18 @@ fn visuals(t: Tokens) -> Visuals {
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.field_hover_border);
     v.widgets.active.bg_fill = t.pressed;
     v.widgets.active.weak_bg_fill = t.pressed;
-    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    // Enhanced contrast edges a pressed or edited control in the focus colour, 3:1 on the pressed fill.
+    v.widgets.active.bg_stroke = Stroke::new(1.0, if t.contrast { t.focus } else { ACCENT });
     v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: t.shadow };
     v.window_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: t.shadow };
     v.text_cursor.stroke = Stroke::new(1.0, ACCENT);
     v
+}
+
+/// White or near-black text on `fill`, whichever reads better (a badge's label).
+pub fn ink_on(fill: Color32) -> Color32 {
+    let (white, black) = (Color32::WHITE, Color32::from_rgb(0x1E, 0x1E, 0x1E));
+    if c(white).contrast(c(fill)) >= c(black).contrast(c(fill)) { white } else { black }
 }
 
 /// Draw `f` with the dark tokens and visuals (with enhanced contrast when it is on): controls on the
@@ -767,6 +786,67 @@ mod tests {
             }
             // Without enhanced contrast a field at rest is only its fill, as before.
             assert!(field_outlines(Tokens::new(t.dark, false), None).iter().all(Option::is_none), "{theme}: plain fields unoutlined");
+        }
+    }
+
+    /// What a primary button paints with `t` applied and the pointer at `pointer`: its fill and edge.
+    fn primary_button(t: Tokens, pointer: Option<egui::Pos2>) -> (Color32, Option<Color32>) {
+        let ctx = crate::framework::headless_context();
+        apply_with(&ctx, t, true);
+        let draw = |events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                crate::widgets::button(ui, "Save", true, true);
+            });
+            out.textures_delta.clear();
+            crate::live_tests::flat(&out.shapes)
+        };
+        draw(Vec::new());
+        let shapes = draw(pointer.map(|p| vec![egui::Event::PointerMoved(p)]).unwrap_or_default());
+        let rects: Vec<_> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        let fill = rects.iter().find(|r| r.fill == t.accent || r.fill == t.accent_hover).expect("the button's fill");
+        (fill.fill, rects.iter().find(|r| r.rect == fill.rect && r.stroke.width > 0.0).map(|r| r.stroke.color))
+    }
+
+    #[test]
+    fn enhanced_contrast_edges_filled_and_pressed_controls_and_keeps_badges_and_menus_readable() {
+        for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
+            let theme = if t.dark { "dark" } else { "light" };
+            let at_least = |fg: Color32, bg: Color32, min: f32, what: &str| {
+                let ratio = c(fg).contrast(c(bg));
+                assert!(ratio >= min, "{theme}: {what} {fg:?} on {bg:?} is {ratio:.2}:1");
+            };
+            // A primary button at rest and under the pointer: its fill, or the edge drawn around
+            // it, stands 3:1 apart from the panel.
+            for pointer in [None, Some(egui::pos2(20.0, 12.0))] {
+                let (fill, edge) = primary_button(t, pointer);
+                let edge = edge.expect("a primary button is edged");
+                at_least(edge, t.panel, 3.0, "primary button edge");
+                at_least(t.accent_on, fill, 4.5, "primary button text");
+            }
+            // egui's own controls (the Preferences number inputs) at rest, hovered and pressed or
+            // edited, against their fill and the panel.
+            let v = visuals(t);
+            for (what, w) in [("resting", v.widgets.inactive), ("hovered", v.widgets.hovered), ("pressed", v.widgets.active)] {
+                for bg in [w.bg_fill, t.panel] {
+                    at_least(w.bg_stroke.color, bg, 3.0, &format!("{what} control edge"));
+                }
+            }
+            // The Connected badge's label on its fill, and a variable's value on a hovered picker row.
+            at_least(ink_on(t.success), t.success, 4.5, "badge text");
+            at_least(t.menu_dim_on(true), t.menu_hover, 4.5, "value on a hovered menu row");
+            at_least(t.menu_dim_on(false), t.menu, 4.5, "value on a menu row");
+        }
+        // The plain themes keep their look: primary buttons unedged, badges white.
+        for t in [Tokens::light(), Tokens::dark()] {
+            assert_eq!(primary_button(t, None).1, None);
+            assert_eq!(ink_on(t.success), Color32::WHITE);
+            assert_eq!(visuals(t).widgets.active.bg_stroke.color, ACCENT);
         }
     }
 

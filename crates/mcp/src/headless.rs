@@ -11,7 +11,13 @@ use crate::backend::Backend;
 /// Headless backend: a [`Session`] with one untitled document.
 pub struct Headless {
     pub session: Session,
+    /// Where the settings a headless session keeps between runs live ([`Headless::with_prefs_file`]).
+    prefs_file: Option<std::path::PathBuf>,
 }
+
+/// The file in the app's settings folder that keeps a headless session's settings between runs
+/// ([`Headless::with_prefs_file`]); the window's own preferences file is the app's alone.
+pub const HEADLESS_PREFS_FILE: &str = "headless-prefs.json";
 
 impl Default for Headless {
     fn default() -> Self {
@@ -51,7 +57,38 @@ impl Headless {
         if !session.live.available() {
             session.live.install(Box::new(figcraft_collab_net::NetLink::new(std::sync::Arc::new(|| {}))));
         }
-        Self { session }
+        Self { session, prefs_file: None }
+    }
+
+    /// Keep the settings a headless session can change and keep (Enhanced contrast,
+    /// `pref.enhancedContrast`) in `path`: read now, so a new session starts with what the last one
+    /// kept, and written each time a command keeps them. A missing or unreadable file leaves the
+    /// defaults.
+    pub fn with_prefs_file(mut self, path: std::path::PathBuf) -> Self {
+        let kept = std::fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        if let Some(on) = kept.as_ref().and_then(|k| k.get("enhanced_contrast")).and_then(Value::as_bool) {
+            self.session.prefs.enhanced_contrast = on;
+        }
+        self.prefs_file = Some(path);
+        self
+    }
+
+    /// Write the kept settings when a command asked for them to be kept at once.
+    fn keep_prefs(&mut self) {
+        if !std::mem::take(&mut self.session.prefs_unsaved) {
+            return;
+        }
+        let Some(path) = &self.prefs_file else { return };
+        let text = json!({"enhanced_contrast": self.session.prefs.enhanced_contrast}).to_string();
+        let tmp = path.with_extension("json.tmp");
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&tmp, text))
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if let Err(e) = written {
+            log::warn!("couldn't keep the headless settings in {}: {e}", path.display());
+        }
     }
 
     fn execute(&mut self, cmd: &str, params: &Value) -> Result<Value, String> {
@@ -308,10 +345,16 @@ impl Backend for Headless {
     /// With `document` (an `id` from `doc.list`, or an open file's path) the call acts on that
     /// file, and the file in front stays in front.
     fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
-        let Some(target) = p.get("document").filter(|d| !d.is_null()) else { return self.dispatch(method, p) };
-        let forward = self.session.bring_forward(target).map_err(|e| e.to_string())?;
-        let r = self.dispatch(method, p);
-        self.session.put_back(forward);
+        let r = match p.get("document").filter(|d| !d.is_null()) {
+            None => self.dispatch(method, p),
+            Some(target) => {
+                let forward = self.session.bring_forward(target).map_err(|e| e.to_string())?;
+                let r = self.dispatch(method, p);
+                self.session.put_back(forward);
+                r
+            }
+        };
+        self.keep_prefs();
         r
     }
 
@@ -407,5 +450,33 @@ mod document_tests {
             backend.call("engine.execute", json!({"document": back, "command": "command.batch", "params": params})).unwrap();
             assert_eq!(backend.session.active, expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod prefs_tests {
+    use super::{Backend, HEADLESS_PREFS_FILE, Headless};
+    use serde_json::json;
+
+    /// Enhanced contrast set through MCP is what the next headless session starts with; without a
+    /// file, or with junk in it, a session starts with the default.
+    #[test]
+    fn enhanced_contrast_survives_a_new_headless_session() {
+        let dir = std::env::temp_dir().join(format!("figcraft-headless-prefs-{}", std::process::id()));
+        let file = dir.join(HEADLESS_PREFS_FILE);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut first = Headless::new().with_prefs_file(file.clone());
+        assert!(!first.session.prefs.enhanced_contrast, "off with nothing kept");
+        let on = first.call("engine.execute", json!({"command": "pref.enhancedContrast", "params": {"on": true}})).unwrap();
+        assert_eq!(on["on"], true);
+        drop(first);
+        let mut second = Headless::new().with_prefs_file(file.clone());
+        assert!(second.session.prefs.enhanced_contrast, "the next session starts with it on");
+        second.call("engine.execute", json!({"command": "pref.enhancedContrast", "params": {"on": false}})).unwrap();
+        assert!(!Headless::new().with_prefs_file(file.clone()).session.prefs.enhanced_contrast, "off is kept too");
+        assert!(!Headless::new().session.prefs.enhanced_contrast, "no file: the default");
+        std::fs::write(&file, "not json").unwrap();
+        assert!(!Headless::new().with_prefs_file(file).session.prefs.enhanced_contrast, "junk: the default");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

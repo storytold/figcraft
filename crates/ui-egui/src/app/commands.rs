@@ -63,6 +63,15 @@ impl FigApp {
         }
     }
 
+    /// Say which way a setting that restyles the whole window went also when automation changed it
+    /// (`engine.execute`), so the person at the window, or their screen reader, learns why it looks
+    /// different. Other settings are noted only when changed from the window.
+    pub(crate) fn note_window_change(&mut self, id: &str, result: &Value) {
+        if id == "pref.enhancedContrast" {
+            self.note_toggle(id, result);
+        }
+    }
+
     /// Replace math with result says how many of the selected text layers weren't math and stayed
     /// as they were.
     fn note_skipped(&mut self, id: &str, result: &Value) {

@@ -460,10 +460,11 @@ pub fn connect_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId
     }
     // The badge, and what the snippet comes from.
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    let g = ui.painter().layout_no_wrap(tr("Connected").to_string(), semibold(10.0), Color32::WHITE);
+    let ink = crate::theme::ink_on(t.success);
+    let g = ui.painter().layout_no_wrap(tr("Connected").to_string(), semibold(10.0), ink);
     let pill = Rect::from_min_size(pos2(r.min.x + PAD, r.center().y - g.size().y / 2.0 - 2.0), g.size() + vec2(10.0, 4.0));
     ui.painter().rect_filled(pill, CornerRadius::same(4), t.success);
-    ui.painter().galley(pill.min + vec2(5.0, 2.0), g, Color32::WHITE);
+    ui.painter().galley(pill.min + vec2(5.0, 2.0), g, ink);
     let from =
         if link.import_path.is_empty() { link.name.clone() } else { trf("{name} from {path}", &[("name", &link.name), ("path", &link.import_path)]) };
     crate::a11y::status(&resp, tr("Connected"), &trf("Connected to code: {from}", &[("from", &from)]));
