@@ -78,6 +78,11 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// Close API 15 panels whose opening tab is gone, once a command or group has settled.
+    pub(crate) fn prune_panels(&mut self, docs: &[crate::DocState]) {
+        self.panels.retain(|p| p.opening_file.is_none_or(|uid| docs.iter().any(|d| d.uid == uid)));
+    }
+
     /// Plugin `id`'s open panel.
     pub fn panel(&self, id: &str) -> Option<&OpenPanel> {
         self.panels.iter().find(|o| o.manifest.id == id)
@@ -99,8 +104,8 @@ pub struct OpenPanel {
     /// The file whose window owns this API 15 panel.
     pub opening_file: Option<u64>,
     observed: Option<PanelContext>,
-    /// An automatic callback for this restored or remotely applied state may observe it only.
-    observe_only: Option<PanelContext>,
+    /// The pending batch includes a history or remote change, even if later local changes join it.
+    pending_read_only: bool,
     /// The panel has changed editor state from an automatic callback.
     edited_on_change: bool,
     /// API 5: the widget whose callback opened the panel; its callbacks can redraw it.
@@ -171,7 +176,7 @@ pub(crate) fn open_panel(
         instance,
         opening_file: observed.as_ref().map(|seen| seen.file),
         observed,
-        observe_only: None,
+        pending_read_only: false,
         edited_on_change: false,
         widget,
     });
@@ -188,12 +193,9 @@ impl OpenPanel {
     }
 
     fn observe_restored(&mut self, ds: &crate::DocState) {
-        if self.observed.as_ref().is_some_and(|seen| seen.file == ds.uid) && self.changes(ds).next().is_some() {
-            if self.edited_on_change {
-                self.observed = Some(PanelContext::new(ds));
-            } else {
-                self.observe_only = Some(PanelContext::new(ds));
-            }
+        if self.observed.as_ref().is_some_and(|seen| seen.file == ds.uid) {
+            let pending = self.changes(ds).next().is_some();
+            self.pending_read_only = pending;
         }
     }
 
@@ -1055,8 +1057,7 @@ fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value)
         open.manifest.api,
         json!({"api": open.manifest.api, "command": open.command, "params": open.params, "selection": s.selection(), "event": event, "values": open.values}),
     );
-    let observe_only =
-        event.get("changes").is_some() && open.observe_only.take().is_some_and(|state| s.ds().is_ok_and(|ds| state.changes(ds).next().is_none()));
+    let observe_only = event.get("changes").is_some() && std::mem::take(&mut open.pending_read_only);
     let invoke = |s: &mut Session| match open.widget {
         Some(w) => crate::widgets::panel_callback(s, &open.manifest, &open.label, &mut open.instance, input, w),
         None => call_plugin(s, &open.manifest, &open.label, &mut open.instance, &input.to_string()),
@@ -1121,8 +1122,7 @@ pub(crate) fn settle_panel_event(s: &mut Session, id: &str) {
     }
 }
 
-/// Keep automatic edits from replaying when history moves. Observers that only read still
-/// receive the restored selection, page and document.
+/// Deliver the restored state to every observing panel with a read-only callback.
 pub(crate) fn settle_panel_history(s: &mut Session) {
     let Some(ds) = s.docs.get(s.active) else { return };
     for panel in &mut s.plugins.panels {
@@ -1136,10 +1136,10 @@ pub(crate) fn remote_panel_events(panels: &mut [OpenPanel], ds: &crate::DocState
     let mut equal = None;
     for panel in panels.iter_mut().filter(|p| p.observed.as_ref().is_some_and(|seen| seen.file == ds.uid)) {
         if *equal.get_or_insert_with(|| old == &ds.doc) {
-            for state in [&mut panel.observed, &mut panel.observe_only].into_iter().flatten() {
-                if state.doc.as_ptr() == Arc::as_ptr(old) {
-                    state.doc = Arc::downgrade(&ds.doc);
-                }
+            if let Some(seen) = &mut panel.observed
+                && seen.doc.as_ptr() == Arc::as_ptr(old)
+            {
+                seen.doc = Arc::downgrade(&ds.doc);
             }
         } else {
             panel.observe_restored(ds);

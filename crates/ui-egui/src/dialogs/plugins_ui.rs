@@ -334,7 +334,9 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
 }
 
 fn window_panels(app: &FigApp) -> impl Iterator<Item = &OpenPanel> {
-    app.session.plugins.panels.iter().filter(|p| p.opening_file.is_none_or(|uid| app.windows.of(uid) == app.windows.current))
+    // A tab shortcut changes the active file before the destination window takes over the frame.
+    let showing_active = app.session.ds().is_ok_and(|ds| app.shows(ds.uid));
+    app.session.plugins.panels.iter().filter(move |p| p.opening_file.is_none_or(|uid| showing_active && app.shows(uid)))
 }
 
 fn is_docked(p: &OpenPanel) -> bool {

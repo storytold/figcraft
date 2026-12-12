@@ -150,21 +150,29 @@ fn editor_changes_coalesce_per_panel_and_require_api_15() {
     assert!(crate::plugins::pending_panel_events(&s).is_empty());
 }
 
-fn watch(s: &mut Session, id: &str, writes: bool) {
-    let mut m = manifest(id, if writes { "write" } else { "read" }, &[]);
+/// Edit on the first `edits` callbacks, then refresh the displayed panel.
+fn watch(s: &mut Session, id: &str, edits: usize) {
+    let mut m = manifest(id, if edits > 0 { "write" } else { "read" }, &[]);
     m["api"] = json!(15);
     let mut w = Wat::default();
     let show = w.show(&panel("Watching"));
-    let edit = if writes { w.call("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})) } else { String::new() };
-    install(s, m, &w.build(&[show, edit.clone(), edit.clone(), edit]));
+    let mut steps = vec![show];
+    for i in 0..4 {
+        steps.push(if i < edits {
+            w.call("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10}))
+        } else {
+            w.show(&panel(&format!("Refresh {i}")))
+        });
+    }
+    install(s, m, &w.build(&steps));
     ex(s, "plugin.run", json!({"id": id}));
 }
 
 #[test]
 fn writing_panels_settle_and_history_keeps_observers_informed() {
     let mut s = Session::new();
-    for (id, writes) in [("first", true), ("observer", false), ("second", true)] {
-        watch(&mut s, id, writes);
+    for (id, edits) in [("first", 1), ("observer", 0), ("second", 4)] {
+        watch(&mut s, id, edits);
     }
     rect(&mut s, 15.0);
     let notify = |s: &mut Session, id: &str| ex(s, "plugin.event", json!({"id": id, "changes": true}));
@@ -176,13 +184,14 @@ fn writing_panels_settle_and_history_keeps_observers_informed() {
     notify(&mut s, "observer");
     assert!(crate::plugins::pending_panel_events(&s).is_empty());
     ex(&mut s, "edit.undo", json!({}));
-    assert_eq!(crate::plugins::pending_panel_events(&s), ["observer"]);
-    assert!(notify(&mut s, "second").is_null());
+    assert_eq!(notify(&mut s, "first")["panel"]["title"], "Refresh 1");
+    assert!(event_err(&mut s, json!({"id": "second", "changes": true})).contains("read-only"));
     notify(&mut s, "observer");
     assert_eq!(layer_count(&s), 2);
     assert!(s.redo().unwrap());
     assert_eq!(layer_count(&s), 3);
-    assert_eq!(crate::plugins::pending_panel_events(&s), ["observer"]);
+    assert_eq!(notify(&mut s, "first")["panel"]["title"], "Refresh 2");
+    assert!(event_err(&mut s, json!({"id": "second", "changes": true})).contains("read-only"));
     rect(&mut s, 30.0);
     assert_eq!(crate::plugins::pending_panel_events(&s), ["first", "observer", "second"]);
 }
@@ -190,11 +199,14 @@ fn writing_panels_settle_and_history_keeps_observers_informed() {
 #[test]
 fn a_first_history_notification_cannot_replace_the_redo_step() {
     let mut s = Session::new();
+    let survivor = rect(&mut s, 0.0);
+    s.set_selection(Vec::new());
     rect(&mut s, 1.0);
-    watch(&mut s, "writer", true);
-    watch(&mut s, "observer", false);
-    for (command, count) in [("edit.undo", 0), ("edit.redo", 1)] {
+    watch(&mut s, "writer", 4);
+    watch(&mut s, "observer", 0);
+    for (command, count) in [("edit.undo", 1), ("edit.redo", 2)] {
         ex(&mut s, command, json!({}));
+        s.set_selection(vec![survivor]);
         assert!(event_err(&mut s, json!({"id": "writer", "changes": true})).contains("read-only"));
         let seen = ex(&mut s, "plugin.event", json!({"id": "observer", "changes": true}));
         assert!(seen["output"]["event"]["changes"].as_array().unwrap().contains(&json!("document")));
@@ -207,19 +219,22 @@ fn a_first_history_notification_cannot_replace_the_redo_step() {
 fn live_confirmations_and_peer_notifications_settle() {
     let mut room = crate::collab_live_tests::Room::new(figcraft_doc::Document::new("Shared"), 2, 35);
     for peer in 0..2 {
-        watch(room.s(peer), "writer", true);
-        watch(room.s(peer), "observer", false);
+        watch(room.s(peer), "writer", if peer == 0 { 1 } else { 4 });
+        watch(room.s(peer), "observer", 0);
     }
     let notify = |s: &mut Session, id: &str| ex(s, "plugin.event", json!({"id": id, "changes": true}));
     for author in 0..2 {
         let other = 1 - author;
-        rect(room.s(author), 10.0);
+        let layer = rect(room.s(author), 10.0);
         notify(room.s(author), "writer");
         notify(room.s(author), "observer");
         room.settle();
         assert!(crate::plugins::pending_panel_events(room.s(author)).is_empty(), "acknowledging the local edit is silent");
+        room.s(other).set_selection(vec![layer]);
         if author == 0 {
             assert!(event_err(room.s(other), json!({"id": "writer", "changes": true})).contains("read-only"));
+        } else {
+            assert_eq!(notify(room.s(other), "writer")["panel"]["title"], "Refresh 1");
         }
         let seen = notify(room.s(other), "observer");
         assert!(seen["output"]["event"]["changes"].as_array().unwrap().contains(&json!("document")));
@@ -235,7 +250,7 @@ fn live_confirmations_and_peer_notifications_settle() {
 #[test]
 fn explicit_notifications_leave_previews_open() {
     let mut s = Session::new();
-    watch(&mut s, "observer", false);
+    watch(&mut s, "observer", 0);
     rect(&mut s, 1.0);
     let notify = json!({"id": "observer", "changes": true});
     let ds = s.ds_mut().unwrap();

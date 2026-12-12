@@ -407,6 +407,9 @@ impl Session {
             for ds in &mut self.docs {
                 ds.history.group_step = None;
             }
+            if self.at_outermost() && !self.closed_in_group.is_empty() {
+                self.plugins.prune_panels(&self.docs);
+            }
             self.closed_in_group.clear();
             self.flush_pending_events();
         }

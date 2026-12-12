@@ -110,6 +110,45 @@ fn repainting_a_detached_file_does_not_notify_another_windows_panel() {
 }
 
 #[test]
+fn switching_tabs_before_dialogs_draw_does_not_notify_the_source_panel() {
+    let mut u = Ui::new(session_with_api(15));
+    u.ctx.set_embed_viewports(false);
+    let win = crate::windows::open(&mut u.app, &u.ctx, None, None, None).unwrap();
+    u.frame(vec![]);
+    let mut out = u.ctx.run_ui(Default::default(), |ui| {
+        if u.app.session.active == 0 {
+            u.app.run("doc.nextTab", json!({})).unwrap();
+        }
+        assert_eq!(u.app.windows.current, 0);
+        assert_eq!(u.app.windows.of(u.app.session.ds().unwrap().uid), win);
+        crate::plugins_ui::show(&mut u.app, ui.ctx());
+    });
+    out.textures_delta.clear();
+    assert_eq!(layers(&u), 0, "the destination file received no callback edit");
+    assert!(u.app.session.plugins.panel("org.test.panel").is_some());
+}
+
+#[test]
+fn closing_the_opening_tab_ends_its_panel_in_a_detached_window() {
+    let mut u = Ui::new(session_with_api(15));
+    let opening = u.app.session.ds().unwrap().uid;
+    u.ctx.set_embed_viewports(false);
+    let win = crate::windows::open(&mut u.app, &u.ctx, None, None, None).unwrap();
+    let other = u.app.session.ds().unwrap().uid;
+    u.app.run("file.new", json!({})).unwrap();
+    crate::windows::take_tabs(&mut u.app, win, &[opening, other], Some(opening));
+    crate::windows::as_window(&mut u.app, win, |app| {
+        assert_eq!(app.session.ds().unwrap().uid, opening);
+        app.run("file.close", json!({})).unwrap();
+    })
+    .unwrap();
+    u.frame(vec![]);
+    assert_eq!(u.app.windows.of(other), win);
+    assert!(u.app.session.plugins.panel("org.test.panel").is_none());
+    assert_eq!(layers(&u), 0);
+}
+
+#[test]
 fn editor_changes_call_the_panel_once_after_the_pointer_is_released() {
     let mut u = Ui::new(session_with_api(15));
     u.frame(vec![]);
