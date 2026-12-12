@@ -94,11 +94,34 @@ pub fn sync_dir(dir: Option<&Path>) {
     #[cfg(unix)]
     if let Some(d) = dir
         && let Ok(f) = File::open(d)
+        && let Err(e) = f.sync_all()
     {
-        let _ = f.sync_all();
+        log::warn!("can't sync {}: {e}", d.display());
     }
     #[cfg(not(unix))]
     let _ = dir;
+}
+
+/// Remove a leftover file; one that is already gone is fine, any other failure is logged.
+pub fn remove_stale(path: &Path) {
+    if let Err(e) = fs::remove_file(path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        log::warn!("can't remove {}: {e}", path.display());
+    }
+}
+
+/// A file's size, or `None` when it is missing (any other failure is logged).
+pub fn len_of(path: &Path) -> Option<u64> {
+    match fs::metadata(path) {
+        Ok(m) => Some(m.len()),
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                log::warn!("can't read the size of {}: {e}", path.display());
+            }
+            None
+        }
+    }
 }
 
 /// Read a file of at most `max` bytes (a longer one is refused without being read).

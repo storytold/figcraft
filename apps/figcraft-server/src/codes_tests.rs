@@ -243,7 +243,7 @@ fn wrong_codes_lock_an_address_out_but_not_the_others() {
     // An IPv6 guesser is counted by its /64.
     for n in 0..WRONG_CODES {
         let from: IpAddr = format!("2001:db8:1:2::{n:x}").parse().unwrap();
-        let _ = store.resolve_code(figcraft_collab_net::hub::ip_key(from), &code::online(1000 + u64::from(n)));
+        assert!(store.resolve_code(figcraft_collab_net::hub::ip_key(from), &code::online(1000 + u64::from(n))).is_err());
     }
     let neighbour = figcraft_collab_net::hub::ip_key(ip("2001:db8:1:2:ffff::1"));
     assert!(store.resolve_code(neighbour, &shown).unwrap_err().contains("Too many wrong codes"));
@@ -397,4 +397,13 @@ fn clients_from_before_join_codes_are_served_as_before() {
     let mut store = Store::open(dir.path(), open(dir.path()).store()).unwrap();
     assert_eq!(store.links(&p.file).unwrap().len(), 1);
     assert_eq!(store.resolve_code(ip("192.0.2.1"), "K7M2QX9TD").unwrap_err(), NO_CODE);
+}
+
+#[test]
+fn a_sealed_code_shows_neither_hash_nor_token_in_debug() {
+    let key = Key::new("ABCD-EFGH-JKLM");
+    let sealed = key.seal("AAAAAAAAAAAAAAAAAAAAAA").unwrap();
+    let shown = format!("{sealed:?}");
+    assert!(!shown.contains(&sealed.token), "{shown}");
+    assert!(!shown.contains(&sealed.hash), "{shown}");
 }
