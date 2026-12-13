@@ -242,10 +242,6 @@ pub enum DocProp {
     /// Kept last: the wire encodes a variant's position, so adding one before it would shift the
     /// existing properties.
     DesignReview,
-    /// Brushes made from vector layers, saved in the file (whole). Added after
-    /// [`DocProp::DesignReview`], for the same reason; read only by peers that announce
-    /// [`crate::message::BRUSHES`].
-    Brushes,
 }
 
 /// A document-level entry, by id.
@@ -279,6 +275,12 @@ pub enum Entry {
     /// Kept last, like [`DocProp::DesignReview`]; read only by peers that announce
     /// [`crate::message::PLUGIN_DATA`].
     PluginData(String, String),
+    /// A brush made from a vector layer and saved in the file, by name (value:
+    /// [`BrushShape`](figcraft_doc::BrushShape)). Each brush syncs on its own, so two people
+    /// saving different brushes both keep theirs; a new name goes at the end of the list. Added
+    /// after [`Entry::PluginData`], for the same reason; read only by peers that announce
+    /// [`crate::message::BRUSHES`].
+    Brush(String),
 }
 
 /// One synced value a change writes: a node property, a document-level property or a
@@ -372,7 +374,7 @@ pub(crate) struct Reads {
     pub design_review: bool,
     /// [`Entry::PluginData`] ([`crate::message::PLUGIN_DATA`]).
     pub plugin_data: bool,
-    /// [`DocProp::Brushes`] ([`crate::message::BRUSHES`]).
+    /// [`Entry::Brush`] ([`crate::message::BRUSHES`]).
     pub brushes: bool,
 }
 
@@ -394,7 +396,7 @@ impl Reads {
     pub(crate) fn reads(self, change: &Change) -> bool {
         match change {
             c if c.is_design_review() => self.design_review,
-            Change::SetDoc { prop: DocProp::Brushes, .. } => self.brushes,
+            Change::Put { entry: Entry::Brush(_), .. } | Change::Remove { entry: Entry::Brush(_) } => self.brushes,
             Change::Put { entry: Entry::PluginData(..), .. } | Change::Remove { entry: Entry::PluginData(..) } => self.plugin_data,
             _ => true,
         }
@@ -414,7 +416,7 @@ impl Entry {
             Entry::Comment(_) => Some(Family::Comments),
             Entry::Collection(_) => Some(Family::Collections),
             Entry::Variable(_) => Some(Family::Variables),
-            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) | Entry::PluginData(..) => None,
+            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) | Entry::PluginData(..) | Entry::Brush(_) => None,
         }
     }
 
@@ -429,7 +431,7 @@ impl Entry {
             Entry::Variable(id) => Some(id_space(id, VARIABLE_ID_PREFIX)),
             Entry::Collection(id) => Some(id_space(id, COLLECTION_ID_PREFIX)),
             Entry::Comment(id) => Some(space_of(*id)),
-            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) | Entry::PluginData(..) => None,
+            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) | Entry::PluginData(..) | Entry::Brush(_) => None,
         }
     }
 
@@ -445,6 +447,7 @@ impl Entry {
             Entry::Ballot(voter) => format!("ballot of {voter}"),
             Entry::Timeline(page) => format!("timeline of {page}"),
             Entry::PluginData(plugin, key) => format!("{plugin}'s document data {key}"),
+            Entry::Brush(name) => format!("brush {name:?}"),
         }
     }
 
@@ -455,7 +458,7 @@ impl Entry {
             Entry::Comment(_) => Some(Family::Comments),
             Entry::Collection(_) => Some(Family::Collections),
             Entry::Variable(_) => Some(Family::Variables),
-            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) | Entry::PluginData(..) => None,
+            Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) | Entry::PluginData(..) | Entry::Brush(_) => None,
         }
     }
 }

@@ -234,21 +234,31 @@ pub(crate) const STROKE_CAP_HELP: &str = "none|round|square|lineArrow|triangleAr
 pub(crate) const BRUSH_HELP: &str = "brush: a preset (taper|ink|ribbon|bristle: stretched; dots|stars|confetti|leaves: scattered) or the name of a brush saved in the file (stroke.saveBrush), {preset, spacing? (× weight), sizeJitter? (0-1), rotationJitter? (0-1), scatter? (0-4 × weight), seed?, reversed? (true: drawn from the path's end to its start)}, or null (a plain stroke)";
 
 /// Whether a brush can be made of `n` (`stroke.saveBrush`): a closed shape (rectangle, ellipse,
-/// polygon, star) or a vector with filled areas. Text, containers and lines can't.
+/// polygon, star) or a vector with filled areas (an area shows a paint that is on and not fully
+/// transparent). Text, containers and lines can't.
 pub fn can_be_brush(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. } => true,
-        NodeKind::Vector { network } => !network.regions.is_empty(),
+        NodeKind::Vector { network } => network.regions.iter().any(|r| shows_paint(r.fills.as_deref().unwrap_or(&n.fills))),
         _ => false,
     }
 }
 
+/// Whether `paints` show anything, as the renderer draws them: a paint that is on and not fully
+/// transparent.
+fn shows_paint(paints: &[figcraft_color::Paint]) -> bool {
+    paints.iter().any(|p| p.visible && p.opacity > 0.0)
+}
+
 /// The outline a brush made of `n` draws, filled by the non-zero rule: the shape's own, or the
-/// silhouette of a vector's filled areas as the layer draws them (a hole it shows stays a hole).
-/// Areas with paints of their own are filled each by its own rule; otherwise the whole network
-/// fills by one, even-odd when any area is. `None` for a layer [`can_be_brush`] refuses.
+/// silhouette of a vector's filled areas as the layer draws them (a hole it shows stays a hole,
+/// and an area painted with nothing that shows is a hole too). Areas with paints of their own are
+/// filled each by its own rule; otherwise the whole network fills by one, even-odd when any area
+/// is. Every contour stays, however narrow: the outline is scaled to brush size afterwards, where a
+/// sliver of the layer can be clearly visible. `None` for a layer [`can_be_brush`] refuses.
 pub fn brush_outline(n: &Node) -> Option<figcraft_geom::BezPath> {
     use figcraft_doc::WindingRule;
+    use figcraft_pathops::normalize_with_rule;
     if !can_be_brush(n) {
         return None;
     }
@@ -257,19 +267,18 @@ pub fn brush_outline(n: &Node) -> Option<figcraft_geom::BezPath> {
     // As the renderer fills it (`figcraft_render` node fill path).
     if !network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some()) {
         let even_odd = network.regions.iter().any(|r| r.winding == WindingRule::EvenOdd);
-        return figcraft_pathops::simplify_with_rule(&net.fill_path(), even_odd).ok();
+        return normalize_with_rule(&net.fill_path(), even_odd).ok();
     }
     let mut areas = figcraft_geom::BezPath::new();
     for (i, region) in net.regions.iter().enumerate() {
-        // An area painted with nothing visible shows as a hole.
-        if !region.fills.as_deref().unwrap_or(&n.fills).iter().any(|p| p.visible) {
+        if !shows_paint(region.fills.as_deref().unwrap_or(&n.fills)) {
             continue;
         }
         let Some(path) = net.region_path(i) else { continue };
-        let path = figcraft_pathops::simplify_with_rule(&path, region.winding == WindingRule::EvenOdd).ok()?;
+        let path = normalize_with_rule(&path, region.winding == WindingRule::EvenOdd).ok()?;
         areas.extend(path.elements().iter().copied());
     }
-    figcraft_pathops::simplify(&areas).ok()
+    normalize_with_rule(&areas, false).ok()
 }
 
 /// A brush from a preset id or the name of one of the `saved` brushes,

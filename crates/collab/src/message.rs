@@ -51,7 +51,7 @@ pub const DESIGN_REVIEW: &str = "design-review";
 pub const PLUGIN_DATA: &str = "plugin-data";
 
 /// The word a client puts in its [`Hello::client_version`] when it reads
-/// [`DocProp::Brushes`](crate::DocProp::Brushes): a server keeps saved-brush changes out of what
+/// [`Entry::Brush`](crate::Entry::Brush): a server keeps saved-brush changes out of what
 /// it sends to clients that don't say so (older ones couldn't decode the variant).
 pub const BRUSHES: &str = "brushes";
 

@@ -250,7 +250,10 @@ pub(crate) fn outline_marked(path: &BezPath, width: f64, props: &StrokeProps, br
             }
         }
         BrushKind::Scatter => {
-            scatter(&mut out, &unit, &lines, width, brush, &scale);
+            // A stroke too short for a single copy draws as a plain stroke.
+            if !scatter(&mut out, &unit, &lines, width, brush, &scale) {
+                return None;
+            }
             // Copies are about one weight across: the cap's whole shape as wide, centred on the
             // end (there is no band to end), wound as the copies are.
             let across = [(-0.5, 0.5, unit.winding(Point::ZERO))];
@@ -684,20 +687,26 @@ fn stretch(out: &mut BezPath, flat: &[(bool, Point)], line: &Polyline, steps: us
     }
 }
 
-/// Copies of `unit` along `lines`, `brush.spacing` weights apart, jittered. Reversed, they are laid
-/// from the last line's end back to the first line's start, each pointing back along the path.
-fn scatter(out: &mut BezPath, unit: &BezPath, lines: &[Polyline], width: f64, brush: &Brush, scale: &dyn Fn(f64) -> f64) {
+/// Copies of `unit` along `lines`, `brush.spacing` weights apart, jittered, and whether any was
+/// laid. The copies run along the whole stroke, one line after the other, so the budget of copies
+/// holds however many lines the path has. Reversed, they are laid from the last line's end back to
+/// the first line's start, each pointing back along the path.
+fn scatter(out: &mut BezPath, unit: &BezPath, lines: &[Polyline], width: f64, brush: &Brush, scale: &dyn Fn(f64) -> f64) -> bool {
     let total: f64 = lines.iter().map(Polyline::length).sum();
     let b = brush.sanitized();
     let copies = MAX_COPIES.min(MAX_SCATTER_ELEMENTS / unit.elements().len().max(1)).max(1);
     let step = (b.spacing * width).max(total / copies as f64).max(1e-3);
+    // The copy's number along the whole stroke (also what its jitter is drawn from).
     let mut i = 0u64;
+    // How far along the whole stroke the line being laid starts.
+    let mut start = 0.0;
     // Reversed: lines from the last, each read from its end, where the path's left is its other side.
     let (sign, ordered): (f64, Vec<&Polyline>) = if b.reversed { (-1.0, lines.iter().rev().collect()) } else { (1.0, lines.iter().collect()) };
     for line in ordered {
         let len = line.length();
-        let mut s = step / 2.0;
-        while s < len {
+        let mut s = step / 2.0 + i as f64 * step - start;
+        start += len;
+        while s < len && i < copies as u64 {
             let t = 0.5 + sign * (s / len - 0.5);
             if let Some((p, n)) = line.at(t) {
                 let n = n * sign;
@@ -713,4 +722,5 @@ fn scatter(out: &mut BezPath, unit: &BezPath, lines: &[Polyline], width: f64, br
             s += step;
         }
     }
+    i > 0
 }

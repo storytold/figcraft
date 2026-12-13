@@ -575,7 +575,7 @@ fn saved_brushes_reach_only_the_peers_that_read_them() {
         d.brushes.push(star.clone());
     });
     let out = s.receive(capable.id(), msg);
-    let is_brushes = |c: &&Change| matches!(c, Change::SetDoc { prop: DocProp::Brushes, .. });
+    let is_brushes = |c: &&Change| matches!(c, Change::Put { entry: Entry::Brush(_), .. });
     let to_old = for_client(&out, old.id());
     assert!(!accepted_changes(&to_old).iter().any(is_brushes), "{to_old:?}");
     assert!(accepted_changes(&for_client(&out, other.id())).iter().any(is_brushes));
@@ -586,6 +586,72 @@ fn saved_brushes_reach_only_the_peers_that_read_them() {
     assert!(old.document().brushes.is_empty());
     assert_eq!(s.document().brushes, vec![star]);
     assert_eq!(join(&mut s).document().brushes, s.document().brushes, "a newcomer gets them in its catch-up");
+}
+
+fn brush_shape(name: &str) -> figcraft_doc::BrushShape {
+    figcraft_doc::BrushShape { name: name.into(), scatter: false, path: "M0 -0.5L1 0L0 0.5Z".into() }
+}
+
+/// Two people saving different brushes from the same starting point both keep theirs, everywhere.
+#[test]
+fn brushes_saved_at_once_by_two_people_both_stay() {
+    let (d, _, _) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut a = join(&mut s);
+    let mut b = join(&mut s);
+    let from_a = edit(&mut a, |d| d.brushes.push(brush_shape("Star")));
+    let from_b = edit(&mut b, |d| d.brushes.push(brush_shape("Leaf")));
+    let mut out = s.receive(a.id(), from_a);
+    out.extend(s.receive(b.id(), from_b));
+    let names = |d: &Document| d.brushes.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(s.document()), ["Star", "Leaf"]);
+    for c in [&mut a, &mut b] {
+        for m in for_client(&out, c.id()) {
+            c.receive(m, &NoRecompute).unwrap();
+        }
+        assert_eq!(names(c.document()), names(s.document()));
+    }
+}
+
+/// A peer built before saved brushes reads a stroke without its brush's outline: changing that
+/// stroke's weight keeps the outline the layer has, while taking the brush off still takes it off.
+#[test]
+fn an_older_peer_editing_a_stroke_keeps_its_saved_brush_outline() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let (_, out) = s.join(hello_of(&client_version().replace(" brushes", ""))).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut old = Client::join(welcome).unwrap();
+    let brush = figcraft_doc::Brush { custom: Some(Box::new(brush_shape("Star"))), ..figcraft_doc::Brush::new("Star") };
+    let out = s.receive(capable.id(), edit(&mut capable, |d| d.node_mut(frame).unwrap().stroke.brush = Some(brush.clone())));
+    for c in [&mut capable, &mut old] {
+        for m in for_client(&out, c.id()) {
+            c.receive(m, &NoRecompute).unwrap();
+        }
+    }
+
+    // What an older build sends back: the stroke as it read it, without the outline.
+    let out = s.receive(
+        old.id(),
+        edit(&mut old, |d| {
+            let n = d.node_mut(frame).unwrap();
+            n.stroke.weight = 4.0;
+            n.stroke.brush.as_mut().unwrap().custom = None;
+        }),
+    );
+    let stroke = &s.document().node(frame).unwrap().stroke;
+    assert_eq!((stroke.weight, stroke.brush.as_ref()), (4.0, Some(&brush)), "the weight changes, the brush stays whole");
+    for m in for_client(&out, capable.id()) {
+        capable.receive(m, &NoRecompute).unwrap();
+    }
+    assert_eq!(capable.document().node(frame).unwrap().stroke, *stroke, "and so for the others");
+    for m in for_client(&out, old.id()) {
+        old.receive(m, &NoRecompute).unwrap();
+    }
+
+    s.receive(old.id(), edit(&mut old, |d| d.node_mut(frame).unwrap().stroke.brush = None));
+    assert_eq!(s.document().node(frame).unwrap().stroke.brush, None, "taking the brush off still does");
 }
 
 /// Document plugin data reaches the peers that read it, never one built before it (which gets the

@@ -187,6 +187,11 @@ pub struct BrushShape {
     pub path: String,
 }
 
+/// The longest name a saved brush may have, in characters.
+pub const MAX_BRUSH_NAME: usize = 100;
+/// The most brushes a file keeps.
+pub const MAX_BRUSHES: usize = 200;
+
 impl BrushShape {
     /// About what it takes in memory: for the budgets that bound what a file may expand to.
     pub fn heap_bytes(&self) -> usize {

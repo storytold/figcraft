@@ -125,6 +125,24 @@ pub fn opt_index(cmd: &str, p: &Value, key: &str) -> Result<Option<usize>> {
     }
 }
 
+/// `key` when it is there: a boolean ([`bool_of`]), or an error. Missing and `null` mean "none",
+/// so a value that isn't a boolean is a mistake rather than the default.
+pub fn opt_bool(cmd: &str, p: &Value, key: &str) -> Result<Option<bool>> {
+    match get(p, key) {
+        None => Ok(None),
+        Some(v) => bool_of(v).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be true or false (got {})", shown(v)))),
+    }
+}
+
+/// `key` when it is there: a string, or an error. Missing and `null` mean "none".
+pub fn opt_text(cmd: &str, p: &Value, key: &str) -> Result<Option<String>> {
+    match get(p, key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(v) => Err(bad(cmd, format!("`{key}` must be a string (got {})", shown(v)))),
+    }
+}
+
 /// `ids` (array), `id` (single), or the current selection.
 pub fn targets(s: &Session, p: &Value) -> Vec<NodeId> {
     if let Some(Value::Array(a)) = get(p, "ids") {

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use figcraft_doc::{Document, ImageData, NodeId};
 use serde::{Deserialize, Serialize};
 
-use crate::change::{Change, Entry, Family, Prop, Reads, Target};
+use crate::change::{Change, Entry, Family, Json, Prop, Reads, Target};
 use crate::message::{
     Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, Hello, ImageBytes, ImageRef,
     MAX_IMAGES_PER_REQUEST, MAX_SHARED_BRANCHES, MAX_SHARED_VERSION_DESCRIPTION, MAX_SHARED_VERSION_NAME, MAX_SHARED_VERSIONS, PROTOCOL, Peer,
@@ -700,13 +700,16 @@ impl Server {
             // A batch already processed (a copy sent again around a reconnect) is ignored: the
             // client learned what happened to it from the catch-up.
             ClientMsg::Changes { batch_id, .. } if self.issued.get(&from).is_some_and(|p| batch_id <= p.last_batch) => Vec::new(),
-            ClientMsg::Changes { base_seq, batch_id, changes } => {
+            ClientMsg::Changes { base_seq, batch_id, mut changes } => {
                 let mut denied = true;
                 let result = match self.limited.get(&from) {
                     Some(Access::View) => Err(Error::Invalid(VIEW_ONLY.into())),
                     Some(Access::Comment) if !changes.iter().all(Change::is_comment) => Err(Error::Invalid(COMMENT_ONLY.into())),
                     _ => {
                         denied = false;
+                        if !self.reads(from).brushes {
+                            keep_brush_shapes(self.state.document(), &mut changes);
+                        }
                         self.accept(from, base_seq, &changes)
                     }
                 };
@@ -1616,6 +1619,23 @@ impl Server {
         }
         self.note(Journal::BranchVersionSave { branch: branch.clone(), version: wire.clone() });
         self.broadcast_version(BranchVersionEvent::Saved { branch, author: from, version: wire })
+    }
+}
+
+/// `changes` from a peer that can't read saved brushes, made to mean what it meant: such a peer
+/// drops the outline a stroke's brush carries when it reads the stroke, so a stroke it sends back
+/// still naming the layer's brush keeps the outline the layer has (changing the weight doesn't
+/// erase the brush). A stroke naming another brush, or none, goes as sent.
+fn keep_brush_shapes(doc: &Document, changes: &mut [Change]) {
+    for c in changes {
+        let Change::Set { id, prop: Prop::Stroke, value } = c else { continue };
+        let Some(had) = doc.node(*id).and_then(|n| n.stroke.brush.as_ref()).filter(|b| b.custom.is_some()) else { continue };
+        let Ok(mut stroke) = value.read::<figcraft_doc::StrokeProps>("stroke") else { continue };
+        let Some(brush) = stroke.brush.as_mut().filter(|b| b.custom.is_none() && b.preset == had.preset) else { continue };
+        brush.custom.clone_from(&had.custom);
+        if let Ok(v) = Json::of(&stroke) {
+            *value = v;
+        }
     }
 }
 

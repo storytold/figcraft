@@ -689,6 +689,7 @@ fn entry_label(plan: &Plan, entry: &Entry, value: Option<&Value>) -> Option<(&'s
         Entry::Variable(_) => "variable",
         Entry::Collection(_) => "variable collection",
         Entry::Comment(_) => "comment",
+        Entry::Brush(_) => "brush",
         // A timeline has no name of its own; it is the settings of a page, so it is listed by that
         // page. Returning `None` dropped every timeline change from the review.
         Entry::Timeline(page) => {

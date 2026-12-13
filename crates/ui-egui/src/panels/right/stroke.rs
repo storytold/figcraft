@@ -107,28 +107,80 @@ type BrushArtCache = Vec<(Id, std::sync::Arc<BrushArt>)>;
 /// The most brush previews kept; the least recently drawn goes first.
 const BRUSH_ART_CACHED: usize = 64;
 
-/// What `subs` (closed outlines) cover in each point-wide column of a preview `width` wide.
-fn brush_columns(subs: &[Vec<egui::Vec2>], width: f32) -> Vec<(f32, f32, f32)> {
+/// Lines each point-wide column of a detailed preview is sampled along.
+const COLUMN_SAMPLES: usize = 3;
+
+/// What `subs` (closed outlines, filled by the non-zero rule) cover in each point-wide column of
+/// a preview `width` wide, as filled spans (column, top, bottom): a gap between two shapes or a
+/// hole in one stays open. Spans less than a point apart are drawn as one, and further apart still
+/// when there would be more than `max_spans`.
+fn brush_columns(subs: &[Vec<egui::Vec2>], width: f32, max_spans: usize) -> Vec<(f32, f32, f32)> {
     let n = width.ceil().max(1.0) as usize;
-    let mut span = vec![(f32::INFINITY, f32::NEG_INFINITY); n];
+    let lines = n * COLUMN_SAMPLES;
+    let samples = COLUMN_SAMPLES as f32;
+    // Where each edge crosses each vertical sample line `(k + 0.5) / COLUMN_SAMPLES`, and which way.
+    let mut crossings: Vec<Vec<(f32, i32)>> = vec![Vec::new(); lines];
     for sub in subs {
         for (i, &a) in sub.iter().enumerate() {
             let b = sub[(i + 1) % sub.len()];
-            let (lo, hi) = (a.x.min(b.x), a.x.max(b.x));
-            if hi < 0.0 || lo >= n as f32 {
+            if (b.x - a.x).abs() < 1e-6 {
                 continue;
             }
-            for c in (lo.max(0.0) as usize)..=(hi.max(0.0) as usize).min(n - 1) {
-                // The edge's part within the column, at its two ends.
-                let (x0, x1) = ((c as f32).max(lo), (c as f32 + 1.0).min(hi));
-                let y = |x: f32| a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x);
-                let (ya, yb) = if (b.x - a.x).abs() < 1e-6 { (a.y, b.y) } else { (y(x0), y(x1)) };
-                let s = &mut span[c];
-                *s = (s.0.min(ya).min(yb), s.1.max(ya).max(yb));
+            let (lo, hi) = (a.x.min(b.x), a.x.max(b.x));
+            let first = (lo * samples - 0.5).ceil().clamp(0.0, lines as f32) as usize;
+            let end = (hi * samples - 0.5).ceil().clamp(0.0, lines as f32) as usize;
+            let dir = if b.x > a.x { 1 } else { -1 };
+            for (k, line) in crossings.iter_mut().enumerate().take(end).skip(first) {
+                let x = (k as f32 + 0.5) / samples;
+                line.push((a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x), dir));
             }
         }
     }
-    span.into_iter().enumerate().filter(|(_, s)| s.0 <= s.1).map(|(c, s)| (c as f32, s.0, s.1)).collect()
+    // Each column's filled spans along its sample lines, top first.
+    let mut columns: Vec<Vec<(f32, f32)>> = vec![Vec::new(); n];
+    for (k, line) in crossings.iter_mut().enumerate() {
+        line.sort_by(|p, q| p.0.total_cmp(&q.0));
+        let (mut winding, mut top) = (0, 0.0);
+        for &(y, dir) in line.iter() {
+            let was = winding;
+            winding += dir;
+            if was == 0 && winding != 0 {
+                top = y;
+            } else if was != 0 && winding == 0 {
+                columns[k / COLUMN_SAMPLES].push((top, y));
+            }
+        }
+    }
+    for spans in &mut columns {
+        spans.sort_by(|p, q| p.0.total_cmp(&q.0));
+    }
+    // Spans closer than `gap` drawn as one.
+    let merged = |gap: f32| -> Vec<(f32, f32, f32)> {
+        let mut out = Vec::new();
+        for (c, spans) in columns.iter().enumerate() {
+            let mut cur: Option<(f32, f32)> = None;
+            for &(top, bottom) in spans {
+                cur = match cur {
+                    Some((t, b)) if top - b < gap => Some((t, b.max(bottom))),
+                    Some((t, b)) => {
+                        out.push((c as f32, t, b));
+                        Some((top, bottom))
+                    }
+                    None => Some((top, bottom)),
+                };
+            }
+            out.extend(cur.map(|(t, b)| (c as f32, t, b)));
+        }
+        out
+    };
+    let mut gap = 1.0;
+    loop {
+        let out = merged(gap);
+        if out.len() <= max_spans || !gap.is_finite() {
+            return out;
+        }
+        gap *= 2.0;
+    }
 }
 
 /// A brush drawn along a short line across `rect`, as outlines (egui fills only convex shapes),
@@ -183,7 +235,7 @@ pub(crate) fn brush_art(painter: &egui::Painter, rect: Rect, brush: &Brush, col:
         if art.points() as f32 > brush_art_points(rect)
             && let BrushArt::Outlines(subs) = &art
         {
-            art = BrushArt::Columns(brush_columns(subs, rect.width()));
+            art = BrushArt::Columns(brush_columns(subs, rect.width(), brush_art_points(rect) as usize / 4));
         }
         let art = std::sync::Arc::new(art);
         painter.ctx().memory_mut(|m| {
@@ -218,6 +270,19 @@ fn brush_art_points(rect: Rect) -> f32 {
     (4.0 * rect.area()).max(256.0)
 }
 
+/// A saved brush's name as the brush picker shows it: with a qualifier when it reads as another of
+/// the picker's rows (a brush named "None" next to the row that takes the brush off), so the two
+/// don't share a visible or accessible name.
+pub(crate) fn saved_brush_label(name: &str) -> String {
+    let same = |label: &str| label.trim().to_lowercase() == name.trim().to_lowercase();
+    let rows = [tr("None"), tr("Mixed"), tr("Save as stretch brush"), tr("Save as scatter brush")];
+    if rows.into_iter().chain(figcraft_pathops::brush::PRESETS.iter().map(|p| tr(p.label))).any(same) {
+        crate::i18n::trf("{name} (saved brush)", &[("name", &name)])
+    } else {
+        name.to_string()
+    }
+}
+
 /// Stroke settings ▸ Brush: a plain stroke, a stretch brush or a scatter brush, each with its look
 /// (the built-in ones, then those `saved` in the file), saving the selected layer (`savable`, when
 /// a brush can be made of it) as a brush, and a scatter brush's spacing and jitter.
@@ -228,7 +293,7 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
         None => tr("Mixed").to_string(),
         Some(None) => tr("None").to_string(),
         // A saved brush goes by its own name.
-        Some(Some(b)) => preset(&b.preset).filter(|_| b.custom.is_none()).map_or_else(|| b.preset.clone(), |p| tr(p.label).to_string()),
+        Some(Some(b)) => preset(&b.preset).filter(|_| b.custom.is_none()).map_or_else(|| saved_brush_label(&b.preset), |p| tr(p.label).to_string()),
     };
     let label = label.as_str();
     // Each menu row's look, at the right of the row.
@@ -264,9 +329,10 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
                 ui.separator();
             }
             for c in saved {
+                // Shown qualified where it reads as another row; the command gets the name itself.
                 if menu_item_with(
                     ui,
-                    &c.name,
+                    &saved_brush_label(&c.name),
                     "",
                     8.0 + 64.0,
                     art_of(Brush { preset: c.name.clone(), custom: Some(Box::new(c.clone())), ..Brush::default() }),
@@ -943,6 +1009,56 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    /// A detailed preview drawn by columns leaves the gap between two shapes open: two bars with
+    /// finely ridged outer edges, one above the other, paint nothing across the middle of the
+    /// preview.
+    #[test]
+    fn detailed_previews_keep_their_gaps_open() {
+        use super::{BrushArt, BrushArtCache, BrushShape, Color32, Id, brush_art, brush_art_points, pos2};
+        // Teeth 15 deep along x 0..100, at y `edge`, deepening towards `inward`.
+        let ridge = |edge: f64, inward: f64, backwards: bool| {
+            (0..=500)
+                .map(|i| {
+                    let x = f64::from(if backwards { 500 - i } else { i }) / 5.0;
+                    format!(" L{x} {}", edge + inward * 15.0 * f64::from(i % 2))
+                })
+                .collect::<String>()
+        };
+        // Bars over y 0..30 and 70..100, with a gap between them.
+        let path = format!("M0 0{} L100 30 L0 30 Z M0 70 L100 70{} Z", ridge(0.0, 1.0, false), ridge(100.0, -1.0, true));
+        let bars = super::Brush { custom: Some(Box::new(BrushShape { name: "Bars".into(), scatter: false, path })), ..super::Brush::new("Bars") };
+        // Small, so the few points it may be outlined with run out.
+        let rect = egui::Rect::from_min_size(pos2(10.0, 10.0), egui::vec2(16.0, 4.0));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            brush_art(ui.painter(), rect, &bars, Color32::WHITE);
+            let art =
+                ctx.memory_mut(|m| m.data.get_temp_mut_or_default::<BrushArtCache>(Id::unique("brush_art")).last().map(|e| e.1.clone())).unwrap();
+            assert!(art.points() as f32 <= brush_art_points(rect), "{} points", art.points());
+            let BrushArt::Columns(cols) = &*art else { panic!("a detailed brush is drawn by columns") };
+            // Inside the bars' ends, where the stretch shape is at its full height.
+            let inner: Vec<_> = cols.iter().filter(|c| c.0 > 2.0 && c.0 < 13.0).collect();
+            assert!(!inner.is_empty());
+            for (x, top, bottom) in inner {
+                assert!(!(*top < 0.0 && *bottom > 0.0), "column {x} paints across the gap: {top}..{bottom}");
+            }
+            assert!(cols.iter().any(|c| c.2 < 0.0) && cols.iter().any(|c| c.1 > 0.0), "both bars are painted");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// A saved brush named like another row of the brush picker is told apart from it; any other
+    /// name shows as it is.
+    #[test]
+    fn saved_brushes_named_like_a_picker_row_are_qualified() {
+        use super::saved_brush_label;
+        for name in ["None", "none ", "Save as scatter brush", super::tr(figcraft_pathops::brush::PRESETS[0].label)] {
+            let label = saved_brush_label(name);
+            assert!(label.contains(name.trim()) && label.trim() != name.trim(), "{name:?}: {label:?}");
+        }
+        assert_eq!(saved_brush_label("Star"), "Star");
     }
 
     #[test]

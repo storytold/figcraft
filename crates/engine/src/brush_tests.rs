@@ -436,6 +436,91 @@ fn a_brush_keeps_the_holes_of_a_vectors_filled_areas() {
     }
 }
 
+/// The brush shape a vector layer `v` saves as, in brush units (stretched).
+fn saved_unit(s: &mut Session, v: NodeId) -> BezPath {
+    s.execute("stroke.saveBrush", &json!({"ids": [v], "name": "Test", "replace": true})).unwrap();
+    let saved = s.doc().unwrap().brushes.iter().find(|b| b.name == "Test").cloned().unwrap();
+    figcraft_pathops::brush::unit(&figcraft_doc::Brush { custom: Some(Box::new(saved)), ..figcraft_doc::Brush::new("Test") }).unwrap().1
+}
+
+/// A hole far narrower than a document unit in a tiny vector stays a hole: scaled to brush size
+/// it is a tenth of the brush wide.
+#[test]
+fn a_narrow_hole_in_a_small_vector_stays_in_its_brush() {
+    let mut s = Session::new();
+    let path = "M0 0 L0.01 0 L0.01 0.01 L0 0.01 Z M0.0046 0.001 L0.0054 0.001 L0.0054 0.009 L0.0046 0.009 Z";
+    let v = id(s.execute("vector.create", &json!({"path": path, "x": 0, "y": 0})).unwrap());
+    if let NodeKind::Vector { network } = &mut s.doc_mut().unwrap().get_mut(v).unwrap().kind {
+        for r in &mut network.regions {
+            r.winding = figcraft_doc::WindingRule::EvenOdd;
+        }
+    }
+    let unit = saved_unit(&mut s, v);
+    assert_ne!(unit.winding(Point::new(0.2, 0.0)), 0, "the square");
+    assert_eq!(unit.winding(Point::new(0.5, 0.0)), 0, "the hole");
+}
+
+/// Areas painted with nothing that shows, hidden or fully transparent, are no part of the brush;
+/// a vector whose areas show nothing at all makes no brush.
+#[test]
+fn transparent_areas_are_left_out_of_a_brush() {
+    use figcraft_color::{Color, Paint};
+    let mut s = Session::new();
+    let path = "M0 0 L40 0 L40 100 L0 100 Z M60 0 L100 0 L100 100 L60 100 Z";
+    let v = id(s.execute("vector.create", &json!({"path": path, "x": 0, "y": 0})).unwrap());
+    let clear = Paint { opacity: 0.0, ..Paint::solid(Color::BLACK) };
+    let hidden = Paint { visible: false, ..Paint::solid(Color::BLACK) };
+    let set = |s: &mut Session, fills: Vec<Paint>, right: Option<Vec<Paint>>| {
+        let n = s.doc_mut().unwrap().get_mut(v).unwrap();
+        n.fills = fills;
+        let NodeKind::Vector { network } = &mut n.kind else { panic!("a vector") };
+        let r = network.regions.iter().find(|r| r.loops.len() == 2).cloned();
+        if let Some(r) = r {
+            network.regions = r.loops.iter().map(|l| figcraft_doc::Region { loops: vec![l.clone()], ..r.clone() }).collect();
+        }
+        // The right square (x 60..100) has paints of its own.
+        let first_x = |r: &figcraft_doc::Region| {
+            let seg = r.loops.first().and_then(|l| l.first()).and_then(|k| network.segments.get(*k));
+            seg.and_then(|seg| network.vertices.get(seg.a)).map_or(0.0, |p| p.x)
+        };
+        let right_side = network.regions.iter().position(|r| first_x(r) > 50.0);
+        let k = right_side.expect("the right square is an area of its own");
+        network.regions[k].fills = right;
+    };
+    for paint in [clear, hidden] {
+        set(&mut s, vec![Paint::solid(Color::BLACK)], Some(vec![paint.clone()]));
+        let unit = saved_unit(&mut s, v);
+        // Fitted to the left square alone, which then spans the whole brush, gap and all.
+        assert_ne!(unit.winding(Point::new(0.5, 0.0)), 0, "only the left square is fitted, {paint:?}");
+        // Nothing that shows anywhere: no brush.
+        set(&mut s, vec![paint.clone()], None);
+        assert!(s.execute("stroke.saveBrush", &json!({"ids": [v], "name": "Nothing"})).is_err(), "{paint:?}");
+        assert!(!s.doc().unwrap().brushes.iter().any(|b| b.name == "Nothing"));
+    }
+}
+
+/// Options that can't be read are refused rather than read as their defaults: nothing is saved or
+/// replaced.
+#[test]
+fn malformed_save_brush_options_are_refused() {
+    let mut s = Session::new();
+    let star = id(s.execute("node.create", &json!({"type": "star", "x": 0, "y": 0, "width": 40, "height": 40, "name": "Star"})).unwrap());
+    s.execute("stroke.saveBrush", &json!({"ids": [star], "name": "Sparkle", "scatter": true})).unwrap();
+    let before = s.doc().unwrap().brushes.clone();
+    for bad in [
+        json!({"ids": [star], "name": "Sparkle", "replace": true, "scatter": "sometimes"}),
+        json!({"ids": [star], "name": "Sparkle", "replace": "please"}),
+        json!({"ids": [star], "name": {"text": "Other"}}),
+        json!({"ids": [star], "name": 7}),
+    ] {
+        assert!(s.execute("stroke.saveBrush", &bad).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().brushes, before, "{bad}");
+    }
+    // Left out or null, an option takes its default.
+    s.execute("stroke.saveBrush", &json!({"ids": [star], "name": null, "scatter": null})).unwrap();
+    assert_eq!(s.doc().unwrap().brushes.last().map(|b| (b.name.as_str(), b.scatter)), Some(("Star", false)));
+}
+
 /// A point's own cap and join on a stretch brush show on the canvas, in SVG and PDF (whose paths
 /// keep the layer's own coordinates), and after Outline stroke; without them none of it is drawn.
 #[test]

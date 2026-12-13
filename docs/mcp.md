@@ -3213,7 +3213,9 @@ through the outlines of its layers.
   scatter?}` keeps a layer's closed outline in the file as a brush: a rectangle, ellipse, polygon or
   star, or the silhouette of a vector's filled areas as the layer draws them (a hole it shows stays a
   hole: areas with paints of their own each by their own fill rule, otherwise all of them by one,
-  even-odd when any area is); at most 1,024 path elements. It is stretched along the path (`scatter: false`, the
+  even-odd when any area is; an area whose paints are all hidden or fully transparent is left out,
+  and a hole stays however narrow); at most 1,024 path elements. A `name`, `scatter` or `replace`
+  that can't be read is refused rather than taken as its default. It is stretched along the path (`scatter: false`, the
   default; fitted to the length and one weight across, every side bending with the path) or
   scattered along it (`scatter: true`; fitted within a circle one weight across). Without `name`
   it is named after the layer, numbered past the names already saved (Star, Star 2…), so saving

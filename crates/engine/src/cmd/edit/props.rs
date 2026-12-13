@@ -403,10 +403,7 @@ pub(super) fn stroke_brush(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
-/// The longest name a saved brush may have.
-const MAX_BRUSH_NAME: usize = 100;
-/// The most brushes a file keeps.
-const MAX_BRUSHES: usize = 200;
+use figcraft_doc::{MAX_BRUSH_NAME, MAX_BRUSHES};
 
 /// `stroke.saveBrush`: one layer's closed outline, fitted to brush units, kept in the file under a
 /// name: the one given (a saved brush of that name is replaced only with `replace`), else the
@@ -415,15 +412,18 @@ pub(super) fn save_brush(s: &mut Session, p: &Value) -> Result<Value> {
     use figcraft_pathops::brush::{BrushKind, normalized, preset};
     let cmd = "stroke.saveBrush";
     let [id] = req_targets(cmd, s, p)?[..] else { return Err(bad(cmd, "select one layer")) };
-    let scatter = boolean(p, "scatter").unwrap_or(false);
-    let replace = boolean(p, "replace").unwrap_or(false);
+    // Defaults stand in only for options left out: a value that can't be read is refused, so a
+    // typo can't save a different brush than the one asked for.
+    let scatter = crate::params::opt_bool(cmd, p, "scatter")?.unwrap_or(false);
+    let replace = crate::params::opt_bool(cmd, p, "replace")?.unwrap_or(false);
+    let given = crate::params::opt_text(cmd, p, "name")?;
     let doc = s.doc_mut()?;
     let n = doc.get(id)?;
     if !crate::cmd::props::can_be_brush(n) {
         return Err(bad(cmd, "a brush is made of a rectangle, ellipse, polygon, star or a vector with filled areas"));
     }
     let taken = |name: &str| preset(name).is_some() || doc.brushes.iter().any(|x| x.name == name);
-    let name = match string(p, "name") {
+    let name = match given {
         Some(name) => name.trim().to_string(),
         None => {
             let base: String = n.name.trim().chars().take(MAX_BRUSH_NAME - 6).collect();

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use base64::Engine as _;
-use figcraft_doc::{Collection, Comment, DevSnapshot, Document, ImageData, Style, Variable};
+use figcraft_doc::{BrushShape, Collection, Comment, DevSnapshot, Document, ImageData, MAX_BRUSH_NAME, MAX_BRUSHES, Style, Variable};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -417,7 +417,42 @@ doc_scalars! {
     Vote => vote,
     VoteHistory => vote_history,
     DesignReview => design_review,
-    Brushes => brushes,
+}
+
+/// Saved brushes, by name: changed and added ones are put (new ones in list order), missing ones
+/// removed. Each syncs on its own, so two people saving different brushes both keep theirs.
+fn diff_brushes(a: &[BrushShape], b: &[BrushShape], out: &mut Vec<Change>) -> Result<(), Error> {
+    for x in a {
+        if !b.iter().any(|y| y.name == x.name) {
+            out.push(Change::Remove { entry: Entry::Brush(x.name.clone()) });
+        }
+    }
+    for y in b {
+        if a.iter().find(|x| x.name == y.name) != Some(y) {
+            out.push(Change::Put { entry: Entry::Brush(y.name.clone()), value: Json::of(y)? });
+        }
+    }
+    Ok(())
+}
+
+/// Put saved brush `name` (a peer's claim): replaced where it is, or added at the end within the
+/// limits `stroke.saveBrush` keeps.
+fn put_brush(doc: &mut Document, name: &str, value: &Json) -> Result<(), Error> {
+    let shape: BrushShape = value.read("brush")?;
+    if shape.name != name {
+        return Err(Error::Invalid(format!("brush: {:?} is put under the name {name:?}", shape.name)));
+    }
+    if name.trim().is_empty() || name.chars().count() > MAX_BRUSH_NAME {
+        return Err(Error::Invalid(format!("brush: a name has 1–{MAX_BRUSH_NAME} characters")));
+    }
+    if let Some(x) = doc.brushes.iter_mut().find(|x| x.name == name) {
+        *x = shape;
+    } else if doc.brushes.len() >= MAX_BRUSHES {
+        return Err(Error::Invalid(format!("brush: a file keeps at most {MAX_BRUSHES} brushes")));
+    } else {
+        doc.brushes.push(shape);
+    }
+    Ok(())
 }
 
 /// Keyed maps (no order): changed and added entries are put, missing ones removed.
@@ -461,6 +496,7 @@ pub(crate) fn diff(a: &Document, b: &Document, out: &mut Vec<Change>) -> Result<
     diff_map(&a.votes, &b.votes, |x, y| x == y, |k| Entry::Ballot(k.clone()), Json::of, out)?;
     // A timeline belongs to one page: two people setting up different pages both keep their edit.
     diff_map(&a.timelines, &b.timelines, |x, y| x == y, |k| Entry::Timeline(*k), Json::of, out)?;
+    diff_brushes(&a.brushes, &b.brushes, out)?;
     // Plugin data syncs key by key: two people's writes to different keys both stay.
     let empty = BTreeMap::new();
     for id in a.plugin_data.keys().chain(b.plugin_data.keys().filter(|k| !a.plugin_data.contains_key(*k))) {
@@ -596,6 +632,7 @@ pub(crate) fn apply_indexed(doc: &mut Document, change: &Change, index: &mut Ind
                 doc.timelines.insert(*k, value.read("timeline settings")?);
             }
             Entry::PluginData(id, k) => put_plugin_data(doc, id, k, value, index)?,
+            Entry::Brush(k) => put_brush(doc, k, value)?,
         },
         Change::Remove { entry } => match entry {
             Entry::Style(k) => STYLES.remove(doc, k, index),
@@ -624,6 +661,7 @@ pub(crate) fn apply_indexed(doc: &mut Document, change: &Change, index: &mut Ind
                 doc.timelines.remove(k);
             }
             Entry::PluginData(id, k) => remove_plugin_data(doc, id, k, index),
+            Entry::Brush(k) => doc.brushes.retain(|x| x.name != *k),
         },
         _ => return Err(Error::Invalid("not a document-level change".into())),
     }
@@ -663,6 +701,7 @@ pub(crate) fn entry_value(doc: &Document, entry: &Entry) -> Result<Option<Json>,
         Entry::Ballot(k) => doc.votes.get(k).map(Json::of),
         Entry::Timeline(k) => doc.timelines.get(k).map(Json::of),
         Entry::PluginData(id, k) => doc.plugin_data.get(id).and_then(|d| d.get(k)).map(Json::of),
+        Entry::Brush(k) => doc.brushes.iter().find(|x| x.name == *k).map(Json::of),
     };
     value.transpose()
 }
@@ -679,6 +718,7 @@ pub(crate) fn has(doc: &Document, entry: &Entry) -> bool {
         Entry::Ballot(k) => doc.votes.contains_key(k),
         Entry::Timeline(k) => doc.timelines.contains_key(k),
         Entry::PluginData(id, k) => doc.plugin_data.get(id).is_some_and(|d| d.contains_key(k)),
+        Entry::Brush(k) => doc.brushes.iter().any(|x| x.name == *k),
     }
 }
 
