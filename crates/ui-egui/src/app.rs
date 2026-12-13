@@ -359,6 +359,10 @@ impl FigApp {
         let embed_canvas = view_only && crate::view_only::canvas(self);
         // A presentation in a window of its own plays on whatever this window shows.
         present::show_window(self, &ctx);
+        // The Agent chat in a window of its own stays open whatever this window shows (the
+        // editor, Home, the presenter): a frame that didn't ask for it would close it.
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::chat::show_window(self, &ctx);
         if !view_only {
             tabs::tab_bar(self, ui);
         }
@@ -585,8 +589,6 @@ impl FigApp {
             shortcuts::clear_field_save_marker(&ctx);
         } else {
             present::show_pane(self, &ctx);
-            #[cfg(not(target_arch = "wasm32"))]
-            crate::chat::show_window(self, &ctx);
             comments::keys(self, &ctx);
             dev_compare::keys(self, &ctx);
             branch_ui::keys(self, &ctx);

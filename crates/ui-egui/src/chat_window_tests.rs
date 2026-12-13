@@ -4,7 +4,7 @@
 //! panel; session restore opens it again; and a one-window build keeps it in the panel.
 
 use egui::accesskit::{Node, Role};
-use egui::{Key, Pos2, pos2, vec2};
+use egui::{Key, Pos2, RawInput, Rect, ViewportId, ViewportInfo, pos2, vec2};
 use serde_json::{Value, json};
 
 use crate::LeftTab;
@@ -122,7 +122,8 @@ fn a_turn_sent_from_the_chat_window_works_in_the_file_it_was_moved_out_of() {
     assert_eq!(u.app.windows.focused, other);
     assert_eq!(u.app.session.ds().expect("the main window's file").uid, file);
 
-    let (base, received) = crate::chat_tests::stand_in(json!({"data": []})).expect("stand-in");
+    // The model answers the request with one canvas edit, then with words.
+    let base = edits_once().expect("stand-in");
     let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
     p.model = "m".into();
     p.api_key = "k".into();
@@ -136,8 +137,165 @@ fn a_turn_sent_from_the_chat_window_works_in_the_file_it_was_moved_out_of() {
     assert!(u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "Add a frame")), "sent from the chat's window");
     assert_eq!(u.app.chat.window, Some(0), "its tool calls go to the window it was moved out of, not the one last in front");
     assert_eq!(u.app.chat.document, Some(file), "and act on the file shown there");
-    let body = received.recv_timeout(std::time::Duration::from_secs(10)).expect("the request reached the model");
-    assert!(body.contains("Add a frame"));
+
+    // The tool call crosses the bridge and the control channel like any agent request.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while u.app.chat.running && std::time::Instant::now() < deadline {
+        second.frame(&mut u, vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!u.app.chat.running, "the turn finished: {:?}", u.app.chat.entries);
+    assert!(has_layer(&u, file, EDIT_NAME), "the edit landed in the file the chat was moved out of: {:?}", u.app.chat.entries);
+    let other_file = u.app.windows.list.iter().find(|w| w.id == other).and_then(|w| w.docs.first().copied()).expect("its file");
+    assert!(!has_layer(&u, other_file, EDIT_NAME), "not in the window last in front");
+}
+
+/// The name of the frame the stand-in model asks for.
+const EDIT_NAME: &str = "From the chat";
+
+/// Whether open file `uid` has a layer named `name`.
+fn has_layer(u: &Ui, uid: u64, name: &str) -> bool {
+    u.app.session.docs.iter().find(|d| d.uid == uid).is_some_and(|d| d.doc.ids().any(|i| d.doc.node(i).is_some_and(|n| n.name == name)))
+}
+
+/// A stand-in OpenAI-compatible model: its first answer asks for one `node.create` of a frame
+/// named [`EDIT_NAME`], every later one says "Done.".
+fn edits_once() -> Option<String> {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let addr = listener.local_addr().ok()?;
+    std::thread::spawn(move || {
+        let mut answered = 0;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let (request, _) = crate::chat_tests::read_request(&stream);
+            let (kind, reply) = if request.starts_with("GET") {
+                ("application/json", json!({"data": []}).to_string())
+            } else {
+                answered += 1;
+                let chunk = if answered == 1 {
+                    let args = json!({"command": "node.create", "params": {"type": "frame", "name": EDIT_NAME, "x": 0, "y": 0, "width": 100, "height": 100}});
+                    let call = json!({"index": 0, "id": "c1", "function": {"name": "run_command", "arguments": args.to_string()}});
+                    json!({"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]})
+                } else {
+                    json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]})
+                };
+                ("text/event-stream", format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+            };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+            let _ = stream.flush();
+        }
+    });
+    Some(format!("http://{addr}/v1"))
+}
+
+#[test]
+fn the_chat_window_stays_open_over_home_and_closes_back_into_the_panel() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    let _ = second.tree();
+    // Home fills the window it was moved out of: the chat's window is still asked for.
+    u.app.ui.home = true;
+    second.frame(&mut u, vec![]);
+    assert!(!second.tree().nodes.is_empty(), "the chat's window drew over Home");
+    assert!(popped(&u).is_object());
+    // Closed the usual way while Home shows: back in the side panel, history intact.
+    second.close(&mut u);
+    assert_eq!(popped(&u), Value::Null);
+    u.app.ui.home = false;
+    assert!(button(&main_tree(&mut u), "Open chat in a new window").is_some(), "the conversation is in the panel again");
+    assert_eq!(u.app.chat.entries.len(), 2);
+}
+
+/// The main window and a second window with a saved file of its own (a session keeps the windows
+/// of saved files).
+fn two_windows() -> Option<(Ui, Second, u64)> {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    u.run("file.new", json!({}));
+    let dir = std::env::temp_dir().join(format!("figcraft-chat-window-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("other.figcraft");
+    u.run("file.saveAs", json!({"path": path.to_string_lossy()}));
+    let index = u.app.session.docs.len() - 1;
+    let other = crate::windows::open(&mut u.app, &u.ctx, Some(index), None, None).ok()?;
+    u.frame(vec![]);
+    Some((u, second, other))
+}
+
+#[test]
+fn showing_the_chat_window_from_another_window_keeps_its_file_and_asking_there_moves_it() {
+    let (mut u, _second, other) = two_windows().expect("a second window");
+    u.run("agent.window", json!({"on": true}));
+    assert_eq!(popped(&u)["home"], json!(0));
+    // Show chat window in the other window's Agent tab, or the command run there: only to the front.
+    let ctx = u.ctx.clone();
+    crate::windows::as_window(&mut u.app, other, |app| crate::chat::set_window(app, &ctx, Some(true)));
+    assert_eq!(popped(&u)["home"], json!(0), "still working in the file it was moved out of");
+    // Ask agent… there makes that window's file the chat's.
+    crate::windows::as_window(&mut u.app, other, |app| crate::chat::ask(app, None));
+    assert_eq!(popped(&u)["home"], json!(other));
+}
+
+/// Main-window passes that ask for nothing, until the main window waits to be woken.
+fn idle_main(u: &Ui) {
+    for _ in 0..4 {
+        if !u.ctx.has_requested_repaint_for(&ViewportId::ROOT) {
+            return;
+        }
+        u.ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
+    }
+    assert!(!u.ctx.has_requested_repaint_for(&ViewportId::ROOT), "the main window is idle");
+}
+
+/// Whether the main window was asked to draw.
+fn main_woken(u: &Ui) -> bool {
+    u.ctx.has_requested_repaint_for(&ViewportId::ROOT)
+}
+
+#[test]
+fn moving_or_closing_the_chat_window_of_another_window_is_saved_while_the_main_window_is_idle() {
+    let (mut u, _second, other) = two_windows().expect("a second window");
+    let ctx = u.ctx.clone();
+    idle_main(&u);
+    crate::windows::as_window(&mut u.app, other, |app| crate::chat::set_window(app, &ctx, Some(true)));
+    assert_eq!(popped(&u)["home"], json!(other));
+    assert!(main_woken(&u), "opened from the other window: the main window is told");
+    u.frame(vec![]);
+
+    // The other window draws (the main one doesn't) while the person moves the chat's window.
+    let place = Rect::from_min_size(pos2(1500.0, 120.0), vec2(460.0, 700.0));
+    egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+        let id = viewport.ids.this;
+        let mut input = RawInput { viewport_id: id, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, place.size())), ..Default::default() };
+        input.viewports.insert(id, ViewportInfo { outer_rect: Some(place), inner_rect: Some(place), ..Default::default() });
+        let mut draw = viewport.viewport_ui_cb;
+        ctx.run_ui(input, |ui| draw(ui)).textures_delta.clear();
+    });
+    idle_main(&u);
+    let mut input = RawInput { viewport_id: crate::windows::viewport(other), ..Default::default() };
+    input.viewports.insert(crate::windows::viewport(other), ViewportInfo::default());
+    let app = &mut u.app;
+    ctx.run_ui(input, |ui| {
+        crate::windows::as_window(app, other, |app| crate::chat::show_window(app, ui.ctx()));
+    })
+    .textures_delta
+    .clear();
+    assert_eq!(u.app.chat.popped.as_ref().and_then(|p| p.geo.pos), Some(place.min), "the chat's window drew where it was moved");
+    assert!(main_woken(&u), "a move in the other window wakes the main window");
+    // The main window's frame it wakes for keeps the new place.
+    u.frame(vec![]);
+    let kept = |u: &Ui| u.app.session.prefs.session.windows.iter().find_map(|w| w.agent_window).and_then(|p| p.rect);
+    assert_eq!(kept(&u), Some([1500.0, 120.0, 460.0, 700.0]), "where it was moved to");
+
+    // Closed from the other window: the main window is told, and the saved session drops it.
+    idle_main(&u);
+    crate::windows::as_window(&mut u.app, other, |app| crate::chat::set_window(app, &ctx, Some(false)));
+    assert!(main_woken(&u), "closing it wakes the main window");
+    u.frame(vec![]);
+    assert_eq!(kept(&u), None);
 }
 
 #[test]

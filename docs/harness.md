@@ -129,8 +129,9 @@ offers a few example requests, or the connection choices when nothing is connect
   It shows and works in the file in front of the window it was moved out of, so a turn sent from
   it is pinned to that window and file (`chat.window`, `chat.document`), whichever window was last
   in front; *Ask agent…* or ⌘⇧M in another window brings it to the front and makes that window its
-  own. Meanwhile the Agent tab says where the chat is, with *Show chat window* and *Return chat to
-  the side panel*. Closing the window, or its *Return chat to the side panel* button, puts the
+  own. Meanwhile the Agent tab says where the chat is, with *Show chat window* (which only brings
+  it to the front, keeping its file, as `agent.window {on: true}` does) and *Return chat to the
+  side panel*. It stays open while that window shows Home or a presentation. Closing the window, or its *Return chat to the side panel* button, puts the
   conversation back in the side panel with its history. The window publishes its own screen-reader
   tree, and session restore opens it again where it was (`agentWindow` on the window it came out
   of). Not in the browser build, which has one window: the button isn't there.

@@ -3666,14 +3666,15 @@ pub(crate) fn window_builder(place: &Geometry, own_title_bar: bool) -> egui::Vie
 }
 
 /// Move the conversation into an OS window of its own (`on`; `None` switches), or back into the
-/// side panel of the window drawing now. Already in its window, it comes to the front and works in
-/// the file of the window drawing now. A build with one window (the browser) keeps it in the
-/// panel: `false` then.
+/// side panel of the window drawing now. Already in its window, it comes to the front and keeps
+/// the window and file it works in (only *Ask agent…* moves it to another window's file, [`ask`]).
+/// A build with one window (the browser) keeps it in the panel: `false` then.
 pub(crate) fn set_window(app: &mut FigApp, ctx: &egui::Context, on: Option<bool>) -> bool {
     let on = on.unwrap_or(app.chat.popped.is_none());
     app.chat.focus_composer = true;
     if !on {
         if app.chat.popped.take().is_some() {
+            wake_main(app, ctx);
             app.ui.versions = Default::default();
             app.ui.left_tab = crate::LeftTab::Agent;
             app.ui.open_left_panel();
@@ -3686,13 +3687,13 @@ pub(crate) fn set_window(app: &mut FigApp, ctx: &egui::Context, on: Option<bool>
     }
     let home = app.windows.current;
     match &mut app.chat.popped {
-        Some(p) => {
-            p.home = home;
+        Some(_) => {
             ctx.send_viewport_cmd_to(chat_viewport(), egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd_to(chat_viewport(), egui::ViewportCommand::Focus);
         }
         None => {
             app.chat.popped = Some(Popped::new(home, Geometry { size: WINDOW_SIZE, ..Geometry::default() }));
+            wake_main(app, ctx);
             // The panel it leaves shows the file's layers again.
             if app.ui.left_tab == crate::LeftTab::Agent {
                 app.ui.left_tab = crate::LeftTab::File;
@@ -3701,6 +3702,15 @@ pub(crate) fn set_window(app: &mut FigApp, ctx: &egui::Context, on: Option<bool>
         }
     }
     true
+}
+
+/// The session is kept in the main window's frame: a change to the chat's window made in another
+/// window's frame (opened, closed, moved, resized) wakes it, so the session saved is never an old
+/// one, even while the main window is idle.
+fn wake_main(app: &FigApp, ctx: &egui::Context) {
+    if app.windows.current != 0 {
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
 }
 
 /// `agent.window {on?}`: the conversation in a window of its own, or back in the side panel. A
@@ -3779,9 +3789,15 @@ pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
             rect.min.y = bar.max.y;
         }
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| conversation(app, ui, &own));
+        let mut moved = false;
         if let Some(p) = app.chat.popped.as_mut() {
+            let was = p.geo;
             p.geo.track(&own);
             p.geo.settle(&own);
+            moved = p.geo != was;
+        }
+        if moved {
+            wake_main(app, &own);
         }
         back |= own.input(|i| i.viewport().close_requested());
     });
@@ -3799,6 +3815,9 @@ pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
     let popped = app.chat.popped.is_some() && ctx.as_ref().is_some_and(crate::present::pops_out);
     if let (true, Some(ctx)) = (popped, &ctx) {
         // In its own window, which comes to the front and works in this window's file from now on.
+        if let Some(p) = app.chat.popped.as_mut() {
+            p.home = app.windows.current;
+        }
         set_window(app, ctx, Some(true));
     } else {
         app.ui.versions = Default::default();
