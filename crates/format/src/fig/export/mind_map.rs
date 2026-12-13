@@ -5,10 +5,11 @@
 //! each parent to its child. A labelled branch is written as its connector carrying its label,
 //! marked for FigCraft as the branch ([`CONNECTOR_STASH`](crate::fig::map::CONNECTOR_STASH)), so
 //! the reader takes it for the branch. Each node is marked as one for FigCraft
-//! ([`MIND_NODE_STASH`]): a first node with nothing under it reopens as a mind map node, and a
-//! fold is kept. A map the reader couldn't rebuild (a node holding a picture or drawing a box, a
-//! turned node, nodes in different frames) is written as its frames joined by its branches as
-//! connectors, with a note.
+//! ([`MIND_NODE_STASH`]): a first node with nothing under it reopens as a mind map node, a fold is
+//! kept, and an org chart's first node says so. A map the reader couldn't rebuild (a node holding
+//! a picture or drawing a box, a turned node, nodes in different frames, a node past the reader's
+//! coordinate range) is written as its frames joined by its branches as connectors, shown where
+//! only a fold hid them, with a note.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,13 +28,22 @@ pub(super) struct MindTree {
     pub(super) lines: BTreeSet<NodeId>,
     /// Every node of the maps written as trees: each is marked as a FigCraft mind map node.
     marked: BTreeSet<NodeId>,
+    /// The first nodes of the maps written as trees that grow down as org charts.
+    down: BTreeSet<NodeId>,
+    /// The layers of maps written as plain layers that only a fold hid: they are written shown.
+    pub(super) unfolded: BTreeSet<NodeId>,
 }
 
 /// Why the reader couldn't rebuild a map from node `n`'s layer, if it can't.
 fn unreadable(doc: &figcraft_doc::Document, n: &Node) -> Option<&'static str> {
-    let [a, b, c, d, ..] = n.transform.as_coeffs();
+    let [a, b, c, d, x, y] = n.transform.as_coeffs();
     if (a, b, c, d) != (1.0, 0.0, 0.0, 1.0) {
         return Some("is turned");
+    }
+    // The reader takes a layer's place only within its coordinate range.
+    let max = crate::rest::props::MAX_SIZE;
+    if !(x.abs() <= max && y.abs() <= max) {
+        return Some("lies too far from its page's or frame's origin");
     }
     if n.fills.iter().chain(&n.strokes).any(|p| p.visible) || n.effects.iter().any(|e| e.visible) {
         return Some("draws a box of its own");
@@ -42,6 +52,32 @@ fn unreadable(doc: &figcraft_doc::Document, n: &Node) -> Option<&'static str> {
         [only] if doc.node(*only).is_some_and(|t| matches!(t.kind, NodeKind::Text(_)) && t.children.is_empty()) => None,
         _ => Some("holds more than its text (a picture)"),
     }
+}
+
+/// The layers of map `map` (its nodes) that only a fold hides: the nodes under a folded node and
+/// the branches reaching them (`siblings`: each node's children; `arriving`: each child's branch),
+/// hidden now, but not those a folded node records as hidden by hand.
+fn fold_hidden(
+    doc: &figcraft_doc::Document,
+    map: &[NodeId],
+    siblings: &BTreeMap<NodeId, Vec<(f64, NodeId)>>,
+    arriving: &BTreeMap<NodeId, (NodeId, NodeId, Side)>,
+) -> BTreeSet<NodeId> {
+    let (mut away, mut kept) = (BTreeSet::new(), BTreeSet::new());
+    for &top in map {
+        let Some(BoardItem::MindNode { folded: true, kept_hidden }) = doc.node(top).and_then(|n| n.board.as_ref()) else { continue };
+        kept.extend(kept_hidden.iter().copied());
+        let mut todo = vec![top];
+        while let Some(at) = todo.pop() {
+            for &(_, kid) in siblings.get(&at).into_iter().flatten() {
+                if away.insert(kid) {
+                    todo.push(kid);
+                    away.extend(arriving.get(&kid).map(|a| a.0));
+                }
+            }
+        }
+    }
+    away.into_iter().filter(|id| !kept.contains(id) && doc.node(*id).is_some_and(|n| !n.visible)).collect()
 }
 
 impl<'d> Exporter<'d> {
@@ -114,10 +150,19 @@ impl<'d> Exporter<'d> {
                 })
                 .or_else(|| nodes.first().filter(|_| big).map(|n| (*n, "starts a map too large or too deep to rebuild")));
             if let Some((n, why)) = why {
-                self.warn(&format!("{} {why}, so its map was written as frames joined by connectors", named("mind map node", n)));
+                // Plain layers keep no fold: what only a fold hid is written shown.
+                let unfolded = fold_hidden(doc, &map, &siblings, &arriving);
+                let more = if unfolded.is_empty() { "" } else { ", unfolded (layers hidden by hand stay hidden)" };
+                self.warn(&format!("{} {why}, so its map was written as frames joined by connectors{more}", named("mind map node", n)));
+                tree.unfolded.extend(unfolded);
                 continue;
             }
             tree.marked.extend(map.iter().copied());
+            // An org chart: every branch leaves its first node from the bottom.
+            let firsts: Vec<NodeId> = siblings.get(&root).into_iter().flatten().map(|k| k.1).collect();
+            if !firsts.is_empty() && firsts.iter().all(|k| arriving.get(k).is_some_and(|a| a.2 == Side::Bottom)) {
+                tree.down.insert(root);
+            }
             for kid in &map[1..] {
                 if let Some(&place) = parents.get(kid) {
                     tree.parents.insert(*kid, place);
@@ -145,8 +190,15 @@ impl<'d> Exporter<'d> {
         if !self.mind.marked.contains(&n.id) {
             return;
         }
-        let kept = if folded { r#"{"folded":true}"# } else { "{}" };
-        let entry = o(vec![("pluginID", s(MIND_NODE_STASH.0)), ("value", s(kept)), ("key", s(MIND_NODE_STASH.1))]);
+        let mut kept = serde_json::Map::new();
+        if folded {
+            kept.insert("folded".into(), serde_json::Value::Bool(true));
+        }
+        if self.mind.down.contains(&n.id) {
+            kept.insert("layout".into(), serde_json::Value::String("down".into()));
+        }
+        let kept = serde_json::Value::Object(kept).to_string();
+        let entry = o(vec![("pluginID", s(MIND_NODE_STASH.0)), ("value", s(&kept)), ("key", s(MIND_NODE_STASH.1))]);
         match f.iter_mut().find(|(k, _)| *k == "pluginData") {
             Some((_, Kv::Array(list))) => list.push(entry),
             _ => f.push(("pluginData", arr(vec![entry]))),

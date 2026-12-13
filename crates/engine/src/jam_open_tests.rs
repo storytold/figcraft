@@ -461,6 +461,102 @@ fn a_labelled_mind_map_branch_opens_as_the_branch_with_its_label() {
     assert!(matches!(text.map(|t| &t.kind), Some(figcraft_doc::NodeKind::Text(t)) if t.characters == "because"));
 }
 
+/// An org chart whose first row is far wider than it is deep opens as an org chart, its siblings
+/// in order, and new nodes grow down.
+#[test]
+fn a_wide_org_chart_opens_as_an_org_chart() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let row = ["One", "Two", "Three", "Four", "Middle", "Six", "Seven", "Eight", "Last"];
+    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Chief", "children": row})).unwrap();
+    s.execute("board.mindMapLayout", &json!({"id": id(&out, "id"), "layout": "down"})).unwrap();
+    let before = mind_maps(&s);
+    assert_eq!(before[0].0, Some(crate::board::MindSides::Down));
+    // The outer topics lie further to the side of the first node than below it.
+    let doc = s.doc().unwrap();
+    let (root, outer) = (doc.world_bounds(id(&out, "id")).unwrap(), doc.world_bounds(mind_node(&s, "Last")).unwrap());
+    assert!((outer.center().x - root.center().x).abs() > outer.center().y - root.center().y, "{root:?} {outer:?}");
+    let (_, mut opened, _) = jam_round_trip(&mut s, "mind-wide");
+    assert_eq!(mind_maps(&opened), before);
+    let middle = mind_node(&opened, "Middle");
+    let at = opened.doc().unwrap().world_bounds(middle).unwrap();
+    let new = id(&opened.execute("board.mindMapAdd", &json!({"id": middle, "text": "Below"})).unwrap(), "id");
+    assert!(opened.doc().unwrap().world_bounds(new).unwrap().y0 > at.y1, "a new node grows down");
+}
+
+/// A label on a branch under a fold shows as it did, and still does once the fold opens, as on
+/// the board it was written from.
+#[test]
+fn a_labelled_branch_under_a_fold_keeps_its_label_through_unfolding() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["A"]})).unwrap();
+    let a = id(&out["children"][0], "id");
+    let under = s.execute("board.mindMapAdd", &json!({"id": a, "text": "Under A"})).unwrap();
+    s.execute("board.label", &json!({"id": id(&under, "connector"), "text": "because"})).unwrap();
+    s.execute("board.mindMapFold", &json!({"id": a, "folded": true})).unwrap();
+    let label_and_branch = |s: &Session| {
+        let doc = s.doc().unwrap();
+        doc.nodes()
+            .find_map(|n| match n.board {
+                Some(figcraft_doc::BoardItem::Label { connector }) => Some((n.visible, doc.node(connector)?.visible)),
+                _ => None,
+            })
+            .expect("the label")
+    };
+    let folded = label_and_branch(&s);
+    let (_, mut opened, _) = jam_round_trip(&mut s, "mind-fold-label");
+    assert_eq!(label_and_branch(&opened), folded, "folded");
+    let a2 = mind_node(&opened, "A");
+    s.execute("board.mindMapFold", &json!({"id": a, "folded": false})).unwrap();
+    opened.execute("board.mindMapFold", &json!({"id": a2, "folded": false})).unwrap();
+    assert_eq!(label_and_branch(&opened), label_and_branch(&s), "unfolded");
+    assert_eq!(label_and_branch(&opened), (true, true));
+}
+
+/// A map past the reader's coordinate range is written as frames joined by connectors, with a
+/// note: no line is lost.
+#[test]
+fn a_mind_map_far_from_the_origin_keeps_its_lines_as_connectors() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let out = s.execute("board.mindMap", &json!({"x": 1_100_000, "y": 0, "text": "Far", "children": ["F1", "F2"]})).unwrap();
+    let far = id(&out, "id");
+    let (warnings, opened, _) = jam_round_trip(&mut s, "mind-far");
+    assert!(
+        warnings.iter().any(|w| w.starts_with("mind map node") && w.contains(&format!("(layer {})", far.0)) && w.contains("too far")),
+        "{warnings:?}"
+    );
+    assert_eq!(connector_kinds(&opened), (0, 2), "every line comes back, as a connector of its own");
+}
+
+/// A folded map written as plain layers shows what only its fold hid; a node hidden by hand stays
+/// hidden, and the note says so.
+#[test]
+fn a_folded_map_written_as_plain_layers_is_unfolded() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["A", "B"]})).unwrap();
+    let (a, b) = (id(&out["children"][0], "id"), id(&out["children"][1], "id"));
+    s.execute("board.mindMapImage", &json!({"id": b, "data": png(40, 30)})).unwrap();
+    s.execute("board.mindMapAdd", &json!({"id": a, "text": "Shown"})).unwrap();
+    let hand = id(&s.execute("board.mindMapAdd", &json!({"id": a, "text": "By hand"})).unwrap(), "id");
+    s.execute("node.set", &json!({"id": hand, "props": {"visible": false}})).unwrap();
+    s.execute("board.mindMapFold", &json!({"id": a, "folded": true})).unwrap();
+    let (warnings, opened, _) = jam_round_trip(&mut s, "mind-plain-fold");
+    assert!(warnings.iter().any(|w| w.contains("frames joined by connectors, unfolded")), "{warnings:?}");
+    let doc = opened.doc().unwrap();
+    let shown = |text: &str| {
+        doc.nodes()
+            .find(|n| n.children.iter().any(|c| matches!(&doc.node(*c).unwrap().kind, figcraft_doc::NodeKind::Text(t) if t.characters == text)))
+            .unwrap_or_else(|| panic!("{text}"))
+            .visible
+    };
+    assert!(shown("Shown") && !shown("By hand"));
+    let lines: Vec<bool> = doc.nodes().filter(|n| matches!(n.board, Some(figcraft_doc::BoardItem::Connector(_)))).map(|n| n.visible).collect();
+    assert_eq!(lines, vec![true; 4], "every line shows");
+}
+
 /// A `w` × `h` PNG, base64 as `board.mindMapImage` takes it.
 fn png(w: u32, h: u32) -> String {
     use base64::Engine;

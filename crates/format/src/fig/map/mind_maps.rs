@@ -31,8 +31,16 @@ use super::board_items::{layer_count, size_of, solid};
 use super::{CONNECTOR_STASH, Kv, each_tree_layer, figcraft_stash, layer_origin, origin, translation, tree_layer_count, warn};
 
 /// The plugin id and key under which a mind map node FigCraft wrote is marked as one: an object,
-/// `folded: true` when its branches are folded.
+/// `folded: true` when its branches are folded, and on a first node `layout: "down"` when its map
+/// grows down as an org chart.
 pub(crate) const MIND_NODE_STASH: (&str, &str) = ("figcraft", "mindNode");
+
+/// What FigCraft marked on a mind map node it wrote ([`MIND_NODE_STASH`]).
+#[derive(Clone, Copy)]
+struct Mark {
+    folded: bool,
+    down: bool,
+}
 
 /// The first node's text size and the other nodes', their line height (percent) and letter
 /// spacing (percent of the size), as a mind map made in FigCraft has them.
@@ -59,6 +67,9 @@ struct Map {
     parents: Vec<Option<usize>>,
     /// Each node's fold, as FigCraft marked it.
     folded: Vec<bool>,
+    /// Whether the map grows down as an org chart, when FigCraft marked its first node: the
+    /// layout it was saved with, ahead of where its nodes lie.
+    down: Option<bool>,
 }
 
 impl Map {
@@ -74,10 +85,10 @@ impl Map {
     }
 }
 
-/// How record `node` is marked as a FigCraft mind map node: `Some(folded)`, or `None` when it isn't.
-fn mind_mark(node: &Kv) -> Option<bool> {
+/// How record `node` is marked as a FigCraft mind map node, or `None` when it isn't.
+fn mind_mark(node: &Kv) -> Option<Mark> {
     let kept = figcraft_stash(node, MIND_NODE_STASH)?;
-    Some(kept.get("folded").and_then(Value::as_bool) == Some(true))
+    Some(Mark { folded: kept.get("folded").and_then(Value::as_bool) == Some(true), down: kept.get("layout").and_then(Value::as_str) == Some("down") })
 }
 
 /// The way a node's branch grows from its parent.
@@ -124,13 +135,13 @@ fn read_maps(changes: &[Kv]) -> (Vec<Map>, usize, usize) {
     let mut index = HashMap::new();
     let mut kids: HashMap<String, Vec<(String, usize, String)>> = HashMap::new();
     let mut named = HashSet::new();
-    // The nodes FigCraft marked as its mind map nodes, and their folds.
-    let mut marks: HashMap<String, bool> = HashMap::new();
+    // The nodes FigCraft marked as its mind map nodes, with their folds and layouts.
+    let mut marks: HashMap<String, Mark> = HashMap::new();
     for (i, node) in changes.iter().enumerate() {
         let Some(id) = node.get("guid").and_then(origin) else { continue };
         index.entry(id.clone()).or_insert(i);
-        if let Some(folded) = mind_mark(node) {
-            marks.insert(id.clone(), folded);
+        if let Some(mark) = mind_mark(node) {
+            marks.insert(id.clone(), mark);
         }
         // A node that is its own parent, or whose parent can't be read, is no first node: it and
         // everything under it hang from nothing, and keep their layers.
@@ -180,8 +191,9 @@ fn read_maps(changes: &[Kv]) -> (Vec<Map>, usize, usize) {
         // Each node names one parent, so a walk from a first node meets every node once.
         reached += nodes.len() - 1;
         if fits {
-            let folded = nodes.iter().map(|n| marks.get(n) == Some(&true)).collect();
-            maps.push(Map { nodes, parents, folded });
+            let folded = nodes.iter().map(|n| marks.get(n).is_some_and(|m| m.folded)).collect();
+            let down = marks.get(root).map(|m| m.down);
+            maps.push(Map { nodes, parents, folded, down });
         } else {
             big += 1;
         }
@@ -395,11 +407,12 @@ fn build(children: &[Value], map: &Map, slots: &[usize]) -> Result<(Vec<Value>, 
 fn lay_out(map: &Map, read: &[Saved]) -> Option<(Vec<Value>, Vec<Value>)> {
     let n = read.len();
     let root = read[0].centre;
-    // Down as an org chart when the first node's children all lie below it; else each of them
-    // grows on its side of the first node, and the nodes under it its way.
+    // Down as an org chart when FigCraft saved it so, or else when the first node's children all
+    // lie below it; else each of them grows on its side of the first node, and the nodes under it
+    // its way.
     let below = |c: Point| c.y - root.y > 0.0 && c.y - root.y >= (c.x - root.x).abs();
     let firsts: Vec<usize> = (1..n).filter(|&k| map.parents[k] == Some(0)).collect();
-    let down = !firsts.is_empty() && firsts.iter().all(|&k| below(read[k].centre));
+    let down = map.down.unwrap_or_else(|| !firsts.is_empty() && firsts.iter().all(|&k| below(read[k].centre)));
     let mut ways = vec![Way::Right; n];
     for k in 1..n {
         let p = map.parents[k]?;

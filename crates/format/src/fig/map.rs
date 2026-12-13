@@ -1310,6 +1310,7 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
     let Some(changes) = msg.get("nodeChanges") else { return 0 };
     let records: std::collections::HashMap<String, &Kv> = changes.list().iter().filter_map(|n| Some((origin(n.get("guid")?)?, n))).collect();
     let mut connectors = std::collections::HashMap::new();
+    let mut label_shown = std::collections::HashMap::new();
     let mut bowed = 0;
     for node in changes.list() {
         if node.get("type").and_then(Kv::str) != Some("CONNECTOR") {
@@ -1319,6 +1320,12 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
         let parent = node.get("parentIndex").and_then(|p| p.get("guid")).and_then(origin);
         let Some(to_page) = parent.and_then(|p| page_transform(&records, &p)) else { continue };
         let kept = kept_by_figcraft(node);
+        // A branch's label shows as it did, not as the fold that hid its branch.
+        if branches.contains_key(&id)
+            && let Some(shown) = kept.get("labelVisible").and_then(Value::as_bool)
+        {
+            label_shown.insert(id.clone(), shown);
+        }
         let end = |key: &str, side_key: &str| -> Option<Value> {
             let e = node.get(key)?;
             let Some(target) = e.get("endpointNodeID").and_then(origin) else {
@@ -1379,8 +1386,12 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
         let Some(children) = layer.get_mut("children").and_then(Value::as_array_mut) else { return };
         let mut i = 0;
         while i < children.len() {
-            let labelled = layer_origin(&children[i]).is_some_and(|o| connectors.contains_key(o));
-            if let Some([line, label]) = labelled.then(|| split_label(&children[i])).flatten() {
+            let labelled = layer_origin(&children[i]).filter(|o| connectors.contains_key(*o));
+            let shown = labelled.and_then(|o| label_shown.get(o)).copied();
+            if let Some([line, mut label]) = labelled.is_some().then(|| split_label(&children[i])).flatten() {
+                if let Some(shown) = shown {
+                    label["visible"] = Value::Bool(shown);
+                }
                 children.splice(i..=i, [line, label]);
                 i += 1;
             }

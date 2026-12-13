@@ -215,7 +215,8 @@ impl<'d> Exporter<'d> {
     /// Fields every layer kind shares.
     pub(super) fn common(&mut self, n: &Node, parent: Option<&Node>, f: &mut Fields) {
         f.extend([
-            ("visible", b(n.visible)),
+            // A layer hidden only by the fold of a mind map written as plain layers shows.
+            ("visible", b(n.visible || self.mind.unfolded.contains(&n.id))),
             ("locked", b(n.locked)),
             ("opacity", fl(n.opacity.into())),
             ("blendMode", e(blend_name(n.blend))),
