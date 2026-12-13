@@ -84,6 +84,7 @@ const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("pref.invertZoom", |p| p.invert_zoom),
     ("pref.wheelStepsFields", |p| p.wheel_steps_fields),
     ("pref.reduceMotion", |p| p.reduce_motion),
+    ("pref.gpuCanvas", |p| p.gpu_canvas),
     ("pref.autoSave", |p| p.auto_save),
     ("pref.startOnHome", |p| p.start_on_home),
     ("pref.keepUnsaved", |p| p.keep_unsaved),
