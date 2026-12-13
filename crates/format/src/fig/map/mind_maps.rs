@@ -28,18 +28,28 @@ use figcraft_doc::{MIND_MAX_DEPTH, MIND_MAX_NODES, MindBox, NodeId, VectorNetwor
 use serde_json::{Value, json};
 
 use super::board_items::{layer_count, size_of, solid};
-use super::{CONNECTOR_STASH, Kv, each_tree_layer, figcraft_stash, layer_origin, origin, translation, tree_layer_count, warn};
+use super::{
+    CONNECTOR_STASH, Kv, MAX_CONNECTOR_STASH, each_layer, each_tree_layer, figcraft_stash, layer_origin, origin, translation, tree_layer_count, warn,
+};
 
 /// The plugin id and key under which a mind map node FigCraft wrote is marked as one: an object,
 /// `folded: true` when its branches are folded, and on a first node `layout: "down"` when its map
-/// grows down as an org chart.
+/// grows down as an org chart. A folded node lists the layers under it hidden by hand
+/// (`keptHidden`: each `{layer: <record GUID>}`, or `{labelOf: <connector record GUID>}`).
 pub(crate) const MIND_NODE_STASH: (&str, &str) = ("figcraft", "mindNode");
+/// Longest such plugin data read: a fold's list of a map's layers fits.
+const MAX_MIND_STASH: usize = 1 << 20;
+/// Where a node layer hands its fold's `keptHidden` (record GUIDs) on until the connectors' labels
+/// are made and every one can be named by its REST id ([`kept_hidden_ids`]).
+const KEPT_FROM: &str = "keptHiddenFrom";
 
 /// What FigCraft marked on a mind map node it wrote ([`MIND_NODE_STASH`]).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Mark {
     folded: bool,
     down: bool,
+    /// A fold's `keptHidden`, as written (`Null` when none).
+    kept: Value,
 }
 
 /// The first node's text size and the other nodes', their line height (percent) and letter
@@ -67,6 +77,8 @@ struct Map {
     parents: Vec<Option<usize>>,
     /// Each node's fold, as FigCraft marked it.
     folded: Vec<bool>,
+    /// Each folded node's layers hidden by hand ([`Mark::kept`]).
+    kept: Vec<Value>,
     /// Whether the map grows down as an org chart, when FigCraft marked its first node: the
     /// layout it was saved with, ahead of where its nodes lie.
     down: Option<bool>,
@@ -87,8 +99,44 @@ impl Map {
 
 /// How record `node` is marked as a FigCraft mind map node, or `None` when it isn't.
 fn mind_mark(node: &Kv) -> Option<Mark> {
-    let kept = figcraft_stash(node, MIND_NODE_STASH)?;
-    Some(Mark { folded: kept.get("folded").and_then(Value::as_bool) == Some(true), down: kept.get("layout").and_then(Value::as_str) == Some("down") })
+    let kept = figcraft_stash(node, MIND_NODE_STASH, MAX_MIND_STASH)?;
+    Some(Mark {
+        folded: kept.get("folded").and_then(Value::as_bool) == Some(true),
+        down: kept.get("layout").and_then(Value::as_str) == Some("down"),
+        kept: kept.get("keptHidden").filter(|k| k.is_array()).cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// Name each folded node's `keptHidden` layers by their REST ids, once every layer, connector
+/// labels too, is made: a layer by its record's origin, a label as its connector's. Layers that
+/// didn't come in are left out.
+pub(super) fn kept_hidden_ids(json: &mut Value) {
+    let mut ids: HashMap<String, String> = HashMap::new();
+    each_layer(json, &mut |layer| {
+        if let (Some(origin), Some(id)) = (layer_origin(layer), layer.get("id").and_then(Value::as_str)) {
+            ids.entry(origin.to_owned()).or_insert_with(|| id.to_owned());
+        }
+    });
+    each_layer(json, &mut |layer| {
+        let Some(from) = layer.get_mut("board").and_then(Value::as_object_mut).and_then(|b| b.remove(KEPT_FROM)) else { return };
+        let named: Vec<Value> = from
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(MIND_MAX_NODES * 3)
+            .filter_map(|entry| {
+                if let Some(origin) = entry.get("layer").and_then(Value::as_str) {
+                    return ids.get(origin).map(|id| json!(id));
+                }
+                // The label split off its connector's record takes its id after the connector's; one
+                // that wasn't split off names no layer, which the import passes over.
+                Some(json!(format!("{};boardLabel", ids.get(entry.get("labelOf")?.as_str()?)?)))
+            })
+            .collect();
+        if !named.is_empty() {
+            layer["board"]["keptHidden"] = Value::Array(named);
+        }
+    });
 }
 
 /// The way a node's branch grows from its parent.
@@ -192,8 +240,9 @@ fn read_maps(changes: &[Kv]) -> (Vec<Map>, usize, usize) {
         reached += nodes.len() - 1;
         if fits {
             let folded = nodes.iter().map(|n| marks.get(n).is_some_and(|m| m.folded)).collect();
+            let kept = nodes.iter().map(|n| marks.get(n).filter(|m| m.folded).map_or(Value::Null, |m| m.kept.clone())).collect();
             let down = marks.get(root).map(|m| m.down);
-            maps.push(Map { nodes, parents, folded, down });
+            maps.push(Map { nodes, parents, folded, kept, down });
         } else {
             big += 1;
         }
@@ -218,7 +267,7 @@ fn connector_counts(changes: &[Kv]) -> HashMap<(String, String), usize> {
 fn branch_connectors(changes: &[Kv]) -> HashMap<(String, String), String> {
     let mut out = HashMap::new();
     for node in changes.iter().filter(|n| n.get("type").and_then(Kv::str) == Some("CONNECTOR")) {
-        if figcraft_stash(node, CONNECTOR_STASH).and_then(|k| k.get("branch").and_then(Value::as_bool)) != Some(true) {
+        if figcraft_stash(node, CONNECTOR_STASH, MAX_CONNECTOR_STASH).and_then(|k| k.get("branch").and_then(Value::as_bool)) != Some(true) {
             continue;
         }
         let end = |key: &str| node.get(key)?.get("endpointNodeID").and_then(origin);
@@ -231,16 +280,18 @@ fn branch_connectors(changes: &[Kv]) -> HashMap<(String, String), String> {
 
 /// Make the file's mind maps native mind maps. The layers that adds come out of what is left of the
 /// import's `max_nodes`. Returns the connectors (by their records' GUIDs) that are a native map's
-/// branch, each with whether a fold hides it: the board connector pass marks them so.
-pub(super) fn native_mind_maps(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>, max_nodes: usize) -> HashMap<String, bool> {
-    let Some(changes) = msg.get("nodeChanges") else { return HashMap::new() };
+/// branch, each with whether a fold hides it: the board connector pass marks them so; and whether
+/// a native map's fold lists layers hidden by hand, which [`kept_hidden_ids`] then names.
+pub(super) fn native_mind_maps(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>, max_nodes: usize) -> (HashMap<String, bool>, bool) {
+    let Some(changes) = msg.get("nodeChanges") else { return (HashMap::new(), false) };
     let changes = changes.list();
     let (maps, broken, big) = read_maps(changes);
     warn("mind map nodes whose tree is broken import as frames with their text", broken, warnings);
     warn("mind maps too large or too deep to lay out import as frames with their text", big, warnings);
     if maps.is_empty() {
-        return HashMap::new();
+        return (HashMap::new(), false);
     }
+    let mut kept = false;
     let counts = connector_counts(changes);
     let branched = branch_connectors(changes);
     // The connectors that are a native map's branch, and whether a fold hides each.
@@ -315,6 +366,7 @@ pub(super) fn native_mind_maps(msg: &Kv, json: &mut Value, warnings: &mut Vec<St
                 }
             }
             native += 1;
+            kept |= map.kept.iter().any(Value::is_array);
         }
         for (slots, nodes, branches) in made {
             for (i, node) in slots.into_iter().zip(nodes) {
@@ -329,7 +381,7 @@ pub(super) fn native_mind_maps(msg: &Kv, json: &mut Value, warnings: &mut Vec<St
     warn("mind maps whose nodes hold more than their text import as frames with their layers", rich, warnings);
     warn("mind maps past the file's layer limit import as frames with their layers", over, warnings);
     warn("mind maps take FigCraft's node text sizes and branch lines", native, warnings);
-    as_branch
+    (as_branch, kept)
 }
 
 /// One node as the file drew it.
@@ -441,7 +493,7 @@ fn lay_out(map: &Map, read: &[Saved]) -> Option<(Vec<Value>, Vec<Value>)> {
     }
     let places: Vec<Point> = places.into_iter().collect::<Option<_>>()?;
     let rects: Vec<Rect> = places.iter().zip(&sizes).map(|(p, s)| Rect::from_origin_size(*p, *s)).collect();
-    let nodes: Vec<Value> = (0..n).map(|k| node_layer(&read[k], rects[k], k == 0, map.folded[k])).collect::<Option<_>>()?;
+    let nodes: Vec<Value> = (0..n).map(|k| node_layer(&read[k], rects[k], k == 0, map.folded[k], &map.kept[k])).collect::<Option<_>>()?;
     let ids: Vec<&str> = nodes.iter().map(|v| v["id"].as_str()).collect::<Option<_>>()?;
     let branches =
         (1..n).map(|k| map.parents[k].and_then(|p| branch_layer((ids[p], rects[p]), (ids[k], rects[k]), ways[k]))).collect::<Option<_>>()?;
@@ -450,8 +502,9 @@ fn lay_out(map: &Map, read: &[Saved]) -> Option<(Vec<Value>, Vec<Value>)> {
 
 /// A node's layer as FigCraft makes one: a frame hugging its text with no padding, the text on
 /// one line growing as it is typed, the first node's larger and bold. The file's text, its colour,
-/// the layer's id, source and visibility are kept, and its fold (`folded`).
-fn node_layer(saved: &Saved, rect: Rect, root: bool, folded: bool) -> Option<Value> {
+/// the layer's id, source and visibility are kept, and its fold (`folded`, with the layers under it
+/// hidden by hand, `kept`, named later by [`kept_hidden_ids`]).
+fn node_layer(saved: &Saved, rect: Rect, root: bool, folded: bool, kept: &Value) -> Option<Value> {
     let id = saved.layer.get("id")?.as_str()?.to_owned();
     let size = if root { ROOT_SIZE } else { NODE_SIZE };
     let mut text = saved.text.clone();
@@ -507,7 +560,11 @@ fn node_layer(saved: &Saved, rect: Rect, root: bool, folded: bool) -> Option<Val
         "paddingLeft": 0.0,
         "minWidth": MIN_W,
         "minHeight": line,
-        "board": if folded { json!({"type": "mindNode", "folded": true}) } else { json!({"type": "mindNode"}) },
+        "board": match (folded, kept.is_array()) {
+            (true, true) => json!({"type": "mindNode", "folded": true, KEPT_FROM: kept}),
+            (true, false) => json!({"type": "mindNode", "folded": true}),
+            _ => json!({"type": "mindNode"}),
+        },
         "children": [text],
     });
     for k in [craft_fig::rest::FIG_SOURCE_FIELD, "visible", "opacity", "locked"] {

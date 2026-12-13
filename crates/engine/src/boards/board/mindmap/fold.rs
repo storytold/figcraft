@@ -1,5 +1,5 @@
-//! Folding a mind map's branches: a folded node hides the branches leaving it and every node under
-//! them, shows how many nodes it holds, and its map is laid out without them; unfolding brings them
+//! Folding a mind map's branches: a folded node hides the branches leaving it (with their labels)
+//! and every node under them, shows how many nodes it holds, and its map is laid out without them; unfolding brings them
 //! back (`board.mindMapFold`). The flag is the node's own (`BoardItem::MindNode { folded }`), so it
 //! is saved, undone and synced with it; the normalize pass hides and shows the layers it covers
 //! ([`sync_folds`]), which the outline still lists.
@@ -45,6 +45,19 @@ pub(super) fn folded_away(doc: &Document, bs: &[Branch]) -> BTreeMap<NodeId, Nod
             away.entry(id).or_insert(top);
         }
     }
+    // A branch's label goes with its branch.
+    if !away.is_empty() {
+        let labels: Vec<(NodeId, NodeId)> = doc
+            .nodes()
+            .filter_map(|n| match n.board {
+                Some(BoardItem::Label { connector }) => Some((n.id, *away.get(&connector)?)),
+                _ => None,
+            })
+            .collect();
+        for (label, top) in labels {
+            away.entry(label).or_insert(top);
+        }
+    }
     // A fold that is itself folded away: what it hides belongs to the fold above it.
     let tops: Vec<(NodeId, NodeId)> = away.iter().map(|(k, v)| (*k, *v)).collect();
     for (id, mut top) in tops {
@@ -75,7 +88,10 @@ fn kept_hidden(doc: &Document, with: impl Fn(NodeId) -> bool) -> BTreeSet<NodeId
 /// The folded node that hides layer `id` (a mind map node or branch), if a fold hides it.
 fn folding(doc: &Document, id: NodeId) -> Option<NodeId> {
     let n = doc.node(id)?;
-    let part = matches!(n.board, Some(BoardItem::MindNode { .. })) || matches!(&n.board, Some(BoardItem::Connector(c)) if c.branch);
+    let branch = |id: NodeId| matches!(doc.node(id).and_then(|c| c.board.as_ref()), Some(BoardItem::Connector(c)) if c.branch);
+    let part = matches!(n.board, Some(BoardItem::MindNode { .. }))
+        || branch(id)
+        || matches!(n.board, Some(BoardItem::Label { connector }) if branch(connector));
     // A layer a fold hides is always hidden, so a shown one needs no look at the map.
     if !part || n.visible || !is_board(doc) {
         return None;

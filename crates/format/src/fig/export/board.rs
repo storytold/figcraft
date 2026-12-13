@@ -116,7 +116,7 @@ impl<'d> Exporter<'d> {
             return written;
         }
         if let BoardItem::MindNode { folded, kept_hidden } = item {
-            self.mind_node_record(n, *folded, !kept_hidden.is_empty(), f);
+            self.mind_node_record(n, *folded, kept_hidden, f);
             return None;
         }
         if let Some((what, written)) = unmapped(item) {

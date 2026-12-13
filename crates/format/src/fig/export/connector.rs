@@ -99,8 +99,9 @@ impl<'d> Exporter<'d> {
             self.common(n, parent, &mut own);
         }
         f.extend(own.into_iter().filter(|(k, _)| !NOT_ON_A_CONNECTOR.contains(k)));
-        // A branch's label keeps its own visibility: the record's is the branch's, which a fold hides.
-        let label_shown = c.branch.then(|| self.carried_label(n).map(|(l, _)| l.visible)).flatten();
+        // A branch's label keeps its own visibility, as it is with its map unfolded: the record's is
+        // the branch's, and a fold hides both.
+        let label_shown = c.branch.then(|| self.carried_label(n).map(|(l, _)| l.visible || self.mind.fold_hidden.contains(&l.id))).flatten();
         if let Some(kept) = kept_for_figcraft(c, reversed, label_shown) {
             let entry = o(vec![("pluginID", s(CONNECTOR_STASH.0)), ("value", s(&kept)), ("key", s(CONNECTOR_STASH.1))]);
             match f.iter_mut().find(|(k, _)| *k == "pluginData") {

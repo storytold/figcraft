@@ -6,7 +6,8 @@
 //! marked for FigCraft as the branch ([`CONNECTOR_STASH`](crate::fig::map::CONNECTOR_STASH)), so
 //! the reader takes it for the branch. Each node is marked as one for FigCraft
 //! ([`MIND_NODE_STASH`]): a first node with nothing under it reopens as a mind map node, a fold is
-//! kept, and an org chart's first node says so. A map the reader couldn't rebuild (a node holding
+//! kept with the layers under it hidden by hand, and an org chart's first node says so. A branch
+//! hidden by hand is written as its connector too, so it keeps its visibility. A map the reader couldn't rebuild (a node holding
 //! a picture or drawing a box, a turned node, nodes in different frames, a node past the reader's
 //! coordinate range) is written as its frames joined by its branches as connectors, shown where
 //! only a fold hid them, with a note.
@@ -32,6 +33,9 @@ pub(super) struct MindTree {
     down: BTreeSet<NodeId>,
     /// The layers of maps written as plain layers that only a fold hid: they are written shown.
     pub(super) unfolded: BTreeSet<NodeId>,
+    /// The layers of every map that only a fold hides (its nodes, branches and their labels): a
+    /// label's own visibility counts them as shown.
+    pub(super) fold_hidden: BTreeSet<NodeId>,
 }
 
 /// Why the reader couldn't rebuild a map from node `n`'s layer, if it can't.
@@ -54,14 +58,16 @@ fn unreadable(doc: &figcraft_doc::Document, n: &Node) -> Option<&'static str> {
     }
 }
 
-/// The layers of map `map` (its nodes) that only a fold hides: the nodes under a folded node and
-/// the branches reaching them (`siblings`: each node's children; `arriving`: each child's branch),
-/// hidden now, but not those a folded node records as hidden by hand.
+/// The layers of map `map` (its nodes) that only a fold hides: the nodes under a folded node, the
+/// branches reaching them and those branches' labels (`siblings`: each node's children;
+/// `arriving`: each child's branch; `labels`: each labelled connector's label), hidden now, but not
+/// those a folded node records as hidden by hand.
 fn fold_hidden(
     doc: &figcraft_doc::Document,
     map: &[NodeId],
     siblings: &BTreeMap<NodeId, Vec<(f64, NodeId)>>,
     arriving: &BTreeMap<NodeId, (NodeId, NodeId, Side)>,
+    labels: &BTreeMap<NodeId, NodeId>,
 ) -> BTreeSet<NodeId> {
     let (mut away, mut kept) = (BTreeSet::new(), BTreeSet::new());
     for &top in map {
@@ -72,7 +78,10 @@ fn fold_hidden(
             for &(_, kid) in siblings.get(&at).into_iter().flatten() {
                 if away.insert(kid) {
                     todo.push(kid);
-                    away.extend(arriving.get(&kid).map(|a| a.0));
+                    if let Some(&(line, _, _)) = arriving.get(&kid) {
+                        away.insert(line);
+                        away.extend(labels.get(&line).copied());
+                    }
                 }
             }
         }
@@ -88,10 +97,11 @@ impl<'d> Exporter<'d> {
     pub(super) fn read_mind_tree(&mut self) {
         let doc = self.doc;
         let is_node = |id: NodeId| self.ids.contains_key(&id) && doc.node(id).is_some_and(|n| matches!(n.board, Some(BoardItem::MindNode { .. })));
-        let labelled: BTreeSet<NodeId> = doc
+        // Each labelled connector's label.
+        let labels: BTreeMap<NodeId, NodeId> = doc
             .nodes()
             .filter_map(|n| match n.board {
-                Some(BoardItem::Label { connector }) => Some(connector),
+                Some(BoardItem::Label { connector }) => Some((connector, n.id)),
                 _ => None,
             })
             .collect();
@@ -149,12 +159,13 @@ impl<'d> Exporter<'d> {
                     nodes.iter().find(|n| n.parent != first).map(|n| (*n, "sits in another frame or section than its map's first node"))
                 })
                 .or_else(|| nodes.first().filter(|_| big).map(|n| (*n, "starts a map too large or too deep to rebuild")));
+            let hidden = fold_hidden(doc, &map, &siblings, &arriving, &labels);
             if let Some((n, why)) = why {
                 // Plain layers keep no fold: what only a fold hid is written shown.
-                let unfolded = fold_hidden(doc, &map, &siblings, &arriving);
-                let more = if unfolded.is_empty() { "" } else { ", unfolded (layers hidden by hand stay hidden)" };
+                let more = if hidden.is_empty() { "" } else { ", unfolded (layers hidden by hand stay hidden)" };
                 self.warn(&format!("{} {why}, so its map was written as frames joined by connectors{more}", named("mind map node", n)));
-                tree.unfolded.extend(unfolded);
+                tree.unfolded.extend(hidden.iter().copied());
+                tree.fold_hidden.extend(hidden);
                 continue;
             }
             tree.marked.extend(map.iter().copied());
@@ -166,12 +177,15 @@ impl<'d> Exporter<'d> {
             for kid in &map[1..] {
                 if let Some(&place) = parents.get(kid) {
                     tree.parents.insert(*kid, place);
-                    // A labelled branch is written as its connector, which carries the label.
-                    if let Some(&(line, _, _)) = arriving.get(kid).filter(|a| !labelled.contains(&a.0)) {
+                    // A labelled branch is written as its connector, which carries the label, and so
+                    // is one hidden by hand, which keeps its visibility; the reader draws the others.
+                    let by_hand = |line: NodeId| !hidden.contains(&line) && doc.node(line).is_some_and(|l| !l.visible);
+                    if let Some(&(line, _, _)) = arriving.get(kid).filter(|a| !labels.contains_key(&a.0) && !by_hand(a.0)) {
                         tree.lines.insert(line);
                     }
                 }
             }
+            tree.fold_hidden.extend(hidden);
         }
         if !tree.marked.is_empty() {
             self.warn("mind map branches were written as their nodes' parent links: their colour, ends, dashes and weight, and the nodes' text sizes, reopen as FigCraft's own");
@@ -180,8 +194,9 @@ impl<'d> Exporter<'d> {
     }
 
     /// Mind map node `n`'s link to its parent, and its mark as a FigCraft mind map node (with its
-    /// fold), in `f`. It is written as its frame holding its text.
-    pub(super) fn mind_node_record(&mut self, n: &Node, folded: bool, kept_hidden: bool, f: &mut Fields) {
+    /// fold and the layers under it hidden by hand, `kept_hidden`), in `f`. It is written as its
+    /// frame holding its text.
+    pub(super) fn mind_node_record(&mut self, n: &Node, folded: bool, kept_hidden: &BTreeSet<NodeId>, f: &mut Fields) {
         if let Some(&(parent, i)) = self.mind.parents.get(&n.id)
             && let Some(&local) = self.ids.get(&parent)
         {
@@ -193,6 +208,19 @@ impl<'d> Exporter<'d> {
         let mut kept = serde_json::Map::new();
         if folded {
             kept.insert("folded".into(), serde_json::Value::Bool(true));
+            // Each layer by its record: a node or a connector, or a label by its connector's.
+            let doc = self.doc;
+            let record = |id: NodeId| self.ids.get(&id).filter(|_| !self.mind.lines.contains(&id)).map(|local| format!("{LAYERS}:{local}"));
+            let layers: Vec<serde_json::Value> = kept_hidden
+                .iter()
+                .filter_map(|&id| match doc.node(id)?.board {
+                    Some(BoardItem::Label { connector }) => Some(serde_json::json!({"labelOf": record(connector)?})),
+                    _ => Some(serde_json::json!({"layer": record(id)?})),
+                })
+                .collect();
+            if !layers.is_empty() {
+                kept.insert("keptHidden".into(), serde_json::Value::Array(layers));
+            }
         }
         if self.mind.down.contains(&n.id) {
             kept.insert("layout".into(), serde_json::Value::String("down".into()));
@@ -202,9 +230,6 @@ impl<'d> Exporter<'d> {
         match f.iter_mut().find(|(k, _)| *k == "pluginData") {
             Some((_, Kv::Array(list))) => list.push(entry),
             _ => f.push(("pluginData", arr(vec![entry]))),
-        }
-        if folded && kept_hidden {
-            self.warn(&format!("{} keeps layers hidden by hand under its fold: they show when it unfolds", named("folded mind map node", n)));
         }
     }
 }

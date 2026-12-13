@@ -108,8 +108,12 @@ pub(super) fn to_rest_with(
         empty_stickies::native_empty_stickies(msg, &mut mapped.json, &mut mapped.warnings);
         board_items::native_board_items(msg, &mut mapped.json, &mut mapped.warnings, max_nodes, &unsnapped);
         // Before the connectors: those between a node and its child give way to its branches.
-        let branches = mind_maps::native_mind_maps(msg, &mut mapped.json, &mut mapped.warnings, max_nodes);
+        let (branches, kept) = mind_maps::native_mind_maps(msg, &mut mapped.json, &mut mapped.warnings, max_nodes);
         let native = native_board_connectors(msg, &mut mapped.json, &mut mapped.warnings, &branches);
+        // After the connectors: a fold's record names their labels too.
+        if kept {
+            mind_maps::kept_hidden_ids(&mut mapped.json);
+        }
         uncount(&mut mapped.warnings, "connector layers import as vectors", native);
     }
     // A glass effect's light, refraction and bevel live in fields the shared mapper does not copy
@@ -1320,11 +1324,10 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
         let parent = node.get("parentIndex").and_then(|p| p.get("guid")).and_then(origin);
         let Some(to_page) = parent.and_then(|p| page_transform(&records, &p)) else { continue };
         let kept = kept_by_figcraft(node);
-        // A branch's label shows as it did, not as the fold that hid its branch.
-        if branches.contains_key(&id)
-            && let Some(shown) = kept.get("labelVisible").and_then(Value::as_bool)
-        {
-            label_shown.insert(id.clone(), shown);
+        // A branch's label shows as it did with its map unfolded (not as the connector record, which
+        // a fold hides), and is hidden with its branch while a fold hides that.
+        if let Some(shown) = kept.get("labelVisible").and_then(Value::as_bool) {
+            label_shown.insert(id.clone(), shown && branches.get(&id) != Some(&true));
         }
         let end = |key: &str, side_key: &str| -> Option<Value> {
             let e = node.get(key)?;
@@ -1440,12 +1443,12 @@ const MAX_CONNECTOR_STASH: usize = 1024;
 /// What connector record `node` keeps for FigCraft ([`CONNECTOR_STASH`]); an empty object when
 /// nothing, or nothing readable.
 fn kept_by_figcraft(node: &Kv) -> Value {
-    figcraft_stash(node, CONNECTOR_STASH).unwrap_or_else(|| serde_json::json!({}))
+    figcraft_stash(node, CONNECTOR_STASH, MAX_CONNECTOR_STASH).unwrap_or_else(|| serde_json::json!({}))
 }
 
-/// The object record `node` keeps for FigCraft under plugin id and key `stash`; `None` when it
-/// keeps none, or none readable.
-fn figcraft_stash(node: &Kv, stash: (&str, &str)) -> Option<Value> {
+/// The object record `node` keeps for FigCraft under plugin id and key `stash`, at most `max`
+/// bytes long; `None` when it keeps none, or none readable.
+fn figcraft_stash(node: &Kv, stash: (&str, &str), max: usize) -> Option<Value> {
     let entry = node
         .get("pluginData")
         .map(Kv::list)
@@ -1454,7 +1457,7 @@ fn figcraft_stash(node: &Kv, stash: (&str, &str)) -> Option<Value> {
         .find(|p| p.get("pluginID").and_then(Kv::str) == Some(stash.0) && p.get("key").and_then(Kv::str) == Some(stash.1));
     entry
         .and_then(|p| p.get("value").and_then(Kv::str))
-        .filter(|v| v.len() <= MAX_CONNECTOR_STASH)
+        .filter(|v| v.len() <= max)
         .and_then(|v| serde_json::from_str::<Value>(v).ok())
         .filter(Value::is_object)
 }

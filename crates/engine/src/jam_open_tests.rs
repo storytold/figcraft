@@ -484,34 +484,78 @@ fn a_wide_org_chart_opens_as_an_org_chart() {
     assert!(opened.doc().unwrap().world_bounds(new).unwrap().y0 > at.y1, "a new node grows down");
 }
 
-/// A label on a branch under a fold shows as it did, and still does once the fold opens, as on
-/// the board it was written from.
+/// Each label of `s`'s board by its text: whether it shows, and whether its connector does.
+fn labels(s: &Session) -> std::collections::BTreeMap<String, (bool, bool)> {
+    let doc = s.doc().unwrap();
+    doc.nodes()
+        .filter_map(|n| match n.board {
+            Some(figcraft_doc::BoardItem::Label { connector }) => {
+                let text = match &doc.node(crate::board::text_of(doc, n.id)?)?.kind {
+                    figcraft_doc::NodeKind::Text(t) => t.characters.clone(),
+                    _ => return None,
+                };
+                Some((text, (n.visible, doc.node(connector)?.visible)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A fold hides the labels of the branches it hides with them. Through the file they stay hidden
+/// while folded, and unfolding shows only what showed before the fold: a label or node hidden by
+/// hand stays hidden, as on the board it was written from.
 #[test]
-fn a_labelled_branch_under_a_fold_keeps_its_label_through_unfolding() {
+fn labels_under_a_fold_hide_with_their_branches_and_keep_what_was_hidden_by_hand() {
     use crate::board_tests::id;
     let mut s = crate::board_tests::board();
     let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["A"]})).unwrap();
     let a = id(&out["children"][0], "id");
-    let under = s.execute("board.mindMapAdd", &json!({"id": a, "text": "Under A"})).unwrap();
-    s.execute("board.label", &json!({"id": id(&under, "connector"), "text": "because"})).unwrap();
+    let shown = s.execute("board.mindMapAdd", &json!({"id": a, "text": "Shown"})).unwrap();
+    s.execute("board.label", &json!({"id": id(&shown, "connector"), "text": "because"})).unwrap();
+    let secret = s.execute("board.mindMapAdd", &json!({"id": a, "text": "Secret"})).unwrap();
+    let label = id(&s.execute("board.label", &json!({"id": id(&secret, "connector"), "text": "hush"})).unwrap(), "label");
+    s.execute("node.set", &json!({"id": label, "props": {"visible": false}})).unwrap();
+    let hidden = id(&s.execute("board.mindMapAdd", &json!({"id": a, "text": "Hidden"})).unwrap(), "id");
+    s.execute("node.set", &json!({"id": hidden, "props": {"visible": false}})).unwrap();
     s.execute("board.mindMapFold", &json!({"id": a, "folded": true})).unwrap();
-    let label_and_branch = |s: &Session| {
-        let doc = s.doc().unwrap();
-        doc.nodes()
-            .find_map(|n| match n.board {
-                Some(figcraft_doc::BoardItem::Label { connector }) => Some((n.visible, doc.node(connector)?.visible)),
-                _ => None,
-            })
-            .expect("the label")
-    };
-    let folded = label_and_branch(&s);
+    let all_hidden = std::collections::BTreeMap::from([("because".to_owned(), (false, false)), ("hush".to_owned(), (false, false))]);
+    assert_eq!(labels(&s), all_hidden, "a fold hides its branches' labels");
+    let before = mind_maps(&s);
+
     let (_, mut opened, _) = jam_round_trip(&mut s, "mind-fold-label");
-    assert_eq!(label_and_branch(&opened), folded, "folded");
+    assert_eq!(mind_maps(&opened), before);
+    assert_eq!(labels(&opened), all_hidden, "folded");
     let a2 = mind_node(&opened, "A");
     s.execute("board.mindMapFold", &json!({"id": a, "folded": false})).unwrap();
     opened.execute("board.mindMapFold", &json!({"id": a2, "folded": false})).unwrap();
-    assert_eq!(label_and_branch(&opened), label_and_branch(&s), "unfolded");
-    assert_eq!(label_and_branch(&opened), (true, true));
+    let unfolded = std::collections::BTreeMap::from([("because".to_owned(), (true, true)), ("hush".to_owned(), (false, true))]);
+    assert_eq!(labels(&s), unfolded);
+    assert_eq!(labels(&opened), unfolded, "unfolded");
+    let node_shown = |s: &Session, text: &str| s.doc().unwrap().node(mind_node(s, text)).unwrap().visible;
+    assert!(node_shown(&opened, "Shown") && node_shown(&opened, "Secret") && !node_shown(&opened, "Hidden"));
+}
+
+/// A branch hidden by hand stays hidden through the file, and stays the map's branch.
+#[test]
+fn a_branch_hidden_by_hand_opens_hidden() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["A", "B"]})).unwrap();
+    s.execute("node.set", &json!({"id": id(&out["children"][1], "connector"), "props": {"visible": false}})).unwrap();
+    let before = mind_maps(&s);
+    let (_, opened, _) = jam_round_trip(&mut s, "mind-hidden-branch");
+    assert_eq!(mind_maps(&opened), before);
+    assert_eq!(connector_kinds(&opened), (2, 0));
+    let doc = opened.doc().unwrap();
+    let b = mind_node(&opened, "B");
+    let shown: Vec<(bool, bool)> = doc
+        .nodes()
+        .filter_map(|n| match &n.board {
+            Some(figcraft_doc::BoardItem::Connector(c)) => Some((c.to.node() == Some(b), n.visible)),
+            _ => None,
+        })
+        .collect();
+    assert!(shown.iter().all(|(to_b, visible)| *to_b != *visible), "only the branch to B is hidden: {shown:?}");
 }
 
 /// A map past the reader's coordinate range is written as frames joined by connectors, with a
@@ -539,11 +583,14 @@ fn a_folded_map_written_as_plain_layers_is_unfolded() {
     let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["A", "B"]})).unwrap();
     let (a, b) = (id(&out["children"][0], "id"), id(&out["children"][1], "id"));
     s.execute("board.mindMapImage", &json!({"id": b, "data": png(40, 30)})).unwrap();
-    s.execute("board.mindMapAdd", &json!({"id": a, "text": "Shown"})).unwrap();
+    let shown_kid = s.execute("board.mindMapAdd", &json!({"id": a, "text": "Shown"})).unwrap();
+    let label = id(&s.execute("board.label", &json!({"id": id(&shown_kid, "connector"), "text": "hush"})).unwrap(), "label");
+    s.execute("node.set", &json!({"id": label, "props": {"visible": false}})).unwrap();
     let hand = id(&s.execute("board.mindMapAdd", &json!({"id": a, "text": "By hand"})).unwrap(), "id");
     s.execute("node.set", &json!({"id": hand, "props": {"visible": false}})).unwrap();
     s.execute("board.mindMapFold", &json!({"id": a, "folded": true})).unwrap();
     let (warnings, opened, _) = jam_round_trip(&mut s, "mind-plain-fold");
+    assert_eq!(labels(&opened), std::collections::BTreeMap::from([("hush".to_owned(), (false, true))]), "a label hidden by hand stays hidden");
     assert!(warnings.iter().any(|w| w.contains("frames joined by connectors, unfolded")), "{warnings:?}");
     let doc = opened.doc().unwrap();
     let shown = |text: &str| {
