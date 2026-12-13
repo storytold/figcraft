@@ -119,30 +119,61 @@ fn a_video_that_doesnt_loop_holds_its_last_frame_and_fires_after_video_ends() {
     assert_eq!(screen(&u), json!("B"), "after its end");
 }
 
+/// The grey the presenter last drew at the video's middle: the red of screen A's newest uploaded
+/// picture there (the video layer is 64 × 64 at 20, 20 on the 300 × 400 screen).
+fn shown_grey(u: &Harness) -> u8 {
+    let p = u.app.ui.present.as_ref().expect("presenting");
+    let (_, img) = p.uploaded.iter().rev().find(|(id, _)| id.is_some()).expect("screen A was drawn");
+    let [w, h] = img.size;
+    let (x, y) = (52 * w / 300, 52 * h / 400);
+    img.pixels[y * w + x].r()
+}
+
+/// Steps the harness a frame at a time until the video has played into `lo..hi` seconds (as the
+/// presenter counts them: a looping video's time runs on past its end).
+fn play_until(u: &mut Harness, lo: f64, hi: f64) {
+    for _ in 0..120 {
+        let at = video(u).0;
+        if (lo..hi).contains(&at) {
+            return;
+        }
+        assert!(at < hi, "it played past {hi}: {at}");
+        u.frame(Vec::new());
+    }
+    panic!("it never reached {lo}: {}", video(u).0);
+}
+
 #[test]
 fn a_vp8_webm_fill_plays_by_its_options() {
+    // Three frames 0.1 s apart: dark, light, mid grey; 0.3 s in all.
     let vp8 = || figcraft_format::video::test_vp8_webm(&[30, 220, 120]).unwrap();
-    // Defaults: it plays from the start, muted, and loops past its end.
+    let (dark, light, mid) = (|g: u8| g < 80, |g: u8| g > 170, |g: u8| (80..=170).contains(&g));
+    // Defaults: it plays from the start, muted, through its frames and round to the first again.
     let mut u = presented_clip(vp8(), json!({}), &[]);
-    u.frames(6, Vec::new);
-    let (at, playing, muted) = video(&u);
-    assert!(at > 0.0 && playing && muted, "it plays by itself, muted: {at}");
-    u.frames(20, Vec::new);
-    let (looped, playing, _) = video(&u);
-    assert!(playing && looped > 0.3, "it loops: still playing past its end: {looped}");
-    // Unmuted and without autoplay, it waits on its first frame until played.
+    play_until(&mut u, 0.13, 0.17);
+    let (_, playing, muted) = video(&u);
+    assert!(playing && muted, "it plays by itself, muted");
+    assert!(light(shown_grey(&u)), "its second frame shows: {}", shown_grey(&u));
+    play_until(&mut u, 0.33, 0.37);
+    assert!(video(&u).1, "it plays on past its end");
+    assert!(dark(shown_grey(&u)), "looped, its first frame shows again: {}", shown_grey(&u));
+    // Unmuted and without autoplay, it waits on its first frame until played, then moves on.
     let mut u = presented_clip(vp8(), json!({"autoplay": false, "mute": false}), &[(key("L"), op("play"))]);
     u.frames(10, Vec::new);
     assert_eq!(video(&u), (0.0, false, false), "it waits, unmuted");
+    assert!(dark(shown_grey(&u)), "on its first frame: {}", shown_grey(&u));
     press(&mut u, Key::L);
-    u.frames(3, Vec::new);
-    let (at, playing, _) = video(&u);
-    assert!(playing && at > 0.0, "played, it moves on: {at}");
+    play_until(&mut u, 0.13, 0.17);
+    assert!(video(&u).1, "played");
+    assert!(light(shown_grey(&u)), "played, it moves on to its second frame: {}", shown_grey(&u));
     // Without loop, it holds its last frame.
     let mut u = presented_clip(vp8(), json!({"loop": false}), &[]);
     u.frames(30, Vec::new);
     let (at, playing, _) = video(&u);
     assert!(!playing && at > 0.2 && at < 0.3, "held on its last frame: {at}");
+    assert!(mid(shown_grey(&u)), "its last frame shows: {}", shown_grey(&u));
+    u.frames(6, Vec::new);
+    assert!(mid(shown_grey(&u)), "and stays: {}", shown_grey(&u));
 }
 
 #[test]
