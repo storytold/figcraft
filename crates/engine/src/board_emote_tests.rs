@@ -48,6 +48,29 @@ fn an_emote_refuses_bad_input_and_never_touches_the_document() {
 }
 
 #[test]
+fn emotes_closer_together_than_the_gap_play_nothing() {
+    let mut s = board();
+    let at = |x| json!({"kind": "heart", "x": x, "y": 0});
+    assert_eq!(s.execute("board.emote", &at(0)).unwrap()["played"], true);
+    let r = s.execute("board.emote", &at(10)).unwrap();
+    assert_eq!((&r["played"], &r["shared"]), (&json!(false), &json!(false)), "too soon: nothing plays or goes out");
+    assert_eq!(s.ds().unwrap().emotes.len(), 1);
+    // Someone else's burst doesn't hold yours back.
+    let page = s.ds().unwrap().page;
+    s.ds_mut().unwrap().emotes.push(crate::board::EmoteBurst {
+        emote: Emote::Clap,
+        page,
+        x: 0.0,
+        y: 0.0,
+        at: web_time::Instant::now(),
+        by: Some("Ada".into()),
+    });
+    std::thread::sleep(std::time::Duration::from_secs_f64(crate::board::EMOTE_GAP));
+    assert_eq!(s.execute("board.emote", &at(20)).unwrap()["played"], true, "after the gap it plays again");
+    assert_eq!(s.ds().unwrap().emotes.iter().filter(|b| b.by.is_none()).map(|b| b.x).collect::<Vec<_>>(), [0.0, 20.0]);
+}
+
+#[test]
 fn an_emote_reaches_the_others_in_a_live_session() {
     // The host plays one on its board.
     let (mut a, script) = session();

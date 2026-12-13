@@ -5,7 +5,7 @@
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, Pos2, vec2};
 use figcraft_doc::{BoardItem, NodeId, Stamp};
-use figcraft_engine::board::{Emote, EmoteBurst};
+use figcraft_engine::board::{EMOTE_GAP, Emote, EmoteBurst};
 use serde_json::json;
 
 use crate::board_ui_tests::board;
@@ -122,6 +122,37 @@ fn letting_go_over_an_emote_plays_it_and_leaves_the_board_as_it_was() {
     let ds = u.app.session.ds().unwrap();
     assert_eq!(ds.emotes.iter().map(|b| b.emote).collect::<Vec<_>>(), [Emote::Heart]);
     assert!(std::sync::Arc::ptr_eq(&ds.doc, &doc) && undo_steps(&u) == steps, "an emote is no edit");
+}
+
+#[test]
+fn an_emote_clicked_streams_from_the_pointer_until_the_button_goes_up() {
+    let (mut u, _, at) = board_with_sticky();
+    let (steps, doc) = (undo_steps(&u), u.app.session.ds().unwrap().doc.clone());
+    let gap = std::time::Duration::from_secs_f64(EMOTE_GAP);
+    point(&mut u, at);
+    tap(&mut u, KEY);
+    // Pressed on the heart emote and held, moving right.
+    u.button(at - vec2(0.0, 50.0), true);
+    assert!(!crate::stamp_wheel::open(&u.app));
+    let mut want = vec![u.app.to_page(at)];
+    for k in 1..=3 {
+        std::thread::sleep(gap);
+        let p = at + vec2(40.0 * k as f32, 0.0);
+        point(&mut u, p);
+        want.push(u.app.to_page(p));
+    }
+    let got: Vec<_> = u.app.session.ds().unwrap().emotes.iter().map(|b| (b.emote, b.x, b.y)).collect();
+    assert_eq!(got.len(), want.len(), "a burst where it was picked, then one per gap at the pointer: {got:?}");
+    for ((e, x, y), w) in got.iter().zip(&want) {
+        assert!(*e == Emote::Heart && (x - w.x).abs() < 1e-6 && (y - w.y).abs() < 1e-6, "{got:?} follows {want:?}");
+    }
+    // Let go: no more.
+    let end = at + vec2(120.0, 0.0);
+    u.button(end, false);
+    std::thread::sleep(gap);
+    point(&mut u, end + vec2(10.0, 0.0));
+    assert_eq!(u.app.session.ds().unwrap().emotes.len(), want.len(), "letting go stops it");
+    assert!(std::sync::Arc::ptr_eq(&u.app.session.ds().unwrap().doc, &doc) && undo_steps(&u) == steps, "the drag edited nothing");
 }
 
 #[test]

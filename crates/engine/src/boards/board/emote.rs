@@ -14,6 +14,9 @@ use crate::{DocState, EngineError, Result, Session, bad};
 pub const EMOTE_SECS: f64 = 1.5;
 /// The most bursts a document keeps at once: the oldest go first.
 const MAX_BURSTS: usize = 64;
+/// The least time between two of your bursts (seconds): a held pointer streams at most this often,
+/// so a live session isn't flooded.
+pub const EMOTE_GAP: f64 = 0.15;
 
 /// The reactions an emote shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,12 +90,16 @@ fn emote_of(cmd: &str, p: &Value) -> Result<Emote> {
     Emote::from_id(&kind).ok_or_else(|| bad(cmd, format!("unknown emote `{kind}` ({})", known())))
 }
 
-/// Play `emote` at `(x, y)` on the page shown: here, and for the others in its live session.
+/// Play `emote` at `(x, y)` on the page shown: here, and for the others in its live session. Sooner
+/// than [`EMOTE_GAP`] after your last burst it plays nothing (`played` false).
 fn play(s: &mut Session, emote: Emote, x: f64, y: f64) -> Result<Value> {
     let page = s.page()?;
+    if s.ds()?.emotes.iter().rev().find(|b| b.by.is_none()).is_some_and(|b| b.age() < EMOTE_GAP) {
+        return Ok(json!({"kind": emote.id(), "x": x, "y": y, "shared": false, "played": false}));
+    }
     let shared = s.live_emote(emote.id(), page, x, y);
     record(s.ds_mut()?, EmoteBurst { emote, page, x, y, at: Instant::now(), by: None });
-    Ok(json!({"kind": emote.id(), "x": x, "y": y, "shared": shared}))
+    Ok(json!({"kind": emote.id(), "x": x, "y": y, "shared": shared, "played": true}))
 }
 
 /// `board.emote {kind, x, y}`.

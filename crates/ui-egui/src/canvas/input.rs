@@ -382,7 +382,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     if resp.hovered() {
         zoom_or_scroll(app, pos, zoom_delta, scroll, mods.shift);
     }
-    if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere) || crate::stamp_wheel::open(app) {
+    if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere) || crate::stamp_wheel::open(app) || app.canvas.emote_stream.is_some() {
         return true;
     }
     // Middle-button (or side-button) / space panning.

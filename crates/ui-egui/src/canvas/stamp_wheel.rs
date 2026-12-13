@@ -1,7 +1,8 @@
 //! The stamp and emote wheel (hold Y over a board: the stamps on an outer ring, the emotes on an
 //! inner one; over a design file in a live session: the emotes alone) and the emote bursts it and
 //! others in the live session start. A stamp goes on through `board.stamp`, as from the Stamp tool;
-//! an emote plays through `board.emote` on a board and `collab.emote` in a design file.
+//! an emote plays through `board.emote` on a board and `collab.emote` in a design file, and one
+//! picked with a click goes on playing at the pointer while the button stays down.
 
 use egui::{Color32, CornerRadius, Event, Key, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use figcraft_doc::{NodeId, Stamp};
@@ -182,6 +183,7 @@ fn gesture(app: &FigApp, ctx: &egui::Context) -> bool {
 
 /// Each frame: open, follow the pointer and keys, pick or cancel, and draw the wheel.
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
+    stream(app, ctx);
     if app.canvas.wheel.is_none() {
         try_open(app, ctx);
     }
@@ -236,7 +238,11 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         Some(choice) => {
             close(app, ctx, w.keyed);
             if let Some(i) = choice {
-                place(app, i, w.page, w.board);
+                let played = place(app, i, w.page, w.board).is_some();
+                // An emote clicked streams from the pointer while the button stays down.
+                if played && clicked.is_some() && matches!(slots(w.board).nth(i), Some(Slot::Emote(_))) {
+                    app.canvas.emote_stream = Some(Stream { slot: i, board: w.board, of: w.of });
+                }
             }
         }
         None => draw(ctx, &w),
@@ -253,13 +259,42 @@ fn close(app: &mut FigApp, ctx: &egui::Context, refocus: bool) {
 
 /// Segment `i`'s stamp at `page`, stuck to the object there (as the Stamp tool places it), or its
 /// emote there: a board's wheel (`board`) or a design file's, whose emotes go to its live session.
-pub fn place(app: &mut FigApp, i: usize, (x, y): (f64, f64), board: bool) {
+/// None when it failed (and said why).
+pub fn place(app: &mut FigApp, i: usize, (x, y): (f64, f64), board: bool) -> Option<serde_json::Value> {
     match slots(board).nth(i) {
         Some(Slot::Stamp(s)) => app.run("board.stamp", json!({"x": x, "y": y, "stamp": s.id()})),
         Some(Slot::Emote(e)) if board => app.run("board.emote", json!({"kind": e.id(), "x": x, "y": y})),
         Some(Slot::Emote(e)) => app.run("collab.emote", json!({"kind": e.id(), "x": x, "y": y})),
         None => None,
-    };
+    }
+}
+
+/// An emote picked with a click on the wheel, played again at the pointer while that button stays
+/// down: segment `slot` of a board's wheel (`board`) or a design file's, on the document and page
+/// it was picked on.
+#[derive(Clone, Copy, Debug)]
+pub struct Stream {
+    slot: usize,
+    board: bool,
+    of: (u64, NodeId),
+}
+
+/// Each frame of a stream: the emote again at the pointer over the canvas (the command plays at
+/// most one burst per [`figcraft_engine::board::EMOTE_GAP`], so a live session isn't flooded). It
+/// ends when the button goes up, the document or page changes, or an emote fails.
+fn stream(app: &mut FigApp, ctx: &egui::Context) {
+    let Some(s) = app.canvas.emote_stream else { return };
+    let (down, pointer) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.hover_pos()));
+    if !down || app.session.ds().map(|d| (d.uid, d.page)).ok() != Some(s.of) {
+        app.canvas.emote_stream = None;
+        return;
+    }
+    ctx.request_repaint();
+    let Some(at) = pointer.filter(|p| app.canvas.rect.contains(*p)) else { return };
+    let p = app.to_page(at);
+    if place(app, s.slot, (p.x, p.y), s.board).is_none() {
+        app.canvas.emote_stream = None;
+    }
 }
 
 /// The wheel: a disc with the stamps around its edge (a board's) and the emotes inside, the
