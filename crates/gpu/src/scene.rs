@@ -83,7 +83,7 @@ pub fn glass_setup(doc: &Document, id: NodeId, view: &View) -> Option<(figcraft_
     let xf = view.transform() * parent * n.transform;
     let shape = figcraft_render::backdrop::outline(doc, n)?;
     let layer_xf = Affine::translate((-x0, -y0)) * xf;
-    let mut pane = figcraft_render::glass::pane(&g, &shape, w, h, layer_xf, view.scale)?;
+    let mut pane = figcraft_render::glass::pane(&g, &shape, figcraft_render::glass::RoundedRect::of(n), w, h, layer_xf, view.scale)?;
     pane.pad = figcraft_render::backdrop::pad(n, view.scale);
     Some((pane, (x0 as i32, y0 as i32)))
 }
@@ -1137,7 +1137,8 @@ impl Builder<'_> {
         let xf = view.transform() * parent * n.transform;
         let Some(shape) = figcraft_render::backdrop::outline(self.doc, n) else { return Err(Unsupported::Structure) };
         let layer_xf = Affine::translate((-x0, -y0)) * xf;
-        let mut pane = figcraft_render::glass::pane(glass, &shape, w, h, layer_xf, view.scale).ok_or(Unsupported::Effect)?;
+        let mut pane = figcraft_render::glass::pane(glass, &shape, figcraft_render::glass::RoundedRect::of(n), w, h, layer_xf, view.scale)
+            .ok_or(Unsupported::Effect)?;
         pane.pad = figcraft_render::backdrop::pad(n, view.scale);
         let back = self.backdrop_of(n.id)?;
         let Some(image) = self.layers.glass(&back, (view.width, view.height), &pane, (x0 as i32, y0 as i32)) else {

@@ -813,6 +813,12 @@ fn grid(xf: Affine) -> [u64; 6] {
     xf.as_coeffs().map(f64::to_bits)
 }
 
+/// The next id for a pane's geometry (an accelerator keeps it as textures, worked out once).
+fn next_geometry_id() -> u64 {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The geometry of a pane with `cov`erage (its shape through `xf`, grown by `m` each way, smoothed
 /// over `r` pixels), from the cache when this pane was drawn before. `reach`: how far in from the
 /// edge the bend heads towards the core (the bend directions depend on it, not on the placement).
@@ -938,8 +944,10 @@ fn light_reach(band: f64, intensity: f64) -> f64 {
 const MAX_LIGHT_PX: f64 = 512.0;
 
 /// The shape-only part of a `w` × `h` layer's glass whose `shape` maps through `xf` (local → layer
-/// pixels), at `scale` device pixels per unit; `None` when nothing can be drawn.
-pub fn pane(g: &Glass, shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64) -> Option<GlassPane> {
+/// pixels), at `scale` device pixels per unit; `None` when nothing can be drawn. `rect`: the rounded
+/// rectangle the shape is, when it is one, so the CPU (and the accelerator) work its fields out in
+/// closed form — the same pixels wherever a render cuts it and whatever the coverage says.
+pub fn pane(g: &Glass, shape: &Outline, rect: Option<RoundedRect>, w: u32, h: u32, xf: Affine, scale: f64) -> Option<GlassPane> {
     let g = g.sanitized();
     let depth = (g.depth * scale).clamp(1.0, 1024.0);
     let bevel = (BEVEL * scale).min(1024.0);
@@ -952,10 +960,53 @@ pub fn pane(g: &Glass, shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64) 
     let reach_dim = (depth + bevel) as f32;
     let plain = (depth + bevel).ceil() as u32 + 4 * r as u32 + 4;
     let m = plain + (1.5 * reach_dim).ceil() as u32 + RIDGE_PX as u32;
-    let cov = spread_alpha(std::slice::from_ref(shape), 0.0, Affine::translate((f64::from(m), f64::from(m))) * xf, w + 2 * m, h + 2 * m)?;
-    // The distance field, normals and bend directions don't move with the pane: a drag finds the
-    // ones it worked out the frame before (see [`geometry`]).
-    let geom = geometry(shape, xf, m, r, &cov, reach_dim);
+    // A rounded rectangle's fields are worked out in closed form, exactly as the CPU does; any other
+    // shape uses the distance transform of its coverage.
+    let geom = match rect.and_then(|rect| AnalyticRect::new(rect, xf, bevel, f64::from(reach_dim))) {
+        Some(analytic) => {
+            let (cw, ch) = ((w + 2 * m) as usize, (h + 2 * m) as usize);
+            let mut alpha = vec![0u8; cw * ch];
+            let mut dist = vec![0.0f32; cw * ch];
+            let mut normals = vec![(0.0f32, 0.0f32); cw * ch];
+            let mut toward = vec![(0.0f32, 0.0f32); cw * ch];
+            for y in 0..ch {
+                for x in 0..cw {
+                    let i = y * cw + x;
+                    let (c, d, n, t) = analytic.at(x as i64 - i64::from(m), y as i64 - i64::from(m));
+                    if let Some(a) = alpha.get_mut(i) {
+                        *a = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                    if let Some(dd) = dist.get_mut(i) {
+                        *dd = d;
+                    }
+                    if let Some(nn) = normals.get_mut(i) {
+                        *nn = n;
+                    }
+                    if let Some(tt) = toward.get_mut(i) {
+                        *tt = t;
+                    }
+                }
+            }
+            Arc::new(PaneGeometry {
+                shape: shape.clone(),
+                key: (0, 0, m, 0, [0; 6]),
+                id: next_geometry_id(),
+                cw,
+                ch,
+                alpha,
+                dist,
+                normals,
+                toward: Some(toward),
+                bytes: cw * ch * 21,
+            })
+        }
+        None => {
+            let cov = spread_alpha(std::slice::from_ref(shape), 0.0, Affine::translate((f64::from(m), f64::from(m))) * xf, w + 2 * m, h + 2 * m)?;
+            // The distance field, normals and bend directions don't move with the pane: a drag finds
+            // the ones it worked out the frame before (see [`geometry`]).
+            geometry(shape, xf, m, r, &cov, reach_dim)
+        }
+    };
     let ang = g.light_angle.to_radians();
     let light = (ang.sin() as f32, -ang.cos() as f32);
     // The centre of the layer's bounds (in the pane's pixel frame), which `splay` bends away from.
@@ -1165,7 +1216,7 @@ pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Op
     // textures; the CPU path below draws the same pixels. Exports never ask for it.
     if accelerate
         && let Some(accelerator) = fx::accelerator()
-        && let Some(mut pane) = pane(&g, shape, w, h, xf, scale)
+        && let Some(mut pane) = pane(&g, shape, rect, w, h, xf, scale)
     {
         pane.pad = pad;
         let paint = fx::GlassPaint {
