@@ -492,6 +492,36 @@ fn a_folder_colour_is_picked_by_keyboard_kept_and_taken_away() {
 }
 
 #[test]
+fn a_coloured_folder_icon_stays_legible_in_every_theme() {
+    for t in [crate::theme::Tokens::light(), crate::theme::Tokens::dark()] {
+        let on = [t.bg, t.panel, t.field, t.hover];
+        for (id, _, tone) in crate::home_projects::palette(&t) {
+            let ink = crate::home_projects::legible(tone, t.icon, &on);
+            for b in on {
+                assert!(contrast(ink, b) >= 3.0, "{id} on {b:?}: {}", contrast(ink, b));
+            }
+            // A tone that already reads is kept as it is.
+            if on.iter().all(|b| contrast(tone, *b) >= 3.0) {
+                assert_eq!(ink, tone, "{id}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_folder_found_in_search_says_its_colour() {
+    let mut l = lib("search-color");
+    l.u.app.session.projects.set_folder_color(&l.northwind, Some("green")).unwrap();
+    l.u.app.ui.home_view.file_query = "northwind".into();
+    settle(&mut l.u);
+    let row = egui::Id::unique(("search_folder", l.northwind.as_str()));
+    l.u.ctx.memory_mut(|m| m.request_focus(row));
+    settle(&mut l.u);
+    let named = crate::a11y::focused_name(&l.u.ctx);
+    assert!(named.starts_with("NORTHWIND BUILDERS") && named.contains("Green"), "{named:?}");
+}
+
+#[test]
 fn a_failed_save_is_said_once_and_tried_again() {
     let mut l = lib("failing");
     l.log.lock().unwrap().fail = true;

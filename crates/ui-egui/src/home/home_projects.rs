@@ -105,6 +105,9 @@ pub enum Dialog {
 pub struct ProjectsUi {
     /// What is known about the files the library pages show (their pictures, their dates).
     pub files: crate::home_recents::Recents,
+    /// The folders whose cards were in view when the grid was last drawn: only their files'
+    /// pictures are read.
+    preview_folders: HashSet<String>,
     pub kind: KindFilter,
     /// The filter typed on a library page (the page's own items only).
     pub filter: String,
@@ -368,15 +371,34 @@ fn color_of(t: &Tokens, f: &Folder) -> Option<(&'static str, Color32)> {
     palette(t).into_iter().find(|(c, _, _)| *c == id).map(|(_, name, ink)| (name, ink))
 }
 
-/// The ink of a folder's icon: its colour, or `plain` without one.
+/// The ink of a folder's icon: its colour, or `plain` without one. A light tone (yellow on a light
+/// theme) is darkened toward `plain` until the glyph keeps 3:1 against the surfaces it is drawn
+/// on; the tile tint and the menu swatch keep the tone itself.
 fn folder_ink(t: &Tokens, f: &Folder, plain: Color32) -> Color32 {
-    color_of(t, f).map_or(plain, |(_, ink)| ink)
+    color_of(t, f).map_or(plain, |(_, ink)| legible(ink, plain, &[t.bg, t.panel, t.field, t.hover]))
+}
+
+/// `ink`, mixed toward `toward` only as far as it takes to reach 3:1 against every one of `on`.
+pub(crate) fn legible(ink: Color32, toward: Color32, on: &[Color32]) -> Color32 {
+    let c = |x: Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+    let (from, to) = (c(ink), c(toward));
+    let worst = |m: figcraft_color::Color| on.iter().map(|b| m.contrast(c(*b))).fold(f32::INFINITY, f32::min);
+    if worst(from) >= 3.0 {
+        return ink;
+    }
+    for step in 1..=10 {
+        // Measured as drawn, after rounding to 8 bits.
+        let m = crate::theme::c32(from.lerp(to, step as f32 / 10.0));
+        if worst(c(m)) >= 3.0 {
+            return m;
+        }
+    }
+    toward
 }
 
 /// What a screen reader says for a folder: its name, its colour (so colour is never the only cue)
-/// and what it holds.
-fn spoken(t: &Tokens, p: &Projects, f: &Folder) -> String {
-    let detail = folder_detail(p, &f.id);
+/// and what it holds (`detail`, [`folder_detail`]).
+fn spoken(t: &Tokens, f: &Folder, detail: &str) -> String {
     match color_of(t, f) {
         Some((name, _)) => format!("{}, {}, {detail}", f.name, tr(name)),
         None => format!("{}, {detail}", f.name),
@@ -714,13 +736,22 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     let query = app.ui.home_view.projects.filter.trim().to_lowercase();
     let lib = &app.session.projects;
     let (folders, paths) = contents(lib, &page, kind);
-    let previews = if kind.folders() && view == View::Grid { preview_paths(lib, &folders) } else { HashMap::new() };
+    let folder_hit = |id: &String| query.is_empty() || lib.folder(id).is_some_and(|f| f.name.to_lowercase().contains(&query));
+    let folders: Vec<String> = if kind.folders() { sort_folders(lib, folders.into_iter().filter(folder_hit).collect(), sort) } else { Vec::new() };
+    // Only the cards that were in view read their files' pictures.
+    let previews = if view == View::Grid {
+        let seen = &app.ui.home_view.projects.preview_folders;
+        let shown: Vec<String> = folders.iter().filter(|id| seen.contains(*id)).cloned().collect();
+        preview_paths(lib, &shown)
+    } else {
+        HashMap::new()
+    };
     let state = &mut app.ui.home_view.projects.files;
     if previews.is_empty() {
         state.refresh(ui.ctx(), &paths, time);
     } else {
-        // The folders' pictures are read with the files'.
-        let all: Vec<String> = paths.iter().cloned().chain(previews.values().flatten().map(|p| p.to_string())).collect();
+        // The folders' pictures are read with the files', those in view first.
+        let all: Vec<String> = previews.values().flatten().map(|p| p.to_string()).chain(paths.iter().cloned()).collect();
         state.refresh(ui.ctx(), &all, time);
     }
     // What each file is, found out whatever the Type filter: a board not known yet would never
@@ -744,8 +775,6 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
             f.kind = k;
         }
     }
-    let folder_hit = |id: &String| query.is_empty() || lib.folder(id).is_some_and(|f| f.name.to_lowercase().contains(&query));
-    let folders: Vec<String> = if kind.folders() { sort_folders(lib, folders.into_iter().filter(folder_hit).collect(), sort) } else { Vec::new() };
     files.retain(|f| {
         kind.files()
             && kind_matches(kind, f.kind)
@@ -769,7 +798,10 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     let lib = &app.session.projects;
     if !folders.is_empty() {
         if let Some(a) = match view {
-            View::Grid => folder_grid(ui, t, lib, &folders, Previews { paths: &previews, state: &mut *state, time, reduce_motion }),
+            View::Grid => {
+                let seen = &mut app.ui.home_view.projects.preview_folders;
+                folder_grid(ui, t, lib, &folders, Previews { paths: &previews, state: &mut *state, seen, time, reduce_motion })
+            }
             View::List => folder_list(ui, t, lib, &folders, now),
         } {
             folder_act = Some(a);
@@ -965,6 +997,8 @@ fn folder_interact(ui: &mut Ui, t: &Tokens, p: &Projects, id: &str, resp: &Respo
 struct Previews<'a> {
     paths: &'a HashMap<&'a str, Vec<&'a str>>,
     state: &'a mut crate::home_recents::Recents,
+    /// The folders in view last frame ([`ProjectsUi`]), replaced by those in view now.
+    seen: &'a mut HashSet<String>,
     time: f64,
     reduce_motion: bool,
 }
@@ -1004,6 +1038,7 @@ fn folder_grid(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String], mut pi
     let (picture_h, card_h) = ((picture_h * 0.55).round(), card_h - picture_h + (picture_h * 0.55).round());
     let mut action = None;
     let mut fading = false;
+    let mut in_view = HashSet::new();
     for row in folders.chunks(columns) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), card_h), Sense::hover());
         for (i, id) in row.iter().enumerate() {
@@ -1011,10 +1046,11 @@ fn folder_grid(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String], mut pi
             let rect = Rect::from_min_size(pos2(r.min.x + i as f32 * (card_w + crate::home_recents::GAP), r.min.y), vec2(card_w, card_h));
             let resp = ui.interact(rect, Id::unique(("home_folder_card", id)), Sense::click());
             let detail = folder_detail(p, id);
-            a11y::named_button(&resp, &spoken(t, p, f));
+            a11y::named_button(&resp, &spoken(t, f, &detail));
             if !ui.is_rect_visible(rect) {
                 continue;
             }
+            in_view.insert(id.clone());
             let color = color_of(t, f).map(|(_, ink)| ink);
             let painter = ui.painter();
             painter.rect_filled(rect, CornerRadius::same(8), if resp.hovered() { t.hover } else { t.panel });
@@ -1027,11 +1063,13 @@ fn folder_grid(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String], mut pi
             let shown = pics.paths;
             match shown.get(id.as_str()) {
                 Some(paths) => fading |= paint_previews(ui, t, area, paths, &mut pics),
+                // Just come into view: its pictures are asked for next frame.
+                None if !pics.seen.contains(id) => {}
                 None => icons::paint(
                     ui.painter(),
                     Rect::from_center_size(area.center(), vec2(40.0, 40.0)),
                     Icon::Folder,
-                    color.unwrap_or(t.icon_secondary),
+                    folder_ink(t, f, t.icon_secondary),
                 ),
             }
             let painter = ui.painter();
@@ -1040,7 +1078,7 @@ fn folder_grid(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String], mut pi
             }
             painter.line_segment([pos2(rect.min.x, area.max.y + 0.5), pos2(rect.max.x, area.max.y + 0.5)], Stroke::new(1.0, t.border));
             let y = area.max.y + 1.0 + (card_h - picture_h) / 2.0;
-            icons::paint(painter, Rect::from_center_size(pos2(rect.min.x + 24.0, y), vec2(16.0, 16.0)), Icon::Folder, color.unwrap_or(t.icon));
+            icons::paint(painter, Rect::from_center_size(pos2(rect.min.x + 24.0, y), vec2(16.0, 16.0)), Icon::Folder, folder_ink(t, f, t.icon));
             let w = rect.width() - 56.0;
             painter.text(
                 pos2(rect.min.x + 44.0, y - 8.0),
@@ -1065,6 +1103,11 @@ fn folder_grid(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String], mut pi
         }
         ui.add_space(crate::home_recents::GAP);
     }
+    // Cards come into view: their pictures are asked for on the next frame.
+    if *pics.seen != in_view {
+        *pics.seen = in_view;
+        fading = true;
+    }
     if fading {
         ui.ctx().request_repaint();
     }
@@ -1079,7 +1122,7 @@ fn folder_list(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String], now: u
         let (r, _) = ui.allocate_exact_size(vec2(width, 44.0), Sense::hover());
         let resp = ui.interact(r, Id::unique(("home_folder_row", id)), Sense::click());
         let detail = folder_detail(p, id);
-        a11y::named_button(&resp, &spoken(t, p, f));
+        a11y::named_button(&resp, &spoken(t, f, &detail));
         if !ui.is_rect_visible(r) {
             continue;
         }
@@ -1179,7 +1222,7 @@ pub(crate) fn search(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> 
                 detail_size: 11.0,
                 detail_ink: t.text_secondary,
             };
-            if crate::home::listed(ui, t, Id::unique(("search_folder", &f.id)), 36.0, &row) {
+            if crate::home::listed_as(ui, t, Id::unique(("search_folder", &f.id)), 36.0, &row, &spoken(t, f, &detail)) {
                 show = Some(f.id.clone());
             }
         }
