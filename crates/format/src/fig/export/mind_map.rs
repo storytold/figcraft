@@ -2,29 +2,53 @@
 //! ([`super::super::map`]): each node is written as its frame holding its text, and every node but
 //! the first names its parent and its place among its siblings (`diagramParentIndex`). The tree is
 //! kept on the nodes, so a branch isn't written as a layer of its own: the reader draws one from
-//! each parent to its child. What the format can't carry (a fold, a branch's own look, a picture on
-//! a node) is reported.
+//! each parent to its child. A labelled branch is written as its connector carrying its label,
+//! marked for FigCraft as the branch ([`CONNECTOR_STASH`](crate::fig::map::CONNECTOR_STASH)), so
+//! the reader takes it for the branch. Each node is marked as one for FigCraft
+//! ([`MIND_NODE_STASH`]): a first node with nothing under it reopens as a mind map node, and a
+//! fold is kept. A map the reader couldn't rebuild (a node holding a picture or drawing a box, a
+//! turned node, nodes in different frames) is written as its frames joined by its branches as
+//! connectors, with a note.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use figcraft_doc::{BoardItem, Connector, End, Node, NodeId, Side};
+use figcraft_doc::{BoardItem, Connector, End, MIND_MAX_DEPTH, MIND_MAX_NODES, Node, NodeId, NodeKind, Side};
 
 use super::board::named;
-use super::{Exporter, Fields, LAYERS, guid, o, position, s};
+use super::{Exporter, Fields, Kv, LAYERS, arr, guid, o, position, s};
+use crate::fig::map::MIND_NODE_STASH;
 
 /// The tree of a board's mind maps as the export writes it.
 #[derive(Default)]
 pub(super) struct MindTree {
-    /// Node → its parent and its place among its siblings.
+    /// Node → its parent and its place among its siblings, for the maps written as trees.
     parents: BTreeMap<NodeId, (NodeId, usize)>,
     /// The branches the nodes' parent links stand for: not written as layers.
     pub(super) lines: BTreeSet<NodeId>,
+    /// Every node of the maps written as trees: each is marked as a FigCraft mind map node.
+    marked: BTreeSet<NodeId>,
+}
+
+/// Why the reader couldn't rebuild a map from node `n`'s layer, if it can't.
+fn unreadable(doc: &figcraft_doc::Document, n: &Node) -> Option<&'static str> {
+    let [a, b, c, d, ..] = n.transform.as_coeffs();
+    if (a, b, c, d) != (1.0, 0.0, 0.0, 1.0) {
+        return Some("is turned");
+    }
+    if n.fills.iter().chain(&n.strokes).any(|p| p.visible) || n.effects.iter().any(|e| e.visible) {
+        return Some("draws a box of its own");
+    }
+    match n.children.as_slice() {
+        [only] if doc.node(*only).is_some_and(|t| matches!(t.kind, NodeKind::Text(_)) && t.children.is_empty()) => None,
+        _ => Some("holds more than its text (a picture)"),
+    }
 }
 
 impl<'d> Exporter<'d> {
     /// Read the tree of every mind map on the board from its branches: the branch arriving at a
     /// node with the lowest id is its parent's, as the editor reads it. A branch joining layers that
-    /// aren't written or aren't nodes, or carrying a label, stays a connector.
+    /// aren't written or aren't nodes stays a connector. A map whose nodes the reader couldn't
+    /// rebuild it from is written as plain frames and connectors, with a note.
     pub(super) fn read_mind_tree(&mut self) {
         let doc = self.doc;
         let is_node = |id: NodeId| self.ids.contains_key(&id) && doc.node(id).is_some_and(|n| matches!(n.board, Some(BoardItem::MindNode { .. })));
@@ -43,7 +67,7 @@ impl<'d> Exporter<'d> {
             else {
                 continue;
             };
-            if a == b || !is_node(a) || !is_node(b) || labelled.contains(&n.id) || !self.ids.contains_key(&n.id) {
+            if a == b || !is_node(a) || !is_node(b) || !self.ids.contains_key(&n.id) {
                 continue;
             }
             let entry = arriving.entry(b).or_insert((n.id, a, side));
@@ -57,34 +81,78 @@ impl<'d> Exporter<'d> {
             let Some(r) = doc.world_bounds(child) else { continue };
             siblings.entry(parent).or_default().push((if side == Side::Bottom { r.x0 } else { r.center().y }, child));
         }
-        let mut tree = MindTree::default();
-        for (parent, mut kids) in siblings {
+        let mut parents = BTreeMap::new();
+        for (&parent, kids) in &mut siblings {
             kids.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            tree.parents.extend(kids.into_iter().enumerate().map(|(i, (_, child))| (child, (parent, i))));
+            parents.extend(kids.iter().enumerate().map(|(i, &(_, child))| (child, (parent, i))));
         }
-        // A branch to a node without a place (no bounds) stays a connector.
-        tree.lines = arriving.iter().filter(|(child, _)| tree.parents.contains_key(child)).map(|(_, a)| a.0).collect();
-        if !tree.lines.is_empty() {
+        // Each map from its first node (one with no parent link), breadth first: it is written as a
+        // tree only when the reader can rebuild it, else its parent links are left out.
+        let mut tree = MindTree::default();
+        let mut seen = BTreeSet::new();
+        let roots: Vec<NodeId> = doc.nodes().filter(|n| is_node(n.id) && !parents.contains_key(&n.id)).map(|n| n.id).collect();
+        for root in roots {
+            let (mut map, mut depths) = (vec![root], vec![0_usize]);
+            let mut at = 0;
+            while let Some(&node) = map.get(at) {
+                for &(_, kid) in siblings.get(&node).into_iter().flatten() {
+                    if parents.contains_key(&kid) && seen.insert(kid) {
+                        map.push(kid);
+                        depths.push(depths[at] + 1);
+                    }
+                }
+                at += 1;
+            }
+            let nodes: Vec<&Node> = map.iter().filter_map(|id| doc.node(*id)).collect();
+            let big = map.len() > MIND_MAX_NODES || depths.iter().any(|d| *d > MIND_MAX_DEPTH);
+            let why = nodes
+                .iter()
+                .find_map(|n| unreadable(doc, n).map(|why| (*n, why)))
+                .or_else(|| {
+                    let first = nodes.first()?.parent;
+                    nodes.iter().find(|n| n.parent != first).map(|n| (*n, "sits in another frame or section than its map's first node"))
+                })
+                .or_else(|| nodes.first().filter(|_| big).map(|n| (*n, "starts a map too large or too deep to rebuild")));
+            if let Some((n, why)) = why {
+                self.warn(&format!("{} {why}, so its map was written as frames joined by connectors", named("mind map node", n)));
+                continue;
+            }
+            tree.marked.extend(map.iter().copied());
+            for kid in &map[1..] {
+                if let Some(&place) = parents.get(kid) {
+                    tree.parents.insert(*kid, place);
+                    // A labelled branch is written as its connector, which carries the label.
+                    if let Some(&(line, _, _)) = arriving.get(kid).filter(|a| !labelled.contains(&a.0)) {
+                        tree.lines.insert(line);
+                    }
+                }
+            }
+        }
+        if !tree.marked.is_empty() {
             self.warn("mind map branches were written as their nodes' parent links: their colour, ends, dashes and weight, and the nodes' text sizes, reopen as FigCraft's own");
         }
         self.mind = tree;
     }
 
-    /// Mind map node `n`'s link to its parent, in `f`, with a warning for what the file can't keep
-    /// of it. It is written as its frame holding its text.
-    pub(super) fn mind_node_record(&mut self, n: &Node, folded: bool, f: &mut Fields) {
+    /// Mind map node `n`'s link to its parent, and its mark as a FigCraft mind map node (with its
+    /// fold), in `f`. It is written as its frame holding its text.
+    pub(super) fn mind_node_record(&mut self, n: &Node, folded: bool, kept_hidden: bool, f: &mut Fields) {
         if let Some(&(parent, i)) = self.mind.parents.get(&n.id)
             && let Some(&local) = self.ids.get(&parent)
         {
             f.push(("diagramParentIndex", o(vec![("guid", guid(LAYERS, local)), ("position", s(&position(i)))])));
-        } else if !self.mind.parents.values().any(|(p, _)| *p == n.id) {
-            self.warn(&format!("{} has no branch, so it was written as a plain frame holding its text", named("mind map node", n)));
         }
-        if folded {
-            self.warn(&format!("{} was written unfolded, with the nodes under it hidden", named("folded mind map node", n)));
+        if !self.mind.marked.contains(&n.id) {
+            return;
         }
-        if n.children.len() > 1 {
-            self.warn(&format!("{} holds more than its text, so its map reopens as plain frames holding their layers", named("mind map node", n)));
+        let kept = if folded { r#"{"folded":true}"# } else { "{}" };
+        let entry = o(vec![("pluginID", s(MIND_NODE_STASH.0)), ("value", s(kept)), ("key", s(MIND_NODE_STASH.1))]);
+        match f.iter_mut().find(|(k, _)| *k == "pluginData") {
+            Some((_, Kv::Array(list))) => list.push(entry),
+            _ => f.push(("pluginData", arr(vec![entry]))),
+        }
+        if folded && kept_hidden {
+            self.warn(&format!("{} keeps layers hidden by hand under its fold: they show when it unfolds", named("folded mind map node", n)));
         }
     }
 }

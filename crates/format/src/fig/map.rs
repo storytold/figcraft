@@ -15,6 +15,7 @@ mod guides;
 mod mind_maps;
 
 pub(crate) use guides::layer_guides;
+pub(crate) use mind_maps::MIND_NODE_STASH;
 
 /// FigCraft's board routing and text measure, for the mapping.
 struct FigGeometry;
@@ -107,8 +108,8 @@ pub(super) fn to_rest_with(
         empty_stickies::native_empty_stickies(msg, &mut mapped.json, &mut mapped.warnings);
         board_items::native_board_items(msg, &mut mapped.json, &mut mapped.warnings, max_nodes, &unsnapped);
         // Before the connectors: those between a node and its child give way to its branches.
-        mind_maps::native_mind_maps(msg, &mut mapped.json, &mut mapped.warnings, max_nodes);
-        let native = native_board_connectors(msg, &mut mapped.json, &mut mapped.warnings);
+        let branches = mind_maps::native_mind_maps(msg, &mut mapped.json, &mut mapped.warnings, max_nodes);
+        let native = native_board_connectors(msg, &mut mapped.json, &mut mapped.warnings, &branches);
         uncount(&mut mapped.warnings, "connector layers import as vectors", native);
     }
     // A glass effect's light, refraction and bevel live in fields the shared mapper does not copy
@@ -1303,8 +1304,9 @@ fn page_transform(records: &std::collections::HashMap<String, &Kv>, id: &str) ->
 /// they move. A free end's point is in the connector's parent's space and becomes a page point;
 /// a labelled connector (a frame holding its line and label) becomes the line and a board label.
 /// Its saved control points go along on the page ([`crate::rest::connector_path`]), so a path
-/// reshaped by hand stays. Returns how many it attached.
-fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>) -> usize {
+/// reshaped by hand stays. A connector in `branches` (by its record's GUID) is a native mind map's
+/// branch, hidden when the value says a fold hides it. Returns how many it attached.
+fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String>, branches: &std::collections::HashMap<String, bool>) -> usize {
     let Some(changes) = msg.get("nodeChanges") else { return 0 };
     let records: std::collections::HashMap<String, &Kv> = changes.list().iter().filter_map(|n| Some((origin(n.get("guid")?)?, n))).collect();
     let mut connectors = std::collections::HashMap::new();
@@ -1363,6 +1365,9 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
                 bowed += usize::from(routing == "curved" && points.len() == 1);
                 board["controlPoints"] = Value::Array(points);
             }
+            if branches.contains_key(&id) {
+                board["branch"] = Value::Bool(true);
+            }
             connectors.insert(id, board);
         }
     }
@@ -1404,6 +1409,9 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
                 }
             }
         }
+        if layer_origin(layer).and_then(|o| branches.get(o)) == Some(&true) {
+            layer["visible"] = Value::Bool(false);
+        }
         layer["board"] = board;
         attached += 1;
     });
@@ -1412,7 +1420,8 @@ fn native_board_connectors(msg: &Kv, json: &mut Value, warnings: &mut Vec<String
 
 /// The plugin id and key under which a connector written by FigCraft keeps what the format has no
 /// field for: `reversedCaps` (`[start, end]`, which of its triangle caps are reversed) and
-/// `fromSide` / `toSide` (the side an end placed on its layer by hand leaves by).
+/// `fromSide` / `toSide` (the side an end placed on its layer by hand leaves by), and `branch` (it
+/// is a mind map's branch, written as its connector because it carries a label).
 pub(crate) const CONNECTOR_STASH: (&str, &str) = ("figcraft", "connector");
 /// Longest such plugin data read.
 const MAX_CONNECTOR_STASH: usize = 1024;
@@ -1420,18 +1429,23 @@ const MAX_CONNECTOR_STASH: usize = 1024;
 /// What connector record `node` keeps for FigCraft ([`CONNECTOR_STASH`]); an empty object when
 /// nothing, or nothing readable.
 fn kept_by_figcraft(node: &Kv) -> Value {
+    figcraft_stash(node, CONNECTOR_STASH).unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// The object record `node` keeps for FigCraft under plugin id and key `stash`; `None` when it
+/// keeps none, or none readable.
+fn figcraft_stash(node: &Kv, stash: (&str, &str)) -> Option<Value> {
     let entry = node
         .get("pluginData")
         .map(Kv::list)
         .unwrap_or_default()
         .iter()
-        .find(|p| p.get("pluginID").and_then(Kv::str) == Some(CONNECTOR_STASH.0) && p.get("key").and_then(Kv::str) == Some(CONNECTOR_STASH.1));
+        .find(|p| p.get("pluginID").and_then(Kv::str) == Some(stash.0) && p.get("key").and_then(Kv::str) == Some(stash.1));
     entry
         .and_then(|p| p.get("value").and_then(Kv::str))
         .filter(|v| v.len() <= MAX_CONNECTOR_STASH)
         .and_then(|v| serde_json::from_str::<Value>(v).ok())
         .filter(Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}))
 }
 
 /// Connector record `node`'s saved control points (`connectorControlPoints`, in its parent's

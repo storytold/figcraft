@@ -353,21 +353,149 @@ fn mind_maps_export_as_a_jam_that_opens_with_every_node_and_branch() {
     std::fs::remove_file(path).unwrap();
 }
 
-/// What the file can't keep of a mind map is reported: a fold, and a node with no branch.
+/// `s`'s board exported as a `.jam` and opened again: the export's warnings, the opened session and
+/// its warnings.
+fn jam_round_trip(s: &mut Session, tag: &str) -> (Vec<String>, Session, Vec<String>) {
+    let path = std::env::temp_dir().join(format!("figcraft-jam-{tag}-{}.jam", std::process::id()));
+    let out = s.execute("file.export", &json!({"format": "jam", "path": path})).unwrap();
+    let mut opened = Session::new();
+    let o = opened.execute("file.open", &json!({"path": path})).unwrap();
+    std::fs::remove_file(path).unwrap();
+    (serde_json::from_value(out["warnings"].clone()).unwrap(), opened, serde_json::from_value(o["warnings"].clone()).unwrap_or_default())
+}
+
+/// The layer whose text is `text`'s mind map node in `s`.
+fn mind_node(s: &Session, text: &str) -> figcraft_doc::NodeId {
+    let doc = s.doc().unwrap();
+    doc.nodes()
+        .find(|n| {
+            matches!(n.board, Some(figcraft_doc::BoardItem::MindNode { .. }))
+                && n.children.iter().any(|c| matches!(&doc.node(*c).unwrap().kind, figcraft_doc::NodeKind::Text(t) if t.characters == text))
+        })
+        .map(|n| n.id)
+        .unwrap_or_else(|| panic!("no mind map node {text:?}"))
+}
+
+/// The board's connectors: (branches, connectors of their own).
+fn connector_kinds(s: &Session) -> (usize, usize) {
+    let doc = s.doc().unwrap();
+    let lines: Vec<bool> = doc
+        .nodes()
+        .filter_map(|n| match &n.board {
+            Some(figcraft_doc::BoardItem::Connector(c)) => Some(c.branch),
+            _ => None,
+        })
+        .collect();
+    (lines.iter().filter(|b| **b).count(), lines.iter().filter(|b| !**b).count())
+}
+
+/// A first node with nothing under it opens again as a mind map node with its text, and takes a
+/// new node.
 #[test]
-fn what_a_jam_cannot_keep_of_a_mind_map_is_reported() {
+fn a_mind_map_of_one_node_opens_as_a_mind_map() {
+    let mut s = crate::board_tests::board();
+    s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Alone", "children": []})).unwrap();
+    let before = mind_maps(&s);
+    let (warnings, mut opened, _) = jam_round_trip(&mut s, "mind-one");
+    assert!(!warnings.iter().any(|w| w.contains("(layer ")), "{warnings:?}");
+    assert_eq!(mind_maps(&opened), before);
+    let alone = mind_node(&opened, "Alone");
+    opened.execute("board.mindMapAdd", &json!({"id": alone, "text": "Next"})).unwrap();
+    assert_eq!(mind_maps(&opened)[0].1, vec![(0, "Alone".to_owned()), (1, "Next".to_owned())]);
+}
+
+/// A fold is kept: the folded node opens folded, what it hides (nodes and branches) hidden, and
+/// unfolding it shows them again.
+#[test]
+fn a_folded_mind_map_node_opens_folded_with_what_it_hides_hidden() {
     use crate::board_tests::id;
     let mut s = crate::board_tests::board();
-    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["A"]})).unwrap();
+    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["A", "B"]})).unwrap();
+    let a = id(&out["children"][0], "id");
+    let under = id(&s.execute("board.mindMapAdd", &json!({"id": a, "text": "Under A"})).unwrap(), "id");
+    s.execute("board.mindMapAdd", &json!({"id": under, "text": "Deeper"})).unwrap();
+    s.execute("board.mindMapFold", &json!({"id": a, "folded": true})).unwrap();
+    let before = mind_maps(&s);
+    let (_, mut opened, _) = jam_round_trip(&mut s, "mind-fold");
+    assert_eq!(mind_maps(&opened), before);
+    let doc = opened.doc().unwrap();
+    let a = mind_node(&opened, "A");
+    assert!(matches!(doc.node(a).unwrap().board, Some(figcraft_doc::BoardItem::MindNode { folded: true, .. })));
+    let shown = |s: &Session, text: &str| s.doc().unwrap().node(mind_node(s, text)).unwrap().visible;
+    assert!(shown(&opened, "A") && shown(&opened, "B") && !shown(&opened, "Under A") && !shown(&opened, "Deeper"));
+    let hidden_branches = |s: &Session| {
+        s.doc().unwrap().nodes().filter(|n| matches!(&n.board, Some(figcraft_doc::BoardItem::Connector(c)) if c.branch) && !n.visible).count()
+    };
+    assert_eq!(hidden_branches(&opened), 2, "the branches under the fold are hidden with their nodes");
+    opened.execute("board.mindMapFold", &json!({"id": a, "folded": false})).unwrap();
+    assert!(shown(&opened, "Under A") && shown(&opened, "Deeper"));
+    assert_eq!(hidden_branches(&opened), 0);
+}
+
+/// A branch with a label opens as the same branch carrying its label: the map's tree is whole and
+/// no connector stands beside it.
+#[test]
+fn a_labelled_mind_map_branch_opens_as_the_branch_with_its_label() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["A", "B"]})).unwrap();
     let a = id(&out["children"][0], "id");
     s.execute("board.mindMapAdd", &json!({"id": a, "text": "Under A"})).unwrap();
-    s.execute("board.mindMapFold", &json!({"id": a, "folded": true})).unwrap();
-    let lone = id(&s.execute("board.mindMap", &json!({"x": 1000, "y": 0, "text": "Alone", "children": []})).unwrap(), "id");
-    let warnings = jam_warnings(&mut s);
-    let has = |start: &str, node: figcraft_doc::NodeId| warnings.iter().any(|w| w.starts_with(start) && w.contains(&format!("(layer {})", node.0)));
-    assert!(has("folded mind map node", a), "{warnings:?}");
-    assert!(has("mind map node", lone) && warnings.iter().any(|w| w.contains("has no branch")), "{warnings:?}");
-    assert!(warnings.iter().any(|w| w.starts_with("mind map branches were written")), "{warnings:?}");
+    s.execute("board.label", &json!({"id": id(&out["children"][0], "connector"), "text": "because"})).unwrap();
+    let before = mind_maps(&s);
+    let (_, opened, opened_warnings) = jam_round_trip(&mut s, "mind-label");
+    assert_eq!(mind_maps(&opened), before);
+    assert_eq!(connector_kinds(&opened), (3, 0), "{opened_warnings:?}");
+    let doc = opened.doc().unwrap();
+    let label = doc
+        .nodes()
+        .find_map(|n| match n.board {
+            Some(figcraft_doc::BoardItem::Label { connector }) => Some((n, connector)),
+            _ => None,
+        })
+        .expect("the label comes back");
+    let line = doc.node(label.1).unwrap();
+    let Some(figcraft_doc::BoardItem::Connector(c)) = &line.board else { panic!("the label is on a connector") };
+    assert!(c.branch && c.from.node() == Some(mind_node(&opened, "Root")) && c.to.node() == Some(mind_node(&opened, "A")));
+    let text = crate::board::text_of(doc, label.0.id).and_then(|t| doc.node(t));
+    assert!(matches!(text.map(|t| &t.kind), Some(figcraft_doc::NodeKind::Text(t)) if t.characters == "because"));
+}
+
+/// A `w` × `h` PNG, base64 as `board.mindMapImage` takes it.
+fn png(w: u32, h: u32) -> String {
+    use base64::Engine;
+    let img = image::RgbaImage::from_pixel(w, h, image::Rgba([40, 120, 200, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    base64::engine::general_purpose::STANDARD.encode(out.into_inner())
+}
+
+/// A map the reader can't rebuild (a node holding a picture, a node moved into a section) is
+/// written as its frames joined by connectors, with a note naming the node: every node's text
+/// and every line between them comes back.
+#[test]
+fn a_mind_map_the_file_cant_rebuild_keeps_its_lines_as_connectors_with_a_note() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Pictured", "children": ["P1", "P2"]})).unwrap();
+    let pictured = id(&out["children"][0], "id");
+    s.execute("board.mindMapImage", &json!({"id": pictured, "data": png(40, 30)})).unwrap();
+    let out = s.execute("board.mindMap", &json!({"x": 3000, "y": 0, "text": "Split", "children": ["S1", "S2"]})).unwrap();
+    let moved = id(&out["children"][1], "id");
+    let sec = id(&s.execute("node.create", &json!({"type": "section", "x": 3000, "y": 2000, "width": 800, "height": 600})).unwrap(), "id");
+    s.execute("node.reparent", &json!({"ids": [moved], "parent": sec})).unwrap();
+    assert_eq!(connector_kinds(&s), (4, 0));
+    let (warnings, opened, _) = jam_round_trip(&mut s, "mind-plain");
+    let names = |node: figcraft_doc::NodeId, why: &str| {
+        warnings.iter().any(|w| w.starts_with("mind map node") && w.contains(&format!("(layer {})", node.0)) && w.contains(why))
+    };
+    assert!(names(pictured, "picture"), "{warnings:?}");
+    assert!(names(moved, "another frame or section"), "{warnings:?}");
+    assert_eq!(connector_kinds(&opened), (0, 4), "every line comes back, as a connector of its own");
+    let doc = opened.doc().unwrap();
+    for text in ["Pictured", "P1", "P2", "Split", "S1", "S2"] {
+        assert!(doc.nodes().any(|n| matches!(&n.kind, figcraft_doc::NodeKind::Text(t) if t.characters == text)), "{text} comes back");
+    }
 }
 
 /// An ink stroke has no FigJam record here yet: it is written as a plain vector with a warning

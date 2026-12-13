@@ -184,6 +184,11 @@ fn kept_for_figcraft(c: &Connector, reversed: [bool; 2]) -> Option<String> {
     if reversed.contains(&true) {
         kept.insert("reversedCaps".into(), serde_json::json!(reversed));
     }
+    // A mind map's branch written as its connector (it carries a label): the reader takes it for
+    // the branch of the map it joins.
+    if c.branch {
+        kept.insert("branch".into(), serde_json::json!(true));
+    }
     for (key, end) in [("fromSide", &c.from), ("toSide", &c.to)] {
         if let End::Node { side, at: Some(_), .. } = end
             && *side != Side::Auto

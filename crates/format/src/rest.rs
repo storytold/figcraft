@@ -861,7 +861,10 @@ impl<'a> Ctx<'a> {
                 text(b, "language").and_then(figcraft_doc::CodeLanguage::from_id).map(|language| figcraft_doc::BoardItem::CodeBlock { language })
             }
             Some("table") if frame => Some(figcraft_doc::BoardItem::Table),
-            Some("mindNode") if frame => Some(figcraft_doc::BoardItem::MindNode { folded: false, kept_hidden: Default::default() }),
+            Some("mindNode") if frame => {
+                let folded = b.get("folded").and_then(Value::as_bool) == Some(true);
+                Some(figcraft_doc::BoardItem::MindNode { folded, kept_hidden: Default::default() })
+            }
             _ => None,
         };
         match item {
