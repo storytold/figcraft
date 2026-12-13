@@ -36,6 +36,8 @@ pub(crate) struct Room {
     pub(crate) server: Server,
     people: Vec<Person>,
     rng: Rng,
+    /// What the server runs with (a [`restart`](Self::restart) takes changes to it).
+    pub(crate) limits: Limits,
 }
 
 fn welcome_of(out: &[Outgoing], id: u32) -> ServerMsg {
@@ -48,7 +50,7 @@ impl Room {
     }
 
     pub(crate) fn new_with_limits(doc: Document, n: usize, seed: u64, limits: Limits) -> Room {
-        let mut room = Room { server: Server::new(doc, "t", limits), people: Vec::new(), rng: Rng::new(seed) };
+        let mut room = Room { server: Server::new(doc, "t", limits), people: Vec::new(), rng: Rng::new(seed), limits };
         for _ in 0..n {
             let mut s = Session::new();
             let script = Arc::new(Mutex::new(Script::default()));
@@ -79,7 +81,12 @@ impl Room {
             };
             if !matches!(
                 msg,
-                ServerMsg::Changes(_) | ServerMsg::Reject { .. } | ServerMsg::Welcome { .. } | ServerMsg::Branches(_) | ServerMsg::Branch(_)
+                ServerMsg::Changes(_)
+                    | ServerMsg::Reject { .. }
+                    | ServerMsg::Welcome { .. }
+                    | ServerMsg::Branches(_)
+                    | ServerMsg::Branch(_)
+                    | ServerMsg::BranchVersion(_)
             ) {
                 continue;
             }
@@ -156,6 +163,28 @@ impl Room {
         p.online = true;
         p.down.push_back(Event::Welcome { info: info(Role::Guest, id), peers: vec![] });
         self.route(out);
+    }
+
+    /// The server takes everything person `i` sent so far (what it answers waits to be delivered).
+    pub(crate) fn send_up(&mut self, i: usize) {
+        self.pump();
+        while let Some(msg) = self.people[i].up.pop_front() {
+            let out = self.server.receive(self.people[i].id, msg);
+            self.route(out);
+        }
+    }
+
+    /// The server restarts from its saved state (what is in flight is lost) and everyone comes
+    /// back.
+    pub(crate) fn restart(&mut self) {
+        for i in 0..self.people.len() {
+            self.disconnect(i);
+        }
+        let state = self.server.state().unwrap();
+        self.server = Server::restore(state, "t", self.limits).unwrap();
+        for i in 0..self.people.len() {
+            self.reconnect(i);
+        }
     }
 
     /// Everyone holds the server's document, in the session and on the canvas.
@@ -484,6 +513,59 @@ fn a_server_that_forgot_you_keeps_your_offline_edits() {
     room.settle();
     assert_eq!(room.server.document().node(r).unwrap().name, "Offline");
     assert_eq!(room.s(0).live().status, Status::Live);
+}
+
+/// Offline work merged on reconnect goes out through the fresh client: the welcome itself
+/// carries this connection's token capability, so the merge upload carries the layer's token
+/// even though no readiness signal ever arrives on this connection — and the ack must not swap
+/// it for a derived one.
+#[test]
+fn offline_work_keeps_its_token_when_the_host_reads_tokens() {
+    let mut room = Room::new(base(), 1, 11);
+    room.disconnect(0);
+    let made = room.s(0).execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    let made = NodeId(made["id"].as_u64().unwrap());
+    let optimistic = room.s(0).doc().unwrap().node(made).unwrap().guid;
+    assert!(!optimistic.is_zero());
+    room.event(0, Event::Status(Status::Failed { reason: "The host refused: this link isn't valid".into() }));
+    room.s(0).execute("collab.reconnect", &json!({})).unwrap();
+    let resumed = room.people[0].script.lock().unwrap().resumed.expect("as who you were");
+    // Join again as the transport delivers it: welcome first, the server's signals after it in
+    // the same poll batch.
+    let ClientMsg::Hello(mut h) = Client::hello("f", "t", "Person", "") else { panic!("hello") };
+    h.resume = Some(resumed);
+    let (id, out) = room.server.join(h).unwrap();
+    room.people[0].id = id;
+    room.people[0].online = true;
+    let w = welcome_of(&out, id);
+    // No readiness signal at all in this poll (or any later one): the welcome's own capability
+    // bit is the only proof, and it must be enough for the merge flush below.
+    let events = vec![Event::Welcome { info: info(Role::Guest, id), peers: vec![] }, Event::Sync(w)];
+    room.people[0].script.lock().unwrap().events.extend(events);
+    room.s(0).live_poll();
+    room.settle();
+    room.check();
+    assert_eq!(room.server.document().node(made).unwrap().guid, optimistic, "the merge upload carried the token");
+    assert_eq!(room.s(0).doc().unwrap().node(made).unwrap().guid, optimistic, "the ack did not change it");
+}
+
+/// The same-session resume path (no client replacement): the client's own `receive` of the
+/// resumed welcome applies the welcome's capability before `rejoin` flushes the edits made
+/// offline — with no readiness signal anywhere in this flow (the room's route drops signals),
+/// the welcome's bit alone must carry the queued creation's token.
+#[test]
+fn a_resumed_client_keeps_its_offline_tokens_from_the_welcome_alone() {
+    let mut room = Room::new(base(), 1, 13);
+    room.disconnect(0);
+    let made = room.s(0).execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    let made = NodeId(made["id"].as_u64().unwrap());
+    let optimistic = room.s(0).doc().unwrap().node(made).unwrap().guid;
+    assert!(!optimistic.is_zero());
+    room.reconnect(0);
+    room.settle();
+    room.check();
+    assert_eq!(room.server.document().node(made).unwrap().guid, optimistic, "the queued creation kept its token through the resume");
+    assert_eq!(room.s(0).doc().unwrap().node(made).unwrap().guid, optimistic, "and the ack did not change it");
 }
 
 #[test]

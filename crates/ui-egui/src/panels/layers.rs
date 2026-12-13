@@ -49,6 +49,7 @@ pub fn node_icon(doc: &Document, id: NodeId) -> Icon {
     match &n.kind {
         NodeKind::Page { .. } => Icon::Page,
         NodeKind::Frame if figcraft_engine::components::is_slot(doc, id) => Icon::Slot,
+        NodeKind::Frame if n.markdown.is_some() => Icon::Page,
         NodeKind::Frame => {
             if let Some(l) = &n.layout {
                 match l.mode {

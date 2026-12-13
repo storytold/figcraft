@@ -6,6 +6,8 @@
 //! (links for developers), measurements kept on the canvas and the plugins that only read the
 //! document.
 
+use std::sync::{Arc, mpsc};
+
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_doc::{Annotation, AnnotationCategory, CodeLink, DevStatus, Document, NodeId};
 use figcraft_engine::annotations::{self, PINNABLE, Pinnable};
@@ -109,6 +111,9 @@ pub struct DevUi {
     focus_list: Vec<NodeId>,
     focus_key: Option<(u64, u64)>,
     code: Option<((u64, u64, NodeId, CodeLang), String)>,
+    pub code_plugin: Option<String>,
+    plugin_snippet: Option<(SnippetKey, Snippet)>,
+    generating: Option<(SnippetKey, mpsc::Receiver<Snippet>)>,
     playground: Playground,
 }
 
@@ -291,6 +296,101 @@ impl Callout {
 }
 
 // ------------------------------------------------------------------ Inspect panel
+
+type SnippetKey = (u64, u64, NodeId, u64, String);
+type Snippet = Result<Arc<String>, Arc<String>>;
+
+/// Keep at most one job in flight. When it finishes, discard obsolete work and
+/// generate only for the currently inspected layer. A completed job wakes the UI.
+pub fn plugin_code(app: &mut FigApp, ctx: &egui::Context, id: NodeId, plugin: &str) -> Option<Snippet> {
+    let ds = app.session.ds().ok()?;
+    let key = (ds.uid, ds.revision, id, app.session.plugins.installs, plugin.to_owned());
+    let dev = &mut app.ui.dev;
+    if let Some((cached, result)) = &dev.plugin_snippet
+        && cached == &key
+    {
+        return Some(result.clone());
+    }
+    if let Some((running, receiver)) = &dev.generating {
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Err(Arc::new(tr("Code generator stopped").to_owned())),
+        };
+        let current = running == &key;
+        dev.generating = None;
+        if current {
+            dev.plugin_snippet = Some((key, result.clone()));
+            return Some(result);
+        }
+    }
+
+    let start = || -> Result<_, String> {
+        if cfg!(target_arch = "wasm32") {
+            return Err(tr("Code generators run in the desktop app").to_owned());
+        }
+        let job = figcraft_engine::codegen::plugin_code_job(&app.session, id, plugin).map_err(|e| e.to_string())?;
+        spawn_codegen(ctx, job)
+    };
+    match start() {
+        Ok(rx) => {
+            dev.generating = Some((key, rx));
+            None
+        }
+        Err(message) => {
+            let result = Err(Arc::new(message));
+            dev.plugin_snippet = Some((key, result.clone()));
+            Some(result)
+        }
+    }
+}
+
+fn spawn_codegen(
+    ctx: &egui::Context,
+    job: impl FnOnce() -> figcraft_engine::Result<(String, String)> + Send + 'static,
+) -> Result<mpsc::Receiver<Snippet>, String> {
+    let (tx, rx) = mpsc::channel();
+    let repaint = ctx.clone();
+    let viewport = ctx.viewport_id();
+    let run = move || {
+        let result = figcraft_engine::guard::run("inspect.code", job).map(|(code, _)| Arc::new(code)).map_err(|e| Arc::new(e.to_string()));
+        let _ = tx.send(result);
+        repaint.request_repaint_of(viewport);
+    };
+    std::thread::Builder::new().name("figcraft-codegen".into()).stack_size(figcraft_render::RENDER_STACK).spawn(run).map_err(|e| e.to_string())?;
+    Ok(rx)
+}
+
+#[cfg(test)]
+#[test]
+fn codegen_wakes_the_inspect_viewport_after_its_pass() {
+    let ctx = crate::framework::headless_context();
+    let child = egui::ViewportId::from_hash_of("inspect window");
+    ctx.set_embed_viewports(false);
+    ctx.run_ui(Default::default(), |ui| {
+        ui.ctx().show_viewport_deferred(child, Default::default(), |_, _| {});
+    })
+    .drop_without_applying_deltas();
+    let mut input = egui::RawInput { viewport_id: child, ..Default::default() };
+    input.viewports.entry(child).or_default();
+    ctx.begin_pass(input);
+    let (release, gate) = mpsc::channel();
+    let done = spawn_codegen(&ctx, move || {
+        gate.recv().unwrap();
+        Ok(("code".into(), "txt".into()))
+    })
+    .unwrap();
+    ctx.end_pass().drop_without_applying_deltas();
+
+    assert_eq!(ctx.viewport_id(), egui::ViewportId::ROOT);
+    let (wake, woken) = mpsc::channel();
+    ctx.set_repaint_observer(move |info| {
+        let _ = wake.send(info.viewport_id);
+    });
+    release.send(()).unwrap();
+    assert_eq!(woken.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), child);
+    assert_eq!(done.try_recv().unwrap().unwrap().as_str(), "code");
+}
 
 /// Where the template being edited in Connect to code keeps its draft.
 fn template_id(owner: NodeId, lang: CodeLang) -> Id {
@@ -592,15 +692,8 @@ pub fn responsive_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
         draft = v;
     }
     // While the field has focus, what it holds is the rule. Without focus, text it kept when the
-    // section went away mid-edit was never shown: it isn't sent, and it's dropped so the next
-    // edit starts from the draft the field shows.
-    let focused = ui.memory(|m| m.has_focus(editor.with("te")));
-    let draft = if focused {
-        ui.data(|d| d.get_temp::<String>(editor)).unwrap_or(draft)
-    } else {
-        ui.data_mut(|d| d.remove_temp::<String>(editor));
-        draft
-    };
+    // section went away mid-edit was never shown: it isn't sent (the field drops it).
+    let draft = widgets::multiline_draft(ui, editor).unwrap_or(draft);
     row(ui, 32.0, |ui| {
         if widgets::button(ui, tr("Add rule"), false, !draft.trim().is_empty()).clicked() {
             add_rule(app, ui.ctx(), id, &draft);
@@ -632,10 +725,8 @@ pub(crate) fn add_rule(app: &mut FigApp, ctx: &egui::Context, id: NodeId, text: 
     let (field, editor) = (rule_draft(app, id), rule_editor(app, id));
     if app.run("responsive.rule", json!({"id": id, "text": text})).is_some() {
         // Both: a field that kept focus (an assistive Click doesn't move it) would bring the rule back.
-        ctx.data_mut(|d| {
-            d.remove_temp::<String>(field);
-            d.remove_temp::<String>(editor);
-        });
+        ctx.data_mut(|d| d.remove_temp::<String>(field));
+        widgets::forget_field_draft(ctx, editor);
     }
 }
 

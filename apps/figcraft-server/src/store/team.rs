@@ -1,7 +1,7 @@
 //! The team list (`team_files`): everyone who reaches the server sees the files shared from it now
 //! and opens them with a team link, one per file, that the server makes the first time someone
 //! asks for it and keeps (its token readable, unlike other links') while the file stays shared. A
-//! file is shared while a link of its own (not a team link) has a join code: Share ▸ Start sharing
+//! file is shared while a link of its own (not a team link) has a join code and hasn't expired: Share ▸ Start sharing
 //! makes such links, Stop sharing revokes them, and with the last of them the team links go too
 //! (whoever joined with one is disconnected, as with the links themselves). With `team_publish`,
 //! anyone who reaches the server may also publish without the key: such a file is on the list
@@ -22,18 +22,19 @@ fn label(access: Access) -> String {
     format!("Team ({})", access.id())
 }
 
-/// Whether `entry` is shared now: it was published for the team list, or a link of its own has a
-/// join code.
-fn shared(entry: &Entry) -> bool {
-    entry.meta.team || entry.links.iter().any(|l| l.team.is_none() && l.code.is_some())
+/// Whether `entry` is shared at `today` (seconds since 1970): it was published for the team list,
+/// or a link of its own that hasn't expired has a join code.
+fn shared(entry: &Entry, today: u64) -> bool {
+    entry.meta.team || entry.links.iter().any(|l| l.team.is_none() && l.code.is_some() && l.expired(today).is_none())
 }
 
 impl Store {
     /// The files shared now, most recently changed first (at most [`MAX_TEAM`]).
     pub(super) fn team(&self, open: &dyn Fn(&str) -> Option<OpenFile>) -> AdminReply {
         let Some(access) = self.cfg.hosting.team else { return AdminReply::Failed { reason: NO_TEAM.into() } };
+        let today = self.today();
         let mut files: Vec<TeamFile> =
-            self.files.iter().filter(|(_, e)| shared(e)).map(|(id, e)| TeamFile { file: self.info(id, e, open(id)), access }).collect();
+            self.files.iter().filter(|(_, e)| shared(e, today)).map(|(id, e)| TeamFile { file: self.info(id, e, open(id)), access }).collect();
         files.sort_by(|a, b| b.file.updated.cmp(&a.file.updated).then_with(|| a.file.name.cmp(&b.file.name)));
         files.truncate(MAX_TEAM);
         AdminReply::Team { web: self.cfg.hosting.web.clone(), files }
@@ -46,7 +47,8 @@ impl Store {
         let access = self.cfg.hosting.team.ok_or(NO_TEAM)?;
         let max = self.cfg.max_links;
         let path = self.dir(file).join(LINKS);
-        let entry = self.files.get_mut(file).filter(|e| shared(e)).ok_or(NOT_SHARED)?;
+        let today = self.today();
+        let entry = self.files.get_mut(file).filter(|e| shared(e, today)).ok_or(NOT_SHARED)?;
         let made = entry.links.iter().find_map(|l| match &l.team {
             Some(TeamToken(token)) if l.access == access => Some(NewLink { link: l.info(file), token: token.clone() }),
             _ => None,
@@ -97,7 +99,8 @@ impl Store {
     /// revoked (whoever joined with them is disconnected); none while it is still shared.
     pub(super) fn team_unshared(&mut self, file: &str) -> Vec<String> {
         let path = self.dir(file).join(LINKS);
-        let Some(entry) = self.files.get_mut(file).filter(|e| !shared(e)) else { return Vec::new() };
+        let today = self.today();
+        let Some(entry) = self.files.get_mut(file).filter(|e| !shared(e, today)) else { return Vec::new() };
         let gone: Vec<String> = entry.links.iter().filter(|l| l.team.is_some()).map(|l| l.id.clone()).collect();
         if gone.is_empty() {
             return gone;
@@ -116,7 +119,8 @@ impl Store {
 }
 
 /// Whether link `at` of `entry` lets people in, on a server whose team list gives `team`: a team
-/// link only while the list is on with its access and the file is shared; any other link always.
-pub(super) fn team_admits(team: Option<Access>, entry: &Entry, at: usize) -> bool {
-    entry.links.get(at).is_some_and(|l| l.team.is_none() || (team == Some(l.access) && shared(entry)))
+/// link only while the list is on with its access and the file is shared at `today`; any other
+/// link always (its own expiry is checked apart).
+pub(super) fn team_admits(team: Option<Access>, entry: &Entry, at: usize, today: u64) -> bool {
+    entry.links.get(at).is_some_and(|l| l.team.is_none() || (team == Some(l.access) && shared(entry, today)))
 }

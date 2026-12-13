@@ -1105,3 +1105,64 @@ fn an_icon_double_click_becomes_the_range_anchor() {
     click(&mut u, d_row, SHIFT);
     assert_eq!(sorted(u.app.session.selection()), sorted(vec![b, c, d]), "the range from the icon's layer");
 }
+
+/// Forty rectangles (the first made is the last row) in a window 800 wide, where the toolbar
+/// reaches over the Layers panel beside the canvas; what the toolbar covers, and the x of the
+/// rows' eyes.
+fn long_list_under_the_toolbar() -> (Ui, Vec<NodeId>, egui::Rect, f32) {
+    let mut s = Session::new();
+    let ids: Vec<_> = (0..40).map(|i| rect(&mut s, &format!("r{i}"), 0.0, None)).collect();
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = Ui::new(s);
+    u.screen = egui::vec2(800.0, 900.0);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let bar = crate::toolbar::covered(crate::toolbar::kind(&u.app), &u.app, &u.ctx, u.app.canvas.rect);
+    // The eye's column: 24 in from the panel's edge by the canvas.
+    let eye = u.app.canvas.rect.min.x - 24.0;
+    assert!(bar.x_range().contains(eye), "the toolbar {bar:?} reaches over the eyes at {eye}");
+    (u, ids, bar, eye)
+}
+
+fn children(u: &Ui) -> Vec<NodeId> {
+    u.app.session.doc().unwrap().node(u.app.session.page().unwrap()).unwrap().children.clone()
+}
+
+/// Scrolled to its end, the list's last row comes clear of the toolbar reaching over the panel, and
+/// its eye and padlock take the clicks.
+#[test]
+fn the_last_rows_eye_scrolls_clear_of_the_toolbar() {
+    let (mut u, ids, bar, eye) = long_list_under_the_toolbar();
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -10000.0),
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    u.frame(vec![Event::PointerMoved(egui::pos2(150.0, 500.0)), wheel]);
+    for _ in 0..30 {
+        u.frame(vec![]);
+    }
+    let last = u.row_at(ids[0]);
+    assert!(last.y + 12.0 < bar.min.y, "the last row at {last:?} clears the toolbar {bar:?}");
+    click(&mut u, Pos2::new(eye, last.y), Modifiers::NONE);
+    assert!(!u.app.session.doc().unwrap().node(ids[0]).unwrap().visible, "the last row's eye hid its layer");
+    // The padlock is beside the eye, 22 nearer the name.
+    click(&mut u, Pos2::new(eye - 22.0, last.y), Modifiers::NONE);
+    assert!(u.app.session.doc().unwrap().node(ids[0]).unwrap().locked, "the last row's padlock locked its layer");
+}
+
+/// A layer dragged and released over the toolbar, where it reaches over the Layers panel, lands
+/// nowhere.
+#[test]
+fn a_layer_released_over_the_toolbar_stays_where_it_was() {
+    let (mut u, ids, bar, eye) = long_list_under_the_toolbar();
+    let before = children(&u);
+    let from = u.row_at(ids[39]);
+    let to = Pos2::new(eye, bar.center().y);
+    u.drag_to(from, to);
+    u.button(to, false);
+    u.frame(vec![]);
+    assert_eq!(children(&u), before, "the release over the toolbar moved no layer");
+}

@@ -80,10 +80,18 @@ pub fn start(remote: Remote, gate: Gate) -> std::io::Result<Endpoint> {
             if accept_stop.load(Ordering::Relaxed) {
                 break;
             }
-            let Ok(stream) = stream else { continue };
+            let stream = match stream {
+                Ok(s) => s,
+                Err(e) => {
+                    log::debug!("a connection to the MCP endpoint failed: {e}");
+                    continue;
+                }
+            };
             let jobs = jobs.clone();
             let token = accept_token.clone();
-            let _ = std::thread::Builder::new().name("figcraft-agent-mcp-conn".into()).spawn(move || connection(stream, &token, &jobs));
+            if let Err(e) = std::thread::Builder::new().name("figcraft-agent-mcp-conn".into()).spawn(move || connection(stream, &token, &jobs)) {
+                log::warn!("can't start a connection thread: {e}");
+            }
         }
     })?;
     Ok(Endpoint { url: format!("http://127.0.0.1:{port}/mcp"), token, stop, port })
@@ -155,7 +163,11 @@ fn handle_gated(server: &mut figcraft_mcp::Server, own: &mut Remote, gate: &Gate
     {
         let (tx, rx) = channel();
         (gate.sink)(ChatEvent::Permission { id: call_id.clone(), name: name.clone(), args: args.clone(), reason: reason.clone(), reply: tx });
-        if !rx.recv_timeout(Duration::from_secs(600)).unwrap_or(false) {
+        let allowed = rx.recv_timeout(Duration::from_secs(600)).unwrap_or_else(|e| {
+            log::warn!("no answer to the permission request: {e}");
+            false
+        });
+        if !allowed {
             (gate.sink)(ChatEvent::ToolEnd { id: call_id, name: name.clone(), ok: false, title: name, text: "Denied by the user".into() });
             return refuse(format!("Not run: the user denied this action ({reason})"));
         }
@@ -190,15 +202,25 @@ fn handle_gated(server: &mut figcraft_mcp::Server, own: &mut Remote, gate: &Gate
 
 /// Serve one keep-alive connection until it closes or sends something unreadable.
 fn connection(stream: TcpStream, token: &str, jobs: &Sender<Job>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(900)));
-    let Ok(mut out) = stream.try_clone() else { return };
+    if let Err(e) = stream.set_read_timeout(Some(Duration::from_secs(900))) {
+        log::warn!("can't set the read timeout: {e}");
+    }
+    let mut out = match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("can't clone the connection: {e}");
+            return;
+        }
+    };
     let mut reader = BufReader::new(stream);
     loop {
         let request = match read_request(&mut reader) {
             Ok(Some(r)) => r,
             Ok(None) => return,
             Err(status) => {
-                let _ = write_response(&mut out, &Response::status(status));
+                if let Err(e) = write_response(&mut out, &Response::status(status)) {
+                    log::warn!("can't answer an unreadable request: {e}");
+                }
                 return;
             }
         };
@@ -208,7 +230,13 @@ fn connection(stream: TcpStream, token: &str, jobs: &Sender<Job>) {
             if jobs.send((msg, tx)).is_err() {
                 return None;
             }
-            rx.recv().ok().flatten()
+            match rx.recv() {
+                Ok(reply) => reply,
+                Err(e) => {
+                    log::warn!("the agent dropped a request: {e}");
+                    None
+                }
+            }
         });
         if write_response(&mut out, &response).is_err() || close {
             return;

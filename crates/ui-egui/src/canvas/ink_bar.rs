@@ -59,10 +59,10 @@ pub(crate) fn show(app: &mut FigApp, ui: &Ui, pill: Rect) {
     egui::Area::new(Id::unique("ink_bar")).fixed_pos(at).order(egui::Order::Middle).show(ui.ctx(), |ui| {
         let rect = bar(ui, size, &t);
         a11y::area(&mut app.ui.nav, Region::Toolbar, rect);
-        let (mut x, mut cy) = next_group(ui, &t, rect, &rows, 0, 0.0);
+        let (mut x, mut cy) = next_group(rect, &rows, 0, 0.0);
         if let Some(pens) = &pens {
             x = pen_slots(app, ui, &t, pens, x, cy);
-            (x, cy) = next_group(ui, &t, rect, &rows, 1, x);
+            (x, cy) = next_group(rect, &rows, 1, x);
         }
         // One swatch from `x`: hovered it lifts, the ink's own is ringed.
         let mut chip = |ui: &mut Ui, key: usize, label: &str, on: bool| {
@@ -105,7 +105,7 @@ pub(crate) fn show(app: &mut FigApp, ui: &Ui, pill: Rect) {
         if let Some(color) = chosen {
             app.run("tool.ink", json!({"tool": tool.id(), "color": color}));
         }
-        let (mut x, cy) = next_group(ui, &t, rect, &rows, groups.len() - 1, x);
+        let (mut x, cy) = next_group(rect, &rows, groups.len() - 1, x);
         for (i, w) in widths.into_iter().enumerate() {
             let r = Rect::from_min_size(pos2(x, cy - CELL / 2.0), vec2(CELL, CELL));
             if choice(ui, &t, r, ("ink_width", i), tr(WIDTH_LABELS[i]), (ink.weight - w).abs() < 1e-9).clicked() {
@@ -114,7 +114,7 @@ pub(crate) fn show(app: &mut FigApp, ui: &Ui, pill: Rect) {
             ui.painter().circle_filled(r.center(), DOT_RADII[i], t.icon);
             x += CELL + GAP;
         }
-        let x = divider(ui, &t, x - GAP, cy);
+        let x = divider(x - GAP);
         let field = Rect::from_min_size(pos2(x, cy - 12.0), vec2(FIELD_W, 24.0));
         let edit = ui
             .scope_builder(UiBuilder::new().max_rect(field), |ui| {
@@ -170,10 +170,10 @@ fn flow(groups: &[f32], room: f32) -> (Vec<usize>, f32) {
 /// Where group `k` of the bar at `rect` starts, the one before it ending at `x` (its last cell
 /// and the gap after it): after a divider on the same row, or at the start of its own row. With
 /// the row's middle.
-fn next_group(ui: &Ui, t: &Tokens, rect: Rect, rows: &[usize], k: usize, x: f32) -> (f32, f32) {
+fn next_group(rect: Rect, rows: &[usize], k: usize, x: f32) -> (f32, f32) {
     let row = rows.get(k).copied().unwrap_or(0);
     let cy = rect.min.y + HEIGHT * (row as f32 + 0.5);
-    if k > 0 && rows.get(k - 1) == Some(&row) { (divider(ui, t, x - GAP, cy), cy) } else { (rect.min.x + 8.0, cy) }
+    if k > 0 && rows.get(k - 1) == Some(&row) { (divider(x - GAP), cy) } else { (rect.min.x + 8.0, cy) }
 }
 
 /// A choice cell at `r`: ringed in the accent while `on`, lit while hovered.
@@ -258,7 +258,6 @@ fn eraser(app: &mut FigApp, ui: &Ui, pill: Rect) {
     egui::Area::new(Id::unique("eraser_bar")).fixed_pos(at).order(egui::Order::Middle).show(ui.ctx(), |ui| {
         let rect = bar(ui, vec2(width, HEIGHT), &t);
         a11y::area(&mut app.ui.nav, Region::Toolbar, rect);
-        let cy = rect.center().y;
         let mut chosen = None;
         for (i, (m, icon, tip)) in
             [(EraserMode::Stroke, Icon::Eraser, tr("Stroke eraser")), (EraserMode::Point, Icon::Cut, tr("Point eraser"))].into_iter().enumerate()
@@ -268,7 +267,6 @@ fn eraser(app: &mut FigApp, ui: &Ui, pill: Rect) {
             }
         }
         if point {
-            divider(ui, &t, eraser_cell(rect, 1).max.x + 4.0, cy);
             for (i, (name, reach)) in ERASER_SIZES.into_iter().enumerate() {
                 let r = eraser_cell(rect, 2 + i);
                 let resp = choice(ui, &t, r, ("eraser_size", name), tr(size_label(name)), (reach - size).abs() < 1e-9);

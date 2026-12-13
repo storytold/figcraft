@@ -17,6 +17,13 @@ fn id(v: serde_json::Value) -> NodeId {
     NodeId(v["id"].as_u64().unwrap())
 }
 
+/// The keys the user chose are the whole process's here, not each test's: a test that changes them, or presses a key
+/// another test changes, holds this while it runs, so a Reset all in one never lands in the middle of another.
+pub(crate) fn user_keys() -> std::sync::MutexGuard<'static, ()> {
+    static USER_KEYS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    USER_KEYS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub(crate) fn press(u: &mut Ui, key: Key, modifiers: Modifiers) {
     u.frame(vec![
         Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
@@ -110,7 +117,7 @@ fn shift_digits_zoom() {
     let v = &u.app.session.ds().unwrap().view;
     // Centred in the canvas above the bottom toolbar: the page centre sits half the toolbar's strip lower.
     // The strip is the canvas's bottom edge less the pill's top, worked out here, not read back.
-    let strip = f64::from(u.app.canvas.rect.max.y - crate::toolbar::pill_rect(u.app.canvas.rect, 0.0).min.y);
+    let strip = f64::from(u.app.canvas.rect.max.y - crate::toolbar::pill_rect(u.app.canvas.rect, u.app.canvas.rect, 0.0).min.y);
     assert!(strip > 20.0 && strip < 200.0, "the pill is a toolbar's height: {strip}");
     assert!((v.bottom_inset - strip).abs() < 1e-3, "the app gives the engine the pill's strip: {} vs {strip}", v.bottom_inset);
     let expect_cy = 40.0 + strip / 2.0 / v.zoom;

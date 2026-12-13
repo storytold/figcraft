@@ -125,3 +125,98 @@ fn the_preferences_keep_them_and_a_damaged_entry_costs_nothing_else() {
     keymap::set_custom(&later);
     assert!(keymap::custom().is_empty());
 }
+
+#[test]
+fn saved_shortcuts_load_back_in_place_of_the_ones_in_use() {
+    let mut s = Session::new();
+    let old = keymap::bindings("view.rulers", Platform::current()).next().unwrap();
+    set(&mut s, json!({"id": "view.rulers", "keys": ["Alt+Shift+F10"]}));
+    set(&mut s, json!({"id": "file.versionHistory", "keys": ["Alt+Shift+F9"]}));
+    let dir = std::env::temp_dir().join(format!("figcraft-shortcuts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shortcuts.json");
+    let v = s.execute("pref.shortcutsExport", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(v["shortcuts"], 2);
+
+    // Other keys meanwhile, then the saved ones again.
+    s.execute("pref.shortcutsReset", &json!({})).unwrap();
+    set(&mut s, json!({"id": "edit.copyLink", "keys": ["Alt+Shift+F8"]}));
+    s.prefs_unsaved = false;
+    let v = s.execute("pref.shortcutsImport", &json!({"path": path.to_string_lossy()})).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(v["shortcuts"], 2);
+    assert!(v["warnings"].as_array().unwrap().is_empty(), "{v}");
+    assert_eq!(runs("Alt+Shift+F10"), Some("view.rulers"));
+    assert_eq!(runs("Alt+Shift+F9"), Some("file.versionHistory"));
+    assert_eq!(runs(old), None, "the saved file had taken its default key away");
+    assert_eq!(runs("Alt+Shift+F8"), None, "a key the file doesn't name goes");
+    assert!(s.prefs_unsaved && !s.prefs.shortcuts.contains_key("edit.copyLink"), "kept in the preferences");
+
+    // Without a path the file comes back as text, and that text loads too.
+    let text = s.execute("pref.shortcutsExport", &json!({})).unwrap()["text"].as_str().unwrap().to_string();
+    s.execute("pref.shortcutsReset", &json!({})).unwrap();
+    s.execute("pref.shortcutsImport", &json!({"shortcuts": text})).unwrap();
+    assert_eq!(runs("Alt+Shift+F10"), Some("view.rulers"));
+}
+
+#[test]
+fn a_loaded_key_another_command_has_by_default_moves_to_the_file_s_command() {
+    let mut s = Session::new();
+    let rulers = keymap::bindings("view.rulers", Platform::current()).next().unwrap();
+    let file = json!({"format": "figcraft.shortcuts", "version": 1, "shortcuts": {"view.outlines": [rulers]}});
+    s.execute("pref.shortcutsImport", &json!({"shortcuts": file})).unwrap();
+    assert_eq!(runs(rulers), Some("view.outlines"));
+    assert_eq!(primary("view.rulers", Platform::current()), None, "the command that had it lost it");
+}
+
+#[test]
+fn a_damaged_shortcuts_file_is_refused_or_loads_what_it_can() {
+    let mut s = Session::new();
+    set(&mut s, json!({"id": "edit.copyLink", "keys": ["Alt+Shift+F9"]}));
+    for (p, says) in [
+        (json!({}), "pass `path`"),
+        (json!({"shortcuts": "{not json"}), "not a shortcuts file"),
+        (json!({"shortcuts": 5}), "must be the shortcuts file"),
+        (json!({"shortcuts": {"shortcuts": {}}}), "format"),
+        (json!({"shortcuts": {"format": "figcraft.shortcuts", "shortcuts": {}}}), "version"),
+        (json!({"shortcuts": {"format": "figcraft.shortcuts", "version": 99, "shortcuts": {}}}), "version 99"),
+        (json!({"shortcuts": {"format": "figcraft.shortcuts", "version": 1, "shortcuts": []}}), "map command ids"),
+    ] {
+        let e = s.execute("pref.shortcutsImport", &p).map(|v| panic!("{p} ran: {v}")).unwrap_err().to_string();
+        assert!(e.contains(says), "{p}: {e}");
+    }
+    assert_eq!(runs("Alt+Shift+F9"), Some("edit.copyLink"), "a refused file changes nothing");
+
+    let file = json!({"format": "figcraft.shortcuts", "version": 1, "shortcuts": {
+        "no.such": ["F9"],
+        "view.rulers": "F9",
+        "file.revert": ["Cmd+Nope", "ArrowLeft", "Alt+Shift+F7"],
+        "file.versionHistory": ["Alt+Shift+F7"],
+        "edit.copyLink": ["F1", "F2", "F3", "F4", "F5"],
+    }});
+    let v = s.execute("pref.shortcutsImport", &json!({"shortcuts": file})).unwrap();
+    let warnings: Vec<&str> = v["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    for says in ["no.such", "must be a list", "not a key", "stays with the canvas", "already", "at most"] {
+        assert!(warnings.iter().any(|w| w.contains(says)), "{says}: {warnings:?}");
+    }
+    assert!(keymap::bindings("view.rulers", Platform::current()).next().is_some(), "a broken entry keeps its defaults");
+    assert_eq!(runs("Alt+Shift+F7"), Some("file.revert"), "a key two commands share stays with the first");
+    assert_eq!(keymap::bindings("edit.copyLink", Platform::current()).count(), keymap::MAX_KEYS);
+}
+
+#[test]
+fn a_shortcuts_file_larger_than_the_limit_is_refused_however_it_comes() {
+    let mut s = Session::new();
+    set(&mut s, json!({"id": "edit.copyLink", "keys": ["Alt+Shift+F9"]}));
+    let before = s.prefs.shortcuts.clone();
+    // Valid shortcuts, padded past the limit with an entry the file may carry.
+    let pad = "x".repeat(keymap::MAX_SHORTCUTS_FILE as usize);
+    let file = json!({"format": "figcraft.shortcuts", "version": 1, "shortcuts": {"view.rulers": ["Alt+Shift+F10"]}, "note": pad});
+    for p in [json!({"shortcuts": file.to_string()}), json!({"shortcuts": file})] {
+        let e = s.execute("pref.shortcutsImport", &p).map(|v| panic!("ran: {v}")).unwrap_err().to_string();
+        assert!(e.contains("at most"), "{e}");
+    }
+    assert_eq!(s.prefs.shortcuts, before, "nothing changed");
+    assert_eq!(runs("Alt+Shift+F9"), Some("edit.copyLink"));
+    assert_eq!(runs("Alt+Shift+F10"), None);
+}

@@ -152,3 +152,46 @@ fn a_long_property_name_stays_on_one_line() {
     assert!(rect.height() <= crate::widgets::FIELD_H, "one line, not {} tall", rect.height());
     assert_eq!(names(&mut u, inst), [long], "the name itself stays whole");
 }
+
+/// Hovering a value on a variant property's values line has the canvas outline the variants with
+/// that value (#3544); leaving the line takes the outlines away.
+#[test]
+fn hovering_a_variant_value_outlines_the_variants_with_it() {
+    use crate::match_preview_tests::outlined;
+    let (mut u, set, _) = setup();
+    let texts = crate::export_name_tests::painted(&mut u);
+    let line = texts.iter().find(|(t, _)| t == "Small, Large").map(|(_, r)| *r).expect("Size's values line");
+    // Layer order: Small/Default, Large/Default, Small/Hover.
+    let [small, large, small_hover] = u.app.session.doc().unwrap().node(set).unwrap().children[..] else { panic!("three variants") };
+    let hover = |u: &mut Ui, x: f32| crate::live_tests::flat(&u.frame_output(vec![Event::PointerMoved(Pos2::new(x, line.center().y))]).shapes);
+    let shapes = hover(&mut u, line.min.x + 4.0);
+    assert_eq!(u.app.ui.variant_preview, [small, small_hover]);
+    assert!(outlined(&u, &shapes, small) && outlined(&u, &shapes, small_hover), "the Small variants are outlined");
+    assert!(!outlined(&u, &shapes, large), "a Large one isn't");
+    let shapes = hover(&mut u, line.max.x - 4.0);
+    assert!(outlined(&u, &shapes, large) && !outlined(&u, &shapes, small), "Large outlines only its variant");
+    let shapes = hover(&mut u, line.max.x + 40.0);
+    assert!(u.app.ui.variant_preview.is_empty(), "nothing outlined past the values");
+    assert!([small, large, small_hover].iter().all(|v| !outlined(&u, &shapes, *v)), "the outlines go with the pointer");
+}
+
+/// The value under the pointer is read from the text shown: a list cut short ends at the last
+/// character it shows, and the ellipsis or a value cut off entirely is never hit (#3544).
+#[test]
+fn a_cut_values_line_hits_only_the_values_it_shows() {
+    let vals = ["Small".to_string(), "Large".to_string()];
+    // One unit a character.
+    let hit =
+        |shown: &str, x: f32| crate::component_panel::hovered_value(&vals, shown, x, |s| s.chars().count() as f32).map(|(i, r)| (i, r.min, r.max));
+    assert_eq!(hit("Small, Large", 2.0), Some((0, 0.0, 5.0)));
+    assert_eq!(hit("Small, Large", 6.0), None, "the separator");
+    assert_eq!(hit("Small, Large", 9.0), Some((1, 7.0, 12.0)));
+    // Cut just after the separator: the ellipsis isn't the next value.
+    assert_eq!(hit("Small,…", 6.5), None);
+    assert_eq!(hit("Small,…", 2.0), Some((0, 0.0, 5.0)));
+    // Cut inside a value: its visible part only.
+    assert_eq!(hit("Small, La…", 8.0), Some((1, 7.0, 9.0)));
+    assert_eq!(hit("Small, La…", 9.5), None, "the ellipsis");
+    assert_eq!(hit("Sma…", 1.0), Some((0, 0.0, 3.0)));
+    assert_eq!(hit("…", 0.5), None, "nothing shows");
+}

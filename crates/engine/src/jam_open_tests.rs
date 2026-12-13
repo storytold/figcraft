@@ -53,3 +53,326 @@ fn a_jam_file_opens_and_imports_like_a_fig() {
     assert!(!crate::board::is_board(s.doc().unwrap()));
     std::fs::remove_file(path).unwrap();
 }
+
+/// What a board object is in a file: its board item, its size, its colour (a sticky's own, a
+/// shape's outline's), its text and text size, for a shape its outline's line colour and weight, and
+/// its corner radii.
+type BoardObject = (figcraft_doc::BoardItem, (f64, f64), Option<[u8; 4]>, String, Option<([u8; 4], f64)>, [f64; 4]);
+
+/// The board objects on the first page of `s`'s file, in order.
+fn board_objects(s: &Session) -> Vec<BoardObject> {
+    let doc = s.doc().unwrap();
+    let page = doc.node(doc.pages[0]).unwrap();
+    let colour = |n: &figcraft_doc::Node| n.fills.iter().find_map(figcraft_doc::color::Paint::solid_color).map(|c| c.to_rgba8());
+    page.children
+        .iter()
+        .filter_map(|c| doc.node(*c))
+        .filter_map(|n| {
+            let mut item = n.board.clone()?;
+            let kids: Vec<_> = n.children.iter().filter_map(|c| doc.node(*c)).collect();
+            let text = kids.iter().find_map(|k| k.kind.text()).map(|t| format!("{} at {}", t.characters, t.style.font_size)).unwrap_or_default();
+            let (fill, line) = match &mut item {
+                figcraft_doc::BoardItem::Shape { fit, .. } => {
+                    // How a shape last fitted its text is FigCraft's own record, not the file's.
+                    *fit = Default::default();
+                    let outline = kids.iter().find(|k| matches!(k.kind, figcraft_doc::NodeKind::Vector { .. })).unwrap();
+                    let stroke =
+                        outline.strokes.iter().find_map(figcraft_doc::color::Paint::solid_color).map(|c| (c.to_rgba8(), outline.stroke.weight));
+                    (colour(outline), stroke)
+                }
+                _ => (colour(n), None),
+            };
+            let size = ((n.width * 100.0).round() / 100.0, (n.height * 100.0).round() / 100.0);
+            Some((item, size, fill, text, line, n.corners.radii))
+        })
+        .collect()
+}
+
+/// #146: a board of stickies and shapes with text exports as a `.jam` that opens again as a board
+/// with the same native stickies and shapes: their colours, text, authors, kinds and sizes.
+#[test]
+fn a_board_of_stickies_and_shapes_exports_as_a_jam_that_opens_the_same() {
+    let mut s = crate::board_tests::board();
+    // Notes of only spaces or line breaks keep their characters too.
+    let stickies =
+        [("yellow", "First idea", "Ada"), ("#A6E1FF", "Olá\nSecond", "Grace"), ("pink", "", ""), ("green", "  ", "Ada"), ("violet", "\n\n", "")];
+    for (i, (color, text, author)) in stickies.iter().enumerate() {
+        let author = if author.is_empty() { json!(false) } else { json!(author) };
+        let size = [16, 40, 24, 16, 24][i];
+        s.execute("board.sticky", &json!({"x": i as f64 * 300.0, "y": 0, "color": color, "text": text, "author": author, "fontSize": size})).unwrap();
+    }
+    for (i, shape) in figcraft_doc::BoardShape::ALL.iter().enumerate() {
+        let (x, y) = ((i % 6) as f64 * 250.0, 400.0 + (i / 6) as f64 * 250.0);
+        let color = ["green", "#FFC2A6", "violet"][i % 3];
+        let (w, h) = (120.0 + i as f64 * 3.0, 100.0 + i as f64 * 2.0);
+        let text = if i % 5 == 4 { ["", "  ", "\n\n"][i / 5 % 3].to_string() } else { format!("{} {i}", shape.id()) };
+        s.execute("board.shape", &json!({"shape": shape.id(), "x": x, "y": y, "width": w, "height": h, "color": color, "text": text})).unwrap();
+    }
+    let before = board_objects(&s);
+    assert_eq!(before.len(), 5 + 30);
+    for blank in ["  ", "\n\n"] {
+        let sticky = |o: &&BoardObject| matches!(o.0, figcraft_doc::BoardItem::Sticky { .. });
+        let blanks: Vec<_> = before.iter().filter(|o| o.3.starts_with(&format!("{blank} at "))).collect();
+        assert!(blanks.iter().any(sticky) && !blanks.iter().all(sticky), "a blank note and label {blank:?}: {before:?}");
+    }
+    assert!(before.iter().any(|o| matches!(o.0, figcraft_doc::BoardItem::Sticky { .. }) && o.5[0] > 0.0), "stickies have round corners");
+
+    let path = std::env::temp_dir().join(format!("figcraft-jam-export-{}.jam", std::process::id()));
+    let out = s.execute("file.export", &json!({"format": "jam", "path": path})).unwrap();
+    assert_eq!(out["format"], "jam");
+    assert_eq!(out["warnings"], json!([]), "stickies and shapes leave nothing out");
+    let mut opened = Session::new();
+    opened.execute("file.open", &json!({"path": path})).unwrap();
+    assert!(crate::board::is_board(opened.doc().unwrap()), "the .jam opens as a board");
+    let after = board_objects(&opened);
+    assert_eq!(after.len(), before.len());
+    for (a, b) in before.iter().zip(&after) {
+        assert_eq!(a, b);
+    }
+    // Without a path the file comes back as data.
+    let data = s.execute("file.export", &json!({"format": "jam"})).unwrap();
+    assert_eq!(data["format"], "jam");
+    assert!(data["data"].as_str().is_some_and(|d| !d.is_empty()));
+    std::fs::remove_file(path).unwrap();
+}
+
+/// A design file isn't a whiteboard: it doesn't export as `.jam`.
+#[test]
+fn a_design_file_is_refused_as_a_jam() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let err = s.execute("file.export", &json!({"format": "jam"})).unwrap_err().to_string();
+    assert!(err.contains("only a board exports as .jam"), "{err}");
+}
+
+/// The warnings of a `.jam` export of `s`'s file.
+fn jam_warnings(s: &mut Session) -> Vec<String> {
+    let out = s.execute("file.export", &json!({"format": "jam"})).unwrap();
+    serde_json::from_value(out["warnings"].clone()).unwrap()
+}
+
+/// Board objects the `.jam` export doesn't map yet are written as their plain layers, each object
+/// with a warning of its own naming it.
+#[test]
+fn board_objects_not_mapped_yet_are_plain_layers_with_a_warning_each() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let a = id(&s.execute("board.shape", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
+    let b = id(&s.execute("board.shape", &json!({"x": 300, "y": 0, "width": 100, "height": 100})).unwrap(), "id");
+    // Connectors map (#147): they get no warning.
+    s.execute("board.connector", &json!({"from": a, "to": b, "label": "then"})).unwrap();
+    s.execute("board.connector", &json!({"from": b, "to": a, "style": "straight"})).unwrap();
+    let blocks = [
+        id(&s.execute("board.codeBlock", &json!({"x": 0, "y": 300, "text": "let x = 1;"})).unwrap(), "id"),
+        id(&s.execute("board.codeBlock", &json!({"x": 700, "y": 300, "text": "let y = 2;"})).unwrap(), "id"),
+    ];
+    let warnings = jam_warnings(&mut s);
+    for i in blocks {
+        let mine = format!("(layer {})", i.0);
+        assert!(warnings.iter().any(|w| w.starts_with("code block") && w.contains(&mine) && w.contains("written as a plain")), "{i:?}: {warnings:?}");
+    }
+    let objects = warnings.iter().filter(|w| w.contains("(layer ")).count();
+    assert_eq!(objects, 2, "one each, and the shapes and connectors map: {warnings:?}");
+}
+
+/// A whole number of hundredths: what a file keeps of a place (its floats are 32-bit).
+fn hundredths(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+/// What a connector is in `s`'s file, by name: the layers its ends join (by name) with their sides
+/// and places, its line style and path reshaped by hand, its caps, weight, dashes and colour, its
+/// label's text, size and colour, and the page points its line runs through.
+fn connector_report(s: &Session, name: &str) -> String {
+    use figcraft_doc::{BoardItem, ConnectorPath, End};
+    let doc = s.doc().unwrap();
+    let n = doc.nodes().find(|n| n.name == name).unwrap_or_else(|| panic!("no {name}"));
+    let Some(BoardItem::Connector(c)) = &n.board else { panic!("{name} isn't a board connector: {:?}", n.board) };
+    let end = |e: &End| match e {
+        End::Point { x, y } => format!("({}, {})", hundredths(*x), hundredths(*y)),
+        End::Node { node, side, at } => format!("{} by {side:?} at {at:?}", doc.node(*node).unwrap().name),
+    };
+    let path = c.path.as_ref().map(|p| match p {
+        ConnectorPath::Runs { across, at } => format!("runs {across} {:?}", at.iter().map(|x| hundredths(*x)).collect::<Vec<_>>()),
+        ConnectorPath::Bow { x, y } => format!("bow {} {}", hundredths(*x), hundredths(*y)),
+        ConnectorPath::Bends { at } => format!("bends {:?}", at.iter().map(|[x, y]| (hundredths(*x), hundredths(*y))).collect::<Vec<_>>()),
+    });
+    let colour = |n: &figcraft_doc::Node, strokes: bool| {
+        let paints = if strokes { &n.strokes } else { &n.fills };
+        paints.iter().find_map(figcraft_doc::color::Paint::solid_color).map(|c| c.to_rgba8())
+    };
+    let label = doc.nodes().find(|l| l.board == Some(BoardItem::Label { connector: n.id })).map(|l| {
+        let t = doc.node(l.children[0]).unwrap();
+        let data = t.kind.text().unwrap();
+        format!("{:?} at {} in {:?} on {:?}", data.characters, data.style.font_size, colour(t, false), colour(l, false))
+    });
+    let figcraft_doc::NodeKind::Vector { network } = &n.kind else { panic!("{name} isn't a line") };
+    let w = doc.world_transform(n.id);
+    let line: Vec<(f64, f64)> = network.vertices.iter().map(|v| w * v.point()).map(|p| (hundredths(p.x), hundredths(p.y))).collect();
+    format!(
+        "{} -> {} {:?} {path:?} caps {:?}/{:?} weight {} dashes {:?} in {:?} fills {} label {label:?} line {line:?}",
+        end(&c.from),
+        end(&c.to),
+        c.routing,
+        n.stroke.cap_start,
+        n.stroke.cap_end,
+        n.stroke.weight,
+        n.stroke.dashes,
+        colour(n, true),
+        n.fills.len(),
+    )
+}
+
+/// Where the middle of the label of connector `name` is on the page.
+fn label_middle(s: &Session, name: &str) -> figcraft_doc::geom::Point {
+    let doc = s.doc().unwrap();
+    let c = doc.nodes().find(|n| n.name == name).unwrap().id;
+    let l = doc.nodes().find(|l| l.board == Some(figcraft_doc::BoardItem::Label { connector: c })).unwrap();
+    doc.world_transform(l.id) * figcraft_doc::geom::Point::new(l.width / 2.0, l.height / 2.0)
+}
+
+/// #147: a board's connectors export as FigJam connector records and open again as native board
+/// connectors: attached to the same layers by the same sides (or free points), in the same line
+/// style with the path they were reshaped into, with their caps, weight, dashes, colour and label,
+/// and following what they join when it moves.
+#[test]
+fn connectors_export_as_a_jam_that_opens_attached_and_styled() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let made = |s: &mut Session, cmd: &str, p: serde_json::Value, name: &str| {
+        let k = id(&s.execute(cmd, &p).unwrap(), "id");
+        s.execute("node.set", &json!({"ids": [k], "props": {"name": name}})).unwrap();
+        k
+    };
+    let a = made(&mut s, "board.shape", json!({"x": 0, "y": 0, "width": 100, "height": 100, "text": "Start"}), "A");
+    let b = made(&mut s, "board.sticky", json!({"x": 400, "y": 300, "text": "Idea"}), "B");
+    let c = made(&mut s, "board.shape", json!({"shape": "ellipse", "x": 800, "y": 0, "width": 120, "height": 80, "text": "End"}), "C");
+    let elbow = made(&mut s, "board.connector", json!({"from": a, "to": b, "style": "elbow", "fromSide": "bottom", "label": "yes"}), "Elbow");
+    let curve = made(&mut s, "board.connector", json!({"from": a, "to": b, "style": "curved", "startCap": "circleFilled"}), "Curve");
+    let bent = made(&mut s, "board.connector", json!({"from": {"x": -100, "y": -100}, "to": a, "style": "straight", "toAt": [0.25, 0.0]}), "Bent");
+    made(&mut s, "board.connector", json!({"from": b, "to": c, "style": "straight", "label": "then"}), "Plain");
+    made(&mut s, "board.connector", json!({"from": c, "to": b, "style": "elbow", "toSide": "right", "label": "back"}), "Routed");
+    s.execute("board.reshape", &json!({"id": elbow, "portion": 1, "x": 250, "y": 200})).unwrap();
+    s.execute("board.reshape", &json!({"id": curve, "portion": 0, "x": 400, "y": 0})).unwrap();
+    s.execute("board.reshape", &json!({"id": bent, "portion": 0, "x": -100, "y": 50})).unwrap();
+    s.execute("node.set", &json!({"ids": [curve], "props": {"stroke": "#D0342C", "strokeWeight": 4, "dashes": [10, 6]}})).unwrap();
+    let names = ["Elbow", "Curve", "Bent", "Plain", "Routed"];
+    let before: Vec<String> = names.iter().map(|n| connector_report(&s, n)).collect();
+    assert!(before[0].contains("runs") && before[1].contains("bow") && before[2].contains("bends"), "reshaped by hand: {before:#?}");
+
+    let path = std::env::temp_dir().join(format!("figcraft-jam-connectors-{}.jam", std::process::id()));
+    let out = s.execute("file.export", &json!({"format": "jam", "path": path})).unwrap();
+    assert_eq!(out["warnings"], json!([]), "connectors and their labels leave nothing out");
+    let mut opened = Session::new();
+    let o = opened.execute("file.open", &json!({"path": path})).unwrap();
+    // Only Routed, which wasn't reshaped, is routed here.
+    let routed: Vec<&str> = o["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).filter(|w| w.contains("routed afresh")).collect();
+    assert!(matches!(routed[..], [w] if !w.contains('×')), "every reshaped path is kept: {}", o["warnings"]);
+    assert!(!o["warnings"].to_string().contains("source link"), "a label isn't an instance's layer: {}", o["warnings"]);
+    for (name, was) in names.iter().zip(&before) {
+        assert_eq!(&connector_report(&opened, name), was, "{name}");
+    }
+    for name in ["Elbow", "Plain", "Routed"] {
+        let (was, now) = (label_middle(&s, name), label_middle(&opened, name));
+        assert!((was - now).hypot() < 1.0, "{name}'s label stays on its line: {was:?} -> {now:?}");
+    }
+
+    // Moved, B takes its connectors along in the opened file as in the board it came from.
+    for t in [&mut s, &mut opened] {
+        let b = t.doc().unwrap().nodes().find(|n| n.name == "B").unwrap().id;
+        t.execute("node.set", &json!({"ids": [b], "props": {"x": 500, "y": 450}})).unwrap();
+    }
+    let _ = b;
+    for name in names {
+        let (was, now) = (connector_report(&s, name), connector_report(&opened, name));
+        assert_eq!(now, was, "{name} follows B");
+    }
+    assert_ne!(connector_report(&opened, "Elbow"), before[0], "the elbow was routed again");
+    std::fs::remove_file(path).unwrap();
+}
+
+/// An ink stroke has no FigJam record here yet: it is written as a plain vector with a warning
+/// naming it, so a strict export refuses the file.
+#[test]
+fn an_ink_stroke_is_a_plain_vector_with_a_warning() {
+    let mut s = crate::board_tests::board();
+    s.execute("tool.set", &json!({"tool": "marker"})).unwrap();
+    for (k, x) in [(crate::PointerKind::Down, 0.0), (crate::PointerKind::Move, 100.0), (crate::PointerKind::Up, 200.0)] {
+        s.pointer(&crate::PointerEvent::at(k, x, 50.0, 1.0)).unwrap();
+    }
+    let doc = s.doc().unwrap();
+    let ink = doc.nodes().find(|n| n.board == Some(figcraft_doc::BoardItem::Ink)).map(|n| n.id).expect("a stroke");
+    let warnings = jam_warnings(&mut s);
+    let mine = format!("(layer {})", ink.0);
+    assert!(warnings.iter().any(|w| w.starts_with("ink stroke") && w.contains(&mine) && w.contains("plain vector")), "{warnings:?}");
+}
+
+/// A sticky or shape holding a layer the FigJam record has no room for keeps that layer: it is
+/// written as a plain frame with its layers, with a warning naming it.
+#[test]
+fn a_sticky_or_shape_with_a_layer_of_its_own_stays_a_frame_with_a_warning() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let sticky = id(&s.execute("board.sticky", &json!({"x": 0, "y": 0, "text": "Idea"})).unwrap(), "id");
+    let shape = id(&s.execute("board.shape", &json!({"x": 400, "y": 0, "width": 100, "height": 100, "text": "Step"})).unwrap(), "id");
+    let plain = id(&s.execute("board.sticky", &json!({"x": 0, "y": 400, "text": "Plain"})).unwrap(), "id");
+    for (owner, name) in [(sticky, "Extra in sticky"), (shape, "Extra in shape")] {
+        let made = s.execute("node.create", &json!({"type": "rectangle", "parent": owner, "x": 4, "y": 4, "width": 8, "height": 8})).unwrap();
+        let rect = id(&made, "id");
+        s.execute("node.set", &json!({"id": rect, "props": {"name": name}})).unwrap();
+    }
+    let warnings = jam_warnings(&mut s);
+    for (owner, what) in [(sticky, "sticky"), (shape, "shape with text")] {
+        let mine = format!("(layer {})", owner.0);
+        assert!(warnings.iter().any(|w| w.starts_with(what) && w.contains(&mine) && w.contains("plain frame")), "{owner:?}: {warnings:?}");
+    }
+    assert!(!warnings.iter().any(|w| w.contains(&format!("(layer {})", plain.0))), "an ordinary sticky maps: {warnings:?}");
+
+    let path = std::env::temp_dir().join(format!("figcraft-jam-extra-{}.jam", std::process::id()));
+    s.execute("file.export", &json!({"format": "jam", "path": path})).unwrap();
+    let mut opened = Session::new();
+    opened.execute("file.open", &json!({"path": path})).unwrap();
+    let doc = opened.doc().unwrap();
+    for name in ["Extra in sticky", "Extra in shape"] {
+        assert!(doc.nodes().any(|n| n.name == name), "{name} kept");
+    }
+    assert!(doc.nodes().any(|n| matches!(n.board, Some(figcraft_doc::BoardItem::Sticky { .. }))), "the ordinary sticky is native");
+    std::fs::remove_file(path).unwrap();
+}
+
+/// A second text put into a sticky isn't its author: a sticky without an author holding one, or one
+/// whose second text isn't its author's line, stays a frame with its texts and a warning, and
+/// opens again without an author made up from that text.
+#[test]
+fn a_sticky_with_a_text_that_isnt_its_author_stays_a_frame() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let lone = id(&s.execute("board.sticky", &json!({"x": 0, "y": 0, "text": "Idea", "author": false})).unwrap(), "id");
+    let signed = id(&s.execute("board.sticky", &json!({"x": 300, "y": 0, "text": "Plan", "author": "Ada"})).unwrap(), "id");
+    let made = s.execute("node.create", &json!({"type": "text", "text": "Not an author", "parent": lone})).unwrap();
+    s.execute("node.set", &json!({"id": id(&made, "id"), "props": {"name": "Extra text"}})).unwrap();
+    let ada = s.doc().unwrap().node(signed).unwrap().children[1];
+    s.execute("node.set", &json!({"id": ada, "props": {"characters": "Someone else"}})).unwrap();
+    assert_eq!(s.doc().unwrap().node(ada).unwrap().kind.text().unwrap().characters, "Someone else");
+    let warnings = jam_warnings(&mut s);
+    for owner in [lone, signed] {
+        let mine = format!("sticky \"Sticky\" (layer {})", owner.0);
+        assert!(warnings.iter().any(|w| w.starts_with(&mine) && w.contains("plain frame")), "{owner:?}: {warnings:?}");
+    }
+
+    let path = std::env::temp_dir().join(format!("figcraft-jam-texts-{}.jam", std::process::id()));
+    s.execute("file.export", &json!({"format": "jam", "path": path})).unwrap();
+    let mut opened = Session::new();
+    opened.execute("file.open", &json!({"path": path})).unwrap();
+    let doc = opened.doc().unwrap();
+    let texts: Vec<_> = doc.nodes().filter_map(|n| n.kind.text()).map(|t| t.characters.clone()).collect();
+    for kept in ["Idea", "Not an author", "Plan", "Someone else"] {
+        assert!(texts.iter().any(|t| t == kept), "{kept} kept: {texts:?}");
+    }
+    assert!(
+        !doc.nodes()
+            .any(|n| matches!(&n.board, Some(figcraft_doc::BoardItem::Sticky { author }) if author == "Not an author" || author == "Someone else")),
+        "no author made up from a text"
+    );
+    std::fs::remove_file(path).unwrap();
+}

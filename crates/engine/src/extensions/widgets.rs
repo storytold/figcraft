@@ -11,15 +11,22 @@
 //! field's name and the plugin is called back), and a widget can have a small property menu
 //! (actions, toggles, a colour from a few) shown while it's selected (`widget.menu`). Since API 5 a
 //! callback can open the plugin's panel, whose callbacks get the widget and can redraw it
-//! ([`panel_callback`]). See `docs/plugins.md`.
+//! ([`panel_callback`]). Since API 13 a callback can ask to be called back once more after a delay
+//! (a timer: [`PendingTimer`], fired by [`Session::widget_timers_tick`] or `widget.fireTimers`).
+//! Since API 14 a field can have a placeholder (drawn dimmer while it's empty, never its value), a
+//! `maxLength` and `singleLine` ([`field_options`]), which typing on the canvas and
+//! `widget.setText` both keep. See `docs/plugins.md`.
+
+use std::time::Duration;
 
 use figcraft_color::{ImageScaleMode, Paint};
 use figcraft_doc::{Document, Node, NodeId, NodeKind, TextData};
 use figcraft_geom::{Affine, Point};
-use figcraft_plugin::widget::{MAX_IMAGE_BYTES, MAX_NODES, MAX_STATE_BYTES, check_menu, check_state, clean_field};
-use figcraft_plugin::{Instance, Manifest, RunOutput, UiChange, WidgetHover, WidgetKind, WidgetNode, WidgetRender};
-pub use figcraft_plugin::{MenuItem, MenuKind};
+use figcraft_plugin::widget::{MAX_IMAGE_BYTES, MAX_NODES, MAX_STATE_BYTES, MAX_TIMERS, check_menu, check_state, clean_field};
+pub use figcraft_plugin::{FieldOptions, MenuItem, MenuKind};
+use figcraft_plugin::{Instance, Manifest, RunOutput, UiChange, WidgetHover, WidgetKind, WidgetNode, WidgetRender, WidgetTimer};
 use serde_json::{Map, Value, json};
+use web_time::Instant;
 
 use crate::cmd::CommandSpec;
 use crate::params::{id, num, string};
@@ -39,6 +46,12 @@ const TARGET: &str = "figcraft.widget.target";
 const FIELD: &str = "figcraft.widget.field";
 /// On a widget or a layer inside one: how it looks while the pointer is over it (JSON).
 const HOVER: &str = "figcraft.widget.hover";
+/// On an editable field's text layer: its settings (API 14: placeholder, length, single line; JSON).
+const FIELD_OPTIONS: &str = "figcraft.widget.field.options";
+/// On an editable field's text layer while it shows its placeholder: the field is empty.
+const PLACEHOLDER: &str = "figcraft.widget.field.placeholder";
+/// A placeholder is drawn in the field's own colours at this share of their opacity.
+const PLACEHOLDER_DIM: f32 = 0.5;
 /// Images in a widget are at most this many pixels on a side.
 const MAX_IMAGE_SIDE: u32 = 4096;
 /// All images of one widget together are at most this many pixels once decoded (four of the largest).
@@ -82,6 +95,106 @@ pub fn field_at(doc: &Document, hit: NodeId, p: Point) -> Option<NodeId> {
 pub fn field_of(doc: &Document, id: NodeId) -> Option<(NodeId, String)> {
     let field = doc.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.plugin_data.get(FIELD)?.clone();
     Some((widget_of(doc, id)?, field))
+}
+
+/// The settings of editable field `id` (a text layer): none when it has none or they're unusable
+/// (they may come from a file).
+pub fn field_options(doc: &Document, id: NodeId) -> FieldOptions {
+    doc.node(id)
+        .and_then(|n| n.plugin_data.get(FIELD_OPTIONS))
+        .filter(|s| s.len() <= MAX_STATE_BYTES)
+        .and_then(|s| serde_json::from_str::<FieldOptions>(s).ok())
+        .filter(|o| o.check().is_ok())
+        .unwrap_or_default()
+}
+
+/// The text layers inside widget `w` that show its field `field`.
+fn field_layers(doc: &Document, w: NodeId, field: &str) -> Vec<NodeId> {
+    doc.subtree(w)
+        .into_iter()
+        .filter(|l| doc.node(*l).is_some_and(|n| n.plugin_data.get(FIELD).is_some_and(|f| f == field) && matches!(n.kind, NodeKind::Text(_))))
+        .collect()
+}
+
+/// Where editable field `id` (a text layer) is in its widget: the widget, the field's name and
+/// which of the layers showing that field it is. It names the field across a redraw, which makes
+/// new layers.
+pub fn field_place(doc: &Document, id: NodeId) -> Option<(NodeId, String, usize)> {
+    let (w, field) = field_of(doc, id)?;
+    let nth = field_layers(doc, w, &field).iter().position(|l| *l == id)?;
+    Some((w, field, nth))
+}
+
+/// The text layer at `place` (see [`field_place`]) as widget `w` is now.
+pub fn field_layer(doc: &Document, (w, field, nth): (NodeId, &str, usize)) -> Option<NodeId> {
+    field_layers(doc, w, field).get(nth).copied().filter(|l| field_of(doc, *l).is_some())
+}
+
+/// The settings layers `layers` of one field take a value under: a single line when any of them is
+/// one and the shortest `maxLength` of them, so no layer gets a value its own settings refuse (a
+/// plugin can't describe a field whose layers differ, but a file can carry anything). The
+/// placeholder is `own`'s, the layer being edited.
+fn strictest(doc: &Document, layers: &[NodeId], own: Option<NodeId>) -> FieldOptions {
+    let mut o = own.map(|l| field_options(doc, l)).unwrap_or_default();
+    for l in layers {
+        let each = field_options(doc, *l);
+        o.single_line |= each.single_line;
+        o.max_length = match (o.max_length, each.max_length) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    o
+}
+
+/// The settings typing into editable field `id` (a text layer) keeps: its own, made as strict as
+/// those of the other layers showing the same field.
+pub fn field_limits(doc: &Document, id: NodeId) -> FieldOptions {
+    match field_of(doc, id) {
+        Some((w, field)) => strictest(doc, &field_layers(doc, w, &field), Some(id)),
+        None => field_options(doc, id),
+    }
+}
+
+/// The value editable field `id` shows: its text, or nothing while it shows its placeholder.
+pub fn field_value(doc: &Document, id: NodeId) -> Option<String> {
+    let n = doc.node(id)?;
+    let t = n.kind.text()?;
+    Some(if n.plugin_data.contains_key(PLACEHOLDER) { String::new() } else { t.characters.clone() })
+}
+
+/// Show `value` in editable field `id`, or its placeholder (in its colours, dimmer) when `value` is
+/// empty and it has one. The placeholder is only drawn: the field's value stays empty.
+pub(crate) fn show_value(doc: &mut Document, id: NodeId, value: &str, cmd: &str) -> Result<()> {
+    let placeholder = field_options(doc, id).placeholder;
+    let shows = value.is_empty() && !placeholder.is_empty();
+    let text = Map::from_iter([("characters".to_string(), Value::String(if shows { placeholder } else { value.to_string() }))]);
+    crate::cmd::props::apply(cmd, doc, id, &text)?;
+    let n = doc.get_mut(id)?;
+    let dim: Option<Vec<Paint>> = shows.then(|| n.fills.iter().map(|p| Paint { opacity: p.opacity * PLACEHOLDER_DIM, ..p.clone() }).collect());
+    let was = if shows { n.plugin_data.insert(PLACEHOLDER.into(), "1".into()) } else { n.plugin_data.remove(PLACEHOLDER) };
+    if let NodeKind::Text(t) = &mut n.kind
+        && (shows || was.is_some())
+    {
+        let len = t.char_count();
+        t.restyle(0, len, |s| s.fills.clone_from(&dim));
+    }
+    Ok(())
+}
+
+/// Take the placeholder out of editable field `id` when it shows it, so typing starts in an empty
+/// field in the field's own colours. Whether it showed one.
+pub(crate) fn clear_placeholder(doc: &mut Document, id: NodeId) -> bool {
+    let Ok(n) = doc.get_mut(id) else { return false };
+    if n.plugin_data.remove(PLACEHOLDER).is_none() {
+        return false;
+    }
+    if let NodeKind::Text(t) = &mut n.kind {
+        let len = t.char_count();
+        t.replace_range(0, len, "");
+        t.restyle(0, 0, |s| s.fills = None);
+    }
+    true
 }
 
 /// The layers of a widget under page point `p` that change while the pointer is over them (the
@@ -196,10 +309,14 @@ fn callback(s: &mut Session, p: &InstalledPlugin, w: NodeId, event: Option<Value
     match out.widget.take() {
         Some(r) if m.api < 4 && r.uses_api_4() => return Err(bad("widget.render", format!("{}: fields and menus need plugin API 4", m.name))),
         Some(r) if m.api < 6 && r.uses_api_6() => return Err(bad("widget.render", format!("{}: lines and SVG need plugin API 6", m.name))),
+        Some(r) if m.api < 14 && r.uses_api_14() => {
+            return Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 14", m.name)));
+        }
         Some(r) => build(s, &m.id, w, &r)?,
         None if inserting => return Err(bad("widget.insert", format!("{} drew no widget", m.name))),
         None => {}
     }
+    schedule(s, m, w, std::mem::take(&mut out.timers))?;
     // API 5: a widget can open its plugin's panel (an older one's `ui_show` is ignored, as before);
     // the module stays loaded for the panel's callbacks, which can redraw this widget.
     match out.ui.take() {
@@ -231,8 +348,12 @@ pub(crate) fn panel_callback(
             e
         })?;
         if let Some(r) = out.widget.take() {
+            if m.api < 14 && r.uses_api_14() {
+                return Err(bad("widget.render", format!("{}: a field's placeholder, maxLength and singleLine need plugin API 14", m.name)));
+            }
             build(s, &m.id, w, &r)?;
         }
+        schedule(s, m, w, std::mem::take(&mut out.timers))?;
         Ok(out)
     })
     .map_err(|e| (e, usable))
@@ -317,6 +438,10 @@ fn add(doc: &mut Document, parent: NodeId, d: &WidgetNode, cmd: &str, pixels: &m
     }
     doc.insert(n, parent, None)?;
     crate::cmd::props::apply(cmd, doc, id, &props(d, false))?;
+    // Once it has its colours, an empty field shows its placeholder.
+    if d.kind == WidgetKind::Text && d.options.is_set() {
+        show_value(doc, id, &d.text, cmd)?;
+    }
     d.children.iter().try_for_each(|c| add(doc, id, c, cmd, pixels))
 }
 
@@ -348,6 +473,9 @@ fn mark(n: &mut Node, d: &WidgetNode) {
     }
     if !d.field.is_empty() {
         n.plugin_data.insert(FIELD.into(), d.field.clone());
+    }
+    if let Some(o) = d.options.is_set().then(|| serde_json::to_string(&d.options).ok()).flatten() {
+        n.plugin_data.insert(FIELD_OPTIONS.into(), o);
     }
     set_hover(n, d.hover.as_ref());
 }
@@ -416,6 +544,257 @@ fn props(d: &WidgetNode, root: bool) -> Map<String, Value> {
         }
     }
     p
+}
+
+/// A widget's timer waiting to fire (API 13): one call back, kept for the session only (a saved
+/// file, a copy or a live session doesn't carry it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingTimer {
+    /// The open file (its `uid`), the widget and the plugin that asked, and which install of it
+    /// (see [`generation`]).
+    doc: u64,
+    widget: NodeId,
+    plugin: String,
+    install: u64,
+    name: String,
+    due: Instant,
+    while_presenting: bool,
+}
+
+impl PendingTimer {
+    /// Whether it may fire now: it is due and, while a prototype is presented, it asked to.
+    fn ready(&self, now: Instant, presenting: bool) -> bool {
+        self.due <= now && (self.while_presenting || !presenting)
+    }
+
+    /// Whether the install of the plugin that asked for it is still the one in `s`: not removed,
+    /// nor replaced (even by the same id again).
+    fn current(&self, s: &Session) -> bool {
+        s.prefs.plugins.iter().any(|p| p.manifest.id == self.plugin) && generation(s, &self.plugin) == self.install
+    }
+
+    fn describe(&self, now: Instant) -> Value {
+        let ms = u64::try_from(self.due.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX);
+        json!({"id": self.widget, "timer": self.name, "dueInMs": ms, "whilePresenting": self.while_presenting})
+    }
+}
+
+/// Keep the timers callback of plugin `m` on widget `w` asked for, each replacing a pending one of
+/// the same name; part of the callback's undo step, which fails when the widget would have more
+/// than [`MAX_TIMERS`] pending.
+fn schedule(s: &mut Session, m: &Manifest, w: NodeId, timers: Vec<WidgetTimer>) -> Result<()> {
+    let cmd = "widget.timer";
+    if timers.is_empty() {
+        return Ok(());
+    }
+    if m.api < 13 {
+        return Err(bad(cmd, format!("{}: timers need plugin API 13", m.name)));
+    }
+    let (doc, install) = (s.ds()?.uid, generation(s, &m.id));
+    let pending = &mut s.plugins.timers;
+    let mine = |p: &PendingTimer| p.doc == doc && p.widget == w;
+    let added = timers.iter().filter(|t| !pending.iter().any(|p| mine(p) && p.name == t.name)).count();
+    if pending.iter().filter(|p| mine(p)).count() + added > MAX_TIMERS {
+        return Err(bad(cmd, format!("{}: a widget can have at most {MAX_TIMERS} timers pending", m.name)));
+    }
+    let now = Instant::now();
+    for t in timers {
+        pending.retain(|p| !(mine(p) && p.name == t.name));
+        let due = now + Duration::from_secs_f64(t.after_ms / 1000.0);
+        pending.push(PendingTimer { doc, widget: w, plugin: m.id.clone(), install, name: t.name, due, while_presenting: t.while_presenting });
+    }
+    Ok(())
+}
+
+/// Forget the timers whose file closed or whose widget was deleted (or is no longer that plugin's
+/// widget). A file showing an earlier version keeps its timers for when it comes back.
+pub(crate) fn prune_timers(s: &mut Session) {
+    if s.plugins.timers.is_empty() {
+        return;
+    }
+    let docs = &s.docs;
+    s.plugins.timers.retain(|t| {
+        docs.iter().find(|d| d.uid == t.doc).is_some_and(|d| {
+            d.preview.is_some() || d.doc.node(t.widget).is_some_and(|n| is_widget(n) && n.plugin_data.get(PLUGIN) == Some(&t.plugin))
+        })
+    });
+}
+
+/// Forget plugin `id`'s timers (it was removed or replaced).
+pub(crate) fn drop_timers(s: &mut Session, id: &str) {
+    s.plugins.timers.retain(|t| t.plugin != id);
+}
+
+/// Put back the timers `before` that were pending when a failed group began: the ones it fired or
+/// cancelled come back, the ones it asked for go. Those of a plugin no longer installed stay
+/// gone (removing a plugin isn't rolled back), and so do those whose widget or file is.
+pub(crate) fn restore_timers(s: &mut Session, before: Vec<PendingTimer>) {
+    let kept: Vec<PendingTimer> = before.into_iter().filter(|t| t.current(s)).collect();
+    s.plugins.timers = kept;
+    prune_timers(s);
+}
+
+/// Which install of plugin `id` is the current one (see `Runtime::generations`).
+fn generation(s: &Session, id: &str) -> u64 {
+    s.plugins.generations.get(id).copied().unwrap_or(0)
+}
+
+/// The widget timers of a prototype's own copy of a file (the player's, see [`click_on`]): they
+/// fire on that copy, never on the file. The copy lives only while it is presented, so only the
+/// timers that asked to fire while presenting are kept.
+#[derive(Clone, Debug, Default)]
+pub struct CopyTimers(Vec<PendingTimer>);
+
+impl CopyTimers {
+    /// How long until the next one is due (none: none is pending).
+    pub fn next(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.0.iter().map(|t| t.due.saturating_duration_since(now)).min()
+    }
+
+    /// Whether one is due now ([`fire_on`]).
+    pub fn due(&self) -> bool {
+        let now = Instant::now();
+        self.0.iter().any(|t| t.due <= now)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// A session of its own for a prototype's copy `doc`, with `s`'s plugins and the copy's `timers`,
+/// less those of a plugin removed or replaced since they were asked for.
+fn copy_session(s: &Session, doc: Document, timers: &CopyTimers) -> Session {
+    let mut scratch = Session::with_document(doc);
+    scratch.prefs.plugins.clone_from(&s.prefs.plugins);
+    scratch.plugins.modules.clone_from(&s.plugins.modules);
+    scratch.plugins.generations.clone_from(&s.plugins.generations);
+    if let Ok(uid) = scratch.ds().map(|d| d.uid) {
+        scratch.plugins.timers = timers.0.iter().filter(|t| t.current(s)).map(|t| PendingTimer { doc: uid, ..t.clone() }).collect();
+    }
+    scratch
+}
+
+/// The copy back from `scratch`, and in `timers` its timers that fire while presenting.
+fn copy_back(mut scratch: Session, timers: &mut CopyTimers) -> Result<Document> {
+    prune_timers(&mut scratch);
+    timers.0 = std::mem::take(&mut scratch.plugins.timers).into_iter().filter(|t| t.while_presenting).collect();
+    let ds = scratch.docs.pop().ok_or(crate::EngineError::NoDocument)?;
+    Ok(std::sync::Arc::unwrap_or_clone(ds.doc))
+}
+
+/// Fire the due timers of a prototype's copy `doc` (`timers`, as [`click_on`] left them), as
+/// `widget.fireTimers` does while presenting, on the copy only. Returns the copy and what fired
+/// (`[{id, timer, state…} | {id, timer, error}]`).
+pub fn fire_on(s: &Session, doc: Document, timers: &mut CopyTimers) -> Result<(Document, Vec<Value>)> {
+    let mut scratch = copy_session(s, doc, timers);
+    let r = fire_timers(&mut scratch, &json!({"presenting": true})).inspect_err(|_| {
+        // One call back each, even when it couldn't be made.
+        let now = Instant::now();
+        timers.0.retain(|t| t.due > now);
+    })?;
+    let fired = r["fired"].as_array().cloned().unwrap_or_default();
+    Ok((copy_back(scratch, timers)?, fired))
+}
+
+/// Why open file `uid` holds its timers now, if it does: it is read-only (a live session you only
+/// view, an earlier version shown, Dev Mode) or busy with a gesture or a text edit.
+fn held(s: &Session, uid: u64) -> Option<&'static str> {
+    let ds = s.docs.iter().find(|d| d.uid == uid)?;
+    s.live_read_only(uid)
+        .or_else(|| ds.preview.is_some().then_some(crate::PREVIEW_READ_ONLY))
+        .or_else(|| s.tool.dev_mode.then_some("Dev Mode only inspects the file"))
+        .or_else(|| (ds.interaction.is_some() || ds.text_edit.is_some()).then_some("an edit is in progress"))
+}
+
+/// The active file's pending timers (of widget `only`), soonest first.
+fn pending(s: &Session, uid: u64, only: Option<NodeId>, now: Instant) -> Vec<Value> {
+    let mut list: Vec<&PendingTimer> = s.plugins.timers.iter().filter(|t| t.doc == uid && only.is_none_or(|w| t.widget == w)).collect();
+    list.sort_by_key(|t| t.due);
+    list.into_iter().map(|t| t.describe(now)).collect()
+}
+
+fn fire_timers(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "widget.fireTimers";
+    let flag = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let (all, presenting) = (flag("all"), flag("presenting"));
+    let only = if p.get("id").is_some() { Some(widget_param(s, cmd, p)?) } else { None };
+    prune_timers(s);
+    let uid = s.ds()?.uid;
+    let why = held(s, uid);
+    let now = Instant::now();
+    let mut fired = Vec::new();
+    if why.is_none() {
+        let mut due: Vec<PendingTimer> = s
+            .plugins
+            .timers
+            .iter()
+            .filter(|t| t.doc == uid && only.is_none_or(|w| t.widget == w))
+            .filter(|t| t.ready(now, presenting) || (all && (t.while_presenting || !presenting)))
+            .cloned()
+            .collect();
+        due.sort_by_key(|t| t.due);
+        for t in due {
+            // One call back: it goes before the callback, which may ask for it again. An earlier
+            // callback may have replaced or dropped it.
+            let Some(i) = s.plugins.timers.iter().position(|x| *x == t) else { continue };
+            s.plugins.timers.remove(i);
+            let r = event(s, cmd, t.widget, json!({"timer": t.name}), p, |_| Ok(()));
+            fired.push(match r {
+                Ok(v) => json!({"id": t.widget, "timer": t.name, "state": v["state"], "output": v["output"], "logs": v["logs"]}),
+                Err(e) => json!({"id": t.widget, "timer": t.name, "error": e.to_string()}),
+            });
+            prune_timers(s);
+        }
+    }
+    Ok(json!({"fired": fired, "pending": pending(s, uid, only, Instant::now()), "held": why}))
+}
+
+impl Session {
+    /// Fire the widget timers that are due in every open file, each call back one undo step (when
+    /// it edits), as `widget.fireTimers` does. `presented`: the open files (uids) a prototype of
+    /// is playing, in any window; in those only the timers that asked to fire then do. A file that
+    /// holds its timers (read-only, or in the middle of an edit) fires them once it no longer
+    /// does. Returns the files whose timers fired (to draw again), and how long until the next is
+    /// due (none: nothing is waiting). A failed callback is the session's message.
+    pub fn widget_timers_tick(&mut self, presented: &[u64]) -> (Vec<u64>, Option<Duration>) {
+        prune_timers(self);
+        let now = Instant::now();
+        let mut docs: Vec<u64> = self.plugins.timers.iter().filter(|t| t.ready(now, presented.contains(&t.doc))).map(|t| t.doc).collect();
+        docs.sort_unstable();
+        docs.dedup();
+        let mut fired = Vec::new();
+        for uid in docs {
+            if held(self, uid).is_some() {
+                continue;
+            }
+            // Each file's timers fire in that file; the tab in front stays in front.
+            let Ok(front) = self.bring_forward(&json!(uid)) else { continue };
+            let r = self.execute("widget.fireTimers", &json!({"presenting": presented.contains(&uid)}));
+            self.put_back(front);
+            let list = r.as_ref().ok().and_then(|v| v["fired"].as_array());
+            if list.is_some_and(|l| !l.is_empty()) {
+                fired.push(uid);
+            }
+            if let Some(e) = list.into_iter().flatten().find_map(|f| f["error"].as_str()) {
+                self.message = Some(e.to_string());
+            }
+        }
+        (fired, self.widget_timers_wait(presented))
+    }
+
+    /// How long until the next widget timer that may fire is due (zero: one is due now; none:
+    /// none is waiting), `presented` as for [`Self::widget_timers_tick`].
+    pub fn widget_timers_wait(&self, presented: &[u64]) -> Option<Duration> {
+        let now = Instant::now();
+        let waiting = self.plugins.timers.iter().filter(|t| (t.while_presenting || !presented.contains(&t.doc)) && held(self, t.doc).is_none());
+        waiting.map(|t| t.due.saturating_duration_since(now)).min()
+    }
 }
 
 /// What `widget.insert` and the callbacks return.
@@ -498,7 +877,12 @@ fn set_text(s: &mut Session, p: &Value) -> Result<Value> {
     if !all.contains(&field) {
         return Err(bad(cmd, format!("the widget has no field `{field}` (it has: {})", all.join(", "))));
     }
+    // The field's layers (more than one may show it): the value must suit all of them, so the
+    // strictest of their settings apply (API 14).
+    let layers = field_layers(s.doc()?, w, &field);
+    let options = strictest(s.doc()?, &layers, None);
     let value = match p.get("value") {
+        Some(Value::String(v)) if options.is_set() => options.clean(v).map_err(|e| bad(cmd, e))?,
         Some(Value::String(v)) => clean_field(v).map_err(|e| bad(cmd, e))?,
         _ => return Err(bad(cmd, "`value` required (text)")),
     };
@@ -512,11 +896,8 @@ fn set_text(s: &mut Session, p: &Value) -> Result<Value> {
         state.insert(field.clone(), Value::String(value.clone()));
         check_state(&state).map_err(|e| bad(cmd, e))?;
         let doc = ds.doc_mut();
-        let text = Map::from_iter([("characters".to_string(), Value::String(value))]);
-        for l in doc.subtree(w) {
-            if doc.node(l).is_some_and(|n| n.plugin_data.get(FIELD) == Some(&field) && matches!(n.kind, NodeKind::Text(_))) {
-                crate::cmd::props::apply(cmd, doc, l, &text)?;
-            }
+        for l in &layers {
+            show_value(doc, *l, &value, cmd)?;
         }
         doc.get_mut(w)?.plugin_data.insert(STATE.into(), Value::Object(state).to_string());
         crate::normalize(doc, &before);
@@ -549,26 +930,38 @@ fn menu(s: &mut Session, p: &Value) -> Result<Value> {
 /// installed plugins and the same sandbox limits, but the widget's state and layers are the
 /// copy's, nothing reaches the session's documents and there is no undo step. Returns the
 /// document as the callback left it (on failure the caller keeps its copy as it was) and what
-/// `widget.click` returns.
-pub fn click_on(s: &Session, doc: Document, id: NodeId, target: &str) -> Result<(Document, Value)> {
-    let mut scratch = Session::with_document(doc);
-    scratch.prefs.plugins.clone_from(&s.prefs.plugins);
-    scratch.plugins.modules.clone_from(&s.plugins.modules);
+/// `widget.click` returns. `timers` are the copy's: the timers the callback asks for that fire
+/// while presenting join them, for [`fire_on`] (on failure they stay as they were).
+pub fn click_on(s: &Session, doc: Document, id: NodeId, target: &str, timers: &mut CopyTimers) -> Result<(Document, Value)> {
+    let mut scratch = copy_session(s, doc, timers);
     let out = click(&mut scratch, &json!({"id": id, "target": target}))?;
-    let ds = scratch.docs.pop().ok_or(crate::EngineError::NoDocument)?;
-    Ok((std::sync::Arc::unwrap_or_clone(ds.doc), out))
+    Ok((copy_back(scratch, timers)?, out))
+}
+
+/// Set editable field `id` (a text layer in a widget) to `value` on `doc`, a document that isn't
+/// one of the session's: the prototype player's copy, as [`click_on`] clicks one. The same as
+/// `widget.setText` (the value is checked against the field's settings and the plugin is called
+/// back), but nothing reaches the session's documents and there is no undo step. `timers` are the
+/// copy's, as for [`click_on`].
+pub fn set_text_on(s: &Session, doc: Document, id: NodeId, value: &str, timers: &mut CopyTimers) -> Result<(Document, Value)> {
+    let (w, field) = field_of(&doc, id).ok_or_else(|| bad("widget.setText", format!("{id} isn't a widget's field")))?;
+    let mut scratch = copy_session(s, doc, timers);
+    let out = set_text(&mut scratch, &json!({"id": w, "field": field, "value": value}))?;
+    Ok((copy_back(scratch, timers)?, out))
 }
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
-    let doc = s.doc()?;
+    prune_timers(s);
+    let (doc, uid, now) = (s.doc()?, s.ds()?.uid, Instant::now());
     let widgets: Vec<Value> = doc
         .ids()
         .filter_map(|i| {
             let n = doc.node(i).filter(|n| is_widget(n))?;
             let state = Value::Object(state_of(doc, i));
             let (targets, fields, menu) = (names(doc, i, TARGET), names(doc, i, FIELD), menu_of(doc, i));
+            let timers = pending(s, uid, Some(i), now);
             Some(
-                json!({"id": i, "plugin": n.plugin_data.get(PLUGIN), "name": n.name, "page": doc.page_of(i), "state": state, "targets": targets, "fields": fields, "menu": menu}),
+                json!({"id": i, "plugin": n.plugin_data.get(PLUGIN), "name": n.name, "page": doc.page_of(i), "state": state, "targets": targets, "fields": fields, "menu": menu, "timers": timers}),
             )
         })
         .collect();
@@ -594,7 +987,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "widget.setText",
             "Edit widget field",
-            "{id (a widget or a layer in one), field (see widget.list), value (text, up to 1000 characters), fuel?} sets an editable field as typing in it would: the value goes into the state under the field's name and the plugin is called back; one undo step → like widget.insert",
+            "{id (a widget or a layer in one), field (see widget.list), value (text, up to 1000 characters or the field's maxLength; line breaks become spaces in a single-line field), fuel?} sets an editable field as typing in it would: the value goes into the state under the field's name and the plugin is called back; one undo step → like widget.insert",
             false,
             set_text
         ),
@@ -616,7 +1009,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"hovering": s.widget_hover(&ids)?}))
             }
         ),
-        spec!("widget.list", "List widgets", "{} → {widgets: [{id, plugin, name, page, state, targets, fields, menu}]}", false, list),
+        spec!("widget.list", "List widgets", "{} → {widgets: [{id, plugin, name, page, state, targets, fields, menu, timers}]}", false, list),
+        spec!(
+            "widget.fireTimers",
+            "Fire widget timers",
+            "{id? (a widget or a layer in one; default: every widget of the file), all? (true: every pending timer now, not only the due ones), presenting? (true: a prototype is presented, so only timers that fire while presenting do), fuel?} calls the widgets back for their timers, as the app does when they are due; each callback one undo step → {fired: [{id, timer, state, output, logs} | {id, timer, error}], pending: [{id, timer, dueInMs, whilePresenting}], held (why the file holds its timers, or null)}",
+            false,
+            fire_timers
+        ),
     ]
 }
 

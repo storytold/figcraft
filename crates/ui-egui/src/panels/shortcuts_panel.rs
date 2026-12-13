@@ -1,11 +1,12 @@
-//! Help ▸ Keyboard shortcuts: a panel along the bottom of the window with a tab per group of the
+//! Help ▸ Keyboard shortcuts: a compact panel that opens along the bottom of the window and can be
+//! dragged anywhere inside it (by its grip or background), with a tab per group of the
 //! keymap (Essential, Tools, View…), each command's keys as keycaps for this platform, and a search
 //! across every group (and every command without a key, so one can be given). Clicking a row (or
 //! Enter on it) records its new key: the next key pressed with the row focused becomes the
 //! command's (`pref.shortcut`, kept in the preferences); Escape stops, and a key another command
 //! has asks first.
 
-use egui::{Align2, Context, CornerRadius, Event, Id, Key, Modifiers, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Context, CornerRadius, Event, Id, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::keymap::{self, GESTURES, Group, KEYS, Platform};
 use serde_json::json;
 
@@ -15,10 +16,47 @@ use crate::theme::{Tokens, regular};
 
 /// Most keys a row shows (a command's first bindings; the rest stay in the menus' alternates).
 const MAX_KEYS: usize = 2;
-const ROW_H: f32 = 26.0;
+const ROW_H: f32 = 22.0;
+/// Columns of shortcuts on a wide window; fewer when a column would be narrower than `MIN_COLUMN`.
 const COLUMNS: usize = 3;
+const MIN_COLUMN: f32 = 220.0;
+/// Between two columns.
+const COLUMN_GAP: f32 = 24.0;
 /// Rows a column shows before the panel scrolls.
-const MAX_ROWS: usize = 7;
+const MAX_ROWS: usize = 6;
+/// The panel's widest content, on a large window.
+const MAX_WIDTH: f32 = 980.0;
+/// The panel's inner margin.
+const MARGIN: f32 = 12.0;
+/// The space kept between the panel and each side of the window.
+const EDGE: f32 = 8.0;
+
+/// The panel's content width in a window `screen` points wide: never wider than `MAX_WIDTH`, and
+/// with its margins it fits inside the window, `EDGE` from either side.
+fn panel_width(screen: f32) -> f32 {
+    (screen - 2.0 * (MARGIN + EDGE)).clamp(1.0, MAX_WIDTH)
+}
+
+/// How many columns of shortcuts a panel `width` wide shows.
+fn columns(width: f32) -> usize {
+    (((width + COLUMN_GAP) / (MIN_COLUMN + COLUMN_GAP)) as usize).clamp(1, COLUMNS)
+}
+
+/// The panel's window, for egui's memory of where it was moved to.
+pub(crate) fn area_id() -> Id {
+    Id::unique("shortcuts_panel")
+}
+
+/// The grip at the start of the tab row: shows that a drag there (or on any empty part of the
+/// panel) moves the panel.
+fn grip(ui: &mut Ui, t: &Tokens) {
+    let (r, resp) = ui.allocate_exact_size(vec2(12.0, 24.0), Sense::hover());
+    crate::icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 12.0)), crate::icons::Icon::DragHandle, t.icon_secondary);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(if ui.input(|i| i.pointer.primary_down()) { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+    }
+    resp.on_hover_text(tr("Drag to move"));
+}
 
 /// A command whose keys are being changed in the panel.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -30,6 +68,8 @@ pub struct Rebind {
     pub note: Option<&'static str>,
     /// A key pressed that other commands have, and them: replace it there, or not.
     pub taken: Option<(String, Vec<&'static str>)>,
+    /// Its row takes the keyboard when it is next drawn (chosen from outside the panel).
+    pub focus: bool,
 }
 
 /// One row: the action and its keys as written on this platform.
@@ -42,10 +82,10 @@ struct Row {
     custom: bool,
 }
 
-/// Rows per column of the fullest tab, so switching tabs doesn't resize the panel.
-fn tallest_column() -> usize {
+/// Rows per column (of `columns`) of the fullest tab, so switching tabs doesn't resize the panel.
+fn tallest_column(columns: usize) -> usize {
     let count = |g: Group| KEYS.iter().filter(|b| b.group == g).count() + GESTURES.iter().filter(|x| x.0 == g).count();
-    Group::ALL.iter().map(|g| count(*g).div_ceil(COLUMNS)).max().unwrap_or(1)
+    Group::ALL.iter().map(|g| count(*g).div_ceil(columns.max(1))).max().unwrap_or(1)
 }
 
 /// `keys` as this platform writes them; alternatives that read the same (⌘+ and ⇧⌘+) show once.
@@ -107,7 +147,7 @@ fn rows(group: Option<Group>, query: &str, platform: Platform) -> Vec<Row> {
 fn keycap(ui: &Ui, t: &Tokens, text: &str, right: f32, cy: f32, edge: egui::Color32) -> f32 {
     let galley = ui.painter().layout_no_wrap(text.to_string(), regular(11.0), t.text);
     let w = galley.size().x + 10.0;
-    let r = egui::Rect::from_min_size(pos2(right - w, cy - 10.0), vec2(w, 20.0));
+    let r = Rect::from_min_size(pos2(right - w, cy - 9.0), vec2(w, 18.0));
     ui.painter().rect_filled(r, CornerRadius::same(4), t.field);
     ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, edge), StrokeKind::Inside);
     ui.painter().galley(pos2(r.min.x + 5.0, cy - galley.size().y / 2.0), galley, t.text);
@@ -174,14 +214,19 @@ fn row(ui: &mut Ui, t: &Tokens, row: &Row, width: f32, rebind: Option<&Rebind>) 
     crate::a11y::named_button(&resp, &format!("{}, {keys}{changed}", row.label));
     crate::a11y::describe(&resp, tr("Press Enter, then the new shortcut"));
     let resp = resp.on_hover_text(if label == row.label { tr("Click, then press the new shortcut") } else { &*row.label });
-    if resp.clicked() {
+    if resp.clicked() || (selected && rebind.is_some_and(|x| x.focus)) {
         resp.request_focus();
+        resp.scroll_to_me(None);
     }
     if recording {
         // The arrows and Escape are keys to record (or to stop with), not moves between controls;
         // Tab still moves on.
         let keys = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, tab: false };
         ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, keys));
+    }
+    // From the pass that starts recording too: the runtime reads the next frame's keys by this pass's declarations.
+    if recording || resp.clicked() {
+        crate::framework::host_recorder(ui.ctx(), resp.id);
     }
     resp.clicked()
 }
@@ -240,6 +285,10 @@ pub fn keys(app: &mut FigApp, ctx: &Context) {
         return;
     }
     let id = rebind.id;
+    // Not drawn yet: its row takes the keyboard this frame.
+    if rebind.focus && app.ui.shortcuts_panel {
+        return;
+    }
     if !app.ui.shortcuts_panel || !ctx.memory(|m| m.has_focus(row_id(id))) {
         rebind.recording = false;
         return;
@@ -275,6 +324,23 @@ fn label_of(id: &'static str) -> std::borrow::Cow<'static, str> {
         .or_else(|| figcraft_engine::catalog::items().find(|m| m.id == id).map(|m| m.label))
         .or_else(|| figcraft_engine::find_command(id).map(|c| c.label));
     i18n::command(id, english.unwrap_or(id))
+}
+
+/// Open the panel on command `id`, searched for by its label, with its row recording the next key
+/// pressed, as a click on the row does (the Actions palette's "Assign shortcut…"). False, and
+/// nothing opens, for an id no command has.
+pub fn record_new_key(app: &mut FigApp, id: &str) -> bool {
+    let known = keymap::active()
+        .map(|b| b.id)
+        .find(|x| *x == id)
+        .or_else(|| figcraft_engine::catalog::items().map(|m| m.id).find(|x| *x == id))
+        .or_else(|| figcraft_engine::find_command(id).map(|c| c.id));
+    let Some(id) = known else { return false };
+    app.ui.shortcuts_panel = true;
+    app.ui.shortcuts_query = label_of(id).into_owned();
+    // The recorder takes keys only while the row has the keyboard: it takes it when drawn.
+    app.ui.shortcut_rebind = Some(Rebind { id, recording: true, focus: true, ..Rebind::default() });
+    true
 }
 
 /// The line above the list: how to change a shortcut; while a command is chosen, what to press or
@@ -319,6 +385,78 @@ fn rebind_bar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, platform: Platform) {
     ui.add_space(6.0);
 }
 
+/// The name a shortcuts file is offered under. Its `.shortcuts.json` suffix tells a page hosting
+/// the browser build that the download is not a document (`figcraft-web`'s `hostmode`).
+const FILE_NAME: &str = "figcraft.shortcuts.json";
+
+/// Save the user's own keys to a file they pick (`pref.shortcutsExport`), or as a download where
+/// the platform saves that way.
+pub(crate) fn save(app: &mut FigApp) {
+    if app.services.downloads() {
+        let Some(r) = app.run("pref.shortcutsExport", json!({})) else { return };
+        if app.services.download(FILE_NAME, r["text"].as_str().unwrap_or_default().as_bytes()) {
+            app.toast(trf("Exported {file}", &[("file", &FILE_NAME)]));
+        } else {
+            app.toast(trf("Couldn't download {name}", &[("name", &FILE_NAME)]));
+        }
+        return;
+    }
+    app.pick_save(tr("Save shortcuts"), FILE_NAME, &["json"], |app, p| {
+        if app.run("pref.shortcutsExport", json!({"path": p.to_string_lossy()})).is_some() {
+            let file = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            app.toast(trf("Exported {file}", &[("file", &file)]));
+        }
+    });
+}
+
+/// What `pref.shortcutsImport` takes for a picked file: its path, or its contents where the
+/// platform hands over contents. `Err`: why the file isn't read (too large for a shortcuts file,
+/// checked before its contents are decoded, or not text).
+pub(crate) fn import_params(file: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use base64::Engine as _;
+    if let Some(path) = file["path"].as_str() {
+        return Ok(json!({"path": path}));
+    }
+    let name = file["name"].as_str().unwrap_or(FILE_NAME);
+    let data = file["data"].as_str().unwrap_or_default();
+    // Base64 takes 4 characters for every 3 bytes.
+    if data.len() as u64 / 4 * 3 > keymap::MAX_SHORTCUTS_FILE {
+        return Err(trf("{name} is too large to be a shortcuts file.", &[("name", &name)]));
+    }
+    let text = base64::engine::general_purpose::STANDARD.decode(data).ok().and_then(|b| String::from_utf8(b).ok());
+    text.map(|t| json!({"shortcuts": t})).ok_or_else(|| crate::services::unreadable(name))
+}
+
+/// Load the keys of a shortcuts file the user picks in place of their own (`pref.shortcutsImport`).
+pub(crate) fn load(app: &mut FigApp) {
+    app.pick_file(tr("Load shortcuts"), &["json"], false, |app, file| match import_params(&file) {
+        Ok(params) => loaded(app, params),
+        Err(why) => app.show_error(why),
+    });
+}
+
+/// Load the shortcuts file `params` names, and say how it went.
+fn loaded(app: &mut FigApp, params: serde_json::Value) {
+    let Some(r) = app.run("pref.shortcutsImport", params) else { return };
+    app.ui.shortcut_rebind = None;
+    report_load(app, &r);
+}
+
+/// Say a load is done (`r`: `pref.shortcutsImport`'s answer). Each entry left out goes to the
+/// notifications, saying which and why, and the message at the bottom counts them.
+pub(crate) fn report_load(app: &mut FigApp, r: &serde_json::Value) {
+    let warnings: Vec<&str> = r["warnings"].as_array().map(|w| w.iter().filter_map(|w| w.as_str()).collect()).unwrap_or_default();
+    let now = figcraft_engine::cmd::comment::now_secs();
+    for w in &warnings {
+        app.ui.notices.push(&trf("Left out of the shortcuts loaded: {warning}", &[("warning", w)]), now);
+    }
+    app.toast(if warnings.is_empty() {
+        tr("Shortcuts loaded").to_string()
+    } else {
+        i18n::trn("Shortcuts loaded; {n} entries were left out (listed in the notifications)", warnings.len(), &[])
+    });
+}
+
 pub fn show(app: &mut FigApp, ctx: &Context) {
     if !app.ui.shortcuts_panel {
         app.ui.shortcut_rebind = None;
@@ -326,19 +464,31 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     }
     let t = Tokens::get(ctx);
     let platform = crate::shortcuts::platform();
-    let width = (ctx.content_rect().width() - 48.0).clamp(480.0, 1040.0);
+    let screen = ctx.content_rect();
+    let width = panel_width(screen.width());
+    let columns = columns(width);
     let mut open = true;
     // No title bar: the tabs are the top row, with Close at its end, so the panel spends its height
-    // on the shortcuts.
-    crate::dialogs::window(tr("Keyboard shortcuts"), ctx).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -16.0)).title_bar(false).show(ctx, |ui| {
+    // on the shortcuts. It opens at the bottom centre; a drag on its grip or background moves it,
+    // and it stays inside the window.
+    let window = crate::dialogs::floating(tr("Keyboard shortcuts"), ctx)
+        .id(area_id())
+        .frame(egui::Frame::window(&ctx.global_style()).fill(t.panel).inner_margin(egui::Margin::same(MARGIN as i8)))
+        .pivot(Align2::CENTER_BOTTOM)
+        .default_pos(pos2(screen.center().x, screen.max.y - 16.0))
+        .constrain(true)
+        .title_bar(false);
+    window.show(ctx, |ui| {
         ui.set_width(width);
+        // The controls take their room at the right first; the grip and the tabs share what is left,
+        // the tabs scrolling sideways when they don't fit (a narrow window, a long translation).
         ui.horizontal(|ui| {
-            crate::dialogs::tab_strip(ui, &t, &Group::ALL, |g| tr(g.label()), &mut app.ui.shortcuts_tab);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if crate::widgets::icon_button(ui, crate::icons::Icon::Close, tr("Close")) {
                     open = false;
                 }
-                let r = ui.add(egui::TextEdit::singleline(&mut app.ui.shortcuts_query).hint_text(tr("Search shortcuts")).desired_width(180.0));
+                let search_w = (width * 0.25).clamp(80.0, 150.0);
+                let r = ui.add(egui::TextEdit::singleline(&mut app.ui.shortcuts_query).hint_text(tr("Search shortcuts")).desired_width(search_w));
                 crate::widgets::select_all_on_focus(ui, &r, &app.ui.shortcuts_query);
                 if crate::widgets::button(ui, tr("Reset all"), false, !app.session.prefs.shortcuts.is_empty()).clicked()
                     && app.run("pref.shortcutsReset", json!({})).is_some()
@@ -346,23 +496,38 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                     app.ui.shortcut_rebind = None;
                     app.toast(tr("Shortcuts reset to their defaults"));
                 }
+                if crate::widgets::button(ui, tr("Load…"), false, true).on_hover_text(tr("Load shortcuts from a file")).clicked() {
+                    load(app);
+                }
+                if crate::widgets::button(ui, tr("Save…"), false, true).on_hover_text(tr("Save your shortcuts to a file")).clicked() {
+                    save(app);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    grip(ui, &t);
+                    egui::ScrollArea::horizontal().id_salt("shortcut_tabs").show(ui, |ui| {
+                        crate::dialogs::tab_strip(ui, &t, &Group::ALL, |g| tr(g.label()), &mut app.ui.shortcuts_tab);
+                    });
+                });
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         rebind_bar(app, ui, &t, platform);
         let searching = !app.ui.shortcuts_query.trim().is_empty();
         let list = rows((!searching).then_some(app.ui.shortcuts_tab), &app.ui.shortcuts_query, platform);
-        let body_h = (ROW_H + 2.0) * tallest_column().min(MAX_ROWS) as f32;
+        let body_h = (ROW_H + 2.0) * tallest_column(columns).min(MAX_ROWS) as f32;
         if list.is_empty() {
+            if let Some(r) = app.ui.shortcut_rebind.as_mut() {
+                r.focus = false;
+            }
             ui.allocate_ui(vec2(width, body_h), |ui| {
                 ui.set_min_height(body_h);
                 ui.label(egui::RichText::new(tr("No shortcuts match")).color(t.text_secondary).font(regular(12.0)));
             });
             return;
         }
-        let gap = 24.0;
-        let col_w = (width - gap * (COLUMNS as f32 - 1.0)) / COLUMNS as f32;
-        let per = list.len().div_ceil(COLUMNS);
+        let gap = COLUMN_GAP;
+        let col_w = (width - gap * (columns as f32 - 1.0)) / columns as f32;
+        let per = list.len().div_ceil(columns);
         let rebind = app.ui.shortcut_rebind.clone();
         let mut clicked = None;
         egui::ScrollArea::vertical().min_scrolled_height(body_h).max_height(body_h).show(ui, |ui| {
@@ -384,6 +549,8 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         });
         if let Some(id) = clicked {
             app.ui.shortcut_rebind = Some(Rebind { id, recording: true, ..Rebind::default() });
+        } else if let Some(r) = app.ui.shortcut_rebind.as_mut() {
+            r.focus = false;
         }
     });
     if !open {

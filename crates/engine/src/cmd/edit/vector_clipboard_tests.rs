@@ -291,6 +291,33 @@ fn a_selected_face_copies_its_own_outline_with_the_fill() {
     assert!(matches!(s.doc().unwrap().node(new).unwrap().kind, NodeKind::Vector { .. }));
 }
 
+#[test]
+fn a_cut_hole_pastes_outside_as_a_filled_shape() {
+    let mut s = Session::new();
+    let r = ex(&mut s, "vector.create", json!({"points": [[0, 0], [100, 0], [100, 100], [0, 100]], "closed": true}));
+    let id = id_of(&r);
+    // A flattened shape with a hole: one region of two loops, the outer square and the inner one.
+    let mut holed = figcraft_geom::kurbo::BezPath::new();
+    for (a, b) in [(0.0, 100.0), (30.0, 70.0)] {
+        holed.move_to((a, a));
+        holed.line_to((b, a));
+        holed.line_to((b, b));
+        holed.line_to((a, b));
+        holed.close_path();
+    }
+    crate::vectoredit::edit(s.doc_mut().unwrap(), id, |n| *n = VectorNetwork::from_path(&holed)).unwrap();
+    assert_eq!((net(&s, id).regions.len(), net(&s, id).regions[0].loops.len()), (1, 2));
+    ex(&mut s, "vector.edit.begin", json!({"id": id}));
+    select(&mut s, &[4, 5, 6, 7], &[]);
+    ex(&mut s, "edit.cut", json!({}));
+    leave(&mut s);
+    ex(&mut s, "edit.paste", json!({}));
+    let new = *layers(&s).last().unwrap();
+    let n = net(&s, new);
+    assert_eq!((n.segments.len(), n.regions.len()), (4, 1), "the hole's own loop is a filled region");
+    assert_eq!(n.regions[0].loops.len(), 1);
+}
+
 /// Everything junk must not change when a command is refused: the vector, the layers, the edit
 /// selection and what the clipboard holds.
 fn state(s: &Session, id: NodeId) -> String {

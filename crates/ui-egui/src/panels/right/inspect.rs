@@ -1,8 +1,19 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use super::menu::{menu_item, menu_popup, row};
 use super::{
     Align2, Color32, CornerRadius, Document, ExportFormat, ExportSetting, FigApp, Icon, Id, NodeId, PAD, Paint, Rect, Sense, Stroke, Tip, Tokens, Ui,
     a11y, icons, pos2, regular, semibold, tr, trf, vec2, widgets,
 };
+
+/// Limit layout work while keeping the original text available to copy.
+fn snippet_preview(text: &str, max_bytes: usize) -> Cow<'_, str> {
+    if text.len() <= max_bytes {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(format!("{}…", &text[..text.floor_char_boundary(max_bytes)]))
+}
 
 /// One group of inspected properties: label, value (with a swatch for colours) and the style or
 /// variable it comes from. Clicking a row copies its value.
@@ -60,7 +71,11 @@ pub(crate) fn prop_row(app: &mut FigApp, ui: &mut Ui, p: &figcraft_engine::devin
         x += 18.0;
     }
     let value_r = Rect::from_min_max(pos2(x, r.min.y), pos2(right.max(x + 10.0), r.max.y));
-    painter.with_clip_rect(value_r).text(pos2(x, r.center().y), Align2::LEFT_CENTER, &p.value, regular(11.0), t.text);
+    // Numbers read with the UI language's decimal separator; names and text are shown as written,
+    // and a click copies the value as the engine gives it.
+    let shown =
+        if matches!(p.label.as_str(), "Font" | "Style" | "Font style" | "Content") { p.value.clone() } else { crate::i18n::local_numbers(&p.value) };
+    painter.with_clip_rect(value_r).text(pos2(x, r.center().y), Align2::LEFT_CENTER, shown, regular(11.0), t.text);
     if resp.clicked() {
         app.clipboard_set_text(&p.value);
         app.toast(trf("Copied {value}", &[("value", &label.to_lowercase())]));
@@ -182,6 +197,35 @@ fn inspect_assets(app: &mut FigApp, ui: &mut Ui, doc: &Document, assets: &[figcr
 
 /// The Inspect tab (Dev Mode): the handoff status, annotations, properties, assets and code of
 /// the selected layer, or the list of what's ready for dev.
+/// Write layer `id`'s Uno code and the PNG assets it refers to into a folder the user picks
+/// (`inspect.exportUno`); in the browser, which has no folders, as one zip download.
+pub(crate) fn export_uno(app: &mut FigApp, id: NodeId) {
+    let done = |app: &mut FigApp, r: &serde_json::Value| {
+        let files = r["files"].as_array().map_or(0, Vec::len);
+        let skipped = r["skipped"].as_array().map_or(0, Vec::len);
+        app.toast(if skipped > 0 {
+            crate::i18n::trn("{n} assets couldn't be exported", skipped, &[])
+        } else {
+            crate::i18n::trn("Exported {n} files", files, &[])
+        });
+    };
+    if app.services.downloads() {
+        let name = format!("{}.zip", app.session.doc().ok().and_then(|d| d.node(id)).map_or("Uno", |n| n.name.as_str()));
+        let name = figcraft_engine::cmd::file::safe_file_name(&name);
+        if let Some(r) = app.run("inspect.exportUno", serde_json::json!({"id": id, "zip": true}))
+            && app.download(&name, &r)
+        {
+            done(app, &r);
+        }
+        return;
+    }
+    app.pick_folder(tr("Export to folder…"), move |app, dir| {
+        if let Some(r) = app.run("inspect.exportUno", serde_json::json!({"id": id, "dir": dir.to_string_lossy()})) {
+            done(app, &r);
+        }
+    });
+}
+
 pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let Ok(ds) = app.session.ds() else { return };
@@ -198,15 +242,27 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
         return;
     };
     // The layer's name on one line: a long one ends with an ellipsis and shows in full on hover (#1650).
+    // Its button copies the layer's link (`figcraft://node/<id>`), which an agent takes as its id.
     let name = doc.node(first).map(|n| n.name.replace(['\r', '\n'], " ")).unwrap_or_default();
-    let shown = widgets::elide_font(ui, &name, ui.available_width() - PAD - widgets::PAD_RIGHT, semibold(11.0));
-    let (_, header) = widgets::section_header_resp(ui, &shown, &[], false);
+    let copy_link = crate::i18n::command("edit.copyLink", "Copy link to selection");
+    let shown = widgets::elide_font(ui, &name, ui.available_width() - PAD - widgets::PAD_RIGHT - 28.0, semibold(11.0));
+    let (clicked, header) = widgets::section_header_resp(ui, &shown, &[(Icon::Link, &copy_link)], false);
     if shown != name {
         header.on_hover_text(name);
+    }
+    if clicked.is_some() {
+        crate::menus::copy_link(app, first);
     }
     crate::dev_mode::status(app, ui, &doc, &sel);
     crate::dev_mode::annotations_section(app, ui, &doc, first);
     crate::dev_mode::responsive_section(app, ui, &doc, first);
+    // A component's (or an instance's main component's) description and documentation link.
+    let (description, url) = figcraft_engine::components::component_docs(&doc, first);
+    if !(description.is_empty() && url.is_empty()) {
+        widgets::separator(ui);
+        widgets::section_header(ui, tr("Component documentation"), &[], false);
+        crate::component_panel::docs_ui(app, ui, &description, &url);
+    }
     crate::dev_mode::dev_resources_section(app, ui, &doc, first);
     crate::dev_mode::measurements_section(app, ui, &doc, &sel);
     use figcraft_engine::devinspect::ColorFormat;
@@ -231,20 +287,35 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     use figcraft_engine::codegen::CodeLang;
     let lang_id = Id::unique("inspect_lang");
     let lang = ui.data(|d| d.get_temp::<usize>(lang_id)).and_then(|i| CodeLang::ALL.get(i).copied()).unwrap_or_default();
-    // A component tried with other property values: its code replaces the layer's below.
-    let played = crate::dev_mode::playground_section(app, ui, &doc, first, lang);
+    let plugin = app.ui.dev.code_plugin.as_ref().and_then(|selected| {
+        figcraft_engine::codegen::plugin_languages(&app.session)
+            .find(|(id, _)| *id == selected.as_str())
+            .map(|(id, g)| (id.to_owned(), g.language.clone()))
+    });
+    let label = plugin.as_ref().map_or(lang.label(), |(_, label)| label.as_str());
+    let played = if plugin.is_none() { crate::dev_mode::playground_section(app, ui, &doc, first, lang) } else { None };
+    let generated = plugin.as_ref().and_then(|(id, _)| crate::dev_mode::plugin_code(app, ui.ctx(), first, id));
     widgets::separator(ui);
-    let copy = widgets::section_header(ui, tr("Code"), &[(Icon::Export, tr("Copy"))], false).is_some();
+    let actions = [(Icon::Export, tr("Copy"))];
+    let copy =
+        widgets::section_header(ui, tr("Code"), if plugin.is_none() || matches!(generated, Some(Ok(_))) { &actions } else { &[] }, false).is_some();
     // Pixels or rem (of a 16 px root) for the web languages.
     let rem_id = Id::unique("inspect_rem");
-    let web = lang.is_web();
+    let web = plugin.is_none() && lang.is_web();
     let rem = web && ui.data(|d| d.get_temp::<bool>(rem_id)).unwrap_or(false);
     row(ui, 32.0, |ui| {
-        let resp = widgets::dropdown(ui, lang.label(), 120.0, Some(Icon::Code));
+        let resp = widgets::dropdown(ui, label, 120.0, Some(Icon::Code));
         menu_popup(&resp).show(|ui| {
             for (i, l) in CodeLang::ALL.iter().enumerate() {
                 if menu_item(ui, l.label(), "") {
+                    app.ui.dev.code_plugin = None;
                     ui.data_mut(|d| d.insert_temp(lang_id, i));
+                    ui.close();
+                }
+            }
+            for (id, g) in figcraft_engine::codegen::plugin_languages(&app.session) {
+                if menu_item(ui, &g.language, id) {
+                    app.ui.dev.code_plugin = Some(id.to_owned());
                     ui.close();
                 }
             }
@@ -261,25 +332,64 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
             });
         }
     });
-    let code = played.unwrap_or_else(|| crate::dev_mode::code(app, ui, first, lang));
-    let code = if rem { figcraft_engine::codegen::px_to_rem(&code, 16.0) } else { code };
+    // A component tried with other values isn't what the folder export writes.
+    let exportable = plugin.is_none() && lang == CodeLang::Uno && played.is_none();
+    let code = match generated {
+        Some(Ok(code)) => code,
+        None if plugin.is_none() => {
+            let code = played.unwrap_or_else(|| crate::dev_mode::code(app, ui, first, lang));
+            Arc::new(if rem { figcraft_engine::codegen::px_to_rem(&code, 16.0) } else { code })
+        }
+        pending_or_failed => {
+            let error = pending_or_failed.and_then(Result::err);
+            let message = error.as_ref().map_or(tr("Generating code…"), |message| message.as_str());
+            let message = snippet_preview(message, 1024);
+            // Keep one live region across pending and failure, including repaints of the cached error.
+            let region = egui::UiBuilder::new().scope_id(ui.make_persistent_id("inspect_codegen_status"));
+            let status = ui
+                .scope_builder(region, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(PAD as i8, 6))
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(message.as_ref()).font(regular(11.0)).color(t.text)).wrap().selectable(false))
+                        })
+                        .inner
+                })
+                .inner;
+            a11y::status(&status, &message, "");
+            ui.ctx().accesskit_node_builder(status.id, |n| n.set_live(egui::accesskit::Live::Polite));
+            crate::dev_mode::plugins_section(app, ui);
+            return;
+        }
+    };
+    let preview = if plugin.is_some() { snippet_preview(&code, 8192) } else { Cow::Borrowed(code.as_str()) };
     egui::Frame::NONE
         .fill(t.field)
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::same(10))
         .outer_margin(egui::Margin::symmetric(16, 0))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(&code).monospace().color(t.text));
+            ui.label(egui::RichText::new(preview.as_ref()).monospace().color(t.text));
         });
     ui.add_space(8.0);
     let mut copy_clicked = copy;
+    let mut export_clicked = false;
     row(ui, 32.0, |ui| {
-        copy_clicked |= ui.button(trf("Copy {value}", &[("value", &lang.label())])).clicked();
+        copy_clicked |= ui.button(trf("Copy {value}", &[("value", &label)])).clicked();
+        // Uno code refers to PNG assets: the folder export writes them beside it.
+        if exportable {
+            export_clicked = ui.button(tr("Export to folder…")).clicked();
+        }
     });
     if copy_clicked {
         app.clipboard_set_text(&code);
-        app.toast(trf("Copied {value}", &[("value", &lang.label())]));
+        app.toast(trf("Copied {value}", &[("value", &label)]));
     }
-    crate::dev_mode::connect_section(app, ui, &doc, first, lang);
+    if export_clicked {
+        export_uno(app, first);
+    }
+    if plugin.is_none() {
+        crate::dev_mode::connect_section(app, ui, &doc, first, lang);
+    }
     crate::dev_mode::plugins_section(app, ui);
 }
