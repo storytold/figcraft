@@ -184,6 +184,38 @@ fn a_gap_edit_does_not_move_another_rows_layer() {
     assert_eq!([xy(&s, tall).0, xy(&s, lower).0], [180., 280.]);
 }
 
+/// Lower layers that reach a little into the edited row still may not be run into: a tall layer
+/// moved by an upper gap is stopped before it overlaps the one it would hit below.
+#[test]
+fn a_gap_edit_does_not_run_into_a_layer_reaching_into_its_row() {
+    let mut s = Session::new();
+    let upper = rect(&mut s, 100., 0., 50., 60., None);
+    let tall = rect(&mut s, 180., 0., 50., 160., None);
+    let first = rect(&mut s, 0., 50., 170., 110., None);
+    let second = rect(&mut s, 50., 50., 200., 110., None);
+    let ids = [upper, tall, first, second];
+    assert!(gaps(s.doc().unwrap(), &ids, false).iter().any(|g| (g.before, g.after, g.alone) == (upper, tall, true)));
+    assert!(s.execute("arrange.spacing", &json!({"ids":ids,"horizontal":10,"between":[upper,tall]})).is_err());
+    assert_eq!(xy(&s, tall), (180., 0.));
+}
+
+/// A layer that follows the dragged one through a gap of the next row moves only with that row,
+/// even where its bounds reach a unit into the edited row: the upper gap can't change alone.
+#[test]
+fn a_gap_edit_does_not_follow_a_gap_of_another_row() {
+    let mut s = Session::new();
+    let upper = rect(&mut s, 100., 0., 50., 60., None);
+    let tall = rect(&mut s, 180., 0., 50., 160., None);
+    let right = rect(&mut s, 240., 0., 110., 60., None);
+    let lower = rect(&mut s, 280., 59., 50., 101., None);
+    let ids = [upper, tall, right, lower];
+    let found = gaps(s.doc().unwrap(), &ids, false);
+    assert!(found.iter().any(|g| (g.before, g.after) == (tall, lower) && g.cross.0 >= 60.), "{found:?}");
+    assert!(found.iter().any(|g| (g.before, g.after, g.alone) == (upper, tall, false)), "{found:?}");
+    assert!(s.execute("arrange.spacing", &json!({"ids":ids,"horizontal":40,"between":[upper,tall]})).is_err());
+    assert_eq!([xy(&s, tall).0, xy(&s, lower).0], [180., 280.]);
+}
+
 #[test]
 fn a_scrub_uses_the_original_tracks_after_crossing_and_makes_one_undo_step() {
     let mut s = Session::new();

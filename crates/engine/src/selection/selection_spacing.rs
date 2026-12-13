@@ -151,25 +151,30 @@ pub fn gaps(doc: &Document, ids: &[NodeId], vertical: bool) -> Vec<Gap> {
 
 /// Sets [`Gap::alone`] in one pass over the layers, last along the axis first, so each layer's
 /// followers are summed up before it: whether each of them has no other neighbour before it, and
-/// how far across the axis they reach. A gap can change alone when `after` has no other neighbour
-/// before it, nor has anything that follows it (it would change that gap too), and all of them
-/// share the gap's stretch across the axis (else they lie in another row, which stays). A follower
-/// reached two ways, such as a layer below two others, counts as shared even where both ways start
-/// at `after`; that gap then shows no handle.
+/// where across the axis the gaps leading to them lie. A gap can change alone when `after` has no
+/// other neighbour before it, nor has anything that follows it (it would change that gap too), and
+/// every gap on the way to them shares the edited gap's stretch across the axis: one that lies
+/// wholly beyond it is a gap of another row, which would change too. A follower reached two ways,
+/// such as a layer below two others, counts as shared even where both ways start at `after`; that
+/// gap then shows no handle.
 fn mark_alone(items: &[(NodeId, Rect)], vertical: bool, gaps: &mut [Gap]) {
-    let [past, before] = next_of(gaps);
+    let [_, before] = next_of(gaps);
+    let mut past: std::collections::HashMap<NodeId, Vec<(NodeId, (f64, f64))>> = std::collections::HashMap::new();
+    for g in gaps.iter() {
+        past.entry(g.before).or_default().push((g.after, g.cross));
+    }
     let along = |b: &Rect| if vertical { b.y0 } else { b.x0 };
     let mut order: Vec<&(NodeId, Rect)> = items.iter().collect();
     order.sort_by(|a, b| along(&b.1).total_cmp(&along(&a.1)));
     let single = |id: &NodeId| before.get(id).is_some_and(|b| b.len() == 1);
     // For each layer: everything that follows it has one neighbour before it; the nearest end and
-    // the furthest start across the axis among it and its followers.
+    // the furthest start across the axis among the gaps on the way to them.
     let mut sums: std::collections::HashMap<NodeId, (bool, f64, f64)> = std::collections::HashMap::new();
-    for (id, b) in order {
-        let mut sum = if vertical { (true, b.x1, b.x0) } else { (true, b.y1, b.y0) };
-        for c in past.get(id).into_iter().flatten() {
+    for (id, _) in order {
+        let mut sum = (true, f64::INFINITY, f64::NEG_INFINITY);
+        for (c, (lo, hi)) in past.get(id).into_iter().flatten() {
             let Some(&(closed, end, start)) = sums.get(c) else { continue };
-            sum = (sum.0 && closed && single(c), sum.1.min(end), sum.2.max(start));
+            sum = (sum.0 && closed && single(c), sum.1.min(end).min(*hi), sum.2.max(start).max(*lo));
         }
         sums.insert(*id, sum);
     }
@@ -294,8 +299,8 @@ fn downstream(gaps: &[Gap], after: NodeId) -> std::collections::HashSet<NodeId> 
 /// `after` and the layers that follow it in its row (or column) move by the change, so the row's
 /// other gaps keep their size and other rows stay where they are. An error, saying why, when the
 /// two aren't neighbours along the axis, when the move would change another gap too (see
-/// [`Gap::alone`]), or when a moving layer would run into a layer of another row that it is no
-/// neighbour of (a tall layer reaching into a row whose nearest layer hides the one behind it).
+/// [`Gap::alone`]), or when a moving layer would run further into a layer that stays, other than
+/// `before` (a tall layer reaching into a row whose nearest layer hides the one behind it).
 pub fn gap_offsets(
     doc: &Document,
     ids: &[NodeId],
@@ -316,15 +321,14 @@ pub fn gap_offsets(
     let along = |b: Rect| if vertical { (b.y0, b.y1) } else { (b.x0, b.x1) };
     let cross = |b: Rect| if vertical { (b.x0, b.x1) } else { (b.y0, b.y1) };
     let overlap = |a: (f64, f64), b: (f64, f64)| a.1.min(b.1) - a.0.max(b.0);
-    // The edited row's own layers may be moved onto each other (a negative gap); a layer of
-    // another row that stays must not be run into further than it already is.
-    let other_rows: Vec<Rect> =
-        items.iter().filter(|(id, b)| !moving.contains(id) && *id != before && overlap(cross(*b), gap.cross) <= EPS).map(|(_, b)| *b).collect();
+    // A negative gap may move `after` onto `before`; no other layer that stays, in this row or
+    // reaching into it from another, may be run into further than it already is.
+    let staying: Vec<Rect> = items.iter().filter(|(id, _)| !moving.contains(id) && *id != before).map(|(_, b)| *b).collect();
     for (_, m) in items.iter().filter(|(id, _)| moving.contains(id)) {
         let (m0, m1) = along(*m);
-        for t in other_rows.iter().filter(|t| overlap(cross(**t), cross(*m)) > EPS) {
+        for t in staying.iter().filter(|t| overlap(cross(**t), cross(*m)) > EPS) {
             if overlap((m0 + shift, m1 + shift), along(*t)) > overlap((m0, m1), along(*t)).max(0.0) + EPS {
-                return Err("the gap can't be that small: a layer would run into one in another row");
+                return Err("the gap can't be that small: a layer would run into one that stays");
             }
         }
     }
