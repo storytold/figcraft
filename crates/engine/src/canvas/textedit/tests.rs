@@ -855,6 +855,78 @@ fn a_refused_begin_keeps_the_running_session() {
     assert_eq!(data(&s, ids[1]).characters, "Two");
 }
 
+/// A request for a main component's copy in an instance is refused while the main component's text
+/// is being emptied: ending that edit removes it and, with it, the copy.
+#[test]
+fn a_begin_on_a_copy_the_ending_edit_removes_keeps_the_running_session() {
+    let mut s = Session::new();
+    let id = |v: serde_json::Value| crate::params::id_of(&v["id"]).unwrap();
+    let frame = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap());
+    let text = id(s.execute("text.create", &json!({"text": "Card", "parent": frame, "x": 0, "y": 0})).unwrap());
+    let comp = id(s.execute("component.create", &json!({"ids": [frame]})).unwrap());
+    let inst = id(s.execute("instance.create", &json!({"component": comp, "x": 300, "y": 0})).unwrap());
+    let doc = s.doc().unwrap();
+    let copy = doc.subtree(inst).into_iter().find(|d| doc.node(*d).is_some_and(|n| n.kind.text().is_some())).unwrap();
+    s.execute("text.edit.begin", &json!({"ids": [text]})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Delete"})).unwrap();
+    let depth = s.undo_depth();
+    assert!(s.execute("text.edit.begin", &json!({"ids": [copy]})).is_err());
+    assert_eq!(s.ds().unwrap().text_edit.as_ref().map(|te| te.id), Some(text), "the running session goes on");
+    assert_eq!(s.undo_depth(), depth);
+    assert!(s.doc().unwrap().node(text).is_some());
+}
+
+/// A batch that ends an edit on one page and starts typing on another keeps the first step to its
+/// own page: undo on that page takes it back and leaves the other page's typing.
+#[test]
+fn a_batch_ending_an_edit_keeps_its_step_to_its_page() {
+    let mut s = Session::new();
+    let first = s.ds().unwrap().page;
+    let a = texts(&mut s, &["One"])[0];
+    s.execute("page.add", &json!({"name": "Other"})).unwrap();
+    let b = texts(&mut s, &["Two"])[0];
+    s.execute("view.prevPage", &json!({})).unwrap();
+    assert_eq!(s.ds().unwrap().page, first);
+    s.execute("text.edit.begin", &json!({"ids": [a]})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "!"})).unwrap();
+    let commands = json!({"commands": [
+        {"command": "text.edit.begin", "params": {"ids": [b]}},
+        {"command": "text.edit.key", "params": {"key": "End"}},
+        {"command": "text.edit.insert", "params": {"text": "?"}},
+    ]});
+    s.execute("command.batch", &commands).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Escape"})).unwrap();
+    if s.ds().unwrap().page != first {
+        s.execute("view.prevPage", &json!({})).unwrap();
+    }
+    assert_eq!(s.execute("edit.undo", &json!({})).unwrap()["undone"], true);
+    assert_eq!(data(&s, a).characters, "One");
+    assert_eq!(data(&s, b).characters, "Two?", "the other page's typing stays");
+}
+
+/// In a live session a batch that ends a running edit still makes the typing one step of your own.
+#[test]
+fn a_batch_ending_the_edit_in_a_live_session_is_one_step() {
+    let mut room = crate::collab_live_tests::Room::new(crate::collab_tests::base(), 1, 7);
+    let ids = texts(room.s(0), &["One", "Two"]);
+    room.settle();
+    let depth = room.s(0).undo_depth().0;
+    let s = room.s(0);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "!"})).unwrap();
+    s.execute("command.batch", &json!({"commands": [{"command": "text.edit.end", "params": {}}]})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(room.s(0).undo_depth().0, depth + 1);
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(data(room.s(0), ids[0]).characters, "One");
+    assert_eq!(data(room.s(0), ids[1]).characters, "Two");
+}
+
 /// An IME's byte-counted delete takes the same number of characters from every layer: one
 /// two-byte character in the first is one character in the others.
 #[test]

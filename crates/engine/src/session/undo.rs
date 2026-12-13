@@ -20,6 +20,8 @@ struct GroupDocCheckpoint {
     /// group finishes is taken back with the group's step, from where it began.
     interaction: Option<Interaction>,
     text_edit: Option<crate::TextEdit>,
+    /// Where the first gesture ended before the group began, for a group around it.
+    group_gesture: Option<(Arc<Document>, Vec<NodeId>)>,
 }
 
 struct GroupCheckpoint {
@@ -116,6 +118,7 @@ impl Session {
         let Some(it) = ds.interaction.take() else { return Ok(()) };
         let (uid, page) = (ds.uid, ds.page);
         ds.revision += 1;
+        note_group_gesture(ds, &it, self.group_depth);
         if !Arc::ptr_eq(&it.doc, &ds.doc) && *it.doc != *ds.doc {
             self.record(uid, Some(&it.label), it.doc, it.selection, page);
         } else {
@@ -129,8 +132,10 @@ impl Session {
 
     /// Abandon a gesture, restoring the document.
     pub fn cancel_interaction(&mut self) -> Result<()> {
+        let depth = self.group_depth;
         let ds = self.ds_mut()?;
         if let Some(it) = ds.interaction.take() {
+            note_group_gesture(ds, &it, depth);
             ds.doc = it.doc;
             ds.selection = it.selection;
             ds.revision += 1;
@@ -367,16 +372,18 @@ impl Session {
             for saved in &before.docs {
                 let Some(ds) = self.docs.iter_mut().find(|ds| ds.uid == saved.uid) else { continue };
                 ds.history.limit = saved.limit;
+                let ended = ds.group_gesture.take();
                 if label.is_some() {
                     ds.history.group_step = saved.group_step;
-                    // A gesture still open at the end is not in the step: it becomes one of its own.
+                    // A gesture still open at the end is not in the step: it becomes one of its own,
+                    // so the step ends where it began.
                     let open = ds.interaction.as_ref().map(|it| it.doc.clone());
                     let base = match &saved.interaction {
                         // The gesture open at the start goes on: nothing of the group is its own.
                         Some(it) if open.as_ref().is_some_and(|o| Arc::ptr_eq(o, &it.doc)) => None,
-                        // Finished inside, it's taken back from where its own step began (no step
-                        // when it changed nothing), not from its middle.
-                        Some(_) => ds.history.undo.get(saved.undo_len).map(|e| (e.doc.clone(), e.selection.clone())),
+                        // Ended inside, it's taken back from where it began as it ended (a new text
+                        // left empty, re-based without it, then adds nothing), not from its middle.
+                        Some(it) => Some(ended.clone().unwrap_or_else(|| (it.doc.clone(), it.selection.clone()))),
                         None => Some((saved.doc.clone(), saved.selection.clone())),
                     };
                     let after = open.unwrap_or_else(|| ds.doc.clone());
@@ -384,17 +391,21 @@ impl Session {
                         && !Arc::ptr_eq(&base, &after)
                     {
                         let doc = crate::fonts::fitted(&base, &stand_ins);
-                        // Text refit to a changed stand-in alone is no edit: no step of its own.
-                        if stand_ins.is_empty() || *doc != *after {
-                            changed.push((saved.uid, doc, selection, saved.page));
+                        // Text refit to a changed stand-in alone is no edit: no step of its own. Nor
+                        // is a gesture ended inside that changed nothing (normalising after its
+                        // command copies the document without changing it).
+                        if (stand_ins.is_empty() && saved.interaction.is_none()) || *doc != *after {
+                            changed.push((saved.uid, doc, selection, saved.page, after));
                         }
                     }
                     ds.history.undo.truncate(saved.undo_len);
                 }
+                // A group around this one sees the first gesture ended since it started.
+                ds.group_gesture = saved.group_gesture.clone().or(ended);
             }
             if let Some(label) = label {
-                for (uid, doc, selection, page) in changed {
-                    self.record(uid, Some(label), doc, selection, page);
+                for (uid, doc, selection, page, after) in changed {
+                    self.record_until(uid, Some(label), doc, selection, page, Some(after));
                 }
             }
         }
@@ -402,6 +413,7 @@ impl Session {
             // Tabs opened inside the group have no checkpoint to restore theirs from.
             for ds in &mut self.docs {
                 ds.history.group_step = None;
+                ds.group_gesture = None;
             }
             self.closed_in_group.clear();
             self.flush_pending_events();
@@ -420,8 +432,9 @@ impl Session {
     fn group_checkpoint(&mut self, own_step: bool) -> GroupCheckpoint {
         let docs = self
             .docs
-            .iter()
+            .iter_mut()
             .map(|ds| GroupDocCheckpoint {
+                group_gesture: ds.group_gesture.take(),
                 uid: ds.uid,
                 doc: ds.doc.clone(),
                 selection: ds.selection.clone(),
@@ -485,6 +498,7 @@ impl Session {
                 ds.image_edits = saved.image_edits;
                 ds.interaction = saved.interaction;
                 ds.text_edit = saved.text_edit;
+                ds.group_gesture = saved.group_gesture;
                 cmd::image::forget_own_writes(ds);
             }
         }
@@ -500,6 +514,14 @@ impl Session {
             self.last_command = before.last_command;
         }
         crate::widgets::restore_timers(self, before.widget_timers);
+    }
+}
+
+/// Inside a group (`depth` > 0), note where gesture `it`, ending now, began: the first one ended in
+/// the group is the one that may have been open as it started.
+fn note_group_gesture(ds: &mut DocState, it: &Interaction, depth: usize) {
+    if depth > 0 && ds.group_gesture.is_none() {
+        ds.group_gesture = Some((it.doc.clone(), it.selection.clone()));
     }
 }
 

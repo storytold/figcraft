@@ -333,6 +333,20 @@ impl Session {
     /// undo step called `label` (`None`: not undoable). On a live session's document the edit is
     /// synced and the step is the user's own ([`live`]); otherwise it is a snapshot of `before`.
     pub(crate) fn record(&mut self, uid: u64, label: Option<&str>, before: Arc<Document>, selection: Vec<NodeId>, page: NodeId) {
+        self.record_until(uid, label, before, selection, page, None);
+    }
+
+    /// [`record`](Self::record) of a step that ended at `after` (`None`: the document now), with
+    /// edits made since that aren't part of it (a gesture still open).
+    pub(crate) fn record_until(
+        &mut self,
+        uid: u64,
+        label: Option<&str>,
+        before: Arc<Document>,
+        selection: Vec<NodeId>,
+        page: NodeId,
+        after: Option<Arc<Document>>,
+    ) {
         if self.live_doc(uid) {
             self.live_edit(uid, label);
             if label.is_some() {
@@ -348,7 +362,8 @@ impl Session {
                 ds.history.redo.clear();
                 return;
             }
-            ds.push_undo(label, before, selection, page);
+            let after = after.unwrap_or_else(|| ds.doc.clone());
+            ds.push_undo(label, before, selection, page, &after);
             if grouped {
                 ds.history.group_step = Some(ds.history.undo.len());
             }

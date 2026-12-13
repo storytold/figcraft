@@ -238,6 +238,9 @@ pub struct DocState {
     /// The document and selection as the last committed gesture left them, while the command that
     /// committed it runs: what the command changes after that is its own undo step.
     pub(crate) committed: Option<(Arc<Document>, Vec<NodeId>)>,
+    /// Inside a group of commands, where the first gesture it ended (committed or cancelled) began:
+    /// a gesture open as the group started is taken back with the group's step from there.
+    pub(crate) group_gesture: Option<(Arc<Document>, Vec<NodeId>)>,
     pub text_edit: Option<TextEdit>,
     /// Hovered node (canvas hover outline).
     pub hover: Option<NodeId>,
@@ -344,6 +347,7 @@ impl DocState {
             view: ViewState::default(),
             interaction: None,
             committed: None,
+            group_gesture: None,
             text_edit: None,
             hover: None,
             vector_edit: None,
@@ -508,9 +512,10 @@ impl DocState {
         self.checkpoint = Some(self.doc.clone());
     }
 
-    /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).
-    pub(crate) fn push_undo(&mut self, label: &str, before: Arc<Document>, selection: Vec<NodeId>, page: NodeId) {
-        let footprint = Arc::new(Footprint::of(&before, &self.doc, page, self.page));
+    /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`) and
+    /// the step made it `after`.
+    pub(crate) fn push_undo(&mut self, label: &str, before: Arc<Document>, selection: Vec<NodeId>, page: NodeId, after: &Document) {
+        let footprint = Arc::new(Footprint::of(&before, after, page, self.page));
         self.history.undo.push(HistoryEntry { label: label.to_string(), doc: before, selection, page, footprint });
         if self.history.undo.len() > self.history.limit.max(1) {
             self.history.undo.remove(0);

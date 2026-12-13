@@ -146,16 +146,17 @@ pub fn begin(s: &mut Session, id: NodeId, caret: Option<usize>, created: bool) -
 /// undo step. The first is the layer the IME and the panels follow. Layers that aren't text, a
 /// board object's text and a widget's field are left out (an error when none is left).
 pub fn begin_many(s: &mut Session, ids: &[NodeId]) -> Result<()> {
-    let doc = s.doc()?;
-    // Layers the running edit removes when it ends (left empty) aren't there to edit next.
-    let gone = s.ds()?.text_edit.as_ref().map(|te| removed_on_end(doc, te)).unwrap_or_default();
+    // The layers are checked in the document as ending the running edit leaves it: those it removes
+    // (left empty), and what goes with them (an emptied main component's text takes its instances'
+    // copies), aren't there to edit next.
+    let after_end = after_end(s)?;
+    let doc: &Document = match &after_end {
+        Some(d) => d,
+        None => s.doc()?,
+    };
     let mut texts: Vec<NodeId> = Vec::new();
     for &id in ids {
-        if !texts.contains(&id)
-            && !gone.contains(&id)
-            && doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))
-            && tabs_between_texts(doc, id)
-        {
+        if !texts.contains(&id) && doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) && tabs_between_texts(doc, id) {
             texts.push(id);
         }
     }
@@ -348,6 +349,23 @@ fn emptied(doc: &Document, id: NodeId) -> bool {
 fn removed_on_end(doc: &Document, te: &TextEdit) -> Vec<NodeId> {
     let first_goes = crate::widgets::field_of(doc, te.id).is_none() && crate::board::owner_of_text(doc, te.id).is_none();
     edited(te).filter(|&id| (id != te.id || first_goes) && emptied(doc, id)).collect()
+}
+
+/// The document as [`end`] leaves it, for the layers it removes: those and what normalising takes
+/// with them gone. `None` when ending the running edit (or no edit) removes nothing.
+fn after_end(s: &Session) -> Result<Option<Document>> {
+    let doc = s.doc()?;
+    let Some(te) = s.ds()?.text_edit.as_ref() else { return Ok(None) };
+    let gone = removed_on_end(doc, te);
+    if gone.is_empty() {
+        return Ok(None);
+    }
+    let mut after = doc.clone();
+    for id in gone {
+        let _ = after.remove(id);
+    }
+    crate::normalize(&mut after, doc);
+    Ok(Some(after))
 }
 
 /// Remove the layers of `ids` left empty ([`emptied`]) and drop the removed ones from the selection.
