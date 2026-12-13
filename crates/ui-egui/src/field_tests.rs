@@ -1025,11 +1025,12 @@ fn the_save_shortcut_saves_from_a_field_with_what_was_typed() {
 
 /// The macOS menu bar's Save, chosen while a panel field has the keyboard, reaches the window as
 /// its key ([`crate::windows::press_in_focused`]): the field commits what was typed before the
-/// file is saved, as with the key typed in the window. Also when Save's key is a Control chord,
-/// which macOS's menu bar takes too.
+/// file is saved, as with the key typed in the window. On macOS also when Save's key is a Control
+/// chord, which the menu bar takes too (elsewhere Control is the command key).
 #[test]
 fn save_pressed_from_outside_the_window_saves_a_fields_typed_value() {
-    for (key, x) in [(None, 77.0), (Some("Ctrl+S"), 66.0)] {
+    let mac = crate::shortcuts::platform() == figcraft_engine::keymap::Platform::Mac;
+    for (key, x) in [(None, 77.0), (Some("Ctrl+S"), 66.0)].into_iter().filter(|(key, _)| key.is_none() || mac) {
         let (mut u, a, _) = setup();
         if let Some(key) = key {
             u.app.run("pref.shortcut", json!({"id": "file.save", "keys": [key], "replace": true})).unwrap();
