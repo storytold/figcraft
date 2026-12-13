@@ -121,3 +121,56 @@ fn a_border_is_hit_where_the_renderer_paints_it() {
     }
     assert!(report.is_empty(), "{}", report.join("\n"));
 }
+
+/// The same for a frame's single-width border outside its box (inside it, a frame is hit across
+/// its whole box).
+#[test]
+fn a_frames_outer_border_is_hit_where_the_renderer_paints_it() {
+    let mut report = Vec::new();
+    for align in [StrokeAlign::Center, StrokeAlign::Outside] {
+        for join in [StrokeJoin::Miter, StrokeJoin::Bevel, StrokeJoin::Round] {
+            for limit in [1.1, 4.0] {
+                for (radius, smoothing) in [(0.0, 0.0), (20.0, 0.0), (60.0, 0.0), (60.0, 1.0)] {
+                    let mut d = Document::new("x");
+                    let page = d.first_page().unwrap();
+                    let f = d.create(page, NodeKind::Frame, "F", 0.0, 0.0, 200.0, 140.0).unwrap();
+                    let n = d.get_mut(f).unwrap();
+                    n.fills.clear();
+                    n.strokes = vec![Paint::solid(Color::BLACK)];
+                    (n.stroke.weight, n.stroke.align, n.stroke.join, n.stroke.miter_limit) = (14.0, align, join, limit);
+                    (n.corners.radii, n.corners.smoothing) = ([radius; 4], smoothing);
+                    let n = d.node(f).unwrap();
+                    let path = figcraft_doc::geometry::shape_path(n).unwrap();
+                    let area = crate::draw::stroke_area(n, &path, true);
+                    let near_edge = |p: Point| area.segments().any(|s| s.nearest(p, 0.01).distance_sq <= 2.5 * 2.5);
+                    let mut bad = Vec::new();
+                    let mut y = -60.37;
+                    while y <= 200.0 {
+                        let mut x = -60.41;
+                        while x <= 260.0 {
+                            let p = Point::new(x, y);
+                            let in_box = (0.0..=200.0).contains(&x) && (0.0..=140.0).contains(&y);
+                            if !in_box && !near_edge(p) {
+                                let painted = area.winding(p) != 0;
+                                let hit = figcraft_doc::geometry::hit_leaf(&d, page, p, 0.0, None) == Some(f);
+                                if painted != hit {
+                                    bad.push((x, y, painted));
+                                }
+                            }
+                            x += 3.1;
+                        }
+                        y += 3.1;
+                    }
+                    if !bad.is_empty() {
+                        report.push(format!(
+                            "{align:?} {join:?} limit {limit} radius {radius} smoothing {smoothing}: {} points, first {:?}",
+                            bad.len(),
+                            &bad[..bad.len().min(3)]
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(report.is_empty(), "{}", report.join("\n"));
+}

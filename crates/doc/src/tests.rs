@@ -1416,3 +1416,76 @@ fn a_one_sided_border_is_hit_across_its_width() {
     assert_eq!(hit(50.0, 50.0), Some(r));
     assert_eq!(hit(1.0, 59.0), None);
 }
+
+#[test]
+fn a_frames_outer_border_follows_its_join_and_miter_limit() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    (n.stroke.weight, n.stroke.align, n.stroke.miter_limit) = (10.0, StrokeAlign::Outside, 1.1);
+    let hit = |d: &Document, x: f64, y: f64| crate::geometry::hit_leaf(d, p, figcraft_geom::Point::new(x, y), 1.0, None);
+    // A square corner of an outside border is a sharp miter, whatever the limit.
+    assert_eq!(hit(&d, -9.0, -9.0), Some(f));
+    // A bevel cuts it: the corner is the line between the two sides' ends.
+    d.get_mut(f).unwrap().stroke.join = crate::StrokeJoin::Bevel;
+    assert_eq!(hit(&d, -9.0, -9.0), None);
+    assert_eq!(hit(&d, -7.0, -7.0), None);
+    assert_eq!(hit(&d, -4.0, -4.0), Some(f));
+    // A centred border with a low limit bevels as well (it is outlined, not drawn as a ring).
+    let n = d.get_mut(f).unwrap();
+    (n.stroke.join, n.stroke.align) = (crate::StrokeJoin::Miter, StrokeAlign::Center);
+    assert_eq!(hit(&d, -4.9, -4.9), None);
+}
+
+#[test]
+fn a_clipping_frames_layers_are_not_hit_where_its_rounded_corner_cuts_them() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let n = d.get_mut(f).unwrap();
+    n.clip = true;
+    n.fills.clear();
+    n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    (n.stroke.weight, n.stroke.align) = (10.0, StrokeAlign::Outside);
+    n.corners.radii = [20.0; 4];
+    let child = d.create(f, NodeKind::Rectangle, "C", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let hit = |d: &Document, x: f64, y: f64| crate::geometry::hit_leaf(d, p, figcraft_geom::Point::new(x, y), 0.5, None);
+    assert_eq!(hit(&d, 50.0, 50.0), Some(child));
+    // The cut-off corner shows the border outside the clip, not the layer under it.
+    assert_eq!(hit(&d, 2.0, 2.0), Some(f));
+    assert_eq!(hit(&d, 98.0, 2.0), Some(f));
+    // Nothing drawn at all is not hit past the border.
+    assert_eq!(hit(&d, -12.0, 50.0), None);
+}
+
+#[test]
+fn a_masks_stroke_that_draws_nothing_masks_nothing() {
+    use crate::MaskType;
+    for (kind, stroke_color, stroke_opacity) in [
+        (MaskType::Alpha, figcraft_color::Color::BLACK, 0.0),
+        (MaskType::Luminance, figcraft_color::Color::BLACK, 1.0),
+        (MaskType::Luminance, figcraft_color::Color::WHITE, 1.0),
+        (MaskType::Alpha, figcraft_color::Color::BLACK, 1.0),
+    ] {
+        let mut d = Document::new("x");
+        let p = page(&d);
+        let mask = d.create(p, NodeKind::Rectangle, "M", 0.0, 0.0, 50.0, 50.0).unwrap();
+        let n = d.get_mut(mask).unwrap();
+        (n.is_mask, n.mask_type) = (true, kind);
+        n.fills = vec![figcraft_color::Paint::solid(figcraft_color::Color::WHITE)];
+        let mut stroke = figcraft_color::Paint::solid(stroke_color);
+        stroke.opacity = stroke_opacity;
+        n.strokes = vec![stroke];
+        (n.stroke.weight, n.stroke.align) = (20.0, StrokeAlign::Outside);
+        let content = d.create(p, NodeKind::Rectangle, "C", -50.0, -50.0, 200.0, 200.0).unwrap();
+        let hit = |x: f64, y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 0.0, None);
+        // Inside the mask's fill the layer shows.
+        assert_eq!(hit(25.0, 25.0), Some(content), "{kind:?}");
+        // On the stroke outside the box it shows only where the stroke draws something.
+        let drawn = stroke_opacity > 0.0 && !(kind == MaskType::Luminance && stroke_color == figcraft_color::Color::BLACK);
+        // (Where it is hidden, the click falls on the mask's own stroke.)
+        assert_eq!(hit(-10.0, 25.0) == Some(content), drawn, "{kind:?} {stroke_color:?} {stroke_opacity}");
+    }
+}

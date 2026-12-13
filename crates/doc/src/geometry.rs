@@ -117,7 +117,18 @@ fn in_frame_shape(n: &Node, lp: Point, tol: f64) -> bool {
         && (n.corners.style.is_round() || shape_path(n).is_some_and(|path| path.contains(lp) || (tol > 0.0 && near_path(&path, lp, tol))))
 }
 
-/// Whether `lp` is on the part of frame `n`'s border that lies outside its box.
+/// Whether `lp` is where clipping frame `n` shows its layers: in its shape, rounded corners cutting
+/// them off, so a layer under the cut part of a corner is no click target there.
+fn in_clip_shape(n: &Node, lp: Point) -> bool {
+    n.local_rect().contains(lp) && shape_path(n).is_none_or(|path| path.winding(lp) != 0)
+}
+
+/// Whether `lp` is on the part of frame `n`'s border that lies outside its box, where the renderer
+/// paints it: per-side widths are [`hits_side_strokes`]'s, and a single width is the stroke
+/// as [`figcraft_render`]'s `stroke_area` has it: for a plain box with round or square corners the
+/// ring between the box grown by the width (a square corner stays a sharp miter whatever the miter
+/// limit) and the box; otherwise the shape outlined with the node's own joins and miter limit,
+/// cut to the outside of the shape. Dash gaps are not looked for, as for every stroke.
 fn hits_outer_border(n: &Node, lp: Point, tol: f64) -> bool {
     let out = match n.stroke.align {
         StrokeAlign::Inside => return false,
@@ -125,21 +136,53 @@ fn hits_outer_border(n: &Node, lp: Point, tol: f64) -> bool {
         StrokeAlign::Outside => 1.0,
     };
     let sides = n.stroke.sides.filter(|_| n.kind.has_independent_corners());
-    let widest = sides.map_or_else(|| n.stroke.max_weight(), |sides| sides.into_iter().fold(0.0, f64::max));
-    // No border reaches past the box grown by its widest side: most points stop here.
-    let reach = widest * out + tol;
+    let widest = sides.map_or_else(|| n.stroke.weight.max(0.0), |sides| sides.into_iter().fold(0.0, f64::max));
+    // No border reaches past the box grown by its widest side, and a miter tip beyond that by its
+    // limit: most points stop here.
+    let tip = if n.stroke.join == crate::StrokeJoin::Miter { n.stroke.miter_limit.clamp(1.0, 100.0) } else { 1.0 };
+    let reach = widest * out * tip + tol;
     if !n.has_visible_stroke() || !n.local_rect().inflate(reach, reach).contains(lp) {
         return false;
     }
-    // Round corner style with miter joins: square corners stay square, rounded ones grow.
-    if sides.is_none() && n.corners.style.is_round() && n.stroke.join == crate::StrokeJoin::Miter && n.stroke.miter_limit >= std::f64::consts::SQRT_2
-    {
-        return shape_path(n).is_some_and(|path| round_border_covers(n, &path, [widest; 4], out, lp, tol));
+    let Some(path) = shape_path(n) else { return false };
+    if sides.is_some() {
+        return hits_side_strokes(n, &path, lp, tol);
     }
-    shape_path(n).is_some_and(|path| match sides {
-        Some(_) => hits_side_strokes(n, &path, lp, tol),
-        None => near_path(&path, lp, reach),
-    })
+    let weight = n.stroke.weight;
+    // Only what lies outside the shape: its own part of the border is where it is hit already.
+    let outside = path.winding(lp) == 0 || near_path(&path, lp, tol);
+    let on = |p: &BezPath| p.winding(lp) != 0 || near_path(p, lp, tol);
+    if let Some(ring) = outside_ring(n, weight) {
+        return outside && on(&ring);
+    }
+    let band = centred_band(n, &path, if n.stroke.align == StrokeAlign::Center { weight } else { weight * 2.0 });
+    outside && on(&band)
+}
+
+/// The box of frame `n` grown by `weight`, with its corners grown with it (square ones stay
+/// square, sharp), where the renderer draws an outside stroke as a ring of two outlines: a plain
+/// stroke, not centred, on a box with round corners and no smoothing, and not a join other than
+/// miter against a square corner.
+fn outside_ring(n: &Node, weight: f64) -> Option<BezPath> {
+    let props = &n.stroke;
+    let plain = props.dashes.is_empty() && props.profile().is_none() && props.brush.is_none();
+    let boxy = matches!(
+        n.kind,
+        NodeKind::Rectangle
+            | NodeKind::Frame
+            | NodeKind::Component { .. }
+            | NodeKind::ComponentSet { .. }
+            | NodeKind::Instance { .. }
+            | NodeKind::Section { .. }
+    );
+    let miter_ok = props.join == crate::StrokeJoin::Miter || !n.corners.radii.contains(&0.0);
+    if !(plain && boxy && props.align == StrokeAlign::Outside && miter_ok && n.corners.style.is_round() && n.corners.smoothing == 0.0) {
+        return None;
+    }
+    let radii = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii).map(|r| if r > 0.0 { r + weight } else { 0.0 });
+    let mut ring = figcraft_geom::rounded_rect(n.width + 2.0 * weight, n.height + 2.0 * weight, radii, 0.0);
+    ring.apply_affine(figcraft_geom::Affine::translate((-weight, -weight)));
+    Some(ring)
 }
 
 /// Whether the fill of `n`, drawn as `path`, covers `lp` (vectors follow the rule of
@@ -349,6 +392,19 @@ fn lets_through(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -
     (outline || n.opacity > 0.0) && covers(doc, id, n, pt, depth, outline)
 }
 
+/// Whether a stroke of mask `n` marks it: a visible one with some opacity and colour, and for a
+/// luminance mask one that isn't black.
+fn strokes_mark(n: &Node) -> bool {
+    n.strokes.iter().any(|p| {
+        p.visible
+            && p.opacity > 0.0
+            && match &p.kind {
+                PaintKind::Solid { color } => color.a > 0.0 && (n.mask_type != crate::MaskType::Luminance || color.luminance() > 0.0),
+                _ => true,
+            }
+    })
+}
+
 /// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw:
 /// shown masks among them, and what lies over a mask only where that mask covers the point). In an
 /// `outline` (vector) mask a frame is its shape alone: a border outside the box masks nothing.
@@ -358,6 +414,18 @@ fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize, outline
     }
     let itself = if outline && n.kind.is_frame_like() {
         in_frame_shape(n, doc.world_transform(id).inverse() * pt, 0.0)
+    } else if !outline && n.has_visible_stroke() && !strokes_mark(n) {
+        // A stroke that draws nothing (no opacity, or black in a luminance mask) masks nothing: the
+        // mask is its box (a frame) or what its own fills cover.
+        if n.kind.is_frame_like() {
+            in_frame_shape(n, doc.world_transform(id).inverse() * pt, 0.0)
+        } else {
+            let mut bare = n.clone();
+            bare.strokes.clear();
+            bare.stroke.sides = None;
+            bare.stroke.weight = 0.0;
+            n.fills.iter().any(|f| f.visible) && hits_node_itself(doc, id, &bare, pt, 0.0, false, None)
+        }
     } else {
         hits_node_itself(doc, id, n, pt, 0.0, false, None)
     };
@@ -476,9 +544,10 @@ fn hit_rec(
     // only a border drawn outside the box.
     if clips {
         let lp = doc.world_transform(id).inverse() * pt;
-        if !in_frame_shape(n, lp, 0.0) {
-            let border = !outline && hits_outer_border(n, lp, tol);
-            return (border && hits_self(doc, id, n, pt, tol, outline, opts, image)).then_some(id);
+        if !in_clip_shape(n, lp) {
+            // Past the clip only the frame itself is there: its border, or the cut part of its box.
+            let own = in_frame_shape(n, lp, 0.0) || (!outline && hits_outer_border(n, lp, tol));
+            return (own && hits_self(doc, id, n, pt, tol, outline, opts, image)).then_some(id);
         }
     }
     // A boolean group is hit where its result is (without one: where an operand is). The leaf is
@@ -540,8 +609,8 @@ pub fn layers_at_opts(
         // As in `hit_rec`: past the shape of a clipping frame there is only its border.
         if clips {
             let lp = doc.world_transform(id).inverse() * pt;
-            if !in_frame_shape(n, lp, 0.0) {
-                if hits_outer_border(n, lp, tol) {
+            if !in_clip_shape(n, lp) {
+                if in_frame_shape(n, lp, 0.0) || hits_outer_border(n, lp, tol) {
                     out.push((id, depth));
                 }
                 return;
