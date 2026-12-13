@@ -1,12 +1,12 @@
 //! Rename layers from their content in the window: what goes to the model, what of its answer is
 //! kept, and that the Agent tab's composer is left as it was.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::rename_layers::{CHUNK, ask_all, chunks, current_names, eligible, parse_names, requests};
+use crate::rename_layers::{CHUNK, ask_all, chunks, context_requests, current_names, eligible, parse_names, requests, summarize};
 
 #[test]
 fn only_names_for_the_requested_layers_are_read_from_an_answer() {
@@ -29,7 +29,7 @@ fn every_layer_to_rename_goes_in_some_request_however_many_there_are() {
 #[test]
 fn an_answer_that_leaves_layers_out_is_asked_again_and_then_fails_the_whole_rename() {
     let layers: Vec<Value> = (0..CHUNK as u64 + 10).map(|i| json!({"id": i, "rename": true})).collect();
-    let (parts, current) = (requests(&layers), current_names(&layers));
+    let (parts, current) = (requests(&layers, &BTreeMap::new()), current_names(&layers));
     assert_eq!(parts.len(), 2);
     let all = |wanted: &BTreeSet<u64>| json!(wanted.iter().map(|id| (id.to_string(), json!("Card"))).collect::<serde_json::Map<_, _>>()).to_string();
     let partial = |wanted: &BTreeSet<u64>| json!({wanted.first().copied().unwrap_or(0).to_string(): "Card"}).to_string();
@@ -61,7 +61,7 @@ fn an_answer_that_leaves_layers_out_is_asked_again_and_then_fails_the_whole_rena
 #[test]
 fn an_answer_that_gives_a_layer_back_its_default_name_is_asked_again() {
     let layers = vec![json!({"id": 1, "name": "Rectangle 3", "rename": true}), json!({"id": 2, "name": "Frame 4", "rename": true})];
-    let (parts, current) = (requests(&layers), current_names(&layers));
+    let (parts, current) = (requests(&layers, &BTreeMap::new()), current_names(&layers));
     let mut asked = 0;
     let names = ask_all(&parts, &current, |_| {
         asked += 1;
@@ -83,7 +83,7 @@ fn a_container_is_asked_about_with_what_it_holds_even_beyond_its_request() {
     );
     layers.push(json!({"id": 900, "kind": "text", "name": "Checkout", "text": "Checkout", "parent": 1, "rename": false}));
     layers.push(json!({"id": 901, "kind": "instance", "name": "Button", "component": "Primary button", "parent": 1, "rename": false}));
-    let parts = requests(&layers);
+    let parts = requests(&layers, &BTreeMap::new());
     assert!(parts.len() > 1);
     let (first, wanted) = &parts[0];
     assert!(wanted.contains(&1));
@@ -95,7 +95,7 @@ fn a_container_is_asked_about_with_what_it_holds_even_beyond_its_request() {
     big.extend(
         (0..500u64).map(|i| json!({"id": 10 + i, "kind": "text", "text": format!("Line {i} {}", "x".repeat(200)), "parent": 1, "rename": false})),
     );
-    let (asked, _) = &requests(&big)[0];
+    let (asked, _) = &requests(&big, &BTreeMap::new())[0];
     let listed: Value = asked.split_once("Layers: ").and_then(|(_, l)| serde_json::from_str(l).ok()).unwrap_or_default();
     let frame = listed.as_array().and_then(|l| l.iter().find(|l| l["id"] == json!(1))).cloned().unwrap_or_default();
     let contains = frame["contains"].as_array().cloned().unwrap_or_default();
@@ -112,7 +112,7 @@ fn a_summary_keeps_room_for_text_past_many_nearer_hand_given_names() {
         (0..CHUNK as u64).map(|i| json!({"id": 100 + i, "kind": "rectangle", "name": format!("Rectangle {i}"), "parent": 1, "rename": true})),
     );
     layers.push(json!({"id": 900, "kind": "text", "name": "Order summary", "text": "Order summary", "parent": 1, "rename": false}));
-    let (first, _) = &requests(&layers)[0];
+    let (first, _) = &requests(&layers, &BTreeMap::new())[0];
     assert!(!first.contains("\"id\":900"), "the text itself is in another request");
     let listed: Value = first.split_once("Layers: ").and_then(|(_, l)| serde_json::from_str(l).ok()).unwrap_or_default();
     let frame = listed.as_array().and_then(|l| l.iter().find(|l| l["id"] == json!(1))).cloned().unwrap_or_default();
@@ -133,7 +133,7 @@ fn an_override_past_many_generic_instances_reaches_the_request_naming_their_fram
         layers.push(json!({"id": 101 + 2 * i, "kind": "text", "name": "Label", "text": label, "parent": 100 + 2 * i, "rename": false}));
     }
     assert!(chunks(&layers).len() == 1 && layers.len() > CHUNK, "the override's part names nothing");
-    let (first, _) = &requests(&layers)[0];
+    let (first, _) = &requests(&layers, &BTreeMap::new())[0];
     let listed: Value = first.split_once("Layers: ").and_then(|(_, l)| serde_json::from_str(l).ok()).unwrap_or_default();
     let last = 101 + 2 * (CHUNK as u64 - 1);
     assert!(listed.as_array().is_some_and(|l| !l.iter().any(|l| l["id"] == json!(last))), "the override itself is in no request");
@@ -144,31 +144,52 @@ fn an_override_past_many_generic_instances_reaches_the_request_naming_their_fram
 }
 
 #[test]
-fn text_in_a_part_no_request_lists_reaches_the_request_naming_its_frame() {
-    // Twelve distinct labels nearest the frame fill its summary; an override far down, in a part
-    // of the selection with nothing to rename, is the clue to what the frame is.
+fn every_part_no_request_lists_is_summed_up_for_the_request_naming_its_frame() {
+    // A default-named frame holding a long list of instances, each with a label of its own; the
+    // last one says "Place order", past hundreds of other labels, in parts with nothing to rename.
     let mut layers = vec![json!({"id": 1, "kind": "frame", "name": "Frame 1", "rename": true})];
-    layers
-        .extend((0..12u64).map(
-            |i| json!({"id": 10 + i, "kind": "text", "name": format!("Label {i}"), "text": format!("Label {i}"), "parent": 1, "rename": false}),
-        ));
-    for i in 0..CHUNK as u64 {
-        let label = if i + 1 == CHUNK as u64 { "Place order" } else { "Button" };
-        layers.push(json!({"id": 100 + 2 * i, "kind": "instance", "name": "Button", "component": "Button", "parent": 1, "rename": false}));
+    let n = 3 * CHUNK as u64;
+    for i in 0..n {
+        let label = if i + 1 == n { "Place order".to_string() } else { format!("Item {i}") };
+        layers.push(json!({"id": 100 + 2 * i, "kind": "instance", "name": "Row", "component": "Row", "parent": 1, "rename": false}));
         layers.push(json!({"id": 101 + 2 * i, "kind": "text", "name": "Label", "text": label, "parent": 100 + 2 * i, "rename": false}));
     }
-    assert_eq!(chunks(&layers).len(), 1, "the rest names nothing");
-    let parts = requests(&layers);
-    assert_eq!(parts.len(), 1);
+    let asked: BTreeSet<u64> = chunks(&layers).iter().flat_map(|c| c.iter()).filter_map(|l| l["id"].as_u64()).collect();
+    let unlisted = layers.iter().filter(|l| l["text"].is_string() && !l["id"].as_u64().is_some_and(|id| asked.contains(&id))).count();
+    assert!(unlisted > 40, "many distinct labels in no request before the override: {unlisted}");
+
+    // Each part no request lists is asked about once, for the frame that holds it.
+    let context = context_requests(&layers);
+    assert!(context.len() > 1 && context.iter().all(|(_, holders)| holders.contains(&1)));
+    let mut asked_about = 0;
+    let summaries = summarize(&context, |request| {
+        asked_about += 1;
+        Ok(if request.contains("Place order") {
+            json!({"summary": "A checkout list ending in Place order"})
+        } else {
+            json!({"summary": "A list of items"})
+        }
+        .to_string())
+    })
+    .expect("summed up");
+    assert_eq!(asked_about, context.len());
+
+    let parts = requests(&layers, &summaries);
     let listed: Value = parts[0].0.split_once("Layers: ").and_then(|(_, l)| serde_json::from_str(l).ok()).unwrap_or_default();
-    let last = 101 + 2 * (CHUNK as u64 - 1);
-    assert!(listed.as_array().is_some_and(|l| !l.iter().any(|l| l["id"] == json!(last))), "the override itself is in no request");
     let frame = listed.as_array().and_then(|l| l.iter().find(|l| l["id"] == json!(1))).cloned().unwrap_or_default();
-    let entries = |k: &str| frame[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
-    assert!(!entries("contains").iter().any(|e| e == "Place order"), "the nearest summary is full");
-    let also = entries("alsoContains");
-    assert!(also.iter().any(|e| e == "Place order"), "{also:?}");
-    assert!(also.len() < 100, "still bounded: {}", also.len());
+    let also: Vec<&str> = frame["alsoContains"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(also.iter().any(|e| e.contains("Place order")), "{also:?}");
+    assert_eq!(also.len(), context.len(), "one summary per part");
+
+    // A summary is cut short; an answer without one is asked for once more, then fails the rename.
+    let long = summarize(&context[..1], |_| Ok(json!({"summary": "x".repeat(5000)}).to_string())).expect("summed up");
+    assert!(long.get(&1).is_some_and(|s| s.iter().all(|s| s.len() < 1000)));
+    let mut tries = 0;
+    let failed = summarize(&context, |_| {
+        tries += 1;
+        Ok("Sure, it is a list.".into())
+    });
+    assert!(failed.is_err() && tries == 2, "{failed:?} after {tries}");
 }
 
 /// A stand-in OpenAI-compatible endpoint that answers every request with `answer` and hands the
@@ -302,7 +323,7 @@ fn a_model_that_names_only_part_of_a_large_selection_renames_nothing() {
         .collect();
     // The answer names the first request's layers only: the second request comes back short.
     let listed = app.session.execute("object.renameFromContent", &json!({"ids": [frame], "list": true})).expect("listed");
-    let parts = requests(listed["layers"].as_array().map_or(&[][..], Vec::as_slice));
+    let parts = requests(listed["layers"].as_array().map_or(&[][..], Vec::as_slice), &BTreeMap::new());
     assert_eq!(parts.len(), 2);
     let first: serde_json::Map<String, Value> = parts[0].1.iter().map(|id| (id.to_string(), json!("Swatch"))).collect();
     let received = connect(&mut app, Value::Object(first).to_string()).expect("stand-in");
@@ -421,7 +442,7 @@ fn text_overridden_in_an_instance_tells_the_model_what_its_frame_is() {
     let label = app.session.doc().ok().and_then(|d| d.node(figcraft_doc::NodeId(instance)).map(|n| n.children[0].0)).expect("its label");
     app.session.execute("node.set", &json!({"id": label, "props": {"characters": "Place order"}})).expect("overridden");
     let listed = app.session.execute("object.renameFromContent", &json!({"ids": [screen], "list": true})).expect("listed");
-    let parts = requests(listed["layers"].as_array().map_or(&[][..], Vec::as_slice));
+    let parts = requests(listed["layers"].as_array().map_or(&[][..], Vec::as_slice), &BTreeMap::new());
     let (asked, _) = &parts[0];
     let layers: Value = asked.split_once("Layers: ").and_then(|(_, l)| serde_json::from_str(l).ok()).unwrap_or_default();
     let frame = layers.as_array().and_then(|l| l.iter().find(|l| l["id"] == json!(screen))).cloned().unwrap_or_default();

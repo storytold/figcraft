@@ -202,6 +202,15 @@ pub(crate) fn rename_from_content(s: &mut Session, p: &Value) -> Result<Value> {
             "the model renames layers in the file in front: bring this file to the front first, or apply names of your own with `names`".into(),
         ));
     }
+    // A file that can't be edited now isn't sent: the names couldn't be applied. (They are
+    // checked again when they come back, in case that changed meanwhile.)
+    let ds = s.ds()?;
+    if ds.preview.is_some() {
+        return Err(EngineError::Disabled(CMD.into(), crate::PREVIEW_READ_ONLY.into()));
+    }
+    if let Some(why) = s.live_read_only(ds.uid) {
+        return Err(EngineError::Disabled(CMD.into(), why.into()));
+    }
     let layers = describe(s.doc()?, &roots)?;
     let count = layers.iter().filter(|l| l["rename"] == json!(true)).count();
     if count == 0 {

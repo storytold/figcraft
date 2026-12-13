@@ -221,6 +221,13 @@ fn names_that_reach_an_earlier_version_on_screen_leave_the_file_and_its_history_
     assert!(std::sync::Arc::ptr_eq(&s.ds().unwrap().doc, &shown), "the version shown is as it was");
     assert_eq!(history(&s), before, "no undo step, and redo kept");
 
+    // Nor is the model asked while the version is shown: its names couldn't be applied.
+    s.agent_model = AgentModel::Ready;
+    let err = s.execute("object.renameFromContent", &json!({"ids": [c.frame]})).unwrap_err();
+    assert!(matches!(&err, EngineError::Disabled(_, why) if why.contains("earlier version")), "{err}");
+    assert!(s.ui_requests.iter().all(|r| r.kind != "agent.renameLayers"), "nothing sent");
+    assert_eq!(history(&s), before);
+
     ex(&mut s, "version.exitPreview", json!({}));
     assert_eq!(name(&s, c.rect), "Rectangle 3");
     assert_eq!(history(&s), before);

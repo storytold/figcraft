@@ -1,7 +1,8 @@
 //! Rename layers from their content, in the window (`object.renameFromContent` with a model
 //! connected). The command hands over the layers it found; the window keeps which of them may
 //! change, asks the connected model for names on a thread of its own (a request per
-//! [`CHUNK`] layers, with no tools and outside the Agent tab's conversation, so the composer's
+//! [`CHUNK`] layers, after one asking for a short summary of each part of that size with nothing to
+//! rename, for the layers that hold it; with no tools and outside the Agent tab's conversation, so the composer's
 //! draft, attachments, mentions and versions setting are left alone), keeps only names for those
 //! layers, and applies them all with one `object.renameFromContent {names}`: one undo step.
 //!
@@ -67,7 +68,7 @@ pub(crate) fn prompt(layers: &[Value]) -> String {
     format!(
         "Give each layer below with \"rename\": true a short descriptive name for what it is or does, read from its kind, its \
 text, its children (the layers whose \"parent\" is its id), what it \"contains\" (text and components inside it, \
-nearest first) and \"alsoContains\" (more of what is inside it, from layers not listed here), its parent and the \
+nearest first) and \"alsoContains\" (summaries of more of what is inside it, from layers not listed here), its parent and the \
 component an instance comes from: for \
 example \"Sign-in card\", \"Price\", \"Primary button\", \"Avatar\". Write the names in the language of the layers' text. \
 Layers with \"rename\": false keep their names and are here only as context. Answer with one JSON object and nothing \
@@ -77,19 +78,17 @@ else: each key the id of a layer with \"rename\": true, as a string, each value 
 
 /// The requests the layers take ([`chunks`]): for each, what the model is asked and the layers it
 /// must name. Each layer to rename carries a summary of what is inside it ([`contents`]), so a
-/// container is named from its contents even where they fall in another request, and the text
-/// and components inside it that fall in a part of the selection no request lists ([`elsewhere`]),
-/// so nothing it holds is left out of every request.
-pub(crate) fn requests(layers: &[Value]) -> Vec<(String, BTreeSet<u64>)> {
+/// container is named from its contents even where they fall in another request, and the
+/// summaries of the parts of the selection inside it that no request lists (`summaries`, by
+/// layer: [`summarize`]), so nothing it holds is left out of every request.
+pub(crate) fn requests(layers: &[Value], summaries: &BTreeMap<u64, Vec<String>>) -> Vec<(String, BTreeSet<u64>)> {
     let mut children: BTreeMap<u64, Vec<&Value>> = BTreeMap::new();
     for l in layers {
         if let Some(parent) = l["parent"].as_u64() {
             children.entry(parent).or_default().push(l);
         }
     }
-    let parts = chunks(layers);
-    let asked: BTreeSet<u64> = parts.iter().flat_map(|c| c.iter()).filter_map(|l| l["id"].as_u64()).collect();
-    parts
+    chunks(layers)
         .into_iter()
         .map(|c| {
             let listed: Vec<Value> = c
@@ -98,12 +97,11 @@ pub(crate) fn requests(layers: &[Value]) -> Vec<(String, BTreeSet<u64>)> {
                     let mut l = l.clone();
                     let Some(id) = l["id"].as_u64().filter(|_| l["rename"] == json!(true)) else { return l };
                     let inside = contents(&children, id);
-                    let further = elsewhere(&children, id, &asked, &inside);
                     if let Some(o) = l.as_object_mut() {
                         if !inside.is_empty() {
                             o.insert("contains".into(), json!(inside));
                         }
-                        if !further.is_empty() {
+                        if let Some(further) = summaries.get(&id).filter(|s| !s.is_empty()) {
                             o.insert("alsoContains".into(), json!(further));
                         }
                     }
@@ -115,43 +113,82 @@ pub(crate) fn requests(layers: &[Value]) -> Vec<(String, BTreeSet<u64>)> {
         .collect()
 }
 
-/// Most entries a layer carries from the parts of the selection no request lists.
-const ELSEWHERE: usize = 40;
+/// A summary of a part of the selection is cut to this many characters.
+const SUMMARY_CHARS: usize = 200;
 
-/// The text (overrides in instances included) and components inside layer `id` that are in no
-/// request (`asked` holds every layer a request lists), each once and not already in `contents`,
-/// text first, nearest first, at most [`ELSEWHERE`] entries.
-fn elsewhere(children: &BTreeMap<u64, Vec<&Value>>, id: u64, asked: &BTreeSet<u64>, contents: &[String]) -> Vec<String> {
-    let mut tiers: [Vec<String>; 2] = Default::default();
-    let mut listed: BTreeSet<String> = contents.iter().cloned().collect();
-    let mut queue: std::collections::VecDeque<u64> = [id].into();
-    let mut seen = BTreeSet::from([id]);
-    let cut = |e: &str| e.chars().take(CONTENT_CHARS).collect::<String>();
-    while let Some(at) = queue.pop_front() {
-        for l in children.get(&at).into_iter().flatten() {
-            let Some(child) = l["id"].as_u64() else { continue };
-            if !asked.contains(&child) {
-                let entry = match (l["text"].as_str(), l["component"].as_str()) {
-                    (Some(t), _) if !t.trim().is_empty() => Some((0, cut(t.trim()))),
-                    (_, Some(c)) => Some((1, cut(&format!("instance of {c}")))),
-                    _ => None,
-                };
-                if let Some((tier, e)) = entry
-                    && tiers[tier].len() < ELSEWHERE
-                    && listed.insert(e.clone())
-                {
-                    tiers[tier].push(e);
-                }
-                if tiers[0].len() >= ELSEWHERE {
-                    return tiers[0].clone();
+/// What the model is asked about a part of the layers with nothing to rename in it.
+fn context_prompt(layers: &[Value]) -> String {
+    let listed = Value::Array(layers.to_vec());
+    format!(
+        "The layers below are part of a design whose other layers are being named after their content. Say in one short \
+phrase, at most twenty words, what they show, quoting the text that tells the most about it (a call to action, a heading, \
+a label that stands out), in the language of the layers' text. Answer with one JSON object and nothing else: \
+{{\"summary\": \"...\"}}.\nLayers: {listed}"
+    )
+}
+
+/// The parts of the layers that no request lists ([`CHUNK`] layers each, with nothing to rename):
+/// for each, what the model is asked to sum it up and the layers to rename that hold some of it
+/// (its layers' ancestors), which then carry the summary ([`requests`]).
+pub(crate) fn context_requests(layers: &[Value]) -> Vec<(String, BTreeSet<u64>)> {
+    let parent: BTreeMap<u64, u64> = layers.iter().filter_map(|l| Some((l["id"].as_u64()?, l["parent"].as_u64()?))).collect();
+    let renamed = eligible(layers);
+    layers
+        .chunks(CHUNK)
+        .filter(|c| !c.iter().any(|l| l["rename"] == json!(true)))
+        .map(|c| {
+            let mut holders = BTreeSet::new();
+            let mut seen = BTreeSet::new();
+            for mut at in c.iter().filter_map(|l| l["id"].as_u64()) {
+                // Up the parent links, each layer once (a layer another one already passed adds nothing).
+                while let Some(&up) = parent.get(&at) {
+                    if !seen.insert(up) {
+                        break;
+                    }
+                    if renamed.contains(&up) {
+                        holders.insert(up);
+                    }
+                    at = up;
                 }
             }
-            if seen.insert(child) {
-                queue.push_back(child);
+            (context_prompt(c), holders)
+        })
+        .filter(|(_, holders)| !holders.is_empty())
+        .collect()
+}
+
+/// The summary in the model's answer to a [`context_requests`] prompt, cut to [`SUMMARY_CHARS`].
+pub(crate) fn parse_summary(answer: &str) -> Option<String> {
+    let (start, end) = (answer.find('{')?, answer.rfind('}')?);
+    let object = serde_json::from_str::<Map<String, Value>>(answer.get(start..=end)?).ok()?;
+    let summary: String = object.get("summary")?.as_str()?.trim().chars().take(SUMMARY_CHARS).collect();
+    (!summary.is_empty()).then_some(summary)
+}
+
+/// Every part's summary ([`context_requests`]), asked with `ask`, gathered by the layers to rename
+/// that hold the part. An answer without one is asked for once more; when that one has none too,
+/// or a request fails, the whole rename fails.
+pub(crate) fn summarize(
+    parts: &[(String, BTreeSet<u64>)],
+    mut ask: impl FnMut(&str) -> Result<String, String>,
+) -> Result<BTreeMap<u64, Vec<String>>, String> {
+    let mut summaries: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for (request, holders) in parts {
+        let mut summary = None;
+        for _ in 0..2 {
+            summary = parse_summary(&ask(request)?);
+            if summary.is_some() {
+                break;
             }
         }
+        let Some(summary) = summary else {
+            return Err(tr("the model's answer left out some of the layers; nothing was renamed").to_string());
+        };
+        for id in holders {
+            summaries.entry(*id).or_default().push(summary.clone());
+        }
     }
-    tiers.into_iter().flatten().take(ELSEWHERE).collect()
+    Ok(summaries)
 }
 
 /// Most entries in a layer's summary of its contents.
@@ -272,12 +309,14 @@ pub(crate) fn start(app: &mut FigApp, data: &Value) {
         eligible(&layers).into_iter().filter_map(|id| Some((id, data["guids"][id.to_string()].as_str()?.to_string()))).collect();
     let (Some(doc), false) = (data["doc"].as_u64(), eligible.is_empty()) else { return };
     let roots: Vec<u64> = data["ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
-    let (requests, current) = (requests(&layers), current_names(&layers));
+    let (context, current) = (context_requests(&layers), current_names(&layers));
     let (tx, result) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let (thread_cancel, wake) = (cancel.clone(), app.ui_context.clone());
     let spawned = std::thread::Builder::new().name("rename-layers".into()).spawn(move || {
-        let outcome = ask_all(&requests, &current, |request| figcraft_agent::complete(&provider, SYSTEM, request, &thread_cancel));
+        let mut ask = |request: &str| figcraft_agent::complete(&provider, SYSTEM, request, &thread_cancel);
+        // First what the parts no request lists hold, then the names, with those summaries.
+        let outcome = summarize(&context, &mut ask).and_then(|summaries| ask_all(&requests(&layers, &summaries), &current, &mut ask));
         let _ = tx.send(outcome);
         if let Some(ctx) = wake {
             ctx.request_repaint();
