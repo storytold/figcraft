@@ -125,6 +125,12 @@ pub struct DevUi {
     /// The measurement labels drawn last frame (screen rects, wherever they were placed), with
     /// their line, for the pointer. The overlay draws them from a shared borrow of the app.
     labels: std::cell::RefCell<Vec<(Rect, LineOf)>>,
+    /// Each measurement drawn last frame once, at its first label drawn (in drawing order), with
+    /// that label's text: the keyboard's stops ([`focus_stops`]).
+    measure_stops: std::cell::RefCell<Vec<(Rect, LineOf, String)>>,
+    /// The overlay focus stop the open menu was opened from with the keyboard, and whether the
+    /// menu's first item has had the keyboard yet: the menu takes it, and gives it back on closing.
+    menu_keys: Option<(Id, bool)>,
     /// The labelled measurement lines drawn last frame (screen ends), with their line: a press on
     /// one before the next paint is checked as one on a label is.
     lines: std::cell::RefCell<Vec<(Pos2, Pos2, LineOf)>>,
@@ -496,10 +502,20 @@ fn placed_pick(m: &Placed) -> Picked {
     Picked::measurement(m.from, m.index, &m.measurement)
 }
 
-/// Keep the measurement labels (screen rects) and labelled lines (screen ends) the overlay drew
-/// this frame, each with its line, for the pointer.
-pub fn labels_drawn(app: &FigApp, labels: Vec<(Rect, LineOf)>, lines: Vec<(Pos2, Pos2, LineOf)>) {
-    *app.ui.dev.labels.borrow_mut() = labels;
+/// Keep the measurement labels (screen rects, with the text they show) and labelled lines (screen
+/// ends) the overlay drew this frame, each with its line, for the pointer and the keyboard.
+pub fn labels_drawn(app: &FigApp, labels: Vec<(Rect, LineOf, String)>, lines: Vec<(Pos2, Pos2, LineOf)>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut stops = Vec::new();
+    let mut hits = Vec::with_capacity(labels.len());
+    for (r, l, text) in labels {
+        hits.push((r, l));
+        if seen.insert(l.what) {
+            stops.push((r, l, text));
+        }
+    }
+    *app.ui.dev.labels.borrow_mut() = hits;
+    *app.ui.dev.measure_stops.borrow_mut() = stops;
     *app.ui.dev.lines.borrow_mut() = lines;
 }
 
@@ -628,10 +644,49 @@ fn pick(app: &mut FigApp, what: Picked) {
 /// it (a callout anywhere, a measurement's lines across themselves), a double-click on a
 /// measurement edits its label and a right-click opens its menu. True when the pointer was theirs.
 pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
+    input_with(app, ctx, pos, &Buttons::read(ctx))
+}
+
+/// What the mouse buttons did in one input pass, as the overlay reads it.
+#[derive(Clone, Copy, Default)]
+struct Buttons {
+    /// The primary button went down (where: `press_at`), is down at the end, went up (where:
+    /// `release_at`), and the press made a double-click.
+    pressed: bool,
+    down: bool,
+    press_at: Option<Pos2>,
+    release_at: Option<Pos2>,
+    double: bool,
+    /// The secondary button went down (where: `right_at`), is down at the end, went up.
+    secondary: bool,
+    right_at: Option<Pos2>,
+    right_down: bool,
+    right_released: bool,
+}
+
+impl Buttons {
+    fn read(ctx: &egui::Context) -> Self {
+        use egui::PointerButton::{Primary, Secondary};
+        let mut b = ctx.input(|i| Self {
+            pressed: i.pointer.primary_pressed(),
+            down: i.pointer.primary_down(),
+            double: i.pointer.button_double_clicked(Primary),
+            secondary: i.pointer.secondary_pressed(),
+            right_down: i.pointer.button_down(Secondary),
+            right_released: i.pointer.button_released(Secondary),
+            ..Self::default()
+        });
+        (b.press_at, b.right_at, b.release_at) = (pressed_at(ctx, Primary), pressed_at(ctx, Secondary), released_at(ctx));
+        b
+    }
+}
+
+/// [`input`] for the buttons `b` did.
+fn input_with(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, b: &Buttons) -> bool {
     follow(app);
-    let (pressed, down, secondary) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.secondary_pressed()));
+    let (pressed, down, secondary) = (b.pressed, b.down, b.secondary);
     if let Some(p) = app.ui.dev.press.take() {
-        follow_press(app, ctx, p, pos, down);
+        follow_press(app, ctx, p, pos, b);
         return true;
     }
     // A fresh right press makes its own claim: one left over from a release off the canvas (where
@@ -644,8 +699,7 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
     // go of the picked one all the same. A right-click on one still opens its menu with any tool.
     // The release of a right press taken here is kept from the canvas (whose own menu opens then),
     // even when the pointer slipped off what was pressed.
-    let (right_released, right_down) =
-        ctx.input(|i| (i.pointer.button_released(egui::PointerButton::Secondary), i.pointer.button_down(egui::PointerButton::Secondary)));
+    let (right_released, right_down) = (b.right_released, b.right_down);
     if app.ui.dev.right_held && (right_released || !right_down) {
         app.ui.dev.right_held = false;
         if right_released {
@@ -670,8 +724,8 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
     // where its button went down, as the canvas tests it, even if the pointer moved on since.
     // A primary press is what picks or drags (with a secondary one in the same frame too).
     let pos = match (pressed, secondary) {
-        (true, _) => pressed_at(ctx, egui::PointerButton::Primary).unwrap_or(pos),
-        (false, true) => pressed_at(ctx, egui::PointerButton::Secondary).unwrap_or(pos),
+        (true, _) => b.press_at.unwrap_or(pos),
+        (false, true) => b.right_at.unwrap_or(pos),
         _ => pos,
     };
     if (pressed || secondary) && stale_under(app, pos) {
@@ -697,21 +751,23 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
         } else {
             // Pressed and let go in this one frame: settled where it was let go, not left to the
             // next frame's pointer.
-            follow_press(app, ctx, p, pos, false);
+            follow_press(app, ctx, p, pos, b);
         }
     } else if secondary {
         app.ui.dev.menu = Some((pos, what, line, ctx.cumulative_frame_nr()));
+        app.ui.dev.menu_keys = None;
         app.ui.dev.right_held = true;
     }
     true
 }
 
-/// Press `p` on a callout or measurement this frame, the pointer at `pos` and the button `down`
-/// or not: dragged on, or let go (dropped where it was moved to, or a double-click on a label).
-fn follow_press(app: &mut FigApp, ctx: &egui::Context, mut p: Press, pos: Pos2, down: bool) {
+/// Press `p` on a callout or measurement this frame, the pointer at `pos` and the buttons as `b`
+/// has them: dragged on, or let go (dropped where it was moved to, or a double-click on a label).
+fn follow_press(app: &mut FigApp, ctx: &egui::Context, mut p: Press, pos: Pos2, b: &Buttons) {
+    let down = b.down;
     // Where the pointer is, or where this frame let go: the drop lands there (let go off the
     // canvas: where it last was on it).
-    let pos = match (down, released_at(ctx)) {
+    let pos = match (down, b.release_at) {
         (true, _) | (false, None) => pos,
         (false, Some(r)) if app.canvas.rect.contains(r) => r,
         (false, Some(_)) => p.at,
@@ -731,11 +787,19 @@ fn follow_press(app: &mut FigApp, ctx: &egui::Context, mut p: Press, pos: Pos2, 
         if p.moved {
             drop_moved(app, p);
         } else if let Picked::Measurement(..) = p.what
-            && ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
+            && b.double
         {
             app.ui.dev.label_edit = label_edit_of(app, p.what, p.line);
         }
     }
+}
+
+/// A click at `at` whose press and release come in this one input pass (egui itself hands a
+/// release to the next pass, so only a test can send them together): what [`input`] does then.
+#[cfg(test)]
+pub fn click_in_one_pass(app: &mut FigApp, ctx: &egui::Context, at: Pos2) -> bool {
+    let b = Buttons { pressed: true, press_at: Some(at), release_at: Some(at), ..Buttons::default() };
+    input_with(app, ctx, at, &b)
 }
 
 /// The keyboard's way to the callouts and kept measurements drawn this frame: each is a stop in
@@ -744,7 +808,10 @@ fn follow_press(app: &mut FigApp, ctx: &egui::Context, mut p: Press, pos: Pos2, 
 /// removes it, Enter edits a measurement's label, Shift+F10 or the Menu key opens its menu and
 /// Escape lets it go, each giving the keyboard back to the canvas where it ends there.
 pub fn focus_stops(app: &mut FigApp, ui: &mut Ui) {
+    // What was picked is checked against the file first: one an edit made uncertain is let go.
+    follow(app);
     let Ok(ds) = app.session.ds() else { return };
+    let (uid, page) = (ds.uid, ds.page);
     let dev = &app.ui.dev;
     let mut stops: Vec<(Rect, Picked, usize, String)> = Vec::new();
     for (r, what) in &dev.callouts {
@@ -752,24 +819,30 @@ pub fn focus_stops(app: &mut FigApp, ui: &mut Ui) {
         let label = ds.doc.node(id).and_then(|n| n.annotations.get(k)).map(|a| a.label.clone()).unwrap_or_default();
         stops.push((*r, *what, 0, trf("{label}, annotation", &[("label", &label)])));
     }
-    // A measurement once, at its first label drawn.
-    let measured = &dev.measured;
-    for (r, l) in dev.labels.borrow().iter() {
-        if stops.iter().any(|s| s.1 == l.what) {
-            continue;
-        }
-        let label = measured.iter().find(|m| placed_pick(m) == l.what).and_then(|m| m.lines.get(l.line)?.label.clone()).unwrap_or_default();
-        stops.push((*r, l.what, l.line, trf("{label}, measurement", &[("label", &label)])));
+    // Each measurement once, at its first label drawn, named by that label's text.
+    for (r, l, text) in dev.measure_stops.borrow().iter() {
+        stops.push((*r, l.what, l.line, trf("{label}, measurement", &[("label", text)])));
     }
     let picked = dev.picked.as_ref().map(|p| p.0);
     let canvas = crate::a11y::canvas_id(ui.ctx());
     for (rect, what, line, name) in stops {
-        let resp = ui.interact(rect, Id::unique(("dev_overlay_stop", what)), Sense::focusable_noninteractive());
+        let stop = stop_id(uid, page, what);
+        let resp = ui.interact(rect, stop, Sense::focusable_noninteractive());
         crate::a11y::list_item(&resp, &name, picked == Some(what));
         if resp.gained_focus() {
             pick(app, what);
         }
         if !resp.has_focus() {
+            continue;
+        }
+        // The keys act only on the pick this stop holds, as checked above. Let go of (an edit
+        // made it uncertain, or another was picked), the stop gives the keyboard back to the
+        // canvas, so a key never lands on whatever came into its place.
+        let holds = app.ui.dev.picked.as_ref().is_some_and(|(w, sel)| *w == what && *sel == app.session.selection());
+        if !holds {
+            if let Some(c) = canvas {
+                ui.memory_mut(|m| m.request_focus(c));
+            }
             continue;
         }
         let (delete, enter, menu, escape) = ui.input_mut(|i| {
@@ -783,6 +856,7 @@ pub fn focus_stops(app: &mut FigApp, ui: &mut Ui) {
         });
         if menu {
             app.ui.dev.menu = Some((rect.center(), what, line, ui.ctx().cumulative_frame_nr()));
+            app.ui.dev.menu_keys = Some((stop, false));
         } else if enter && matches!(what, Picked::Measurement(..)) {
             app.ui.dev.label_edit = label_edit_of(app, what, line);
         } else if delete || escape {
@@ -795,6 +869,12 @@ pub fn focus_stops(app: &mut FigApp, ui: &mut Ui) {
             }
         }
     }
+}
+
+/// The keyboard stop of callout or measurement `what`, drawn on page `page` of document `uid`
+/// (another document or page never shares one).
+fn stop_id(uid: u64, page: NodeId, what: Picked) -> Id {
+    Id::unique(("dev_overlay_stop", uid, page, what))
 }
 
 /// Whether a callout or measurement is being pressed or dragged (it keeps the pointer).
@@ -958,8 +1038,32 @@ pub fn menu(app: &mut FigApp, ctx: &egui::Context) {
         });
     });
     let away = ctx.cumulative_frame_nr() != opened && ctx.input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer();
-    if action.is_some() || relabel || away || ctx.input(|i| i.key_pressed(Key::Escape)) {
+    // This Escape closes the menu: what is behind it leaves it alone.
+    let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+    if action.is_some() || relabel || away || escape {
         app.ui.dev.menu = None;
+        // Opened from the keyboard, the keyboard goes back: after Escape to the stop it was opened
+        // from, after a pick to the canvas (the label field takes it for Edit label), after a
+        // click elsewhere to where that click put it.
+        if let Some((opener, _)) = app.ui.dev.menu_keys.take() {
+            let to = if escape {
+                Some(opener)
+            } else if action.is_some() {
+                crate::a11y::canvas_id(ctx)
+            } else {
+                None
+            };
+            if let Some(to) = to {
+                ctx.memory_mut(|m| m.request_focus(to));
+            }
+        }
+    } else if let Some((opener, false)) = app.ui.dev.menu_keys {
+        // Opened from the keyboard: its first item takes it (once drawn).
+        if let Some(first) = crate::a11y::first_in(ctx, resp.response.layer_id) {
+            ctx.memory_mut(|m| m.request_focus(first));
+            app.ui.dev.menu_keys = Some((opener, true));
+        }
+        ctx.request_repaint();
     }
     if relabel {
         app.ui.dev.label_edit = label_edit_of(app, what, line);

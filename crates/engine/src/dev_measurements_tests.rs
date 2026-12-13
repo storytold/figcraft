@@ -191,6 +191,23 @@ fn a_measurement_started_in_one_file_keeps_nothing_in_another() {
     ok(&mut s, "doc.switch", json!({"index": 1}));
     s.pointer(&PointerEvent::at(PointerKind::Up, 45.0, 21.0, 1.0)).unwrap();
     assert!(s.docs.iter().all(|d| d.doc.node(a).is_some_and(|n| n.measurements.is_empty())), "nothing is kept in either");
+    // Pressed in A, switched to B and back before the release: over all the same.
+    ok(&mut s, "doc.switch", json!({"index": 0}));
+    s.pointer(&PointerEvent::at(PointerKind::Down, 45.0, 21.0, 1.0)).unwrap();
+    ok(&mut s, "doc.switch", json!({"index": 1}));
+    ok(&mut s, "doc.switch", json!({"index": 0}));
+    s.pointer(&PointerEvent::at(PointerKind::Up, 45.0, 21.0, 1.0)).unwrap();
+    assert!(s.docs.iter().all(|d| d.doc.node(a).is_some_and(|n| n.measurements.is_empty())), "nothing kept after coming back");
+    // So is one whose page was left and shown again.
+    let page = s.page().unwrap();
+    let other = id_of(&ok(&mut s, "page.add", json!({}))["id"]).unwrap();
+    ok(&mut s, "page.select", json!({"id": page}));
+    s.pointer(&PointerEvent::at(PointerKind::Down, 45.0, 21.0, 1.0)).unwrap();
+    ok(&mut s, "page.select", json!({"id": other}));
+    ok(&mut s, "page.select", json!({"id": page}));
+    s.pointer(&PointerEvent::at(PointerKind::Up, 45.0, 21.0, 1.0)).unwrap();
+    assert!(s.doc().unwrap().node(a).unwrap().measurements.is_empty(), "nothing kept after the page came back");
+    ok(&mut s, "doc.switch", json!({"index": 1}));
     // A fresh click in B still measures there.
     s.pointer(&PointerEvent::at(PointerKind::Down, 45.0, 21.0, 1.0)).unwrap();
     s.pointer(&PointerEvent::at(PointerKind::Up, 45.0, 21.0, 1.0)).unwrap();

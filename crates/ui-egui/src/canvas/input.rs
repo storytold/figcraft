@@ -314,6 +314,23 @@ fn space_at_release(i: &egui::InputState) -> Option<bool> {
     })
 }
 
+/// A callout or kept measurement held by the pointer: settled by this frame's release when there
+/// is one (off the canvas: where it was last on it), or else moved to where the pointer is. True
+/// when the overlay took the frame.
+fn overlay_press(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<Pos2>) -> bool {
+    match crate::dev_mode::released_at(ctx) {
+        Some(at) if app.canvas.rect.contains(at) => {
+            crate::dev_mode::input(app, ctx, at);
+            true
+        }
+        Some(_) => {
+            crate::dev_mode::end_released(app, ctx);
+            true
+        }
+        None => hover_pos.filter(|p| app.canvas.rect.contains(*p)).is_some_and(|pos| crate::dev_mode::input(app, ctx, pos)),
+    }
+}
+
 /// The pointer and keys on the canvas. False when something on it with a cursor of its own has
 /// the pointer (a comment pin, a ruler guide, a gradient or padding handle): the tool's cursor
 /// then doesn't show.
@@ -346,12 +363,9 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     app.canvas.space_keep = space_keep && moving;
     // A callout or kept measurement being dragged has the pointer until it is let go, over a
     // spacing handle, a comment pin or anything else on the canvas. Let go this frame, it goes
-    // where it was let go (off the canvas: where it was last on it), wherever the pointer went next.
-    if !app.canvas.dragging
-        && crate::dev_mode::pressing(app)
-        && let Some(pos) = crate::dev_mode::released_at(&ctx).or(hover_pos).filter(|p| app.canvas.rect.contains(*p))
-        && crate::dev_mode::input(app, &ctx, pos)
-    {
+    // where it was let go (off the canvas: where it was last on it), wherever the pointer went next,
+    // before anything the pointer is over now can take the frame.
+    if !app.canvas.dragging && crate::dev_mode::pressing(app) && overlay_press(app, &ctx, hover_pos) {
         return false;
     }
     if !app.canvas.dragging && crate::selection_spacing::input(app, &ctx, hover_pos, resp.hovered(), app.canvas.space_pan) {

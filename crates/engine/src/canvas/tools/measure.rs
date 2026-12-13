@@ -56,18 +56,27 @@ impl Session {
         Some(Measurement { to: Some(to), side: Some(side), to_side: Some(nearest_side(b, ev.p(), Some(side))), ..Default::default() })
     }
 
+    /// End a Measurement tool gesture under way, keeping nothing (another document or page came
+    /// to the front).
+    pub(crate) fn end_measure_gesture(&mut self) {
+        if matches!(self.tool.gesture, Gesture::Measure { .. }) {
+            self.tool.gesture = Gesture::None;
+            self.tool.overlay.guides.clear();
+            self.tool.overlay.measure_box = None;
+        }
+    }
+
     /// The Measurement tool's pointer: hover shows the side a press would start at, a drag shows
     /// the measurement a release would keep, and the release keeps it.
     pub(crate) fn measure_pointer(&mut self, ev: &PointerEvent) -> Result<()> {
         self.tool.overlay.cursor = Cursor::Crosshair;
         // A measurement started in another document or on another page (switched to since) is
         // over: its layer is not this one's, even with the same id.
+        // (A switch by a command ends it at once: [`Self::end_measure_gesture`].)
         if let Gesture::Measure { doc, page, .. } = self.tool.gesture
             && self.ds().is_ok_and(|d| d.uid != doc || d.page != page)
         {
-            self.tool.gesture = Gesture::None;
-            self.tool.overlay.guides.clear();
-            self.tool.overlay.measure_box = None;
+            self.end_measure_gesture();
             if matches!(ev.kind, PointerKind::Up | PointerKind::DoubleClick) {
                 return Ok(());
             }

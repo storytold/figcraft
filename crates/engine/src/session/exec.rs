@@ -115,10 +115,16 @@ impl Session {
     /// as it was.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let mark = crate::fonts::stand_ins_mark(self);
+        let shown = self.ds().ok().map(|d| (d.uid, d.page));
         self.exec_depth += 1;
         let result = self.execute_one(id, params);
         self.exec_depth -= 1;
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
+        // Another document or page in front: a Measurement tool gesture started there is over,
+        // even if a later switch comes back before the pointer does.
+        if self.ds().ok().map(|d| (d.uid, d.page)) != shown {
+            self.end_measure_gesture();
+        }
         result
     }
 

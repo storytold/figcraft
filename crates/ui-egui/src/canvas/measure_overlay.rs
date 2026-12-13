@@ -52,11 +52,11 @@ pub fn draw(app: &FigApp, painter: &egui::Painter, t: &Tokens, avoid: Option<Rec
     let galleys: Vec<_> = labels.iter().map(|(_, _, l, _)| painter.layout_no_wrap(l.clone(), semibold(10.0), Color32::WHITE)).collect();
     let lines: Vec<(Pos2, Pos2, Vec2)> = labels.iter().zip(&galleys).map(|((a, b, ..), g)| (*a, *b, g.size() + PAD * 2.0)).collect();
     let mut hits = Vec::new();
-    for ((r, g), (.., owner)) in place_labels(&lines, avoid.as_slice()).into_iter().zip(galleys).zip(&labels) {
+    for ((r, g), (_, _, text, owner)) in place_labels(&lines, avoid.as_slice()).into_iter().zip(galleys).zip(&labels) {
         painter.rect_filled(r, CornerRadius::same(3), t.guide);
         painter.galley(r.min + PAD, g, Color32::WHITE);
         if let Some(l) = owner {
-            hits.push((r, *l));
+            hits.push((r, *l, text.clone()));
         }
     }
     crate::dev_mode::labels_drawn(app, hits, lines_drawn);
