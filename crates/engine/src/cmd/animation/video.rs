@@ -11,7 +11,7 @@ use crate::params::{num, string};
 use crate::{EngineError, Result, Session, bad};
 use figcraft_doc::anim::motion::{self, TimelineSettings};
 use figcraft_doc::{Document, ExportSetting, ExportSize, NodeId};
-use figcraft_format::audio::{self, Voice};
+use figcraft_format::audio::{self, DecodeError, Voice};
 use figcraft_format::video::{CodecId, MAX_SIDE, Mp4Encoder, Soundtrack, WebmWriter};
 use figcraft_geom::Rect;
 use serde_json::{Value, json};
@@ -169,8 +169,9 @@ type Voiced = (Arc<audio::Sound>, f64);
 /// `codec`: `None` when no track plays in that time. Of each file, only the parts heard in the
 /// video are decoded and kept, all of them within `budget` frames: the parts its tracks play,
 /// those that overlap joined into one, so tracks that play the same part, or one inside
-/// another's, share its samples whatever their order. A track whose file can't be read, or whose
-/// part doesn't fit beside the others', is left out and named in the warnings.
+/// another's, share its samples whatever their order. When a joined part doesn't fit, each of its
+/// tracks tries its own part instead. A track whose file can't be read, or whose part doesn't fit
+/// beside the others', is left out and named in the warnings.
 fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId, budget: usize) -> Result<(Option<Soundtrack>, Vec<String>)> {
     let tracks = doc.node(page).map(motion::audio_of).unwrap_or_default();
     // Each track heard in the video (a track that starts at or after the end of the timeline
@@ -191,20 +192,32 @@ fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId, bu
         }
     }
     // Each joined part's samples once decoded (or why not), in the order the tracks first need them.
-    let mut decoded: Vec<Option<std::result::Result<Voiced, String>>> = vec![None; joined.len()];
+    let mut decoded: Vec<Option<std::result::Result<Voiced, DecodeError>>> = vec![None; joined.len()];
+    // Parts decoded on their own, for tracks whose joined part doesn't fit.
+    let mut alone: Vec<(&str, u32, u32, Voiced)> = Vec::new();
     let (mut voices, mut warnings) = (Vec::new(), Vec::new());
     let mut room = budget;
+    // `from` to `to` ms of `source`, decoded within what the budget has left.
+    let mut decode = |source: &str, from: u32, to: u32| -> std::result::Result<Voiced, DecodeError> {
+        let missing = || DecodeError::Unreadable("the sound file is missing from this document".into());
+        let bytes = doc.images.get(source).and_then(|i| i.bytes()).ok_or_else(missing)?;
+        let (sound, from_ms) = audio::decode_range(&bytes, from, to, room, &AtomicBool::new(false))?;
+        room -= sound.frames.len();
+        Ok((Arc::new(sound), from_ms))
+    };
     for (track, from, to) in heard {
-        let Some(i) = joined.iter().position(|(s, f, t)| *s == track.source && *f <= from && to <= *t) else { continue };
+        let source = track.source.as_str();
+        let Some(i) = joined.iter().position(|(s, f, t)| *s == source && *f <= from && to <= *t) else { continue };
         let (_, part_from, part_to) = joined[i];
-        let sound = decoded[i]
-            .get_or_insert_with(|| {
-                let bytes = doc.images.get(&track.source).and_then(|i| i.bytes()).ok_or("the sound file is missing from this document")?;
-                let (sound, from_ms) = audio::decode_range(&bytes, part_from, part_to, room, &AtomicBool::new(false)).map_err(|e| e.to_string())?;
-                room -= sound.frames.len();
-                Ok((Arc::new(sound), from_ms))
-            })
-            .clone();
+        let mut sound = decoded[i].get_or_insert_with(|| decode(source, part_from, part_to)).clone();
+        // A joined part too big for the budget: this track's own part may still fit (or have been
+        // decoded for another track already).
+        if matches!(sound, Err(DecodeError::TooBig)) {
+            sound = match alone.iter().find(|(s, f, t, _)| *s == source && *f <= from && to <= *t) {
+                Some((.., voiced)) => Ok(voiced.clone()),
+                None => decode(source, from, to).inspect(|voiced| alone.push((source, from, to, voiced.clone()))),
+            };
+        }
         match sound {
             Ok((sound, from_ms)) => voices.push(Voice { track: track.clone(), sound, from_ms }),
             Err(why) => warnings.push(format!("the audio track {} is not in the video: {why}", track.name)),
@@ -381,5 +394,32 @@ mod tests {
             assert!(first > 0.2 && second > 0.2, "{starts:?}: both tracks are heard: {first} {second}");
             assert!(between < first / 10.0, "{starts:?}: quiet between them: {between}");
         }
+    }
+
+    /// Overlapping parts of one file that don't fit the budget together: the track that fits alone
+    /// still plays, and only the other is left out.
+    #[test]
+    fn a_track_that_fits_alone_plays_when_the_joined_part_does_not() {
+        let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav_after(1000, 1000, 8000));
+        let mut s = Session::new();
+        // 150 ms each (1201 frames), overlapping by 50 ms: 2001 frames joined, past the budget.
+        for (name, start, trim_in) in [("First", 0, 1000), ("Second", 300, 1100)] {
+            let id = s.execute("motion.audio", &json!({"data": wav, "name": name})).expect("add")["id"].clone();
+            s.execute("motion.audioUpdate", &json!({"id": id, "start": start, "trimIn": trim_in, "trimOut": trim_in + 150})).expect("trim");
+        }
+        let page = s.ds().expect("doc").page;
+        let (sound, warnings) = soundtrack(s.doc().expect("doc"), page, 500, CodecId::Opus, 1_500).expect("a soundtrack");
+        assert!(warnings.len() == 1 && warnings[0].contains("Second") && !warnings[0].contains("First"), "{warnings:?}");
+        let mut webm = figcraft_format::video::WebmWriter::with_sound(2, 2, 2, sound).expect("a writer");
+        webm.push(&[255; 16]).expect("a frame");
+        let heard = figcraft_format::audio::decode(&webm.finish().expect("a file"), usize::MAX, &std::sync::atomic::AtomicBool::new(false))
+            .expect("its sound");
+        let loudest = |from: u32, to: u32| {
+            let at = |ms: u32| (ms * heard.rate / 1000) as usize;
+            heard.frames[at(from)..at(to)].iter().fold(0.0f32, |m, [l, r]| m.max(l.abs()).max(r.abs()))
+        };
+        let (first, second) = (loudest(20, 90), loudest(320, 390));
+        assert!(first > 0.2, "the track that fits is heard: {first}");
+        assert!(second < first / 10.0, "the one left out is not: {second}");
     }
 }
