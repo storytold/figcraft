@@ -82,25 +82,39 @@ fn placement_keeps_rotation_and_flips_but_not_skew() {
 
 #[test]
 fn dash_offsets_are_kept_within_one_pattern() {
-    assert_eq!(dash_offset(&[20.0, 10.0], 0.0, true), 0.0);
-    assert_eq!(dash_offset(&[20.0, 10.0], 30.0, true), 0.0, "a whole pattern is none");
+    // A closed outline runs the pattern as it is, whatever its length.
+    let closed = |offset: f64| dash_offset(&[20.0, 10.0], offset, 100.0, true);
+    assert_eq!(closed(0.0), 0.0);
+    assert_eq!(closed(30.0), 0.0, "a whole pattern is none");
     // Into the dash and into the gap, whatever the caps.
-    assert_eq!(dash_offset(&[20.0, 10.0], 5.0, true), 5.0);
-    assert_eq!(dash_offset(&[20.0, 10.0], 25.0, true), 25.0);
+    assert_eq!(closed(5.0), 5.0);
+    assert_eq!(closed(25.0), 25.0);
     // Backwards.
-    assert_eq!(dash_offset(&[20.0, 10.0], -5.0, true), 25.0);
-    // An open line starts half its first dash in by itself.
-    assert_eq!(dash_offset(&[20.0, 10.0], 10.0, false), 0.0);
-    assert_eq!(dash_offset(&[20.0, 10.0], 15.0, false), 5.0);
-    assert_eq!(dash_offset(&[20.0, 10.0], 5.0, false), 25.0);
-    assert_eq!(dash_offset(&[20.0, 10.0], 0.0, false), 0.0, "none: the line's own fit");
+    assert_eq!(closed(-5.0), 25.0);
+    // An open line that the pattern fits as it is starts half its first dash in by itself.
+    let open = |offset: f64| dash_offset(&[20.0, 10.0], offset, 90.0, false);
+    assert_eq!(open(10.0), 0.0);
+    assert_eq!(open(15.0), 5.0);
+    assert_eq!(open(5.0), 25.0);
+    assert_eq!(open(0.0), 0.0, "none: the line's own fit");
     // An odd pattern repeats: one pattern is twice the list.
-    assert_eq!(dash_offset(&[4.0, 2.0, 1.0], 9.0, true), 9.0);
+    assert_eq!(dash_offset(&[4.0, 2.0, 1.0], 9.0, 100.0, true), 9.0);
     for bad in [f64::NAN, f64::INFINITY] {
-        assert_eq!(dash_offset(&[20.0, 10.0], bad, true), 0.0);
+        assert_eq!(dash_offset(&[20.0, 10.0], bad, 100.0, true), 0.0);
     }
-    assert_eq!(dash_offset(&[0.0, 0.0], 3.0, true), 0.0);
-    assert_eq!(dash_offset(&[], 3.0, true), 0.0);
+    assert_eq!(dash_offset(&[0.0, 0.0], 3.0, 100.0, true), 0.0);
+    assert_eq!(dash_offset(&[], 3.0, 100.0, true), 0.0);
+    assert_eq!(dash_offset(&[20.0, 10.0], 3.0, f64::NAN, false), 3.0, "a line of no length runs the pattern as it is");
+}
+
+/// An open line the pattern doesn't fit scales it: the offset is the same share of the scaled
+/// pattern, so the line starts where the file's does in its pattern.
+#[test]
+fn an_open_lines_offset_follows_its_fitted_pattern() {
+    // 30 long with [10, 10]: one pattern, scaled to [15, 15], which starts 7.5 in by itself.
+    let o = dash_offset(&[10.0, 10.0], 2.0, 30.0, false);
+    let start = (7.5 + o).rem_euclid(30.0);
+    assert!((start - 3.0).abs() < 1e-9, "2 into [10, 10] is 3 into [15, 15], not {start}");
 }
 
 #[test]

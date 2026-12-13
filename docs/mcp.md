@@ -1773,7 +1773,9 @@ dashed stroke, and `null` clears it (dashes then take `startCap` and `endCap`, t
 `node.set {dashOffset}` moves the pattern along each subpath by that many points (a positive
 offset moves the dashes back; 0, the default, leaves them where the fit puts them), and
 `node.set {dashCorners: true}` centres a dash on every corner and spreads the dashes evenly along
-each side between corners. `node.get` shows both only when set.
+each side between corners. `node.get` shows both only when set. `.fig` and Penpot files have no
+place for either: those exports keep the dash pattern, leave the placement out and say so in their
+warnings.
 Points' own caps and joins (`vector.edit.strokeCap`, `vector.edit.strokeJoin`) apply to dashed
 strokes too: a dash running through a point draws that point's join there, and a dash at the start
 or end of an open path takes that point's cap; every other dash end keeps the dash cap.

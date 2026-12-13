@@ -240,6 +240,12 @@ impl StrokeProps {
         }
     }
 
+    /// Whether a dashed stroke's dashes are moved by a dash offset or centred on corners, which
+    /// formats with only a dash pattern can't keep.
+    pub fn places_dashes(&self) -> bool {
+        !self.dashes.is_empty() && (self.dash_offset != 0.0 || self.dash_corners)
+    }
+
     /// The variable width profile, when there is one with points.
     pub fn profile(&self) -> Option<&WidthProfile> {
         self.width_profile.as_ref().filter(|p| !p.points.is_empty())

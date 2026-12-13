@@ -439,9 +439,9 @@ pub fn stroke_center(path: &BezPath, width: f64, props: &StrokeProps) -> BezPath
 pub(crate) fn stroke_dashes(path: &BezPath, props: &StrokeProps) -> Option<Vec<f64>> {
     let caps = props.band_caps();
     // Each subpath restarts the pattern, so it can add up to one more pattern's worth of dashes;
-    // with dashes centred on corners each side between corners can (a segment at most).
+    // with dashes centred on corners each side between corners can.
     let subpaths = if props.dash_corners {
-        path.segments().count() as f64
+        width::corner_sides(path) as f64
     } else {
         path.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() as f64
     };

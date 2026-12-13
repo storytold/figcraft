@@ -163,17 +163,34 @@ fn an_offset_into_a_gap_is_kept_whatever_the_caps() {
     }
 }
 
+/// The layers named `name`, in order.
+fn nodes<'a>(d: &'a Document, f: NodeId, name: &str) -> Vec<&'a Node> {
+    d.subtree(f).into_iter().filter_map(|i| d.node(i)).filter(|n| n.name == name).collect()
+}
+
 /// An open path is a line in this respect: half a dash in is where it starts anyway, so that
-/// offset is left out, and any other is applied; an outline with an open subpath among closed
-/// ones is open.
+/// offset is left out, and any other is applied.
 #[test]
 fn an_open_path_starts_half_a_dash_in_and_takes_other_offsets() {
     let (d, f) = import(
-        r##"<path id="half" d="M0 0 L40 0 L40 40" fill="none" stroke="#000" stroke-dasharray="4 2" stroke-dashoffset="2"/><path id="one" d="M0 60 L40 60" fill="none" stroke="#000" stroke-dasharray="4 2" stroke-dashoffset="1"/><path id="mixed" d="M0 100 L40 100 L20 140 Z M60 100 L100 100" fill="none" stroke="#000" stroke-dasharray="4 2" stroke-dashoffset="2"/>"##,
+        r##"<path id="half" d="M0 0 L40 0 L40 40" fill="none" stroke="#000" stroke-dasharray="4 2" stroke-dashoffset="2"/><path id="one" d="M0 60 L36 60" fill="none" stroke="#000" stroke-dasharray="4 2" stroke-dashoffset="1"/>"##,
     );
     assert_eq!(dash(&d, f, "half"), (vec![4.0, 2.0], 0.0), "half a dash in is where an open path starts");
     assert_eq!(dash(&d, f, "one"), (vec![4.0, 2.0], 5.0), "one in: a pattern less one past half a dash in");
-    assert_eq!(dash(&d, f, "mixed"), (vec![4.0, 2.0], 0.0), "an open subpath makes the outline open");
+}
+
+/// A closed outline and an open line in one path need different dash offsets for the same
+/// `stroke-dashoffset` (the line starts half a dash in by itself), so each takes a layer of its own
+/// with its own offset.
+#[test]
+fn a_path_with_closed_and_open_subpaths_takes_a_layer_for_each_offset() {
+    let (d, f) = import(
+        r##"<path id="mixed" d="M0 100 L40 100 L20 140 Z M60 100 L100 100" fill="none" stroke="#000" stroke-dasharray="4 2" stroke-dashoffset="2"/><path id="same" d="M0 0 L40 0 L20 40 Z M60 0 L100 0 L80 40 Z" fill="none" stroke="#000" stroke-dasharray="4 2" stroke-dashoffset="2"/>"##,
+    );
+    let mut offsets: Vec<f64> = nodes(&d, f, "mixed").iter().map(|n| n.stroke.dash_offset).collect();
+    offsets.sort_by(f64::total_cmp);
+    assert_eq!(offsets, vec![0.0, 2.0], "the triangle starts 2 in, the line half a dash in by itself");
+    assert_eq!(nodes(&d, f, "same").len(), 1, "subpaths that take the same offset stay one layer");
 }
 
 /// A filled and stroked path with an open subpath becomes a fill layer and a stroke layer: the
@@ -184,10 +201,12 @@ fn a_filled_and_stroked_open_path_splits_and_its_stroke_layer_is_open() {
     let (d, f) = import(
         r##"<path id="both" d="M0 0 L40 0 L40 40" fill="#F00" stroke="#000" stroke-dasharray="4 2" stroke-dashoffset="2"/><path id="bothmixed" d="M0 60 L40 60 L20 100 Z M60 60 L100 60 L100 100" fill="#F00" stroke="#000" stroke-dasharray="4 2" stroke-dashoffset="2"/><path id="bothclosed" d="M0 120 L40 120 L20 160 Z" fill="#F00" stroke="#000" stroke-dasharray="4 2" stroke-dashoffset="2"/>"##,
     );
-    for id in ["both", "bothmixed"] {
-        let stroke_layer = node(&d, f, id);
-        assert!(stroke_layer.fills.is_empty() && !stroke_layer.strokes.is_empty(), "{id}: the stroke layer carries the stroke alone");
-        assert_eq!(dash(&d, f, id), (vec![4.0, 2.0], 0.0), "{id}: an open stroke layer starts half a dash in by itself");
+    for (id, offsets) in [("both", vec![0.0]), ("bothmixed", vec![0.0, 2.0])] {
+        let strokes = nodes(&d, f, id);
+        assert!(strokes.iter().all(|n| n.fills.is_empty() && !n.strokes.is_empty()), "{id}: the stroke layers carry the stroke alone");
+        let mut got: Vec<f64> = strokes.iter().map(|n| n.stroke.dash_offset).collect();
+        got.sort_by(f64::total_cmp);
+        assert_eq!(got, offsets, "{id}: an open stroke starts half a dash in by itself, a closed one 2 in");
         let fill_layer = node(&d, f, &format!("{id} fill"));
         assert!(!fill_layer.fills.is_empty() && fill_layer.strokes.is_empty(), "{id}: the fill layer carries the fill alone");
     }

@@ -449,13 +449,26 @@ fn dash_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], dashes: Option<&
     }
 }
 
+/// Whether every layer of `sel` (one at least) has a dash pattern, the same or not.
+fn every_layer_dashed(doc: &Document, sel: &[NodeId]) -> bool {
+    !sel.is_empty() && sel.iter().all(|id| doc.node(*id).is_some_and(|n| !n.stroke.dashes.is_empty()))
+}
+
 /// Where a dashed stroke's pattern falls: its offset along the path, in points (a positive one
 /// moves the dashes back), and whether a dash sits centred on every corner with the dashes spaced
 /// evenly along each side. `None`: the selected layers differ.
 fn dash_placement_rows(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], offset: Option<f64>, corners: Option<bool>) {
     widgets::setting_row(ui, tr("Dash offset"), |ui| {
-        let e = widgets::number_field(ui, Id::unique("stroke_dash_offset"), Lead::None, offset, "", widgets::SETTING_CONTROL, 1.0);
-        app.field(ids, "dashOffset", e, |v| json!(v));
+        let e = widgets::number_field_mixed(
+            ui,
+            Id::unique("stroke_dash_offset"),
+            Lead::Named(tr("Dash offset")),
+            offset,
+            "",
+            widgets::SETTING_CONTROL,
+            1.0,
+        );
+        app.field_of(ids, "dashOffset", e, |_, n| n.stroke.dash_offset, |v| json!(v));
     });
     if widgets::checkbox_tri(ui, corners, tr("Dash on every corner")) {
         app.set_props(ids, json!({"dashCorners": corners != Some(true)}));
@@ -580,9 +593,12 @@ fn settings_body(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], 
     let weight = common(doc, sel, |n| n.stroke.weight).unwrap_or(1.0).max(1.0);
     let dashes = common(doc, sel, |n| n.stroke.dashes.clone());
     dash_settings(app, ui, &ids, dashes.as_deref(), weight);
-    if dashes.is_some_and(|d| !d.is_empty()) {
+    // Where the dashes fall is set on every dashed layer, whatever its own pattern.
+    if every_layer_dashed(doc, sel) {
         let offset = common(doc, sel, |n| n.stroke.dash_offset);
         dash_placement_rows(app, ui, &ids, offset, common(doc, sel, |n| n.stroke.dash_corners));
+    }
+    if dashes.is_some_and(|d| !d.is_empty()) {
         let [start, end] = common(doc, sel, |n| n.stroke.band_caps().map(StrokeCap::shape)).map_or([None; 2], |c| c.map(Some));
         dash_cap_row(app, ui, &ids, start.filter(|_| start == end));
     }

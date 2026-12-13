@@ -166,6 +166,9 @@ impl<'d> Exporter<'d> {
         if !sp.dashes.is_empty() {
             f.push(("dashPattern", arr(sp.dashes.iter().map(|d| fl(*d)).collect())));
         }
+        if sp.places_dashes() {
+            self.warn("dash offsets and dashes on corners were left out: the dashes start where the pattern does");
+        }
         if let Some([t, r, bo, l]) = sp.sides {
             f.extend([
                 ("borderStrokeWeightsIndependent", b(true)),

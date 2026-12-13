@@ -731,8 +731,10 @@ fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
             doc.get_mut(id)?.stroke.dash_cap = cap;
         }
         "dashOffset" => {
+            // Any finite offset is kept as it is, so a scaled layer's offset (which scaling can
+            // take past any bound) copies across unchanged; drawing takes it within one pattern.
             let o = if v.is_boolean() { None } else { f64_of(v) }.ok_or_else(|| bad(cmd, "`dashOffset` must be a number"))?;
-            doc.get_mut(id)?.stroke.dash_offset = o.clamp(-MAX_DASH_OFFSET, MAX_DASH_OFFSET);
+            doc.get_mut(id)?.stroke.dash_offset = o;
         }
         "dashCorners" => doc.get_mut(id)?.stroke.dash_corners = v.as_bool().ok_or_else(|| bad(cmd, "`dashCorners` must be a boolean"))?,
         "widthProfile" => doc.get_mut(id)?.stroke.width_profile = width_profile_of(v).ok_or_else(|| bad(cmd, WIDTH_PROFILE_HELP))?,
@@ -745,9 +747,6 @@ fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> 
     }
     Ok(true)
 }
-
-/// The farthest a dash offset moves the pattern either way, in points.
-const MAX_DASH_OFFSET: f64 = 100_000.0;
 
 /// The `corners` properties of `apply`; `false` when `k` is not one of them.
 fn apply_corners(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> Result<bool> {

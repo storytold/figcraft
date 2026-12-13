@@ -115,6 +115,16 @@ fn dash_offset_and_corners_set_save_inspect_and_copy() {
     // Scaling keeps the dashes where they were along the stroke: the offset scales with them.
     crate::cmd::arrange::scale_node(s.doc_mut().unwrap(), b, 2.0).unwrap();
     assert_eq!((stroke(&s, b).dashes, stroke(&s, b).dash_offset), (vec![40.0, 40.0], 15.0));
+    // An offset scaling took far out copies across as it is, so the pasted dashes fall the same.
+    for _ in 0..14 {
+        crate::cmd::arrange::scale_node(s.doc_mut().unwrap(), b, 2.0).unwrap();
+    }
+    let far = stroke(&s, b).dash_offset;
+    assert!(far > 100_000.0, "{far}");
+    let c = line(&mut s);
+    s.execute("edit.copyProperties", &json!({"id": b})).unwrap();
+    s.execute("edit.pasteProperties", &json!({"ids": [c]})).unwrap();
+    assert_eq!(stroke(&s, c).dash_offset, far);
     let fresh = line(&mut s);
     assert_eq!(stroke(&s, a), stroke(&s, fresh), "back to the defaults");
 }

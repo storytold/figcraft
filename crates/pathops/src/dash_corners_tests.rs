@@ -113,6 +113,19 @@ fn many_tiny_sides_draw_solid_instead_of_too_many_dashes() {
     assert!(pieces < 20_000, "{pieces} pieces");
 }
 
+#[test]
+fn many_segments_in_a_straight_line_still_draw_dashes() {
+    // 10 000 collinear steps make no corners: the line takes its few dashes.
+    let mut p = BezPath::new();
+    p.move_to((0.0, 0.0));
+    for i in 1..=10_000 {
+        p.line_to((f64::from(i) * 0.01, 0.0));
+    }
+    let s = stroke_center(&p, 2.0, &dashed(&[10.0, 10.0], 0.0, true));
+    assert!(covers(&s, 1.0, 0.0), "a dash at the start");
+    assert!(!covers(&s, 10.0, 0.0), "a gap: the line is dashed, not solid");
+}
+
 /// A variable-width stroke round a rectangle joins the dash on the corner it starts and ends at,
 /// as on the others: the outside of every corner is drawn.
 #[test]
@@ -124,6 +137,21 @@ fn a_variable_width_loop_keeps_the_join_where_it_closes() {
     let s = variable_outline(&rect, 4.0, &props, &WidthProfile::new([(0.0, 1.0), (1.0, 1.0)])).unwrap();
     for (x, y) in [(-1.5, -1.5), (114.5, -1.5), (114.5, 68.5), (-1.5, 68.5)] {
         assert!(covers(&s, x, y), "the outside of the corner at ({x}, {y})");
+    }
+}
+
+/// A dash that runs through the start of a closed loop keeps the width on each side of it: a
+/// profile that ends narrow and starts wide there draws the start wide.
+#[test]
+fn a_dash_through_a_loops_start_keeps_both_widths() {
+    use crate::width::variable_outline;
+    use figcraft_doc::WidthProfile;
+    let square = Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1);
+    // Half a dash in: a dash runs from 5 before the start to 5 after it.
+    let props = StrokeProps { weight: 4.0, ..dashed(&[10.0, 10.0], 5.0, false) };
+    let s = variable_outline(&square, 4.0, &props, &WidthProfile::new([(0.0, 1.0), (1.0, 0.0)])).unwrap();
+    for (x, y) in [(1.0, 1.6), (1.0, -1.6)] {
+        assert!(covers(&s, x, y), "({x}, {y}) is on the wide start of the dash");
     }
 }
 

@@ -506,6 +506,41 @@ fn corner_centred_dashes_on_an_open_path_survive_export_and_import() {
     assert!(differ < inked / 50, "{differ} of {inked} pixels moved: {svg}");
 }
 
+/// Whether the imported `svg` draws ink at each of `points` on the page.
+fn inked_at(svg: &str, points: &[(f64, f64)]) -> Vec<bool> {
+    let mut d = Document::new("t");
+    let p = d.first_page().unwrap();
+    import_svg(&mut d, svg.as_bytes(), p, 0.0, 0.0, "x").unwrap();
+    let v = figcraft_render::View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 200 };
+    let px = figcraft_render::render_view_single(&d, p, &v, &figcraft_render::Options::default()).unwrap();
+    points
+        .iter()
+        .map(|(x, y)| {
+            let i = ((*y as usize) * 200 + *x as usize) * 4;
+            px.data().get(i).is_some_and(|r| *r < 100)
+        })
+        .collect()
+}
+
+/// A `stroke-dashoffset` on an open line the pattern doesn't fit, and on a path with a closed and
+/// an open subpath, still starts each line in a dash where the file does.
+#[test]
+fn an_imported_dash_offset_starts_each_line_where_the_file_does() {
+    let svg = |d: &str| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><path d="{d}" fill="none" stroke="#000" stroke-width="4" stroke-dasharray="10 10" stroke-dashoffset="2"/></svg>"##
+        )
+    };
+    // 30 long: the file starts 2 into its first dash.
+    assert_eq!(inked_at(&svg("M10 20 L40 20"), &[(11.5, 20.5)]), vec![true], "an open line that is fitted");
+    // A triangle from (10, 60) and a line from (70, 60): both start in a dash.
+    assert_eq!(
+        inked_at(&svg("M10 60 L50 60 L30 90 Z M70 60 L100 60"), &[(11.5, 60.5), (71.5, 60.5)]),
+        vec![true, true],
+        "a closed and an open subpath"
+    );
+}
+
 /// The `stroke-linecap` a dashed or solid line with a round start cap and `dash_cap` writes.
 fn linecap(dashes: Vec<f64>, dash_cap: Option<figcraft_doc::StrokeCap>) -> Option<String> {
     let mut d = Document::new("dash cap");

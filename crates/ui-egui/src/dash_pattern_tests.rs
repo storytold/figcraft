@@ -226,3 +226,24 @@ fn the_offset_and_the_corners_set_the_stroke() {
     }
     assert_eq!(dashes(&u, r), [4.0, 2.0, 1.0, 2.0], "the pattern stays whole");
 }
+
+/// Layers dashed differently still take the Dash offset and Dash on every corner together, each
+/// keeping its own pattern, and a relative offset moves each from its own.
+#[test]
+fn layers_with_different_patterns_share_the_placement_settings() {
+    let (mut u, r) = scene(json!([6, 3]));
+    let other = NodeId(u.app.run("shape.rectangle", json!({"x": 300, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    u.app.run("node.set", json!({"ids": [other], "props": {"strokes": ["#000000"], "dashes": [4, 2, 1, 2], "dashOffset": 8}}));
+    u.app.run("node.set", json!({"ids": [r], "props": {"dashOffset": 2}}));
+    u.app.run("select.set", json!({"ids": [r, other]}));
+    open(&mut u);
+    let stroke = |u: &Ui, n: NodeId| u.app.session.doc().unwrap().node(n).unwrap().stroke.clone();
+    assert!(shows(&u, "stroke_dash_offset", "field"), "the offset shows for different patterns");
+    type_into(&mut u, "stroke_dash_offset", "+1");
+    assert_eq!((stroke(&u, r).dash_offset, stroke(&u, other).dash_offset), (3.0, 9.0), "each from its own offset");
+    let at = labelled(&mut u).into_iter().find(|(t, _)| t == "Dash on every corner").expect("the checkbox shows").1;
+    click(&mut u, at);
+    u.frame(vec![]);
+    assert!(stroke(&u, r).dash_corners && stroke(&u, other).dash_corners);
+    assert_eq!((dashes(&u, r), dashes(&u, other)), (vec![6.0, 3.0], vec![4.0, 2.0, 1.0, 2.0]), "each keeps its pattern");
+}

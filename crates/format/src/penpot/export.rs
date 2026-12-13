@@ -1032,6 +1032,9 @@ impl<'a> Exporter<'a> {
             }
             "dashed"
         };
+        if props.places_dashes() {
+            self.warn("Dash offsets and dashes on corners have no Penpot equivalent; the dashes start where Penpot's style does");
+        }
         let cap = |cap: StrokeCap, dotted: bool| -> Option<&'static str> {
             match cap {
                 StrokeCap::Round if !dotted => Some("round"),

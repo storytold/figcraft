@@ -238,10 +238,14 @@ fn dashes(pts: &[Point], hw: &[Half], pattern: &[f64], offset: f64, closed: bool
     }
     if on && !cur.0.is_empty() {
         if closed && starts_on && !out.is_empty() {
-            // The last dash goes on into the first: one piece through the start.
+            // The last dash goes on into the first: one piece through the start. The seam's
+            // points coincide; both stay when their widths differ (a profile can end narrow and
+            // start wide there), as the outline skips the zero-length step between them.
             let (head_pts, head_hw) = out.remove(0);
-            cur.0.extend(head_pts.into_iter().skip(1));
-            cur.1.extend(head_hw.into_iter().skip(1));
+            let same = cur.1.last().zip(head_hw.first()).is_some_and(|(a, b)| (a[0] - b[0]).abs() <= 1e-9 && (a[1] - b[1]).abs() <= 1e-9);
+            let skip = usize::from(same);
+            cur.0.extend(head_pts.into_iter().skip(skip));
+            cur.1.extend(head_hw.into_iter().skip(skip));
         }
         out.push(cur);
     }
@@ -392,6 +396,12 @@ fn corner_dashes(len: f64, closed: bool, corners: &[f64], pattern: &[f64]) -> Op
     // A gap after the end, so the dashes alternate when the pattern comes round (an offset).
     seq.push(pattern.get(1).copied().unwrap_or(0.0));
     Some((seq, 0.0))
+}
+
+/// How many sides between corners `path` has, at most: each subpath's corners and one more.
+/// Collinear or smooth joins between segments are not corners and add none.
+pub(crate) fn corner_sides(path: &BezPath) -> usize {
+    figcraft_geom::split_subpaths(path).iter().map(|sub| corner_lengths(sub).1.len() + 1).sum()
 }
 
 /// A subpath's length and how far along it each corner is: where one segment meets the next at an

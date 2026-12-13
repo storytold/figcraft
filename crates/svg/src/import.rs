@@ -404,10 +404,11 @@ fn path(cx: &mut Ctx, p: &usvg::Path, parent: NodeId, base: Affine) {
     let local = to_bez(p.data());
     let (fill, stroke) = (p.fill(), p.stroke());
     let shaped = shape::recognize(&local, stroke.is_none()).and_then(|prim| primitive(prim, world));
-    let (kind, transform, w, h, radius, closed_outline) = match shaped {
+    let (kind, transform, w, h, radius, lines) = match shaped {
         Some((kind, transform, w, h, radius)) => {
-            let closed_outline = !matches!(kind, NodeKind::Line);
-            (kind, transform, w, h, radius, closed_outline)
+            // Rectangles and ellipses close; a line is open.
+            let lines = if matches!(kind, NodeKind::Line) { vec![(w, false)] } else { Vec::new() };
+            (kind, transform, w, h, radius, lines)
         }
         None => {
             let mut path = local;
@@ -433,16 +434,28 @@ fn path(cx: &mut Ctx, p: &usvg::Path, parent: NodeId, base: Affine) {
             // and stroked path with a really open subpath becomes a fill layer and a stroke layer.
             let tol = CLOSE_TOLERANCE * bb.width().max(bb.height());
             let (snapped, closed) = (closed_for_fill(&path, tol, false), closed_for_fill(&path, tol, true));
-            if let (Some(_), Some(_)) = (fill, stroke)
-                && snapped != closed
-            {
-                let fill_only =
-                    Node::new(cx.doc.alloc_id(), vector(&closed, true), format!("{} fill", layer_name(p.id(), "Vector")), bb.width(), bb.height());
-                let stroke_only = Node::new(cx.doc.alloc_id(), vector(&snapped, false), layer_name(p.id(), "Vector"), bb.width(), bb.height());
-                let mut layers = [
-                    paint_path(cx, p, fill_only, at, world, Paints { fill: true, stroke: false, closed: true }),
-                    paint_path(cx, p, stroke_only, at, world, Paints { fill: false, stroke: true, closed: every_subpath_closed(&snapped) }),
-                ];
+            let split_fill = fill.is_some() && stroke.is_some() && snapped != closed;
+            let stroked = if split_fill {
+                &snapped
+            } else if fill.is_some() {
+                &closed
+            } else {
+                &path
+            };
+            // A stroke whose subpaths need different dash offsets takes a layer for each offset.
+            let parts = by_dash_offset(stroked, stroke, length_scale(world));
+            if split_fill || parts.len() > 1 {
+                let mut layers = Vec::with_capacity(parts.len() + 1);
+                if fill.is_some() {
+                    let name = format!("{} fill", layer_name(p.id(), "Vector"));
+                    let fill_only = Node::new(cx.doc.alloc_id(), vector(&closed, true), name, bb.width(), bb.height());
+                    layers.push(paint_path(cx, p, fill_only, at, world, Paints { fill: true, stroke: false, lines: &[] }));
+                }
+                for part in &parts {
+                    let stroke_only = Node::new(cx.doc.alloc_id(), vector(part, false), layer_name(p.id(), "Vector"), bb.width(), bb.height());
+                    let lines = stroked_lines(part);
+                    layers.push(paint_path(cx, p, stroke_only, at, world, Paints { fill: false, stroke: true, lines: &lines }));
+                }
                 if p.paint_order() == usvg::PaintOrder::StrokeAndFill {
                     layers.reverse();
                 }
@@ -452,7 +465,7 @@ fn path(cx: &mut Ctx, p: &usvg::Path, parent: NodeId, base: Affine) {
                 return;
             }
             let outline = if fill.is_some() { &closed } else { &path };
-            (vector(outline, fill.is_some()), at, bb.width(), bb.height(), 0.0, every_subpath_closed(outline))
+            (vector(outline, fill.is_some()), at, bb.width(), bb.height(), 0.0, stroked_lines(outline))
         }
     };
     let fallback = match kind {
@@ -463,17 +476,17 @@ fn path(cx: &mut Ctx, p: &usvg::Path, parent: NodeId, base: Affine) {
     };
     let mut n = Node::new(cx.doc.alloc_id(), kind, layer_name(p.id(), fallback), w, h);
     n.corners.radii = [radius; 4];
-    let n = paint_path(cx, p, n, transform, world, Paints { fill: true, stroke: true, closed: closed_outline });
+    let n = paint_path(cx, p, n, transform, world, Paints { fill: true, stroke: true, lines: &lines });
     cx.add(n, parent);
 }
 
-/// Which of a path's paints a layer takes, and whether its stroked outline closes on itself (see
+/// Which of a path's paints a layer takes, and the lines its stroke follows (see
 /// [`stroke_props`]).
 #[derive(Clone, Copy)]
-struct Paints {
+struct Paints<'a> {
     fill: bool,
     stroke: bool,
-    closed: bool,
+    lines: &'a [(f64, bool)],
 }
 
 /// Layer `n` of path `p` placed at `transform`, with the path's fill and / or stroke.
@@ -484,7 +497,7 @@ fn paint_path(cx: &mut Ctx, p: &usvg::Path, mut n: Node, transform: Affine, worl
     n.strokes.clear();
     if let Some(s) = p.stroke().filter(|_| paints.stroke) {
         n.strokes = paint::paint(cx, s.paint(), s.opacity().get(), target).into_iter().collect();
-        n.stroke = stroke_props(s, length_scale(world), paints.closed);
+        n.stroke = stroke_props(s, length_scale(world), paints.lines);
         // A stroke painted under the fill shows only its outer half.
         if p.paint_order() == usvg::PaintOrder::StrokeAndFill && !n.fills.is_empty() && figcraft_doc::geometry::is_closed(&n) {
             n.stroke.align = StrokeAlign::Outside;
@@ -567,34 +580,21 @@ fn primitive(prim: Prim, world: Affine) -> Option<(NodeKind, Affine, f64, f64, f
     }
 }
 
-/// Whether every subpath of `path` closes on itself (and a dash pattern on it runs from its start,
-/// as on any closed outline; an open one starts half a dash in).
-fn every_subpath_closed(path: &BezPath) -> bool {
-    use figcraft_geom::kurbo::PathEl;
-    let els = path.elements();
-    let mut closed = true;
-    for e in els {
-        match e {
-            PathEl::MoveTo(_) if !closed => return false,
-            PathEl::ClosePath => closed = true,
-            _ => closed = false,
-        }
-    }
-    !els.is_empty() && closed
-}
-
-/// The stroke of `s` on a layer whose lengths `world` scales by `k`; `closed` says whether its
-/// outline closes on itself: a closed outline runs a dash pattern from its start, while an open
-/// line starts half a dash in by itself (and export writes that offset), so its dash offset is
-/// what `stroke-dashoffset` adds to that ([`dash_offset`]).
-pub(crate) fn stroke_props(s: &usvg::Stroke, k: f64, closed: bool) -> figcraft_doc::StrokeProps {
+/// The stroke of `s` on a layer whose lengths `world` scales by `k`, stroking `lines` (each
+/// subpath's length on the layer and whether it closes; none for outlines that all close). A dash
+/// offset is converted for each line's own fit of the pattern ([`dash_offset`]); should the lines
+/// need different ones, the longest line's is taken (see [`by_dash_offset`], which splits such
+/// paths first).
+pub(crate) fn stroke_props(s: &usvg::Stroke, k: f64, lines: &[(f64, bool)]) -> figcraft_doc::StrokeProps {
     let cap = match s.linecap() {
         usvg::LineCap::Round => StrokeCap::Round,
         usvg::LineCap::Square => StrokeCap::Square,
         usvg::LineCap::Butt => StrokeCap::None,
     };
     let dashes: Vec<f64> = s.dasharray().unwrap_or(&[]).iter().map(|v| f64::from(*v) * k).collect();
-    let offset = dash_offset(&dashes, f64::from(s.dashoffset()) * k, closed);
+    let phase = f64::from(s.dashoffset()) * k;
+    let longest = lines.iter().copied().max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((0.0, true));
+    let offset = dash_offset(&dashes, phase, longest.0, longest.1);
     figcraft_doc::StrokeProps {
         weight: f64::from(s.width().get()) * k,
         align: StrokeAlign::Center,
@@ -612,21 +612,60 @@ pub(crate) fn stroke_props(s: &usvg::Stroke, k: f64, closed: bool) -> figcraft_d
     }
 }
 
-/// The dash offset of a stroke whose `stroke-dashoffset` is `offset` into `dashes`: on a `closed`
-/// outline, which runs the pattern from its start, the offset itself; on an open line, which starts
-/// half its first dash in by itself, what the offset adds to that (no offset at all leaves it to
-/// that fit, as a line without one always drew). Within one pattern, and 0 for a solid stroke or an
-/// offset that is no number.
-pub(crate) fn dash_offset(dashes: &[f64], offset: f64, closed: bool) -> f64 {
+/// The dash offset of a stroke along a line `len` long (`closed` when it closes on itself) whose
+/// `stroke-dashoffset` is `offset` into `dashes`. A closed outline runs the pattern as it is from
+/// its start, so that is the offset itself. An open line fits the pattern to its length, scaled,
+/// and starts half its first dash in by itself ([`figcraft_pathops::width::line_dashes`]), so the
+/// offset is the same share of the fitted pattern, less that half dash (no offset at all leaves it
+/// to that fit, as a line without one always drew). Within one fitted pattern, and 0 for a solid
+/// stroke or an offset that is no number.
+pub(crate) fn dash_offset(dashes: &[f64], offset: f64, len: f64, closed: bool) -> f64 {
     // Odd patterns draw repeated: one pattern is the list twice over.
-    let total: f64 = dashes.iter().sum::<f64>() * if dashes.len() % 2 == 1 { 2.0 } else { 1.0 };
+    let pattern: Vec<f64> = if dashes.len() % 2 == 1 { [dashes, dashes].concat() } else { dashes.to_vec() };
+    let total: f64 = pattern.iter().sum();
     if !(total > 0.0 && total.is_finite() && offset.is_finite() && offset != 0.0) || dashes.iter().any(|d| !d.is_finite() || *d < 0.0) {
         return 0.0;
     }
-    let own = if closed { 0.0 } else { dashes.first().map_or(0.0, |d| d / 2.0) };
-    let o = (offset - own).rem_euclid(total);
+    let (fitted, own) = figcraft_pathops::width::line_dashes(len, closed, &pattern);
+    let fitted_total: f64 = fitted.iter().sum();
+    if !(fitted_total > 0.0 && fitted_total.is_finite()) {
+        return 0.0;
+    }
+    let o = (offset * fitted_total / total - own).rem_euclid(fitted_total);
     // A hair either side of a whole pattern (rounding in the file) is none.
-    if o < 1e-3 || total - o < 1e-3 { 0.0 } else { o }
+    if o < 1e-3 || fitted_total - o < 1e-3 { 0.0 } else { o }
+}
+
+/// Each subpath of `path` with its length and whether it closes, as [`stroke_props`] takes them.
+fn stroked_lines(path: &BezPath) -> Vec<(f64, bool)> {
+    use figcraft_geom::kurbo::{PathEl, Shape as _};
+    figcraft_geom::split_subpaths(path).iter().map(|sub| (sub.perimeter(0.05), matches!(sub.elements().last(), Some(PathEl::ClosePath)))).collect()
+}
+
+/// The subpaths of `path` grouped by the dash offset stroke `s` (on a layer whose lengths are
+/// scaled by `k`) needs on each ([`dash_offset`]), each group one path, in the order they first
+/// come. One group, `path` itself, when they all take the same: a closed outline and an open line,
+/// or open lines that fit the pattern differently, mostly need different ones, and a layer has
+/// one.
+fn by_dash_offset(path: &BezPath, s: Option<&usvg::Stroke>, k: f64) -> Vec<BezPath> {
+    let Some(s) = s.filter(|s| s.dasharray().is_some_and(|d| !d.is_empty()) && s.dashoffset() != 0.0) else {
+        return vec![path.clone()];
+    };
+    let dashes: Vec<f64> = s.dasharray().unwrap_or(&[]).iter().map(|v| f64::from(*v) * k).collect();
+    let phase = f64::from(s.dashoffset()) * k;
+    let mut groups: Vec<(f64, BezPath)> = Vec::new();
+    for sub in figcraft_geom::split_subpaths(path) {
+        let Some(&(len, closed)) = stroked_lines(&sub).first() else { continue };
+        let o = dash_offset(&dashes, phase, len, closed);
+        match groups.iter_mut().find(|(g, _)| (g - o).abs() < 1e-3) {
+            Some((_, p)) => p.extend(sub.elements().iter().copied()),
+            None => groups.push((o, sub)),
+        }
+    }
+    if groups.len() <= 1 {
+        return vec![path.clone()];
+    }
+    groups.into_iter().map(|(_, p)| p).collect()
 }
 
 fn image(cx: &mut Ctx, img: &usvg::Image, id: &str, parent: NodeId, base: Affine, depth: usize) {

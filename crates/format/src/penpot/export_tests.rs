@@ -1117,3 +1117,20 @@ fn shared_writer_keeps_manifest_first_and_deflated_members() {
     assert_eq!(archive.manifest["generatedBy"], format!("figcraft/{}", env!("CARGO_PKG_VERSION")));
     assert!(import(&bytes).is_ok());
 }
+
+/// Penpot's stroke styles have no dash offset or dashes on corners: the export says it left them
+/// out.
+#[test]
+fn dash_placement_left_out_is_a_warning() {
+    let mut doc = Document::new("Dashes");
+    let r = doc.create(page(&doc), NodeKind::Rectangle, "Dashed", 0.0, 0.0, 100.0, 50.0).unwrap();
+    let n = doc.node_mut(r).unwrap();
+    (n.strokes, n.stroke.dashes) = (vec![Paint::solid(Color::BLACK)], vec![11.0, 11.0]);
+    let said = |doc: &Document| export(doc).unwrap().1.iter().any(|w| w.contains("dashes on corners"));
+    assert!(!said(&doc), "a plain pattern is no loss");
+    doc.node_mut(r).unwrap().stroke.dash_corners = true;
+    assert!(said(&doc), "corners");
+    let s = &mut doc.node_mut(r).unwrap().stroke;
+    (s.dash_corners, s.dash_offset) = (false, 3.0);
+    assert!(said(&doc), "an offset");
+}
