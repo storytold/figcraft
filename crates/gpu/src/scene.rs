@@ -1042,9 +1042,14 @@ impl Builder<'_> {
             None
         };
         for s in &shape.shadows {
-            // A shadow that spreads is cast from the outline at its exact offset; one that does
-            // not is cast from the layer's pixels, which the CPU moves by whole device pixels.
-            let snap = |v: f64| if s.spread == 0.0 && scale.is_finite() && scale > 0.0 { (v * scale).round() / scale } else { v };
+            // The offset is in the node's own units; the CPU casts the shadow by translating in
+            // *device* pixels — `whole_px(offset * scale)` — so the GPU must translate by device
+            // pixels too. `translate(t) * xf` applies `t` after `xf`, i.e. in device space, so `t`
+            // is a device distance: passing the local `offset` (as a per-zoom `snap` would) shrinks
+            // the shadow's offset by the zoom at anything but 100%.
+            let snap = |v: f64| {
+                if s.spread == 0.0 && scale.is_finite() && scale > 0.0 { (v * scale).round() } else { v * scale }
+            };
             let grow = shape.grow + s.spread;
             let rect = rect.inflate(grow, grow);
             if rect.width() <= 0.0 || rect.height() <= 0.0 {

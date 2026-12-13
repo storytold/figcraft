@@ -1,4 +1,4 @@
-﻿//! The GPU canvas against the CPU renderer: pixel parity, the fallback predicate, read-back and
+//! The GPU canvas against the CPU renderer: pixel parity, the fallback predicate, read-back and
 //! frame timings (see `docs/gpu-rasterizer.md`).
 
 use std::sync::Arc;
@@ -383,6 +383,54 @@ fn the_gpu_drop_shadow_matches_the_cpu_render() {
     println!("drop shadow parity: worst {worst} at {at:?}, mean {mean:.3}, {over} pixels differ by more than 8");
     assert!(worst <= 128, "a channel differs by {worst} (mean {mean:.3})");
     assert!(mean <= 2.0, "the mean difference is {mean:.3}");
+}
+
+/// A drop shadow's offset scales with the zoom, as the CPU's does: `translate(t) * xf` applies `t`
+/// in device pixels, so the cast has to be `offset * scale` (device), not `offset` (local). Checked
+/// at 200 % with and without a spread, where a local offset would land the shadow at half the
+/// distance the CPU puts it.
+#[test]
+fn a_drop_shadow_offset_scales_with_zoom() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter: skipping");
+        return;
+    };
+    let (w, h) = (1000u32, 760u32);
+    let view = View { origin: (0.0, 0.0), scale: 2.0, width: w, height: h };
+    for spread in [0.0, 8.0] {
+        // A rounded white card with a drop shadow (offset 0,4 → whole-pixel device offset at 2× is
+        // 8) over a light ground, exactly `shadow_doc` but with a spread the caller sets.
+        let mut d = Document::new("gpu shadow zoom");
+        let p = d.first_page().unwrap();
+        let ground = d.create(p, NodeKind::Rectangle, "ground", 60.0, 40.0, 480.0, 220.0).unwrap();
+        d.get_mut(ground).unwrap().fills = vec![Paint::solid(Color::from_hex("E8E8E8").unwrap_or(Color::WHITE))];
+        let card = d.create(p, NodeKind::Rectangle, "card", 200.0, 90.0, 200.0, 130.0).unwrap();
+        {
+            let n = d.get_mut(card).unwrap();
+            n.corners.radii = [16.0; 4];
+            n.fills = vec![Paint::solid(Color::WHITE)];
+            let mut sh = figcraft_doc::Shadow { offset: (0.0, 4.0), ..figcraft_doc::Shadow::default() };
+            sh.spread = spread;
+            n.effects = vec![Effect { kind: EffectKind::DropShadow(sh), visible: true }];
+        }
+        let cpu = render_view(&d, p, &view, &Options::default()).unwrap();
+        let mut canvas = CanvasGpu::new(&device, w, h).unwrap();
+        let built = {
+            let mut layers = crate::canvas::GpuLayers { canvas: &mut canvas, device: &device, queue: &queue };
+            scene::build_with(&d, p, &view, &mut layers)
+        }
+        .expect("the GPU draws a drop shadow");
+        assert!(canvas.render(&device, &queue, &built, scene::background(&d, p)).is_some());
+        let gpu = canvas.read(&device, &queue).unwrap();
+        let (worst, mean, at, over) = diff(&cpu, &gpu);
+        println!("2x drop shadow (spread {spread}) parity: worst {worst} at {at:?}, mean {mean:.3}, {over} pixels differ by more than 8");
+        assert!(worst <= 128, "spread {spread}: a channel differs by {worst} (mean {mean:.3})");
+        assert!(mean <= 2.0, "spread {spread}: the mean difference is {mean:.3}");
+        // The offset error shows up as area, not as a large per-channel difference: a shadow cast at
+        // half the CPU's distance covers thousands more near-edge pixels (a few percent of the
+        // frame), while a correct one leaves only AA fringes (well under one percent).
+        assert!(over < (w * h) as usize / 500, "spread {spread}: {over} pixels differ by more than 8 (the shadow's offset does not scale with zoom)");
+    }
 }
 
 /// Cards whose edges are scattered by a texture effect, one of them inside a longer effect list.
@@ -2722,7 +2770,14 @@ fn progressive_drag_timings() {
     for radius in [300.0, 600.0] {
         let d = progressive_card_doc(radius);
         let p = d.first_page().unwrap();
-        let card = d.node(p).and_then(|p| p.children.first().copied());
+        // The progressive-blur card, not the ground (`progressive_card_doc` makes the ground first):
+        // the drag timed here must move the expensive blurred card, or the numbers mean nothing.
+        let card = d.node(p).and_then(|p| {
+            p.children.iter().copied().find(|id| {
+                d.node(*id).is_some_and(|n| n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::LayerBlur(b) if b.is_progressive())))
+            })
+        });
+        assert!(card.is_some(), "progressive_card_doc has a node with a progressive layer blur to drag");
         for (w, h) in [(904u32, 860u32), (2400, 1600)] {
             let view = View { origin: (0.0, 0.0), scale: 1.0, width: w, height: h };
             let background = scene::background(&d, p);
