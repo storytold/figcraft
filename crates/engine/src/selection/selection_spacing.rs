@@ -159,7 +159,7 @@ pub fn gaps(doc: &Document, ids: &[NodeId], vertical: bool) -> Vec<Gap> {
 /// gap then shows no handle.
 fn mark_alone(items: &[(NodeId, Rect)], vertical: bool, gaps: &mut [Gap]) {
     let [_, before] = next_of(gaps);
-    let mut past: std::collections::HashMap<NodeId, Vec<(NodeId, (f64, f64))>> = std::collections::HashMap::new();
+    let mut past: std::collections::HashMap<NodeId, Vec<Edge>> = std::collections::HashMap::new();
     for g in gaps.iter() {
         past.entry(g.before).or_default().push((g.after, g.cross));
     }
@@ -269,6 +269,9 @@ impl Cover {
 
 /// The neighbours past each layer, and the ones before it.
 type Next = [std::collections::HashMap<NodeId, Vec<NodeId>>; 2];
+
+/// A gap seen from its near layer: the layer past it, and the stretch across the axis it spans.
+type Edge = (NodeId, (f64, f64));
 
 fn next_of(gaps: &[Gap]) -> Next {
     let mut next = Next::default();
