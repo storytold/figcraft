@@ -141,6 +141,9 @@ pub enum Action {
     Send,
     /// Send this text (a suggestion) as the request.
     SendText(String),
+    /// Send this text as a request that edits the selection in place: one version, whatever the
+    /// Versions setting says (the tone dial's rewrite).
+    SendInPlace(String),
     Stop,
     /// Undo, or redo, the canvas changes of the answer at this entry.
     UndoChanges(usize),
@@ -226,6 +229,8 @@ pub(crate) struct SentRequest {
     skills: Vec<String>,
     image_names: Vec<String>,
     images: Vec<figcraft_agent::neutral::Image>,
+    /// It went as one version, whatever the Versions setting says (an edit in place).
+    one_version: bool,
 }
 
 /// An API-key connection being tried: the preset, and the provider with its model list once the
@@ -297,6 +302,8 @@ pub struct Chat {
     design_sent: Option<u64>,
     /// Instructions for the model that go with the next request without showing in its bubble.
     hidden: Option<String>,
+    /// The next request edits the selection in place: it goes as one version.
+    one_version: bool,
     /// The skills: built in and the person's own (`agent-skills/` beside `agents.json`).
     pub(crate) skills: Vec<figcraft_agent::skills::Skill>,
     skills_dir: Option<PathBuf>,
@@ -2882,6 +2889,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             app.chat.draft = text;
             send(app, ctx);
         }
+        Some(Action::SendInPlace(text)) => send_in_place(app, ctx, text),
         Some(Action::Stop) => app.chat.stop_all(),
         Some(Action::UndoChanges(i)) => undo_changes(app, i, true),
         Some(Action::RedoChanges(i)) => undo_changes(app, i, false),
@@ -3036,7 +3044,16 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
     }
 }
 
+/// Send `text` as a request that edits the selection in place (the tone dial's rewrite): one
+/// version, whatever the Versions setting says, with the selection and its own undo as usual.
+pub(crate) fn send_in_place(app: &mut FigApp, ctx: &egui::Context, text: String) {
+    app.chat.draft = text;
+    app.chat.one_version = true;
+    send(app, ctx);
+}
+
 fn send(app: &mut FigApp, ctx: &egui::Context) {
+    let in_place = std::mem::take(&mut app.chat.one_version);
     let text = app.chat.draft.trim().to_string();
     if text.is_empty() {
         return;
@@ -3061,6 +3078,7 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     }
     // Try again repeats the request as it went: its instructions, skills and images, not what the
     // composer holds now.
+    let in_place = retry.as_ref().map_or(in_place, |r| r.one_version);
     let (hidden, skill_names, image_names, images) = match retry {
         Some(r) => (r.hidden, r.skills, r.image_names, r.images),
         None => {
@@ -3083,8 +3101,9 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         skills: skill_names.clone(),
         image_names: image_names.clone(),
         images: images.clone(),
+        one_version: in_place,
     });
-    let variants = app.chat.agents.variants.clamp(1, 3);
+    let variants = if in_place { 1 } else { app.chat.agents.variants.clamp(1, 3) };
     let mut model_text = text.clone();
     if !hidden.trim().is_empty() {
         model_text.push_str("\n\n");
@@ -3562,7 +3581,7 @@ pub(crate) fn tone_prompt(tone: [f64; 2]) -> String {
 /// The tone dial for selected text: a slider from formal to casual and one from concise to
 /// expanded (the arrow keys move each one along its axis), the tone they make, and the button
 /// that asks for the rewrite. Without a model it says so in place of the button.
-fn tone_dial(ui: &mut Ui, t: &Tokens, tone: &mut [f64; 2], ready: bool) -> Option<Action> {
+pub(crate) fn tone_dial(ui: &mut Ui, t: &Tokens, tone: &mut [f64; 2], ready: bool) -> Option<Action> {
     let axes = [
         (tr("Formal"), tr("Casual"), tr("Formal to casual"), "agent-tone-formality"),
         (tr("Concise"), tr("Expanded"), tr("Concise to expanded"), "agent-tone-length"),
@@ -3582,10 +3601,14 @@ fn tone_dial(ui: &mut Ui, t: &Tokens, tone: &mut [f64; 2], ready: bool) -> Optio
             let w = (ui.available_width() - side - 4.0).max(40.0);
             let id = ui.scope_id().with(*key);
             if let Some((v, _)) = widgets::slider(ui, id, -1.0..=1.0, Some(0.0), Some(tone[i]), w, name) {
-                // A double-click puts the axis back in the middle. A slider that was clicked keeps
-                // the keyboard, so the arrows go on from where the pointer put it.
+                // A double-click puts the axis back in the middle. A slider that was clicked takes
+                // the keyboard, so the arrows go on from where the pointer put it; one that has it
+                // keeps its arrow lock (asking again would drop it, and the next arrow would move
+                // the keyboard away).
                 tone[i] = v.unwrap_or(0.0).clamp(-1.0, 1.0);
-                ui.memory_mut(|m| m.request_focus(id));
+                if !ui.memory(|m| m.has_focus(id)) {
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
             }
             let trail = ui.add_sized(vec2(side, 20.0), egui::Label::new(RichText::new(*end).font(font.clone()).color(t.text_secondary)));
             a11y::label(&trail, end);
@@ -3594,15 +3617,15 @@ fn tone_dial(ui: &mut Ui, t: &Tokens, tone: &mut [f64; 2], ready: bool) -> Optio
     let label = tone_label(*tone);
     let mut picked = None;
     if ready {
-        let resp = ui.label(RichText::new(&label).font(regular(10.0)).color(t.text_tertiary));
+        let resp = ui.label(RichText::new(&label).font(regular(10.0)).color(t.text_secondary));
         a11y::announce(&resp, &label);
         let ask = tr("Rewrite in this tone");
         if ask_row(ui, t, ask) {
-            picked = Some(Action::SendText(tone_prompt(*tone)));
+            picked = Some(Action::SendInPlace(tone_prompt(*tone)));
         }
     } else {
         let why = trf("{tone}. Connect a model to rewrite the text in this tone.", &[("tone", &label)]);
-        let resp = ui.label(RichText::new(&why).font(regular(10.0)).color(t.text_tertiary));
+        let resp = ui.label(RichText::new(&why).font(regular(10.0)).color(t.text_secondary));
         a11y::announce(&resp, &why);
         let connect = tr("Connect a model…");
         if ask_row(ui, t, connect) {

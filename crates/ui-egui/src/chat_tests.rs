@@ -484,3 +484,81 @@ fn the_tone_dial_asks_for_the_tone_and_length_it_is_set_to() {
     assert_eq!(tone_step(-5.0), tone_step(-1.0));
     assert_eq!(tone_step(f64::NAN), tone_step(0.0));
 }
+
+/// One frame of the tone dial alone, with these keys pressed; the rewrite request it sent, if any.
+fn tone_frame(ctx: &egui::Context, tone: &mut [f64; 2], ready: bool, keys: &[egui::Key]) -> Option<crate::chat::Action> {
+    use egui::{Event, Modifiers, Pos2, RawInput, Rect, vec2};
+    let events = keys
+        .iter()
+        .flat_map(|k| [true, false].map(|pressed| Event::Key { key: *k, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }))
+        .collect();
+    let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(280.0, 400.0))), events, ..Default::default() };
+    let mut picked = None;
+    ctx.run_ui(input, |ui| {
+        let t = crate::theme::Tokens::get(ui.ctx());
+        picked = crate::chat::tone_dial(ui, &t, tone, ready);
+    })
+    .textures_delta
+    .clear();
+    picked
+}
+
+#[test]
+fn the_tone_dial_is_set_by_arrow_keys_and_its_rewrite_is_reached_by_tab() {
+    use crate::chat::{Action, tone_label};
+    use egui::Key;
+    let ctx = egui::Context::default();
+    let mut tone = [0.0, 0.0];
+    tone_frame(&ctx, &mut tone, true, &[]);
+    // Tab reaches the formality slider; arrows pressed one after another all stay with it.
+    tone_frame(&ctx, &mut tone, true, &[Key::Tab]);
+    for _ in 0..5 {
+        tone_frame(&ctx, &mut tone, true, &[Key::ArrowRight]);
+    }
+    tone_frame(&ctx, &mut tone, true, &[Key::Tab]);
+    // Up moves along the axis too, as long as the slider has the keyboard.
+    tone_frame(&ctx, &mut tone, true, &[Key::ArrowRight]);
+    for _ in 0..4 {
+        tone_frame(&ctx, &mut tone, true, &[Key::ArrowUp]);
+    }
+    assert_eq!(tone_label(tone), "Tone: casual, expanded", "{tone:?}");
+    // Tab goes on to the rewrite, and Enter sends it, as an edit in place.
+    tone_frame(&ctx, &mut tone, true, &[Key::Tab]);
+    let sent = (0..3).find_map(|_| tone_frame(&ctx, &mut tone, true, &[Key::Enter]));
+    match sent {
+        Some(Action::SendInPlace(text)) => assert!(text.contains("casual") && text.contains("longer"), "{text}"),
+        _ => panic!("Enter on the rewrite sends the tone's request in place"),
+    }
+}
+
+#[test]
+fn without_a_model_the_tone_dial_offers_the_connection_instead_of_a_rewrite() {
+    use egui::Key;
+    let ctx = egui::Context::default();
+    let mut tone = [0.5, 0.5];
+    tone_frame(&ctx, &mut tone, false, &[]);
+    for _ in 0..3 {
+        tone_frame(&ctx, &mut tone, false, &[Key::Tab]);
+    }
+    let picked = (0..3).find_map(|_| tone_frame(&ctx, &mut tone, false, &[Key::Enter]));
+    assert!(matches!(picked, Some(crate::chat::Action::OpenSettings)), "the row opens the connection settings");
+}
+
+#[test]
+fn a_tone_rewrite_goes_as_one_version_whatever_the_versions_setting_says() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let (base, received) = stand_in(json!({"data": []})).expect("stand-in");
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
+    p.model = "m".into();
+    p.api_key = "k".into();
+    app.chat.agents.providers.push(p);
+    app.chat.agents.variants = 3;
+    let ctx = egui::Context::default();
+    let ask = crate::chat::tone_prompt([0.5, 0.5]);
+    crate::chat::send_in_place(&mut app, &ctx, ask.clone());
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("the request reached the model");
+    assert!(body.contains(&ask), "{body}");
+    let versions = crate::chat::variant_instruction(3);
+    let side_by_side = versions.trim().split(':').next().unwrap_or_default();
+    assert!(!body.contains(side_by_side), "no side-by-side versions for an edit in place: {body}");
+}
