@@ -127,8 +127,9 @@ type CurrentRef<'a> = (&'a str, Option<&'a str>, Option<Geometry>, bool, Option<
 /// and parent/siblings come from `page.list` and the scan's own parent/children
 /// lists, so recording them costs no extra calls either (a directly selected leaf's
 /// parent is resolved from a bounded page sweep at capture — see `scan`). The guid
-/// is `None` where the engine reported none (legacy layer, or an engine without
-/// the field — the token gate then stays off, see `partition_current`).
+/// is `None` where the engine reported none: on a guid-capable engine that layer's
+/// identity was never established and Fix skips it; only an engine without the
+/// field at all turns the token gate off (see `partition_current`).
 type View = (u64, String, u64, Option<String>, Option<Geometry>, Option<u64>, Option<u64>, Option<Siblings>, Option<String>, Option<String>, bool);
 
 /// A layer's place among its parent's children: (index, previous sibling id, next
@@ -137,9 +138,9 @@ type View = (u64, String, u64, Option<String>, Option<Geometry>, Option<u64>, Op
 /// precede/follow this layer — a deleted neighbour shifts the index harmlessly, a
 /// recreated layer landing on the wrong side of a surviving neighbour fails. Where
 /// the engine reports a guid token (#3604) the partition's token gate is stronger —
-/// it catches even a same-slot recreation — but legacy layers and engines record
-/// no token, and there this order gate remains the only same-slot protection (see
-/// [`partition_current`]).
+/// it catches even a same-slot recreation, and a layer recorded without a token
+/// there fails closed; only on an engine without the field at all does this order
+/// gate remain the only same-slot protection (see [`partition_current`]).
 type Siblings = (usize, Option<u64>, Option<u64>, usize);
 
 /// One parent's children as an ordered list plus its id->index map (see [`parent_kids`]).
@@ -1321,7 +1322,7 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
     let mut layer_types: Vec<Option<String>> = Vec::new();
     let mut layer_geos: Vec<Option<Geometry>> = Vec::new();
     // The guid token each captured layer carried then (`None` on legacy layers or
-    // engines without the field — token gate off for those, see `partition_current`).
+    // engines without the field — see `partition_current` for when that fails closed).
     let mut layer_guids: Vec<Option<String>> = Vec::new();
     let mut entry_roots: Vec<u64> = Vec::new();
     // Child -> parent for every layer read at capture: lets the fingerprint drop
@@ -1638,10 +1639,20 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
 /// cannot tell apart), and a recorded token with none reported now is fail-closed
 /// the same way (the token identity cannot be verified, so the layer counts
 /// `changed`, never renamed on hope — token skips need no separate counter, they
-/// are `changed`). With no token recorded (legacy layer or engine at the Check)
-/// the gate is off entirely and the name/type/geometry/order gates decide, exactly
-/// as before #3604.
-fn partition_current(views: &[View], current: &[Current]) -> (Vec<View>, usize, usize) {
+/// are `changed`).
+///
+/// `token_required` is the caller’s verdict that the running engine reports guid
+/// tokens at all (it learned the field from a rejection, or it didn’t). When it
+/// holds, a layer recorded *without* a token — a legacy layer from a file saved
+/// before tokens existed — also counts `changed`: its identity was never
+/// established, and a different tokenless layer restored into the same slot
+/// (for example by restoring an older saved version, which recycles the id
+/// allocator under a matching name/type/geometry/order) is indistinguishable
+/// from it, so Fix must skip it rather than rename on the other gates alone.
+/// Only on an engine that rejects the `guid` field outright (`token_required`
+/// false) does the gate stay off entirely, with the name/type/geometry/order
+/// gates deciding, exactly as before #3604 — there no layer can carry a token.
+fn partition_current(views: &[View], current: &[Current], token_required: bool) -> (Vec<View>, usize, usize) {
     let current: HashMap<u64, CurrentRef<'_>> =
         current.iter().map(|(id, name, ty, geo, sib, guid)| (*id, (name.as_str(), ty.as_deref(), *geo, *sib, guid.as_deref()))).collect();
     let (mut kept, mut missing, mut changed) = (Vec::new(), 0, 0);
@@ -1653,7 +1664,14 @@ fn partition_current(views: &[View], current: &[Current]) -> (Vec<View>, usize, 
                     && (expected_ty.is_none() || expected_ty.as_deref() == ty)
                     && (expected_geo.is_none() || *expected_geo == geo)
                     && (expected_sib.is_none() || order_ok)
-                    && (guid.is_none() || guid.as_deref() == current_guid) =>
+                    && (match (guid.as_deref(), current_guid) {
+                        (Some(recorded), Some(now)) => recorded == now,
+                        // No recorded token: identity established only where the engine
+                        // has no tokens to give (see the token gate note above) — there
+                        // today's token (or its absence) decides nothing.
+                        (None, _) => !token_required,
+                        _ => false,
+                    }) =>
             {
                 kept.push((
                     *id,
@@ -1915,7 +1933,10 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
             (entry.0, name.clone(), ty.clone(), *geo, true, guid.clone())
         })
         .collect();
-    let (partitioned, partition_missing, mut changed) = partition_current(&present, &current0);
+    // The reads above already asked for `guid` (through `read_layer`/`node_get`), so on a
+    // guid-less engine the rejection has been learned by now and the token gate stays off;
+    // on a guid-capable engine a tokenless recorded layer fails closed (see `partition_current`).
+    let (partitioned, partition_missing, mut changed) = partition_current(&present, &current0, !guid_unsupported());
     // Analyze before any ancestry work: only layers carrying a suggestion are
     // rename candidates and pay for membership queries — a validly named layer
     // (most of a large page) never triggers a page walk per distinct name.
@@ -2785,7 +2806,7 @@ mod tests {
         };
         // Id 1 unchanged, id 2 now carries another layer's name (another document?), id 3 gone.
         let current = vec![(1, "steps".into(), None, None, true, None), (2, "comp_weather".into(), None, None, true, None)];
-        let (kept, missing, changed) = partition_current(&scope.views, &current);
+        let (kept, missing, changed) = partition_current(&scope.views, &current, false);
         assert_eq!(kept, [(1, "steps".into(), 1, None, None, None, None, None, None, None, false)]);
         assert_eq!(missing, 1);
         assert_eq!(changed, 1);
@@ -2907,10 +2928,13 @@ mod tests {
     }
 
     #[test]
-    fn switching_pages_does_not_block_fix() {
-        // The fingerprint is measured under each scope root, never under the page now
-        // showing: another page (with whatever total it has) being current at Fix time
-        // does not enter the comparison, so the same root still matches.
+    fn switching_pages_keeps_the_measured_root_matching() {
+        // Measurement only (the `fingerprints_match` oracle): the fingerprint is
+        // measured under each scope root, never under the page now showing, so
+        // another page being current at Fix time does not enter the comparison
+        // and the same root still matches. Whether a match or a stale root blocks
+        // a rename is production Fix's decision — see
+        // `a_stale_root_still_renames_unchanged_layers_through_fix`.
         let expected =
             fingerprint(vec![root_print(10, Some("frame_main".into()), Some(120), vec![(1, Some("steps".into())), (2, Some("heart".into()))])]);
         let now_same_root =
@@ -2937,8 +2961,11 @@ mod tests {
         let sentinel_gone = fingerprint(vec![root_print(10, Some("frame_main".into()), Some(120), vec![(2, Some("heart".into()))])]);
         assert!(!fingerprints_match(&expected, &sentinel_gone), "a first layer under the root is gone");
         // A root that no longer exists cannot be measured at all (`node.find` refuses
-        // it), so the strict measurement answers `None` and Fix refuses: off-wasm every
-        // host call fails, which is exactly that path.
+        // it), so the strict measurement answers `None`: off-wasm every host call
+        // fails, which is exactly that path. This is the measurement oracle only —
+        // production Fix measures non-strictly, counts the root stale, and still
+        // judges its unchanged layers by name (see
+        // `a_stale_root_still_renames_unchanged_layers_through_fix`).
         let scope = Scope {
             views: vec![(1, "steps".into(), 10, None, None, None, None, None, None, None, false)],
             whole_page: false,
@@ -2959,10 +2986,11 @@ mod tests {
 
     #[test]
     fn children_off_leaves_unchecked_descendants_alone() {
-        // "Include layers inside" off: the fingerprint is only each checked root's
-        // presence and name. Renaming a layer inside the checked frame that was not
-        // itself checked (no total, no first layers sampled) cannot block the Fix —
-        // only the root's own rename or disappearance can.
+        // Measurement oracle (`fingerprints_match`): with "include layers inside"
+        // off, the fingerprint is only each checked root's presence and name, so
+        // renaming a layer inside the checked frame that was not itself checked
+        // (no total, no first layers sampled) cannot stale the measurement — only
+        // the root's own rename or disappearance can.
         let expected = fingerprint(vec![root_print(10, Some("frame_main".into()), None, Vec::new())]);
         let now_same = fingerprint(vec![root_print(10, Some("frame_main".into()), None, Vec::new())]);
         assert!(fingerprints_match(&expected, &now_same), "an unchecked descendant changed; the checked roots did not");
@@ -2992,7 +3020,7 @@ mod tests {
             (2, "heart".into(), 2, None, None, None, None, None, None, None, false),
         ];
         let current = vec![(1, "steps".into(), None, None, true, None), (2, "heart_manual".into(), None, None, true, None)];
-        let (kept, missing, changed) = partition_current(&views, &current);
+        let (kept, missing, changed) = partition_current(&views, &current, false);
         assert_eq!(kept, [(1, "steps".into(), 1, None, None, None, None, None, None, None, false)], "the unchanged leaf still renames");
         assert_eq!(missing, 0);
         assert_eq!(changed, 1, "the renamed leaf counts as changed, not as a batch failure");
@@ -3086,6 +3114,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_stale_root_still_renames_unchanged_layers_through_fix() {
+        // The production Fix decision the measurement-oracle tests above cannot
+        // speak for: capture frame 10, rename heart (12) by hand (the root print
+        // stales: its sampled first layers no longer match), then run the whole
+        // `do_fix_with` path. Fix must count and report the stale root, yet still
+        // rename the unchanged steps (11) — a stale fingerprint warns, it blocks
+        // nothing by itself; the per-layer gates decide.
+        let _guard = scope_lock();
+        fake_seed(3);
+        let Ok(scanned) = super::scan_with(fake_engine, &[10], true, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        fake_seed(0);
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["staleRoots"].as_u64(), Some(1), "the renamed heart stales root 10's print, and Fix reports it");
+        assert_eq!(result["renamed"].as_u64(), Some(1), "the unchanged steps still renames through the production path");
+        assert_eq!(recorded_renames(), [11]);
+    }
+
     /// Every `root` a fake `node.find` was measured at, in call order.
     static FIND_ROOTS: std::sync::Mutex<Vec<Option<u64>>> = std::sync::Mutex::new(Vec::new());
     /// Every (root, name) a fake `node.find` was queried with, in call order.
@@ -3117,6 +3168,9 @@ mod tests {
     /// Whether the fake engine is legacy for `guid`: a `node.get` asking for the
     /// field fails with the unknown-field error (the plugin must retry guid-less).
     static FAKE_GUID_LEGACY: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    /// Layer ids the guid-capable fake reports *without* a token (a legacy layer in
+    /// an older file): seeded by mode 35, cleared by every seed.
+    static FAKE_GUID_OMIT: std::sync::LazyLock<std::sync::Mutex<Vec<u64>>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
     fn set_guid_legacy(legacy: bool) {
         match FAKE_GUID_LEGACY.lock() {
@@ -3257,6 +3311,7 @@ mod tests {
         let mut parents: std::collections::HashMap<u64, u64> = [(11, 10), (10, 77)].into_iter().collect();
         nodes.insert(77, ("Watch A".to_string(), "PAGE".to_string(), (0.0, 0.0, 0.0, 0.0)));
         let mut guids: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+        let mut guid_omit: Vec<u64> = Vec::new();
         match mode {
             0 => {
                 nodes.insert(12, ("heart_manual".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
@@ -3473,6 +3528,25 @@ mod tests {
                 nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
                 parents.insert(12, 10);
             }
+            42 => {
+                // Capture half of the tokenless-layer fixture: a guid-capable engine
+                // over steps/heart whose heart (12) is a legacy layer reporting no
+                // token (see FAKE_GUID_OMIT); steps (11) carries token a….
+                nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
+                parents.insert(12, 10);
+                guids.insert(10, "ffffffffffffffffffffffffffffffff".to_string());
+                guids.insert(11, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
+                guid_omit.push(12);
+            }
+            43 => {
+                // Its sequel (mode 30's tree): the same slot now holds a heart with
+                // a fresh token c… — identity was never established at the Check.
+                nodes.insert(12, ("heart".to_string(), "RECTANGLE".to_string(), (20.0, 5.0, 10.0, 10.0)));
+                parents.insert(12, 10);
+                guids.insert(10, "ffffffffffffffffffffffffffffffff".to_string());
+                guids.insert(11, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
+                guids.insert(12, "cccccccccccccccccccccccccccccccc".to_string());
+            }
             8 => {
                 // The preceding sibling (11) was deleted: heart (12) is now first.
                 nodes.remove(&11);
@@ -3594,9 +3668,18 @@ mod tests {
             Ok(mut guard) => *guard = children,
             Err(poisoned) => *poisoned.into_inner() = children,
         }
+        // The capable fake is opt-in per fixture: only a seed that installs tokens
+        // models a guid-capable engine; every other seed models a pre-guid engine
+        // (the field is rejected and reads retry guid-less), which is the world the
+        // tokenless manual scopes in these tests were written against.
+        let guid_capable = !guids.is_empty();
         match FAKE_GUIDS.lock() {
             Ok(mut guard) => *guard = guids,
             Err(poisoned) => *poisoned.into_inner() = guids,
+        }
+        match FAKE_GUID_OMIT.lock() {
+            Ok(mut guard) => *guard = guid_omit,
+            Err(poisoned) => *poisoned.into_inner() = guid_omit,
         }
         recorded_roots();
         recorded_queries();
@@ -3607,7 +3690,7 @@ mod tests {
         }
         set_fake_kids_shape(0);
         set_doc_list_fails(false);
-        set_guid_legacy(false);
+        set_guid_legacy(!guid_capable);
         reset_guid_requests();
         reset_page_reads();
         reset_kids10_reads();
@@ -3795,10 +3878,18 @@ mod tests {
                     reply["type"] = figcraft_plugin_sdk::json!(ty);
                     reply["absoluteBounds"] = figcraft_plugin_sdk::json!({"x": x, "y": y, "width": w, "height": h});
                     if fields.iter().any(|f| f == "guid") {
-                        let guid = match FAKE_GUIDS.lock() {
+                        // A mapped token wins; otherwise the capable fake synthesizes a
+                        // stable per-id token (like a current-engine document), unless the
+                        // layer is seeded tokenless (FAKE_GUID_OMIT, an older file's layer).
+                        let mapped = match FAKE_GUIDS.lock() {
                             Ok(guard) => guard.get(&id).cloned(),
                             Err(poisoned) => poisoned.into_inner().get(&id).cloned(),
                         };
+                        let omitted = match FAKE_GUID_OMIT.lock() {
+                            Ok(guard) => guard.contains(&id),
+                            Err(poisoned) => poisoned.into_inner().contains(&id),
+                        };
+                        let guid = mapped.or_else(|| (!omitted && id != 0).then(|| format!("{id:032x}")));
                         if let Some(guid) = guid {
                             reply["guid"] = figcraft_plugin_sdk::json!(guid);
                         }
@@ -4034,10 +4125,10 @@ mod tests {
         // Own-root (children=false) impostor geometry: same id, name and type, moved.
         let views = vec![(2, "heart".into(), 2, Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), None, None, None, None, None, false)];
         let moved = vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((200.0, 200.0, 10.0, 10.0)), true, None)];
-        let (kept, missing, changed) = partition_current(&views, &moved);
+        let (kept, missing, changed) = partition_current(&views, &moved, false);
         assert!(kept.is_empty() && missing == 0 && changed == 1, "geometry moved: changed, never renamed");
         let same = vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), true, None)];
-        let (kept, _, _) = partition_current(&views, &same);
+        let (kept, _, _) = partition_current(&views, &same, false);
         assert_eq!(kept.len(), 1, "unchanged geometry still renames");
     }
 
@@ -4721,6 +4812,31 @@ mod tests {
     }
 
     #[test]
+    fn a_tokenless_layer_on_a_capable_engine_is_not_renamed() {
+        // Mode 42 captures on a guid-capable engine where heart (12) is a legacy
+        // layer reporting no token: its identity was never established, so at Fix
+        // it counts changed and never renames — even though mode 43's same-slot
+        // occupant is indistinguishable by name, type, geometry and order. Steps
+        // (11, token a… on both sides) still renames.
+        let _guard = scope_lock();
+        fake_seed(42);
+        let Ok(scanned) = super::scan_with(fake_engine, &[10], true, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        let heart = scanned.views.iter().find(|v| v.0 == 12).expect("heart was checked");
+        assert!(heart.9.is_none(), "the capable engine reported no token for the legacy heart");
+        assert!(!super::guid_unsupported(), "the engine itself is guid-capable");
+        fake_seed(43);
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(1), "only the token-established steps renames");
+        assert_eq!(result["changed"].as_u64(), Some(1), "the tokenless heart counts changed");
+        assert_eq!(recorded_renames(), [11]);
+    }
+
+    #[test]
     fn another_fields_rejection_does_not_set_the_guid_flag() {
         // Capable engine, rejected for a *different* field: the error's valid-keys
         // list still mentions `guid`, so an unanchored substring check would trip
@@ -4784,8 +4900,10 @@ mod tests {
     #[test]
     fn the_guid_gate_fails_closed_when_the_token_disappears() {
         // Recorded token, current read reports none (dropped field / legacy layer
-        // took the id): identity cannot be verified -> changed, never kept. And a
-        // view recorded without a token ignores today's token entirely (backcompat).
+        // took the id): identity cannot be verified -> changed, never kept. A view
+        // recorded without a token on a guid-capable engine likewise fails closed
+        // (identity never established); only where the engine has no guid field at
+        // all (`token_required` false) does the gate stay off.
         let views = vec![(
             2,
             "heart".into(),
@@ -4800,15 +4918,17 @@ mod tests {
             false,
         )];
         let gone = vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), true, None)];
-        let (kept, missing, changed) = partition_current(&views, &gone);
+        let (kept, missing, changed) = partition_current(&views, &gone, true);
         assert!(kept.is_empty() && missing == 0 && changed == 1, "a vanished token fails closed as changed");
         let different =
             vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), true, Some("cccccccccccccccccccccccccccccccc".into()))];
-        let (kept, _, changed) = partition_current(&views, &different);
+        let (kept, _, changed) = partition_current(&views, &different, true);
         assert!(kept.is_empty() && changed == 1, "a different token is changed");
         let legacy_views = vec![(2, "heart".into(), 2, Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), None, None, None, None, None, false)];
-        let (kept, _, changed) = partition_current(&legacy_views, &different);
-        assert_eq!(kept.len(), 1, "no recorded token: the gate is off and today's token is ignored");
+        let (kept, _, changed) = partition_current(&legacy_views, &different, true);
+        assert!(kept.is_empty() && changed == 1, "no recorded token on a capable engine: fail closed, today's token cannot establish identity");
+        let (kept, _, changed) = partition_current(&legacy_views, &different, false);
+        assert_eq!(kept.len(), 1, "on an engine without the guid field the gate is off and today's token is ignored");
         assert_eq!(changed, 0);
         assert_eq!(guid_token(&figcraft_plugin_sdk::json!({"guid": "00000000000000000000000000000000"})), None, "the zero sentinel is no token");
         assert_eq!(guid_token(&figcraft_plugin_sdk::json!({})), None, "an absent key is no token");
