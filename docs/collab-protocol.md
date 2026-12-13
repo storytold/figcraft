@@ -1053,7 +1053,8 @@ installing: [`plugins.md`](plugins.md#plugin-directories)):
 - **Who the client is.** The hub knows each connection by its client's address: the socket's peer,
   or behind the configured reverse proxy (`trusted_proxy`) the last address of its
   `X-Forwarded-For`; an IPv6 address counts by its /64. The transport caps connections per address
-  (counted once the WebSocket handshake names the client); the server's backend refuses blocked
+  (counted once the WebSocket handshake names the client, and a direct client's connections still
+  in their handshakes, with the same cap); the server's backend refuses blocked
   addresses and limits new connections, messages and publishes per address with token buckets in a
   table of at most 10,000 addresses. A connection opened with the server key is exempt.
 - **Publishing without the key.** `OpenHosting` then `Admin publish`: the server checks the
