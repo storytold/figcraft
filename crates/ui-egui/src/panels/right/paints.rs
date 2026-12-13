@@ -420,10 +420,16 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
     // colour variable bound to the paint keeps its name there), not on a row of its own above
     // them, which read as a second colour (#3624). The rows keep their actions. Motion mode keeps
     // the style's own row: its paint rows show the colours the keyframes animate. So does a text
-    // whose characters have fills of their own: its rows show those, and leave out what belongs
-    // to the layer's list (its style, a variable bound to it, the image crop) as a region's do.
-    let own = !region && (!fills || sel.iter().all(|id| doc.node(*id).is_none_or(layer_fills_shown)));
-    let linked = if !own || keyframe.is_some() || empty {
+    // whose characters have fills of their own: its rows show those, without the layer's style
+    // or a variable bound to the layer's fill (their image controls still edit them).
+    let source = if region {
+        PaintSource::Regions
+    } else if !fills || sel.iter().all(|id| doc.node(*id).is_none_or(layer_fills_shown)) {
+        PaintSource::Layer
+    } else {
+        PaintSource::Characters
+    };
+    let linked = if source != PaintSource::Layer || keyframe.is_some() || empty {
         None
     } else {
         common(doc, sel, |n| if fills { n.styles.fill.clone() } else { n.styles.stroke.clone() })
@@ -442,7 +448,7 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
             let first_solid = l.iter().position(|p| matches!(p.kind, PaintKind::Solid { .. }));
             for (i, p) in l.iter().enumerate().rev() {
                 let animated = keyframe.is_some() && first_solid == Some(i);
-                let r = paint_row(app, ui, &ids, i, p, fills, !own, keyframe, animated, linked.as_deref());
+                let r = paint_row(app, ui, &ids, i, p, fills, source, keyframe, animated, linked.as_deref());
                 if drag.row_clicked(ui, i, r, r, || paint_label(p)) {
                     crate::property_rows::click(app, if fills { PropertyKind::Fill } else { PropertyKind::Stroke }, i, &ids, r);
                 }
@@ -621,12 +627,23 @@ fn style_chip(ui: &mut Ui, name: &str, text_r: Rect, id: Id, crop: bool) -> Opti
     pressed
 }
 
+/// Whose paints the Fill or Stroke rows show.
+#[derive(Clone, Copy, PartialEq)]
+enum PaintSource {
+    /// The layers' own list: its style link and variable bindings are theirs.
+    Layer,
+    /// A text's characters' fills of their own: the image controls (crop, alt text) edit them,
+    /// but the layer's style link and variable bindings are not theirs.
+    Characters,
+    /// The regions selected in vector edit mode (#1875): what belongs to the layer (its variable
+    /// binding, the image crop, alt text) stays off their rows.
+    Regions,
+}
+
 /// Paint `i`'s row (swatch, colour or kind, opacity, visibility, remove); returns its area.
-/// One paint's row; `foreign`: a row of paints other than the layer's own list (the regions
-/// selected in vector edit mode, #1875, or a text's characters with fills of their own), which
-/// leaves out what belongs to the layer's list (its variable binding, the image crop). A click on its
-/// background highlights it for Cmd/Ctrl+C ([`crate::property_rows`]). `style`: the name of the
-/// colour style the list is linked to, shown in place of the paint's own value.
+/// One paint's row of the paints of `source`. A click on its background highlights it for
+/// Cmd/Ctrl+C ([`crate::property_rows`]). `style`: the name of the colour style the list is
+/// linked to, shown in place of the paint's own value.
 fn paint_row(
     app: &mut FigApp,
     ui: &mut Ui,
@@ -634,7 +651,7 @@ fn paint_row(
     i: usize,
     p: &Paint,
     fills: bool,
-    foreign: bool,
+    source: PaintSource,
     keyframe: Option<NodeId>,
     animated: bool,
     style: Option<&str>,
@@ -678,7 +695,7 @@ fn paint_row(
         let (sresp, e) = widgets::paint_field(ui, Id::unique(("swatch", fills, i)), Id::unique(("pop", fills, i)), &display, w, |child, text_r| {
             let r = child.max_rect();
             // The variable bound to this paint's colour (its key on the layers: `fill` or `fills/<i>/color`).
-            let bound = app.session.doc().ok().filter(|_| !foreign).and_then(|d| {
+            let bound = app.session.doc().ok().filter(|_| source == PaintSource::Layer).and_then(|d| {
                 let key = ids.first().and_then(|id| d.node(*id)).and_then(|n| figcraft_engine::cmd::lists::paint_binding_key(n, fills, i))?;
                 Some((key.to_string(), crate::variable_ui::bound_name(d, &ids, key)?))
             });
@@ -734,7 +751,7 @@ fn paint_row(
                 _ => {
                     child.painter().text(pos2(text_r.min.x, r.center().y), Align2::LEFT_CENTER, paint_label(p), regular(11.0), t.text);
                     // One layer's image fill: crop it on the canvas.
-                    if fills && ids.len() == 1 && !foreign && matches!(p.kind, PaintKind::Image(_)) {
+                    if fills && ids.len() == 1 && source != PaintSource::Regions && matches!(p.kind, PaintKind::Image(_)) {
                         let cr = Rect::from_center_size(pos2(text_r.max.x - 9.0, r.center().y), vec2(18.0, 18.0));
                         let cresp = child.interact(cr, Id::unique(("crop_image", i)), Sense::click()).tip(tr("Crop image"));
                         icons::paint(child.painter(), cr.shrink(3.0), Icon::Crop, if cresp.hovered() { t.icon } else { t.icon_secondary });
@@ -826,7 +843,7 @@ fn paint_row(
     }
     if let PaintKind::Image(img) = &p.kind
         && fills
-        && !foreign
+        && source != PaintSource::Regions
         && keyframe.is_none()
     {
         alt_text_row(app, ui, &ids, i, &img.alt, &t);

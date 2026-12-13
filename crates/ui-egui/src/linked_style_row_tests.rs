@@ -230,3 +230,28 @@ fn a_styled_image_row_keeps_its_name_and_crops_its_own_image() {
     click(&mut u, crop);
     assert_eq!(u.app.ui.crop, Some((layer, 0)), "the row's own image is cropped");
 }
+
+#[test]
+fn a_texts_characters_image_fill_keeps_crop_and_alt_text() {
+    let (mut u, image, _) = crate::crop_image_tests::setup();
+    let r = u.app.run("text.create", json!({"text": "Hello", "x": 0, "y": 200})).expect("a text");
+    let t = NodeId(r["id"].as_u64().unwrap());
+    // Every character shares an image fill of its own (with its alt text); the layer's fill is
+    // the default solid one.
+    let doc = u.app.session.doc_mut().unwrap();
+    let mut paint = doc.node(image).unwrap().fills[0].clone();
+    if let figcraft_color::PaintKind::Image(img) = &mut paint.kind {
+        img.alt = "Sky".into();
+    }
+    if let figcraft_doc::NodeKind::Text(td) = &mut doc.get_mut(t).unwrap().kind {
+        td.style.fills = Some(vec![paint]);
+    }
+    u.app.run("select.set", json!({"ids": [t]}));
+    u.ctx.enable_accesskit();
+    let fill = fill_section(&controls(&mut u));
+    let alt = fill.iter().find(|(role, l, _, _)| *role == Role::TextInput && l == "Alt text");
+    assert_eq!(alt.map(|(_, _, v, _)| v.as_str()), Some("Sky"), "the characters' image's alt text: {fill:?}");
+    let crop = buttons(&fill, "Crop image").first().copied().expect("the image's Crop image button");
+    click(&mut u, crop);
+    assert_eq!(u.app.ui.crop, Some((t, 0)), "the text's image is cropped");
+}
