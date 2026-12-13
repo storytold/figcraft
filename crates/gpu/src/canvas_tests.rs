@@ -1,10 +1,10 @@
-//! The GPU canvas against the CPU renderer: pixel parity, the fallback predicate, read-back and
+﻿//! The GPU canvas against the CPU renderer: pixel parity, the fallback predicate, read-back and
 //! frame timings (see `docs/gpu-rasterizer.md`).
 
 use std::sync::Arc;
 
 use figcraft_color::{BlendMode, Color, Gradient, GradientKind, Paint};
-use figcraft_doc::{Document, Effect, EffectKind, Glass, NodeKind, StrokeAlign, TextData};
+use figcraft_doc::{Document, Effect, EffectKind, Glass, NodeKind, Shared, StrokeAlign, TextData};
 use figcraft_render::{Options, Pixmap, View, render_view};
 use wgpu::{Device, Queue};
 
@@ -299,7 +299,7 @@ fn a_kept_effect_layer_sees_its_pattern_source_and_the_documents_images() {
     let edited = recoloured(&d, source, "102030");
     assert_ne!(key(&edited), key(&d), "the pattern's source changed");
     let mut arrived = d.clone();
-    arrived.images.insert("hash".into(), figcraft_doc::ImageData { bytes: Arc::new(vec![1, 2, 3]), width: 1, height: 1 });
+    arrived.images.insert("hash".into(), figcraft_doc::ImageData::new(Arc::new(vec![1, 2, 3]), 1, 1));
     assert_ne!(key(&arrived), key(&d), "an image arrived");
     let Some((device, queue)) = device() else {
         eprintln!("no GPU adapter: skipping");
@@ -453,11 +453,11 @@ fn text_doc() -> Document {
     let p = d.first_page().unwrap();
     let mut td = TextData::new("Hello, FigCraft");
     td.style.font_size = 40.0;
-    let id = d.create(p, NodeKind::Text(td), "title", 30.0, 70.0, 400.0, 80.0).unwrap();
+    let id = d.create(p, NodeKind::Text(Shared::new(td)), "title", 30.0, 70.0, 400.0, 80.0).unwrap();
     d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
     let mut sub = TextData::new("smaller text 123");
     sub.style.font_size = 18.0;
-    let id = d.create(p, NodeKind::Text(sub), "body", 30.0, 160.0, 400.0, 40.0).unwrap();
+    let id = d.create(p, NodeKind::Text(Shared::new(sub)), "body", 30.0, 160.0, 400.0, 40.0).unwrap();
     d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::from_hex("404040").unwrap_or(Color::BLACK))];
     d
 }
@@ -672,11 +672,11 @@ fn a_kept_scene_sees_its_pattern_sources_and_the_documents_images() {
     assert_ne!(key(&recoloured(&d, nested, "102030")), before, "the source's own source changed");
     // An image arriving in the store, then other bytes under the same key.
     let mut arrived = d.clone();
-    let image = figcraft_doc::ImageData { bytes: Arc::new(vec![1, 2, 3]), width: 1, height: 1 };
+    let image = figcraft_doc::ImageData::new(Arc::new(vec![1, 2, 3]), 1, 1);
     arrived.images.insert("hash".into(), image.clone());
     assert_ne!(key(&arrived), before, "an image arrived");
     let mut replaced = arrived.clone();
-    replaced.images.insert("hash".into(), figcraft_doc::ImageData { bytes: Arc::new(vec![4, 5, 6]), ..image });
+    replaced.images.insert("hash".into(), figcraft_doc::ImageData::new(Arc::new(vec![4, 5, 6]), 1, 1));
     assert_ne!(key(&replaced), key(&arrived), "other bytes under the same key");
 }
 
@@ -1171,7 +1171,7 @@ fn paints_doc() -> Document {
     let p = d.first_page().unwrap();
     let hex = |s: &str| Color::from_hex(s).unwrap_or(Color::WHITE);
     let photo = "photo".to_string();
-    d.images.insert(photo.clone(), figcraft_doc::ImageData { bytes: Arc::new(photo_png(320, 200)), width: 320, height: 200 });
+    d.images.insert(photo.clone(), figcraft_doc::ImageData::new(Arc::new(photo_png(320, 200)), 320, 200));
 
     let image = |mode: figcraft_color::ImageScaleMode, tune: &dyn Fn(&mut figcraft_color::ImagePaint)| {
         let mut paint = Paint::image(photo.clone(), mode);
@@ -1317,7 +1317,7 @@ fn shadow_shape_doc() -> Document {
 
     let mut td = TextData::new("Shadowed");
     td.style.font_size = 34.0;
-    let text = d.create(p, NodeKind::Text(td), "text", 20.0, 210.0, 200.0, 60.0).unwrap();
+    let text = d.create(p, NodeKind::Text(Shared::new(td)), "text", 20.0, 210.0, 200.0, 60.0).unwrap();
     d.get_mut(text).unwrap().fills = vec![Paint::solid(hex("303030"))];
     d.get_mut(text).unwrap().effects = vec![shadow(8.0, 2.0, (2.0, 3.0))];
 
@@ -1705,12 +1705,12 @@ fn styled_text_doc() -> Document {
         end: 18,
         style: figcraft_doc::TextStyle { fills: Some(vec![Paint::solid(hex("E03030"))]), ..td.style.clone() },
     }];
-    let run = d.create(p, NodeKind::Text(td), "runs", 24.0, 40.0, 460.0, 80.0).unwrap();
+    let run = d.create(p, NodeKind::Text(Shared::new(td)), "runs", 24.0, 40.0, 460.0, 80.0).unwrap();
     d.get_mut(run).unwrap().fills = vec![Paint::solid(hex("202020"))];
 
     let mut stroked = TextData::new("Outlined");
     stroked.style.font_size = 44.0;
-    let id = d.create(p, NodeKind::Text(stroked), "stroked", 24.0, 150.0, 400.0, 90.0).unwrap();
+    let id = d.create(p, NodeKind::Text(Shared::new(stroked)), "stroked", 24.0, 150.0, 400.0, 90.0).unwrap();
     {
         let n = d.get_mut(id).unwrap();
         n.fills = vec![Paint::solid(hex("F0C830"))];
