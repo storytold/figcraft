@@ -761,6 +761,16 @@ fn name_path(doc: &Document, root: NodeId, id: NodeId) -> Option<Vec<(String, us
     Some(out)
 }
 
+/// The counterparts of layer `id` inside a variant: the layers at its name path ([`name_path`]) in
+/// the set's other variants, in the set's order, whatever their type. None when `id` isn't a layer
+/// inside a variant of a set (a variant itself, a plain component's layer, any other layer).
+pub fn variant_counterparts(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    let Some(variant) = owning_component(doc, id).filter(|v| *v != id) else { return Vec::new() };
+    let (Some(set), Some(path)) = (variant_set(doc, variant), name_path(doc, variant, id)) else { return Vec::new() };
+    let others = doc.node(set).map(|n| n.children.as_slice()).unwrap_or_default();
+    others.iter().filter(|o| **o != variant && owning_component(doc, **o) == Some(**o)).filter_map(|o| find(doc, *o, &path)).collect()
+}
+
 /// The layer at `path` ([`name_path`]) below `root`.
 fn find(doc: &Document, root: NodeId, path: &[(String, usize)]) -> Option<NodeId> {
     path.iter()

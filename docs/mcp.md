@@ -3513,7 +3513,10 @@ turned off 0°.
   layers in it (the frame not selected) starts a marquee, as on the canvas; an empty frame
   is picked and dragged. Locked layers (selectable with `select.set`) get no handles and stay put
   when the rest of the selection is dragged. `select.all` / `select.inverse` skip hidden and locked
-  layers.
+  layers. `select.matching` (Alt+Cmd/Ctrl+A) selects every layer on the page with the name and
+  type of the first selected layer; when that layer is inside a variant, it selects instead each
+  selected layer inside a variant and the layer at the same name path in every other variant of
+  its set (the layers `component.multiEditVariants` edits together), so one edit reaches them all.
 - **Transform gestures**: with `pointer`, `shift` keeps proportions, `alt` resizes from the centre
   (both together too), dragging past the opposite edge flips (several layers mirror and flip);
   groups and several layers scale each layer along its own axes, keeping its rotation and flip;

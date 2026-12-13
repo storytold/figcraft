@@ -105,6 +105,51 @@ fn with_the_mode_off_edits_stay_in_their_variant() {
     assert_ne!(fill(&s, label_l), fill(&s, label_s));
 }
 
+fn select_matching(s: &mut Session, ids: &[NodeId]) -> Vec<NodeId> {
+    ex(s, "select.set", json!({"ids": ids}));
+    ex(s, "select.matching", json!({}));
+    s.selection()
+}
+
+#[test]
+fn select_matching_in_a_variant_selects_its_counterparts_in_the_set_only() {
+    let mut s = Session::new();
+    let [small, large, xl] = set(&mut s);
+    // An instance's copy of the Label and a loose layer of the same name and type aren't in the set.
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": large, "x": 0, "y": 200})));
+    let loose = idv(&ex(&mut s, "text.create", json!({"text": "x", "x": 0, "y": 400, "props": {"name": "Label"}})));
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    let sel = select_matching(&mut s, &[label_l]);
+    assert!(sel.contains(&label_l) && sel.contains(&label_s), "the Label of every variant that has one");
+    let copy = kids(&s, i).into_iter().find(|c| node(&s, *c).name == "Label").unwrap();
+    assert!(!sel.contains(&copy) && !sel.contains(&loose), "nothing outside the set");
+    assert!(sel.iter().all(|id| !s.doc().unwrap().subtree(xl).contains(id)), "a variant without a Label adds nothing");
+
+    // Several layers: each one's counterparts.
+    let (bg_s, bg_l, bg_xl) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"), layer(&s, xl, "Bg"));
+    let sel = select_matching(&mut s, &[bg_s, label_s]);
+    for id in [bg_s, bg_l, bg_xl, label_s, label_l] {
+        assert!(sel.contains(&id), "{id:?} is selected");
+    }
+    assert_eq!(sel.len(), 5);
+
+    // One edit then reaches them all, with the mode off.
+    ex(&mut s, "node.set", json!({"ids": sel, "props": {"fill": "#ff0000"}}));
+    assert!([bg_l, bg_xl, label_l].iter().all(|id| fill(&s, *id) == fill(&s, bg_s)));
+}
+
+#[test]
+fn select_matching_outside_a_variant_still_matches_name_and_type_on_the_page() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    // The variant itself is no layer inside a variant.
+    let sel = select_matching(&mut s, &[small]);
+    assert_eq!(sel, [small], "no other layer is named Size=S");
+    let loose = idv(&ex(&mut s, "text.create", json!({"text": "x", "x": 0, "y": 400, "props": {"name": "Label"}})));
+    let sel = select_matching(&mut s, &[loose]);
+    assert!(sel.contains(&loose) && sel.contains(&layer(&s, large, "Label")), "a loose layer matches by name and type, as before");
+}
+
 fn text(s: &Session, id: NodeId) -> figcraft_doc::TextData {
     node(s, id).kind.text().unwrap().clone()
 }
