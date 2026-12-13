@@ -720,3 +720,45 @@ fn live_text_drawn_closer_together_is_outlined() {
     let svg = export_svg(&d, &[id], &SvgOptions { outline_text: false, ..SvgOptions::default() }).unwrap();
     assert!(!svg.contains("<tspan") && svg.contains("<path "), "{svg}");
 }
+
+#[test]
+fn clipboard_keeps_height_fitted_text_live_at_its_saved_baselines() {
+    let Some((d, id, _)) = stand_in_text(true) else { return };
+    let (layout, _) = figcraft_text::layout_node(d.get(id).unwrap()).unwrap();
+    let sy = layout.glyphs[0].warp.as_coeffs()[3];
+    assert!(sy > 0.0 && sy < 1.0);
+    let opts = SvgOptions { outline_text: false, clipboard_name: Some("Label".into()), ..Default::default() };
+    let svg = export_svg(&d, &[id], &opts).unwrap();
+    assert!(svg.contains(&format!("<text transform=\"matrix(1 0 0 {} ", coeff(sy))), "{svg}");
+    let ys: Vec<f64> =
+        svg.split("<tspan ").skip(1).map(|span| span.split_once("y=\"").unwrap().1.split('"').next().unwrap().parse().unwrap()).collect();
+    assert_eq!(ys.len(), layout.lines.len());
+    for (line, y) in layout.lines.iter().zip(ys) {
+        assert!((layout.glyphs[line.glyph_start].y - y * sy).abs() < 0.001);
+    }
+}
+
+#[test]
+fn clipboard_stroked_type_keeps_the_outline_over_its_shadow() {
+    let Some((mut d, id, _)) = stand_in_text(false) else { return };
+    let n = d.get_mut(id).unwrap();
+    n.stroke.weight = 1.0;
+    n.strokes = vec![Paint::solid(Color::from_hex("00000080").unwrap())];
+    n.effects = vec![Effect {
+        kind: EffectKind::DropShadow(Shadow { offset: (3.0, 4.0), color: Color::BLACK, show_behind: false, ..Default::default() }),
+        visible: true,
+    }];
+    let opts = SvgOptions { clipboard_name: Some("Count".into()), outline_text: false, ..Default::default() };
+    let svg = export_svg(&d, &[id], &opts).unwrap();
+    assert!(!svg.contains("<feImage"));
+    let (_, ink) = svg.split_once("<image ").unwrap();
+    assert!(ink.contains("<path "));
+    let mut dest = Document::new("Received");
+    let page = dest.first_page().unwrap();
+    let imported = import_svg_with_notes(&mut dest, svg.as_bytes(), page, 0., 0., "Count").unwrap();
+    assert!(imported.notes.is_empty(), "{:?}", imported.notes);
+    assert_eq!(dest.images.len(), 1);
+    assert!(dest.nodes().any(|n| matches!(n.kind, NodeKind::Vector { .. })));
+    let file = export_svg(&d, &[id], &SvgOptions::default()).unwrap();
+    assert!(file.contains("<feImage"));
+}

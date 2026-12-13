@@ -594,7 +594,8 @@ impl W<'_> {
         if let Some(sil) = &sil {
             self.drop_shadows(n, sil, xf, inherited.as_deref());
         }
-        let fid = self.filter_for(n, sil.is_some(), xf);
+        let text_shadow = self.clipboard_text_shadow(n);
+        let fid = if text_shadow.is_some() { None } else { self.filter_for(n, sil.is_some(), xf) };
         let leaf = matches!(n.kind, NodeKind::BooleanOp { .. }) || n.children.is_empty();
         let isolated = n.opacity < 0.999 || style.is_some() || fid.is_some() || n.effects.iter().any(|e| e.shows());
         let (paint_clip, kid_clip) = if isolated || leaf { (None, None) } else { (inherited.clone(), inherited.clone()) };
@@ -608,6 +609,9 @@ impl W<'_> {
             .attr_opt("filter", fid.as_deref().map(clip_url))
             .attr_opt("clip-path", (isolated || leaf).then_some(inherited.as_deref()).flatten().map(clip_url))
             .open();
+        if let Some(img) = text_shadow {
+            self.body.raw(&img);
+        }
         if backdrop::has_effects(n)
             && let Some(img) = self.backdrop_image(id, None)
         {
@@ -890,12 +894,17 @@ impl W<'_> {
         let mut spans = SvgWriter::fragment();
         let mut gxf = xf;
         if let Some((layout, dy)) = figcraft_text::layout_node(n) {
-            // Lines drawn closer together than their font sets them (a stand-in's, to fit the
-            // file's box) shrink their glyphs too, which a `<tspan>` can't: they stay outlined.
-            if layout.glyphs.iter().any(|g| g.warp.as_coeffs()[3] != 1.0) {
+            // A uniformly fitted clipboard label can keep its text. Scale its ink once
+            // and undo that scale on each already-fitted baseline. Mixed warps still
+            // need individual outlines, as does regular export of vertically fitted type.
+            let sy = layout.glyphs.first().map_or(1.0, |g| g.warp.as_coeffs()[3]);
+            if !(sy.is_finite() && sy > 0.0)
+                || (sy != 1.0 && self.opts.clipboard_name.is_none())
+                || layout.glyphs.iter().any(|g| g.warp.as_coeffs()[3] != sy)
+            {
                 return None;
             }
-            gxf = xf * Affine::translate((0.0, dy));
+            gxf = xf * Affine::translate((0.0, dy)) * Affine::scale_non_uniform(1.0, sy);
             for line in &layout.lines {
                 let glyphs = layout.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or(&[]);
                 let run_fills = !line.rtl
@@ -921,7 +930,7 @@ impl W<'_> {
                             .get(style)
                             .and_then(|s| s.fills.as_ref())
                             .map(|fills| fills.iter().find_map(|p| self.paint_attr(p, n.width, n.height)));
-                        let tspan = condensed(spans.tag("tspan").attr("x", num(glyphs[i].x)).attr("y", num(glyphs[i].y)), &glyphs[i..j]);
+                        let tspan = condensed(spans.tag("tspan").attr("x", num(glyphs[i].x)).attr("y", num(glyphs[i].y / sy)), &glyphs[i..j]);
                         let tspan = match own {
                             Some(Some(a)) => a.apply_fill(tspan),
                             Some(None) => tspan.attr("fill", "none"),
@@ -938,7 +947,7 @@ impl W<'_> {
                 let before = line.char_start.checked_sub(2).and_then(|k| chars.get(k)).copied();
                 let text = st.case.apply_between(text.trim_end_matches(['\n', '\r']), before, prev);
                 let (x, y) = layout.glyphs.get(line.glyph_start).map_or((0.0, line.baseline), |g| (g.x, g.y));
-                condensed(spans.tag("tspan").attr("x", num(x)).attr("y", num(y)), glyphs).text(&text);
+                condensed(spans.tag("tspan").attr("x", num(x)).attr("y", num(y / sy)), glyphs).text(&text);
             }
         }
         if spans.is_empty() {
@@ -1105,6 +1114,28 @@ impl W<'_> {
         layer.strokes.clear();
         let pix = figcraft_render::render_alone(&doc, n.id, &view, Alone::Plain, self.mask.is_some())?;
         self.image(&pix, &view, None, None)
+    }
+
+    /// A stroked label's shadow hides behind the entire stroke, even where it is
+    /// translucent. Readers that skip the embedded SVG filter input lose that
+    /// cutout. Sample just the shadow and keep the letter outlines above it.
+    fn clipboard_text_shadow(&self, n: &Node) -> Option<String> {
+        self.opts.clipboard_name.as_ref()?;
+        if !matches!(n.kind, NodeKind::Text(_)) || !n.has_visible_stroke() || !n.children.is_empty() {
+            return None;
+        }
+        let mut effects = n.effects.iter().filter(|e| e.visible);
+        let EffectKind::DropShadow(s) = &effects.next()?.kind else { return None };
+        if effects.next().is_some() || s.show_behind || s.spread != 0.0 || blend_css(s.blend).is_some() {
+            return None;
+        }
+        let doc = self.visible_for_render(n.id, n);
+        let view = raster_view(figcraft_render::raster_bounds(&doc, n.id)?, RASTER_SCALE)?;
+        let layer = figcraft_render::render_alone(&doc, n.id, &view, Alone::Plain, self.mask.is_some())?;
+        let xf = view.transform() * doc.world_transform(n.id);
+        let caster = figcraft_render::shadow::Caster::new(&doc, n, &layer, xf, view.scale);
+        let shadow = figcraft_render::shadow::drop_shadow(&caster, s)?;
+        self.image(&shadow, &view, None, None)
     }
 
     /// Node `id`'s background blurs and glass as an image over its shape, drawn by the renderer
