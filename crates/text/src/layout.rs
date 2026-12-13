@@ -1577,8 +1577,9 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
     };
     let fixed_px = |st_idx: usize| matches!(styles.get(st_idx).unwrap_or(&default_style).line_height, LineHeight::Pixels(_));
     let mut first_cap = 0.0;
-    // How far the last line's baseline sits below its centre (half its ascent less its descent).
-    let mut prev_lean: Option<f64> = None;
+    // The last line's pixel line height, when it had one, and how far its baseline sat below its
+    // centre (half its ascent less its descent).
+    let mut prev_fixed: Option<(f64, f64)> = None;
     for (li, (s, e, para_end, para)) in lines.iter().enumerate() {
         if li >= max_lines {
             out.truncated = true;
@@ -1594,14 +1595,15 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             let gap = if in_list(*para) && para.checked_sub(1).is_some_and(in_list) { text.list_spacing } else { text.paragraph_spacing };
             y += if gap.is_finite() { gap.clamp(0.0, 10_000.0) } else { 0.0 };
         }
-        // A line height given in pixels is the distance between baselines whatever the fonts:
-        // the line's baseline leans from its centre as the line before's did, so a line in a
-        // font that sits higher or lower in its em doesn't move away from the line above.
-        let lean = match prev_lean {
-            Some(lean) if fixed => lean,
+        // A line height given in pixels is the distance between baselines whatever the fonts: a
+        // line with the same pixel height as the line before leans from its centre as that one
+        // did, so a font that sits higher or lower in its em doesn't move it. A line with another
+        // height (or Auto, or a percentage) centres its own font in its own line.
+        let lean = match prev_fixed {
+            Some((h, lean)) if fixed && h == lh => lean,
             _ => (asc - desc) / 2.0,
         };
-        prev_lean = Some(lean);
+        prev_fixed = fixed.then_some((lh, lean));
         let baseline = y + lh / 2.0 + lean;
         // Trailing spaces don't count for width/alignment.
         let mut vis_end = *e;

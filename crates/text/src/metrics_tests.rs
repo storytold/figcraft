@@ -173,12 +173,20 @@ fn pixel_line_height_spaces_baselines_of_mixed_sizes() {
     for w in l.lines.windows(2) {
         assert!((w[1].baseline - w[0].baseline - 115.0).abs() < 1e-9, "baselines {} and {}", w[0].baseline, w[1].baseline);
     }
-    // Auto: the bigger line is centred in its own line by its own ascent and descent.
-    t.style.line_height = LineHeight::Auto;
-    big.line_height = LineHeight::Auto;
-    t.runs = vec![figcraft_doc::StyleRun { start: 3, end: 5, style: big }];
-    let l = layout(&t, None, None);
+    // A line whose height differs from the line before's (Auto, a percentage or another pixel
+    // height) is centred in its own line by its own ascent and descent.
     let lean = (f.ascent - f.descent) * 100.0 / f.upem / 2.0;
-    let line = &l.lines[1];
-    assert!((line.baseline - (line.top + line.height / 2.0) - lean).abs() < 1e-9);
+    for (above, own, why) in [
+        (LineHeight::Auto, LineHeight::Auto, "Auto after Auto"),
+        (LineHeight::Auto, LineHeight::Pixels(115.0), "pixels after Auto"),
+        (LineHeight::Pixels(115.0), LineHeight::Pixels(130.0), "pixels after other pixels"),
+        (LineHeight::Pixels(115.0), LineHeight::Percent(120.0), "a percentage after pixels"),
+    ] {
+        t.style.line_height = above;
+        big.line_height = own;
+        t.runs = vec![figcraft_doc::StyleRun { start: 3, end: 5, style: big.clone() }];
+        let l = layout(&t, None, None);
+        let line = &l.lines[1];
+        assert!((line.baseline - (line.top + line.height / 2.0) - lean).abs() < 1e-9, "{why}: baseline {}", line.baseline);
+    }
 }
