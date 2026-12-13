@@ -377,11 +377,17 @@ pub(crate) fn read_request(stream: &std::net::TcpStream) -> (String, Vec<u8>) {
 /// A stand-in OpenAI-compatible endpoint: `GET /models` gets `models`, and every chat request
 /// is handed over and answered "Done.".
 fn stand_in(models: serde_json::Value) -> Option<(String, std::sync::mpsc::Receiver<String>)> {
+    scripted(models, Vec::new())
+}
+
+/// [`stand_in`] whose first chat requests get `replies` (one streamed chunk each), in order.
+fn scripted(models: serde_json::Value, replies: Vec<serde_json::Value>) -> Option<(String, std::sync::mpsc::Receiver<String>)> {
     use std::io::Write;
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let addr = listener.local_addr().ok()?;
     let (bodies, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let mut replies = replies.into_iter();
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let (request, body) = read_request(&stream);
@@ -390,7 +396,8 @@ fn stand_in(models: serde_json::Value) -> Option<(String, std::sync::mpsc::Recei
             } else {
                 let _ = bodies.send(String::from_utf8_lossy(&body).into_owned());
                 let done = json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]});
-                ("text/event-stream", format!("data: {done}\n\ndata: [DONE]\n\n"))
+                let chunk = replies.next().unwrap_or(done);
+                ("text/event-stream", format!("data: {chunk}\n\ndata: [DONE]\n\n"))
             };
             let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
             let _ = stream.flush();
@@ -492,18 +499,35 @@ fn add_interactions_takes_the_selected_screens_in_reading_order_and_nothing_else
     assert!(crate::chat::selected_screens(doc, &[NodeId(home), button]).is_empty(), "a layer inside a frame is not a screen");
 }
 
-#[test]
-fn add_interactions_sends_the_model_the_frames_it_touches_and_the_flow_start() {
-    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
-    let [home, details, cart] = three_screens(&mut app.session).expect("screens");
-    app.session.execute("select.set", &json!({"ids": [cart, details, home]})).expect("selected");
+/// A stand-in model connected to `app`, with the given replies.
+fn connect(app: &mut crate::FigApp, replies: Vec<serde_json::Value>) -> Option<std::sync::mpsc::Receiver<String>> {
     app.chat.ensure_loaded(None);
-    let (base, received) = stand_in(json!({"data": []})).expect("stand-in");
+    let (base, received) = scripted(json!({"data": []}), replies)?;
     let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
     p.model = "m".into();
     p.api_key = "k".into();
     app.chat.agents.providers.push(p);
+    app.chat.agents.review = false;
+    app.chat.auto = true;
+    Some(received)
+}
+
+#[test]
+fn add_interactions_sends_the_frames_as_laid_out_now_and_leaves_the_composer_alone() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let [home, details, cart] = three_screens(&mut app.session).expect("screens");
+    app.session.execute("select.set", &json!({"ids": [cart, details, home]})).expect("selected");
+    let received = connect(&mut app, Vec::new()).expect("stand-in");
     app.ui_context = Some(egui::Context::default());
+    // The conversation is this file's already (as once the Agent tab has drawn), with three design
+    // variants and a half-written request with a layer named in it.
+    let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
+    app.chat.doc_key = Some(crate::chat::slug(&format!("untitled:{name}")));
+    app.chat.agents.variants = 3;
+    app.chat.draft = "Make the cart greener".into();
+    app.chat.mentioned.push((crate::chat::LayerRef { id: cart, name: "Cart".into() }, crate::icons::Icon::Frame));
+    // Home moves to the end of the row after it was selected: the selection itself is the same.
+    app.session.execute("node.set", &json!({"ids": [home], "x": 1500})).expect("moved");
     assert!(crate::chat::interactions_unavailable(&app).is_none());
 
     crate::chat::add_interactions(&mut app);
@@ -515,15 +539,18 @@ fn add_interactions_sends_the_model_the_frames_it_touches_and_the_flow_start() {
         .find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None })
         .expect("the request is in the conversation");
     let at = |text: &str, part: &str| text.find(part).unwrap_or(usize::MAX);
-    assert!(at(&shown, "Home") < at(&shown, "Details") && at(&shown, "Details") < at(&shown, "Cart") && at(&shown, "Cart") < shown.len(), "{shown}");
+    assert!(at(&shown, "Details") < at(&shown, "Cart") && at(&shown, "Cart") < at(&shown, "Home") && at(&shown, "Home") < shown.len(), "{shown}");
     assert!(crate::chat::interactions_unavailable(&app).is_some(), "not again while it works");
+    assert_eq!(app.chat.draft, "Make the cart greener", "the person's draft is still there");
+    assert_eq!(app.chat.mentioned.len(), 1, "and the layer they named");
 
     let body = received.recv_timeout(Duration::from_secs(10)).expect("the request reached the model");
     let asked = &body[at(&body, "The frames, in order:").min(body.len())..];
-    let order: Vec<usize> = [home, details, cart].iter().map(|id| at(asked, &format!("(id {id})"))).collect();
-    assert!(order[0] < order[1] && order[1] < order[2] && order[2] < asked.len(), "every frame by id, in order: {asked}");
-    assert!(body.contains("proto.interaction.add") && body.contains("proto.flow.add"), "{body}");
-    assert!(body.contains(&format!("\\\"start\\\": {home}}}")), "the flow starts at the first frame: {body}");
+    let order: Vec<usize> = [details, cart, home].iter().map(|id| at(asked, &format!("(id {id})"))).collect();
+    assert!(order[0] < order[1] && order[1] < order[2] && order[2] < asked.len(), "every frame by id, in the order they stand now: {asked}");
+    assert!(body.contains(&format!("\\\"start\\\": {details}}}")), "the flow starts at the first frame: {body}");
+    assert!(!body.contains("Make the cart greener"), "the draft did not go with it");
+    assert!(!body.contains("versions of this design side by side"), "no design variants: {body}");
 }
 
 #[test]
@@ -539,43 +566,117 @@ fn add_interactions_without_a_model_says_why_and_sends_nothing() {
 }
 
 #[test]
-fn the_links_add_interactions_asks_for_play_and_come_back_in_one_answer_undo() {
+fn the_agent_tab_offers_add_interactions_without_a_model_and_says_why_it_is_unavailable() {
+    let mut s = figcraft_engine::Session::new();
+    let ids = three_screens(&mut s).expect("screens");
+    let mut u = crate::present_tests::Ui::new(s);
+    u.app.chat.ensure_loaded(None);
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    u.app.ui.open_left_panel();
+    let why = "Connect a model in the Agent tab to add interactions with the agent.";
+    let shown = |u: &mut crate::present_tests::Ui| {
+        let out = u.frame_output(vec![]);
+        let shapes = crate::live_tests::flat(&out.shapes);
+        crate::live_tests::has_text(&shapes, why)
+    };
+    assert!(!shown(&mut u), "nothing to link with nothing selected");
+    u.app.session.execute("select.set", &json!({"ids": ids})).expect("selected");
+    u.frame(vec![]);
+    assert!(shown(&mut u), "three screens selected: the ask shows, with why it can't run");
+}
+
+/// One streamed answer that runs these engine commands, each with `run_command`.
+fn tool_calls(calls: &[(&str, serde_json::Value)]) -> serde_json::Value {
+    let list: Vec<serde_json::Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (command, params))| {
+            let args = json!({"command": command, "params": params}).to_string();
+            json!({"index": i, "id": format!("call{i}"), "type": "function", "function": {"name": "run_command", "arguments": args}})
+        })
+        .collect();
+    json!({"choices": [{"delta": {"tool_calls": list}, "finish_reason": "tool_calls"}]})
+}
+
+/// The centre of the presenter's hotspot on `layer`.
+fn hotspot(u: &crate::present_tests::Ui, layer: u64) -> Option<egui::Pos2> {
+    let hot = u.app.inspect()["presenter"]["hotspots"].as_array().cloned().unwrap_or_default();
+    let rect = hot.iter().find(|h| h["id"] == json!(layer))?["rect"].as_array()?.clone();
+    let r: Vec<f32> = rect.iter().filter_map(serde_json::Value::as_f64).map(|v| v as f32).collect();
+    (r.len() == 4).then(|| egui::pos2((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0))
+}
+
+#[test]
+fn an_add_interactions_answer_plays_in_the_presenter_and_its_undo_takes_it_all_back() {
     use figcraft_doc::{NodeId, NodeKind};
     let mut s = figcraft_engine::Session::new();
     let [home, details, cart] = three_screens(&mut s).expect("screens");
+    let button = |s: &mut figcraft_engine::Session, parent: u64, name: &str, x: f64| {
+        node(s, json!({"type": "rectangle", "name": name, "parent": parent, "x": x, "y": 20, "width": 80, "height": 40}))
+    };
     let next = |s: &figcraft_engine::Session, f: u64| s.doc().ok().and_then(|d| d.node(NodeId(f))).and_then(|n| n.children.first()).map(|c| c.0);
-    let (a, b) = (next(&s, home).expect("a button"), next(&s, details).expect("a button"));
-    let mut chat = Chat::default();
-    chat.begin_turn(&s);
-    // The calls the request asks for, with the parameters it names.
-    for (command, params) in [
-        ("proto.interaction.add", json!({"id": a, "dest": details})),
-        ("proto.interaction.add", json!({"id": b, "dest": cart})),
+    let (home_next, details_next) = (next(&s, home).expect("a button"), next(&s, details).expect("a button"));
+    let details_back = button(&mut s, details, "Back", 20.0).expect("created");
+    let cart_back = button(&mut s, cart, "Back", 20.0).expect("created");
+    let home_menu_cart = button(&mut s, home, "Menu / Cart", 280.0).expect("created");
+    s.execute("select.set", &json!({"ids": [home, details, cart]})).expect("selected");
+
+    // The model answers with the links the request asks for, then says it is done.
+    let navigate = |id: u64, dest: u64| json!({"id": id, "dest": dest});
+    let calls = tool_calls(&[
+        ("proto.interaction.add", navigate(home_next, details)),
+        ("proto.interaction.add", navigate(details_next, cart)),
+        ("proto.interaction.add", navigate(details_back, home)),
+        ("proto.interaction.add", navigate(cart_back, details)),
+        ("proto.interaction.add", navigate(home_menu_cart, cart)),
         ("proto.flow.add", json!({"start": home})),
-    ] {
-        let before = chat.before_agent_call(&s).expect("counted");
-        s.execute(command, &params).expect(command);
-        chat.after_agent_call(&s, before);
+    ]);
+    let mut u = crate::present_tests::Ui::new(s);
+    let _received = connect(&mut u.app, vec![calls]).expect("stand-in");
+    u.frame(vec![]);
+    crate::chat::add_interactions(&mut u.app);
+    assert!(u.app.chat.running, "sent");
+    for _ in 0..1500 {
+        if !u.app.chat.running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+        u.frame(vec![]);
     }
-    chat.apply(ChatEvent::Done { stopped: false });
-    chat.finish_turn(&s);
-    let linked = |s: &figcraft_engine::Session| {
-        let Ok(d) = s.doc() else { return (0, 0) };
-        let clicks = [a, b].iter().filter(|l| d.node(NodeId(**l)).is_some_and(|n| !n.interactions.is_empty())).count();
+    assert!(!u.app.chat.running, "the turn ended");
+    let links = [home_next, details_next, details_back, cart_back, home_menu_cart];
+    let linked = |u: &crate::present_tests::Ui| {
+        let Ok(d) = u.app.session.doc() else { return (0, 0) };
+        let clicks = links.iter().filter(|l| d.node(NodeId(**l)).is_some_and(|n| !n.interactions.is_empty())).count();
         let flows = d.pages.first().and_then(|p| d.node(*p)).map_or(0, |n| match &n.kind {
-            NodeKind::Page { flows, .. } => flows.len(),
+            NodeKind::Page { flows, .. } => flows.iter().filter(|f| f.start == NodeId(home)).count(),
             _ => 0,
         });
         (clicks, flows)
     };
-    assert_eq!(linked(&s), (2, 1));
-    let presented = s.execute("proto.present", &json!({"start": home}));
-    assert!(presented.is_ok(), "the flow plays: {presented:?}");
-    let at = chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("a changes line after the answer");
-    assert!(chat.can_undo(at));
-    let Entry::Changes { steps, .. } = &chat.entries[at] else { panic!("a changes line") };
-    for _ in 0..*steps {
-        s.execute("edit.undo", &json!({"scope": "file"})).expect("undone");
-    }
-    assert_eq!(linked(&s), (0, 0), "the answer's Undo takes every link and the flow back");
+    assert_eq!(linked(&u), (links.len(), 1), "every link and the flow from Home");
+
+    // The flow plays: Next, Back and the menu item each go where they say.
+    let current = |u: &crate::present_tests::Ui| u.app.inspect()["presenter"]["current"].as_u64();
+    let click = |u: &mut crate::present_tests::Ui, layer: u64| {
+        let at = hotspot(u, layer).unwrap_or_else(|| panic!("a hotspot on {layer}"));
+        u.button(at, true);
+        u.button(at, false);
+        u.frames(60, Vec::new);
+    };
+    u.run("proto.present", json!({"start": home}));
+    assert_eq!(current(&u), Some(home));
+    click(&mut u, home_next);
+    assert_eq!(current(&u), Some(details), "Next");
+    click(&mut u, details_back);
+    assert_eq!(current(&u), Some(home), "Back");
+    click(&mut u, home_menu_cart);
+    assert_eq!(current(&u), Some(cart), "the menu item");
+    u.app.ui.present = None;
+    u.frame(vec![]);
+
+    // One Undo on the answer takes all of it back.
+    let at = u.app.chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("a changes line after the answer");
+    crate::chat::undo_changes(&mut u.app, at, true);
+    assert_eq!(linked(&u), (0, 0), "the answer's Undo takes every link and the flow back");
 }

@@ -36,6 +36,15 @@ offers a few example requests, or the connection choices when nothing is connect
   selected show above it (text: rewrite, translate, type hierarchy; a component: states, a check,
   a description; frames: spacing, auto layout, variations; instances and other layers their own).
   A click sends one.
+- **Add interactions.** With two or more top-level frames selected (and nothing else, all on one
+  page), *Add interactions between …* shows above the composer, naming the frames, and the
+  Prototype tab has *Add interactions with the agent*. Either sends one request: the model links
+  the layers that read as next, back or menu items to the matching frames with On click, Navigate
+  to interactions (`proto.interaction.add`) and adds a flow starting at the first frame
+  (`proto.flow.add`), the frames taken in reading order as they stand when it is sent. It changes
+  no layers and keeps existing interactions. The composer's draft, images, skills and @ names stay
+  for the next request, and the variants setting does not apply. With no model connected both
+  places say so instead. The answer's Undo removes every interaction and the flow it added.
 - **Design system.** A request carries the file's styles (`style.list`), variables
   (`variable.list`) and components (names and ids; a variant set once), with an instruction to
   build with them (`{$var}`, `fillStyle`, `textStyle`, `effectStyle`, `instance.create`) and to

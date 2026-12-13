@@ -228,6 +228,16 @@ pub(crate) struct SentRequest {
     skills: Vec<String>,
     image_names: Vec<String>,
     images: Vec<figcraft_agent::neutral::Image>,
+    /// A prepared request (Add interactions): one answer, never design variants.
+    single: bool,
+}
+
+/// A request the app wrote rather than the composer: what the bubble shows, the instructions the
+/// model also gets, and the layers it is about.
+struct Prepared {
+    text: String,
+    hidden: String,
+    layers: Vec<LayerRef>,
 }
 
 /// An API-key connection being tried: the preset, and the provider with its model list once the
@@ -1599,11 +1609,22 @@ impl Chat {
                         ui.add_space(4.0);
                     }
                     // Requests for what is selected, and for an attached screenshot.
+                    let screens: Vec<&LayerRef> =
+                        if self.images.is_empty() { self.screens.iter().filter(|l| !self.excluded.contains(&l.id)).collect() } else { Vec::new() };
+                    let link = (screens.len() >= 2).then(|| interactions_request(&screens).0);
+                    if !self.ready()
+                        && let Some(text) = &link
+                    {
+                        // Offered, but it needs a model: say so instead of hiding it.
+                        let why = tr(NO_MODEL_FOR_INTERACTIONS);
+                        let shown = widgets::elide_font(ui, text, (ui.available_width() - 8.0).max(30.0), regular(10.5));
+                        let label = RichText::new(shown).font(regular(10.5));
+                        ui.add_enabled(false, egui::Button::new(label).frame(false)).on_disabled_hover_text(why);
+                        widgets::note(ui, why, t.text_secondary);
+                        ui.add_space(4.0);
+                    }
                     if self.ready() && !self.running && self.draft.trim().is_empty() {
                         let asks: &[&str] = if self.images.is_empty() && !layers.is_empty() { selection_asks(self.sel_kind) } else { &[] };
-                        let screens: Vec<&LayerRef> =
-                            if self.images.is_empty() { self.screens.iter().filter(|l| !self.excluded.contains(&l.id)).collect() } else { Vec::new() };
-                        let link = (screens.len() >= 2).then(|| interactions_request(&screens).0);
                         if !self.images.is_empty() || !asks.is_empty() || link.is_some() {
                             if !self.images.is_empty() {
                                 let label = tr("Rebuild as editable layers");
@@ -3039,11 +3060,19 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
 }
 
 fn send(app: &mut FigApp, ctx: &egui::Context) {
-    let text = app.chat.draft.trim().to_string();
+    send_request(app, ctx, None);
+}
+
+/// Send the composer's request, or a `prepared` one that leaves the composer as it is.
+fn send_request(app: &mut FigApp, ctx: &egui::Context, prepared: Option<Prepared>) {
+    let text = prepared.as_ref().map_or_else(|| app.chat.draft.trim().to_string(), |p| p.text.clone());
     if text.is_empty() {
         return;
     }
     if app.chat.running {
+        if prepared.is_some() {
+            return;
+        }
         // Typed while the agent works: it goes when the turn is over.
         app.chat.queue.push(text);
         app.chat.draft.clear();
@@ -3054,18 +3083,28 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         app.chat.retry = None;
         return;
     }
-    let retry = app.chat.retry.take();
-    let mut layers: Vec<LayerRef> = app.chat.selection.iter().map(|(l, _)| l.clone()).filter(|l| !app.chat.excluded.contains(&l.id)).collect();
-    for (l, _) in std::mem::take(&mut app.chat.mentioned) {
-        if !layers.iter().any(|x| x.id == l.id) {
-            layers.push(l);
+    let keep_composer = prepared.is_some();
+    let retry = if keep_composer { None } else { app.chat.retry.take() };
+    let single = keep_composer || retry.as_ref().is_some_and(|r| r.single);
+    let layers: Vec<LayerRef> = match &prepared {
+        Some(p) => p.layers.clone(),
+        None => {
+            let mut layers: Vec<LayerRef> =
+                app.chat.selection.iter().map(|(l, _)| l.clone()).filter(|l| !app.chat.excluded.contains(&l.id)).collect();
+            for (l, _) in std::mem::take(&mut app.chat.mentioned) {
+                if !layers.iter().any(|x| x.id == l.id) {
+                    layers.push(l);
+                }
+            }
+            layers
         }
-    }
+    };
     // Try again repeats the request as it went: its instructions, skills and images, not what the
     // composer holds now.
-    let (hidden, skill_names, image_names, images) = match retry {
-        Some(r) => (r.hidden, r.skills, r.image_names, r.images),
-        None => {
+    let (hidden, skill_names, image_names, images) = match (prepared, retry) {
+        (Some(p), _) => (p.hidden, Vec::new(), Vec::new(), Vec::new()),
+        (None, Some(r)) => (r.hidden, r.skills, r.image_names, r.images),
+        (None, None) => {
             let mut hidden = app.chat.hidden.take().unwrap_or_default();
             let skill_names = std::mem::take(&mut app.chat.picked_skills);
             for name in &skill_names {
@@ -3085,8 +3124,10 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         skills: skill_names.clone(),
         image_names: image_names.clone(),
         images: images.clone(),
+        single,
     });
-    let variants = app.chat.agents.variants.clamp(1, 3);
+    // A prepared request does one job on given layers: no alternative designs.
+    let variants = if single { 1 } else { app.chat.agents.variants.clamp(1, 3) };
     let mut model_text = text.clone();
     if !hidden.trim().is_empty() {
         model_text.push_str("\n\n");
@@ -3096,7 +3137,9 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         model_text.push_str(&variant_instruction(variants));
     }
     let context = request_context(app, &layers, &model_text, &images);
-    app.chat.draft.clear();
+    if !keep_composer {
+        app.chat.draft.clear();
+    }
     app.chat.error = None;
     if !layers.is_empty() || !image_names.is_empty() || !skill_names.is_empty() {
         app.chat.entries.push(Entry::Refs { layers, images: image_names, skills: skill_names });
@@ -3173,10 +3216,13 @@ pub(crate) fn selection_context(app: &mut FigApp, layers: &[LayerRef]) -> Option
 fn refresh_selection(app: &mut FigApp) {
     let ids = app.session.selection();
     let raw: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    // The screens follow the layout even when the selected layers stay the same: a frame moved
+    // changes their order, one moved into another frame is no screen any more.
+    app.chat.screens = screens_in_selection(app);
     if app.chat.selection.iter().map(|(l, _)| l.id).eq(raw.iter().copied()) {
         // Same layers: only their names may have changed.
         if let Ok(doc) = app.session.doc() {
-            for l in app.chat.selection.iter_mut().map(|(l, _)| l).chain(app.chat.screens.iter_mut()) {
+            for l in app.chat.selection.iter_mut().map(|(l, _)| l) {
                 if let Some(n) = doc.node(figcraft_doc::NodeId(l.id)) {
                     l.name.clone_from(&n.name);
                 }
@@ -3186,12 +3232,6 @@ fn refresh_selection(app: &mut FigApp) {
     }
     app.chat.excluded.clear();
     app.chat.sel_kind = app.session.doc().map(|doc| selection_kind(doc, &ids)).unwrap_or_default();
-    app.chat.screens = match app.session.doc() {
-        Ok(doc) => {
-            selected_screens(doc, &ids).into_iter().filter_map(|id| doc.node(id).map(|n| LayerRef { id: id.0, name: n.name.clone() })).collect()
-        }
-        Err(_) => Vec::new(),
-    };
     app.chat.selection = match app.session.doc() {
         Ok(doc) => ids
             .iter()
@@ -3553,10 +3593,13 @@ pub(crate) fn interactions_request(screens: &[&LayerRef]) -> (String, String) {
     (text, hidden)
 }
 
+/// Why Add interactions is unavailable with no model connected.
+const NO_MODEL_FOR_INTERACTIONS: &str = crate::i18n::tr_noop("Connect a model in the Agent tab to add interactions with the agent.");
+
 /// Why Add interactions can't be asked for now, or `None` when it can.
 pub fn interactions_unavailable(app: &FigApp) -> Option<&'static str> {
     if !app.chat.ready() {
-        Some(crate::i18n::tr_noop("Connect a model in the Agent tab to add interactions with the agent."))
+        Some(NO_MODEL_FOR_INTERACTIONS)
     } else if app.chat.running {
         Some(crate::i18n::tr_noop("The agent is working on another request."))
     } else {
@@ -3564,18 +3607,24 @@ pub fn interactions_unavailable(app: &FigApp) -> Option<&'static str> {
     }
 }
 
-/// Send Add interactions for the selected frames the person did not take off the request.
+/// The screens of the selection as the document stands now (see [`selected_screens`]).
+fn screens_in_selection(app: &FigApp) -> Vec<LayerRef> {
+    let ids = app.session.selection();
+    let Ok(doc) = app.session.doc() else { return Vec::new() };
+    selected_screens(doc, &ids).into_iter().filter_map(|id| doc.node(id).map(|n| LayerRef { id: id.0, name: n.name.clone() })).collect()
+}
+
+/// Send Add interactions for the selected frames the person did not take off the request, read
+/// again now (they may have moved since the panel last drew). It goes as a request of its own: the
+/// composer's draft, attachments, skills and mentions stay for the person's next request, and it
+/// asks for no design variants.
 fn send_interactions(app: &mut FigApp, ctx: &egui::Context) {
-    let screens: Vec<LayerRef> = app.chat.screens.iter().filter(|l| !app.chat.excluded.contains(&l.id)).cloned().collect();
+    let screens: Vec<LayerRef> = screens_in_selection(app).into_iter().filter(|l| !app.chat.excluded.contains(&l.id)).collect();
     if screens.len() < 2 || interactions_unavailable(app).is_some() {
         return;
     }
     let (text, hidden) = interactions_request(&screens.iter().collect::<Vec<_>>());
-    app.chat.draft = text;
-    app.chat.hidden = Some(hidden);
-    send(app, ctx);
-    // A request that could not go must not leave its instructions for the next one.
-    app.chat.hidden = None;
+    send_request(app, ctx, Some(Prepared { text, hidden, layers: screens }));
 }
 
 /// Add interactions from the Prototype tab: open the Agent tab with the selected frames attached
@@ -3589,7 +3638,7 @@ pub fn add_interactions(app: &mut FigApp) {
 }
 
 /// Undo (or redo) the canvas changes of the answer at entry `i`, all its steps at once.
-fn undo_changes(app: &mut FigApp, i: usize, undo: bool) {
+pub(crate) fn undo_changes(app: &mut FigApp, i: usize, undo: bool) {
     app.chat.finish_turn(&app.session);
     if !(if undo { app.chat.can_undo(i) } else { app.chat.can_redo(i) }) {
         return;
