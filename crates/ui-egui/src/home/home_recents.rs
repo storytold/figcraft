@@ -529,6 +529,29 @@ impl Loader {
         out
     }
 
+    /// Move the waiting read of `path`'s picture (at `modified`) ahead of everything that isn't
+    /// urgent. One already being read, or read in place, is left as it is.
+    fn rush_preview(&mut self, path: &str, modified: Option<u64>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((queue, _)) = &self.thread {
+            let (lock, _) = &**queue;
+            let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let at = q.rest.iter().position(|j| matches!(j, Job::Preview(p, m) if p == path && *m == modified));
+            if let Some(job) = at.and_then(|i| q.rest.remove(i)) {
+                q.urgent.push_back(job);
+            }
+        }
+        let _ = (path, modified);
+    }
+
+    /// How many jobs wait that `which` picks out.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn waiting(&self, which: impl Fn(&Job) -> bool) -> usize {
+        let Some((queue, _)) = &self.thread else { return 0 };
+        let q = queue.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.urgent.iter().chain(&q.rest).filter(|j| which(j)).count()
+    }
+
     /// Stop or resume reading ([`Queue::held`]).
     #[cfg(all(test, not(target_arch = "wasm32")))]
     fn hold(&self, on: bool) {
@@ -630,16 +653,19 @@ impl Recents {
         let shown = k.shown.as_ref().is_some_and(|r| r.modified == stat.modified);
         let queued = k.wanted == Some(stat.modified);
         let urgent = self.urgent.contains(path);
-        // Not asked for yet, or waiting behind others while it is now wanted first: asked for
-        // (again, ahead of the rest).
         if visible
             && !shown
-            && (!queued || (urgent && !k.wanted_rushed))
             && let Some(loader) = self.loader.as_mut()
         {
-            loader.submit(Job::Preview(path.to_string(), stat.modified), urgent);
-            k.wanted = Some(stat.modified);
-            k.wanted_rushed = urgent;
+            if !queued {
+                loader.submit(Job::Preview(path.to_string(), stat.modified), urgent);
+                k.wanted = Some(stat.modified);
+                k.wanted_rushed = urgent;
+            } else if urgent && !k.wanted_rushed {
+                // Waiting behind others while it is now wanted first: the same read, moved ahead.
+                loader.rush_preview(path, stat.modified);
+                k.wanted_rushed = true;
+            }
         }
         let r = k.shown.as_ref()?;
         Some((r.page, r.texture.clone(), (((time - r.arrived) / FADE_SECS) as f32).clamp(0.0, 1.0)))
@@ -1358,6 +1384,9 @@ mod tests {
             let _ = r.picture(&seen, true, 0.0);
             r.refresh_first(&ctx, std::slice::from_ref(&seen), &all, 0.0);
             let _ = r.picture(&seen, true, 0.0);
+            // Moved, not asked for twice: the picture is decoded once.
+            let reads = r.loader.as_ref().expect("a reader").waiting(|j| matches!(j, Job::Preview(p, _) if *p == seen));
+            assert_eq!(reads, 1);
             r.loader.as_ref().expect("a reader").hold(false);
             let before = replies_before(&mut r, |reply| matches!(reply, Reply::Preview(p, _, _) if *p == seen));
             let _ = std::fs::remove_dir_all(&dir);

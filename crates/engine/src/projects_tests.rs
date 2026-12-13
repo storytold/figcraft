@@ -401,6 +401,24 @@ fn a_newer_library_is_refused_not_downgraded() {
 }
 
 #[test]
+fn folder_colours_move_the_library_to_a_format_older_builds_refuse() {
+    let version = |p: &Projects| serde_json::from_str::<serde_json::Value>(&p.to_json()).unwrap()["version"].as_u64().unwrap();
+    // A library from before colours reads, and without colours is still written as it was.
+    let old = json!({"version": PLAIN_VERSION, "next_id": 2, "folders": [{"id": "f1", "name": "A", "created": 1}]});
+    let (mut p, _) = Projects::from_json(&old.to_string()).unwrap();
+    assert_eq!(version(&p), u64::from(PLAIN_VERSION));
+    // With a colour it is written in the newer format: a build that would drop the colour on its
+    // next save refuses that file (it reads only formats up to its own).
+    p.set_folder_color("f1", Some("red")).unwrap();
+    assert!(version(&p) > u64::from(PLAIN_VERSION));
+    let (back, _) = Projects::from_json(&p.to_json()).unwrap();
+    assert_eq!(back.folder("f1").unwrap().color.as_deref(), Some("red"));
+    // Taking the last colour away writes the older format again.
+    p.set_folder_color("f1", None).unwrap();
+    assert_eq!(version(&p), u64::from(PLAIN_VERSION));
+}
+
+#[test]
 fn a_library_at_its_limits_reads_back_with_its_favourites() {
     // Every file a favourite, and favourites of files past the cap: read in one pass by path.
     let files: Vec<_> = (0..MAX_FILES).map(|i| json!({"path": format!("/w/{i}.figcraft")})).collect();

@@ -13,8 +13,12 @@ use std::collections::{BTreeSet, HashSet};
 use figcraft_doc::FileKind;
 use serde::{Deserialize, Serialize};
 
-/// The library format written now.
-pub const VERSION: u32 = 1;
+/// The newest library format this build reads and writes: 2 keeps folder colours.
+pub const VERSION: u32 = 2;
+/// The format a library without folder colours is written in, so a build from before colours
+/// still reads it. One with colours is written as [`VERSION`]: such a build refuses it rather than
+/// saving over it without them.
+pub const PLAIN_VERSION: u32 = 1;
 /// Caps that keep a damaged or hostile library file from costing the app its memory.
 pub const MAX_FOLDERS: usize = 5_000;
 pub const MAX_FILES: usize = 50_000;
@@ -484,8 +488,20 @@ impl Projects {
         Ok((projects, fixes))
     }
 
+    /// The format the library is written in: [`PLAIN_VERSION`] unless a folder has a colour.
+    pub fn written_version(&self) -> u32 {
+        if self.folders.iter().any(|f| f.color.is_some()) { VERSION } else { PLAIN_VERSION }
+    }
+
     /// The library as its file keeps it.
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".into())
+        let mut value = match serde_json::to_value(self) {
+            Ok(v) => v,
+            Err(_) => return "{}".into(),
+        };
+        if let Some(head) = value.as_object_mut() {
+            head.insert("version".into(), self.written_version().into());
+        }
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
     }
 }
