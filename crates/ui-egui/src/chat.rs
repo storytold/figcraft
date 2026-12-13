@@ -289,6 +289,9 @@ pub struct Chat {
     mention_closed: Option<usize>,
     /// What kind of layers are selected, for the suggestions above the composer.
     sel_kind: SelKind,
+    /// The tone dial's position for rewriting selected text: formal (-1) to casual (1), and
+    /// concise (-1) to expanded (1).
+    pub(crate) tone: [f64; 2],
     /// The design system summary last sent in this conversation (its hash): sent again only
     /// when it changed.
     design_sent: Option<u64>,
@@ -1612,6 +1615,15 @@ impl Chat {
                             }
                             ui.add_space(4.0);
                         }
+                    }
+                    // The tone dial for selected text, beside the Rewrite request. It shows without
+                    // a model too, to say what it needs.
+                    if self.sel_kind == SelKind::Text && !layers.is_empty() && self.images.is_empty() && !self.running && self.draft.trim().is_empty() {
+                        let ready = self.ready();
+                        if let Some(a) = tone_dial(ui, t, &mut self.tone, ready) {
+                            *action = Some(a);
+                        }
+                        ui.add_space(4.0);
                     }
                     let id = ui.scope_id().with("agent-composer");
                     self.composer_id = Some(id);
@@ -3499,6 +3511,105 @@ fn selection_asks(kind: SelKind) -> &'static [&'static str] {
         SelKind::Frame => FRAME_ASKS,
         SelKind::Other => OTHER_ASKS,
     }
+}
+
+/// The tone dial's steps along each axis, as the dial names them.
+const TONE_FORMALITY: [&str; 5] = [
+    crate::i18n::tr_noop("very formal"),
+    crate::i18n::tr_noop("formal"),
+    crate::i18n::tr_noop("neutral"),
+    crate::i18n::tr_noop("casual"),
+    crate::i18n::tr_noop("very casual"),
+];
+const TONE_LENGTH: [&str; 5] = [
+    crate::i18n::tr_noop("very concise"),
+    crate::i18n::tr_noop("concise"),
+    crate::i18n::tr_noop("same length"),
+    crate::i18n::tr_noop("expanded"),
+    crate::i18n::tr_noop("very expanded"),
+];
+/// What each length step asks of the model.
+const TONE_LENGTH_ASK: [&str; 5] = [
+    crate::i18n::tr_noop("much shorter than it is now"),
+    crate::i18n::tr_noop("shorter than it is now"),
+    crate::i18n::tr_noop("about as long as it is now"),
+    crate::i18n::tr_noop("longer than it is now"),
+    crate::i18n::tr_noop("much longer than it is now"),
+];
+
+/// The step (0 to 4) a dial axis at `v` (-1 to 1) is on.
+pub(crate) fn tone_step(v: f64) -> usize {
+    if v.is_nan() {
+        return 2;
+    }
+    // Inside -1..=1, so the rounded value is 0 to 4.
+    ((v.clamp(-1.0, 1.0) + 1.0) * 2.0).round() as usize
+}
+
+/// The dial's position in words, as it shows and is announced: "Tone: casual, expanded".
+pub(crate) fn tone_label(tone: [f64; 2]) -> String {
+    trf("Tone: {formality}, {length}", &[("formality", &tr(TONE_FORMALITY[tone_step(tone[0])])), ("length", &tr(TONE_LENGTH[tone_step(tone[1])]))])
+}
+
+/// The rewrite request the dial sends for its position.
+pub(crate) fn tone_prompt(tone: [f64; 2]) -> String {
+    trf(
+        "Rewrite the selected copy in a {formality} tone and make it {length}. Keep what it says, and edit the text layers in place.",
+        &[("formality", &tr(TONE_FORMALITY[tone_step(tone[0])])), ("length", &tr(TONE_LENGTH_ASK[tone_step(tone[1])]))],
+    )
+}
+
+/// The tone dial for selected text: a slider from formal to casual and one from concise to
+/// expanded (the arrow keys move each one along its axis), the tone they make, and the button
+/// that asks for the rewrite. Without a model it says so in place of the button.
+fn tone_dial(ui: &mut Ui, t: &Tokens, tone: &mut [f64; 2], ready: bool) -> Option<Action> {
+    let axes = [
+        (tr("Formal"), tr("Casual"), tr("Formal to casual"), "agent-tone-formality"),
+        (tr("Concise"), tr("Expanded"), tr("Concise to expanded"), "agent-tone-length"),
+    ];
+    let font = regular(10.0);
+    let side = axes
+        .iter()
+        .flat_map(|(a, b, _, _)| [*a, *b])
+        .map(|s| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text).size().x)
+        .fold(0.0_f32, f32::max)
+        + 4.0;
+    for (i, (start, end, name, key)) in axes.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let lead = ui.add_sized(vec2(side, 20.0), egui::Label::new(RichText::new(*start).font(font.clone()).color(t.text_secondary)));
+            a11y::label(&lead, start);
+            let w = (ui.available_width() - side - 4.0).max(40.0);
+            let id = ui.scope_id().with(*key);
+            if let Some((v, _)) = widgets::slider(ui, id, -1.0..=1.0, Some(0.0), Some(tone[i]), w, name) {
+                // A double-click puts the axis back in the middle. A slider that was clicked keeps
+                // the keyboard, so the arrows go on from where the pointer put it.
+                tone[i] = v.unwrap_or(0.0).clamp(-1.0, 1.0);
+                ui.memory_mut(|m| m.request_focus(id));
+            }
+            let trail = ui.add_sized(vec2(side, 20.0), egui::Label::new(RichText::new(*end).font(font.clone()).color(t.text_secondary)));
+            a11y::label(&trail, end);
+        });
+    }
+    let label = tone_label(*tone);
+    let mut picked = None;
+    if ready {
+        let resp = ui.label(RichText::new(&label).font(regular(10.0)).color(t.text_tertiary));
+        a11y::announce(&resp, &label);
+        let ask = tr("Rewrite in this tone");
+        if ask_row(ui, t, ask) {
+            picked = Some(Action::SendText(tone_prompt(*tone)));
+        }
+    } else {
+        let why = trf("{tone}. Connect a model to rewrite the text in this tone.", &[("tone", &label)]);
+        let resp = ui.label(RichText::new(&why).font(regular(10.0)).color(t.text_tertiary));
+        a11y::announce(&resp, &why);
+        let connect = tr("Connect a model…");
+        if ask_row(ui, t, connect) {
+            picked = Some(Action::OpenSettings);
+        }
+    }
+    picked
 }
 
 /// Undo (or redo) the canvas changes of the answer at entry `i`, all its steps at once.

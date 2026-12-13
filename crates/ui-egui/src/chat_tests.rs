@@ -467,3 +467,20 @@ fn the_agent_is_told_the_pages_and_a_named_page_means_its_frames() {
     assert!(context.contains("the page"), "{context}");
     assert!(context.contains(&home.to_string()), "the frames on it are what the agent reads");
 }
+
+#[test]
+fn the_tone_dial_asks_for_the_tone_and_length_it_is_set_to() {
+    use crate::chat::{tone_label, tone_prompt, tone_step};
+    // Casual and expanded, as the dial shows it and as the request asks it.
+    let casual_long = [0.5, 0.5];
+    assert_eq!(tone_label(casual_long), "Tone: casual, expanded");
+    let ask = tone_prompt(casual_long);
+    assert!(ask.contains("casual") && ask.contains("longer"), "{ask}");
+    let ask = tone_prompt([-1.0, -1.0]);
+    assert!(ask.contains("very formal") && ask.contains("shorter"), "{ask}");
+    // Moving an axis changes the request; out-of-range values stay on the dial's ends.
+    assert_ne!(tone_prompt([0.0, 0.0]), tone_prompt([0.0, 0.5]));
+    assert_eq!(tone_step(5.0), tone_step(1.0));
+    assert_eq!(tone_step(-5.0), tone_step(-1.0));
+    assert_eq!(tone_step(f64::NAN), tone_step(0.0));
+}
