@@ -255,12 +255,18 @@ fn handle(app: &FigApp, vertical: bool, gap: Gap) -> Option<Handle> {
 }
 
 /// The spacing along one axis when the layers are evenly spaced: the tracks share one gap and every
-/// visible gap between neighbours is that gap, so a drag can keep them all equal.
+/// visible gap between neighbours is that gap, from one track to the next, so a drag can keep them
+/// all equal. A gap inside one track (two small layers beside a wide one aligned with both) or
+/// across several is not one of the gaps a uniform drag sets.
 fn even(app: &FigApp, ctx: &egui::Context, vertical: bool) -> Option<f64> {
     let ids = app.session.selection();
     let layout = layout(app, ctx, &ids);
-    let axis = if vertical { layout.vertical.as_ref() } else { layout.horizontal.as_ref() };
-    axis.and_then(|a| a.value).filter(|v| gap_layout(app, ctx, vertical).iter().all(|g| (g.value() - v).abs() <= 0.01))
+    let axis = if vertical { layout.vertical.as_ref() } else { layout.horizontal.as_ref() }?;
+    let value = axis.value?;
+    let track: std::collections::HashMap<NodeId, usize> =
+        axis.tracks.iter().enumerate().flat_map(|(i, t)| t.ids.iter().map(move |id| (*id, i))).collect();
+    let adjacent = |g: &Gap| track.get(&g.before).zip(track.get(&g.after)).is_some_and(|(a, b)| *b == a + 1);
+    gap_layout(app, ctx, vertical).iter().all(|g| adjacent(g) && (g.value() - value).abs() <= 0.01).then_some(value)
 }
 
 fn available(app: &FigApp) -> bool {

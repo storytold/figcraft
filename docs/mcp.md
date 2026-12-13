@@ -3599,7 +3599,8 @@ and other rows stay where they are. This also works on such an axis. A layer bes
 smaller ones (a wide layer above a row) has a gap to each. The edit is refused when it would also
 change a gap in another row, as with a tall layer that is the neighbour of a layer in each of two
 rows, or move layers through a gap that lies wholly in another row; and when a moving layer would
-run further into a layer that stays (other than `before`), in this row or reaching into it. `between` takes exactly two layer ids. Interactive callers may pass `fromGesture: true` inside an interaction to
+run further into a layer that stays, in this row or reaching into it. Only `after` may move onto
+`before` (a negative gap); the layers that follow it may not. `between` takes exactly two layer ids. Interactive callers may pass `fromGesture: true` inside an interaction to
 keep using its original tracks during a scrub.
 
 Align and distribute as one undo step:

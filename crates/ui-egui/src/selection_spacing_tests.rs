@@ -645,6 +645,30 @@ fn a_handle_beside_a_narrow_cell_shows_and_drags_its_own_gap() {
     assert!((gap(&u, 0, 1) - 30.).abs() < 1e-6, "the upper row's gap is kept: {}", gap(&u, 0, 1));
 }
 
+/// Two small layers lined up with each edge of a wide one share its column; a gap between them
+/// that happens to equal the gap to the next column is still not a column gap, so a drag on it
+/// changes that gap and not the next column's.
+#[test]
+fn a_gap_inside_one_column_drags_alone_even_when_it_matches_the_column_gap() {
+    let mut s = Session::new();
+    let mut ids = vec![];
+    // The column 100..200 (the wide layer, and cells at each edge 60 apart), then one 60 past it.
+    for (x, y, w) in [(100, 100, 100), (100, 200, 20), (180, 200, 20), (260, 200, 50)] {
+        ids.push(NodeId(s.execute("shape.rectangle", &json!({"x":x,"y":y,"width":w,"height":60})).unwrap()["id"].as_u64().unwrap()));
+    }
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    let mut u = Ui::new(s);
+    let p = u.app.to_screen(150., 230.);
+    let output = u.frame_output(vec![Event::PointerMoved(p)]);
+    assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal, "the handle sits in the cells' gap");
+    let z = u.app.session.ds().unwrap().view.zoom as f32;
+    drag(&mut u, p, vec2(10. * z, 0.), true);
+    let x0 = |i: usize| u.app.session.doc().unwrap().world_bounds(ids[i]).unwrap().x0;
+    assert!(x0(2) > 180., "the pressed gap grew: {}", x0(2));
+    assert!((x0(3) - x0(2) - 80.).abs() < 1e-6, "the next cell moved with it, keeping its gap");
+    assert_eq!(x0(0), 100.);
+}
+
 /// Three 50 x 60 layers 30 apart along a row from (100, 100), or along a column.
 fn line(vertical: bool) -> (Ui, Vec<NodeId>) {
     if !vertical {

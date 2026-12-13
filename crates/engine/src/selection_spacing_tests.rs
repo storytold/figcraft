@@ -216,6 +216,37 @@ fn a_gap_edit_does_not_follow_a_gap_of_another_row() {
     assert_eq!([xy(&s, tall).0, xy(&s, lower).0], [180., 280.]);
 }
 
+/// A negative gap may move the next layer onto the one before it, but not the layers that follow
+/// it: those may not be run into the layer before the gap.
+#[test]
+fn only_the_edited_pair_may_overlap() {
+    let mut s = Session::new();
+    let a = rect(&mut s, 0., 0., 100., 60., None);
+    let b = rect(&mut s, 120., 0., 20., 60., None);
+    let c = rect(&mut s, 170., 0., 50., 60., None);
+    let ids = [a, b, c];
+    assert!(s.execute("arrange.spacing", &json!({"ids":ids,"horizontal":-60,"between":[a,b]})).is_err());
+    assert_eq!([xy(&s, b).0, xy(&s, c).0], [120., 170.]);
+    s.execute("arrange.spacing", &json!({"ids":ids,"horizontal":-30,"between":[a,b]})).unwrap();
+    assert!(xy(&s, b).0 < 100., "the next layer moved onto the one before the gap");
+    assert!(xy(&s, c).0 >= 100., "the one after it stayed clear");
+}
+
+/// A selected layer lying over a gap (here starting before both its layers) keeps the gap's
+/// handle off it: the gap's stretch across the axis is only the part that layer leaves open.
+#[test]
+fn a_gap_under_another_selected_layer_is_trimmed_to_its_open_part() {
+    let mut s = Session::new();
+    let a = rect(&mut s, 0., 0., 50., 60., None);
+    let b = rect(&mut s, 100., 0., 50., 60., None);
+    let over = rect(&mut s, -20., 10., 200., 90., None);
+    let found = gaps(s.doc().unwrap(), &[a, b, over], false);
+    let g = found.iter().find(|g| (g.before, g.after) == (a, b)).expect("the gap is kept where it is open");
+    assert!(g.cross.0 >= 0. && g.cross.1 <= 10., "{g:?}");
+    let hidden = rect(&mut s, -20., -10., 200., 110., None);
+    assert!(!gaps(s.doc().unwrap(), &[a, b, hidden], false).iter().any(|g| (g.before, g.after) == (a, b)), "a covered gap has none");
+}
+
 #[test]
 fn a_scrub_uses_the_original_tracks_after_crossing_and_makes_one_undo_step() {
     let mut s = Session::new();

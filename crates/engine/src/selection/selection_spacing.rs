@@ -124,7 +124,8 @@ pub struct Gap {
     /// Where `before` ends and `after` starts along the axis; `start - end` is the gap.
     pub end: f64,
     pub start: f64,
-    /// The stretch across the axis where `after` is the nearest layer past `before`.
+    /// The stretch across the axis where `after` is the nearest layer past `before`; from
+    /// [`gaps`], the longest part of it that no other selected layer lies over.
     pub cross: (f64, f64),
     /// The gap can be set on its own ([`gap_offsets`]): moving `after` and what follows it changes
     /// no other gap, as it would where `after` is also the neighbour of a layer in another row.
@@ -146,7 +147,31 @@ pub fn gaps(doc: &Document, ids: &[NodeId], vertical: bool) -> Vec<Gap> {
     let Some(items) = spacing_items(doc, ids) else { return vec![] };
     let mut gaps = item_gaps(&items, vertical);
     mark_alone(&items, vertical, &mut gaps);
-    gaps
+    uncovered(&items, vertical, gaps)
+}
+
+/// Trims each open gap's stretch across the axis to its longest part that no other selected layer
+/// lies over, such as a wide layer behind a row, so a handle never sits on a layer; drops the gaps
+/// left with none.
+fn uncovered(items: &[(NodeId, Rect)], vertical: bool, gaps: Vec<Gap>) -> Vec<Gap> {
+    let along = |b: Rect| if vertical { (b.y0, b.y1) } else { (b.x0, b.x1) };
+    let cross = |b: Rect| if vertical { (b.x0, b.x1) } else { (b.y0, b.y1) };
+    gaps.into_iter()
+        .filter_map(|mut g| {
+            if g.value() <= EPS {
+                return Some(g);
+            }
+            let mut over = Cover::default();
+            for (id, b) in items {
+                let (b0, b1) = along(*b);
+                if *id != g.before && *id != g.after && b0 < g.start - EPS && b1 > g.end + EPS {
+                    over.add(cross(*b));
+                }
+            }
+            g.cross = over.longest_open(g.cross)?;
+            Some(g)
+        })
+        .collect()
 }
 
 /// Sets [`Gap::alone`] in one pass over the layers, last along the axis first, so each layer's
@@ -302,8 +327,9 @@ fn downstream(gaps: &[Gap], after: NodeId) -> std::collections::HashSet<NodeId> 
 /// `after` and the layers that follow it in its row (or column) move by the change, so the row's
 /// other gaps keep their size and other rows stay where they are. An error, saying why, when the
 /// two aren't neighbours along the axis, when the move would change another gap too (see
-/// [`Gap::alone`]), or when a moving layer would run further into a layer that stays, other than
-/// `before` (a tall layer reaching into a row whose nearest layer hides the one behind it).
+/// [`Gap::alone`]), or when a moving layer would run further into a layer that stays (a tall layer
+/// reaching into a row whose nearest layer hides the one behind it). Only `after` may move onto
+/// `before`, as a negative gap asks; nothing that follows it may.
 pub fn gap_offsets(
     doc: &Document,
     ids: &[NodeId],
@@ -326,10 +352,11 @@ pub fn gap_offsets(
     let overlap = |a: (f64, f64), b: (f64, f64)| a.1.min(b.1) - a.0.max(b.0);
     // A negative gap may move `after` onto `before`; no other layer that stays, in this row or
     // reaching into it from another, may be run into further than it already is.
-    let staying: Vec<Rect> = items.iter().filter(|(id, _)| !moving.contains(id) && *id != before).map(|(_, b)| *b).collect();
-    for (_, m) in items.iter().filter(|(id, _)| moving.contains(id)) {
+    let staying: Vec<&(NodeId, Rect)> = items.iter().filter(|(id, _)| !moving.contains(id)).collect();
+    for (id, m) in items.iter().filter(|(id, _)| moving.contains(id)) {
         let (m0, m1) = along(*m);
-        for t in staying.iter().filter(|t| overlap(cross(**t), cross(*m)) > EPS) {
+        let near = |(t, b): &&&(NodeId, Rect)| !(*id == after && *t == before) && overlap(cross(*b), cross(*m)) > EPS;
+        for (_, t) in staying.iter().filter(near) {
             if overlap((m0 + shift, m1 + shift), along(*t)) > overlap((m0, m1), along(*t)).max(0.0) + EPS {
                 return Err("the gap can't be that small: a layer would run into one that stays");
             }
