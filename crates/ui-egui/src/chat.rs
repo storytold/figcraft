@@ -192,8 +192,8 @@ pub enum Action {
     CopyText(String),
     /// Put the last request back in the composer.
     EditLast,
-    /// Send the last request again.
-    Retry,
+    /// Send again the request whose error card is at this entry.
+    Retry(usize),
     Unqueue(usize),
     OpenChat(String),
     DeleteChat(String),
@@ -227,6 +227,8 @@ pub(crate) struct SentRequest {
     /// repeat it.
     conv: Option<String>,
     document: Option<u64>,
+    /// The entry of its request in the conversation: only the error card of that turn retries it.
+    at: usize,
     text: String,
     hidden: String,
     skills: Vec<String>,
@@ -455,6 +457,19 @@ impl Chat {
                 self.save();
             }
         }
+    }
+
+    /// Whether Try again on the error card at entry `error` can repeat its request: the request kept
+    /// is that card's own turn (the request just above it), sent in the conversation on screen and
+    /// in `document`, the file on screen.
+    pub(crate) fn can_retry(&self, error: usize, document: Option<u64>) -> bool {
+        let Some(r) = &self.last_sent else { return false };
+        let turn = self.entries.get(..error.min(self.entries.len())).and_then(|e| e.iter().rposition(|e| matches!(e, Entry::User(_))));
+        matches!(self.entries.get(error), Some(Entry::Error(_)))
+            && turn == Some(r.at)
+            && r.conv == self.conv()
+            && document.is_some()
+            && r.document == document
     }
 
     /// Is there a provider with a model to send to?
@@ -1520,8 +1535,8 @@ impl Chat {
                         *action = Some(a);
                     }
                 }
-                Entry::Error(text) => match error_card(ui, t, text, last_user.is_some() && !self.running) {
-                    Some(true) => *action = Some(Action::Retry),
+                Entry::Error(text) => match error_card(ui, t, text, !self.running && self.can_retry(i, self.history_now.map(|h| h.0))) {
+                    Some(true) => *action = Some(Action::Retry(i)),
                     Some(false) => *action = Some(Action::OpenSettings),
                     None => {}
                 },
@@ -1616,7 +1631,7 @@ impl Chat {
                     // Requests for what is selected, and for an attached screenshot. Add interactions
                     // takes none of the composer's attachments, so it shows whatever is attached.
                     let screens: Vec<&LayerRef> = self.screens.iter().filter(|l| !self.excluded.contains(&l.id)).collect();
-                    let link = (screens.len() >= 2).then(|| interactions_request(&screens).0);
+                    let link = (screens.len() >= 2).then(|| interactions_label(&screens));
                     if !self.ready()
                         && let Some(text) = &link
                     {
@@ -2769,7 +2784,8 @@ fn document_key(app: &FigApp) -> Option<String> {
     let ds = app.session.ds().ok()?;
     let raw = match &ds.path {
         Some(path) => path.clone(),
-        None => format!("untitled:{}", ds.doc.name),
+        // Unsaved files often share a name ("Untitled"): each keeps its own conversation.
+        None => format!("untitled:{}:{}", ds.doc.name, ds.uid),
     };
     Some(slug(&raw))
 }
@@ -2958,7 +2974,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
                 app.chat.focus_composer = true;
             }
         }
-        Some(Action::Retry) => retry_last(app, ctx),
+        Some(Action::Retry(i)) => retry_last(app, ctx, i),
         Some(Action::Unqueue(i)) if i < app.chat.queue.len() => {
             app.chat.queue.remove(i);
         }
@@ -3059,15 +3075,13 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     send_request(app, ctx, None);
 }
 
-/// Try again: send the last request as it went.
-pub(crate) fn retry_last(app: &mut FigApp, ctx: &egui::Context) {
-    // The request kept is this conversation's only while it is the one on screen, in the file it
-    // was sent in, and still its last request: another conversation's error card retries its own.
+/// Try again on the error card at entry `error`: send that card's request again, as it went. Only
+/// while the request kept is that card's turn, in this conversation and the file on screen;
+/// otherwise the card offers no Try again and this does nothing.
+pub(crate) fn retry_last(app: &mut FigApp, ctx: &egui::Context, error: usize) {
     let document = app.session.ds().ok().map(|d| d.uid);
-    let last_user = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None });
-    let conv = app.chat.conv();
-    if app.chat.last_sent.as_ref().is_some_and(|r| r.conv != conv || r.document != document || last_user.as_ref() != Some(&r.text)) {
-        app.chat.last_sent = None;
+    if !app.chat.can_retry(error, document) {
+        return;
     }
     if let Some(SentRequest { text, hidden, prepared_layers: Some(layers), .. }) = app.chat.last_sent.clone() {
         // A prepared request goes again with the frames it named, leaving the composer alone.
@@ -3075,9 +3089,6 @@ pub(crate) fn retry_last(app: &mut FigApp, ctx: &egui::Context) {
     } else if let Some(request) = app.chat.last_sent.clone() {
         app.chat.draft = request.text.clone();
         app.chat.retry = Some(request);
-        send(app, ctx);
-    } else if let Some(text) = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }) {
-        app.chat.draft = text;
         send(app, ctx);
     }
 }
@@ -3141,6 +3152,8 @@ fn send_request(app: &mut FigApp, ctx: &egui::Context, prepared: Option<Prepared
     app.chat.last_sent = Some(SentRequest {
         conv: app.chat.conv(),
         document: app.session.ds().ok().map(|d| d.uid),
+        // Set once its entry is in the conversation, below.
+        at: usize::MAX,
         text: text.clone(),
         hidden: hidden.clone(),
         skills: skill_names.clone(),
@@ -3167,6 +3180,10 @@ fn send_request(app: &mut FigApp, ctx: &egui::Context, prepared: Option<Prepared
         app.chat.entries.push(Entry::Refs { layers, images: image_names, skills: skill_names });
     }
     app.chat.entries.push(Entry::User(text));
+    let at = app.chat.entries.len() - 1;
+    if let Some(r) = &mut app.chat.last_sent {
+        r.at = at;
+    }
     app.chat.entries.push(Entry::Assistant(String::new()));
     app.chat.running = true;
     app.chat.window = Some(app.windows.focused);
@@ -3594,11 +3611,16 @@ pub(crate) fn selected_screens(doc: &figcraft_doc::Document, ids: &[figcraft_doc
     if ordered.len() == ids.len() { ordered } else { Vec::new() }
 }
 
+/// Add interactions as offered and as it shows in the conversation, naming `screens`.
+fn interactions_label(screens: &[&LayerRef]) -> String {
+    let names: Vec<String> = screens.iter().map(|l| format!("\u{201c}{}\u{201d}", l.name)).collect();
+    trf("Add interactions between {frames}", &[("frames", &names.join(", "))])
+}
+
 /// Add interactions for `screens` (in reading order): the request as it shows in the conversation,
 /// naming the frames it touches, and the instructions that go with it to the model.
 pub(crate) fn interactions_request(screens: &[&LayerRef]) -> (String, String) {
-    let names: Vec<String> = screens.iter().map(|l| format!("\u{201c}{}\u{201d}", l.name)).collect();
-    let text = trf("Add interactions between {frames}", &[("frames", &names.join(", "))]);
+    let text = interactions_label(screens);
     let order: Vec<String> =
         screens.iter().enumerate().map(|(i, l)| format!("{}. {} (id {})", i + 1, serde_json::Value::from(l.name.as_str()), l.id)).collect();
     let first = screens.first().map_or(0, |l| l.id);

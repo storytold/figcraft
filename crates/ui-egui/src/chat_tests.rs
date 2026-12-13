@@ -525,8 +525,8 @@ fn add_interactions_sends_the_frames_as_laid_out_now_and_leaves_the_composer_alo
     app.ui_context = Some(egui::Context::default());
     // The conversation is this file's already (as once the Agent tab has drawn), with three design
     // variants and a half-written request with a layer named in it.
-    let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
-    app.chat.doc_key = Some(crate::chat::slug(&format!("untitled:{name}")));
+    let (name, uid) = app.session.ds().map(|d| (d.doc.name.clone(), d.uid)).unwrap_or_default();
+    app.chat.doc_key = Some(crate::chat::slug(&format!("untitled:{name}:{uid}")));
     app.chat.agents.variants = 3;
     app.chat.draft = "Make the cart greener".into();
     app.chat.mentioned.push((crate::chat::LayerRef { id: cart, name: "Cart".into() }, crate::icons::Icon::Frame));
@@ -569,6 +569,33 @@ fn add_interactions_without_a_model_says_why_and_sends_nothing() {
     assert!(!app.chat.running && !app.chat.entries.iter().any(|e| matches!(e, Entry::User(_))), "nothing was sent");
 }
 
+/// Frames until the agent's turn is over.
+fn settle(u: &mut crate::present_tests::Ui) {
+    for _ in 0..1500 {
+        if !u.app.chat.running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+        u.frame(vec![]);
+    }
+    assert!(!u.app.chat.running, "the turn ended");
+}
+
+/// The Agent tab open on `s` with a stand-in model giving `replies`.
+fn agent_tab(s: figcraft_engine::Session, replies: Vec<serde_json::Value>) -> Option<(crate::present_tests::Ui, std::sync::mpsc::Receiver<String>)> {
+    let mut u = crate::present_tests::Ui::new(s);
+    let received = connect(&mut u.app, replies)?;
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    u.app.ui.open_left_panel();
+    u.frame(vec![]);
+    Some((u, received))
+}
+
+/// The last error card in the conversation.
+fn last_error(u: &crate::present_tests::Ui) -> Option<usize> {
+    u.app.chat.entries.iter().rposition(|e| matches!(e, Entry::Error(_)))
+}
+
 #[test]
 fn try_again_resends_add_interactions_with_its_frames_and_leaves_the_composer_alone() {
     let mut s = figcraft_engine::Session::new();
@@ -576,22 +603,8 @@ fn try_again_resends_add_interactions_with_its_frames_and_leaves_the_composer_al
     let banner =
         node(&mut s, json!({"type": "rectangle", "name": "Unrelated banner", "x": 0, "y": 1200, "width": 300, "height": 60})).expect("created");
     s.execute("select.set", &json!({"ids": [home, details, cart]})).expect("selected");
-    let mut u = crate::present_tests::Ui::new(s);
     // The model refuses the first request.
-    let received = connect(&mut u.app, vec![serde_json::Value::Null]).expect("stand-in");
-    u.app.ui.left_tab = crate::LeftTab::Agent;
-    u.app.ui.open_left_panel();
-    u.frame(vec![]);
-    let settle = |u: &mut crate::present_tests::Ui| {
-        for _ in 0..1500 {
-            if !u.app.chat.running {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(4));
-            u.frame(vec![]);
-        }
-        assert!(!u.app.chat.running, "the turn ended");
-    };
+    let (mut u, received) = agent_tab(s, vec![serde_json::Value::Null]).expect("stand-in");
     crate::chat::add_interactions(&mut u.app);
     settle(&mut u);
     assert!(received.recv_timeout(Duration::from_secs(10)).is_ok(), "the first request went");
@@ -602,8 +615,9 @@ fn try_again_resends_add_interactions_with_its_frames_and_leaves_the_composer_al
     u.frame(vec![]);
     u.app.chat.draft = "Make the banner taller".into();
     u.app.chat.mentioned.push((crate::chat::LayerRef { id: banner, name: "Unrelated banner".into() }, crate::icons::Icon::Rectangle));
+    let card = last_error(&u).expect("an error card");
     let ctx = u.ctx.clone();
-    crate::chat::retry_last(&mut u.app, &ctx);
+    crate::chat::retry_last(&mut u.app, &ctx, card);
     let body = received.recv_timeout(Duration::from_secs(10)).expect("Try again reached the model");
     settle(&mut u);
 
@@ -621,44 +635,71 @@ fn try_again_resends_add_interactions_with_its_frames_and_leaves_the_composer_al
 }
 
 #[test]
-fn try_again_in_another_file_retries_that_files_request_not_add_interactions() {
+fn another_unsaved_file_of_the_same_name_has_its_own_conversation_and_no_try_again() {
     let mut s = figcraft_engine::Session::new();
     let screens = three_screens(&mut s).expect("screens");
     s.execute("select.set", &json!({"ids": screens})).expect("selected");
-    let mut u = crate::present_tests::Ui::new(s);
     // The model refuses Add interactions.
-    let received = connect(&mut u.app, vec![serde_json::Value::Null]).expect("stand-in");
-    u.app.ui.left_tab = crate::LeftTab::Agent;
-    u.app.ui.open_left_panel();
-    u.frame(vec![]);
-    let settle = |u: &mut crate::present_tests::Ui| {
-        for _ in 0..1500 {
-            if !u.app.chat.running {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(4));
-            u.frame(vec![]);
-        }
-        assert!(!u.app.chat.running, "the turn ended");
-    };
+    let (mut u, received) = agent_tab(s, vec![serde_json::Value::Null]).expect("stand-in");
     crate::chat::add_interactions(&mut u.app);
     settle(&mut u);
     assert!(received.recv_timeout(Duration::from_secs(10)).is_ok(), "the first request went");
     while received.try_recv().is_ok() {}
+    let card = last_error(&u).expect("an error card");
+    let first = u.app.session.ds().map(|d| d.uid).ok();
+    assert!(u.app.chat.can_retry(card, first), "its own card retries it");
 
-    // Another file, whose layers have the same ids, with a conversation that ended on an error.
-    u.app.session.execute("file.new", &json!({"name": "Other"})).expect("a new file");
+    // A second unsaved file with the same name, whose layers have the same ids.
+    let name = u.app.session.doc().map(|d| d.name.clone()).unwrap_or_default();
+    u.app.session.execute("file.new", &json!({"name": name})).expect("a new file");
+    assert_eq!(u.app.session.doc().map(|d| d.name.clone()).ok(), Some(name), "the same name");
     let others = three_screens(&mut u.app.session).expect("screens");
     assert_eq!(others, screens, "the same layer ids");
     u.frame(vec![]);
-    u.app.chat.entries.push(Entry::User("Make the header blue".into()));
-    u.app.chat.entries.push(Entry::Error("refused".into()));
+    assert!(!u.app.chat.entries.iter().any(|e| matches!(e, Entry::Error(_) | Entry::User(_))), "its own, empty conversation");
+    let second = u.app.session.ds().map(|d| d.uid).ok();
+    assert!((0..=card).all(|i| !u.app.chat.can_retry(i, second)), "nothing to try again here");
     let ctx = u.ctx.clone();
-    crate::chat::retry_last(&mut u.app, &ctx);
-    let body = received.recv_timeout(Duration::from_secs(10)).expect("Try again reached the model");
+    crate::chat::retry_last(&mut u.app, &ctx, card);
+    assert!(!u.app.chat.running && received.recv_timeout(Duration::from_millis(300)).is_err(), "nothing was sent");
+
+    // A request of its own goes without the other file's Add interactions.
+    crate::chat::ask(&mut u.app, Some("Make the header blue"));
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("the request reached the model");
     settle(&mut u);
-    assert!(body.contains("Make the header blue"), "this conversation's request: {body}");
-    assert!(!body.contains("The frames, in order:"), "not the other file's Add interactions: {body}");
+    assert!(body.contains("Make the header blue") && !body.contains("The frames, in order:"), "{body}");
+}
+
+#[test]
+fn try_again_on_an_older_error_card_does_not_send_the_newer_request() {
+    let mut s = figcraft_engine::Session::new();
+    let screens = three_screens(&mut s).expect("screens");
+    s.execute("select.set", &json!({"ids": screens})).expect("selected");
+    // The model refuses both requests.
+    let (mut u, received) = agent_tab(s, vec![serde_json::Value::Null, serde_json::Value::Null]).expect("stand-in");
+    crate::chat::add_interactions(&mut u.app);
+    settle(&mut u);
+    let older = last_error(&u).expect("Add interactions failed");
+    crate::chat::ask(&mut u.app, Some("Make the header blue"));
+    settle(&mut u);
+    let newer = last_error(&u).expect("the second request failed");
+    assert!(newer > older);
+    while received.recv_timeout(Duration::from_millis(300)).is_ok() {}
+    let doc = u.app.session.ds().map(|d| d.uid).ok();
+    assert!(!u.app.chat.can_retry(older, doc), "the older card offers no Try again");
+    assert!(u.app.chat.can_retry(newer, doc), "the newer one does");
+
+    let requests = |u: &crate::present_tests::Ui| u.app.chat.entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
+    let before = requests(&u);
+    let ctx = u.ctx.clone();
+    crate::chat::retry_last(&mut u.app, &ctx, older);
+    assert_eq!(requests(&u), before, "the older card sent nothing");
+    assert!(!u.app.chat.running && received.recv_timeout(Duration::from_millis(300)).is_err());
+    crate::chat::retry_last(&mut u.app, &ctx, newer);
+    let again = u.app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None });
+    assert_eq!(again.as_deref(), Some("Make the header blue"), "the newer card sends its own request");
+    assert!(received.recv_timeout(Duration::from_secs(10)).is_ok());
+    settle(&mut u);
 }
 
 #[test]
