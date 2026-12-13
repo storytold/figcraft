@@ -158,31 +158,25 @@ fn every_part_no_request_lists_is_summed_up_for_the_request_naming_its_frame() {
     let unlisted = layers.iter().filter(|l| l["text"].is_string() && !l["id"].as_u64().is_some_and(|id| asked.contains(&id))).count();
     assert!(unlisted > 40, "many distinct labels in no request before the override: {unlisted}");
 
-    // Each part no request lists is asked about once, for the frame that holds it.
+    // Each part past the frame's own request is asked about once, for the frame that holds it.
     let context = context_requests(&layers);
     assert!(context.len() > 1 && context.iter().all(|(_, holders)| holders.contains(&1)));
     let mut asked_about = 0;
     let summaries = summarize(&context, |request| {
         asked_about += 1;
-        Ok(if request.contains("Place order") {
-            json!({"summary": "A checkout list ending in Place order"})
-        } else {
-            json!({"summary": "A list of items"})
-        }
-        .to_string())
+        Ok(model_summaries(request, &layers, |texts| {
+            if texts.iter().any(|t| t == "Place order") { "A checkout list ending in Place order" } else { "A list of items" }.to_string()
+        }))
     })
     .expect("summed up");
     assert_eq!(asked_about, context.len());
 
-    let parts = requests(&layers, &summaries);
-    let listed: Value = parts[0].0.split_once("Layers: ").and_then(|(_, l)| serde_json::from_str(l).ok()).unwrap_or_default();
-    let frame = listed.as_array().and_then(|l| l.iter().find(|l| l["id"] == json!(1))).cloned().unwrap_or_default();
-    let also: Vec<&str> = frame["alsoContains"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let also = also_contains(&layers, &summaries, 1);
     assert!(also.iter().any(|e| e.contains("Place order")), "{also:?}");
     assert_eq!(also.len(), context.len(), "one summary per part");
 
     // A summary is cut short; an answer without one is asked for once more, then fails the rename.
-    let long = summarize(&context[..1], |_| Ok(json!({"summary": "x".repeat(5000)}).to_string())).expect("summed up");
+    let long = summarize(&context[..1], |_| Ok(json!({"1": "x".repeat(5000)}).to_string())).expect("summed up");
     assert!(long.get(&1).is_some_and(|s| s.iter().all(|s| s.len() < 1000)));
     let mut tries = 0;
     let failed = summarize(&context, |_| {
@@ -190,6 +184,96 @@ fn every_part_no_request_lists_is_summed_up_for_the_request_naming_its_frame() {
         Ok("Sure, it is a list.".into())
     });
     assert!(failed.is_err() && tries == 2, "{failed:?} after {tries}");
+}
+
+/// What a context request asks to sum up: layer to rename -> the layers listed for it.
+fn summarize_map(request: &str) -> BTreeMap<u64, Vec<u64>> {
+    let map = request.split_once("Summarize: ").and_then(|(_, r)| r.split_once("\nLayers: ")).map(|(m, _)| m).unwrap_or_default();
+    let map: serde_json::Map<String, Value> = serde_json::from_str(map).unwrap_or_default();
+    map.iter().filter_map(|(k, v)| Some((k.parse().ok()?, v.as_array()?.iter().filter_map(Value::as_u64).collect()))).collect()
+}
+
+/// A stand-in model's answer to a context request: for each layer to rename, `phrase` of the text
+/// of the layers listed for it.
+fn model_summaries(request: &str, layers: &[Value], phrase: impl Fn(&[String]) -> String) -> String {
+    let text = |id: u64| layers.iter().find(|l| l["id"] == json!(id)).and_then(|l| l["text"].as_str()).map(str::to_string);
+    let answer: serde_json::Map<String, Value> = summarize_map(request)
+        .into_iter()
+        .map(|(id, held)| (id.to_string(), json!(phrase(&held.into_iter().filter_map(text).collect::<Vec<_>>()))))
+        .collect();
+    Value::Object(answer).to_string()
+}
+
+/// The summaries the request naming layer `id` carries for it.
+fn also_contains(layers: &[Value], summaries: &BTreeMap<u64, Vec<String>>, id: u64) -> Vec<String> {
+    requests(layers, summaries)
+        .iter()
+        .filter_map(|(r, _)| r.split_once("Layers: ").and_then(|(_, l)| serde_json::from_str::<Value>(l).ok()))
+        .flat_map(|l| l.as_array().cloned().unwrap_or_default())
+        .filter(|l| l["id"] == json!(id))
+        .flat_map(|l| l["alsoContains"].as_array().cloned().unwrap_or_default())
+        .filter_map(|e| e.as_str().map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn a_part_spanning_a_nested_frame_and_its_sibling_sums_up_each_frame_on_its_own() {
+    // A frame with a nested frame; their request is filled by the nested frame's rectangles. The
+    // next part holds the nested frame's labels, then a sibling footer whose last link is the
+    // call to action, which belongs to the outer frame only.
+    let mut layers = vec![
+        json!({"id": 1, "kind": "frame", "name": "Frame 1", "rename": true}),
+        json!({"id": 2, "kind": "frame", "name": "Frame 2", "parent": 1, "rename": true}),
+    ];
+    layers.extend((0..CHUNK as u64 - 2).map(|i| json!({"id": 100 + i, "kind": "rectangle", "name": "Rectangle", "parent": 2, "rename": true})));
+    layers.extend(
+        (0..20u64)
+            .map(|i| json!({"id": 400 + i, "kind": "text", "name": "Label", "text": format!("Shipping option {i}"), "parent": 2, "rename": false})),
+    );
+    layers.push(json!({"id": 500, "kind": "frame", "name": "Footer", "parent": 1, "rename": false}));
+    layers.extend((0..20u64).map(|i| {
+        let text = if i == 19 { "Place order".to_string() } else { format!("Link {i}") };
+        json!({"id": 600 + i, "kind": "text", "name": "Link", "text": text, "parent": 500, "rename": false})
+    }));
+    assert_eq!(chunks(&layers).len(), 1);
+
+    let context = context_requests(&layers);
+    assert_eq!(context.len(), 1, "one part to sum up");
+    let wanted = summarize_map(&context[0].0);
+    assert!(wanted.get(&2).is_some_and(|held| !held.is_empty() && held.iter().all(|id| (400..420).contains(id))), "{wanted:?}");
+    assert!(wanted.get(&1).is_some_and(|held| held.contains(&619)), "{wanted:?}");
+
+    let summaries = summarize(&context, |request| {
+        Ok(model_summaries(request, &layers, |texts| {
+            if texts.iter().any(|t| t == "Place order") { "A footer ending in Place order" } else { "Shipping options" }.to_string()
+        }))
+    })
+    .expect("summed up");
+    let nested = also_contains(&layers, &summaries, 2);
+    assert!(!nested.is_empty() && !nested.iter().any(|e| e.contains("Place order")), "the sibling's text isn't the nested frame's: {nested:?}");
+    let outer = also_contains(&layers, &summaries, 1);
+    assert!(outer.iter().any(|e| e.contains("Place order")), "{outer:?}");
+}
+
+#[test]
+fn a_late_override_in_a_part_that_also_renames_layers_reaches_its_frame() {
+    // The frame's request is full of distinct labels; the next part renames a rectangle and holds
+    // an instance whose label is overridden to the call to action.
+    let mut layers = vec![json!({"id": 1, "kind": "frame", "name": "Frame 1", "rename": true})];
+    layers.extend(
+        (0..CHUNK as u64 - 1)
+            .map(|i| json!({"id": 10 + i, "kind": "text", "name": "Label", "text": format!("Item {i}"), "parent": 1, "rename": false})),
+    );
+    layers.push(json!({"id": 800, "kind": "rectangle", "name": "Rectangle 4", "parent": 1, "rename": true}));
+    layers.push(json!({"id": 801, "kind": "instance", "name": "Button", "component": "Button", "parent": 1, "rename": false}));
+    layers.push(json!({"id": 802, "kind": "text", "name": "Label", "text": "Place order", "parent": 801, "rename": false}));
+    assert_eq!(chunks(&layers).len(), 2, "the later part renames a layer too");
+
+    let context = context_requests(&layers);
+    assert!(context.iter().any(|(r, _)| summarize_map(r).get(&1).is_some_and(|held| held.contains(&802))), "the override is summed up for the frame");
+    let summaries = summarize(&context, |request| Ok(model_summaries(request, &layers, |texts| texts.join(", ")))).expect("summed up");
+    let outer = also_contains(&layers, &summaries, 1);
+    assert!(outer.iter().any(|e| e.contains("Place order")), "{outer:?}");
 }
 
 /// A stand-in OpenAI-compatible endpoint that answers every request with `answer` and hands the

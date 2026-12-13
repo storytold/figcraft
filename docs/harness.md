@@ -121,10 +121,12 @@ offers a few example requests, or the connection choices when nothing is connect
   summary of what it holds, read from the whole selection (up to 12 entries, each once, nearest
   first: texts, overrides in instances included, then components, then hand-given names in the
   room left), so a container is named from its contents even when they fall in another request.
-  Every part of the selection no request lists (150 layers with nothing to rename) is first
-  summed up by the model in a short phrase (up to 200 characters) that quotes its telling text,
-  and each layer to rename that holds some of it carries that summary, so an override deep in a
-  long list still reaches the request naming its frame. A file shown at an earlier version, or one
+  What a layer to rename holds beyond its own request and that summary (text, components or
+  hand-given names, in any later part of 150 layers, whether that part renames layers or not) is
+  first summed up by the model: one phrase per layer and part (up to 200 characters), about that
+  layer's own contents only, quoting the telling text. The layer carries those phrases, so an
+  override deep in a long list still reaches the request naming its frame, and a nested frame is
+  not described by its sibling's text. A file shown at an earlier version, or one
   that can't be edited in a live session, is refused before the model is asked. Only a model
   connected with an API key is asked: a command-line agent (Claude Code, Codex, OpenCode) runs
   with the tools, hooks and MCP servers of its own setup, so with one connected the command is
