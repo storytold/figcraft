@@ -352,6 +352,15 @@ fn the_unc_anchored_write_creates_deep_parents_and_refuses_escape() {
     std::fs::write(root.join("afile"), b"x").unwrap();
     assert!(super::ensure_dir_anchored(dir, &root, Path::new("afile/sub")).is_err());
     assert!(!root.join("afile").is_dir());
+    // The same file as the *final* component: descending into it fails either
+    // way, so this is the case that pins the is_dir check on the opened folder
+    // itself — without it, a backup-semantics open could accept the file as
+    // the destination folder and staging would be attempted inside it.
+    assert!(super::ensure_dir_anchored(dir, &root, Path::new("afile")).is_err());
+    let through_file = root.join("afile/file.txt");
+    assert!(super::write_anchored_unc(&root, dir, &through_file, b"x").is_err());
+    assert_eq!(std::fs::read(root.join("afile")).unwrap(), b"x", "the file is untouched");
+    assert!(!root.join("afile/file.txt").exists());
 }
 
 #[cfg(windows)]

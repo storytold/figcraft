@@ -67,8 +67,9 @@ impl Eq for Roots {}
 /// staging files behind. Its handle-relative opens (`open_dir`, `open_with`)
 /// do work, so UNC roots use [`write_anchored_unc`] / [`ensure_dir_anchored`]:
 /// anchored traversal throughout, with `std` (which handles verbatim paths)
-/// only for the `mkdir` syscall and the final rename, each gated by an
-/// identity check against the anchored handle.
+/// only for the `mkdir` syscall and the final rename, each bracketed by
+/// identity checks against the anchored handles (and verified again after
+/// the rename, with rollback on mismatch).
 #[cfg(not(target_arch = "wasm32"))]
 fn is_unc_root(p: &Path) -> bool {
     let s = p.to_string_lossy();
@@ -868,7 +869,9 @@ fn write_root_index(roots: &Roots, resolved: &Path) -> Option<usize> {
 /// root handle, the staging file is created exclusively in the parent handle, and the rename
 /// happens between two names in that same handle. A component swapped for a link mid-write
 /// can therefore not redirect the creation or the file outside the root, which pathname
-/// checks alone could not guarantee (#3559). Mirrors
+/// checks alone could not guarantee (#3559). The one thing a handle cannot show is its own
+/// pathname moving under it (a relocated parent on Unix), so the parent's pathname identity
+/// is re-verified around the rename and a mismatch rolls back and refuses. Mirrors
 /// [`figcraft_format::write_file_atomic`]'s staging discipline.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -903,8 +906,29 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                     let _ = parent_dir.remove_file(&tmp);
                     return Err(e);
                 }
+                // The parent handle is not a pathname: on Unix the folder can
+                // be moved while its handle is open, and a handle-relative
+                // rename would then land in the moved folder while reporting
+                // the original destination. Verify the parent still sits at
+                // its authorized pathname before the rename, and again after
+                // it — a mismatch rolls the file back to its staging name in
+                // the same handle and refuses, so a relocated parent never
+                // reports a successful export at the new location.
+                let parent_path = root.join(parent_rel);
+                if !same_folder(&parent_dir, &parent_path) {
+                    let _ = parent_dir.remove_file(&tmp);
+                    return Err(refused("the destination folder changed while it was being written"));
+                }
                 return match parent_dir.rename(&tmp, &parent_dir, file_name) {
-                    Ok(()) => Ok(()),
+                    Ok(()) => {
+                        if same_folder(&parent_dir, &parent_path) {
+                            Ok(())
+                        } else {
+                            let _ = parent_dir.rename(Path::new(file_name), &parent_dir, &tmp);
+                            let _ = parent_dir.remove_file(&tmp);
+                            Err(refused("the destination folder changed while it was being written"))
+                        }
+                    }
                     Err(e) => {
                         let _ = parent_dir.remove_file(&tmp);
                         Err(e)
@@ -983,6 +1007,20 @@ fn same_folder(dir: &cap_std::fs::Dir, at: &Path) -> bool {
     matches!((anchored, by_path), (Ok(a), Ok(b)) if a == b)
 }
 
+/// The identity of an open file, for comparing against the pathname it was
+/// renamed to: opening a second handle to the staging file we just wrote
+/// names the bytes we are about to move, whatever the pathnames then do.
+#[cfg(not(target_arch = "wasm32"))]
+fn file_identity(file: &cap_std::fs::File) -> Option<same_file::Handle> {
+    file.try_clone().ok().and_then(|f| same_file::Handle::from_file(f.into_std()).ok())
+}
+
+/// Whether `path` itself (not through a link) is a folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn plain_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
 /// Walk (creating as needed) `rel` under the anchored `root_dir`, returning the
 /// handle to the deepest folder. Each component is opened relative to the
 /// current anchored handle — cap-std's sandboxed open refuses a link out of the
@@ -992,14 +1030,23 @@ fn same_folder(dir: &cap_std::fs::Dir, at: &Path) -> bool {
 /// relative creation is the broken one (see [`is_unc_root`]), and the workspace
 /// forbids `unsafe`, so no direct `NtCreateFile` either. That `mkdir` runs only
 /// for a name the anchored parent just reported missing, and the result is
-/// immediately re-opened anchored and identity-checked; on any mismatch the
-/// folder that `mkdir` just made is removed again and the operation refused —
-/// a swap raced against that one syscall can create at most one empty folder
-/// outside, which is detected and removed, and no descendant or file is ever
-/// created through it.
+/// immediately re-opened anchored and identity-checked before anything is
+/// created through it. Cleanup never acts on an unverified pathname: when the
+/// re-open fails, the folder `mkdir` just made is removed only after every
+/// anchored ancestor has been re-verified against its pathname and the final
+/// component is a plain folder; on an identity mismatch after a successful
+/// re-open the pathname is not touched at all (the anchored folder we opened
+/// is inside the root, and removing by pathname could act on whatever the
+/// pathname now resolves to). A swap raced against that one `mkdir` syscall
+/// can therefore create at most one empty folder at the pathname it resolves
+/// to, which is then left alone and reported by the refusal — never descended
+/// into, and never removed through a pathname nobody verified.
 #[cfg(not(target_arch = "wasm32"))]
 fn ensure_dir_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) -> std::io::Result<cap_std::fs::Dir> {
     let refused = |why: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("automation path rejected: {why}"));
+    // The anchored handles walked so far, beside their pathnames: the cleanup
+    // below may act on a pathname only while every one of these still verifies.
+    let mut chain: Vec<(cap_std::fs::Dir, PathBuf)> = vec![(root_dir.try_clone()?, root.to_path_buf())];
     let mut cur = root_dir.try_clone()?;
     let mut at = root.to_path_buf();
     for component in rel.components() {
@@ -1014,7 +1061,9 @@ fn ensure_dir_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) -> 
                 match cur.open_dir(name) {
                     Ok(next) => next,
                     Err(e) => {
-                        let _ = std::fs::remove_dir(&at);
+                        if chain.iter().all(|(dir, path)| same_folder(dir, path)) && plain_dir(&at) {
+                            let _ = std::fs::remove_dir(&at);
+                        }
                         return Err(e);
                     }
                 }
@@ -1029,6 +1078,7 @@ fn ensure_dir_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) -> 
         if !cur.metadata(".")?.is_dir() {
             return Err(refused("a folder on the way is not a folder"));
         }
+        chain.push((cur.try_clone()?, at.clone()));
     }
     Ok(cur)
 }
@@ -1038,8 +1088,17 @@ fn ensure_dir_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) -> 
 /// broken (see [`is_unc_root`]). Parents are ensured by anchored traversal
 /// ([`ensure_dir_anchored`]), the staging file is created exclusively in the
 /// anchored parent handle, and only the final rename goes by pathname — after
-/// the parent pathname is verified to still be the anchored folder, so a swap
-/// in between refuses instead of moving the file outside the root.
+/// the parent pathname is verified to still be the anchored folder. That
+/// rename is then verified after the fact: the destination pathname must
+/// still resolve to the anchored parent and to the very file that was staged
+/// (identity captured from its open handle before the rename). A swap raced
+/// into either side of the rename therefore refuses and rolls back (the file
+/// is moved back by pathname only when that pathname still resolves to our
+/// staged file, then removed through the anchored handle) instead of
+/// reporting a successful export outside the root. The rename syscall itself
+/// is the one pathname operation cap-std leaves us on a share (#453, and the
+/// workspace forbids the `unsafe` alternative); everything around it is
+/// verified, and a mismatch is an error, never a success.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_anchored_unc(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
@@ -1074,8 +1133,32 @@ fn write_anchored_unc(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path,
                     let _ = remove_anchored(&parent_dir, &tmp);
                     return Err(refused("the destination folder changed while it was being written"));
                 }
+                // Identity of the bytes about to move, from the open handle:
+                // after the pathname rename, the destination must still
+                // resolve to this file inside this parent.
+                let Some(staged_id) = file_identity(&file) else {
+                    drop(file);
+                    let _ = remove_anchored(&parent_dir, &tmp);
+                    return Err(refused("the staged file could not be verified before replacing the destination"));
+                };
                 return match std::fs::rename(&staging_path, resolved) {
-                    Ok(()) => Ok(()),
+                    Ok(()) => {
+                        drop(file);
+                        let landed = same_file::Handle::from_path(resolved).ok();
+                        if same_folder(&parent_dir, parent_path) && landed.as_ref() == Some(&staged_id) {
+                            Ok(())
+                        } else {
+                            // Roll back only through a pathname that still
+                            // resolves to our staged file; anything else is
+                            // not ours to move. The staging name is then
+                            // removed through the anchored handle either way.
+                            if landed.as_ref() == Some(&staged_id) {
+                                let _ = std::fs::rename(resolved, &staging_path);
+                            }
+                            let _ = remove_anchored(&parent_dir, &tmp);
+                            Err(refused("the destination folder changed while it was being written"))
+                        }
+                    }
                     Err(e) => {
                         drop(file);
                         let _ = remove_anchored(&parent_dir, &tmp);
