@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use figcraft_color::{Color, Paint};
-use figcraft_doc::{Document, Effect, NodeId, NodeKind};
+use figcraft_doc::{Document, Effect, NodeId, NodeKind, Shared};
 use figcraft_geom::Affine;
 
 use crate::{Options, Retained, View};
@@ -210,7 +210,7 @@ fn a_text_run_with_a_pattern_fill_is_not_kept() {
         end: 9,
         style: figcraft_doc::TextStyle { fills: Some(vec![Paint::pattern(source.0)]), ..td.style.clone() },
     }];
-    let text = d.create(p, NodeKind::Text(td), "Text", 40.0, 40.0, 120.0, 40.0).unwrap();
+    let text = d.create(p, NodeKind::Text(Shared::new(td)), "Text", 40.0, 40.0, 120.0, 40.0).unwrap();
     d.get_mut(text).unwrap().opacity = 0.5;
     let doc = Arc::new(d);
     for _ in 0..2 {
@@ -264,7 +264,7 @@ fn an_image_that_arrives_draws_the_layer_again() {
     png.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
     let bytes = png.encode_png().unwrap();
     let mut with = d;
-    with.images.insert(hash, figcraft_doc::ImageData { bytes: Arc::new(bytes), width: 2, height: 2 });
+    with.images.insert(hash, figcraft_doc::ImageData::new(Arc::new(bytes), 2, 2));
     let after = Arc::new(with);
     let now = drawn(&after, p, &view(), 31);
     assert_eq!(now.data(), drawn(&after, p, &view(), 0).data(), "the layer draws the image once it arrives");

@@ -772,9 +772,9 @@ mod tests {
                     let mut p = src.clone();
                     let t = std::time::Instant::now();
                     if on_one {
-                        one.install(|| blur(&mut p, sigma));
+                        one.install(|| blur(&mut p, sigma, false));
                     } else {
-                        blur(&mut p, sigma);
+                        blur(&mut p, sigma, false);
                     }
                     t.elapsed().as_secs_f64() * 1000.0
                 })
