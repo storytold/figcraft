@@ -366,7 +366,7 @@ pub struct Chat {
     /// The canvas selection as the composer's chips, with each layer's icon.
     selection: Vec<(LayerRef, icons::Icon)>,
     /// Selected layers the person took off the next request; forgotten when the selection changes.
-    excluded: Vec<u64>,
+    pub(crate) excluded: Vec<u64>,
     /// Images going with the next request.
     pub images: Vec<Attachment>,
     /// Requests typed while the agent was working, sent in turn when it finishes.
@@ -2784,10 +2784,29 @@ fn document_key(app: &FigApp) -> Option<String> {
     let ds = app.session.ds().ok()?;
     let raw = match &ds.path {
         Some(path) => path.clone(),
-        // Unsaved files often share a name ("Untitled"): each keeps its own conversation.
-        None => format!("untitled:{}:{}", ds.doc.name, ds.uid),
+        None => untitled_key(&ds.doc.name, launch_id(), ds.uid),
     };
     Some(slug(&raw))
+}
+
+/// An unsaved file's conversation key. Unsaved files often share a name ("Untitled") and their
+/// `uid` counts from 1 in every run, so the key also carries this run's `launch` id: a new file
+/// never opens another file's conversation, from this run or an earlier one.
+pub(crate) fn untitled_key(name: &str, launch: u64, uid: u64) -> String {
+    format!("untitled:{name}:{launch:016x}:{uid}")
+}
+
+/// This run of the app, told apart from every other: the standard hasher's random seed, with the
+/// clock and the process id.
+pub(crate) fn launch_id() -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default().hash(&mut h);
+        std::process::id().hash(&mut h);
+        h.finish()
+    })
 }
 
 /// A file-name-safe slug of `raw` with a hash of the whole string, so two files never share a
@@ -2961,7 +2980,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             app.chat.hidden = Some(REBUILD_PROMPT.to_string());
             send(app, ctx);
         }
-        Some(Action::AddInteractions) => send_interactions(app, ctx),
+        Some(Action::AddInteractions) => send_interactions(app, ctx, true),
         Some(Action::RemoveImage(i)) if i < app.chat.images.len() => {
             app.chat.images.remove(i);
         }
@@ -3658,12 +3677,13 @@ fn screens_in_selection(app: &FigApp) -> Vec<LayerRef> {
     selected_screens(doc, &ids).into_iter().filter_map(|id| doc.node(id).map(|n| LayerRef { id: id.0, name: n.name.clone() })).collect()
 }
 
-/// Send Add interactions for the selected frames the person did not take off the request, read
-/// again now (they may have moved since the panel last drew). It goes as a request of its own: the
-/// composer's draft, attachments, skills and mentions stay for the person's next request, and it
-/// asks for no design variants.
-fn send_interactions(app: &mut FigApp, ctx: &egui::Context) {
-    let screens: Vec<LayerRef> = screens_in_selection(app).into_iter().filter(|l| !app.chat.excluded.contains(&l.id)).collect();
+/// Send Add interactions for the selected frames, read again now (they may have moved since the
+/// panel last drew); from the Agent tab (`composer_chips`), without those the person took off the
+/// composer's request. It goes as a request of its own: the composer's draft, attachments, skills,
+/// mentions and left-out layers stay for the person's next request, and it asks for no design
+/// variants.
+fn send_interactions(app: &mut FigApp, ctx: &egui::Context, composer_chips: bool) {
+    let screens: Vec<LayerRef> = screens_in_selection(app).into_iter().filter(|l| !composer_chips || !app.chat.excluded.contains(&l.id)).collect();
     if screens.len() < 2 || interactions_unavailable(app).is_some() {
         return;
     }
@@ -3671,13 +3691,13 @@ fn send_interactions(app: &mut FigApp, ctx: &egui::Context) {
     send_request(app, ctx, Some(Prepared { text, hidden, layers: screens }));
 }
 
-/// Add interactions from the Prototype tab: open the Agent tab with the selected frames attached
-/// and send the request.
+/// Add interactions from the Prototype tab: open the Agent tab and send the request for every
+/// selected frame the panel lists. The composer's own left-out layers stay as they are.
 pub fn add_interactions(app: &mut FigApp) {
-    ask(app, None);
+    open_tab(app);
     if let Some(ctx) = app.ui_context.clone() {
         app.chat.sync_document(document_key(app));
-        send_interactions(app, &ctx);
+        send_interactions(app, &ctx, false);
     }
 }
 
@@ -3762,10 +3782,8 @@ fn take_dropped_images(app: &mut FigApp, ctx: &egui::Context, panel: egui::Rect)
     }
 }
 
-/// Open the Agent tab with the selection attached and the composer ready; with `prompt`, send it
-/// (or queue it behind a running request). The canvas's context menu and ⌘⇧M come here.
-pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
-    let ctx = app.ui_context.clone();
+/// Show the Agent tab's conversation, its settings loaded.
+fn open_tab(app: &mut FigApp) {
     let path = app.services.agent_config_path();
     app.chat.ensure_loaded(path);
     app.ui.versions = Default::default();
@@ -3773,6 +3791,13 @@ pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
     app.ui.open_left_panel();
     app.chat.remember_tab(true);
     app.chat.settings_open = false;
+}
+
+/// Open the Agent tab with the selection attached and the composer ready; with `prompt`, send it
+/// (or queue it behind a running request). The canvas's context menu and ⌘⇧M come here.
+pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
+    let ctx = app.ui_context.clone();
+    open_tab(app);
     app.chat.excluded.clear();
     refresh_selection(app);
     let Some(prompt) = prompt else { return };

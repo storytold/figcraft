@@ -526,7 +526,7 @@ fn add_interactions_sends_the_frames_as_laid_out_now_and_leaves_the_composer_alo
     // The conversation is this file's already (as once the Agent tab has drawn), with three design
     // variants and a half-written request with a layer named in it.
     let (name, uid) = app.session.ds().map(|d| (d.doc.name.clone(), d.uid)).unwrap_or_default();
-    app.chat.doc_key = Some(crate::chat::slug(&format!("untitled:{name}:{uid}")));
+    app.chat.doc_key = Some(crate::chat::slug(&crate::chat::untitled_key(&name, crate::chat::launch_id(), uid)));
     app.chat.agents.variants = 3;
     app.chat.draft = "Make the cart greener".into();
     app.chat.mentioned.push((crate::chat::LayerRef { id: cart, name: "Cart".into() }, crate::icons::Icon::Frame));
@@ -555,6 +555,57 @@ fn add_interactions_sends_the_frames_as_laid_out_now_and_leaves_the_composer_alo
     assert!(body.contains(&format!("\\\"start\\\": {details}}}")), "the flow starts at the first frame: {body}");
     assert!(!body.contains("Make the cart greener"), "the draft did not go with it");
     assert!(!body.contains("versions of this design side by side"), "no design variants: {body}");
+}
+
+#[test]
+fn the_prototype_tab_links_every_listed_frame_and_keeps_the_composers_left_out_layers() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let [home, details, cart] = three_screens(&mut app.session).expect("screens");
+    app.session.execute("select.set", &json!({"ids": [home, details, cart]})).expect("selected");
+    let received = connect(&mut app, Vec::new()).expect("stand-in");
+    app.ui_context = Some(egui::Context::default());
+    // The person took Home off the composer's request.
+    crate::chat::ask(&mut app, None);
+    app.chat.excluded.push(home);
+
+    crate::chat::add_interactions(&mut app);
+    assert_eq!(app.chat.excluded, [home], "Home stays off the composer's next request");
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("the request reached the model");
+    let asked = &body[body.find("The frames, in order:").unwrap_or(body.len())..];
+    assert!([home, details, cart].iter().all(|id| asked.contains(&format!("(id {id})"))), "every frame the panel lists: {asked}");
+}
+
+#[test]
+fn a_new_unsaved_file_never_opens_an_earlier_runs_conversation() {
+    let dir = std::env::temp_dir().join(format!("figcraft-chat-untitled-{}", std::process::id()));
+    let mut s = figcraft_engine::Session::new();
+    three_screens(&mut s).expect("screens");
+    let (name, uid) = s.ds().map(|d| (d.doc.name.clone(), d.uid)).expect("a document");
+    // An earlier run's unsaved file of the same name and uid (uids count from 1 in every run), under
+    // this key and the ones used before it.
+    let earlier = [crate::chat::untitled_key(&name, crate::chat::launch_id() ^ 1, uid), format!("untitled:{name}:{uid}"), format!("untitled:{name}")];
+    for raw in &earlier {
+        let mut c = Chat::default();
+        c.chats_dir = Some(dir.clone());
+        c.doc_key = Some(crate::chat::slug(raw));
+        c.entries.push(Entry::User("The earlier file's request".into()));
+        c.save_entries();
+    }
+    let mut u = crate::present_tests::Ui::new(s);
+    u.app.chat.ensure_loaded(None);
+    u.app.chat.chats_dir = Some(dir.clone());
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    u.app.ui.open_left_panel();
+    u.frames(2, Vec::new);
+    let key = u.app.chat.doc_key.clone();
+    assert!(key.is_some() && earlier.iter().all(|raw| key.as_deref() != Some(crate::chat::slug(raw).as_str())), "a key of its own");
+    assert!(!u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(_))), "not the earlier file's conversation");
+    // The earlier conversation is there, under its own key.
+    let mut c = Chat::default();
+    c.chats_dir = Some(dir.clone());
+    c.doc_key = Some(crate::chat::slug(&earlier[0]));
+    assert!(!c.load_entries().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
