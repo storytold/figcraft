@@ -667,6 +667,17 @@ impl UiState {
     }
 }
 
+/// Run by the focused window at the end of each of its frames ([`on_keys_held`]).
+static KEYS_HELD_HOOK: std::sync::OnceLock<fn(&FigApp)> = std::sync::OnceLock::new();
+
+/// Have `hook` run with the focused window's state ([`UiState::keys_held`]) at the end of each of
+/// its frames: a menu outside the windows (the macOS menu bar) learns what has the keys before the
+/// next key or click reaches it, not at the main window's next pass. Set once; later calls are
+/// ignored.
+pub fn on_keys_held(hook: fn(&FigApp)) {
+    let _ = KEYS_HELD_HOOK.set(hook);
+}
+
 /// What has a window's keys, for a menu outside the windows ([`UiState::keys_held`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeysHeld {

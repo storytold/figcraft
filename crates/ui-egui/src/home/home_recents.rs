@@ -363,8 +363,8 @@ pub struct Recents {
     checked: f64,
     focused: bool,
     /// For the macOS menu bar, rebuilt every frame: the recent files it was worked out from and the
-    /// ones the file roots let it list. Checking the roots can reach the disk, so it is done again
-    /// only when the recent files change or a menu opens.
+    /// ones the file roots let it list. Checking the roots can reach the disk, so the reader does it
+    /// ([`Recents::list`]), again only when the recent files change or a menu opens.
     pub(crate) menu_files: (Vec<String>, Vec<String>),
 }
 
@@ -372,12 +372,15 @@ pub struct Recents {
 const RECHECK_SECS: f64 = 2.0;
 
 enum Job {
+    /// The recent files the file roots let a menu list, under the roots of the thread that asked.
+    List(Vec<String>, Option<std::sync::Arc<figcraft_engine::file_access::Roots>>),
     Stat(String),
     Preview(String, Option<u64>),
     Kind(String),
 }
 
 enum Reply {
+    List(Vec<String>, Vec<String>),
     Stat(String, Stat),
     Preview(String, Option<u64>, Preview),
     Kind(String, figcraft_doc::FileKind),
@@ -389,6 +392,10 @@ fn secs(t: std::io::Result<std::time::SystemTime>) -> Option<u64> {
 
 fn run(job: Job) -> Reply {
     match job {
+        Job::List(recents, roots) => {
+            let paths = figcraft_engine::file_access::confined(roots.as_ref(), || listed(&recents).cloned().collect());
+            Reply::List(recents, paths)
+        }
         Job::Stat(path) => {
             let meta = std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file);
             let stat = Stat {
@@ -507,6 +514,14 @@ impl Recents {
         }
     }
 
+    /// Have the reader list `recents` for the menu bar ([`Recents::menu_files`]) under this thread's
+    /// file roots; a later [`Recents::poll`] takes the list in.
+    pub(crate) fn list(&mut self, ctx: &egui::Context, recents: &[String]) {
+        self.menu_files.0 = recents.to_vec();
+        let roots = figcraft_engine::file_access::current();
+        self.loader.get_or_insert_with(|| Loader::new(ctx)).submit(Job::List(recents.to_vec(), roots));
+    }
+
     /// Have the next [`Recents::refresh`] ask for every file again, however recently it was asked; a
     /// file still being looked at is asked again once that answer is in ([`Recents::poll`]).
     pub(crate) fn ask_again(&mut self) {
@@ -520,6 +535,19 @@ impl Recents {
         let Some(loader) = self.loader.as_mut() else { return };
         for reply in loader.poll() {
             match reply {
+                // A list older than the one last asked for is dropped; a file it brings that wasn't looked at yet is.
+                Reply::List(recents, paths) if recents == self.menu_files.0 => {
+                    for p in &paths {
+                        let k = self.files.entry(p.clone()).or_default();
+                        if !k.pending && !k.asked {
+                            k.pending = true;
+                            k.asked = true;
+                            loader.submit(Job::Stat(p.clone()));
+                        }
+                    }
+                    self.menu_files.1 = paths;
+                }
+                Reply::List(..) => {}
                 Reply::Stat(path, stat) => {
                     if let Some(k) = self.files.get_mut(&path) {
                         k.stat = Some(stat);

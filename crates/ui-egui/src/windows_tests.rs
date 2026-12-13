@@ -985,3 +985,33 @@ fn full_screen_from_another_window_outside_a_frame_goes_to_that_window() {
     assert!(full(crate::windows::viewport(w)), "the other window fills the screen");
     assert!(!full(ViewportId::ROOT), "the main window doesn't");
 }
+
+thread_local! {
+    /// The window and keys the last frame handed to [`crate::on_keys_held`]'s hook on this thread.
+    static HANDED: std::cell::Cell<Option<(u64, crate::KeysHeld)>> = const { std::cell::Cell::new(None) };
+}
+
+fn hand(app: &FigApp) {
+    HANDED.with(|h| h.set(Some((app.windows.current, app.ui.keys_held))));
+}
+
+/// Asserts a focused other window hands what has its keys to a menu outside the windows (the macOS
+/// menu bar) at the end of its own frame: a key the bar sorts next must not wait for the main
+/// window's next pass to go to the shortcut being recorded there.
+#[test]
+fn a_focused_other_window_hands_its_keys_on_as_its_frame_ends() {
+    crate::on_keys_held(hand);
+    let (mut desk, w) = Desk::new(false);
+    with_app(|app| {
+        crate::windows::as_window(app, w, |app| {
+            app.ui.shortcuts_panel = true;
+            app.ui.shortcut_rebind =
+                Some(crate::panels::shortcuts_panel::Rebind { id: "text.bold", recording: true, focus: true, ..Default::default() });
+        })
+    });
+    HANDED.with(|h| h.set(None));
+    desk.pass(desk.other, vec![]);
+    let (window, held) = HANDED.with(std::cell::Cell::get).expect("the other window's frame handed its keys on");
+    assert_eq!(window, w, "as the other window");
+    assert!(held.recording, "with the shortcut it records");
+}

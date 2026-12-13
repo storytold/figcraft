@@ -155,12 +155,18 @@ impl FigApp {
             dialog: ctx.memory(|m| m.top_modal_layer().is_some()),
             recording: self.ui.shortcut_rebind.as_ref().is_some_and(|r| r.recording),
         };
-        // The main window's logic hands these to the macOS menu bar: it runs now, before a key or
-        // click reaches the bar, not at the main window's next frame.
+        // The main window's logic greys the macOS menu bar's items to match: at once, not at the
+        // main window's next frame.
         if held != self.ui.keys_held && self.windows.current != 0 {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         self.ui.keys_held = held;
+        // Each frame of the focused window, so a change of focus between windows reaches the bar too.
+        if self.windows.focused == self.windows.current
+            && let Some(hook) = crate::KEYS_HELD_HOOK.get()
+        {
+            hook(self);
+        }
         if self.applied_frame != Some(ctx.viewport_id()) {
             // Only the viewport the click was sent to counts its frames down: another window's
             // frames don't end it early.

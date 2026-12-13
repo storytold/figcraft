@@ -128,6 +128,16 @@ pub fn viewport(id: u64) -> ViewportId {
     if id == 0 { ViewportId::ROOT } else { ViewportId::from_hash_of(("figcraft_window", id)) }
 }
 
+/// Press `chord` and let it go in the focused window at its next frame, as if typed there: for a
+/// menu outside the windows whose command the window must see as its key (Save from a panel field
+/// commits the field before saving).
+pub fn press_in_focused(app: &FigApp, ctx: &Context, chord: craft_keymap::Chord) {
+    use craft_ui::runtime::windows::{KeyEquivalent, WindowHost};
+    let to = viewport(app.windows.focused);
+    WindowHost::of(ctx).key_equivalent(to, KeyEquivalent::Tap(chord));
+    ctx.request_repaint_of(to);
+}
+
 thread_local! {
     static APP: RefCell<Option<FigApp>> = const { RefCell::new(None) };
 }

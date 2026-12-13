@@ -2,7 +2,9 @@
 //! model, with the labels, shortcuts, states, recent files and plugins the in-window main menu
 //! shows (`figcraft_ui_egui::menus`), so the system bar and the window's menu list the same commands.
 
-use craft_menu::{Chord, CommandRef, Item, ItemRole, Layout, LayoutOptions, Menu, MenuBar, MenuRole, Node};
+use std::cell::RefCell;
+
+use craft_menu::{Chord, CommandRef, Item, ItemRole, Layout, LayoutOptions, Menu, MenuBar, MenuRole, NativeMenu, Node};
 use figcraft_engine::catalog::{MENU, SEP};
 use figcraft_ui_egui::FigApp;
 use figcraft_ui_egui::i18n::{self, tr};
@@ -11,6 +13,29 @@ use serde_json::{Value, json};
 
 /// The id of an installed plugin's command item; its params are `{"plugin", "command"}`.
 const PLUGIN: &str = "ui.pluginCommand";
+
+thread_local! {
+    /// The installed bar, on the main thread that runs every window: another window's frame hands it
+    /// its gate ([`publish_gate`]).
+    static BAR: RefCell<Option<NativeMenu>> = const { RefCell::new(None) };
+}
+
+/// Keep `menu` as the bar, and have the focused window hand it its gate at the end of each frame.
+pub fn install(menu: NativeMenu) {
+    BAR.with(|bar| *bar.borrow_mut() = Some(menu));
+    figcraft_ui_egui::on_keys_held(publish_gate);
+}
+
+/// Run `f` with the bar, if one is installed (and not already in use).
+pub fn with<R>(f: impl FnOnce(&mut NativeMenu) -> R) -> Option<R> {
+    BAR.with(|bar| bar.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// The gate of `app`'s focused window, set as its frame ends: AppKit sorts a key or click by the
+/// gate set last, and the main window's logic, which sets it too, may only run after that event.
+fn publish_gate(app: &FigApp) {
+    let _ = with(|menu| menu.set_gate(gate(app)));
+}
 
 /// The menus as they are now: rebuilt each frame, laid out again only when this changes.
 pub fn bar(app: &FigApp) -> MenuBar {
@@ -93,9 +118,17 @@ fn greyed_while_editing(it: &Item) -> bool {
 }
 
 /// Run a chosen item.
-pub fn run(app: &mut FigApp, command: &CommandRef) {
+pub fn run(app: &mut FigApp, ctx: &egui::Context, command: &CommandRef) {
     let text = |key: &str| command.params.get(key).and_then(Value::as_str);
     match command.id.as_str() {
+        // While text is edited, as their key, as if typed: a panel field commits its draft before
+        // the file is saved, where running the command now would save the value from before the edit.
+        id @ ("file.save" | "file.saveAs")
+            if editing(app)
+                && let Some(chord) = key_of(id) =>
+        {
+            figcraft_ui_egui::windows::press_in_focused(app, ctx, chord);
+        }
         PLUGIN => {
             if let (Some(plugin), Some(id)) = (text("plugin"), text("command")) {
                 figcraft_ui_egui::dialogs::plugins_ui::start(app, plugin, id);
@@ -143,10 +176,15 @@ fn level(app: &FigApp, prefix: &str) -> Vec<Node> {
     nodes
 }
 
+/// The key the keymap gives command `id`.
+fn key_of(id: &str) -> Option<Chord> {
+    figcraft_ui_egui::shortcuts::shortcut(id).and_then(|spec| Chord::parse(spec).ok())
+}
+
 fn item(app: &FigApp, id: &str, english: &str) -> Item {
     let mut it = Item::new(id, i18n::menu_item(id, english)).english(english).enabled(menus::available(id));
     // Only ⌘ and ⌃ chords show and act in the bar (craft-menu); a bare key (a tool's letter) shows in the window's menu.
-    if let Some(chord) = figcraft_ui_egui::shortcuts::shortcut(id).and_then(|spec| Chord::parse(spec).ok()) {
+    if let Some(chord) = key_of(id) {
         it = it.shortcut(chord);
     }
     if editing(app) && greyed_while_editing(&it) {

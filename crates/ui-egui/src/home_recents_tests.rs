@@ -573,17 +573,47 @@ fn files_deleted_while_in_view_show_as_gone() {
     assert!(wait_n(&mut h, "art", false, 30), "read again on getting the focus back");
 }
 
+/// The macOS menu bar's recent files once the reader has listed `n` of them (it lists them off the
+/// frame's thread).
+fn menu_files(app: &mut crate::FigApp, ctx: &egui::Context, n: usize) -> Vec<String> {
+    for _ in 0..400 {
+        crate::menus::poll_recent_files(app, ctx);
+        let names: Vec<String> = crate::menus::known_recent_files(app).into_iter().map(|f| f.name).collect();
+        if names.len() >= n {
+            return names;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the reader listed no {n} recent files");
+}
+
 /// Asserts the macOS menu bar's recent files, kept between menu openings so a frame doesn't check
 /// them against the file roots, follow a change of the recent files.
 #[test]
 fn the_menu_bars_recent_files_follow_the_list() {
     let ctx = crate::framework::headless_context();
     let mut app = crate::FigApp::new(Session::empty(), Box::new(crate::NoServices));
-    let names = |app: &crate::FigApp| crate::menus::known_recent_files(app).into_iter().map(|f| f.name).collect::<Vec<_>>();
     app.session.prefs.recent_files = vec!["/tmp/a.figcraft".into()];
-    crate::menus::poll_recent_files(&mut app, &ctx);
-    assert_eq!(names(&app), ["a.figcraft"]);
+    assert_eq!(menu_files(&mut app, &ctx, 1), ["a.figcraft"]);
     app.session.prefs.recent_files.insert(0, "/tmp/b.figcraft".into());
-    crate::menus::poll_recent_files(&mut app, &ctx);
-    assert_eq!(names(&app), ["b.figcraft", "a.figcraft"], "a file opened since shows");
+    assert_eq!(menu_files(&mut app, &ctx, 2), ["b.figcraft", "a.figcraft"], "a file opened since shows");
+}
+
+/// Asserts the menu bar lists only the recent files inside the file roots it was refreshed under,
+/// though its reader thread checks them.
+#[test]
+fn the_menu_bars_recent_files_keep_to_the_roots_on_the_reader_thread() {
+    let dir = std::env::temp_dir().join(format!("figcraft-menu-recents-roots-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let root = [inside.display().to_string()];
+    let roots = Arc::new(figcraft_engine::file_access::Roots::new(&root, &root).unwrap());
+    let ctx = crate::framework::headless_context();
+    let mut app = crate::FigApp::new(Session::empty(), Box::new(crate::NoServices));
+    app.session.prefs.recent_files = vec![outside.join("out.figcraft").display().to_string(), inside.join("in.figcraft").display().to_string()];
+    let names = figcraft_engine::file_access::confined(Some(&roots), || menu_files(&mut app, &ctx, 1));
+    assert_eq!(names, ["in.figcraft"], "a file outside the roots is left out");
+    let _ = std::fs::remove_dir_all(&dir);
 }

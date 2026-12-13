@@ -102,9 +102,6 @@ struct App {
     /// Documents and quit requests from Finder, the Dock and Open With.
     #[cfg(target_os = "macos")]
     apple_events: fmv_macos_events::Inbox,
-    /// Native macOS menu bar (app menu with guarded Quit + Window menu for macOS tiling).
-    #[cfg(target_os = "macos")]
-    native_menu: Option<craft_menu::NativeMenu>,
     /// The Nightly session record this window owns: finished on the controlled exit, where macOS
     /// ends the process and `run_native` never returns.
     nightly: crate::nightly_session::Shared,
@@ -167,7 +164,7 @@ impl eframe::App for App {
                 figcraft_ui_egui::windows::guard(fig, ctx, |fig| files.poll(fig, ctx));
             }
             #[cfg(target_os = "macos")]
-            if let Some(menu) = self.native_menu.as_mut() {
+            let _ = mac_menu::with(|menu| {
                 use figcraft_ui_egui::{menus, windows};
                 let opened = menu.take_opened();
                 // As the window with the focus, whose document the menus act on and show, and in
@@ -181,13 +178,13 @@ impl eframe::App for App {
                         menus::poll_recent_files(fig, ctx);
                         menu.set_gate(mac_menu::gate(fig));
                         for cmd in menu.take_clicks(ctx) {
-                            mac_menu::run(fig, &cmd);
+                            mac_menu::run(fig, ctx, &cmd);
                         }
                         let bar = mac_menu::bar(fig);
                         let _ = menu.sync_with(&bar, || mac_menu::layout(&bar));
                     });
                 });
-            }
+            });
             // Phase-safe background work: control queues, autosave/recovery deadlines, live polling.
             // It runs on logic-only callbacks too, so it never reads UI input.
             figcraft_ui_egui::windows::guard(fig, ctx, |fig| fig.background_tick(ctx));
@@ -223,12 +220,10 @@ impl eframe::App for App {
         // winit gives an undecorated window its caption back when it changes the window's flags
         // (maximize, restore, ...): take it off again before the frame is laid out (#1343).
         self.window_frame.run();
+        // Key equivalents go back to egui as key presses; clicks wait for `take_clicks` in `logic`,
+        // after `set_gate`.
         #[cfg(target_os = "macos")]
-        if let Some(menu) = self.native_menu.as_mut() {
-            // Key equivalents go back to egui as key presses; clicks wait for `take_clicks` in
-            // `logic`, after `set_gate`.
-            menu.poll(ctx);
-        }
+        let _ = mac_menu::with(|menu| menu.poll(ctx));
         // Pointer and key events sent over the control channel (`ui.input`), for the window
         // about to draw.
         if let Some(events) = with_app(|fig| {
@@ -723,7 +718,9 @@ fn main() -> eframe::Result {
             // before closing (#857), and registering the Window menu lets AppKit attach Move & Resize
             // (Fn+Ctrl+Arrow window tiling) and the live window list.
             #[cfg(target_os = "macos")]
-            let native_menu = install_macos_menu(&cc.egui_ctx);
+            if let Some(menu) = install_macos_menu(&cc.egui_ctx) {
+                mac_menu::install(menu);
+            }
             let tablet = craft_tablet::egui::Tablet::start(&cc.egui_ctx, cc.winit_window().cloned(), craft_tablet::egui::Options::new("figcraft"));
             Ok(Box::new(App {
                 queue,
@@ -742,8 +739,6 @@ fn main() -> eframe::Result {
                 window_frame: window_frame::WindowFrame::new(custom_titlebar),
                 #[cfg(target_os = "macos")]
                 apple_events: apple_events.connect(&cc.egui_ctx),
-                #[cfg(target_os = "macos")]
-                native_menu,
             }))
         }),
     );
