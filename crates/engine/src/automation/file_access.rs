@@ -96,7 +96,11 @@ impl Roots {
             }
         }
         match resolve(path) {
-            Ok(resolved) if roots.iter().any(|r| resolved.starts_with(r)) => return Ok(resolved),
+            // Both the resolved path and the nearest folder that already exists must lie in the
+            // root: a root removed (or moved) after startup resolves by appending its own missing
+            // components to an ancestor above it, which would otherwise pass the prefix check and
+            // let a recursive mkdir recreate the root — and folders above it — outside the grant.
+            Ok((resolved, existing)) if roots.iter().any(|r| resolved.starts_with(r) && existing.starts_with(r)) => return Ok(resolved),
             Ok(_) => {}
             // Why a path can't be resolved says what exists there: only told for paths inside a root.
             Err(why) if inside_as_far_as_it_exists(path, &roots) => return Err(format!("automation path rejected: {asked}: {why}")),
@@ -466,9 +470,11 @@ fn shown(p: &Path) -> String {
     }
 }
 
-/// `path` made absolute and resolved: links followed, and for a path that doesn't exist yet its
-/// nearest existing folder resolved with the rest appended (plain names only).
-fn resolve(path: &Path) -> std::result::Result<PathBuf, String> {
+/// `path` made absolute and resolved, with the nearest existing ancestor it was resolved from:
+/// links followed, and for a path that doesn't exist yet its nearest existing folder resolved
+/// with the rest appended (plain names only). The ancestor is returned so confinement can require
+/// it to lie inside a root too — a missing tail must start inside the grant, never above it.
+fn resolve(path: &Path) -> std::result::Result<(PathBuf, PathBuf), String> {
     if path.as_os_str().is_empty() {
         return Err("not a file path".into());
     }
@@ -478,8 +484,9 @@ fn resolve(path: &Path) -> std::result::Result<PathBuf, String> {
     loop {
         match std::fs::canonicalize(at) {
             Ok(mut base) => {
+                let existing = base.clone();
                 base.extend(rest.iter().rev());
-                return Ok(base);
+                return Ok((base, existing));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Writing through a link that leads nowhere would create its target, wherever it is.
@@ -798,6 +805,8 @@ pub fn save_native_file<Held>(
 /// [`figcraft_format::write_file_atomic`]). Missing parent folders are created first (inside
 /// the checked destination, so confinement still decides where they may appear): an export to
 /// `out/preview/frame.png` must not fail with a raw OS error just because `out/preview` is new.
+/// The check requires the folders that already exist to reach into a write root, so a root
+/// removed after startup is refused instead of being recreated by the mkdir.
 pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     let path = path.as_ref();
     let dest = allow(path, Access::Write)?;

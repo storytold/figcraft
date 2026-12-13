@@ -795,6 +795,26 @@ fn write_creates_missing_parent_folders() {
     });
 }
 
+/// A write root removed after startup must not be recreated by the missing-parent mkdir: the
+/// resolved path still spells the root, but the nearest existing folder is now above it, outside
+/// the grant, so the write is refused and nothing is created.
+#[test]
+fn write_refuses_to_recreate_a_removed_write_root() {
+    let f = Fixture::new("removed-root");
+    let roots = Arc::new(f.rw());
+    confined(Some(&roots), || {
+        std::fs::remove_dir_all(f.0.join("root")).unwrap();
+        let p = f.p("root/out/frame.png");
+        assert!(roots.check(Path::new(&p), Access::Write).is_err(), "a removed root no longer confines");
+        assert!(super::write(&p, b"x").is_err(), "the write is refused");
+        assert!(!f.0.join("root").exists(), "the removed root was not recreated");
+        // Removing the root's parent too: the mkdir must not rebuild the chain above the root.
+        std::fs::remove_dir_all(&f.0).unwrap();
+        assert!(super::write(&p, b"x").is_err());
+        assert!(!f.0.exists(), "folders above the removed root were not recreated");
+    });
+}
+
 #[test]
 fn sizes_read_as_a_person_says_them() {
     assert_eq!((super::size(300), super::size((12 << 20) - 5), super::size(13 << 29)), ("300 bytes".into(), "12 MB".into(), "6.5 GB".into()));

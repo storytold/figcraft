@@ -134,9 +134,17 @@ fn review_export_names_are_unique_and_failures_are_reported() {
     assert_eq!(lower.len(), 4, "one file per copy: {files:?}");
     assert!(files.iter().all(|p| std::fs::metadata(p).is_ok()), "{files:?}");
     let _ = std::fs::remove_dir_all(&dir);
-    // A folder that can't be written: the copies stay and every failure is reported.
-    let r = ex(&mut s, "data.fill", json!({"id": f, "rows": [{"name": "x"}], "dir": "/nonexistent-figcraft-dir/out"}));
+    // A folder that can't be written: the copies stay and every failure is reported. The
+    // destination goes through a regular file, which no mkdir can turn into a folder on any
+    // platform (a merely missing folder now succeeds: exports create their parent folders).
+    let blocked_dir = std::env::temp_dir().join(format!("figcraft-datafill-blocked-{}", std::process::id()));
+    std::fs::create_dir_all(&blocked_dir).unwrap();
+    let blocker = blocked_dir.join("blocker");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let r = ex(&mut s, "data.fill", json!({"id": f, "rows": [{"name": "x"}], "dir": blocker.join("out").to_string_lossy()}));
     assert_eq!(r["ids"].as_array().unwrap().len(), 1);
     assert_eq!(r["errors"].as_array().map(Vec::len), Some(1), "{r}");
     assert!(s.doc().unwrap().contains(NodeId(r["ids"][0].as_u64().unwrap())));
+    assert!(blocker.is_file(), "the blocking file was left untouched");
+    let _ = std::fs::remove_dir_all(&blocked_dir);
 }
