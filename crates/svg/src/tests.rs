@@ -762,3 +762,51 @@ fn clipboard_stroked_type_keeps_the_outline_over_its_shadow() {
     let file = export_svg(&d, &[id], &SvgOptions::default()).unwrap();
     assert!(file.contains("<feImage"));
 }
+
+#[test]
+fn clipboard_names_are_limited_before_xml_escaping() {
+    let mut d = Document::new("Names");
+    let name = format!("{}Label", "_".repeat(40));
+    let id = d.create(d.first_page().unwrap(), NodeKind::Rectangle, &name, 0., 0., 20., 20.).unwrap();
+    d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    let opts = SvgOptions { include_ids: true, clipboard_name: Some("Root".into()), ..Default::default() };
+    let svg = export_svg(&d, &[id], &opts).unwrap();
+    let mut dest = Document::new("Dest");
+    let page = dest.first_page().unwrap();
+    import_svg(&mut dest, svg.as_bytes(), page, 0., 0., "Root").unwrap();
+    assert!(dest.nodes().any(|n| n.name == name), "{svg}");
+}
+
+fn paste_label(text: &str, align: figcraft_doc::TextAlignH, truncate: bool) -> String {
+    use figcraft_doc::{TextAutoResize, TextData};
+    figcraft_text::scan_system_fonts();
+    let mut doc = Document::new("Label");
+    let mut t = TextData::new(text);
+    t.align_h = align;
+    t.auto_resize = if truncate { TextAutoResize::Truncate } else { TextAutoResize::None };
+    let id = doc.create(doc.first_page().unwrap(), NodeKind::Text(t.into()), "Caption", 0., 0., 180., if truncate { 18. } else { 120. }).unwrap();
+    doc.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    let (layout, _) = figcraft_text::layout_node(doc.get(id).unwrap()).unwrap();
+    assert_eq!(layout.truncated, truncate);
+    let opts = SvgOptions { clipboard_name: Some("Root".into()), outline_text: false, ..Default::default() };
+    export_svg(&doc, &[id], &opts).unwrap()
+}
+
+#[test]
+fn clipboard_truncated_type_preserves_the_ellipsis_without_revealing_cut_text() {
+    let svg = paste_label("Line one\nHidden copy\nThird", figcraft_doc::TextAlignH::Left, true);
+    assert!(!svg.contains("<text") && !svg.contains("Hidden copy") && svg.contains("<path "));
+}
+
+#[test]
+fn clipboard_justification_keeps_the_laid_out_glyph_positions() {
+    let svg = paste_label("One two three four five six seven eight nine ten", figcraft_doc::TextAlignH::Justified, false);
+    assert!(!svg.contains("<text") && svg.contains("<path "));
+}
+
+#[test]
+fn clipboard_direction_follows_each_paragraph() {
+    let svg = paste_label("Hello!\nשלום!", figcraft_doc::TextAlignH::Left, false);
+    assert_eq!(svg.matches("direction=\"rtl\"").count(), 1, "{svg}");
+    assert!(svg.contains("שלום!") && svg.contains("Hello!"));
+}

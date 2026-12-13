@@ -211,6 +211,7 @@ fn simple_label(n: &Node) -> bool {
         && t.list == figcraft_doc::ListStyle::None
         && t.paragraphs.is_empty()
         && t.max_lines == 0
+        && t.align_h != figcraft_doc::TextAlignH::Justified
         && !n.has_visible_stroke()
         && !n.is_mask
         && matches!(n.fills.as_slice(), [p] if p.visible && matches!(p.kind, PaintKind::Solid { .. }))
@@ -387,9 +388,9 @@ impl W<'_> {
         let src = doc.node(NodeId(pt.source)).filter(|n| !n.is_page())?;
         if doc.subtree(src.id).iter().filter_map(|i| doc.node(*i)).any(|n| {
             n.effects.iter().any(|e| e.shows())
-                || (self.opts.clipboard_name.is_some()
-                    && n.children.is_empty()
-                    && n.fills.iter().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_))))
+                // Sampled clipboard backgrounds, including frames with children, use
+                // page coordinates. Draw the cell as a unit in its own coordinates.
+                || (self.opts.clipboard_name.is_some() && n.fills.iter().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_))))
         }) {
             let (pix, cell, _) = figcraft_render::pattern::cell_pixmap(doc, pt, w, h, RASTER_SCALE, 0.0, 0.0)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(figcraft_render::encode_png(&pix).ok()?);
@@ -573,7 +574,7 @@ impl W<'_> {
         let cast = n.without_ignored_spread();
         let n = cast.as_deref().unwrap_or(n);
         let xf = xf * n.transform;
-        let id_val = self.opts.include_ids.then(|| if clipboard { self.unique_id(&clipboard_id(&n.name)) } else { self.unique_id(&n.name) });
+        let id_val = self.opts.include_ids.then(|| self.unique_id(&n.name));
         if self.raster_whole(id, n, id_val.as_deref()) {
             return;
         }
@@ -864,8 +865,12 @@ impl W<'_> {
     /// `name` as an `id` not used yet in this file (spaces as underscores; repeats get `_2`…).
     fn unique_id(&mut self, name: &str) -> String {
         // As written: what `esc` leaves out isn't part of it.
-        let base: String =
-            name.chars().take(200).map(|c| if c.is_whitespace() || c.is_control() { '_' } else { c }).filter(|&c| xml_char(c)).collect();
+        let base: String = if self.opts.clipboard_name.is_some() {
+            // Apply the length bound to the name once, before expanding escapes.
+            clipboard_id(name)
+        } else {
+            name.chars().take(200).map(|c| if c.is_whitespace() || c.is_control() { '_' } else { c }).filter(|&c| xml_char(c)).collect()
+        };
         let base = if base.is_empty() { "layer".to_string() } else { base };
         let next = self.next_suffix.entry(base.clone()).or_insert(1);
         let id = loop {
@@ -894,6 +899,10 @@ impl W<'_> {
         let mut spans = SvgWriter::fragment();
         let mut gxf = xf;
         if let Some((layout, dy)) = figcraft_text::layout_node(n) {
+            // A truncated line's source range is not the displayed ellipsis.
+            if self.opts.clipboard_name.is_some() && layout.truncated {
+                return None;
+            }
             // A uniformly fitted clipboard label can keep its text. Scale its ink once
             // and undo that scale on each already-fitted baseline. Mixed warps still
             // need individual outlines, as does regular export of vertically fitted type.
@@ -947,7 +956,17 @@ impl W<'_> {
                 let before = line.char_start.checked_sub(2).and_then(|k| chars.get(k)).copied();
                 let text = st.case.apply_between(text.trim_end_matches(['\n', '\r']), before, prev);
                 let (x, y) = layout.glyphs.get(line.glyph_start).map_or((0.0, line.baseline), |g| (g.x, g.y));
-                condensed(spans.tag("tspan").attr("x", num(x)).attr("y", num(y / sy)), glyphs).text(&text);
+                // SVG anchors an RTL chunk at its right edge. Isolate each such
+                // line so trailing punctuation follows its own paragraph.
+                let rtl = self.opts.clipboard_name.is_some() && line.rtl;
+                let x = if rtl { line.x + line.width } else { x };
+                let span = spans
+                    .tag("tspan")
+                    .attr("x", num(x))
+                    .attr("y", num(y / sy))
+                    .attr_opt("direction", rtl.then_some("rtl"))
+                    .attr_opt("unicode-bidi", rtl.then_some("isolate"));
+                condensed(span, glyphs).text(&text);
             }
         }
         if spans.is_empty() {
@@ -1100,7 +1119,9 @@ impl W<'_> {
     // the normal stroke, clip and child paths still run.
     fn clipboard_background(&self, n: &Node) -> Option<String> {
         self.opts.clipboard_name.as_ref()?;
-        if n.children.is_empty()
+        // Preserve the per-paint SVG blend when it depends on the backdrop.
+        if (n.blend == figcraft_color::BlendMode::PassThrough && n.fills.iter().any(|p| p.visible && blend_css(p.blend).is_some()))
+            || n.children.is_empty()
             || !matches!(n.kind, NodeKind::Frame | NodeKind::Component { .. } | NodeKind::Instance { .. } | NodeKind::ComponentSet { .. })
             || !n.fills.iter().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_)))
         {
