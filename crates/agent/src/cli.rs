@@ -75,17 +75,9 @@ fn is_batch(program: &Path) -> bool {
 
 /// Whether the request goes to the program on standard input instead of as an argument: OpenCode
 /// or Codex started through a batch launcher, whose command line can't carry a line break and is
-/// cut off at about 8,000 characters, and a request that only wants text back ([`Turn::mcp_url`]
-/// empty), which describes many layers and can be longer than any command line (32,767 characters
-/// on Windows).
+/// cut off at about 8,000 characters.
 fn prompt_on_stdin(turn: &Turn<'_>) -> bool {
-    matches!(turn.kind, ApiKind::OpenCode | ApiKind::Codex) && (is_batch(turn.program) || turn.mcp_url.is_empty())
-}
-
-/// Whether the program reads the request from standard input: as [`prompt_on_stdin`], or Claude
-/// Code given images or a request that only wants text back, as one message ([`stdin_message`]).
-fn piped(turn: &Turn<'_>) -> bool {
-    prompt_on_stdin(turn) || (turn.kind == ApiKind::ClaudeCode && (!turn.images.is_empty() || turn.mcp_url.is_empty()))
+    matches!(turn.kind, ApiKind::OpenCode | ApiKind::Codex) && is_batch(turn.program)
 }
 
 /// The request as the program reads it: Codex has no flag for added instructions, so its first
@@ -208,7 +200,6 @@ pub struct Turn<'a> {
     pub prompt: &'a str,
     /// FigCraft's rules for the agent, added to the program's own.
     pub system: &'a str,
-    /// FigCraft's tools for the turn; empty: none (a request that only wants text back).
     pub mcp_url: &'a str,
     pub mcp_token: &'a str,
     /// The folder the program runs in (it keeps nothing of the person's there).
@@ -258,19 +249,15 @@ fn lists_standalone(help: &str) -> bool {
 pub fn command(turn: &Turn<'_>, files: &[PathBuf], standalone: bool) -> Command {
     let mut cmd = Command::new(turn.program);
     hidden(&mut cmd);
-    let piped = piped(turn);
+    let piped = (turn.kind == ApiKind::ClaudeCode && !turn.images.is_empty()) || prompt_on_stdin(turn);
     cmd.current_dir(turn.workdir).stdin(if piped { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     match turn.kind {
         ApiKind::ClaudeCode => {
-            let config = if turn.mcp_url.is_empty() {
-                json!({"mcpServers": {}})
-            } else {
-                json!({"mcpServers": {"figcraft": {
-                    "type": "http",
-                    "url": turn.mcp_url,
-                    "headers": {"Authorization": format!("Bearer {}", turn.mcp_token)},
-                }}})
-            };
+            let config = json!({"mcpServers": {"figcraft": {
+                "type": "http",
+                "url": turn.mcp_url,
+                "headers": {"Authorization": format!("Bearer {}", turn.mcp_token)},
+            }}});
             cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
             // Only FigCraft's tools: no shell, no file edits, no other MCP servers.
             cmd.args(["--strict-mcp-config", "--mcp-config"]).arg(config.to_string());
@@ -284,22 +271,19 @@ pub fn command(turn: &Turn<'_>, files: &[PathBuf], standalone: bool) -> Command 
             }
             if piped {
                 // The request, images included, arrives as one message on standard input.
-                // A request that only wants text back comes there too: it can be long.
                 cmd.args(["--input-format", "stream-json"]);
             } else {
                 cmd.arg("--").arg(turn.prompt);
             }
         }
         ApiKind::Codex => {
+            cmd.env(TOKEN_ENV, turn.mcp_token);
             // `exec`'s own options come before `resume`: that subcommand doesn't take them, and a
             // resumed turn must keep the read-only sandbox.
             cmd.arg("exec");
             cmd.args(["--json", "--skip-git-repo-check", "--sandbox", "read-only"]);
-            if !turn.mcp_url.is_empty() {
-                cmd.env(TOKEN_ENV, turn.mcp_token);
-                cmd.arg("-c").arg(format!("mcp_servers.{CODEX_SERVER}.url={}", toml_string(turn.mcp_url)));
-                cmd.arg("-c").arg(format!("mcp_servers.{CODEX_SERVER}.bearer_token_env_var={}", toml_string(TOKEN_ENV)));
-            }
+            cmd.arg("-c").arg(format!("mcp_servers.{CODEX_SERVER}.url={}", toml_string(turn.mcp_url)));
+            cmd.arg("-c").arg(format!("mcp_servers.{CODEX_SERVER}.bearer_token_env_var={}", toml_string(TOKEN_ENV)));
             if !turn.model.trim().is_empty() {
                 cmd.arg("--model").arg(turn.model.trim());
             }
@@ -313,19 +297,14 @@ pub fn command(turn: &Turn<'_>, files: &[PathBuf], standalone: bool) -> Command 
             cmd.arg("--").arg(if piped { "-".to_string() } else { request(turn) });
         }
         ApiKind::OpenCode => {
-            let mcp = if turn.mcp_url.is_empty() {
-                json!({})
-            } else {
-                json!({"figcraft": {
+            let config = json!({
+                "$schema": "https://opencode.ai/config.json",
+                "mcp": {"figcraft": {
                     "type": "remote",
                     "url": turn.mcp_url,
                     "enabled": true,
                     "headers": {"Authorization": format!("Bearer {}", turn.mcp_token)},
-                }})
-            };
-            let config = json!({
-                "$schema": "https://opencode.ai/config.json",
-                "mcp": mcp,
+                }},
                 "agent": {"figcraft": {
                     "description": "Designs in the open FigCraft window",
                     "mode": "primary",
@@ -809,57 +788,6 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_without_figcraft_tools_names_no_server_to_any_program() {
-        let dir = std::env::temp_dir();
-        for kind in [ApiKind::ClaudeCode, ApiKind::Codex, ApiKind::OpenCode] {
-            let turn = Turn {
-                kind,
-                program: Path::new("agent"),
-                model: "",
-                session: None,
-                prompt: "name these",
-                system: "rules",
-                mcp_url: "",
-                mcp_token: "",
-                workdir: &dir,
-                images: &[],
-            };
-            let cmd = command(&turn, &[], false);
-            let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-            let env: Vec<String> = cmd.get_envs().filter_map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned())).collect();
-            let all = args.iter().chain(&env).cloned().collect::<Vec<_>>().join(" ");
-            assert!(!all.contains("\"url\"") && !all.contains("mcp_servers.") && !all.contains("Bearer"), "{kind:?}: {all}");
-        }
-    }
-
-    #[test]
-    fn a_long_request_for_text_only_never_goes_on_the_command_line() {
-        let dir = std::env::temp_dir();
-        // Many layers' text: longer than any command line Windows can start.
-        let long = "Layer text with words in it\n".repeat(2_000);
-        for kind in [ApiKind::ClaudeCode, ApiKind::Codex, ApiKind::OpenCode] {
-            let turn = Turn {
-                kind,
-                program: Path::new("agent"),
-                model: "",
-                session: None,
-                prompt: &long,
-                system: "rules",
-                mcp_url: "",
-                mcp_token: "",
-                workdir: &dir,
-                images: &[],
-            };
-            let cmd = command(&turn, &[], false);
-            let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-            assert!(args.iter().map(String::len).sum::<usize>() < 2_000, "{kind:?}: the request is not an argument");
-            assert!(piped(&turn), "{kind:?}: it goes on standard input");
-            let message = if prompt_on_stdin(&turn) { request(&turn) } else { stdin_message(&turn) };
-            assert!(message.contains("Layer text with words in it"), "{kind:?}");
-        }
-    }
-
-    #[test]
     fn a_resumed_codex_turn_keeps_the_read_only_sandbox() {
         let dir = std::env::temp_dir();
         let turn = Turn {
@@ -1234,36 +1162,6 @@ $w = [N.W]::GetConsoleWindow()
         assert_eq!(outcome.error, None);
         let got = std::fs::read_to_string(dir.join("got.txt")).expect("the launcher ran");
         assert_eq!(got.lines().collect::<Vec<_>>(), prompt.lines().collect::<Vec<_>>());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_text_heavy_request_for_text_only_arrives_whole() {
-        let program = launcher("text-only", "@echo %* > \"%~dp0args.txt\"\n@findstr \"^\" > \"%~dp0got.txt\"\n");
-        let dir = program.parent().expect("dir").to_path_buf();
-        // Layers with long text: far past the 32,767 characters of a Windows command line.
-        let prompt: String = (0..400).map(|i| format!("{{\"id\": {i}, \"text\": \"{}\"}}\n", "word ".repeat(30))).collect();
-        assert!(prompt.len() > 40_000);
-        let prompt = prompt.trim_end().to_string();
-        let turn = Turn {
-            kind: ApiKind::OpenCode,
-            program: &program,
-            model: "",
-            session: None,
-            prompt: &prompt,
-            system: "rules",
-            mcp_url: "",
-            mcp_token: "",
-            workdir: &dir,
-            images: &[],
-        };
-        let outcome = run(&turn, &mut |_| {}, &Arc::new(AtomicBool::new(false)));
-        assert_eq!(outcome.error, None);
-        let got = std::fs::read_to_string(dir.join("got.txt")).expect("the launcher ran");
-        assert_eq!(got.lines().collect::<Vec<_>>(), prompt.lines().collect::<Vec<_>>());
-        let args = std::fs::read_to_string(dir.join("args.txt")).expect("the launcher ran");
-        assert!(args.len() < 1_000, "the request is not on the command line: {args}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

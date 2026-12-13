@@ -182,7 +182,7 @@ pub(crate) fn rename_from_content(s: &mut Session, p: &Value) -> Result<Value> {
         AgentModel::ToolsOnly => {
             return Err(EngineError::Disabled(
                 CMD.into(),
-                "the AI model connected in the Agent tab can't be asked without its own tools (a shell): connect another one to rename layers from their content".into(),
+                "the AI model in the Agent tab is connected through a command-line agent, which runs with the tools of its own setup: connect a model with an API key to rename layers from their content".into(),
             ));
         }
         AgentModel::Ready => {}
@@ -203,14 +203,16 @@ pub(crate) fn rename_from_content(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Apply the names (`{id: name}` or `[{id, name}]`) to the layers of `roots` the rule lets change,
 /// as one undo step, each as `object.rename` names it but only that layer, never the matching
-/// layers of other variants. A name for any other layer, in the selection or not, is skipped.
+/// layers of other variants. A name for any other layer, in the selection or not, is skipped, and
+/// so is a name the layer has already: it stays a default name, unmarked, for a later rename.
 fn apply(s: &mut Session, roots: &[NodeId], names: &Value) -> Result<Value> {
     let pairs: Vec<(Option<NodeId>, Option<&str>)> = match names {
         Value::Object(m) => m.iter().map(|(k, v)| (k.trim().parse().ok().map(NodeId), v.as_str())).collect(),
         Value::Array(a) => a.iter().map(|e| (e.get("id").and_then(id_of), e.get("name").and_then(Value::as_str))).collect(),
         _ => return Err(bad(CMD, "`names` must be an object {id: name} or an array [{id, name}]")),
     };
-    let allowed = renameable_in(s.doc()?, roots)?;
+    let doc = s.doc()?;
+    let allowed = renameable_in(doc, roots)?;
     let mut plan: Vec<(NodeId, String)> = Vec::new();
     let mut renamed = Vec::new();
     let mut skipped = Vec::new();
@@ -219,7 +221,8 @@ fn apply(s: &mut Session, roots: &[NodeId], names: &Value) -> Result<Value> {
             return Err(bad(CMD, "each entry of `names` needs a layer id and a name (a string)"));
         };
         let name: String = name.trim().chars().take(MAX_NAME).collect();
-        if name.is_empty() || !allowed.contains(&id.0) || renamed.contains(&id.0) {
+        let unchanged = doc.node(id).is_some_and(|n| n.name.trim() == name);
+        if name.is_empty() || unchanged || !allowed.contains(&id.0) || renamed.contains(&id.0) {
             skipped.push(id.0);
             continue;
         }
@@ -229,14 +232,19 @@ fn apply(s: &mut Session, roots: &[NodeId], names: &Value) -> Result<Value> {
     if plan.is_empty() {
         return Err(EngineError::Disabled(
             CMD.into(),
-            "none of the names is for a layer of the selection with a default name such as \"Frame 12\" (names given by hand are kept)".into(),
+            "none of the names is a new name for a layer of the selection with a default name such as \"Frame 12\" (names given by hand are kept)"
+                .into(),
         ));
     }
     // Directly, in one undo step: each name is for one layer only, so the matching layers of
-    // other variants keep theirs even when variants are edited together.
+    // other variants keep theirs even when variants are edited together. The checks every edit
+    // goes through (a version shown read-only, a live session's access, library copies) run inside
+    // the group, so a refused rename leaves the undo and redo history as they were.
     s.grouped("Rename layers", |s| {
+        let before = s.ds()?.doc.clone();
         let doc = s.doc_mut()?;
-        plan.iter().try_for_each(|(id, name)| rename(doc, &[*id], name))
+        plan.iter().try_for_each(|(id, name)| rename(doc, &[*id], name))?;
+        s.check_grouped_edit(CMD, before)
     })?;
     Ok(json!({"renamed": renamed, "skipped": skipped}))
 }

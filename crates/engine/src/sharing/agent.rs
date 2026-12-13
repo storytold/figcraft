@@ -59,8 +59,8 @@ pub enum AgentModel {
     Ready,
     /// A model is connected and working on a request.
     Busy,
-    /// A model is connected through a program that can't be asked without its own tools (a shell),
-    /// so it is not sent a request that wants only text back.
+    /// A model is connected through a command-line agent, which runs with the tools of the
+    /// person's own setup, so it is not sent a request that wants only text back.
     ToolsOnly,
 }
 

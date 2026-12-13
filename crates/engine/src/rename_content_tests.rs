@@ -91,7 +91,7 @@ fn without_a_model_the_command_says_so_and_changes_nothing() {
 
     s.agent_model = AgentModel::ToolsOnly;
     let err = s.execute("object.renameFromContent", &json!({"ids": [c.frame]})).unwrap_err();
-    assert!(matches!(&err, EngineError::Disabled(_, why) if why.contains("without its own tools")), "{err}");
+    assert!(matches!(&err, EngineError::Disabled(_, why) if why.contains("command-line agent")), "{err}");
     assert!(s.ui_requests.iter().all(|r| r.kind != "agent.renameLayers"));
 }
 
@@ -166,6 +166,54 @@ fn a_name_reaches_only_its_own_layer_while_variants_are_edited_together() {
     assert_eq!(name(&s, bg_s), "Background");
     assert_eq!(name(&s, bg_l), "Rectangle 1", "the other variant's layer keeps the name given by hand");
     assert_eq!(s.undo_depth().0, depth + 1, "one undo step");
+}
+
+#[test]
+fn names_that_reach_an_earlier_version_on_screen_leave_the_file_and_its_history_alone() {
+    let mut s = Session::new();
+    let c = card(&mut s);
+    ex(&mut s, "file.saveVersion", json!({"name": "Before"}));
+    // Something to redo, and something to undo.
+    let page = s.page().unwrap();
+    ex(&mut s, "shape.rectangle", json!({"x": 400, "y": 0, "width": 10, "height": 10, "parent": page}));
+    ex(&mut s, "shape.rectangle", json!({"x": 500, "y": 0, "width": 10, "height": 10, "parent": page}));
+    ex(&mut s, "edit.undo", json!({}));
+    let history = |s: &Session| {
+        let h = &s.ds().unwrap().history;
+        (h.undo.len(), h.redo.len())
+    };
+    let before = history(&s);
+    assert!(before.1 > 0);
+
+    ex(&mut s, "version.preview", json!({"index": 0}));
+    let shown = s.ds().unwrap().doc.clone();
+    let err = s.execute("object.renameFromContent", &json!({"ids": [c.frame], "names": {c.rect.0.to_string(): "Card background"}})).unwrap_err();
+    assert!(matches!(&err, EngineError::Disabled(_, why) if why.contains("earlier version")), "{err}");
+    assert!(std::sync::Arc::ptr_eq(&s.ds().unwrap().doc, &shown), "the version shown is as it was");
+    assert_eq!(history(&s), before, "no undo step, and redo kept");
+
+    ex(&mut s, "version.exitPreview", json!({}));
+    assert_eq!(name(&s, c.rect), "Rectangle 3");
+    assert_eq!(history(&s), before);
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(name(&s, c.rect), "Rectangle 3", "undo takes back the user's own last edit only");
+}
+
+#[test]
+fn a_name_the_layer_already_has_is_skipped_and_keeps_it_renameable() {
+    let mut s = Session::new();
+    let c = card(&mut s);
+    let depth = s.undo_depth().0;
+    let echoed = json!({"ids": [c.frame], "names": {c.rect.0.to_string(): " Rectangle 3 "}});
+    assert!(matches!(s.execute("object.renameFromContent", &echoed), Err(EngineError::Disabled(..))));
+    assert_eq!(s.undo_depth().0, depth, "no undo step");
+    let layers = listed(&ex(&mut s, "object.renameFromContent", json!({"ids": [c.frame], "list": true})));
+    assert!(layers.contains(&(c.rect.0, true)), "still a default name, not one given by hand");
+
+    let names = json!({c.rect.0.to_string(): "Rectangle 3", c.frame.0.to_string(): "Sign-in card"});
+    let v = ex(&mut s, "object.renameFromContent", json!({"ids": [c.frame], "names": names}));
+    assert_eq!(v["renamed"], json!([c.frame.0]));
+    assert_eq!(v["skipped"], json!([c.rect.0]));
 }
 
 #[test]

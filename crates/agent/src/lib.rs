@@ -239,64 +239,35 @@ impl Drop for Worker {
     }
 }
 
-/// Whether a connection of this kind can be sent a request with no tools at all ([`complete`]).
-/// The HTTP endpoints are sent none, Claude Code is started with no built-in tools and no MCP
-/// server, and OpenCode with every tool of its agent off. Codex can't be: it always keeps its
-/// shell (in a sandbox) and the MCP servers of the person's own configuration.
+/// Whether a connection of this kind can be sent a request with no tools at all ([`complete`]):
+/// only the HTTP endpoints, which are sent no tool definitions. A command-line agent can't be
+/// vouched for: each merges the person's own configuration into what FigCraft hands it (OpenCode's
+/// agents and MCP servers, Claude Code's hooks, Codex's shell and MCP servers), so what it may run
+/// is not FigCraft's to decide.
 pub fn answers_without_tools(kind: ApiKind) -> bool {
-    kind != ApiKind::Codex
+    !kind.is_cli()
 }
 
 /// One request on its own, outside any conversation and with no tools: the model's whole answer to
-/// `prompt`. A command-line agent runs once without FigCraft's tools, the request on its standard
-/// input. A connection that can't run without tools ([`answers_without_tools`]) is refused.
-/// Setting `cancel` stops it.
+/// `prompt`. A connection that can't be held to no tools ([`answers_without_tools`]) is refused
+/// before anything is sent. Setting `cancel` stops it.
 pub fn complete(provider: &Provider, system: &str, prompt: &str, cancel: &Arc<AtomicBool>) -> Result<String, String> {
     if !answers_without_tools(provider.kind) {
-        return Err(format!("{} can't be asked without its own tools; connect another model in the Agent tab", provider.kind.label()));
+        return Err(format!(
+            "{} runs with the tools of its own setup, so it isn't sent this request; connect a model with an API key in the Agent tab",
+            provider.kind.label()
+        ));
     }
+    let http = http::Http::new();
+    let messages = [neutral::Message::user_text(prompt)];
     let mut text = String::new();
-    match provider.kind {
-        ApiKind::OpenAiCompletions | ApiKind::AnthropicMessages => {
-            let http = http::Http::new();
-            let messages = [neutral::Message::user_text(prompt)];
-            let mut on_text = |t: &str| text.push_str(t);
-            let step = if provider.kind == ApiKind::OpenAiCompletions {
-                openai::stream(&http, provider, system, &messages, &[], "figcraft-one-request", &mut on_text, cancel)?
-            } else {
-                anthropic::stream(&http, provider, system, &messages, &[], "figcraft-one-request", &mut on_text, cancel)?
-            };
-            if !step.text.is_empty() {
-                return Ok(step.text);
-            }
-        }
-        ApiKind::ClaudeCode | ApiKind::Codex | ApiKind::OpenCode => {
-            let program = cli::locate(provider.kind)
-                .ok_or_else(|| format!("{} is not installed on this computer; install it or pick another connection", provider.kind.label()))?;
-            let workdir = std::env::temp_dir().join("figcraft-agent");
-            let turn = cli::Turn {
-                kind: provider.kind,
-                program: &program,
-                model: &provider.model,
-                session: None,
-                prompt,
-                system,
-                mcp_url: "",
-                mcp_token: "",
-                workdir: &workdir,
-                images: &[],
-            };
-            let mut on_text = |t: &str| text.push_str(t);
-            let outcome = cli::run(&turn, &mut on_text, cancel);
-            if outcome.stopped {
-                return Err("stopped".into());
-            }
-            if let Some(e) = outcome.error {
-                return Err(e);
-            }
-        }
-    }
-    Ok(text)
+    let mut on_text = |t: &str| text.push_str(t);
+    let step = if provider.kind == ApiKind::OpenAiCompletions {
+        openai::stream(&http, provider, system, &messages, &[], "figcraft-one-request", &mut on_text, cancel)?
+    } else {
+        anthropic::stream(&http, provider, system, &messages, &[], "figcraft-one-request", &mut on_text, cancel)?
+    };
+    Ok(if step.text.is_empty() { text } else { step.text })
 }
 
 /// The model ids an endpoint lists (`GET {base}/models`).
@@ -387,12 +358,14 @@ mod complete_tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
-    fn a_connection_that_keeps_its_own_tools_is_never_started() {
-        // Codex keeps a shell and the person's own MCP servers whatever it is told: refused before
-        // the program is looked for, so it can't run even where it is installed.
-        let provider = Provider::new("Codex", ApiKind::Codex, "");
-        let err = complete(&provider, "rules", "name these", &Arc::new(AtomicBool::new(false))).unwrap_err();
-        assert!(err.contains("without its own tools"), "{err}");
+    fn a_command_line_agent_is_never_started_for_a_request_without_tools() {
+        // Each merges the person's own setup (MCP servers, agents, hooks, a shell) into its run:
+        // refused before the program is looked for, so it can't run even where it is installed.
+        for kind in [ApiKind::ClaudeCode, ApiKind::Codex, ApiKind::OpenCode] {
+            let provider = Provider::new("Agent", kind, "");
+            let err = complete(&provider, "rules", "name these", &Arc::new(AtomicBool::new(false))).unwrap_err();
+            assert!(err.contains("tools of its own setup"), "{kind:?}: {err}");
+        }
     }
 }
 

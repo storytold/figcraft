@@ -5,10 +5,12 @@
 //! draft, attachments, mentions and versions setting are left alone), keeps only names for those
 //! layers, and applies them all with one `object.renameFromContent {names}`: one undo step.
 //!
-//! An answer that isn't the JSON asked for, or leaves out a layer of its request, is asked for once
-//! more; when that one falls short too, nothing is renamed. Names that arrive while a gesture on
-//! the canvas (a drag, a resize) is under way wait for it to end, so they make an undo step of
-//! their own.
+//! Only an API-key connection is asked: a command-line agent runs with its own setup's tools
+//! (`figcraft_agent::answers_without_tools`). An answer that isn't the JSON asked for, leaves out a
+//! layer of its request or gives one back its default name is asked for once more; when that one
+//! falls short too, nothing is renamed. Names that arrive while a gesture on the canvas (a drag, a
+//! resize) is under way wait for it to end, so they make an undo step of their own; names that
+//! arrive in Inspect are dropped.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -63,7 +65,8 @@ pub(crate) fn prompt(layers: &[Value]) -> String {
     let listed = Value::Array(layers.to_vec());
     format!(
         "Give each layer below with \"rename\": true a short descriptive name for what it is or does, read from its kind, its \
-text, its children (the layers whose \"parent\" is its id), its parent and the component an instance comes from: for \
+text, its children (the layers whose \"parent\" is its id), what it \"contains\" (text and components inside it, \
+nearest first), its parent and the component an instance comes from: for \
 example \"Sign-in card\", \"Price\", \"Primary button\", \"Avatar\". Write the names in the language of the layers' text. \
 Layers with \"rename\": false keep their names and are here only as context. Answer with one JSON object and nothing \
 else: each key the id of a layer with \"rename\": true, as a string, each value its new name.\nLayers: {listed}"
@@ -71,16 +74,88 @@ else: each key the id of a layer with \"rename\": true, as a string, each value 
 }
 
 /// The requests the layers take ([`chunks`]): for each, what the model is asked and the layers it
-/// must name.
+/// must name. Each layer to rename carries a summary of what is inside it ([`contents`]), so a
+/// container is named from its contents even where they fall in another request.
 pub(crate) fn requests(layers: &[Value]) -> Vec<(String, BTreeSet<u64>)> {
-    chunks(layers).into_iter().map(|c| (prompt(c), eligible(c))).collect()
+    let mut children: BTreeMap<u64, Vec<&Value>> = BTreeMap::new();
+    for l in layers {
+        if let Some(parent) = l["parent"].as_u64() {
+            children.entry(parent).or_default().push(l);
+        }
+    }
+    chunks(layers)
+        .into_iter()
+        .map(|c| {
+            let listed: Vec<Value> = c
+                .iter()
+                .map(|l| {
+                    let inside =
+                        if l["rename"] == json!(true) { l["id"].as_u64().map(|id| contents(&children, id)).unwrap_or_default() } else { Vec::new() };
+                    let mut l = l.clone();
+                    if !inside.is_empty()
+                        && let Some(o) = l.as_object_mut()
+                    {
+                        o.insert("contains".into(), json!(inside));
+                    }
+                    l
+                })
+                .collect();
+            (prompt(&listed), eligible(c))
+        })
+        .collect()
 }
 
-/// The names in an answer to a request for `wanted`, when it names every one of them; `None` for
-/// an answer that isn't the JSON asked for or leaves a layer out.
-pub(crate) fn complete_names(answer: &str, wanted: &BTreeSet<u64>) -> Option<BTreeMap<u64, String>> {
+/// Most entries in a layer's summary of its contents.
+const CONTENTS: usize = 12;
+/// Each entry of the summary is cut to this many characters.
+const CONTENT_CHARS: usize = 60;
+
+/// What the layer `id` holds, nearest first: the text of its text layers, the components its
+/// instances come from and the names given by hand, at most [`CONTENTS`] entries.
+fn contents(children: &BTreeMap<u64, Vec<&Value>>, id: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut queue: std::collections::VecDeque<u64> = [id].into();
+    let mut seen = BTreeSet::from([id]);
+    while let Some(at) = queue.pop_front() {
+        for l in children.get(&at).into_iter().flatten() {
+            if out.len() >= CONTENTS {
+                return out;
+            }
+            let entry = match (l["text"].as_str(), l["component"].as_str()) {
+                (Some(t), _) if !t.trim().is_empty() => Some(t.trim().to_string()),
+                (_, Some(c)) => Some(format!("instance of {c}")),
+                _ if l["rename"] == json!(false) => l["name"].as_str().map(str::to_string),
+                _ => None,
+            };
+            if let Some(e) = entry {
+                out.push(e.chars().take(CONTENT_CHARS).collect());
+            }
+            if let Some(child) = l["id"].as_u64()
+                && seen.insert(child)
+            {
+                queue.push_back(child);
+            }
+        }
+    }
+    out
+}
+
+/// The names the layers to rename have now.
+pub(crate) fn current_names(layers: &[Value]) -> BTreeMap<u64, String> {
+    layers
+        .iter()
+        .filter(|l| l["rename"] == json!(true))
+        .filter_map(|l| Some((l["id"].as_u64()?, l["name"].as_str().unwrap_or_default().trim().to_string())))
+        .collect()
+}
+
+/// The names in an answer to a request for `wanted`, when it gives every one of them a new name;
+/// `None` for an answer that isn't the JSON asked for, leaves a layer out or gives one back the
+/// default name it has (`current`).
+pub(crate) fn complete_names(answer: &str, wanted: &BTreeSet<u64>, current: &BTreeMap<u64, String>) -> Option<BTreeMap<u64, String>> {
     let names = parse_names(answer, wanted);
-    (names.len() == wanted.len()).then_some(names)
+    let renamed = names.iter().filter(|(id, name)| current.get(id) != Some(*name)).count();
+    (renamed == wanted.len()).then_some(names)
 }
 
 /// Every request's names, asked with `ask`. A request whose answer falls short ([`complete_names`])
@@ -88,13 +163,14 @@ pub(crate) fn complete_names(answer: &str, wanted: &BTreeSet<u64>) -> Option<BTr
 /// fails and nothing of it is kept.
 pub(crate) fn ask_all(
     requests: &[(String, BTreeSet<u64>)],
+    current: &BTreeMap<u64, String>,
     mut ask: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<BTreeMap<u64, String>, String> {
     let mut names = BTreeMap::new();
     for (request, wanted) in requests {
         let mut answered = None;
         for _ in 0..2 {
-            answered = complete_names(&ask(request)?, wanted);
+            answered = complete_names(&ask(request)?, wanted, current);
             if answered.is_some() {
                 break;
             }
@@ -137,12 +213,12 @@ pub(crate) fn start(app: &mut FigApp, data: &Value) {
     let eligible = eligible(&layers);
     let (Some(doc), false) = (data["doc"].as_u64(), eligible.is_empty()) else { return };
     let roots: Vec<u64> = data["ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
-    let requests = requests(&layers);
+    let (requests, current) = (requests(&layers), current_names(&layers));
     let (tx, result) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let (thread_cancel, wake) = (cancel.clone(), app.ui_context.clone());
     let spawned = std::thread::Builder::new().name("rename-layers".into()).spawn(move || {
-        let outcome = ask_all(&requests, |request| figcraft_agent::complete(&provider, SYSTEM, request, &thread_cancel));
+        let outcome = ask_all(&requests, &current, |request| figcraft_agent::complete(&provider, SYSTEM, request, &thread_cancel));
         let _ = tx.send(outcome);
         if let Some(ctx) = wake {
             ctx.request_repaint();
@@ -182,6 +258,11 @@ pub(crate) fn poll(app: &mut FigApp) {
 fn apply(app: &mut FigApp, job: &Job, names: BTreeMap<u64, String>) {
     if app.session.ds().map(|d| d.uid).ok() != Some(job.doc) {
         app.toast(tr("Another file is in front now: the layers were not renamed."));
+        return;
+    }
+    // Switched to Inspect while the model was answering: Developer Mode doesn't edit.
+    if app.ui.right_tab == crate::RightTab::Inspect && !figcraft_engine::devinspect::dev_mode_allows("object.renameFromContent") {
+        app.toast(tr("Developer Mode only inspects: the layers were not renamed."));
         return;
     }
     let names: Map<String, Value> =

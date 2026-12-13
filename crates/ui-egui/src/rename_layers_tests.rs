@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::rename_layers::{CHUNK, ask_all, chunks, eligible, parse_names, requests};
+use crate::rename_layers::{CHUNK, ask_all, chunks, current_names, eligible, parse_names, requests};
 
 #[test]
 fn only_names_for_the_requested_layers_are_read_from_an_answer() {
@@ -29,14 +29,14 @@ fn every_layer_to_rename_goes_in_some_request_however_many_there_are() {
 #[test]
 fn an_answer_that_leaves_layers_out_is_asked_again_and_then_fails_the_whole_rename() {
     let layers: Vec<Value> = (0..CHUNK as u64 + 10).map(|i| json!({"id": i, "rename": true})).collect();
-    let parts = requests(&layers);
+    let (parts, current) = (requests(&layers), current_names(&layers));
     assert_eq!(parts.len(), 2);
     let all = |wanted: &BTreeSet<u64>| json!(wanted.iter().map(|id| (id.to_string(), json!("Card"))).collect::<serde_json::Map<_, _>>()).to_string();
     let partial = |wanted: &BTreeSet<u64>| json!({wanted.first().copied().unwrap_or(0).to_string(): "Card"}).to_string();
 
     // The second request's first answer leaves layers out; asked again, it names them all.
     let mut asked = Vec::new();
-    let names = ask_all(&parts, |request| {
+    let names = ask_all(&parts, &current, |request| {
         asked.push(request.to_string());
         let wanted = &parts.iter().find(|(r, _)| r == request).expect("a request made").1;
         Ok(if asked.len() == 2 { partial(wanted) } else { all(wanted) })
@@ -47,15 +47,60 @@ fn an_answer_that_leaves_layers_out_is_asked_again_and_then_fails_the_whole_rena
 
     // Short twice, or not JSON: nothing of the rename is kept.
     let mut asked = 0;
-    let failed = ask_all(&parts, |request| {
+    let failed = ask_all(&parts, &current, |request| {
         asked += 1;
         let wanted = &parts.iter().find(|(r, _)| r == request).expect("a request made").1;
         Ok(if asked == 1 { all(wanted) } else { partial(wanted) })
     });
     assert!(failed.is_err(), "{failed:?}");
     assert_eq!(asked, 3, "asked once more, then given up");
-    assert!(ask_all(&parts, |_| Ok("Sure! Here are some names.".into())).is_err());
-    assert_eq!(ask_all(&parts, |_| Err("offline".into())), Err("offline".into()));
+    assert!(ask_all(&parts, &current, |_| Ok("Sure! Here are some names.".into())).is_err());
+    assert_eq!(ask_all(&parts, &current, |_| Err("offline".into())), Err("offline".into()));
+}
+
+#[test]
+fn an_answer_that_gives_a_layer_back_its_default_name_is_asked_again() {
+    let layers = vec![json!({"id": 1, "name": "Rectangle 3", "rename": true}), json!({"id": 2, "name": "Frame 4", "rename": true})];
+    let (parts, current) = (requests(&layers), current_names(&layers));
+    let mut asked = 0;
+    let names = ask_all(&parts, &current, |_| {
+        asked += 1;
+        Ok(if asked == 1 { json!({"1": "Rectangle 3", "2": "Card"}) } else { json!({"1": "Background", "2": "Card"}) }.to_string())
+    })
+    .expect("named on the second try");
+    assert_eq!(asked, 2);
+    assert_eq!(names.get(&1).map(String::as_str), Some("Background"));
+    assert!(ask_all(&parts, &current, |_| Ok(json!({"1": "Rectangle 3", "2": "Card"}).to_string())).is_err(), "echoed twice: nothing kept");
+}
+
+#[test]
+fn a_container_is_asked_about_with_what_it_holds_even_beyond_its_request() {
+    // A default-named frame whose default-named rectangles fill the first request; its heading
+    // and its button come after them, in the next one.
+    let mut layers = vec![json!({"id": 1, "kind": "frame", "name": "Frame 1", "rename": true})];
+    layers.extend(
+        (0..CHUNK as u64 + 5).map(|i| json!({"id": 100 + i, "kind": "rectangle", "name": format!("Rectangle {i}"), "parent": 1, "rename": true})),
+    );
+    layers.push(json!({"id": 900, "kind": "text", "name": "Checkout", "text": "Checkout", "parent": 1, "rename": false}));
+    layers.push(json!({"id": 901, "kind": "instance", "name": "Button", "component": "Primary button", "parent": 1, "rename": false}));
+    let parts = requests(&layers);
+    assert!(parts.len() > 1);
+    let (first, wanted) = &parts[0];
+    assert!(wanted.contains(&1));
+    assert!(!first.contains("\"id\":900"), "the heading itself is in another request");
+    assert!(first.contains("Checkout") && first.contains("Primary button"), "the frame's request says what it holds");
+
+    // However much it holds, the summary stays short.
+    let mut big = vec![json!({"id": 1, "kind": "frame", "name": "Frame 1", "rename": true})];
+    big.extend(
+        (0..500u64).map(|i| json!({"id": 10 + i, "kind": "text", "text": format!("Line {i} {}", "x".repeat(200)), "parent": 1, "rename": false})),
+    );
+    let (asked, _) = &requests(&big)[0];
+    let listed: Value = asked.split_once("Layers: ").and_then(|(_, l)| serde_json::from_str(l).ok()).unwrap_or_default();
+    let frame = listed.as_array().and_then(|l| l.iter().find(|l| l["id"] == json!(1))).cloned().unwrap_or_default();
+    let contains = frame["contains"].as_array().cloned().unwrap_or_default();
+    assert!(!contains.is_empty() && contains.len() < 500, "a bounded summary: {}", contains.len());
+    assert!(contains.iter().all(|e| e.as_str().is_some_and(|e| e.len() < 200)), "each entry cut short");
 }
 
 /// A stand-in OpenAI-compatible endpoint that answers every request with `answer` and hands the
@@ -238,4 +283,19 @@ fn names_that_arrive_during_a_drag_wait_for_it_and_make_their_own_undo_step() {
     assert_eq!(name(&app, rect).as_deref(), Some("Rectangle 3"), "undo takes back the names");
     let x = app.session.doc().ok().and_then(|d| d.node(moved).map(|n| n.transform.translation().x));
     assert!(x.is_some_and(|x| x > 30.0), "and leaves the drag: {x:?}");
+}
+
+#[test]
+fn names_that_arrive_after_switching_to_inspect_are_not_applied() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let frame = created(&mut app, json!({"type": "frame", "name": "Frame 12", "x": 0, "y": 0, "width": 300, "height": 200})).expect("a frame");
+    connect(&mut app, json!({frame.to_string(): "Sign-in card"}).to_string()).expect("stand-in");
+    let depth = app.session.undo_depth().0;
+    app.run("object.renameFromContent", json!({"ids": [frame]})).expect("sent");
+    app.ui.right_tab = crate::RightTab::Inspect;
+    until_answered(&mut app);
+    crate::chat::publish_model(&mut app);
+    assert!(app.chat.rename_job.is_none(), "the model answered");
+    assert_eq!(name(&app, frame).as_deref(), Some("Frame 12"), "Inspect doesn't edit");
+    assert_eq!(app.session.undo_depth().0, depth);
 }
