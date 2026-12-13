@@ -957,9 +957,14 @@ fn remove_anchored(parent: &cap_std::fs::Dir, name: &Path) -> std::io::Result<()
     {
         use cap_std::fs::OpenOptionsExt as _;
         // FILE_FLAG_DELETE_ON_CLOSE: delete the file when the last handle closes.
+        // FILE_OPEN_REPARSE_POINT is essential beside it: without it the open
+        // follows a swapped-in link and delete-on-close would delete the link's
+        // target outside the root; with it the handle names the link itself, so
+        // closing deletes the link, never what it points at.
         const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         let mut options = cap_std::fs::OpenOptions::new();
-        options.read(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        options.read(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_OPEN_REPARSE_POINT);
         let file = parent.open_with(name, &options)?;
         drop(file);
         Ok(())
