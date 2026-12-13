@@ -493,26 +493,67 @@ fn bars(output: &egui::FullOutput) -> Vec<Pos2> {
         .collect()
 }
 
-/// A wide layer under a row, lined up with the row's first or last layer, leaves no handle on a
-/// layer: the columns reach over each other and get none, the gap between the rows keeps its own.
+/// The row's layers 100..150, 180..230 and 260..310 (from [`scene`]) and a wide layer under them
+/// from `x`, `w` wide, all selected.
+fn wide_scene(x: i32, w: i32) -> (Ui, Vec<NodeId>) {
+    let (mut u, mut ids) = scene(false);
+    let wide = u.app.session.execute("shape.rectangle", &json!({"x":x,"y":200,"width":w,"height":60})).unwrap()["id"].as_u64().unwrap();
+    ids.push(NodeId(wide));
+    u.app.session.execute("select.set", &json!({"ids":ids})).unwrap();
+    u.frame(vec![]);
+    (u, ids)
+}
+
+/// A wide layer under a row, lined up with the row's first or last layer, leaves the row's
+/// handles in its own gaps, one in each, and puts none on a layer.
 #[test]
-fn a_wide_layer_under_a_row_puts_no_spacing_handle_on_a_layer() {
+fn a_wide_layer_under_a_row_leaves_the_rows_handles_in_its_gaps() {
     for (x, w) in [(100, 210), (40, 270)] {
-        let (mut u, mut ids) = scene(false);
-        let wide = u.app.session.execute("shape.rectangle", &json!({"x":x,"y":200,"width":w,"height":60})).unwrap()["id"].as_u64().unwrap();
-        ids.push(NodeId(wide));
-        u.app.session.execute("select.set", &json!({"ids":ids})).unwrap();
+        let (mut u, ids) = wide_scene(x, w);
         // Hover a layer, not a gap, so the handles show without being hot.
         let output = u.frame_output(vec![Event::PointerMoved(u.app.to_screen(101., 101.))]);
         let bars = bars(&output);
-        assert!(!bars.is_empty(), "the gap between the rows keeps its handles");
         let doc = u.app.session.doc().unwrap();
         for id in &ids {
             let b = doc.world_bounds(*id).unwrap();
             let r = egui::Rect::from_two_pos(u.app.to_screen(b.x0, b.y0), u.app.to_screen(b.x1, b.y1));
             assert!(bars.iter().all(|p| !r.contains(*p)), "wide layer at {x}: a handle on a layer: {bars:?}");
         }
+        let (top, bottom) = (u.app.to_screen(0., 100.).y, u.app.to_screen(0., 160.).y);
+        let in_row: Vec<f32> = bars.iter().filter(|p| p.y > top && p.y < bottom).map(|p| p.x).collect();
+        for (x0, x1) in [(150., 180.), (230., 260.)] {
+            let (lo, hi) = (u.app.to_screen(x0, 0.).x, u.app.to_screen(x1, 0.).x);
+            assert_eq!(in_row.iter().filter(|x| **x > lo && **x < hi).count(), 1, "wide layer at {x}: one handle in {x0}..{x1}: {in_row:?}");
+        }
+        assert_eq!(in_row.len(), 2, "wide layer at {x}: {in_row:?}");
     }
+}
+
+/// With mixed gaps, a handle is labelled with its own gap and a drag on it widens that gap alone:
+/// the next gap in the row keeps its size and nothing overlaps.
+#[test]
+fn a_drag_on_a_mixed_gap_changes_only_that_gap() {
+    // The wide layer (100..210) shares the first column: the columns are -30 and 30 apart.
+    let (mut u, ids) = wide_scene(100, 110);
+    let p = u.app.to_screen(165., 130.);
+    let output = u.frame_output(vec![Event::PointerMoved(p)]);
+    assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal);
+    let labels: Vec<String> = crate::live_tests::flat(&output.shapes)
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) => Some(t.galley.text().trim().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert!(labels.iter().any(|l| l == "30"), "labelled with the gap it sits in: {labels:?}");
+    let before = u.app.session.undo_depth().0;
+    let z = u.app.session.ds().unwrap().view.zoom as f32;
+    drag(&mut u, p, vec2(10. * z, 0.), true);
+    let x = |i: usize| u.app.session.doc().unwrap().world_bounds(ids[i]).unwrap();
+    assert!((x(1).x0 - x(0).x1 - 40.).abs() < 1e-6, "the dragged gap grew: {:?}", x(1));
+    assert!((x(2).x0 - x(1).x1 - 30.).abs() < 1e-6, "the next gap kept its size: {:?}", x(2));
+    assert_eq!(xy(&u, ids[3]), (100., 200.), "the wide layer stays");
+    assert_eq!(u.app.session.undo_depth().0, before + 1);
 }
 
 /// In a grid whose column is wider than one of its cells, the handle beside that cell sits in

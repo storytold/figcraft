@@ -92,6 +92,20 @@ pub(crate) fn spacing_items(doc: &Document, ids: &[NodeId]) -> Option<Vec<(NodeI
 }
 
 fn axis(items: &[(NodeId, Rect)], vertical: bool) -> Option<Axis> {
+    let result = banded(items, vertical)?;
+    // Tracks must follow one another for one uniform gap: one that ends at or past where the next
+    // ends (a wide layer lined up with one column of a row, reaching over the others) has no
+    // single gap after it, and a uniform gap would move the row's layers over each other.
+    let end = |b: Rect| if vertical { b.y1 } else { b.x1 };
+    if result.tracks.windows(2).any(|p| p.first().zip(p.get(1)).is_some_and(|(a, b)| end(b.bounds) <= end(a.bounds) + EPS)) {
+        return None;
+    }
+    Some(result)
+}
+
+/// The tracks along one axis when the layers form rows, columns or a grid along it: at least two
+/// tracks that share a stretch across it.
+fn banded(items: &[(NodeId, Rect)], vertical: bool) -> Option<Axis> {
     let result = tracks(items, vertical);
     if result.tracks.len() < 2 {
         return None;
@@ -103,14 +117,75 @@ fn axis(items: &[(NodeId, Rect)], vertical: bool) -> Option<Axis> {
     if high - low <= EPS {
         return None;
     }
-    // Tracks must follow one another: one that ends at or past where the next ends (a wide layer
-    // lined up with one column of a row, reaching over the others) has no single gap after it,
-    // and a uniform gap would move the row's layers over each other.
-    let end = |b: Rect| if vertical { b.y1 } else { b.x1 };
-    if result.tracks.windows(2).any(|p| p.first().zip(p.get(1)).is_some_and(|(a, b)| end(b.bounds) <= end(a.bounds) + EPS)) {
-        return None;
-    }
     Some(result)
+}
+
+/// The gap between two neighbouring layers of a smart selection: `after` is the nearest layer
+/// past `before` along the axis among those sharing a stretch across it with `before` (the next
+/// layer in its row for horizontal gaps, in its column for vertical ones).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gap {
+    pub before: NodeId,
+    pub after: NodeId,
+    /// Where `before` ends and `after` starts along the axis; `start - end` is the gap.
+    pub end: f64,
+    pub start: f64,
+    /// The stretch across the axis the two layers share.
+    pub cross: (f64, f64),
+}
+
+impl Gap {
+    pub fn value(&self) -> f64 {
+        self.start - self.end
+    }
+}
+
+/// The gaps between neighbouring layers along one axis, each layer to the next in its own row
+/// (or column), whatever the other rows hold: a wide layer elsewhere doesn't pair layers across
+/// it. Empty when the selection has no spacing along the axis (see [`selection_spacing`]).
+pub fn gaps(doc: &Document, ids: &[NodeId], vertical: bool) -> Vec<Gap> {
+    let Some(items) = spacing_items(doc, ids) else { return vec![] };
+    if banded(&items, vertical).is_none() {
+        return vec![];
+    }
+    item_gaps(&items, vertical)
+}
+
+fn item_gaps(items: &[(NodeId, Rect)], vertical: bool) -> Vec<Gap> {
+    let along = |b: Rect| if vertical { (b.y0, b.y1) } else { (b.x0, b.x1) };
+    let cross = |b: Rect| if vertical { (b.x0, b.x1) } else { (b.y0, b.y1) };
+    let mut items = items.to_vec();
+    items.sort_by(|a, b| along(a.1).0.total_cmp(&along(b.1).0).then(a.0.cmp(&b.0)));
+    let mut out = Vec::new();
+    for (i, (id, a)) in items.iter().enumerate() {
+        let (a0, a1) = along(*a);
+        let (c0, c1) = cross(*a);
+        // The first later layer that shares a stretch across the axis and reaches further along
+        // it; one that starts with this one or lies within it is beside it, not after it.
+        let next = items.iter().skip(i + 1).find(|(_, b)| {
+            let (b0, b1) = along(*b);
+            let (d0, d1) = cross(*b);
+            b0 > a0 + EPS && b1 > a1 + EPS && c1.min(d1) - c0.max(d0) > EPS
+        });
+        if let Some((after, b)) = next {
+            let (d0, d1) = cross(*b);
+            out.push(Gap { before: *id, after: *after, end: a1, start: along(*b).0, cross: (c0.max(d0), c1.min(d1)) });
+        }
+    }
+    out
+}
+
+/// Page-space moves that set the gap between `before` and `after` along one axis to `value`:
+/// every layer that starts at or past the opening of that gap moves by the change, so the other
+/// gaps keep their size. `None` when the two aren't neighbours along the axis.
+pub fn gap_offsets(doc: &Document, ids: &[NodeId], vertical: bool, before: NodeId, after: NodeId, value: f64) -> Option<Vec<(NodeId, f64)>> {
+    let items = spacing_items(doc, ids)?;
+    banded(&items, vertical)?;
+    let gap = item_gaps(&items, vertical).into_iter().find(|g| g.before == before && g.after == after)?;
+    let shift = value - gap.value();
+    let from = gap.end.min(gap.start) - EPS;
+    let start = |b: Rect| if vertical { b.y0 } else { b.x0 };
+    Some(items.iter().filter(|(_, b)| start(*b) >= from).map(|(id, _)| (*id, shift)).collect())
 }
 
 /// Group layers into tracks along one axis (columns for horizontal, rows for vertical) by a

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use egui::{CursorIcon, Id, Pos2, Rect, Stroke, Ui, vec2};
 use figcraft_doc::{Document, NodeId};
 use figcraft_engine::selection_reorder::ReorderLayout;
-use figcraft_engine::selection_spacing::{Axis, SelectionSpacing, selection_spacing};
+use figcraft_engine::selection_spacing::{Gap, SelectionSpacing, gaps, selection_spacing};
 use serde_json::json;
 
 use crate::FigApp;
@@ -117,19 +117,11 @@ fn toggle_mark(app: &FigApp, ctx: &egui::Context, id: NodeId) {
 
 #[derive(Clone)]
 enum Action {
-    Spacing {
-        axis: Axis,
-        value: f64,
-        last_value: Option<f64>,
-    },
+    /// `value` is the spacing at the press. Evenly spaced layers keep one gap, so a drag sets every
+    /// gap along the axis; otherwise it sets only the gap `between` the two layers beside the handle.
+    Spacing { vertical: bool, value: f64, last_value: Option<f64>, between: Option<(NodeId, NodeId)> },
     /// `marked` are the layers that move with `source` as one block (empty for one layer).
-    Reorder {
-        layout: Arc<ReorderLayout>,
-        source: NodeId,
-        marked: Vec<NodeId>,
-        target: NodeId,
-        swap: bool,
-    },
+    Reorder { layout: Arc<ReorderLayout>, source: NodeId, marked: Vec<NodeId>, target: NodeId, swap: bool },
 }
 
 #[derive(Clone)]
@@ -191,11 +183,8 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId]) {
 
 #[derive(Clone)]
 struct Handle {
-    /// The gap between the two tracks, which a drag on the handle edits.
-    value: f64,
-    /// The gap between the two layers the handle sits between, which its label shows: the same as
-    /// `value` unless a cell is narrower than its column, and changed by a drag as much as `value`.
-    shown: f64,
+    /// The two layers the handle sits between, and the gap between them its label shows.
+    gap: Gap,
     center: Pos2,
     hit: Rect,
     /// The handle's size (1 = full), from how far the layers beside it reach along it on screen.
@@ -206,47 +195,23 @@ fn bounds(doc: &Document, ids: &[NodeId]) -> Option<figcraft_geom::Rect> {
     ids.iter().filter_map(|id| doc.world_bounds(*id)).reduce(|a, b| a.union(b))
 }
 
-/// The spacing handles of one axis, in screen space. A handle shrinks with the stretch the layers
-/// on both sides of its gap share across it on screen, and is left out where that stretch is too
-/// short (zoomed out, or small layers): it would cover them and take presses meant for them.
-/// A handle sits in the gap between the two layers it joins, not between the tracks' outer
-/// edges: a wide layer that stretches its track past a neighbour would otherwise put the handle
-/// over other layers; its label shows that gap.
-fn handles(app: &FigApp, axis: &Axis) -> Vec<Handle> {
-    let Ok(doc) = app.session.doc() else { return vec![] };
-    let zoom = app.session.ds().map_or(1.0, |d| d.view.zoom);
-    let cross = |b: figcraft_geom::Rect| if axis.vertical { (b.x0, b.x1) } else { (b.y0, b.y1) };
+/// The spacing handles along one axis, in screen space: one in each gap between a layer and the
+/// next in its row (or column), so a wide layer in another row never puts one over a layer. A
+/// handle shrinks with the stretch the two layers share across it on screen, and is left out
+/// where that stretch is too short (zoomed out, or small layers): it would cover them and take
+/// presses meant for them.
+fn handles(app: &FigApp, vertical: bool) -> Vec<Handle> {
+    let Ok(ds) = app.session.ds() else { return vec![] };
+    let zoom = ds.view.zoom;
     let mut out = Vec::new();
-    for pair in axis.tracks.windows(2) {
-        let Some((a, b)) = pair.first().zip(pair.get(1)) else { continue };
-        let (Some(ab), Some(bb)) = (bounds(doc, &a.ids), bounds(doc, &b.ids)) else { continue };
-        let gap = axis.start(bb) - axis.end(ab);
-        // Intersect neighbouring tracks' cross-axis spans in a sweep: one handle per row/cell,
-        // without comparing every object in a large column to every object in the next one.
-        let mut aa: Vec<_> = a.ids.iter().filter_map(|id| doc.world_bounds(*id)).collect();
-        let mut bs: Vec<_> = b.ids.iter().filter_map(|id| doc.world_bounds(*id)).collect();
-        aa.sort_by(|a, b| cross(*a).0.total_cmp(&cross(*b).0));
-        bs.sort_by(|a, b| cross(*a).0.total_cmp(&cross(*b).0));
-        let (mut i, mut j) = (0, 0);
-        while let (Some(ra), Some(rb)) = (aa.get(i), bs.get(j)) {
-            let (a, b) = (cross(*ra), cross(*rb));
-            let (lo, hi) = (a.0.max(b.0), a.1.min(b.1));
-            if hi > lo
-                && let Some(scale) = crate::handles::grip_scale(((hi - lo) * zoom) as f32)
-            {
-                let (end, start) = (axis.end(*ra), axis.start(*rb));
-                let middle = (end + start) * 0.5;
-                let c = (lo + hi) * 0.5;
-                let center = if axis.vertical { app.to_screen(c, middle) } else { app.to_screen(middle, c) };
-                let size = if axis.vertical { vec2(24.0, 10.0) } else { vec2(10.0, 24.0) };
-                out.push(Handle { value: gap, shown: start - end, center, hit: Rect::from_center_size(center, size * scale), scale });
-            }
-            if a.1 <= b.1 {
-                i += 1;
-            } else {
-                j += 1;
-            }
-        }
+    for gap in gaps(&ds.doc, &ds.selection, vertical) {
+        let (lo, hi) = gap.cross;
+        let Some(scale) = crate::handles::grip_scale(((hi - lo) * zoom) as f32) else { continue };
+        let middle = (gap.end + gap.start) * 0.5;
+        let c = (lo + hi) * 0.5;
+        let center = if vertical { app.to_screen(c, middle) } else { app.to_screen(middle, c) };
+        let size = if vertical { vec2(24.0, 10.0) } else { vec2(10.0, 24.0) };
+        out.push(Handle { gap, center, hit: Rect::from_center_size(center, size * scale), scale });
     }
     out
 }
@@ -292,9 +257,9 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
         let down = ctx.input(|i| i.pointer.primary_down());
         if let Some(p) = pos {
             match &mut drag.action {
-                Action::Spacing { axis, value: original, last_value } => {
+                Action::Spacing { vertical, value: original, last_value, between } => {
                     let zoom = app.session.ds().map_or(1.0, |d| d.view.zoom).max(1e-6);
-                    let distance = if axis.vertical { p.y - drag.start.y } else { p.x - drag.start.x };
+                    let distance = if *vertical { p.y - drag.start.y } else { p.x - drag.start.x };
                     drag.moved |= distance.abs() >= 3.0;
                     if drag.moved {
                         let value = ctx
@@ -309,9 +274,13 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                                 ((*original + f64::from(distance) / zoom) / quantum).round() * quantum
                             })
                             .clamp(-1e6, 1e6);
-                        let key = if axis.vertical { "vertical" } else { "horizontal" };
+                        let key = if *vertical { "vertical" } else { "horizontal" };
                         if *last_value != Some(value) {
-                            match app.session.execute("arrange.spacing", &json!({"ids":drag.ids,key:value,"fromGesture":true})) {
+                            let mut args = json!({"ids":drag.ids,key:value,"fromGesture":true});
+                            if let Some((before, after)) = between {
+                                args["between"] = json!([before, after]);
+                            }
+                            match app.session.execute("arrange.spacing", &args) {
                                 Ok(_) => *last_value = Some(value),
                                 Err(e) => app.toast(e.to_string()),
                             }
@@ -357,7 +326,7 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
             }
         }
         ctx.set_cursor_icon(match &drag.action {
-            Action::Spacing { axis, .. } if axis.vertical => CursorIcon::ResizeVertical,
+            Action::Spacing { vertical: true, .. } => CursorIcon::ResizeVertical,
             Action::Spacing { .. } => CursorIcon::ResizeHorizontal,
             Action::Reorder { .. } => CursorIcon::Grabbing,
         });
@@ -408,18 +377,27 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
     if ctx.input(|i| i.modifiers.command) {
         return false;
     }
+    spacing_hover(app, ctx, ids, p)
+}
+
+/// A spacing handle under the pointer at `p` sets the cursor, and a press on it starts a drag.
+fn spacing_hover(app: &mut FigApp, ctx: &egui::Context, ids: Vec<NodeId>, p: Pos2) -> bool {
     let layout = layout(app, ctx, &ids);
-    for axis in [layout.horizontal.as_ref(), layout.vertical.as_ref()].into_iter().flatten() {
-        for h in handles(app, axis) {
-            if !h.hit.contains(p) {
-                continue;
-            }
-            ctx.set_cursor_icon(if axis.vertical { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
-            if ctx.input(|i| i.pointer.primary_pressed()) {
-                start_drag(app, ctx, ids, p, Action::Spacing { axis: axis.clone(), value: h.value, last_value: axis.value });
-            }
-            return true;
+    for (vertical, axis) in [(false, layout.horizontal.as_ref()), (true, layout.vertical.as_ref())] {
+        let Some(h) = handles(app, vertical).into_iter().find(|h| h.hit.contains(p)) else { continue };
+        ctx.set_cursor_icon(if vertical { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            // Evenly spaced layers stay evenly spaced; otherwise only this gap changes.
+            let action = match axis.and_then(|a| a.value) {
+                Some(even) => Action::Spacing { vertical, value: even, last_value: Some(even), between: None },
+                None => {
+                    let value = h.gap.value();
+                    Action::Spacing { vertical, value, last_value: Some(value), between: Some((h.gap.before, h.gap.after)) }
+                }
+            };
+            start_drag(app, ctx, ids, p, action);
         }
+        return true;
     }
     false
 }
@@ -463,20 +441,15 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
         }
         return;
     }
-    let axes = if let Some(Drag { action: Action::Spacing { axis, .. }, .. }) = &drag {
-        vec![axis.clone()]
-    } else {
-        let layout = layout(app, ctx, &ds.selection);
-        [layout.horizontal.clone(), layout.vertical.clone()].into_iter().flatten().collect()
-    };
-    for axis in axes {
-        for h in handles(app, &axis) {
+    let axes = if let Some(Drag { action: Action::Spacing { vertical, .. }, .. }) = &drag { vec![*vertical] } else { vec![false, true] };
+    for vertical in axes {
+        for h in handles(app, vertical) {
             let hot = hover.is_some_and(|p| h.hit.contains(p)) || drag.is_some();
-            let by = (if axis.vertical { vec2(10.0, 0.0) } else { vec2(0.0, 10.0) }) * h.scale;
+            let by = (if vertical { vec2(10.0, 0.0) } else { vec2(0.0, 10.0) }) * h.scale;
             painter.line_segment([h.center - by, h.center + by], Stroke::new(if hot { 3.0 } else { 2.0 }, PINK));
             if hot {
-                let at = h.center + if axis.vertical { vec2(18.0, 0.0) } else { vec2(0.0, -22.0) };
-                pink_label(painter, widgets::fmt_num(h.shown), at);
+                let at = h.center + if vertical { vec2(18.0, 0.0) } else { vec2(0.0, -22.0) };
+                pink_label(painter, widgets::fmt_num(h.gap.value()), at);
             }
         }
     }

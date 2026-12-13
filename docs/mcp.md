@@ -3589,8 +3589,14 @@ Smart-selection spacing (movable siblings in rows, columns or aligned grids):
 `horizontal` and `vertical` are optional page-unit gaps (at least one is required, magnitude at
 most 1,000,000). The first column/row stays fixed; subsequent tracks move without changing sizes,
 parents or offsets inside each track. Nonuniform gaps become uniform. Normal auto-layout flow
-children, locked/hidden layers and instance internals are excluded. Interactive callers may pass
-`fromGesture: true` inside an interaction to keep using its original tracks during a scrub.
+children, locked/hidden layers and instance internals are excluded. An axis whose tracks don't
+follow one another (a track that ends at or past where the next one ends, such as a wide layer
+lined up with the first or last layer of a row) has no uniform spacing and is refused.
+`between: [before, after]` with one of `horizontal` or `vertical` sets only the gap between two
+neighbouring layers (`after` is the next layer past `before` in its row, or column): every layer
+that starts at or past that gap moves by the change, so the other gaps keep their size. This also
+works on such an axis. Interactive callers may pass `fromGesture: true` inside an interaction to
+keep using its original tracks during a scrub.
 
 Align and distribute as one undo step:
 

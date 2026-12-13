@@ -1,4 +1,5 @@
-use crate::{Session, selection_spacing::selection_spacing};
+use crate::Session;
+use crate::selection_spacing::{gaps, selection_spacing};
 use figcraft_doc::NodeId;
 use serde_json::json;
 
@@ -54,10 +55,11 @@ fn mixed_gaps_normalize_and_fractional_negative_gaps_are_supported() {
 }
 
 /// A wide layer under a row, lined up with the row's first or last layer, joins that layer's
-/// column, which then reaches over the rest of the row: the columns have no gaps between them to
-/// space, so horizontal spacing is not offered and leaves the row alone; the rows still are.
+/// column, which then reaches over the rest of the row: the columns have no one gap to make
+/// uniform, so that is refused and leaves the row alone. The row's own gaps are still there, each
+/// layer to the next, and one of them can be set alone.
 #[test]
-fn a_column_reaching_over_the_next_offers_no_spacing_along_it() {
+fn a_column_reaching_over_the_next_keeps_the_gaps_of_its_rows() {
     for (x, w) in [(0., 210.), (-60., 270.)] {
         let mut s = Session::new();
         let row: Vec<_> = [0., 80., 160.].into_iter().map(|x| rect(&mut s, x, 0., 50., 60., None)).collect();
@@ -69,7 +71,35 @@ fn a_column_reaching_over_the_next_offers_no_spacing_along_it() {
         assert!(s.execute("arrange.spacing", &json!({"ids":ids,"horizontal":40})).is_err());
         let xs: Vec<_> = row.iter().map(|id| xy(&s, *id).0).collect();
         assert_eq!(xs, [0., 80., 160.]);
+
+        let pairs: Vec<_> = gaps(s.doc().unwrap(), &ids, false).iter().map(|g| (g.before, g.after, g.value())).collect();
+        assert_eq!(pairs, [(row[0], row[1], 30.), (row[1], row[2], 30.)], "wide layer at {x}");
+        s.execute("arrange.spacing", &json!({"ids":ids,"horizontal":45,"between":[row[0],row[1]]})).unwrap();
+        let xs: Vec<_> = row.iter().map(|id| xy(&s, *id).0).collect();
+        assert_eq!(xs, [0., 95., 175.], "the gap after it is kept");
+        assert_eq!(xy(&s, wide).0, x, "the wide layer starts before the gap and stays");
     }
+}
+
+/// With mixed gaps, setting one gap moves what lies past it and keeps the others; layers that
+/// aren't neighbours along the axis, or a pair with both axes, are refused.
+#[test]
+fn one_gap_is_set_alone_and_only_between_neighbours() {
+    let mut s = Session::new();
+    let a = rect(&mut s, 0., 0., 50., 40., None);
+    let b = rect(&mut s, 70., 0., 50., 40., None);
+    let c = rect(&mut s, 160., 0., 50., 40., None);
+    s.execute("arrange.spacing", &json!({"ids":[a,b,c],"horizontal":10,"between":[b,c]})).unwrap();
+    assert_eq!([xy(&s, a).0, xy(&s, b).0, xy(&s, c).0], [0., 70., 130.]);
+    for args in [
+        json!({"ids":[a,b,c],"horizontal":10,"between":[a,c]}),
+        json!({"ids":[a,b,c],"vertical":10,"between":[a,b]}),
+        json!({"ids":[a,b,c],"horizontal":10,"vertical":10,"between":[a,b]}),
+        json!({"ids":[a,b,c],"horizontal":10,"between":[a]}),
+    ] {
+        assert!(s.execute("arrange.spacing", &args).is_err(), "{args}");
+    }
+    assert_eq!([xy(&s, a).0, xy(&s, b).0, xy(&s, c).0], [0., 70., 130.]);
 }
 
 #[test]
