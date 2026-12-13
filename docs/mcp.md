@@ -1591,7 +1591,9 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   icons at 3:1 or more on the panels, fields and rows. Off by default; toggles without `on`. Kept
   at once: the app with its preferences, the browser in the page's storage, and a headless
   `figcraft-cli mcp` session in `headless-prefs.json` in the app's settings folder, so the next
-  headless session starts with it. Changed through `engine.execute` in an open window, the window
+  headless session starts with it. A `figcraft-cli run` script starts from that file too, and keeps
+  the value it set there once the whole script went through (a failed script keeps nothing; a file
+  it can't write is a warning on stderr). Changed through `engine.execute` in an open window, the window
   says so at the bottom, for screen readers too. Returns `{on}`; when a headless session can't
   write its settings file, the result also has `notKept`, saying why: the value then applies to
   that session only.

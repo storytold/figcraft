@@ -281,6 +281,12 @@ impl Tokens {
         if self.contrast { self.focus } else { self.accent }
     }
 
+    /// The colour of a small mark that picks a position (Auto layout's alignment grid): the darker
+    /// [`ACCENT`] green, or with enhanced contrast the [`Tokens::indicator`], 3:1 or more on the field.
+    pub fn mark(&self) -> Color32 {
+        if self.contrast { self.indicator() } else { ACCENT }
+    }
+
     /// A slider's track beyond its value: the divider colour, or with enhanced contrast the pressed
     /// fill, which the [`Tokens::indicator`] part stands 3:1 apart from.
     pub fn slider_rest(&self) -> Color32 {

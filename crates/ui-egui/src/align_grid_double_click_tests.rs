@@ -104,3 +104,45 @@ fn one_undo_takes_back_the_whole_double_click() {
         }
     }
 }
+
+/// With enhanced contrast in either theme, the grid's chosen position and the position under the
+/// pointer stand 3:1 apart from the field they are drawn on; the plain themes keep their green.
+#[test]
+fn the_chosen_and_hovered_positions_stand_out_with_enhanced_contrast() {
+    let c = |x: egui::Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+    for contrast in [true, false] {
+        for theme in ["view.themeLight", "view.themeDark"] {
+            let (mut u, _) = frame("horizontal", json!({"mainAlign": "min", "crossAlign": "min"}));
+            u.app.session.execute(theme, &json!({})).unwrap();
+            u.app.session.prefs.enhanced_contrast = contrast;
+            u.frame(vec![]);
+            let (chosen, hovered) = (cell(&u, 0, 0), cell(&u, 2, 2));
+            u.frame(vec![Event::PointerMoved(hovered)]);
+            let shapes = crate::live_tests::flat(&u.frame_output(vec![Event::PointerMoved(hovered)]).shapes);
+            let t = crate::theme::Tokens::get(&u.ctx);
+            assert_eq!(t.contrast, contrast);
+            let bar = shapes
+                .iter()
+                .find_map(|s| match s {
+                    egui::Shape::Rect(r) if r.rect.center().distance(chosen) < 0.5 && (r.rect.width() - 4.0).abs() < 0.01 => Some(r.fill),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{theme}: the chosen position is drawn"));
+            let dot = shapes
+                .iter()
+                .find_map(|s| match s {
+                    egui::Shape::Circle(d) if d.center.distance(hovered) < 0.5 => Some(d.fill),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{theme}: the hovered position is drawn"));
+            if !contrast {
+                assert_eq!((bar, dot), (crate::theme::ACCENT, crate::theme::ACCENT), "{theme}");
+                continue;
+            }
+            for (what, col) in [("chosen", bar), ("hovered", dot)] {
+                let ratio = c(col).contrast(c(t.field));
+                assert!(ratio >= 3.0, "{theme}: the {what} position {col:?} on the field is {ratio:.2}:1");
+            }
+        }
+    }
+}

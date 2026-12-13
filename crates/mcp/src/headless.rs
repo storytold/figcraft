@@ -25,6 +25,31 @@ pub struct Headless {
 /// ([`Headless::with_prefs_file`]); the window's own preferences file is the app's alone.
 pub const HEADLESS_PREFS_FILE: &str = "headless-prefs.json";
 
+/// Enhanced contrast as the headless settings file `path` keeps it ([`HEADLESS_PREFS_FILE`]);
+/// `None` when the file is missing, unreadable or doesn't say.
+pub fn kept_contrast(path: &std::path::Path) -> Option<bool> {
+    let kept = std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok())?;
+    kept.get("enhanced_contrast").and_then(Value::as_bool)
+}
+
+/// Keep Enhanced contrast `on` in the headless settings file `path`, through a temporary file of
+/// its own, so sessions saving at the same moment don't mix their writes. `Err` says why it
+/// couldn't be kept.
+pub fn keep_contrast(path: &std::path::Path, on: bool) -> Result<(), String> {
+    let text = json!({"enhanced_contrast": on}).to_string();
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
+    let written =
+        path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&tmp, text)).and_then(|()| std::fs::rename(&tmp, path));
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        let why = format!("couldn't keep Enhanced contrast in {}: {e}; it applies to this session only", path.display());
+        log::warn!("{why}");
+        why
+    })
+}
+
 impl Default for Headless {
     fn default() -> Self {
         Self::new()
@@ -71,8 +96,7 @@ impl Headless {
     /// kept, and written when a command in this session changed them. A missing or unreadable file
     /// leaves the defaults.
     pub fn with_prefs_file(mut self, path: std::path::PathBuf) -> Self {
-        let kept = std::fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
-        if let Some(on) = kept.as_ref().and_then(|k| k.get("enhanced_contrast")).and_then(Value::as_bool) {
+        if let Some(on) = kept_contrast(&path) {
             self.session.prefs.enhanced_contrast = on;
         }
         self.kept_contrast = self.session.prefs.enhanced_contrast;
@@ -94,29 +118,10 @@ impl Headless {
             return Ok(());
         }
         let Some(path) = &self.prefs_file else { return Ok(()) };
-        let text = json!({"enhanced_contrast": on}).to_string();
-        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
-        let written = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&tmp, text))
-            .and_then(|()| std::fs::rename(&tmp, path));
-        match written {
-            Ok(()) => {
-                self.kept_contrast = on;
-                Ok(())
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                // Said once, with the call that set it: later calls don't try (and fail) again.
-                self.kept_contrast = on;
-                let why = format!("couldn't keep Enhanced contrast in {}: {e}; it applies to this session only", path.display());
-                log::warn!("{why}");
-                Err(why)
-            }
-        }
+        let kept = keep_contrast(path, on);
+        // Said once, with the call that set it: later calls don't try (and fail) again.
+        self.kept_contrast = on;
+        kept
     }
 
     fn execute(&mut self, cmd: &str, params: &Value) -> Result<Value, String> {

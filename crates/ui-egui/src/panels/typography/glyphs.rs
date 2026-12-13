@@ -100,6 +100,7 @@ pub(super) fn feature_row(ui: &mut Ui, tag: &str, label: &str, on: Option<bool>,
         Some(true) => {
             ui.painter().rect_filled(b, CornerRadius::same(3), t.accent);
             icons::paint(ui.painter(), b.shrink(1.5), Icon::Check, t.accent_on);
+            crate::widgets::paint_filled_edge(ui, b, 3, &t);
         }
         Some(false) => {
             ui.painter().rect_stroke(b, CornerRadius::same(3), Stroke::new(1.0, t.border_strong), StrokeKind::Inside);
@@ -107,6 +108,7 @@ pub(super) fn feature_row(ui: &mut Ui, tag: &str, label: &str, on: Option<bool>,
         None => {
             ui.painter().rect_filled(b, CornerRadius::same(3), t.accent);
             ui.painter().line_segment([pos2(b.min.x + 3.5, b.center().y), pos2(b.max.x - 3.5, b.center().y)], Stroke::new(1.5, t.accent_on));
+            crate::widgets::paint_filled_edge(ui, b, 3, &t);
         }
     }
     let col = if supported { t.text } else { t.text_tertiary };
@@ -297,5 +299,54 @@ mod tests {
         assert_eq!(target_styles(&doc, &[id], Some((id, 4, 8))).len(), 2);
         assert_eq!(target_styles(&doc, &[id], Some((id, 3, 3))).len(), 2);
         assert_eq!(target_styles(&doc, &[id], None).len(), 2);
+    }
+
+    /// With enhanced contrast in either theme, a checked or mixed feature box is outlined 3:1 apart
+    /// from its row, hovered or not.
+    #[test]
+    fn checked_and_mixed_feature_boxes_stand_out_with_enhanced_contrast() {
+        let c = |x: Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+        for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
+            for on in [Some(true), None] {
+                for hover in [false, true] {
+                    let ctx = crate::framework::headless_context();
+                    crate::theme::apply_with(&ctx, t, true);
+                    let screen = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 100.0)));
+                    let pass = |events: Vec<egui::Event>| {
+                        let mut row = Rect::NOTHING;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| {
+                            feature_row(ui, "smcp", "Small capitals", on, true);
+                            row = ui.min_rect();
+                        });
+                        out.textures_delta.clear();
+                        (out, row)
+                    };
+                    let (_, row) = pass(vec![]);
+                    let at = if hover { vec![egui::Event::PointerMoved(row.center())] } else { vec![] };
+                    pass(at.clone());
+                    let shapes = crate::live_tests::flat(&pass(at).0.shapes);
+                    let bg = if hover { t.hover } else { t.panel };
+                    if hover {
+                        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == t.hover)), "dark {}: the row is hovered", t.dark);
+                    }
+                    let edges: Vec<Color32> = shapes
+                        .iter()
+                        .filter_map(|s| match s {
+                            egui::Shape::Rect(r)
+                                if r.fill == Color32::TRANSPARENT && r.stroke.width > 0.0 && (r.rect.width() - 14.0).abs() < 0.01 =>
+                            {
+                                Some(r.stroke.color)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(!edges.is_empty(), "dark {}: the {on:?} box is outlined", t.dark);
+                    for e in edges {
+                        let ratio = c(e).contrast(c(bg));
+                        assert!(ratio >= 3.0, "dark {}, hovered {hover}: the {on:?} box's edge {e:?} is {ratio:.2}:1", t.dark);
+                    }
+                }
+            }
+        }
     }
 }

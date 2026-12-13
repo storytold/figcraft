@@ -592,6 +592,21 @@ pub fn parse_script(text: &str) -> Result<Vec<BatchStep>, String> {
 pub const MAX_SCRIPT: u64 = 1 << 30;
 
 pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: bool, io: &mut Io) -> CliResult<i32> {
+    let prefs = crate::live::settings_dir().map(|dir| dir.join(figcraft_mcp::HEADLESS_PREFS_FILE));
+    run_script_keeping(script, input, out, strict, prefs.as_deref(), io)
+}
+
+/// [`run_script`], with the settings a headless session keeps between runs (Enhanced contrast) in
+/// `prefs`: the script starts with what the last headless session kept, and a script that went
+/// through and set or changed them keeps them there; one that failed keeps nothing.
+fn run_script_keeping(
+    script: &str,
+    input: Option<&str>,
+    out: Option<&str>,
+    strict: bool,
+    prefs: Option<&std::path::Path>,
+    io: &mut Io,
+) -> CliResult<i32> {
     let bytes = figcraft_engine::file_access::read_capped(script, MAX_SCRIPT).map_err(|e| CliError::Failed(e.to_string()))?;
     let text = String::from_utf8(bytes).map_err(|_| CliError::Failed(format!("{script}: not UTF-8")))?;
     let steps = parse_script(&text).map_err(|e| CliError::Failed(format!("{script}: {e}")))?;
@@ -604,6 +619,11 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         }
         None => (Session::new(), 0),
     };
+    if let Some(on) = prefs.and_then(figcraft_mcp::kept_contrast) {
+        s.prefs.enhanced_contrast = on;
+    }
+    let contrast_before = s.prefs.enhanced_contrast;
+    let mut contrast_set = false;
     // One undo step and all-or-nothing, the way the same commands behave through `command.batch`
     // (MCP, the control channel, plugins): `{"$step": n}` and `{"$ref": "name"}` resolve against the
     // steps before it, and a step that fails takes the whole script back instead of leaving the
@@ -615,6 +635,7 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         for (i, step) in steps.iter().enumerate() {
             failed_at = i;
             s.batch_step(&mut scope, &step.command, &step.params)?;
+            contrast_set |= s.ui_requests.iter().any(|u| u.kind == figcraft_engine::cmd::view::CONTRAST_SET);
             s.ui_requests.clear();
         }
         Ok(())
@@ -630,6 +651,12 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
     }
     for (i, (step, v)) in steps.iter().zip(scope.results()).enumerate() {
         outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
+    }
+    let on = s.prefs.enhanced_contrast;
+    if let Some(path) = prefs.filter(|_| contrast_set || on != contrast_before)
+        && let Err(why) = figcraft_mcp::keep_contrast(path, on)
+    {
+        errln!(io, "warning: {}", plain(&why));
     }
     if let Some(out) = out {
         let ds = s.ds().map_err(|e| CliError::Failed(e.to_string()))?;
@@ -694,6 +721,27 @@ mod tests {
         std::fs::write(&script, r#"[{"command":"no.such\u001b"}]"#).unwrap();
         assert_eq!(info(svg.to_str().unwrap(), false, io!()).unwrap(), 0);
         assert_eq!(run_script(script.to_str().unwrap(), None, None, false, io!()).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A script that goes through keeps the Enhanced contrast it set for the next headless session,
+    /// and starts from what the last one kept; a script that fails keeps nothing.
+    #[test]
+    fn a_script_keeps_the_enhanced_contrast_it_set_only_when_it_went_through() {
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-contrast-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (prefs, script) = (dir.join(figcraft_mcp::HEADLESS_PREFS_FILE), dir.join("s.json"));
+        let run = |text: &str| {
+            std::fs::write(&script, text).unwrap();
+            run_script_keeping(script.to_str().unwrap(), None, None, false, Some(&prefs), io!()).unwrap()
+        };
+        assert_eq!(run(r#"[{"command":"pref.enhancedContrast","params":{"on":true}}]"#), 0);
+        assert_eq!(figcraft_mcp::kept_contrast(&prefs), Some(true), "a script that went through keeps its value");
+        assert!(figcraft_mcp::Headless::new().with_prefs_file(prefs.clone()).session.prefs.enhanced_contrast, "a fresh session starts with it");
+        assert_eq!(run(r#"[{"command":"pref.enhancedContrast","params":{"on":false}},{"command":"no.such"}]"#), 1);
+        assert_eq!(figcraft_mcp::kept_contrast(&prefs), Some(true), "a failed script keeps nothing");
+        assert_eq!(run(r#"[{"command":"pref.enhancedContrast"}]"#), 0);
+        assert_eq!(figcraft_mcp::kept_contrast(&prefs), Some(false), "a toggle starts from the kept value");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
