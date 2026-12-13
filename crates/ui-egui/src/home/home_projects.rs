@@ -378,6 +378,19 @@ fn folder_ink(t: &Tokens, f: &Folder, plain: Color32) -> Color32 {
     color_of(t, f).map_or(plain, |(_, ink)| legible(ink, plain, &[t.bg, t.panel, t.field, t.hover]))
 }
 
+/// A coloured folder card's picture area: the field under its tone, faint, as drawn; and the
+/// ink of the large folder glyph on it, which keeps 3:1 against that.
+pub(crate) fn tile_colors(t: &Tokens, tone: Color32) -> (Color32, Color32) {
+    let tint = tone.gamma_multiply(TILE_TINT);
+    // `tint` (premultiplied) over the opaque field.
+    let over = |s: u8, d: u8| s.saturating_add(((u16::from(d) * u16::from(255 - tint.a())) / 255) as u8);
+    let tile = Color32::from_rgb(over(tint.r(), t.field.r()), over(tint.g(), t.field.g()), over(tint.b(), t.field.b()));
+    (tile, legible(tone, t.icon, &[tile]))
+}
+
+/// How strongly a folder's colour tints its card's picture area.
+const TILE_TINT: f32 = 0.18;
+
 /// `ink`, mixed toward `toward` only as far as it takes to reach 3:1 against every one of `on`.
 pub(crate) fn legible(ink: Color32, toward: Color32, on: &[Color32]) -> Color32 {
     let c = |x: Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
@@ -736,6 +749,8 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     let query = app.ui.home_view.projects.filter.trim().to_lowercase();
     let lib = &app.session.projects;
     let (folders, paths) = contents(lib, &page, kind);
+    // A page that shows no files reads none.
+    let paths = if kind.files() { paths } else { Vec::new() };
     let folder_hit = |id: &String| query.is_empty() || lib.folder(id).is_some_and(|f| f.name.to_lowercase().contains(&query));
     let folders: Vec<String> = if kind.folders() { sort_folders(lib, folders.into_iter().filter(folder_hit).collect(), sort) } else { Vec::new() };
     // Only the cards that were in view read their files' pictures.
@@ -747,13 +762,9 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
         HashMap::new()
     };
     let state = &mut app.ui.home_view.projects.files;
-    if previews.is_empty() {
-        state.refresh(ui.ctx(), &paths, time);
-    } else {
-        // The folders' pictures are read with the files', those in view first.
-        let all: Vec<String> = previews.values().flatten().map(|p| p.to_string()).chain(paths.iter().cloned()).collect();
-        state.refresh(ui.ctx(), &all, time);
-    }
+    // The pictures of the folders in view are read before anything already waiting.
+    let first: Vec<String> = previews.values().flatten().map(|p| p.to_string()).collect();
+    state.refresh_first(ui.ctx(), &first, &paths, time);
     // What each file is, found out whatever the Type filter: a board not known yet would never
     // be drawn under Boards, so never read as one.
     // Indexed once a frame: up to 50,000 files, looked up for each one shown.
@@ -1056,21 +1067,14 @@ fn folder_grid(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String], mut pi
             painter.rect_filled(rect, CornerRadius::same(8), if resp.hovered() { t.hover } else { t.panel });
             let area = Rect::from_min_size(rect.min, vec2(rect.width(), picture_h)).shrink(1.0);
             let top = CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 };
-            painter.rect_filled(area, top, t.field);
-            if let Some(ink) = color {
-                painter.rect_filled(area, top, ink.gamma_multiply(0.18));
-            }
+            let (tile, glyph) = color.map_or((t.field, t.icon_secondary), |tone| tile_colors(t, tone));
+            painter.rect_filled(area, top, tile);
             let shown = pics.paths;
             match shown.get(id.as_str()) {
                 Some(paths) => fading |= paint_previews(ui, t, area, paths, &mut pics),
                 // Just come into view: its pictures are asked for next frame.
                 None if !pics.seen.contains(id) => {}
-                None => icons::paint(
-                    ui.painter(),
-                    Rect::from_center_size(area.center(), vec2(40.0, 40.0)),
-                    Icon::Folder,
-                    folder_ink(t, f, t.icon_secondary),
-                ),
+                None => icons::paint(ui.painter(), Rect::from_center_size(area.center(), vec2(40.0, 40.0)), Icon::Folder, glyph),
             }
             let painter = ui.painter();
             if p.is_favorite(&Favorite::Folder(id.clone())) {

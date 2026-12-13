@@ -509,6 +509,17 @@ fn a_coloured_folder_icon_stays_legible_in_every_theme() {
 }
 
 #[test]
+fn a_coloured_empty_folder_glyph_reads_on_its_tinted_card() {
+    for t in [crate::theme::Tokens::light(), crate::theme::Tokens::dark()] {
+        for (id, _, tone) in crate::home_projects::palette(&t) {
+            let (tile, glyph) = crate::home_projects::tile_colors(&t, tone);
+            assert_ne!(tile, t.field, "{id}: the card is tinted");
+            assert!(contrast(glyph, tile) >= 3.0, "{id} on {tile:?}: {}", contrast(glyph, tile));
+        }
+    }
+}
+
+#[test]
 fn a_folder_found_in_search_says_its_colour() {
     let mut l = lib("search-color");
     l.u.app.session.projects.set_folder_color(&l.northwind, Some("green")).unwrap();

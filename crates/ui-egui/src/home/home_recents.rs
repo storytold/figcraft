@@ -338,6 +338,8 @@ struct Known {
     /// still under way.
     asked: bool,
     pending: bool,
+    /// The pending dates were asked for ahead of the rest ([`Recents::refresh_first`]).
+    rushed: bool,
     /// The picture shown (an older one stays until a changed file's new one is in).
     shown: Option<Ready>,
     /// The picture being read, by the file's modification time.
@@ -362,6 +364,8 @@ pub struct Recents {
     /// the window gets the focus back.
     checked: f64,
     focused: bool,
+    /// Files whose pictures are in view now ([`Recents::refresh_first`]): read before the rest.
+    urgent: HashSet<String>,
 }
 
 /// How often the dates of the recent files in view are read again (seconds).
@@ -405,23 +409,64 @@ fn run(job: Job) -> Reply {
     }
 }
 
+/// The reader's work: what is in view now goes before what was queued earlier.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Queue {
+    urgent: std::collections::VecDeque<Job>,
+    rest: std::collections::VecDeque<Job>,
+    /// The loader is gone: the thread ends.
+    closed: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type Shared = std::sync::Arc<(std::sync::Mutex<Queue>, std::sync::Condvar)>;
+
+/// The next job, urgent ones first; `None` once the loader is gone.
+#[cfg(not(target_arch = "wasm32"))]
+fn next_job(queue: &Shared) -> Option<Job> {
+    let (lock, ready) = &**queue;
+    let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if let Some(job) = q.urgent.pop_front().or_else(|| q.rest.pop_front()) {
+            return Some(job);
+        }
+        if q.closed {
+            return None;
+        }
+        q = ready.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
 /// Reads files on a thread of its own (on the web, where there are no files to read, in place).
 struct Loader {
     #[cfg(not(target_arch = "wasm32"))]
-    thread: Option<(std::sync::mpsc::Sender<Job>, std::sync::mpsc::Receiver<Reply>)>,
+    thread: Option<(Shared, std::sync::mpsc::Receiver<Reply>)>,
     /// Replies read in place.
     done: Vec<Reply>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Loader {
+    fn drop(&mut self) {
+        if let Some((queue, _)) = &self.thread {
+            let (lock, ready) = &**queue;
+            lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closed = true;
+            ready.notify_all();
+        }
+    }
 }
 
 impl Loader {
     fn new(ctx: &egui::Context) -> Loader {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let (tx, jobs) = std::sync::mpsc::channel::<Job>();
+            let queue = Shared::default();
+            let jobs = queue.clone();
             let (done_tx, rx) = std::sync::mpsc::channel::<Reply>();
             let ctx = ctx.clone();
             let spawned = std::thread::Builder::new().name("figcraft-recents".into()).spawn(move || {
-                while let Ok(job) = jobs.recv() {
+                while let Some(job) = next_job(&jobs) {
                     let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job)));
                     if let Ok(reply) = reply
                         && done_tx.send(reply).is_err()
@@ -432,7 +477,7 @@ impl Loader {
                 }
             });
             let thread = match spawned {
-                Ok(_) => Some((tx, rx)),
+                Ok(_) => Some((queue, rx)),
                 Err(e) => {
                     log::warn!("recent files: no reader thread ({e}); reading in place");
                     None
@@ -447,15 +492,21 @@ impl Loader {
         }
     }
 
-    fn submit(&mut self, job: Job) {
+    /// Queue `job`; an `urgent` one goes before everything queued that isn't.
+    fn submit(&mut self, job: Job, urgent: bool) {
         #[cfg(not(target_arch = "wasm32"))]
-        let job = match &self.thread {
-            Some((tx, _)) => match tx.send(job) {
-                Ok(()) => return,
-                Err(std::sync::mpsc::SendError(job)) => job,
-            },
-            None => job,
-        };
+        if let Some((queue, _)) = &self.thread {
+            let (lock, ready) = &**queue;
+            let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if urgent {
+                q.urgent.push_back(job)
+            } else {
+                q.rest.push_back(job)
+            }
+            ready.notify_one();
+            return;
+        }
+        let _ = urgent;
         self.done.push(run(job));
     }
 
@@ -474,6 +525,20 @@ impl Recents {
     /// Take in what the reader found, forget files no longer listed, and ask for the dates of
     /// files not looked at since the recent files came into view. `time`: the input time.
     pub(crate) fn refresh(&mut self, ctx: &egui::Context, paths: &[String], time: f64) {
+        self.refresh_first(ctx, &[], paths, time);
+    }
+
+    /// [`Recents::refresh`] for `first` and `paths`, where `first` (pictures in view) are read
+    /// before anything already waiting to be read.
+    pub(crate) fn refresh_first(&mut self, ctx: &egui::Context, first: &[String], paths: &[String], time: f64) {
+        self.urgent = first.iter().cloned().collect();
+        let joined: Vec<String>;
+        let paths: &[String] = if first.is_empty() {
+            paths
+        } else {
+            joined = first.iter().chain(paths).cloned().collect();
+            &joined
+        };
         let pass = ctx.cumulative_pass_nr();
         let (focused, refocused) = ctx.input(|i| (i.focused, i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))));
         let back = pass > self.drawn.saturating_add(1) || refocused || (focused && !self.focused);
@@ -491,6 +556,7 @@ impl Recents {
                     if let Some(k) = self.files.get_mut(&path) {
                         k.stat = Some(stat);
                         k.pending = false;
+                        k.rushed = false;
                     }
                 }
                 Reply::Preview(path, modified, preview) => {
@@ -524,10 +590,13 @@ impl Recents {
         }
         for p in paths {
             let k = self.files.entry(p.clone()).or_default();
-            if !k.pending && !k.asked {
+            let urgent = self.urgent.contains(p);
+            // A file come into view while its dates wait behind others is asked for again, first.
+            if (!k.pending && !k.asked) || (urgent && k.pending && !k.rushed) {
                 k.pending = true;
                 k.asked = true;
-                loader.submit(Job::Stat(p.clone()));
+                k.rushed = urgent;
+                loader.submit(Job::Stat(p.clone()), urgent);
             }
         }
     }
@@ -543,7 +612,7 @@ impl Recents {
             && !current
             && let Some(loader) = self.loader.as_mut()
         {
-            loader.submit(Job::Preview(path.to_string(), stat.modified));
+            loader.submit(Job::Preview(path.to_string(), stat.modified), self.urgent.contains(path));
             k.wanted = Some(stat.modified);
         }
         let r = k.shown.as_ref()?;
@@ -573,7 +642,7 @@ impl Recents {
         if !Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("figcraft")) {
             k.kind = Some(figcraft_doc::FileKind::Design);
         } else if let Some(loader) = self.loader.as_mut() {
-            loader.submit(Job::Kind(path.to_string()));
+            loader.submit(Job::Kind(path.to_string()), false);
         }
     }
 
@@ -1191,6 +1260,31 @@ pub(crate) fn type_label(file: &Shown) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file come into view is read ahead of thousands of others already waiting to be read
+    /// (a folder card's pictures on a page that listed the whole library first).
+    #[test]
+    fn a_file_in_view_is_read_before_a_backlog() {
+        let dir = std::env::temp_dir().join(format!("figcraft-recents-backlog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seen = dir.join("seen.figcraft");
+        std::fs::write(&seen, b"not a real file").unwrap();
+        let seen = seen.to_string_lossy().into_owned();
+        let backlog: Vec<String> = (0..100_000).map(|i| dir.join(format!("gone-{i}.figcraft")).to_string_lossy().into_owned()).collect();
+        let ctx = egui::Context::default();
+        let mut r = Recents::default();
+        r.refresh(&ctx, &backlog, 0.0);
+        let first = [seen.clone()];
+        let start = std::time::Instant::now();
+        while r.files.get(&seen).and_then(|k| k.stat).is_none() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(30), "never read");
+            r.refresh_first(&ctx, &first, &backlog, 0.0);
+        }
+        let done = backlog.iter().filter(|p| r.files.get(*p).is_some_and(|k| k.stat.is_some())).count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(r.files[&seen].stat.is_some_and(|s| s.exists));
+        assert!(done < backlog.len() / 2, "read after {done} of the {} waiting", backlog.len());
+    }
 
     /// `date` keeps the exact "Mon D, YYYY" (UTC) output the hand-rolled days-from-civil code
     /// produced. With no catalog loaded the month and format strings pass through in English.
