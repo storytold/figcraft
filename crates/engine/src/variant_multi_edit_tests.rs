@@ -105,6 +105,14 @@ fn with_the_mode_off_edits_stay_in_their_variant() {
     assert_ne!(fill(&s, label_l), fill(&s, label_s));
 }
 
+/// Select `ids`, then what Q selects in a design file (`select.matchingVariants`).
+fn select_in_variants(s: &mut Session, ids: &[NodeId]) -> Vec<NodeId> {
+    ex(s, "select.set", json!({"ids": ids}));
+    ex(s, "select.matchingVariants", json!({}));
+    s.selection()
+}
+
+/// Select `ids`, then what Select matching layers selects (`select.matching`).
 fn select_matching(s: &mut Session, ids: &[NodeId]) -> Vec<NodeId> {
     ex(s, "select.set", json!({"ids": ids}));
     ex(s, "select.matching", json!({}));
@@ -119,7 +127,7 @@ fn select_matching_in_a_variant_selects_its_counterparts_in_the_set_only() {
     let i = idv(&ex(&mut s, "instance.create", json!({"component": large, "x": 0, "y": 200})));
     let loose = idv(&ex(&mut s, "text.create", json!({"text": "x", "x": 0, "y": 400, "props": {"name": "Label"}})));
     let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
-    let sel = select_matching(&mut s, &[label_l]);
+    let sel = select_in_variants(&mut s, &[label_l]);
     assert!(sel.contains(&label_l) && sel.contains(&label_s), "the Label of every variant that has one");
     let copy = kids(&s, i).into_iter().find(|c| node(&s, *c).name == "Label").unwrap();
     assert!(!sel.contains(&copy) && !sel.contains(&loose), "nothing outside the set");
@@ -127,7 +135,7 @@ fn select_matching_in_a_variant_selects_its_counterparts_in_the_set_only() {
 
     // Several layers: each one's counterparts.
     let (bg_s, bg_l, bg_xl) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"), layer(&s, xl, "Bg"));
-    let sel = select_matching(&mut s, &[bg_s, label_s]);
+    let sel = select_in_variants(&mut s, &[bg_s, label_s]);
     for id in [bg_s, bg_l, bg_xl, label_s, label_l] {
         assert!(sel.contains(&id), "{id:?} is selected");
     }
@@ -162,7 +170,7 @@ fn select_matching_pairs_unnamed_texts_by_style_whatever_they_read() {
     let small = |s: &Session, v: NodeId| kids(s, v).into_iter().find(|c| node(s, *c).kind.text().is_some_and(|t| t.style.font_size < 30.0)).unwrap();
     let (save, saving) = (small(&s, variants[0]), small(&s, variants[1]));
     assert_ne!(node(&s, save).name, node(&s, saving).name, "each is named by what it reads");
-    let sel = select_matching(&mut s, &[save]);
+    let sel = select_in_variants(&mut s, &[save]);
     assert_eq!(sel, [save, saving], "the other variant's text of the same style, not the bigger one");
 }
 
@@ -179,7 +187,7 @@ fn select_matching_ranks_same_style_unnamed_texts_by_where_they_sit_not_their_st
     let top = |s: &Session, v: NodeId| kids(s, v).into_iter().min_by(|a, b| y_of(s, *a).total_cmp(&y_of(s, *b))).unwrap();
     let (title, heading) = (top(&s, variants[0]), top(&s, variants[1]));
     assert_ne!(kids(&s, variants[0]).iter().position(|c| *c == title), kids(&s, variants[1]).iter().position(|c| *c == heading));
-    assert_eq!(select_matching(&mut s, &[title]), [title, heading], "the text on top matches the text on top");
+    assert_eq!(select_in_variants(&mut s, &[title]), [title, heading], "the text on top matches the text on top");
 }
 
 #[test]
@@ -194,7 +202,28 @@ fn select_matching_pairs_an_unnamed_text_with_the_one_where_it_sits_when_a_varia
     });
     let lowest = |s: &Session, v: NodeId| kids(s, v).into_iter().max_by(|a, b| y_of(s, *a).total_cmp(&y_of(s, *b))).unwrap();
     let (body_a, body_b) = (lowest(&s, variants[0]), lowest(&s, variants[1]));
-    assert_eq!(select_matching(&mut s, &[body_b]), [body_b, body_a], "the body text, not the heading above it");
+    assert_eq!(select_in_variants(&mut s, &[body_b]), [body_b, body_a], "the body text, not the heading above it");
+    let heading = kids(&s, variants[0]).into_iter().find(|c| *c != body_a).unwrap();
+    assert_eq!(select_in_variants(&mut s, &[heading]), [heading], "the heading has no match: the body text it would take is the body's");
+}
+
+#[test]
+fn select_matching_pairs_unnamed_texts_by_their_x_and_y_whatever_their_width() {
+    let mut s = Session::new();
+    // The first variant's short label is a long one in the second, from the same x and y; another
+    // label of the same style sits just below it there.
+    let variants = sized_set(&mut s, &["A", "B"], |s, f, size| {
+        let text = if size == "A" { "Go" } else { "Go on to the very next step of this" };
+        let t = idv(&ex(s, "text.create", json!({"text": text, "x": 0, "y": 0, "parent": f})));
+        ex(s, "node.set", json!({"id": t, "props": {"width": if size == "A" { 20 } else { 100 }}}));
+        if size == "B" {
+            ex(s, "text.create", json!({"text": "x", "x": 0, "y": 18, "parent": f}));
+        }
+    });
+    let at_top = |s: &Session, v: NodeId| kids(s, v).into_iter().find(|c| y_of(s, *c) < 1.0).unwrap();
+    let (go, long) = (at_top(&s, variants[0]), at_top(&s, variants[1]));
+    assert!(node(&s, long).width > node(&s, go).width + 60.0, "the label is far wider");
+    assert_eq!(select_in_variants(&mut s, &[go]), [go, long], "the label at the same x and y, however wide it grew");
 }
 
 #[test]
@@ -207,9 +236,8 @@ fn select_matching_reaches_through_a_main_component_made_inside_a_variant() {
     });
     let [badge_a, badge_b] = [0, 1].map(|k| layer(&s, variants[k], "Badge"));
     let [dot_a, dot_b] = [badge_a, badge_b].map(|b| layer(&s, b, "Dot"));
-    assert_eq!(select_matching(&mut s, &[dot_a]), [dot_a, dot_b], "a layer in the nested main");
-    assert_eq!(select_matching(&mut s, &[badge_a]), [badge_a, badge_b], "the nested main itself");
-    assert_eq!(ex(&mut s, "select.matchingVariants", json!({}))["selection"], json!([badge_a, badge_b]), "Q takes it too");
+    assert_eq!(select_in_variants(&mut s, &[dot_a]), [dot_a, dot_b], "a layer in the nested main");
+    assert_eq!(select_in_variants(&mut s, &[badge_a]), [badge_a, badge_b], "the nested main itself");
 }
 
 fn y_of(s: &Session, id: NodeId) -> f64 {
@@ -226,7 +254,7 @@ fn select_matching_leaves_out_an_unnamed_text_with_other_letter_spacing() {
         }
     });
     let a = kids(&s, variants[0])[0];
-    assert_eq!(select_matching(&mut s, &[a]), [a], "same font and size, other letter spacing: another style");
+    assert_eq!(select_in_variants(&mut s, &[a]), [a], "same font and size, other letter spacing: another style");
 }
 
 #[test]
@@ -237,7 +265,7 @@ fn select_matching_leaves_out_a_layer_of_another_kind_under_the_same_name() {
         ex(s, shape, json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": f, "props": {"name": "Icon"}}));
     });
     let [s_icon, m_icon, l_icon] = [0, 1, 2].map(|k| layer(&s, variants[k], "Icon"));
-    let sel = select_matching(&mut s, &[s_icon]);
+    let sel = select_in_variants(&mut s, &[s_icon]);
     assert!(sel.contains(&l_icon) && !sel.contains(&m_icon), "the rectangles only: {sel:?}");
     // So every selected layer takes a corner radius.
     ex(&mut s, "node.set", json!({"ids": sel, "props": {"cornerRadius": 6}}));
@@ -245,15 +273,22 @@ fn select_matching_leaves_out_a_layer_of_another_kind_under_the_same_name() {
 }
 
 #[test]
-fn select_matching_outside_a_variant_still_matches_name_and_type_on_the_page() {
+fn select_matching_stays_page_wide_and_q_wants_a_layer_inside_a_variant() {
     let mut s = Session::new();
     let [small, large, _] = set(&mut s);
-    // The variant itself is no layer inside a variant.
-    let sel = select_matching(&mut s, &[small]);
-    assert_eq!(sel, [small], "no other layer is named Size=S");
     let loose = idv(&ex(&mut s, "text.create", json!({"text": "x", "x": 0, "y": 400, "props": {"name": "Label"}})));
-    let sel = select_matching(&mut s, &[loose]);
-    assert!(sel.contains(&loose) && sel.contains(&layer(&s, large, "Label")), "a loose layer matches by name and type, as before");
+    let label_l = layer(&s, large, "Label");
+    // Select matching layers, from inside a variant or not: every layer of the name and type on the page.
+    for from in [label_l, loose] {
+        let sel = select_matching(&mut s, &[from]);
+        assert!(sel.contains(&loose) && sel.contains(&label_l) && sel.contains(&layer(&s, small, "Label")), "{sel:?}");
+    }
+    // Q: a variant itself, or a layer outside variants, is no layer inside a variant.
+    for from in [small, loose] {
+        ex(&mut s, "select.set", json!({"ids": [from]}));
+        assert!(s.execute("select.matchingVariants", &json!({})).is_err());
+        assert_eq!(s.selection(), [from], "the selection stays");
+    }
 }
 
 fn text(s: &Session, id: NodeId) -> figcraft_doc::TextData {

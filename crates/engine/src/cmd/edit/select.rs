@@ -124,24 +124,10 @@ pub(super) fn select_sibling(s: &mut Session, dir: i64) -> Result<Value> {
     Ok(json!({"selection": [id]}))
 }
 
-/// What `select.matching` selects: with the first of `sel` a layer inside a variant, each selected
-/// layer inside a variant and its counterparts in the set's other variants
-/// ([`crate::components::variant_counterparts`]); otherwise every layer on `page` with the name and
-/// type of the first of `sel`. The canvas previews the same set before the command runs.
+/// What `select.matching` selects: every layer on `page` with the name and type of the first of
+/// `sel`. The canvas previews the same set before the command runs.
 pub fn matching_layers(doc: &Document, page: NodeId, sel: &[NodeId]) -> Vec<NodeId> {
     let Some(first) = sel.first().and_then(|i| doc.node(*i)) else { return Vec::new() };
-    let in_variant = |i: NodeId| crate::components::in_variant(doc, i);
-    if in_variant(first.id) {
-        let mut ids: Vec<NodeId> = Vec::new();
-        for i in sel.iter().copied().filter(|i| in_variant(*i)) {
-            for m in std::iter::once(i).chain(crate::components::variant_counterparts(doc, i)) {
-                if !ids.contains(&m) {
-                    ids.push(m);
-                }
-            }
-        }
-        return ids;
-    }
     let ty = first.kind.type_name();
     doc.subtree(page).into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.name == first.name && n.kind.type_name() == ty)).collect()
 }
@@ -156,14 +142,31 @@ pub(super) fn select_matching(s: &mut Session, _p: &Value) -> Result<Value> {
     Ok(json!({"selection": ids}))
 }
 
-/// `select.matchingVariants`: Select matching layers, for a layer inside a variant only (Q in a
-/// design file).
-pub(super) fn select_matching_variants(s: &mut Session, p: &Value) -> Result<Value> {
-    let first = s.selection().first().copied();
-    if !first.is_some_and(|i| s.doc().is_ok_and(|d| crate::components::in_variant(d, i))) {
+/// What `select.matchingVariants` selects: each layer of `sel` inside a variant and its matches in
+/// the set's other variants ([`crate::components::variant_counterparts`]).
+pub fn variant_matching_layers(doc: &Document, sel: &[NodeId]) -> Vec<NodeId> {
+    let mut ids: Vec<NodeId> = Vec::new();
+    for i in sel.iter().copied().filter(|i| crate::components::in_variant(doc, *i)) {
+        for m in std::iter::once(i).chain(crate::components::variant_counterparts(doc, i)) {
+            if !ids.contains(&m) {
+                ids.push(m);
+            }
+        }
+    }
+    ids
+}
+
+/// `select.matchingVariants` (Q in a design file): the selected layers inside variants and their
+/// matches in the set's other variants; refused unless the first selected layer is inside a variant.
+pub(super) fn select_matching_variants(s: &mut Session, _p: &Value) -> Result<Value> {
+    let sel = s.selection();
+    let doc = s.doc()?;
+    if !sel.first().is_some_and(|i| crate::components::in_variant(doc, *i)) {
         return Err(EngineError::Disabled("select.matchingVariants".into(), "select a layer inside a variant".into()));
     }
-    select_matching(s, p)
+    let ids = variant_matching_layers(doc, &sel);
+    s.set_selection(ids.clone());
+    Ok(json!({"selection": ids}))
 }
 
 pub(super) fn select_same(s: &mut Session, same: impl Fn(&Node, &Node) -> bool) -> Result<Value> {

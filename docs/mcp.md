@@ -3514,14 +3514,14 @@ turned off 0°.
   is picked and dragged. Locked layers (selectable with `select.set`) get no handles and stay put
   when the rest of the selection is dragged. `select.all` / `select.inverse` skip hidden and locked
   layers. `select.matching` (Alt+Cmd/Ctrl+A) selects every layer on the page with the name and
-  type of the first selected layer; when that layer is inside a variant, it selects instead each
-  selected layer inside a variant (a main component made inside a variant included) and its
-  match in every other variant of its set, so one edit reaches them all: the layer of the same
-  type at the same name path, or for a text layer still named by its characters, the such text of
-  the same text style (link, font, size, spacing, case, axes) in the parent at the same name path
-  that sits nearest where it sits in its parent, whatever it reads. `select.matchingVariants` (Q in
-  design files; a board's Q is the sticky tool) does the same but is refused unless the first
-  selected layer is inside a variant.
+  type of the first selected layer. `select.matchingVariants` (Q in design files; a board's Q is
+  the sticky tool) selects each selected layer inside a variant (a main component made inside a
+  variant included) and its match in every other variant of its set, so one edit reaches them all:
+  the layer of the same type at the same name path, or for a text layer still named by its
+  characters, the such text of the same text style (link, font, size, spacing, case, axes) in the
+  parent at the same name path that it pairs with by x and y (the nearest pairs first, each text
+  in one pair at most), whatever it reads; a variant with no such text left for it adds none. It
+  is refused unless the first selected layer is inside a variant.
 - **Transform gestures**: with `pointer`, `shift` keeps proportions, `alt` resizes from the centre
   (both together too), dragging past the opposite edge flips (several layers mirror and flip);
   groups and several layers scale each layer along its own axes, keeping its rotation and flip;

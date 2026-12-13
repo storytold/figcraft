@@ -793,17 +793,42 @@ fn same_text_style(a: &Node, b: &Node, ta: &TextData, tb: &TextData) -> bool {
         && tb.style.shows_text_style(&ta.style)
 }
 
-/// Where layer `n` sits in its parent: its centre in the parent's space.
-fn place(n: &Node) -> Point {
-    n.transform * Point::new(n.width / 2.0, n.height / 2.0)
+/// Where layer `n` sits in its parent: its x and y there (its origin, whatever its text makes its
+/// size).
+fn origin(n: &Node) -> Point {
+    n.transform * Point::ORIGIN
 }
 
-/// The layers Select matching layers pairs with layer `id` inside a variant, in the set's other
-/// variants, in the set's order: the layer of the same type at its name path ([`name_path`]); for
-/// an unnamed text, among the unnamed texts of the same style in the parent at the same name path,
-/// the one whose place in that parent is nearest this one's, whatever it reads, however they are
-/// stacked and whichever of them a variant leaves out. None when `id` isn't a layer inside a
-/// variant of a set.
+/// The layer of `theirs` that `id` (one of `mine`) pairs with: each layer of one list pairs with
+/// at most one of the other, the nearest pairs first (by where they sit), so a layer a variant
+/// leaves out leaves its neighbour unpaired rather than taking it.
+fn paired(mine: &[&Node], theirs: &[&Node], id: NodeId) -> Option<NodeId> {
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, a) in mine.iter().enumerate() {
+        for (j, b) in theirs.iter().enumerate() {
+            pairs.push(((origin(a) - origin(b)).hypot2(), i, j));
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let (mut used_mine, mut used_theirs) = (vec![false; mine.len()], vec![false; theirs.len()]);
+    for (_, i, j) in pairs {
+        if used_mine[i] || used_theirs[j] {
+            continue;
+        }
+        (used_mine[i], used_theirs[j]) = (true, true);
+        if mine[i].id == id {
+            return Some(theirs[j].id);
+        }
+    }
+    None
+}
+
+/// The layers Select matching layers in all variants pairs with layer `id` inside a variant, in
+/// the set's other variants, in the set's order: the layer of the same type at its name path
+/// ([`name_path`]); for an unnamed text, the unnamed text of the same style in the parent at the
+/// same name path that it pairs with by where they sit ([`paired`]), whatever it reads and however
+/// they are stacked; none in a variant that has no such text left for it. None when `id` isn't a
+/// layer inside a variant of a set.
 pub fn variant_counterparts(doc: &Document, id: NodeId) -> Vec<NodeId> {
     let Some(n) = doc.node(id) else { return Vec::new() };
     let Some(variant) = enclosing_variant(doc, id) else { return Vec::new() };
@@ -813,17 +838,13 @@ pub fn variant_counterparts(doc: &Document, id: NodeId) -> Vec<NodeId> {
     match (unnamed_text(n), n.parent) {
         (Some(text), Some(parent)) => {
             let Some(path) = name_path(doc, variant, parent) else { return Vec::new() };
-            let at = place(n);
-            // The parent's unnamed text of this one's style nearest where this one sits.
-            let nearest = |p: NodeId| -> Option<NodeId> {
+            // A parent's unnamed texts of this one's style.
+            let alike = |p: NodeId| -> Vec<&Node> {
                 let kids = doc.node(p).map(|pn| pn.children.as_slice()).unwrap_or_default();
-                kids.iter()
-                    .filter_map(|c| doc.node(*c))
-                    .filter(|c| unnamed_text(c).is_some_and(|t| same_text_style(n, c, text, t)))
-                    .min_by(|a, b| (place(a) - at).hypot2().total_cmp(&(place(b) - at).hypot2()))
-                    .map(|c| c.id)
+                kids.iter().filter_map(|c| doc.node(*c)).filter(|c| unnamed_text(c).is_some_and(|t| same_text_style(n, c, text, t))).collect()
             };
-            others.filter_map(|o| find(doc, o, &path).and_then(nearest)).collect()
+            let mine = alike(parent);
+            others.filter_map(|o| find(doc, o, &path).and_then(|p| paired(&mine, &alike(p), id))).collect()
         }
         _ => {
             let Some(path) = name_path(doc, variant, id) else { return Vec::new() };

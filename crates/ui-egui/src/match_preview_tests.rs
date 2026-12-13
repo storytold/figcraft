@@ -126,6 +126,8 @@ fn press_q(u: &mut Ui) {
 
 #[test]
 fn q_on_a_layer_in_a_variant_selects_its_matches_and_stays_the_stickys_key_on_boards() {
+    // Another test may move Q's command to other keys for a while: wait for the default keys.
+    let _keys = crate::shortcuts_tests::user_keys();
     let mut s = Session::new();
     let mut variants = Vec::new();
     let mut bgs = Vec::new();

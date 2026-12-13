@@ -971,11 +971,11 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   list for `edit.findReplace`; the frame "+" as a canvas handle running `edit.duplicate` with a push.
 - **Done when:** each of these works from the canvas and through its command, one undo step each.
 - **Landed (#3633):** matching layers across variants. Editing them together is
-  `component.multiEditVariants` (Alt+Shift+Cmd/Ctrl+M). Selecting them is `select.matching`
-  (Alt+Cmd/Ctrl+A), and `select.matchingVariants` (Q in design files; on boards Q stays the
-  sticky tool), with a layer inside a variant selected: the layer of the same type at the same
-  name path in each other variant, or for a text named by its characters, the text of the same
-  text style nearest the same place in the same parent.
+  `component.multiEditVariants` (Alt+Shift+Cmd/Ctrl+M). Selecting them is
+  `select.matchingVariants` (Q in design files; on boards Q stays the sticky tool), with a layer
+  inside a variant selected: the layer of the same type at the same name path in each other
+  variant, or for a text named by its characters, the text of the same text style it pairs with by
+  x and y in the same parent. Select matching layers (`select.matching`) stays page-wide.
 - **Sources:** the reference tool's help center articles on alignment (360039956914), matching
   objects (21523793229463), copy and paste (4409078832791), editing in bulk (21635177948567), find
   and replace (9141292269847) and frames (360041539473).
