@@ -45,7 +45,7 @@ pub use connectors::{END_HANDLE_PX, selected_connector_ends};
 use connectors::{connector_cmd, reattach};
 pub use derived::{cuts_text, route};
 pub(crate) use derived::{refit_after_layout, settle_routes, settle_stamps, settle_text, shape_widths};
-pub use emote::{EMOTE_SECS, Emote, EmoteBurst};
+pub use emote::{EMOTE_GAP, EMOTE_SECS, Emote, EmoteBurst};
 pub(crate) use emote::{record as record_emote, session_emote_cmd};
 pub(crate) use figcraft_doc::stamp_target;
 pub(crate) use ink_shape::{InkHold, preview_points};
@@ -447,7 +447,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.emote",
             "Emote",
-            "{kind: heart|thumbsUp|laugh|fire|clap, x, y (on the page)} → {kind, x, y, shared (others in the live session see it too)}  a reaction that floats up and fades at the point for about a second and a half; not in the file and not an undo step",
+            "{kind: heart|thumbsUp|laugh|fire|clap, x, y (on the page)} → {kind, x, y, shared (others in the live session see it too), played (false within 0.15 s of your last one: nothing plays), retryIn? (then: seconds until one would)}  a reaction that floats up and fades at the point for about a second and a half; not in the file and not an undo step",
             false,
             emote::emote_cmd
         ),

@@ -121,6 +121,8 @@ pub struct CanvasState {
     zoom_drag: Option<Pos2>,
     /// The stamp wheel, while it is open (Y held on a board).
     pub wheel: Option<stamp_wheel::Wheel>,
+    /// An emote clicked on the wheel, streaming from the pointer while its button stays down.
+    pub emote_stream: Option<stamp_wheel::Stream>,
     /// Images picked to place one at a time, while some wait ([`place_queue`]).
     pub placing: Option<place_queue::Queue>,
     pub last_pointer: Option<Point>,
@@ -235,6 +237,7 @@ impl Default for CanvasState {
             cursor: None,
             zoom_tool: None,
             wheel: None,
+            emote_stream: None,
             placing: None,
             zoom_drag: None,
             last_pointer: None,

@@ -1269,10 +1269,12 @@ one undo step and returns the ids it made:
   placed strips (the selection by default), keeping their colour and length; anything else
   selected is left, and a selection without tape is refused. `tool.tape {pattern?, color?}` (`W`)
   lays strips along drags, a short piece on a click, and stays until Escape.
-- `board.emote {kind: heart|thumbsUp|laugh|fire|clap, x, y}` → `{kind, x, y, shared}`: a reaction
-  that floats up and fades at that point of the page for about 1.5 s. It is not an edit (nothing in
-  the file, no undo step); in a live session it goes to the others as a signal (`shared: true` says
-  it was sent; a host older than this version drops it).
+- `board.emote {kind: heart|thumbsUp|laugh|fire|clap, x, y}` → `{kind, x, y, shared, played}`: a
+  reaction that floats up and fades at that point of the page for about 1.5 s. It is not an edit
+  (nothing in the file, no undo step); in a live session it goes to the others as a signal
+  (`shared: true` says it was sent; a host older than this version drops it). Within 0.15 s of your
+  last emote nothing plays, `played` is false and `retryIn` gives the seconds until one would, so
+  a stream can't flood a live session.
 - `board.ink {path | points, highlighter?, color?, select? (default true)}` → `{id}`: a marker (or
   wide, see-through highlighter) stroke.
 - `board.setColor {ids?, color}`: stickies and shapes take it as their fill, connectors and ink as
@@ -1476,7 +1478,8 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   makes the node's next sibling) and `board.mindMapAdd` (`Cmd/Ctrl+Enter` on a mind map node, also
   while typing in one). Keys no design-file shortcut uses; on a design file they refuse. Holding `Y`
   over a board opens the stamp wheel in the app (`board.stamp` and `board.emote` do the same
-  headless).
+  headless). Pressing an emote on the wheel and keeping the button down plays it again and again at
+  the pointer, following it, until you let go.
 - `view.pan {dx, dy, big?}`: the arrow keys with nothing selected (`key ArrowRight` does the same)
   pan the view by 64 screen pixels a step, 320 with `big` (Shift).
 - `view.multiplayerCursors {on?}` (`Alt+Cmd+\`): show or hide others' cursors in a live session.
@@ -2838,15 +2841,17 @@ only: a host stops hosting it, a guest leaves it.
   `collab.peers`); a host that reads signals but is older than high-fives is refused with the
   reason, and nothing is sent. In the app, waving the pointer itself quickly side to side next
   to someone's cursor does the same (not the view panning under it, and not while dragging).
-- `collab.emote {kind: heart|thumbsUp|laugh|fire|clap, x?, y?}` → `{kind, x, y, shared}` plays a
+- `collab.emote {kind: heart|thumbsUp|laugh|fire|clap, x?, y?}` → `{kind, x, y, shared, played}` plays a
   reaction in the open file's live session, a design file or a board: a few copies float up and
   fade over about 1.5 s at that page point, for you and everyone in the session, shown with your
   name. Without `x` and `y` it plays at your cursor in the session (`collab.cursor`). It is not an
   edit: nothing goes into the file or the undo history. It needs a live session whose host reads
   signals, and the file in front must be the session's file; otherwise it says why. The host passes
   emotes on within its signal rate limit, dropping the excess, and a host older than emotes drops
-  them (`shared: true` says it was sent, not that it arrived). In the app, holding Y over the canvas
-  of a design file in a live session opens a wheel of the five emotes at the pointer.
+  them (`shared: true` says it was sent, not that it arrived). Within 0.15 s of your last emote
+  nothing plays, `played` is false and `retryIn` gives the seconds until one would. In the app, holding Y over the canvas of a design file in a
+  live session opens a wheel of the five emotes at the pointer; an emote clicked there goes on
+  playing at the pointer while the button stays down.
 - Styles, variables, collections, modes and comments you create on the session's document take
   ids from your own id space (`S:<n>`, `VariableID:<n>`, … with large numbers), so two people
   creating them at once never overwrite each other's; outside a session ids look as before (`S:1`,
