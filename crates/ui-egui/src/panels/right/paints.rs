@@ -420,8 +420,10 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
     // colour variable bound to the paint keeps its name there), not on a row of its own above
     // them, which read as a second colour (#3624). The rows keep their actions. Motion mode keeps
     // the style's own row: its paint rows show the colours the keyframes animate. So does a text
-    // whose characters have fills of their own: its rows show those, not the style's.
-    let linked = if region || keyframe.is_some() || empty || (fills && !sel.iter().all(|id| doc.node(*id).is_none_or(layer_fills_shown))) {
+    // whose characters have fills of their own: its rows show those, and leave out what belongs
+    // to the layer's list (its style, a variable bound to it, the image crop) as a region's do.
+    let own = !region && (!fills || sel.iter().all(|id| doc.node(*id).is_none_or(layer_fills_shown)));
+    let linked = if !own || keyframe.is_some() || empty {
         None
     } else {
         common(doc, sel, |n| if fills { n.styles.fill.clone() } else { n.styles.stroke.clone() })
@@ -440,7 +442,7 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
             let first_solid = l.iter().position(|p| matches!(p.kind, PaintKind::Solid { .. }));
             for (i, p) in l.iter().enumerate().rev() {
                 let animated = keyframe.is_some() && first_solid == Some(i);
-                let r = paint_row(app, ui, &ids, i, p, fills, region, keyframe, animated, linked.as_deref());
+                let r = paint_row(app, ui, &ids, i, p, fills, !own, keyframe, animated, linked.as_deref());
                 if drag.row_clicked(ui, i, r, r, || paint_label(p)) {
                     crate::property_rows::click(app, if fills { PropertyKind::Fill } else { PropertyKind::Stroke }, i, &ids, r);
                 }
@@ -567,7 +569,9 @@ enum ChipPress {
 /// from in a chip, which opens the style picker, and a button detaching the style, shown while
 /// the pointer is over the field or the chip or the button has focus (the chip has the room
 /// otherwise, and Tab from the chip reaches the button). `crop`: an image paint's Crop image
-/// button at the end, as an image row has it.
+/// button at the end, as an image row has it, in the button's place: at the panel's usual width
+/// the name would have no room left beside both, so Detach style is then in the row's menu (and
+/// the style picker) only.
 fn style_chip(ui: &mut Ui, name: &str, text_r: Rect, id: Id, crop: bool) -> Option<ChipPress> {
     let t = Tokens::get(ui.ctx());
     let r = ui.max_rect();
@@ -587,7 +591,7 @@ fn style_chip(ui: &mut Ui, name: &str, text_r: Rect, id: Id, crop: bool) -> Opti
     let dr = Rect::from_center_size(pos2(max_x - 9.0, r.center().y), vec2(18.0, 18.0));
     let detach_id = id.with("detach");
     let field = Rect::from_min_max(pos2(text_r.min.x - 28.0, r.min.y), pos2(text_r.max.x + 2.0, r.max.y));
-    let shown = ui.rect_contains_pointer(field) || ui.memory(|m| m.has_focus(detach_id) || m.has_focus(id));
+    let shown = !crop && (ui.rect_contains_pointer(field) || ui.memory(|m| m.has_focus(detach_id) || m.has_focus(id)));
     let end = if shown { dr.min.x - 2.0 } else { max_x };
     let chip = Rect::from_min_max(pos2(text_r.min.x - 2.0, r.min.y + 3.0), pos2(end, r.max.y - 3.0));
     let resp = ui.interact(chip, id, Sense::click());
@@ -618,8 +622,9 @@ fn style_chip(ui: &mut Ui, name: &str, text_r: Rect, id: Id, crop: bool) -> Opti
 }
 
 /// Paint `i`'s row (swatch, colour or kind, opacity, visibility, remove); returns its area.
-/// One paint's row; `region`: a row of the regions selected in vector edit mode (#1875), which
-/// leaves out what belongs to the layer (its variable binding, the image crop). A click on its
+/// One paint's row; `foreign`: a row of paints other than the layer's own list (the regions
+/// selected in vector edit mode, #1875, or a text's characters with fills of their own), which
+/// leaves out what belongs to the layer's list (its variable binding, the image crop). A click on its
 /// background highlights it for Cmd/Ctrl+C ([`crate::property_rows`]). `style`: the name of the
 /// colour style the list is linked to, shown in place of the paint's own value.
 fn paint_row(
@@ -629,7 +634,7 @@ fn paint_row(
     i: usize,
     p: &Paint,
     fills: bool,
-    region: bool,
+    foreign: bool,
     keyframe: Option<NodeId>,
     animated: bool,
     style: Option<&str>,
@@ -673,7 +678,7 @@ fn paint_row(
         let (sresp, e) = widgets::paint_field(ui, Id::unique(("swatch", fills, i)), Id::unique(("pop", fills, i)), &display, w, |child, text_r| {
             let r = child.max_rect();
             // The variable bound to this paint's colour (its key on the layers: `fill` or `fills/<i>/color`).
-            let bound = app.session.doc().ok().filter(|_| !region).and_then(|d| {
+            let bound = app.session.doc().ok().filter(|_| !foreign).and_then(|d| {
                 let key = ids.first().and_then(|id| d.node(*id)).and_then(|n| figcraft_engine::cmd::lists::paint_binding_key(n, fills, i))?;
                 Some((key.to_string(), crate::variable_ui::bound_name(d, &ids, key)?))
             });
@@ -729,7 +734,7 @@ fn paint_row(
                 _ => {
                     child.painter().text(pos2(text_r.min.x, r.center().y), Align2::LEFT_CENTER, paint_label(p), regular(11.0), t.text);
                     // One layer's image fill: crop it on the canvas.
-                    if fills && ids.len() == 1 && !region && matches!(p.kind, PaintKind::Image(_)) {
+                    if fills && ids.len() == 1 && !foreign && matches!(p.kind, PaintKind::Image(_)) {
                         let cr = Rect::from_center_size(pos2(text_r.max.x - 9.0, r.center().y), vec2(18.0, 18.0));
                         let cresp = child.interact(cr, Id::unique(("crop_image", i)), Sense::click()).tip(tr("Crop image"));
                         icons::paint(child.painter(), cr.shrink(3.0), Icon::Crop, if cresp.hovered() { t.icon } else { t.icon_secondary });
@@ -821,7 +826,7 @@ fn paint_row(
     }
     if let PaintKind::Image(img) = &p.kind
         && fills
-        && !region
+        && !foreign
         && keyframe.is_none()
     {
         alt_text_row(app, ui, &ids, i, &img.alt, &t);

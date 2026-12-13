@@ -140,14 +140,21 @@ fn a_variable_picked_from_a_rows_chip_binds_that_paint_only() {
     assert!(!bound(0), "the first paint is left alone: {:?}", n.bound);
 }
 
-#[test]
-fn a_text_whose_characters_have_their_own_fill_shows_that_fill() {
+/// A selected text "Hello" with the colour style "Brand/primary" linked to its fill and, with
+/// `variable`, the colour variable "brand" bound to it as well, whose characters were all
+/// coloured red while editing, as the selected text's Fill row does it: they have a fill of their
+/// own. Returns the text as it is then and the red's hex code.
+fn overridden_text(variable: bool) -> (Ui, figcraft_doc::Node, String) {
     let mut s = Session::new();
     let t = NodeId(s.execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap()["id"].as_u64().unwrap());
     s.execute("style.create", &json!({"type": "paint", "name": "Brand/primary", "value": "#00FF00"})).unwrap();
     s.execute("style.apply", &json!({"ids": [t], "style": "Brand/primary", "target": "fill"})).unwrap();
-    // Every character coloured while editing, as the selected text's Fill row does it: the
-    // characters get a fill of their own.
+    if variable {
+        s.execute("variable.createCollection", &json!({"name": "Theme"})).unwrap();
+        let v = s.execute("variable.create", &json!({"collection": "Theme", "name": "brand", "type": "color", "value": "#0000FF"})).unwrap();
+        let v = v["id"].as_str().unwrap().to_string();
+        s.doc_mut().unwrap().get_mut(t).unwrap().bound.insert("fill".into(), v);
+    }
     s.execute("text.edit.begin", &json!({"id": t})).unwrap();
     s.execute("text.style", &json!({"id": t, "start": 0, "end": 5, "textFills": [{"type": "solid", "color": "#FF0000"}]})).unwrap();
     s.execute("text.edit.end", &json!({})).unwrap();
@@ -155,11 +162,71 @@ fn a_text_whose_characters_have_their_own_fill_shows_that_fill() {
     let n = s.doc().unwrap().node(t).unwrap().clone();
     let red = figcraft_color::Color::from_hex("#FF0000").unwrap().to_hex();
     let shown = figcraft_engine::cmd::lists::character_fills(&n).and_then(|f| f.first().and_then(|p| p.solid_color()).map(|c| c.to_hex()));
-    assert!(n.styles.fill.is_some() && shown.as_deref() == Some(red.as_str()), "the setup: a red override on a styled text");
-    let mut u = Ui::new(s);
+    assert_eq!(shown.as_deref(), Some(red.as_str()), "the setup: the characters show red");
+    let u = Ui::new(s);
     u.ctx.enable_accesskit();
+    (u, n, red)
+}
+
+#[test]
+fn a_text_whose_characters_have_their_own_fill_shows_that_fill() {
+    let (mut u, n, red) = overridden_text(false);
+    assert!(n.styles.fill.is_some(), "the setup: the layer keeps its style");
     let fill = fill_section(&controls(&mut u));
     assert!(style_chips(&fill).is_empty(), "the characters' red is not shown as the style's: {fill:?}");
     assert!(fill.iter().any(|(role, _, v, _)| *role == Role::TextInput && *v == red), "the red shows as its hex: {fill:?}");
     assert!(!buttons(&fill, "Detach style").is_empty(), "the style stays in reach on a row of its own: {fill:?}");
+}
+
+#[test]
+fn a_text_whose_characters_have_their_own_fill_does_not_show_the_layers_variable() {
+    let (mut u, n, red) = overridden_text(true);
+    assert!(n.bound.contains_key("fill"), "the setup: the layer keeps its variable: {:?}", n.bound);
+    let fill = fill_section(&controls(&mut u));
+    assert!(!fill.iter().any(|(role, _, v, _)| *role == Role::ComboBox && v == "brand"), "the red is not shown as the variable's: {fill:?}");
+    assert!(fill.iter().any(|(role, _, v, _)| *role == Role::TextInput && *v == red), "the red shows as its hex: {fill:?}");
+}
+
+/// A selected image layer of two image fills, both from the colour style "Brand/primary".
+fn styled_images() -> (Ui, NodeId) {
+    let (mut u, layer, _) = crate::crop_image_tests::setup();
+    let doc = u.app.session.doc_mut().unwrap();
+    let n = doc.get_mut(layer).unwrap();
+    n.fills.push(n.fills[0].clone());
+    u.app.run("style.create", json!({"type": "paint", "name": "Brand/primary", "from": layer.0}));
+    u.app.run("style.apply", json!({"ids": [layer], "style": "Brand/primary", "target": "fill"}));
+    assert!(u.app.session.doc().unwrap().node(layer).unwrap().styles.fill.is_some(), "the setup: the images' style is linked");
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    (u, layer)
+}
+
+/// The width of the chip naming the style at `at`.
+fn chip_width(u: &mut Ui, at: Pos2) -> f64 {
+    u.frame(vec![]);
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let chip = nodes.iter().map(|(_, n)| n).find(|n| {
+        n.role() == Role::ComboBox && n.value() == Some("Brand/primary") && n.bounds().is_some_and(|b| (b.y0..b.y1).contains(&f64::from(at.y)))
+    });
+    chip.and_then(|n| n.bounds()).map_or(0.0, |b| b.x1 - b.x0)
+}
+
+#[test]
+fn a_styled_image_row_keeps_its_name_and_crops_its_own_image() {
+    let (mut u, layer) = styled_images();
+    let fill = fill_section(&controls(&mut u));
+    let mut chips = style_chips(&fill);
+    chips.sort_by(|a, b| a.y.total_cmp(&b.y));
+    assert_eq!(chips.len(), 2, "a row for each image: {fill:?}");
+    // The lower row is the first image's (index 0); the top one is what the layer crops by default.
+    let lower = chips[1];
+    let before = chip_width(&mut u, lower);
+    u.frame(vec![Event::PointerMoved(lower)]);
+    assert!(chip_width(&mut u, lower) >= before, "the pointer over the row leaves the name its room");
+    let fill = fill_section(&controls(&mut u));
+    assert!(buttons(&fill, "Detach style").is_empty(), "Detach style is in the row's menu, not beside Crop: {fill:?}");
+    let crop = buttons(&fill, "Crop image").into_iter().find(|p| (p.y - lower.y).abs() < 8.0).expect("the row's Crop image button");
+    click(&mut u, crop);
+    assert_eq!(u.app.ui.crop, Some((layer, 0)), "the row's own image is cropped");
 }
