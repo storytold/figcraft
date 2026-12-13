@@ -484,7 +484,8 @@ fn mask(s: &mut Session, p: &Value) -> Result<Value> {
 /// the layers it was made from.
 fn release_mask(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets("object.releaseMask", s, p)?;
-    let targets = ids.clone();
+    // What was selected before: it stays selected, whichever layers the command was given.
+    let selected = s.selection();
     let doc = s.doc_mut()?;
     // Read everything before changing anything, so the order of the targets doesn't matter.
     let mut unmask = Vec::new();
@@ -512,7 +513,7 @@ fn release_mask(s: &mut Session, p: &Value) -> Result<Value> {
         // Ungroup selects the layers it gave back; what else was selected stays selected.
         let given = s.selection();
         let doc = s.doc()?;
-        let mut keep: Vec<NodeId> = targets.into_iter().filter(|t| !spent.contains(t) && doc.node(*t).is_some()).collect();
+        let mut keep: Vec<NodeId> = selected.into_iter().filter(|t| !spent.contains(t) && doc.node(*t).is_some()).collect();
         for g in given {
             if !keep.contains(&g) {
                 keep.push(g);
@@ -538,6 +539,9 @@ fn as_masking_made_it(n: &Node) -> bool {
         && n.exports.is_empty()
         // A note stays with the group, and its constraints are not the layers'.
         && n.annotations.is_empty()
+        && n.plugin_data.is_empty()
+        && n.dev_resources.is_empty()
+        && n.measurements.is_empty()
         && n.constraints == Default::default()
         && n.interactions.is_empty()
         && n.bound.is_empty()
