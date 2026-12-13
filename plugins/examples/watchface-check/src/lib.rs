@@ -50,8 +50,11 @@ struct RootInfo {
 
 /// One walked layer: page `absoluteBounds`, its centre in page coordinates (the
 /// axis-aligned box of a rotated rectangle is centred on the rectangle), its
-/// local size, its effective rotation (own plus ancestors', in Figma degrees),
-/// and whether it is a container painting nothing of its own.
+/// local size, its effective rotation (own plus ancestors' *within* the dial,
+/// in Figma degrees — ancestors above the dial frame are folded in afterwards
+/// by `ancestor_rotation`), whether it is a container painting nothing of its
+/// own, and whether that world rotation could not be established at all (the
+/// overflow metric then falls back to the axis-aligned box corners).
 struct LayerInfo {
     name: String,
     ty: String,
@@ -61,6 +64,7 @@ struct LayerInfo {
     rotation: f64,
     paintless_container: bool,
     visible: bool,
+    world_rotation_unknown: bool,
 }
 
 /// One reported check outcome for a frame.
@@ -201,10 +205,103 @@ fn collect_layers(engine: EngineCall, root: &RootInfo, inside: bool, budget: &mu
         let effective_rotation = parent_rotation + rotation;
         let centre = bounds.map(|(x, y, w, h)| (x + w / 2.0, y + h / 2.0));
         let paintless_container = is_container_type(&ty) && !painted;
-        layers.push(LayerInfo { name, ty, bounds, centre, size, rotation: effective_rotation, paintless_container, visible: effective_visible });
+        layers.push(LayerInfo {
+            name,
+            ty,
+            bounds,
+            centre,
+            size,
+            rotation: effective_rotation,
+            paintless_container,
+            visible: effective_visible,
+            world_rotation_unknown: false,
+        });
         stack.extend(kids.iter().rev().map(|&kid| (kid, effective_visible, effective_rotation)));
     }
     Ok((layers, complete))
+}
+
+/// Normalises an angle in degrees to (-90, 90] modulo 180: a rectangle's
+/// corner set (and its axis-aligned box) is unchanged by a half turn, so an
+/// ancestor rotation only matters modulo 180.
+fn norm180(angle: f64) -> f64 {
+    let a = angle % 180.0;
+    if a <= -90.0 {
+        a + 180.0
+    } else if a > 90.0 {
+        a - 180.0
+    } else {
+        a
+    }
+}
+
+/// Whether the reported box dims match a `w`x`h` box rotated `theta` degrees
+/// (Figma convention) within inspection rounding: a box at world rotation
+/// `theta` reports `absoluteBounds` dims `w|c|+h|s|` by `w|s|+h|c|`.
+fn dims_match(w: f64, h: f64, theta_deg: f64, bw: f64, bh: f64) -> bool {
+    let t = theta_deg.to_radians();
+    let (c, s) = (t.cos().abs(), t.sin().abs());
+    let tol = 0.75 + 0.002 * w.max(h);
+    (w * c + h * s - bw).abs() <= tol && (w * s + h * c - bh).abs() <= tol
+}
+
+/// The rotation of the ancestors *above* the dial frame, recovered from the
+/// reported boxes. Inspection reports each layer's local rotation and its
+/// page axis-aligned box, but not its ancestors, so a dial nested in a
+/// rotated group would otherwise combine local corner vectors with
+/// page-space offsets in different coordinate spaces. Every layer with a
+/// known local size constrains the unknown shared ancestor rotation `A`:
+/// its box dims must match its below-dial rotation plus `A`. A non-square
+/// layer fixes `|cos|`/`|sin|` of its world rotation (two candidates for
+/// `A`); candidates (plus the prior `A = 0`, a dial directly on the page)
+/// that stay consistent with *every* reported box — the dial's included —
+/// survive, and the smallest surviving `|A|` wins. `None` when no candidate
+/// is consistent (scaled/sheared ancestors) or when the boxes that exist
+/// contradict `A = 0` without pinning another value: the caller then falls
+/// back to the enclosing-box metric for the frame's layers.
+fn ancestor_rotation(root: &RootInfo, layers: &[LayerInfo]) -> Option<f64> {
+    // (local w, local h, box w, box h, rotation accumulated below the dial)
+    let mut constraints: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+    if let (Some((w, h)), Some((_, _, bw, bh))) = (root.size, root.bounds)
+        && w > 0.0
+        && h > 0.0
+    {
+        constraints.push((w, h, bw, bh, root.rotation));
+    }
+    for layer in layers {
+        if let (Some((w, h)), Some((_, _, bw, bh))) = (layer.size, layer.bounds)
+            && w > 0.0
+            && h > 0.0
+        {
+            constraints.push((w, h, bw, bh, layer.rotation));
+        }
+    }
+    if constraints.is_empty() {
+        return Some(0.0);
+    }
+    let mut candidates = vec![0.0];
+    if let Some(&(w, h, bw, bh, theta_below)) = constraints.iter().find(|&&(w, h, _, _, _)| (w - h).abs() > 0.5) {
+        // Solve |cos| and |sin| of the world rotation from the box dims:
+        // [w h; h w] * [c; s] = [bw; bh].
+        let det = w * w - h * h;
+        let (c, s) = ((w * bw - h * bh) / det, (w * bh - h * bw) / det);
+        if (-0.05..=1.05).contains(&c) && (-0.05..=1.05).contains(&s) {
+            let alpha = s.max(0.0).atan2(c.max(0.0)).to_degrees();
+            for cand in [norm180(alpha - theta_below), norm180(-alpha - theta_below)] {
+                if !candidates.iter().any(|&have| (have - cand).abs() < 1e-9) {
+                    candidates.push(cand);
+                }
+            }
+        }
+    }
+    let mut best: Option<f64> = None;
+    for cand in candidates {
+        let consistent = constraints.iter().all(|&(w, h, bw, bh, theta_below)| dims_match(w, h, theta_below + cand, bw, bh));
+        if consistent && best.is_none_or(|have| cand.abs() < have.abs()) {
+            best = Some(cand);
+        }
+    }
+    best
 }
 
 /// The farthest corner radius of a page axis-aligned box from the dial centre —
@@ -308,7 +405,9 @@ fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, varia
                 continue;
             };
             let reach = match (layer.centre, layer.size) {
-                (Some(layer_centre), Some(size)) => actual_reach((layer_centre.0 - centre.0, layer_centre.1 - centre.1), size, layer.rotation),
+                (Some(layer_centre), Some(size)) if !layer.world_rotation_unknown => {
+                    actual_reach((layer_centre.0 - centre.0, layer_centre.1 - centre.1), size, layer.rotation)
+                }
                 _ => corner_reach(bounds, centre),
             };
             if layer.ty == "TEXT" {
@@ -389,7 +488,24 @@ fn collect(engine: EngineCall, selection: &[u64], inside: bool) -> Result<(Vec<F
     for root in &roots {
         let (variant, twin) = variant_of(&root.name);
         let twin_present = twin.as_deref().is_some_and(|t| names.contains(t));
-        let (layers, examined) = collect_layers(engine, root, inside, &mut budget, &mut truncated)?;
+        let (mut layers, examined) = collect_layers(engine, root, inside, &mut budget, &mut truncated)?;
+        // Fold in the rotation of the ancestors above the dial (recovered
+        // from the reported boxes); when it cannot be established, the
+        // layers fall back to their enclosing-box corners.
+        match ancestor_rotation(root, &layers) {
+            Some(above) => {
+                if above != 0.0 {
+                    for layer in &mut layers {
+                        layer.rotation += above;
+                    }
+                }
+            }
+            None => {
+                for layer in &mut layers {
+                    layer.world_rotation_unknown = true;
+                }
+            }
+        }
         let checks = frame_checks(root, &layers, twin_present, variant, examined);
         frames.push((root.clone(), checks, twin_present));
     }
@@ -636,6 +752,26 @@ mod tests {
                 kids.insert(60, vec![62, 64]);
                 extras.insert(60, figcraft_plugin_sdk::json!({"rotation": 30, "width": 466, "height": 466}));
             }
+            10 => {
+                // The review's ancestor case: the dial (own rotation 0) sits
+                // under a +45deg ancestor that inspection never reports. Its
+                // axis-aligned box is the 466x466 square turned 45deg about
+                // the centre (333,433): 466*(cos45+sin45) = 659.02 wide. The
+                // 40x4 child is rotated +45 below the dial, so its world
+                // rotation is 90deg: dial-space centre offset (145,145)
+                // turns to page offset (205.06, 0), box 4x40 at (536.06,413).
+                // Actual corners reach r208.02 (warn); judging the corners
+                // at +45 (dial-only rotation) against the page offset gives
+                // r220.98 — a false overflow-fail.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (3.49, 103.49, 659.02, 659.02)));
+                nodes.insert(66, ("comp_tangential".to_string(), "RECTANGLE".to_string(), (536.06, 413.0, 4.0, 40.0)));
+                nodes.insert(62, ("hand_hour".to_string(), "RECTANGLE".to_string(), (320.0, 280.0, 10.0, 120.0)));
+                nodes.insert(64, ("idx_12".to_string(), "RECTANGLE".to_string(), (328.0, 220.0, 10.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![66, 62, 64]);
+                extras.insert(60, figcraft_plugin_sdk::json!({"width": 466, "height": 466}));
+                extras.insert(66, figcraft_plugin_sdk::json!({"rotation": 45, "width": 40, "height": 4}));
+            }
             3 => {
                 // 200 sibling dial frames (log-cap fixture): ids 1000..1200.
                 for id in 1000..1200u64 {
@@ -854,6 +990,25 @@ mod tests {
         assert_eq!(check(frame, "size")["status"], "pass", "local size is 466x466 despite the rotated box");
         assert_eq!(frame["width"].as_f64(), Some(466.0), "the reported width is the local size");
         assert_eq!(frame["height"].as_f64(), Some(466.0));
+    }
+
+    #[test]
+    fn a_dial_under_a_rotated_ancestor_uses_the_world_rotation() {
+        // Mode 10: a +45deg ancestor above the dial (never reported by
+        // inspection) turns the child's world rotation to 90deg. Its actual
+        // corners reach r208.02 — warn band, not the r220.98 overflow-fail
+        // the dial-only rotation produced against the page-space offset.
+        let _guard = test_lock();
+        fake_seed(10);
+        let result = run_fake(fake_engine, &[60], true);
+        let frame = &result["frames"][0];
+        assert_eq!(check(frame, "overflow-fail")["status"], "pass", "world corners stay inside r219");
+        let warn = check(frame, "overflow-warn");
+        assert_eq!(warn["status"], "warn", "world corners still pass r205");
+        let detail = warn["detail"].as_str().expect("detail");
+        assert!(detail.contains("comp_tangential"), "the child warns by name: {detail}");
+        assert!(detail.contains("r=208.0"), "reach is the world-corner radius: {detail}");
+        assert_eq!(result["fails"].as_u64(), Some(0));
     }
 
     #[test]

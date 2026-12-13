@@ -20,7 +20,11 @@ Per frame:
 Corner radii are computed from each layer's actual corners: its local box
 rotated by its effective rotation (its own plus its ancestors', including the
 frame's) about its centre, measured from the dial centre (the frame box's
-centre in page coordinates). Output is one log line per check plus a summary result:
+centre in page coordinates). Inspection does not report the ancestors above
+the frame itself, so their rotation is recovered from the reported boxes:
+the shared ancestor rotation is the candidate that keeps every layer's and
+the frame's axis-aligned box consistent with its local size and below-frame
+rotation (preferring no ancestor rotation when several fit). Output is one log line per check plus a summary result:
 `{frames: [{name, width, height, variant, aodTwin, checks: [{id, status, detail}]}], fails, warnings, truncated, skippedNonFrame}`.
 
 ## Limits
@@ -32,7 +36,11 @@ centre in page coordinates). Output is one log line per check plus a summary res
   stroke and effect reach outside that box is not counted, and sparse shapes
   (spirals, arcs) are still approximations to confirm visually — arcs/progress
   paths are exempt. A layer whose local size was not reported falls back to
-  its axis-aligned box corners, which overstate rotated layers.
+  its axis-aligned box corners, which overstate rotated layers. The same
+  fallback applies to a whole frame when the rotation of the ancestors above
+  it cannot be established consistently from the reported boxes (for example
+  a scaled ancestor); hidden ancestors above the frame are likewise not
+  reported, so effective visibility starts at the frame itself.
 - `aodTwin` reflects only the frames this run discovered (selection or page
   scan); a twin outside that set reads as missing.
 - This mirrors the local production audit's rules (r219 fail / r205 warn);
