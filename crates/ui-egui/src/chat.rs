@@ -223,6 +223,10 @@ fn fetch_identity(p: &Provider) -> String {
 /// the person did not type included).
 #[derive(Clone)]
 pub(crate) struct SentRequest {
+    /// The conversation and the file (its `uid`) it was sent in: Try again elsewhere does not
+    /// repeat it.
+    conv: Option<String>,
+    document: Option<u64>,
     text: String,
     hidden: String,
     skills: Vec<String>,
@@ -3057,6 +3061,14 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
 
 /// Try again: send the last request as it went.
 pub(crate) fn retry_last(app: &mut FigApp, ctx: &egui::Context) {
+    // The request kept is this conversation's only while it is the one on screen, in the file it
+    // was sent in, and still its last request: another conversation's error card retries its own.
+    let document = app.session.ds().ok().map(|d| d.uid);
+    let last_user = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None });
+    let conv = app.chat.conv();
+    if app.chat.last_sent.as_ref().is_some_and(|r| r.conv != conv || r.document != document || last_user.as_ref() != Some(&r.text)) {
+        app.chat.last_sent = None;
+    }
     if let Some(SentRequest { text, hidden, prepared_layers: Some(layers), .. }) = app.chat.last_sent.clone() {
         // A prepared request goes again with the frames it named, leaving the composer alone.
         send_request(app, ctx, Some(Prepared { text, hidden, layers }));
@@ -3127,6 +3139,8 @@ fn send_request(app: &mut FigApp, ctx: &egui::Context, prepared: Option<Prepared
         }
     };
     app.chat.last_sent = Some(SentRequest {
+        conv: app.chat.conv(),
+        document: app.session.ds().ok().map(|d| d.uid),
         text: text.clone(),
         hidden: hidden.clone(),
         skills: skill_names.clone(),

@@ -621,6 +621,47 @@ fn try_again_resends_add_interactions_with_its_frames_and_leaves_the_composer_al
 }
 
 #[test]
+fn try_again_in_another_file_retries_that_files_request_not_add_interactions() {
+    let mut s = figcraft_engine::Session::new();
+    let screens = three_screens(&mut s).expect("screens");
+    s.execute("select.set", &json!({"ids": screens})).expect("selected");
+    let mut u = crate::present_tests::Ui::new(s);
+    // The model refuses Add interactions.
+    let received = connect(&mut u.app, vec![serde_json::Value::Null]).expect("stand-in");
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    u.app.ui.open_left_panel();
+    u.frame(vec![]);
+    let settle = |u: &mut crate::present_tests::Ui| {
+        for _ in 0..1500 {
+            if !u.app.chat.running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+            u.frame(vec![]);
+        }
+        assert!(!u.app.chat.running, "the turn ended");
+    };
+    crate::chat::add_interactions(&mut u.app);
+    settle(&mut u);
+    assert!(received.recv_timeout(Duration::from_secs(10)).is_ok(), "the first request went");
+    while received.try_recv().is_ok() {}
+
+    // Another file, whose layers have the same ids, with a conversation that ended on an error.
+    u.app.session.execute("file.new", &json!({"name": "Other"})).expect("a new file");
+    let others = three_screens(&mut u.app.session).expect("screens");
+    assert_eq!(others, screens, "the same layer ids");
+    u.frame(vec![]);
+    u.app.chat.entries.push(Entry::User("Make the header blue".into()));
+    u.app.chat.entries.push(Entry::Error("refused".into()));
+    let ctx = u.ctx.clone();
+    crate::chat::retry_last(&mut u.app, &ctx);
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("Try again reached the model");
+    settle(&mut u);
+    assert!(body.contains("Make the header blue"), "this conversation's request: {body}");
+    assert!(!body.contains("The frames, in order:"), "not the other file's Add interactions: {body}");
+}
+
+#[test]
 fn the_agent_tab_offers_add_interactions_without_a_model_and_says_why_it_is_unavailable() {
     let mut s = figcraft_engine::Session::new();
     let ids = three_screens(&mut s).expect("screens");

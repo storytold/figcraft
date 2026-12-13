@@ -63,7 +63,11 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("proto.flow.add", "Add flow starting point", "{start? (top-level frame id; default selection), name?}", true, |s, p| {
             let cmd = "proto.flow.add";
             let start = id(p, "start").or_else(|| s.selection().first().copied()).ok_or_else(|| bad(cmd, "select a top-level frame"))?;
-            let page = s.page()?;
+            // The flow belongs to the start frame's page, whichever page is in front.
+            let page = match s.doc()?.page_of(start) {
+                Some(page) => page,
+                None => s.page()?,
+            };
             let doc = s.doc_mut()?;
             if doc.top_level_frame(start) != Some(start) {
                 return Err(bad(cmd, "a flow starts at a top-level frame"));
@@ -853,6 +857,24 @@ mod tests {
         // A new flow gets an unused default name.
         let r = s.execute("proto.flow.add", &json!({"start": a})).unwrap();
         assert_eq!(r["name"], "Flow 2");
+    }
+
+    #[test]
+    fn a_flow_goes_on_its_start_frames_page_whichever_page_is_in_front() {
+        let mut s = Session::new();
+        let first = s.page().unwrap();
+        let a = frame(&mut s, 0.0);
+        let r = s.execute("page.add", &json!({"name": "Second"})).unwrap();
+        let second = id_of(&r["id"]).unwrap();
+        s.execute("page.select", &json!({"id": second})).unwrap();
+        s.execute("proto.flow.add", &json!({"start": a})).unwrap();
+        let flows = |s: &Session, page| match &s.doc().unwrap().node(page).unwrap().kind {
+            NodeKind::Page { flows, .. } => flows.iter().map(|f| f.start).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        assert_eq!(flows(&s, first), [a], "on the frame's own page");
+        assert!(flows(&s, second).is_empty(), "not on the page in front");
+        assert_eq!(s.page().unwrap(), second, "the page in front stays");
     }
 
     #[test]
