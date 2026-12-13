@@ -1272,7 +1272,8 @@ one undo step and returns the ids it made:
   reaction that floats up and fades at that point of the page for about 1.5 s. It is not an edit
   (nothing in the file, no undo step); in a live session it goes to the others as a signal
   (`shared: true` says it was sent; a host older than this version drops it). Within 0.15 s of your
-  last emote nothing plays and `played` is false, so a stream can't flood a live session.
+  last emote nothing plays, `played` is false and `retryIn` gives the seconds until one would, so
+  a stream can't flood a live session.
 - `board.ink {path | points, highlighter?, color?, select? (default true)}` → `{id}`: a marker (or
   wide, see-through highlighter) stroke.
 - `board.setColor {ids?, color}`: stickies and shapes take it as their fill, connectors and ink as
@@ -2789,7 +2790,7 @@ only: a host stops hosting it, a guest leaves it.
   signals, and the file in front must be the session's file; otherwise it says why. The host passes
   emotes on within its signal rate limit, dropping the excess, and a host older than emotes drops
   them (`shared: true` says it was sent, not that it arrived). Within 0.15 s of your last emote
-  nothing plays and `played` is false. In the app, holding Y over the canvas of a design file in a
+  nothing plays, `played` is false and `retryIn` gives the seconds until one would. In the app, holding Y over the canvas of a design file in a
   live session opens a wheel of the five emotes at the pointer; an emote clicked there goes on
   playing at the pointer while the button stays down.
 - Styles, variables, collections, modes and comments you create on the session's document take

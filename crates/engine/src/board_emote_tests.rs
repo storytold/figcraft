@@ -54,6 +54,8 @@ fn emotes_closer_together_than_the_gap_play_nothing() {
     assert_eq!(s.execute("board.emote", &at(0)).unwrap()["played"], true);
     let r = s.execute("board.emote", &at(10)).unwrap();
     assert_eq!((&r["played"], &r["shared"]), (&json!(false), &json!(false)), "too soon: nothing plays or goes out");
+    let wait = r["retryIn"].as_f64().unwrap();
+    assert!(wait > 0.0 && wait <= crate::board::EMOTE_GAP, "it says when one would play: {wait}");
     assert_eq!(s.ds().unwrap().emotes.len(), 1);
     // Someone else's burst doesn't hold yours back.
     let page = s.ds().unwrap().page;

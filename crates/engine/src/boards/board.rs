@@ -447,7 +447,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.emote",
             "Emote",
-            "{kind: heart|thumbsUp|laugh|fire|clap, x, y (on the page)} → {kind, x, y, shared (others in the live session see it too), played (false within 0.15 s of your last one: nothing plays)}  a reaction that floats up and fades at the point for about a second and a half; not in the file and not an undo step",
+            "{kind: heart|thumbsUp|laugh|fire|clap, x, y (on the page)} → {kind, x, y, shared (others in the live session see it too), played (false within 0.15 s of your last one: nothing plays), retryIn? (then: seconds until one would)}  a reaction that floats up and fades at the point for about a second and a half; not in the file and not an undo step",
             false,
             emote::emote_cmd
         ),

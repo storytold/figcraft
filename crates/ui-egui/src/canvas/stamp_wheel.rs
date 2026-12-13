@@ -240,13 +240,27 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             if let Some(i) = choice {
                 let played = place(app, i, w.page, w.board).is_some();
                 // An emote clicked streams from the pointer while the button stays down.
-                if played && clicked.is_some() && matches!(slots(w.board).nth(i), Some(Slot::Emote(_))) {
+                if played && clicked.is_some() && press_held(ctx) && matches!(slots(w.board).nth(i), Some(Slot::Emote(_))) {
                     app.canvas.emote_stream = Some(Stream { slot: i, board: w.board, of: w.of, due: now + EMOTE_GAP });
                 }
             }
         }
         None => draw(ctx, &w),
     }
+}
+
+/// A primary-button release, or the window losing focus (a release may then go to another window).
+fn ends_press(e: &Event) -> bool {
+    matches!(e, Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } | Event::WindowFocused(false))
+}
+
+/// Whether this frame's last primary press is still held at its end: nothing after it in the frame
+/// let it go or took the focus away.
+fn press_held(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        let press = i.events.iter().rposition(|e| matches!(e, Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, .. }));
+        i.focused && i.pointer.primary_down() && press.is_some_and(|p| !i.events[p + 1..].iter().any(ends_press))
+    })
 }
 
 /// Close the wheel; the canvas takes the keyboard back when one of its segments had it.
@@ -288,14 +302,8 @@ pub struct Stream {
 /// changes, or an emote fails.
 fn stream(app: &mut FigApp, ctx: &egui::Context) {
     let Some(mut s) = app.canvas.emote_stream else { return };
-    let (ended, time, pointer) = ctx.input(|i| {
-        let ended = !i.pointer.primary_down()
-            || !i.focused
-            || i.events.iter().any(|e| {
-                matches!(e, Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } | Event::WindowFocused(false))
-            });
-        (ended, i.time, i.pointer.hover_pos())
-    });
+    let (ended, time, pointer) =
+        ctx.input(|i| (!i.pointer.primary_down() || !i.focused || i.events.iter().any(ends_press), i.time, i.pointer.hover_pos()));
     if ended || app.session.ds().map(|d| (d.uid, d.page)).ok() != Some(s.of) {
         app.canvas.emote_stream = None;
         return;
@@ -304,18 +312,21 @@ fn stream(app: &mut FigApp, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(s.due - time));
         return;
     }
-    ctx.request_repaint_after(std::time::Duration::from_secs_f64(EMOTE_GAP));
-    let Some(at) = pointer.filter(|p| app.canvas.rect.contains(*p)) else { return };
+    let Some(at) = pointer.filter(|p| app.canvas.rect.contains(*p)) else {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(EMOTE_GAP));
+        return;
+    };
     let p = app.to_page(at);
-    match place(app, s.slot, (p.x, p.y), s.board) {
-        None => app.canvas.emote_stream = None,
-        // Held back by the command's own cap (a frame early): try again on the next frame.
-        Some(r) if r["played"] == false => ctx.request_repaint(),
-        Some(_) => {
-            s.due = time + EMOTE_GAP;
-            app.canvas.emote_stream = Some(s);
-        }
-    }
+    let Some(r) = place(app, s.slot, (p.x, p.y), s.board) else {
+        app.canvas.emote_stream = None;
+        return;
+    };
+    // Played: the next is a gap away. Held back by the command's own cap (its clock ahead of this
+    // frame's): the next try is when the command says one would play.
+    let wait = if r["played"] == false { r["retryIn"].as_f64().unwrap_or(EMOTE_GAP).clamp(0.0, EMOTE_GAP) } else { EMOTE_GAP };
+    s.due = time + wait;
+    app.canvas.emote_stream = Some(s);
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
 }
 
 /// The wheel: a disc with the stamps around its edge (a board's) and the emotes inside, the

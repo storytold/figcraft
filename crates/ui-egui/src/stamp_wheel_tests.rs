@@ -190,6 +190,45 @@ fn a_stream_sends_nothing_until_its_next_burst_is_due() {
 }
 
 #[test]
+fn a_stream_the_command_holds_back_waits_for_the_commands_cap() {
+    let (mut u, _, at) = board_with_sticky();
+    start_stream(&mut u, at);
+    // The stream's clock passes the gap while the command's (the wall clock) hasn't: the try is
+    // held back, and the stream waits for the rest of the command's gap rather than every frame.
+    let now = u.ctx.input(|i| i.time);
+    u.advance_clock(now + EMOTE_GAP);
+    point(&mut u, at + vec2(10.0, 0.0));
+    let journal = u.app.session.journal.clone();
+    for k in 2..=4 {
+        point(&mut u, at + vec2(10.0 * k as f32, 0.0));
+    }
+    assert_eq!(emote_count(&u), 1);
+    assert!(u.app.session.journal == journal, "no tries until the command's gap is over");
+    wait_gap(&mut u);
+    point(&mut u, at + vec2(50.0, 0.0));
+    assert_eq!(emote_count(&u), 2, "then it plays");
+}
+
+#[test]
+fn a_wheel_click_let_go_in_its_frame_streams_nothing_into_the_next_press() {
+    let (mut u, _, at) = board_with_sticky();
+    point(&mut u, at);
+    tap(&mut u, KEY);
+    // The emote pressed and let go within one frame, then an unrelated press.
+    let on = at - vec2(0.0, 50.0);
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(on), button(on, true), button(on, false)]);
+    assert_eq!(emote_count(&u), 1, "the click plays it once");
+    // (egui may hand the release to the next frame, ahead of that frame's own events.)
+    let elsewhere = at + vec2(200.0, 0.0);
+    u.button(elsewhere, true);
+    wait_gap(&mut u);
+    point(&mut u, elsewhere + vec2(10.0, 0.0));
+    assert!(u.app.canvas.emote_stream.is_none());
+    assert_eq!(emote_count(&u), 1, "the new press streams nothing");
+}
+
+#[test]
 fn a_release_and_press_in_one_frame_ends_the_stream() {
     let (mut u, _, at) = board_with_sticky();
     start_stream(&mut u, at);

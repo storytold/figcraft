@@ -95,11 +95,13 @@ fn emote_of(cmd: &str, p: &Value) -> Result<Emote> {
 }
 
 /// Play `emote` at `(x, y)` on the page shown: here, and for the others in its live session. Sooner
-/// than [`EMOTE_GAP`] after your last burst it plays nothing (`played` false).
+/// than [`EMOTE_GAP`] after your last burst it plays nothing (`played` false) and says how many
+/// seconds are left until one would (`retryIn`).
 fn play(s: &mut Session, emote: Emote, x: f64, y: f64) -> Result<Value> {
     let page = s.page()?;
-    if s.ds()?.emotes.iter().rev().find(|b| b.by.is_none()).is_some_and(|b| b.age() < EMOTE_GAP) {
-        return Ok(json!({"kind": emote.id(), "x": x, "y": y, "shared": false, "played": false}));
+    let left = s.ds()?.emotes.iter().rev().find(|b| b.by.is_none()).map_or(0.0, |b| EMOTE_GAP - b.age());
+    if left > 0.0 {
+        return Ok(json!({"kind": emote.id(), "x": x, "y": y, "shared": false, "played": false, "retryIn": left}));
     }
     let shared = s.live_emote(emote.id(), page, x, y);
     record(s.ds_mut()?, EmoteBurst { emote, page, x, y, at: Instant::now(), by: None });
