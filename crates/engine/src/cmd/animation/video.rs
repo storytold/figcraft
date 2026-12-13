@@ -170,8 +170,9 @@ type Voiced = (Arc<audio::Sound>, f64);
 /// video are decoded and kept, all of them within `budget` frames: the parts its tracks play,
 /// those that overlap joined into one, so tracks that play the same part, or one inside
 /// another's, share its samples whatever their order. When a joined part doesn't fit, each of its
-/// tracks tries its own part instead. A track whose file can't be read, or whose part doesn't fit
-/// beside the others', is left out and named in the warnings.
+/// tracks, in order, decodes only what of its own part no earlier track's holds, and plays the rest
+/// from those. A track whose file can't be read, or whose part doesn't fit beside the others', is
+/// left out and named in the warnings.
 fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId, budget: usize) -> Result<(Option<Soundtrack>, Vec<String>)> {
     let tracks = doc.node(page).map(motion::audio_of).unwrap_or_default();
     // Each track heard in the video (a track that starts at or after the end of the timeline
@@ -191,36 +192,68 @@ fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId, bu
             _ => joined.push((source, from, to)),
         }
     }
-    // Each joined part's samples once decoded (or why not), in the order the tracks first need them.
-    let mut decoded: Vec<Option<std::result::Result<Voiced, DecodeError>>> = vec![None; joined.len()];
-    // Parts decoded on their own, for tracks whose joined part doesn't fit.
-    let mut alone: Vec<(&str, u32, u32, Voiced)> = Vec::new();
+    // Whether each joined part was decoded whole (or why not), tried when a track first needs it.
+    let mut tried: Vec<Option<std::result::Result<(), DecodeError>>> = vec![None; joined.len()];
+    // The parts of files decoded so far (ms): whole joined parts, or, where those don't fit, the
+    // pieces of tracks' parts that no earlier piece holds.
+    let mut pieces: Vec<(&str, u32, u32, Voiced)> = Vec::new();
     let (mut voices, mut warnings) = (Vec::new(), Vec::new());
     let mut room = budget;
-    // `from` to `to` ms of `source`, decoded within what the budget has left.
-    let mut decode = |source: &str, from: u32, to: u32| -> std::result::Result<Voiced, DecodeError> {
+    // `from` to `to` ms of `source`, decoded within what `room` has left, which it then takes.
+    let decode = |room: &mut usize, source: &str, from: u32, to: u32| -> std::result::Result<Voiced, DecodeError> {
         let missing = || DecodeError::Unreadable("the sound file is missing from this document".into());
         let bytes = doc.images.get(source).and_then(|i| i.bytes()).ok_or_else(missing)?;
-        let (sound, from_ms) = audio::decode_range(&bytes, from, to, room, &AtomicBool::new(false))?;
-        room -= sound.frames.len();
+        let (sound, from_ms) = audio::decode_range(&bytes, from, to, *room, &AtomicBool::new(false))?;
+        *room -= sound.frames.len();
         Ok((Arc::new(sound), from_ms))
     };
     for (track, from, to) in heard {
         let source = track.source.as_str();
         let Some(i) = joined.iter().position(|(s, f, t)| *s == source && *f <= from && to <= *t) else { continue };
         let (_, part_from, part_to) = joined[i];
-        let mut sound = decoded[i].get_or_insert_with(|| decode(source, part_from, part_to)).clone();
-        // A joined part too big for the budget: this track's own part may still fit (or have been
-        // decoded for another track already).
-        if matches!(sound, Err(DecodeError::TooBig)) {
-            sound = match alone.iter().find(|(s, f, t, _)| *s == source && *f <= from && to <= *t) {
-                Some((.., voiced)) => Ok(voiced.clone()),
-                None => decode(source, from, to).inspect(|voiced| alone.push((source, from, to, voiced.clone()))),
-            };
+        let whole = tried[i].get_or_insert_with(|| {
+            let voiced = decode(&mut room, source, part_from, part_to)?;
+            pieces.push((source, part_from, part_to, voiced));
+            Ok(())
+        });
+        if let Err(why) = whole
+            && *why != DecodeError::TooBig
+        {
+            warnings.push(format!("the audio track {} is not in the video: {why}", track.name));
+            continue;
         }
-        match sound {
-            Ok((sound, from_ms)) => voices.push(Voice { track: track.clone(), sound, from_ms }),
-            Err(why) => warnings.push(format!("the audio track {} is not in the video: {why}", track.name)),
+        // The track's part, piece by piece: from what is decoded already, and what isn't, decoded
+        // now; none of it kept when a piece doesn't fit.
+        let (kept, left) = (pieces.len(), room);
+        let mut segments = Vec::new();
+        let mut at = from;
+        let mut failed = None;
+        while at < to {
+            let held = pieces.iter().filter(|(s, f, t, _)| *s == source && *f <= at && at < *t).max_by_key(|(.., t, _)| *t);
+            if let Some((_, _, t, voiced)) = held {
+                let end = (*t).min(to);
+                segments.push((at, end, voiced.clone()));
+                at = end;
+                continue;
+            }
+            let end = pieces.iter().filter(|(s, f, ..)| *s == source && at < *f).map(|(_, f, ..)| *f).fold(to, u32::min);
+            match decode(&mut room, source, at, end) {
+                Ok(voiced) => pieces.push((source, at, end, voiced)),
+                Err(why) => {
+                    failed = Some(why);
+                    break;
+                }
+            }
+        }
+        if let Some(why) = failed {
+            pieces.truncate(kept);
+            room = left;
+            warnings.push(format!("the audio track {} is not in the video: {why}", track.name));
+            continue;
+        }
+        for (a, b, (sound, from_ms)) in segments {
+            let part = motion::AudioTrack { start_ms: track.start_ms + (a - track.trim_in_ms), trim_in_ms: a, trim_out_ms: b, ..track.clone() };
+            voices.push(Voice { track: part, sound, from_ms });
         }
     }
     if voices.is_empty() {
@@ -421,5 +454,35 @@ mod tests {
         let (first, second) = (loudest(20, 90), loudest(320, 390));
         assert!(first > 0.2, "the track that fits is heard: {first}");
         assert!(second < first / 10.0, "the one left out is not: {second}");
+    }
+
+    /// A track whose part overlaps an earlier one's is charged only for the samples the earlier
+    /// one doesn't hold: three chained parts of one file past the budget keep the two that fit.
+    #[test]
+    fn overlapping_tracks_are_charged_only_for_what_they_add() {
+        let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav_after(1000, 1000, 8000));
+        let mut s = Session::new();
+        // 1201, then 801 more, then 1201 more frames: 3201 joined. The second track's whole part
+        // (1201) wouldn't fit beside the first's in the 2100 budget; what it adds does.
+        for (name, start, trim_in, trim_out) in [("First", 0, 1000, 1150), ("Second", 250, 1100, 1250), ("Third", 500, 1200, 1400)] {
+            let id = s.execute("motion.audio", &json!({"data": wav, "name": name})).expect("add")["id"].clone();
+            s.execute("motion.audioUpdate", &json!({"id": id, "start": start, "trimIn": trim_in, "trimOut": trim_out})).expect("trim");
+        }
+        let page = s.ds().expect("doc").page;
+        let (sound, warnings) = soundtrack(s.doc().expect("doc"), page, 800, CodecId::Opus, 2_100).expect("a soundtrack");
+        assert!(warnings.len() == 1 && warnings[0].contains("Third"), "{warnings:?}");
+        let mut webm = figcraft_format::video::WebmWriter::with_sound(2, 2, 2, sound).expect("a writer");
+        webm.push(&[255; 16]).expect("a frame");
+        let heard = figcraft_format::audio::decode(&webm.finish().expect("a file"), usize::MAX, &std::sync::atomic::AtomicBool::new(false))
+            .expect("its sound");
+        let loudest = |from: u32, to: u32| {
+            let at = |ms: u32| (ms * heard.rate / 1000) as usize;
+            heard.frames[at(from)..at(to)].iter().fold(0.0f32, |m, [l, r]| m.max(l.abs()).max(r.abs()))
+        };
+        // The second track is heard on both sides of where the first's samples end (60 ms in).
+        let (first, second, third) = (loudest(20, 130), loudest(270, 380), loudest(520, 680));
+        assert!(first > 0.2 && second > 0.2, "the tracks that fit are heard: {first} {second}");
+        assert!(loudest(320, 380) > 0.2, "the second track plays past the first's samples");
+        assert!(third < first / 10.0, "the one left out is not: {third}");
     }
 }
