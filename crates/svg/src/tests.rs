@@ -765,11 +765,21 @@ fn clipboard_stroked_type_keeps_the_outline_over_its_shadow() {
 
 #[test]
 fn clipboard_names_are_limited_before_xml_escaping() {
+    check_clipboard_name(&format!("{}Label", "_".repeat(40)));
+}
+
+#[test]
+fn clipboard_names_preserve_unicode_and_literal_escape_sequences() {
+    for name in ["★ Favourite", "Non\u{a0}breaking", "雪 · ★ _x2605_", "\u{f0000}"] {
+        check_clipboard_name(name);
+    }
+}
+
+fn check_clipboard_name(name: &str) {
     let mut d = Document::new("Names");
-    let name = format!("{}Label", "_".repeat(40));
-    let id = d.create(d.first_page().unwrap(), NodeKind::Rectangle, &name, 0., 0., 20., 20.).unwrap();
+    let id = d.create(d.first_page().unwrap(), NodeKind::Rectangle, name, 0., 0., 20., 20.).unwrap();
     d.get_mut(id).unwrap().fills = vec![Paint::solid(Color::BLACK)];
-    let opts = SvgOptions { include_ids: true, clipboard_name: Some("Root".into()), ..Default::default() };
+    let opts = SvgOptions { include_ids: true, clipboard_name: Some(name.into()), ..Default::default() };
     let svg = export_svg(&d, &[id], &opts).unwrap();
     let mut dest = Document::new("Dest");
     let page = dest.first_page().unwrap();
@@ -831,4 +841,19 @@ fn positioned_rtl_hebrew_hangs_the_opening_quote_outside_the_box() {
     let (_, span) = svg.split_once("<tspan x=\"").unwrap();
     let (x, _) = span.split_once('"').unwrap();
     assert!(x.parse::<f64>().unwrap() > 180., "{svg}");
+}
+
+#[test]
+fn clipboard_rtl_anchor_survives_editable_import() {
+    let mut text = figcraft_doc::TextData::new("Hello!\nשלום!");
+    text.paragraph_indent = 24.;
+    let svg = paste_paragraph(text, figcraft_doc::TextAlignH::Right, false);
+    let mut dest = Document::new("Dest");
+    let page = dest.first_page().unwrap();
+    import_svg(&mut dest, svg.as_bytes(), page, 0., 0., "Root").unwrap();
+    let latin = dest.nodes().find(|n| matches!(&n.kind, NodeKind::Text(t) if t.characters == "Hello!")).unwrap();
+    assert!((dest.world_transform(latin.id).as_coeffs()[4] + latin.width - 180.).abs() < 1.);
+    let caption = dest.nodes().find(|n| matches!(&n.kind, NodeKind::Text(t) if t.characters == "שלום!")).unwrap();
+    let right = dest.world_transform(caption.id).as_coeffs()[4] + caption.width;
+    assert!((right - 156.).abs() < 0.01, "right edge {right} in {svg}");
 }

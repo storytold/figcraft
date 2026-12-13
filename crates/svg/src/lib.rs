@@ -188,14 +188,27 @@ fn raster_view(b: Rect, k: f64) -> Option<View> {
 // the same notation the importer reads, retaining the original in data-name.
 fn clipboard_id(name: &str) -> String {
     let mut out = String::new();
-    for (i, ch) in name.chars().take(200).enumerate() {
-        if ch.is_ascii() && !(ch.is_ascii_alphabetic() || (i > 0 && (ch.is_ascii_digit() || matches!(ch, '-' | '.')))) {
-            out.push_str(&format!("_x{:02X}_", ch as u32));
-        } else if xml_char(ch) {
+    // Probe each scalar in its position. A middle dot, for example, is
+    // allowed inside an XML name but cannot start one.
+    let mut probe = String::with_capacity(5);
+    for ch in name.chars().take(200) {
+        probe.clear();
+        if !out.is_empty() {
+            probe.push('_');
+        }
+        probe.push(ch);
+        if !matches!(ch, '_' | ':') && craft_xml::is_name(&probe) {
             out.push(ch);
+        } else {
+            let digits = match ch as u32 {
+                0..=0xff => 2,
+                0x100..=0xffff => 4,
+                _ => 6,
+            };
+            out.push_str(&format!("_x{:0digits$X}_", ch as u32));
         }
     }
-    if craft_xml::is_name(&out) { out } else { "layer".into() }
+    out
 }
 
 // Live SVG text has a single font and a single fill. Keep outlines for styling that
@@ -967,6 +980,7 @@ impl W<'_> {
                     .attr("x", num(x))
                     .attr("y", num(y / sy))
                     .attr_opt("direction", rtl.then_some("rtl"))
+                    .attr_opt("text-anchor", rtl.then_some("start"))
                     .attr_opt("unicode-bidi", rtl.then_some("isolate"));
                 condensed(span, glyphs).text(&text);
             }
