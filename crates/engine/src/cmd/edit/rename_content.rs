@@ -194,6 +194,14 @@ pub(crate) fn rename_from_content(s: &mut Session, p: &Value) -> Result<Value> {
         }
         AgentModel::Ready => {}
     }
+    // The window applies the model's names to the file in front when they come back: one behind it
+    // would have its request answered and the names thrown away.
+    if s.behind_front {
+        return Err(EngineError::Disabled(
+            CMD.into(),
+            "the model renames layers in the file in front: bring this file to the front first, or apply names of your own with `names`".into(),
+        ));
+    }
     let layers = describe(s.doc()?, &roots)?;
     let count = layers.iter().filter(|l| l["rename"] == json!(true)).count();
     if count == 0 {

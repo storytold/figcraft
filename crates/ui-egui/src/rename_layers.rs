@@ -111,24 +111,33 @@ const CONTENTS: usize = 12;
 /// Each entry of the summary is cut to this many characters.
 const CONTENT_CHARS: usize = 60;
 
-/// What the layer `id` holds, at most [`CONTENTS`] entries, nearest first: the text of its text
-/// layers and the components its instances come from, which say the most, then names given by
-/// hand in whatever room is left.
+/// What the layer `id` holds, at most [`CONTENTS`] entries, each once, nearest first: the text of
+/// its text layers (in its instances too: their overrides), which says the most, then the
+/// components its instances come from, then names given by hand, in whatever room is left. The
+/// whole selection is read, so text in a part of it no request names still reaches the model.
 fn contents(children: &BTreeMap<u64, Vec<&Value>>, id: u64) -> Vec<String> {
-    let mut said = Vec::new();
-    let mut named = Vec::new();
+    // Text, components, hand-given names.
+    let mut tiers: [Vec<String>; 3] = Default::default();
+    let mut listed = BTreeSet::new();
     let mut queue: std::collections::VecDeque<u64> = [id].into();
     let mut seen = BTreeSet::from([id]);
     let cut = |e: &str| e.chars().take(CONTENT_CHARS).collect::<String>();
     'walk: while let Some(at) = queue.pop_front() {
         for l in children.get(&at).into_iter().flatten() {
-            match (l["text"].as_str(), l["component"].as_str()) {
-                (Some(t), _) if !t.trim().is_empty() => said.push(cut(t.trim())),
-                (_, Some(c)) => said.push(cut(&format!("instance of {c}"))),
-                _ if l["rename"] == json!(false) && named.len() < CONTENTS => named.extend(l["name"].as_str().map(cut)),
-                _ => {}
+            let entry = match (l["text"].as_str(), l["component"].as_str()) {
+                (Some(t), _) if !t.trim().is_empty() => Some((0, cut(t.trim()))),
+                (_, Some(c)) => Some((1, cut(&format!("instance of {c}")))),
+                _ if l["rename"] == json!(false) => l["name"].as_str().map(|n| (2, cut(n))),
+                _ => None,
+            };
+            if let Some((tier, e)) = entry
+                && tiers[tier].len() < CONTENTS
+                && listed.insert(e.clone())
+            {
+                tiers[tier].push(e);
             }
-            if said.len() >= CONTENTS {
+            // Enough text: nothing further away would make the cut.
+            if tiers[0].len() >= CONTENTS {
                 break 'walk;
             }
             if let Some(child) = l["id"].as_u64()
@@ -138,9 +147,7 @@ fn contents(children: &BTreeMap<u64, Vec<&Value>>, id: u64) -> Vec<String> {
             }
         }
     }
-    let room = CONTENTS - said.len();
-    said.extend(named.into_iter().take(room));
-    said
+    tiers.into_iter().flatten().take(CONTENTS).collect()
 }
 
 /// The names the layers to rename have now.

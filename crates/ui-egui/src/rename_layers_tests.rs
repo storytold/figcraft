@@ -122,6 +122,27 @@ fn a_summary_keeps_room_for_text_past_many_nearer_hand_given_names() {
     assert!(contains.len() < 20, "still bounded");
 }
 
+#[test]
+fn an_override_past_many_generic_instances_reaches_the_request_naming_their_frame() {
+    // A default-named frame holding generic Button instances, each labelled "Button"; the last
+    // one says "Place order", in a part of the selection with nothing to rename.
+    let mut layers = vec![json!({"id": 1, "kind": "frame", "name": "Frame 1", "rename": true})];
+    for i in 0..CHUNK as u64 {
+        let label = if i + 1 == CHUNK as u64 { "Place order" } else { "Button" };
+        layers.push(json!({"id": 100 + 2 * i, "kind": "instance", "name": "Button", "component": "Button", "parent": 1, "rename": false}));
+        layers.push(json!({"id": 101 + 2 * i, "kind": "text", "name": "Label", "text": label, "parent": 100 + 2 * i, "rename": false}));
+    }
+    assert!(chunks(&layers).len() == 1 && layers.len() > CHUNK, "the override's part names nothing");
+    let (first, _) = &requests(&layers)[0];
+    let listed: Value = first.split_once("Layers: ").and_then(|(_, l)| serde_json::from_str(l).ok()).unwrap_or_default();
+    let last = 101 + 2 * (CHUNK as u64 - 1);
+    assert!(listed.as_array().is_some_and(|l| !l.iter().any(|l| l["id"] == json!(last))), "the override itself is in no request");
+    let frame = listed.as_array().and_then(|l| l.iter().find(|l| l["id"] == json!(1))).cloned().unwrap_or_default();
+    let contains: Vec<&str> = frame["contains"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(contains.contains(&"Place order"), "{contains:?}");
+    assert_eq!(contains.iter().filter(|e| **e == "Button").count(), 1, "each entry once: {contains:?}");
+}
+
 /// A stand-in OpenAI-compatible endpoint that answers every request with `answer` and hands the
 /// request bodies over.
 fn stand_in(answer: String) -> Option<(String, std::sync::mpsc::Receiver<String>)> {
@@ -378,4 +399,68 @@ fn text_overridden_in_an_instance_tells_the_model_what_its_frame_is() {
     let frame = layers.as_array().and_then(|l| l.iter().find(|l| l["id"] == json!(screen))).cloned().unwrap_or_default();
     let contains: Vec<&str> = frame["contains"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     assert!(contains.contains(&"Place order"), "{contains:?}");
+}
+
+/// The layer ids a request to the stand-in model listed.
+fn sent_ids(body: &str) -> BTreeSet<u64> {
+    let request: Value = serde_json::from_str(body).unwrap_or_default();
+    let text = |c: &Value| match c {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
+        _ => String::new(),
+    };
+    let asked: String = request["messages"].as_array().into_iter().flatten().map(|m| text(&m["content"])).collect();
+    let listed: Value = asked.split_once("Layers: ").and_then(|(_, l)| serde_json::from_str(l).ok()).unwrap_or_default();
+    listed.as_array().into_iter().flatten().filter_map(|l| l["id"].as_u64()).collect()
+}
+
+#[test]
+fn rename_layers_on_one_row_of_a_wider_selection_renames_that_row_only() {
+    let mut u = crate::layers_drag_tests::Ui::new(figcraft_engine::Session::new());
+    let one = created(&mut u.app, json!({"type": "frame", "name": "Frame 1", "x": 0, "y": 0, "width": 100, "height": 100})).expect("a frame");
+    let two = created(&mut u.app, json!({"type": "frame", "name": "Frame 2", "x": 200, "y": 0, "width": 100, "height": 100})).expect("a frame");
+    let inside = created(&mut u.app, json!({"type": "rectangle", "name": "Rectangle 1", "parent": one, "x": 0, "y": 0, "width": 10, "height": 10}))
+        .expect("a rectangle");
+    let received =
+        connect(&mut u.app, json!({one.to_string(): "Header", inside.to_string(): "Logo", two.to_string(): "Footer"}).to_string()).expect("stand-in");
+    u.app.session.execute("select.set", &json!({"ids": [one, two]})).expect("selected");
+    u.frame(vec![]);
+    // A row of the layers panel opens the menu on that row; the selection stays as it was.
+    u.app.ui.context_menu = Some((egui::Pos2::new(700.0, 300.0), vec![figcraft_doc::NodeId(one)]));
+    u.frame(vec![]);
+    let at = crate::live_tests::text_center(&crate::live_tests::flat(&u.frame_output(vec![]).shapes), "Rename layers");
+    u.button(at, true);
+    u.button(at, false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while name(&u.app, one).as_deref() != Some("Header") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        u.frame(vec![]);
+    }
+    assert_eq!(name(&u.app, one).as_deref(), Some("Header"));
+    assert_eq!(name(&u.app, inside).as_deref(), Some("Logo"), "and what it holds");
+    assert_eq!(name(&u.app, two).as_deref(), Some("Frame 2"), "the other selected frame is left alone");
+    let sent = sent_ids(&received.recv_timeout(Duration::from_secs(5)).expect("the request reached the model"));
+    assert_eq!(sent, BTreeSet::from([one, inside]), "only that row and what it holds were sent");
+    assert_eq!(u.app.session.selection().len(), 2, "the selection stays");
+}
+
+#[test]
+fn a_call_naming_a_file_behind_the_front_tab_is_refused_before_the_model_is_asked() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let frame = created(&mut app, json!({"type": "frame", "name": "Frame 12", "x": 0, "y": 0, "width": 300, "height": 200})).expect("a frame");
+    let back = app.session.ds().map(|d| d.uid).expect("a file");
+    let received = connect(&mut app, json!({frame.to_string(): "Sign-in card"}).to_string()).expect("stand-in");
+    app.session.execute("file.new", &json!({"name": "Second"})).expect("another file");
+    let front = app.session.ds().map(|d| d.uid).expect("a file");
+    crate::chat::publish_model(&mut app);
+    let r = crate::control::handle(
+        &mut app,
+        &egui::Context::default(),
+        "engine.execute",
+        &json!({"command": "object.renameFromContent", "params": {"ids": [frame]}, "document": back}),
+    );
+    assert!(r.as_ref().is_err_and(|e| e.contains("file in front")), "{r:?}");
+    assert!(app.chat.rename_job.is_none(), "no request started");
+    assert!(received.recv_timeout(Duration::from_millis(300)).is_err(), "the model was not asked");
+    assert_eq!(app.session.ds().map(|d| d.uid).ok(), Some(front), "the user's tab stays in front");
 }

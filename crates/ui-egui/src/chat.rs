@@ -3629,8 +3629,9 @@ const QUICK_ASKS: &[&str] = &[
     crate::i18n::tr_noop("Check contrast and accessibility, then fix what fails"),
 ];
 
-/// The context menu's Agent entries for a selection; `true` when one was picked.
-pub(crate) fn context_menu(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> bool {
+/// The context menu's Agent entries for a selection; `true` when one was picked. `ids` are the
+/// layers the menu was opened on (a row of the layers panel opens it on that row alone).
+pub(crate) fn context_menu(app: &mut FigApp, ui: &mut Ui, t: &Tokens, ids: &[figcraft_doc::NodeId]) -> bool {
     let mut picked: Option<Option<&str>> = None;
     let key = if cfg!(target_os = "macos") { "⌘⇧M" } else { "Ctrl+Shift+M" };
     if crate::menus::item(ui, tr("Ask agent…"), key, true, false, t) {
@@ -3652,7 +3653,8 @@ pub(crate) fn context_menu(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> bool {
     crate::menus::separator(ui);
     if rename {
         if !crate::menus::dev_mode_refuses(app, RENAME_COMMAND) {
-            app.run(RENAME_COMMAND, json!({}));
+            let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
+            app.run(RENAME_COMMAND, json!({"ids": ids}));
         }
         return true;
     }

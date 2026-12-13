@@ -112,13 +112,16 @@ offers a few example requests, or the connection choices when nothing is connect
 - **Rename layers.** *Rename layers* (`object.renameFromContent`) names the selected layers and
   everything in them after their content, in one step: the canvas's context menu, the Actions
   palette, and the Agent tab's asks for any selection (*Rename the layers from their content*).
+  From the context menu it renames the layers the menu was opened on: right-clicking one row of
+  the layers panel renames that layer and what it holds, not the rest of the selection.
   The window asks the connected model on its own, outside the conversation and with no tools, so
   the composer's draft, attachments and versions setting are untouched: each layer's kind, name,
   text (its first 160 characters), the component an instance comes from and the layer it is in,
   150 layers per request, every layer of the selection. Each layer to rename also carries a short
-  summary of what it holds (up to 12 entries, nearest first: texts and components, then
-  hand-given names in the room left), so a container is named from its contents even when they
-  fall in another request. Only a model
+  summary of what it holds, read from the whole selection (up to 12 entries, each once, nearest
+  first: texts, overrides in instances included, then components, then hand-given names in the
+  room left), so a container is named from its contents even when they fall in a part of the
+  selection no request names. Only a model
   connected with an API key is asked: a command-line agent (Claude Code, Codex, OpenCode) runs
   with the tools, hooks and MCP servers of its own setup, so with one connected the command is
   refused and says why, before anything is sent. An answer that isn't the JSON asked for, leaves
@@ -143,7 +146,8 @@ offers a few example requests, or the connection choices when nothing is connect
   none: there a default-looking name is renamed. A selection with no default name is refused.
   With no model connected the command is refused and says so, whatever is selected (a notice in the
   window; the error in CLI and MCP results); while a rename is waiting for the model it says that
-  instead. Without a model, `list: true` returns the same description and `names` applies names an
+  instead. A call that names a file behind the tab in front (`document`) is refused too, before the
+  model is asked: the names would come back to the file in front. Without a model, `list: true` returns the same description and `names` applies names an
   MCP client chose, to the layers of `ids` (or the selection) only.
 - **Images.** The composer's **+** pastes an image from the clipboard or attaches a render of the
   selection (`file.export` PNG); ⌘V in the composer attaches a clipboard image; an image dropped

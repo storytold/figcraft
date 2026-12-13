@@ -110,6 +110,33 @@ fn with_a_model_the_request_goes_to_the_agent_tab() {
 }
 
 #[test]
+fn a_file_behind_the_tab_in_front_is_not_sent_to_the_model() {
+    let mut s = Session::new();
+    let c = card(&mut s);
+    let back = s.ds().unwrap().uid;
+    ex(&mut s, "file.new", json!({}));
+    let front = s.ds().unwrap().uid;
+    s.agent_model = AgentModel::Ready;
+    let forward = s.bring_forward(&json!(back)).unwrap();
+    let err = s.execute("object.renameFromContent", &json!({"ids": [c.frame]})).unwrap_err();
+    // Names of the caller's own still apply there.
+    let named = s.execute("object.renameFromContent", &json!({"ids": [c.frame], "names": {c.rect.0.to_string(): "Card background"}}));
+    s.put_back(forward);
+    assert!(matches!(&err, EngineError::Disabled(_, why) if why.contains("file in front")), "{err}");
+    assert!(s.ui_requests.iter().all(|r| r.kind != "agent.renameLayers"), "nothing sent");
+    assert!(named.is_ok(), "{named:?}");
+    assert_eq!(s.ds().unwrap().uid, front, "the user's tab is back");
+
+    // The file in front, brought forward by name, is sent.
+    let forward = s.bring_forward(&json!(front)).unwrap();
+    let page = s.page().unwrap();
+    let frame = add(&mut s, page, NodeKind::Frame, "Frame 4");
+    let sent = s.execute("object.renameFromContent", &json!({"ids": [frame]}));
+    s.put_back(forward);
+    assert!(sent.is_ok(), "{sent:?}");
+}
+
+#[test]
 fn a_selection_with_only_hand_given_names_is_refused() {
     let mut s = Session::new();
     let c = card(&mut s);

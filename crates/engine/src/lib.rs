@@ -211,6 +211,9 @@ pub struct Session {
     /// Whether the window's Agent tab has a model to send to, set by the app each frame
     /// (`object.renameFromContent` asks it); headless sessions leave it at `None`.
     pub agent_model: agent::AgentModel,
+    /// A call is acting on a file brought forward from behind the tab in front
+    /// ([`Session::bring_forward`]); the user's tab comes back when it ends.
+    pub(crate) behind_front: bool,
     /// The instance "Go to main component" came from, while the main it went to is still the
     /// selection there (`component.returnToInstance`).
     pub(crate) return_point: Option<cmd::component::ReturnPoint>,
