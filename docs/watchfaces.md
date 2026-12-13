@@ -23,9 +23,13 @@ The canvas contract the rest of this page assumes:
 
 - Frame: **466×466**, centre **(233, 233)**.
 - The active face and its AOD twin are **separate frames**, named
-  `S01_ACTIVE` and `S01_AOD` (any `S*` prefix works the same way).
+  `S01_ACTIVE` and `S01_AOD`. The `S` prefix needs at least one more character
+  before `_ACTIVE`/`_AOD` (`S01`, `SX`, … work; plain `S_ACTIVE`/`S_AOD` are
+  not discovered by the page scan).
 - Store preview screenshots show **10:08:36** with the starter's preview
-  values; keep the hands at those angles in the master file.
+  values; keep the hands at those angles in the master file. The hand slices
+  exported for Theme Studio are a separate copy normalized to 12 o'clock —
+  see the export step below.
 
 ## Name layers for the handoff
 
@@ -58,12 +62,18 @@ Run through these before exporting (the same rules the production pipeline
 audits with):
 
 1. **Size:** the frame is exactly 466×466.
-2. **Overflow:** no non-text element's corners reach past **r=219** from the
-   centre (233, 233) — the bezel-safe radius. Past the **r=205** content
+2. **Overflow:** no painted element's actual corners reach past **r=219** from
+   the centre (233, 233) — the bezel-safe radius. Past the **r=205** content
    boundary is a warning, not a failure; ticks, track rings and hands reach
    r209–214 by design and are reported together, not per element. Text boxes
    warn past r=221 (box corners are not glyphs). `bg_` layers and arc/progress
-   paths are exempt by construction.
+   paths are exempt by construction. Judge painted content, not layout boxes:
+   a fill-free auto-layout container paints nothing itself, so it is exempt —
+   the starter's `comp_stats` row (466 px wide at y=348, its box corners about
+   r260 from the centre) must not fail this rule; its painted children are
+   judged on their own instead. For a rotated element, use its actual
+   (rotated) corners, not the corners of its axis-aligned bounding box, which
+   overstates the reach.
 3. **Rotation sanity:** rotated ticks, batons, rays and hands are expected;
    a rotated text, background, ring or unknown-pattern layer usually means a
    drag went wrong — look at it before slicing.
@@ -85,8 +95,16 @@ the handoff bridge (read-only; it exports no PNGs itself):
    below), named as the manifest's `file` field says
    (`A100_001_<layer>.png`, sequence continuing across frames). If bulk import
    ever rejects the suffixed names, fall back to plain `A100_xxx.png` and work
-   from the manifest mapping. Include the root frame's background fill in the
-   exported images for both the active and AOD faces — the starter frames
+   from the manifest mapping. Hands are the one kind of slice **not** exported
+   as drawn: Theme Studio expects a rotating hand image to start at
+   12 o'clock and rotates it from there about its pivot (see Huawei's
+   [watch face production guide](https://developer.huawei.com/consumer/en/doc/content/production-example-0000001530293740/)),
+   so export each `hand_*` from a copy rotated back to 12 o'clock (rotation 0,
+   pointing up — the starter's preview hands sit at 304.3° / 51.6° / 216° for
+   10:08:36) and keep the master file at the preview angles for screenshots.
+   Exporting the preview-rotated hand as drawn would bake that angle into the
+   slice and shift every shipped hand by it. Include the root frame's
+   background fill in the exported images for both the active and AOD faces — the starter frames
    carry it as the frame fill (`Dial/Background` on the active face, black on
    the AOD twin), so export through a path that includes that fill (for
    example by keeping a `bg_` ground layer as the rearmost layer of the
@@ -103,22 +121,32 @@ the handoff bridge (read-only; it exports no PNGs itself):
    the hands and complications into the background PNG, underneath the
    dynamic slices that repeat them; restore visibility after the export.
 
-   Skip the manifest entries that the background already bakes in: the
-   starter's `bg_dial` ground and its `mtick_*`/`idx_*` ticks and rings list
-   beside the dynamic slices, but they are part of the frame background
-   render, so ship
-   them only through that PNG, never as their own files — otherwise the same
-   pixels ship twice, overlapping.
+   Skip only the manifest entries your chosen background export actually
+   baked in. Exporting the (isolated) frame itself bakes in the starter's
+   `bg_dial` ground and its `mtick_*`/`idx_*` ticks and rings, so those entries
+   ship only through that PNG, never as their own files — otherwise the same
+   pixels ship twice, overlapping. If a separate `bg_` ground layer is your
+   background export instead, only that layer's own artwork is in the PNG:
+   the `mtick_*`/`idx_*` ticks and rings beside it are **not** baked in, so
+   export those entries separately (or fold them into the background slice
+   before exporting it) — skipping them there would lose the dial furniture.
 
    Give the frame background export its own mapping, since the manifest lists
    the frame's descendants and not the frame itself: the frame PNG therefore
    has no `file` or placement entry, and must not reuse a child layer's.
    Continue the manifest's sequence with the frame's name in the layer slot
    (`A100_<n>_S01_ACTIVE.png`, `A100_<n>_S01_AOD.png`). Its placement is the
-   frame origin, not a tight-bounds estimate: the slice covers the full
-   466×466 canvas with its top-left at (0, 0), so `offsetFromCenter` is (0, 0)
-   and `tightBoundsEstimate` is the whole frame box, not the ornament's
-   content bounds.
+   frame origin, not a tight-bounds estimate — provided the actual export
+   bounds match the frame: the slice covers the full 466×466 canvas with its
+   top-left at (0, 0), so `offsetFromCenter` is (0, 0) and
+   `tightBoundsEstimate` is the whole frame box, not the ornament's content
+   bounds. Verify the exported PNG really is 466×466: a frame shadow or blur
+   reaching outside the frame makes the export larger and start outside the
+   frame origin, and placing that PNG at (0, 0) would shift the background
+   against every slice. When the bounds differ, derive the placement from the
+   actual exported bounds instead — top-left at the frame origin plus
+   (export minimum − frame minimum), `offsetFromCenter` the exported centre
+   minus the dial centre (233, 233) — and record those values.
 
    Keep the ground layer in the background slice only. Hand and complication
    slices stay transparent: a dial-sized ground placed behind a hand slice
