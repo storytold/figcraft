@@ -266,6 +266,17 @@ impl Popped {
     }
 }
 
+/// What the composer holds for one conversation: the draft, its attachments, the layers named
+/// with @, the skills picked with / and the instructions that go with it unseen.
+#[derive(Default)]
+struct Composer {
+    draft: String,
+    images: Vec<Attachment>,
+    mentioned: Vec<(LayerRef, icons::Icon)>,
+    skills: Vec<String>,
+    hidden: Option<String>,
+}
+
 /// The chat panel's state, kept on the window.
 #[derive(Default)]
 pub struct Chat {
@@ -380,6 +391,9 @@ pub struct Chat {
     /// Queued requests of other conversations (by conversation key), kept until that conversation
     /// is on screen again, with whether its last turn failed.
     parked: std::collections::HashMap<String, (Vec<String>, bool)>,
+    /// What the composer held for each file's conversation while another file's shows (by
+    /// conversation key): a draft never goes to a file it wasn't typed for.
+    composers: std::collections::HashMap<String, Composer>,
     /// The last turn ended in an error: queued requests wait for the person.
     pub(crate) turn_failed: bool,
     /// New chat was asked for while a turn was running: it opens once that turn is over.
@@ -769,6 +783,7 @@ impl Chat {
         }
         self.save_entries();
         self.park_queue();
+        self.park_composer();
         self.doc_key = key;
         // The document may have moved on to a newer conversation.
         self.conv_key = self
@@ -783,9 +798,36 @@ impl Chat {
         self.design_sent = None;
         self.catalog_sent = None;
         self.pages_sent = None;
-        self.mentioned.clear();
+        self.unpark_composer();
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
+        }
+    }
+
+    /// The composer of the conversation on screen waits for it while another file's shows. With
+    /// no file's conversation on screen yet (what was typed before the first one loaded), it stays.
+    fn park_composer(&mut self) {
+        if self.doc_key.is_none() {
+            return;
+        }
+        let composer = Composer {
+            draft: std::mem::take(&mut self.draft),
+            images: std::mem::take(&mut self.images),
+            mentioned: std::mem::take(&mut self.mentioned),
+            skills: std::mem::take(&mut self.picked_skills),
+            hidden: self.hidden.take(),
+        };
+        let empty = composer.draft.is_empty() && composer.images.is_empty() && composer.mentioned.is_empty() && composer.skills.is_empty();
+        if !empty || composer.hidden.is_some() {
+            self.composers.insert(self.conv().unwrap_or_default(), composer);
+        }
+    }
+
+    /// The composer as it was left for the conversation now on screen (empty for one that had
+    /// none).
+    fn unpark_composer(&mut self) {
+        if let Some(c) = self.composers.remove(&self.conv().unwrap_or_default()) {
+            (self.draft, self.images, self.mentioned, self.picked_skills, self.hidden) = (c.draft, c.images, c.mentioned, c.skills, c.hidden);
         }
     }
 
@@ -3853,13 +3895,13 @@ pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
     app.chat.excluded.clear();
     refresh_selection(app);
     let Some(prompt) = prompt else { return };
+    // The request is this file's: its conversation is on screen before the prompt goes in.
+    app.chat.sync_document(document_key(app));
+    app.chat.draft = prompt.to_string();
     if !app.chat.ready() {
-        app.chat.draft = prompt.to_string();
         return;
     }
-    app.chat.draft = prompt.to_string();
     if let Some(ctx) = ctx {
-        app.chat.sync_document(document_key(app));
         send(app, &ctx);
     }
 }

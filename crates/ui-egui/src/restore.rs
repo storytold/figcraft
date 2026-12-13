@@ -364,10 +364,10 @@ fn panels(ui: &mut UiState, saved: &SavedWindow) {
 }
 
 /// Where the Agent tab's conversation is in a window of its own, when it was moved out of window
-/// `id`.
-fn agent_window(app: &FigApp, id: u64) -> Option<SavedPlace> {
+/// `id` (`None`: whichever window it was moved out of).
+fn agent_window(app: &FigApp, id: Option<u64>) -> Option<SavedPlace> {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(p) = app.chat.popped.as_ref().filter(|p| p.home == id) {
+    if let Some(p) = app.chat.popped.as_ref().filter(|p| id.is_none_or(|id| p.home == id)) {
         let geo = &p.geo;
         return Some(SavedPlace {
             rect: geo.rect(),
@@ -422,12 +422,20 @@ pub(crate) fn snapshot(app: &FigApp) -> SavedSession {
             left_collapsed: ui.left_collapsed,
             panel_widths: Some([ui.left_width, ui.right_width]),
             groups,
-            agent_window: agent_window(app, id),
+            agent_window: agent_window(app, Some(id)),
         }
     };
     let main = window(0, &wins.main, &app.ui, app.session.ds().ok().map(|d| d.uid));
     let others = wins.list.iter().map(|w| window(w.id, &w.geo, &w.pane.ui, w.active)).filter(|w| !w.tabs.is_empty());
-    SavedSession { windows: std::iter::once(main).chain(others).take(figcraft_engine::restore::MAX_WINDOWS).collect() }
+    let mut windows: Vec<SavedWindow> = std::iter::once(main).chain(others).take(figcraft_engine::restore::MAX_WINDOWS).collect();
+    // The chat's own window is kept even when the window it was moved out of isn't (it holds only
+    // files never saved): it comes back with the main window.
+    if windows.iter().all(|w| w.agent_window.is_none())
+        && let Some(first) = windows.first_mut()
+    {
+        first.agent_window = agent_window(app, None);
+    }
+    SavedSession { windows }
 }
 
 /// After the main window drew: keep the session with the preferences when it changed (at once,
@@ -651,8 +659,9 @@ fn apply(app: &mut FigApp, ctx: &Context, placed: Vec<Placed>) {
             crate::windows::take_tabs(app, 0, &p.docs, p.front.filter(|_| !keep_front));
             agent_back(app, ctx, 0, &p.saved);
         } else if one || (p.docs.is_empty() && !app.session.restore.joining().any(|(w, _)| w == k)) {
-            // Its tabs (none open yet) are the main window's.
+            // Its tabs (none open yet) are the main window's, and so is the chat's own window.
             crate::windows::take_tabs(app, 0, &p.docs, None);
+            agent_back(app, ctx, 0, &p.saved);
         } else {
             let mut ui = UiState { title_bar: app.ui.title_bar, ..UiState::default() };
             panels(&mut ui, &p.saved);

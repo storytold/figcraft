@@ -340,16 +340,54 @@ fn session_restore_opens_the_chat_window_again_where_it_was() {
 }
 
 #[test]
+fn the_chat_window_is_kept_when_the_window_it_left_is_not() {
+    let mut u = agent_tab();
+    let _second = Second::install(&u);
+    // Moved out of a window holding only a file never saved, which the session doesn't keep.
+    u.run("file.new", json!({}));
+    let index = u.app.session.docs.len() - 1;
+    let other = crate::windows::open(&mut u.app, &u.ctx, Some(index), None, None).expect("a second window");
+    u.frame(vec![]);
+    let ctx = u.ctx.clone();
+    crate::windows::as_window(&mut u.app, other, |app| crate::chat::set_window(app, &ctx, Some(true)));
+    assert_eq!(popped(&u)["home"], json!(other));
+    let saved = crate::restore::snapshot(&u.app);
+    assert_eq!(saved.windows.len(), 1, "the other window isn't kept");
+    assert!(saved.windows[0].agent_window.is_some(), "the chat's window is, with the main window");
+
+    // A saved window none of whose files reopen: its chat window comes back with the main window.
+    u.run("agent.window", json!({"on": false}));
+    let gone = std::env::temp_dir().join(format!("figcraft-chat-gone-{}", std::process::id())).join("gone.figcraft");
+    let session = json!({"windows": [
+        {"tabs": []},
+        {"tabs": [{"path": gone.to_string_lossy()}], "agentWindow": {"rect": [200.0, 100.0, 420.0, 720.0], "monitor": [0.0, 0.0, 1440.0, 900.0]}}
+    ]});
+    u.run("session.restore", json!({"session": session}));
+    u.frame(vec![]);
+    assert_eq!(popped(&u)["home"], json!(0), "back in its own window, working in the main window");
+    let place = &u.app.chat.popped.as_ref().expect("popped").geo;
+    assert_eq!(crate::chat::window_builder(place, false).position, Some(pos2(200.0, 100.0)), "where it was");
+}
+
+#[test]
 fn returning_the_chat_from_another_window_docks_it_with_its_own_file() {
     let (mut u, second, other) = two_windows().expect("a second window");
     let file = u.app.session.ds().expect("the main window's file").uid;
+    // Conversations kept on disk, as the app keeps them, so each file's comes back.
+    let dir = std::env::temp_dir().join(format!("figcraft-chat-return-{}", std::process::id()));
+    u.app.chat.chats_dir = Some(dir.clone());
     u.run("agent.window", json!({"on": true}));
-    // This file's conversation (the test keeps no chats on disk: set once the file is in front).
+    let key = u.app.chat.doc_key.clone();
+    // This file's conversation, an unsent draft and an attached image.
     u.app.chat.entries = vec![Entry::User("Make a pricing card".into()), Entry::Assistant("Done: one card.".into())];
     u.app.chat.draft = "unsent".into();
+    let mut png = Vec::new();
+    image::RgbaImage::new(2, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).expect("a png");
+    let ctx = u.ctx.clone();
+    u.app.chat.attach_png(&ctx, "shot.png".into(), &png);
+    assert_eq!(u.app.chat.images.len(), 1);
     second.frame(&mut u, vec![]);
     // Return chat to the side panel, in the other window's Agent tab.
-    let ctx = u.ctx.clone();
     idle_main(&u);
     crate::windows::as_window(&mut u.app, other, |app| {
         app.ui.left_tab = LeftTab::Agent;
@@ -364,6 +402,25 @@ fn returning_the_chat_from_another_window_docks_it_with_its_own_file() {
     assert_eq!(u.app.session.ds().expect("its file").uid, file);
     assert!(button(&main_tree(&mut u), "Open chat in a new window").is_some(), "the conversation is in its panel");
     assert_eq!(u.app.chat.draft, "unsent", "still the draft of its own file's conversation");
+
+    // The other window, still on its Agent tab, draws its own file's conversation: A's draft and
+    // image aren't in its composer, so nothing of them can be sent to that file.
+    let mut input = RawInput { viewport_id: crate::windows::viewport(other), ..Default::default() };
+    input.viewports.insert(crate::windows::viewport(other), ViewportInfo::default());
+    let app = &mut u.app;
+    ctx.run_ui(input, |ui| {
+        crate::windows::as_window(app, other, |app| crate::chat::panel(app, ui));
+    })
+    .textures_delta
+    .clear();
+    assert_ne!(u.app.chat.doc_key, key, "the other window's file's conversation");
+    assert!(u.app.chat.draft.is_empty() && u.app.chat.images.is_empty(), "an empty composer there");
+    assert!(u.app.chat.entries.is_empty());
+    // Back in the first window: its conversation, draft and image, together, for its own file.
+    u.frame(vec![]);
+    assert_eq!(u.app.chat.doc_key, key);
+    assert_eq!((u.app.chat.entries.len(), u.app.chat.draft.as_str(), u.app.chat.images.len()), (2, "unsent", 1));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
