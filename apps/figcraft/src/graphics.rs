@@ -72,7 +72,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
-use eframe::wgpu::{self, AdapterInfo, Backends, DeviceType, Dx12Compiler, InstanceFlags, Limits, PowerPreference};
+use eframe::wgpu::{self, AdapterInfo, Backends, DeviceType, Dx12Compiler, Dx12SwapchainKind, InstanceFlags, Limits, PowerPreference};
 
 /// Which of the [`attempts`] this start is: set by the app itself when it starts again.
 pub const ATTEMPT_ENV: &str = "FIGCRAFT_GRAPHICS_ATTEMPT";
@@ -204,6 +204,9 @@ pub fn apply(options: &mut WgpuConfiguration, attempt: Attempt) {
     let instance = &mut create.instance_descriptor;
     instance.backends = attempt.backends;
     instance.backend_options.dx12.shader_compiler = shader_compiler();
+    // Direct3D 12 presents through a composition visual rather than a window swap chain (#1915,
+    // #2339): a swap chain stretches a restored window's picture a pixel shorter, blurring its text.
+    instance.backend_options.dx12.presentation_system = Dx12SwapchainKind::from_env().unwrap_or(Dx12SwapchainKind::DxgiFromVisual);
     instance.flags = instance.flags.difference(InstanceFlags::VALIDATION_INDIRECT_CALL).with_env();
     let gpu = if attempt.fast { PowerPreference::HighPerformance } else { PowerPreference::LowPower };
     create.power_preference = PowerPreference::from_env().unwrap_or(gpu);
