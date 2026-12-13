@@ -1,6 +1,6 @@
 //! A file picked in the fill picker for a vector region's own fill goes through the same image
 //! registration as the image commands: a WebM with AV1 video fills the region as a video, and one
-//! whose video can't be decoded is refused with the decoder's reason in a toast.
+//! whose video can't be decoded (damaged data) is refused with the decoder's reason in a toast.
 
 use base64::Engine as _;
 use figcraft_color::{Paint, PaintKind};
@@ -51,13 +51,13 @@ fn an_av1_webm_picked_for_a_regions_fill_fills_it_with_the_video() {
 }
 
 #[test]
-fn a_vp8_webm_picked_for_a_regions_fill_is_refused_with_the_reason() {
+fn a_damaged_webm_picked_for_a_regions_fill_is_refused_with_the_reason() {
     let (mut u, id, target) = region_picker();
     let before = region_fills(&u, id);
     let bytes = figcraft_format::video::test_mkv("V_VP8", Vec::new(), (32, 32), [(vec![0; 16], true)]).unwrap();
     take_picked_file(&mut u.app, &target, &picked(&bytes, "clip.webm"));
     let toast = u.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-    assert!(toast.contains("WebM") && toast.contains("VP8"), "the toast says why: {toast:?}");
+    assert!(toast.contains("WebM") && toast.contains("can't be played"), "the toast says why: {toast:?}");
     assert_eq!(region_fills(&u, id), before, "the region keeps its paint");
     assert!(u.app.session.doc().unwrap().images.is_empty());
 }
