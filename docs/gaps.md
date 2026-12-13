@@ -975,7 +975,7 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   (Alt+Cmd/Ctrl+A), and `select.matchingVariants` (Q in design files; on boards Q stays the
   sticky tool), with a layer inside a variant selected: the layer of the same type at the same
   name path in each other variant, or for a text named by its characters, the text of the same
-  text style at the same rank by position in the same parent.
+  text style nearest the same place in the same parent.
 - **Sources:** the reference tool's help center articles on alignment (360039956914), matching
   objects (21523793229463), copy and paste (4409078832791), editing in bulk (21635177948567), find
   and replace (9141292269847) and frames (360041539473).

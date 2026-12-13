@@ -84,8 +84,7 @@ fn lookup_where(
 /// node (selected, or being typed in); anywhere else the key is nobody's on the canvas and ends the
 /// edit while typing, as before the binding.
 pub(crate) fn applies(app: &FigApp, b: &keymap::Binding) -> bool {
-    b.scope.fits(app.session.doc().is_ok_and(figcraft_engine::board::is_board))
-        && (b.id != "board.mindMapAdd" || figcraft_engine::board::mind_node_target(&app.session).is_some())
+    b.scope.fits(in_board(app)) && (b.id != "board.mindMapAdd" || figcraft_engine::board::mind_node_target(&app.session).is_some())
 }
 
 /// The commands whose shortcuts still apply on the home screen, where the keymap doesn't run.
@@ -212,7 +211,8 @@ pub(crate) fn handle_input(
     // An image-only clipboard brings no paste event with text: the desktop shell sends an image
     // paste event instead, and in the browser it's the key press that pastes.
     let paste_event = events.iter().any(|e| matches!(e, Event::Paste(_)));
-    let paste_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command && cmd_binding(Key::V, *modifiers) == Some("edit.paste")));
+    let board = in_board(app);
+    let paste_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command && cmd_binding(board, Key::V, *modifiers) == Some("edit.paste")));
     if paste.image || (paste_key && !paste_event) {
         crate::menus::paste(app, None, None);
     }
@@ -229,7 +229,7 @@ pub(crate) fn handle_input(
             Event::Key { key, pressed, repeat, modifiers, .. } => {
                 held = *modifiers;
                 if *key == Key::C && *pressed && !*repeat && modifiers.command {
-                    c_ran = cmd_binding(Key::C, *modifiers);
+                    c_ran = cmd_binding(board, Key::C, *modifiers);
                 }
             }
             _ => {}
@@ -239,7 +239,7 @@ pub(crate) fn handle_input(
             // chord held at the event picks the command, unless its key press already ran it (the
             // key path leaves a plain Copy to the event).
             Event::Copy => {
-                let id = cmd_binding(Key::C, held).unwrap_or("edit.copy");
+                let id = cmd_binding(board, Key::C, held).unwrap_or("edit.copy");
                 if c_ran.take() != Some(id) || id == "edit.copy" {
                     crate::menus::invoke(app, id);
                 }
@@ -444,9 +444,14 @@ pub(crate) fn release_field_for_save(response: &egui::Response) {
 
 /// The command Cmd/Ctrl+`key` runs with `m` held too (for V: `edit.paste`, `edit.pasteOver` with
 /// Shift, `edit.pasteProperties` with Alt), or `None` for a chord nothing is bound to. The keymap
-/// decides.
-fn cmd_binding(key: Key, m: Modifiers) -> Option<&'static str> {
-    lookup(keymap::Context::Canvas, key, Some(key), Modifiers { command: true, ..m }).map(|b| b.id)
+/// decides, among the bindings live in a board (`board`) or a design file.
+fn cmd_binding(board: bool, key: Key, m: Modifiers) -> Option<&'static str> {
+    lookup_where(keymap::Context::Canvas, key, Some(key), Modifiers { command: true, ..m }, |b| b.scope.fits(board)).map(|b| b.id)
+}
+
+/// Whether the file in front is a board (its keys are a board's).
+fn in_board(app: &FigApp) -> bool {
+    app.session.doc().is_ok_and(figcraft_engine::board::is_board)
 }
 
 /// What this frame's paste and copy events ask for ([`paste_events`]).
@@ -469,6 +474,7 @@ pub struct PasteEvents {
 /// Call at the start of every frame: it reads the raw events, which keys consumed by panels or the
 /// presenter still carry.
 pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
+    let board = in_board(app);
     let held = &mut app.ui.held;
     let mut out = PasteEvents { held: *held, ..Default::default() };
     ctx.input(|i| {
@@ -478,7 +484,7 @@ pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
                 // A key carries the modifiers held at it, with or without a modifier change event.
                 Event::Key { modifiers, .. } => *held = *modifiers,
                 // Without Cmd/Ctrl held it's another paste key (Shift+Insert, a Paste key).
-                Event::Paste(_) if held.command => out.drop_text |= cmd_binding(Key::V, *held) != Some("edit.paste"),
+                Event::Paste(_) if held.command => out.drop_text |= cmd_binding(board, Key::V, *held) != Some("edit.paste"),
                 Event::PasteImage(_) => out.image = true,
                 // Keys let go in another window never come back as releases.
                 Event::WindowFocused(false) => *held = Modifiers::NONE,

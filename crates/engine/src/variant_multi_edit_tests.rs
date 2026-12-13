@@ -182,6 +182,36 @@ fn select_matching_ranks_same_style_unnamed_texts_by_where_they_sit_not_their_st
     assert_eq!(select_matching(&mut s, &[title]), [title, heading], "the text on top matches the text on top");
 }
 
+#[test]
+fn select_matching_pairs_an_unnamed_text_with_the_one_where_it_sits_when_a_variant_leaves_one_out() {
+    let mut s = Session::new();
+    // A heading above a body text; the second variant has the body text only, where it was.
+    let variants = sized_set(&mut s, &["A", "B"], |s, f, size| {
+        if size == "A" {
+            ex(s, "text.create", json!({"text": "Heading", "x": 10, "y": 5, "parent": f}));
+        }
+        ex(s, "text.create", json!({"text": format!("Body {size}"), "x": 10, "y": 25, "parent": f}));
+    });
+    let lowest = |s: &Session, v: NodeId| kids(s, v).into_iter().max_by(|a, b| y_of(s, *a).total_cmp(&y_of(s, *b))).unwrap();
+    let (body_a, body_b) = (lowest(&s, variants[0]), lowest(&s, variants[1]));
+    assert_eq!(select_matching(&mut s, &[body_b]), [body_b, body_a], "the body text, not the heading above it");
+}
+
+#[test]
+fn select_matching_reaches_through_a_main_component_made_inside_a_variant() {
+    let mut s = Session::new();
+    let variants = sized_set(&mut s, &["A", "B"], |s, f, _| {
+        let badge = idv(&ex(s, "frame.create", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": f, "name": "Badge"})));
+        ex(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 8, "height": 8, "parent": badge, "props": {"name": "Dot"}}));
+        ex(s, "component.create", json!({"ids": [badge]}));
+    });
+    let [badge_a, badge_b] = [0, 1].map(|k| layer(&s, variants[k], "Badge"));
+    let [dot_a, dot_b] = [badge_a, badge_b].map(|b| layer(&s, b, "Dot"));
+    assert_eq!(select_matching(&mut s, &[dot_a]), [dot_a, dot_b], "a layer in the nested main");
+    assert_eq!(select_matching(&mut s, &[badge_a]), [badge_a, badge_b], "the nested main itself");
+    assert_eq!(ex(&mut s, "select.matchingVariants", json!({}))["selection"], json!([badge_a, badge_b]), "Q takes it too");
+}
+
 fn y_of(s: &Session, id: NodeId) -> f64 {
     node(s, id).transform.translation().y
 }

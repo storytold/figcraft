@@ -761,9 +761,18 @@ fn name_path(doc: &Document, root: NodeId, id: NodeId) -> Option<Vec<(String, us
     Some(out)
 }
 
+/// The variant layer `id` is inside: its closest ancestor that is a variant of a set, through a
+/// main component made inside the variant. `None` for a variant itself and for any layer outside
+/// variants.
+fn enclosing_variant(doc: &Document, id: NodeId) -> Option<NodeId> {
+    doc.ancestors(id)
+        .into_iter()
+        .find(|a| doc.node(*a).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. })) && variant_set(doc, *a).is_some())
+}
+
 /// Whether `id` is a layer inside a variant of a set (not the variant itself).
 pub fn in_variant(doc: &Document, id: NodeId) -> bool {
-    owning_component(doc, id).is_some_and(|v| v != id && variant_set(doc, v).is_some())
+    enclosing_variant(doc, id).is_some()
 }
 
 /// The text of an unnamed text layer, `None` for any other layer. Its name is the one its
@@ -784,39 +793,37 @@ fn same_text_style(a: &Node, b: &Node, ta: &TextData, tb: &TextData) -> bool {
         && tb.style.shows_text_style(&ta.style)
 }
 
-/// Where layer `n` sits in its parent: its centre in the parent's space, as (y, x).
-fn place(n: &Node) -> (f64, f64) {
-    let c = n.transform * Point::new(n.width / 2.0, n.height / 2.0);
-    (c.y, c.x)
+/// Where layer `n` sits in its parent: its centre in the parent's space.
+fn place(n: &Node) -> Point {
+    n.transform * Point::new(n.width / 2.0, n.height / 2.0)
 }
 
 /// The layers Select matching layers pairs with layer `id` inside a variant, in the set's other
 /// variants, in the set's order: the layer of the same type at its name path ([`name_path`]); for
 /// an unnamed text, among the unnamed texts of the same style in the parent at the same name path,
-/// the one at the same rank when they are ranked by where they sit (top to bottom, then left to
-/// right), whatever it reads and whatever the stacking order. None when `id` isn't a layer inside
-/// a variant of a set.
+/// the one whose place in that parent is nearest this one's, whatever it reads, however they are
+/// stacked and whichever of them a variant leaves out. None when `id` isn't a layer inside a
+/// variant of a set.
 pub fn variant_counterparts(doc: &Document, id: NodeId) -> Vec<NodeId> {
-    let Some(n) = doc.node(id).filter(|_| in_variant(doc, id)) else { return Vec::new() };
-    let Some(variant) = owning_component(doc, id) else { return Vec::new() };
+    let Some(n) = doc.node(id) else { return Vec::new() };
+    let Some(variant) = enclosing_variant(doc, id) else { return Vec::new() };
     let Some(set) = variant_set(doc, variant) else { return Vec::new() };
     let others = doc.node(set).map(|s| s.children.as_slice()).unwrap_or_default();
     let others = others.iter().copied().filter(|o| *o != variant && owning_component(doc, *o) == Some(*o));
     match (unnamed_text(n), n.parent) {
         (Some(text), Some(parent)) => {
-            // The parent's unnamed texts of this one's style, ranked by where they sit.
-            let alike = |p: NodeId| -> Vec<NodeId> {
+            let Some(path) = name_path(doc, variant, parent) else { return Vec::new() };
+            let at = place(n);
+            // The parent's unnamed text of this one's style nearest where this one sits.
+            let nearest = |p: NodeId| -> Option<NodeId> {
                 let kids = doc.node(p).map(|pn| pn.children.as_slice()).unwrap_or_default();
-                let mut same: Vec<&Node> =
-                    kids.iter().filter_map(|c| doc.node(*c)).filter(|c| unnamed_text(c).is_some_and(|t| same_text_style(n, c, text, t))).collect();
-                same.sort_by(|a, b| {
-                    let (pa, pb) = (place(a), place(b));
-                    pa.0.total_cmp(&pb.0).then(pa.1.total_cmp(&pb.1))
-                });
-                same.into_iter().map(|c| c.id).collect()
+                kids.iter()
+                    .filter_map(|c| doc.node(*c))
+                    .filter(|c| unnamed_text(c).is_some_and(|t| same_text_style(n, c, text, t)))
+                    .min_by(|a, b| (place(a) - at).hypot2().total_cmp(&(place(b) - at).hypot2()))
+                    .map(|c| c.id)
             };
-            let (Some(path), Some(k)) = (name_path(doc, variant, parent), alike(parent).iter().position(|c| *c == id)) else { return Vec::new() };
-            others.filter_map(|o| find(doc, o, &path).and_then(|p| alike(p).get(k).copied())).collect()
+            others.filter_map(|o| find(doc, o, &path).and_then(nearest)).collect()
         }
         _ => {
             let Some(path) = name_path(doc, variant, id) else { return Vec::new() };
