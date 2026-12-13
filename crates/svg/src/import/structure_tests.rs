@@ -263,6 +263,9 @@ fn text_layers_are_named_by_their_text_or_id() {
 #[test]
 fn document_css_can_center_a_right_to_left_label() {
     figcraft_text::scan_system_fonts();
+    if figcraft_text::fontdb::find_face("Inter", "Regular").is_none() {
+        return;
+    }
     for marker in ["", r#"data-figcraft-rtl-start="true""#] {
         let (d, _) = import(&format!(
             r#"<style>.caption {{ text-anchor: middle }}</style>

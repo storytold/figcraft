@@ -292,9 +292,11 @@ fn cropped_frame_background_excludes_its_editable_children() {
     let mut reopened = Document::new("Received");
     let page = reopened.first_page().unwrap();
     import_svg(&mut reopened, svg.as_bytes(), page, 0., 0., "Ticket").unwrap();
-    assert!(reopened.nodes().any(|n| matches!(&n.kind, NodeKind::Text(t) if t.characters == "Edit me")));
+    if figcraft_text::fontdb::find_face("Inter", "Regular").is_some() {
+        assert!(reopened.nodes().any(|n| matches!(&n.kind, NodeKind::Text(t) if t.characters == "Edit me")));
+        assert!(reopened.nodes().any(|n| n.name == "1 / Label"));
+    }
     assert!(reopened.nodes().any(|n| n.name == "Badge"));
-    assert!(reopened.nodes().any(|n| n.name == "1 / Label"));
     assert_eq!(reopened.images.len(), 1);
     doc.get_mut(label).unwrap().strokes = vec![Paint::solid(Color::WHITE)];
     assert!(!export_svg(&doc, &[frame], &opts).unwrap().contains("<text"));

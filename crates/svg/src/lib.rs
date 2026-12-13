@@ -911,19 +911,23 @@ impl W<'_> {
         let chars: Vec<char> = t.characters.chars().collect();
         let mut spans = SvgWriter::fragment();
         let mut gxf = xf;
-        if let Some((layout, dy)) = figcraft_text::layout_node(n) {
-            // A truncated line's source range is not the displayed ellipsis.
-            if self.opts.clipboard_name.is_some() && layout.truncated {
-                return None;
-            }
+        // A fontless layout can contain empty lines with no source ranges.
+        // Use the text fallback below, except when the box could hide a suffix.
+        let clipboard = self.opts.clipboard_name.is_some();
+        let laid_out = figcraft_text::layout_node(n);
+        if clipboard && laid_out.as_ref().is_some_and(|(layout, _)| layout.truncated) {
+            return None;
+        }
+        let laid_out = laid_out.filter(|(layout, _)| !clipboard || !layout.glyphs.is_empty());
+        if clipboard && laid_out.is_none() && t.auto_resize == figcraft_doc::TextAutoResize::Truncate {
+            return None;
+        }
+        if let Some((layout, dy)) = laid_out {
             // A uniformly fitted clipboard label can keep its text. Scale its ink once
             // and undo that scale on each already-fitted baseline. Mixed warps still
             // need individual outlines, as does regular export of vertically fitted type.
             let sy = layout.glyphs.first().map_or(1.0, |g| g.warp.as_coeffs()[3]);
-            if !(sy.is_finite() && sy > 0.0)
-                || (sy != 1.0 && self.opts.clipboard_name.is_none())
-                || layout.glyphs.iter().any(|g| g.warp.as_coeffs()[3] != sy)
-            {
+            if !(sy.is_finite() && sy > 0.0) || (sy != 1.0 && !clipboard) || layout.glyphs.iter().any(|g| g.warp.as_coeffs()[3] != sy) {
                 return None;
             }
             gxf = xf * Affine::translate((0.0, dy)) * Affine::scale_non_uniform(1.0, sy);
@@ -971,7 +975,7 @@ impl W<'_> {
                 let (x, y) = layout.glyphs.get(line.glyph_start).map_or((0.0, line.baseline), |g| (g.x, g.y));
                 // SVG anchors an RTL chunk at its right edge. Isolate each such
                 // line so trailing punctuation follows its own paragraph.
-                let rtl = self.opts.clipboard_name.is_some() && line.rtl;
+                let rtl = clipboard && line.rtl;
                 // The line box includes paragraph indent and excludes hanging
                 // punctuation. Anchor at the rightmost positioned glyph instead.
                 let x = if rtl { glyphs.iter().map(|g| g.x + g.advance).reduce(f64::max).unwrap_or(x) } else { x };
