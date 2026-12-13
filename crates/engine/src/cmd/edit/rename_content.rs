@@ -6,7 +6,8 @@
 //! - a name given by hand: `object.rename`, `object.batchRename` and `node.set {name}` mark the
 //!   layer ([`mark_named`]), so even a typed "Frame 12" is kept. Files from before the mark have
 //!   none, and there the name's look alone decides;
-//! - a text layer named after its own words, as `text.create` names it ([`text_layer_name`]);
+//! - a text layer named after its own words, as `text.create` and the text editor name it
+//!   (`cmd::props::text_layer_name`);
 //! - an instance, named after its component. Its contents are not sent: they follow the component.
 //!
 //! Without `names` the command hands the layers to the window, which asks the model and comes back
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::agent::AgentModel;
 use crate::params::{boolean, get, id_of, req_targets};
-use crate::{BatchStep, EngineError, Result, Session, bad};
+use crate::{EngineError, Result, Session, bad};
 
 const CMD: &str = "object.renameFromContent";
 
@@ -58,8 +59,6 @@ pub const MAX_RENAMED: usize = 1_000;
 const MAX_TEXT: usize = 160;
 /// A name the model gives is cut to this many characters.
 pub const MAX_NAME: usize = 120;
-/// The longest name `text.create` takes from a text's first line (characters).
-const TEXT_NAME_CHARS: usize = 64;
 
 /// Is `name` a name the app gave the layer (`Frame 12`, `Rectangle`), not one a person typed?
 pub fn is_default_name(name: &str) -> bool {
@@ -71,16 +70,21 @@ pub fn is_default_name(name: &str) -> bool {
     DEFAULT_BASES.contains(&base)
 }
 
-/// The name a new text layer takes from its text: its first line, cut to 64 characters; `None`
-/// when that line is blank.
-pub fn text_layer_name(characters: &str) -> Option<String> {
-    let first: String = characters.lines().next().unwrap_or("").chars().take(TEXT_NAME_CHARS).collect();
-    (!first.trim().is_empty()).then_some(first)
-}
-
 /// Mark the layer's name as given by hand, so Rename layers keeps it.
 pub fn mark_named(n: &mut Node) {
     n.plugin_data.insert(NAMED_KEY.into(), "1".into());
+}
+
+/// Give the layers `ids` the name `name` as a rename does (`object.rename`): the name, marked as
+/// given by hand. Only these layers change: the matching layers of other variants are left to the
+/// command that runs this.
+pub(crate) fn rename(doc: &mut Document, ids: &[NodeId], name: &str) -> Result<()> {
+    for id in ids {
+        let n = doc.get_mut(*id)?;
+        n.name = name.to_string();
+        mark_named(n);
+    }
+    Ok(())
 }
 
 /// Inside an instance (its contents follow its component).
@@ -91,7 +95,8 @@ fn in_instance(doc: &Document, id: NodeId) -> bool {
 /// May the layer get a new name from its content?
 fn renameable(doc: &Document, id: NodeId) -> bool {
     let Some(n) = doc.node(id) else { return false };
-    let named_after_text = matches!(&n.kind, NodeKind::Text(t) if text_layer_name(&t.characters).as_deref() == Some(n.name.as_str()));
+    let named_after_text =
+        matches!(&n.kind, NodeKind::Text(t) if crate::cmd::props::text_layer_name(&t.characters).as_deref() == Some(n.name.as_str()));
     !matches!(n.kind, NodeKind::Page { .. } | NodeKind::Instance { .. })
         && !n.plugin_data.contains_key(NAMED_KEY)
         && !named_after_text
@@ -174,6 +179,12 @@ pub(crate) fn rename_from_content(s: &mut Session, p: &Value) -> Result<Value> {
             ));
         }
         AgentModel::Busy => return Err(EngineError::Disabled(CMD.into(), "layers are already being renamed: try again when that finishes".into())),
+        AgentModel::ToolsOnly => {
+            return Err(EngineError::Disabled(
+                CMD.into(),
+                "the AI model connected in the Agent tab can't be asked without its own tools (a shell): connect another one to rename layers from their content".into(),
+            ));
+        }
         AgentModel::Ready => {}
     }
     let layers = describe(s.doc()?, &roots)?;
@@ -191,8 +202,8 @@ pub(crate) fn rename_from_content(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Apply the names (`{id: name}` or `[{id, name}]`) to the layers of `roots` the rule lets change,
-/// as one undo step through `object.rename`. A name for any other layer, in the selection or not,
-/// is skipped.
+/// as one undo step, each as `object.rename` names it but only that layer, never the matching
+/// layers of other variants. A name for any other layer, in the selection or not, is skipped.
 fn apply(s: &mut Session, roots: &[NodeId], names: &Value) -> Result<Value> {
     let pairs: Vec<(Option<NodeId>, Option<&str>)> = match names {
         Value::Object(m) => m.iter().map(|(k, v)| (k.trim().parse().ok().map(NodeId), v.as_str())).collect(),
@@ -200,7 +211,7 @@ fn apply(s: &mut Session, roots: &[NodeId], names: &Value) -> Result<Value> {
         _ => return Err(bad(CMD, "`names` must be an object {id: name} or an array [{id, name}]")),
     };
     let allowed = renameable_in(s.doc()?, roots)?;
-    let mut steps = Vec::new();
+    let mut plan: Vec<(NodeId, String)> = Vec::new();
     let mut renamed = Vec::new();
     let mut skipped = Vec::new();
     for (id, name) in pairs {
@@ -213,14 +224,19 @@ fn apply(s: &mut Session, roots: &[NodeId], names: &Value) -> Result<Value> {
             continue;
         }
         renamed.push(id.0);
-        steps.push(BatchStep::new("object.rename", json!({"ids": [id.0], "name": name})));
+        plan.push((id, name));
     }
-    if steps.is_empty() {
+    if plan.is_empty() {
         return Err(EngineError::Disabled(
             CMD.into(),
             "none of the names is for a layer of the selection with a default name such as \"Frame 12\" (names given by hand are kept)".into(),
         ));
     }
-    s.batch("Rename layers", &steps)?;
+    // Directly, in one undo step: each name is for one layer only, so the matching layers of
+    // other variants keep theirs even when variants are edited together.
+    s.grouped("Rename layers", |s| {
+        let doc = s.doc_mut()?;
+        plan.iter().try_for_each(|(id, name)| rename(doc, &[*id], name))
+    })?;
     Ok(json!({"renamed": renamed, "skipped": skipped}))
 }

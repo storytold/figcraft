@@ -75,9 +75,17 @@ fn is_batch(program: &Path) -> bool {
 
 /// Whether the request goes to the program on standard input instead of as an argument: OpenCode
 /// or Codex started through a batch launcher, whose command line can't carry a line break and is
-/// cut off at about 8,000 characters.
+/// cut off at about 8,000 characters, and a request that only wants text back ([`Turn::mcp_url`]
+/// empty), which describes many layers and can be longer than any command line (32,767 characters
+/// on Windows).
 fn prompt_on_stdin(turn: &Turn<'_>) -> bool {
-    matches!(turn.kind, ApiKind::OpenCode | ApiKind::Codex) && is_batch(turn.program)
+    matches!(turn.kind, ApiKind::OpenCode | ApiKind::Codex) && (is_batch(turn.program) || turn.mcp_url.is_empty())
+}
+
+/// Whether the program reads the request from standard input: as [`prompt_on_stdin`], or Claude
+/// Code given images or a request that only wants text back, as one message ([`stdin_message`]).
+fn piped(turn: &Turn<'_>) -> bool {
+    prompt_on_stdin(turn) || (turn.kind == ApiKind::ClaudeCode && (!turn.images.is_empty() || turn.mcp_url.is_empty()))
 }
 
 /// The request as the program reads it: Codex has no flag for added instructions, so its first
@@ -250,7 +258,7 @@ fn lists_standalone(help: &str) -> bool {
 pub fn command(turn: &Turn<'_>, files: &[PathBuf], standalone: bool) -> Command {
     let mut cmd = Command::new(turn.program);
     hidden(&mut cmd);
-    let piped = (turn.kind == ApiKind::ClaudeCode && !turn.images.is_empty()) || prompt_on_stdin(turn);
+    let piped = piped(turn);
     cmd.current_dir(turn.workdir).stdin(if piped { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     match turn.kind {
         ApiKind::ClaudeCode => {
@@ -276,6 +284,7 @@ pub fn command(turn: &Turn<'_>, files: &[PathBuf], standalone: bool) -> Command 
             }
             if piped {
                 // The request, images included, arrives as one message on standard input.
+                // A request that only wants text back comes there too: it can be long.
                 cmd.args(["--input-format", "stream-json"]);
             } else {
                 cmd.arg("--").arg(turn.prompt);
@@ -824,6 +833,33 @@ mod tests {
     }
 
     #[test]
+    fn a_long_request_for_text_only_never_goes_on_the_command_line() {
+        let dir = std::env::temp_dir();
+        // Many layers' text: longer than any command line Windows can start.
+        let long = "Layer text with words in it\n".repeat(2_000);
+        for kind in [ApiKind::ClaudeCode, ApiKind::Codex, ApiKind::OpenCode] {
+            let turn = Turn {
+                kind,
+                program: Path::new("agent"),
+                model: "",
+                session: None,
+                prompt: &long,
+                system: "rules",
+                mcp_url: "",
+                mcp_token: "",
+                workdir: &dir,
+                images: &[],
+            };
+            let cmd = command(&turn, &[], false);
+            let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(args.iter().map(String::len).sum::<usize>() < 2_000, "{kind:?}: the request is not an argument");
+            assert!(piped(&turn), "{kind:?}: it goes on standard input");
+            let message = if prompt_on_stdin(&turn) { request(&turn) } else { stdin_message(&turn) };
+            assert!(message.contains("Layer text with words in it"), "{kind:?}");
+        }
+    }
+
+    #[test]
     fn a_resumed_codex_turn_keeps_the_read_only_sandbox() {
         let dir = std::env::temp_dir();
         let turn = Turn {
@@ -1198,6 +1234,36 @@ $w = [N.W]::GetConsoleWindow()
         assert_eq!(outcome.error, None);
         let got = std::fs::read_to_string(dir.join("got.txt")).expect("the launcher ran");
         assert_eq!(got.lines().collect::<Vec<_>>(), prompt.lines().collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_text_heavy_request_for_text_only_arrives_whole() {
+        let program = launcher("text-only", "@echo %* > \"%~dp0args.txt\"\n@findstr \"^\" > \"%~dp0got.txt\"\n");
+        let dir = program.parent().expect("dir").to_path_buf();
+        // Layers with long text: far past the 32,767 characters of a Windows command line.
+        let prompt: String = (0..400).map(|i| format!("{{\"id\": {i}, \"text\": \"{}\"}}\n", "word ".repeat(30))).collect();
+        assert!(prompt.len() > 40_000);
+        let prompt = prompt.trim_end().to_string();
+        let turn = Turn {
+            kind: ApiKind::OpenCode,
+            program: &program,
+            model: "",
+            session: None,
+            prompt: &prompt,
+            system: "rules",
+            mcp_url: "",
+            mcp_token: "",
+            workdir: &dir,
+            images: &[],
+        };
+        let outcome = run(&turn, &mut |_| {}, &Arc::new(AtomicBool::new(false)));
+        assert_eq!(outcome.error, None);
+        let got = std::fs::read_to_string(dir.join("got.txt")).expect("the launcher ran");
+        assert_eq!(got.lines().collect::<Vec<_>>(), prompt.lines().collect::<Vec<_>>());
+        let args = std::fs::read_to_string(dir.join("args.txt")).expect("the launcher ran");
+        assert!(args.len() < 1_000, "the request is not on the command line: {args}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

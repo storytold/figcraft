@@ -478,7 +478,7 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let name = string(p, "name").unwrap_or_else(|| {
         if let NodeKind::Text(td) = &kind
-            && let Some(first) = super::edit::rename_content::text_layer_name(&td.characters)
+            && let Some(first) = super::props::text_layer_name(&td.characters)
         {
             return first;
         }

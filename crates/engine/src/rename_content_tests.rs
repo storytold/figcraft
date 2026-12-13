@@ -88,6 +88,11 @@ fn without_a_model_the_command_says_so_and_changes_nothing() {
     s.agent_model = AgentModel::Busy;
     let err = s.execute("object.renameFromContent", &json!({"ids": [c.frame]})).unwrap_err();
     assert!(matches!(&err, EngineError::Disabled(_, why) if why.contains("already being renamed")), "{err}");
+
+    s.agent_model = AgentModel::ToolsOnly;
+    let err = s.execute("object.renameFromContent", &json!({"ids": [c.frame]})).unwrap_err();
+    assert!(matches!(&err, EngineError::Disabled(_, why) if why.contains("without its own tools")), "{err}");
+    assert!(s.ui_requests.iter().all(|r| r.kind != "agent.renameLayers"));
 }
 
 #[test]
@@ -136,6 +141,31 @@ fn names_apply_to_default_named_layers_in_one_undo_step() {
     ex(&mut s, "edit.undo", json!({}));
     assert_eq!(name(&s, c.frame), "Frame 12");
     assert_eq!(name(&s, c.rect), "Rectangle 3");
+}
+
+#[test]
+fn a_name_reaches_only_its_own_layer_while_variants_are_edited_together() {
+    let mut s = Session::new();
+    let mut variants = Vec::new();
+    for (k, size) in ["S", "L"].into_iter().enumerate() {
+        let f = idv(&ex(&mut s, "frame.create", json!({"x": k as f64 * 200.0, "y": 0, "width": 120, "height": 40, "name": format!("Size={size}")})));
+        ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 120, "height": 40, "parent": f}));
+        variants.push(idv(&ex(&mut s, "component.create", json!({"ids": [f]}))));
+    }
+    ex(&mut s, "component.combineVariants", json!({"ids": variants.clone()}));
+    let bg = |s: &Session, v: NodeId| s.doc().unwrap().node(v).unwrap().children[0];
+    let (bg_s, bg_l) = (bg(&s, variants[0]), bg(&s, variants[1]));
+    // The small one keeps the default name; the large one's layer was named the same by hand.
+    s.doc_mut().unwrap().get_mut(bg_s).unwrap().name = "Rectangle 1".into();
+    ex(&mut s, "object.rename", json!({"ids": [bg_l], "name": "Rectangle 1"}));
+    assert_eq!(ex(&mut s, "component.multiEditVariants", json!({}))["on"], true);
+    let depth = s.undo_depth().0;
+
+    let v = ex(&mut s, "object.renameFromContent", json!({"ids": [variants[0]], "names": {bg_s.0.to_string(): "Background"}}));
+    assert_eq!(v["renamed"], json!([bg_s.0]));
+    assert_eq!(name(&s, bg_s), "Background");
+    assert_eq!(name(&s, bg_l), "Rectangle 1", "the other variant's layer keeps the name given by hand");
+    assert_eq!(s.undo_depth().0, depth + 1, "one undo step");
 }
 
 #[test]

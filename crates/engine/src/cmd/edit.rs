@@ -355,12 +355,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 return ok();
             }
             let name = req_string("object.rename", p, "name")?;
-            let doc = s.doc_mut()?;
-            for i in ids {
-                let n = doc.get_mut(i)?;
-                n.name = name.clone();
-                rename_content::mark_named(n);
-            }
+            rename_content::rename(s.doc_mut()?, &ids, &name)?;
             ok()
         }),
         spec!(
@@ -373,7 +368,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "object.renameFromContent",
             "Rename layers",
-            "{ids?, list? (only describe the layers), names? ({id: name} or [{id, name}]: apply them, as one undo step, to the layers of ids (or the selection) the rule lets change; others are skipped)} the AI model connected in the Agent tab names the layers and all their descendants from their content; only default names (Frame 12, Rectangle 3) change: names given by hand (object.rename, object.batchRename, node.set), text named after its words and instances stay; refused when no model is connected, and for more than 5000 layers or 1000 to rename",
+            "{ids?, list? (only describe the layers), names? ({id: name} or [{id, name}]: apply them, as one undo step, to the layers of ids (or the selection) the rule lets change; others are skipped)} the AI model connected in the Agent tab names the layers and all their descendants from their content; only default names (Frame 12, Rectangle 3) change: names given by hand (object.rename, object.batchRename, node.set), text named after its words and instances stay; refused when no model is connected or the connected one can't be asked without its own tools (Codex), and for more than 5000 layers or 1000 to rename",
             false,
             rename_content::rename_from_content
         ),

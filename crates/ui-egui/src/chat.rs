@@ -2915,8 +2915,10 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             send(app, ctx);
         }
         Some(Action::RenameLayers) => {
-            let ids: Vec<u64> = app.chat.selection.iter().map(|(l, _)| l.id).filter(|id| !app.chat.excluded.contains(id)).collect();
-            app.run("object.renameFromContent", json!({"ids": ids}));
+            if !crate::menus::dev_mode_refuses(app, RENAME_COMMAND) {
+                let ids: Vec<u64> = app.chat.selection.iter().map(|(l, _)| l.id).filter(|id| !app.chat.excluded.contains(id)).collect();
+                app.run(RENAME_COMMAND, json!({"ids": ids}));
+            }
         }
         Some(Action::RemoveImage(i)) if i < app.chat.images.len() => {
             app.chat.images.remove(i);
@@ -3649,7 +3651,9 @@ pub(crate) fn context_menu(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> bool {
     let rename = crate::menus::item(ui, &crate::i18n::command(RENAME_COMMAND, "Rename layers"), "", true, false, t);
     crate::menus::separator(ui);
     if rename {
-        app.run(RENAME_COMMAND, json!({}));
+        if !crate::menus::dev_mode_refuses(app, RENAME_COMMAND) {
+            app.run(RENAME_COMMAND, json!({}));
+        }
         return true;
     }
     match picked {
@@ -3668,12 +3672,15 @@ const RENAME_COMMAND: &str = "object.renameFromContent";
 const RENAME_ASK: &str = crate::i18n::tr_noop("Rename the layers from their content");
 
 /// Each frame: finish a rename the model has answered, then tell the engine whether a model can
-/// take a rename (`object.renameFromContent`): none connected, free, or busy with one already.
+/// take a rename (`object.renameFromContent`): none connected, one that can't be asked without its
+/// own tools, free, or busy with one already.
 pub fn publish_model(app: &mut FigApp) {
     use figcraft_engine::agent::AgentModel;
     crate::rename_layers::poll(app);
     app.session.agent_model = if !app.chat.ready() {
         AgentModel::None
+    } else if app.chat.agents.active().is_some_and(|p| !figcraft_agent::answers_without_tools(p.kind)) {
+        AgentModel::ToolsOnly
     } else if app.chat.rename_job.is_some() {
         AgentModel::Busy
     } else {

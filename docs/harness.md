@@ -115,9 +115,16 @@ offers a few example requests, or the connection choices when nothing is connect
   The window asks the connected model on its own, outside the conversation and with no tools, so
   the composer's draft, attachments and versions setting are untouched: each layer's kind, name,
   text (its first 160 characters), the component an instance comes from and the layer it is in,
-  150 layers per request, every layer of the selection. It keeps only names for the layers it asked
-  about and applies them with the same command (`names`), as one undo step; the command checks
-  them again against the selection and the rule. A selection of more than 5,000 layers, or more
+  150 layers per request, every layer of the selection. A command-line agent gets the request on
+  its standard input, never on its command line, however much text the layers hold. Codex is not
+  asked (it always keeps a shell and the MCP servers of its own configuration): with it connected
+  the command is refused and says why. An answer that isn't the JSON asked for, or leaves out a
+  layer of its request, is asked for once more; if that one falls short too, nothing is renamed and
+  the window says so. It keeps only names for the layers it asked about and applies them with the
+  same command (`names`), as one undo step of its own, and each to its own layer only, even while
+  matching layers of all variants are edited together; names that arrive during a drag or resize
+  wait for it to end. The command checks them again against the selection and the rule. A
+  selection of more than 5,000 layers, or more
   than 1,000 to rename, is refused before anything is sent. **Only default names change**: a name
   the app gave ("Frame 12", "Rectangle 3", "Text", "Union") is replaced. A name given by hand
   (Rename, Batch rename, `node.set {name}`; marked on the layer, so a typed "Frame 12" is kept too),

@@ -239,9 +239,22 @@ impl Drop for Worker {
     }
 }
 
+/// Whether a connection of this kind can be sent a request with no tools at all ([`complete`]).
+/// The HTTP endpoints are sent none, Claude Code is started with no built-in tools and no MCP
+/// server, and OpenCode with every tool of its agent off. Codex can't be: it always keeps its
+/// shell (in a sandbox) and the MCP servers of the person's own configuration.
+pub fn answers_without_tools(kind: ApiKind) -> bool {
+    kind != ApiKind::Codex
+}
+
 /// One request on its own, outside any conversation and with no tools: the model's whole answer to
-/// `prompt`. A command-line agent runs once without FigCraft's tools. Setting `cancel` stops it.
+/// `prompt`. A command-line agent runs once without FigCraft's tools, the request on its standard
+/// input. A connection that can't run without tools ([`answers_without_tools`]) is refused.
+/// Setting `cancel` stops it.
 pub fn complete(provider: &Provider, system: &str, prompt: &str, cancel: &Arc<AtomicBool>) -> Result<String, String> {
+    if !answers_without_tools(provider.kind) {
+        return Err(format!("{} can't be asked without its own tools; connect another model in the Agent tab", provider.kind.label()));
+    }
     let mut text = String::new();
     match provider.kind {
         ApiKind::OpenAiCompletions | ApiKind::AnthropicMessages => {
@@ -364,6 +377,22 @@ fn history_present(path: &std::path::Path) -> bool {
             log::warn!("can't check the saved conversation: {}", e.kind());
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod complete_tests {
+    use super::{ApiKind, Provider, complete};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_connection_that_keeps_its_own_tools_is_never_started() {
+        // Codex keeps a shell and the person's own MCP servers whatever it is told: refused before
+        // the program is looked for, so it can't run even where it is installed.
+        let provider = Provider::new("Codex", ApiKind::Codex, "");
+        let err = complete(&provider, "rules", "name these", &Arc::new(AtomicBool::new(false))).unwrap_err();
+        assert!(err.contains("without its own tools"), "{err}");
     }
 }
 
