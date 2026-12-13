@@ -196,8 +196,17 @@ pub(crate) fn rename_from_content(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let ids: Vec<u64> = roots.iter().map(|i| i.0).collect();
+    // Each layer to rename by its lasting token too: an id can be given again to a new layer
+    // (undo a layer's creation, draw another) while the model answers.
+    let document = s.doc()?;
+    let guids: serde_json::Map<String, Value> = layers
+        .iter()
+        .filter(|l| l["rename"] == json!(true))
+        .filter_map(|l| l["id"].as_u64())
+        .filter_map(|id| Some((id.to_string(), json!(document.node(NodeId(id))?.guid.to_string()))))
+        .collect();
     let doc = s.ds()?.uid;
-    s.request_ui("agent.renameLayers", json!({"doc": doc, "ids": ids, "layers": layers}));
+    s.request_ui("agent.renameLayers", json!({"doc": doc, "ids": ids, "layers": layers, "guids": guids}));
     Ok(json!({"sent": count}))
 }
 
@@ -239,11 +248,15 @@ fn apply(s: &mut Session, roots: &[NodeId], names: &Value) -> Result<Value> {
     // Directly, in one undo step: each name is for one layer only, so the matching layers of
     // other variants keep theirs even when variants are edited together. The checks every edit
     // goes through (a version shown read-only, a live session's access, library copies) run inside
-    // the group, so a refused rename leaves the undo and redo history as they were.
+    // the group, after normalising, so a refused rename leaves the undo and redo history as they
+    // were.
     s.grouped("Rename layers", |s| {
         let before = s.ds()?.doc.clone();
         let doc = s.doc_mut()?;
         plan.iter().try_for_each(|(id, name)| rename(doc, &[*id], name))?;
+        // Instances follow a renamed component now, so the step records the pages they are on
+        // (Undo from one of those pages takes the rename back).
+        crate::normalize(doc, &before);
         s.check_grouped_edit(CMD, before)
     })?;
     Ok(json!({"renamed": renamed, "skipped": skipped}))

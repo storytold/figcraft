@@ -116,8 +116,9 @@ offers a few example requests, or the connection choices when nothing is connect
   the composer's draft, attachments and versions setting are untouched: each layer's kind, name,
   text (its first 160 characters), the component an instance comes from and the layer it is in,
   150 layers per request, every layer of the selection. Each layer to rename also carries a short
-  summary of what it holds (up to 12 texts, components and hand-given names, nearest first), so a
-  container is named from its contents even when they fall in another request. Only a model
+  summary of what it holds (up to 12 entries, nearest first: texts and components, then
+  hand-given names in the room left), so a container is named from its contents even when they
+  fall in another request. Only a model
   connected with an API key is asked: a command-line agent (Claude Code, Codex, OpenCode) runs
   with the tools, hooks and MCP servers of its own setup, so with one connected the command is
   refused and says why, before anything is sent. An answer that isn't the JSON asked for, leaves
@@ -125,8 +126,10 @@ offers a few example requests, or the connection choices when nothing is connect
   that one falls short too, nothing is renamed and the window says so. It keeps only names for the
   layers it asked about and applies them with the same command (`names`), as one undo step of its
   own, and each to its own layer only, even while matching layers of all variants are edited
-  together; names that arrive during a drag or resize wait for it to end, and names that arrive
-  after switching to Inspect are dropped. The command checks them again against the selection and
+  together, and with the instances that follow a renamed component in the same step, so Undo
+  from an instance's page takes it back. Names that arrive during a drag or resize wait for it to
+  end; names that arrive after switching to Inspect are dropped, and so is a name for a layer that
+  was removed meanwhile, even if a new layer took its id. The command checks them again against the selection and
   the rule, skips a name a layer already has (it stays a default name), and refuses them, leaving
   undo and redo as they were, while an earlier version is shown. A selection of more than 5,000
   layers, or more than 1,000 to rename, is refused before anything is sent. **Only default names change**: a name

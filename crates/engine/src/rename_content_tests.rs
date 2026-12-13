@@ -105,6 +105,8 @@ fn with_a_model_the_request_goes_to_the_agent_tab() {
     let req = s.ui_requests.iter().find(|r| r.kind == "agent.renameLayers").expect("a request for the Agent tab");
     assert_eq!(req.data["ids"], json!([c.frame.0]));
     assert!(listed(&req.data).contains(&(c.rect.0, true)));
+    let guid = s.doc().unwrap().node(c.rect).unwrap().guid.to_string();
+    assert_eq!(req.data["guids"][c.rect.0.to_string()], json!(guid), "each layer to rename by its lasting token");
 }
 
 #[test]
@@ -214,6 +216,31 @@ fn a_name_the_layer_already_has_is_skipped_and_keeps_it_renameable() {
     let v = ex(&mut s, "object.renameFromContent", json!({"ids": [c.frame], "names": names}));
     assert_eq!(v["renamed"], json!([c.frame.0]));
     assert_eq!(v["skipped"], json!([c.rect.0]));
+}
+
+#[test]
+fn undo_on_the_page_of_an_instance_takes_back_a_rename_of_its_component() {
+    let mut s = Session::new();
+    let p1 = s.page().unwrap();
+    let main_frame = add(&mut s, p1, NodeKind::Frame, "Frame 1");
+    let rect = add(&mut s, main_frame, NodeKind::Rectangle, "Rectangle 1");
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [main_frame]})));
+    let p2 = idv(&ex(&mut s, "page.add", json!({"name": "Two"})));
+    ex(&mut s, "page.select", json!({"id": p2}));
+    let instance = idv(&ex(&mut s, "instance.create", json!({"component": main, "parent": p2})));
+    let copy = s.doc().unwrap().node(instance).unwrap().children[0];
+    // An older edit on the instance's page.
+    let older = idv(&ex(&mut s, "shape.rectangle", json!({"x": 400, "y": 0, "width": 10, "height": 10, "parent": p2})));
+    ex(&mut s, "page.select", json!({"id": p1}));
+
+    ex(&mut s, "object.renameFromContent", json!({"ids": [main], "names": {rect.0.to_string(): "Background"}}));
+    assert_eq!(name(&s, copy), "Background", "the instance follows its component");
+
+    ex(&mut s, "page.select", json!({"id": p2}));
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(name(&s, copy), "Rectangle 1", "undo there takes back the rename");
+    assert_eq!(name(&s, rect), "Rectangle 1");
+    assert!(s.doc().unwrap().node(older).is_some(), "not the older edit");
 }
 
 #[test]

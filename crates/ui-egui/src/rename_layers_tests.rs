@@ -103,6 +103,25 @@ fn a_container_is_asked_about_with_what_it_holds_even_beyond_its_request() {
     assert!(contains.iter().all(|e| e.as_str().is_some_and(|e| e.len() < 200)), "each entry cut short");
 }
 
+#[test]
+fn a_summary_keeps_room_for_text_past_many_nearer_hand_given_names() {
+    // Twenty hand-named rows sit nearest the frame; its only text comes after the first request.
+    let mut layers = vec![json!({"id": 1, "kind": "frame", "name": "Frame 1", "rename": true})];
+    layers.extend((0..20u64).map(|i| json!({"id": 10 + i, "kind": "frame", "name": format!("Row {i}"), "parent": 1, "rename": false})));
+    layers.extend(
+        (0..CHUNK as u64).map(|i| json!({"id": 100 + i, "kind": "rectangle", "name": format!("Rectangle {i}"), "parent": 1, "rename": true})),
+    );
+    layers.push(json!({"id": 900, "kind": "text", "name": "Order summary", "text": "Order summary", "parent": 1, "rename": false}));
+    let (first, _) = &requests(&layers)[0];
+    assert!(!first.contains("\"id\":900"), "the text itself is in another request");
+    let listed: Value = first.split_once("Layers: ").and_then(|(_, l)| serde_json::from_str(l).ok()).unwrap_or_default();
+    let frame = listed.as_array().and_then(|l| l.iter().find(|l| l["id"] == json!(1))).cloned().unwrap_or_default();
+    let contains: Vec<&str> = frame["contains"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert_eq!(contains.first().copied(), Some("Order summary"), "text before hand-given names: {contains:?}");
+    assert!(contains.iter().any(|e| e.starts_with("Row ")), "names fill the room left: {contains:?}");
+    assert!(contains.len() < 20, "still bounded");
+}
+
 /// A stand-in OpenAI-compatible endpoint that answers every request with `answer` and hands the
 /// request bodies over.
 fn stand_in(answer: String) -> Option<(String, std::sync::mpsc::Receiver<String>)> {
@@ -298,4 +317,26 @@ fn names_that_arrive_after_switching_to_inspect_are_not_applied() {
     assert!(app.chat.rename_job.is_none(), "the model answered");
     assert_eq!(name(&app, frame).as_deref(), Some("Frame 12"), "Inspect doesn't edit");
     assert_eq!(app.session.undo_depth().0, depth);
+}
+
+#[test]
+fn a_layer_that_took_the_id_of_one_asked_about_is_not_renamed_for_it() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let frame = created(&mut app, json!({"type": "frame", "name": "Frame 12", "x": 0, "y": 0, "width": 300, "height": 200})).expect("a frame");
+    let rect = created(&mut app, json!({"type": "rectangle", "name": "Rectangle 3", "parent": frame, "x": 0, "y": 0, "width": 50, "height": 50}))
+        .expect("a rectangle");
+    connect(&mut app, json!({frame.to_string(): "Sign-in card", rect.to_string(): "Card background"}).to_string()).expect("stand-in");
+    app.run("object.renameFromContent", json!({"ids": [frame]})).expect("sent");
+
+    // While the model answers: the rectangle's creation is undone and another layer is drawn,
+    // which gets the same id.
+    app.run("edit.undo", json!({}));
+    let other = created(&mut app, json!({"type": "rectangle", "name": "Rectangle 3", "parent": frame, "x": 0, "y": 0, "width": 50, "height": 50}))
+        .expect("a rectangle");
+    assert_eq!(other, rect, "the id was given again");
+    until_answered(&mut app);
+    crate::chat::publish_model(&mut app);
+    assert!(app.chat.rename_job.is_none(), "the model answered");
+    assert_eq!(name(&app, other).as_deref(), Some("Rectangle 3"), "the new layer keeps its name");
+    assert_eq!(name(&app, frame).as_deref(), Some("Sign-in card"), "the layer still there is renamed");
 }

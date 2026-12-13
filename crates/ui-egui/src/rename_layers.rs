@@ -35,8 +35,9 @@ pub(crate) struct Job {
     doc: u64,
     /// The layers the command was run on.
     roots: Vec<u64>,
-    /// The layers the rule lets change, when the request was made.
-    eligible: BTreeSet<u64>,
+    /// The layers the rule lets change, when the request was made, each with its lasting token
+    /// (`Node::guid`): a layer that took one's id meanwhile is not renamed for it.
+    eligible: BTreeMap<u64, String>,
     result: Receiver<Result<BTreeMap<u64, String>, String>>,
     /// The model's answer, kept while a gesture on the canvas is under way.
     pub(crate) answer: Option<Result<BTreeMap<u64, String>, String>>,
@@ -110,25 +111,25 @@ const CONTENTS: usize = 12;
 /// Each entry of the summary is cut to this many characters.
 const CONTENT_CHARS: usize = 60;
 
-/// What the layer `id` holds, nearest first: the text of its text layers, the components its
-/// instances come from and the names given by hand, at most [`CONTENTS`] entries.
+/// What the layer `id` holds, at most [`CONTENTS`] entries, nearest first: the text of its text
+/// layers and the components its instances come from, which say the most, then names given by
+/// hand in whatever room is left.
 fn contents(children: &BTreeMap<u64, Vec<&Value>>, id: u64) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut said = Vec::new();
+    let mut named = Vec::new();
     let mut queue: std::collections::VecDeque<u64> = [id].into();
     let mut seen = BTreeSet::from([id]);
-    while let Some(at) = queue.pop_front() {
+    let cut = |e: &str| e.chars().take(CONTENT_CHARS).collect::<String>();
+    'walk: while let Some(at) = queue.pop_front() {
         for l in children.get(&at).into_iter().flatten() {
-            if out.len() >= CONTENTS {
-                return out;
+            match (l["text"].as_str(), l["component"].as_str()) {
+                (Some(t), _) if !t.trim().is_empty() => said.push(cut(t.trim())),
+                (_, Some(c)) => said.push(cut(&format!("instance of {c}"))),
+                _ if l["rename"] == json!(false) && named.len() < CONTENTS => named.extend(l["name"].as_str().map(cut)),
+                _ => {}
             }
-            let entry = match (l["text"].as_str(), l["component"].as_str()) {
-                (Some(t), _) if !t.trim().is_empty() => Some(t.trim().to_string()),
-                (_, Some(c)) => Some(format!("instance of {c}")),
-                _ if l["rename"] == json!(false) => l["name"].as_str().map(str::to_string),
-                _ => None,
-            };
-            if let Some(e) = entry {
-                out.push(e.chars().take(CONTENT_CHARS).collect());
+            if said.len() >= CONTENTS {
+                break 'walk;
             }
             if let Some(child) = l["id"].as_u64()
                 && seen.insert(child)
@@ -137,7 +138,9 @@ fn contents(children: &BTreeMap<u64, Vec<&Value>>, id: u64) -> Vec<String> {
             }
         }
     }
-    out
+    let room = CONTENTS - said.len();
+    said.extend(named.into_iter().take(room));
+    said
 }
 
 /// The names the layers to rename have now.
@@ -210,7 +213,8 @@ pub(crate) fn start(app: &mut FigApp, data: &Value) {
         return;
     };
     let layers: Vec<Value> = data["layers"].as_array().cloned().unwrap_or_default();
-    let eligible = eligible(&layers);
+    let eligible: BTreeMap<u64, String> =
+        eligible(&layers).into_iter().filter_map(|id| Some((id, data["guids"][id.to_string()].as_str()?.to_string()))).collect();
     let (Some(doc), false) = (data["doc"].as_u64(), eligible.is_empty()) else { return };
     let roots: Vec<u64> = data["ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
     let (requests, current) = (requests(&layers), current_names(&layers));
@@ -265,8 +269,12 @@ fn apply(app: &mut FigApp, job: &Job, names: BTreeMap<u64, String>) {
         app.toast(tr("Developer Mode only inspects: the layers were not renamed."));
         return;
     }
-    let names: Map<String, Value> =
-        names.into_iter().filter(|(id, _)| job.eligible.contains(id)).map(|(id, name)| (id.to_string(), Value::String(name))).collect();
+    // Only the layers asked about: a layer that took one's id meanwhile has another token.
+    let still = |id: u64| {
+        let guid = app.session.doc().ok().and_then(|d| d.node(figcraft_doc::NodeId(id)).map(|n| n.guid.to_string()));
+        guid.is_some() && job.eligible.get(&id) == guid.as_ref()
+    };
+    let names: Map<String, Value> = names.into_iter().filter(|(id, _)| still(*id)).map(|(id, name)| (id.to_string(), Value::String(name))).collect();
     if names.is_empty() {
         app.toast(tr("The model gave no names for these layers."));
         return;
