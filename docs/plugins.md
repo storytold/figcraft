@@ -846,9 +846,15 @@ again from each call back.
   panel/session and renames only the suggested layers in that scope still carrying that name,
   in one undo step. Where a layer's guid token was recorded at the Check, Fix renames it only
   if today's token is the same one — a missing or different token counts as changed, so a
-  recreated layer reusing the id cannot rename; where no token was recorded (a legacy layer
-  or engine), the token gate is off and the name/type/geometry/membership checks decide
-  exactly as before. The `guid` field is a string hex value; a reply of any other type is
+  recreated layer reusing the id cannot rename. A layer recorded *without* a token on a
+  token-capable engine (a layer from a file saved before tokens existed) is skipped and
+  reported separately as tokenless — nothing about it changed, but its identity was never
+  established, so Fix cannot verify it; rename those manually (Check and Fix say how many).
+  Only on an engine without the `guid` field at all is the token gate off, with the
+  name/type/geometry/membership checks deciding exactly as before. If the file is refreshed
+  from another path after the Check (the document name and the checked roots both changed),
+  the remembered scope is invalidated and Fix asks for a fresh Check. The `guid` field is a
+  string hex value; a reply of any other type is
   treated as no token, which fails closed (a recorded token then counts as changed). The
   legacy retry is tied to the engine's exact `unknown field \`guid\`` error format: if that
   format ever changes, the plugin does not silently degrade — Check fails and Fix counts the

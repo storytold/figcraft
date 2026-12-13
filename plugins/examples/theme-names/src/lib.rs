@@ -372,7 +372,9 @@ fn active_document(engine: EngineCall) -> Option<(u64, Option<String>)> {
 /// about the whole scope, unlike the per-root fingerprint below. `doc.list`'s dirty
 /// flag cannot separate a refresh from a save (both end clean), so it gates nothing
 /// either; a same-tab refresh is covered only as far as the fingerprint and the
-/// per-layer name gate reach (see [`Fingerprint`]).
+/// per-layer name gate reach (see [`Fingerprint`]) — except a refresh from
+/// another path, which changes the document name *and* the checked roots and
+/// invalidates the remembered scope outright in `do_fix_with`.
 /// The id of the page showing for this run, from `page.list` (the read-only command
 /// the manifest also asks permission for, to bind a checked scope to its page: the
 /// page a layer was checked on is part of what Fix verifies, by fetching under the
@@ -1628,7 +1630,8 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
 
 /// The layers of `views` still present in `current` under the name, type and
 /// geometry the Check saw (type and geometry only where the Check recorded them),
-/// with the missing and changed-since-check counts: Fix renames only these, so a
+/// with the missing, changed-since-check and tokenless-recorded counts: Fix
+/// renames only these, so a
 /// layer of another document — or a new layer reusing an id after an undo, however
 /// faithfully it copies the name — is never touched for its name alone. A layer
 /// recreated at a different place fails the geometry check even under its own root.
@@ -1638,59 +1641,67 @@ fn scan_with(engine: EngineCall, selection: &[u64], children: bool, force_page: 
 /// (even same id, name, type, geometry and slot: the impostor the other gates
 /// cannot tell apart), and a recorded token with none reported now is fail-closed
 /// the same way (the token identity cannot be verified, so the layer counts
-/// `changed`, never renamed on hope — token skips need no separate counter, they
-/// are `changed`).
+/// `changed`, never renamed on hope).
 ///
 /// `token_required` is the caller’s verdict that the running engine reports guid
 /// tokens at all (it learned the field from a rejection, or it didn’t). When it
 /// holds, a layer recorded *without* a token — a legacy layer from a file saved
-/// before tokens existed — also counts `changed`: its identity was never
-/// established, and a different tokenless layer restored into the same slot
-/// (for example by restoring an older saved version, which recycles the id
-/// allocator under a matching name/type/geometry/order) is indistinguishable
-/// from it, so Fix must skip it rather than rename on the other gates alone.
-/// Only on an engine that rejects the `guid` field outright (`token_required`
-/// false) does the gate stay off entirely, with the name/type/geometry/order
-/// gates deciding, exactly as before #3604 — there no layer can carry a token.
-fn partition_current(views: &[View], current: &[Current], token_required: bool) -> (Vec<View>, usize, usize) {
+/// before tokens existed — is skipped and counted separately as `tokenless`
+/// (not as `changed`: nothing about the layer changed since the Check, its
+/// identity simply was never established). A different tokenless layer restored
+/// into the same slot (for example by restoring an older saved version, which
+/// recycles the id allocator under a matching name/type/geometry/order) is
+/// indistinguishable from it, so Fix must skip it rather than rename on the
+/// other gates alone — and say so, so a user with an older file is told why
+/// Fix renamed nothing instead of being told their layers changed. Only on an
+/// engine that rejects the `guid` field outright (`token_required` false) does
+/// the gate stay off entirely, with the name/type/geometry/order gates
+/// deciding, exactly as before #3604 — there no layer can carry a token.
+fn partition_current(views: &[View], current: &[Current], token_required: bool) -> (Vec<View>, usize, usize, usize) {
     let current: HashMap<u64, CurrentRef<'_>> =
         current.iter().map(|(id, name, ty, geo, sib, guid)| (*id, (name.as_str(), ty.as_deref(), *geo, *sib, guid.as_deref()))).collect();
-    let (mut kept, mut missing, mut changed) = (Vec::new(), 0, 0);
+    let (mut kept, mut missing, mut changed, mut tokenless) = (Vec::new(), 0, 0, 0);
     for (id, expected, root, expected_ty, expected_geo, page, parent, expected_sib, parent_name, guid, in_component) in views {
         match current.get(id) {
             None => missing += 1,
-            Some(&(name, ty, geo, order_ok, current_guid))
-                if name == expected.as_str()
+            Some(&(name, ty, geo, order_ok, current_guid)) => {
+                let other_gates_ok = name == expected.as_str()
                     && (expected_ty.is_none() || expected_ty.as_deref() == ty)
                     && (expected_geo.is_none() || *expected_geo == geo)
-                    && (expected_sib.is_none() || order_ok)
-                    && (match (guid.as_deref(), current_guid) {
-                        (Some(recorded), Some(now)) => recorded == now,
-                        // No recorded token: identity established only where the engine
-                        // has no tokens to give (see the token gate note above) — there
-                        // today's token (or its absence) decides nothing.
-                        (None, _) => !token_required,
-                        _ => false,
-                    }) =>
-            {
-                kept.push((
-                    *id,
-                    name.to_string(),
-                    *root,
-                    expected_ty.clone(),
-                    *expected_geo,
-                    *page,
-                    *parent,
-                    *expected_sib,
-                    parent_name.clone(),
-                    guid.clone(),
-                    *in_component,
-                ))
+                    && (expected_sib.is_none() || order_ok);
+                // No recorded token: identity established only where the engine
+                // has no tokens to give (see the token gate note above) — there
+                // today's token (or its absence) decides nothing.
+                let token_ok = match (guid.as_deref(), current_guid) {
+                    (Some(recorded), Some(now)) => recorded == now,
+                    (None, _) => !token_required,
+                    _ => false,
+                };
+                if other_gates_ok && token_ok {
+                    kept.push((
+                        *id,
+                        name.to_string(),
+                        *root,
+                        expected_ty.clone(),
+                        *expected_geo,
+                        *page,
+                        *parent,
+                        *expected_sib,
+                        parent_name.clone(),
+                        guid.clone(),
+                        *in_component,
+                    ));
+                } else if other_gates_ok && guid.is_none() && token_required {
+                    // Everything measurable still matches; the only reason to
+                    // skip is the missing recorded token.
+                    tokenless += 1;
+                } else {
+                    changed += 1;
+                }
             }
-            Some(_) => changed += 1,
         }
     }
-    (kept, missing, changed)
+    (kept, missing, changed, tokenless)
 }
 
 /// Whether any strict ancestor of `id` in the capture's parent chain is a
@@ -1908,7 +1919,7 @@ fn promoted_root(view: &View, parents: &HashMap<u64, Option<u64>>, retained: &Ha
 /// under the same name, type and absolute geometry — or in the same slot of the
 /// same parent — is indistinguishable unless a token was recorded, in which case
 /// only the same token passes (see [`Fingerprint`]).
-fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut NameCache) -> (Scan, usize, usize, usize, usize) {
+fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut NameCache) -> (Scan, usize, usize, usize, usize, usize) {
     let mut present: Vec<View> = Vec::new();
     let mut reads: HashMap<u64, LayerRead> = HashMap::new();
     let (mut missing, mut unreadable) = (0, 0);
@@ -1936,7 +1947,7 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
     // The reads above already asked for `guid` (through `read_layer`/`node_get`), so on a
     // guid-less engine the rejection has been learned by now and the token gate stays off;
     // on a guid-capable engine a tokenless recorded layer fails closed (see `partition_current`).
-    let (partitioned, partition_missing, mut changed) = partition_current(&present, &current0, !guid_unsupported());
+    let (partitioned, partition_missing, mut changed, tokenless) = partition_current(&present, &current0, !guid_unsupported());
     // Analyze before any ancestry work: only layers carrying a suggestion are
     // rename candidates and pay for membership queries — a validly named layer
     // (most of a large page) never triggers a page walk per distinct name.
@@ -2101,6 +2112,7 @@ fn scan_ids(scope: &Scope, memberships: &HashMap<u64, Membership>, cache: &mut N
         },
         missing + partition_missing,
         changed,
+        tokenless,
         unreadable,
         unknown_entries,
     )
@@ -2172,16 +2184,32 @@ fn omitted_line(scan: &Scan, shown: usize, findings_returned: bool) -> Option<St
     ))
 }
 
+/// How many of a capture's layers were recorded without a guid token on an
+/// engine that reports tokens — layers from a file saved before tokens
+/// existed. Fix will skip exactly those (their identity was never
+/// established), so Check already says so instead of letting the Fix report
+/// read as if the layers had changed. On an engine without the `guid` field
+/// the token gate is off and nothing is counted here.
+fn recorded_tokenless(scan: &Scan) -> usize {
+    if guid_unsupported() {
+        return 0;
+    }
+    scan.views.iter().filter(|view| view.9.is_none()).count()
+}
+
 /// The scan's heading, its findings one log line each (details stop at
 /// [`reported_count`], the same cap as the returned JSON), how many checked layers no
 /// longer exist or changed since the Check, and any findings past the cap. Every line
 /// goes through `budget`. `unresolved_parents` is the captured scope's parentless
 /// count (see [`unresolved_parent_count`]); `findings_returned` distinguishes a
 /// Check result JSON (carries findings) from a Fix result JSON (counts only).
+/// `tokenless` counts layers skipped (at Fix) or about to be skipped (at
+/// Check) solely because no guid token was recorded for them.
 fn report(
     scan: &Scan,
     missing: usize,
     changed: usize,
+    tokenless: usize,
     unreadable: usize,
     unknown: usize,
     unresolved_parents: usize,
@@ -2200,6 +2228,12 @@ fn report(
     }
     if changed > 0 {
         budget.emit(&format!("theme-names: {changed} checked layer(s) changed since check and were skipped"));
+    }
+    if tokenless > 0 {
+        budget.emit(&format!(
+            "theme-names: {tokenless} checked layer(s) have no guid token from an older file and {} skipped — Fix cannot verify their identity; rename them manually",
+            if findings_returned { "will be" } else { "were" }
+        ));
     }
     if unreadable > 0 {
         budget.emit(&format!("theme-names: {unreadable} checked layer(s) could not be read and were skipped"));
@@ -2243,14 +2277,20 @@ fn summary(scan: &Scan) -> String {
     let fixable = scan.findings.iter().filter(|f| f.suggested.is_some()).count();
     let shown = reported_count(scan);
     let omitted = scan.findings.len() - shown;
+    let tokenless = recorded_tokenless(scan);
     format!(
-        "Checked {} layer(s) on the {}: {} problem(s), {} with a suggestion{}{}",
+        "Checked {} layer(s) on the {}: {} problem(s), {} with a suggestion{}{}{}",
         scan.checked,
         if scan.whole_page { "page" } else { "selection" },
         scan.findings.len(),
         fixable,
         if scan.truncated { " (incomplete scan: truncated at 10,000 layers)".to_string() } else { String::new() },
-        if omitted > 0 { format!("; {omitted} finding(s) omitted — {}", omitted_advice(scan, shown)) } else { String::new() }
+        if omitted > 0 { format!("; {omitted} finding(s) omitted — {}", omitted_advice(scan, shown)) } else { String::new() },
+        if tokenless > 0 {
+            format!("; {tokenless} checked layer(s) have no guid token from an older file — Fix will skip them (rename manually)")
+        } else {
+            String::new()
+        }
     )
 }
 
@@ -2268,6 +2308,7 @@ fn findings_json(scan: &Scan) -> Value {
         "documentName": scan.document_name,
         "children": scan.children,
         "fingerprintRoots": scan.fingerprint.roots.len(),
+        "tokenlessLayers": recorded_tokenless(scan),
         "totalFindings": scan.findings.len(),
         "findingsOmitted": scan.findings.len() - shown,
         "findingsBytes": bytes,
@@ -2286,7 +2327,7 @@ fn findings_json(scan: &Scan) -> Value {
 fn do_check(selection: &[u64], children: bool, whole_page: bool) -> Result<Value> {
     let scan = scan(selection, children, whole_page, false)?;
     let mut budget = LogBudget::new();
-    report(&scan, 0, 0, 0, 0, 0, true, &mut budget);
+    report(&scan, 0, 0, recorded_tokenless(&scan), 0, 0, 0, true, &mut budget);
     budget.emit("theme-names: standalone Check is a read-only report and sets no Fix scope — to fix, run Check in the panel and use Fix there, in that same panel/session");
     notify(&format!("{} — nothing renamed", summary(&scan)));
     Ok(findings_json(&scan))
@@ -2311,34 +2352,53 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
             json!({"checked": 0, "renamed": 0, "unresolved": 0, "missing": 0, "changed": 0, "needsCheck": true, "truncated": false, "incompleteScan": false}),
         );
     };
-    if !scope_belongs(&scope, active_document(engine).map(|(id, _)| id)) {
+    let active = active_document(engine);
+    if !scope_belongs(&scope, active.as_ref().map(|(id, _)| *id)) {
         log("theme-names: Fix skipped — checked in another document — run Check again in this document");
         notify("Checked in another document — run Check again here; nothing renamed");
         return Ok(
             json!({"checked": 0, "renamed": 0, "unresolved": 0, "missing": 0, "changed": 0, "needsCheck": false, "wrongDocument": true, "truncated": false, "incompleteScan": false}),
         );
     }
-    // The fingerprint no longer gates anything out: roots that no longer match are
-    // counted and logged, and their layers fall back to the per-layer name gate in
-    // `scan_ids` (unchanged layers rename, changed or deleted ones skip). The
-    // protection balance is now: document id (batch-wide, above) and the per-layer
-    // name gate are the guards; the fingerprint is an early warning that a root
-    // moved, was edited around, or was replaced — a disk replacement that preserves
-    // every checked name is caught only by the uid and name gates. One shared name
-    // cache serves the fingerprint measurement and the partition reads, so no
-    // checked layer is read twice in this run.
+    // The fingerprint no longer gates anything out by itself: roots that no longer
+    // match are counted and logged, and their layers fall back to the per-layer
+    // name gate in `scan_ids` (unchanged layers rename, changed or deleted ones
+    // skip). The protection balance is now: document id (batch-wide, above) and
+    // the per-layer name gate are the guards; the fingerprint is an early
+    // warning that a root moved, was edited around, or was replaced. The one
+    // exception is a file refresh: when the document name changed since the
+    // Check *and* checked roots changed with it, the tab's snapshot was
+    // replaced from another path under the same document id — the remembered
+    // Check no longer describes this document, so it is invalidated outright
+    // (a plain Save-As rename in-session changes the name but leaves the roots
+    // untouched, and a same-path refresh keeps the name; neither is detectable
+    // this way, and both stay covered only as far as the gates reach). One
+    // shared name cache serves the fingerprint measurement and the partition
+    // reads, so no checked layer is read twice in this run.
     let mut cache = NameCache::new(engine);
     let (now_fingerprint, memberships) = measure_scope_fingerprint(&scope, &mut cache);
     let matching = matching_roots(&scope.fingerprint, &now_fingerprint);
     let stale_roots = scope.fingerprint.roots.len() - matching.len();
-    let (scan, missing, changed, unreadable, unknown) = scan_ids(&scope, &memberships, &mut cache);
+    let active_name = active.as_ref().and_then(|(_, name)| name.as_deref());
+    let refreshed = stale_roots > 0 && scope.document_name.is_some() && active_name.is_some() && active_name != scope.document_name.as_deref();
+    if refreshed {
+        clear_scope();
+        log(
+            "theme-names: Fix skipped — the file was refreshed from another path since the last Check (document name and checked roots changed); the remembered Check was invalidated — run Check again",
+        );
+        notify("File refreshed since the last Check — run Check again; nothing renamed");
+        return Ok(
+            json!({"checked": 0, "renamed": 0, "unresolved": 0, "missing": 0, "changed": 0, "noToken": 0, "needsCheck": true, "refreshed": true, "truncated": false, "incompleteScan": false}),
+        );
+    }
+    let (scan, missing, changed, tokenless, unreadable, unknown) = scan_ids(&scope, &memberships, &mut cache);
     let mut budget = LogBudget::new();
     if stale_roots > 0 {
         budget.emit(&format!(
             "theme-names: {stale_roots} checked root(s) changed since the last Check; their layers were checked by name and membership"
         ));
     }
-    report(&scan, missing, changed, unreadable, unknown, unresolved_parent_count(&scope.views), false, &mut budget);
+    report(&scan, missing, changed, tokenless, unreadable, unknown, unresolved_parent_count(&scope.views), false, &mut budget);
     if large_scope(scope.views.len(), scope.fingerprint.roots.len()) {
         budget.emit(&format!(
             "theme-names: large scope ({} layers, {} roots) — if this run fails or is rolled back, narrow the scope ({}), then Check again",
@@ -2420,6 +2480,11 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
         String::new()
     };
     let missing_note = if missing > 0 { format!("; {missing} layer(s) no longer exist and were skipped") } else { String::new() };
+    let tokenless_note = if tokenless > 0 {
+        format!("; {tokenless} layer(s) have no guid token from an older file and were skipped (rename manually)")
+    } else {
+        String::new()
+    };
     let unreadable_note = if unreadable > 0 { format!("; {unreadable} layer(s) could not be read and were skipped") } else { String::new() };
     let unknown_note =
         if unknown > 0 { format!("; {unknown} layer(s) could not be verified under their root and were skipped") } else { String::new() };
@@ -2434,7 +2499,7 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
         String::new()
     };
     notify(&format!(
-        "Renamed {renamed} layer(s) in one undo step; {unresolved} problem(s) need a manual name{stale_note}{missing_note}{unreadable_note}{unknown_note}{component_note}{unverified_note}{incomplete}"
+        "Renamed {renamed} layer(s) in one undo step; {unresolved} problem(s) need a manual name{stale_note}{missing_note}{tokenless_note}{unreadable_note}{unknown_note}{component_note}{unverified_note}{incomplete}"
     ));
     Ok(json!({
         "checked": scan.checked,
@@ -2442,6 +2507,7 @@ fn do_fix_with(engine: EngineCall) -> Result<Value> {
         "unresolved": unresolved,
         "missing": missing,
         "changed": changed,
+        "noToken": tokenless,
         "unreadable": unreadable,
         "membershipUnknown": unknown,
         "componentMainSkipped": skipped_component_main,
@@ -2479,7 +2545,7 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
             let scan = scan(selection, children, whole_page, true)?;
             let mut budget = LogBudget::new();
             let unresolved_parents = unresolved_parent_count(&scan.views);
-            report(&scan, 0, 0, 0, 0, unresolved_parents, true, &mut budget);
+            report(&scan, 0, 0, recorded_tokenless(&scan), 0, 0, unresolved_parents, true, &mut budget);
             // A Check that could not determine its page and document arms nothing:
             // without the recorded page there is nothing to verify a later Fix
             // against, and without the document id the scope belongs nowhere.
@@ -2527,9 +2593,11 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
                 "Nothing renamed: run Check first in this panel/session — Fix applies to the last Check in this panel/session.".to_string()
             } else if result["wrongDocument"].as_bool().unwrap_or(false) {
                 "Nothing renamed: checked in another document — run Check again in this document.".to_string()
+            } else if result["refreshed"].as_bool().unwrap_or(false) {
+                "Nothing renamed: the file was refreshed from another path since the last Check — the remembered Check was invalidated; run Check again.".to_string()
             } else {
                 format!(
-                    "Renamed {} layer(s) (one undo step); {} problem(s) need manual names.{}{}{}{}{}{}{}{}",
+                    "Renamed {} layer(s) (one undo step); {} problem(s) need manual names.{}{}{}{}{}{}{}{}{}",
                     result["renamed"].as_u64().unwrap_or(0),
                     result["unresolved"].as_u64().unwrap_or(0),
                     if result["staleRoots"].as_u64().unwrap_or(0) > 0 {
@@ -2547,6 +2615,14 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
                     },
                     if result["missing"].as_u64().unwrap_or(0) > 0 {
                         format!(" {} layer(s) no longer exist and were skipped.", result["missing"].as_u64().unwrap_or(0))
+                    } else {
+                        String::new()
+                    },
+                    if result["noToken"].as_u64().unwrap_or(0) > 0 {
+                        format!(
+                            " {} layer(s) have no guid token from an older file and were skipped (rename manually).",
+                            result["noToken"].as_u64().unwrap_or(0)
+                        )
                     } else {
                         String::new()
                     },
@@ -2600,7 +2676,7 @@ fn run(input: Input) -> Result<Value> {
     }
     match input.command.as_str() {
         "panel" => panel(
-            "Check first: findings go to the plugin log, nothing is renamed, and the checked layers are remembered with their names, in this document. Where the engine reports guid tokens, the scope is bound by them too; legacy engines or layers record none and that gate is off there. Fix applies to the last Check in this panel/session: it renames only suggested layers from that checked scope whose name is unchanged since the Check (even if the selection changes), in one undo step; in another document it renames nothing. Fix lives only in this panel — there is no standalone Fix command. No selection means the whole current page. The prefixes are our team's Theme Studio handoff convention, not a Huawei rule.",
+            "Check first: findings go to the plugin log, nothing is renamed, and the checked layers are remembered with their names, in this document. Where the engine reports guid tokens, the scope is bound by them: layers from a file saved before tokens existed record none, and Fix skips those — it cannot verify their identity, so rename them manually (Check says how many); only on a legacy engine without the guid field is that gate off. Fix applies to the last Check in this panel/session: it renames only suggested layers from that checked scope whose name is unchanged since the Check (even if the selection changes), in one undo step; in another document it renames nothing, and if the file was refreshed from another path after the Check the remembered scope is invalidated — run Check again. Fix lives only in this panel — there is no standalone Fix command. No selection means the whole current page. The prefixes are our team's Theme Studio handoff convention, not a Huawei rule.",
             &Value::Null,
         ),
         // No standalone fix command: fixing is the panel's Fix button alone (see `on_event`).
@@ -2806,7 +2882,7 @@ mod tests {
         };
         // Id 1 unchanged, id 2 now carries another layer's name (another document?), id 3 gone.
         let current = vec![(1, "steps".into(), None, None, true, None), (2, "comp_weather".into(), None, None, true, None)];
-        let (kept, missing, changed) = partition_current(&scope.views, &current, false);
+        let (kept, missing, changed, _tokenless) = partition_current(&scope.views, &current, false);
         assert_eq!(kept, [(1, "steps".into(), 1, None, None, None, None, None, None, None, false)]);
         assert_eq!(missing, 1);
         assert_eq!(changed, 1);
@@ -3020,7 +3096,7 @@ mod tests {
             (2, "heart".into(), 2, None, None, None, None, None, None, None, false),
         ];
         let current = vec![(1, "steps".into(), None, None, true, None), (2, "heart_manual".into(), None, None, true, None)];
-        let (kept, missing, changed) = partition_current(&views, &current, false);
+        let (kept, missing, changed, _tokenless) = partition_current(&views, &current, false);
         assert_eq!(kept, [(1, "steps".into(), 1, None, None, None, None, None, None, None, false)], "the unchanged leaf still renames");
         assert_eq!(missing, 0);
         assert_eq!(changed, 1, "the renamed leaf counts as changed, not as a batch failure");
@@ -3096,7 +3172,7 @@ mod tests {
             } else {
                 assert!(matching.is_empty(), "mode {mode}: the root print stales");
             }
-            let (scan, missing, changed, unreadable, unknown) = scan_ids(&scope, &memberships, &mut cache);
+            let (scan, missing, changed, _tokenless, unreadable, unknown) = scan_ids(&scope, &memberships, &mut cache);
             let kept: Vec<u64> = scan.views.iter().map(|v| v.0).collect();
             assert_eq!(kept, [10, 11], "mode {mode}: unchanged layers still rename");
             assert!(!scan.findings.iter().any(|f| f.id == 12), "mode {mode}: heart is never in the rename list");
@@ -3162,6 +3238,10 @@ mod tests {
     static FAKE_KIDS_SHAPE: std::sync::Mutex<u8> = std::sync::Mutex::new(0);
     /// Whether the fake `doc.list` fails (no document id can be bound).
     static FAKE_DOC_FAILS: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    /// The fake document's name as `doc.list` reports it (a refresh from
+    /// another path under the same tab/id changes it).
+    static FAKE_DOC_NAME: std::sync::LazyLock<std::sync::Mutex<String>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new("watch.figcraft".to_string()));
     /// The fake document's guid tokens by layer id (absent id = no token reported).
     static FAKE_GUIDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, String>>> =
         std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -3293,6 +3373,13 @@ mod tests {
         match FAKE_DOC_FAILS.lock() {
             Ok(mut guard) => *guard = fails,
             Err(poisoned) => *poisoned.into_inner() = fails,
+        }
+    }
+
+    fn set_doc_name(name: &str) {
+        match FAKE_DOC_NAME.lock() {
+            Ok(mut guard) => *guard = name.to_string(),
+            Err(poisoned) => *poisoned.into_inner() = name.to_string(),
         }
     }
 
@@ -3690,6 +3777,7 @@ mod tests {
         }
         set_fake_kids_shape(0);
         set_doc_list_fails(false);
+        set_doc_name("watch.figcraft");
         set_guid_legacy(!guid_capable);
         reset_guid_requests();
         reset_page_reads();
@@ -3908,7 +3996,11 @@ mod tests {
                 if fails {
                     Err("doc.list unavailable".into())
                 } else {
-                    Ok(figcraft_plugin_sdk::json!([{"index": 0, "id": 7, "name": "watch.figcraft", "dirty": false, "active": true}]))
+                    let name = match FAKE_DOC_NAME.lock() {
+                        Ok(guard) => guard.clone(),
+                        Err(poisoned) => poisoned.into_inner().clone(),
+                    };
+                    Ok(figcraft_plugin_sdk::json!([{"index": 0, "id": 7, "name": name, "dirty": false, "active": true}]))
                 }
             }
             "page.list" => {
@@ -4125,10 +4217,10 @@ mod tests {
         // Own-root (children=false) impostor geometry: same id, name and type, moved.
         let views = vec![(2, "heart".into(), 2, Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), None, None, None, None, None, false)];
         let moved = vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((200.0, 200.0, 10.0, 10.0)), true, None)];
-        let (kept, missing, changed) = partition_current(&views, &moved, false);
+        let (kept, missing, changed, _tokenless) = partition_current(&views, &moved, false);
         assert!(kept.is_empty() && missing == 0 && changed == 1, "geometry moved: changed, never renamed");
         let same = vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), true, None)];
-        let (kept, _, _) = partition_current(&views, &same, false);
+        let (kept, _, _, _) = partition_current(&views, &same, false);
         assert_eq!(kept.len(), 1, "unchanged geometry still renames");
     }
 
@@ -4326,7 +4418,7 @@ mod tests {
             fingerprint: fingerprint(vec![root_print(20000, Some("steps".into()), None, Vec::new())]),
         };
         let mut cache = NameCache::new(fake_engine);
-        let (scan, missing, changed, unreadable, unknown) = scan_ids(&scope, &std::collections::HashMap::new(), &mut cache);
+        let (scan, missing, changed, _tokenless, unreadable, unknown) = scan_ids(&scope, &std::collections::HashMap::new(), &mut cache);
         assert_eq!(scan.views.iter().map(|v| v.0).collect::<Vec<_>>(), [20000], "the cutoff layer still verifies and renames");
         assert_eq!((missing, changed, unreadable, unknown), (0, 0, 0, 0));
     }
@@ -4360,7 +4452,7 @@ mod tests {
             fingerprint: fingerprint(vec![root_print(90001, Some("steps".into()), None, Vec::new())]),
         };
         let mut cache = NameCache::new(fake_engine);
-        let (scan, missing, changed, unreadable, unknown) = scan_ids(&scope, &std::collections::HashMap::new(), &mut cache);
+        let (scan, missing, changed, _tokenless, unreadable, unknown) = scan_ids(&scope, &std::collections::HashMap::new(), &mut cache);
         assert_eq!(scan.views.iter().map(|v| v.0).collect::<Vec<_>>(), [90001], "verified transitively through its parent");
         assert_eq!((missing, changed, unreadable, unknown), (0, 0, 0, 0));
     }
@@ -4403,7 +4495,7 @@ mod tests {
             fingerprint: fingerprint((91000..91005).map(|id| root_print(id, Some("steps".into()), None, Vec::new())).collect()),
         };
         let mut cache = NameCache::new(fake_engine);
-        let (scan, missing, changed, unreadable, unknown) = scan_ids(&scope, &std::collections::HashMap::new(), &mut cache);
+        let (scan, missing, changed, _tokenless, unreadable, unknown) = scan_ids(&scope, &std::collections::HashMap::new(), &mut cache);
         assert_eq!(scan.views.iter().map(|v| v.0).collect::<Vec<_>>(), [91000, 91001, 91002, 91003, 91004], "every candidate verifies transitively");
         assert_eq!((missing, changed, unreadable, unknown), (0, 0, 0, 0));
         let frame_same_fetches = recorded_queries().into_iter().filter(|q| *q == (Some(77), Some("frame_same".to_string()))).count();
@@ -4458,7 +4550,7 @@ mod tests {
             fingerprint: fingerprint([91000, 91001].into_iter().map(|id| root_print(id, Some("steps".into()), None, Vec::new())).collect()),
         };
         let mut cache = NameCache::new(fake_engine);
-        let (scan, missing, changed, unreadable, unknown) = scan_ids(&scope, &std::collections::HashMap::new(), &mut cache);
+        let (scan, missing, changed, _tokenless, unreadable, unknown) = scan_ids(&scope, &std::collections::HashMap::new(), &mut cache);
         assert_eq!(
             scan.views.iter().map(|v| v.0).collect::<Vec<_>>(),
             [91000, 91001],
@@ -4654,7 +4746,7 @@ mod tests {
         assert!(fingerprints_match(&expected, &now), "the fingerprint itself still matches: total and first eight unchanged");
         let matching = matching_roots(&expected, &now);
         assert!(matching.contains(&10), "the fingerprint matches: only checked-root membership can catch the move");
-        let (scan, missing, changed, unreadable, unknown) = scan_ids(&scope, &memberships, &mut cache);
+        let (scan, missing, changed, _tokenless, unreadable, unknown) = scan_ids(&scope, &memberships, &mut cache);
         let kept: Vec<u64> = scan.views.iter().map(|v| v.0).collect();
         assert_eq!(kept, [30, 20], "steps is excluded by checked-root membership; its report-only neighbours stay");
         assert!(!scan.findings.iter().any(|f| f.id == 11 && f.suggested.is_some()), "the moved-out layer never reaches the rename list");
@@ -4815,9 +4907,10 @@ mod tests {
     fn a_tokenless_layer_on_a_capable_engine_is_not_renamed() {
         // Mode 42 captures on a guid-capable engine where heart (12) is a legacy
         // layer reporting no token: its identity was never established, so at Fix
-        // it counts changed and never renames — even though mode 43's same-slot
-        // occupant is indistinguishable by name, type, geometry and order. Steps
-        // (11, token a… on both sides) still renames.
+        // it counts tokenless (not changed — nothing about it changed) and never
+        // renames — even though mode 43's same-slot occupant is indistinguishable
+        // by name, type, geometry and order. Steps (11, token a… on both sides)
+        // still renames.
         let _guard = scope_lock();
         fake_seed(42);
         let Ok(scanned) = super::scan_with(fake_engine, &[10], true, false, true) else {
@@ -4832,7 +4925,58 @@ mod tests {
             panic!("Fix against the fake host should answer, not fail");
         };
         assert_eq!(result["renamed"].as_u64(), Some(1), "only the token-established steps renames");
-        assert_eq!(result["changed"].as_u64(), Some(1), "the tokenless heart counts changed");
+        assert_eq!(result["changed"].as_u64(), Some(0), "nothing changed — the heart is untouched since the Check");
+        assert_eq!(result["noToken"].as_u64(), Some(1), "the tokenless heart counts as tokenless, so Fix can say why it skipped it");
+        assert_eq!(recorded_renames(), [11]);
+    }
+
+    #[test]
+    fn a_refresh_from_another_path_invalidates_the_remembered_check() {
+        // Capture on the guid-capable tree (mode 29), then reseeding to mode 0
+        // changes a checked root's contents (the sentinel's name) while the
+        // document keeps its id but answers to another path's name: a refresh
+        // replaced the tab's snapshot, so Fix must invalidate the remembered
+        // Check instead of renaming under it.
+        let _guard = scope_lock();
+        fake_seed(29);
+        let Ok(scanned) = super::scan_with(fake_engine, &[10], true, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        assert_eq!(scanned.document_name.as_deref(), Some("watch.figcraft"));
+        fake_seed(0);
+        set_doc_name("refreshed.figcraft");
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["renamed"].as_u64(), Some(0), "a refreshed file renames nothing");
+        assert_eq!(result["refreshed"].as_bool(), Some(true), "the refresh is reported as such, not as changed layers");
+        assert_eq!(result["needsCheck"].as_bool(), Some(true), "Fix asks for a fresh Check");
+        assert!(recorded_renames().is_empty(), "no rename call was made");
+        assert!(remembered_scope().is_none(), "the remembered scope was invalidated, not left armed");
+    }
+
+    #[test]
+    fn a_save_as_rename_without_root_changes_keeps_the_remembered_check() {
+        // The other half of the refresh signal: the document name changes
+        // (Save As of an untitled tab) but the checked roots are untouched
+        // (mode 30's tree and root prints match mode 29's), so the remembered
+        // Check stays armed and Fix runs under the token gates as usual —
+        // steps (token a… both sides) renames, the impostor heart counts changed.
+        let _guard = scope_lock();
+        fake_seed(29);
+        let Ok(scanned) = super::scan_with(fake_engine, &[10], true, false, true) else {
+            panic!("the fake capture scan should answer, not fail");
+        };
+        fake_seed(30);
+        set_doc_name("renamed.figcraft");
+        remember_scope(&scanned);
+        let Ok(result) = super::do_fix_with(fake_engine) else {
+            panic!("Fix against the fake host should answer, not fail");
+        };
+        assert_eq!(result["refreshed"].as_bool(), None, "a mere rename is not a refresh");
+        assert_eq!(result["renamed"].as_u64(), Some(1), "steps still renames under the remembered Check");
+        assert_eq!(result["changed"].as_u64(), Some(1), "the impostor heart counts changed");
         assert_eq!(recorded_renames(), [11]);
     }
 
@@ -4902,8 +5046,9 @@ mod tests {
         // Recorded token, current read reports none (dropped field / legacy layer
         // took the id): identity cannot be verified -> changed, never kept. A view
         // recorded without a token on a guid-capable engine likewise fails closed
-        // (identity never established); only where the engine has no guid field at
-        // all (`token_required` false) does the gate stay off.
+        // (identity never established) but counts separately as tokenless — nothing
+        // about it changed since the Check; only where the engine has no guid
+        // field at all (`token_required` false) does the gate stay off.
         let views = vec![(
             2,
             "heart".into(),
@@ -4918,16 +5063,19 @@ mod tests {
             false,
         )];
         let gone = vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), true, None)];
-        let (kept, missing, changed) = partition_current(&views, &gone, true);
+        let (kept, missing, changed, _tokenless) = partition_current(&views, &gone, true);
         assert!(kept.is_empty() && missing == 0 && changed == 1, "a vanished token fails closed as changed");
         let different =
             vec![(2, "heart".into(), Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), true, Some("cccccccccccccccccccccccccccccccc".into()))];
-        let (kept, _, changed) = partition_current(&views, &different, true);
+        let (kept, _, changed, _tokenless) = partition_current(&views, &different, true);
         assert!(kept.is_empty() && changed == 1, "a different token is changed");
         let legacy_views = vec![(2, "heart".into(), 2, Some("RECTANGLE".into()), Some((20.0, 5.0, 10.0, 10.0)), None, None, None, None, None, false)];
-        let (kept, _, changed) = partition_current(&legacy_views, &different, true);
-        assert!(kept.is_empty() && changed == 1, "no recorded token on a capable engine: fail closed, today's token cannot establish identity");
-        let (kept, _, changed) = partition_current(&legacy_views, &different, false);
+        let (kept, _, changed, tokenless) = partition_current(&legacy_views, &different, true);
+        assert!(
+            kept.is_empty() && changed == 0 && tokenless == 1,
+            "no recorded token on a capable engine: fail closed as tokenless (not changed), today's token cannot establish identity"
+        );
+        let (kept, _, changed, _tokenless) = partition_current(&legacy_views, &different, false);
         assert_eq!(kept.len(), 1, "on an engine without the guid field the gate is off and today's token is ignored");
         assert_eq!(changed, 0);
         assert_eq!(guid_token(&figcraft_plugin_sdk::json!({"guid": "00000000000000000000000000000000"})), None, "the zero sentinel is no token");
@@ -5309,7 +5457,7 @@ mod tests {
             fingerprint: fingerprint(vec![root_print(11, Some("steps".into()), None, Vec::new())]),
         };
         let mut cache = NameCache::new(fake_engine);
-        let (scan, _, _, _, unknown) = scan_ids(&scope, &std::collections::HashMap::new(), &mut cache);
+        let (scan, _, _, _, _, unknown) = scan_ids(&scope, &std::collections::HashMap::new(), &mut cache);
         assert!(scan.views.is_empty(), "the unverifiable sibling is not a rename candidate");
         assert_eq!(unknown, 1, "and counts unknown, not changed");
     }
