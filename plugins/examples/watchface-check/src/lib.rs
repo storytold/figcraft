@@ -4,7 +4,7 @@
 //! r219 bezel-safe radius from the dial centre (fail) or the r205 content
 //! boundary (warn), and `hand_*`/`idx_*` presence. The rules mirror the local
 //! production audit (`audit_layout.py`); see this plugin's README for the limits
-//! of deriving them from `absoluteBounds` alone.
+//! of deriving them from inspection bounds, local size and rotation.
 
 use figcraft_plugin_sdk::{Input, Result, Value, call, entry, json, log, notify};
 use std::collections::HashSet;
@@ -27,27 +27,39 @@ type Bounds = (f64, f64, f64, f64);
 /// fake in tests.
 type EngineCall = fn(&str, &Value) -> Result<Value>;
 
-/// One light `node.get` as discovery reads it: (name, type, local bounds, child
-/// ids, visible).
-type LightRead = (String, String, Option<Bounds>, Vec<u64>, bool);
+/// One light `node.get` as discovery reads it: (name, type, page `absoluteBounds`,
+/// local size, own rotation in degrees, child ids, visible, has own paint).
+type LightRead = (String, String, Option<Bounds>, Option<(f64, f64)>, f64, Vec<u64>, bool, bool);
 
 /// One frame's finished report: (frame, its checks, twin present).
 type FrameReport = (RootInfo, Vec<Check>, bool);
 
-/// One frame discovered for the check, before its layers are walked.
+/// One frame discovered for the check, before its layers are walked. `bounds` is
+/// the page axis-aligned box; `size` is the frame's local (unrotated) size and
+/// `rotation` its own rotation — a locally 466×466 frame rotated on the canvas
+/// has an axis-aligned box larger than 466, which must not fail the size check.
 struct RootInfo {
     id: u64,
     name: String,
     bounds: Option<Bounds>,
+    size: Option<(f64, f64)>,
+    rotation: f64,
     kids: Vec<u64>,
     visible: bool,
 }
 
-/// One walked layer, bounds already frame-relative.
+/// One walked layer: page `absoluteBounds`, its centre in page coordinates (the
+/// axis-aligned box of a rotated rectangle is centred on the rectangle), its
+/// local size, its effective rotation (own plus ancestors', in Figma degrees),
+/// and whether it is a container painting nothing of its own.
 struct LayerInfo {
     name: String,
     ty: String,
     bounds: Option<Bounds>,
+    centre: Option<(f64, f64)>,
+    size: Option<(f64, f64)>,
+    rotation: f64,
+    paintless_container: bool,
     visible: bool,
 }
 
@@ -72,17 +84,36 @@ fn bounds_of(node: &Value) -> Option<Bounds> {
     }
 }
 
-/// A light targeted read (name, type, local bounds, visibility, child ids — no
-/// paint fields), so wide frames cannot inflate the discovery reply.
+/// Whether an engine type name denotes a container that can hold painted
+/// children while painting nothing itself.
+fn is_container_type(ty: &str) -> bool {
+    matches!(ty, "FRAME" | "GROUP" | "COMPONENT" | "COMPONENT_SET" | "SECTION" | "INSTANCE")
+}
+
+/// A light targeted read (name, type, page bounds, local size, rotation,
+/// visibility, child ids, and own-paint presence). The paint fields answer only
+/// "painted or not" for the container exemption; the engine reports them only
+/// when non-empty, so presence in the reply is the signal.
 fn read_light(engine: EngineCall, id: u64) -> Result<LightRead> {
-    let node = engine("node.get", &json!({"id": id, "fields": ["name", "type", "absoluteBounds", "visible"]}))?;
+    let node = engine(
+        "node.get",
+        &json!({"id": id, "fields": ["name", "type", "absoluteBounds", "width", "height", "rotation", "visible", "fills", "strokes", "effects"]}),
+    )?;
     let kids: Vec<u64> = node["children"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_u64()).collect()).unwrap_or_default();
+    let size = match (node["width"].as_f64(), node["height"].as_f64()) {
+        (Some(w), Some(h)) => Some((w, h)),
+        _ => None,
+    };
+    let painted = ["fills", "strokes", "effects"].iter().any(|key| node[*key].as_array().is_some_and(|a| !a.is_empty()));
     Ok((
         node["name"].as_str().unwrap_or_default().to_string(),
         node["type"].as_str().unwrap_or_default().to_string(),
         bounds_of(&node),
+        size,
+        node["rotation"].as_f64().unwrap_or(0.0),
         kids,
         node["visible"].as_bool().unwrap_or(true),
+        painted,
     ))
 }
 
@@ -117,9 +148,9 @@ fn discover_roots(engine: EngineCall, selection: &[u64]) -> Result<(Vec<RootInfo
         let mut roots = Vec::new();
         let mut skipped_non_frame = 0;
         for &id in selection {
-            let (name, ty, bounds, kids, visible) = read_light(engine, id)?;
+            let (name, ty, bounds, size, rotation, kids, visible, _) = read_light(engine, id)?;
             if ty == "FRAME" {
-                roots.push(RootInfo { id, name, bounds, kids, visible });
+                roots.push(RootInfo { id, name, bounds, size, rotation, kids, visible });
             } else {
                 skipped_non_frame += 1;
             }
@@ -131,9 +162,9 @@ fn discover_roots(engine: EngineCall, selection: &[u64]) -> Result<(Vec<RootInfo
     let discovery_truncated = found["total"].as_u64().is_some_and(|total| total > ids.len() as u64);
     let mut roots = Vec::new();
     for id in ids {
-        let (name, ty, bounds, kids, visible) = read_light(engine, id)?;
+        let (name, ty, bounds, size, rotation, kids, visible, _) = read_light(engine, id)?;
         if ty == "FRAME" && is_dial_frame_name(&name) {
-            roots.push(RootInfo { id, name, bounds, kids, visible });
+            roots.push(RootInfo { id, name, bounds, size, rotation, kids, visible });
         }
     }
     Ok((roots, discovery_truncated, 0))
@@ -151,9 +182,11 @@ fn collect_layers(engine: EngineCall, root: &RootInfo, inside: bool, budget: &mu
         return Ok((layers, false));
     }
     let mut seen: HashSet<u64> = HashSet::from([root.id]);
-    let mut stack: Vec<(u64, bool)> = root.kids.iter().rev().map(|&id| (id, root.visible)).collect();
+    // (id, effective visibility of the parent chain, accumulated rotation of the
+    // parent chain including the root frame's own rotation)
+    let mut stack: Vec<(u64, bool, f64)> = root.kids.iter().rev().map(|&id| (id, root.visible, root.rotation)).collect();
     let mut complete = true;
-    while let Some((id, parent_visible)) = stack.pop() {
+    while let Some((id, parent_visible, parent_rotation)) = stack.pop() {
         if !seen.insert(id) {
             continue;
         }
@@ -163,23 +196,41 @@ fn collect_layers(engine: EngineCall, root: &RootInfo, inside: bool, budget: &mu
             break;
         }
         *budget -= 1;
-        let (name, ty, bounds, kids, visible) = read_light(engine, id)?;
+        let (name, ty, bounds, size, rotation, kids, visible, painted) = read_light(engine, id)?;
         let effective_visible = parent_visible && visible;
-        let rel = match (root.bounds, bounds) {
-            (Some((fx, fy, _, _)), Some((x, y, w, h))) => Some((x - fx, y - fy, w, h)),
-            _ => None,
-        };
-        layers.push(LayerInfo { name, ty, bounds: rel, visible: effective_visible });
-        stack.extend(kids.iter().rev().map(|&kid| (kid, effective_visible)));
+        let effective_rotation = parent_rotation + rotation;
+        let centre = bounds.map(|(x, y, w, h)| (x + w / 2.0, y + h / 2.0));
+        let paintless_container = is_container_type(&ty) && !painted;
+        layers.push(LayerInfo { name, ty, bounds, centre, size, rotation: effective_rotation, paintless_container, visible: effective_visible });
+        stack.extend(kids.iter().rev().map(|&kid| (kid, effective_visible, effective_rotation)));
     }
     Ok((layers, complete))
 }
 
-/// The farthest corner radius of a frame-relative box from the dial centre —
-/// the audit's overflow metric over the (possibly rotated) box's corners.
+/// The farthest corner radius of a page axis-aligned box from the dial centre —
+/// the fallback overflow metric when a layer's local size is unknown.
 fn corner_reach(bounds: Bounds, centre: (f64, f64)) -> f64 {
     let (x, y, w, h) = bounds;
     [(x, y), (x + w, y), (x, y + h), (x + w, y + h)].iter().map(|&(px, py)| (px - centre.0).hypot(py - centre.1)).fold(0.0, f64::max)
+}
+
+/// The farthest *actual* corner radius of a locally `size` box whose centre sits
+/// `offset` from the dial centre and which is rotated by `rotation` degrees
+/// (Figma convention: positive turns counter-clockwise on screen, i.e. in
+/// y-down page coordinates a local vector `(dx, dy)` maps to
+/// `(dx·cos φ + dy·sin φ, −dx·sin φ + dy·cos φ)`). The axis-aligned box's corners
+/// reach strictly farther for a rotated sparse box (a tangential 40×4 tick
+/// centred 145 px along each axis has actual corners at r≈208 where its
+/// enclosing box reaches r≈227), so failing on the box would condemn layers
+/// that never paint outside the boundary.
+fn actual_reach(offset: (f64, f64), size: (f64, f64), rotation: f64) -> f64 {
+    let phi = rotation.to_radians();
+    let (sin, cos) = (phi.sin(), phi.cos());
+    let (hw, hh) = (size.0 / 2.0, size.1 / 2.0);
+    [(-hw, -hh), (hw, -hh), (-hw, hh), (hw, hh)]
+        .iter()
+        .map(|&(dx, dy)| (offset.0 + dx * cos + dy * sin).hypot(offset.1 - dx * sin + dy * cos))
+        .fold(0.0, f64::max)
 }
 
 /// Whether a name belongs to dial furniture that reaches past r205 by design
@@ -201,15 +252,21 @@ fn name_list(names: &[String]) -> String {
 /// The checks for one frame: size, AOD twin, dial overflow (fail/warn bands),
 /// hand presence, baton presence. Layer-dependent checks are `skipped` (not
 /// pass/fail) when the frame's layers were not examined — children off, or the
-/// walk cut short by the layer budget: partial never reads as success.
+/// walk cut short by the layer budget: partial never reads as success. The
+/// overflow checks are likewise `skipped`, never pass, when the dial centre or
+/// a visible layer's bounds are unreadable.
 fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, variant: &str, examined: bool) -> Vec<Check> {
     let mut checks = Vec::new();
-    let size_ok = matches!(root.bounds, Some((_, _, w, h)) if w == DIAL_SIZE && h == DIAL_SIZE);
+    // Local size first: a rotated 466×466 frame's axis-aligned box is larger
+    // than 466 on both axes and must not warn. Fall back to the box dims when
+    // no local size was reported.
+    let root_size = root.size.or_else(|| root.bounds.map(|(_, _, w, h)| (w, h)));
+    let size_ok = matches!(root_size, Some((w, h)) if w == DIAL_SIZE && h == DIAL_SIZE);
     checks.push(if size_ok {
         Check { id: "size", status: "pass", detail: format!("{} is 466x466", root.name) }
     } else {
-        let detail = match root.bounds {
-            Some((_, _, w, h)) => format!("{} is {w}x{h}, not 466x466", root.name),
+        let detail = match root_size {
+            Some((w, h)) => format!("{} is {w}x{h}, not 466x466", root.name),
             None => format!("{} has no readable bounds", root.name),
         };
         Check { id: "size", status: "warn", detail }
@@ -225,24 +282,39 @@ fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, varia
             }
         });
     }
-    let centre = root.bounds.map(|(_, _, w, h)| (w / 2.0, h / 2.0));
+    // Dial centre in page coordinates: the axis-aligned box of the (possibly
+    // rotated) frame is centred on the frame's centre.
+    let centre = root.bounds.map(|(x, y, w, h)| (x + w / 2.0, y + h / 2.0));
     let mut fails: Vec<String> = Vec::new();
     let mut warns: Vec<String> = Vec::new();
     let mut furniture: Vec<(f64, String)> = Vec::new();
+    let mut unreadable = 0usize;
     if let Some(centre) = centre {
         for layer in layers {
             if !layer.visible || layer.name.starts_with("bg_") {
                 continue;
             }
-            let Some(bounds) = layer.bounds else { continue };
-            let reach = corner_reach(bounds, centre);
+            // A container painting nothing of its own (a fill-free layout row
+            // like `comp_stats`) has no artwork at its own box — its painted
+            // children are judged individually below as their own entries.
+            if layer.paintless_container {
+                continue;
+            }
+            if layer.name.starts_with("prog_") || layer.name.contains("_prog") || layer.name.contains("_arc") {
+                continue;
+            }
+            let Some(bounds) = layer.bounds else {
+                unreadable += 1;
+                continue;
+            };
+            let reach = match (layer.centre, layer.size) {
+                (Some(layer_centre), Some(size)) => actual_reach((layer_centre.0 - centre.0, layer_centre.1 - centre.1), size, layer.rotation),
+                _ => corner_reach(bounds, centre),
+            };
             if layer.ty == "TEXT" {
                 if reach > DIAL_CONTENT_R + 16.0 {
                     warns.push(format!("{} r={reach:.1}", layer.name));
                 }
-                continue;
-            }
-            if layer.name.starts_with("prog_") || layer.name.contains("_prog") || layer.name.contains("_arc") {
                 continue;
             }
             if reach > DIAL_R {
@@ -256,8 +328,17 @@ fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, varia
             }
         }
     }
-    checks.push(if !examined {
-        Check { id: "overflow-fail", status: "skipped", detail: "not examined (children off or layer cap reached)".to_string() }
+    let overflow_skip: Option<String> = if !examined {
+        Some("not examined (children off or layer cap reached)".to_string())
+    } else if centre.is_none() {
+        Some("dial centre unreadable (frame bounds missing)".to_string())
+    } else if unreadable > 0 {
+        Some(format!("{unreadable} visible layer(s) had no readable bounds"))
+    } else {
+        None
+    };
+    checks.push(if let Some(reason) = &overflow_skip {
+        Check { id: "overflow-fail", status: "skipped", detail: reason.clone() }
     } else if fails.is_empty() {
         Check { id: "overflow-fail", status: "pass", detail: format!("no element past r{DIAL_R:.0}") }
     } else {
@@ -267,8 +348,8 @@ fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, varia
     if let Some((max_reach, max_name)) = furniture.iter().max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)) {
         warns.push(format!("dial furniture past r{DIAL_CONTENT_R:.0}: {} element(s) (max r={max_reach:.1}: {max_name})", furniture.len()));
     }
-    checks.push(if !examined {
-        Check { id: "overflow-warn", status: "skipped", detail: "not examined (children off or layer cap reached)".to_string() }
+    checks.push(if let Some(reason) = &overflow_skip {
+        Check { id: "overflow-warn", status: "skipped", detail: reason.clone() }
     } else if warns.is_empty() {
         Check { id: "overflow-warn", status: "pass", detail: format!("nothing past r{DIAL_CONTENT_R:.0}") }
     } else {
@@ -317,7 +398,15 @@ fn collect(engine: EngineCall, selection: &[u64], inside: bool) -> Result<(Vec<F
 
 impl Clone for RootInfo {
     fn clone(&self) -> Self {
-        RootInfo { id: self.id, name: self.name.clone(), bounds: self.bounds, kids: self.kids.clone(), visible: self.visible }
+        RootInfo {
+            id: self.id,
+            name: self.name.clone(),
+            bounds: self.bounds,
+            size: self.size,
+            rotation: self.rotation,
+            kids: self.kids.clone(),
+            visible: self.visible,
+        }
     }
 }
 
@@ -396,10 +485,11 @@ fn run_with(engine: EngineCall, selection: &[u64], inside: bool) -> Result<Value
                 _ => {}
             }
         }
+        let report_size = root.size.or_else(|| root.bounds.map(|b| (b.2, b.3)));
         frame_values.push(json!({
             "name": root.name,
-            "width": root.bounds.map(|b| b.2),
-            "height": root.bounds.map(|b| b.3),
+            "width": report_size.map(|s| s.0),
+            "height": report_size.map(|s| s.1),
             "variant": variant_of(&root.name).0,
             "aodTwin": twin_present,
             "checks": checks.iter().map(|c| json!({"id": c.id, "status": c.status, "detail": c.detail})).collect::<Vec<_>>(),
@@ -477,6 +567,74 @@ mod tests {
                 kids.insert(60, vec![70, 62]);
                 kids.insert(70, vec![71]);
                 extras.insert(70, figcraft_plugin_sdk::json!({"visible": false}));
+            }
+            4 => {
+                // Paintless layout container: `comp_stats` (80) is a fill-free
+                // 466-wide row at rel y=348 whose own box corners reach ~r260,
+                // holding one centred steps rect that itself sits well inside.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(80, ("comp_stats".to_string(), "FRAME".to_string(), (100.0, 548.0, 466.0, 40.0)));
+                nodes.insert(61, ("comp_steps".to_string(), "RECTANGLE".to_string(), (318.0, 560.0, 30.0, 20.0)));
+                nodes.insert(62, ("hand_hour".to_string(), "RECTANGLE".to_string(), (320.0, 280.0, 10.0, 120.0)));
+                nodes.insert(64, ("idx_12".to_string(), "RECTANGLE".to_string(), (328.0, 220.0, 10.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![80, 62, 64]);
+                kids.insert(80, vec![61]);
+                // No fills/strokes/effects extra on 80: the fake reports no paint.
+            }
+            5 => {
+                // Mode 4's row, but painted (a fill of its own): the container's
+                // own box now counts and fails at ~r260.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(80, ("comp_stats".to_string(), "FRAME".to_string(), (100.0, 548.0, 466.0, 40.0)));
+                nodes.insert(61, ("comp_steps".to_string(), "RECTANGLE".to_string(), (318.0, 560.0, 30.0, 20.0)));
+                nodes.insert(62, ("hand_hour".to_string(), "RECTANGLE".to_string(), (320.0, 280.0, 10.0, 120.0)));
+                nodes.insert(64, ("idx_12".to_string(), "RECTANGLE".to_string(), (328.0, 220.0, 10.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![80, 62, 64]);
+                kids.insert(80, vec![61]);
+                extras.insert(80, figcraft_plugin_sdk::json!({"fills": [{"type": "SOLID"}]}));
+            }
+            6 => {
+                // A tangential 40x4 rect centred (145,145) from the dial centre,
+                // rotated 45 degrees: actual corners reach ~r208 (warn band),
+                // its axis-aligned box corners would reach ~r227 (fail band).
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(66, ("comp_tangential".to_string(), "RECTANGLE".to_string(), (462.44, 562.44, 31.11, 31.11)));
+                nodes.insert(62, ("hand_hour".to_string(), "RECTANGLE".to_string(), (320.0, 280.0, 10.0, 120.0)));
+                nodes.insert(64, ("idx_12".to_string(), "RECTANGLE".to_string(), (328.0, 220.0, 10.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![66, 62, 64]);
+                extras.insert(66, figcraft_plugin_sdk::json!({"rotation": 45, "width": 40, "height": 4}));
+            }
+            7 => {
+                // One visible layer (61) reports no readable bounds at all.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(61, ("comp_steps".to_string(), "RECTANGLE".to_string(), (318.0, 300.0, 30.0, 20.0)));
+                nodes.insert(62, ("hand_hour".to_string(), "RECTANGLE".to_string(), (320.0, 280.0, 10.0, 120.0)));
+                nodes.insert(64, ("idx_12".to_string(), "RECTANGLE".to_string(), (328.0, 220.0, 10.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![61, 62, 64]);
+                extras.insert(61, figcraft_plugin_sdk::json!({"absoluteBounds": null}));
+            }
+            8 => {
+                // The frame itself reports no readable bounds: no dial centre.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(62, ("hand_hour".to_string(), "RECTANGLE".to_string(), (320.0, 280.0, 10.0, 120.0)));
+                nodes.insert(64, ("idx_12".to_string(), "RECTANGLE".to_string(), (328.0, 220.0, 10.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![62, 64]);
+                extras.insert(60, figcraft_plugin_sdk::json!({"absoluteBounds": null}));
+            }
+            9 => {
+                // A locally 466x466 frame rotated 30 degrees on the canvas: its
+                // axis-aligned box is ~637x637 centred on the same centre.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (14.7, 114.7, 636.6, 636.6)));
+                nodes.insert(62, ("hand_hour".to_string(), "RECTANGLE".to_string(), (320.0, 280.0, 10.0, 120.0)));
+                nodes.insert(64, ("idx_12".to_string(), "RECTANGLE".to_string(), (328.0, 220.0, 10.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![62, 64]);
+                extras.insert(60, figcraft_plugin_sdk::json!({"rotation": 30, "width": 466, "height": 466}));
             }
             3 => {
                 // 200 sibling dial frames (log-cap fixture): ids 1000..1200.
@@ -616,6 +774,103 @@ mod tests {
     }
 
     #[test]
+    fn a_paintless_container_box_does_not_fail_overflow() {
+        // Mode 4: the fill-free `comp_stats` row's own box corners reach ~r260,
+        // but it paints nothing — judged by its painted children, nothing fails.
+        let _guard = test_lock();
+        fake_seed(4);
+        let result = run_fake(fake_engine, &[60], true);
+        let frame = &result["frames"][0];
+        assert_eq!(check(frame, "overflow-fail")["status"], "pass", "a paintless container box is not artwork");
+        assert_eq!(result["fails"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn a_painted_container_box_still_fails_overflow() {
+        // Mode 5: the same row carrying its own fill counts as an element and
+        // fails by its actual corners, naming the container.
+        let _guard = test_lock();
+        fake_seed(5);
+        let result = run_fake(fake_engine, &[60], true);
+        let frame = &result["frames"][0];
+        let overflow = check(frame, "overflow-fail");
+        assert_eq!(overflow["status"], "fail");
+        assert!(overflow["detail"].as_str().expect("detail").contains("comp_stats"), "the painted container is named: {}", overflow["detail"]);
+    }
+
+    #[test]
+    fn a_rotated_layer_is_measured_by_its_actual_corners() {
+        // Mode 6: a tangential 40x4 rect rotated 45 degrees whose actual corners
+        // reach ~r208 — inside the fail band by its enclosing box (~r227), inside
+        // only the warn band by its true corners.
+        let _guard = test_lock();
+        fake_seed(6);
+        let result = run_fake(fake_engine, &[60], true);
+        let frame = &result["frames"][0];
+        assert_eq!(check(frame, "overflow-fail")["status"], "pass", "actual corners stay inside r219");
+        let warn = check(frame, "overflow-warn");
+        assert_eq!(warn["status"], "warn", "actual corners still pass r205");
+        assert!(warn["detail"].as_str().expect("detail").contains("comp_tangential"), "the rotated rect warns by name: {}", warn["detail"]);
+    }
+
+    #[test]
+    fn unreadable_layer_bounds_skip_the_overflow_checks() {
+        // Mode 7: one visible layer reports no bounds — partial never reads as
+        // success, so both overflow checks skip instead of passing.
+        let _guard = test_lock();
+        fake_seed(7);
+        let result = run_fake(fake_engine, &[60], true);
+        let frame = &result["frames"][0];
+        for id in ["overflow-fail", "overflow-warn"] {
+            let overflow = check(frame, id);
+            assert_eq!(overflow["status"], "skipped", "{id} must not pass on unreadable bounds");
+            assert!(overflow["detail"].as_str().expect("detail").contains("no readable bounds"), "{id} says why: {}", overflow["detail"]);
+        }
+    }
+
+    #[test]
+    fn unreadable_frame_bounds_skip_the_overflow_checks() {
+        // Mode 8: the frame reports no bounds, so there is no dial centre to
+        // measure from — skipped, never pass.
+        let _guard = test_lock();
+        fake_seed(8);
+        let result = run_fake(fake_engine, &[60], true);
+        let frame = &result["frames"][0];
+        for id in ["overflow-fail", "overflow-warn"] {
+            let overflow = check(frame, id);
+            assert_eq!(overflow["status"], "skipped", "{id} must not pass without a dial centre");
+            assert!(overflow["detail"].as_str().expect("detail").contains("dial centre unreadable"), "{id} says why: {}", overflow["detail"]);
+        }
+    }
+
+    #[test]
+    fn a_rotated_frame_size_uses_its_local_size() {
+        // Mode 9: a locally 466x466 frame rotated 30 degrees on the canvas —
+        // its axis-aligned box is ~637x637 and must not warn on size.
+        let _guard = test_lock();
+        fake_seed(9);
+        let result = run_fake(fake_engine, &[60], true);
+        let frame = &result["frames"][0];
+        assert_eq!(check(frame, "size")["status"], "pass", "local size is 466x466 despite the rotated box");
+        assert_eq!(frame["width"].as_f64(), Some(466.0), "the reported width is the local size");
+        assert_eq!(frame["height"].as_f64(), Some(466.0));
+    }
+
+    #[test]
+    fn actual_corners_follow_the_figma_rotation_convention() {
+        // Positive rotation turns counter-clockwise on screen (the engine's
+        // `from_position_rotation`): a 40x4 box centred (100,50) from the dial
+        // centre at +30 degrees has its farthest actual corner at (118.32, 41.73),
+        // r=125.46 — the mirror-image convention would put a corner at
+        // (118.32, 58.27), r=131.9, so this pins the sign, not just the size.
+        let reach = super::actual_reach((100.0, 50.0), (40.0, 4.0), 30.0);
+        assert!((reach - 125.46).abs() < 0.05, "actual reach {reach}");
+        // No rotation: plain box corners.
+        let flat = super::actual_reach((100.0, 50.0), (40.0, 4.0), 0.0);
+        assert!((flat - (120.0f64.hypot(52.0))).abs() < 1e-9, "flat reach {flat}");
+    }
+
+    #[test]
     fn children_off_marks_layer_checks_skipped_not_missing() {
         let _guard = test_lock();
         fake_seed(0);
@@ -644,7 +899,15 @@ mod tests {
                 .iter()
                 .map(|f| {
                     (
-                        super::RootInfo { id: 0, name: f["name"].as_str().expect("name").to_string(), bounds: None, kids: Vec::new(), visible: true },
+                        super::RootInfo {
+                            id: 0,
+                            name: f["name"].as_str().expect("name").to_string(),
+                            bounds: None,
+                            size: None,
+                            rotation: 0.0,
+                            kids: Vec::new(),
+                            visible: true,
+                        },
                         f["checks"]
                             .as_array()
                             .expect("checks array")
@@ -682,7 +945,7 @@ mod tests {
     fn a_four_thousand_character_frame_name_stays_under_every_log_cap() {
         let long_name = "N".repeat(4096);
         let frames = vec![(
-            super::RootInfo { id: 1, name: long_name.clone(), bounds: None, kids: Vec::new(), visible: true },
+            super::RootInfo { id: 1, name: long_name.clone(), bounds: None, size: None, rotation: 0.0, kids: Vec::new(), visible: true },
             vec![super::Check { id: "size", status: "warn", detail: format!("{long_name} is 1x2, not 466x466") }],
             false,
         )];

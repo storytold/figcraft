@@ -10,16 +10,17 @@ Per frame:
 
 | Check | Rule |
 |---|---|
-| `size` | The frame is exactly 466×466 (warn otherwise). |
+| `size` | The frame's local size is exactly 466×466 (warn otherwise) — a locally 466×466 frame rotated on the canvas passes, judged by its local size rather than its axis-aligned box. |
 | `aod-twin` | The `_ACTIVE` ↔ `_AOD` twin frame was among the discovered frames (warn if missing). The check is suffix-based: it applies whenever the frame name ends in `_ACTIVE` or `_AOD` (any prefix — `Promo_ACTIVE` expects `Promo_AOD`) and is skipped only when the name carries neither suffix. |
-| `overflow-fail` | A visible non-text layer's farthest corner radius from the dial centre exceeds **r219** (the bezel-safe radius). `bg_*`, `prog_*`/`*_arc` layers are exempt, as in the production audit. |
-| `overflow-warn` | Past the **r205** content boundary: per-layer warnings, with dial furniture (`mtick_`, `idx_`, `h24_tick_`, `hand_`, tracks) aggregated into one line. Text boxes warn past r221 (box corners are not glyphs). |
+| `overflow-fail` | A visible non-text layer's farthest actual corner radius from the dial centre exceeds **r219** (the bezel-safe radius). `bg_*`, `prog_*`/`*_arc` layers are exempt, as in the production audit. Paintless containers (frames/groups with no fill, stroke or effect of their own, like the starter's `comp_stats` row) are exempt too — they paint nothing at their own box; their painted children are judged individually. When the dial centre or a visible layer's bounds are unreadable the check is `skipped`, never pass. |
+| `overflow-warn` | Past the **r205** content boundary: per-layer warnings, with dial furniture (`mtick_`, `idx_`, `h24_tick_`, `hand_`, tracks) aggregated into one line. Text boxes warn past r221 (box corners are not glyphs). Same exemptions and unreadable-bounds skips as `overflow-fail`. |
 | `hands` | At least one `hand_*` layer is present. |
 | `batons` | At least one `idx_*` layer is present. |
 
-Corner radii are computed from each layer's frame-relative `absoluteBounds`
-box (all four corners, so rotated layers are measured by their rotated corner
-extremes). Output is one log line per check plus a summary result:
+Corner radii are computed from each layer's actual corners: its local box
+rotated by its effective rotation (its own plus its ancestors', including the
+frame's) about its centre, measured from the dial centre (the frame box's
+centre in page coordinates). Output is one log line per check plus a summary result:
 `{frames: [{name, width, height, variant, aodTwin, checks: [{id, status, detail}]}], fails, warnings, truncated, skippedNonFrame}`.
 
 ## Limits
@@ -27,10 +28,11 @@ extremes). Output is one log line per check plus a summary result:
 - At most 10,000 layers are examined per run and page discovery returns at
   most 10,000 FRAMEs (`truncated` in the result says when either budget was
   hit, and the notification says the manifest of results is partial).
-- `absoluteBounds` is the layer's world axis-aligned box: for rotated layers
-  the corner radius is computed from that box's corners, which can overstate
-  sparse shapes (spirals, arcs) — arcs/progress paths are exempt, the rest
-  are approximations to confirm visually.
+- Corner radii come from the layer's local box at its effective rotation;
+  stroke and effect reach outside that box is not counted, and sparse shapes
+  (spirals, arcs) are still approximations to confirm visually — arcs/progress
+  paths are exempt. A layer whose local size was not reported falls back to
+  its axis-aligned box corners, which overstate rotated layers.
 - `aodTwin` reflects only the frames this run discovered (selection or page
   scan); a twin outside that set reads as missing.
 - This mirrors the local production audit's rules (r219 fail / r205 warn);
