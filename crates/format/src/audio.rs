@@ -76,32 +76,49 @@ impl std::fmt::Display for DecodeError {
 /// The samples of sound file `bytes`, block by block, mixed down to stereo; at most [`MAX_MS`],
 /// refused rather than kept past `budget` frames, and stopped between blocks once `cancel` is set.
 pub fn decode(bytes: &[u8], budget: usize, cancel: &std::sync::atomic::AtomicBool) -> Result<Sound, DecodeError> {
+    decode_range(bytes, 0, MAX_MS, budget, cancel).map(|(sound, _)| sound)
+}
+
+/// [`decode`], keeping only the frames from `from_ms` to `to_ms` into the file (and the one after,
+/// which the last one blends into): those frames, and how far into the file the first of them is,
+/// in ms. Only what is kept counts against `budget`.
+pub fn decode_range(
+    bytes: &[u8],
+    from_ms: u32,
+    to_ms: u32,
+    budget: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(Sound, f64), DecodeError> {
     let mut dec = opened(bytes).map_err(DecodeError::Unreadable)?;
     let rate = dec.info().sample_rate;
     if rate == 0 {
         return Err(DecodeError::Unreadable("this sound file holds no sound".into()));
     }
-    let cap = (u64::from(rate) * u64::from(MAX_MS) / 1000) as usize;
+    let at = |ms: u32| (u64::from(rate) * u64::from(ms.min(MAX_MS)) / 1000) as usize;
+    let (first, cap) = (at(from_ms), at(to_ms).saturating_add(1).min(at(MAX_MS)));
     let mut frames = Vec::new();
     if dec.length_known() {
-        let known = usize::try_from(dec.info().frames).unwrap_or(usize::MAX).min(cap);
+        let known = usize::try_from(dec.info().frames).unwrap_or(usize::MAX).min(cap).saturating_sub(first);
         if known > budget {
             return Err(DecodeError::TooBig);
         }
         frames.reserve_exact(known);
     }
-    while frames.len() < cap {
+    // Frames of the file read so far.
+    let mut read = 0usize;
+    while read < cap {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(DecodeError::Cancelled);
         }
         let Some(block) = dec.next_block().map_err(|e| DecodeError::Unreadable(format!("this sound file can't be read: {e}")))? else { break };
-        let n = block.frames().min(cap - frames.len());
-        if frames.len() + n > budget {
+        let (start, end) = (first.saturating_sub(read).min(block.frames()), (cap - read).min(block.frames()));
+        if frames.len() + end.saturating_sub(start) > budget {
             return Err(DecodeError::TooBig);
         }
-        frames.extend((0..n).map(|i| stereo(&block.channels, i)));
+        frames.extend((start..end).map(|i| stereo(&block.channels, i)));
+        read += block.frames();
     }
-    Ok(Sound { rate, frames })
+    Ok((Sound { rate, frames }, first as f64 * 1000.0 / f64::from(rate)))
 }
 
 /// Frame `i` of planar `channels` as left and right: the even channels (left, centre…) on the
@@ -122,18 +139,26 @@ fn stereo(channels: &[Vec<f32>], i: usize) -> [f32; 2] {
 /// The rate a video's sound is mixed and encoded at: 48 kHz, which Opus requires and AAC takes.
 pub const MIX_RATE: u32 = 48_000;
 
+/// A track with the part of its file it needs decoded ([`decode_range`]).
+pub struct Voice {
+    pub track: figcraft_doc::anim::motion::AudioTrack,
+    pub sound: Sound,
+    /// How far into the file `sound` starts, in ms.
+    pub from_ms: f64,
+}
+
 /// Frames `from .. from + frames` (at [`MIX_RATE`], from the start of the timeline) of the sound of
-/// `voices`, each track with its decoded file: every track's kept part at its place and volume,
-/// summed and kept within full scale, as the preview plays them; as left and right planes.
-pub fn mix(voices: &[(figcraft_doc::anim::motion::AudioTrack, std::sync::Arc<Sound>)], from: u64, frames: usize) -> [Vec<f32>; 2] {
+/// `voices`: every track's kept part at its place and volume, summed and kept within full scale,
+/// as the preview plays them; as left and right planes.
+pub fn mix(voices: &[Voice], from: u64, frames: usize) -> [Vec<f32>; 2] {
     let mut out = [vec![0.0f32; frames], vec![0.0f32; frames]];
-    for (track, sound) in voices {
+    for v in voices {
         for i in 0..frames {
             let t_ms = (from + i as u64) as f64 * 1000.0 / f64::from(MIX_RATE);
-            if let Some(at) = track.source_ms(t_ms) {
-                let [l, r] = sound.at_ms(at);
-                out[0][i] += l * track.volume;
-                out[1][i] += r * track.volume;
+            if let Some(at) = v.track.source_ms(t_ms) {
+                let [l, r] = v.sound.at_ms(at - v.from_ms);
+                out[0][i] += l * v.track.volume;
+                out[1][i] += r * v.track.volume;
             }
         }
     }
@@ -201,26 +226,39 @@ mod tests {
 
     #[test]
     fn a_mix_plays_each_tracks_kept_part_at_its_place_and_volume() {
-        use super::{MIX_RATE, Sound, mix};
+        use super::{MIX_RATE, Sound, Voice, mix};
         use figcraft_doc::anim::motion::AudioTrack;
-        use std::sync::Arc;
-        // A 1 s file that is quiet in its first half and steady in its second, at 1000 frames a second.
-        let sound = Arc::new(Sound { rate: 1000, frames: [vec![[0.0; 2]; 500], vec![[0.4, -0.4]; 500]].concat() });
-        // Its second half, from 100 ms on the timeline, at half volume.
+        // The second half of a 1 s file, decoded alone: steady, at 1000 frames a second.
+        let half = || Sound { rate: 1000, frames: vec![[0.4, -0.4]; 501] };
+        // That half, from 100 ms on the timeline, at half volume.
         let track = AudioTrack { start_ms: 100, trim_in_ms: 500, trim_out_ms: 1000, volume: 0.5, ..AudioTrack::new(0, "Tune", "abc", 1000) };
+        let voice = |track: &AudioTrack| Voice { track: track.clone(), sound: half(), from_ms: 500.0 };
         let at = |ms: u64| ms * u64::from(MIX_RATE) / 1000;
-        let [l, r] = mix(&[(track.clone(), sound.clone())], 0, at(700) as usize);
+        let [l, r] = mix(&[voice(&track)], 0, at(700) as usize);
         assert_eq!((l[at(99) as usize], r[at(99) as usize]), (0.0, 0.0), "quiet before its start");
         let (l1, r1) = (l[at(300) as usize], r[at(300) as usize]);
         assert!(l1 > 0.0 && r1 < 0.0 && l1 < 0.4, "the trimmed-in part, quieter: {l1} {r1}");
         assert_eq!(l[at(650) as usize], 0.0, "quiet after its end");
         // A block later in the timeline is the same sound as that part of the whole.
-        let [later, _] = mix(&[(track.clone(), sound.clone())], at(300), 10);
+        let [later, _] = mix(&[voice(&track)], at(300), 10);
         assert_eq!(later[0], l1);
         // Two loud tracks together stay within full scale.
         let loud = AudioTrack { volume: 1.0, ..track };
-        let [sum, _] = mix(&[(loud.clone(), sound.clone()), (loud.clone(), sound.clone()), (loud, sound)], at(300), 1);
+        let [sum, _] = mix(&[voice(&loud), voice(&loud), voice(&loud)], at(300), 1);
         assert_eq!(sum[0], 1.0);
+    }
+
+    #[test]
+    fn a_range_keeps_only_its_part_of_the_file_within_the_budget() {
+        // 2 s at 8000 frames a second: the whole file doesn't fit a budget of 1000 frames.
+        let wav = test_wav(2000, 8000);
+        assert_eq!(decode(&wav, 1000, &GO).err(), Some(DecodeError::TooBig));
+        let (part, from_ms) = super::decode_range(&wav, 500, 600, 1000, &GO).expect("the part fits");
+        assert!(part.frames.len() > 800 && part.frames.len() <= 1000, "100 ms and the frame after: {}", part.frames.len());
+        assert_eq!(from_ms, 500.0);
+        // The same sound as the whole file has there.
+        let whole = decode(&wav, usize::MAX, &GO).unwrap();
+        assert_eq!(part.at_ms(40.0), whole.at_ms(540.0));
     }
 
     #[test]

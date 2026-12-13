@@ -19,9 +19,8 @@ use craft_media::matroska::{self, MkvFile};
 use craft_video::frame::{ColorFamily, Plane, VideoFrame};
 use craft_video::{TrackDecoder, TrackDecoderOptions, VideoError};
 
-use crate::audio::{self, MIX_RATE, Sound};
+use crate::audio::{self, MIX_RATE, Voice};
 use crate::movie::looks_like_webm;
-use figcraft_doc::anim::motion::AudioTrack;
 
 /// The codecs a [`Soundtrack`] is encoded as.
 pub use craft_audio::CodecId;
@@ -424,16 +423,30 @@ pub struct Soundtrack {
 
 /// Mixed and encoded a second at a time, so a long timeline's sound is never held unencoded.
 const SOUND_BLOCK: usize = MIX_RATE as usize;
+/// Samples in one Opus packet from craft-audio's encoder (20 ms at 48 kHz).
+const OPUS_PACKET: u64 = 960;
 
 impl Soundtrack {
     /// The sound of `voices` (each track with its decoded file) over the first `duration_ms` of
     /// the timeline, as `codec` ([`CodecId::Aac`](craft_audio::CodecId::Aac) or
     /// [`CodecId::Opus`](craft_audio::CodecId::Opus)).
-    pub fn encode(voices: &[(AudioTrack, Arc<Sound>)], duration_ms: u32, codec: craft_audio::CodecId) -> Result<Soundtrack, String> {
+    pub fn encode(voices: &[Voice], duration_ms: u32, codec: craft_audio::CodecId) -> Result<Soundtrack, String> {
         let options = craft_audio::EncodeOptions::default();
         let mut enc = craft_audio::PacketEncoder::new(codec, &options, MIX_RATE, 2).map_err(|e| e.to_string())?;
         let frames = u64::from(duration_ms) * u64::from(MIX_RATE) / 1000;
         let mut packets = Vec::new();
+        // Opus packets are whole 20 ms frames, and a WebM has no edit to cut the last one short:
+        // the sound leads with as much silence as makes the stream end on a whole packet, and the
+        // stream's pre-skip (and the track's CodecDelay) skips that silence with the encoder's own
+        // delay, so a reader plays exactly the timeline's length. An MP4's edit list cuts AAC's.
+        let lead = match codec {
+            craft_audio::CodecId::Opus => (OPUS_PACKET - (u64::from(enc.priming()) + frames) % OPUS_PACKET) % OPUS_PACKET,
+            _ => 0,
+        };
+        if lead > 0 {
+            let silence = vec![0.0f32; lead as usize];
+            packets.extend(enc.encode(&[&silence, &silence], silence.len()).map_err(|e| e.to_string())?);
+        }
         let mut at = 0;
         while at < frames {
             let n = (frames - at).min(SOUND_BLOCK as u64) as usize;
@@ -441,7 +454,21 @@ impl Soundtrack {
             at += n as u64;
         }
         packets.extend(enc.finish().map_err(|e| e.to_string())?);
-        Ok(Soundtrack { packets, extradata: enc.extradata(), priming: enc.priming(), frames })
+        let priming = enc.priming() + lead as u32;
+        let mut extradata = enc.extradata();
+        if lead > 0 {
+            // `OpusHead`'s pre-skip (RFC 7845 §5.1): a little-endian u16 after the magic, version and channels.
+            let skip = u16::try_from(priming).map_err(|e| e.to_string())?;
+            extradata.get_mut(10..12).ok_or("the Opus stream header is too short")?.copy_from_slice(&skip.to_le_bytes());
+        }
+        Ok(Soundtrack { packets, extradata, priming, frames })
+    }
+
+    /// Samples of the encoded stream after the timeline's last one (none for Opus, whose stream
+    /// is made to end on a whole packet).
+    pub fn padding(&self) -> u64 {
+        let coded: u64 = self.packets.iter().map(|p| u64::from(p.duration)).sum();
+        coded.saturating_sub(u64::from(self.priming) + self.frames)
     }
 
     /// Where packet `p` is stored, in ns from the start of the encoded stream (the priming
@@ -496,6 +523,11 @@ impl WebmWriter {
         // finer ticks: then a frame is a whole number of ticks of about a millisecond.
         let mut timestamp_scale = frame_ns;
         if let Some(sound) = &sound {
+            // A WebM can't cut a packet short (this writer has no DiscardPadding): the stream must
+            // end with the timeline, as `Soundtrack::encode` makes an Opus one.
+            if sound.padding() > 0 {
+                return Err("the sound would play past the end of the timeline".into());
+            }
             timestamp_scale = frame_ns / (frame_ns / 1_000_000).max(1);
             let mut opus = matroska::TrackSpec::new(matroska::TrackKind::Audio, "A_OPUS");
             opus.codec_private = sound.extradata.clone();
@@ -515,17 +547,13 @@ impl WebmWriter {
     fn write_sound(&mut self, until_ns: Option<u64>) -> Result<(), String> {
         let Some((sound, written)) = &mut self.sound else { return Ok(()) };
         let delay = u64::from(sound.priming) * 1_000_000_000 / u64::from(MIX_RATE);
-        // The sound ends with the timeline: the last packet's padding is not counted in the file's length.
-        let end_ns = delay + sound.frames * 1_000_000_000 / u64::from(MIX_RATE);
         while let Some(p) = sound.packets.get(*written) {
             let stored = Soundtrack::stored_ns(p);
             if until_ns.is_some_and(|until| stored > until) {
                 break;
             }
             let pts = i64::try_from(stored).map_err(|e| e.to_string())? - i64::try_from(delay).map_err(|e| e.to_string())?;
-            let full = u64::from(p.duration) * 1_000_000_000 / u64::from(MIX_RATE);
-            let duration = (stored + full > end_ns).then(|| end_ns.saturating_sub(stored).max(1));
-            self.mux.write_frame(1, pts, true, &p.data, duration).map_err(|e| e.to_string())?;
+            self.mux.write_frame(1, pts, true, &p.data, None).map_err(|e| e.to_string())?;
             *written += 1;
         }
         Ok(())

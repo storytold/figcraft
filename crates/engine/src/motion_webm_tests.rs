@@ -64,6 +64,8 @@ fn loudest(sound: &figcraft_format::audio::Sound, from: f64, to: f64) -> f32 {
 #[test]
 fn a_trimmed_audio_track_plays_in_the_video_where_it_sits_on_the_timeline() {
     let (mut s, id) = moving_rectangle();
+    let silent = ex(&mut s, "motion.export", json!({"node": id, "format": "mp4"}));
+    assert!(silent.get("warnings").is_none(), "a page without audio answers as it did: {silent}");
     let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(2000, 8000));
     let track = ex(&mut s, "motion.audio", json!({"data": wav}))["id"].clone();
     // 200 ms of the file, from 500 ms into it, plays from 200 ms on the 500 ms timeline.
@@ -72,18 +74,14 @@ fn a_trimmed_audio_track_plays_in_the_video_where_it_sits_on_the_timeline() {
     ex(&mut s, "motion.timeline", json!({"duration": 500, "fps": 10}));
     for format in ["mp4", "webm"] {
         let out = ex(&mut s, "motion.export", json!({"node": id, "format": format}));
-        assert!(out["warnings"].as_array().is_some_and(Vec::is_empty), "nothing left out: {out}");
+        assert!(out.get("warnings").and_then(Value::as_array).is_none_or(Vec::is_empty), "nothing left out: {out}");
         let bytes = base64::engine::general_purpose::STANDARD.decode(out["data"].as_str().expect("data")).expect("base64");
         let mut p = Player::new(Clip::open(Arc::new(bytes.clone())).expect("a video the reader plays")).expect("a player");
         assert!(p.frame_at(0.0).is_some(), "{format}: the pictures still play");
         let sound = figcraft_format::audio::decode(&bytes, usize::MAX, &std::sync::atomic::AtomicBool::new(false)).expect("the video's sound");
-        let length_ms = sound.frames.len() as f64 * 1000.0 / f64::from(sound.rate);
-        assert!(
-            (length_ms - 500.0).abs() < 25.0,
-            "{format}: the sound lasts as long as the timeline: {length_ms} ms ({} frames at {} Hz)",
-            sound.frames.len(),
-            sound.rate
-        );
+        // Not a sample past the timeline's end: the encoder's priming and padding are both cut.
+        let timeline = sound.rate as usize / 2;
+        assert_eq!(sound.frames.len(), timeline, "{format}: the sound lasts exactly as long as the timeline (at {} Hz)", sound.rate);
         let (before, during, after) = (loudest(&sound, 0.0, 150.0), loudest(&sound, 250.0, 350.0), loudest(&sound, 450.0, 500.0));
         assert!(during > 0.2, "{format}: the tone plays while the track does: {during}");
         assert!(before < during / 10.0 && after < during / 10.0, "{format}: quiet before and after it: {before} {during} {after}");

@@ -3275,6 +3275,7 @@ dependencies = [
  "figcraft-collab-net",
  "figcraft-doc",
  "figcraft-engine",
+ "figcraft-format",
  "figcraft-geom",
  "figcraft-render",
  "image",

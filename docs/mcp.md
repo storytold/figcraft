@@ -803,10 +803,11 @@ whatever FigCraft's settings say, as above.
   every frame, so a layer that moves stays in the picture. The page's audio tracks (`motion.audio`)
   are mixed into the video as AAC (48 kHz stereo) the way the preview plays them: each track's kept
   part (`trimIn` to `trimOut`) from its `start`, at its `volume`, over the timeline's duration and
-  cut at its end. A track whose file can't be read, or doesn't fit in memory beside the others
-  (256 MB of decoded sound), is left out and named in `warnings`; a page without audio has no
-  sound track. It answers `{format, frames, fps, duration (ms), width, height, warnings}` with
-  `path` and `bytes`, or base64 `data` without `path`. Refused with the reason, before anything is drawn: when nothing there is
+  cut at its end. Only the part of each file heard in the video is decoded. A track whose file
+  can't be read, or whose part doesn't fit in memory beside the others' (256 MB of decoded
+  sound), is left out and named in `warnings`; a page without audio has no sound track. It
+  answers `{format, frames, fps, duration (ms), width, height}` (and `warnings` when a track was
+  left out) with `path` and `bytes`, or base64 `data` without `path`. Refused with the reason, before anything is drawn: when nothing there is
   animated, past 3600 frames, past 2 billion pixels over all frames, with a side past 8192 pixels,
   and in the browser version, which has no video encoder. In the desktop window the export runs
   on a background thread, so the window stays responsive and the call answers when the file is

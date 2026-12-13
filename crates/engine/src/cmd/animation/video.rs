@@ -11,11 +11,11 @@ use crate::params::{num, string};
 use crate::{EngineError, Result, Session, bad};
 use figcraft_doc::anim::motion::{self, TimelineSettings};
 use figcraft_doc::{Document, ExportSetting, ExportSize, NodeId};
-use figcraft_format::audio::{self, Sound};
+use figcraft_format::audio::{self, Voice};
 use figcraft_format::video::{CodecId, MAX_SIDE, Mp4Encoder, Soundtrack, WebmWriter};
 use figcraft_geom::Rect;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -87,9 +87,15 @@ impl Job {
         } else {
             mp4(doc, page, ids, self.scale.unwrap_or(1.0), progress)?
         };
-        let mut r = json!({"format": if self.webm { "webm" } else { "mp4" }, "frames": v.frames, "fps": v.fps, "width": v.width, "height": v.height, "warnings": v.warnings});
-        if !self.webm {
+        let mut r = json!({"format": if self.webm { "webm" } else { "mp4" }, "frames": v.frames, "fps": v.fps, "width": v.width, "height": v.height});
+        if self.webm {
+            r["warnings"] = json!(v.warnings);
+        } else {
             r["duration"] = json!(v.duration_ms);
+            // An MP4 answers as it always has, and names a track left out only when there is one.
+            if !v.warnings.is_empty() {
+                r["warnings"] = json!(v.warnings);
+            }
         }
         deliver(self.path, &v.bytes, r)
     }
@@ -122,7 +128,7 @@ fn deliver(path: Option<PathBuf>, bytes: &[u8], mut r: Value) -> Result<Value> {
 pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], scale: f64, progress: &dyn Fn(u32, u32)) -> Result<Video> {
     let frames = Frames::new(doc, page, ids, ExportSetting::default(), Some(scale))?;
     let timeline = frames.timeline;
-    let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Aac)?;
+    let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Aac, SOUND_BUDGET_FRAMES)?;
     let mut video = Mp4Encoder::with_sound(frames.width, frames.height, timeline.fps, sound).map_err(EngineError::Other)?;
     for i in 0..frames.count {
         video.push(&frames.render(i)?).map_err(EngineError::Other)?;
@@ -139,7 +145,7 @@ pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], scale: f64, progress: &
 pub fn webm(doc: &Document, page: NodeId, ids: &[NodeId], setting: ExportSetting, scale: Option<f64>, progress: &dyn Fn(u32, u32)) -> Result<Video> {
     let frames = Frames::new(doc, page, ids, setting, scale)?;
     let timeline = frames.timeline;
-    let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Opus)?;
+    let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Opus, SOUND_BUDGET_FRAMES)?;
     let encode_err = |e: String| EngineError::Other(format!("WebM export failed: {e}"));
     let mut out = WebmWriter::with_sound(frames.width, frames.height, timeline.fps, sound).map_err(encode_err)?;
     for i in 0..frames.count {
@@ -157,23 +163,29 @@ pub fn webm(doc: &Document, page: NodeId, ids: &[NodeId], setting: ExportSetting
 const SOUND_BUDGET_FRAMES: usize = (256 << 20) / size_of::<[f32; 2]>();
 
 /// The sound of `page`'s audio tracks over the first `duration_ms` of its timeline, encoded as
-/// `codec`: `None` when no track plays in that time. A track whose file can't be read, or doesn't
-/// fit in memory beside the others, is left out and named in the warnings.
-fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId) -> Result<(Option<Soundtrack>, Vec<String>)> {
+/// `codec`: `None` when no track plays in that time. Of each track's file, only the part heard in
+/// the video is decoded and kept, all of them within `budget` frames. A track whose file can't be
+/// read, or whose part doesn't fit beside the others', is left out and named in the warnings.
+fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId, budget: usize) -> Result<(Option<Soundtrack>, Vec<String>)> {
     let tracks = doc.node(page).map(motion::audio_of).unwrap_or_default();
-    let mut decoded: HashMap<&str, std::result::Result<Arc<Sound>, String>> = HashMap::new();
     let (mut voices, mut warnings) = (Vec::new(), Vec::new());
-    let mut room = SOUND_BUDGET_FRAMES;
+    let mut room = budget;
     // A track that starts at or after the end of the timeline isn't heard in the video.
     for track in tracks.iter().filter(|t| t.start_ms < duration_ms) {
-        let sound = decoded.entry(track.source.as_str()).or_insert_with(|| {
-            let bytes = doc.images.get(&track.source).and_then(|i| i.bytes()).ok_or("the sound file is missing from this document")?;
-            let sound = audio::decode(&bytes, room, &AtomicBool::new(false)).map_err(|e| e.to_string())?;
-            room -= sound.frames.len();
-            Ok(Arc::new(sound))
-        });
-        match sound {
-            Ok(sound) => voices.push((track.clone(), Arc::clone(sound))),
+        // The part of the file that plays before the timeline ends.
+        let heard = track.played_ms().min(duration_ms - track.start_ms);
+        let decoded =
+            doc.images.get(&track.source).and_then(|i| i.bytes()).ok_or_else(|| "the sound file is missing from this document".to_string()).and_then(
+                |bytes| {
+                    audio::decode_range(&bytes, track.trim_in_ms, track.trim_in_ms.saturating_add(heard), room, &AtomicBool::new(false))
+                        .map_err(|e| e.to_string())
+                },
+            );
+        match decoded {
+            Ok((sound, from_ms)) => {
+                room -= sound.frames.len();
+                voices.push(Voice { track: track.clone(), sound, from_ms });
+            }
             Err(why) => warnings.push(format!("the audio track {} is not in the video: {why}", track.name)),
         }
     }
@@ -287,4 +299,32 @@ fn fits(area: Rect, scale: f64, frames: u32) -> Result<(u32, u32)> {
         ));
     }
     Ok((w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CodecId, soundtrack};
+    use crate::Session;
+    use base64::Engine as _;
+    use serde_json::json;
+
+    /// Two tracks whose whole files don't fit the budget together both play when the parts the
+    /// video hears do: only those are kept.
+    #[test]
+    fn trimmed_tracks_of_long_files_fit_the_budget_by_what_they_play() {
+        let mut s = Session::new();
+        // Two different 2 s files at 8000 frames a second: 32000 frames together.
+        for ms in [2000, 2001] {
+            let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(ms, 8000));
+            let id = s.execute("motion.audio", &json!({"data": wav})).expect("add")["id"].clone();
+            s.execute("motion.audioUpdate", &json!({"id": id, "start": 0, "trimIn": 1000, "trimOut": 1200})).expect("trim");
+        }
+        let page = s.ds().expect("doc").page;
+        let doc = s.doc().expect("doc");
+        let (sound, warnings) = soundtrack(doc, page, 500, CodecId::Opus, 20_000).expect("a soundtrack");
+        assert!(sound.is_some() && warnings.is_empty(), "both tracks play: {warnings:?}");
+        // A budget below the two parts leaves one out, named.
+        let (_, warnings) = soundtrack(doc, page, 500, CodecId::Opus, 2_000).expect("a soundtrack");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
 }
