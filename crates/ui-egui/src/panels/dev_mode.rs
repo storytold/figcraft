@@ -241,9 +241,7 @@ struct Callout {
 fn badge_ink(t: &Tokens, fill: Color32) -> Color32 {
     let c = |x: Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
     // As the pill shows: a translucent category colour (a file can hold one) over the callout's panel.
-    let keep = 1.0 - f32::from(fill.a()) / 255.0;
-    let mix = |f: u8, b: u8| (f32::from(f) + f32::from(b) * keep).round().min(255.0) as u8;
-    let fill = Color32::from_rgb(mix(fill.r(), t.panel.r()), mix(fill.g(), t.panel.g()), mix(fill.b(), t.panel.b()));
+    let fill = t.panel.blend(fill);
     if t.contrast && c(Color32::BLACK).contrast(c(fill)) > c(Color32::WHITE).contrast(c(fill)) { Color32::BLACK } else { Color32::WHITE }
 }
 
@@ -1275,13 +1273,7 @@ mod tests {
             for color in figcraft_doc::AnnotationCategory::COLORS.into_iter().chain(translucent) {
                 let fill = crate::theme::doc_c32(&ctx, color);
                 let ink = badge_ink(&t, fill);
-                let keep = 1.0 - f32::from(fill.a()) / 255.0;
-                let mix = |f: u8, b: u8| f32::from(f) + f32::from(b) * keep;
-                let shown = Color32::from_rgb(
-                    mix(fill.r(), t.panel.r()).round() as u8,
-                    mix(fill.g(), t.panel.g()).round() as u8,
-                    mix(fill.b(), t.panel.b()).round() as u8,
-                );
+                let shown = t.panel.blend(fill);
                 let ratio = c(ink).contrast(c(shown));
                 assert!(ratio >= 4.5, "dark {}: {ink:?} on the pill {shown:?} ({fill:?} on the panel) is {ratio:.2}:1", t.dark);
             }

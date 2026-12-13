@@ -130,6 +130,8 @@ pub(crate) fn kind_color(t: &Tokens, k: ChangeKind) -> Color32 {
     match k {
         ChangeKind::Added => t.success,
         ChangeKind::Removed => t.danger,
+        // The fixed orange is too faint on the dark panels: enhanced contrast takes the theme's own.
+        ChangeKind::Changed if t.contrast => t.warning,
         ChangeKind::Changed => DEV_CHANGED,
     }
 }
@@ -476,10 +478,16 @@ pub(crate) fn change_row(
         ui.painter().rect_filled(row.shrink2(vec2(8.0, 1.0)), CornerRadius::same(5), t.hover);
     }
     let col = kind_color(t, kind);
-    let tag = ui.painter().layout_no_wrap(tr(kind.label()).into(), semibold(9.0), col);
+    // With enhanced contrast the label is in the text colour, which reads on any tint of the row,
+    // and the badge is edged in the change's colour instead.
+    let ink = if t.contrast { t.text } else { col };
+    let tag = ui.painter().layout_no_wrap(tr(kind.label()).into(), semibold(9.0), ink);
     let tag_r = Rect::from_min_size(pos2(row.max.x - 16.0 - tag.size().x - 10.0, row.center().y - 8.0), vec2(tag.size().x + 10.0, 16.0));
     ui.painter().rect_filled(tag_r, CornerRadius::same(4), col.gamma_multiply(0.15));
-    ui.painter().galley(tag_r.center() - tag.size() / 2.0, tag, col);
+    if t.contrast {
+        ui.painter().rect_stroke(tag_r, CornerRadius::same(4), Stroke::new(1.0, col), StrokeKind::Inside);
+    }
+    ui.painter().galley(tag_r.center() - tag.size() / 2.0, tag, ink);
     ui.painter().circle_filled(pos2(row.min.x + indent + 3.0, row.center().y), 3.0, col);
     let name = if layers > 1 { trf("{name} ({layers} layers)", &[("name", &name), ("layers", &layers)]) } else { name.to_string() };
     let name = widgets::elide(ui, &name, (tag_r.min.x - row.min.x - indent - 20.0).max(20.0));
@@ -552,4 +560,74 @@ fn footer(ui: &mut Ui, t: &Tokens, cmp: &Comparison, ready: bool, versions: &[Ve
         }
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With enhanced contrast in either theme, each change's label (Added, Removed, Changed) reads
+    /// 4.5:1 or more on its tinted badge, painted on a resting, a hovered and a selected row.
+    #[test]
+    fn change_labels_read_on_their_badges_with_enhanced_contrast() {
+        let c = |x: Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+        for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
+            for kind in [ChangeKind::Added, ChangeKind::Removed, ChangeKind::Changed] {
+                for (state, row_bg) in [("resting", t.panel), ("hovered", t.hover), ("selected", t.selected_row)] {
+                    let ctx = crate::framework::headless_context();
+                    crate::theme::apply_with(&ctx, t, true);
+                    let screen = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 100.0)));
+                    let paint = |events: Vec<egui::Event>| {
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| {
+                            change_row(ui, &t, kind, "Card", 0, 1, state == "selected", "");
+                        });
+                        out.textures_delta.clear();
+                        crate::live_tests::flat(&out.shapes)
+                    };
+                    paint(vec![]);
+                    let at = if state == "hovered" { vec![egui::Event::PointerMoved(pos2(40.0, 14.0))] } else { vec![] };
+                    paint(at.clone());
+                    let shapes = paint(at);
+                    let label = tr(kind.label());
+                    let (pos, ink) = shapes
+                        .iter()
+                        .find_map(|s| match s {
+                            egui::Shape::Text(x) if x.galley.text() == label => {
+                                Some((x.pos, x.galley.job.sections.first().map_or(x.fallback_color, |s| s.format.color)))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("the {label} label is painted"));
+                    let badge = shapes
+                        .iter()
+                        .find_map(|s| match s {
+                            egui::Shape::Rect(r) if r.rect.contains(pos + vec2(1.0, 1.0)) && r.rect.width() < 100.0 => Some(r.fill),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("the {label} badge is painted"));
+                    if state != "resting" {
+                        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == row_bg)), "the {state} row is painted");
+                    }
+                    let shown = row_bg.blend(badge);
+                    let ratio = c(ink).contrast(c(shown));
+                    assert!(ratio >= 4.5, "dark {}, {state}: {label} {ink:?} on its badge {shown:?} is {ratio:.2}:1", t.dark);
+                    // The badge's edge, in the change's colour, against the row around it.
+                    let edge = shapes
+                        .iter()
+                        .find_map(|s| match s {
+                            egui::Shape::Rect(r)
+                                if r.rect.contains(pos + vec2(1.0, 1.0)) && r.fill == Color32::TRANSPARENT && r.stroke.width > 0.0 =>
+                            {
+                                Some(r.stroke.color)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("the {label} badge is edged"));
+                    let ratio = c(edge).contrast(c(row_bg));
+                    assert!(ratio >= 3.0, "dark {}, {state}: the {label} badge's edge {edge:?} on the row is {ratio:.2}:1", t.dark);
+                }
+            }
+        }
+        assert_eq!(kind_color(&Tokens::dark(), ChangeKind::Changed), DEV_CHANGED, "the plain themes keep their orange");
+    }
 }

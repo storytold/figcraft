@@ -81,6 +81,11 @@ pub fn start() {
                 Box::new(move |cc| {
                     // The UI runtime FigCraft's egui UI is hosted by; the page owns the canvas, so it has no window system.
                     figcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
+                    // Every page (hosted, presenting or embedded too) gets its empty live region now,
+                    // so the first message put in it later is announced.
+                    if live_region().is_none() {
+                        log::warn!("the page has no live region: changes won't be announced");
+                    }
                     if let Some(rs) = &cc.wgpu_render_state {
                         log::info!("figcraft-web: wgpu backend {:?}", rs.adapter.get_info().backend);
                     }
@@ -289,15 +294,24 @@ fn local_storage() -> Option<web_sys::Storage> {
 /// The id of the page's polite live region ([`announce`]).
 const LIVE_REGION_ID: &str = "figcraft-announce";
 
-/// Say `text` to the screen reader through a polite live region of the page's own, made once and
-/// kept for the page's life, out of sight. The canvas's accessibility updates don't reach the
-/// browser, so what the window announces that a reader must hear goes here too.
+/// Say `text` to the screen reader through the page's own polite live region ([`live_region`]).
+/// The canvas's accessibility updates don't reach the browser, so what the window announces that
+/// a reader must hear goes here too.
 fn announce(text: &str) {
-    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    if let Some(region) = live_region() {
+        region.set_text_content(Some(text));
+    }
+}
+
+/// The page's polite live region, out of sight and kept for the page's life: made empty as the
+/// page starts, so the reader knows it before the first message lands in it (a region added with
+/// its message already in it may be read as page content, not announced).
+fn live_region() -> Option<web_sys::Element> {
+    let document = web_sys::window().and_then(|w| w.document())?;
     let region = match document.get_element_by_id(LIVE_REGION_ID) {
         Some(region) => region,
         None => {
-            let Ok(region) = document.create_element("div") else { return };
+            let region = document.create_element("div").ok()?;
             region.set_id(LIVE_REGION_ID);
             for (name, value) in [
                 ("role", "status"),
@@ -310,15 +324,15 @@ fn announce(text: &str) {
             ] {
                 let _ = region.set_attribute(name, value);
             }
-            let Some(body) = document.body() else { return };
+            let body = document.body()?;
             if let Err(e) = body.append_child(&region) {
                 log::warn!("couldn't add the page's live region: {e:?}");
-                return;
+                return None;
             }
             region
         }
     };
-    region.set_text_content(Some(text));
+    Some(region)
 }
 
 /// The `content` of the page's `<meta name="…">`, if it has one.
