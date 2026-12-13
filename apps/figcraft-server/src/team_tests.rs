@@ -14,16 +14,16 @@ use crate::config::Config;
 use crate::store::team::{NO_TEAM, NOT_SHARED};
 use crate::test_util::{Raw, TempDir, config, join, live, publish, pump, session};
 
-fn team(dir: &std::path::Path, access: &str) -> Config {
+pub(crate) fn team(dir: &std::path::Path, access: &str) -> Config {
     Config { open_publish: true, team_files: access.into(), web_url: "https://figcraft.example.com/app/".into(), ..config(dir) }
 }
 
-fn ex(s: &mut figcraft_engine::Session, cmd: &str, p: Value) -> Value {
+pub(crate) fn ex(s: &mut figcraft_engine::Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
 }
 
 /// One request on an open hosting connection that names no file (anyone's).
-fn ask(addr: SocketAddr, req: Admin) -> AdminReply {
+pub(crate) fn ask(addr: SocketAddr, req: Admin) -> AdminReply {
     let mut raw = Raw::connect(addr);
     raw.send(&ClientMsg::OpenHosting(OpenHosting { protocol: PROTOCOL, client_version: "test".into(), file: String::new(), owner: String::new() }));
     assert!(matches!(raw.next(), ServerMsg::Hosting(_)));
@@ -34,7 +34,7 @@ fn ask(addr: SocketAddr, req: Admin) -> AdminReply {
     }
 }
 
-fn listed(addr: SocketAddr) -> (String, Vec<TeamFile>) {
+pub(crate) fn listed(addr: SocketAddr) -> (String, Vec<TeamFile>) {
     match ask(addr, Admin::Team) {
         AdminReply::Team { web, files } => (web, files),
         other => panic!("not a team list: {other:?}"),
@@ -42,7 +42,7 @@ fn listed(addr: SocketAddr) -> (String, Vec<TeamFile>) {
 }
 
 /// The team link of `file`, as a join by the team list asks for it: its token.
-fn team_link(addr: SocketAddr, file: &str) -> Result<String, String> {
+pub(crate) fn team_link(addr: SocketAddr, file: &str) -> Result<String, String> {
     let mut raw = Raw::connect(addr);
     raw.send(&ClientMsg::ResolveTeam(ResolveTeam { protocol: PROTOCOL, client_version: "test".into(), file: file.into() }));
     match raw.next() {
@@ -64,7 +64,7 @@ fn invite(addr: SocketAddr, file: &str, token: &str) -> String {
 }
 
 /// Ada shares a file online: the app with the file live, and the file's id.
-fn share(addr: SocketAddr, name: &str) -> (figcraft_engine::Session, String) {
+pub(crate) fn share(addr: SocketAddr, name: &str) -> (figcraft_engine::Session, String) {
     let mut a = session("Ada");
     ex(&mut a, "pref.publishServer", json!({"url": format!("ws://{addr}/")}));
     ex(&mut a, "file.rename", json!({"name": name}));
@@ -149,6 +149,44 @@ fn stopping_sharing_takes_the_file_off_the_list_and_ends_the_team_link() {
     assert_eq!(ex(&mut a, "collab.manageFile", json!({"file": file, "action": "share"}))["shared"], true);
     assert_eq!(listed(addr).1.len(), 1);
     assert_ne!(team_link(addr, &file).unwrap(), token);
+}
+
+#[test]
+fn a_share_that_expired_leaves_the_list_and_its_codes_and_links_say_why() {
+    let dir = TempDir::new("team-expire");
+    let server = crate::start(&team(dir.path(), "edit")).unwrap();
+    let addr = server.addr();
+    let mut a = session("Ada");
+    ex(&mut a, "pref.publishServer", json!({"url": format!("ws://{addr}/")}));
+    let soon = crate::store::now() + 3600;
+    ex(&mut a, "collab.share", json!({"expires": soon}));
+    pump(&mut [&mut a], "the share", |s| live(s[0]) && s[0].live().share.as_ref().is_some_and(|sh| sh.links.is_some()));
+    let file = a.prefs.online_files[0].file.clone();
+    let shared = a.live_summary();
+    let (code, link) = (shared["code"].as_str().unwrap().to_string(), shared["share"]["editLink"].as_str().unwrap().to_string());
+    // Before its time: listed, and the code and the team link join.
+    assert_eq!(listed(addr).1.len(), 1);
+    let token = team_link(addr, &file).unwrap();
+    let joined = |by: Value, who: &str| {
+        let mut s = session(who);
+        ex(&mut s, "pref.publishServer", json!({"url": format!("ws://{addr}/")}));
+        ex(&mut s, "collab.join", by);
+        s
+    };
+    let mut b = joined(json!({"code": code}), "Bob");
+    pump(&mut [&mut a, &mut b], "Bob in by the code", |s| live(s[1]));
+    // Its time comes while the server runs: off the list, no team link, and every way in refused.
+    crate::store::set_date(dir.path(), soon);
+    assert!(listed(addr).1.is_empty());
+    assert!(team_link(addr, &file).is_err_and(|e| e == NOT_SHARED));
+    let failed = |s: &figcraft_engine::Session, why: &str| matches!(&s.live().status, Status::Failed { reason } if reason.contains(why));
+    let when = format!("expired on {}", figcraft_collab::message::utc_date(soon));
+    let mut c = joined(json!({"code": code}), "Cy");
+    pump(&mut [&mut c], "the expired code refused", |s| failed(s[0], &when));
+    let mut d = joined(json!({"link": link}), "Di");
+    pump(&mut [&mut d], "the expired link refused", |s| failed(s[0], &when));
+    let mut e = join(&invite(addr, &file, &token), "Eve");
+    pump(&mut [&mut e], "the team link refused", |s| refused(s[0]));
 }
 
 #[test]

@@ -3,7 +3,7 @@
 //! variants already (it used to put a set inside a set), and Add variant on a main component that
 //! isn't in a set yet making it one.
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::Session;
 use crate::cmd::component::{can_add_variant, can_combine_variants};
@@ -176,4 +176,59 @@ fn add_variant_on_a_lone_component_in_auto_layout_keeps_its_place() {
     assert_eq!(kids(&s, row), vec![first, set, last], "the set takes the component's place in the row");
     assert_eq!(kids(&s, set).len(), 2);
     healthy(&s);
+}
+
+/// #2182: a set without auto layout keeps its size when a variant grows past it (it is sized only
+/// when variants are combined or added) and clips it. `node.set` says so in `warnings`; with auto
+/// layout on the set, it grows and there is nothing to say.
+#[test]
+fn a_variant_grown_past_its_clipping_set_is_warned_about() {
+    let mut s = Session::new();
+    let a = component(&mut s, "State=Default", 0.0);
+    let b = component(&mut s, "State=Hover", 200.0);
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [a, b]})));
+    let warns = |v: Value, id: NodeId| {
+        v["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with(&format!("{id} ")))))
+    };
+    let height = |s: &Session| node(s, set).height;
+    let before = height(&s);
+    let grown = s.execute("node.set", &json!({"id": a, "props": {"height": before * 3.0}})).unwrap();
+    assert_eq!(height(&s), before, "the set keeps its size");
+    assert!(warns(grown, a), "the clipped variant is named");
+    // Inside the set: nothing to say.
+    assert!(!warns(s.execute("node.set", &json!({"id": a, "props": {"height": 40}})).unwrap(), a));
+    // With auto layout the set grows with it.
+    ex(&mut s, "layout.add", json!({"ids": [set], "direction": "horizontal"}));
+    let grown = s.execute("node.set", &json!({"id": a, "props": {"height": before * 3.0}})).unwrap();
+    assert!(height(&s) > before && !warns(grown, a));
+}
+
+/// Hovering a value in a set's properties highlights the variants that have it (#3544): every
+/// variant with that value and no other, whatever its other properties.
+#[test]
+fn variants_with_a_value_are_the_ones_named_with_it() {
+    let mut s = Session::new();
+    let ids: Vec<NodeId> = ["Size=Small, State=Default", "Size=Large, State=Default", "Size=Small, State=Hover"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let c = component(&mut s, "C", i as f64 * 200.0);
+            ex(&mut s, "node.set", json!({"ids": [c], "props": {"name": name}}));
+            c
+        })
+        .collect();
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": ids})));
+    let doc = s.doc().unwrap();
+    let with = |p: &str, v: &str| crate::components::variants_with(doc, set, p, v);
+    assert_eq!(with("Size", "Small"), vec![ids[0], ids[2]]);
+    assert_eq!(with("State", "Default"), vec![ids[0], ids[1]]);
+    assert!(with("Size", "Medium").is_empty(), "a value no variant has");
+    assert!(with("Colour", "Small").is_empty(), "a property the set doesn't have");
+    assert!(crate::components::variants_with(doc, ids[0], "Size", "Small").is_empty(), "not a set");
+    // A plain frame holding a component named like a variant isn't a set either.
+    let holder = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 600, "width": 300, "height": 100})));
+    let lone = component(&mut s, "Size=Small", 0.0);
+    ex(&mut s, "node.reparent", json!({"ids": [lone], "parent": holder}));
+    assert_eq!(kids(&s, holder), vec![lone]);
+    assert!(crate::components::variants_with(s.doc().unwrap(), holder, "Size", "Small").is_empty(), "a frame isn't a set");
 }

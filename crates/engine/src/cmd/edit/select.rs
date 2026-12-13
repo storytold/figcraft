@@ -1,5 +1,6 @@
 use super::{
-    Affine, BTreeMap, BTreeSet, Node, NodeId, Result, Session, Value, bad, boolean, json, num, num_or, ok, req_num, req_string, req_targets, roots,
+    Affine, BTreeMap, BTreeSet, Document, EngineError, Node, NodeId, Result, Session, Value, bad, boolean, json, num, num_or, ok, req_num,
+    req_string, req_targets, roots,
 };
 
 pub(super) fn layers_at(s: &mut Session, p: &Value) -> Result<Value> {
@@ -8,10 +9,17 @@ pub(super) fn layers_at(s: &mut Session, p: &Value) -> Result<Value> {
     let zoom = s.ds()?.view.zoom.max(1e-6);
     let sel = s.selection();
     let result = crate::booleans::result_outline(doc, &sel);
-    let layers: Vec<Value> = figcraft_doc::geometry::layers_at(doc, s.page()?, figcraft_geom::Point::new(x, y), 2.0 / zoom, Some(&result))
-        .into_iter()
-        .filter_map(|(id, depth)| doc.node(id).map(|n| json!({"id": id, "name": n.name, "type": n.kind.type_name(), "depth": depth})))
-        .collect();
+    let image = |paint: &figcraft_color::ImagePaint, n: &Node, lp: figcraft_geom::Point| crate::canvas::image_hit::coverage(doc, paint, n, lp);
+    let opts = figcraft_doc::geometry::HitOpts { locked: true, ..Default::default() };
+    let layers: Vec<Value> =
+        figcraft_doc::geometry::layers_at_opts(doc, s.page()?, figcraft_geom::Point::new(x, y), 2.0 / zoom, Some(&result), opts, Some(&image))
+            .into_iter()
+            .filter_map(|(id, depth)| {
+                doc.node(id).map(
+                    |n| json!({"id": id, "name": n.name, "type": n.kind.type_name(), "depth": depth, "locked": crate::tools::locked_in(doc, id)}),
+                )
+            })
+            .collect();
     Ok(json!({"layers": layers}))
 }
 
@@ -100,6 +108,11 @@ pub(super) fn select_sibling(s: &mut Session, dir: i64) -> Result<Value> {
         s.set_selection(first.into_iter().collect());
         return Ok(json!({"selection": s.selection()}));
     };
+    // A mind map node's siblings, in the map's order (#2226); every other layer keeps the layer order.
+    if let Some(next) = crate::board::mind_sibling(doc, cur, dir) {
+        s.set_selection(vec![next]);
+        return Ok(json!({"selection": [next]}));
+    }
     let parent = doc.get(cur)?.parent.ok_or_else(|| bad("select.next", "no parent"))?;
     let kids = &doc.get(parent)?.children;
     let idx = kids.iter().position(|c| *c == cur).unwrap_or(0) as i64;
@@ -111,14 +124,20 @@ pub(super) fn select_sibling(s: &mut Session, dir: i64) -> Result<Value> {
     Ok(json!({"selection": [id]}))
 }
 
+/// What `select.matching` selects: every layer on `page` with the name and type of the first of
+/// `sel`. The canvas previews the same set before the command runs.
+pub fn matching_layers(doc: &Document, page: NodeId, sel: &[NodeId]) -> Vec<NodeId> {
+    let Some(first) = sel.first().and_then(|i| doc.node(*i)) else { return Vec::new() };
+    let ty = first.kind.type_name();
+    doc.subtree(page).into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.name == first.name && n.kind.type_name() == ty)).collect()
+}
+
 pub(super) fn select_matching(s: &mut Session, _p: &Value) -> Result<Value> {
-    let doc = s.doc()?;
-    let sel = s.selection();
-    let Some(first) = sel.first().and_then(|i| doc.node(*i)) else { return Ok(json!({"selection": []})) };
-    let (name, ty) = (first.name.clone(), first.kind.type_name());
-    let page = s.page()?;
-    let ids: Vec<NodeId> =
-        doc.subtree(page).into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.name == name && n.kind.type_name() == ty)).collect();
+    let (sel, page) = (s.selection(), s.page()?);
+    let ids = matching_layers(s.doc()?, page, &sel);
+    if ids.is_empty() {
+        return Ok(json!({"selection": []}));
+    }
     s.set_selection(ids.clone());
     Ok(json!({"selection": ids}))
 }
@@ -174,13 +193,28 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     // no undo step.
     let mut work = s.doc()?.clone();
     let doc = &mut work;
-    let ids = roots(doc, &ids);
+    // A locked layer (or one in a locked layer) ignores the arrow keys.
+    let ids: Vec<NodeId> = roots(doc, &ids).into_iter().filter(|i| !crate::tools::locked_in(doc, *i)).collect();
     let mut changed = false;
+    // Only freely moved layers can land on a sticky; a reordered flow child is not a drop.
+    let mut moved = Vec::new();
     // Children in an auto layout flow move one place instead (see `al_keys`).
     for i in &ids {
         if crate::al_keys::flowing_parent(doc, *i).is_none() && (dx, dy) != (0.0, 0.0) {
+            // The step is along the canvas axes; the layer's transform is in its parent's space.
+            let (lx, ly) = match doc.node(*i).and_then(|n| n.parent) {
+                Some(par) => {
+                    let inv = doc.world_transform(par).inverse();
+                    let o = inv * figcraft_geom::Point::new(0.0, 0.0);
+                    let q = inv * figcraft_geom::Point::new(dx, dy);
+                    let (lx, ly) = (q.x - o.x, q.y - o.y);
+                    if lx.is_finite() && ly.is_finite() { (lx, ly) } else { (dx, dy) }
+                }
+                None => (dx, dy),
+            };
             let n = doc.get_mut(*i)?;
-            n.transform = Affine::translate((dx, dy)) * n.transform;
+            n.transform = Affine::translate((lx, ly)) * n.transform;
+            moved.push(*i);
             changed = true;
         }
     }
@@ -197,7 +231,17 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if changed {
+        // A sticky the arrow stacked stands for its stack, so the next arrow moves the stack, as
+        // after a drag.
+        let stacked = if crate::board::stack_drops(&mut work, &moved, &ids) {
+            Some(crate::board::select_stacks(s.doc()?, &work, &s.selection())).filter(|sel| *sel != s.selection())
+        } else {
+            None
+        };
         s.ds_mut()?.doc = std::sync::Arc::new(work);
+        if let Some(sel) = stacked {
+            s.set_selection(sel);
+        }
     }
     ok()
 }
@@ -209,6 +253,9 @@ pub(super) fn nudge_size(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets("transform.nudgeSize", s, p)?;
     let ids = roots(s.doc()?, &ids);
     for i in ids {
+        if crate::tools::locked_in(s.doc()?, i) {
+            continue;
+        }
         let Some((w, h)) = s.doc()?.node(i).map(|n| (n.width, n.height)) else { continue };
         let mut q = serde_json::Map::new();
         q.insert("ids".into(), json!([i]));
@@ -231,20 +278,39 @@ pub(super) fn toggle(s: &mut Session, p: &Value, what: &str) -> Result<Value> {
     // Figma: if any is visible, hide all (and vice versa).
     let value = explicit.unwrap_or_else(|| match what {
         "visible" => !ids.iter().all(|i| doc.node(*i).is_some_and(|n| n.visible)),
-        _ => !ids.iter().all(|i| doc.node(*i).is_some_and(|n| n.locked)),
+        // A child of a locked layer counts as locked: its own flag can't be toggled while the
+        // parent is locked.
+        _ => !ids.iter().all(|i| crate::tools::locked_in(doc, *i)),
     });
-    for i in &ids {
-        let n = doc.get_mut(*i)?;
+    // Lock/Unlock leaves a child of a locked layer alone, as its padlock does: its own flag must
+    // still hold once the parent is unlocked. An explicit `locked` (scripts) sets it anyway.
+    let under_lock = |i: NodeId| doc.ancestors(i).into_iter().any(|a| doc.node(a).is_some_and(|n| n.locked));
+    let skip: Vec<NodeId> =
+        if what == "locked" && explicit.is_none() { ids.iter().copied().filter(|i| under_lock(*i)).collect() } else { Vec::new() };
+    for i in ids.iter().filter(|i| !skip.contains(i)) {
         if what == "visible" {
-            n.visible = value;
+            doc.get(*i)?;
+            // A mind map layer a fold hides keeps the wish for when the fold opens.
+            crate::board::set_visible(doc, *i, value);
         } else {
-            n.locked = value;
+            doc.get_mut(*i)?.locked = value;
         }
     }
-    if what == "locked" && value {
-        s.set_selection(vec![]);
-    }
     Ok(json!({what: value}))
+}
+
+/// `object.unlockAll`: unlock every locked layer on the current page, nested ones too.
+pub(super) fn unlock_all(s: &mut Session, _p: &Value) -> Result<Value> {
+    let page = s.page()?;
+    let doc = s.doc_mut()?;
+    let locked: Vec<NodeId> = doc.subtree(page).into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.locked)).collect();
+    if locked.is_empty() {
+        return Err(EngineError::Disabled("object.unlockAll".into(), "no layer on this page is locked".into()));
+    }
+    for i in &locked {
+        doc.get_mut(*i)?.locked = false;
+    }
+    Ok(json!({"unlocked": locked}))
 }
 
 pub(super) fn hide_others(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -262,7 +328,8 @@ pub(super) fn hide_others(s: &mut Session, _p: &Value) -> Result<Value> {
     let tops: Vec<NodeId> = doc.get(page)?.children.clone();
     for t in tops {
         if !keep.contains(&t) {
-            doc.get_mut(t)?.visible = false;
+            doc.get(t)?;
+            crate::board::set_visible(doc, t, false);
         }
     }
     ok()

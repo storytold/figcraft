@@ -201,6 +201,22 @@ fn reparent_index_is_the_final_position_in_auto_layout_and_across_parents() {
 }
 
 #[test]
+fn reparent_rejects_a_negative_or_fractional_index() {
+    let mut s = Session::new();
+    let frame = id(&ex(&mut s, "node.create", json!({"type": "frame", "name": "F"})));
+    let rect = |s: &mut Session, n: &str, parent: NodeId| id(&ex(s, "node.create", json!({"type": "rectangle", "name": n, "parent": parent})));
+    let (a, b) = (rect(&mut s, "a", frame), rect(&mut s, "b", frame));
+    let free = id(&ex(&mut s, "node.create", json!({"type": "rectangle", "name": "free"})));
+    for bad in [json!(-1), json!(1.5), json!("x")] {
+        let r = s.execute("node.reparent", &json!({"ids": [free], "parent": frame, "index": bad}));
+        assert!(r.is_err(), "index {bad} accepted");
+        assert_eq!(kids(&s, frame), [a, b], "the tree is unchanged for index {bad}");
+    }
+    ex(&mut s, "node.reparent", json!({"ids": [free], "parent": frame, "index": 0}));
+    assert_eq!(kids(&s, frame), [free, a, b]);
+}
+
+#[test]
 fn renaming_several_layers_by_the_documented_codes() {
     // Three layers named `names`, bottom to top; (names, params, new names, derivation).
     let rows: Vec<([&str; 3], Value, [&str; 3], &str)> = vec![
@@ -277,6 +293,11 @@ fn renaming_several_layers_by_the_documented_codes() {
     assert_eq!(r(None, "$n", Some(1e30), "a"), "1000000000000");
     assert_eq!(r(None, "$n", Some(f64::NAN), "a"), "1");
     assert_eq!(r(Some("é"), "e", None, "café é"), "cafe e");
+    // A template is expanded once per match, so its length is capped (1,000 characters).
+    let long = "$nn".repeat(400);
+    assert!(crate::rename::BatchRename::new(Some("a"), false, &long, None, None).is_err());
+    assert!(crate::rename::BatchRename::new(None, false, "x", Some(&long), None).is_err_and(|e| e.contains("pattern")));
+    assert!(crate::rename::BatchRename::new(Some("a"), false, &"$nn".repeat(300), None, None).is_ok());
 }
 
 #[test]
@@ -307,9 +328,10 @@ fn showing_hiding_and_locking_by_the_documented_rules() {
     ex(&mut s, "object.toggleLock", json!({"ids": [k.f], "locked": false}));
     click(&mut s, 180.0, 30.0);
     assert_eq!(s.selection(), [k.d], "unlocking the parent frees its layers");
-    // Silent (pinned): locking deselects; the panel can still select a locked layer.
+    // Locking keeps the selection (#3102); the panel can still select a locked layer.
     ex(&mut s, "object.toggleLock", json!({"ids": [k.d]}));
-    assert!(s.selection().is_empty(), "silent: locking a selected layer deselects it (pinned)");
+    assert_eq!(s.selection(), [k.d], "locking a selected layer keeps it selected");
+    ex(&mut s, "select.set", json!({"ids": []}));
     ex(&mut s, "select.set", json!({"ids": [k.d]}));
     assert_eq!(s.selection(), [k.d], "silent: a locked layer can still be selected from the panel (pinned)");
 }
@@ -391,6 +413,20 @@ fn page_select_and_doc_switch_refuse_negative_or_fractional_indexes() {
         assert!(s.execute("doc.switch", &json!({"index": bad_index})).is_err(), "doc.switch index {bad_index} must fail");
         assert_eq!(s.active, active, "doc.switch index {bad_index} leaves the active tab alone");
     }
+}
+
+#[test]
+fn page_move_refuses_negative_or_fractional_indexes() {
+    let mut s = Session::new();
+    ex(&mut s, "page.add", json!({}));
+    let p3 = id(&ex(&mut s, "page.add", json!({})));
+    let before = pages(&mut s);
+    for bad_index in [json!(-1), json!(1.5)] {
+        assert!(s.execute("page.move", &json!({"id": p3, "index": bad_index})).is_err(), "page.move index {bad_index} must fail");
+        assert_eq!(pages(&mut s), before, "page.move index {bad_index} leaves the order alone");
+    }
+    ex(&mut s, "page.move", json!({"id": p3, "index": 0}));
+    assert_eq!(pages(&mut s)[0]["id"], json!(p3), "a valid index still moves the page");
 }
 
 #[test]

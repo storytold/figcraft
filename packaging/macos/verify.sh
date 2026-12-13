@@ -21,6 +21,8 @@
 set -euo pipefail
 # shellcheck source=../env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
+# shellcheck source=dmg.sh
+. "$ROOT/packaging/macos/dmg.sh"
 
 ARCH=universal
 while [[ $# -gt 0 ]]; do
@@ -31,9 +33,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 case "$ARCH" in
-  universal) WANT_ARCHS="x86_64 arm64" ;;
-  aarch64) WANT_ARCHS="arm64" ;;
-  x86_64) WANT_ARCHS="x86_64" ;;
+  universal | aarch64 | x86_64) ;;
   *) echo "unknown --arch $ARCH" >&2; exit 2 ;;
 esac
 
@@ -92,13 +92,7 @@ if [[ "$HAS_CLI" = 1 ]]; then
     exit 1
   fi
 
-  archs="$(lipo -archs "$CLI")"
-  for a in $WANT_ARCHS; do
-    case " $archs " in
-      *" $a "*) ;;
-      *) echo "error: figcraft-cli lacks $a (has: $archs)" >&2; exit 1 ;;
-    esac
-  done
+  assert_macho_archs "$CLI" "$ARCH"
 
   # Integrity first: this must hold even for ad-hoc builds.
   codesign --verify --strict --verbose=2 "$CLI"
@@ -123,7 +117,7 @@ if [[ "$HAS_CLI" = 1 ]]; then
     printf '%s\n' "$gk"
     fail "Gatekeeper rejects figcraft-cli (not notarized?)"
   fi
-  "$CLI" --version
+  smoke_version "$CLI" "$ARCH"
 fi
 
 # ---- DMG ---------------------------------------------------------------------------------------
@@ -135,15 +129,17 @@ if [[ "$STRICT" = 1 ]]; then
     || fail "Gatekeeper rejects the DMG"
 fi
 
+verify_dmg_app "$DMG" "$STRICT" "$ARCH"
+
 if [[ "$FAILED" != 0 ]]; then
   echo "error: macOS artifacts failed verification" >&2
   exit 1
 fi
 
 if [[ "$STRICT" = 1 ]]; then
-  result="signed (Developer ID, hardened runtime), notarized; DMG stapled"
+  result="signed (Developer ID, hardened runtime), notarized; DMG stapled; enclosed/copied app verified"
 else
-  result="signature intact; Developer ID and notarization not required (no signing secrets)"
+  result="DMG and enclosed/copied app signatures intact; Developer ID and notarization not required (no signing secrets)"
 fi
 echo "==> verified: $result"
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then

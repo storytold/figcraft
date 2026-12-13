@@ -122,7 +122,7 @@ fn component() -> NodeKind {
 }
 
 fn text(chars: &str) -> NodeKind {
-    NodeKind::Text(TextData::new(chars))
+    NodeKind::Text(TextData::new(chars).into())
 }
 
 /// Pick a (capped) prefix of a value list.
@@ -154,7 +154,7 @@ fn auto_layout(doc: &mut Document, id: NodeId, mode: LayoutMode, gap: f64, pad: 
 fn styled_text(doc: &mut Document, parent: NodeId, chars: &str, name: &str, style: &str) -> DocResult<NodeId> {
     let id = doc.create(parent, text(chars), name, 0.0, 0.0, 60.0, 16.0)?;
     let def = doc.styles.iter().find(|s| s.id == style).and_then(|s| match &s.kind {
-        StyleKind::Text { style } => Some(style.clone()),
+        StyleKind::Text { style, .. } => Some(style.clone()),
         _ => None,
     });
     set_node(doc, id, |n| {
@@ -242,7 +242,7 @@ fn foundations(doc: &mut Document) -> (CollectionId, ModeId, ModeId) {
             id: format!("ds:text:{name}"),
             name: name.into(),
             description: String::new(),
-            kind: StyleKind::Text { style },
+            kind: StyleKind::Text { style, paragraph: Default::default() },
             bound: Default::default(),
         });
     }
@@ -432,7 +432,7 @@ pub fn design_system(doc: &mut Document, page: NodeId, spec: &DsSpec) -> DocResu
     let mut card_props = BTreeMap::new();
     card_props.insert("Title".to_string(), PropDef::Text { default: "Card title".into() });
     card_props.insert("Body".to_string(), PropDef::Text { default: "Supporting text".into() });
-    card_props.insert("Actions".to_string(), PropDef::Slot { preferred: vec![button, badge] });
+    card_props.insert("Actions".to_string(), PropDef::Slot { preferred: vec![button, badge], settings: Default::default() });
     let axes = [("Size", sizes.clone()), ("Type", CARD_TYPES.to_vec()), ("Theme", themes.clone())];
     let y = y + (n.div_ceil(12) as f64) * 160.0 + 120.0;
     let (card, n) = component_set(doc, page, "Card", (0.0, y), &axes, 6, |doc, c, v| {

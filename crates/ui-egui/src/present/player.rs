@@ -16,19 +16,24 @@ use super::{
 pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrome: Chrome) -> Option<BarAction> {
     let ctx = ui.ctx().clone();
     p.clock = now;
-    let bar = Rect::from_min_size(rect.min, vec2(rect.width(), chrome.bar_h));
-    let area = Rect::from_min_max(pos2(rect.min.x, bar.max.y), rect.max);
+    // Hide UI (the full-window presenter only): no bar, the prototype takes the whole window.
+    let hidden = p.view.hide_ui && !chrome.pane;
+    let bar = Rect::from_min_size(rect.min, vec2(rect.width(), if hidden { 0.0 } else { chrome.bar_h }));
+    let area = Rect::from_min_max(pos2(rect.min.x, bar.max.y), pos2(rect.max.x - chrome.covered_right, rect.max.y));
     let bg = crate::theme::doc_c32(ui.ctx(), p.doc.as_ref().map(|d| page_settings(d, p.current)).unwrap_or_default().background);
     let r = chrome.round;
     ui.painter().rect_filled(area, CornerRadius { nw: 0, ne: 0, sw: r, se: r }, bg);
-    let action = top_bar(p, ui, bar, now, chrome);
+    // A menu open as the frame began (the bar's Options or flows, or any other) takes this frame's
+    // click and keys: a click outside it, or Escape, only closes it.
+    let menu_open = egui::Popup::is_any_open(&ctx);
+    let action = if hidden { None } else { top_bar(p, ui, bar, now, chrome) };
     if action == Some(BarAction::Restart) {
         p.restart(p.start, now);
     }
     if p.doc.as_ref().is_none_or(|d| !d.contains(p.current)) {
         // Controller buttons pressed with no frame to show are dropped, as they are while a link
         // notice shows.
-        p.pads.clear();
+        super::input::drop_pads(p);
         if !chrome.pane {
             return Some(BarAction::Close);
         }
@@ -54,15 +59,27 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     }
     let resp = ui.interact(area, ui.scope_id().with("present_area"), Sense::click_and_drag());
     let over = resp.contains_pointer();
-    if let Some(l) = layout(p, area, chrome) {
+    if let Some(l) = layout(p, area, chrome, ctx.pixels_per_point()) {
         // The pane only takes the keyboard while the pointer is over it. While a link notice shows
         // the prototype takes neither keys nor the pointer (Escape there cancels the notice).
-        let keys = chrome.keys && p.link_notice.is_none() && (!chrome.pane || over);
-        input(p, &ctx, &l, InputMode { over_area: over && p.link_notice.is_none(), keys_on: keys, pane: chrome.pane, now });
+        // Nor while a widget's field is typed in.
+        let keys = chrome.keys && p.link_notice.is_none() && p.field_edit.is_none() && !menu_open && (!chrome.pane || over);
+        input(
+            p,
+            &ctx,
+            &l,
+            InputMode {
+                over_area: over && p.link_notice.is_none() && !menu_open,
+                clicks: !(p.view.comments && !chrome.pane),
+                keys_on: keys,
+                pane: chrome.pane,
+                now,
+            },
+        );
     } else {
-        p.pads.clear();
+        super::input::drop_pads(p);
     }
-    let Some(l) = layout(p, area, chrome) else { return action };
+    let Some(l) = layout(p, area, chrome, ctx.pixels_per_point()) else { return action };
     p.shown = Some((p.current, l.place, l.clip.intersect(area)));
     let painter = ui.painter_at(area);
     let body = l.device.zip(l.color);
@@ -73,12 +90,16 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
         painter.rect_filled(l.screen, CornerRadius::ZERO, bg);
     }
     draw(p, &painter, &ctx, &l, now);
+    if crate::a11y::active(&ctx) {
+        alt_texts(ui, &l, p.current, painter.clip_rect());
+    }
     if p.view.inspect && !chrome.pane {
         inspect_hover(p, &painter, &ctx, &l, area);
     }
     if let Some((d, _)) = body {
         device_glass(&painter, d.name, l.screen, l.landscape);
     }
+    field_editor(p, ui, &l);
     // Timers: wake up for the soonest pending "after delay" of the layer that can fire it (they
     // wait while a transition plays, which draws every frame anyway).
     if p.anim.is_none()
@@ -90,7 +111,89 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     if let Some(due) = p.waiting.iter().map(|w| w.due - now).reduce(f64::min) {
         crate::repaint_in(&ctx, due.clamp(0.0, 60.0));
     }
+    // And for the soonest key/gamepad press a held key is waiting out the hold time of.
+    if let Some((.., due)) = super::input::next_hold(p, &l.disp, l.active(p.current).0, now) {
+        crate::repaint_in(&ctx, due.clamp(0.0, 60.0));
+    }
+    // And at once for keys and controller buttons still waiting their turn (one interaction
+    // fires a frame), so they play without further input.
+    if !p.key_queue.is_empty() {
+        ctx.request_repaint();
+    }
     action
+}
+
+/// The text box over the widget field being typed in: its placeholder while it's empty, no more
+/// characters than its `maxLength`, and in a single-line field one line, which Enter ends. Ending
+/// it (Enter there, or a click elsewhere) hands the value to the widget; Escape drops it.
+fn field_editor(p: &mut Presenter, ui: &mut Ui, l: &Layout) {
+    let (root, place, clip) = l.active(p.current);
+    let Some(layer) = p.field_edit.as_ref().map(|e| e.layer) else { return };
+    let id = ui.make_persistent_id(("present_field", layer));
+    // A field no longer on the screen shown (the prototype went to another frame, or an overlay
+    // opened over it or closed with it) ends its typing, as a click elsewhere does.
+    let shown = layer == root || l.disp.is_ancestor(root, layer);
+    let (Some(b), Some(n)) = (l.disp.world_bounds(layer).filter(|_| shown), l.disp.node(layer)) else {
+        ui.memory_mut(|m| m.surrender_focus(id));
+        p.end_field_edit();
+        return;
+    };
+    let Some(e) = p.field_edit.as_mut() else { return };
+    // Escape cancels the edit here, before the presenter would end on it.
+    if e.had_focus && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        ui.memory_mut(|m| m.surrender_focus(id));
+        p.field_edit = None;
+        return;
+    }
+    // Line endings are made one character (a single line's a space) before the box counts them
+    // against its limit, as the canvas counts them.
+    if e.had_focus {
+        let single = e.options.single_line;
+        ui.input_mut(|i| {
+            for ev in &mut i.events {
+                if let egui::Event::Paste(t) | egui::Event::Text(t) = ev
+                    && t.contains('\r')
+                {
+                    *t = t.replace("\r\n", "\n").replace('\r', "\n");
+                }
+                if let egui::Event::Paste(t) | egui::Event::Text(t) = ev
+                    && single
+                    && t.contains('\n')
+                {
+                    *t = t.replace('\n', " ");
+                }
+            }
+        });
+    }
+    let size = (n.kind.text().map_or(14.0, |t| t.style.font_size) * place.scale).clamp(6.0, 96.0) as f32;
+    let rect = place.rect(b);
+    let rect = Rect::from_min_size(rect.min, vec2(rect.width().max(size * 8.0), rect.height().max(size * 1.5))).intersect(clip);
+    let o = &e.options;
+    let edit = if o.single_line { egui::TextEdit::singleline(&mut e.value) } else { egui::TextEdit::multiline(&mut e.value) };
+    let resp = ui.put(
+        rect,
+        edit.id(id).font(egui::FontId::proportional(size)).hint_text(o.placeholder.as_str()).char_limit(o.max_chars()).desired_width(rect.width()),
+    );
+    crate::a11y::text(&resp, &n.name, &e.value);
+    if std::mem::take(&mut e.focus) {
+        resp.request_focus();
+    }
+    e.had_focus = resp.has_focus();
+    // Whatever else brought a line break into one line (the platform's own input) is a space.
+    if o.single_line && e.value.contains(['\n', '\r']) {
+        e.value = o.fit(&e.value, usize::MAX);
+    }
+    if resp.lost_focus() {
+        p.end_field_edit();
+    }
+}
+
+/// Screen readers read each image shown on the screen (the top overlay, else the frame) by its alt
+/// text ([`crate::a11y::image_alts`]), within the player's own area (`shown_area`: a device bigger
+/// than it).
+fn alt_texts(ui: &Ui, l: &Layout, current: figcraft_doc::NodeId, shown_area: Rect) {
+    let (root, place, clip) = l.active(current);
+    crate::a11y::image_alts(ui, &l.disp, root, clip.intersect(shown_area), |b| place.rect(b));
 }
 
 /// Inspecting: the layer under the pointer becomes the inspected one; it is outlined.
@@ -110,6 +213,10 @@ fn inspect_hover(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context
 
 /// The bar above the prototype: the flow picker and the frame's name on the left, the buttons on
 /// the right (text on the dark full-window bar, icons in the pane, which follows the theme).
+/// The room the full presenter's bar keeps for the flow picker and the frame's name before its
+/// buttons turn to icons.
+const BAR_LEFT_MIN: f32 = 160.0;
+
 fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) -> Option<BarAction> {
     let t = Tokens::get(ui.ctx());
     let (fill, text, dim, hover) = (t.panel, t.text, t.text_secondary, t.hover);
@@ -139,6 +246,13 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
             (BarAction::Present, tr_noop("Present"), Icon::Play),
             (BarAction::Restart, tr_noop("Restart"), Icon::Reset),
         ]
+    } else if chrome.view_only {
+        // Nothing to close to, and nothing that changes the file.
+        &[
+            (BarAction::Restart, tr_noop("Restart"), Icon::Reset),
+            (BarAction::Options, tr_noop("Options"), Icon::Dots),
+            (BarAction::Inspect, tr_noop("Inspect"), Icon::Code),
+        ]
     } else {
         &[
             (BarAction::Close, tr_noop("Close"), Icon::Close),
@@ -148,38 +262,51 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
             (BarAction::Inspect, tr_noop("Inspect"), Icon::Code),
         ]
     };
+    // The pane's pop-out button sits next to Close (where the build can open another window); the
+    // full presenter has it in its Options menu.
+    let pop = chrome.pop.filter(|_| chrome.pane).map(|windowed| {
+        let label = if windowed { tr_noop("Return preview to the editor") } else { tr_noop("Open preview in a new window") };
+        (BarAction::PopOut, label, if windowed { Icon::PopIn } else { Icon::PopOut })
+    });
+    let split = buttons.len().min(1);
+    let text_w = |label: &str| ui.painter().layout_no_wrap(tr(label).to_string(), regular(11.5), text).size().x + 16.0;
+    // A narrow window shows the buttons as icons (named by their tips), keeping room for the name.
+    let icons_only = chrome.pane || buttons.iter().map(|b| text_w(b.1) + 4.0).sum::<f32>() > bar.width() - BAR_LEFT_MIN;
     let mut x = bar.max.x - if chrome.pane { 6.0 } else { 8.0 };
-    for (act, label, icon) in buttons {
+    for (act, label, icon) in buttons[..split].iter().copied().chain(pop).chain(buttons[split..].iter().copied()) {
         let shown = tr(label);
-        let w = if chrome.pane { 24.0 } else { ui.painter().layout_no_wrap(shown.to_string(), regular(11.5), text).size().x + 16.0 };
+        let w = if icons_only { 24.0 } else { text_w(label) };
         let br = Rect::from_min_size(pos2(x - w, bar.center().y - 12.0), vec2(w, 24.0));
-        x = br.min.x - if chrome.pane { 2.0 } else { 4.0 };
-        let mut resp = ui.interact(br, ui.scope_id().with(("pbar", *label)), Sense::click());
-        if chrome.pane {
+        x = br.min.x - if icons_only { 2.0 } else { 4.0 };
+        let mut resp = ui.interact(br, ui.scope_id().with(("pbar", label)), Sense::click());
+        if icons_only {
             resp = resp.tip(shown);
         }
-        let on = (*act == BarAction::Comments && p.view.comments) || (*act == BarAction::Inspect && p.view.inspect);
+        let on = (act == BarAction::Comments && p.view.comments) || (act == BarAction::Inspect && p.view.inspect);
         if on {
             ui.painter().rect_filled(br, CornerRadius::same(5), t.accent);
         } else if resp.hovered() {
             ui.painter().rect_filled(br, CornerRadius::same(5), hover);
         }
-        if *act == BarAction::Comments {
+        if act == BarAction::Comments {
             resp = resp.tip(tr("Show comments (Shift+C)"));
         }
-        if *act == BarAction::Inspect {
+        if act == BarAction::Inspect {
             resp = resp.tip(tr("Inspect the layer under the pointer: size, colours, typography"));
         }
-        if chrome.pane {
-            icons::paint(ui.painter(), br.shrink(5.0), *icon, if on { t.accent_on } else { t.icon });
+        if icons_only {
+            icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(br), icon, if on { t.accent_on } else { t.icon });
         } else {
             ui.painter().text(br.center(), Align2::CENTER_CENTER, shown, regular(11.5), if on { t.accent_on } else { text });
         }
-        if *act == BarAction::Options {
-            let menu = crate::right::menu_popup(&resp).width(220.0).show(|ui| options_menu(p, ui, device, settings.responsive, now));
+        if act == BarAction::Options {
+            let pop_out = chrome.pop == Some(false);
+            let menu = crate::right::menu_popup(&resp)
+                .width(220.0)
+                .show(|ui| options_menu(p, ui, device, settings.responsive, !chrome.view_only, pop_out, now));
             action = action.or(menu.and_then(|m| m.inner));
         } else if resp.clicked() {
-            action = Some(*act);
+            action = Some(act);
         }
     }
     // Left: the flow picker and the frame's name, clipped before the buttons.
@@ -237,14 +364,23 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
 
 /// The full-window presenter's options menu: how the prototype is sized (Z cycles them), whether
 /// the frame is responsive (a file setting: the frame takes the window's size, or on a device the
-/// screen's, instead of being scaled or shown at a fixed size), the device's body, hotspot hints,
-/// restart (R).
-fn options_menu(p: &mut Presenter, ui: &mut Ui, device: Option<Device>, responsive: bool, now: f64) -> Option<BarAction> {
+/// screen's, instead of being scaled or shown at a fixed size; only with `changes`: the file may
+/// change), the device's body, hotspot hints, restart (R), and with `pop_out` moving the
+/// presentation into a window of its own beside the editor.
+fn options_menu(
+    p: &mut Presenter,
+    ui: &mut Ui,
+    device: Option<Device>,
+    responsive: bool,
+    changes: bool,
+    pop_out: bool,
+    now: f64,
+) -> Option<BarAction> {
     use crate::right::menu_check;
     let mut action = None;
     let on_device = device.is_some();
     // Without a device, responsive is one of the sizes: the frame fills the window at 100%.
-    if !on_device && menu_check(ui, responsive, tr("Responsive"), "") {
+    if changes && !on_device && menu_check(ui, responsive, tr("Responsive"), "") {
         action = Some(BarAction::Responsive(true));
         ui.close();
     }
@@ -263,7 +399,7 @@ fn options_menu(p: &mut Presenter, ui: &mut Ui, device: Option<Device>, responsi
     }
     ui.separator();
     // On a device: the frame takes the screen's size, or keeps its own (clipped or scrolling).
-    if on_device {
+    if changes && on_device {
         for (on, label) in [(true, tr("Responsive")), (false, tr("Fixed size"))] {
             if menu_check(ui, responsive == on, label, "") {
                 action = (responsive != on).then_some(BarAction::Responsive(on));
@@ -280,9 +416,22 @@ fn options_menu(p: &mut Presenter, ui: &mut Ui, device: Option<Device>, responsi
         p.view.hotspot_hints = !p.view.hotspot_hints;
         ui.close();
     }
+    // Hide UI, as the reference tool's Options menu has it (#1820): the bars go away, the key
+    // (the editor's Show/Hide UI key) brings them back.
+    if menu_check(ui, p.view.hide_ui, tr("Hide UI"), &crate::toolbar::pretty_shortcut("Cmd+\\")) {
+        action = Some(BarAction::HideUi);
+        ui.close();
+    }
     if menu_check(ui, false, tr("Restart"), "R") {
         p.restart(p.start, now);
         ui.close();
+    }
+    if pop_out {
+        ui.separator();
+        if menu_check(ui, false, tr("Open in new window"), "") {
+            action = Some(BarAction::PopOut);
+            ui.close();
+        }
     }
     action
 }

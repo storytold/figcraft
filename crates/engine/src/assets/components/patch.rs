@@ -1,11 +1,14 @@
-use super::diff::{binding_group, bindings_of, diff_groups, follow_boolean_defaults, geometry_derived, variable_groups};
-use super::guard::{own_slot_content, relink_copy};
-use super::instances::{copy_group, field_group, sync_instance};
+use super::diff::{
+    binding_group, bound_differently, diff_groups, follow_boolean_defaults, follow_value_defaults, geometry_derived, rebound_groups, variable_groups,
+};
+use super::guard::{own_slot_content, put_in, relink_copy};
+use super::instances::{copy_group, drawn_scale, field_group, sync_instance_from};
 use super::sync::insert_linked;
 use super::{
-    BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeId, NodeKind, default_instance_name, holds_content, inside_instance, owning_component,
-    owning_instance, root_instance, scope, slot_edited, slot_scope,
+    BTreeMap, BTreeSet, Document, MAX_DEPTH, Node, NodeGuid, NodeId, NodeKind, Sizing, default_instance_name, holds_content, inside_instance,
+    owning_component, owning_instance, root_instance, scope, slot_def, slot_edited, slot_scope,
 };
+use figcraft_doc::LayoutMode;
 
 type OverrideGroups = (Vec<&'static str>, Vec<&'static str>, Vec<&'static str>);
 
@@ -13,7 +16,9 @@ type OverrideGroups = (Vec<&'static str>, Vec<&'static str>, Vec<&'static str>);
 /// whose properties or main were switched, or whose overrides were reset.
 pub fn sync_after_edit(doc: &mut Document, before: &Document, changed: &[NodeId], touched: &BTreeSet<NodeId>) {
     let mut changed = changed.to_vec();
-    for id in follow_boolean_defaults(doc, before, &changed) {
+    let mut followed = follow_boolean_defaults(doc, before, &changed);
+    followed.extend(follow_value_defaults(doc, before, &changed));
+    for id in followed {
         if !changed.contains(&id) {
             changed.push(id);
         }
@@ -70,7 +75,7 @@ pub fn sync_after_edit(doc: &mut Document, before: &Document, changed: &[NodeId]
     }
     for r in resync {
         if doc.contains(r) {
-            sync_instance(doc, r);
+            sync_instance_from(doc, r, Some(before));
             if let Some(c) = owning_component(doc, r) {
                 comps.insert(c);
             }
@@ -80,7 +85,7 @@ pub fn sync_after_edit(doc: &mut Document, before: &Document, changed: &[NodeId]
     let patched = comps.is_empty()
         && !full_rebuild()
         && (restructured.is_empty() || patch_structure(doc, before, &restructured))
-        && (patches.is_empty() || patch_copies(doc, &patches));
+        && (patches.is_empty() || patch_copies(doc, before, &patches));
     #[cfg(test)]
     if patched && (!restructured.is_empty() || !patches.is_empty()) {
         PATCHED.with(|c| c.set(c.get() + 1));
@@ -90,7 +95,7 @@ pub fn sync_after_edit(doc: &mut Document, before: &Document, changed: &[NodeId]
     }
     // 3. Instances of changed components follow; an instance inside another component makes that
     //    one change too.
-    rebuild_instances(doc, &comps);
+    rebuild_instances(doc, &comps, Some(before));
 }
 
 /// Slot content changes: layers added, removed or reordered in a slot become the instance's own.
@@ -107,10 +112,34 @@ fn adopt_slot_content(doc: &mut Document, before: &Document, changed: &[NodeId])
         {
             own_slot_content(doc, slot);
         }
+        if slot_scope(doc, id) == Some(id) {
+            fill_slot_items(doc, before, id);
+        }
     }
     for &id in changed {
         if !before.contains(id) {
             relink_copy(doc, id);
+        }
+    }
+}
+
+/// The layers newly put into instance slot `slot` fill it across its auto layout direction, when
+/// its settings say so (a grid has no single such axis: nothing changes there).
+fn fill_slot_items(doc: &mut Document, before: &Document, slot: NodeId) {
+    if !slot_def(doc, slot).is_some_and(|(_, _, s)| s.fill_items) {
+        return;
+    }
+    let Some(n) = doc.node(slot) else { return };
+    let Some(mode) = n.layout.as_ref().map(|l| l.mode) else { return };
+    let was = before.node(slot).map(|b| b.children.clone()).unwrap_or_default();
+    // New layers only: one swapped in place keeps its resizing.
+    let added = put_in(before, doc, slot).unwrap_or_default().into_iter().filter(|c| !was.contains(c));
+    for c in added {
+        let Some(l) = doc.node_mut(c).map(|x| &mut x.child_layout).filter(|l| !l.absolute) else { continue };
+        match mode {
+            LayoutMode::Horizontal => l.sizing_v = Sizing::Fill,
+            LayoutMode::Vertical => l.sizing_h = Sizing::Fill,
+            LayoutMode::Grid => {}
         }
     }
 }
@@ -154,10 +183,10 @@ fn record_overrides(doc: &mut Document, before: &Document, changed: &[NodeId], r
 fn override_groups(doc: &Document, before: &Document, id: NodeId, n: &Node, b: &Node, inst: NodeId, top_root: bool) -> OverrideGroups {
     let raw = diff_groups(b, n);
     let mut groups = raw.clone();
-    // An instance's own place, resizing, export settings, interactions and variable modes are
-    // its own, not overrides.
+    // An instance's own place, resizing, lock, export settings, interactions and variable modes
+    // are its own, not overrides.
     if top_root {
-        groups.retain(|g| !matches!(*g, "component" | "props" | "position" | "resizing" | "exports" | "interactions" | "modes"));
+        groups.retain(|g| !matches!(*g, "component" | "props" | "position" | "resizing" | "locked" | "exports" | "interactions" | "modes"));
     }
     if groups.iter().any(|g| matches!(*g, "size" | "position")) {
         groups.retain(|g| !matches!(*g, "size" | "position") || !geometry_derived(doc, before, id, g));
@@ -179,12 +208,17 @@ fn override_groups(doc: &Document, before: &Document, id: NodeId, n: &Node, b: &
         // Binding another variable (or none) where the main binds one is an override.
         for (k, _) in b.bound.iter().chain(n.bound.iter()) {
             let Some(g) = binding_group(k) else { continue };
-            let rebound = b.bound.get(k) != n.bound.get(k) && !bindings_of(n, g).eq(bindings_of(src, g));
+            let rebound = b.bound.get(k) != n.bound.get(k) && bound_differently(n, src, g);
             if rebound && !groups.contains(&g) {
                 groups.push(g);
             }
         }
-        cleared = raw.iter().filter(|g| !matches!(**g, "size" | "position") && !differs.contains(g) && n.overrides.contains(**g)).copied().collect();
+        let rebound = rebound_groups(n, src);
+        cleared = raw
+            .iter()
+            .filter(|g| !matches!(**g, "size" | "position") && !differs.contains(g) && !rebound.contains(g) && n.overrides.contains(**g))
+            .copied()
+            .collect();
         if top_root {
             cleared.retain(|g| !matches!(*g, "component" | "props"));
         }
@@ -393,6 +427,8 @@ fn copy_layers(doc: &mut Document, src: NodeId, parent: NodeId) -> Option<NodeId
     for d in &sub {
         let mut n = doc.node(*d)?.clone();
         n.id = *map.get(d)?;
+        // A new copy of a main layer is a new layer: a token of its own (see `NodeGuid`).
+        n.guid = NodeGuid::fresh();
         n.parent = if *d == src { Some(parent) } else { n.parent.and_then(|x| map.get(&x).copied()) };
         n.children = n.children.iter().filter_map(|k| map.get(k).copied()).collect();
         n.source = Some(*d);
@@ -400,15 +436,20 @@ fn copy_layers(doc: &mut Document, src: NodeId, parent: NodeId) -> Option<NodeId
         n.prop_refs.clear();
         n.annotations.clear();
         n.measurements.clear();
-        insert_linked(doc, n).ok()?;
+        let id = n.id;
+        if let Err(e) = insert_linked(doc, n) {
+            log::warn!("copying main layer {d:?} as {id:?}: {e}");
+            return None;
+        }
     }
     map.get(&src).copied()
 }
 
 /// Carry value-only edits of main-component layers (`seeds`: layer, groups) to every copy, through
 /// copies of copies, except where a copy overrides the group. Returns false (leaving a partial
-/// patch for the caller to rebuild over) when a copy can't follow exactly.
-fn patch_copies(doc: &mut Document, seeds: &[(NodeId, Vec<&'static str>)]) -> bool {
+/// patch for the caller to rebuild over) when a copy can't follow exactly. `before`: the document
+/// before the edit.
+fn patch_copies(doc: &mut Document, before: &Document, seeds: &[(NodeId, Vec<&'static str>)]) -> bool {
     let copies = copies_index(doc);
     let text = |g: &str| matches!(g, "characters" | "textStyle");
     let mut work: Vec<(NodeId, Vec<&'static str>)> = seeds.to_vec();
@@ -431,7 +472,18 @@ fn patch_copies(doc: &mut Document, seeds: &[(NodeId, Vec<&'static str>)]) -> bo
             // name follows the main's unless renamed; a resized one lays its layers out against
             // the main's size.
             let root = matches!(pn.kind, NodeKind::Component { .. });
-            if root && ((groups.contains(&"name") && !cn.overrides.contains("name")) || (groups.contains(&"size") && cn.overrides.contains("size"))) {
+            // A copy that wasn't its main's size before the edit (one a component placed) is sized
+            // by the rebuild, which tells that size from the main's.
+            let placed = || before.node(p).is_some_and(|b| (b.width - cn.width).abs() > 1e-6 || (b.height - cn.height).abs() > 1e-6);
+            if root
+                && ((groups.contains(&"name") && !cn.overrides.contains("name"))
+                    || (groups.contains(&"size") && (cn.overrides.contains("size") || placed())))
+            {
+                return false;
+            }
+            // A scaled instance's layers carry the scale in their geometry, strokes and effects:
+            // the rebuild takes the main's new values at the instance's scale.
+            if groups.iter().any(|g| matches!(*g, "size" | "position" | "strokes" | "corners" | "effects")) && in_scaled_instance(before, c) {
                 return false;
             }
             let gs: Vec<&'static str> = groups
@@ -472,6 +524,15 @@ fn patch_copies(doc: &mut Document, seeds: &[(NodeId, Vec<&'static str>)]) -> bo
     true
 }
 
+/// Whether layer `id` is, or sits in, an instance shown at another scale than its main in
+/// `before`, the document before the edit.
+fn in_scaled_instance(before: &Document, id: NodeId) -> bool {
+    std::iter::once(id).chain(before.ancestors(id)).filter_map(|i| before.node(i)).any(|n| match &n.kind {
+        NodeKind::Instance { component, .. } => (drawn_scale(before, n.id, *component) - 1.0).abs() > 1e-9,
+        _ => false,
+    })
+}
+
 /// Whether a copy's size and place are its main layer's: no layer around it inside its instances
 /// applies constraints on the way down to it (a resized instance or frame without auto layout, or
 /// a resized auto layout instance holding it absolutely positioned). Auto layout re-flows the rest.
@@ -500,7 +561,7 @@ fn sized_own(n: &Node) -> bool {
 
 /// Rebuild every instance of `comps` (and of the components that hold those instances, and so on
 /// outwards), each outermost instance once, inner components first.
-pub(super) fn rebuild_instances(doc: &mut Document, comps: &BTreeSet<NodeId>) {
+pub(super) fn rebuild_instances(doc: &mut Document, comps: &BTreeSet<NodeId>, before: Option<&Document>) {
     if comps.is_empty() {
         return;
     }
@@ -542,7 +603,7 @@ pub(super) fn rebuild_instances(doc: &mut Document, comps: &BTreeSet<NodeId>) {
     order.sort();
     for (_, r) in order {
         if doc.contains(r) {
-            sync_instance(doc, r);
+            sync_instance_from(doc, r, before);
         }
     }
 }

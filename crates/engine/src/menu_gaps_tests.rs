@@ -1,5 +1,5 @@
 //! File ▸ Open recent (kept in the preferences, capped, missing files dropped), outlines for the
-//! selection and mask outlines.
+//! selection and mask outlines, and the check marks of the menus' on/off settings.
 
 use serde_json::json;
 
@@ -83,4 +83,38 @@ fn outlined_layers_draw_as_outlines_and_the_rest_normally() {
     assert_ne!(plain.pixel(20, 20).unwrap(), empty, "a filled rectangle");
     assert_eq!(outlined.pixel(20, 20).unwrap(), empty, "only its outline");
     assert_eq!(outlined.pixel(80, 20).unwrap(), plain.pixel(80, 20).unwrap(), "the other layer draws normally");
+}
+
+#[test]
+fn open_recent_rejects_negative_and_fractional_index() {
+    let dir = std::env::temp_dir().join(format!("figcraft-recent-bad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.figcraft").to_string_lossy().to_string();
+    let b = dir.join("b.figcraft").to_string_lossy().to_string();
+    let mut s = Session::new();
+    s.execute("file.save", &json!({"path": a})).unwrap();
+    s.execute("file.saveAs", &json!({"path": b})).unwrap();
+    let recent = s.prefs.recent_files.clone();
+    for i in [json!(-1), json!(1.5), json!(-0.5)] {
+        assert!(s.execute("file.openRecent", &json!({"index": i})).is_err(), "index {i} must be an error");
+    }
+    assert_eq!(s.prefs.recent_files, recent);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn every_on_off_setting_shows_its_check_mark() {
+    let mut s = Session::new();
+    // The Preferences menu's items but Nudge amount… and Preferences…, and every preference that is
+    // an on/off setting: each one turns on and off and its check mark follows.
+    const NOT_TOGGLES: &[&str] = &["pref.nudge", "app.preferences"];
+    let menu = crate::catalog::MENU.iter().filter(|m| m.menu == "Preferences" && !NOT_TOGGLES.contains(&m.id)).map(|m| m.id);
+    let prefs = crate::cmd::all_commands().iter().filter(|c| c.id.starts_with("pref.") && c.params.starts_with("{on?")).map(|c| c.id);
+    for id in menu.chain(prefs).chain(["view.autoHideNavBar"]) {
+        for on in [true, false] {
+            let r = s.execute(id, &json!({"on": on})).unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(r.get("on").and_then(|v| v.as_bool()), Some(on), "{id} {{on: {on}}} sets it");
+            assert_eq!(crate::cmd::view::checked(&s, id), Some(on), "{id} {on}: the check mark follows");
+        }
+    }
 }

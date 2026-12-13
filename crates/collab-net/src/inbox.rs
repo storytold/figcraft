@@ -27,6 +27,8 @@ struct State {
     presence: BTreeMap<u32, Presence>,
     /// A presence was left out since the last drain (warned once).
     presence_full: bool,
+    /// The latest upload progress not taken yet ([`Event::Upload`]: sent, total).
+    upload: Option<(u64, u64)>,
 }
 
 /// One session's mailbox (a new session gets a new one, so a stopped session's threads can't
@@ -40,6 +42,11 @@ pub struct Inbox {
 impl Inbox {
     pub fn new(wake: Waker) -> Self {
         Self { state: Arc::default(), wake }
+    }
+
+    /// Wake the UI without handing it anything (something it waited for is over).
+    pub fn wake(&self) {
+        (self.wake)();
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
@@ -82,8 +89,13 @@ impl Inbox {
         });
     }
 
+    /// How far the connection's upload is: `sent` of `total` bytes (replaces one not taken yet).
+    pub fn upload(&self, sent: u64, total: u64) {
+        self.with(|s| s.upload = Some((sent, total)));
+    }
+
     /// Everything since the last drain: the events in order, then the latest presence of each
-    /// peer.
+    /// peer and the latest upload progress.
     pub fn drain(&self) -> Vec<figcraft_engine::live::Event> {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         s.presence_full = false;
@@ -101,6 +113,7 @@ impl Inbox {
             out.extend(next.map(|(_, e)| e));
         }
         out.extend(std::mem::take(&mut s.presence).into_iter().map(|(id, p)| Event::Presence(id, p)));
+        out.extend(s.upload.take().map(|(sent, total)| Event::Upload { sent, total }));
         out
     }
 }

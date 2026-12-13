@@ -46,6 +46,30 @@ fn page_delete_keeps_a_frame_and_its_child() {
 }
 
 #[test]
+fn malformed_page_ids_do_not_target_the_open_page() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    let open = id_of(&ex(&mut s, "page.add", json!({})));
+    let layer = id_of(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
+    ex(&mut s, "select.set", json!({"ids": [layer]}));
+
+    for (cmd, params) in [("page.delete", json!({"id": "bad page"})), ("page.move", json!({"id": "bad page", "index": 0}))] {
+        let err = s.execute(cmd, &params).expect_err("an invalid id must be refused");
+        assert!(err.to_string().contains("`id` must be a node id"), "{err}");
+        assert_eq!(s.doc().unwrap().pages, [first, open]);
+        assert_eq!(s.page().unwrap(), open);
+        assert_eq!(s.selection(), [layer]);
+    }
+
+    ex(&mut s, "page.move", json!({"index": 0}));
+    assert_eq!(s.doc().unwrap().pages, [open, first]);
+    ex(&mut s, "page.move", json!({"id": null, "index": 1}));
+    assert_eq!(s.doc().unwrap().pages, [first, open]);
+    assert_eq!(s.page().unwrap(), open);
+    assert_eq!(s.selection(), [layer]);
+}
+
+#[test]
 fn page_commands_still_work_on_pages() {
     let mut s = Session::new();
     let first = s.page().unwrap();
@@ -60,6 +84,20 @@ fn page_commands_still_work_on_pages() {
     ex(&mut s, "page.delete", json!({"id": second}));
     assert!(!s.doc().unwrap().contains(second));
     assert!(s.execute("page.delete", &json!({"id": first})).is_err(), "the last ordinary page stays");
+}
+
+#[test]
+fn a_page_copies_its_timeline_and_deletes_it_with_the_page() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    ex(&mut s, "motion.timeline", json!({"page": page.0, "duration": 4000, "fps": 30, "loop": true}));
+    let copy = id_of(&ex(&mut s, "page.duplicate", json!({})));
+    let timelines = &s.doc().unwrap().timelines;
+    assert_eq!(timelines.get(&copy).map(|t| (t.duration_ms, t.fps, t.looping)), Some((4000, 30, true)), "the copy plays like its source");
+    assert_eq!(timelines.get(&copy), timelines.get(&page));
+    ex(&mut s, "page.delete", json!({"id": page.0}));
+    assert!(!s.doc().unwrap().timelines.contains_key(&page), "the settings went with the page");
+    assert!(s.doc().unwrap().timelines.contains_key(&copy), "the copy keeps its own");
 }
 
 #[test]

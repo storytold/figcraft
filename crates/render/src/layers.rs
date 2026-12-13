@@ -212,7 +212,9 @@ pub fn images_id(doc: &Document) -> u64 {
     let mut h = DefaultHasher::new();
     for (key, data) in &doc.images {
         key.hash(&mut h);
-        (Arc::as_ptr(&data.bytes) as usize).hash(&mut h);
+        if let Some(bytes) = data.bytes() {
+            (Arc::as_ptr(&bytes) as usize).hash(&mut h);
+        }
     }
     h.finish()
 }

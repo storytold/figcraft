@@ -106,7 +106,7 @@ fn themed() -> Document {
         g.stops = vec![ColorStop { position: 0.0, color: Color::BLACK }, ColorStop { position: 1.0, color: Color::WHITE }];
         n.fills = vec![
             solid(0.5, 0.5, 0.5),
-            Paint { kind: PaintKind::Gradient(g), opacity: 1.0, visible: true, blend: BlendMode::Normal, color_alpha: 1.0 },
+            Paint { kind: PaintKind::Gradient(g), opacity: 1.0, visible: true, blend: BlendMode::Normal, color_alpha: 1.0, show_in_export: true },
         ];
         n.strokes = vec![solid(0.0, 0.0, 0.0), solid(1.0, 0.0, 0.0)];
         n.effects = vec![Effect {
@@ -136,7 +136,7 @@ fn themed() -> Document {
             ],
         );
     });
-    add(&mut doc, frame, NodeKind::Text(TextData::new("Hello")), "Title", (10.0, 80.0), (60.0, 20.0), &|n| {
+    add(&mut doc, frame, NodeKind::Text(TextData::new("Hello").into()), "Title", (10.0, 80.0), (60.0, 20.0), &|n| {
         n.fills = vec![solid(0.0, 0.0, 0.0)];
         bind(
             n,
@@ -218,21 +218,21 @@ fn same_after_round_trip(doc: &Document, what: &str) -> Vec<String> {
         let mut styles = d.styles.clone();
         for s in &mut styles {
             // Held the way a layer's paints and text are.
-            let mut n = Node::new(NodeId(0), NodeKind::Text(TextData::new("")), "", 0.0, 0.0);
+            let mut n = Node::new(NodeId(0), NodeKind::Text(TextData::new("").into()), "", 0.0, 0.0);
             match &mut s.kind {
                 StyleKind::Paint { paints } => {
                     n.fills = std::mem::take(paints);
                     normalize(&mut n, &|i| i);
                     *paints = n.fills;
                 }
-                StyleKind::Text { style } => {
+                StyleKind::Text { style, .. } => {
                     if let NodeKind::Text(td) = &mut n.kind {
                         td.style = style.clone();
                     }
                     n.fills.clear();
                     normalize(&mut n, &|i| i);
-                    if let NodeKind::Text(td) = n.kind {
-                        *style = td.style;
+                    if let NodeKind::Text(td) = &n.kind {
+                        *style = td.style.clone();
                     }
                 }
                 _ => {}
@@ -444,7 +444,7 @@ fn styled() -> Document {
         bound: Default::default(),
     };
     doc.styles = vec![
-        style("s-text", "Heading", StyleKind::Text { style: heading.clone() }),
+        style("s-text", "Heading", StyleKind::Text { style: heading.clone(), paragraph: Default::default() }),
         style("s-brand", "Brand/Primary", StyleKind::Paint { paints: vec![solid(0.25, 0.5, 1.0)] }),
         style("s-unused", "Brand/Unused", StyleKind::Paint { paints: vec![solid(1.0, 0.0, 0.0), solid(0.0, 1.0, 0.0)] }),
         style("s-shadow", "Elevation/1", StyleKind::Effect { effects: vec![shadow.clone()] }),
@@ -466,7 +466,7 @@ fn styled() -> Document {
     });
     let mut td = TextData::new("Title");
     td.style = heading;
-    add(&mut doc, frame, NodeKind::Text(td), "Title", (10.0, 80.0), (100.0, 32.0), &|n| {
+    add(&mut doc, frame, NodeKind::Text(td.into()), "Title", (10.0, 80.0), (100.0, 32.0), &|n| {
         n.fills = vec![solid(0.0, 0.0, 0.0)];
         n.styles.text = Some("s-text".into());
     });
@@ -498,6 +498,299 @@ fn shared_styles_and_their_links_round_trip() {
     assert_eq!(named(&nodes, "Screen")["styleIdForEffect"]["guid"], named(&nodes, "Elevation/1")["guid"]);
     assert_eq!(named(&nodes, "Screen")["styleIdForGrid"]["guid"], named(&nodes, "Desktop/12 columns")["guid"]);
     assert_eq!(named(&nodes, "Title")["styleIdForText"]["guid"], named(&nodes, "Heading")["guid"]);
+}
+
+/// Text height as lines times the line height, so a layout follows the text's typography.
+struct Lines;
+
+impl figcraft_layout::Measure for Lines {
+    fn text_height(&self, doc: &Document, id: NodeId, _: f64) -> Option<f64> {
+        let td = doc.node(id)?.kind.text()?;
+        Some(td.characters.lines().count() as f64 * td.style.line_height.resolve(td.style.font_size, 1.2))
+    }
+    fn text_size(&self, doc: &Document, id: NodeId) -> Option<(f64, f64)> {
+        Some((doc.node(id)?.size().0, self.text_height(doc, id, 0.0)?))
+    }
+}
+
+/// Headings linked to the desktop style "Heading" (Inter Bold 24/32) at their own size and line
+/// height, each first in a fixed-height stack above a "… link" box, laid out with [`Lines`].
+const RESPONSIVE: [(&str, f64, f64); 4] =
+    [("Mobile", 18.0, 20.0), ("Tablet", 21.0, 26.0), ("Size only", 18.0, 32.0), ("Line height only", 24.0, 20.0)];
+const STACK_HEIGHT: f64 = 140.0;
+
+/// [`styled`] with the [`RESPONSIVE`] headings.
+fn responsive() -> Document {
+    let mut doc = styled();
+    let page = doc.first_page().unwrap();
+    for (i, (name, size, line)) in RESPONSIVE.into_iter().enumerate() {
+        let stack = add(&mut doc, page, NodeKind::Frame, &format!("{name} stack"), (500.0 + 400.0 * i as f64, 0.0), (350.0, STACK_HEIGHT), &|n| {
+            n.layout = Some(AutoLayout { mode: figcraft_doc::LayoutMode::Vertical, ..AutoLayout::default() });
+        });
+        let mut td = TextData::new("Responsive\nheading\nhere");
+        td.style = TextStyle {
+            font_family: "Inter".into(),
+            font_style: "Bold".into(),
+            font_size: size,
+            line_height: LineHeight::Pixels(line),
+            ..TextStyle::default()
+        };
+        td.auto_resize = figcraft_doc::TextAutoResize::Height;
+        let title = format!("{name} title");
+        add(&mut doc, stack, NodeKind::Text(td.into()), &title, (0.0, 0.0), (330.0, 60.0), &|n| n.styles.text = Some("s-text".into()));
+        add(&mut doc, stack, NodeKind::Rectangle, &format!("{name} link"), (0.0, 0.0), (100.0, 20.0), &|_| {});
+    }
+    figcraft_layout::layout_page(&mut doc, page, &Lines);
+    doc
+}
+
+/// The font size and line height of the text layer `name`.
+fn typography(doc: &Document, name: &str) -> (f64, LineHeight) {
+    let text = doc.nodes().find(|n| n.name == name).unwrap_or_else(|| panic!("no {name}")).kind.text().unwrap();
+    (text.style.font_size, text.style.line_height)
+}
+
+#[test]
+fn text_layers_sized_unlike_their_style_keep_their_size_and_the_layout_they_drive() {
+    let doc = responsive();
+    let link_y = |d: &Document, name: &str| d.nodes().find(|n| n.name == format!("{name} link")).unwrap().transform.translation().y;
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    let (mut back, _) = import(&bytes, "x").unwrap();
+    let page = back.first_page().unwrap();
+    figcraft_layout::layout_page(&mut back, page, &Lines);
+    for (name, size, line) in RESPONSIVE {
+        assert_eq!(typography(&back, &format!("{name} title")), (size, LineHeight::Pixels(line)), "{name}");
+        let after = link_y(&back, name);
+        assert_eq!(after, link_y(&doc, name), "{name}: the link below the heading stays where it was");
+        assert!(after + 20.0 <= STACK_HEIGHT, "{name}: and inside its fixed-height parent");
+    }
+
+    // The links a reader would resolve to the style's size are left out, and said so.
+    assert!(warnings.iter().any(|w| w.contains("text style links")), "{warnings:?}");
+    let nodes = written(&doc);
+    for (name, ..) in RESPONSIVE {
+        assert!(named(&nodes, &format!("{name} title")).get("styleIdForText").is_none(), "{name}");
+    }
+    // The desktop layer that shows its style as it is stays linked.
+    assert_eq!(named(&nodes, "Title")["styleIdForText"]["guid"], named(&nodes, "Heading")["guid"]);
+}
+
+#[test]
+fn an_unchanged_instance_does_not_link_what_its_main_left_unlinked() {
+    let mut doc = styled();
+    let page = doc.first_page().unwrap();
+    let component = NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() };
+    let main = add(&mut doc, page, component, "Hero", (0.0, 400.0), (350.0, 100.0), &|_| {});
+    let mut td = TextData::new("Mobile hero");
+    td.style = TextStyle {
+        font_family: "Inter".into(),
+        font_style: "Bold".into(),
+        font_size: 18.0,
+        line_height: LineHeight::Pixels(20.0),
+        ..TextStyle::default()
+    };
+    add(&mut doc, main, NodeKind::Text(td.into()), "Hero title", (0.0, 0.0), (330.0, 20.0), &|n| n.styles.text = Some("s-text".into()));
+    let mut g = Gen { r: Lcg(1), doc, image: String::new(), frames: Vec::new(), layers: Vec::new() };
+    let inst = g.instance(main, page, BTreeMap::new());
+    let mut doc = g.doc;
+    doc.node_mut(inst).unwrap().name = "Hero copy".into();
+
+    let nodes = written(&doc);
+    let (overridden, _) = overrides(named(&nodes, "Hero copy"));
+    assert!(overridden.values().flatten().all(|k| k != "styleIdForText"), "{overridden:?}");
+    let (back, _) = import(&export(&doc, None).unwrap().0, "x").unwrap();
+    let copy = back.nodes().find(|n| n.name == "Hero copy").unwrap().children[0];
+    let NodeKind::Text(td) = &back.node(copy).unwrap().kind else { panic!("the instance's title") };
+    assert_eq!((td.style.font_size, td.style.line_height), (18.0, LineHeight::Pixels(20.0)));
+}
+
+#[test]
+fn an_instance_relinked_to_another_style_keeps_the_size_it_sets_on_top() {
+    // The main's title shows "Heading" (24/32) as it is; each instance links it to "Mobile" (18/20).
+    let (mut doc, heading, mobile) = heading_and_mobile();
+    let page = doc.first_page().unwrap();
+    let component = NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() };
+    let main = add(&mut doc, page, component, "Hero", (0.0, 400.0), (350.0, 100.0), &|_| {});
+    let mut td = TextData::new("Hero");
+    td.style = heading;
+    add(&mut doc, main, NodeKind::Text(td.into()), "Hero title", (0.0, 0.0), (330.0, 32.0), &|n| n.styles.text = Some("s-text".into()));
+    let mut g = Gen { r: Lcg(1), doc, image: String::new(), frames: Vec::new(), layers: Vec::new() };
+    let insts = [(); 2].map(|_| g.instance(main, page, BTreeMap::new()));
+    let mut doc = g.doc;
+    // "As style" shows "Mobile" as it is; "Smaller" sets 16/18 on top of it.
+    for (inst, name, (size, line)) in [(insts[0], "As style", (18.0, 20.0)), (insts[1], "Smaller", (16.0, 18.0))] {
+        doc.node_mut(inst).unwrap().name = name.into();
+        let title = doc.node(inst).unwrap().children[0];
+        restyle(&mut doc, title, "s-mobile", TextStyle { font_size: size, line_height: LineHeight::Pixels(line), ..mobile.clone() });
+    }
+
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    let (back, _) = import(&bytes, "x").unwrap();
+    let title = |name: &str| back.node(back.nodes().find(|n| n.name == name).unwrap().children[0]).unwrap();
+    for (name, size, line, linked) in [("As style", 18.0, 20.0, Some("Mobile")), ("Smaller", 16.0, 18.0, None)] {
+        let n = title(name);
+        let NodeKind::Text(td) = &n.kind else { panic!("{name}: the instance's title") };
+        assert_eq!((td.style.font_size, td.style.line_height), (size, LineHeight::Pixels(line)), "{name}");
+        let link = n.styles.text.as_deref().and_then(|id| back.style(id)).map(|s| s.name.as_str());
+        assert_eq!(link, linked, "{name}");
+    }
+    assert!(warnings.iter().any(|w| w.contains("text style links")), "{warnings:?}");
+}
+
+/// [`styled`]'s "Heading" (Inter Bold 24/32) and a "Mobile" text style (18/20) beside it.
+fn heading_and_mobile() -> (Document, TextStyle, TextStyle) {
+    let mut doc = styled();
+    let heading = TextStyle {
+        font_family: "Inter".into(),
+        font_style: "Bold".into(),
+        font_size: 24.0,
+        line_height: LineHeight::Pixels(32.0),
+        ..TextStyle::default()
+    };
+    let mobile = TextStyle { font_size: 18.0, line_height: LineHeight::Pixels(20.0), ..heading.clone() };
+    doc.styles.push(Style {
+        id: "s-mobile".into(),
+        name: "Mobile".into(),
+        description: String::new(),
+        kind: StyleKind::Text { style: mobile.clone(), paragraph: Default::default() },
+        bound: Default::default(),
+    });
+    (doc, heading, mobile)
+}
+
+/// Link text layer `id` to style `style` showing `shown`.
+fn restyle(doc: &mut Document, id: NodeId, style: &str, shown: TextStyle) {
+    let n = doc.node_mut(id).unwrap();
+    n.styles.text = Some(style.into());
+    let NodeKind::Text(td) = &mut n.kind else { panic!("a text layer") };
+    td.style = shown;
+}
+
+#[test]
+fn a_nested_instance_relinked_back_keeps_the_size_it_sets_on_top() {
+    // A badge's title shows "Heading"; the card's badge links it to "Mobile"; an instance of the
+    // card links it back to "Heading" and sets 16 px on top.
+    let (mut doc, heading, mobile) = heading_and_mobile();
+    let page = doc.first_page().unwrap();
+    let component = || NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() };
+    let badge = add(&mut doc, page, component(), "Badge", (0.0, 400.0), (350.0, 40.0), &|_| {});
+    let mut td = TextData::new("Badge");
+    td.style = heading.clone();
+    add(&mut doc, badge, NodeKind::Text(td.into()), "Badge title", (0.0, 0.0), (330.0, 32.0), &|n| n.styles.text = Some("s-text".into()));
+    let card = add(&mut doc, page, component(), "Card", (0.0, 500.0), (350.0, 60.0), &|_| {});
+    let mut g = Gen { r: Lcg(1), doc, image: String::new(), frames: Vec::new(), layers: Vec::new() };
+    let nested = g.instance(badge, card, BTreeMap::new());
+    let outer = g.instance(card, page, BTreeMap::new());
+    let mut doc = g.doc;
+    let title_of = |doc: &Document, inst: NodeId| {
+        let mut id = inst;
+        while let Some(c) = doc.node(id).unwrap().children.first() {
+            id = *c;
+        }
+        id
+    };
+    let nested_title = title_of(&doc, nested);
+    restyle(&mut doc, nested_title, "s-mobile", mobile);
+    doc.node_mut(outer).unwrap().name = "Card copy".into();
+    let outer_title = title_of(&doc, outer);
+    restyle(&mut doc, outer_title, "s-text", TextStyle { font_size: 16.0, ..heading });
+
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    let (back, _) = import(&bytes, "x").unwrap();
+    let copy = back.nodes().find(|n| n.name == "Card copy").unwrap().id;
+    let NodeKind::Text(td) = &back.node(title_of(&back, copy)).unwrap().kind else { panic!("the card copy's title") };
+    assert_eq!((td.style.font_size, td.style.line_height), (16.0, LineHeight::Pixels(32.0)));
+    assert!(warnings.iter().any(|w| w.contains("text style links")), "{warnings:?}");
+}
+
+/// "Heading" (Inter Bold 24/32) with its `field` bound to a variable of a Screen collection (the
+/// `desktop` value in Desktop, `mobile` in Mobile), and per title a frame in `mode` holding a
+/// "<name> title" linked to the style that shows `style` changed by `set`.
+type Title<'a> = (&'a str, &'a str, fn(&mut TextStyle));
+
+fn screens(field: &str, desktop: VariableValue, mobile: VariableValue, titles: &[Title]) -> Document {
+    let mut doc = styled();
+    let page = doc.first_page().unwrap();
+    let mode = |id: &str, name: &str| Mode { id: id.into(), name: name.into() };
+    doc.variables.collections = vec![Collection {
+        id: "c-screen".into(),
+        name: "Screen".into(),
+        modes: vec![mode("m-desk", "Desktop"), mode("m-mob", "Mobile")],
+        extends: None,
+    }];
+    let kind = if matches!(desktop, VariableValue::Number(_)) { VariableType::Number } else { VariableType::String };
+    doc.variables.variables = vec![var("v-screen", "heading/value", "c-screen", kind, &[("m-desk", desktop), ("m-mob", mobile)])];
+    doc.styles[0].bound.insert(field.into(), "v-screen".into());
+    let heading = match &doc.styles[0].kind {
+        StyleKind::Text { style, .. } => style.clone(),
+        k => panic!("{k:?}"),
+    };
+    for (i, (name, mode, set)) in titles.iter().enumerate() {
+        let frame = add(&mut doc, page, NodeKind::Frame, &format!("{name} screen"), (500.0 + 400.0 * i as f64, 0.0), (350.0, 100.0), &|n| {
+            n.var_modes.insert("c-screen".into(), (*mode).into());
+        });
+        let mut td = TextData::new("Heading");
+        td.style = heading.clone();
+        set(&mut td.style);
+        add(&mut doc, frame, NodeKind::Text(td.into()), &format!("{name} title"), (0.0, 0.0), (330.0, 32.0), &|n| {
+            n.styles.text = Some("s-text".into())
+        });
+    }
+    doc
+}
+
+#[test]
+fn a_text_style_bound_to_variables_stays_linked_in_every_mode() {
+    // "Heading"'s size follows a variable: 24 in Desktop, 18 in Mobile. A title in each mode shows
+    // its mode's size; a third, in Mobile, sets 14 on top.
+    let doc = screens(
+        "fontSize",
+        VariableValue::Number(24.0),
+        VariableValue::Number(18.0),
+        &[("Desktop", "m-desk", |_| {}), ("Mobile", "m-mob", |s| s.font_size = 18.0), ("Smaller", "m-mob", |s| s.font_size = 14.0)],
+    );
+
+    let nodes = written(&doc);
+    for (name, linked) in [("Desktop", true), ("Mobile", true), ("Smaller", false)] {
+        assert_eq!(named(&nodes, &format!("{name} title")).get("styleIdForText").is_some(), linked, "{name}");
+    }
+    let (back, _) = import(&export(&doc, None).unwrap().0, "x").unwrap();
+    let heading = back.styles.iter().find(|s| s.name == "Heading").unwrap();
+    assert!(heading.bound.contains_key("fontSize"), "the style keeps its variable: {:?}", heading.bound);
+    for (name, size, linked) in [("Desktop", 24.0, true), ("Mobile", 18.0, true), ("Smaller", 14.0, false)] {
+        let n = back.nodes().find(|n| n.name == format!("{name} title")).unwrap();
+        assert_eq!(n.styles.text.as_deref() == Some(heading.id.as_str()), linked, "{name}");
+        if linked {
+            // A linked title shows the style's variable in its own mode (the editor resolves it on
+            // open, and again when the mode changes).
+            let bound = back.variables.resolve(&heading.bound["fontSize"], &back.modes_for(n.id));
+            assert_eq!(bound, Some(VariableValue::Number(size)), "{name}");
+        } else {
+            assert_eq!(typography(&back, &n.name).0, size, "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_text_style_whose_weight_follows_a_variable_is_left_off_layers_in_another_weight() {
+    // "Heading"'s weight follows a variable: Bold in Desktop, Regular in Mobile. The file can't
+    // carry a weight binding, so the style reads back Bold everywhere: the Mobile title keeps its
+    // Regular face unlinked, with the warning.
+    let doc = screens(
+        "fontWeight",
+        VariableValue::Number(700.0),
+        VariableValue::Number(400.0),
+        &[("Desktop", "m-desk", |_| {}), ("Mobile", "m-mob", |s| s.set_font_style("Regular"))],
+    );
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("text style links")), "{warnings:?}");
+    let (back, _) = import(&bytes, "x").unwrap();
+    let heading = back.styles.iter().find(|s| s.name == "Heading").unwrap();
+    for (name, face, linked) in [("Desktop", "Bold", true), ("Mobile", "Regular", false)] {
+        let n = back.nodes().find(|n| n.name == format!("{name} title")).unwrap();
+        assert_eq!(n.styles.text.as_deref() == Some(heading.id.as_str()), linked, "{name}");
+        assert_eq!(n.kind.text().unwrap().style.font_style, face, "{name}");
+    }
 }
 
 #[test]
@@ -568,7 +861,7 @@ fn sized() -> (Document, [NodeId; 3]) {
     add(&mut doc, main, NodeKind::Rectangle, "Box", (10.0, 10.0), (40.0, 40.0), &|n| {
         n.constraints = Constraints { horizontal: HConstraint::Scale, vertical: VConstraint::Scale };
     });
-    add(&mut doc, main, NodeKind::Text(TextData::new("Card")), "Label", (56.0, 20.0), (32.0, 16.0), &|_| {});
+    add(&mut doc, main, NodeKind::Text(TextData::new("Card").into()), "Label", (56.0, 20.0), (32.0, 16.0), &|_| {});
     let mut g = Gen { r: Lcg(1), doc, image: String::new(), frames: Vec::new(), layers: Vec::new() };
     let insts = [(); 3].map(|_| g.instance(main, page, BTreeMap::new()));
     let mut doc = g.doc;
@@ -611,7 +904,9 @@ fn overrides(inst: &Value) -> (BTreeMap<u64, Vec<String>>, BTreeMap<u64, Vec<Str
 
 #[test]
 fn instances_keep_their_own_size_and_lay_their_layers_out_for_it() {
-    let (doc, _) = sized();
+    let (mut doc, insts) = sized();
+    let scaled_box = doc.node(insts[2]).unwrap().children[0];
+    doc.node_mut(scaled_box).unwrap().overrides.insert("size".into());
     let nodes = written(&doc);
     let id = |name: &str| named(&nodes, name)["guid"]["localID"].as_u64().unwrap();
     let (main, boxed, label) = (id("Card"), id("Box"), id("Label"));
@@ -629,10 +924,13 @@ fn instances_keep_their_own_size_and_lay_their_layers_out_for_it() {
     assert_eq!(resized["derivedSymbolData"][0]["size"], json!({"x": 80.0, "y": 80.0}));
     assert_eq!(resized["symbolData"]["uniformScaleFactor"], 1.0);
     // Scaled: the factor says it; what it makes of the main's values is derived, not overridden.
+    // A reader scales size overrides by the factor, so none is written, even for a layer whose
+    // size is marked as its own (#2936).
     let scaled = named(&nodes, "Scaled");
+    assert_eq!(scaled["size"], json!({"x": 150.0, "y": 90.0}));
     assert_eq!(scaled["symbolData"]["uniformScaleFactor"], 1.5);
     let (over, derived) = overrides(scaled);
-    assert_eq!(over, BTreeMap::from([(main, vec!["name".to_string(), "size".to_string()])]));
+    assert_eq!(over, BTreeMap::from([(main, vec!["name".to_string()])]));
     assert!(derived[&boxed].contains(&"strokeWeight".to_string()) && derived[&label].contains(&"fontSize".to_string()), "{derived:?}");
     // All of it reads back.
     let warnings = same_after_round_trip(&doc, "sized");
@@ -671,7 +969,7 @@ fn layers_bound_like_their_mains_are_no_overrides_in_another_mode() {
             n.bound.insert("fill".into(), "v-bg".into());
         },
     );
-    add(&mut doc, main, NodeKind::Text(TextData::new("Chip")), "Chip label", (8.0, 6.0), (40.0, 16.0), &|n| {
+    add(&mut doc, main, NodeKind::Text(TextData::new("Chip").into()), "Chip label", (8.0, 6.0), (40.0, 16.0), &|n| {
         n.fills = vec![solid(0.0, 0.0, 0.0)];
         n.bound.insert("fill".into(), "v-fg".into());
     });
@@ -1034,4 +1332,538 @@ fn local_samples_keep_their_variables_and_styles() {
         let styles = |d: &Document| d.styles.iter().map(|s| (s.name.clone(), s.kind.type_name())).collect::<Vec<_>>();
         assert_eq!(styles(&a), styles(&b), "{}", p.display());
     }
+}
+
+/// #2091 item 1, round trip: the Scale tool's result (radius 10 -> 15) must survive export and import.
+#[test]
+fn a_scaled_instance_keeps_its_radius_through_a_round_trip() {
+    let (mut doc, insts) = sized();
+    let main_box = doc.nodes().find(|n| n.name == "Box" && n.parent.is_some_and(|p| doc.node(p).unwrap().name == "Card")).unwrap().id;
+    doc.node_mut(main_box).unwrap().corners.radii = [10.0; 4];
+    let kid = doc.node(insts[2]).unwrap().children[0];
+    doc.node_mut(kid).unwrap().corners.radii = [15.0; 4];
+    let (bytes, _) = export(&doc, None).unwrap();
+    let (back, _) = import(&bytes, "x").unwrap();
+    let inst = back.nodes().find(|n| n.name == "Scaled").unwrap();
+    let b = inst.children.iter().map(|c| back.node(*c).unwrap()).find(|n| n.name == "Box").unwrap();
+    // The 40 px box at the instance's 1.5 scale. The exporter writes every scaled value of a layer
+    // in a derived row, so there is no main-layer value left unwritten here to round-trip; the
+    // scaling of values with no row stays covered by `scale_factor_tests`.
+    assert_eq!((b.width, b.height), (60.0, 60.0));
+    assert_eq!(b.corners.radii, [15.0; 4]);
+}
+
+/// Factors outside the importer's range use explicit values, not an ignored scale factor.
+#[test]
+fn exported_instance_scale_factors_stay_within_the_importers_range() {
+    for (factor, written_factor) in [(0.0005, 1.0), (0.001, 0.001), (1.0, 1.0), (1000.0, 1000.0), (2000.0, 1.0)] {
+        let (mut doc, insts) = sized();
+        let ids: Vec<_> = std::iter::once(insts[2]).chain(doc.node(insts[2]).unwrap().children.clone()).collect();
+        for id in ids {
+            let n = doc.node(id).unwrap();
+            let source = match n.kind {
+                NodeKind::Instance { component, .. } => component,
+                _ => n.source.unwrap(),
+            };
+            let src = doc.node(source).unwrap().clone();
+            let n = doc.node_mut(id).unwrap();
+            (n.width, n.height) = (src.width * factor, src.height * factor);
+            n.stroke.weight = src.stroke.weight * factor;
+            n.corners.radii = [10.0 * factor; 4];
+            if id != insts[2] {
+                let t = src.transform.translation();
+                n.transform = Affine::translate((t.x * factor, t.y * factor));
+            }
+            if let NodeKind::Text(td) = &mut n.kind {
+                td.style.font_size = src.kind.text().unwrap().style.font_size * factor;
+            }
+        }
+        let nodes = written(&doc);
+        assert_eq!(named(&nodes, "Scaled")["symbolData"]["uniformScaleFactor"], f64::from(written_factor as f32), "factor {factor}");
+        let (bytes, _) = export(&doc, None).unwrap();
+        let (back, _) = import(&bytes, "scale range").unwrap();
+        let instance = back.nodes().find(|n| n.name == "Scaled").unwrap();
+        let child = back.node(instance.children[0]).unwrap();
+        assert!((child.width - 40.0 * factor).abs() < 1e-6 * factor.max(1.0), "factor {factor}: {}", child.width);
+        assert!((child.corners.radii[0] - 10.0 * factor).abs() < 1e-6 * factor.max(1.0), "factor {factor}: {:?}", child.corners.radii);
+    }
+}
+
+/// A scaled child may override its radius back to the unscaled main's value.
+#[test]
+fn a_scaled_instance_keeps_a_radius_reset_to_its_main_through_a_round_trip() {
+    let (mut doc, insts) = sized();
+    let main_box = doc.nodes().find(|n| n.name == "Box" && n.parent.is_some_and(|p| doc.node(p).unwrap().name == "Card")).unwrap().id;
+    doc.node_mut(main_box).unwrap().corners.radii = [10.0; 4];
+    let kid = doc.node(insts[2]).unwrap().children[0];
+    doc.node_mut(kid).unwrap().corners.radii = [10.0; 4];
+    let (bytes, _) = export(&doc, None).unwrap();
+    let (back, _) = import(&bytes, "x").unwrap();
+    let inst = back.nodes().find(|n| n.name == "Scaled").unwrap();
+    let b = inst.children.iter().map(|c| back.node(*c).unwrap()).find(|n| n.name == "Box").unwrap();
+    // Its geometry is still scaled; only the authored corner radius was reset.
+    assert_eq!((b.width, b.height), (60.0, 60.0));
+    assert_eq!(b.corners.radii, [10.0; 4]);
+}
+
+#[test]
+fn a_scaled_instance_keeps_main_equal_layout_and_grid_lengths() {
+    let (mut doc, insts) = sized();
+    let main = doc.nodes().find(|n| n.name == "Card").unwrap().id;
+    let boxes: Vec<_> = doc.nodes().filter(|n| n.name == "Box").map(|n| n.id).collect();
+    for id in [main, insts[0], insts[1], insts[2]].into_iter().chain(boxes) {
+        let n = doc.node_mut(id).unwrap();
+        if n.name == "Box" {
+            n.kind = NodeKind::Frame;
+        }
+        n.corners.radii = [4.0, 8.0, 12.0, 16.0];
+        n.layout = Some(AutoLayout { gap: 8.0, cross_gap: 6.0, padding: [2.0, 4.0, 6.0, 8.0], ..AutoLayout::default() });
+        n.grids = vec![LayoutGrid { kind: GridKind::Columns, count: 4, gutter: 8.0, ..LayoutGrid::default() }];
+        n.child_layout.min_w = Some(20.0);
+        n.child_layout.max_h = Some(200.0);
+    }
+    let nodes = written(&doc);
+    assert_eq!(named(&nodes, "Scaled")["symbolData"]["uniformScaleFactor"], 1.5);
+    same_after_round_trip(&doc, "scaled main-equal layout and grid lengths");
+}
+
+#[test]
+fn a_scaled_instance_keeps_main_equal_stroke_and_effect_lengths() {
+    let (mut doc, insts) = sized();
+    let child = doc.node(insts[2]).unwrap().children[0];
+    let source = doc.node(child).unwrap().source.unwrap();
+    for id in [source, child] {
+        let n = doc.node_mut(id).unwrap();
+        n.corners.radii = [2.0, 4.0, 6.0, 8.0];
+        n.stroke.dashes = vec![4.0, 2.0];
+        n.effects = vec![Effect {
+            kind: EffectKind::DropShadow(Shadow {
+                color: Color::new(0.0, 0.0, 0.0, 0.25),
+                offset: (2.0, 4.0),
+                radius: 8.0,
+                spread: 2.0,
+                blend: BlendMode::Normal,
+                show_behind: false,
+            }),
+            visible: true,
+        }];
+    }
+    let nodes = written(&doc);
+    assert_eq!(named(&nodes, "Scaled")["symbolData"]["uniformScaleFactor"], 1.5);
+    same_after_round_trip(&doc, "scaled main-equal stroke and effect lengths");
+}
+
+#[test]
+fn a_scaled_instance_keeps_main_equal_text_lengths_and_runs() {
+    let (mut doc, insts) = sized();
+    let child = doc.node(insts[2]).unwrap().children[1];
+    let source = doc.node(child).unwrap().source.unwrap();
+    for id in [source, child] {
+        let NodeKind::Text(td) = &mut doc.node_mut(id).unwrap().kind else { panic!("text fixture") };
+        td.style.font_size = 16.0;
+        td.style.line_height = LineHeight::Pixels(24.0);
+        td.style.letter_spacing = LetterSpacing::Pixels(2.0);
+        td.paragraph_spacing = 6.0;
+        td.paragraph_indent = 4.0;
+        td.runs = vec![StyleRun { start: 0, end: 2, style: TextStyle { font_size: 20.0, ..td.style.clone() } }];
+    }
+    let nodes = written(&doc);
+    assert_eq!(named(&nodes, "Scaled")["symbolData"]["uniformScaleFactor"], 1.5);
+    same_after_round_trip(&doc, "scaled main-equal text lengths and runs");
+}
+
+#[test]
+fn a_scaled_instance_keeps_a_main_equal_text_length_above_its_shared_style() {
+    let (mut doc, insts) = sized();
+    let child = doc.node(insts[2]).unwrap().children[1];
+    let source = doc.node(child).unwrap().source.unwrap();
+    let base = TextStyle { font_size: 12.0, line_height: LineHeight::Pixels(24.0), ..TextStyle::default() };
+    doc.styles.push(Style {
+        id: "label-style".into(),
+        name: "Label style".into(),
+        description: String::new(),
+        kind: StyleKind::Text { style: base.clone(), paragraph: Default::default() },
+        bound: Default::default(),
+    });
+    for id in [source, child] {
+        let n = doc.node_mut(id).unwrap();
+        n.styles.text = Some("label-style".into());
+        let NodeKind::Text(td) = &mut n.kind else { panic!("text fixture") };
+        td.style = base.clone();
+        if id == child {
+            td.style.line_height = LineHeight::Pixels(36.0);
+        }
+    }
+    let nodes = written(&doc);
+    assert_eq!(named(&nodes, "Scaled")["symbolData"]["uniformScaleFactor"], 1.5);
+    same_after_round_trip(&doc, "one text length reset above an inherited shared style");
+}
+
+#[test]
+fn a_scaled_instance_keeps_reset_lists_above_a_changed_style_link() {
+    for (scaled, value) in [false, true].into_iter().flat_map(|scaled| [Some(10.0), Some(20.0), Some(15.0), None].map(|value| (scaled, value))) {
+        let (mut doc, insts) = sized();
+        let inst = insts[if scaled { 2 } else { 0 }];
+        let child = doc.node(inst).unwrap().children[0];
+        let source = doc.node(child).unwrap().source.unwrap();
+        let boxes: Vec<_> = doc.nodes().filter(|n| n.name == "Box").map(|n| n.id).collect();
+        for id in boxes {
+            doc.node_mut(id).unwrap().kind = NodeKind::Frame;
+        }
+        let effects = |radius| vec![Effect { kind: EffectKind::DropShadow(Shadow { radius, ..Shadow::default() }), visible: true }];
+        let grids = |gutter| vec![LayoutGrid { kind: GridKind::Columns, count: 4, gutter, ..LayoutGrid::default() }];
+        for (id, kind) in [
+            ("effect-a", StyleKind::Effect { effects: effects(10.0) }),
+            ("effect-b", StyleKind::Effect { effects: effects(20.0) }),
+            ("grid-a", StyleKind::Grid { grids: grids(10.0) }),
+            ("grid-b", StyleKind::Grid { grids: grids(20.0) }),
+        ] {
+            doc.styles.push(Style { id: id.into(), name: id.into(), description: String::new(), kind, bound: Default::default() });
+        }
+        for id in [source, child] {
+            let n = doc.node_mut(id).unwrap();
+            let value = if id == source { Some(10.0) } else { value };
+            n.effects = value.map_or_else(Vec::new, effects);
+            n.grids = value.map_or_else(Vec::new, grids);
+            n.styles.effect = Some(if id == source { "effect-a" } else { "effect-b" }.into());
+            n.styles.grid = Some(if id == source { "grid-a" } else { "grid-b" }.into());
+        }
+        let nodes = written(&doc);
+        let name = if scaled { "Scaled" } else { "Same" };
+        assert_eq!(named(&nodes, name)["symbolData"]["uniformScaleFactor"], if scaled { 1.5 } else { 1.0 });
+        if value == Some(20.0) {
+            let inst = named(&nodes, name);
+            for rows in [&inst["symbolData"]["symbolOverrides"], &inst["derivedSymbolData"]] {
+                assert!(
+                    rows.as_array().into_iter().flatten().all(|row| row.get("effects").is_none() && row.get("layoutGrids").is_none()),
+                    "values supplied by the new style remain linked, not overridden"
+                );
+            }
+        }
+        same_after_round_trip(&doc, "explicit list values above a changed style link");
+    }
+}
+
+/// The checkbox toggles the imported variable before choosing its status branch.
+#[test]
+fn checkbox_variable_and_conditional_actions_round_trip() {
+    use figcraft_doc::proto::{ConditionalBlock, Expr, ExprOp};
+
+    let mut doc = Document::new("Checkbox");
+    let page = doc.first_page().unwrap();
+    doc.variables.collections.push(Collection {
+        id: "demo".into(),
+        name: "Demo".into(),
+        modes: vec![Mode { id: "default".into(), name: "Default".into() }],
+        extends: None,
+    });
+    doc.variables.variables = vec![
+        var("checked", "checked", "demo", VariableType::Boolean, &[("default", VariableValue::Boolean(false))]),
+        var("status", "status", "demo", VariableType::String, &[("default", VariableValue::String("Unchecked".into()))]),
+    ];
+    let frame = doc.create(page, NodeKind::Frame, "Checkbox demo", 0.0, 0.0, 320.0, 180.0).unwrap();
+    let toggle = doc.create(frame, NodeKind::Frame, "Toggle checkbox", 24.0, 24.0, 44.0, 44.0).unwrap();
+    let mark = doc.create(toggle, NodeKind::Rectangle, "Checked indicator", 12.0, 12.0, 20.0, 20.0).unwrap();
+    let label = doc.create(frame, NodeKind::Text(TextData::new("Unchecked").into()), "Status", 84.0, 36.0, 120.0, 20.0).unwrap();
+    doc.node_mut(mark).unwrap().bound.insert("visible".into(), "checked".into());
+    doc.node_mut(label).unwrap().bound.insert("characters".into(), "status".into());
+    let set_status = |value| Action::SetVariable { variable: "status".into(), value: json!(value), expr: None };
+    doc.node_mut(toggle).unwrap().interactions.push(Interaction {
+        trigger: Trigger::OnClick,
+        actions: vec![
+            Action::SetVariable { variable: "checked".into(), value: Value::Null, expr: Some(Expr::op(ExprOp::Not, vec![Expr::var("checked")])) },
+            Action::Conditional {
+                blocks: vec![
+                    ConditionalBlock { condition: Some(Expr::var("checked")), actions: vec![set_status("Checked")] },
+                    ConditionalBlock { condition: None, actions: vec![set_status("Unchecked")] },
+                ],
+            },
+        ],
+        transition: Transition::Instant,
+        duration_ms: 300,
+        easing: Easing::EaseOut,
+        delay_ms: 0,
+        bound: Default::default(),
+    });
+
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let (mut back, warnings) = import(&bytes, "Checkbox").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let toggle = back.nodes().find(|n| n.name == "Toggle checkbox").unwrap();
+    let [interaction] = toggle.interactions.as_slice() else { panic!("missing checkbox interaction") };
+    assert_eq!(interaction.trigger, Trigger::OnClick);
+    let [Action::SetVariable { variable, expr: Some(expr), .. }, Action::Conditional { blocks }] = interaction.actions.as_slice() else {
+        panic!("wrong action order: {:?}", interaction.actions);
+    };
+    let checked = back.nodes().find(|n| n.name == "Checked indicator").unwrap().bound["visible"].clone();
+    let status = back.nodes().find(|n| n.name == "Status").unwrap().bound["characters"].clone();
+    assert_eq!(variable, &checked);
+    assert_eq!(expr, &Expr::op(ExprOp::Not, vec![Expr::var(&checked)]));
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].condition, Some(Expr::var(&checked)));
+    assert_eq!(blocks[1].condition, None);
+    let (expr, blocks) = (expr.clone(), blocks.clone());
+    let modes = BTreeMap::new();
+    for (is_checked, expected) in [(true, "Checked"), (false, "Unchecked")] {
+        let value = expr.eval(&back.variables, &modes).unwrap();
+        assert_eq!(value, VariableValue::Boolean(is_checked));
+        let checked = back.variables.variables.iter_mut().find(|v| v.id == checked).unwrap();
+        *checked.values.values_mut().next().unwrap() = value;
+        let branch = ConditionalBlock::choose(&blocks, &back.variables, &modes).unwrap();
+        assert_eq!(branch, &[Action::SetVariable { variable: status.clone(), value: json!(expected), expr: None }]);
+    }
+}
+
+/// An unrepresentable condition leaves other actions in the interaction intact.
+#[test]
+fn overdeep_conditional_is_omitted_without_losing_the_export() {
+    use figcraft_doc::proto::{ConditionalBlock, Expr, ExprOp, MAX_EXPR_DEPTH};
+
+    let mut doc = Document::new("Depth");
+    let frame = doc.create(doc.first_page().unwrap(), NodeKind::Frame, "Trigger", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let condition = (0..MAX_EXPR_DEPTH).fold(Expr::Value(VariableValue::Boolean(true)), |inner, _| Expr::op(ExprOp::Not, vec![inner]));
+    doc.node_mut(frame).unwrap().interactions.push(Interaction {
+        trigger: Trigger::OnClick,
+        actions: vec![
+            Action::Conditional {
+                blocks: vec![
+                    ConditionalBlock { condition: Some(condition), actions: vec![Action::Back] },
+                    ConditionalBlock { condition: None, actions: vec![Action::CloseOverlay] },
+                ],
+            },
+            Action::Back,
+        ],
+        transition: Transition::Instant,
+        duration_ms: 300,
+        easing: Easing::EaseOut,
+        delay_ms: 0,
+        bound: Default::default(),
+    });
+
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("nesting")), "{warnings:?}");
+    let (back, _) = import(&bytes, "Depth").unwrap();
+    let frame = back.nodes().find(|n| n.name == "Trigger").unwrap();
+    assert_eq!(frame.interactions[0].actions, vec![Action::Back]);
+}
+
+/// The longest conditions with a variable-reference leaf survive at each tested nesting level.
+#[test]
+fn conditional_expression_depth_boundary_round_trips() {
+    use figcraft_doc::proto::{ConditionalBlock, Expr, ExprOp};
+
+    let conditional = |condition, action| Action::Conditional { blocks: vec![ConditionalBlock { condition, actions: vec![action] }] };
+    let nested_action = |depth, operators, variable: String| {
+        let flag = Expr::var(variable);
+        let condition = (0..operators).fold(flag.clone(), |inner, _| Expr::op(ExprOp::Not, vec![inner]));
+        (0..depth).fold(conditional(Some(condition), Action::Back), |inner, _| conditional(Some(flag.clone()), inner))
+    };
+
+    // The deepest alias is at Kiwi depth 8 + 2 × conditional depth + 3 × operator count.
+    for (depth, operators) in [(0, 18), (1, 18), (15, 8)] {
+        let mut doc = Document::new("Depth boundary");
+        let page = doc.first_page().unwrap();
+        doc.variables.collections.push(Collection {
+            id: "demo".into(),
+            name: "Demo".into(),
+            modes: vec![Mode { id: "default".into(), name: "Default".into() }],
+            extends: None,
+        });
+        doc.variables.variables.push(var("checked", "checked", "demo", VariableType::Boolean, &[("default", VariableValue::Boolean(true))]));
+        let frame = doc.create(page, NodeKind::Frame, "Trigger", 0.0, 0.0, 100.0, 100.0).unwrap();
+        doc.node_mut(frame).unwrap().interactions.push(Interaction {
+            trigger: Trigger::OnClick,
+            actions: vec![nested_action(depth, operators, "checked".into())],
+            transition: Transition::Instant,
+            duration_ms: 300,
+            easing: Easing::EaseOut,
+            delay_ms: 0,
+            bound: Default::default(),
+        });
+
+        let (bytes, warnings) = export(&doc, None).unwrap();
+        assert!(warnings.is_empty(), "export at conditional depth {depth}: {warnings:?}");
+        let (back, warnings) = import(&bytes, "Depth boundary").unwrap();
+        assert!(warnings.is_empty(), "import at conditional depth {depth}: {warnings:?}");
+        let trigger = back.nodes().find(|node| node.name == "Trigger").unwrap();
+        let checked = back.variables.variables.iter().find(|variable| variable.name == "checked").unwrap();
+        assert_eq!(trigger.interactions[0].actions, [nested_action(depth, operators, checked.id.clone())], "conditional depth {depth}");
+    }
+}
+
+#[test]
+fn instance_override_conditions_respect_the_kiwi_depth_limit() {
+    use figcraft_doc::proto::{ConditionalBlock, Expr, ExprOp};
+
+    let (mut doc, [same, resized, _]) = sized();
+    doc.variables.collections.push(Collection {
+        id: "demo".into(),
+        name: "Demo".into(),
+        modes: vec![Mode { id: "default".into(), name: "Default".into() }],
+        extends: None,
+    });
+    doc.variables.variables.push(var("checked", "checked", "demo", VariableType::Boolean, &[("default", VariableValue::Boolean(true))]));
+    for (instance, operators) in [(same, 17), (resized, 18)] {
+        let child = doc.node(instance).unwrap().children[0];
+        let condition = (0..operators).fold(Expr::var("checked"), |inner, _| Expr::op(ExprOp::Not, vec![inner]));
+        doc.node_mut(child).unwrap().interactions.push(Interaction {
+            trigger: Trigger::OnClick,
+            actions: vec![
+                Action::Conditional {
+                    blocks: vec![ConditionalBlock {
+                        condition: Some(Expr::var("checked")),
+                        actions: vec![Action::Conditional {
+                            blocks: vec![ConditionalBlock { condition: Some(condition), actions: vec![Action::Back] }],
+                        }],
+                    }],
+                },
+                Action::Back,
+            ],
+            transition: Transition::Instant,
+            duration_ms: 300,
+            easing: Easing::EaseOut,
+            delay_ms: 0,
+            bound: Default::default(),
+        });
+    }
+
+    let (_, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("nesting")), "{warnings:?}");
+    let nodes = written(&doc);
+    for (name, expected) in [("Same", vec!["CONDITIONAL", "BACK"]), ("Resized", vec!["BACK"])] {
+        let rows = named(&nodes, name)["symbolData"]["symbolOverrides"].as_array().unwrap();
+        let actions = rows.iter().find_map(|row| row["prototypeInteractions"][0]["actions"].as_array()).unwrap();
+        assert_eq!(actions.iter().map(|action| action["connectionType"].as_str().unwrap()).collect::<Vec<_>>(), expected);
+    }
+}
+
+/// A glass pane's light, bend and reach, as the kit stores a notification (a small bend, a 1-unit
+/// bevel) and a deep pane (the reach in the radius, the bend left at its default).
+#[test]
+fn glass_light_refraction_and_bevel_round_trip() {
+    let mut doc = Document::new("Glass");
+    let page = doc.first_page().unwrap();
+    let notice = Glass { light_angle: 45.0, light_intensity: 0.6, refraction: 0.67, depth: 1.0, dispersion: 0.0, frost: 80.0, ..Glass::default() };
+    let deep = Glass { light_angle: 0.0, light_intensity: 1.0, depth: 40.0, dispersion: 0.5, frost: 8.0, ..Glass::default() };
+    add(&mut doc, page, NodeKind::Rectangle, "Notice", (0.0, 0.0), (80.0, 40.0), &|n| {
+        n.effects = vec![Effect { kind: EffectKind::Glass(notice.clone()), visible: true }];
+    });
+    add(&mut doc, page, NodeKind::Rectangle, "Mode", (100.0, 0.0), (80.0, 40.0), &|n| {
+        n.effects = vec![Effect { kind: EffectKind::Glass(deep.clone()), visible: true }];
+    });
+    let (bytes, warnings) = export(&doc, None).unwrap();
+    assert!(warnings.iter().all(|w| !w.contains("frost")), "{warnings:?}");
+    let (back, notes) = import(&bytes, "x").unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    let glass = |name: &str| {
+        let EffectKind::Glass(g) = &back.nodes().find(|n| n.name == name).unwrap().effects[0].kind else { panic!("{name}") };
+        g.clone()
+    };
+    let (notice, mode) = (glass("Notice"), glass("Mode"));
+    assert!((notice.light_angle - 45.0).abs() < 1e-3 && (notice.light_intensity - 0.6).abs() < 1e-3, "{notice:?}");
+    assert!((notice.refraction - 0.67).abs() < 1e-3 && (notice.depth - 1.0).abs() < 1e-3 && notice.dispersion < 1e-3, "{notice:?}");
+    assert!((notice.frost - 80.0).abs() < 1e-3, "{notice:?}");
+    assert!((mode.depth - 40.0).abs() < 1e-3 && (mode.light_angle).abs() < 1e-3 && (mode.light_intensity - 1.0).abs() < 1e-3, "{mode:?}");
+    assert!((mode.refraction - Glass::default().refraction).abs() < 1e-3 && (mode.dispersion - 0.5).abs() < 1e-3, "{mode:?}");
+    assert!((mode.frost - 8.0).abs() < 1e-3, "{mode:?}");
+}
+
+fn component(doc: &mut Document, parent: NodeId, name: &str, at: (f64, f64), size: (f64, f64)) -> NodeId {
+    add(doc, parent, NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() }, name, at, size, &|_| {})
+}
+
+fn nest_instance(doc: &mut Document, main: NodeId, parent: NodeId, name: &str, size: (f64, f64)) -> NodeId {
+    let mut n = doc.node(main).unwrap().clone();
+    let id = doc.alloc_id();
+    n.id = id;
+    n.kind = NodeKind::Instance { component: main, props: BTreeMap::new() };
+    n.name = name.into();
+    n.children.clear();
+    n.parent = None;
+    n.source = None;
+    n.bound.clear();
+    (n.width, n.height) = size;
+    n.child_layout.absolute = true;
+    n.constraints = Constraints { horizontal: HConstraint::LeftRight, vertical: VConstraint::TopBottom };
+    doc.insert(n, parent, None).unwrap()
+}
+
+/// A Light/Dark `Mode` bound to a string variable, and a glass pane a bar stretches past the
+/// variant, survive export. The dark mode's value is still the dark variant's name, and a bound
+/// fill keeps its dark colour.
+#[test]
+fn a_mode_binding_and_a_stretched_pane_round_trip() {
+    let mut doc = Document::new("Kit");
+    let page = doc.first_page().unwrap();
+    let mode = |id: &str, name: &str| Mode { id: id.into(), name: name.into() };
+    doc.variables.collections = vec![Collection {
+        id: "c-scheme".into(),
+        name: "Color Scheme".into(),
+        modes: vec![mode("m-light", "Light"), mode("m-dark", "Dark")],
+        extends: None,
+    }];
+    doc.variables.variables = vec![
+        var(
+            "v-mode",
+            "Mode",
+            "c-scheme",
+            VariableType::String,
+            &[("m-light", VariableValue::String("Light".into())), ("m-dark", VariableValue::String("Dark".into()))],
+        ),
+        var(
+            "v-bg",
+            "Background",
+            "c-scheme",
+            VariableType::Color,
+            &[("m-light", VariableValue::Color(Color::new(1.0, 1.0, 1.0, 1.0))), ("m-dark", VariableValue::Color(Color::new(0.11, 0.11, 0.12, 1.0)))],
+        ),
+    ];
+    let light = component(&mut doc, page, "Mode=Light", (0.0, 0.0), (48.0, 48.0));
+    let dark = component(&mut doc, page, "Mode=Dark", (60.0, 0.0), (48.0, 48.0));
+    let set = doc.create(page, NodeKind::ComponentSet { description: String::new() }, "Glass", 0.0, 0.0, 120.0, 48.0).unwrap();
+    doc.reparent(light, set, None).unwrap();
+    doc.reparent(dark, set, None).unwrap();
+    let bar = component(&mut doc, page, "Tab Bar", (0.0, 80.0), (200.0, 44.0));
+    let pane = nest_instance(&mut doc, light, bar, "BG", (208.0, 52.0));
+    doc.node_mut(pane).unwrap().bound.insert("componentProperties/Mode".into(), "v-mode".into());
+    let screen = add(&mut doc, page, NodeKind::Frame, "Dark screen", (0.0, 200.0), (220.0, 80.0), &|n| {
+        n.var_modes.insert("c-scheme".into(), "m-dark".into());
+    });
+    add(&mut doc, screen, NodeKind::Rectangle, "Fill", (0.0, 0.0), (220.0, 80.0), &|n| {
+        n.fills = vec![solid(0.11, 0.11, 0.12)];
+        n.bound.insert("fill".into(), "v-bg".into());
+    });
+    nest_instance(&mut doc, bar, screen, "Placed", (200.0, 44.0));
+
+    let nodes = written(&doc);
+    let bg = named(&nodes, "BG");
+    let entry = &bg["variableConsumptionMap"]["entries"][0];
+    assert_eq!(entry["variableField"], "VARIANT_PROPERTIES");
+    assert_eq!(entry["variableData"]["value"]["expressionValue"]["expressionFunction"], "RESOLVE_VARIANT");
+    assert_eq!(entry["variableData"]["value"]["expressionValue"]["expressionArguments"][0]["value"]["mapValue"]["values"][0]["key"], "Mode");
+
+    let (back, notes) = import(&export(&doc, None).unwrap().0, "x").unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    let mode_var = back.variables.variables.iter().find(|v| v.name == "Mode").unwrap();
+    let scheme = back.variables.collections.iter().find(|c| c.name == "Color Scheme").unwrap();
+    let dark_mode = scheme.modes.iter().find(|m| m.name == "Dark").unwrap();
+    assert_eq!(mode_var.values.get(&dark_mode.id), Some(&VariableValue::String("Dark".into())));
+    let bg_var = back.variables.variables.iter().find(|v| v.name == "Background").unwrap();
+    let VariableValue::Color(c) = bg_var.values.get(&dark_mode.id).unwrap() else { panic!("dark background") };
+    assert!(c.r < 0.2 && c.g < 0.2 && c.b < 0.2, "{c:?}");
+    let bound = |name: &str| back.nodes().find(|n| n.name == name).unwrap().bound.get("componentProperties/Mode").cloned();
+    assert_eq!(bound("BG").as_deref(), Some(mode_var.id.as_str()));
+    let placed = back.nodes().find(|n| n.name == "Placed").unwrap();
+    let nested = back
+        .subtree(placed.id)
+        .into_iter()
+        .find(|id| back.node(*id).is_some_and(|n| n.bound.contains_key("componentProperties/Mode")))
+        .expect("the placed bar keeps the Mode binding");
+    let nested = back.node(nested).unwrap();
+    assert!(nested.width > 150.0 && nested.height > 40.0, "the placed glass stays stretched, got {}×{}", nested.width, nested.height);
+    let pane = back.nodes().find(|n| n.name == "BG").unwrap();
+    assert!(pane.width > 150.0 && pane.height > 40.0, "the stretched glass stays, got {}×{}", pane.width, pane.height);
+    let fill = back.nodes().find(|n| n.name == "Fill").unwrap();
+    assert_eq!(fill.bound.get("fill").map(String::as_str), Some(bg_var.id.as_str()));
 }

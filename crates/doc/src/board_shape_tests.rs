@@ -38,7 +38,17 @@ fn outlines_fill_their_box_and_leave_room_for_text() {
 
 #[test]
 fn the_flowchart_symbols_draw_lines_inside_them() {
-    for b in [BoardShape::Database, BoardShape::PredefinedProcess, BoardShape::InternalStorage] {
+    for b in [
+        BoardShape::Database,
+        BoardShape::Queue,
+        BoardShape::MultipleDocuments,
+        BoardShape::File,
+        BoardShape::Folder,
+        BoardShape::PredefinedProcess,
+        BoardShape::InternalStorage,
+        BoardShape::SummingJunction,
+        BoardShape::Or,
+    ] {
         assert!(b.path(160.0, 160.0).segments().count() > 4, "{}", b.id());
         // The lines are open: the outline closes once.
         let closes = b.path(160.0, 160.0).elements().iter().filter(|e| matches!(e, PathEl::ClosePath)).count();

@@ -18,6 +18,7 @@ fn changes_files(req: &Admin) -> bool {
             | Admin::Owned { .. }
             | Admin::RemovePeer { .. }
             | Admin::Team
+            | Admin::Web
     )
 }
 
@@ -38,11 +39,14 @@ impl Store {
 
 impl Backend for Store {
     fn admit(&mut self, file: &str, token: &str) -> Result<Admission, String> {
-        let team = self.cfg.hosting.team;
+        let (team, today) = (self.cfg.hosting.team, self.today());
         let entry = self.entry(file)?;
-        let link = Self::link_of(entry, token).filter(|&i| team_admits(team, entry, i)).and_then(|i| entry.links.get(i));
-        link.map(|l| Admission { access: l.access, link: Some(l.id.clone()) })
-            .ok_or_else(|| "this link isn't valid (it may have been revoked)".to_string())
+        let link = Self::link_of(entry, token).filter(|&i| team_admits(team, entry, i, today)).and_then(|i| entry.links.get(i));
+        let l = link.ok_or("this link isn't valid (it may have been revoked)")?;
+        match l.expired(today) {
+            Some(why) => Err(why),
+            None => Ok(Admission { access: l.access, link: Some(l.id.clone()) }),
+        }
     }
 
     fn open(&mut self, file: &str) -> Result<Server, String> {
@@ -68,7 +72,12 @@ impl Backend for Store {
                 Err(err) => log::error!("file {file}: a change couldn't be logged: {err}"),
             }
         }
-        log.entries += journal.len();
+        // A refusal changes nothing in the document: it counts toward the log's size (bytes), but
+        // not toward the entries that make a snapshot rewrite worthwhile.
+        log.entries += journal.iter().filter(|j| !matches!(j, figcraft_collab::Journal::Refused { .. })).count();
+        if journal.iter().any(super::is_branch_journal) {
+            log.branch_dirty = true;
+        }
         log.dirty = true;
         e.meta.updated = now();
         if log.entries >= after || log.bytes + log.pending.len() as u64 >= max_bytes {
@@ -90,10 +99,10 @@ impl Backend for Store {
         let compact = self.files.get_mut(file).is_some_and(|entry| {
             let snapshot_seq = entry.meta.seq;
             entry.log.as_mut().is_some_and(|log| {
-                // Issued client ids and refusals are durable in the log; only edits need a
-                // new image-bearing snapshot. Still try a snapshot if syncing the log failed.
+                // Issued client ids and refusals are durable in the log; edits (on main or
+                // shared branches) need a new snapshot. Still try a snapshot if syncing failed.
                 synced = flush_log(file, log).is_ok();
-                !synced || (log.dirty && server.seq() > snapshot_seq)
+                !synced || (log.dirty && (server.seq() > snapshot_seq || log.branch_dirty))
             })
         });
         if compact {
@@ -111,6 +120,14 @@ impl Backend for Store {
         // Everyone just left: idle time counts from now.
         self.touch(file);
         true
+    }
+
+    fn wake_at(&self) -> Option<std::time::Instant> {
+        self.unpark_at()
+    }
+
+    fn wake(&mut self) {
+        self.unpark_due();
     }
 
     fn stop(&mut self, open: Vec<(&str, &mut Server)>) {
@@ -177,6 +194,20 @@ impl Backend for Store {
     fn hosted(&mut self, ip: IpAddr, owns: Option<&str>, req: Admin, open: &dyn Fn(&str) -> Option<OpenFile>) -> Handled {
         let failed = |reason: &str| Handled::from(AdminReply::Failed { reason: reason.to_string() });
         let file = match &req {
+            // A workspace for the team: published straight to the team list, kept as with the key.
+            Admin::Publish { name, snapshot } if self.cfg.hosting.team_publish => {
+                if !self.abuse.allow(ip, Action::Admin, self.clock()) {
+                    log::info!("event=refused ip={ip} reason=admin_per_address");
+                    return failed(BUSY_ADMIN);
+                }
+                return match self.publish_team(name, snapshot) {
+                    Ok((file, edit, view, owner)) => AdminReply::Hosted { file, edit, view, owner, expires: None }.into(),
+                    Err(e) => {
+                        log::info!("event=publish_refused ip={ip} reason={e:?}");
+                        failed(&e)
+                    }
+                };
+            }
             Admin::Publish { name, snapshot } => {
                 return match self.publish_open(ip, name, snapshot) {
                     Ok((file, edit, view, owner)) => {
@@ -192,8 +223,11 @@ impl Backend for Store {
             Admin::Owned { files } => return self.owned(files).into(),
             // Anyone who reaches the server, when its operator turned the team list on.
             Admin::Team => return self.team(open).into(),
+            // Anyone who reaches the server: every embed code of its files points there.
+            Admin::Web => return AdminReply::Web { web: self.cfg.hosting.web.clone() }.into(),
             Admin::Links { file }
             | Admin::CreateLink { file, .. }
+            | Admin::CreateExpiringLink { file, .. }
             | Admin::Revoke { file, .. }
             | Admin::Rename { file, .. }
             | Admin::Code { file, .. }
@@ -223,7 +257,12 @@ impl Backend for Store {
             },
             Admin::Files => AdminReply::Files(self.list(open)).into(),
             Admin::Links { file } => self.links(&file).map_or_else(failed, |l| AdminReply::Links(l).into()),
-            Admin::CreateLink { file, access, label } => self.create_link(&file, access, &label).map_or_else(failed, |l| AdminReply::Link(l).into()),
+            Admin::CreateLink { file, access, label } => {
+                self.create_link(&file, access, &label, None).map_or_else(failed, |l| AdminReply::Link(l).into())
+            }
+            Admin::CreateExpiringLink { file, access, label, expires } => {
+                self.create_link(&file, access, &label, Some(expires)).map_or_else(failed, |l| AdminReply::Link(l).into())
+            }
             Admin::Revoke { file, link } => self.revoke_all(file, link),
             Admin::Rename { file, name } => self.rename(&file, &name).map_or_else(failed, |()| AdminReply::Done.into()),
             Admin::Listing => AdminReply::Listing(self.listing(open)).into(),
@@ -237,6 +276,7 @@ impl Backend for Store {
             Admin::Code { file, token } => self.set_code(&file, &token).map_or_else(failed, |code| AdminReply::Code { code }.into()),
             Admin::Owned { files } => self.owned(&files).into(),
             Admin::Team => self.team(open).into(),
+            Admin::Web => AdminReply::Web { web: self.cfg.hosting.web.clone() }.into(),
             // The hub removes people itself (it knows who is connected); it never asks the store.
             Admin::RemovePeer { .. } => failed("removing someone from a file is done by the server's hub".into()),
             Admin::Remove { file } => {
@@ -276,6 +316,8 @@ impl Backend for Store {
             LibraryReq::Actions => self.library_actions(file).map_or_else(failed, LibraryReply::Actions),
             LibraryReq::ReportAssets(a) => self.report_assets(file, a).map_or_else(failed, |()| LibraryReply::Noted),
             LibraryReq::Assets => self.library_assets(file).map_or_else(failed, LibraryReply::Assets),
+            LibraryReq::ReportAssetActions(a) => self.report_asset_actions(file, a).map_or_else(failed, |()| LibraryReply::Noted),
+            LibraryReq::AssetActions => self.library_asset_actions(file).map_or_else(failed, LibraryReply::AssetActions),
         }
     }
 
@@ -286,6 +328,11 @@ impl Backend for Store {
             && !self.abuse.allow(ip, Action::Download(usize::try_from(size).unwrap_or(usize::MAX)), self.clock())
         {
             return PluginReply::Failed { reason: BUSY_DOWNLOADS.into() };
+        }
+        // A rating changes what the server keeps: it counts as such requests do.
+        if req.needs_ratings() && !self.abuse.allow(ip, Action::Admin, self.clock()) {
+            log::info!("event=refused ip={ip} reason=admin_per_address");
+            return PluginReply::Failed { reason: BUSY_ADMIN.into() };
         }
         self.directory.handle(publisher, req)
     }

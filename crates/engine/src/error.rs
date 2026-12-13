@@ -14,6 +14,13 @@ pub enum EngineError {
     NoNode(NodeId),
     #[error("{0}")]
     Other(String),
+    /// The default decoder budget was reached and the larger per-file budget is available.
+    #[error("{0}")]
+    FigImportBudget(String),
+    /// A preview was asked for with no gesture open (something committed it under a held button).
+    /// Not for the user: the canvas drops it, as the drag it belonged to is over.
+    #[error("no gesture in progress")]
+    NoGesture,
     /// A command run in the background sent a request to a server and runs again with the answer
     /// ([`background`]); never returned to other callers.
     #[error("waiting for the server")]
@@ -32,13 +39,39 @@ impl From<figcraft_doc::DocError> for EngineError {
     }
 }
 
+/// Why a command that acts on the selection refused: nothing is selected.
+pub const NOTHING_SELECTED: &str = "nothing is selected";
+
+/// What [`NOTHING_SELECTED`] adds for a command that also takes the layers as `ids`.
+const PASS_IDS: &str = " (pass `ids`)";
+
 impl EngineError {
+    /// Command `cmd`, which takes `ids`, refused: none was named and none is selected.
+    pub fn nothing_selected(cmd: &str) -> Self {
+        EngineError::Disabled(cmd.to_string(), format!("{NOTHING_SELECTED}{PASS_IDS}"))
+    }
+
+    /// Command `cmd`, which acts only on the selection, refused: nothing is selected.
+    pub fn selection_needed(cmd: &str) -> Self {
+        EngineError::Disabled(cmd.to_string(), NOTHING_SELECTED.into())
+    }
+
+    /// Whether this is [`nothing_selected`](Self::nothing_selected) or
+    /// [`selection_needed`](Self::selection_needed): a key or menu item with nothing selected does
+    /// nothing, and the window says nothing about it.
+    pub fn is_nothing_selected(&self) -> bool {
+        matches!(self, EngineError::Disabled(_, why) if why.strip_suffix(PASS_IDS).unwrap_or(why) == NOTHING_SELECTED)
+    }
+
     /// This error from step `step` of a batch, saying so in its message; the kind stays (errors
     /// without a message stay as they are).
     pub(crate) fn at_step(self, step: usize) -> Self {
         match self {
             EngineError::BadParams { cmd, msg } => EngineError::BadParams { cmd, msg: format!("step {step}: {msg}") },
             EngineError::Other(msg) => EngineError::Other(format!("step {step}: {msg}")),
+            EngineError::FigImportBudget(msg) => EngineError::FigImportBudget(format!("step {step}: {msg}")),
+            EngineError::Disabled(cmd, msg) => EngineError::Disabled(cmd, format!("step {step}: {msg}")),
+            EngineError::Internal { cmd, msg } => EngineError::Internal { cmd, msg: format!("step {step}: {msg}") },
             e => e,
         }
     }

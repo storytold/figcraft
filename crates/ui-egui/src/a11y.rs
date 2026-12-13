@@ -2,12 +2,13 @@
 //! screen reader reads), and the keyboard navigation mode.
 //!
 //! Keyboard navigation: F6 / Shift+F6 move the keyboard between the regions of the window (the
-//! toolbar, the layers panel, the canvas and the properties panel); Tab / Shift+Tab move between
-//! the controls of a region (wrapping at its ends); Enter or Space activate the control; the
-//! arrows move along the toolbar and through the layer rows; a menu or flyout opened from the
-//! keyboard takes it, and gives it back to its button when it closes; Escape goes back to the
-//! canvas, where every shortcut works as usual. A focus ring shows the control with the keyboard
-//! until the next pointer press.
+//! toolbar, the layers panel, the canvas and the properties panel); Tab / Shift+Tab follow the
+//! framework's one Tab order over every control the window draws, across regions; Enter or Space
+//! activate the control; the arrows move along the toolbar and through the layer rows; a menu or
+//! flyout opened from the keyboard takes it, and gives it back to its button when it closes; a press
+//! on the canvas, Escape, and a file that opens or comes to the front give the canvas the keyboard,
+//! where every shortcut works as usual (Tab selects the next layer). A focus ring shows the control
+//! with the keyboard until the next pointer press.
 //!
 //! The regions' controls come from what the last frame drew (egui keeps every widget's rectangle
 //! and sense), so panels don't register their controls. Widget names are only built while a screen
@@ -18,6 +19,7 @@
 //! context again (a nested call deadlocks; debug builds panic after 10 s): read what they need
 //! first, as everything here does (`a11y_tests` runs every path with the tree on).
 
+use craft_ui::runtime::overlay::{self, OpenFilter};
 use egui::accesskit::{self, Role, Toggled};
 use egui::{Context, CornerRadius, Event, FocusDirection, Id, Key, LayerId, Modifiers, Order, Pos2, Rect, Response, Stroke, StrokeKind, Ui};
 use figcraft_engine::keymap;
@@ -124,6 +126,13 @@ pub struct Nav {
     opener: Option<(Id, LayerId)>,
     /// A control the keyboard moved to: the properties panel scrolls it into view.
     scroll_to: Option<Id>,
+    /// The file the canvas last showed (its uid).
+    shown: Option<u64>,
+    /// A file opened or came to the front, and its canvas has yet to ask for the keyboard.
+    wants_canvas: bool,
+    /// What had the keyboard as the last frame ended; the outer none is a last frame with no
+    /// regions (the home screen, the presenter).
+    focus_at_end: Option<Option<Id>>,
 }
 
 impl Nav {
@@ -196,16 +205,23 @@ pub fn prefer(nav: &mut Nav, region: Region, id: Id) {
     *region.of_mut(&mut nav.next.preferred) = Some(id);
 }
 
-/// The canvas widget: F6 and Escape give it the keyboard (shortcuts keep working while it has it);
-/// screen readers read it as "Canvas" with `describe()` (what is selected) as its description.
+/// The canvas widget: a press on it, F6 and Escape give it the keyboard (shortcuts keep working
+/// while it has it); screen readers read it as "Canvas" with `describe()` (what is selected) as its
+/// description.
 pub fn canvas(nav: &mut Nav, resp: &Response, describe: impl FnOnce() -> String) {
     nav.next.canvas = Some(resp.id);
     area(nav, Region::Canvas, resp.rect);
     shared(&resp.ctx, |s| s.canvas = Some(resp.id));
+    canvas_keys(&resp.ctx, resp.id);
     node(resp, tr("Canvas"), |n| {
         n.set_role(Role::Group);
         n.set_description(describe());
     });
+}
+
+/// While the canvas has the keyboard, Escape is a shortcut there.
+fn canvas_keys(ctx: &Context, canvas: Id) {
+    ctx.memory_mut(|m| m.set_focus_lock_filter(canvas, egui::EventFilter { escape: true, ..Default::default() }));
 }
 
 /// An open popup drawn by the app itself (egui `Area` `area`), opened from `opener`: a keyboard
@@ -253,10 +269,15 @@ struct Shared {
     name: String,
 }
 
-/// Run `f` on the per-context temporary `Shared` accessibility state keyed by
-/// `figcraft_a11y`.
+/// Run `f` on the running window's temporary `Shared` accessibility state.
 fn shared<R>(ctx: &Context, f: impl FnOnce(&mut Shared) -> R) -> R {
-    ctx.data_mut(|d| f(d.get_temp_mut_or_default::<Shared>(Id::unique("figcraft_a11y"))))
+    let id = Id::unique(("figcraft_a11y", ctx.viewport_id()));
+    ctx.data_mut(|d| f(d.get_temp_mut_or_default::<Shared>(id)))
+}
+
+/// The canvas's widget id, once it has been drawn.
+pub fn canvas_id(ctx: &Context) -> Option<Id> {
+    shared(ctx, |s| s.canvas)
 }
 
 /// Whether a widget other than the canvas has the keyboard (a field, a focused button): the
@@ -264,6 +285,23 @@ fn shared<R>(ctx: &Context, f: impl FnOnce(&mut Shared) -> R) -> R {
 pub fn field_focused(ctx: &Context) -> bool {
     let canvas = shared(ctx, |s| s.canvas);
     ctx.memory(|m| m.focused()).is_some_and(|f| Some(f) != canvas)
+}
+
+/// The frame number a field last spent its Escape on.
+fn escape_spent_id() -> Id {
+    Id::unique("figcraft_a11y_escape_spent")
+}
+
+/// Marks this frame's Escape as spent by a field ending its edit: the popover the field sits in
+/// leaves it alone, so Escape steps out of the field first and out of the popover next.
+pub fn spend_escape(ui: &Ui) {
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.ctx().data_mut(|d| d.insert_temp(escape_spent_id(), frame));
+}
+
+/// Whether a field spent this frame's Escape (its edit ended, not the popover around it).
+pub fn escape_spent(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<u64>(escape_spent_id())).is_some_and(|f| f == ctx.cumulative_frame_nr())
 }
 
 /// The name of the control with the keyboard (empty when unnamed or nothing has it).
@@ -289,7 +327,7 @@ pub fn keyboard(ctx: &Context) -> bool {
 // Frame hooks.
 
 /// Before the panels draw: pointer presses, the focused control's region, and the navigation
-/// keys (F6, Tab, arrows, Escape), which are taken out of the input when they move the keyboard.
+/// keys (F6, arrows, Escape), which are taken out of the input when they move the keyboard.
 pub fn begin(app: &mut FigApp, ctx: &Context, root_scope: Id) {
     app.ui.nav.last = std::mem::take(&mut app.ui.nav.next);
     // Before the keys: a panel edge derived from the root scope must already be excluded.
@@ -320,6 +358,7 @@ fn keys(app: &mut FigApp, ctx: &Context) {
         }
     }
     let focused = ctx.memory(|m| m.focused());
+    let at_end = app.ui.nav.focus_at_end.take();
     let widget = focused.and_then(|id| last_widget(ctx, id));
     let on_background = widget.is_none_or(|w| w.layer_id == LayerId::background());
     // The control with the keyboard decides the region (a click into a field, a Tab in a panel);
@@ -333,6 +372,9 @@ fn keys(app: &mut FigApp, ctx: &Context) {
     if blocked(app) {
         app.ui.nav.pending = None;
         return;
+    }
+    if widget.is_some() && on_background && press.is_none() {
+        tabbed(&mut app.ui.nav, ctx, at_end, focused);
     }
     // F6 / Shift+F6 (and the commands they run).
     if let Some((id, key, m)) = binding_pressed(ctx, &[NEXT_REGION, PREVIOUS_REGION]) {
@@ -360,28 +402,6 @@ fn keys(app: &mut FigApp, ctx: &Context) {
             i.events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, modifiers, .. } if *key == k && modifiers.matches_exact(m)))
         })
     };
-    // Tab moves between the region's controls (on the canvas it stays the select-next shortcut).
-    // A layer rename takes Tab itself (on to the next row's name).
-    let tab = if pressed(Key::Tab, Modifiers::NONE) {
-        Some(1)
-    } else if pressed(Key::Tab, Modifiers::SHIFT) {
-        Some(-1)
-    } else {
-        None
-    };
-    if let Some(step) = tab
-        && app.ui.rename.is_none()
-    {
-        ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
-        if region != Region::Canvas {
-            ctx.input_mut(|i| {
-                i.consume_key(Modifiers::SHIFT, Key::Tab);
-                i.consume_key(Modifiers::NONE, Key::Tab);
-            });
-            app.ui.nav.keyboard = true;
-            step_within(app, ctx, region, step);
-        }
-    }
     // egui moves the focus with the arrows too; here they belong to fields (steps), the toolbar
     // and the layer rows.
     let arrows = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown];
@@ -392,7 +412,9 @@ fn keys(app: &mut FigApp, ctx: &Context) {
         focused.is_some_and(|f| widget.is_some_and(|w| app.ui.nav.region_at(w.rect.center()) == Some(region)) && Some(f) != app.ui.nav.last.canvas);
     match region {
         Region::Toolbar if in_region => {
-            for (k, step) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] {
+            // The arrows move on screen: a mirrored toolbar runs from right to left.
+            let ahead = if app.ui.mirrored { -1 } else { 1 };
+            for (k, step) in [(Key::ArrowLeft, -ahead), (Key::ArrowRight, ahead)] {
                 if pressed(k, Modifiers::NONE) {
                     ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
                     app.ui.nav.keyboard = true;
@@ -446,7 +468,7 @@ fn keys(app: &mut FigApp, ctx: &Context) {
         }
         return;
     }
-    // In keyboard mode the canvas keeps the keyboard (Escape on it deselects and lets egui drop it).
+    // In keyboard mode the canvas keeps the keyboard.
     if app.ui.nav.keyboard
         && region == Region::Canvas
         && ctx.memory(|m| m.focused()).is_none()
@@ -456,8 +478,24 @@ fn keys(app: &mut FigApp, ctx: &Context) {
     }
 }
 
+/// Tab from one control to another turns keyboard mode on. The framework takes the key out of egui's
+/// input and moves the focus before the frame, while the app and a press move it as a frame draws:
+/// only Tab leaves the focus on another control than the last frame ended with. A closing dialog or
+/// menu, in a layer of its own, gives the focus back between frames too.
+fn tabbed(nav: &mut Nav, ctx: &Context, at_end: Option<Option<Id>>, focused: Option<Id>) {
+    let (Some(before), Some(id)) = (at_end, focused) else { return };
+    let from_region = before.is_none_or(|b| last_widget(ctx, b).is_some_and(|w| w.layer_id == LayerId::background()));
+    if before == focused || !from_region || nav.last.canvas == focused {
+        return;
+    }
+    nav.keyboard = true;
+    if nav.region == Region::Properties {
+        nav.scroll_to = Some(id);
+    }
+}
+
 /// The first of the commands `ids` a key pressed this frame is bound to (canvas keys), with the key.
-fn binding_pressed(ctx: &Context, ids: &[&str]) -> Option<(&'static str, Key, Modifiers)> {
+pub(crate) fn binding_pressed(ctx: &Context, ids: &[&str]) -> Option<(&'static str, Key, Modifiers)> {
     ctx.input(|i| {
         i.events.iter().find_map(|e| match e {
             Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
@@ -518,6 +556,7 @@ pub fn end(app: &mut FigApp, ctx: &Context) {
     if !menus_open(app) {
         app.ui.nav.next.popup = None;
     }
+    focus_canvas(app, ctx);
     let nav = &mut app.ui.nav;
     if nav.refocus > 0 {
         nav.refocus -= 1;
@@ -529,13 +568,62 @@ pub fn end(app: &mut FigApp, ctx: &Context) {
         }
         ctx.request_repaint();
     }
+    nav.focus_at_end = Some(ctx.memory(|m| m.focused()));
     if nav.keyboard {
         ring(ctx);
     }
 }
 
+/// The canvas asks for the keyboard when its file opened or came to the front, and while nothing has
+/// it in a mode that needs Tab. It waits for a
+/// dialog, menu or popup to close, and leaves the keyboard with a text field and with a floating
+/// window's control.
+fn focus_canvas(app: &mut FigApp, ctx: &Context) {
+    let Some(canvas) = app.ui.nav.next.canvas else { return };
+    let Ok(uid) = app.session.ds().map(|d| d.uid) else { return };
+    let nav = &mut app.ui.nav;
+    if nav.last.canvas.is_none() || nav.shown != Some(uid) {
+        nav.shown = Some(uid);
+        nav.wants_canvas = true;
+    }
+    let focused = ctx.memory(|m| m.focused());
+    let needed = nav.wants_canvas || (focused.is_none() && tab_mode(app));
+    if !needed || overlay_open(app, ctx) {
+        return;
+    }
+    let layer = focused.map(|id| ctx.viewport(|v| v.this_pass.widgets.get(id).map(|w| w.layer_id)));
+    // A field that takes the keyboard as it opens is drawn in the next pass.
+    if layer == Some(None) {
+        ctx.request_repaint();
+        return;
+    }
+    app.ui.nav.wants_canvas = false;
+    if !ctx.text_edit_focused() && layer.flatten().is_none_or(|l| l == LayerId::background()) {
+        ctx.memory_mut(|m| m.request_focus(canvas));
+        canvas_keys(ctx, canvas);
+        ctx.request_repaint();
+    }
+}
+
+/// A mode on the canvas in which Tab has work: the keyboard selection box, pick select, text editing.
+fn tab_mode(app: &FigApp) -> bool {
+    app.ui.key_box.is_some() || app.ui.pick.is_some() || app.session.ds().is_ok_and(|d| d.text_edit.is_some())
+}
+
+/// A dialog, the palette, the presenter, a menu or a popup is open, or a closing menu is about to
+/// give the keyboard back to its button.
+pub(crate) fn overlay_open(app: &FigApp, ctx: &Context) -> bool {
+    blocked(app)
+        || menus_open(app)
+        || app.ui.nav.opener.is_some()
+        || crate::dialogs::open(&app.ui)
+        || egui::Popup::is_any_open(ctx)
+        || ctx.memory(|m| m.top_modal_layer().is_some())
+        || overlay::any_open(ctx, OpenFilter::Modal)
+}
+
 /// Dialogs, the palette, the presenter and the home screen have no regions.
-fn blocked(app: &FigApp) -> bool {
+pub(crate) fn blocked(app: &FigApp) -> bool {
     let u = &app.ui;
     u.palette.is_some()
         || u.about
@@ -551,7 +639,7 @@ fn blocked(app: &FigApp) -> bool {
 
 /// Menus the app draws itself (Escape closes them, and the keyboard stays put).
 fn menus_open(app: &FigApp) -> bool {
-    app.ui.main_menu || app.ui.tool_flyout.is_some() || app.ui.context_menu.is_some()
+    app.ui.main_menu || app.ui.tool_flyout.is_some() || app.ui.context_menu.is_some() || app.ui.notices.is_open()
 }
 
 /// The region `step` regions on from the current one, skipping regions not shown.
@@ -619,8 +707,7 @@ fn focus(app: &mut FigApp, ctx: &Context, id: Id) {
     ctx.request_repaint();
 }
 
-/// Tab / Shift+Tab (and the toolbar's arrows): the next or previous control in the region,
-/// wrapping. Going back from a field being edited skips the field it is part of.
+/// The toolbar's arrows: the next or previous control in the region, wrapping.
 fn step_within(app: &mut FigApp, ctx: &Context, region: Region, step: i32) {
     let list = focusables(ctx, &app.ui.nav, region);
     let n = list.len() as i32;
@@ -636,17 +723,9 @@ fn step_within(app: &mut FigApp, ctx: &Context, region: Region, step: i32) {
         }
         return;
     };
-    let here = list.get(cur).map(|w| w.1.center());
-    let mut i = cur as i32;
-    for _ in 0..n {
-        i = (i + step.signum()).rem_euclid(n);
-        let Some((id, rect)) = list.get(i as usize) else { break };
-        // The control a focused field editor sits in.
-        if here.is_some_and(|c| rect.contains(c)) && i as usize != cur {
-            continue;
-        }
+    let next = (cur as i32 + step.signum()).rem_euclid(n);
+    if let Some((id, _)) = list.get(next as usize) {
         focus(app, ctx, *id);
-        return;
     }
 }
 
@@ -685,7 +764,7 @@ fn last_widget(ctx: &Context, id: Id) -> Option<egui::WidgetRect> {
 
 /// The first control of `layer` the last frame drew (not the area itself: egui's `Area` senses
 /// clicks on its background as `<area id>.with("move")`).
-fn first_in(ctx: &Context, layer: LayerId) -> Option<Id> {
+pub(crate) fn first_in(ctx: &Context, layer: LayerId) -> Option<Id> {
     let background = layer.id.with("move");
     ctx.viewport(|v| {
         v.prev_pass.widgets.get_layer(layer).find(|w| w.enabled && w.sense.is_focusable() && w.rect.is_positive() && w.id != background).map(|w| w.id)
@@ -832,6 +911,18 @@ pub fn named_button(resp: &Response, label: &str) {
     node(resp, label, |n| n.set_role(Role::Button));
 }
 
+/// A column header that sorts its table when clicked, `sorted` = Some(descending) while the
+/// table is sorted by it.
+pub fn column_header(resp: &Response, label: &str, sorted: Option<bool>) {
+    node(resp, label, |n| {
+        n.set_role(Role::ColumnHeader);
+        n.add_action(accesskit::Action::Click);
+        if let Some(descending) = sorted {
+            n.set_sort_direction(if descending { accesskit::SortDirection::Descending } else { accesskit::SortDirection::Ascending });
+        }
+    });
+}
+
 /// A link, named by its text.
 pub fn link(resp: &Response, label: &str) {
     node(resp, label, |n| n.set_role(Role::Link));
@@ -866,11 +957,25 @@ pub fn toggle(resp: &Response, tip: &str, on: bool) {
     });
 }
 
+/// A static, non-editable text label.
+pub fn label(resp: &Response, text: &str) {
+    node(resp, text, |n| n.set_role(Role::Label));
+}
+
 /// A status shown in place (a badge), with what it means.
 pub fn status(resp: &Response, label: &str, description: &str) {
     node(resp, label, |n| {
         n.set_role(Role::Status);
         n.set_description(description);
+    });
+}
+
+/// A message screen readers speak when it appears or changes (a polite live region), without
+/// taking the keyboard: a toast.
+pub fn announce(resp: &Response, text: &str) {
+    node(resp, text, |n| {
+        n.set_role(Role::Status);
+        n.set_live(accesskit::Live::Polite);
     });
 }
 
@@ -883,9 +988,17 @@ pub fn tab(resp: &Response, label: &str, selected: bool) {
 }
 
 pub fn checkbox(resp: &Response, label: &str, on: bool) {
+    checkbox_tri(resp, label, Some(on));
+}
+
+/// A checkbox that can be mixed (`None`, announced as "mixed" rather than unchecked).
+pub fn checkbox_tri(resp: &Response, label: &str, state: Option<bool>) {
     node(resp, label, |n| {
         n.set_role(Role::CheckBox);
-        n.set_toggled(toggled(on));
+        n.set_toggled(match state {
+            Some(on) => toggled(on),
+            None => Toggled::Mixed,
+        });
     });
 }
 
@@ -903,16 +1016,262 @@ pub fn number(resp: &Response, label: &str, value: Option<f64>, suffix: &str, em
         match value {
             Some(v) => {
                 n.set_numeric_value(v);
-                n.set_value(format!("{}{suffix}", crate::widgets::fmt_num(v)));
+                n.set_value(format!("{}{suffix}", crate::widgets::fmt_num_local(v)));
             }
             None => n.set_value(empty),
         }
     });
 }
 
+/// An area drawn in with the pointer (a sketch), named by `label`, `description` saying what's in it.
+pub fn drawing(resp: &Response, label: &str, description: &str) {
+    node(resp, label, |n| {
+        n.set_role(Role::Canvas);
+        n.set_description(description);
+    });
+}
+
 /// A picture described by `label`.
 pub fn image(resp: &Response, label: &str) {
     node(resp, label, |n| n.set_role(Role::Image));
+}
+
+/// A picture drawn without a widget of its own (an image in a presented prototype), node `id` at
+/// `rect`, described by `label`, in `ui`'s container.
+pub fn image_at(ui: &Ui, id: Id, rect: Rect, label: &str) {
+    ui.ctx().register_accesskit_parent(id, ui.unique_id());
+    ui.ctx().accesskit_node_builder(id, |n| {
+        n.set_role(Role::Image);
+        n.set_label(label);
+        n.set_bounds(bounds(rect));
+    });
+}
+
+/// Each image fill that shows in `root` (a presented screen, a board page) as an [`image_at`] node
+/// named by its alt text, where it shows: `to_screen` places a page rectangle, `clip` is what is in
+/// view. Images without alt text are decoration and left out. What doesn't show isn't read:
+/// hidden or fully transparent layers and what they hold, invisible or fully transparent fills,
+/// masks that only mask (and what they hold), and what clipping frames or `clip` cut away. A text's
+/// fills are what its characters show.
+pub fn image_alts(ui: &Ui, doc: &figcraft_doc::Document, root: figcraft_doc::NodeId, clip: Rect, to_screen: impl Fn(figcraft_geom::Rect) -> Rect) {
+    // Each shown layer's clip on the page (None: nothing clips it), as the prototype hotspots work it out.
+    let mut clips: std::collections::HashMap<figcraft_doc::NodeId, Option<figcraft_geom::Rect>> = std::collections::HashMap::new();
+    for id in doc.subtree(root) {
+        let Some(n) = doc.node(id) else { continue };
+        let parent_clip = match n.parent.filter(|_| id != root) {
+            Some(p) => match clips.get(&p) {
+                Some(c) => *c,
+                // The parent doesn't show.
+                None => continue,
+            },
+            None => None,
+        };
+        if !n.visible || n.opacity <= 0.0 || (n.is_mask && !n.show_mask) {
+            continue;
+        }
+        let shown = doc.world_bounds(id).map(|b| parent_clip.map_or(b, |c| c.intersect(b)));
+        clips.insert(id, if n.clip && n.kind.is_frame_like() { shown.or(parent_clip) } else { parent_clip });
+        let Some(rect) = shown.map(|b| to_screen(b).intersect(clip)).filter(|r| r.is_positive()) else { continue };
+        // A text's fills are what its characters show: each different list its runs show, once.
+        let mut lists = vec![];
+        if let figcraft_doc::NodeKind::Text(t) = &n.kind {
+            for (.., st) in t.spans() {
+                let f = st.fills.as_ref().unwrap_or(&n.fills);
+                if !lists.contains(&f) {
+                    lists.push(f);
+                }
+            }
+        }
+        if lists.is_empty() {
+            lists.push(&n.fills);
+        }
+        for (j, fills) in lists.into_iter().enumerate() {
+            for (k, f) in fills.iter().enumerate() {
+                if let figcraft_color::PaintKind::Image(img) = &f.kind
+                    && f.visible
+                    && f.opacity > 0.0
+                    && !img.alt.is_empty()
+                {
+                    image_at(ui, ui.scope_id().with(("image_alt", id, j, k)), rect, &img.alt);
+                }
+            }
+        }
+    }
+}
+
+/// A board's objects as nodes a screen reader reads in reading order: stickies, shapes, text,
+/// connectors (and what they join) and code blocks, each named by its text, said as what it is,
+/// selected or not, and "locked" when it is. Sections are regions named by their name, holding
+/// their objects (none while their contents are hidden). Hidden and fully transparent objects
+/// aren't read. `to_screen` places a page rectangle.
+pub fn board_objects(
+    ui: &Ui,
+    doc: &figcraft_doc::Document,
+    page: figcraft_doc::NodeId,
+    selection: &[figcraft_doc::NodeId],
+    to_screen: impl Fn(figcraft_geom::Rect) -> Rect,
+) {
+    board_level(ui, doc, page, ui.unique_id(), selection, &to_screen);
+}
+
+/// `parent`'s readable children, in reading order, as nodes in `container`.
+fn board_level(
+    ui: &Ui,
+    doc: &figcraft_doc::Document,
+    parent: figcraft_doc::NodeId,
+    container: Id,
+    selection: &[figcraft_doc::NodeId],
+    to_screen: &dyn Fn(figcraft_geom::Rect) -> Rect,
+) {
+    let mut shown = vec![];
+    readable(doc, parent, &mut shown);
+    for (id, (role, kind, name, description), b) in reading_order(shown) {
+        let node = ui.scope_id().with(("board_object", id));
+        // Locked itself or inside a locked layer, as the canvas treats it.
+        let (selected, locked) = (selection.contains(&id), figcraft_engine::tools::locked_in(doc, id));
+        // Platform adapters report selection only for list and tree items, so it's also said.
+        let description = [description.as_str(), if selected { tr("selected") } else { "" }, if locked { tr("locked") } else { "" }]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        ui.ctx().register_accesskit_parent(node, container);
+        ui.ctx().accesskit_node_builder(node, |n| {
+            n.set_role(role);
+            n.set_label(name);
+            n.set_bounds(bounds(to_screen(b)));
+            n.set_selected(selected);
+            if !kind.is_empty() {
+                n.set_role_description(kind);
+            }
+            if !description.is_empty() {
+                n.set_description(description);
+            }
+        });
+        if role == Role::Region && matches!(doc.node(id).map(|n| &n.kind), Some(figcraft_doc::NodeKind::Section { contents_hidden: false })) {
+            board_level(ui, doc, id, node, selection, to_screen);
+        }
+    }
+}
+
+/// A board object as it's read: its layer, how it reads, and where it is on the page.
+type Readable = (figcraft_doc::NodeId, (Role, &'static str, String, String), figcraft_geom::Rect);
+
+/// Adds `parent`'s shown board objects to `out`, with those in its shown groups and frames, which
+/// read as part of `parent`.
+fn readable(doc: &figcraft_doc::Document, parent: figcraft_doc::NodeId, out: &mut Vec<Readable>) {
+    use figcraft_doc::NodeKind;
+    let Some(p) = doc.node(parent) else { return };
+    for &c in &p.children {
+        let Some(n) = doc.node(c).filter(|n| n.visible && n.opacity > 0.0) else { continue };
+        if let Some(object) = board_object(doc, c, n) {
+            if let Some(b) = shown_bounds(doc, c) {
+                out.push((c, object, b));
+            }
+        } else if matches!(n.board, None | Some(figcraft_doc::BoardItem::Stack { .. })) && matches!(n.kind, NodeKind::Group | NodeKind::Frame) {
+            // A sticky stack's notes read one by one, as they do when it's fanned out.
+            readable(doc, c, out);
+        }
+    }
+}
+
+/// Where layer `id` shows on the page: its bounds within every frame around it that clips its
+/// content. None: it's clipped away entirely.
+fn shown_bounds(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId) -> Option<figcraft_geom::Rect> {
+    let mut b = doc.world_bounds(id)?;
+    for a in doc.ancestors(id) {
+        if !doc.node(a).is_some_and(|n| n.clip && !n.is_page()) {
+            continue;
+        }
+        let c = doc.world_bounds(a)?;
+        // Not by area: a straight connector has none, yet shows inside the frame.
+        if b.x0 >= c.x1 || b.x1 <= c.x0 || b.y0 >= c.y1 || b.y1 <= c.y0 {
+            return None;
+        }
+        b = figcraft_geom::Rect::new(b.x0.max(c.x0), b.y0.max(c.y0), b.x1.min(c.x1), b.y1.min(c.y1));
+    }
+    Some(b)
+}
+
+/// How a screen reader reads board layer `id`: its role, what it is (empty: the role says it), its
+/// name (its text, else what it is) and description. None: not a board object that is read.
+fn board_object(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId, n: &figcraft_doc::Node) -> Option<(Role, &'static str, String, String)> {
+    use figcraft_doc::{BoardItem, End, NodeKind};
+    let text = shown_text(doc, id);
+    let (role, kind, description) = match (&n.board, &n.kind) {
+        (Some(BoardItem::Sticky { author }), _) => {
+            (Role::Note, tr("Sticky note"), if author.is_empty() { String::new() } else { crate::i18n::trf("by {name}", &[("name", author)]) })
+        }
+        (Some(BoardItem::Shape { shape, .. }), _) => (Role::Group, tr("Shape"), tr(shape.label()).to_string()),
+        (Some(BoardItem::CodeBlock { language }), _) => (Role::Code, tr("Code block"), tr(language.label()).to_string()),
+        (Some(BoardItem::Connector(c)), _) => {
+            let end = |e: &End| match e {
+                End::Node { node, .. } if !is_shown(doc, *node) || shown_bounds(doc, *node).is_none() => tr("a hidden object").to_string(),
+                End::Node { node, .. } => {
+                    Some(shown_text(doc, *node)).filter(|t| !t.is_empty()).or_else(|| doc.node(*node).map(|n| n.name.clone())).unwrap_or_default()
+                }
+                End::Point { .. } => tr("a point").to_string(),
+            };
+            let (from, to) = (end(&c.from), end(&c.to));
+            let label = figcraft_engine::board::label_of(doc, id).map(|l| shown_text(doc, l)).unwrap_or_default();
+            let description = crate::i18n::trf("from {from} to {to}", &[("from", &from), ("to", &to)]);
+            return Some((Role::Group, tr("Connector"), if label.is_empty() { tr("Connector").to_string() } else { label }, description));
+        }
+        (None, NodeKind::Section { contents_hidden }) => {
+            let hidden = if *contents_hidden { tr("contents hidden").to_string() } else { String::new() };
+            return Some((Role::Region, "", n.name.clone(), hidden));
+        }
+        // An empty text shows nothing.
+        (None, NodeKind::Text(_)) if !text.is_empty() => (Role::Label, "", String::new()),
+        _ => return None,
+    };
+    let name = if text.is_empty() { kind.to_string() } else { text };
+    Some((role, kind, name, description))
+}
+
+/// The text board layer `id` shows: its own characters for a text, else its object's text (a
+/// sticky's note, a shape's or label's text); empty when it has none or it's hidden.
+fn shown_text(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId) -> String {
+    let t = figcraft_engine::board::text_of(doc, id).unwrap_or(id);
+    match doc.node(t).filter(|_| is_shown(doc, t)).map(|n| &n.kind) {
+        Some(figcraft_doc::NodeKind::Text(d)) => d.characters.trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Whether layer `id` shows: it and its parents are visible and not fully transparent, and no
+/// section it is in hides its contents.
+fn is_shown(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId) -> bool {
+    let shows = |n: &figcraft_doc::Node| n.visible && n.opacity > 0.0;
+    doc.node(id).is_some_and(shows)
+        && doc
+            .ancestors(id)
+            .into_iter()
+            .all(|a| doc.node(a).is_some_and(|n| shows(n) && !matches!(n.kind, figcraft_doc::NodeKind::Section { contents_hidden: true })))
+}
+
+/// `items` in reading order: rows top to bottom, each left to right. An item whose top is above the
+/// middle of (or level with the top of) every item already in its row reads in that row, so a sticky a little lower than the
+/// one beside it still reads after it, while two stickies one above the other stay in separate rows
+/// even when a tall object beside them spans both.
+fn reading_order<T>(mut items: Vec<(figcraft_doc::NodeId, T, figcraft_geom::Rect)>) -> Vec<(figcraft_doc::NodeId, T, figcraft_geom::Rect)> {
+    items.sort_by(|a, b| a.2.y0.total_cmp(&b.2.y0));
+    let mut rows: Vec<Vec<_>> = vec![];
+    for item in items {
+        match rows.last_mut() {
+            // Same top: same row, even with no height (a straight connector).
+            Some(row) if row.iter().all(|f: &(_, _, figcraft_geom::Rect)| item.2.y0 < (f.2.y0 + f.2.y1) / 2.0 || item.2.y0 == f.2.y0) => {
+                row.push(item)
+            }
+            _ => rows.push(vec![item]),
+        }
+    }
+    rows.into_iter()
+        .flat_map(|mut row| {
+            row.sort_by(|a, b| a.2.x0.total_cmp(&b.2.x0));
+            row
+        })
+        .collect()
 }
 
 /// A slider over `min`..=`max` at `value` (None = mixed).
@@ -923,7 +1282,7 @@ pub fn slider(resp: &Response, label: &str, value: Option<f64>, min: f64, max: f
         n.set_max_numeric_value(max);
         if let Some(v) = value {
             n.set_numeric_value(v);
-            n.set_value(crate::widgets::fmt_num(v));
+            n.set_value(crate::widgets::fmt_num_local(v));
         }
     });
 }
@@ -985,6 +1344,18 @@ pub fn submenu(resp: &Response, label: &str, open: bool) {
 /// `resp` can't be used now (a menu item whose command doesn't apply).
 pub fn disabled(resp: &Response) {
     node(resp, "", |n| n.set_disabled());
+}
+
+/// `resp`'s node also says `text` (a menu row's state, e.g. "locked"), after any description
+/// already set (joined with ", ").
+pub fn describe(resp: &Response, text: &str) {
+    node(resp, "", |n| {
+        let d = match n.description() {
+            Some(old) if !old.is_empty() => format!("{old}, {text}"),
+            _ => text.to_string(),
+        };
+        n.set_description(d);
+    });
 }
 
 /// What a layer row says besides its name.

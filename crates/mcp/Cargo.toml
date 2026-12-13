@@ -17,6 +17,10 @@ figcraft-render = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
 log = { workspace = true }
+# The challenge sign-in to the open window's agents channel (`Attached::signed_in`) and the
+# `agent_folders` tool, shared by every Craft app.
+craft-automation = { workspace = true }
+craft-control = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

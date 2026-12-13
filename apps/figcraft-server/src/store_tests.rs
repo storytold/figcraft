@@ -79,7 +79,7 @@ fn files_links_and_access() {
     assert!(!on_disk.contains(&edit) && !on_disk.contains(&view));
     assert!(on_disk.contains(&hash(&edit)) && on_disk.contains(&hash(&view)));
     // More links; revoking one stops it, the others keep working.
-    let review = store.create_link(&id, Access::View, " Review\n").unwrap();
+    let review = store.create_link(&id, Access::View, " Review\n", None).unwrap();
     assert_eq!(review.link.label, "Review");
     assert_eq!(store.links(&id).unwrap().len(), 3);
     assert_eq!(store.admit(&id, &review.token).unwrap().link.as_deref(), Some(review.link.id.as_str()));
@@ -153,6 +153,24 @@ fn read_only_sessions_keep_client_ids_without_rewriting_the_snapshot() {
         assert!(!log.entries.is_empty());
         assert_eq!(server.seq(), 0);
     }
+}
+
+#[test]
+fn a_viewers_refused_batches_do_not_rewrite_the_snapshot() {
+    let dir = TempDir::new("refusals");
+    let c = StoreConfig { compact_after: 3, ..cfg(dir.path()) };
+    let mut store = Store::open(dir.path(), c).unwrap();
+    let (id, _, _) = publish(&mut store, "Busy");
+    let mut server = store.open(&id).unwrap();
+    let mut v = join(&mut server, Access::View);
+    store.changed(&id, &mut server);
+    let generation = || disk::check_snapshot(&fs::read(dir.path().join(FILES).join(&id).join(SNAPSHOT)).unwrap()).unwrap();
+    assert_eq!(generation(), 1);
+    for i in 0..10 {
+        rename(&mut server, &mut v, &format!("P{i}"));
+        store.changed(&id, &mut server);
+    }
+    assert_eq!(generation(), 1, "refusals are logged, not compacted");
 }
 
 #[test]
@@ -237,8 +255,8 @@ fn caps_hold() {
     let mut store = Store::open(dir.path(), c).unwrap();
     let (id, _, _) = publish(&mut store, "One");
     assert!(store.publish("Two", &snapshot(doc("Two"))).unwrap_err().contains("at most 1"));
-    store.create_link(&id, Access::View, "").unwrap();
-    assert!(store.create_link(&id, Access::View, "").unwrap_err().contains("at most 3"));
+    store.create_link(&id, Access::View, "", None).unwrap();
+    assert!(store.create_link(&id, Access::View, "", None).unwrap_err().contains("at most 3"));
     let dir2 = TempDir::new("caps-size");
     let mut tiny = Store::open(dir2.path(), StoreConfig { max_file_bytes: 64, ..cfg(dir2.path()) }).unwrap();
     assert!(tiny.publish("Big", &snapshot(doc("Big"))).unwrap_err().contains("MiB"));

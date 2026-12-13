@@ -42,7 +42,7 @@ impl Document {
         if ids.is_empty() || ids.len() > MAX_SNAPSHOT_NODES {
             return None;
         }
-        Some(DevSnapshot { nodes: ids.iter().filter_map(|i| self.nodes.get(i).cloned()).collect() })
+        Some(DevSnapshot { nodes: ids.iter().filter_map(|i| self.nodes.get(i).map(|n| n.as_arc().clone())).collect() })
     }
 
     /// A copy of this document in which layer `root` is as its snapshot shows it (`None` without a
@@ -65,11 +65,11 @@ impl Document {
             if n.is_page() || self.pages.contains(&n.id) {
                 continue;
             }
-            d.nodes.insert(n.id, n.clone());
+            d.nodes.insert(n.id, crate::NodeArc(n.clone()));
         }
         // The copy's root keeps its current place in the page.
         if let (Some(now), Some(r)) = (self.node(root), d.nodes.get_mut(&root)) {
-            Arc::make_mut(r).parent = now.parent;
+            r.make_mut().parent = now.parent;
         }
         // A damaged file can give a historical layer itself (or an ancestor) as a child; a copy
         // with a cycle under the root would send every walk of it round forever.

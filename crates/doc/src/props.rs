@@ -1,6 +1,6 @@
 //! Node property types: strokes, effects, corners, constraints, auto layout, grids, exports.
 
-use figcraft_color::{BlendMode, Color};
+use figcraft_color::{BlendMode, Color, ColorProfile};
 use serde::{Deserialize, Serialize};
 
 /// Where a stroke sits relative to the shape edge.
@@ -101,6 +101,44 @@ pub struct StrokeProps {
     /// A brush the stroke is drawn with instead of a plain band (`None`: plain).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brush: Option<Brush>,
+    /// A hand-drawn wobble the stroke follows instead of its path (`None`: the path itself).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic: Option<Box<DynamicStroke>>,
+}
+
+/// A dynamic stroke: the stroke drawn along its path moved from side to side like a hand-drawn
+/// line, by a repeatable (seeded) sequence, so every redraw and export draws the same wobble.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DynamicStroke {
+    /// How often the line changes direction: turns per 100 units of path length, 0.1..100.
+    pub frequency: f64,
+    /// How far the line strays from its path at most, in local units, 0..100.
+    pub wiggle: f64,
+    /// How smoothly it turns, 0..1 (0: sharp zigzags, 1: round curves).
+    pub smoothing: f64,
+}
+
+impl Default for DynamicStroke {
+    fn default() -> Self {
+        Self { frequency: 10.0, wiggle: 2.0, smoothing: 0.5 }
+    }
+}
+
+impl DynamicStroke {
+    pub const MAX_FREQUENCY: f64 = 100.0;
+    pub const MAX_WIGGLE: f64 = 100.0;
+
+    /// Every value in range (NaN: the default).
+    pub fn sanitized(&self) -> Self {
+        let d = Self::default();
+        let c = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        Self {
+            frequency: c(self.frequency, 0.1, Self::MAX_FREQUENCY, d.frequency),
+            wiggle: c(self.wiggle, 0.0, Self::MAX_WIGGLE, d.wiggle),
+            smoothing: c(self.smoothing, 0.0, 1.0, d.smoothing),
+        }
+    }
 }
 
 /// A brush stroke: the stroke drawn with a built-in brush shape (`preset`, an id of
@@ -119,11 +157,15 @@ pub struct Brush {
     /// Scatter: how far copies stray from the path, in stroke weights, 0..4.
     pub scatter: f64,
     pub seed: u32,
+    /// Drawn from the path's end to its start: a stretch shape turned end for end, scatter copies
+    /// laid from the end and pointing back along the path.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reversed: bool,
 }
 
 impl Default for Brush {
     fn default() -> Self {
-        Self { preset: String::new(), spacing: 1.5, size_jitter: 0.0, rotation_jitter: 0.0, scatter: 0.0, seed: 0 }
+        Self { preset: String::new(), spacing: 1.5, size_jitter: 0.0, rotation_jitter: 0.0, scatter: 0.0, seed: 0, reversed: false }
     }
 }
 
@@ -143,13 +185,20 @@ impl Brush {
             rotation_jitter: c(self.rotation_jitter, 0.0, 1.0, 0.0),
             scatter: c(self.scatter, 0.0, 4.0, 0.0),
             seed: self.seed,
+            reversed: self.reversed,
         }
     }
 
-    /// How much wider than the stroke weight the brush can paint (larger copies, strays).
-    pub fn reach_factor(&self) -> f64 {
+    /// The farthest a built-in brush shape reaches from the path, in stroke weights: the ink
+    /// brush's ragged edges stand a little past half the weight.
+    pub const SHAPE_REACH: f64 = 0.54;
+
+    /// How much wider than the stroke weight the brush can paint where a width profile scales it
+    /// at most `scale`: its shapes' edges and larger copies, which the profile scales, and strays,
+    /// which it doesn't.
+    pub fn reach_factor(&self, scale: f64) -> f64 {
         let b = self.sanitized();
-        1.0 + b.size_jitter + 2.0 * b.scatter
+        2.0 * Self::SHAPE_REACH * (1.0 + b.size_jitter) * scale + 2.0 * b.scatter
     }
 }
 
@@ -167,6 +216,7 @@ impl Default for StrokeProps {
             dash_cap: None,
             width_profile: None,
             brush: None,
+            dynamic: None,
         }
     }
 }
@@ -186,9 +236,16 @@ impl StrokeProps {
     }
 
     /// The widest the stroke gets anywhere along the path (the weight, scaled by a width profile
-    /// and widened by a brush's reach).
+    /// and widened by a brush's reach and, on both sides, a dynamic stroke's wiggle).
     pub fn max_weight(&self) -> f64 {
-        self.profile().map_or(self.weight, |p| self.weight * p.max_scale()) * self.brush.as_ref().map_or(1.0, Brush::reach_factor)
+        self.max_weight_at(self.weight)
+    }
+
+    /// [`Self::max_weight`] of a band `weight` wide (one of a rectangle's individual side weights).
+    pub fn max_weight_at(&self, weight: f64) -> f64 {
+        let scale = self.profile().map_or(1.0, WidthProfile::max_scale);
+        let wiggle = self.dynamic.as_ref().map_or(0.0, |d| d.sanitized().wiggle);
+        weight * self.brush.as_ref().map_or(scale, |b| b.reach_factor(scale)) + 2.0 * wiggle
     }
 
     /// The miter limit as the angle (degrees) below which joins bevel: limit = 1 / sin(angle / 2),
@@ -543,6 +600,14 @@ impl Default for Shadow {
 /// meet in a mitre up to this many times the spread from the corner, then bevel.
 pub const SPREAD_MITER_LIMIT: f64 = 4.0;
 
+impl Shadow {
+    /// How far outside its layer's bounds this drop shadow can paint when it grows by `spread`
+    /// (see [`Effect::reach`]).
+    pub fn reach(&self, spread: f64) -> f64 {
+        self.radius.abs() * 1.5 + spread.max(0.0) + self.offset.0.abs().max(self.offset.1.abs())
+    }
+}
+
 /// How many colours noise grains take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -643,6 +708,129 @@ impl Texture {
     }
 }
 
+/// The pattern a shader effect draws: a smooth value between its two colours at every point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ShaderPattern {
+    /// Parallel bands, across the layer at the shader's angle.
+    #[default]
+    Waves,
+    /// Rings around the layer's centre.
+    Rings,
+    /// Arms turning round the layer's centre.
+    Swirl,
+    /// Overlapping waves in several directions.
+    Plasma,
+    /// The value the shader's own [`Shader::source`] works out (see [`crate::shader_code`]).
+    Code,
+}
+
+impl ShaderPattern {
+    pub const ALL: [ShaderPattern; 4] = [ShaderPattern::Waves, ShaderPattern::Rings, ShaderPattern::Swirl, ShaderPattern::Plasma];
+    pub fn label(self) -> &'static str {
+        match self {
+            ShaderPattern::Waves => "Waves",
+            ShaderPattern::Rings => "Rings",
+            ShaderPattern::Swirl => "Swirl",
+            ShaderPattern::Plasma => "Plasma",
+            ShaderPattern::Code => "Code",
+        }
+    }
+}
+
+/// A generated pattern over the layer's pixels, from `color` to `secondary`, in the layer's own
+/// coordinates: it moves, turns and scales with the layer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shader {
+    pub pattern: ShaderPattern,
+    /// One period of the pattern (document units).
+    pub scale: f64,
+    /// The pattern's turn about the layer's centre, in degrees clockwise.
+    pub angle: f64,
+    /// Where the pattern is lowest, with its opacity.
+    pub color: Color,
+    /// Where the pattern is highest, with its opacity.
+    pub secondary: Color,
+    pub blend: BlendMode,
+    /// The code a [`ShaderPattern::Code`] shader runs for every pixel.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// Named numbers the code reads.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ShaderParam>,
+}
+
+/// A named number a shader's code reads by name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ShaderParam {
+    pub name: String,
+    pub value: f64,
+}
+
+impl Default for Shader {
+    fn default() -> Self {
+        Self {
+            pattern: ShaderPattern::Waves,
+            scale: 32.0,
+            angle: 0.0,
+            color: Color::new(0.2, 0.3, 1.0, 0.5),
+            secondary: Color::new(1.0, 0.35, 0.6, 0.5),
+            blend: BlendMode::Normal,
+            source: String::new(),
+            params: Vec::new(),
+        }
+    }
+}
+
+impl Shader {
+    /// The smallest and largest period drawn (document units).
+    pub const SCALE_RANGE: (f64, f64) = (0.5, 10_000.0);
+
+    /// The values made safe to draw: the scale within [`Self::SCALE_RANGE`], the angle turned
+    /// into -180–180 and colours sanitised (non-finite numbers at their defaults).
+    pub fn sanitized(&self) -> Shader {
+        let d = Shader::default();
+        let (lo, hi) = Self::SCALE_RANGE;
+        Shader {
+            pattern: self.pattern,
+            scale: if self.scale.is_finite() { self.scale.clamp(lo, hi) } else { d.scale },
+            angle: if self.angle.is_finite() { wrap_degrees(self.angle) } else { d.angle },
+            color: self.color.sanitized(),
+            secondary: self.secondary.sanitized(),
+            blend: self.blend,
+            source: self.source.clone(),
+            params: self
+                .params
+                .iter()
+                .map(|p| ShaderParam { name: p.name.clone(), value: if p.value.is_finite() { p.value } else { 0.0 } })
+                .collect(),
+        }
+    }
+
+    /// A code shader's checked code, or why it can't be drawn (a code shader that can't draws
+    /// nothing); `None` for a built-in pattern.
+    pub fn code(&self) -> Option<Result<crate::ShaderProgram, crate::proto::ExprError>> {
+        (self.pattern == ShaderPattern::Code).then(|| crate::ShaderProgram::compile(&self.source, &self.params))
+    }
+
+    /// The shader with new code whose parameters are the names it reads
+    /// ([`crate::shader_param_names`], at most [`crate::MAX_SHADER_PARAMS`]): a kept name keeps its
+    /// value, a new one starts at 1.
+    pub fn with_source(&self, source: String) -> Shader {
+        let params = crate::shader_param_names(&source)
+            .into_iter()
+            .take(crate::MAX_SHADER_PARAMS)
+            .map(|name| {
+                let value = self.params.iter().find(|p| p.name == name).map_or(1.0, |p| p.value);
+                ShaderParam { name, value }
+            })
+            .collect();
+        Shader { source, params, ..self.clone() }
+    }
+}
+
 /// Glass: the backdrop seen through a pane whose curved edges bend it, split its colours and catch
 /// the light, optionally frosted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -660,9 +848,12 @@ pub struct Glass {
     pub depth: f64,
     /// Colour splitting along the curved edge (0–1).
     pub dispersion: f64,
-    /// Blur of the backdrop (a blur radius, document units).
+    /// Blur of the backdrop (a blur radius, document units, 0–[`Self::MAX_FROST`]).
     pub frost: f64,
-    /// How widely the light spreads over the glass (0–1).
+    /// Which way the curved edge bends the backdrop: towards the shape's core (0; along the edge's
+    /// normal for a shape too big to work one out) to away from the centre of the layer's bounds
+    /// (1; on a ring or an L, whose centre lies outside the shape, an inner edge bends towards the
+    /// hole, as the reference tool's does).
     pub splay: f64,
 }
 
@@ -672,7 +863,43 @@ impl Default for Glass {
     }
 }
 
+/// `deg` (finite) as the same direction within -180 (exclusive) to 180 degrees.
+fn wrap_degrees(deg: f64) -> f64 {
+    // `+ 0.0`: -0 reads as 0, so a saved file says 0.
+    let a = deg.rem_euclid(360.0) + 0.0;
+    if a > 180.0 { a - 360.0 } else { a }
+}
+
 impl Glass {
+    /// The most frost a glass takes, as the reference tool's Frost field (0–100).
+    pub const MAX_FROST: f64 = 100.0;
+
+    /// The fields a variable binds on a glass effect (`effects/<i>/<field>`), see [`Self::set_bound`].
+    pub const BOUND_FIELDS: [&'static str; 7] = ["lightAngle", "lightIntensity", "refraction", "depth", "dispersion", "radius", "splay"];
+
+    /// Sets `field` (one of [`Self::BOUND_FIELDS`]) from a bound number variable, read as the
+    /// Design panel's field shows it: intensity, refraction, dispersion and splay in percent, the
+    /// frost as `radius`, each clamped to the field's range, and the light angle turned into
+    /// -180–180 (270 is -90, the same way). False for a field glass doesn't have or a value that
+    /// isn't finite (nothing changes).
+    pub fn set_bound(&mut self, field: &str, x: f64) -> bool {
+        if !x.is_finite() {
+            return false;
+        }
+        let pct = (x / 100.0).clamp(0.0, 1.0);
+        match field {
+            "lightAngle" => self.light_angle = wrap_degrees(x),
+            "lightIntensity" => self.light_intensity = pct,
+            "refraction" => self.refraction = pct,
+            "depth" => self.depth = x.clamp(1.0, 1000.0),
+            "dispersion" => self.dispersion = pct,
+            "radius" => self.frost = x.clamp(0.0, Self::MAX_FROST),
+            "splay" => self.splay = pct,
+            _ => return false,
+        }
+        true
+    }
+
     /// The values clamped to their ranges (non-finite ones at their defaults).
     pub fn sanitized(&self) -> Glass {
         let d = Glass::default();
@@ -683,15 +910,23 @@ impl Glass {
             refraction: ok(self.refraction, d.refraction, 0.0, 1.0),
             depth: ok(self.depth, d.depth, 1.0, 1000.0),
             dispersion: ok(self.dispersion, d.dispersion, 0.0, 1.0),
-            frost: ok(self.frost, d.frost, 0.0, 1000.0),
+            frost: ok(self.frost, d.frost, 0.0, Self::MAX_FROST),
             splay: ok(self.splay, d.splay, 0.0, 1.0),
         }
     }
 
-    /// Furthest the curved edge moves the backdrop (document units).
+    /// How far `dispersion` splits the colour channels, as a share of the bend: at full dispersion
+    /// red moves up to this much further and blue as much less. Matched to the reference tool:
+    /// across a black-to-white edge in the bend, red and blue part about 4.7 px at 100% and 2.4 px
+    /// at 50% (at 2×, depth 20, refraction 80%).
+    pub const DISPERSION_SPREAD: f64 = 0.16;
+
+    /// Furthest the curved edge moves the backdrop (document units): at most `depth` × `refraction`
+    /// (all of it a bevel in from the edge), and red's dispersion steps up to
+    /// [`Self::DISPERSION_SPREAD`] × `dispersion` times that again.
     pub fn max_bend(&self) -> f64 {
         let g = self.sanitized();
-        g.refraction * g.depth * (1.0 + g.dispersion * 0.25)
+        g.refraction * g.depth * (1.0 + Self::DISPERSION_SPREAD * g.dispersion)
     }
 }
 
@@ -801,6 +1036,8 @@ pub enum EffectKind {
     Texture(Texture),
     /// The backdrop through curved glass.
     Glass(Glass),
+    /// A generated pattern over the layer.
+    Shader(Shader),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -816,8 +1053,21 @@ fn yes() -> bool {
 }
 
 impl Effect {
+    /// Whether the effect draws anything: it is visible, and a code shader's code can be drawn.
+    pub fn shows(&self) -> bool {
+        self.visible && !matches!(&self.kind, EffectKind::Shader(s) if matches!(s.code(), Some(Err(_))))
+    }
+
+    /// Why a code shader's code can't be drawn, and where, for people (it is kept, and draws
+    /// nothing); `None` for every other effect.
+    pub fn code_problem(&self) -> Option<String> {
+        let EffectKind::Shader(s) = &self.kind else { return None };
+        let err = s.code()?.err()?;
+        Some(format!("Shader code, at character {}: {}. The shader draws nothing until it is fixed", err.at, err.message))
+    }
+
     /// Effect types in the order the Design panel lists them: (label, type name).
-    pub const TYPES: [(&str, &str); 7] = [
+    pub const TYPES: [(&str, &str); 8] = [
         ("Drop shadow", "dropShadow"),
         ("Inner shadow", "innerShadow"),
         ("Layer blur", "layerBlur"),
@@ -825,6 +1075,7 @@ impl Effect {
         ("Noise", "noise"),
         ("Texture", "texture"),
         ("Glass", "glass"),
+        ("Shader", "shader"),
     ];
 
     fn of(kind: EffectKind) -> Self {
@@ -851,6 +1102,9 @@ impl Effect {
     pub fn glass() -> Self {
         Self::of(EffectKind::Glass(Glass::default()))
     }
+    pub fn shader() -> Self {
+        Self::of(EffectKind::Shader(Shader::default()))
+    }
 
     /// A new effect of a type named like `dropShadow`, `drop shadow` or `DROP_SHADOW` (`blur` is
     /// a layer blur), with its defaults.
@@ -863,6 +1117,7 @@ impl Effect {
             "noise" => Self::noise(),
             "texture" => Self::texture(),
             "glass" => Self::glass(),
+            "shader" => Self::shader(),
             _ => return None,
         })
     }
@@ -876,6 +1131,7 @@ impl Effect {
             EffectKind::Noise(_) => "Noise",
             EffectKind::Texture(_) => "Texture",
             EffectKind::Glass(_) => "Glass",
+            EffectKind::Shader(_) => "Shader",
         }
     }
     /// How far outside the node's bounds this effect can paint (a shadow's spread at a sharp
@@ -885,7 +1141,7 @@ impl Effect {
             return 0.0;
         }
         match &self.kind {
-            EffectKind::DropShadow(s) => s.radius.abs() * 1.5 + s.spread.max(0.0) + s.offset.0.abs().max(s.offset.1.abs()),
+            EffectKind::DropShadow(s) => s.reach(s.spread),
             EffectKind::LayerBlur(b) => b.max_radius() * 1.5,
             EffectKind::Texture(t) if !t.clip_to_shape => t.radius.abs(),
             _ => 0.0,
@@ -910,12 +1166,14 @@ impl Effect {
             _ => None,
         }
     }
-    /// The effect's colour (`secondary`: a duo noise's second colour), if it has one.
+    /// The effect's colour (`secondary`: a duo noise's or a shader's second colour), if it has one.
     pub fn color(&self, secondary: bool) -> Option<Color> {
         match (&self.kind, secondary) {
             (EffectKind::DropShadow(s) | EffectKind::InnerShadow(s), false) => Some(s.color),
             (EffectKind::Noise(n), false) => Some(n.color),
             (EffectKind::Noise(n), true) => Some(n.secondary),
+            (EffectKind::Shader(s), false) => Some(s.color),
+            (EffectKind::Shader(s), true) => Some(s.secondary),
             _ => None,
         }
     }
@@ -925,6 +1183,8 @@ impl Effect {
             (EffectKind::DropShadow(s) | EffectKind::InnerShadow(s), false) => Some(&mut s.color),
             (EffectKind::Noise(n), false) => Some(&mut n.color),
             (EffectKind::Noise(n), true) => Some(&mut n.secondary),
+            (EffectKind::Shader(s), false) => Some(&mut s.color),
+            (EffectKind::Shader(s), true) => Some(&mut s.secondary),
             _ => None,
         }
     }
@@ -950,6 +1210,8 @@ impl Effect {
 pub struct Corners {
     pub radii: [f64; 4],
     pub smoothing: f64,
+    #[serde(skip_serializing_if = "figcraft_geom::CornerStyle::is_round")]
+    pub style: figcraft_geom::CornerStyle,
 }
 
 impl Corners {
@@ -1345,6 +1607,10 @@ impl ExportSize {
             Some((i, c)) if c.is_ascii_alphabetic() => (s.get(..i)?.trim(), Some(c)),
             _ => (s.as_str(), None),
         };
+        // Plain decimal only: no sign, exponent, "inf" or "nan".
+        if !num.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return None;
+        }
         let value: f64 = num.parse().ok()?;
         match unit {
             None | Some('x') => ExportSize::Scale { value },
@@ -1387,7 +1653,7 @@ impl ExportSize {
     }
 }
 
-/// Print settings of a PDF export: bleed, printer's marks and CMYK colour.
+/// Print settings of a PDF export: bleed, printer's marks, CMYK colour and its output intent.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PrintSettings {
@@ -1395,11 +1661,16 @@ pub struct PrintSettings {
     /// is printed this far out, to be trimmed off.
     pub bleed: f64,
     /// Crop marks outside the bleed, at the trim's corners.
+    #[serde(alias = "crop_marks")]
     pub crop_marks: bool,
     /// Bleed marks outside the bleed, at the bleed's corners.
+    #[serde(alias = "bleed_marks")]
     pub bleed_marks: bool,
     /// CMYK colour (converted from RGB) instead of RGB.
     pub cmyk: bool,
+    /// With `cmyk`: name the profile of the CMYK conversion as the file's output intent.
+    #[serde(alias = "output_intent")]
+    pub output_intent: bool,
 }
 
 impl PrintSettings {
@@ -1413,6 +1684,11 @@ impl PrintSettings {
     /// The bleed made safe: finite, within `0..=MAX_BLEED`.
     pub fn bleed(&self) -> f64 {
         if self.bleed.is_finite() { self.bleed.clamp(0.0, Self::MAX_BLEED) } else { 0.0 }
+    }
+
+    /// Whether the file gets an output intent: CMYK colour with the option on.
+    pub fn writes_output_intent(&self) -> bool {
+        self.cmyk && self.output_intent
     }
 
     pub fn marks(&self) -> bool {
@@ -1465,22 +1741,77 @@ pub struct ExportSetting {
     pub print: PrintSettings,
     /// Only the layer itself (on), or every layer that shows in its area (off).
     #[serde(skip_serializing_if = "is_true")]
+    #[serde(alias = "contents_only")]
     pub contents_only: bool,
     /// The layer's own box, cutting off what it paints outside it (shadows, outside strokes).
     #[serde(skip_serializing_if = "is_false")]
+    #[serde(alias = "include_bounding_box")]
     pub include_bounding_box: bool,
     /// SVG: text as outlines (on) or as `<text>` elements (off).
     #[serde(skip_serializing_if = "is_true")]
+    #[serde(alias = "svg_outline_text")]
     pub svg_outline_text: bool,
     /// SVG: layer names as `id` attributes.
     #[serde(skip_serializing_if = "is_false")]
+    #[serde(alias = "svg_id_attribute")]
     pub svg_id_attribute: bool,
     /// SVG: strokes as `stroke` attributes where that's exact (on), else as outlines.
     #[serde(skip_serializing_if = "is_true")]
+    #[serde(alias = "svg_simplify_stroke")]
     pub svg_simplify_stroke: bool,
     /// Android Vector Drawable: what to do with what a drawable can't hold exactly.
     #[serde(skip_serializing_if = "VdCompat::is_default")]
+    #[serde(alias = "vd_compat")]
     pub vd_compat: VdCompat,
+    /// PNG, JPG and WebP: the color profile the file is written in. SVG, PDF and XML are always
+    /// sRGB, whatever this says.
+    #[serde(skip_serializing_if = "ExportColorProfile::is_default")]
+    #[serde(alias = "color_profile")]
+    pub color_profile: ExportColorProfile,
+    /// JPG: the encoder's quality, 1 (smallest file) to 100 (see [`ExportSetting::quality`]).
+    #[serde(skip_serializing_if = "is_default_quality")]
+    pub quality: u8,
+}
+
+/// The color profile an export setting writes PNG, JPG and WebP files in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ExportColorProfile {
+    /// The document's own profile at the time of the export.
+    #[default]
+    SameAsFile,
+    Srgb,
+    DisplayP3,
+}
+
+impl ExportColorProfile {
+    pub const ALL: [ExportColorProfile; 3] = [ExportColorProfile::SameAsFile, ExportColorProfile::Srgb, ExportColorProfile::DisplayP3];
+
+    fn is_default(&self) -> bool {
+        *self == ExportColorProfile::SameAsFile
+    }
+
+    /// The name commands and files use ("sameAsFile", "srgb", "displayP3").
+    pub fn key(self) -> &'static str {
+        match self {
+            ExportColorProfile::SameAsFile => "sameAsFile",
+            ExportColorProfile::Srgb => "srgb",
+            ExportColorProfile::DisplayP3 => "displayP3",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.key() == s)
+    }
+
+    /// The profile the file is written in when the document is in `file`.
+    pub fn resolve(self, file: ColorProfile) -> ColorProfile {
+        match self {
+            ExportColorProfile::SameAsFile => file,
+            ExportColorProfile::Srgb => ColorProfile::Srgb,
+            ExportColorProfile::DisplayP3 => ColorProfile::DisplayP3,
+        }
+    }
 }
 
 /// How an Android Vector Drawable export handles what the format can't draw exactly (layer
@@ -1531,6 +1862,8 @@ impl Default for ExportSetting {
             svg_id_attribute: false,
             svg_simplify_stroke: true,
             vd_compat: VdCompat::BestEffort,
+            color_profile: ExportColorProfile::SameAsFile,
+            quality: ExportSetting::DEFAULT_QUALITY,
         }
     }
 }
@@ -1543,7 +1876,19 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn is_default_quality(q: &u8) -> bool {
+    *q == ExportSetting::DEFAULT_QUALITY
+}
+
 impl ExportSetting {
+    /// The JPG quality a setting has unless it sets one.
+    pub const DEFAULT_QUALITY: u8 = 90;
+
+    /// The JPG quality made safe: within `1..=100`.
+    pub fn quality(&self) -> u8 {
+        self.quality.clamp(1, 100)
+    }
+
     /// The row adding a setting after `last` creates: 1x first, then one scale step up with a
     /// matching "@2x"-style suffix.
     pub fn next_after(last: Option<&ExportSetting>) -> ExportSetting {

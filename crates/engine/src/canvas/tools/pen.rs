@@ -1,7 +1,7 @@
-use super::handles::{PENCIL_STROKE, selected_end_at};
+use super::handles::selected_end_at;
 use super::{
-    Affine, Document, Gesture, Guide, Node, NodeId, NodeKind, PenPath, Point, PointerEvent, Result, Session, StrokeAlign, ToolId, Vec2,
-    VectorNetwork, at_45_degrees, frame_at, json, pen_handles,
+    Affine, Document, Gesture, Guide, Node, NodeId, NodeKind, PEN_STEP, PenPath, Point, PointerEvent, Result, Session, StrokeAlign, ToolId, Vec2,
+    VectorNetwork, at_angle_step, frame_at, json, pen_handles,
 };
 use crate::vectoredit::VTool;
 
@@ -115,11 +115,48 @@ impl Session {
         if ev.shift
             && let Some((last, _, _)) = pen.points.last()
         {
-            p = at_45_degrees(*last, p);
+            p = at_angle_step(*last, p, PEN_STEP);
         }
         pen.points.push((p, Vec2::ZERO, Vec2::ZERO));
-        self.tool.gesture = Gesture::PenDrag { anchor: p };
+        pen.undone.clear();
+        self.tool.gesture = Gesture::PenDrag { anchor: p, press: ev.p() };
         self.pen_update()
+    }
+
+    /// Undo while the pen draws (#1745): its last anchor goes (before two anchors, with the layer
+    /// they made; with the only one, the whole path). Returns whether there was a path.
+    pub(crate) fn pen_undo(&mut self) -> Result<bool> {
+        let Some(pen) = self.tool.pen.as_mut() else { return Ok(false) };
+        let Some(last) = pen.points.pop() else {
+            self.tool.pen = None;
+            return Ok(false);
+        };
+        pen.undone.push(last);
+        let drop_layer = pen.points.len() < 2 && pen.id.take().is_some();
+        let empty = pen.points.is_empty();
+        self.tool.gesture = Gesture::None;
+        self.tool.overlay.rubber = None;
+        self.tool.overlay.rubber_handle = None;
+        if drop_layer {
+            self.cancel_interaction()?;
+        }
+        if empty {
+            self.pen_finish()?;
+            return Ok(true);
+        }
+        self.pen_update()?;
+        Ok(true)
+    }
+
+    /// Redo while the pen draws: the last anchor undo took back returns. Returns whether there was
+    /// one.
+    pub(crate) fn pen_redo(&mut self) -> Result<bool> {
+        let Some(pen) = self.tool.pen.as_mut() else { return Ok(false) };
+        let Some(point) = pen.undone.pop() else { return Ok(false) };
+        pen.points.push(point);
+        self.tool.gesture = Gesture::None;
+        self.pen_update()?;
+        Ok(true)
     }
 
     /// Rebuild the pen's vector node from its anchors.
@@ -181,7 +218,7 @@ impl Session {
             Some(id) if doc.contains(id) => id,
             _ => {
                 let id = doc.alloc_id();
-                let mut n = Node::new(id, NodeKind::Vector { network: VectorNetwork::default() }, "Vector", 0.0, 0.0);
+                let mut n = Node::new(id, NodeKind::Vector { network: VectorNetwork::default().into() }, "Vector", 0.0, 0.0);
                 n.fills.clear();
                 n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
                 n.stroke.align = StrokeAlign::Center;
@@ -190,7 +227,7 @@ impl Session {
             }
         };
         let n = doc.get_mut(id)?;
-        n.kind = NodeKind::Vector { network: net };
+        n.kind = NodeKind::Vector { network: net.into() };
         n.width = bb.width();
         n.height = bb.height();
         n.transform = Affine::translate((bb.x0, bb.y0));
@@ -266,26 +303,32 @@ impl Session {
         self.tool.overlay.rubber = None;
         self.tool.overlay.rubber_handle = None;
         self.tool.gesture = Gesture::None;
-        if pen.as_ref().is_some_and(|p| p.id.is_some()) {
+        if let Some(id) = pen.as_ref().and_then(|p| p.id) {
+            // Settled against the document before the path, so an instance's slot it went into
+            // takes it as its own content (and fills with it, when set to).
+            let ds = self.ds_mut()?;
+            if let Some(base) = ds.interaction.as_ref().map(|it| it.doc.clone()) {
+                crate::normalize(ds.doc_mut(), &base);
+            }
+            // A path drawn into an instance's slot is put in like a drop: its settings may refuse it.
+            if let Some(why) = self.slot_refused(&[id]) {
+                self.cancel_interaction()?;
+                return Err(crate::EngineError::Disabled(ToolId::Pen.label().into(), why));
+            }
             self.commit_interaction()?;
         }
         Ok(())
     }
 
-    pub(super) fn pencil_finish(&mut self, points: &[Point], pressure: &[Option<f32>]) -> Result<()> {
+    pub(super) fn pencil_finish(&mut self, points: &[Point], pressure: &[Option<f32>], zoom: f64) -> Result<()> {
         if points.len() < 2 {
             return Ok(());
         }
-        // Smooth: fit a curve through the samples.
-        let mut poly = figcraft_geom::BezPath::new();
-        for (k, p) in points.iter().enumerate() {
-            if k == 0 {
-                poly.move_to(*p);
-            } else {
-                poly.line_to(*p);
-            }
+        let fitted = fitted_ink_path(points, zoom);
+        // Samples all on one point make no stroke.
+        if fitted.segments().next().is_none() {
+            return Ok(());
         }
-        let fitted = figcraft_geom::kurbo::simplify::simplify_bezpath(poly.iter(), 0.75, &Default::default());
         let d = fitted.to_svg();
         if matches!(self.tool.tool, ToolId::Marker | ToolId::Highlighter) {
             return self.ink_finish(&d);
@@ -296,7 +339,9 @@ impl Session {
         let mut local = fitted.clone();
         local.apply_affine(pw.inverse());
         let _ = d;
-        let (color, weight) = PENCIL_STROKE;
+        // The ink chosen for the Pencil; by default black, or white on a dark page or frame (#1741).
+        let ink = self.tool.pencil_ink;
+        let (color, weight) = (ink.color.unwrap_or(super::handles::pencil_color(self.doc()?, parent)), ink.weight);
         let mut props = json!({"fills": [], "strokes": [color.to_css_hex()], "strokeWeight": weight, "strokeCap": "round", "strokeJoin": "round", "strokeAlign": "center"});
         // Pen pressure becomes the stroke's width profile (brushes follow it too).
         if let Some(points) = pressure_profile(points, pressure) {
@@ -311,4 +356,45 @@ impl Session {
         )?;
         Ok(())
     }
+
+    /// The tip the ink cursor (`Cursor::Ink`) shows at page point `p` at `zoom` (screen pixels per page
+    /// unit): the colour a stroke started there takes and its width on screen, or for the Eraser no
+    /// colour and the width it reaches. `None` for the other tools.
+    pub fn ink_tip(&self, p: figcraft_geom::Point, zoom: f64) -> Option<(Option<figcraft_color::Color>, f64)> {
+        let tool = self.tool.tool;
+        if tool == ToolId::Eraser {
+            return Some((None, 2.0 * self.tool.board.eraser_reach()));
+        }
+        let ink = self.tool.ink(tool)?;
+        let color = if tool == ToolId::Pencil { self.pencil_color_at(p).ok() } else { ink.color };
+        Some((color, ink.weight * zoom))
+    }
+
+    /// The colour a Pencil stroke starting at `p` will have: the one chosen for it, else (it goes
+    /// into the frame under `p`, else the page) white when that is dark (`pencil_color`).
+    pub(super) fn pencil_color_at(&self, p: figcraft_geom::Point) -> Result<figcraft_color::Color> {
+        if let Some(c) = self.tool.pencil_ink.color {
+            return Ok(c);
+        }
+        let page = self.page()?;
+        let doc = self.doc()?;
+        let parent = frame_at(doc, page, p, &[]).unwrap_or(page);
+        Ok(super::handles::pencil_color(doc, parent))
+    }
+}
+
+/// How far apart, in screen pixels, the samples of an ink stroke are kept before it is smoothed.
+const INK_SPACING_PX: f64 = 2.0;
+/// How far along an ink stroke, in screen pixels, its smoothing reaches (the Gaussian's sigma).
+const INK_SMOOTHING_PX: f64 = 1.5;
+
+/// How closely, in screen pixels, the points an ink stroke keeps follow its smoothed samples.
+const INK_ACCURACY_PX: f64 = 0.75;
+
+/// A smooth curve through the samples of an ink stroke drawn at `zoom` (screen pixels per page
+/// unit), the hand's tremor and the pixel grid taken out so they leave no kinks (#3224), its sharp
+/// turns kept and nothing shooting off where the stroke turns back or runs nearly straight (#1741).
+pub(super) fn fitted_ink_path(points: &[Point], zoom: f64) -> figcraft_geom::BezPath {
+    let px = 1.0 / if zoom.is_finite() && zoom > 1e-6 { zoom } else { 1.0 };
+    figcraft_geom::smooth_stroke(points, INK_SPACING_PX * px, INK_SMOOTHING_PX * px, INK_ACCURACY_PX * px)
 }

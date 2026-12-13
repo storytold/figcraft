@@ -1,7 +1,10 @@
 //! Property mapping for the REST file JSON: JSON readers, enums, paints, effects, strokes,
 //! corners, constraints, auto layout, layout grids and export settings.
 
-use figcraft_doc::color::{BlendMode, Color, ColorStop, Gradient, GradientKind, ImageFilters, ImagePaint, ImageScaleMode, Paint, PaintKind};
+use figcraft_doc::color::{
+    BlendMode, Color, ColorStop, Gradient, GradientKind, ImageFilters, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternAlign, PatternPaint,
+    PatternTile,
+};
 use figcraft_doc::geom::Affine;
 use figcraft_doc::{
     AutoLayout, Blur, BlurType, CellAlign, ChildLayout, Constraints, ContentAlign, CrossAlign, Effect, EffectKind, ExportFormat, ExportSetting,
@@ -13,7 +16,7 @@ use serde_json::Value;
 use super::Ctx;
 
 /// Largest width/height/stroke/radius/spacing value taken from the file.
-pub(super) const MAX_SIZE: f64 = 1e6;
+pub(crate) const MAX_SIZE: f64 = 1e6;
 /// Largest coordinate taken from the file.
 pub(super) const MAX_COORD: f64 = 1e7;
 /// Most entries read from any one list (paints, effects, dashes, grids…).
@@ -137,12 +140,13 @@ fn paint(cx: &mut Ctx, p: &Value) -> Option<Paint> {
         "GRADIENT_ANGULAR" => PaintKind::Gradient(gradient(GradientKind::Angular, p)),
         "GRADIENT_DIAMOND" => PaintKind::Gradient(gradient(GradientKind::Diamond, p)),
         "IMAGE" => PaintKind::Image(image(cx, p)),
+        "PATTERN" => PaintKind::Pattern(pattern(cx, p)?),
         other => {
             cx.warn(format!("{} paints are not supported and were skipped", clip_str(other)));
             return None;
         }
     };
-    Some(Paint { kind, opacity, visible: flag(p, "visible").unwrap_or(true), blend: paint_blend(p), color_alpha })
+    Some(Paint { kind, opacity, visible: flag(p, "visible").unwrap_or(true), blend: paint_blend(p), color_alpha, show_in_export: true })
 }
 
 /// Gradient handles are already in the node's unit box (start, end, width), like ours.
@@ -183,40 +187,103 @@ fn image(cx: &mut Ctx, p: &Value) -> ImagePaint {
     let filter = |k: &str| f.and_then(|f| num(f, k)).unwrap_or(0.0).clamp(-1.0, 1.0) as f32;
     let filter_fields = ["exposure", "contrast", "saturation", "temperature", "tint", "highlights", "shadows"];
     let mut has_filters = false;
+    let mut supported = true;
     if let Some(filters) = f.and_then(Value::as_object) {
         for (key, value) in filters {
             match value.as_f64().filter(|value| value.is_finite()) {
-                Some(value) if filter_fields.contains(&key.as_str()) => has_filters |= value != 0.0,
+                Some(value) if filter_fields.contains(&key.as_str()) => {
+                    has_filters |= value != 0.0;
+                    supported &= (-1.0..=1.0).contains(&value);
+                }
                 Some(0.0) => {}
-                Some(_) => cx.warn(format!("nonzero unsupported image filter `{}` was skipped", clip_str(key))),
-                None => cx.warn(format!("malformed image filter `{}` was skipped", clip_str(key))),
+                Some(_) => {
+                    supported = false;
+                    cx.warn(format!("nonzero unsupported image filter `{}` was skipped", clip_str(key)));
+                }
+                None => {
+                    supported = false;
+                    cx.warn(format!("malformed image filter `{}` was skipped", clip_str(key)));
+                }
             }
         }
     } else if f.is_some_and(|filters| !filters.is_null()) {
         cx.warn("malformed image filters container was skipped");
     }
-    let fig = cx.fig_sources.is_some();
-    if has_filters && fig {
+    let image_ref = text(p, "imageRef").unwrap_or("");
+    let image = cx.image_key(image_ref);
+    // The seven calibrated controls use their archive or public API units. Keep the original
+    // numeric values for editing, cache lookup and re-export.
+    if cx.filter_model == super::ImageFilterModel::DesignArchive && filter("contrast").abs() > 0.300001 {
+        supported = false;
+        cx.warn("archive image contrast exceeds its supported slider range");
+    }
+    let filters = ImageFilters {
+        // A neutral paint has no imported adjustment math to preserve. Retain the default
+        // representation so unadjusted native paints survive a design-file round trip.
+        model: if supported && has_filters { cx.filter_model } else { super::ImageFilterModel::Native },
+        exposure: filter("exposure"),
+        contrast: filter("contrast"),
+        saturation: filter("saturation"),
+        temperature: filter("temperature"),
+        // The files' tint runs from green (negative) to magenta (positive), in REST file JSON and
+        // .fig alike; a positive native tint adds green. (`0 - x`: no negative zero.)
+        tint: filter("tint"),
+        highlights: filter("highlights"),
+        shadows: filter("shadows"),
+    }
+    .with_inverted_tint();
+    let rendition = if has_filters && supported && cx.verified_rendition_sources.contains(image_ref) {
+        cx.doc.images.get(&image).and_then(|data| cx.renditions?.matching(image_ref, &image, (data.width, data.height), filters)).map(
+            |(rendition, data)| {
+                cx.doc.images.entry(rendition.image.clone()).or_insert(data);
+                rendition
+            },
+        )
+    } else {
+        None
+    };
+    if has_filters && !supported && cx.fig_sources.is_some() && rendition.is_none() {
         cx.warn("image filters use FigCraft's approximate renderer");
     }
     ImagePaint {
-        image: cx.image_key(text(p, "imageRef").unwrap_or("")),
+        image,
         scale_mode,
         scale: num(p, "scalingFactor").filter(|s| *s > 0.0).map_or(1.0, |s| s.min(1e3)),
         rotation: (num(p, "rotation").unwrap_or(0.0).clamp(-1e6, 1e6) / 90.0).round().rem_euclid(4.0) as i32,
         crop,
-        filters: ImageFilters {
-            exposure: filter("exposure"),
-            contrast: filter("contrast"),
-            saturation: filter("saturation"),
-            temperature: filter("temperature"),
-            // The files' tint runs from green (negative) to magenta (positive), in REST file JSON and
-            // .fig alike; a positive native tint adds green. (`0 - x`: no negative zero.)
-            tint: 0.0 - filter("tint"),
-            highlights: filter("highlights"),
-            shadows: filter("shadows"),
-        },
+        tile_transform: figcraft_doc::color::IDENTITY6,
+        filters,
+        rendition,
+        video: Default::default(),
+        alt: String::new(),
     }
+}
+
+/// A pattern paint. Until every layer is imported its `source` is its place in
+/// `cx.pattern_sources`, which holds the REST id of the layer it tiles; [`Ctx::link_patterns`]
+/// then points it at that layer.
+fn pattern(cx: &mut Ctx, p: &Value) -> Option<PatternPaint> {
+    let Some(source) = text(p, "sourceNodeId") else {
+        cx.warn("pattern paints without a source layer were skipped");
+        return None;
+    };
+    let mut pattern = PatternPaint::new(cx.pattern_sources.len() as u64);
+    cx.pattern_sources.push(source.to_string());
+    pattern.tile = match text(p, "tileType") {
+        Some("HORIZONTAL_HEXAGONAL") => PatternTile::HorizontalHex,
+        Some("VERTICAL_HEXAGONAL") => PatternTile::VerticalHex,
+        _ => PatternTile::Grid,
+    };
+    let (lo, hi) = PatternPaint::SCALE_RANGE;
+    pattern.scale = num(p, "scalingFactor").map_or(1.0, |s| s.clamp(lo, hi));
+    let gap = |k: &str| p.get("spacing").and_then(|g| num(g, k)).map_or(0.0, |v| v.clamp(0.0, PatternPaint::MAX_SPACING));
+    pattern.spacing = (gap("x"), gap("y"));
+    pattern.align = match text(p, "horizontalAlignment") {
+        Some("CENTER") => PatternAlign::Center,
+        Some("END") => PatternAlign::End,
+        _ => PatternAlign::Start,
+    };
+    Some(pattern)
 }
 
 // ---- effects ----
@@ -379,18 +446,22 @@ pub(super) fn stroke_props(v: &Value, sp: &mut StrokeProps) {
     }
 }
 
-/// `[tl, tr, br, bl]` radii and smoothing, when the node sets them.
-pub(super) fn corners(v: &Value, radii: &mut [f64; 4], smoothing: &mut f64) {
+/// `[tl, tr, br, bl]` radii, smoothing and (FigCraft's own `cornerStyle`, which `.sketch` import
+/// writes) the corner style, when the node sets them.
+pub(super) fn corners(v: &Value, c: &mut figcraft_doc::Corners) {
     if let Some(r) = len(v, "cornerRadius") {
-        *radii = [r; 4];
+        c.radii = [r; 4];
     }
     let each: Vec<f64> =
         list(v, "rectangleCornerRadii").iter().filter_map(Value::as_f64).filter(|r| r.is_finite()).map(|r| r.clamp(0.0, MAX_SIZE)).collect();
-    if let [a, b, c, d] = each.as_slice() {
-        *radii = [*a, *b, *c, *d];
+    if let [a, b, c_, d] = each.as_slice() {
+        c.radii = [*a, *b, *c_, *d];
     }
     if let Some(s) = num(v, "cornerSmoothing") {
-        *smoothing = s.clamp(0.0, 1.0);
+        c.smoothing = s.clamp(0.0, 1.0);
+    }
+    if let Some(style) = v.get("cornerStyle").and_then(|s| serde_json::from_value(s.clone()).ok()) {
+        c.style = style;
     }
 }
 
@@ -557,8 +628,9 @@ pub(super) fn child_layout(v: &Value, own: Option<LayoutMode>, parent_mode: Opti
     let mut cl = ChildLayout::default();
     let horizontal_main = |m: LayoutMode| m != LayoutMode::Vertical;
     // Legacy fields first, the explicit per-axis sizing wins.
-    // A text's resize mode is its sizing: auto width hugs both axes, auto height its height.
-    if text(v, "type") == Some("TEXT") && v.get("style").and_then(|s| text(s, "textTruncation")) != Some("ENDING") {
+    // A text's resize mode is its sizing: auto width hugs both axes, auto height its height (with
+    // truncation on too, up to its line limit).
+    if text(v, "type") == Some("TEXT") {
         match v.get("style").and_then(|s| text(s, "textAutoResize")) {
             Some("WIDTH_AND_HEIGHT") => (cl.sizing_h, cl.sizing_v) = (Sizing::Hug, Sizing::Hug),
             Some("HEIGHT") => cl.sizing_v = Sizing::Hug,

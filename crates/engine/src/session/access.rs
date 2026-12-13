@@ -5,19 +5,49 @@ use super::{DocState, Document, EngineError, NodeId, Result, Session, Value, jso
 pub struct Forward {
     target: u64,
     shown: Option<u64>,
+    selection_revision: u64,
 }
 
 impl Session {
-    /// The uid of open file `target`: its `id` (from `doc.list` or `document.inspect`) or its path.
+    /// Explicit file or prototype selection keeps the selected tab in front after a targeted call.
+    pub(super) fn command_shows_document(command: &str) -> bool {
+        matches!(
+            command,
+            "file.new" | "file.open" | "file.reopenClosed" | "doc.switch" | "doc.nextTab" | "doc.previousTab" | "proto.present" | "proto.preview"
+        )
+    }
+
+    /// Lets the UI distinguish explicit file selection from temporary request routing.
+    pub fn document_selection_revision(&self) -> u64 {
+        self.document_selection_revision
+    }
+
+    /// What an open file's link starts with: `figcraft://file/<id>`.
+    pub const FILE_LINK_PREFIX: &str = "figcraft://file/";
+
+    /// The link of open file `uid`, as a file tab's Copy file ID copies it: it names that file and
+    /// no other, wherever a `document` goes, also as text pasted into a prompt.
+    pub fn file_link(uid: u64) -> String {
+        format!("{}{uid}", Self::FILE_LINK_PREFIX)
+    }
+
+    /// The uid of open file `target`: its `id` (from `doc.list` or `document.inspect`), its link
+    /// ([`Session::file_link`]) or its path.
     pub fn document_uid(&self, target: &Value) -> Result<u64> {
         let found = match target {
             Value::Number(n) => n.as_u64().and_then(|id| self.docs.iter().find(|d| d.uid == id)),
+            // A file's link names its id only: it is never read as a path.
+            Value::String(p) if p.trim().starts_with(Self::FILE_LINK_PREFIX) => {
+                let t = &p.trim()[Self::FILE_LINK_PREFIX.len()..];
+                let id = t.parse::<u64>().ok().filter(|_| t.bytes().all(|b| b.is_ascii_digit()));
+                id.and_then(|id| self.docs.iter().find(|d| d.uid == id))
+            }
             Value::String(p) => self.docs.iter().find(|d| d.path.as_deref() == Some(p.as_str())),
             _ => None,
         };
-        found
-            .map(|d| d.uid)
-            .ok_or_else(|| EngineError::Other(format!("no open document {target} (`document` takes an `id` from doc.list, or an open file's path)")))
+        found.map(|d| d.uid).ok_or_else(|| {
+            EngineError::Other(format!("no open document {target} (`document` takes an `id` from doc.list, a file's link, or an open file's path)"))
+        })
     }
 
     /// Put open file `target` in front for one request (a control call naming its `document`),
@@ -28,13 +58,14 @@ impl Session {
         if let Some(i) = self.docs.iter().position(|d| d.uid == uid) {
             self.active = i;
         }
-        Ok(Forward { target: uid, shown })
+        Ok(Forward { target: uid, shown, selection_revision: self.document_selection_revision })
     }
 
     /// Bring back the tab that was in front before [`Session::bring_forward`], unless the request
     /// itself moved the front to another open file (`file.open`, `doc.switch`…), as it would have.
     pub fn put_back(&mut self, f: Forward) {
-        let moved = self.docs.iter().any(|d| d.uid == f.target) && self.ds().ok().map(|d| d.uid) != Some(f.target);
+        let selected = self.document_selection_revision != f.selection_revision;
+        let moved = selected || (self.docs.iter().any(|d| d.uid == f.target) && self.ds().ok().map(|d| d.uid) != Some(f.target));
         if let Some(i) = f.shown.and_then(|u| self.docs.iter().position(|d| d.uid == u)).filter(|_| !moved) {
             self.active = i;
         }
@@ -61,10 +92,16 @@ impl Session {
     }
 
     pub fn set_selection(&mut self, ids: Vec<NodeId>) {
-        if let Ok(ds) = self.ds_mut() {
-            ds.selection = ids;
-            ds.clean_selection();
-            ds.revision += 1;
+        let Ok(ds) = self.ds_mut() else { return };
+        let moved = ds.selection != ids;
+        ds.selection = ids;
+        ds.clean_selection();
+        ds.revision += 1;
+        // A table cell picked with a click lasts only while the selection stays put.
+        if moved {
+            self.tool.table_cell = None;
+            // Selecting something else on the canvas (no command runs) ends the way back too.
+            self.drop_return_point_on_reselect();
         }
     }
 

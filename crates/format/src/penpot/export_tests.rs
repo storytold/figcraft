@@ -18,7 +18,7 @@ fn entries(bytes: &[u8]) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     for i in 0..z.len() {
         let mut f = z.by_index(i).unwrap();
-        let name = f.name().to_owned();
+        let name = f.name().expect("ZIP member name").into_owned();
         if name.ends_with(".json") {
             let mut text = String::new();
             f.read_to_string(&mut text).unwrap();
@@ -153,7 +153,7 @@ fn rectangles_ellipses_and_paths_keep_their_geometry() {
     add(&mut doc, p, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "Circle", 0.0, 0.0, 30.0, 20.0);
     add(&mut doc, p, NodeKind::Star { count: 5, inner_ratio: 0.4 }, "Star", 200.0, 0.0, 50.0, 50.0);
     let network = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(40.0, 30.0)], false);
-    let line = add(&mut doc, p, NodeKind::Vector { network }, "Open", 300.0, 0.0, 40.0, 30.0);
+    let line = add(&mut doc, p, NodeKind::Vector { network: network.into() }, "Open", 300.0, 0.0, 40.0, 30.0);
     doc.node_mut(line).unwrap().strokes = vec![Paint::solid(Color::BLACK)];
 
     let (back, e, _) = roundtrip(&doc);
@@ -172,6 +172,32 @@ fn rectangles_ellipses_and_paths_keep_their_geometry() {
     let [a2, b2, ..] = back.world_transform(r.id).as_coeffs();
     assert!((a - a2).abs() < 1e-6 && (b - b2).abs() < 1e-6);
     assert!(matches!(back.node(named(&back, "Circle")).unwrap().kind, NodeKind::Ellipse { .. }));
+}
+
+#[test]
+fn stroked_closed_vectors_are_written_with_their_corner_smoothing() {
+    // A stroked closed 100 × 100 vector with radius 20 on every point and corner smoothing 0.6 is
+    // written as the smoothed outline it draws.
+    let mut doc = Document::new("Smoothed vector");
+    let p = page(&doc);
+    let corners = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)];
+    let mut network = VectorNetwork::from_points(&corners, true);
+    for v in &mut network.vertices {
+        v.radius = 20.0;
+    }
+    let id = add(&mut doc, p, NodeKind::Vector { network: network.into() }, "Smoothed", 0.0, 0.0, 100.0, 100.0);
+    {
+        let n = doc.node_mut(id).unwrap();
+        n.fills = vec![Paint::solid(Color::BLACK)];
+        n.strokes = vec![Paint::solid(Color::BLACK)];
+        n.corners.smoothing = 0.6;
+    }
+    let want = figcraft_doc::geom::rounded_rect(100.0, 100.0, [20.0; 4], 0.6).area().abs();
+    let plain = figcraft_doc::geom::rounded_rect(100.0, 100.0, [20.0; 4], 0.0).area().abs();
+    assert!((want - plain).abs() > 10.0, "smoothing changes the outline: {want} vs {plain}");
+    let (back, _, _) = roundtrip(&doc);
+    let written = figcraft_doc::geometry::shape_path(back.node(named(&back, "Smoothed")).unwrap()).unwrap().area().abs();
+    assert!((written - want).abs() < 0.5, "the written path keeps the smoothed corners: {written} vs {want}");
 }
 
 #[test]
@@ -240,7 +266,7 @@ fn open_path_caps_and_dotted_strokes_survive() {
     let mut doc = Document::new("Caps");
     let p = page(&doc);
     let network = VectorNetwork::from_points(&[Point::new(0.0, 0.0), Point::new(50.0, 0.0)], false);
-    let id = add(&mut doc, p, NodeKind::Vector { network }, "Arrow", 0.0, 0.0, 50.0, 1.0);
+    let id = add(&mut doc, p, NodeKind::Vector { network: network.into() }, "Arrow", 0.0, 0.0, 50.0, 1.0);
     {
         let n = doc.node_mut(id).unwrap();
         n.strokes = vec![Paint::solid(Color::BLACK)];
@@ -372,7 +398,7 @@ fn edited_text_is_rebuilt_with_runs_and_styles() {
     bold.font_style = "Bold Italic".into();
     bold.fills = Some(vec![Paint::solid(Color::from_hex("#ff0000").unwrap())]);
     text.runs.push(StyleRun { start: 6, end: 10, style: bold });
-    let id = add(&mut doc, p, NodeKind::Text(text), "Copy", 0.0, 0.0, 200.0, 60.0);
+    let id = add(&mut doc, p, NodeKind::Text(text.into()), "Copy", 0.0, 0.0, 200.0, 60.0);
     doc.node_mut(id).unwrap().fills = vec![Paint::solid(Color::from_hex("#333333").unwrap())];
 
     let (back, e, _) = roundtrip(&doc);
@@ -658,7 +684,7 @@ fn imported_penpot_tokens_are_written_back_verbatim() {
     doc.node_mut(p).unwrap().plugin_data.insert("penpot.fp.tokens".into(), fp);
     let (bytes, warnings) = export(&doc).unwrap();
     let mut z = zip::ZipArchive::new(Cursor::new(&bytes[..])).unwrap();
-    let path = z.file_names().find(|n| n.ends_with("tokens.json")).unwrap().to_owned();
+    let path = z.file_names().map(|name| name.expect("ZIP member name")).find(|n| n.ends_with("tokens.json")).unwrap().into_owned();
     let mut text = String::new();
     z.by_name(&path).unwrap().read_to_string(&mut text).unwrap();
     assert_eq!(text, source);
@@ -681,6 +707,7 @@ fn prototype_interactions_and_flows_round_trip() {
             duration_ms: 300,
             easing: Easing::EaseOut,
             delay_ms: 0,
+            bound: Default::default(),
         },
         Interaction {
             trigger: Trigger::MouseEnter,
@@ -696,6 +723,7 @@ fn prototype_interactions_and_flows_round_trip() {
             duration_ms: 200,
             easing: Easing::Linear,
             delay_ms: 0,
+            bound: Default::default(),
         },
         Interaction {
             trigger: Trigger::AfterDelay { ms: 1500 },
@@ -704,6 +732,7 @@ fn prototype_interactions_and_flows_round_trip() {
             duration_ms: 0,
             easing: Easing::Linear,
             delay_ms: 0,
+            bound: Default::default(),
         },
     ];
     if let NodeKind::Page { flows, .. } = &mut doc.node_mut(p).unwrap().kind {
@@ -733,6 +762,19 @@ fn prototype_interactions_and_flows_round_trip() {
     }
     let (_, warnings) = export(&doc).unwrap();
     assert!(warnings.iter().any(|warning| warning.contains("Overlay anchor") && warning.contains("screen")), "{warnings:?}");
+    // Timing from variables: each field says whether its value went out as it is, approximated or not at all.
+    let its = &mut doc.node_mut(button).unwrap().interactions;
+    its[0].easing = Easing::Bouncy;
+    for field in ["duration", "delay", "easing"] {
+        its[0].bound.insert(field.into(), "VariableID:1".into());
+    }
+    its[2].bound.insert("duration".into(), "VariableID:1".into());
+    let (_, warnings) = export(&doc).unwrap();
+    let said = |field: &str, what: &str| warnings.iter().filter(|w| w.contains(&format!("interaction {field} on 'Go'")) && w.contains(what)).count();
+    assert_eq!(said("duration", "current value"), 1, "{warnings:?}");
+    assert_eq!(said("easing", "approximated"), 1, "{warnings:?}");
+    assert_eq!(said("delay", "left out"), 1, "{warnings:?}");
+    assert_eq!(said("duration", "left out"), 1, "a back action writes no animation: {warnings:?}");
 }
 
 #[test]
@@ -782,6 +824,64 @@ fn unsupported_paints_and_effects_are_reported() {
     doc.node_mut(id).unwrap().fills = vec![hidden];
     let (_, warnings) = export(&doc).unwrap();
     assert!(warnings.iter().any(|w| w.contains("Hidden fills")));
+}
+
+#[test]
+fn a_dynamic_stroke_is_reported() {
+    let mut doc = Document::new("Lossy");
+    let p = page(&doc);
+    let id = add(&mut doc, p, NodeKind::Rectangle, "Wobbly", 0.0, 0.0, 10.0, 10.0);
+    let n = doc.node_mut(id).unwrap();
+    n.strokes = vec![Paint::solid(Color::BLACK)];
+    n.stroke.dynamic = Some(Box::default());
+    let (_, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("Dynamic strokes")), "{warnings:?}");
+}
+
+#[test]
+fn a_fill_hidden_from_exports_is_reported() {
+    let mut doc = Document::new("Lossy");
+    let p = page(&doc);
+    let id = add(&mut doc, p, NodeKind::Rectangle, "Lossy", 0.0, 0.0, 10.0, 10.0);
+    let mut fill = Paint::solid(Color::BLACK);
+    doc.node_mut(id).unwrap().fills = vec![fill.clone()];
+    assert!(!export(&doc).unwrap().1.iter().any(|w| w.contains("hidden from exports")), "an ordinary fill is no loss");
+    fill.show_in_export = false;
+    doc.node_mut(id).unwrap().fills = vec![fill];
+    let (_, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("hidden from exports")), "{warnings:?}");
+}
+
+#[test]
+fn a_frame_whose_fills_are_hidden_from_exports_keeps_them_hidden() {
+    let mut doc = Document::new("Board");
+    let p = page(&doc);
+    let board = add(&mut doc, p, NodeKind::Frame, "Board", 0.0, 0.0, 10.0, 10.0);
+    doc.node_mut(board).unwrap().fills = vec![Paint { show_in_export: false, ..Paint::solid(Color::BLACK) }];
+    let (bytes, warnings) = export(&doc).unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("hidden from exports")), "{warnings:?}");
+    assert_eq!(shape(&entries(&bytes), "Board")["hideFillOnExport"], json!(true));
+    let (back, _) = import(&bytes).unwrap();
+    let fills = &back.node(named(&back, "Board")).unwrap().fills;
+    assert!(!fills.is_empty() && fills.iter().all(|f| !f.show_in_export), "{fills:?}");
+
+    let mixed = vec![Paint::solid(Color::WHITE), Paint { show_in_export: false, ..Paint::solid(Color::BLACK) }];
+    doc.node_mut(board).unwrap().fills = mixed;
+    let (bytes, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("hidden from exports")), "a frame with only some fills hidden cannot be represented");
+    assert_eq!(shape(&entries(&bytes), "Board")["hideFillOnExport"], json!(false));
+}
+
+#[test]
+fn a_region_fill_hidden_from_exports_is_reported() {
+    let mut doc = Document::new("Vector");
+    let p = page(&doc);
+    let fill = Paint { show_in_export: false, ..Paint::solid(Color::BLACK) };
+    let mut network = VectorNetwork::default();
+    network.regions.push(figcraft_doc::Region { fills: Some(vec![fill]), ..Default::default() });
+    add(&mut doc, p, NodeKind::Vector { network: network.into() }, "Shape", 0.0, 0.0, 10.0, 10.0);
+    let (_, warnings) = export(&doc).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("hidden from exports")), "{warnings:?}");
 }
 
 #[test]
@@ -1000,4 +1100,20 @@ fn stored_variable_ids_keep_penpot_token_identity() {
         let expected = if missing { Value::Null } else { json!("surface") };
         assert_eq!(width, &expected);
     }
+}
+
+#[test]
+fn shared_writer_keeps_manifest_first_and_deflated_members() {
+    let doc = Document::new("Shared container");
+    let (bytes, _) = export(&doc).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+    assert_eq!(zip.by_index(0).unwrap().name().expect("ZIP member name"), "manifest.json");
+    for index in 0..zip.len() {
+        assert_eq!(zip.by_index(index).unwrap().compression(), zip::CompressionMethod::Deflated);
+    }
+    let archive = craft_penpot::Archive::open(&bytes).unwrap();
+    assert_eq!(archive.files.len(), 1);
+    assert_eq!(archive.files[0].name.as_deref(), Some("Shared container"));
+    assert_eq!(archive.manifest["generatedBy"], format!("figcraft/{}", env!("CARGO_PKG_VERSION")));
+    assert!(import(&bytes).is_ok());
 }

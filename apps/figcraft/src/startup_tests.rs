@@ -49,3 +49,26 @@ fn after_every_attempt_failed_it_names_what_was_tried_and_no_other_api() {
     assert!(!text.contains(tr(DRIVER_HINT)), "every API was tried already: {text}");
     assert!(text.contains("https://github.com/storytold/figcraft/issues"), "where to report it: {text}");
 }
+
+#[test]
+fn opening_a_fig_at_startup_shows_the_import_report() {
+    use figcraft_engine::Session;
+    use figcraft_ui_egui::{FigApp, NoServices};
+    use serde_json::json;
+
+    let mut source = Session::new();
+    source.execute("node.create", &json!({"type": "rectangle", "name": "Startup rectangle"})).unwrap();
+    let (bytes, _) = figcraft_engine::cmd::file::fig_bytes(source.doc().unwrap()).unwrap();
+    let path = std::env::temp_dir().join(format!("figcraft-startup-import-{}.fig", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+
+    let mut app = FigApp::new(Session::empty(), Box::new(NoServices));
+    super::open_startup_files(&mut app, &[path.to_string_lossy().into_owned()]);
+    std::fs::remove_file(path).unwrap();
+
+    let state = app.session.ds().expect("the startup file opened");
+    let report = app.ui.import_report.as_ref().expect("a startup .fig uses the same import report as File > Open");
+    assert_eq!(report.uid, state.uid);
+    assert_eq!(report.layers, Some(1));
+    assert!(state.doc.nodes().any(|node| node.name == "Startup rectangle"));
+}

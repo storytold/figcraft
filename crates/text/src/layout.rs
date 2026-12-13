@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use figcraft_doc::{
     DecorationLength, DecorationStyle, LeadingTrim, LetterSpacing, LineHeight, ListStyle, ParaList, TextAlignH, TextAutoResize, TextCase, TextData,
-    TextDecoration, TextStyle, color::PaintKind, valid_feature_tag,
+    TextDecoration, TextDirection, TextPosition, TextStyle, WordBreak, WrapStyle, color::PaintKind, valid_feature_tag,
 };
 use figcraft_geom::{Affine, BezPath, Rect};
 use harfrust::{Direction, Feature, ShapeOptions, ShaperInstance, Tag, UnicodeBuffer, Variation};
@@ -221,10 +221,18 @@ fn natural_ratio(face: &Face) -> f64 {
     ((face.ascent + face.descent + face.line_gap.max(0.0)) / face.upem).max(0.5)
 }
 
-/// A line's height: whole pixels (halves round up), whatever unit it was given in. Heights under a
-/// pixel stay as they are, so tiny text keeps its lines apart.
-fn whole_px(line_height: f64) -> f64 {
-    if line_height >= 1.0 { (line_height + 0.5).floor() } else { line_height }
+/// A line's height: one given in pixels as it is (22.5 px lines stay 22.5 apart, as the reference
+/// tool lays them out), one worked out from the font (Auto or a percentage) in whole pixels, halves
+/// rounding up. Heights under a pixel stay as they are, so tiny text keeps its lines apart.
+fn line_px(line_height: LineHeight, size: f64, natural: f64) -> f64 {
+    let h = line_height.resolve(size, natural);
+    if matches!(line_height, LineHeight::Pixels(_)) || h < 1.0 { h } else { (h + 0.5).floor() }
+}
+
+/// A text box's height: the lines' height rounded up to a whole pixel (lines a fraction of a pixel
+/// tall add up to that), as the reference tool sizes it. Under a pixel it stays as it is.
+fn box_px(h: f64) -> f64 {
+    if h >= 1.0 { (h - 1e-6).ceil() } else { h }
 }
 
 /// Advances sit on a grid of this many steps per em, then scale with the font size.
@@ -265,29 +273,47 @@ impl Item {
     }
 }
 
-/// Bidi embedding levels per char, and whether each char's paragraph runs right to left.
+/// Bidi embedding levels per char, and whether each char's paragraph runs right to left;
+/// `rtl_para` has one more entry, for the position after the last char (an empty last paragraph).
 pub(crate) struct Bidi {
     pub(crate) levels: Vec<u8>,
     pub(crate) rtl_para: Vec<bool>,
 }
 
 impl Bidi {
-    /// None when the text has nothing right to left (the common case costs one scan).
-    pub(crate) fn of(text: &str) -> Option<Bidi> {
-        if !text.chars().any(is_rtl_char) {
+    /// None when the text has nothing right to left and no paragraph forces its direction (the
+    /// common case costs one scan). `forced`, by paragraph: `Some(true)` runs right to left and
+    /// `Some(false)` left to right whatever the letters, `None` goes by the first letter with a
+    /// direction (Text ▸ Text direction, #1830).
+    pub(crate) fn of(text: &str, forced: &[Option<bool>]) -> Option<Bidi> {
+        if forced.iter().all(Option::is_none) && !text.chars().any(is_rtl_char) {
             return None;
         }
-        let info = unicode_bidi::BidiInfo::new(text, None);
-        let mut paras = info.paragraphs.iter().peekable();
         let n = text.chars().count();
         let (mut levels, mut rtl_para) = (Vec::with_capacity(n), Vec::with_capacity(n));
-        for (b, _) in text.char_indices() {
-            while paras.peek().is_some_and(|p| p.range.end <= b) {
-                paras.next();
+        // Paragraph by paragraph (the algorithm starts over at each one), so each can be given its
+        // base level.
+        for (p, para) in text.split_inclusive('\n').enumerate() {
+            let base = forced.get(p).copied().flatten().map(|rtl| if rtl { unicode_bidi::Level::rtl() } else { unicode_bidi::Level::ltr() });
+            let info = unicode_bidi::BidiInfo::new(para, base);
+            let mut paras = info.paragraphs.iter().peekable();
+            for (b, _) in para.char_indices() {
+                while paras.peek().is_some_and(|q| q.range.end <= b) {
+                    paras.next();
+                }
+                levels.push(info.levels.get(b).map(|l| l.number()).unwrap_or(0));
+                rtl_para.push(paras.peek().is_some_and(|q| q.level.is_rtl()));
             }
-            levels.push(info.levels.get(b).map(|l| l.number()).unwrap_or(0));
-            rtl_para.push(paras.peek().is_some_and(|p| p.level.is_rtl()));
         }
+        // The position after the last char: in the last paragraph, or in the empty one after a
+        // final newline (its forced direction, else left to right), so an empty last line knows
+        // its direction too.
+        let after = if text.is_empty() || text.ends_with('\n') {
+            forced.get(text.matches('\n').count()).copied().flatten().unwrap_or(false)
+        } else {
+            rtl_para.last().copied().unwrap_or(false)
+        };
+        rtl_para.push(after);
         Some(Bidi { levels, rtl_para })
     }
 }
@@ -295,6 +321,37 @@ impl Bidi {
 /// Characters of right-to-left scripts and the explicit right-to-left marks.
 pub(crate) fn is_rtl_char(c: char) -> bool {
     matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF | 0x200F | 0x202B | 0x202E | 0x2067)
+}
+
+/// Which visual positions of a line's items (in `visual_order(levels)`) a justify gap follows. The
+/// gap after logical item k (`after[k]`) is reordered like a glyph of no width at the lower of its
+/// two neighbours' levels, as rule N1 resolves a space between them: between logically neighbouring
+/// glyphs it opens where they are, and where runs meet it opens beside the run it belongs to, so a
+/// gap beside a Hebrew word in Chinese text opens beside the word, not inside it, and so does one
+/// beside a Chinese word within that Hebrew. From item `trailing` on (a line's trailing spaces) a
+/// gap opens after the item itself.
+fn visual_gaps(levels: &[u8], after: &[bool], trailing: usize) -> Vec<bool> {
+    let gap_after = |k: usize| after.get(k).copied().unwrap_or(false);
+    let level = |k: usize| levels.get(k).copied().unwrap_or(0);
+    // Items at the even indices, the gap after item k at 2k + 1 (a gap's level never exceeds its
+    // neighbours', so every run reversed starts and ends on an item and the two keep alternating).
+    let mut both = Vec::with_capacity(after.len() * 2);
+    for k in 0..after.len() {
+        if k > 0 {
+            both.push(level(k).min(level(k - 1)));
+        }
+        both.push(level(k));
+    }
+    let order = visual_order(&both);
+    (0..after.len())
+        .map(|i| {
+            let k = order.get(2 * i).copied().unwrap_or(0) / 2;
+            if k >= trailing {
+                return gap_after(k);
+            }
+            order.get(2 * i + 1).is_some_and(|&g| g % 2 == 1 && g / 2 < trailing && gap_after(g / 2))
+        })
+        .collect()
 }
 
 /// Visual order of a line's items from their levels (rule L2: from the highest level down to the
@@ -334,6 +391,8 @@ struct ShapedText {
     cluster_start: Vec<bool>,
     /// For each char, whether a Thai, Lao, Khmer or Burmese word starts there (empty without them).
     word_breaks: Vec<bool>,
+    /// Whether a style's own family isn't installed and a stand-in draws it.
+    stand_in: bool,
 }
 
 /// Zero-sized; only its address is used: a per-process seed for style fingerprints, so
@@ -460,8 +519,11 @@ fn shape_text(text: &TextData) -> ShapedText {
     let mut fallbacks = dbw.fallbacks();
     let mut faces: Vec<Option<Arc<Face>>> = Vec::with_capacity(styles.len());
     let mut style_fallbacks: Vec<Vec<Arc<Face>>> = Vec::with_capacity(styles.len());
+    let mut stand_in = false;
     for s in &styles {
-        faces.push(dbw.find(&s.font_family, &s.font_style).or_else(|| dbw.default_face()));
+        let own = dbw.find(&s.font_family, &s.font_style);
+        stand_in |= own.is_none();
+        faces.push(own.or_else(|| dbw.stand_in(&s.font_family, &s.font_style)));
         style_fallbacks.push(dbw.fallbacks_for(&s.font_style));
     }
     // Colour emoji are their own, large faces (Apple Color Emoji is ~180 MB): they are read only
@@ -479,8 +541,20 @@ fn shape_text(text: &TextData) -> ShapedText {
         .filter_map(|(k, on)| <[u8; 4]>::try_from(k.as_bytes()).ok().map(|t| Feature::new(Tag::new(&t), u32::from(*on), ..)))
         .collect();
 
-    // Shape each span, split by paragraph, bidi run and fallback face.
-    let bidi = Bidi::of(&text.characters);
+    // Shape each span, split by paragraph, bidi run and fallback face. A paragraph's direction is
+    // its letters' unless forced (Text ▸ Text direction).
+    let forced: Vec<Option<bool>> = if text.paragraphs.is_empty() {
+        Vec::new()
+    } else {
+        (0..text.paragraph_count())
+            .map(|p| match text.para_list(p).direction {
+                TextDirection::Auto => None,
+                TextDirection::Ltr => Some(false),
+                TextDirection::Rtl => Some(true),
+            })
+            .collect()
+    };
+    let bidi = Bidi::of(&text.characters, &forced);
     let level_at = |i: usize| bidi.as_ref().and_then(|b| b.levels.get(i)).copied().unwrap_or(0);
     // A grapheme cluster (emoji sequence, letter with marks) is shaped with one face.
     let cluster_start = crate::breaks::grapheme_starts(&text.characters);
@@ -491,11 +565,23 @@ fn shape_text(text: &TextData) -> ShapedText {
         let Some(Some(primary)) = faces.get(st_idx) else { continue };
         let size = sanitize_size(style.font_size);
         let spacing = style.letter_spacing.resolve(size);
-        let span_fallbacks = style_fallbacks.get(st_idx).unwrap_or(&fallbacks);
+        let span_fallbacks = style_fallbacks.get(st_idx).unwrap_or(&fallbacks).as_slice();
+        // Each char's fallback order: a CJK run's ideographs come from one fallback, moved to the
+        // front (#1223). One order per moved fallback, looked up by char, so lookups stay constant.
+        let first_face = ideograph_faces(chars.get(*start..*end).unwrap_or(&[]), primary, span_fallbacks, |f, c| f.has_char(c));
+        let mut orders: HashMap<usize, Vec<Arc<Face>>> = HashMap::new();
+        for &i in first_face.iter().flatten() {
+            orders.entry(i).or_insert_with(|| {
+                let mut order = span_fallbacks.to_vec();
+                order.get_mut(..=i).into_iter().for_each(|s| s.rotate_right(1));
+                order
+            });
+        }
         // The face for the grapheme cluster starting at `i` (clipped to the span).
         let face_at = |i: usize| {
             let to = (i + 1..*end).find(|&j| cluster_start.get(j).copied().unwrap_or(true)).unwrap_or(*end);
-            cluster_face(chars.get(i..to).unwrap_or(&[]), primary, &emoji, span_fallbacks)
+            let order = first_face.get(i - start).copied().flatten().and_then(|k| orders.get(&k)).map_or(span_fallbacks, Vec::as_slice);
+            cluster_face(chars.get(i..to).unwrap_or(&[]), primary, &emoji, order)
         };
         // Segment by face.
         let mut seg_start = *start;
@@ -539,7 +625,7 @@ fn shape_text(text: &TextData) -> ShapedText {
     }
 
     let word_breaks = crate::breaks::word_breaks(&chars);
-    ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks }
+    ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in }
 }
 
 /// The face a grapheme cluster `cl` is shaped with. A letter and its marks come from one face that
@@ -580,6 +666,54 @@ pub(crate) fn pick_cluster_face<'a, F>(
     fallbacks.iter().find(|f| covers(f)).or_else(own).unwrap_or(primary)
 }
 
+/// For each of `chars`, the fallback its run of CJK text (ideographs, kana, hangul and CJK
+/// punctuation, ended by any other char or after 。, ！ or ？) takes its ideographs from when
+/// that isn't the first ([`ideograph_face`]), else `None`. Each run decides alone, so a Japanese
+/// sentence and a Chinese one in one style each keep their own design.
+pub(crate) fn ideograph_faces<F>(chars: &[char], primary: &F, fallbacks: &[F], has: impl Fn(&F, char) -> bool) -> Vec<Option<usize>> {
+    let mut faces = Vec::with_capacity(chars.len());
+    for run in chars.chunk_by(|&a, &b| is_cjk(a) == is_cjk(b) && !matches!(a, '。' | '！' | '？' | '｡')) {
+        let face = run.first().is_some_and(|&c| is_cjk(c)).then(|| ideograph_face(run, primary, fallbacks, &has)).flatten().filter(|&i| i > 0);
+        faces.extend(std::iter::repeat_n(face, run.len()));
+    }
+    faces
+}
+
+/// Of `fallbacks`, the one to try first for a run of CJK `chars`: the face with the most of the
+/// ideographs its own face lacks, the earliest of those as good (#1223). Tried one by one, the
+/// first fallback with each ideograph mixed fonts within a word: a Japanese face has 灯 and 置
+/// but not the simplified 组 and 设, which then came from a Chinese face of another design.
+/// `None` when the own face has them all, or when the run has kana or hangul: Japanese or Korean
+/// text keeps the fallback order, so one Chinese-only character can't hand the ideographs it
+/// shares with them to a Chinese design.
+pub(crate) fn ideograph_face<F>(chars: &[char], primary: &F, fallbacks: &[F], has: impl Fn(&F, char) -> bool) -> Option<usize> {
+    if chars.iter().any(|&c| is_kana_or_hangul(c)) {
+        return None;
+    }
+    let lacking: Vec<char> = chars.iter().copied().filter(|&c| is_ideograph(c) && !has(primary, c)).collect();
+    if lacking.is_empty() {
+        return None;
+    }
+    let count = |f: &F| lacking.iter().filter(|&&c| has(f, c)).count();
+    let (i, n) = fallbacks.iter().map(count).enumerate().min_by_key(|&(i, n)| (std::cmp::Reverse(n), i))?;
+    (n > 0).then_some(i)
+}
+
+/// A Han ideograph (the CJK Unified Ideographs and compatibility blocks).
+fn is_ideograph(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// Kana (Japanese) or hangul (Korean): text with them isn't Chinese.
+fn is_kana_or_hangul(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9F}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7AF}')
+}
+
+/// A char of CJK text: an ideograph, kana, hangul, or CJK or full-width punctuation.
+fn is_cjk(c: char) -> bool {
+    is_ideograph(c) || is_kana_or_hangul(c) || matches!(c, '\u{3000}'..='\u{303F}' | '\u{FF00}'..='\u{FFEF}')
+}
+
 fn line_break_after(items: &[Item], end: usize) -> bool {
     end.checked_sub(1).and_then(|i| items.get(i)).is_some_and(|item| is_line_break(item.ch))
 }
@@ -608,15 +742,26 @@ fn safe_break_index(items: &[Item], chars: &[char], cluster_start: &[bool], line
     (line_start + 1..brk).rev().find(|&k| safe(k)).or(carry).unwrap_or(brk)
 }
 
-/// How much wider than its box a saved line may come out in the fonts at hand before the saved
-/// breaks are given up: past that the font isn't the one the file was laid out with (a stand-in),
-/// and the text wraps by its own measure.
+/// How much wider than its box a saved line may come out in the text's own fonts before the saved
+/// breaks are given up: past that the installed font isn't the version the file was laid out
+/// with, and the text wraps by its own measure.
 const SAVED_LINE_SLACK: f64 = 1.03;
+
+/// How much taller than its box, as the file saved it, a truncating text's saved lines may come
+/// out in a stand-in font and still be drawn closer together to fit it rather than cut: the file's
+/// own font fitted them, and a stand-in's natural line height can run this much taller (a UI
+/// font's ~1.2 against ~1.35).
+const STAND_IN_HEIGHT_SLACK: f64 = 1.2;
 
 /// Saved line starts being followed ([`TextData::saved_breaks_for`]).
 struct SavedStarts<'a> {
     starts: &'a [usize],
     next: usize,
+    /// A stand-in draws a font that isn't installed: the saved lines hold however wide it sets
+    /// them (a line wider than its box is condensed to fit, in [`layout`]), so the text keeps the
+    /// file's lines and box instead of wrapping into more lines (cut with an ellipsis in a
+    /// truncating box) by a font the file never used.
+    any_width: bool,
 }
 
 impl SavedStarts<'_> {
@@ -630,19 +775,42 @@ impl SavedStarts<'_> {
     }
 }
 
-/// The lines (item range, paragraph end, paragraph), wrapped by measure or at `saved` line starts;
+/// Where a line may break beyond [`crate::breaks::break_between`]: at the word starts `words`
+/// marks (Thai, Lao, Khmer and Burmese words, #1219), and `keep_all` holds Korean words whole
+/// (#1233, [`crate::breaks::keep_all_holds`]) — a word wider than the box still breaks.
+#[derive(Clone, Copy)]
+struct BreakPolicy<'a> {
+    words: &'a [bool],
+    held: &'a [bool],
+}
+
+impl BreakPolicy<'_> {
+    /// Whether keep-all holds `b` to the char before it.
+    fn holds(self, b: &Item) -> bool {
+        self.held.get(b.char_start).copied().unwrap_or(false)
+    }
+
+    /// Whether a line may break between `a` and the `b` after it. A word starts at `b` only if
+    /// `b` starts a new cluster (marks are glyphs of their letter's cluster).
+    fn allows(self, a: &Item, b: &Item) -> bool {
+        !self.holds(b)
+            && (crate::breaks::break_between(a.ch, b.ch) || (a.char_end <= b.char_start && self.words.get(b.char_start).copied().unwrap_or(false)))
+    }
+}
+
+/// The lines (item range, paragraph end, paragraph), wrapped to `wrap_of` (the width for each line
+/// of each paragraph; None: no wrapping) or at `saved` line starts;
 /// None when a saved line would overflow its box by more than [`SAVED_LINE_SLACK`]. Lines break
-/// where [`crate::breaks::break_between`] allows, and between the words `word_breaks` marks.
+/// where [`crate::breaks::break_between`] allows, and between the words the policy marks.
 fn break_lines(
     items: &[Item],
     chars: &[char],
     cluster_start: &[bool],
-    word_breaks: &[bool],
-    wrap: Option<f64>,
+    policy: BreakPolicy,
+    wrap_of: &WidthOf<'_>,
     line_indent_of: &impl Fn(usize, bool, usize) -> f64,
     rtl_para_at: &impl Fn(usize) -> bool,
-    hang_start: bool,
-    hang_end: bool,
+    hang: Hang,
     mut saved: Option<SavedStarts>,
 ) -> Option<Vec<(usize, usize, bool, usize)>> {
     let mut lines: Vec<(usize, usize, bool, usize)> = Vec::new(); // item range, paragraph end, paragraph
@@ -652,6 +820,7 @@ fn break_lines(
     let mut last_break: Option<usize> = None;
     let mut para_first_line = true;
     let mut para = 0;
+    let mut line_in_para = 0;
     while i < items.len() {
         let Some(it) = items.get(i) else { break };
         if it.ch == '\n' {
@@ -662,6 +831,7 @@ fn break_lines(
             last_break = None;
             para_first_line = true;
             para += 1;
+            line_in_para = 0;
             continue;
         }
         // A line separator (a soft break) breaks the line inside its paragraph: no
@@ -673,23 +843,24 @@ fn break_lines(
             x = 0.0;
             last_break = None;
             para_first_line = false;
+            line_in_para += 1;
             continue;
         }
         let line_indent = line_indent_of(para, para_first_line, it.char_start);
         let w = it.adv;
         // Hanging punctuation takes no room inside the box.
-        let ltr = !rtl_para_at(it.char_start);
-        let hung = items.get(line_start).filter(|f| hang_start && ltr && opens(f.ch)).map_or(0.0, |f| f.adv)
-            + if hang_end && ltr && closes(it.ch) { w } else { 0.0 };
-        if let Some(maxw) = wrap
+        let rtl = rtl_para_at(it.char_start);
+        let hung = items.get(line_start).filter(|f| hang.opens(f, rtl)).map_or(0.0, |f| f.adv) + if hang.closes(it, rtl) { w } else { 0.0 };
+        if let Some(maxw) = wrap_of(para, line_in_para)
             && i > line_start
             && !it.is_space()
         {
             let (width, room) = (x + w - it.spacing, maxw - line_indent + hung);
             let line_char = items.get(line_start).map_or(0, |f| f.char_start);
+            let any_width = saved.as_ref().is_some_and(|s| s.any_width);
             let brk = match saved.as_mut().map(|s| s.due(line_char, it.char_start)) {
                 Some(true) => Some(i),
-                Some(false) if width > room * SAVED_LINE_SLACK + 1.0 => return None,
+                Some(false) if !any_width && width > room * SAVED_LINE_SLACK + 1.0 => return None,
                 Some(false) => None,
                 None => (width > room + 1e-6).then(|| {
                     safe_break_index(items, chars, cluster_start, line_start, last_break.filter(|b| *b >= line_start).map(|b| b + 1).unwrap_or(i))
@@ -702,14 +873,12 @@ fn break_lines(
                 x = 0.0;
                 last_break = None;
                 para_first_line = false;
+                line_in_para += 1;
                 continue;
             }
         }
         x += w;
-        // A word starts at the next glyph only if that glyph starts a new cluster (marks are glyphs
-        // of their letter's cluster).
-        let word_start = |next: &Item| it.char_end <= next.char_start && word_breaks.get(next.char_start).copied().unwrap_or(false);
-        if items.get(i + 1).is_some_and(|next| crate::breaks::break_between(it.ch, next.ch) || word_start(next)) {
+        if items.get(i + 1).is_some_and(|next| policy.allows(it, next)) {
             last_break = Some(i);
         }
         i += 1;
@@ -719,6 +888,259 @@ fn break_lines(
     }
 
     Some(lines)
+}
+
+/// A line as [`break_lines`] gives it: item range, paragraph end, paragraph.
+type LineRange = (usize, usize, bool, usize);
+
+/// The width a line wraps to (its paragraph, the line's index in it); None: no wrapping.
+type WidthOf<'a> = dyn Fn(usize, usize) -> Option<f64> + 'a;
+
+/// [`break_lines`] with the widths and the saved starts to follow, the rest bound.
+type Breaker<'a> = dyn Fn(&WidthOf<'_>, Option<SavedStarts<'_>>) -> Option<Vec<LineRange>> + 'a;
+
+/// What a paragraph's lines wrap to under Balance or Pretty: the paragraph's width, and a
+/// narrower one for a single line (the line Pretty has give a word away).
+#[derive(Clone, Copy)]
+struct ParaWidth {
+    width: f64,
+    line: Option<(usize, f64)>,
+}
+
+/// Whether the line's text is one word: no break opportunity between its items, its trailing
+/// spaces and the paragraph's line break aside.
+fn single_word(items: &[Item], policy: BreakPolicy, (start, end, _, _): LineRange) -> bool {
+    let Some(last) = (start..end).rev().find(|&k| items.get(k).is_some_and(|it| !it.is_space() && !is_line_break(it.ch))) else {
+        return false;
+    };
+    !(start..last).any(|k| {
+        let (Some(a), Some(b)) = (items.get(k), items.get(k + 1)) else { return false };
+        policy.allows(a, b)
+    })
+}
+
+/// How many of `lines` end inside a word: emergency breaks, made where no word boundary fitted
+/// the width. Balance and Pretty never add one (a word that fits the box stays whole).
+fn emergency_breaks(items: &[Item], policy: BreakPolicy, lines: &[LineRange]) -> usize {
+    lines
+        .iter()
+        .filter(|&&(_, end, para_end, _)| {
+            if para_end {
+                return false;
+            }
+            let (Some(a), Some(b)) = (end.checked_sub(1).and_then(|k| items.get(k)), items.get(end)) else { return false };
+            !(a.is_space() || is_line_break(a.ch) || policy.allows(a, b))
+        })
+        .count()
+}
+
+/// What a line's hanging punctuation adds to the room [`break_lines`] gives it (its opening mark
+/// at the start, its closing one at the end), so Pretty narrows a line by its text as the breaker
+/// measures it.
+fn hung_width(items: &[Item], (s, e, _, _): LineRange, hang: Hang, rtl_para_at: &dyn Fn(usize) -> bool) -> f64 {
+    let rtl = items.get(s).is_some_and(|it| rtl_para_at(it.char_start));
+    let first = items.get(s).filter(|it| hang.opens(it, rtl)).map_or(0.0, |it| it.adv);
+    let last = e.checked_sub(1).filter(|k| *k > s).and_then(|k| items.get(k)).filter(|it| hang.closes(it, rtl)).map_or(0.0, |it| it.adv);
+    first + last
+}
+
+/// Where punctuation hangs outside the box: at a line's start edge (an opening mark) when the
+/// line is start-aligned, at its end edge (a closing mark) when it is end-aligned; justified and
+/// centred lines hang at both, a centred line staying centred on its letters. The start edge is
+/// the paragraph's: the left left to right, the right right to left.
+#[derive(Clone, Copy)]
+struct Hang {
+    on: bool,
+    align: TextAlignH,
+}
+
+impl Hang {
+    /// Whether punctuation hangs at the start edge and at the end edge of a line of a
+    /// right-to-left (`rtl`) or left-to-right paragraph.
+    fn edges(self, rtl: bool) -> (bool, bool) {
+        let (start, end) = if rtl { (TextAlignH::Right, TextAlignH::Left) } else { (TextAlignH::Left, TextAlignH::Right) };
+        let both = matches!(self.align, TextAlignH::Justified | TextAlignH::Center);
+        (self.on && (both || self.align == start), self.on && (both || self.align == end))
+    }
+
+    /// Whether `it`, a line's first item, hangs at the line's start edge: an opening mark at the
+    /// paragraph's own bidi level, which the visual order keeps at that edge (one inside a run of
+    /// the other direction is drawn inside the line).
+    fn opens(self, it: &Item, rtl: bool) -> bool {
+        self.edges(rtl).0 && opens(it.ch) && it.level == u8::from(rtl)
+    }
+
+    /// Whether `it`, a line's last visible item, hangs at the line's end edge: a closing mark at
+    /// the paragraph's own bidi level.
+    fn closes(self, it: &Item, rtl: bool) -> bool {
+        self.edges(rtl).1 && closes(it.ch) && it.level == u8::from(rtl)
+    }
+
+    /// How far a line's punctuation hangs past its visual left and right edges: its visible text
+    /// is items `s..vis_end`, its first an opening mark, its last a closing one.
+    fn sides(self, items: &[Item], s: usize, vis_end: usize, rtl: bool) -> (f64, f64) {
+        let start = items.get(s).filter(|it| vis_end > s && self.opens(it, rtl)).map_or(0.0, |it| it.adv);
+        let end = items.get(vis_end.wrapping_sub(1)).filter(|it| vis_end > s + 1 && self.closes(it, rtl)).map_or(0.0, |it| it.adv);
+        if rtl { (end, start) } else { (start, end) }
+    }
+}
+
+/// The width of the line's text, its trailing spaces and line break aside, as the breaker
+/// measures it.
+fn line_width(items: &[Item], (start, end, _, _): LineRange) -> f64 {
+    let mut x = 0.0;
+    let mut width = 0.0;
+    for it in items.get(start..end).unwrap_or(&[]) {
+        if is_line_break(it.ch) {
+            break;
+        }
+        x += it.adv;
+        if !it.is_space() {
+            width = x - it.spacing;
+        }
+    }
+    width
+}
+
+/// Balance and Pretty: the greedy `lines` of a box `w` wide, re-broken paragraph by paragraph.
+/// Balance narrows a paragraph as far as it goes without another line, so its lines come out
+/// close to the same length ("distributes text as evenly as possible across every line, so each
+/// line is close to the same length"; what browsers do for `text-wrap: balance`). Pretty leaves
+/// lines full but, when the last line is one word, narrows one of the last four lines just enough
+/// to give a word to the lines after it ("keeps each line full, but adjusts the last four lines to
+/// avoid an orphan"). `rebreak` lays the text out again with a width per paragraph and line.
+fn restyle_breaks(
+    style_of: &dyn Fn(usize) -> WrapStyle,
+    w: f64,
+    lines: Vec<LineRange>,
+    items: &[Item],
+    policy: BreakPolicy,
+    line_indent_of: &dyn Fn(usize, bool, usize) -> f64,
+    hung_of: &dyn Fn(LineRange) -> f64,
+    rebreak: &dyn Fn(&WidthOf<'_>) -> Vec<LineRange>,
+) -> Vec<LineRange> {
+    let paragraphs = lines.last().map_or(0, |l| l.3 + 1);
+    // Every pass lays the whole text out again: a very long text keeps its greedy lines.
+    if items.len().saturating_mul(paragraphs) > 2_000_000 {
+        return lines;
+    }
+    let mut plan = vec![ParaWidth { width: w, line: None }; paragraphs];
+    // The lines with paragraph `p` wrapped to `pw` and the others as planned.
+    let with = |plan: &[ParaWidth], p: usize, pw: ParaWidth| {
+        let width_of = move |q: usize, li: usize| {
+            let pw = if q == p { pw } else { plan.get(q).copied().unwrap_or(ParaWidth { width: w, line: None }) };
+            Some(match pw.line {
+                Some((j, narrow)) if li == j => narrow,
+                _ => pw.width,
+            })
+        };
+        rebreak(&width_of)
+    };
+    let of = |ls: &[LineRange], p: usize| -> Vec<LineRange> { ls.iter().copied().filter(|l| l.3 == p).collect() };
+    let mut current = lines;
+    for p in 0..paragraphs {
+        let para = of(&current, p);
+        let n = para.len();
+        if n < 2 {
+            continue;
+        }
+        // Words wider than the box break where they must; the re-breaking adds no such break.
+        let base = emergency_breaks(items, policy, &para);
+        match style_of(p) {
+            WrapStyle::Auto => {}
+            WrapStyle::Balance => {
+                // The narrowest width that still gives `n` lines, to half a pixel.
+                let (mut lo, mut hi) = (0.0, w);
+                while hi - lo > 0.5 {
+                    let mid = (lo + hi) / 2.0;
+                    let ls = of(&with(&plan, p, ParaWidth { width: mid, line: None }), p);
+                    if ls.len() == n && emergency_breaks(items, policy, &ls) <= base {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                let pw = ParaWidth { width: hi, line: None };
+                current = with(&plan, p, pw);
+                if let Some(slot) = plan.get_mut(p) {
+                    *slot = pw;
+                }
+            }
+            WrapStyle::Pretty => {
+                if !para.last().is_some_and(|l| single_word(items, policy, *l)) {
+                    continue;
+                }
+                // The line before the last, back to the fourth from the end: narrowed to just under
+                // its text, its last word goes to the lines after it (which stay full); a word or
+                // two more if the last line is still alone. A line that would rather start another
+                // line can't give a word away.
+                'lines: for j in (n.saturating_sub(4)..n - 1).rev() {
+                    let Some(&line) = para.get(j) else { continue };
+                    let indent = line_indent_of(p, j == 0, items.get(line.0).map_or(0, |it| it.char_start));
+                    let mut narrow = line_width(items, line) - hung_of(line);
+                    for _ in 0..3 {
+                        narrow -= 0.5;
+                        if narrow <= 0.0 {
+                            break;
+                        }
+                        let pw = ParaWidth { width: w, line: Some((j, narrow + indent)) };
+                        let ls = with(&plan, p, pw);
+                        let after = of(&ls, p);
+                        if after.len() != n || emergency_breaks(items, policy, &after) > base {
+                            break;
+                        }
+                        if !after.last().is_some_and(|l| single_word(items, policy, *l)) {
+                            current = ls;
+                            if let Some(slot) = plan.get_mut(p) {
+                                *slot = pw;
+                            }
+                            break 'lines;
+                        }
+                        narrow = after.get(j).map_or(0.0, |l| line_width(items, *l) - hung_of(*l));
+                    }
+                }
+            }
+        }
+    }
+    current
+}
+
+/// Pins a breaking closure to the signature [`wrapped_lines`] takes: a closure whose parameter
+/// borrows a trait object is otherwise inferred for one lifetime, not any.
+fn breaker<F>(f: F) -> F
+where
+    F: Fn(&WidthOf<'_>, Option<SavedStarts<'_>>) -> Option<Vec<LineRange>>,
+{
+    f
+}
+
+/// The lines of a text wrapped to `wrap`: the file's saved breaks while they hold, else greedy
+/// ones, re-broken for Balance or Pretty. `breaks` runs [`break_lines`] with a width per line and
+/// the saved starts to follow. Also whether the saved breaks were followed.
+fn wrapped_lines(
+    text: &TextData,
+    wrap: Option<f64>,
+    items: &[Item],
+    policy: BreakPolicy,
+    line_indent_of: &dyn Fn(usize, bool, usize) -> f64,
+    hung_of: &dyn Fn(LineRange) -> f64,
+    breaks: &Breaker<'_>,
+) -> (Vec<LineRange>, bool) {
+    // Where the file saved its line breaks, they win while the text and box are as saved.
+    let saved = wrap.and_then(|w| text.saved_breaks_for(w)).map(|starts| SavedStarts { starts, next: 0, any_width: false });
+    let from_saved = saved.and_then(|s| breaks(&|_, _| wrap, Some(s)));
+    let followed = from_saved.is_some();
+    let lines = from_saved.or_else(|| breaks(&|_, _| wrap, None)).unwrap_or_default();
+    // Balance and Pretty re-break the paragraphs at narrower widths (never saved breaks).
+    let lines = match wrap {
+        Some(w) if !followed && (0..text.paragraph_count()).any(|p| text.para_wrap_style(p) != WrapStyle::Auto) => {
+            restyle_breaks(&|p| text.para_wrap_style(p), w, lines, items, policy, line_indent_of, hung_of, &|wrap_of| {
+                breaks(wrap_of, None).unwrap_or_default()
+            })
+        }
+        _ => lines,
+    };
+    (lines, followed)
 }
 
 #[derive(Clone, Copy)]
@@ -733,6 +1155,10 @@ struct LayoutFinish<'a> {
     faces: &'a [Option<Arc<Face>>],
     first_cap: f64,
     flow_height: f64,
+    /// The file's saved lines, drawn in a stand-in font ([`STAND_IN_HEIGHT_SLACK`]).
+    stand_in_saved: bool,
+    /// The size the file saved for this auto-size text, while it holds and a stand-in draws it.
+    saved_box: Option<(f64, f64)>,
 }
 
 fn glyph_at(styles: &[TextStyle], item: &Item, pen: f64, baseline: f64) -> Option<Glyph> {
@@ -753,8 +1179,83 @@ fn glyph_at(styles: &[TextStyle], item: &Item, pen: f64, baseline: f64) -> Optio
     })
 }
 
-fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>) {
-    let LayoutFinish { text, box_height, wrap, lines, items, styles, .. } = *finish;
+/// The height a stand-in's lines are fitted to: the box the file saved for them. A truncating
+/// box's saved lines may run a little taller than the box the file's own font fitted them in;
+/// while the box is the height the file saved they fit it instead of being cut into an ellipsis
+/// (a box resized since cuts them as usual). An auto-size text keeps the size the file saved
+/// while the text is as saved ([`TextData::saved_size_for`]): its lines fit that.
+fn saved_fit_height(out: &TextLayout, finish: &LayoutFinish<'_>) -> Option<f64> {
+    let LayoutFinish { text, box_height, wrap, stand_in_saved, saved_box, .. } = *finish;
+    let h = match text.auto_resize {
+        TextAutoResize::Truncate => {
+            let (h, saved) = (box_height?, wrap.and_then(|w| text.saved_breaks_height(w))?);
+            let fits = stand_in_saved && (h - saved).abs() <= 1e-6 * h.abs().max(1.0) && out.height <= h * STAND_IN_HEIGHT_SLACK;
+            fits.then_some(h)?
+        }
+        TextAutoResize::Height | TextAutoResize::WidthAndHeight => saved_box?.1,
+        TextAutoResize::None => return None,
+    };
+    (h > 0.0 && out.height > h + 0.5).then_some(h)
+}
+
+/// Draw the lines closer together, and their glyphs shorter, to fit the box the file saved for a
+/// stand-in's lines ([`saved_fit_height`]). Returns how much they were scaled (1: not at all).
+fn fit_saved_height(out: &mut TextLayout, finish: &LayoutFinish<'_>) -> f64 {
+    let Some(h) = saved_fit_height(out, finish) else { return 1.0 };
+    let k = h / out.height;
+    for li in 0..out.lines.len() {
+        let Some(l) = out.lines.get_mut(li) else { continue };
+        let old = l.baseline;
+        (l.top, l.height, l.baseline) = (l.top * k, l.height * k, l.baseline * k);
+        let (baseline, gs, ge) = (l.baseline, l.glyph_start, l.glyph_end);
+        // The glyphs shrink with their lines, about their baseline, so their ink stays as far
+        // inside the box as the stand-in's lines would have it; a glyph set above or below the
+        // baseline (a mark, a superscript) keeps its offset in proportion.
+        for g in out.glyphs.get_mut(gs..ge).unwrap_or(&mut []) {
+            g.y = baseline + (g.y - old) * k;
+            g.warp = Affine::translate((0.0, g.y)) * Affine::scale_non_uniform(1.0, k) * Affine::translate((0.0, -g.y)) * g.warp;
+        }
+    }
+    out.height *= k;
+    k
+}
+
+/// Draw the glyphs truncation added to the last line (the ellipsis, chars borrowed from the line
+/// cut after it) as short as [`fit_saved_height`] drew the line's own: those all carry its
+/// squeeze in their warp, the added ones none yet.
+fn squeeze_added_glyphs(out: &mut TextLayout, k: f64) {
+    if k == 1.0 {
+        return;
+    }
+    let Some(line) = out.lines.last() else { return };
+    let (baseline, gs, ge) = (line.baseline, line.glyph_start, line.glyph_end);
+    for g in out.glyphs.get_mut(gs..ge).unwrap_or(&mut []).iter_mut().filter(|g| g.warp == Affine::IDENTITY) {
+        g.y = baseline + (g.y - baseline) * k;
+        g.warp = Affine::translate((0.0, g.y)) * Affine::scale_non_uniform(1.0, k) * Affine::translate((0.0, -g.y));
+    }
+}
+
+/// Condense the ellipsis ending the last line when even alone it runs past `width`, the width the
+/// file saved for an auto-width text a stand-in draws: a stand-in's ellipsis can be wider than
+/// the whole box the file's own font set the text in.
+fn condense_ellipsis(out: &mut TextLayout, width: f64) {
+    let Some(ge) = out.lines.last().map(|l| l.glyph_end) else { return };
+    let Some(g) = ge.checked_sub(1).and_then(|i| out.glyphs.get_mut(i)) else { return };
+    let room = width - g.x;
+    if g.advance <= 0.0 || g.x + g.advance <= width + 1e-6 || room <= 0.0 {
+        return;
+    }
+    let k = room / g.advance;
+    g.advance = room;
+    g.warp = Affine::translate((g.x, 0.0)) * Affine::scale_non_uniform(k, 1.0) * Affine::translate((-g.x, 0.0)) * g.warp;
+    let end = g.x + g.advance;
+    if let Some(l) = out.lines.last_mut() {
+        l.width = end;
+    }
+}
+
+fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>, squeeze: f64) {
+    let LayoutFinish { text, box_height, wrap, lines, items, styles, saved_box, .. } = *finish;
     let trim = text.leading_trim == LeadingTrim::CapHeight && text.path.is_none();
     let bottom = |line: &Line| if trim { line.baseline } else { line.top + line.height };
     // Truncation by height.
@@ -768,7 +1269,8 @@ fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>) {
             let gend = out.lines.last().map(|l| l.glyph_end).unwrap_or(0);
             out.glyphs.truncate(gend);
             out.truncated = true;
-            out.height = out.lines.last().map_or(0.0, bottom);
+            // Rounded up as the self-sizing box is (cap-height trimmed text ends at its baseline).
+            out.height = out.lines.last().map_or(0.0, |l| if trim { l.baseline } else { box_px(l.top + l.height) });
         }
     }
     if out.truncated {
@@ -797,7 +1299,18 @@ fn truncate_layout(out: &mut TextLayout, finish: &LayoutFinish<'_>) {
                 l.glyph_end = gend;
             }
         }
-        add_ellipsis(out, wrap);
+        // An auto-width text a stand-in condensed to the width its file saved keeps its ellipsis
+        // inside that width too.
+        let saved_width = saved_box.filter(|_| text.auto_resize == TextAutoResize::WidthAndHeight).map(|(w, _)| w);
+        add_ellipsis(out, wrap.or(saved_width));
+        squeeze_added_glyphs(out, squeeze);
+        if wrap.is_none()
+            && let Some(w) = saved_width
+        {
+            condense_ellipsis(out, w);
+        }
+        // The ellipsis can make the last line the widest: an auto-width box hugs it too.
+        out.width = out.width.max(out.lines.last().map_or(0.0, |l| l.width));
         // Carets and selections reach every char the line shows, borrowed ones included.
         if let Some(l) = out.lines.last() {
             let shown =
@@ -823,10 +1336,11 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
             g.y -= shift;
         }
     }
-    let bottom = |l: &Line| if trim { l.baseline } else { l.top + l.height };
+    let bottom = |l: &Line| if trim { l.baseline } else { box_px(l.top + l.height) };
     out.height = out.lines.last().map_or(flow_height, bottom).max(0.0);
 
-    truncate_layout(out, &finish);
+    let squeeze = fit_saved_height(out, &finish);
+    truncate_layout(out, &finish, squeeze);
 
     // Horizontal alignment within the box.
     let align_width = match text.auto_resize {
@@ -844,6 +1358,10 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
             let (gs, ge) = (line.glyph_start, line.glyph_end);
             for g in out.glyphs.get_mut(gs..ge).unwrap_or(&mut []) {
                 g.x += dx;
+                // A condensed glyph's warp moves with it.
+                if g.warp != Affine::IDENTITY {
+                    g.warp = Affine::translate((dx, 0.0)) * g.warp * Affine::translate((-dx, 0.0));
+                }
             }
             if let Some(l) = out.lines.get_mut(li) {
                 l.x = dx;
@@ -889,6 +1407,9 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
                     m if underline => line.baseline + deco_len(m, size, 0.0).clamp(-size, size),
                     _ => line.baseline - f.strike_pos * s - th / 2.0,
                 };
+                // Lines drawn closer together to fit a saved box shrink their decorations with
+                // their glyphs: thinner, and nearer the baseline.
+                let (th, top) = (th * squeeze, line.baseline + (top - line.baseline) * squeeze);
                 let style = match look.color {
                     Some(c) => {
                         let own = TextStyle { fills: Some(vec![figcraft_doc::color::Paint::solid(c)]), ..st.clone() };
@@ -927,10 +1448,46 @@ fn finish_layout(out: &mut TextLayout, finish: LayoutFinish<'_>) {
     }
 }
 
+/// The size the file saved for an auto-size text in a box `box_width` wide, while it holds
+/// ([`TextData::saved_size_for`]).
+fn saved_box(text: &TextData, box_width: Option<f64>) -> Option<(f64, f64)> {
+    text.saved_size_for(box_width.unwrap_or(f64::NAN))
+}
+
+/// The width the file saved for an auto-width text a stand-in draws: its lines are condensed to
+/// fit it, so the text keeps the file's box instead of running over the layers beside it.
+fn saved_auto_width(text: &TextData, box_width: Option<f64>, stand_in: bool) -> Option<f64> {
+    let auto_width = stand_in && text.auto_resize == TextAutoResize::WidthAndHeight;
+    auto_width.then(|| saved_box(text, box_width)).flatten().map(|(w, _)| w)
+}
+
+/// How much a line `width` wide is condensed to fit `room` (1: it fits, or there is no room to
+/// fit).
+fn condense_factor(width: f64, room: Option<f64>) -> f64 {
+    match room {
+        Some(room) if room > 0.0 && width > room + 1e-6 => room / width,
+        _ => 1.0,
+    }
+}
+
+/// Condense a line's `glyphs` horizontally by `k` (< 1) from where its visible text starts
+/// (`x0`, its visual left): their positions and advances, and their outlines through each
+/// glyph's warp.
+fn condense_glyphs(glyphs: &mut [Glyph], x0: f64, k: f64) {
+    if k >= 1.0 {
+        return;
+    }
+    for g in glyphs {
+        g.x = x0 + (g.x - x0) * k;
+        g.advance *= k;
+        g.warp = Affine::translate((g.x, 0.0)) * Affine::scale_non_uniform(k, 1.0) * Affine::translate((-g.x, 0.0));
+    }
+}
+
 /// Lay out `text` for a box of `box_width` (used when the text wraps or aligns; for auto width
 /// pass `None`). `box_height` is used for truncation only.
 pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) -> TextLayout {
-    let ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks } = shape_text(text);
+    let ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in } = shape_text(text);
     let rtl_para_at = |i: usize| bidi.as_ref().and_then(|b| b.rtl_para.get(i)).copied().unwrap_or(false);
 
     // List markers sit in a gutter (one more per nesting level) and wrapped lines hang at the
@@ -951,25 +1508,30 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
     // The start indent of a line of paragraph `p` (`first`: its first line, starting at char `ci`).
     let line_indent_of = |p: usize, first: bool, ci: usize| {
         let pl = list_of(p);
+        let level = step * (f64::from(pl.indent) + 1.0) - hang_list;
         match pl.list {
-            ListStyle::None if first => indent_at(ci),
-            ListStyle::None => 0.0,
-            _ => step * (f64::from(pl.indent) + 1.0) - hang_list,
+            // A plain paragraph that kept its level on leaving a list starts where that level's
+            // item text does; paragraph indent goes on its first line as on any plain paragraph.
+            ListStyle::None => (if pl.indent > 0 { level } else { 0.0 }) + if first { indent_at(ci) } else { 0.0 },
+            _ => level,
         }
     };
-    // Hanging punctuation: at the start edge of left-aligned and justified lines, at the end edge
-    // of right-aligned and justified ones (left-to-right paragraphs).
-    let hang_start = text.hanging_punctuation && matches!(text.align_h, TextAlignH::Left | TextAlignH::Justified);
-    let hang_end = text.hanging_punctuation && matches!(text.align_h, TextAlignH::Right | TextAlignH::Justified);
+    let hang = Hang { on: text.hanging_punctuation, align: text.align_h };
 
     let wrap = match text.auto_resize {
         TextAutoResize::WidthAndHeight => None,
         _ => box_width.filter(|w| w.is_finite() && *w > 0.0),
     };
-    let breaks = |saved| break_lines(&items, &chars, &cluster_start, &word_breaks, wrap, &line_indent_of, &rtl_para_at, hang_start, hang_end, saved);
-    // Where the file saved its line breaks, they win while the text and box are as saved.
-    let saved = wrap.and_then(|w| text.saved_breaks_for(w)).map(|starts| SavedStarts { starts, next: 0 });
-    let lines = saved.and_then(|s| breaks(Some(s))).or_else(|| breaks(None)).unwrap_or_default();
+    let held = if text.word_break == WordBreak::KeepAll { crate::breaks::keep_all_holds(&chars) } else { Vec::new() };
+    let policy = BreakPolicy { words: &word_breaks, held: &held };
+    let breaks = breaker(|wrap_of, saved| {
+        let saved = saved.map(|s| SavedStarts { any_width: stand_in, ..s });
+        break_lines(&items, &chars, &cluster_start, policy, wrap_of, &line_indent_of, &rtl_para_at, hang, saved)
+    });
+    let hung_of = |l: LineRange| hung_width(&items, l, hang, &rtl_para_at);
+    let (lines, followed) = wrapped_lines(text, wrap, &items, policy, &line_indent_of, &hung_of, &breaks);
+    // The box width a stand-in following the saved lines condenses a wider line to.
+    let condense_to = wrap.filter(|_| followed && stand_in).or_else(|| saved_auto_width(text, box_width, stand_in));
     // Line metrics and positions.
     let default_style = styles.first().cloned().unwrap_or_default();
     let default_face = faces.first().cloned().flatten();
@@ -985,9 +1547,9 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         match faces.get(st_idx).and_then(Option::as_ref).or(default_face.as_ref()) {
             Some(f) => {
                 let k = size / f.upem;
-                [f.ascent * k, f.descent * k, whole_px(st.line_height.resolve(size, natural_ratio(f))), f.cap_height * k]
+                [f.ascent * k, f.descent * k, line_px(st.line_height, size, natural_ratio(f)), f.cap_height * k]
             }
-            None => [size * 0.8, size * 0.2, whole_px(st.line_height.resolve(size, 1.2)), size * 0.7],
+            None => [size * 0.8, size * 0.2, line_px(st.line_height, size, 1.2), size * 0.7],
         }
     };
     let mut first_cap = 0.0;
@@ -1026,17 +1588,37 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         }
         // Letter spacing separates glyphs: none after the line's last visible one.
         let end_spacing = vis_end.checked_sub(1).filter(|i| *i >= *s).and_then(|i| items.get(i)).map_or(0.0, |it| it.spacing);
-        let width: f64 = items.get(*s..vis_end).unwrap_or(&[]).iter().map(|it| it.adv).sum::<f64>() - end_spacing;
-        let first_char = items.get(*s).map(|it| it.char_start).unwrap_or(0);
+        let mut width: f64 = items.get(*s..vis_end).unwrap_or(&[]).iter().map(|it| it.adv).sum::<f64>() - end_spacing;
+        // An empty last line has no item: the position after the last char is its paragraph's.
+        let first_char = items.get(*s).map_or(chars.len(), |it| it.char_start);
         let rtl_line = rtl_para_at(first_char);
         let line_indent = line_indent_of(*para, para_start_line, first_char);
-        // Hanging punctuation at the line's edges (the visible text's first and last chars).
-        let hang_l = items.get(*s).filter(|it| hang_start && !rtl_line && vis_end > *s && opens(it.ch)).map_or(0.0, |it| it.adv);
-        let hang_r =
-            items.get(vis_end.wrapping_sub(1)).filter(|it| hang_end && !rtl_line && vis_end > *s + 1 && closes(it.ch)).map_or(0.0, |it| it.adv);
+        // Hanging punctuation at the line's edges (the visible text's first and last chars), on
+        // the visual left and right: a right-to-left line starts on the right.
+        let (hung_l, hung_r) = hang.sides(&items, *s, vis_end, rtl_line);
+        // A stand-in keeps the file's saved lines however wide it sets them ([`SavedStarts`]); a
+        // line wider than the box the file's own font fitted it in is condensed to the box, so
+        // the text keeps the file's bounds instead of running over the layers beside it. Its
+        // letters fill the box; the hanging marks, condensed with them, hang outside it.
+        let condense = condense_factor(width - hung_l - hung_r, condense_to.map(|maxw| maxw - line_indent));
+        width *= condense;
+        let (hang_l, hang_r) = (hung_l * condense, hung_r * condense);
         let gstart = out.glyphs.len();
-        // Justify: extra space per gap.
-        let gaps = items.get(*s..vis_end).unwrap_or(&[]).iter().filter(|it| it.stretches()).count();
+        // Justify: extra space per gap (a space, or between ideographs, whose text has no spaces;
+        // never inside a grapheme cluster, so a mark stays on its base).
+        let widens = |k: usize| {
+            items.get(k).is_some_and(|it| {
+                it.stretches()
+                    || (k + 1 < vis_end
+                        && items.get(k + 1).is_some_and(|next| {
+                            next.char_start > it.char_start
+                                && cluster_start.get(next.char_start).copied().unwrap_or(true)
+                                && crate::breaks::justify_between(it.ch, next.ch)
+                                && !policy.holds(next)
+                        }))
+            })
+        };
+        let gaps = (*s..vis_end).filter(|k| widens(*k)).count();
         let justify_extra = match (text.align_h, wrap) {
             (TextAlignH::Justified, Some(maxw)) if !para_end && !line_break_after(&items, *e) && gaps > 0 => {
                 ((maxw - line_indent + hang_l + hang_r - width) / gaps as f64).max(0.0)
@@ -1054,7 +1636,13 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             .filter(|it| !is_line_break(it.ch))
             .map(|it| it.adv + if it.stretches() { justify_extra } else { 0.0 })
             .sum();
-        let mut pen = if rtl_line { -trailing } else { line_indent - hang_l };
+        // The letters start at the indent (at 0 right to left); the glyphs are placed as shaped
+        // and condensed from there.
+        let letters_x = if rtl_line { 0.0 } else { line_indent };
+        let mut pen = if rtl_line { -trailing } else { line_indent } - hung_l;
+        // Right to left, where the letters end (the hanging start mark aside): the gutter and
+        // indent come after it.
+        let text_end = if rtl_line { text_end - hang_l - hang_r } else { text_end };
         // List marker (before the line's text; zero-length char range so carets skip it).
         let pl = list_of(*para);
         if para_start_line && pl.list != ListStyle::None {
@@ -1118,23 +1706,25 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
         // Right-to-left runs are placed in visual order; trailing spaces take the paragraph's
         // direction (rule L1).
         let line_items = items.get(*s..*e).unwrap_or(&[]);
-        let order: Vec<usize> = if bidi.is_some() {
-            let para_level = u8::from(rtl_line);
-            let levels: Vec<u8> = line_items.iter().enumerate().map(|(k, it)| if *s + k >= vis_end { para_level } else { it.level }).collect();
-            visual_order(&levels)
-        } else {
-            (0..line_items.len()).collect()
-        };
-        for it in order.iter().filter_map(|k| line_items.get(*k)) {
+        let para_level = u8::from(rtl_line);
+        let levels: Vec<u8> = line_items.iter().enumerate().map(|(k, it)| if *s + k >= vis_end { para_level } else { it.level }).collect();
+        let order = visual_order(&levels);
+        // Each gap opens at its visual boundary; trailing spaces widen where they are.
+        let after: Vec<bool> = (0..line_items.len()).map(|k| widens(*s + k)).collect();
+        let gaps_at = visual_gaps(&levels, &after, vis_end - *s);
+        let text_start = out.glyphs.len();
+        for (i, &k) in order.iter().enumerate() {
+            let Some(it) = line_items.get(k) else { continue };
             if is_line_break(it.ch) {
                 continue;
             }
             out.glyphs.extend(glyph_at(&styles, it, pen, baseline));
             pen += it.adv;
-            if it.stretches() {
+            if gaps_at.get(i).copied().unwrap_or(false) {
                 pen += justify_extra;
             }
         }
+        condense_glyphs(out.glyphs.get_mut(text_start..).unwrap_or(&mut []), letters_x, condense);
         let char_start = items.get(*s).map(|it| it.char_start).unwrap_or_else(|| chars.len());
         let char_end = items.get(e.saturating_sub(1)).map(|it| it.char_end).unwrap_or(char_start).max(char_start);
         out.lines.push(Line {
@@ -1157,7 +1747,20 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
     out.width = out.lines.iter().map(|l| l.width).fold(0.0, f64::max);
     finish_layout(
         &mut out,
-        LayoutFinish { text, box_width, box_height, wrap, lines: &lines, items: &items, styles: &styles, faces: &faces, first_cap, flow_height: y },
+        LayoutFinish {
+            text,
+            box_width,
+            box_height,
+            wrap,
+            lines: &lines,
+            items: &items,
+            styles: &styles,
+            faces: &faces,
+            first_cap,
+            flow_height: y,
+            stand_in_saved: followed && stand_in,
+            saved_box: stand_in.then(|| saved_box(text, box_width)).flatten(),
+        },
     );
 
     out
@@ -1165,29 +1768,34 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
 
 /// The markers of a text's paragraphs ("" for plain ones). Numbers count the items of one list at
 /// one level, restarting after a plain paragraph, a shallower item or the other kind of list,
-/// from the first item's start number; levels go 1. a. i. and • ◦ ▪, then round again.
+/// from the first item's start number; levels go 1. a. i., then round again; bullets are • at
+/// every level.
 pub(crate) fn list_markers(lists: &[ParaList]) -> Vec<String> {
-    const BULLETS: [&str; 3] = ["\u{2022}", "\u{25E6}", "\u{25AA}"];
-    let mut count = [(ListStyle::None, 0usize); figcraft_doc::MAX_LIST_INDENT as usize + 1];
+    // "Figma bullets will keep the same styling at all levels of indentation." (Create bulleted
+    // and numbered lists)
+    const BULLET: &str = "\u{2022}";
+    let starts = figcraft_doc::list_item_starts_counting(lists);
+    let mut count = [0usize; figcraft_doc::MAX_LIST_INDENT as usize + 1];
     lists
         .iter()
-        .map(|pl| {
+        .zip(starts)
+        .map(|(pl, starts)| {
             if pl.list == ListStyle::None {
-                count.fill((ListStyle::None, 0));
+                count.fill(0);
                 return String::new();
             }
             let d = usize::from(pl.indent).min(count.len() - 1);
             for c in count.iter_mut().skip(d + 1) {
-                *c = (ListStyle::None, 0);
+                *c = 0;
             }
             let Some(c) = count.get_mut(d) else { return String::new() };
             let first = usize::try_from(pl.start_offset).unwrap_or(usize::MAX).saturating_add(1);
-            *c = if c.0 == pl.list { (pl.list, c.1.saturating_add(1)) } else { (pl.list, first) };
+            *c = if starts { first } else { c.saturating_add(1) };
             match (pl.list, d % 3) {
-                (ListStyle::Numbered, 1) => format!("{}.", alpha(c.1)),
-                (ListStyle::Numbered, 2) => format!("{}.", roman(c.1)),
-                (ListStyle::Numbered, _) => format!("{}.", c.1),
-                _ => BULLETS.get(d % 3).copied().unwrap_or("\u{2022}").to_string(),
+                (ListStyle::Numbered, 1) => format!("{}.", alpha(*c)),
+                (ListStyle::Numbered, 2) => format!("{}.", roman(*c)),
+                (ListStyle::Numbered, _) => format!("{}.", *c),
+                _ => BULLET.to_string(),
             }
         })
         .collect()
@@ -1234,9 +1842,9 @@ fn roman(mut n: usize) -> String {
 }
 
 /// The width of one list level's gutter: room for the widest number plus half an em, at least one
-/// and a half ems (0 without lists).
+/// and a half ems (0 without lists, or plain paragraphs that kept a list level).
 fn list_step(lists: &[ParaList], markers: &[String], style: Option<&TextStyle>, face: Option<&Arc<Face>>) -> f64 {
-    if lists.iter().all(|l| l.list == ListStyle::None) {
+    if lists.iter().all(|l| l.list == ListStyle::None && l.indent == 0) {
         return 0.0;
     }
     let size = style.map(|s| sanitize_size(s.font_size)).unwrap_or(12.0);
@@ -1405,54 +2013,101 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
     }
     let small_at = |src: usize| src.checked_sub(start).and_then(|i| small.get(i)).copied().unwrap_or(false);
     let mut feats: Vec<Feature> = features.to_vec();
+    // These chars' own position wins over the layer's `sups` / `subs` (#2338).
+    let run_script = match style.position {
+        TextPosition::None => None,
+        TextPosition::Superscript => Some(b"sups"),
+        TextPosition::Subscript => Some(b"subs"),
+    };
+    if let Some(tag) = run_script {
+        feats.retain(|f| f.tag != Tag::new(b"sups") && f.tag != Tag::new(b"subs"));
+        feats.push(Feature::new(Tag::new(tag), 1, ..));
+    }
     if native_smcp {
         feats.push(Feature::new(Tag::new(b"smcp"), 1, ..));
     }
     // Variable fonts: the axis values the style asks for (named instance, implied weight, custom).
     let values = face.axis_values(style);
     let coords = face.coords(&values);
-    let mut raw: Vec<(u32, u32, i32, i32, i32)> = Vec::new();
-    if let Some(hb) = face.hb() {
-        let instance = (!coords.is_empty()).then(|| {
-            let vars = face
-                .axes
-                .iter()
-                .zip(&values)
-                .filter_map(|(a, v)| <[u8; 4]>::try_from(a.tag.as_bytes()).ok().map(|t| Variation { tag: Tag::new(&t), value: *v as f32 }));
-            ShaperInstance::from_variations(&hb, vars)
-        });
-        let shaper = face.shaper.shaper(&hb).instance(instance.as_ref()).build();
-        let mut buf = UnicodeBuffer::new();
-        for (u, src, _) in &mapped {
-            buf.add(*u, *src as u32);
+    let shape = |feats: &[Feature]| -> Vec<(u32, u32, i32, i32, i32)> {
+        let mut raw = Vec::new();
+        if let Some(hb) = face.hb() {
+            let instance = (!coords.is_empty()).then(|| {
+                let vars = face
+                    .axes
+                    .iter()
+                    .zip(&values)
+                    .filter_map(|(a, v)| <[u8; 4]>::try_from(a.tag.as_bytes()).ok().map(|t| Variation { tag: Tag::new(&t), value: *v as f32 }));
+                ShaperInstance::from_variations(&hb, vars)
+            });
+            let shaper = face.shaper.shaper(&hb).instance(instance.as_ref()).build();
+            let mut buf = UnicodeBuffer::new();
+            for (u, src, _) in &mapped {
+                buf.add(*u, *src as u32);
+            }
+            let rtl = seg.level % 2 == 1;
+            buf.set_direction(if rtl { Direction::RightToLeft } else { Direction::LeftToRight });
+            buf.guess_segment_properties();
+            let gb = shaper.shape(buf, ShapeOptions::new().features(feats));
+            for (info, pos) in gb.glyph_infos().iter().zip(gb.glyph_positions()) {
+                raw.push((info.glyph_id, info.cluster, pos.x_advance, pos.x_offset, pos.y_offset));
+            }
+            // Right-to-left glyphs come out in visual order; items are kept in logical order
+            // (lines put runs back in visual order).
+            if rtl {
+                raw.reverse();
+            }
+        } else {
+            for (u, src, _) in &mapped {
+                let gid = face.glyph_for(*u);
+                raw.push((gid, *src as u32, face.advance_at(gid, &coords) as i32, 0, 0));
+            }
         }
-        let rtl = seg.level % 2 == 1;
-        buf.set_direction(if rtl { Direction::RightToLeft } else { Direction::LeftToRight });
-        buf.guess_segment_properties();
-        let gb = shaper.shape(buf, ShapeOptions::new().features(&feats));
-        for (info, pos) in gb.glyph_infos().iter().zip(gb.glyph_positions()) {
-            raw.push((info.glyph_id, info.cluster, pos.x_advance, pos.x_offset, pos.y_offset));
-        }
-        // Right-to-left glyphs come out in visual order; items are kept in logical order (lines
-        // put runs back in visual order).
-        if rtl {
-            raw.reverse();
-        }
-    } else {
-        for (u, src, _) in &mapped {
-            let gid = face.glyph_for(*u);
-            raw.push((gid, *src as u32, face.advance_at(gid, &coords) as i32, 0, 0));
+        raw
+    };
+    let mut raw = shape(&feats);
+    // Superscript or subscript (`sups` / `subs` on the node): the face's own glyphs where it has
+    // the feature and every letter or digit here got one; otherwise synthesised from the standard
+    // glyphs, shrunk and shifted ("Figma draws a synthesized version by using the font's standard
+    // version of the character, shrinking it, and positioning it accordingly"; a run mixing
+    // available and unavailable glyphs is synthesised whole, "for consistency").
+    let script = [(b"sups", true), (b"subs", false)].into_iter().find(|(tag, _)| feats.iter().any(|f| f.tag == Tag::new(tag) && f.value != 0));
+    // The glyph a cluster's character has on its own, after the case mapping shaping saw.
+    let plain_gid = |cl: usize| mapped.iter().find(|(_, src, _)| *src == cl).map(|(u, _, _)| face.glyph_for(*u));
+    let unchanged = |raw: &[(u32, u32, i32, i32, i32)]| {
+        raw.iter().any(|&(gid, cl, ..)| {
+            let cl = cl as usize;
+            chars.get(cl).is_some_and(|c| c.is_alphanumeric()) && plain_gid(cl) == Some(gid)
+        })
+    };
+    let synth = script.filter(|(tag, _)| !face.has_feature(tag) || unchanged(&raw));
+    if let Some((tag, _)) = synth
+        && face.has_feature(tag)
+    {
+        let plain: Vec<Feature> = feats.iter().filter(|f| f.tag != Tag::new(tag)).cloned().collect();
+        raw = shape(&plain);
+    }
+    let (script_scale, script_shift) = synth.map_or((1.0, 0.0), |(_, up)| if up { face.superscript } else { face.subscript });
+    let n = raw.len();
+    // Cluster end: the next larger cluster value, else the segment end. A glyph in the same
+    // cluster as the next one shares its end, so many glyphs of one cluster aren't rescanned.
+    let mut cends = vec![0usize; n];
+    for gi in (0..n).rev() {
+        let Some(&(_, cl, ..)) = raw.get(gi) else { continue };
+        let cl = cl as usize;
+        let shared = raw.get(gi + 1).filter(|r| r.1 as usize == cl).and_then(|_| cends.get(gi + 1).copied());
+        let cend = shared.unwrap_or_else(|| raw.iter().skip(gi + 1).map(|r| r.1 as usize).find(|c| *c > cl).unwrap_or(end).max(cl + 1));
+        if let Some(slot) = cends.get_mut(gi) {
+            *slot = cend;
         }
     }
-    let n = raw.len();
     for gi in 0..n {
         let Some(&(gid, cl, xa, xo, yo)) = raw.get(gi) else { continue };
         let cl = cl as usize;
-        // Cluster end: the next larger cluster value, else the segment end.
-        let cend = raw.iter().skip(gi + 1).map(|r| r.1 as usize).find(|c| *c > cl).unwrap_or(end).max(cl + 1);
+        let cend = cends.get(gi).copied().unwrap_or(cl + 1);
         let last_in_cluster = raw.get(gi + 1).is_none_or(|r| r.1 as usize != cl);
         let ch = chars.get(cl).copied().unwrap_or(' ');
-        let scale = if small_at(cl) { SMALL_CAP_SCALE } else { 1.0 };
+        let scale = if small_at(cl) { SMALL_CAP_SCALE } else { 1.0 } * script_scale;
         let spacing = if last_in_cluster { seg.spacing * (cend - cl) as f64 } else { 0.0 };
         // The glyph's own advance and what shaping added to it (kerning) each land on the grid.
         let own = face.advance_at(gid, &coords);
@@ -1465,7 +2120,7 @@ fn shape_segment(chars: &[char], seg: &Segment, face: &Arc<Face>, features: &[Fe
             adv,
             spacing,
             dx: f64::from(xo) * k * scale,
-            dy: f64::from(yo) * k * scale,
+            dy: f64::from(yo) * k * scale + script_shift * k,
             char_start: cl,
             char_end: cend,
             style: seg.st_idx,
@@ -1485,7 +2140,9 @@ impl TextLayout {
             gs.iter().map(move |g| {
                 let pad = g.size.abs() * 0.5;
                 let r = Rect::new(g.x.min(g.x + g.advance) - pad, l.top - pad, g.x.max(g.x + g.advance) + pad, l.top + l.height + pad);
-                figcraft_geom::transform_rect_bbox(g.warp, r)
+                // Off a path a warp only condenses a glyph whose advance and line are already
+                // condensed with it: the box holds it as is.
+                if self.on_path.is_some() { figcraft_geom::transform_rect_bbox(g.warp, r) } else { r }
             })
         });
         glyphs.chain(self.decorations.iter().map(|d| d.rect)).filter(|r| r.x0.is_finite() && r.y1.is_finite()).reduce(|a, b| a.union(b))

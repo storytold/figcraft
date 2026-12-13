@@ -17,6 +17,17 @@
 /// The schemes a URL stored in a document may use.
 const WEB_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
 
+/// `url` trimmed if it may be a component's documentation link: an http or https link
+/// ([`crate::dev_resources::check_url`]) that [`openable`] also opens, so a link that is taken is
+/// one that opens. Both setting and opening one go through this.
+pub fn check_docs_url(url: &str) -> Result<String, String> {
+    let url = crate::dev_resources::check_url(url)?;
+    if !openable(&url) {
+        return Err("a link has characters a browser can't open".into());
+    }
+    Ok(url)
+}
+
 /// Whether `url`, stored in a document, may be opened.
 ///
 /// Requires a scheme from [`WEB_SCHEMES`], compared ignoring ASCII case. A URL with no scheme is
@@ -26,6 +37,11 @@ const WEB_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
 pub fn openable(url: &str) -> bool {
     let url = url.trim();
     if url.is_empty() || url.chars().any(char::is_control) {
+        return false;
+    }
+    // Never valid in a URL unencoded, and read as syntax by the shells some openers go through
+    // (webbrowser on WSL hands the address to `cmd.exe /c start`, escaping only `&` and `^`).
+    if url.chars().any(|c| c.is_whitespace() || matches!(c, '|' | '<' | '>' | '"' | '`' | '\\' | '^')) {
         return false;
     }
     let Some((scheme, rest)) = url.split_once(':') else { return false };
@@ -44,5 +60,15 @@ pub fn openable(url: &str) -> bool {
     // `http` and `https` name a host, so the authority is required: `http:x` is not a web link,
     // and `http:///p` has no host.
     let Some(after) = rest.strip_prefix("//") else { return false };
-    !after.is_empty() && !after.starts_with('/')
+    if after.is_empty() || after.starts_with('/') {
+        return false;
+    }
+    // The authority is made of host characters only (an opener that can't parse the address may
+    // fall back to treating it as a file path).
+    let authority = after.split(['/', '?', '#']).next().unwrap_or_default();
+    // A query, fragment, userinfo or port alone does not supply a host.
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    !host.is_empty()
+        && !host.starts_with(':')
+        && authority.chars().all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || "-._~:@[]%!$&'()*+,;=".contains(c))
 }

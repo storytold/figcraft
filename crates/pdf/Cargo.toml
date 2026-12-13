@@ -9,6 +9,7 @@ description = "FigCraft PDF export (krilla): vector shapes, gradients, embedded 
 workspace = true
 
 [dependencies]
+craft-pdf = { workspace = true, features = ["write"] }
 figcraft-geom = { workspace = true }
 figcraft-color = { workspace = true }
 figcraft-doc = { workspace = true }
@@ -21,4 +22,7 @@ thiserror = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]
+# Tests render exported PDFs back to pixels.
+craft-pdf = { workspace = true, features = ["raster"] }
 flate2 = "1"
+figcraft-doc = { workspace = true, features = ["test-support"] }

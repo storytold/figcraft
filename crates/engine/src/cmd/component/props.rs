@@ -1,14 +1,14 @@
-use figcraft_doc::ordered_props;
+use figcraft_doc::{SlotSettings, ordered_props};
 
 use super::instance::preferred_arg;
 use super::variants::{fit_set, wrap_in_set};
 use super::{
     BTreeMap, Document, NodeId, NodeKind, PROP_BINDING, PropDef, Result, SLOT, Session, Value, VariableType, VariableValue, bad, boolean,
     default_variant, find_variant, get, id, id_of, inside_instance, instances_of, json, main_of, ok, owning_component, prop_default_value,
-    req_string, req_targets, set_boolean_default, slot_edited, slots_of, string, takes_value, targets, variant_conflicts, variant_name,
-    variant_options, variant_props, variant_set,
+    req_string, req_targets, set_boolean_default, set_value_default, slot_edited, slots_of, string, takes_value, targets, variant_conflicts,
+    variant_name, variant_options, variant_props, variant_set,
 };
-use crate::components::prop_list;
+use crate::components::{instance_prop_list, prop_list};
 
 /// Whether instance `id` has a component property `name` that a `kind` variable can drive (a
 /// boolean property takes a boolean variable, a text or variant property a string one).
@@ -218,6 +218,49 @@ fn set_prop_defs(doc: &mut Document, c: NodeId, rename: Option<(&str, &str)>, f:
     Ok(())
 }
 
+/// Give each of components `comps` that lacks it property `name` (`def`), and their existing
+/// instances its default.
+fn give_prop(doc: &mut Document, comps: &[NodeId], name: &str, def: &PropDef) -> Result<()> {
+    for c in comps {
+        if prop_defs(doc, *c).contains_key(name) {
+            continue;
+        }
+        set_prop_defs(doc, *c, None, |m| {
+            m.insert(name.to_string(), def.clone());
+        })?;
+        if !takes_value(def) {
+            continue;
+        }
+        for inst in instances_of(doc, *c) {
+            if let NodeKind::Instance { props, .. } = &mut doc.get_mut(inst)?.kind {
+                props.entry(name.to_string()).or_insert_with(|| prop_default_value(def));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Give every one of components `comps` (the variants of a set) the properties any of them has:
+/// a set's properties belong to all its variants, as `component.addProperty` gives them, so one
+/// made on a component before it was combined stays on an instance switched to another variant.
+/// A variant that has a property of that name keeps its own.
+pub(super) fn share_props(doc: &mut Document, comps: &[NodeId]) -> Result<()> {
+    let mut all: Vec<(String, PropDef)> = Vec::new();
+    for c in comps {
+        if let Some(NodeKind::Component { props, prop_order, .. }) = doc.node(*c).map(|n| &n.kind) {
+            for (k, d) in ordered_props(props, prop_order) {
+                if !all.iter().any(|(n, _)| n == k) {
+                    all.push((k.clone(), d.clone()));
+                }
+            }
+        }
+    }
+    for (name, def) in &all {
+        give_prop(doc, comps, name, def)?;
+    }
+    Ok(())
+}
+
 fn valid_prop_name(cmd: &str, name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() || name.contains([',', '=']) || name.chars().count() > 200 {
@@ -291,24 +334,11 @@ pub(super) fn add_prop_for(cmd: &str, s: &mut Session, p: &Value) -> Result<Valu
             if !layer_node.as_ref().is_some_and(|n| matches!(n.kind, NodeKind::Frame)) {
                 return Err(bad(cmd, "a slot is a frame inside the component: select one (or pass `layer`)"));
             }
-            PropDef::Slot { preferred: preferred_arg(cmd, doc, p)? }
+            PropDef::Slot { preferred: preferred_arg(cmd, doc, p)?, settings: SlotSettings::default() }
         }
         _ => return Err(bad(cmd, "type: boolean|text|instanceSwap|variant|slot")),
     };
-    for c in &comps {
-        set_prop_defs(doc, *c, None, |m| {
-            m.insert(name.clone(), def.clone());
-        })?;
-        // Existing instances get the default.
-        if !takes_value(&def) {
-            continue;
-        }
-        for inst in instances_of(doc, *c) {
-            if let NodeKind::Instance { props, .. } = &mut doc.get_mut(inst)?.kind {
-                props.entry(name.clone()).or_insert_with(|| prop_default_value(&def));
-            }
-        }
-    }
+    give_prop(doc, &comps, &name, &def)?;
     if let Some(l) = layer {
         bind(cmd, doc, l, Some(&name), None)?;
     }
@@ -514,8 +544,19 @@ pub(super) fn edit_prop(s: &mut Session, p: &Value) -> Result<Value> {
         },
         None => def.clone(),
     };
-    if let (Some(list), PropDef::Slot { preferred } | PropDef::InstanceSwap { preferred, .. }) = (preferred, &mut new_def) {
+    if let (Some(list), PropDef::Slot { preferred, .. } | PropDef::InstanceSwap { preferred, .. }) = (preferred, &mut new_def) {
         *preferred = list;
+    }
+    if SLOT_SETTINGS.iter().any(|k| p.get(k).is_some()) {
+        let PropDef::Slot { settings, .. } = &mut new_def else {
+            return Err(bad(cmd, format!("{} are for slot properties", SLOT_SETTINGS.map(|k| format!("`{k}`")).join(", "))));
+        };
+        slot_settings_arg(cmd, p, settings)?;
+    }
+    // The main's bound layers show a new text or instance swap default (before a rename, under the
+    // name they're bound to now).
+    if get(p, "default").is_some() && matches!(new_def, PropDef::Text { .. } | PropDef::InstanceSwap { .. }) {
+        set_value_default(doc, &comps, &name, &prop_default_value(&new_def)).map_err(|m| bad(cmd, m))?;
     }
     for c in &comps {
         let had = prop_defs(doc, *c).contains_key(&name);
@@ -537,6 +578,49 @@ pub(super) fn edit_prop(s: &mut Session, p: &Value) -> Result<Value> {
         set_boolean_default(doc, &comps, new_name.as_deref().unwrap_or(&name), default);
     }
     ok()
+}
+
+/// The `component.editProperty` parameters that change a slot's settings.
+const SLOT_SETTINGS: [&str; 5] = ["minItems", "maxItems", "preferredOnly", "showEmpty", "fillItems"];
+
+/// Change slot `settings` by the [`SLOT_SETTINGS`] parameters given: an item limit is a whole
+/// number (0 or `null` is no limit), the others are booleans. The minimum can't exceed the maximum.
+fn slot_settings_arg(cmd: &str, p: &Value, settings: &mut SlotSettings) -> Result<()> {
+    // `null` clears a limit, so it is read as given (`get` takes it for no value).
+    let limit = |k: &str| -> Result<Option<Option<u32>>> {
+        match p.get(k) {
+            None => Ok(None),
+            Some(Value::Null) => Ok(Some(None)),
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| bad(cmd, format!("`{k}`: a whole number of layers (0 = no limit)")))?;
+                Ok(Some((n > 0).then_some(n)))
+            }
+        }
+    };
+    let flag =
+        |k: &str| -> Result<Option<bool>> { get(p, k).map(|v| v.as_bool().ok_or_else(|| bad(cmd, format!("`{k}`: true or false")))).transpose() };
+    if let Some(v) = limit("minItems")? {
+        settings.min_items = v;
+    }
+    if let Some(v) = limit("maxItems")? {
+        settings.max_items = v;
+    }
+    for (k, field) in
+        [("preferredOnly", &mut settings.preferred_only), ("showEmpty", &mut settings.show_empty), ("fillItems", &mut settings.fill_items)]
+    {
+        if let Some(v) = flag(k)? {
+            *field = v;
+        }
+    }
+    if let (Some(min), Some(max)) = (settings.min_items, settings.max_items)
+        && min > max
+    {
+        return Err(bad(cmd, format!("the minimum ({min}) is more than the maximum ({max}) layers")));
+    }
+    Ok(())
 }
 
 pub(super) fn delete_prop(s: &mut Session, p: &Value) -> Result<Value> {
@@ -580,7 +664,10 @@ fn def_json(name: &str, d: &PropDef) -> Value {
         PropDef::Text { default } => json!({"name": name, "type": "text", "default": default}),
         PropDef::InstanceSwap { default, preferred } => json!({"name": name, "type": "instanceSwap", "default": default, "preferred": preferred}),
         PropDef::Variant { options, default } => json!({"name": name, "type": "variant", "default": default, "options": options}),
-        PropDef::Slot { preferred } => json!({"name": name, "type": "slot", "preferred": preferred}),
+        PropDef::Slot { preferred, settings } => json!({
+            "name": name, "type": "slot", "preferred": preferred, "minItems": settings.min_items, "maxItems": settings.max_items,
+            "preferredOnly": settings.preferred_only, "showEmpty": settings.show_empty, "fillItems": settings.fill_items,
+        }),
     }
 }
 
@@ -606,7 +693,8 @@ pub(crate) fn describe_props(doc: &Document, id: NodeId) -> Value {
     }
     // Slots: the frames (on a main) or this instance's copy, with whether it holds its own content.
     let slots = slots_of(doc, if values.is_some() { id } else { variant_set(doc, comp).unwrap_or(comp) });
-    for (k, d) in prop_list(doc, comp) {
+    let defs = if values.is_some() { instance_prop_list(doc, comp) } else { prop_list(doc, comp) };
+    for (k, d) in defs {
         let mut v = def_json(&k, &d);
         if !takes_value(&d) {
             let layers: Vec<NodeId> = slots.iter().filter(|(_, n)| *n == k).map(|(l, _)| *l).collect();

@@ -87,8 +87,10 @@ fn big_job(doc: &Arc<figcraft_doc::Document>, page: figcraft_doc::NodeId, scale:
         solo: None,
         proof: false,
         dots: None,
+        dark_sections: false,
         uid: 0,
-        revision: 0,
+        highlighter_generation: None,
+        live: Default::default(),
         zoom_preview: false,
         refine: false,
         gpu: false,
@@ -164,9 +166,10 @@ fn the_pencil_previews_its_stroke_in_its_colour_and_weight() {
     let mut u = Ui::new(Session::new());
     u.app.run("tool.set", json!({"tool": "pencil"}));
     let (color, weight) = figcraft_engine::tools::PENCIL_STROKE;
-    let preview = |shapes: &[Shape]| {
+    // The preview's line, of at least `min` points.
+    let preview = |shapes: &[Shape], min: usize| {
         shapes.iter().find_map(|s| match s {
-            Shape::Path(p) if !p.closed && p.points.len() >= 3 && p.stroke.color == egui::epaint::ColorMode::Solid(crate::theme::c32(color)) => {
+            Shape::Path(p) if !p.closed && p.points.len() >= min && p.stroke.color == egui::epaint::ColorMode::Solid(crate::theme::c32(color)) => {
                 Some(p.stroke.width)
             }
             _ => None,
@@ -180,13 +183,32 @@ fn the_pencil_previews_its_stroke_in_its_colour_and_weight() {
         u.frame(vec![egui::Event::PointerMoved(p)]);
     }
     let zoom = u.app.session.ds().unwrap().view.zoom;
-    let w = preview(&flat(&u.frame_output(vec![]).shapes)).expect("a preview while drawing");
+    let w = preview(&flat(&u.frame_output(vec![]).shapes), 3).expect("a preview while drawing");
     assert!((w - (weight * zoom) as f32).abs() < 0.01, "{w} for {weight} at {zoom}");
-    // Zoomed far out it stays visible.
+    // Zoomed far out it stays visible. The whole stroke is then a few screen pixels long and its
+    // 6-unit zigzag under a third of a pixel, so the smoothed stroke previewed (#3224) may be one
+    // straight piece, two points.
     u.app.session.ds_mut().unwrap().view.zoom = 0.05;
     let p = at(&u, 120.0, 40.0);
-    let w = preview(&flat(&u.frame_output(vec![egui::Event::PointerMoved(p)]).shapes)).expect("still previewing");
+    let w = preview(&flat(&u.frame_output(vec![egui::Event::PointerMoved(p)]).shapes), 2).expect("still previewing");
     assert!((w - 1.0).abs() < 0.01, "at least a point: {w}");
+}
+
+/// Over a dark page the Pencil's preview is white, as the stroke it makes will be (#1741).
+#[test]
+fn the_pencil_previews_white_over_a_dark_page() {
+    let mut u = Ui::new(Session::new());
+    u.app.run("page.setBackground", json!({"color": "#1E1E1E"}));
+    u.app.run("tool.set", json!({"tool": "pencil"}));
+    let white = egui::epaint::ColorMode::Solid(crate::theme::c32(figcraft_color::Color::WHITE));
+    let at = |u: &Ui, x: f64, y: f64| u.app.to_screen(x, y);
+    u.button(at(&u, 10.0, 10.0), true);
+    for i in 1..=6 {
+        let p = at(&u, 10.0 + 12.0 * f64::from(i), 10.0 + 6.0 * f64::from(i % 2));
+        u.frame(vec![egui::Event::PointerMoved(p)]);
+    }
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(shapes.iter().any(|s| matches!(s, Shape::Path(p) if !p.closed && p.points.len() >= 3 && p.stroke.color == white)), "a white preview");
 }
 
 #[test]

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use figcraft_collab::message::{self, Admin, AdminReply, ClientMsg, OpenHosting, PROTOCOL, ServerMsg};
 use figcraft_collab_net::{Endpoint, Invite, NetLimits, manage};
+use figcraft_doc::{NodeGuid, NodeId};
 use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::{Bytes, Message};
@@ -135,6 +136,13 @@ fn caps_per_address_and_for_everyone() {
     tight.hosting.max_total_bytes = 1;
     let mut store = Store::open(dir.path(), tight).unwrap();
     let e = store.publish_open(ip("203.0.113.3"), "Big", &snapshot("Big")).unwrap_err();
+    assert!(e.contains("server is full"), "{e}");
+    drop(store);
+    // Files for everyone (#1402): the count says the server is full too.
+    let mut few = c.store();
+    few.max_files = 2;
+    let mut store = Store::open(dir.path(), few).unwrap();
+    let e = store.publish_open(ip("203.0.113.3"), "Third", &snapshot("Third")).unwrap_err();
     assert!(e.contains("server is full"), "{e}");
     drop(store);
     // Publishing too often.
@@ -319,11 +327,29 @@ fn participants_report_files_to_the_operator() {
     let mut server = crate::start(&cfg).unwrap();
     let url = format!("ws://{}/", server.addr());
     let mut a = session("Ada");
+    // Two layers with known tokens ride along in the upload: a freshly minted rectangle's token
+    // and the page's explicit zero. A negotiation that dropped them would still pass a plain
+    // rejoin check (the server derives stand-ins), so their exact values are pinned below.
+    let made = ex(&mut a, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 30}));
+    let minted_id = NodeId(made["id"].as_u64().unwrap());
+    let minted = a.doc().unwrap().node(minted_id).unwrap().guid;
+    assert!(!minted.is_zero(), "a known minted token to track");
+    let zero_id = {
+        let d = a.doc_mut().unwrap();
+        let page = d.first_page().unwrap();
+        d.node_mut(page).unwrap().guid = NodeGuid::ZERO;
+        page
+    };
+    assert_eq!(a.doc().unwrap().node(zero_id).unwrap().guid, NodeGuid::ZERO);
     ex(&mut a, "collab.publish", json!({"server": url, "name": "Flyer"}));
     pump(&mut [&mut a], "the publish", |s| live(s[0]) && s[0].live().published.is_some());
     let p = a.live().published.clone().unwrap();
     let mut b = join(&p.view, "Bo");
     pump(&mut [&mut a, &mut b], "Bo in", |s| live(s[1]) && s[1].live().hosting.is_some());
+    // Rejoined from the server's copy: both tokens are byte-for-byte the published ones (the
+    // zero stays zero; neither was dropped in negotiation and reminted by the server).
+    assert_eq!(b.doc().unwrap().node(minted_id).unwrap().guid, minted, "the minted token survives keyless publish + rejoin");
+    assert_eq!(b.doc().unwrap().node(zero_id).unwrap().guid, NodeGuid::ZERO, "an explicit zero survives as zero");
     assert!(b.execute("collab.report", &json!({"reason": "   "})).is_err());
     ex(&mut b, "collab.report", json!({"reason": "Spam\nwith a link"}));
     pump(&mut [&mut b], "the answer", |s| s[0].message.as_deref().is_some_and(|m| m.contains("operator")));
@@ -371,6 +397,25 @@ fn forwarded_addresses_count_only_from_the_trusted_proxy() {
     cli(&c, Command::Block { ip: "203.0.113.9".into() }).unwrap();
     assert!(matches!(via_proxy(addr, "203.0.113.9").1, ServerMsg::Refused { .. }));
     assert!(matches!(via_proxy(addr, "203.0.113.10").1, ServerMsg::Hosting(_)));
+    server.stop();
+    // A range containing the proxy's address believes it the same way (a proxy whose own address
+    // isn't fixed, in a container network).
+    c.trusted_proxy = Some("127.0.0.0/8".into());
+    let mut server = crate::start(&c).unwrap();
+    let addr = server.addr();
+    let (_one, r) = via_proxy(addr, "203.0.113.1");
+    assert!(matches!(r, ServerMsg::Hosting(_)));
+    let (_two, r) = via_proxy(addr, "203.0.113.2");
+    assert!(matches!(r, ServerMsg::Hosting(_)));
+    server.stop();
+    // A range the proxy isn't in is no trusted proxy.
+    c.trusted_proxy = Some("10.0.0.0/8".into());
+    let mut server = crate::start(&c).unwrap();
+    let addr = server.addr();
+    let (_one, r) = via_proxy(addr, "203.0.113.1");
+    assert!(matches!(r, ServerMsg::Hosting(_)));
+    let (_two, r) = via_proxy(addr, "203.0.113.2");
+    assert!(matches!(r, ServerMsg::Refused { .. }));
     server.stop();
     // Without a trusted proxy the header is anyone's to forge: the connection's own address counts.
     c.trusted_proxy = None;
@@ -480,6 +525,8 @@ fn open_mode_has_safe_defaults_and_warns_the_operator() {
     assert!(set.warnings().is_empty(), "{:?}", set.warnings());
     assert_eq!(set.file_mb(), 8);
     assert!(Config { trusted_proxy: Some("localhost".into()), ..set.clone() }.check().is_err());
+    assert!(Config { trusted_proxy: Some("10.0.0.0/8".into()), ..set.clone() }.check().is_ok(), "a proxy in a container network");
+    assert!(Config { trusted_proxy: Some("10.0.0.0/33".into()), ..set.clone() }.check().is_err());
     assert!(Config { terms_url: "javascript:alert(1)".into(), ..set.clone() }.check().is_err());
     // Clients keep track of at most `MAX_PEERS` others (#1121).
     let people = figcraft_collab::message::MAX_PEERS;

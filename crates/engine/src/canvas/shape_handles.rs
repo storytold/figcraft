@@ -6,13 +6,21 @@
 //!   [`INSET_PX`] in, so it can be grabbed at radius 0). Dragging it along the bisector sets the
 //!   radius of every corner; with Alt, only that corner of a rectangle or frame (the documentation
 //!   is silent on Alt).
+//! - **Count**: a polygon's or star's sits on its first point clockwise from the top; dragging it
+//!   sets the count from the pointer's angle about the centre, measured clockwise from the top
+//!   point: `round(360 / angle)`, clamped to 3 to 60 (measured in Figma's web app, 2026-11-12; a
+//!   polygon's maximum wasn't read).
 //! - **Ratio**: a star's sits on its first inner point; dragging it towards or away from the
 //!   centre sets the inner radius as a share of the outer one.
+//! - **FontSize**: a text layer's sits on the middle of its box's bottom edge; dragging it down
+//!   makes the text bigger and up smaller, scaling it about its top-left corner as the Scale tool
+//!   does (font size, pixel line height and letter spacing together), the font size on whole
+//!   pixels.
 //!
 //! Positions are in page coordinates and work for rotated and flipped layers at any zoom; the
-//! handles hide on layers smaller than [`MIN_PX`] on screen. The Move tool's gesture (`tools.rs`)
-//! writes the result through `node.set` (`cornerRadius`, `topLeftRadius`…, `innerRadius`), one
-//! undo step per drag.
+//! handles hide on layers smaller than [`MIN_PX`] on screen (text: [`crate::tools::SMALL_BOX_PX`]).
+//! The Move tool's gesture (`tools.rs`) writes the result through `node.set` (`cornerRadius`,
+//! `topLeftRadius`…, `innerRadius`, `pointCount`; text: [`scale_text`]), one undo step per drag.
 
 use figcraft_doc::{Document, Node, NodeId, NodeKind};
 use figcraft_geom::{Affine, Point, Vec2};
@@ -20,18 +28,23 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 /// One shape handle: a corner's radius (corner index: tl, tr, br, bl; 0 for a polygon's or
-/// star's top point) or a star's ratio.
+/// star's top point), a star's ratio, a polygon's or star's point count or a text's size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum ShapeHandle {
     Radius { corner: usize },
     Ratio,
+    Count,
+    FontSize,
 }
 
 /// Layers smaller than this on screen (either side, in pixels) show no shape handles.
 pub const MIN_PX: f64 = 48.0;
 /// How far in from its corner a handle sits at least (screen pixels).
 pub const INSET_PX: f64 = 10.0;
+/// The fewest and most points the Count handle sets (a star's range in the help center).
+const COUNT_MIN: f64 = 3.0;
+const COUNT_MAX: f64 = 60.0;
 /// How near the pointer must be to pick a handle (screen pixels).
 const HIT_PX: f64 = 6.0;
 
@@ -108,14 +121,103 @@ fn target<'a>(doc: &'a Document, sel: &[NodeId], zoom: f64) -> Option<(NodeId, &
         .then(|| (*id, n, t, INSET_PX / (zoom * s)))
 }
 
+/// The selected text whose size handle shows (only it, not locked nor in a locked layer, visible, at least
+/// [`crate::tools::SMALL_BOX_PX`] tall on screen so a press on a short text still moves it), with
+/// its local → page transform.
+fn text_target<'a>(doc: &'a Document, sel: &[NodeId], zoom: f64) -> Option<(&'a Node, Affine)> {
+    let [id] = sel else { return None };
+    let n = doc.node(*id)?;
+    let t = doc.world_transform(*id);
+    let s = t.determinant().abs().sqrt();
+    let ok = !crate::tools::locked_in(doc, *id)
+        && n.visible
+        && matches!(n.kind, NodeKind::Text(_))
+        && zoom.is_finite()
+        && zoom > 0.0
+        && s.is_finite()
+        && s > 1e-9;
+    (ok && n.height * s * zoom >= crate::tools::SMALL_BOX_PX).then_some((n, t))
+}
+
+/// Scale text `id` (in the drag's starting document) for its size handle pressed at page point
+/// `start` and dragged to `p` at `zoom`: the bottom edge moves with the pointer, the top-left corner
+/// stays, and the font size lands on whole pixels, as far as every run stays within 1 to 5000 (each
+/// keeps its share of it). Within [`crate::tools::DRAG_SLOP_PX`] of the press along the text's
+/// height nothing changes, so an unsteady press or a sideways drag keeps an odd size.
+pub fn scale_text(doc: &mut Document, id: NodeId, start: Point, p: Point, zoom: f64) -> crate::Result<()> {
+    let Some(n) = doc.node(id) else { return Ok(()) };
+    let NodeKind::Text(t) = &n.kind else { return Ok(()) };
+    let world = doc.world_transform(id);
+    let (a, b) = (world.inverse() * start, world.inverse() * p);
+    let dy = b.y - a.y;
+    // Only travel along the text's height counts: a sideways drag keeps an odd size too.
+    if (world * Point::new(a.x, b.y) - world * a).hypot() * zoom < crate::tools::DRAG_SLOP_PX {
+        return Ok(());
+    }
+    let sizes = || std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)).map(|s| s.font_size);
+    let (lo, hi, base) = (sizes().fold(f64::INFINITY, f64::min), sizes().fold(0.0, f64::max), t.style.font_size);
+    let size = base * (n.height + dy) / n.height;
+    // The whole sizes the base can take with every run inside 1 to 5000 (none when runs are too far
+    // apart in size to fit together).
+    let (min, max) = ((base / lo).ceil(), (base * 5000.0 / hi).floor());
+    if !(size.is_finite() && lo > 0.0 && base > 0.0 && min <= max) {
+        return Ok(());
+    }
+    let target = size.round().clamp(min, max);
+    let before: Vec<f64> = sizes().collect();
+    crate::cmd::arrange::scale_node(doc, id, target / base)?;
+    // `base * (target / base)` can miss `target` by a rounding error (49 to 1 gives 0.999…): pin
+    // what was the base size to `target` and keep every run within 1 to 5000.
+    if let NodeKind::Text(t) = &mut doc.get_mut(id)?.kind {
+        let pin = |st: &mut figcraft_doc::TextStyle, b: f64| st.font_size = if b == base { target } else { st.font_size.clamp(1.0, 5000.0) };
+        pin(&mut t.style, base);
+        for (r, b) in t.runs.iter_mut().zip(before.into_iter().skip(1)) {
+            pin(&mut r.style, b);
+        }
+    }
+    Ok(())
+}
+
 /// A star's ratio handle (local) for `ratio`.
 fn ratio_point(n: &Node, count: u32, ratio: f64) -> Option<Point> {
     figcraft_geom::star_points(n.width, n.height, count, ratio).get(1).copied()
 }
 
+/// The Count handle (local): a polygon's vertex 1 or a star's outer point 1, the first clockwise
+/// from the top.
+fn count_point(n: &Node) -> Option<Point> {
+    match n.kind {
+        NodeKind::Polygon { count } => figcraft_geom::polygon_points(n.width, n.height, count).get(1).copied(),
+        NodeKind::Star { count, inner_ratio } => figcraft_geom::star_points(n.width, n.height, count, inner_ratio).get(2).copied(),
+        _ => None,
+    }
+}
+
+/// The count a pointer at local point `q` sets: `round(360 / angle)` for its clockwise angle from
+/// the top about the centre, on the unit circle the shape's box maps from; finite for any `q`.
+fn count_at(n: &Node, q: Point) -> Option<f64> {
+    let (rx, ry) = (n.width / 2.0, n.height / 2.0);
+    if rx.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || ry.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+        return None;
+    }
+    let (x, y) = (q.x / rx - 1.0, q.y / ry - 1.0);
+    // On the centre there is no direction (atan2 of two zeros would read as 180 degrees): treat it
+    // as no angle, the most points.
+    if x.hypot(y) < 1e-9 {
+        return Some(COUNT_MAX);
+    }
+    let angle = x.atan2(-y).rem_euclid(std::f64::consts::TAU).to_degrees();
+    let count = (360.0 / angle.max(1e-9)).round();
+    count.is_finite().then(|| count.clamp(COUNT_MIN, COUNT_MAX))
+}
+
 /// The shape handles of the selection at `zoom` (screen pixels per page unit): each handle and
 /// where it is (page coordinates).
 pub fn handles(doc: &Document, sel: &[NodeId], zoom: f64) -> Vec<(ShapeHandle, [f64; 2])> {
+    if let Some((n, t)) = text_target(doc, sel, zoom) {
+        let q = t * Point::new(n.width / 2.0, n.height);
+        return vec![(ShapeHandle::FontSize, [q.x, q.y])];
+    }
     let Some((_, n, t, inset)) = target(doc, sel, zoom) else { return vec![] };
     let pt = |p: Point| {
         let q = t * p;
@@ -127,6 +229,9 @@ pub fn handles(doc: &Document, sel: &[NodeId], zoom: f64) -> Vec<(ShapeHandle, [
         && let Some(p) = ratio_point(n, count, inner_ratio)
     {
         out.push((ShapeHandle::Ratio, pt(p)));
+    }
+    if let Some(p) = count_point(n) {
+        out.push((ShapeHandle::Count, pt(p)));
     }
     out
 }
@@ -160,6 +265,10 @@ pub fn drag(doc: &Document, id: NodeId, h: ShapeHandle, p: Point, alt: bool) -> 
             };
             Some(Map::from_iter([(key.to_string(), json!(r))]))
         }
+        ShapeHandle::Count => {
+            count_point(n)?;
+            Some(Map::from_iter([("pointCount".to_string(), json!(count_at(n, q)?))]))
+        }
         ShapeHandle::Ratio => {
             let NodeKind::Star { count, .. } = n.kind else { return None };
             // Along the inner point's ray, measured on the unit circle the star's box maps from.
@@ -169,14 +278,19 @@ pub fn drag(doc: &Document, id: NodeId, h: ShapeHandle, p: Point, alt: bool) -> 
             let k = Vec2::new(q.x / rx - 1.0, q.y / ry - 1.0).dot(ray) / ray.hypot2().max(1e-12);
             k.is_finite().then(|| Map::from_iter([("innerRadius".to_string(), json!(k.clamp(0.001, 1.0)))]))
         }
+        // A scale, not one property: see `scale_text`.
+        ShapeHandle::FontSize => None,
     }
 }
 
-/// The live readout while dragging `h` of `id`: the corner's radius, or the star's ratio in percent.
+/// The live readout while dragging `h` of `id`: the corner's radius, the star's ratio in percent,
+/// the point count or the font size.
 pub fn value(doc: &Document, id: NodeId, h: ShapeHandle) -> Option<f64> {
     let n = doc.node(id)?;
     let v = match (h, &n.kind) {
         (ShapeHandle::Ratio, NodeKind::Star { inner_ratio, .. }) => inner_ratio * 100.0,
+        (ShapeHandle::Count, NodeKind::Polygon { count }) | (ShapeHandle::Count, NodeKind::Star { count, .. }) => f64::from(*count),
+        (ShapeHandle::FontSize, NodeKind::Text(t)) => t.style.font_size,
         (ShapeHandle::Radius { corner }, _) => corners(n).into_iter().nth(corner).map(|(c, r)| r.clamp(0.0, c.max_r))?,
         _ => return None,
     };

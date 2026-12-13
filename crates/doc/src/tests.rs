@@ -85,6 +85,52 @@ fn group_fits_children() {
 }
 
 #[test]
+fn group_fit_with_rotated_ellipse_keeps_its_tight_box() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let g = d.create(p, NodeKind::Group, "Group 1", 0.0, 0.0, 0.0, 0.0).unwrap();
+    let c = d.create(g, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "Circle", 0.0, 0.0, 200.0, 200.0).unwrap();
+    d.fit_to_children(g).unwrap();
+    let before = d.node(g).unwrap();
+    let (w0, h0) = (before.width, before.height);
+    assert!(w0 > 0.0 && h0 > 0.0);
+    // Turn the circle about its own centre: the ellipse's tight box does not change, the box of
+    // its rotated rect would be much wider.
+    let cn = d.get_mut(c).unwrap();
+    cn.transform = figcraft_geom::set_rotation_about_center(cn.transform, cn.width, cn.height, 45.0);
+    d.fit_to_children(g).unwrap();
+    let after = d.node(g).unwrap();
+    assert!((after.width - w0).abs() < 1e-6, "width {} -> {}", w0, after.width);
+    assert!((after.height - h0).abs() < 1e-6, "height {} -> {}", h0, after.height);
+}
+
+#[test]
+fn group_fit_places_a_turned_oval_and_keeps_the_rect_box_of_an_arc() {
+    use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let mut fitted = |sweep: f64| {
+        let g = d.create(p, NodeKind::Group, "Group", 0.0, 0.0, 0.0, 0.0).unwrap();
+        let e = d.create(g, NodeKind::Ellipse { start: 0.0, sweep, inner: 0.0 }, "Oval", 10.0, 20.0, 200.0, 100.0).unwrap();
+        let en = d.get_mut(e).unwrap();
+        en.transform = figcraft_geom::set_rotation_about_center(en.transform, en.width, en.height, 45.0);
+        d.fit_to_children(g).unwrap();
+        d.world_bounds(g).unwrap()
+    };
+    // Radii 100 and 50 about (110, 70): turned 45 degrees it reaches hypot(100, 50) * sin 45
+    // both across and down.
+    let r = 100.0_f64.hypot(50.0) * FRAC_1_SQRT_2;
+    let oval = fitted(TAU);
+    for (got, want) in [(oval.x0, 110.0 - r), (oval.y0, 70.0 - r), (oval.x1, 110.0 + r), (oval.y1, 70.0 + r)] {
+        assert!((got - want).abs() < 1e-9, "{oval:?}");
+    }
+    // Half of it is no whole ellipse: the box of its turned rect.
+    let half = (200.0 + 100.0) * FRAC_1_SQRT_2;
+    let arc = fitted(PI);
+    assert!((arc.width() - half).abs() < 1e-9 && (arc.height() - half).abs() < 1e-9, "{arc:?}");
+}
+
+#[test]
 fn duplicate_remaps_ids_and_interactions() {
     let mut d = Document::new("x");
     let p = page(&d);
@@ -98,6 +144,7 @@ fn duplicate_remaps_ids_and_interactions() {
         duration_ms: 300,
         easing: proto::Easing::EaseOut,
         delay_ms: 0,
+        bound: Default::default(),
     });
     let f2 = d.duplicate_into(f, p, None).unwrap();
     let kids = d.node(f2).unwrap().children.clone();
@@ -137,7 +184,7 @@ fn region_paints_participate_in_colors_images_and_pattern_remapping() {
         figcraft_color::Paint::image("region-image", figcraft_color::ImageScaleMode::Fill),
         figcraft_color::Paint::pattern(source.0),
     ]);
-    let vector = d.create(group, NodeKind::Vector { network }, "Vector", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let vector = d.create(group, NodeKind::Vector { network: network.into() }, "Vector", 0.0, 0.0, 20.0, 20.0).unwrap();
     assert!(used_images(&d).contains("region-image"));
     let dup = d.duplicate_into(group, p, None).unwrap();
     let copied_children = d.node(dup).unwrap().children.clone();
@@ -223,6 +270,7 @@ fn text_case() {
     assert_eq!(style_weight("Semi Bold Italic"), 600);
     assert_eq!(style_weight("Black"), 900);
     assert_eq!(style_weight("Regular"), 400);
+    assert_eq!(style_weight("Hairline"), 100);
 }
 
 #[test]
@@ -305,12 +353,26 @@ fn collections_and_modes_resolve_stored_ids_never_by_name() {
 }
 
 #[test]
+fn corner_style_roundtrips_and_old_radii_default_to_round() {
+    use figcraft_geom::CornerStyle;
+    let legacy = serde_json::json!({"radii": [2.0, 4.0, 6.0, 8.0], "smoothing": 0.4});
+    let mut corners: crate::Corners = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(corners.style, CornerStyle::Round);
+    assert_eq!(serde_json::to_value(corners).unwrap(), legacy);
+    for style in [CornerStyle::Chamfer, CornerStyle::Concave] {
+        corners.style = style;
+        let saved = serde_json::to_value(corners).unwrap();
+        assert_eq!(serde_json::from_value::<crate::Corners>(saved).unwrap(), corners);
+    }
+}
+
+#[test]
 fn serde_roundtrip_and_repair() {
     let mut d = Document::new("x");
     let p = page(&d);
     let f = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 100.0).unwrap();
     d.get_mut(f).unwrap().layout = Some(AutoLayout::default());
-    d.create(f, NodeKind::Text(TextData::new("Hi")), "Hi", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.create(f, NodeKind::Text(TextData::new("Hi").into()), "Hi", 0.0, 0.0, 10.0, 10.0).unwrap();
     d.create(f, NodeKind::Star { count: 5, inner_ratio: 0.4 }, "S", 0.0, 0.0, 10.0, 10.0).unwrap();
     let j = serde_json::to_string(&d).unwrap();
     let back: Document = serde_json::from_str(&j).unwrap();
@@ -349,6 +411,20 @@ fn repair_drops_cycles_and_repeated_children() {
 }
 
 #[test]
+fn repair_lists_a_page_once_however_often_the_file_lists_it() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let q = d.add_page("Two");
+    let mut v = serde_json::to_value(&d).unwrap();
+    v["pages"] = serde_json::json!([p, q, p, q, p]);
+    let mut bad: Document = serde_json::from_value(v).unwrap();
+    assert!(bad.validate().iter().any(|i| i.contains("listed twice")), "{:?}", bad.validate());
+    bad.repair();
+    assert!(bad.validate().is_empty(), "{:?}", bad.validate());
+    assert_eq!(bad.pages, vec![p, q]);
+}
+
+#[test]
 fn validate_caps_the_issue_list() {
     let mut d = Document::new("x");
     let p = page(&d);
@@ -379,6 +455,7 @@ fn auto_layout_loads_files_without_grid_tracks() {
 fn node_id_parse() {
     assert_eq!("12".parse::<NodeId>().unwrap(), NodeId(12));
     assert_eq!("0:12".parse::<NodeId>().unwrap(), NodeId(12));
+    assert_eq!(NodeId(12).link().parse::<NodeId>().unwrap(), NodeId(12));
     assert!("x".parse::<NodeId>().is_err());
 }
 
@@ -447,7 +524,7 @@ fn text_style_updates_merge_equal_runs() {
     t.link_text_style(2, 4, &def, "S");
     t.restyle(2, 4, |s| s.font_size = 24.0);
     assert_eq!(t.runs.len(), 2);
-    t.update_text_style("S", &TextStyle { font_size: 24.0, ..def.clone() });
+    t.update_text_style("S", Some(&def), &TextStyle { font_size: 24.0, ..def.clone() });
     let spans = t.spans();
     assert_eq!(spans.len(), 1);
     assert_eq!((spans[0].0, spans[0].1), (0, 4));
@@ -561,12 +638,12 @@ fn hit_test_even_odd_vector_hole_misses() {
     };
     let mut d = Document::new("x");
     let p = page(&d);
-    let eo = d.create(p, NodeKind::Vector { network: ring(WindingRule::EvenOdd) }, "V", 0.0, 0.0, 200.0, 200.0).unwrap();
+    let eo = d.create(p, NodeKind::Vector { network: ring(WindingRule::EvenOdd).into() }, "V", 0.0, 0.0, 200.0, 200.0).unwrap();
     assert_eq!(d.hit_test(p, Point::new(20.0, 100.0), 0.0, None), Some(eo));
     assert_eq!(d.hit_test(p, Point::new(100.0, 100.0), 0.0, None), None, "the hole is not filled");
     let mut d = Document::new("x");
     let p = page(&d);
-    let nz = d.create(p, NodeKind::Vector { network: ring(WindingRule::NonZero) }, "V", 0.0, 0.0, 200.0, 200.0).unwrap();
+    let nz = d.create(p, NodeKind::Vector { network: ring(WindingRule::NonZero).into() }, "V", 0.0, 0.0, 200.0, 200.0).unwrap();
     assert_eq!(d.hit_test(p, Point::new(100.0, 100.0), 0.0, None), Some(nz));
 }
 
@@ -580,6 +657,22 @@ fn is_ancestor_holds_for_very_deep_chains() {
     }
     assert!(d.is_ancestor(root, leaf));
     assert!(matches!(d.reparent(root, leaf, None), Err(DocError::Cycle(..))));
+}
+
+#[test]
+fn render_bounds_of_a_doubled_child_list_end_at_once() {
+    // A file can list a child twice at every level: 2^40 visits if each is walked.
+    let mut d = Document::new("x");
+    let mut parent = page(&d);
+    let mut groups = Vec::new();
+    for _ in 0..40 {
+        parent = d.create(parent, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+        groups.push(parent);
+    }
+    for w in groups.windows(2) {
+        d.node_mut(w[0]).unwrap().children.push(w[1]);
+    }
+    assert!(d.world_render_bounds(groups[0]).is_some());
 }
 
 #[test]
@@ -665,6 +758,250 @@ fn two_segment_closed_loop_rounded_corners() {
     assert_eq!(r.regions[0].loops[0].len(), 4, "both arcs are in the loop");
     let path = net.fill_path();
     assert!(!path.elements().is_empty());
+    // Both points sit next to the curved segment, so smoothing keeps their plain arcs.
+    assert_eq!(net.rounded_smoothed(0.6), net.rounded(), "a corner next to a curve keeps the plain arc");
+}
+
+/// A closed 100 × 100 square whose corners (top left, top right, bottom right, bottom left) have
+/// radii `radii`.
+fn rounded_square(radii: [f64; 4]) -> VectorNetwork {
+    let pts = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)];
+    let mut net = VectorNetwork::from_points(&pts, true);
+    for (v, r) in net.vertices.iter_mut().zip(radii) {
+        v.radius = r;
+    }
+    net
+}
+
+/// The area a closed path encloses, whichever way it runs.
+fn area_of(p: &figcraft_geom::BezPath) -> f64 {
+    use figcraft_geom::Shape;
+    p.area().abs()
+}
+
+#[test]
+fn closed_vectors_smooth_each_rounded_point_with_its_own_radius() {
+    use figcraft_geom::Shape;
+    use figcraft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveNearest};
+    // (point radii, smoothing, derivation): a closed square draws the smoothed rectangle's corners,
+    // each point keeping its own radius and a point without one staying sharp.
+    let rows: Vec<([f64; 4], f64, &str)> = vec![
+        ([20.0; 4], 0.6, "one radius on every point"),
+        ([30.0, 0.0, 10.0, 0.0], 0.6, "each point keeps its own radius; points without one stay sharp"),
+        ([12.0; 4], 1.0, "full smoothing"),
+        ([40.0; 4], 0.6, "a corner too large for its edges loses smoothing first"),
+    ];
+    for (radii, s, why) in rows {
+        let net = rounded_square(radii);
+        let smoothed = net.rounded_smoothed(s).unwrap().fill_path();
+        // The rectangle's corners take [top left, top right, bottom right, bottom left] radii.
+        let want = area_of(&figcraft_geom::rounded_rect(100.0, 100.0, radii, s));
+        let got = area_of(&smoothed);
+        assert!((got - want).abs() < 0.1, "{why}: {got} vs the smoothed rectangle's {want}");
+        assert!((got - area_of(&net.fill_path())).abs() > 1.0, "{why}: smoothing changes the outline");
+        let b = smoothed.bounding_box();
+        assert!(b.x0 >= -1e-6 && b.y0 >= -1e-6 && b.x1 <= 100.0 + 1e-6 && b.y1 <= 100.0 + 1e-6, "{why}: {b:?}");
+    }
+    // The sharp points stay on the outline, and the outline has no kinks at the rounded points.
+    let smoothed = rounded_square([30.0, 0.0, 10.0, 0.0]).rounded_smoothed(0.6).unwrap();
+    let path = smoothed.fill_path();
+    for p in [Point::new(100.0, 0.0), Point::new(0.0, 100.0)] {
+        let d = path.segments().map(|seg| seg.nearest(p, 1e-9).distance_sq).fold(f64::INFINITY, f64::min);
+        assert!(d < 1e-12, "the sharp point {p:?} stays a corner");
+    }
+    let segs: Vec<_> = path.segments().filter(|seg| seg.arclen(1e-6) > 1e-6).collect();
+    let mut kinks = 0;
+    for (i, seg) in segs.iter().enumerate() {
+        let next = segs[(i + 1) % segs.len()];
+        let out = (seg.eval(1.0) - seg.eval(1.0 - 1e-6)).normalize();
+        let into = (next.eval(1e-6) - next.eval(0.0)).normalize();
+        if out.dot(into) < 0.999 {
+            kinks += 1;
+        }
+    }
+    assert_eq!(kinks, 2, "only the two sharp points turn without a curve");
+    assert_eq!(smoothed.regions[0].loops[0].len(), smoothed.segments.len(), "the loop walks every curve once");
+}
+
+#[test]
+fn corner_smoothing_leaves_open_paths_and_zero_alone() {
+    let square = rounded_square([20.0; 4]);
+    assert_eq!(square.rounded_smoothed(0.0), square.rounded(), "no smoothing draws the plain rounded points");
+    assert_eq!(square.rounded_smoothed(f64::NAN), square.rounded(), "an unusable smoothing draws no smoothing");
+    // An open path (no closed region) keeps its plain arcs.
+    let pts = [Point::new(200.0, 0.0), Point::new(250.0, 0.0), Point::new(250.0, 50.0)];
+    let mut open = VectorNetwork::from_points(&pts, false);
+    for v in &mut open.vertices {
+        v.radius = 20.0;
+    }
+    assert!(open.regions.is_empty());
+    assert_eq!(open.rounded_smoothed(0.6), open.rounded(), "an open path takes no smoothing");
+    // In a network with a closed square and a separate open branch, only the square smooths.
+    let mut mixed = square.clone();
+    let base = mixed.vertices.len();
+    mixed.vertices.extend(open.vertices.iter().copied());
+    mixed.segments.extend(open.segments.iter().map(|s| Segment { a: s.a + base, b: s.b + base, ..*s }));
+    let runs = mixed.rounded_smoothed(0.6).unwrap().stroke_runs();
+    let open_run = runs.iter().find(|r| !r.closed).expect("the open branch");
+    assert_eq!(open_run.path, open.rounded().unwrap().stroke_runs()[0].path, "the open branch keeps its plain arc");
+    let closed_run = runs.iter().find(|r| r.closed).expect("the square");
+    assert_eq!(closed_run.path, square.rounded_smoothed(0.6).unwrap().stroke_runs()[0].path, "the square smooths");
+    assert_ne!(closed_run.path, square.rounded().unwrap().stroke_runs()[0].path, "the square's smoothed corners differ from its arcs");
+}
+
+#[test]
+fn smoothed_vector_corners_stay_finite_on_awkward_networks() {
+    use figcraft_geom::Shape;
+    // A concave L, a square with a square hole, points with unusable radii and a loop that names a
+    // missing segment.
+    let l = [(0.0, 0.0), (100.0, 0.0), (100.0, 40.0), (40.0, 40.0), (40.0, 100.0), (0.0, 100.0)];
+    let mut concave = VectorNetwork::from_points(&l.map(|(x, y)| Point::new(x, y)), true);
+    for v in &mut concave.vertices {
+        v.radius = 1000.0;
+    }
+    let mut holed = rounded_square([10.0; 4]);
+    let hole = rounded_square([5.0; 4]);
+    let (base, seg_base) = (holed.vertices.len(), holed.segments.len());
+    holed.vertices.extend(hole.vertices.iter().map(|v| Vertex { x: 25.0 + v.x / 2.0, y: 25.0 + v.y / 2.0, ..*v }));
+    holed.segments.extend(hole.segments.iter().map(|s| Segment { a: s.a + base, b: s.b + base, ..*s }));
+    holed.regions[0].loops.push((seg_base..seg_base + hole.segments.len()).collect());
+    holed.regions[0].winding = WindingRule::EvenOdd;
+    let mut odd = rounded_square([f64::INFINITY, 10.0, f64::NAN, 10.0]);
+    odd.regions[0].loops[0].push(99);
+    for (net, s, why) in [(&concave, 1.0, "concave"), (&holed, 0.6, "holed"), (&odd, 0.6, "odd radii")] {
+        let drawn = net.rounded_smoothed(s).unwrap();
+        let b = drawn.fill_path().bounding_box();
+        assert!([b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()), "{why}: {b:?}");
+        assert!(b.x0 >= -1e-6 && b.y0 >= -1e-6 && b.x1 <= 100.0 + 1e-6 && b.y1 <= 100.0 + 1e-6, "{why}: {b:?}");
+        assert!(!drawn.stroke_path().elements().is_empty(), "{why}");
+    }
+    let concave_path = concave.rounded_smoothed(1.0).unwrap().fill_path();
+    assert_ne!(concave_path, concave.fill_path(), "the concave L smooths");
+    assert!(concave_path.winding(Point::new(20.0, 60.0)) != 0, "the L stays filled");
+    let holed_net = holed.rounded_smoothed(0.6).unwrap();
+    assert!(!holed_net.fill_contains(Point::new(50.0, 50.0)) && holed_net.fill_contains(Point::new(12.0, 50.0)), "the hole stays a hole");
+}
+
+#[test]
+fn clicks_on_a_smoothed_vector_corner_follow_the_drawn_fill() {
+    // A closed square with rounded points and smoothing: a click between the plain arc and the
+    // smoothed corner selects the layer only where the smoothed fill is drawn.
+    let pts = [Point::new(0.0, 0.0), Point::new(1000.0, 0.0), Point::new(1000.0, 1000.0), Point::new(0.0, 1000.0)];
+    let mut net = VectorNetwork::from_points(&pts, true);
+    for v in &mut net.vertices {
+        v.radius = 200.0;
+    }
+    let smoothed = net.rounded_smoothed(1.0).unwrap();
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let v = d.create(p, NodeKind::Vector { network: net.clone().into() }, "V", 0.0, 0.0, 1000.0, 1000.0).unwrap();
+    let n = d.node_mut(v).unwrap();
+    n.corners.smoothing = 1.0;
+    n.strokes.clear();
+    // Walk the row 20 units below the top edge inward to where each outline starts covering it.
+    let first_inside = |inside: &dyn Fn(Point) -> bool| (0..5_000).map(|i| f64::from(i) * 0.1).find(|&x| inside(Point::new(x, 20.0)));
+    let plain = first_inside(&|pt| net.fill_contains(pt)).unwrap();
+    let drawn = first_inside(&|pt| smoothed.fill_contains(pt)).unwrap();
+    assert!((plain - drawn).abs() > 5.0, "smoothing moves the corner: plain {plain}, smoothed {drawn}");
+    let pt = Point::new((plain + drawn) / 2.0, 20.0);
+    assert_ne!(net.fill_contains(pt), smoothed.fill_contains(pt));
+    assert_eq!(d.hit_test(p, pt, 0.0, None).is_some(), smoothed.fill_contains(pt), "the click follows the smoothed corner at {pt:?}");
+    assert_eq!(d.hit_test(p, Point::new(500.0, 500.0), 0.0, None), Some(v));
+}
+
+/// A rectangle whose top-right corner was cut off in the vector editor (a diagonal between a point
+/// on the top edge and one on the right edge), then rounded: the fill, which the fill and the
+/// selection outline draw, is cut by an arc at every point just as the stroke is, however the loop
+/// lists its segments and whichever way each one runs (#1951, #1506).
+#[test]
+fn a_chamfered_rectangles_rounded_fill_is_cut_at_every_point() {
+    use figcraft_geom::BezPath;
+    use figcraft_geom::kurbo::{ParamCurveArclen, ParamCurveNearest};
+    let corners = [Point::new(0.0, 0.0), Point::new(50.0, 0.0), Point::new(100.0, 50.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)];
+    let keeps_off = |path: &BezPath, p: Point| path.segments().map(|s| s.nearest(p, 1e-9).distance_sq.sqrt()).fold(f64::INFINITY, f64::min);
+    let length = |path: &BezPath| path.segments().map(|s| s.arclen(1e-9)).sum::<f64>();
+    for first in 0..corners.len() {
+        for backwards in [false, true] {
+            for flipped in 0..(1u32 << corners.len()) {
+                let mut net = VectorNetwork::from_points(&corners, true);
+                for v in &mut net.vertices {
+                    v.radius = 43.0;
+                }
+                for (i, s) in net.segments.iter_mut().enumerate() {
+                    if flipped & (1 << i) != 0 {
+                        std::mem::swap(&mut s.a, &mut s.b);
+                        std::mem::swap(&mut s.ta, &mut s.tb);
+                    }
+                }
+                let lp = &mut net.regions[0].loops[0];
+                lp.rotate_left(first);
+                if backwards {
+                    lp.reverse();
+                }
+                let why = format!("loop from segment {first}{}, segments flipped {flipped:05b}", if backwards { " backwards" } else { "" });
+                let stroke = net.stroke_path();
+                let fill = net.fill_path();
+                let region = net.rounded().unwrap().region_path(0).unwrap();
+                for (i, p) in corners.iter().enumerate() {
+                    assert!(keeps_off(&stroke, *p) > 2.0, "{why}: the stroke is cut at point {i} ({:.2} from it)", keeps_off(&stroke, *p));
+                    assert!(keeps_off(&fill, *p) > 2.0, "{why}: the fill runs into point {i} ({:.2} from it)", keeps_off(&fill, *p));
+                    assert!(keeps_off(&region, *p) > 2.0, "{why}: the region runs into point {i} ({:.2} from it)", keeps_off(&region, *p));
+                }
+                assert!(
+                    (length(&fill) - length(&stroke)).abs() < 1e-6,
+                    "{why}: fill {} and stroke {} trace the same outline",
+                    length(&fill),
+                    length(&stroke)
+                );
+                assert!(
+                    (length(&region) - length(&stroke)).abs() < 1e-6,
+                    "{why}: region {} and stroke {} trace the same outline",
+                    length(&region),
+                    length(&stroke)
+                );
+            }
+        }
+    }
+}
+
+/// The reporter's network (#1951): a corner cut off by a segment drawn before the corner point was
+/// deleted, so the region's loop is the open chain of the other four segments and the cutting
+/// segment, joining the chain's two ends, is in no loop. Rounded, the fill and the region trace
+/// the stroke's outline, cut by an arc at the chain's ends as at every other point.
+#[test]
+fn a_rounded_loop_left_open_where_a_segment_joins_its_ends_follows_that_segment() {
+    open_loop_follows_the_segment_joining_its_ends([(0, 3), (1, 2), (2, 0), (4, 1), (3, 4)], vec![3, 1, 2, 0]);
+}
+
+/// The same network with the joining segment listed first, and with the loop walked the other way.
+#[test]
+fn an_open_loop_follows_the_segment_joining_its_ends_listed_first_or_walked_backwards() {
+    open_loop_follows_the_segment_joining_its_ends([(3, 4), (0, 3), (1, 2), (2, 0), (4, 1)], vec![4, 2, 3, 1]);
+    open_loop_follows_the_segment_joining_its_ends([(0, 3), (1, 2), (2, 0), (4, 1), (3, 4)], vec![0, 2, 1, 3]);
+}
+
+fn open_loop_follows_the_segment_joining_its_ends(segments: [(usize, usize); 5], open_loop: Vec<usize>) {
+    use figcraft_geom::BezPath;
+    use figcraft_geom::kurbo::{ParamCurveArclen, ParamCurveNearest};
+    let corners = [Point::new(0.0, 0.0), Point::new(525.0, 525.0), Point::new(0.0, 525.0), Point::new(333.0, 0.0), Point::new(525.0, 183.0)];
+    let mut net = VectorNetwork::from_points(&corners, false);
+    net.segments = segments.iter().map(|&(a, b)| Segment::line(a, b)).collect();
+    net.regions.push(Region { loops: vec![open_loop], winding: WindingRule::NonZero, ..Default::default() });
+    for v in &mut net.vertices {
+        v.radius = 125.0;
+    }
+    let keeps_off = |path: &BezPath, p: Point| path.segments().map(|s| s.nearest(p, 1e-9).distance_sq.sqrt()).fold(f64::INFINITY, f64::min);
+    let length = |path: &BezPath| path.segments().map(|s| s.arclen(1e-9)).sum::<f64>();
+    let stroke = net.stroke_path();
+    let fill = net.fill_path();
+    let region = net.rounded().unwrap().region_path(0).unwrap();
+    for (i, p) in corners.iter().enumerate() {
+        assert!(keeps_off(&stroke, *p) > 2.0, "the stroke is cut at point {i}");
+        assert!(keeps_off(&fill, *p) > 2.0, "the fill runs into point {i} ({:.2} from it)", keeps_off(&fill, *p));
+        assert!(keeps_off(&region, *p) > 2.0, "the region runs into point {i} ({:.2} from it)", keeps_off(&region, *p));
+    }
+    assert!((length(&fill) - length(&stroke)).abs() < 1e-6, "fill {} and stroke {} trace the same outline", length(&fill), length(&stroke));
+    assert!((length(&region) - length(&stroke)).abs() < 1e-6, "region {} and stroke {} trace the same outline", length(&region), length(&stroke));
 }
 
 #[test]
@@ -845,4 +1182,101 @@ fn the_colour_walker_visits_calculation_literals() {
     let VariableValue::ColorMix { from, .. } = &mx.values["light"] else { panic!("still the mix") };
     let ColorOperand::Literal { literal } = from else { panic!("literal operand") };
     assert_eq!(literal.a, 0.5, "the mix's stored literal was converted like every other colour");
+}
+
+#[test]
+fn frame_relative_ends_on_a_looping_parent_chain() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let f = d.create(p, NodeKind::Group, "F", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let g = d.create(f, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let mut v = serde_json::to_value(&d).unwrap();
+    // F's parent is its own child G (as a restored snapshot can leave things).
+    v["nodes"][f.to_string()]["parent"] = serde_json::json!(g);
+    let bad: Document = serde_json::from_value(v).unwrap();
+    let _ = bad.frame_relative(g);
+}
+
+#[test]
+fn remove_children_removes_every_subtree_and_keeps_the_parent() {
+    let mut doc = Document::new("T");
+    let page = doc.first_page().unwrap();
+    let frame = doc.create(page, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let inner = doc.create(frame, NodeKind::Frame, "Inner", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let leaf = doc.create(inner, NodeKind::Rectangle, "Leaf", 0.0, 0.0, 5.0, 5.0).unwrap();
+    let other = doc.create(page, NodeKind::Rectangle, "Other", 0.0, 0.0, 5.0, 5.0).unwrap();
+    doc.remove_children(frame).unwrap();
+    assert!(doc.contains(frame) && doc.contains(other));
+    assert!(!doc.contains(inner) && !doc.contains(leaf));
+    assert!(doc.get(frame).unwrap().children.is_empty());
+}
+/// #3572: a per-side stroke weight makes the stroke show at a zero overall weight on the kinds that
+/// paint per-side strokes; on the other kinds a weight of 0 stays invisible.
+#[test]
+fn zero_weight_stroke_is_visible_only_with_side_weights() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let frame = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 60.0).unwrap();
+    let line = d.create(p, NodeKind::Line, "L", 0.0, 0.0, 100.0, 0.0).unwrap();
+    let ellipse = d.create(p, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "E", 0.0, 0.0, 40.0, 40.0).unwrap();
+    let paint = |d: &mut Document, id: NodeId| {
+        let n = d.get_mut(id).unwrap();
+        n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::from_hex("FF0000").unwrap())];
+        n.stroke.weight = 0.0;
+    };
+    for id in [frame, line, ellipse] {
+        paint(&mut d, id);
+        assert!(!d.get(id).unwrap().has_visible_stroke(), "{id:?}: weight 0 with no sides");
+    }
+    // A side weight shows on a box-like kind at a zero overall weight.
+    d.get_mut(frame).unwrap().stroke.sides = Some([0.0, 0.0, 1.0, 0.0]);
+    assert!(d.get(frame).unwrap().has_visible_stroke());
+    // The other kinds draw no per-side strokes: weight 0 stays invisible however the sides read.
+    for id in [line, ellipse] {
+        d.get_mut(id).unwrap().stroke.sides = Some([0.0, 0.0, 1.0, 0.0]);
+        assert!(!d.get(id).unwrap().has_visible_stroke(), "{id:?}: sides are not drawn");
+    }
+    // All sides zero: nothing paints, even on a box-like kind.
+    d.get_mut(frame).unwrap().stroke.sides = Some([0.0; 4]);
+    assert!(!d.get(frame).unwrap().has_visible_stroke());
+    // An overall weight still shows on every kind.
+    d.get_mut(line).unwrap().stroke.weight = 2.0;
+    assert!(d.get(line).unwrap().has_visible_stroke());
+}
+
+/// A click inside a wide one-sided border of an unfilled rectangle hits it, whatever the overall
+/// stroke weight; the unpainted middle stays hollow (#3572).
+#[test]
+fn a_one_sided_border_is_hit_across_its_width() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 60.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills.clear();
+    n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    n.stroke.weight = 0.0;
+    n.stroke.sides = Some([0.0, 0.0, 20.0, 0.0]);
+    for (align, inside, outside) in [
+        (StrokeAlign::Inside, [41.0, 50.0, 59.0], 30.0),
+        (StrokeAlign::Center, [51.0, 60.0, 69.0], 40.0),
+        (StrokeAlign::Outside, [61.0, 70.0, 79.0], 40.0),
+    ] {
+        d.get_mut(r).unwrap().stroke.align = align;
+        let hit = |y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(50.0, y), 2.0, None);
+        for y in inside {
+            assert_eq!(hit(y), Some(r), "{align:?} y {y}");
+        }
+        assert_eq!(hit(outside), None, "{align:?} y {outside}");
+        // Outline mode draws no border widths: only the box's own outline is hit.
+        let outlined = |y: f64| crate::geometry::hit_outlines(&d, p, figcraft_geom::Point::new(50.0, y), 2.0, None, Default::default());
+        assert_eq!(outlined(60.0), Some(r), "{align:?}");
+        assert_eq!(outlined(50.0), None, "{align:?}");
+    }
+    // A rounded corner paints nothing in the square corner of the box.
+    let n = d.get_mut(r).unwrap();
+    n.stroke.align = StrokeAlign::Inside;
+    n.corners.radii = [30.0; 4];
+    let hit = |x: f64, y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 2.0, None);
+    assert_eq!(hit(50.0, 50.0), Some(r));
+    assert_eq!(hit(1.0, 59.0), None);
 }

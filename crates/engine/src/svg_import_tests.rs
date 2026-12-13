@@ -65,3 +65,63 @@ fn clipboard_text_is_recognised_as_svg() {
         assert!(!crate::looks_like_svg(no), "{no}");
     }
 }
+
+const DRAWING: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><path d="M0 0 L40 10 L0 20 Z" fill="#000"/><path d="M2 18 L38 18" stroke="#000" stroke-width="2"/><text x="4" y="12" font-family="Inter" font-size="8">Hi</text><g><rect x="20" y="5" width="10" height="10" fill="red"/><rect x="32" y="5" width="4" height="4" fill="red"/></g></svg>"##;
+
+/// The frame of `DRAWING`, imported.
+fn import_drawing(s: &mut Session) -> figcraft_doc::NodeId {
+    id_of(&s.execute("file.import", &json!({"data": data(DRAWING), "name": "icon.svg"})).unwrap()["id"]).unwrap()
+}
+
+/// Stroke weights and font sizes in the frame, in layer order.
+fn lengths(s: &Session, id: figcraft_doc::NodeId) -> (Vec<f64>, Vec<f64>) {
+    let doc = s.doc().unwrap();
+    let nodes: Vec<_> = doc.subtree(id).into_iter().skip(1).filter_map(|i| doc.node(i)).collect();
+    let strokes = nodes.iter().filter(|n| !n.strokes.is_empty()).map(|n| n.stroke.weight).collect();
+    let fonts = nodes.iter().filter_map(|n| if let figcraft_doc::NodeKind::Text(t) = &n.kind { Some(t.style.font_size) } else { None }).collect();
+    (strokes, fonts)
+}
+
+#[test]
+fn resizing_an_imported_svg_scales_its_drawing() {
+    let mut s = Session::new();
+    let id = import_drawing(&mut s);
+    let bounds = |s: &Session| {
+        let doc = s.doc().unwrap();
+        let text = |c: &figcraft_doc::NodeId| doc.node(*c).is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Text(_)));
+        doc.node(id).unwrap().children.iter().map(|c| (text(c), doc.world_bounds(*c).unwrap())).collect::<Vec<_>>()
+    };
+    let before = bounds(&s);
+    let kept = lengths(&s, id);
+    // Text layers need the font installed (the bundled fonts carry it).
+    let has_text = figcraft_text::fontdb::find_face("Inter", "Regular").is_some();
+    assert!(!kept.0.is_empty() && kept.1.len() == usize::from(has_text), "the drawing's stroke and text: {kept:?}");
+    s.execute("node.set", &json!({"ids": [id], "props": {"width": 80, "height": 60}})).unwrap();
+    let frame = s.doc().unwrap().world_bounds(id).unwrap();
+    let origin = frame.origin();
+    for ((text, a), (_, b)) in before.iter().zip(bounds(&s)) {
+        if *text {
+            // An auto-sized text fits its box to its text again, so it moves with the frame.
+            assert!(b.x0 - origin.x > (a.x0 - origin.x) * 1.9 && b.y0 - origin.y > (a.y0 - origin.y) * 2.9, "{a:?} → {b:?}");
+        } else {
+            // The stroked line is a horizontal path, with no height to scale.
+            assert!(b.width() > a.width() * 1.9 && (a.height() < 1e-6 || b.height() > a.height() * 2.9), "{a:?} → {b:?}");
+        }
+        assert!(frame.contains(b.origin()) && b.x1 <= frame.x1 + 1e-6 && b.y1 <= frame.y1 + 1e-6, "{b:?} outside {frame:?}");
+    }
+    // Scale constraints scale layers' boxes, as in the reference app; their stroke weights and font
+    // sizes stay as set.
+    assert_eq!(lengths(&s, id), kept);
+}
+
+#[test]
+fn scaling_an_imported_svg_scales_its_strokes_and_text() {
+    let mut s = Session::new();
+    let id = import_drawing(&mut s);
+    let (strokes, fonts) = lengths(&s, id);
+    s.execute("transform.scale", &json!({"ids": [id], "factor": 2})).unwrap();
+    let (strokes2, fonts2) = lengths(&s, id);
+    for (a, b) in strokes.iter().zip(&strokes2).chain(fonts.iter().zip(&fonts2)) {
+        assert!(*b > a * 1.99, "{a} → {b}");
+    }
+}

@@ -399,6 +399,29 @@ fn manifest(extra: Value) -> Result<Manifest, String> {
 }
 
 #[test]
+fn codegen_manifest_requires_a_language_and_plain_extension() {
+    let config = json!({"language": " Layer names ", "extension": "txt"});
+    let m = manifest(json!({"api": 15, "codegen": config})).unwrap();
+    assert_eq!(m.codegen.unwrap().language, "Layer names");
+    assert!(m.commands.is_empty());
+    assert!(manifest(json!({"api": 14, "codegen": config})).is_err());
+    for (language, extension) in [("", "txt"), ("a\nb", "txt"), ("Names", ""), ("Names", "../txt")] {
+        assert!(manifest(json!({"api": 15, "codegen": {"language": language, "extension": extension}})).is_err());
+    }
+}
+
+#[test]
+fn codegen_returns_text_and_reports_guest_failures() {
+    let layer = json!({"id": 42, "name": "Card"});
+    let generate = |data, body| crate::generate_code(&module(data, body), layer.clone(), &small());
+    let output = "(call $set_output (i32.const 0) (i32.const 4)) (i32.const 0)";
+    assert_eq!(generate(r#"(data (i32.const 0) "\"ok\"")"#, output).unwrap(), "ok");
+    assert!(matches!(generate("", output), Err(PluginError::Failed(_))));
+    assert!(matches!(generate("", "unreachable"), Err(PluginError::Trap(_))));
+    assert_eq!(generate("", "(loop $again (br $again)) (i32.const 0)"), Err(PluginError::OutOfFuel));
+}
+
+#[test]
 fn manifests_validate_and_fill_defaults() {
     let m = manifest(json!({})).unwrap();
     assert_eq!(m.permissions.access, Access::Read, "read-only unless asked");
@@ -453,6 +476,10 @@ fn bad_manifests_are_refused() {
         json!({"commands": [{"id": "a", "label": "A", "params": [{"name": "n", "type": "date"}]}]}),
         json!({"commands": [{"id": "a", "label": "A", "params": [{"name": "i", "type": "image", "data": "iVBORw0KGgo="}]}]}),
         json!({"commands": "run"}),
+        json!({"icon": "../icon.svg"}),
+        json!({"icon": "icon.gif"}),
+        json!({"color": "green"}),
+        json!({"color": "#02DA9"}),
     ];
     for extra in bad {
         assert!(manifest(extra.clone()).is_err(), "accepted {extra}");
@@ -465,10 +492,23 @@ fn bad_manifests_are_refused() {
 }
 
 #[test]
+fn icon_and_color_are_kept_in_one_form() {
+    let m = manifest(json!({"icon": " assets/Logo.SVG ", "color": "#02da96"})).unwrap();
+    assert_eq!((m.icon.as_deref(), m.color.as_deref()), (Some("Logo.SVG"), Some("#02DA96")));
+}
+
+#[test]
 fn api_may_be_a_version_string() {
     assert_eq!(manifest(json!({"api": "1.0.0"})).unwrap().api, 1);
     assert_eq!(manifest(json!({"api": "2"})).unwrap().api, 2);
     assert_eq!(manifest(json!({"api": 2})).unwrap().api, 2);
     assert!(manifest(json!({"api": format!("{}.0.0", crate::API_VERSION + 1)})).is_err());
     assert!(manifest(json!({"api": "x"})).is_err());
+}
+
+#[test]
+fn api_version_string_rejects_signs() {
+    for bad in ["+2.0.0", "-1.0.0", "+2", ""] {
+        assert!(manifest(json!({"api": bad})).is_err(), "accepted {bad:?}");
+    }
 }

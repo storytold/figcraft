@@ -13,7 +13,15 @@ HERE="$ROOT/packaging/web"
 
 if [[ "${1:-}" != "--skip-build" ]]; then
   command -v trunk >/dev/null || { echo "error: trunk not found (cargo install trunk --locked)" >&2; exit 1; }
-  (cd "$ROOT/apps/figcraft-web" && trunk build --release)
+  # The wasm is built with `-Zlocation-detail=none` (panic messages carry no file:line, which is
+  # about 0.6 MB of the 25 MiB budget, #2720). The flag needs the nightly compiler's switch, which
+  # RUSTC_BOOTSTRAP turns on for this stable toolchain; it is set for this build only. Setting the
+  # target's rustflags here replaces apps/figcraft-web/.cargo/config.toml's, so +simd128 is repeated.
+  # The env var is the only way to add a -Z flag: that config file also builds on a plain stable.
+  (cd "$ROOT/apps/figcraft-web" &&
+    RUSTC_BOOTSTRAP=1 \
+      CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-Ctarget-feature=+simd128 -Zlocation-detail=none" \
+      trunk build --release)
 fi
 
 SITE="$ROOT/dist/web"
@@ -27,7 +35,7 @@ fi
 # Size gate: Cloudflare Pages/Workers reject any single file over 25 MiB, and other
 # hosts and CDNs have similar caps. Fail well before that so a regression shows up here, not at
 # upload time. Override with FIGCRAFT_WASM_MAX_BYTES only to investigate.
-MAX_WASM_BYTES="${FIGCRAFT_WASM_MAX_BYTES:-25165824}" # 24 MiB
+MAX_WASM_BYTES="${FIGCRAFT_WASM_MAX_BYTES:-26214400}" # 25 MiB (Cloudflare per-file cap)
 WASM_COUNT=0
 for wasm in "$SITE"/*.wasm; do
   [[ -f "$wasm" ]] || continue

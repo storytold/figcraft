@@ -124,8 +124,9 @@ fn following_a_viewport_until_you_move() {
 fn the_host_stopping_ends_the_session_for_guests() {
     let (mut host, mut guest, _, _) = host_and_join();
     host.execute("collab.stop", &json!({})).unwrap();
-    pump(&mut host, &mut guest, "the end", |_, g| g.live().status == Status::Off);
-    assert!(guest.live().peers.is_empty());
+    pump(&mut host, &mut guest, "the end", |_, g| g.live().rejoinable());
+    assert!(guest.live().peers.is_empty() && !guest.live().syncing());
+    assert!(guest.live().disconnected(), "the tab says so");
     assert_eq!(guest.message.as_deref(), Some(crate::host::ENDED));
 }
 
@@ -248,4 +249,64 @@ fn cursor_chat_and_spotlight_between_apps() {
     host.execute("collab.spotlight", &json!({"on": false})).unwrap();
     pump(&mut host, &mut guest, "the spotlight ending", |_, g| g.live().spotlight.is_none());
     pump(&mut host, &mut late, "the spotlight ending for the late joiner", |_, l| l.live().spotlight.is_none() && l.live().follow.is_none());
+}
+
+#[test]
+fn a_guest_who_does_not_follow_spotlights_keeps_its_view() {
+    let (mut host, mut guest, hana, _) = host_and_join();
+    assert_eq!(guest.execute("pref.followSpotlight", &json!({"on": false})).unwrap()["on"], false);
+    pump(&mut host, &mut guest, "both told signals work", |h, g| h.live().signals && g.live().signals);
+    let second = host.execute("page.add", &json!({"name": "Two"})).unwrap()["id"].as_u64().map(NodeId).unwrap();
+    pump(&mut host, &mut guest, "the new page at the guest", |_, g| g.doc().unwrap().pages.contains(&second));
+    let (page, view) = (guest.ds().unwrap().page, guest.ds().unwrap().view.clone());
+    host.execute("collab.spotlight", &json!({"on": true})).unwrap();
+    {
+        let ds = host.ds_mut().unwrap();
+        ds.page = second;
+        ds.view.cx = 777.0;
+    }
+    // The spotlight shows, and the host's new view has arrived, yet the guest stays where it was.
+    pump(&mut host, &mut guest, "the spotlight and the host's view at the guest", |_, g| {
+        g.live().spotlight == Some(hana) && g.live().presence.get(&hana).and_then(|p| p.viewport).is_some_and(|v| v.0 == second)
+    });
+    let ds = guest.ds().unwrap();
+    assert_eq!((guest.live().follow, ds.page), (None, page));
+    assert_eq!((ds.view.cx, ds.view.cy, ds.view.zoom), (view.cx, view.cy, view.zoom));
+    // Following by hand still takes it to the spotlight.
+    guest.execute("collab.follow", &json!({"client": hana})).unwrap();
+    pump(&mut host, &mut guest, "the guest following by hand", |_, g| {
+        let ds = g.ds().unwrap();
+        ds.page == second && (ds.view.cx - 777.0).abs() < 1e-6
+    });
+    // A follow taken up from the spotlight ends with it.
+    host.execute("collab.spotlight", &json!({"on": false})).unwrap();
+    pump(&mut host, &mut guest, "the spotlight ending", |_, g| g.live().spotlight.is_none());
+    assert_eq!(guest.live().follow, None);
+    // A follow chosen before the spotlight started outlasts it.
+    guest.execute("collab.follow", &json!({"client": hana})).unwrap();
+    host.execute("collab.spotlight", &json!({"on": true})).unwrap();
+    pump(&mut host, &mut guest, "the second spotlight", |_, g| g.live().spotlight == Some(hana));
+    host.execute("collab.spotlight", &json!({"on": false})).unwrap();
+    pump(&mut host, &mut guest, "the second spotlight ending", |_, g| g.live().spotlight.is_none());
+    assert_eq!(guest.live().follow, Some(hana), "still following by hand");
+    // A follow taken up from one spotlight ends when someone else's takes over.
+    guest.execute("collab.follow", &json!({})).unwrap();
+    host.execute("collab.spotlight", &json!({"on": true})).unwrap();
+    pump(&mut host, &mut guest, "the third spotlight", |_, g| g.live().spotlight == Some(hana));
+    guest.execute("collab.follow", &json!({"client": hana})).unwrap();
+    let mut lin = session("Lin");
+    lin.execute("collab.join", &json!({"link": host.live().info.as_ref().unwrap().link.clone()})).unwrap();
+    pump(&mut host, &mut lin, "Lin joining", |_, l| l.live().signals);
+    let lin_id = lin.live().info.as_ref().unwrap().me;
+    lin.execute("collab.spotlight", &json!({"on": true})).unwrap();
+    let start = Instant::now();
+    while guest.live().spotlight != Some(lin_id) {
+        for s in [&mut host, &mut guest, &mut lin] {
+            s.live_poll();
+            s.live_sync();
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "timed out waiting for Lin's spotlight at the guest");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(guest.live().follow, None, "no longer following the first presenter");
 }

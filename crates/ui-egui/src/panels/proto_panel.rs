@@ -73,7 +73,7 @@ pub fn close_editor(ctx: &egui::Context) -> bool {
     }
 }
 
-const TRIGGERS: [&str; 10] = [
+const TRIGGERS: [&str; 12] = [
     tr_noop("On click"),
     tr_noop("On drag"),
     tr_noop("While hovering"),
@@ -84,6 +84,8 @@ const TRIGGERS: [&str; 10] = [
     tr_noop("Mouse down"),
     tr_noop("Mouse up"),
     tr_noop("After delay"),
+    tr_noop("After video ends"),
+    tr_noop("Video reaches a time"),
 ];
 
 fn trigger_kind(t: &Trigger) -> &'static str {
@@ -92,12 +94,14 @@ fn trigger_kind(t: &Trigger) -> &'static str {
         Trigger::OnDrag => "On drag",
         Trigger::OnHover => "While hovering",
         Trigger::OnPress => "While pressing",
-        Trigger::KeyPress { .. } => "Key/Gamepad",
+        Trigger::KeyPress { .. } | Trigger::KeyRelease { .. } => "Key/Gamepad",
         Trigger::MouseEnter => "Mouse enter",
         Trigger::MouseLeave => "Mouse leave",
         Trigger::MouseDown => "Mouse down",
         Trigger::MouseUp => "Mouse up",
         Trigger::AfterDelay { .. } => "After delay",
+        Trigger::AfterVideoEnds => "After video ends",
+        Trigger::VideoTime { .. } => "Video reaches a time",
     }
 }
 
@@ -107,7 +111,7 @@ fn trigger_of(kind: &str, cur: &Trigger) -> Trigger {
         "While hovering" => Trigger::OnHover,
         "While pressing" => Trigger::OnPress,
         "Key/Gamepad" => match cur {
-            Trigger::KeyPress { key } => Trigger::KeyPress { key: key.clone() },
+            Trigger::KeyPress { .. } | Trigger::KeyRelease { .. } => cur.clone(),
             _ => Trigger::KeyPress { key: String::new() },
         },
         "Mouse enter" => Trigger::MouseEnter,
@@ -117,6 +121,11 @@ fn trigger_of(kind: &str, cur: &Trigger) -> Trigger {
         "After delay" => match cur {
             Trigger::AfterDelay { ms } => Trigger::AfterDelay { ms: *ms },
             _ => Trigger::AfterDelay { ms: 800 },
+        },
+        "After video ends" => Trigger::AfterVideoEnds,
+        "Video reaches a time" => match cur {
+            Trigger::VideoTime { secs } => Trigger::VideoTime { secs: *secs },
+            _ => Trigger::VideoTime { secs: 1.0 },
         },
         _ => Trigger::OnClick,
     }
@@ -129,7 +138,11 @@ fn trigger_summary(t: &Trigger) -> String {
         // A controller button names itself ("Gamepad A").
         Trigger::KeyPress { key } if is_gamepad_button(key) => key.clone(),
         Trigger::KeyPress { key } => trf("Key/Gamepad {key}", &[("key", key)]),
+        Trigger::KeyRelease { key } if key.is_empty() => tr("Key/Gamepad release").into(),
+        Trigger::KeyRelease { key } if is_gamepad_button(key) => trf("{key} release", &[("key", key)]),
+        Trigger::KeyRelease { key } => trf("Key/Gamepad release {key}", &[("key", key)]),
         Trigger::AfterDelay { ms } => trf("After delay {ms}ms", &[("ms", ms)]),
+        Trigger::VideoTime { secs } => trf("Video reaches {secs}s", &[("secs", secs)]),
         other => tr(trigger_kind(other)).into(),
     }
 }
@@ -228,6 +241,7 @@ pub(crate) fn value_json(v: &VariableValue) -> Value {
         VariableValue::Number(n) => json!(n),
         VariableValue::Boolean(b) => json!(b),
         VariableValue::String(s) => json!(s),
+        VariableValue::Easing(e) => json!(e),
         VariableValue::Alias(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => Value::Null,
     }
 }
@@ -280,7 +294,7 @@ pub(crate) fn action_of(label: &str, doc: &Document, page: NodeId, node: NodeId,
                 actions: vec![],
             }],
         },
-        _ => return None,
+        _ => return crate::proto_media::video_action(label, doc, node, cur),
     })
 }
 
@@ -334,6 +348,7 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
     }
     widgets::separator(ui);
     scroll_section(app, ui, &doc, &sel, &node);
+    crate::proto_media::playback_section(app, ui, &doc, &sel);
 }
 
 /// Several layers with different interactions: "+" replaces them all with one click interaction
@@ -374,7 +389,7 @@ fn icon_button(ui: &mut Ui, id: Id, rect: Rect, icon: Icon, tip: &str) -> bool {
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(5), t.hover);
     }
-    icons::paint(ui.painter(), rect.shrink(5.0), icon, t.icon);
+    icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(rect), icon, t.icon);
     resp.clicked()
 }
 
@@ -639,30 +654,33 @@ fn interactions(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId, nod
         && n == id
         && let Some(it) = list.get(k)
     {
-        let panel_left = ui.clip_rect().min.x;
+        let panel = ui.clip_rect().x_range();
         let y = anchor.map(|a| a.min.y).unwrap_or(ui.clip_rect().min.y + 80.0);
-        editor_popover(app, ui.ctx(), InteractionPopover { doc, page, node: id, index: k, interaction: it, anchor: pos2(panel_left - 8.0, y) });
+        editor_popover(app, ui.ctx(), InteractionPopover { doc, page, node: id, index: k, interaction: it, panel, y });
     } else if open.is_some_and(|(n, _)| n == id) {
         open_editor(ui.ctx(), None);
     }
 }
 
-/// The interaction editor, floating left of the panel (`at` is its top-right corner).
+/// The interaction editor, floating beside the panel (`panel`, its x range) on the canvas side,
+/// its top at `y`.
 struct InteractionPopover<'a> {
     doc: &'a Document,
     page: NodeId,
     node: NodeId,
     index: usize,
     interaction: &'a Interaction,
-    anchor: Pos2,
+    panel: egui::Rangef,
+    y: f32,
 }
 
 fn editor_popover(app: &mut FigApp, ctx: &egui::Context, popover: InteractionPopover<'_>) {
-    let InteractionPopover { doc, page, node, index: k, interaction: it, anchor: at } = popover;
+    let InteractionPopover { doc, page, node, index: k, interaction: it, panel, y } = popover;
     let t = Tokens::get(ctx);
     let width = 280.0;
     let screen = ctx.content_rect();
-    let pos = pos2(at.x - width, at.y.min(screen.max.y - 420.0).max(screen.min.y + 48.0));
+    let x = crate::popover::beside_panel(panel, width, 8.0, app.ui.mirrored);
+    let pos = pos2(x, y.min(screen.max.y - 420.0).max(screen.min.y + 48.0));
     let mut close = false;
     egui::Area::new(Id::unique("proto_editor_area")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::new()
@@ -681,7 +699,7 @@ fn editor_popover(app: &mut FigApp, ctx: &egui::Context, popover: InteractionPop
                 if xr.hovered() {
                     ui.painter().rect_filled(x, CornerRadius::same(5), t.hover);
                 }
-                icons::paint(ui.painter(), x.shrink(6.0), Icon::Close, t.icon);
+                icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(x), Icon::Close, t.icon);
                 if xr.clicked() {
                     close = true;
                 }
@@ -690,7 +708,7 @@ fn editor_popover(app: &mut FigApp, ctx: &egui::Context, popover: InteractionPop
                 // it was last frame: the minimum lets the list grow when an action opens.)
                 let max_h = (screen.max.y - pos.y - 64.0).max(160.0);
                 egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(max_h).min_scrolled_height(max_h).show(ui, |ui| {
-                    trigger_rows(app, ui, node, k, it);
+                    trigger_rows(app, ui, doc, node, k, it);
                     widgets::separator(ui);
                     widgets::sublabels(ui, if it.actions.len() > 1 { tr("Actions") } else { tr("Action") }, None);
                     let cx = Cx { doc, page, node, k };
@@ -727,14 +745,16 @@ fn capturing(ctx: &egui::Context) -> bool {
 
 /// Draw an interaction's trigger controls: trigger picker, mouse/delay fields, key capture
 /// and controller-button selection, patching the interaction.
-fn trigger_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &Interaction) {
+fn trigger_rows(app: &mut FigApp, ui: &mut Ui, doc: &Document, node: NodeId, k: usize, it: &Interaction) {
     let t = Tokens::get(ui.ctx());
     widgets::sublabels(ui, tr("Trigger"), None);
     row(ui, 32.0, |ui| {
         let resp = widgets::dropdown(ui, tr(trigger_kind(&it.trigger)), ui.available_width(), None);
         menu_popup(&resp).show(|ui| {
-            for (i, l) in TRIGGERS.iter().enumerate() {
-                if i == 4 || i == 5 || i == 9 {
+            // Video triggers only where there's a video.
+            let video = figcraft_engine::cmd::proto_video::has_video(doc, node);
+            for (i, l) in TRIGGERS.iter().enumerate().filter(|(i, _)| video || *i < 10) {
+                if i == 4 || i == 5 || i == 9 || i == 10 {
                     ui.separator();
                 }
                 if menu_item(ui, tr(l), "") {
@@ -752,13 +772,7 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &Inte
         Trigger::MouseEnter | Trigger::MouseLeave | Trigger::MouseDown | Trigger::MouseUp => {
             row(ui, 32.0, |ui| {
                 widgets::label(ui, tr("Delay"), t.text_secondary);
-                let id = Id::unique(("proto_mouse_delay", node, k));
-                if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
-                    widgets::number_field(ui, id, Lead::None, Some(f64::from(it.delay_ms)), "ms", 96.0, 10.0)
-                    && v.is_finite()
-                {
-                    patch(app, node, k, json!({"delayMs": v.clamp(0.0, 600_000.0).round()}));
-                }
+                delay_field(app, ui, (node, k, it), Id::unique(("proto_mouse_delay", node, k)), 96.0);
             });
         }
         Trigger::AfterDelay { ms } => {
@@ -772,7 +786,20 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &Inte
                 }
             });
         }
-        Trigger::KeyPress { key } => {
+        Trigger::VideoTime { secs } => {
+            row(ui, 32.0, |ui| {
+                widgets::label(ui, tr("Time"), t.text_secondary);
+                if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
+                    widgets::number_field(ui, Id::unique(("proto_video_time", node, k)), Lead::None, Some(*secs), "s", 96.0, 0.5)
+                    && v.is_finite()
+                {
+                    patch(app, node, k, json!({"trigger": {"type": "videoTime", "secs": v.clamp(0.0, proto::MAX_VIDEO_SECS)}}));
+                }
+            });
+        }
+        Trigger::KeyPress { key } | Trigger::KeyRelease { key } => {
+            let release = matches!(it.trigger, Trigger::KeyRelease { .. });
+            let ty = if release { "keyRelease" } else { "keyPress" };
             row(ui, 32.0, |ui| {
                 let cap = capturing(ui.ctx());
                 let label = if cap {
@@ -803,7 +830,7 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &Inte
                         if kk != egui::Key::Escape || key.is_empty() {
                             // Held modifiers make it a combination (`Shift+K`).
                             let combo = KeyMods { ctrl: m.ctrl, alt: m.alt, shift: m.shift, cmd: m.mac_cmd }.combo(kk.name());
-                            patch(app, node, k, json!({"trigger": {"type": "keyPress", "key": combo}}));
+                            patch(app, node, k, json!({"trigger": {"type": ty, "key": combo}}));
                         }
                     }
                 } else if resp.hovered() {
@@ -831,18 +858,48 @@ fn trigger_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &Inte
                             };
                             if crate::right::menu_item_with(ui, &mark, "", PAD_NAMES_W, names) {
                                 ui.ctx().data_mut(|d| d.remove::<bool>(capture_id()));
-                                patch(app, node, k, json!({"trigger": {"type": "keyPress", "key": b}}));
+                                patch(app, node, k, json!({"trigger": {"type": ty, "key": b}}));
                                 ui.close();
                             }
                         }
                     });
                 });
             });
+            // When it fires (as the key goes down or comes up), and how long it is held first.
+            row(ui, 32.0, |ui| {
+                let resp = widgets::dropdown(ui, tr(if release { "On release" } else { "On press" }), KEY_PHASE_W, None);
+                menu_popup(&resp).show(|ui| {
+                    for (l, next) in [(tr_noop("On press"), "keyPress"), (tr_noop("On release"), "keyRelease")] {
+                        let mark = if next == ty { format!("✓ {}", tr(l)) } else { tr(l).to_string() };
+                        if menu_item(ui, &mark, "") {
+                            patch(app, node, k, json!({"trigger": {"type": next, "key": key}}));
+                            ui.close();
+                        }
+                    }
+                });
+                widgets::label(ui, tr("Hold"), t.text_secondary);
+                delay_field(app, ui, (node, k, it), Id::unique(("proto_key_hold", node, k)), 72.0);
+            });
         }
         _ => {}
     }
 }
 
+/// The delay of a mouse trigger or the hold time of a key trigger (`delayMs`), `width` wide; a
+/// number variable can set it.
+fn delay_field(app: &mut FigApp, ui: &mut Ui, (node, k, it): (NodeId, usize, &Interaction), id: Id, width: f32) {
+    timing(app, ui, (node, k, it), "delay", width, |app, ui| {
+        if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
+            widgets::number_field(ui, id, Lead::None, Some(f64::from(it.delay_ms)), "ms", width, 10.0)
+            && v.is_finite()
+        {
+            patch(app, node, k, json!({"delayMs": v.clamp(0.0, 600_000.0).round()}));
+        }
+    });
+}
+
+/// The width of the On press / On release menu under a key trigger's key.
+const KEY_PHASE_W: f32 = 104.0;
 /// The width of the controller button menu beside a key trigger's key.
 const PAD_MENU_W: f32 = 92.0;
 /// The room in a row of that menu for what other controllers call the button, and its inset.
@@ -1104,6 +1161,7 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
                 });
             });
         }
+        Action::Video { dest, op, secs } => crate::proto_media::video_fields(app, ui, doc, slot, (*dest, *op, *secs)),
         // Edited by `proto_editor`; Back and Close overlay have no settings.
         Action::SetVariable { .. } | Action::Conditional { .. } | Action::Back | Action::CloseOverlay => {}
     }
@@ -1143,27 +1201,10 @@ fn animation_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &In
     }
     if !matches!(it.transition, Transition::Instant) {
         row(ui, 32.0, |ui| {
-            let resp = widgets::dropdown(ui, tr(it.easing.label()), ui.available_width() - 80.0, None);
-            menu_popup(&resp).width(220.0).show(|ui| {
-                let custom = [Easing::CUSTOM_BEZIER, Easing::CUSTOM_SPRING];
-                for (i, e) in Easing::ALL.iter().chain(custom.iter()).enumerate() {
-                    if i == 7 || i == Easing::ALL.len() {
-                        ui.separator();
-                    }
-                    let w = ui.available_width().max(200.0);
-                    let (r, rr) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
-                    if rr.hovered() {
-                        ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
-                    }
-                    let col = if rr.hovered() { Color32::WHITE } else { t.text };
-                    curve(ui.painter(), Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 4.0), vec2(28.0, 18.0)), *e, col, None);
-                    ui.painter().text(pos2(r.min.x + 42.0, r.center().y), Align2::LEFT_CENTER, tr(e.label()), regular(11.5), col);
-                    if rr.clicked() {
-                        // Keep the current custom values when re-picking the same custom kind.
-                        let same_kind = std::mem::discriminant(e) == std::mem::discriminant(&it.easing);
-                        patch(app, node, k, json!({"easing": if same_kind { it.easing } else { *e }}));
-                        ui.close();
-                    }
+            let ease_w = ui.available_width() - 80.0;
+            timing(app, ui, (node, k, it), "easing", ease_w, |app, ui| {
+                if let Some(e) = easing_dropdown(ui, it.easing, ease_w, true) {
+                    patch(app, node, k, json!({"easing": e}));
                 }
             });
             if it.easing.is_spring() {
@@ -1171,29 +1212,30 @@ fn animation_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &In
                 let ms = format!("{:.0} ms", it.easing.seconds(it.duration_ms) * 1000.0);
                 ui.label(egui::RichText::new(ms).font(regular(11.0)).color(t.text_secondary))
                     .tip(tr("A spring plays until it settles: its mass, stiffness and damping set how long"));
-            } else if let Some(e) =
-                widgets::number_field(ui, Id::unique(("proto_dur", node, k)), Lead::None, Some(f64::from(it.duration_ms)), "ms", 72.0, 10.0)
-            {
-                match e {
-                    FieldEdit::Set(v) => {
-                        if v.is_finite() {
-                            patch(app, node, k, json!({"durationMs": v.clamp(1.0, 10_000.0).round()}));
+            } else {
+                timing(app, ui, (node, k, it), "duration", 72.0, |app, ui| {
+                    let id = Id::unique(("proto_dur", node, k));
+                    match widgets::number_field(ui, id, Lead::None, Some(f64::from(it.duration_ms)), "ms", 72.0, 10.0) {
+                        Some(FieldEdit::Set(v)) if v.is_finite() => patch(app, node, k, json!({"durationMs": v.clamp(1.0, 10_000.0).round()})),
+                        Some(FieldEdit::Scrub(v, done)) => {
+                            let _ = app.session.begin_interaction("Edit");
+                            let _ = app.session.execute(
+                                "proto.interaction.set",
+                                &json!({"ids": targets_for(app, node), "index": k, "durationMs": v.clamp(1.0, 10_000.0).round()}),
+                            );
+                            if done {
+                                let _ = app.session.commit_interaction();
+                            }
                         }
+                        _ => {}
                     }
-                    FieldEdit::Scrub(v, done) => {
-                        let _ = app.session.begin_interaction("Edit");
-                        let _ = app.session.execute(
-                            "proto.interaction.set",
-                            &json!({"ids": targets_for(app, node), "index": k, "durationMs": v.clamp(1.0, 10_000.0).round()}),
-                        );
-                        if done {
-                            let _ = app.session.commit_interaction();
-                        }
-                    }
-                }
+                });
             }
         });
-        custom_easing_fields(app, ui, node, k, it.easing);
+        // A bound easing is edited in its variable.
+        if !it.bound.contains_key("easing") {
+            custom_easing_fields(app, ui, node, k, it.easing);
+        }
         // Curve preview, with a dot running along it: it plays when the preview shows, when the
         // easing or duration changes and while the pointer is over it; otherwise the dot rests at
         // the end (an idle window draws no frames).
@@ -1211,6 +1253,51 @@ fn animation_rows(app: &mut FigApp, ui: &mut Ui, node: NodeId, k: usize, it: &In
         };
         curve(ui.painter(), box_r.shrink2(vec2(10.0, 12.0)), it.easing, ACCENT, Some(phase));
     }
+}
+
+/// Timing `field` (duration, delay or easing) of interaction `k` on `node`, which a variable can
+/// set: its control, or the bound variable's chip, `width` wide.
+fn timing(
+    app: &mut FigApp,
+    ui: &mut Ui,
+    (node, k, it): (NodeId, usize, &Interaction),
+    field: &str,
+    width: f32,
+    control: impl FnOnce(&mut FigApp, &mut Ui),
+) {
+    let ids = targets_for(app, node);
+    crate::variable_ui::interaction_bindable(app, ui, (&ids, k), field, it.bound.get(field).map(String::as_str), width, control);
+}
+
+/// The easing menu: a dropdown `width` wide showing `cur`, listing each preset (and with `custom`,
+/// the custom curves, for a place that shows their settings) drawn beside its name. The easing
+/// picked, if any (a custom kind picked again keeps its values).
+pub(crate) fn easing_dropdown(ui: &mut Ui, cur: Easing, width: f32, custom: bool) -> Option<Easing> {
+    let t = Tokens::get(ui.ctx());
+    let resp = widgets::dropdown(ui, tr(cur.label()), width, None);
+    let mut out = None;
+    menu_popup(&resp).width(220.0).show(|ui| {
+        let customs = [Easing::CUSTOM_BEZIER, Easing::CUSTOM_SPRING];
+        for (i, e) in Easing::ALL.iter().chain(customs.iter().filter(|_| custom)).enumerate() {
+            if i == 7 || i == Easing::ALL.len() {
+                ui.separator();
+            }
+            let w = ui.available_width().max(200.0);
+            let (r, rr) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+            if rr.hovered() {
+                ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
+            }
+            let col = if rr.hovered() { Color32::WHITE } else { t.text };
+            curve(ui.painter(), Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 4.0), vec2(28.0, 18.0)), *e, col, None);
+            ui.painter().text(pos2(r.min.x + 42.0, r.center().y), Align2::LEFT_CENTER, tr(e.label()), regular(11.5), col);
+            if rr.clicked() {
+                let same_kind = std::mem::discriminant(e) == std::mem::discriminant(&cur);
+                out = Some(if same_kind { cur } else { *e });
+                ui.close();
+            }
+        }
+    });
+    out
 }
 
 /// Fields for a custom bezier (x1, y1, x2, y2) or spring (mass, stiffness, damping).
@@ -1349,5 +1436,23 @@ fn scroll_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId],
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod icon_size_tests {
+    use super::*;
+    use crate::header_icon_size_tests::{painted_rects, paints_icon_at_button_size};
+
+    /// The panel's 24 pt icon buttons (flow play, preview, remove) paint their glyphs at 16 pt (#2238).
+    #[test]
+    fn prototype_icon_buttons_paint_16pt() {
+        for icon in [Icon::Play, Icon::Preview, Icon::Minus] {
+            let painted = painted_rects(None, |ui| {
+                let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(24.0, 24.0));
+                icon_button(ui, Id::unique("proto_icon_size"), rect, icon, "x");
+            });
+            assert!(paints_icon_at_button_size(&painted, icon), "{icon:?} is not 16 pt");
+        }
     }
 }

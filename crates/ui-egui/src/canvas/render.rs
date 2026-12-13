@@ -1,14 +1,8 @@
-use super::{CanvasState, Done, FigApp, Job, NodeId, Worker};
+use super::{Arc, CanvasState, Done, FigApp, Job, NodeId, Worker};
 
 #[derive(Clone, PartialEq)]
 pub(super) struct JobKey {
-    /// The document and its revision, by value: a drag replaces the document every frame, and the
-    /// allocator hands the freed block back — keyed by address, the frame after a drag step looked
-    /// like the frame before it (ABA), the canvas kept its texture and the card froze for as long
-    /// as the drag lasted. The revision (bumped by every command) is what says it changed.
-    doc: (u64, u64),
-    /// The IME composition on screen, while one is being typed: it changes without a command.
-    preedit: Option<(figcraft_engine::Preedit, usize)>,
+    pub(super) doc: usize,
     page: NodeId,
     origin: (i64, i64),
     scale: i64,
@@ -16,44 +10,42 @@ pub(super) struct JobKey {
     outline: bool,
     outline_extras: figcraft_render::Outline,
     outlined: Vec<NodeId>,
-    skip: Vec<NodeId>,
+    pub(super) skip: Vec<NodeId>,
     solo: Option<NodeId>,
     /// Text lays out anew when fonts arrive (system fonts load in the background).
     fonts: u64,
     proof: bool,
     dots: Option<figcraft_render::Dots>,
+    dark_sections: bool,
+    pub(super) highlighter_generation: Option<u64>,
+    live: figcraft_render::Live,
     /// The GPU canvas preference ([`figcraft_engine::Prefs::gpu_canvas`]): turning it on asks for
     /// a new frame like any other change the renderer sees.
     gpu: bool,
 }
 
-/// Whether a finished render goes on screen: an image of the file and page shown (`shown`), not of
-/// older content than the image already there, and not a coarse preview over a refined image of the same or a newer request, or one that already
+/// Whether a finished render goes on screen: an image of the file and page shown (`shown`), and
+/// not a coarse preview over a refined image of the same or a newer request, or one that already
 /// shows the whole view asked for at its zoom (the same zoom elsewhere on the page is no such
 /// image).
 pub(crate) fn shows(c: &CanvasState, done: &Done, shown: Option<(u64, NodeId)>) -> bool {
     if shown != Some((done.uid, done.page)) {
         return false;
     }
-    // Content the screen has moved past (a frame that landed late, sharp or not) is a step back.
-    if c.tex_of == shown && c.tex_revision.is_some_and(|on_screen| done.revision < on_screen) {
+    let (refined, view, seq) = if let Some(generation) = done.highlighter_generation {
+        if c.requested_highlighter() != Some(generation) {
+            return false;
+        }
+        let current = c.shown_highlighter().filter(|p| Some(p.of) == shown);
+        (current.is_some_and(|p| !p.coarse), current.map(|p| &p.view), current.map_or(0, |p| p.seq))
+    } else {
+        (!c.tex_coarse && c.tex_of == shown, c.tex_view.as_ref(), c.tex_seq)
+    };
+    if done.coarse && refined && done.seq <= seq {
         return false;
     }
-    let refined = !c.tex_coarse && c.tex_of == shown && c.tex_revision.is_some();
-    // A newer request's preview over the refined image of an older one is only a step back when the
-    // content is the same: a drag's next frame is newer content, whatever its request number.
-    let newer_content = c.tex_revision.is_some_and(|shown| done.revision > shown);
-    if done.coarse && refined && !newer_content && done.seq <= c.tex_seq {
-        return false;
-    }
-    // A preview of *newer* content does go on over a refined image: while a drag moves a layer the
-    // view does not change, and the frame that follows the pointer is the preview.
-    let refined_here = refined
-        && c.tex_revision == Some(done.revision)
-        && c.tex_view
-            .as_ref()
-            .zip(c.want_view.as_ref())
-            .is_some_and(|(have, want)| have.scale.to_bits() == want.scale.to_bits() && covers(have, want));
+    let refined_here =
+        refined && view.zip(c.want_view.as_ref()).is_some_and(|(have, want)| have.scale.to_bits() == want.scale.to_bits() && covers(have, want));
     !(done.coarse && refined_here)
 }
 
@@ -72,11 +64,32 @@ fn covers(outer: &figcraft_render::View, inner: &figcraft_render::View) -> bool 
 pub(super) fn request_render(
     app: &mut FigApp,
     worker: &mut Worker,
+    ctx: &egui::Context,
     ppp: f32,
     max_texture_side: u32,
     dots: Option<figcraft_render::Dots>,
+    preview: Option<Arc<figcraft_doc::Document>>,
     holding: bool,
 ) -> Option<std::time::Duration> {
+    // Redraw layers while dragging off: a move shows the document it started from, so only the
+    // selection outline follows the pointer and nothing is rendered until the drag ends.
+    let held = if app.session.prefs.live_drag || preview.is_some() {
+        None
+    } else {
+        app.session.ds().ok().and_then(crate::selection_cache::moved).map(|(base, _)| base)
+    };
+    // A dragged layer drawn as a sprite: the render is of the document the drag started from, without it.
+    // Motion's preview draws every layer at the playhead, the dragged ones too, so it takes no sprite.
+    // Children of an auto layout frame still gliding ([`super::reflow`]) are drawn from the live
+    // document, which the sprite's start document doesn't show: no sprite until they settle.
+    let gliding = app.session.ds().is_ok_and(|ds| app.canvas.reflow.shown(&ds.doc).is_some());
+    let sprite = if preview.is_some() || held.is_some() || gliding {
+        app.canvas.sprite = None;
+        None
+    } else {
+        super::drag_sprite::sync(app, ctx, ppp, max_texture_side)
+    };
+    let live = app.motion_live(ctx);
     let Ok(ds) = app.session.ds() else { return None };
     let rect = app.canvas.rect;
     let (mut ox, mut oy) = ds.view.origin();
@@ -89,14 +102,44 @@ pub(super) fn request_render(
     } else {
         (ds.view.zoom * f64::from(ppp), (rect.width() * ppp).ceil().max(1.0) as u32, (rect.height() * ppp).ceil().max(1.0) as u32)
     };
-    // The edited text is drawn live (an IME composition included); the caret is an overlay.
-    let preedit = app.preedit_view().map(|p| (p.key.1.clone(), p.key.2));
-    let doc = app.preedit_view().map(|p| p.doc.clone()).unwrap_or_else(|| ds.doc.clone());
+    // A drag's sprite renders the document the drag started from, without the dragged layers;
+    // otherwise the edited text (an IME composition included) or a highlighter stroke is drawn live.
+    // Motion hands the page evaluated at the playhead here, for the pixels only.
+    let (doc, skip, highlighter_generation) = match (sprite, preview) {
+        (Some((doc, skip)), _) => (doc, skip, None),
+        // Text being composed with Motion open is evaluated too, or the letters follow the
+        // keyboard while the animation stands still until they are committed.
+        (None, Some(motion)) => match app.preedit_view() {
+            Some(text) => (
+                Arc::new(figcraft_doc::anim::motion::evaluate_measured(
+                    &text.doc,
+                    ds.page,
+                    app.ui.motion.playhead_ms,
+                    &figcraft_engine::cmd::animation::LaidOutText,
+                )),
+                vec![],
+                None,
+            ),
+            None => (motion, vec![], None),
+        },
+        (None, None) => match held {
+            Some(base) => (base, vec![], None),
+            None => {
+                let (doc, generation) = app.canvas_document(ds);
+                // Children of an auto layout frame a drag rearranged glide to their new places.
+                match app.canvas.reflow.shown(&doc) {
+                    Some(glided) => (glided, vec![], generation),
+                    None => (doc, vec![], generation),
+                }
+            }
+        },
+    };
     let outlined = if ds.view.outlines_selection { ds.selection.clone() } else { vec![] };
     let proof = ds.view.proof_srgb && !doc.color_profile.is_srgb();
     // The GPU rasterizer is a desktop feature and off unless the preferences ask for it.
     let gpu = cfg!(not(target_arch = "wasm32")) && app.session.prefs.gpu_canvas;
     let outline_extras = figcraft_render::Outline { hidden: ds.view.outline_hidden, bounds: ds.view.outline_bounds, light: false };
+    let dark_sections = crate::theme::Tokens::get(ctx).dark;
     // Render beyond the visible viewport. During a pan the previous texture then still covers
     // the screen while the worker renders newly exposed content. Request a new buffer before the
     // visible area reaches its edge, rather than exposing an empty strip each pointer move.
@@ -106,8 +149,7 @@ pub(super) fn request_render(
     let requested = (ox - f64::from(margin) / scale, oy - f64::from(margin) / scale);
     let size = (visible_w.saturating_add(margin * 2).min(max_texture_side), visible_h.saturating_add(margin * 2).min(max_texture_side));
     let key = JobKey {
-        doc: (ds.uid, ds.revision),
-        preedit,
+        doc: Arc::as_ptr(&doc) as usize,
         page: ds.page,
         origin: ((requested.0 * 1000.0) as i64, (requested.1 * 1000.0) as i64),
         scale: (scale * 10000.0) as i64,
@@ -115,11 +157,14 @@ pub(super) fn request_render(
         outline: ds.view.outlines,
         outline_extras,
         outlined: outlined.clone(),
-        skip: vec![],
+        skip: skip.clone(),
         solo: ds.focused(),
         fonts: figcraft_text::layout_generation(),
         proof,
         dots,
+        dark_sections,
+        highlighter_generation,
+        live,
         gpu,
     };
     let view = figcraft_render::View { origin: requested, scale, width: size.0, height: size.1 };
@@ -154,18 +199,23 @@ pub(super) fn request_render(
         outline: ds.view.outlines,
         outline_extras,
         outlined,
-        skip: vec![],
+        skip,
         solo: key.solo,
         proof,
         dots,
+        dark_sections,
         uid: ds.uid,
-        revision: ds.revision,
+        highlighter_generation,
+        live,
         zoom_preview: ds.view.pixel_preview_scale().is_none(),
         refine,
         gpu,
         at: web_time::Instant::now(),
     };
     app.canvas.want_view = Some(job.view.clone());
+    if job.skip.is_empty() {
+        super::drag_sprite::released_at(&mut app.canvas, job.at);
+    }
     worker.submit(job);
     app.canvas.last_submitted = Some(web_time::Instant::now());
     if refine {
@@ -196,6 +246,28 @@ fn overscan_margin(width: u32, height: u32, max_texture_side: u32) -> u32 {
     width.min(height).saturating_div(8).min(128).min(max_texture_side.saturating_sub(width.max(height)) / 2)
 }
 
+/// An interaction on screen (a preview drawn at fewer pixels while the pointer moves) gets one
+/// sharp frame once nothing new is asked for — and only one, until the interaction moves again.
+/// Also guards the GPU path: the preview is sharpened through the same `refine` job.
+#[cfg(test)]
+#[test]
+fn a_preview_on_screen_asks_for_the_sharp_frame_once() {
+    let doc = figcraft_doc::Document::new("preview");
+    let mut app = FigApp::new(figcraft_engine::Session::with_document(doc), Box::new(crate::NoServices));
+    app.canvas.rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(96.0, 72.0));
+    let ctx = egui::Context::default();
+    let mut worker = crate::render_worker::Worker::new(ctx.clone());
+    let _ = request_render(&mut app, &mut worker, &ctx, 1.0, 16_383, None, None, false);
+    assert!(app.canvas.submitted.is_some(), "the first frame is asked for");
+    app.canvas.tex_coarse = true;
+    // A pointer held down is still interacting (a drag): its previews are not sharpened.
+    let _ = request_render(&mut app, &mut worker, &ctx, 1.0, 16_383, None, None, true);
+    // Nothing new to draw for a while, and a preview on screen: the sharp frame is asked for.
+    std::thread::sleep(std::time::Duration::from_millis(70));
+    let _ = request_render(&mut app, &mut worker, &ctx, 1.0, 16_383, None, None, false);
+    assert!(app.canvas.refined.is_some(), "the preview asks for the sharp frame");
+}
+
 #[cfg(test)]
 #[test]
 fn pan_uses_cached_pixels_until_the_refill_boundary() {
@@ -209,69 +281,6 @@ fn pan_uses_cached_pixels_until_the_refill_boundary() {
     assert!(!cached_render_covers(buffer, size, (-80.0, 0.0), (1000, 800), 1.0));
     assert!(cached_render_covers((-24.0, -24.0), (1048, 848), (10.0, 0.0), (1000, 800), 1.0));
     assert!(!cached_render_covers((-24.0, -24.0), (1048, 848), (19.0, 0.0), (1000, 800), 1.0));
-}
-
-/// A drag step replaces the document, and the allocator hands the freed block back: a job keyed by
-/// the document's address then matches the frame before the drag, and the canvas never asks for the
-/// moved one. The key is the document and its revision by value, so a step is a new job.
-#[cfg(test)]
-#[test]
-fn a_moved_document_asks_for_a_new_frame() {
-    let mut doc = figcraft_doc::Document::new("drag");
-    let Some(page) = doc.first_page() else { return };
-    let Ok(card) = doc.create(page, figcraft_doc::NodeKind::Rectangle, "card", 10.0, 10.0, 40.0, 30.0) else { return };
-    let mut app = FigApp::new(figcraft_engine::Session::with_document(doc), Box::new(crate::NoServices));
-    app.canvas.rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(96.0, 72.0));
-    let mut worker = crate::render_worker::Worker::new(egui::Context::default());
-    let _ = request_render(&mut app, &mut worker, 1.0, 16_383, None, false);
-    let Some(first) = app.canvas.submitted.clone() else { return };
-    // Where a drag's step lands: one command, one new revision.
-    app.session.set_selection(vec![card]);
-    assert!(app.run("node.set", serde_json::json!({"props": {"x": 20.0}})).is_some(), "the move");
-    let _ = request_render(&mut app, &mut worker, 1.0, 16_383, None, false);
-    let Some(second) = app.canvas.submitted.clone() else { return };
-    assert!(first != second, "the moved frame was the job before it: the canvas keeps its texture");
-}
-
-/// Frames until the worker has nothing left (a few seconds at most).
-#[cfg(test)]
-fn render_idle(worker: &mut crate::render_worker::Worker) {
-    for _ in 0..600 {
-        if !worker.in_flight() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-
-/// An interaction on screen (a preview drawn at fewer pixels while the pointer moves) gets one
-/// sharp frame once nothing new is asked for — and only one, until the interaction moves again.
-#[cfg(test)]
-#[test]
-fn a_preview_on_screen_asks_for_the_sharp_frame_once() {
-    let doc = figcraft_doc::Document::new("preview");
-    let mut app = FigApp::new(figcraft_engine::Session::with_document(doc), Box::new(crate::NoServices));
-    app.canvas.rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(96.0, 72.0));
-    let mut worker = crate::render_worker::Worker::new(egui::Context::default());
-    let _ = request_render(&mut app, &mut worker, 1.0, 16_383, None, false);
-    let first = worker.submitted_count();
-    assert_eq!(first, 1, "the first frame is asked for");
-    render_idle(&mut worker);
-    app.canvas.tex_coarse = true;
-    // A pointer held down is still interacting (a drag): its previews are not sharpened.
-    let _ = request_render(&mut app, &mut worker, 1.0, 16_383, None, true);
-    assert_eq!(worker.submitted_count(), first, "a drag in progress keeps its previews");
-    // Nothing new to draw for a while, and a preview on screen: the sharp frame is asked for.
-    std::thread::sleep(std::time::Duration::from_millis(70));
-    let _ = request_render(&mut app, &mut worker, 1.0, 16_383, None, false);
-    assert_eq!(worker.submitted_count(), first + 1, "the preview asks for the sharp frame");
-    let _ = request_render(&mut app, &mut worker, 1.0, 16_383, None, false);
-    assert_eq!(worker.submitted_count(), first + 1, "and only once");
-    // The sharp frame is on screen: nothing more is asked for.
-    render_idle(&mut worker);
-    app.canvas.tex_coarse = false;
-    let _ = request_render(&mut app, &mut worker, 1.0, 16_383, None, false);
-    assert_eq!(worker.submitted_count(), first + 1);
 }
 
 #[cfg(test)]

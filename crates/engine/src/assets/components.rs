@@ -29,12 +29,15 @@
 //! instance's copy of it shows the main's default content until its layers are edited; from then
 //! on (override group `slot`) its children are the instance's own content: free to edit, kept
 //! across syncs and variant switches, and outside the instance's structure (instances placed in it
-//! stand alone).
+//! stand alone). A slot's settings ([`SlotSettings`]) limit that content: edits that leave it with
+//! too few or too many layers, or put in a layer that isn't a preferred component's instance when
+//! only those are allowed, are refused ([`check_slot_edit`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::{
-    ChildLayout, ContentAlign, CrossAlign, DocError, Document, MainAlign, Node, NodeId, NodeKind, PropDef, Sizing, TextAutoResize, TextData,
+    ChildLayout, ContentAlign, CrossAlign, DocError, Document, MainAlign, Node, NodeGuid, NodeId, NodeKind, PropDef, Sizing, SlotSettings,
+    TextAutoResize, TextData,
 };
 use figcraft_geom::Affine;
 use serde_json::Value;
@@ -43,26 +46,34 @@ mod cycles;
 mod diff;
 mod guard;
 mod instances;
+mod map;
+mod multi_edit;
 mod patch;
 mod rebase;
 mod sync;
 mod variants;
 
+pub(crate) use cycles::RelinkGraph;
 pub use cycles::{
     break_component_cycles, check_component_cycles, component_cycle, contains_itself_error, cycle_text, new_cycle, would_contain_itself,
 };
-pub use diff::{diff_groups, property_owners, set_boolean_default, variable_groups};
-pub use guard::{check_override_edit, check_structure_edit, refused_override, unlink_layers};
-pub(crate) use instances::copy_group;
-pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance_at, sync_instance};
+pub(crate) use diff::keep_inherited_overrides;
+pub use diff::{diff_groups, property_owners, set_boolean_default, set_value_default, variable_groups};
+pub use guard::{check_override_edit, check_slot_edit, check_structure_edit, refused_override, slot_refusal, unlink_layers};
+pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance_at, mains_to_instances, sync_instance};
+pub(crate) use instances::{copy_group, path_map};
+pub use map::{MapEntry, NO_DESCRIPTION, NO_DOCS_URL, dependency_map};
+pub use multi_edit::{VariantEdit, mirror_variant_edits};
 pub use patch::sync_after_edit;
 #[cfg(test)]
 pub(crate) use patch::{FULL_REBUILD, PATCHED};
 #[cfg(test)]
 use rebase::RebaseSources;
-pub use rebase::rebase_instance;
+pub use rebase::{MainPaths, rebase_instance, rebase_instance_with};
 pub use sync::keep_text_overrides;
-pub use variants::{default_variant, exposed_copies, find_variant, mirror_issues, variant_conflicts, variant_name, variant_options, variant_props};
+pub use variants::{
+    default_variant, exposed_copies, find_variant, mirror_issues, variant_conflicts, variant_name, variant_options, variant_props, variants_with,
+};
 
 /// Nesting limit for instances inside instances.
 const MAX_DEPTH: usize = 16;
@@ -75,6 +86,7 @@ pub const OVERRIDE_GROUPS: &[&str] = &[
     "effects",
     "opacity",
     "visible",
+    "locked",
     "name",
     "corners",
     "characters",
@@ -99,8 +111,16 @@ fn is_instance(doc: &Document, id: NodeId) -> bool {
 }
 
 /// A slot (inside an instance) whose children are the instance's own content.
-fn holds_content(n: &Node) -> bool {
+pub(crate) fn holds_content(n: &Node) -> bool {
     n.overrides.contains(SLOT)
+}
+
+/// Detaching an instance is an explicit choice. Its frame must not be relinked by a later
+/// design paste or an enabled component library.
+pub(crate) fn forget_pasted_main(n: &mut Node) {
+    for key in ["fig.main", "fig.mainFile", figcraft_doc::FIGMA_MAIN_KEY, figcraft_doc::FIGMA_MAIN_PROPS] {
+        n.plugin_data.remove(key);
+    }
 }
 
 /// `id` and its ancestors, up to the nearest slot above it that holds an instance's own content:
@@ -147,6 +167,10 @@ pub fn inside_instance(doc: &Document, id: NodeId) -> bool {
 /// main layer's, for files from before `modes` was an override group. Copies follow their main
 /// layer's modes, so a layer on other modes chose them itself.
 pub fn mark_layer_modes(doc: &mut Document) {
+    // Without an instance nothing can be inside one: skip the per-layer ancestry lookups.
+    if !doc.nodes().any(|n| matches!(n.kind, NodeKind::Instance { .. })) {
+        return;
+    }
     let chose: Vec<NodeId> = doc
         .nodes()
         .filter(|n| !n.overrides.contains("modes") && n.source.and_then(|s| doc.node(s)).is_some_and(|m| m.var_modes != n.var_modes))
@@ -160,9 +184,10 @@ pub fn mark_layer_modes(doc: &mut Document) {
     }
 }
 
-/// The slot property frame `id` stands for (its name and preferred components): a frame bound to
-/// a slot property of its component, or an instance's copy of one (followed through its sources).
-pub fn slot_def(doc: &Document, id: NodeId) -> Option<(&str, &[NodeId])> {
+/// The slot property frame `id` stands for (its name, preferred components and settings): a frame
+/// bound to a slot property of its component, or an instance's copy of one (followed through its
+/// sources).
+pub fn slot_def(doc: &Document, id: NodeId) -> Option<(&str, &[NodeId], &SlotSettings)> {
     let mut cur = id;
     for _ in 0..=MAX_DEPTH {
         let n = doc.node(cur)?;
@@ -172,7 +197,7 @@ pub fn slot_def(doc: &Document, id: NodeId) -> Option<(&str, &[NodeId])> {
         if let Some(name) = n.prop_refs.get(SLOT) {
             let NodeKind::Component { props, .. } = &doc.node(owning_component(doc, cur)?)?.kind else { return None };
             return match props.get(name) {
-                Some(PropDef::Slot { preferred }) => Some((name.as_str(), preferred.as_slice())),
+                Some(PropDef::Slot { preferred, settings }) => Some((name.as_str(), preferred.as_slice(), settings)),
                 _ => None,
             };
         }
@@ -183,7 +208,7 @@ pub fn slot_def(doc: &Document, id: NodeId) -> Option<(&str, &[NodeId])> {
 
 /// The name of the slot property frame `id` stands for ([`slot_def`]).
 pub fn slot_name(doc: &Document, id: NodeId) -> Option<String> {
-    slot_def(doc, id).map(|(name, _)| name.to_string())
+    slot_def(doc, id).map(|(name, ..)| name.to_string())
 }
 
 /// Whether `id` is a slot (in a main component, or an instance's copy of one).
@@ -265,6 +290,29 @@ pub fn variant_set(doc: &Document, component: NodeId) -> Option<NodeId> {
     doc.node(component).and_then(|c| c.parent).filter(|p| doc.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::ComponentSet { .. })))
 }
 
+/// The description and documentation link shown for `id` (trimmed, empty when none): a component's
+/// or set's own, an instance's main component's. A variant without one takes its set's, each on
+/// its own.
+pub fn component_docs(doc: &Document, id: NodeId) -> (String, String) {
+    let main = match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Instance { component, .. }) => *component,
+        _ => id,
+    };
+    let (mut description, mut url) = (String::new(), String::new());
+    let set = doc.node(main).filter(|n| matches!(n.kind, NodeKind::Component { .. })).and_then(|_| variant_set(doc, main));
+    for c in [Some(main), set].into_iter().flatten() {
+        let Some(n) = doc.node(c) else { continue };
+        let (NodeKind::Component { description: d, .. } | NodeKind::ComponentSet { description: d }) = &n.kind else { continue };
+        if description.is_empty() {
+            description = d.trim().to_string();
+        }
+        if url.is_empty() {
+            url = n.docs_url().trim().to_string();
+        }
+    }
+    (description, url)
+}
+
 /// The layer name a fresh instance of `component` gets: the set's name for variants.
 pub fn default_instance_name(doc: &Document, component: NodeId) -> String {
     let set = variant_set(doc, component).and_then(|s| doc.node(s));
@@ -294,6 +342,30 @@ pub fn prop_list(doc: &Document, c: NodeId) -> Vec<(String, PropDef)> {
     }
 }
 
+/// The properties an instance of `component` lists: [`prop_list`] without the boolean, text and
+/// instance swap properties that no layer of the component reads. A set's variants share its
+/// definitions, so one a variant's layers don't bind (another variant's text, a leftover of a
+/// deleted variant) stays defined, and shows on the set, but not on this variant's instances
+/// (#2022). Slots stay. Walks as [`slots_of`] does: a nested instance counts, its own layers and
+/// the content put into slots are not entered.
+pub fn instance_prop_list(doc: &Document, component: NodeId) -> Vec<(String, PropDef)> {
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut stack = vec![component];
+    let mut seen = 0usize;
+    while let Some(c) = stack.pop() {
+        seen += 1;
+        if seen > 1_000_000 {
+            break;
+        }
+        let Some(n) = doc.node(c) else { continue };
+        used.extend(n.prop_refs.values().cloned());
+        if c == component || (!is_instance(doc, c) && !holds_content(n)) {
+            stack.extend(n.children.iter().rev().copied());
+        }
+    }
+    prop_list(doc, component).into_iter().filter(|(k, d)| !takes_value(d) || used.contains(k)).collect()
+}
+
 /// Whether instances store a value for the property (every kind but slots).
 pub fn takes_value(d: &PropDef) -> bool {
     !matches!(d, PropDef::Slot { .. })
@@ -310,6 +382,8 @@ pub fn prop_default_value(d: &PropDef) -> Value {
     }
 }
 
+#[cfg(test)]
+mod nested_binding_tests;
 #[cfg(test)]
 mod rebase_source_tests;
 

@@ -1,6 +1,6 @@
 # Online sharing through the default server: terms and privacy
 
-> **Last updated:** 2026-10-13 · Applies to the public FigCraft collaboration server at
+> **Last updated:** 2026-12-02 · Applies to the public FigCraft collaboration server at
 > `collab.craftapps.dev`, which the app uses for **Share ▸ Online** unless you set another server
 > in Preferences. It does not apply to servers other people run, or to sharing on your local
 > network, which involves no server.
@@ -27,7 +27,7 @@ any other damage from using it.
 
 - **The file you share:** its whole contents, including images, names and comments in it, and its
   name. It stays on the server after you stop sharing, until you remove it (Share ▸ Advanced ▸
-  Remove from server…, or Home ▸ Online) or until nobody has opened it for **30 days**, when the
+  Remove from server…, or Home ▸ Online) or until nobody has opened it for **14 days**, when the
   server deletes it.
 - **Who is in a file:** the display name each person typed and their cursor and selection, only
   while they are connected. They are not kept afterwards.

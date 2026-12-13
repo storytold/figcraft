@@ -160,7 +160,7 @@ fn revoked_links_stop_working_at_once() {
     assert_eq!((files.len(), files[0].people), (1, 3));
     // Revoked: Cy is out at once, the others stay.
     assert_eq!(ask(Admin::Revoke { file: file.clone(), link: review.link.id.clone() }), AdminReply::Done);
-    pump(&mut [&mut a, &mut b, &mut c], "Cy out", |s| s[2].live().status == Status::Off && s[0].live().peers.len() == 1);
+    pump(&mut [&mut a, &mut b, &mut c], "Cy out", |s| s[2].live().rejoinable() && s[0].live().peers.len() == 1);
     // Told as when a host stops: the session is over for Cy, whose copy stays open (no retries).
     assert!(c.message.as_deref().unwrap_or_default().contains("Sharing was stopped"), "{:?}", c.message);
     assert!(live(&b));
@@ -175,6 +175,42 @@ fn revoked_links_stop_working_at_once() {
     pump(&mut [&mut a, &mut b], "everyone out", |s| {
         s.iter().all(|x| matches!(&x.live().status, Status::Failed { reason } if reason.contains("removed")))
     });
+    server.stop();
+}
+
+#[test]
+fn expired_links_stop_opening_and_say_why() {
+    let dir = TempDir::new("expire");
+    let mut server = crate::start(&config(dir.path())).unwrap();
+    let addr = server.addr();
+    let mut a = session("Ada");
+    let p = publish(&mut a, dir.path(), addr);
+    let file = Invite::parse(&p.edit).unwrap().file;
+    let endpoint = Endpoint::plain(addr.to_string());
+    let ask = |req: Admin| manage::request(&endpoint, &key(dir.path()), vec![req], &NetLimits::default(), Duration::from_secs(5)).unwrap().remove(0);
+    let soon = crate::store::now() + 3600;
+    let AdminReply::Link(client) = ask(Admin::create_link(&file, Access::View, "Client".into(), Some(soon))) else { panic!() };
+    // Kept with the link, and shown with it; the file's other links have none.
+    let AdminReply::Links(links) = ask(Admin::Links { file: file.clone() }) else { panic!() };
+    let expiry = |id: &str| links.iter().find(|l| l.id == id).map(|l| l.expires);
+    assert_eq!((client.link.expires, expiry(&client.link.id)), (Some(soon), Some(Some(soon))));
+    assert!(links.iter().filter(|l| l.id != client.link.id).all(|l| l.expires.is_none()));
+    // A time already past isn't taken.
+    let past = ask(Admin::create_link(&file, Access::View, String::new(), Some(1)));
+    assert!(matches!(&past, AdminReply::Failed { reason } if reason.contains("in the past")), "{past:?}");
+    // Before its time it opens.
+    let link = Invite { server: endpoint.clone(), file: file.clone(), token: client.token.clone() }.link();
+    let mut c = join(&link, "Cy");
+    pump(&mut [&mut a, &mut c], "Cy in", |s| s.iter().all(|x| live(x)));
+    // Its time comes while the server runs: the link no longer opens, and whoever tries is told
+    // why; a link without an expiry opens.
+    crate::store::set_date(dir.path(), soon);
+    let mut d = session("Di");
+    d.execute("collab.join", &json!({"link": link})).unwrap();
+    let when = format!("expired on {}", message::utc_date(soon));
+    pump(&mut [&mut d], "the refusal", |s| matches!(&s[0].live().status, Status::Failed { reason } if reason.contains(&when)));
+    let mut e = join(&p.view, "Eve");
+    pump(&mut [&mut a, &mut e], "Eve in", |s| live(s[1]));
     server.stop();
 }
 
@@ -269,5 +305,101 @@ fn fuzzed_frames_dont_hurt_the_server() {
     let mut b = join(&p.edit, "Bo");
     pump(&mut [&mut a, &mut b], "Bo in after the noise", |s| live(s[1]) && live(s[0]));
     assert!(same(a.doc().unwrap(), b.doc().unwrap()));
+    server.stop();
+}
+
+#[test]
+fn shared_branches_sync_and_survive_a_server_restart() {
+    let dir = TempDir::new("branches");
+    let mut cfg = config(dir.path());
+    let mut server = crate::start(&cfg).unwrap();
+    let addr = server.addr();
+    let mut a = session("Ada");
+    let base_rect = id_of(&a.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 80, "height": 80})).unwrap());
+    let p = publish(&mut a, dir.path(), addr);
+    let mut b = join(&p.edit, "Bo");
+    pump(&mut [&mut a, &mut b], "both live with shared branches", |s| {
+        live(s[0]) && live(s[1]) && s[0].live().shared_branches && s[1].live().shared_branches
+    });
+    let b_main = b.active;
+    // Bo creates a branch, adds a new shape and renames the existing one.
+    let branch_id = b.execute("branch.create", &json!({"name": "New Card"})).unwrap()["id"].as_str().unwrap().to_string();
+    let card = id_of(&b.execute("shape.rectangle", &json!({"x": 120, "y": 20, "width": 100, "height": 60})).unwrap());
+    b.execute("node.set", &json!({"ids": [base_rect.0], "props": {"name": "Base From Branch"}})).unwrap();
+    pump(&mut [&mut a, &mut b], "Ada receives Bo's branch and edits", |s| {
+        s[0].docs[0]
+            .branches
+            .iter()
+            .any(|br| br.id == branch_id && br.head.contains(card) && br.head.node(base_rect).is_some_and(|n| n.name == "Base From Branch"))
+    });
+    assert!(!a.doc().unwrap().contains(card), "main stays clean until merged");
+    // Switch Bo back to main before checking reconnect status on main.
+    b.execute("doc.switch", &json!({"index": b_main})).unwrap();
+    // Restart the server: the branch and its edits must survive on disk.
+    server.stop();
+    pump(&mut [&mut a, &mut b], "reconnecting", |s| s.iter().all(|x| matches!(x.live().status, Status::Reconnecting { .. })));
+    cfg.listen = addr.to_string();
+    let mut server = start_again(&cfg);
+    pump(&mut [&mut a, &mut b], "back after restart", |s| s.iter().all(|x| live(x) && x.live().shared_branches));
+    // A brand-new participant Cy joins after the restart and gets the branch too.
+    let mut c = join(&p.edit, "Cy");
+    pump(&mut [&mut a, &mut b, &mut c], "Cy receives branch after restart", |s| {
+        live(s[2]) && s[2].ds().is_ok_and(|d| d.branches.iter().any(|br| br.id == branch_id && br.head.contains(card)))
+    });
+    // Ada reviews and merges Bo's branch into main.
+    assert_eq!(a.execute("branch.merge", &json!({"id": branch_id})).unwrap()["merged"], true);
+    pump(&mut [&mut a, &mut b, &mut c], "everyone converges after merge", |s| {
+        s.iter().all(|x| x.doc().unwrap().contains(card))
+            && s[1].ds().is_ok_and(|d| d.branches.iter().any(|br| br.id == branch_id && br.state == figcraft_engine::branches::BranchState::Merged))
+            && s[2].ds().is_ok_and(|d| d.branches.iter().any(|br| br.id == branch_id && br.state == figcraft_engine::branches::BranchState::Merged))
+    });
+    assert_eq!(c.doc().unwrap().node(base_rect).unwrap().name, "Base From Branch");
+    assert!(same(a.doc().unwrap(), b.doc().unwrap()) && same(a.doc().unwrap(), c.doc().unwrap()));
+    server.stop();
+}
+
+/// The names in branch `id`'s history as `s` has it.
+fn branch_history(s: &figcraft_engine::Session, id: &str) -> Vec<String> {
+    let Some(main) = s.docs.iter().find(|d| d.branches.iter().any(|b| b.id == id)).map(|d| d.uid) else { return Vec::new() };
+    let branches = figcraft_engine::branches::current(s, main);
+    branches.iter().find(|b| b.id == id).map(|b| b.versions.iter().map(|v| v.name.clone()).collect()).unwrap_or_default()
+}
+
+#[test]
+fn shared_branch_histories_sync_and_survive_a_server_restart() {
+    let dir = TempDir::new("branch-versions");
+    let mut cfg = config(dir.path());
+    let mut server = crate::start(&cfg).unwrap();
+    let addr = server.addr();
+    let mut a = session("Ada");
+    a.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 80, "height": 80})).unwrap();
+    let p = publish(&mut a, dir.path(), addr);
+    let mut b = join(&p.edit, "Bo");
+    pump(&mut [&mut a, &mut b], "both live with shared branch histories", |s| {
+        s.iter().all(|x| live(x) && x.live().shared_branches && x.live().shared_versions)
+    });
+    // Bo saves a version on his new branch; Ada renames it on hers.
+    let id = b.execute("branch.create", &json!({"name": "Explore"})).unwrap()["id"].as_str().unwrap().to_string();
+    b.execute("file.saveVersion", &json!({"name": "Bo's first"})).unwrap();
+    pump(&mut [&mut a, &mut b], "Ada gets Bo's versions", |s| branch_history(s[0], &id) == ["Branch created", "Bo's first"]);
+    a.execute("branch.open", &json!({"id": id})).unwrap();
+    a.execute("version.rename", &json!({"index": 1, "name": "Reviewed"})).unwrap();
+    let want = ["Branch created", "Reviewed"];
+    pump(&mut [&mut a, &mut b], "Bo gets Ada's rename", |s| branch_history(s[1], &id) == want);
+    // Back on the main tabs, whose session the status is of.
+    for s in [&mut a, &mut b] {
+        let main = figcraft_engine::branches::file_tab(s);
+        s.execute("doc.switch", &json!({"index": main})).unwrap();
+    }
+    // The server keeps them on disk.
+    server.stop();
+    pump(&mut [&mut a, &mut b], "reconnecting", |s| s.iter().all(|x| matches!(x.live().status, Status::Reconnecting { .. })));
+    cfg.listen = addr.to_string();
+    let mut server = start_again(&cfg);
+    pump(&mut [&mut a, &mut b], "back after restart", |s| s.iter().all(|x| live(x) && x.live().shared_versions));
+    let mut c = join(&p.edit, "Cy");
+    pump(&mut [&mut a, &mut b, &mut c], "Cy gets the branch's history", |s| branch_history(s[2], &id) == want);
+    assert_eq!(branch_history(&a, &id), want);
+    assert_eq!(branch_history(&b, &id), want);
     server.stop();
 }

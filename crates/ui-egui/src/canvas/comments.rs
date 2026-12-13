@@ -35,6 +35,8 @@ pub struct CommentUi {
     pub open: Option<u64>,
     /// A new comment being written at a page point.
     pub draft: Option<(f64, f64, String)>,
+    /// The draft is about a region: its width and height from the draft's point.
+    pub draft_area: Option<[f64; 2]>,
     pub reply: String,
     /// What the panel (and the pins) show, and in what order.
     pub filter: Filter,
@@ -46,6 +48,8 @@ pub struct CommentUi {
     drag: Option<PinDrag>,
     /// Scroll the panel to the open thread (after keyboard navigation).
     scroll_to_open: bool,
+    /// The thread whose row the pointer is over in the Comments panel (its area shows).
+    pub(crate) panel_hover: Option<u64>,
 }
 
 impl Default for CommentUi {
@@ -53,6 +57,7 @@ impl Default for CommentUi {
         Self {
             open: None,
             draft: None,
+            draft_area: None,
             reply: String::new(),
             filter: Filter::Open,
             sort: Sort::Date,
@@ -61,6 +66,7 @@ impl Default for CommentUi {
             mention: MentionPick::default(),
             drag: None,
             scroll_to_open: false,
+            panel_hover: None,
         }
     }
 }
@@ -229,11 +235,21 @@ struct Pin {
     unread: bool,
     mine: bool,
     at: Pos2,
+    /// An area comment's region (screen corners, the first at the pin's spot).
+    area: Option<[Pos2; 4]>,
 }
 
 impl Pin {
-    fn of(c: &Comment, me: &str, at: Pos2) -> Self {
-        Pin { id: c.id, author: c.first.author.clone(), resolved: c.resolved, unread: c.is_unread(me), mine: c.first.author == me, at }
+    fn of(c: &Comment, me: &str, legacy_user: Option<&str>, at: Pos2) -> Self {
+        Pin {
+            id: c.id,
+            author: c.first.author.clone(),
+            resolved: c.resolved,
+            unread: c.is_unread(me),
+            mine: figcraft_doc::is_user(&c.first.author, me, legacy_user),
+            at,
+            area: None,
+        }
     }
 }
 
@@ -242,9 +258,10 @@ impl Pin {
 fn pins(app: &FigApp) -> Vec<Pin> {
     let Ok(ds) = app.session.ds() else { return Vec::new() };
     let me = me(app);
+    let legacy = cc::legacy_default(&app.session, &me);
     let cu = &app.ui.comments;
     let q = Query { page: Some(ds.page), filter: cu.filter, ..Query::default() };
-    let mut list = cc::query(&ds.doc, &q, &me);
+    let mut list = cc::query(&ds.doc, &q, &me, legacy);
     list.reverse();
     if let Some(c) = cu.open.and_then(|o| ds.doc.comment(o)).filter(|c| c.page == ds.page && !list.iter().any(|x| x.id == c.id)) {
         list.push(c);
@@ -253,14 +270,15 @@ fn pins(app: &FigApp) -> Vec<Pin> {
     let drag = cu.drag.filter(|d| d.moved);
     list.into_iter()
         .map(|c| {
+            let (x, y) = c.position(&ds.doc);
+            let spot = app.to_screen(x, y);
             let at = match drag {
                 Some(d) if d.id == c.id => d.at,
-                _ => {
-                    let (x, y) = c.position(&ds.doc);
-                    app.to_screen(x, y)
-                }
+                _ => spot,
             };
-            Pin::of(c, &me, at)
+            // A dragged pin takes its area along.
+            let area = c.area_corners(&ds.doc).map(|q| q.map(|p| app.to_screen(p.x, p.y) + (at - spot)));
+            Pin { area, ..Pin::of(c, &me, legacy, at) }
         })
         .collect()
 }
@@ -381,6 +399,54 @@ fn paint_cluster(painter: &egui::Painter, at: Pos2, n: usize, hot: bool) {
     painter.text(inner.center(), Align2::CENTER_CENTER, n.to_string(), semibold(11.0), Color32::WHITE);
 }
 
+/// An area comment's region (screen corners): a light wash with an accent outline.
+fn paint_area(painter: &egui::Painter, corners: [Pos2; 4]) {
+    painter.add(egui::Shape::convex_polygon(corners.to_vec(), ACCENT.gamma_multiply(0.08), Stroke::new(1.5, ACCENT)));
+}
+
+/// A page box (x0, y0, x1, y1) as screen corners, clockwise from the top-left.
+fn box_corners(app: &FigApp, [x0, y0, x1, y1]: [f64; 4]) -> [Pos2; 4] {
+    [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| app.to_screen(x, y))
+}
+
+/// The regions that show now (screen corners), with the pointer at `hover`: the one a Comment tool
+/// drag is marking out, the draft's, and those of the open thread, the pin under the pointer and
+/// the thread under the pointer in the Comments panel (also when its pin is in a cluster).
+#[cfg(test)]
+pub(crate) fn shown_areas(app: &FigApp, hover: Option<Pos2>) -> Vec<[Pos2; 4]> {
+    areas_with(app, &spots(app), hover)
+}
+
+/// [`shown_areas`] for the `spots` the canvas draws.
+fn areas_with(app: &FigApp, spots: &[Spot], hover: Option<Pos2>) -> Vec<[Pos2; 4]> {
+    let cu = &app.ui.comments;
+    let mut out = Vec::new();
+    if let Some(b) = app.session.tool.overlay.comment_area {
+        out.push(box_corners(app, b));
+    }
+    if let (Some((x, y, _)), Some([w, h])) = (&cu.draft, cu.draft_area) {
+        out.push(box_corners(app, [*x, *y, x + w, y + h]));
+    }
+    let mut shown = Vec::new();
+    for spot in spots {
+        if let Spot::One(p) = spot
+            && let Some(q) = p.area
+            && (cu.open == Some(p.id) || hover.is_some_and(|h| pin_rect(p.at).contains(h)))
+        {
+            out.push(q);
+            shown.push(p.id);
+        }
+    }
+    // The panel's row is the thread itself, wherever its pin is drawn.
+    if let Some(id) = cu.panel_hover.filter(|i| app.session.tool.tool == ToolId::Comment && !shown.contains(i))
+        && let Ok(ds) = app.session.ds()
+        && let Some(q) = ds.doc.comment(id).filter(|c| c.page == ds.page).and_then(|c| c.area_corners(&ds.doc))
+    {
+        out.push(q.map(|p| app.to_screen(p.x, p.y)));
+    }
+    out
+}
+
 /// Draw the pins, clusters and the draft pin.
 pub fn draw(app: &FigApp, painter: &egui::Painter) {
     if !visible(app) {
@@ -388,7 +454,11 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
     }
     let hover = painter.ctx().input(|i| i.pointer.hover_pos());
     let hot = |r: Rect| hover.is_some_and(|h| r.contains(h));
-    for spot in spots(app) {
+    let spots = spots(app);
+    for q in areas_with(app, &spots, hover) {
+        paint_area(painter, q);
+    }
+    for spot in spots {
         match spot {
             Spot::One(p) => {
                 let r = pin_rect(p.at);
@@ -467,8 +537,15 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
 
 /// Start a new comment at a page point (the Comment tool's click).
 pub fn start_draft(app: &mut FigApp, x: f64, y: f64) {
+    start_draft_on(app, x, y, None);
+}
+
+/// Start a new comment at a page point, or with `area` (width, height) on the region from that
+/// point (the Comment tool's drag).
+pub fn start_draft_on(app: &mut FigApp, x: f64, y: f64, area: Option<[f64; 2]>) {
     app.ui.comments.close();
     app.ui.comments.draft = Some((x, y, String::new()));
+    app.ui.comments.draft_area = area.filter(|[w, h]| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -572,6 +649,16 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
             pick.names.clear();
         }
         _ => {}
+    }
+    // Tab inserts the picked name while the picker is open and moves on again when it closes. The
+    // TextEdit sets its own filter each pass, so this goes after it.
+    if pick.field == Some(id) && pick.active() {
+        let keeps = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
+        ui.memory_mut(|m| {
+            if m.has_focus(id) {
+                m.set_focus_lock_filter(id, keeps);
+            }
+        });
     }
     if pick.field == Some(id) && pick.active() {
         ui.add_space(4.0);
@@ -801,10 +888,16 @@ fn message(
 fn popover_pos(anchor: Pos2, bounds: Rect) -> Pos2 {
     let mut p = anchor + vec2(PIN + 8.0, -PIN);
     if p.x + POPOVER_W > bounds.max.x - 8.0 {
-        p.x = anchor.x - POPOVER_W - 8.0;
+        p.x = (anchor.x - POPOVER_W - 8.0).max(bounds.min.x + 8.0);
     }
     p.y = p.y.clamp(bounds.min.y + 8.0, (bounds.max.y - 200.0).max(bounds.min.y + 8.0));
     p
+}
+
+/// Where the presenter's popovers go: beside the side panels in the player's room, or over the
+/// whole `window` when that room is narrower than a popover (a small window).
+pub(crate) fn popover_bounds(player: Rect, window: Rect) -> Rect {
+    if player.width() >= POPOVER_W + 16.0 { player } else { window }
 }
 
 fn popover_frame(t: &Tokens) -> egui::Frame {
@@ -830,37 +923,57 @@ fn escape(app: &mut FigApp, ctx: &egui::Context) -> bool {
     true
 }
 
+/// The draft's composer next to its pin at `at` (screen), kept inside `bounds`; posting adds the
+/// comment (on `page` when given, else the current one) and shows its thread. The editor and the
+/// presenter both draw it here.
+///
+/// `target` is the page and the presented frame when called from the presenter: the comment then
+/// anchors within that frame. A comment that fails to post leaves the draft and its text.
+fn draft_composer(app: &mut FigApp, ctx: &egui::Context, at: Pos2, bounds: Rect, target: Option<(NodeId, NodeId)>) {
+    let Some((x, y, mut text)) = app.ui.comments.draft.clone() else { return };
+    let t = Tokens::get(ctx);
+    let people = app.session.doc().map(|d| d.comment_people()).unwrap_or_default();
+    let me = me(app);
+    let mut pick = std::mem::take(&mut app.ui.comments.mention);
+    let mut post = false;
+    egui::Area::new(Id::unique("comment_draft")).order(egui::Order::Foreground).fixed_pos(popover_pos(at, bounds)).show(ctx, |ui| {
+        popover_frame(&t).show(ui, |ui| {
+            ui.set_width(POPOVER_W - 24.0);
+            post = composer(ui, Id::unique("comment_draft_text"), &mut text, tr("Add a comment"), &people, &me, &mut pick);
+        });
+    });
+    app.ui.comments.mention = pick;
+    if post {
+        let mut params = json!({"x": x, "y": y, "text": text.trim(), "anchor": true});
+        if let (Some((page, frame)), Some(o)) = (target, params.as_object_mut()) {
+            o.insert("page".into(), json!(page));
+            o.insert("within".into(), json!(frame));
+        }
+        if let (Some([w, h]), Some(o)) = (app.ui.comments.draft_area, params.as_object_mut()) {
+            o.insert("width".into(), json!(w));
+            o.insert("height".into(), json!(h));
+        }
+        if let Some(r) = app.run("comment.add", params) {
+            app.ui.comments.draft = None;
+            if let Some(id) = r.get("id").and_then(Value::as_u64) {
+                app.ui.comments.show(id);
+            }
+        } else if let Some(d) = &mut app.ui.comments.draft {
+            d.2 = text;
+        }
+    } else if let Some(d) = &mut app.ui.comments.draft {
+        d.2 = text;
+    }
+}
+
 /// The thread popover and the draft composer, floating next to their pins on the canvas.
 pub fn popovers(app: &mut FigApp, ctx: &egui::Context) {
     if escape(app, ctx) {
         return;
     }
     let canvas = app.canvas.rect;
-    if let Some((x, y, mut text)) = app.ui.comments.draft.clone() {
-        let t = Tokens::get(ctx);
-        let people = app.session.doc().map(|d| d.comment_people()).unwrap_or_default();
-        let me = me(app);
-        let mut pick = std::mem::take(&mut app.ui.comments.mention);
-        let mut post = false;
-        egui::Area::new(Id::unique("comment_draft")).order(egui::Order::Foreground).fixed_pos(popover_pos(app.to_screen(x, y), canvas)).show(
-            ctx,
-            |ui| {
-                popover_frame(&t).show(ui, |ui| {
-                    ui.set_width(POPOVER_W - 24.0);
-                    post = composer(ui, Id::unique("comment_draft_text"), &mut text, tr("Add a comment"), &people, &me, &mut pick);
-                });
-            },
-        );
-        app.ui.comments.mention = pick;
-        if post {
-            let r = app.run("comment.add", json!({"x": x, "y": y, "text": text.trim(), "anchor": true}));
-            app.ui.comments.draft = None;
-            if let Some(id) = r.and_then(|v| v.get("id").and_then(Value::as_u64)) {
-                app.ui.comments.show(id);
-            }
-        } else if let Some(d) = &mut app.ui.comments.draft {
-            d.2 = text;
-        }
+    if let Some((x, y, _)) = app.ui.comments.draft {
+        draft_composer(app, ctx, app.to_screen(x, y), canvas, None);
         return;
     }
     let Some(open) = app.ui.comments.open else { return };
@@ -1047,11 +1160,70 @@ pub(crate) fn copy_for_ai(app: &mut FigApp, id: Option<u64>) {
 
 /// The Comments panel (right side, Comment tool).
 pub fn panel(app: &mut FigApp, ui: &mut Ui) {
+    if let Some(id) = threads(app, ui, None) {
+        app.run("comment.open", json!({"id": id, "view": "center"}));
+    }
+}
+
+/// The presenter's comments sidebar: the Comments panel's list kept to the threads on `frames`
+/// (the flow's screens). Returns the thread picked and the frame it is on; the presenter goes
+/// there and opens it.
+pub fn presenter_panel(app: &mut FigApp, ui: &mut Ui, frames: &[NodeId]) -> Option<(u64, NodeId)> {
+    let id = threads(app, ui, Some(frames))?;
+    let doc = app.session.doc().ok()?;
+    let frame = screen_of(doc, doc.comment(id)?)?;
+    Some((id, frame))
+}
+
+/// The screen a thread is on in the presenter: the frame its layer is in, else the frame under its
+/// pin, past any sections around it (the editor's list groups it by the section instead).
+pub(crate) fn screen_of(doc: &figcraft_doc::Document, c: &Comment) -> Option<NodeId> {
+    if let Some(f) = c.anchor.filter(|a| doc.contains(*a)).and_then(|a| doc.top_level_frame(a)) {
+        return Some(f);
+    }
+    let top = cc::frame_of(doc, c)?;
+    if !doc.node(top).is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Section { .. })) {
+        return Some(top);
+    }
+    let (x, y) = c.position(doc);
+    // The top-most frame under the pin: last in layer order wins.
+    let frames = doc.frames_in(top);
+    doc.subtree(top)
+        .into_iter()
+        .rev()
+        .filter(|f| frames.contains(f))
+        .find(|f| doc.node(*f).is_some_and(|n| n.visible) && doc.world_bounds(*f).is_some_and(|b| b.contains(figcraft_geom::Point::new(x, y))))
+}
+
+/// The frame a thread's row names: in the presenter the screen it is on (a frame inside a section,
+/// not the section), in the editor its top-level frame or section.
+pub(crate) fn row_frame_name(doc: &figcraft_doc::Document, c: &Comment, presenter: bool) -> Option<String> {
+    let on = if presenter { screen_of(doc, c) } else { cc::frame_of(doc, c) };
+    on.and_then(|f| doc.node(f)).map(|n| n.name.clone())
+}
+
+/// The presenter's search: `search` (any case, empty matches all) in a message, an author or the
+/// name of the screen the thread's row names.
+pub(crate) fn presenter_matches(doc: &figcraft_doc::Document, c: &Comment, search: &str) -> bool {
+    let needle = search.trim().to_lowercase();
+    let has = |s: &str| s.to_lowercase().contains(&needle);
+    needle.is_empty() || c.messages().any(|m| has(&m.text) || has(&m.author)) || row_frame_name(doc, c, true).is_some_and(|n| has(&n))
+}
+
+/// A thread's row in the Comments panel's list.
+pub(crate) fn row_id(thread: u64) -> Id {
+    Id::unique(("comment_row", thread))
+}
+
+/// The Comments panel's header (filter and sort, search) and its list of threads, on every page or
+/// only on `frames`. Returns the thread clicked.
+fn threads(app: &mut FigApp, ui: &mut Ui, frames: Option<&[NodeId]>) -> Option<u64> {
     let t = Tokens::get(ui.ctx());
-    let Ok(ds) = app.session.ds() else { return };
+    let Ok(ds) = app.session.ds() else { return None };
     let page = ds.page;
     let doc = ds.doc.clone();
     let me = me(app);
+    let legacy = cc::legacy_default(&app.session, &me);
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.add_space(16.0);
@@ -1109,11 +1281,22 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     }
     ui.add_space(8.0);
     let search = app.ui.comments.search.clone();
-    let q = Query { page: None, frame: None, filter: app.ui.comments.filter, sort: app.ui.comments.sort, text: &search };
-    let list = cc::query(&doc, &q, &me);
+    // The presenter matches the search against the screen its rows name (a frame inside a section,
+    // not the section); the editor's list matches as `comment.list` does.
+    let presenter = frames.is_some();
+    let text = if presenter { "" } else { search.as_str() };
+    let q = Query { page: None, frame: None, filter: app.ui.comments.filter, sort: app.ui.comments.sort, text };
+    let on_frames = |c: &Comment| frames.is_none_or(|f| screen_of(&doc, c).is_some_and(|x| f.contains(&x)));
+    let mut list = cc::query(&doc, &q, &me, legacy);
+    list.retain(|c| on_frames(c));
+    if presenter {
+        list.retain(|c| presenter_matches(&doc, c, &search));
+    }
     if list.is_empty() {
-        let (title, sub) = if doc.comments.iter().any(|c| doc.pages.contains(&c.page)) {
+        let (title, sub) = if doc.comments.iter().any(|c| doc.pages.contains(&c.page) && on_frames(c)) {
             (tr("No matching comments"), tr("Try another search or filter."))
+        } else if frames.is_some() {
+            (tr("No comments yet"), tr("Click on the prototype to leave one."))
         } else {
             (tr("No comments yet"), tr("Click anywhere on the canvas to leave one."))
         };
@@ -1123,7 +1306,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(sub).font(regular(11.0)).color(t.text_tertiary));
         });
-        return;
+        return None;
     }
     let by_page = app.ui.comments.sort == Sort::Page;
     let scroll = std::mem::take(&mut app.ui.comments.scroll_to_open);
@@ -1143,7 +1326,8 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         let w = ui.available_width();
         let body = ui.painter().layout(c.first.text.clone(), regular(12.0), t.text, w - 64.0);
         let lines = body.rows.len().clamp(1, 3) as f32;
-        let (r, resp) = ui.allocate_exact_size(vec2(w, 52.0 + 16.0 * lines), Sense::click());
+        let (r, _) = ui.allocate_exact_size(vec2(w, 52.0 + 16.0 * lines), Sense::hover());
+        let resp = ui.interact(r, row_id(c.id), Sense::click());
         if app.ui.comments.open == Some(c.id) {
             ui.painter().rect_filled(r, CornerRadius::ZERO, t.selected_row);
             if scroll {
@@ -1151,6 +1335,9 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
             }
         } else if resp.hovered() {
             ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
+        }
+        if resp.hovered() {
+            app.ui.comments.panel_hover = Some(c.id);
         }
         let unread = c.is_unread(&me);
         if unread {
@@ -1164,8 +1351,8 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         ui.painter().with_clip_rect(clip).galley(clip.min, body, t.text);
         // The thread's frame and page, replies, state.
         let mut meta = Vec::new();
-        if let Some(f) = cc::frame_of(&doc, c).and_then(|f| doc.node(f)) {
-            meta.push(f.name.clone());
+        if let Some(name) = row_frame_name(&doc, c, frames.is_some()) {
+            meta.push(name);
         }
         if !by_page && c.page != page {
             meta.push(doc.node(c.page).map(|n| n.name.clone()).unwrap_or_default());
@@ -1186,38 +1373,61 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
             go = Some(c.id);
         }
     }
-    if let Some(id) = go {
-        app.run("comment.open", json!({"id": id, "view": "center"}));
-    }
+    go
 }
 
 // ---------------------------------------------------------------------------------------------
 // The presenter.
 
 /// Pins on the presented `frame` (placed by the player's `place`, inside `clip`) while the
-/// presenter shows comments, and the open thread's popover (read and reply).
-pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: crate::present::Place, clip: Rect) {
+/// presenter shows comments, and the open thread's popover (read and reply), kept inside `bounds`
+/// (the player, beside the comments sidebar).
+pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: crate::present::Place, clip: Rect, bounds: Rect) {
     if escape(app, ctx) {
         return;
     }
+    let bounds = popover_bounds(bounds, ctx.content_rect());
     let Ok(ds) = app.session.ds() else { return };
     let doc = ds.doc.clone();
     let Some(fb) = doc.world_bounds(frame) else { return };
     let me = me(app);
+    let legacy = cc::legacy_default(&app.session, &me);
     let open = app.ui.comments.open;
     // The frame as designed maps onto the frame as presented.
     let to_screen = |(x, y): (f64, f64)| place.pt(place.page_min.0 + x - fb.x0, place.page_min.1 + y - fb.y0);
-    let q = Query { frame: Some(frame), filter: app.ui.comments.filter, ..Query::default() };
-    let mut list = cc::query(&doc, &q, &me);
+    let q = Query { page: doc.page_of(frame), filter: app.ui.comments.filter, ..Query::default() };
+    let mut list = cc::query(&doc, &q, &me, legacy);
+    list.retain(|c| screen_of(&doc, c) == Some(frame));
     list.reverse();
-    if let Some(c) = open.and_then(|o| doc.comment(o)).filter(|c| cc::frame_of(&doc, c) == Some(frame) && !list.iter().any(|x| x.id == c.id)) {
+    if let Some(c) = open.and_then(|o| doc.comment(o)).filter(|c| screen_of(&doc, c) == Some(frame) && !list.iter().any(|x| x.id == c.id)) {
         list.push(c);
     }
-    let pins: Vec<Pin> = list.iter().map(|c| Pin::of(c, &me, to_screen(c.position(&doc)))).filter(|p| clip.contains(p.at)).collect();
+    let pins: Vec<Pin> = list
+        .iter()
+        .map(|c| {
+            let area = c.area_corners(&doc).map(|q| q.map(|p| to_screen((p.x, p.y))));
+            Pin { area, ..Pin::of(c, &me, legacy, to_screen(c.position(&doc))) }
+        })
+        .filter(|p| clip.contains(p.at))
+        .collect();
+    // An area comment's region shows while its pin is hovered or its thread is open, over the
+    // presented frame and under the pins.
+    let hover = ctx.input(|i| i.pointer.hover_pos());
+    let areas = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, Id::unique("present_comment_areas"))).with_clip_rect(clip);
+    for p in &pins {
+        if let Some(q) = p.area
+            && (open == Some(p.id) || hover.is_some_and(|h| pin_rect(p.at).contains(h)))
+        {
+            paint_area(&areas, q);
+        }
+    }
     let mut clicked = None;
     for p in &pins {
         let r = pin_rect(p.at);
         egui::Area::new(Id::unique(("present_comment_pin", p.id))).order(egui::Order::Foreground).fixed_pos(r.min).show(ctx, |ui| {
+            // A pin by the edge of the view is cut there: it neither covers nor takes clicks from
+            // the bars and the comments sidebar around the player.
+            ui.set_clip_rect(clip);
             let (rr, resp) = ui.allocate_exact_size(r.size(), Sense::click());
             paint_pin(ui.painter(), rr, p, open == Some(p.id) || resp.hovered());
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -1228,9 +1438,49 @@ pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: cr
     if let Some(id) = clicked {
         toggle(app, id);
     }
-    match app.ui.comments.open.and_then(|o| pins.iter().find(|p| p.id == o)) {
-        Some(p) => thread(app, ctx, p.id, p.at, ctx.content_rect()),
-        // A thread on another frame (or none) closes.
-        None => app.ui.comments.close(),
+    // A click on the presented frame (not on a pin or a popover) starts a comment there: the
+    // presented point back to the frame as designed.
+    let frame_rect = place.rect(fb).intersect(clip);
+    let click = ctx.input(|i| if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None });
+    // The draft's own pin isn't interactable, so a click on it would start a new draft and lose
+    // the typed text: it is left alone.
+    let draft_pin = app.ui.comments.draft.as_ref().map(|(x, y, _)| pin_rect(to_screen((*x, *y))));
+    if clicked.is_none()
+        && let Some(q) = click.filter(|q| frame_rect.contains(*q) && !draft_pin.is_some_and(|r| r.contains(*q)))
+        && ctx.layer_id_at(q).is_none_or(|l| l.order == egui::Order::Background)
+    {
+        let pt = place.page(q);
+        start_draft(app, fb.x0 + (pt.x - place.page_min.0), fb.y0 + (pt.y - place.page_min.1));
+    }
+    if let Some((x, y, _)) = app.ui.comments.draft {
+        let at = to_screen((x, y));
+        let r = pin_rect(at);
+        egui::Area::new(Id::unique("present_comment_draft_pin")).order(egui::Order::Foreground).fixed_pos(r.min).interactable(false).show(
+            ctx,
+            |ui| {
+                // Cut at the edge of the view, as the other pins are.
+                ui.set_clip_rect(clip);
+                let (rr, _) = ui.allocate_exact_size(r.size(), Sense::hover());
+                ui.painter().rect_filled(rr, BUBBLE, ACCENT);
+                ui.painter().circle_filled(rr.center(), 3.0, crate::theme::ACCENT_ON);
+            },
+        );
+        draft_composer(app, ctx, at, bounds, doc.page_of(frame).map(|page| (page, frame)));
+        return;
+    }
+    let Some(open) = app.ui.comments.open else { return };
+    match pins.iter().find(|p| p.id == open) {
+        Some(p) => thread(app, ctx, p.id, p.at, bounds),
+        // A thread on this frame whose pin is scrolled out of view (picked in the sidebar) shows
+        // at the nearest edge of the view.
+        None => match doc.comment(open).filter(|c| screen_of(&doc, c) == Some(frame)) {
+            Some(c) => {
+                let at = to_screen(c.position(&doc));
+                let inner = clip.shrink2(vec2(PIN.min(clip.width() * 0.5), PIN.min(clip.height() * 0.5)));
+                thread(app, ctx, open, at.clamp(inner.min, inner.max), bounds);
+            }
+            // A thread on another frame closes.
+            None => app.ui.comments.close(),
+        },
     }
 }

@@ -2,8 +2,10 @@ use figcraft_doc::AutoLayout;
 
 use super::swift::one_line;
 use super::{
-    CodeLang, CrossAlign, Ctx, LayoutMode, LetterSpacing, LineHeight, MainAlign, Node, NodeId, NodeKind, Param, Sizing, TextAlignH, TextDecoration,
-    drop_shadow, first_fill, kotlin_color, literal, num, radius, stroke_color,
+    CodeLang, CrossAlign, Ctx, Document, GradientKind, ImagePaint, ImageScaleMode, LayoutMode, LetterSpacing, LineHeight, MainAlign, Node, NodeId,
+    NodeKind, Paint, PaintKind, Param, Sizing, TextAlignH, TextDecoration, crop_frame, drop_shadow, first_fill, gradient_axis, gradient_stops,
+    image_asset, kotlin_color, literal, native_gradient_kind, num, num6, paints_a_box, pattern_notes, radius, stroke_color, text_paints, tile_scale,
+    visible_fills,
 };
 
 // ------------------------------------------------------------------ Flutter (Dart)
@@ -74,22 +76,115 @@ fn flutter_padding(n: &Node) -> Option<String> {
     })
 }
 
+/// A gradient's colours and stops, the tail of every Flutter gradient constructor.
+fn flutter_colors(g: &figcraft_color::Gradient, opacity: f32) -> String {
+    let stops = gradient_stops(g, opacity);
+    let colors = stops.iter().map(|(_, c)| kotlin_color(*c)).collect::<Vec<_>>().join(", ");
+    let at = stops.iter().map(|(at, _)| num(*at)).collect::<Vec<_>>().join(", ");
+    format!("colors: [{colors}], stops: [{at}]")
+}
+
+/// A point of the unit box as Flutter's `Alignment`, which runs from -1 to 1.
+fn flutter_alignment(p: (f64, f64)) -> String {
+    format!("Alignment({}, {})", num(2.0 * p.0 - 1.0), num(2.0 * p.1 - 1.0))
+}
+
+/// A gradient fill on a layer of `w` x `h` as a Flutter gradient.
+fn flutter_gradient(g: &figcraft_color::Gradient, w: f64, h: f64, opacity: f32) -> String {
+    let (dx, dy) = gradient_axis(g, w, h);
+    let (tail, from) = (flutter_colors(g, opacity), flutter_alignment(g.from));
+    match native_gradient_kind(g) {
+        GradientKind::Linear => format!("LinearGradient(begin: {from}, end: {}, {tail})", flutter_alignment(g.to)),
+        GradientKind::Angular => format!("SweepGradient(center: {from}, {tail}, transform: GradientRotation({}))", num(dy.atan2(dx))),
+        _ => {
+            // Flutter's radius is a fraction of the box's shorter side.
+            let (reach, side) = (dx.hypot(dy), w.min(h));
+            let radius = if reach > 0.0 && side > 0.0 { reach / side } else { 0.5 };
+            format!("RadialGradient(center: {from}, radius: {}, {tail})", num(radius))
+        }
+    }
+}
+
+/// One paint as a `BoxDecoration` part (`color: ...`, `gradient: ...` or `image: ...`); `None` for
+/// a pattern (see [`pattern_notes`]).
+fn flutter_paint(doc: &Document, n: &Node, p: &Paint) -> Option<String> {
+    match &p.kind {
+        PaintKind::Solid { .. } => Some(format!("color: {}", kotlin_color(p.solid_color()?))),
+        PaintKind::Gradient(g) => Some(format!("gradient: {}", flutter_gradient(g, n.width, n.height, p.opacity))),
+        PaintKind::Image(i) => {
+            let (stem, ext) = image_asset(doc, i);
+            let fit = match (i.scale_mode, tile_scale(i), flutter_crop(doc, n, i)) {
+                // `scale` is image pixels per point, the inverse of the tile scale; the tiles start
+                // at the top-left corner, as on the canvas.
+                (ImageScaleMode::Tile, Some(s), _) => {
+                    format!("fit: BoxFit.none, alignment: Alignment.topLeft, repeat: ImageRepeat.repeat, scale: {}", num6(1.0 / s))
+                }
+                (ImageScaleMode::Crop, _, Some(crop)) => crop,
+                (ImageScaleMode::Fit, ..) => "fit: BoxFit.contain".into(),
+                (ImageScaleMode::Tile, ..) => "fit: BoxFit.none, repeat: ImageRepeat.repeat".into(),
+                (ImageScaleMode::Fill | ImageScaleMode::Crop, ..) => "fit: BoxFit.cover".into(),
+            };
+            let opacity = if p.opacity < 1.0 { format!(", opacity: {}", num(f64::from(p.opacity))) } else { String::new() };
+            Some(format!("image: DecorationImage(image: AssetImage({}), {fit}{opacity})", literal(&format!("{stem}.{ext}"), true)))
+        }
+        PaintKind::Pattern(_) => None,
+    }
+}
+
+/// A crop of image `i` on layer `n` as `DecorationImage` arguments: the picture at its own size
+/// over `scale` (image pixels per point), placed by an `Alignment`. `None` without a crop (see
+/// [`crop_frame`]), when the picture's size isn't known, or when the crop stretches it or moves it
+/// where no alignment can, which a `DecorationImage` can't (see [`flutter_notes`]).
+fn flutter_crop(doc: &Document, n: &Node, i: &ImagePaint) -> Option<String> {
+    let [x, y, w, h] = crop_frame(i, n.width, n.height)?;
+    let data = doc.images.get(&i.image)?;
+    let (sx, sy) = (f64::from(data.width) / w, f64::from(data.height) / h);
+    if !(sx.is_finite() && sx > 0.0) || (sy - sx).abs() > 1e-3 * sx {
+        return None;
+    }
+    // An alignment of -1 puts the picture's edge on the box's near edge, 1 on its far one. Past ±1
+    // `BoxFit.none` paints outside the box unclipped (a smaller picture) or past the picture's own
+    // edge (a larger one), and a picture as long as the box goes at 0 whatever the alignment: those
+    // crops (a picture partly out of the box and partly short of it) are left out.
+    let align = |at: f64, room: f64| match room.abs() < 0.01 {
+        true => (at.abs() < 0.01).then_some(0.0),
+        false => Some(2.0 * at / room - 1.0).filter(|a| a.abs() <= 1.0 + 1e-6),
+    };
+    let (ax, ay) = (align(x, n.width - w)?, align(y, n.height - h)?);
+    Some(format!("fit: BoxFit.none, alignment: Alignment({}, {}), scale: {}", num6(ax), num6(ay), num6(sx)))
+}
+
+/// What a layer's Flutter code leaves out, as `//` lines at `pad`: its pattern fills, and each
+/// cropped image fill whose crop it can't draw (it then covers the box).
+fn flutter_notes(doc: &Document, n: &Node, pad: &str) -> String {
+    let crops = visible_fills(n)
+        .filter(|(_, p)| matches!(&p.kind, PaintKind::Image(i) if crop_frame(i, n.width, n.height).is_some() && flutter_crop(doc, n, i).is_none()))
+        .map(|_| format!("{pad}// image crop left out: export the layer as an image for it\n"));
+    pattern_notes(n, pad) + &crops.collect::<String>()
+}
+
+/// A layer's fills as `BoxDecoration` parts, bottom first.
+fn flutter_fill_parts(doc: &Document, n: &Node) -> Vec<String> {
+    visible_fills(n).filter_map(|(_, p)| flutter_paint(doc, n, p)).collect()
+}
+
 /// A layer's fill, shape, corner radius, stroke and shadow as a `BoxDecoration`; `None` when it has
-/// none of them. `pad` is the indentation of the constructor itself.
-fn box_decoration(n: &Node, pad: &str) -> Option<String> {
+/// none of them. `pad` is the indentation of the constructor itself; `fill` is the one fill part
+/// this decoration paints, and `stroke` and `shadow` say whether it carries those.
+fn box_decoration(n: &Node, pad: &str, fill: Option<&str>, stroke: bool, shadow: bool) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(c) = first_fill(n) {
-        parts.push(format!("color: {}", kotlin_color(c)));
+    if let Some(f) = fill {
+        parts.push(f.to_string());
     }
     if matches!(n.kind, NodeKind::Ellipse { .. }) {
         parts.push("shape: BoxShape.circle".into());
     } else if radius(n) > 0.0 {
         parts.push(format!("borderRadius: BorderRadius.circular({})", num(radius(n))));
     }
-    if let Some(c) = stroke_color(n) {
+    if let Some(c) = stroke_color(n).filter(|_| stroke) {
         parts.push(format!("border: Border.all(color: {}, width: {})", kotlin_color(c), num(n.stroke.weight)));
     }
-    if let Some(s) = drop_shadow(n) {
+    if let Some(s) = drop_shadow(n).filter(|_| shadow) {
         parts.push(format!(
             "boxShadow: [BoxShadow(color: {}, blurRadius: {}, offset: Offset({}, {}))]",
             kotlin_color(s.color),
@@ -103,6 +198,42 @@ fn box_decoration(n: &Node, pad: &str) -> Option<String> {
     }
     let inner = format!("{pad}  ");
     Some(format!("BoxDecoration(\n{}{pad})", parts.iter().map(|p| format!("{inner}{p},\n")).collect::<String>()))
+}
+
+/// What a `Container` paints itself: its own fill (the top one), and whether it carries the shadow
+/// (only when no `DecoratedBox` does).
+struct Painted {
+    fill: Option<String>,
+    shadow: bool,
+}
+
+/// Opens a `DecoratedBox` for each fill under the top one, the bottom fill outermost, and returns
+/// what is left for the `Container`. The outermost box carries the drop shadow: a decoration paints
+/// its shadow first, so on the `Container` it would lie over the lower fills.
+fn flutter_fill_boxes(doc: &Document, n: &Node, depth: &mut usize, close: &mut Vec<String>, out: &mut String) -> Painted {
+    let mut parts = flutter_fill_parts(doc, n);
+    let top = parts.pop();
+    let shadow = parts.is_empty();
+    for (at, part) in parts.iter().enumerate() {
+        let (pad, inner) = (flutter_indent(*depth), flutter_indent(*depth + 1));
+        if close.is_empty() {
+            out.push_str(&pad);
+        }
+        let deco = box_decoration(n, &inner, Some(part), false, at == 0).unwrap_or_default();
+        out.push_str(&format!("DecoratedBox(\n{inner}decoration: {deco},\n{inner}child: "));
+        close.push(format!("\n{pad})"));
+        *depth += 1;
+    }
+    Painted { fill: top, shadow }
+}
+
+/// The call an instance below the root is (an instance swap parameter is a widget); `None` for
+/// every other layer.
+fn flutter_call(ctx: &Ctx, n: &Node, depth: usize) -> Option<String> {
+    match ctx.param(n, "mainComponent").filter(|_| n.id != ctx.root) {
+        Some(p) => Some(p.ident.clone()),
+        None => ctx.call(n, CodeLang::Flutter, depth).map(|(code, _)| code),
+    }
 }
 
 /// Flutter for a layer and its subtree at `depth`. A layer a boolean parameter shows sits behind an
@@ -150,9 +281,16 @@ fn flutter_placed(ctx: &Ctx, n: &Node, depth: usize, out: &mut String, place: Pl
         close.push(format!("\n{pad})"));
         depth += 1;
     }
+    // An instance is a call, made once: it gets no fill boxes, so this is its final depth.
+    let call = flutter_call(ctx, n, depth);
+    let painted = if call.is_none() && paints_a_box(n) {
+        flutter_fill_boxes(ctx.doc, n, &mut depth, &mut close, out)
+    } else {
+        Painted { fill: None, shadow: true }
+    };
     // A wrapper leaves its line open ("child: "), so the widget carries no indentation of its own.
     let mut body = String::new();
-    flutter_widget(ctx, n, depth, &mut body);
+    flutter_widget(ctx, n, depth, call, &painted, &mut body);
     out.push_str(if close.is_empty() { body.as_str() } else { body.trim_start() });
     for c in close.iter().rev() {
         out.push_str(c);
@@ -161,62 +299,45 @@ fn flutter_placed(ctx: &Ctx, n: &Node, depth: usize, out: &mut String, place: Pl
 
 /// A layer's own look and its subtree as a Flutter widget at `depth`: a complete expression whose
 /// closing parenthesis sits at `depth`.
-fn flutter_widget(ctx: &Ctx, n: &Node, depth: usize, out: &mut String) {
+fn flutter_widget(ctx: &Ctx, n: &Node, depth: usize, call: Option<String>, painted: &Painted, out: &mut String) {
     let (pad, inner) = (flutter_indent(depth), flutter_indent(depth + 1));
-    // Nested instances are calls; an instance swap parameter is a widget.
-    let call = match ctx.param(n, "mainComponent").filter(|_| n.id != ctx.root) {
-        Some(p) => Some(p.ident.clone()),
-        None => ctx.call(n, CodeLang::Flutter, depth).map(|(code, _)| code),
-    };
     if let Some(call) = call {
         out.push_str(call.trim_end_matches('\n'));
         return;
     }
     match &n.kind {
-        NodeKind::Text(t) => {
-            let text = ctx.param(n, "characters").map_or_else(|| literal(&t.characters, true), |p| p.ident.clone());
-            out.push_str(&format!("{pad}Text(\n{inner}{text},\n"));
-            match t.align_h {
-                TextAlignH::Left => {}
-                TextAlignH::Center => out.push_str(&format!("{inner}textAlign: TextAlign.center,\n")),
-                TextAlignH::Right => out.push_str(&format!("{inner}textAlign: TextAlign.right,\n")),
-                TextAlignH::Justified => out.push_str(&format!("{inner}textAlign: TextAlign.justify,\n")),
+        NodeKind::Text(_) => {
+            let paints = text_paints(n);
+            match paints.as_slice() {
+                // One colour (or none) is written as it always was.
+                [] | [(_, Paint { kind: PaintKind::Solid { .. }, .. })] => {
+                    let color = first_fill(n).map(|c| format!("color: {}", kotlin_color(c)));
+                    flutter_text(ctx, n, depth, color, out);
+                }
+                [(_, p)] => flutter_text(ctx, n, depth, flutter_text_paint(n, p), out),
+                // A Stack paints its children in order: the same text once per fill, bottom first.
+                // Only the bottom copy is read out: the others leave the semantics tree.
+                several => {
+                    out.push_str(&format!("{pad}Stack(\n{inner}children: [\n"));
+                    let item = flutter_indent(depth + 2);
+                    for (at, (_, p)) in several.iter().enumerate() {
+                        if at == 0 {
+                            flutter_text(ctx, n, depth + 2, flutter_text_paint(n, p), out);
+                        } else {
+                            let mut copy = String::new();
+                            flutter_text(ctx, n, depth + 3, flutter_text_paint(n, p), &mut copy);
+                            out.push_str(&format!("{item}ExcludeSemantics(\n{item}  child: {},\n{item})", copy.trim_start()));
+                        }
+                        out.push_str(",\n");
+                    }
+                    out.push_str(&format!("{inner}],\n{pad})"));
+                }
             }
-            let s = &t.style;
-            let mut style: Vec<String> = Vec::new();
-            if !s.font_family.is_empty() {
-                style.push(format!("fontFamily: {}", literal(&s.font_family, true)));
-            }
-            style.push(format!("fontSize: {}", num(s.font_size)));
-            style.push(format!("fontWeight: {}", flutter_weight(s.weight())));
-            if let Some(c) = first_fill(n) {
-                style.push(format!("color: {}", kotlin_color(c)));
-            }
-            if s.italic() {
-                style.push("fontStyle: FontStyle.italic".into());
-            }
-            match s.line_height {
-                // Dart's height is a multiple of the font size, not a length.
-                LineHeight::Pixels(v) if v > 0.0 && s.font_size > 0.0 => style.push(format!("height: {}", num(v / s.font_size))),
-                LineHeight::Percent(p) if p > 0.0 => style.push(format!("height: {}", num(p / 100.0))),
-                _ => {}
-            }
-            match s.letter_spacing {
-                LetterSpacing::Pixels(v) if v != 0.0 => style.push(format!("letterSpacing: {}", num(v))),
-                LetterSpacing::Percent(p) if p != 0.0 && s.font_size > 0.0 => style.push(format!("letterSpacing: {}", num(p / 100.0 * s.font_size))),
-                _ => {}
-            }
-            match s.decoration {
-                TextDecoration::None => {}
-                TextDecoration::Underline => style.push("decoration: TextDecoration.underline".into()),
-                TextDecoration::Strikethrough => style.push("decoration: TextDecoration.lineThrough".into()),
-            }
-            let sp = flutter_indent(depth + 2);
-            out.push_str(&format!("{inner}style: TextStyle(\n{}{inner}),\n{pad})", style.iter().map(|x| format!("{sp}{x},\n")).collect::<String>()));
         }
         NodeKind::Ellipse { .. } | NodeKind::Rectangle => {
             out.push_str(&format!("{pad}Container(\n{inner}width: {},\n{inner}height: {},\n", num(n.width), num(n.height)));
-            if let Some(d) = box_decoration(n, &inner) {
+            out.push_str(&flutter_notes(ctx.doc, n, &inner));
+            if let Some(d) = box_decoration(n, &inner, painted.fill.as_deref(), true, painted.shadow) {
                 out.push_str(&format!("{inner}decoration: {d},\n"));
             }
             out.push_str(&format!("{pad})"));
@@ -229,10 +350,11 @@ fn flutter_widget(ctx: &Ctx, n: &Node, depth: usize, out: &mut String) {
             let mut kids = String::new();
             let padded_inside = !(children.is_empty() && slot.is_none()) && flutter_children(ctx, n, &children, slot, depth + 1, &mut kids);
             out.push_str(&format!("{pad}Container(\n{inner}width: {},\n{inner}height: {},\n", num(n.width), num(n.height)));
+            out.push_str(&flutter_notes(ctx.doc, n, &inner));
             if !padded_inside && let Some(p) = flutter_padding(n) {
                 out.push_str(&format!("{inner}padding: {p},\n"));
             }
-            if let Some(d) = box_decoration(n, &inner) {
+            if let Some(d) = box_decoration(n, &inner, painted.fill.as_deref(), true, painted.shadow) {
                 out.push_str(&format!("{inner}decoration: {d},\n"));
             }
             if children.is_empty() && slot.is_none() {
@@ -251,6 +373,64 @@ fn flutter_widget(ctx: &Ctx, n: &Node, depth: usize, out: &mut String) {
             num(n.height)
         )),
     }
+}
+
+/// One colour or gradient fill of a text layer as the `TextStyle` part painting its glyphs: a
+/// colour, or a `foreground` paint whose shader spans the layer's box.
+fn flutter_text_paint(n: &Node, p: &Paint) -> Option<String> {
+    match &p.kind {
+        PaintKind::Gradient(g) => Some(format!(
+            "foreground: Paint()..shader = {}.createShader(Rect.fromLTWH(0, 0, {}, {}))",
+            flutter_gradient(g, n.width, n.height, p.opacity),
+            num(n.width),
+            num(n.height)
+        )),
+        _ => p.solid_color().map(|c| format!("color: {}", kotlin_color(c))),
+    }
+}
+
+/// A text layer as one `Text` at `depth` whose glyphs `paint` colours (a `TextStyle` part, see
+/// [`flutter_text_paint`]): a complete expression whose closing parenthesis sits at `depth`.
+fn flutter_text(ctx: &Ctx, n: &Node, depth: usize, paint: Option<String>, out: &mut String) {
+    let NodeKind::Text(t) = &n.kind else { return };
+    let (pad, inner) = (flutter_indent(depth), flutter_indent(depth + 1));
+    let text = ctx.param(n, "characters").map_or_else(|| literal(&t.characters, true), |p| p.ident.clone());
+    out.push_str(&format!("{pad}Text(\n{inner}{text},\n"));
+    match t.align_h {
+        TextAlignH::Left => {}
+        TextAlignH::Center => out.push_str(&format!("{inner}textAlign: TextAlign.center,\n")),
+        TextAlignH::Right => out.push_str(&format!("{inner}textAlign: TextAlign.right,\n")),
+        TextAlignH::Justified => out.push_str(&format!("{inner}textAlign: TextAlign.justify,\n")),
+    }
+    let s = &t.style;
+    let mut style: Vec<String> = Vec::new();
+    if !s.font_family.is_empty() {
+        style.push(format!("fontFamily: {}", literal(&s.font_family, true)));
+    }
+    style.push(format!("fontSize: {}", num(s.font_size)));
+    style.push(format!("fontWeight: {}", flutter_weight(s.weight())));
+    style.extend(paint);
+    if s.italic() {
+        style.push("fontStyle: FontStyle.italic".into());
+    }
+    match s.line_height {
+        // Dart's height is a multiple of the font size, not a length.
+        LineHeight::Pixels(v) if v > 0.0 && s.font_size > 0.0 => style.push(format!("height: {}", num(v / s.font_size))),
+        LineHeight::Percent(p) if p > 0.0 => style.push(format!("height: {}", num(p / 100.0))),
+        _ => {}
+    }
+    match s.letter_spacing {
+        LetterSpacing::Pixels(v) if v != 0.0 => style.push(format!("letterSpacing: {}", num(v))),
+        LetterSpacing::Percent(p) if p != 0.0 && s.font_size > 0.0 => style.push(format!("letterSpacing: {}", num(p / 100.0 * s.font_size))),
+        _ => {}
+    }
+    match s.decoration {
+        TextDecoration::None => {}
+        TextDecoration::Underline => style.push("decoration: TextDecoration.underline".into()),
+        TextDecoration::Strikethrough => style.push("decoration: TextDecoration.lineThrough".into()),
+    }
+    let sp = flutter_indent(depth + 2);
+    out.push_str(&format!("{inner}style: TextStyle(\n{}{inner}),\n{pad})", style.iter().map(|x| format!("{sp}{x},\n")).collect::<String>()));
 }
 
 /// The Row, Column or Stack holding a frame-like layer's children, at `depth`. Returns whether it
@@ -335,7 +515,7 @@ fn flutter_line(ctx: &Ctx, l: &AutoLayout, flow: &[Placed], slot: Option<&Param>
         out.push_str(&format!("{inner}textBaseline: TextBaseline.alphabetic,\n"));
     }
     // The gap between the children; the space distributions already spread them.
-    if l.gap > 0.0 && flutter_main_align(l.main_align).is_none_or(|m| !m.contains("Space")) {
+    if l.gap > 0.0 && !matches!(l.main_align, MainAlign::SpaceBetween | MainAlign::SpaceAround | MainAlign::SpaceEvenly) {
         out.push_str(&format!("{inner}spacing: {},\n", num(l.gap)));
     }
     out.push_str(&format!("{inner}children: [\n"));

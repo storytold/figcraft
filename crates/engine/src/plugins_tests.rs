@@ -90,7 +90,7 @@ pub(crate) fn undo_len(s: &Session) -> usize {
     s.ds().unwrap().history.undo.len()
 }
 
-fn run_err(s: &mut Session, id: &str) -> String {
+pub(crate) fn run_err(s: &mut Session, id: &str) -> String {
     match s.execute("plugin.run", &json!({"id": id, "fuel": 2_000_000})) {
         Ok(v) => panic!("ran: {v}"),
         Err(e) => {
@@ -98,6 +98,39 @@ fn run_err(s: &mut Session, id: &str) -> String {
             e.to_string()
         }
     }
+}
+
+#[test]
+fn codegen_discovery_and_generation_follow_the_selected_layer() {
+    let mut s = Session::new();
+    let mut m = manifest("names", "read", &[]);
+    m["api"] = json!(15);
+    m["codegen"] = json!({"language": "Layer ID", "extension": "txt"});
+    // Turn the selected id array's brackets into quotes to return the id as code text.
+    let wasm = script(
+        &[],
+        OnRefusal::Fail,
+        r#"
+        (i32.store8 (i32.const 60000) (i32.const 34))
+        (i32.store8 (i32.add (i32.const 59999) (local.get $sel)) (i32.const 34))
+    "#,
+    );
+    install(&mut s, m.clone(), &wasm);
+    let languages = ex(&mut s, "inspect.code", json!({"listLanguages": true}));
+    assert!(languages["languages"].as_array().unwrap().contains(&json!({"id": "plugin:names", "label": "Layer ID", "extension": "txt"})));
+    for (x, language) in [(0.0, "plugin:names"), (20.0, "Layer ID")] {
+        let id = rect(&mut s, x);
+        ex(&mut s, "select.set", json!({"ids": [id]}));
+        let snippet = ex(&mut s, "inspect.code", json!({"language": language}));
+        assert_eq!(snippet["language"], "plugin:names");
+        assert_eq!(snippet["code"], id.0.to_string());
+        assert_eq!(snippet["extension"], "txt");
+    }
+    m["id"] = json!("other");
+    install(&mut s, m, &wasm);
+    let ambiguous = s.execute("inspect.code", &json!({"language": "Layer ID"})).unwrap_err();
+    assert!(ambiguous.to_string().contains("multiple plugins"));
+    assert!(s.execute("inspect.code", &json!({"language": "plugin:other"})).is_ok());
 }
 
 #[test]
@@ -151,6 +184,30 @@ fn read_only_plugins_and_allowlists_are_enforced() {
     let e = run_err(&mut s, "org.test.narrow");
     assert!(e.contains("asked permission for"), "{e}");
     assert_eq!(node(&s, a).name, "Rectangle");
+}
+
+#[test]
+fn a_preview_is_held_to_the_permissions_of_the_command_it_shows() {
+    let mut s = Session::new();
+    let a = rect(&mut s, 0.0);
+    // Only text.preview is allowed: the node.set it would run is not.
+    install(
+        &mut s,
+        manifest("org.test.previewer", "write", &["text.preview"]),
+        &script(&[("text.preview", json!({"command": "node.set", "params": {"id": a, "props": {"name": "x"}}}))], OnRefusal::Fail, ""),
+    );
+    let e = run_err(&mut s, "org.test.previewer");
+    assert!(e.contains("`node.set` isn't in the commands"), "{e}");
+    assert_eq!(node(&s, a).name, "Rectangle");
+}
+
+#[test]
+fn a_nested_preview_is_refused_by_the_preview_itself() {
+    let mut s = Session::new();
+    let nested = json!({"command": "text.preview", "params": {"command": "node.set", "params": {"props": {"name": "x"}}}});
+    install(&mut s, manifest("org.test.nested", "write", &["text.preview"]), &script(&[("text.preview", nested)], OnRefusal::Fail, ""));
+    let e = run_err(&mut s, "org.test.nested");
+    assert!(e.contains("can't be previewed"), "{e}");
 }
 
 #[test]
@@ -334,7 +391,7 @@ fn junk_manifests_and_modules_are_refused() {
 }
 
 /// A temporary folder removed when dropped (also when a test fails).
-struct TempDir(std::path::PathBuf);
+pub(crate) struct TempDir(pub(crate) std::path::PathBuf);
 
 impl Drop for TempDir {
     fn drop(&mut self) {

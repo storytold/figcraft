@@ -51,14 +51,18 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         let (rect, _) = ui.allocate_exact_size(size, Sense::click());
         a11y::container_bounds(ui, rect);
         let p = ui.painter();
-        p.rect_filled(rect.expand(2.0).translate(vec2(0.0, 1.0)), CornerRadius::same(12), egui::Color32::from_black_alpha(18));
-        p.rect_filled(rect, CornerRadius::same(10), t.panel);
-        p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, t.border), StrokeKind::Inside);
+        p.rect_filled(
+            rect.expand(2.0).translate(vec2(0.0, 1.0)),
+            CornerRadius::same(crate::theme::PANEL_RADIUS + 2),
+            egui::Color32::from_black_alpha(18),
+        );
+        p.rect_filled(rect, CornerRadius::same(crate::theme::PANEL_RADIUS), t.panel);
+        p.rect_stroke(rect, CornerRadius::same(crate::theme::PANEL_RADIUS), Stroke::new(1.0, t.border), StrokeKind::Inside);
         let cy = rect.center().y;
         let mut x = rect.min.x + 8.0;
         for (i, (m, wd)) in menu.iter().zip(&widths).enumerate() {
             if i > 0 {
-                x = divider(ui, &t, x, cy);
+                x = divider(x);
             }
             if let Some(value) = item(ui, &t, m, x, cy, *wd) {
                 app.run("widget.menu", json!({"id": w, "item": m.item, "value": value}));

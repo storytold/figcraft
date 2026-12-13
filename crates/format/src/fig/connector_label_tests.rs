@@ -44,7 +44,7 @@ fn paint() -> Kv<'static> {
     ])
 }
 
-fn synthetic_connector(version: f32, include_text: bool, text_x: f32) -> Kv<'static> {
+pub(super) fn synthetic_connector(version: f32, include_text: bool, text_x: f32) -> Kv<'static> {
     let line_geometry = Kv::Array(vec![obj(vec![("commandsBlob", Kv::Uint(0))])]);
     let line = record(0, vec![("transform", transform(7.0, 9.0)), ("size", point(20.0, 10.0)), ("fillGeometry", line_geometry)]);
     let text = record(1, vec![("transform", transform(text_x, 3.0)), ("size", point(80.0, 24.0))]);
@@ -218,7 +218,7 @@ fn connector_mut<'a, 's>(message: &'a mut Kv<'s>, local_id: u64) -> Option<&'a m
     })
 }
 
-fn set_connector_field(message: &mut Kv<'_>, key: &'static str, value: Kv<'static>) {
+pub(super) fn set_connector_field(message: &mut Kv<'_>, key: &'static str, value: Kv<'static>) {
     let connector = connector_mut(message, 123).expect("synthetic connector");
     let Kv::Object(fields) = connector else { panic!("connector object") };
     if let Some((_, current)) = fields.iter_mut().find(|(name, _)| *name == key) {
@@ -249,7 +249,7 @@ fn a_routed_connector_takes_its_line_style_from_the_generated_record() {
     assert_eq!(connector["strokeWeight"], 4.0);
     assert_eq!(connector["strokeDashes"], serde_json::json!([16.0, 10.0]));
     assert_eq!(connector["strokeCapEnd"], "ARROW");
-    assert!(warnings.iter().any(|warning| warning.contains("follow FigCraft's own routing")), "{warnings:?}");
+    assert!(warnings.iter().any(|warning| warning.contains("are routed afresh")), "{warnings:?}");
 
     let (native, _) = crate::rest::import_fig(&rest, &|_| None).unwrap();
     let node = find_node(&native, "synthetic connector");
@@ -276,7 +276,7 @@ fn a_routed_connector_keeps_its_own_empty_paints_and_dashes() {
     assert_eq!(connector["strokeWeight"], 4.0);
 }
 
-fn set_override_field(message: &mut Kv<'_>, field: &str, local_id: u64, key: &'static str, value: Kv<'static>) {
+pub(super) fn set_override_field(message: &mut Kv<'_>, field: &str, local_id: u64, key: &'static str, value: Kv<'static>) {
     let connector = connector_mut(message, 123).expect("synthetic connector");
     let section = field_mut(connector, field).expect("connector override section");
     let overrides = field_mut(section, "overrides").expect("override list");

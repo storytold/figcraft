@@ -21,20 +21,40 @@ fn json_of(doc: &Document) -> String {
     figcraft_format::to_json(doc).unwrap().to_string()
 }
 
+/// `json` with every layer's `guid` removed: two builds mint different tokens, so build-to-build
+/// determinism is about the design, not the tokens.
+fn tokenless_json(json: &str) -> String {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                o.remove("guid");
+                for c in o.values_mut() {
+                    strip(c);
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut v: Value = serde_json::from_str(json).unwrap();
+    strip(&mut v);
+    v.to_string()
+}
+
 fn count(doc: &Document, f: impl Fn(&NodeKind) -> bool) -> usize {
     doc.ids().filter(|id| doc.node(*id).is_some_and(|n| f(&n.kind))).count()
 }
 
 #[test]
 fn every_template_builds_a_valid_document_the_same_every_time() {
-    assert_eq!(TEMPLATES.len(), 8);
+    assert_eq!(TEMPLATES.len(), 9);
     for t in TEMPLATES {
         let doc = built(t.id);
         assert_eq!(doc.validate(), Vec::<String>::new(), "{}", t.id);
         assert_eq!(doc.name, t.name);
         assert_eq!(doc.current_page, doc.first_page(), "{}: opens on its first page", t.id);
         assert!(doc.ids().count() > 40, "{}: has content", t.id);
-        assert_eq!(json_of(&doc), json_of(&built(t.id)), "{}: two builds differ", t.id);
+        assert_eq!(tokenless_json(&json_of(&doc)), tokenless_json(&json_of(&built(t.id))), "{}: two builds differ", t.id);
         // Real content: shared styles on its layers, and auto layout.
         assert!(doc.styles.len() >= 6, "{}", t.id);
         assert!(doc.ids().any(|id| doc.node(id).is_some_and(|n| n.styles.fill.is_some() || n.styles.text.is_some())), "{}", t.id);
@@ -80,8 +100,20 @@ fn templates_use_the_features_they_show() {
     assert!(grid.ids().any(|id| grid.node(id).is_some_and(|n| n.layout.as_ref().is_some_and(|l| l.mode == figcraft_doc::LayoutMode::Grid))));
     assert!(count(&grid, |k| matches!(k, NodeKind::Vector { .. })) >= 8, "charts drawn from vectors");
     let icons = built("icon-set");
-    assert_eq!(components(&icons), 24);
+    assert_eq!(components(&icons), 54);
     assert_eq!(instances(&icons), 4);
+    // Every icon's outline keeps to the grid's 2 px margin.
+    for id in icons.ids().filter(|id| icons.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. }))) {
+        let icon = icons.node(id).unwrap();
+        let glyph = icons.node(icon.children[0]).unwrap();
+        let at = figcraft_geom::translation(glyph.transform);
+        let live = 2.0 - 1e-6..=22.0 + 1e-6;
+        assert!(
+            live.contains(&at.x) && live.contains(&at.y) && live.contains(&(at.x + glyph.width)) && live.contains(&(at.y + glyph.height)),
+            "{}",
+            icon.name
+        );
+    }
     assert!(components(&built("wireframe-kit")) >= 9);
     assert_eq!(built("social-posts").node(built("social-posts").first_page().unwrap()).unwrap().children.len(), 5);
     assert_eq!(built("slides").node(built("slides").first_page().unwrap()).unwrap().children.len(), 5);
@@ -206,6 +238,9 @@ fn junk_never_panics_or_opens_anything() {
 /// unoptimised build on a busy machine (a release build takes a few milliseconds).
 #[test]
 fn building_stays_within_its_time_budget() {
+    // Coverage instrumentation (cargo llvm-cov sets this) on shared runners slows the build
+    // by an unpredictable factor, so it gets a looser budget that still catches a runaway build.
+    let budget = std::time::Duration::from_secs(if std::env::var_os("LLVM_PROFILE_FILE").is_some() { 30 } else { 3 });
     // Indexing the fonts (in `built`) is not part of the budget.
     built("icon-set");
     for t in TEMPLATES {
@@ -213,6 +248,6 @@ fn building_stays_within_its_time_budget() {
         let doc = built(t.id);
         let took = start.elapsed();
         println!("{}: {} layers in {:.1} ms", t.id, doc.ids().count(), took.as_secs_f64() * 1000.0);
-        assert!(took < std::time::Duration::from_secs(3), "{} took {took:?}", t.id);
+        assert!(took < budget, "{} took {took:?}, over {budget:?}", t.id);
     }
 }
