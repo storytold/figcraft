@@ -470,6 +470,8 @@ struct RowGeom {
     track_right: f32,
     scale: f32,
     scroll: f32,
+    /// What the row is painted on: its selection tint, or the panel.
+    bg: egui::Color32,
 }
 
 /// The body: the duration edge, the layer/property/clip rows, and the playhead.
@@ -640,7 +642,7 @@ fn draw_rows(
         if let Some(bg) = bg {
             ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
         }
-        let g = RowGeom { i, y, rect, cy, eye, name_x, track_x, track_right, scale, scroll };
+        let g = RowGeom { i, y, rect, cy, eye, name_x, track_x, track_right, scale, scroll, bg: bg.unwrap_or(t.panel) };
         match &row.data {
             RowData::Layer { span } => draw_layer_row(app, ui, row, &g, &f, span, &mut acts),
             RowData::Group => {
@@ -692,11 +694,13 @@ fn draw_layer_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
         let x0 = x_of(*a as f64);
         let x1 = x_of(*b as f64).max(x0 + 3.0);
         let r = Rect::from_min_max(pos2(x0, cy - 11.0), pos2(x1, cy + 11.0));
-        ui.painter().rect_filled(r, CornerRadius::same(4), t.accent.gamma_multiply(0.45));
+        let fill = t.accent.gamma_multiply(0.45);
+        ui.painter().rect_filled(r, CornerRadius::same(4), fill);
         // The grips: 4 pt in from each end, 2 wide, 14 tall, rounded.
         if x1 - x0 >= 20.0 {
+            let grip = bar_inks(t, g.bg, fill).1;
             for gx in [x0 + 4.0, x1 - 6.0] {
-                ui.painter().rect_filled(Rect::from_min_size(pos2(gx, cy - 7.0), vec2(2.0, 14.0)), CornerRadius::same(1), egui::Color32::WHITE);
+                ui.painter().rect_filled(Rect::from_min_size(pos2(gx, cy - 7.0), vec2(2.0, 14.0)), CornerRadius::same(1), grip);
             }
         }
         // One hit test on the whole bar: the outer 8 pt of each end time-stretches the layer about
@@ -930,26 +934,43 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
     }
 }
 
+/// A clip bar's translucent fill.
+fn clip_fill(t: &Tokens) -> egui::Color32 {
+    t.accent.gamma_multiply(0.36)
+}
+
+/// The label and trim grips of a bar filled `fill` (a clip, a layer's span) on a row painted `bg`:
+/// the accent's ink and white, or with enhanced contrast white or black, whichever reads better on
+/// the fill as it shows over the row.
+fn bar_inks(t: &Tokens, bg: egui::Color32, fill: egui::Color32) -> (egui::Color32, egui::Color32) {
+    if !t.contrast {
+        return (t.accent_on, egui::Color32::WHITE);
+    }
+    let ink = crate::theme::ink_max(bg.blend(fill));
+    (ink, ink)
+}
+
 fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowFrame, id: u32, start: u32, end: u32, acts: &mut Vec<Act>) {
     let RowFrame { shift, scale, scroll, t, .. } = *f;
-    let RowGeom { i, cy, name_x, track_x, .. } = *g;
+    let RowGeom { i, cy, name_x, track_x, bg, .. } = *g;
     let name = widgets::elide(ui, &row.label, (LEFT_W - NAME_X - 30.0).max(20.0));
     ui.painter().text(pos2(name_x, cy), Align2::LEFT_CENTER, name, regular(10.0), t.text_secondary);
     let x_of = |time: f64| track_x + TIME_PAD + (time as f32) * scale - scroll;
     let a = x_of(start as f64);
     let b = x_of(end as f64).max(a + 6.0);
     let r = Rect::from_min_max(pos2(a, cy - 11.0), pos2(b, cy + 11.0));
-    ui.painter().rect_filled(r, CornerRadius::same(4), t.accent.gamma_multiply(0.36));
+    ui.painter().rect_filled(r, CornerRadius::same(4), clip_fill(t));
+    let (ink, grip) = bar_inks(t, bg, clip_fill(t));
     ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
     // The grips: 4 pt in from each end, 2 wide, the 22 pt bar less 8 (14) tall, rounded.
     if b - a >= 20.0 {
         for gx in [a + 4.0, b - 6.0] {
-            ui.painter().rect_filled(Rect::from_min_size(pos2(gx, cy - 7.0), vec2(2.0, 14.0)), CornerRadius::same(1), egui::Color32::WHITE);
+            ui.painter().rect_filled(Rect::from_min_size(pos2(gx, cy - 7.0), vec2(2.0, 14.0)), CornerRadius::same(1), grip);
         }
     }
     let kind = row.label.split(" · ").next().unwrap_or(&row.label);
     let label = widgets::elide(ui, kind, (r.width() - 14.0).max(0.0));
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, regular(9.0), t.accent_on);
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, regular(9.0), ink);
     // One hit test on the whole bar: the outer 8 pt of each end trims that end, the middle slides the
     // clip. A press records the clip as it was, and every frame recomputes it from that original plus
     // the pointer's total delta, so frames never accumulate drift and a middle drag never changes the
@@ -1681,6 +1702,32 @@ pub type State = MotionUi;
 #[cfg(test)]
 mod tests {
     use super::{clip_dragged, fps_text, layer_dragged, settings_of, tick_step};
+
+    /// With enhanced contrast in either theme, a clip's label reads 4.5:1 or more and its trim grips
+    /// stand 3:1 apart from the clip's translucent fill, as it shows over a resting row (the panel)
+    /// and over either selection tint; the plain themes keep their colours.
+    #[test]
+    fn clip_labels_and_grips_read_on_the_clip_with_enhanced_contrast() {
+        use super::{bar_inks, clip_fill};
+        use crate::theme::Tokens;
+        use egui::Color32;
+        let c = |x: Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+        for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
+            // A clip's bar, and a layer's span bar (grips only).
+            for (bar, fill) in [("clip", clip_fill(&t)), ("layer span", t.accent.gamma_multiply(0.45))] {
+                for (row, bg) in [("resting", t.panel), ("selected", t.selected_row), ("in a selected layer", t.selected_row_child)] {
+                    let shown = bg.blend(fill);
+                    let (label, grip) = bar_inks(&t, bg, fill);
+                    let ratio = c(label).contrast(c(shown));
+                    assert!(ratio >= 4.5, "dark {}, {row}: the label {label:?} on the {bar} {shown:?} is {ratio:.2}:1", t.dark);
+                    let ratio = c(grip).contrast(c(shown));
+                    assert!(ratio >= 3.0, "dark {}, {row}: the grips {grip:?} on the {bar} {shown:?} are {ratio:.2}:1", t.dark);
+                }
+            }
+        }
+        let plain = Tokens::dark();
+        assert_eq!(bar_inks(&plain, plain.panel, clip_fill(&plain)), (plain.accent_on, Color32::WHITE));
+    }
 
     #[test]
     fn a_frame_rate_under_one_keeps_its_fraction() {

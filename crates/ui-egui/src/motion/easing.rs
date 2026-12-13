@@ -274,8 +274,8 @@ fn curve_graph(ui: &mut Ui, rect: Rect, salt: &str, ease: Ease, t: &Tokens) -> E
     }
     let c = ease.control_points().filter(|_| !matches!(ease, Ease::Hold));
     if let Some(c) = c {
-        p.line_segment([to_s(0.0, 0.0), to_s(c[0], c[1])], Stroke::new(1.0, t.accent));
-        p.line_segment([to_s(1.0, 1.0), to_s(c[2], c[3])], Stroke::new(1.0, t.accent));
+        p.line_segment([to_s(0.0, 0.0), to_s(c[0], c[1])], Stroke::new(1.0, t.indicator()));
+        p.line_segment([to_s(1.0, 1.0), to_s(c[2], c[3])], Stroke::new(1.0, t.indicator()));
     }
     let pts: Vec<egui::Pos2> = ease.sample(64).iter().map(|q| to_s(q[0], q[1])).collect();
     p.add(Shape::line(pts, Stroke::new(1.5, t.text)));
@@ -302,9 +302,9 @@ fn curve_graph(ui: &mut Ui, rect: Rect, salt: &str, ease: Ease, t: &Tokens) -> E
             out.ease = Some(Ease::bezier(nc[0], nc[1], nc[2], nc[3]));
         }
         p.circle_filled(pos, 4.5, t.field);
-        p.circle_stroke(pos, 4.0, Stroke::new(1.5, t.accent));
+        p.circle_stroke(pos, 4.0, Stroke::new(1.5, t.indicator()));
         if resp.hovered() || resp.dragged() {
-            p.circle_filled(pos, 2.0, t.accent);
+            p.circle_filled(pos, 2.0, t.indicator());
         }
     }
     out
@@ -356,9 +356,9 @@ fn spring_graph(ui: &mut Ui, rect: Rect, salt: &str, ease: Ease, t: &Tokens) -> 
         out.stopped = true;
     }
     p.circle_filled(pos, 4.5, t.field);
-    p.circle_stroke(pos, 4.0, Stroke::new(1.5, t.accent));
+    p.circle_stroke(pos, 4.0, Stroke::new(1.5, t.indicator()));
     if resp.hovered() || resp.dragged() {
-        p.circle_filled(pos, 2.0, t.accent);
+        p.circle_filled(pos, 2.0, t.indicator());
     }
     out
 }
@@ -378,3 +378,57 @@ fn parse_values(s: &str) -> Option<Ease> {
 
 /// Keeps `NodeId` visible to the module (used by tests elsewhere).
 pub type Target = (NodeId, u32);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Color32;
+
+    /// The handles of a Bézier curve and the peak of a spring, painted at rest and under the pointer:
+    /// with enhanced contrast in either theme their rings and the dot that shows the one under the
+    /// pointer stand 3:1 apart from the graph's field.
+    #[test]
+    fn easing_handles_stand_out_with_enhanced_contrast() {
+        let c = |x: Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+        for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
+            for ease in [Ease::bezier(0.3, 0.1, 0.7, 0.9), Ease::spring(0.5)] {
+                let ctx = crate::framework::headless_context();
+                crate::theme::apply_with(&ctx, t, true);
+                let screen = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0)));
+                let paint = |events: Vec<egui::Event>| {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| {
+                        graph(ui, Rect::from_min_size(pos2(20.0, 20.0), vec2(240.0, 180.0)), ease, "test", &t);
+                    });
+                    out.textures_delta.clear();
+                    crate::live_tests::flat(&out.shapes)
+                };
+                let rings = |shapes: &[Shape]| -> Vec<(egui::Pos2, Color32)> {
+                    shapes
+                        .iter()
+                        .filter_map(|s| match s {
+                            Shape::Circle(x) if x.stroke.width > 0.0 => Some((x.center, x.stroke.color)),
+                            _ => None,
+                        })
+                        .collect()
+                };
+                let rest = rings(&paint(vec![]));
+                assert!(!rest.is_empty(), "dark {}: the handles are painted", t.dark);
+                let at = vec![egui::Event::PointerMoved(rest[0].0)];
+                paint(at.clone());
+                let shapes = paint(at);
+                let dots: Vec<Color32> = shapes
+                    .iter()
+                    .filter_map(|s| match s {
+                        Shape::Circle(x) if x.stroke.width == 0.0 && (x.radius - 2.0).abs() < 0.01 => Some(x.fill),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(!dots.is_empty(), "dark {}: the handle under the pointer shows its dot", t.dark);
+                for col in rings(&shapes).into_iter().map(|(_, col)| col).chain(dots) {
+                    let ratio = c(col).contrast(c(t.field));
+                    assert!(ratio >= 3.0, "dark {}: a handle's {col:?} on the field is {ratio:.2}:1", t.dark);
+                }
+            }
+        }
+    }
+}

@@ -404,6 +404,12 @@ fn visuals(t: Tokens) -> Visuals {
     v
 }
 
+/// White or black on `fill`, whichever stands further apart from it: 4.58:1 or more on any opaque
+/// colour (enhanced contrast's ink on colours it doesn't choose, such as a translucent clip).
+pub fn ink_max(fill: Color32) -> Color32 {
+    if c(Color32::BLACK).contrast(c(fill)) > c(Color32::WHITE).contrast(c(fill)) { Color32::BLACK } else { Color32::WHITE }
+}
+
 /// White or near-black text on `fill`, whichever reads better (a badge's label).
 pub fn ink_on(fill: Color32) -> Color32 {
     let (white, black) = (Color32::WHITE, Color32::from_rgb(0x1E, 0x1E, 0x1E));
