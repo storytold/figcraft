@@ -234,3 +234,28 @@ fn css_cascade_ignores_invalid_replacements_and_sizes_the_final_flex_box() {
     assert_eq!(n.effects.len(), 1);
     assert_eq!(r["warnings"].as_array().unwrap().len(), 3);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn embedded_heic_uses_the_coded_area_and_keeps_the_cropped_picture() {
+    use craft_heif::testdata::{Prop, Spec, build};
+    let mut spec = Spec::new(64, 64, &|_, _| [120, 128, 128]);
+    spec.props.push(Prop::Clap(8, 8, 0, 0));
+    let bytes = build(&spec);
+    assert_eq!(figcraft_format::raster_decode_pixels(&bytes).unwrap(), 64 * 64);
+    let mut pixels = 64 * 64 - 1;
+    assert!(super::super::design_images::validate_raster(&bytes, &mut pixels).is_err());
+    let mut pixels = 64 * 64;
+    super::super::design_images::validate_raster(&bytes, &mut pixels).unwrap();
+    assert_eq!(pixels, 0);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let css = format!("width:25px; background-image:url(data:image/heic;base64,{b64});");
+    let mut s = Session::new();
+    let result = s.execute(CMD, &json!({"css":css})).unwrap();
+    assert!(result["warnings"].as_array().unwrap().is_empty(), "{result}");
+    let doc = s.doc().unwrap();
+    let PaintKind::Image(p) = &doc.get(s.selection()[0]).unwrap().fills[0].kind else { panic!("expected image") };
+    let image = &doc.images[&p.image];
+    assert_eq!((image.width, image.height), (8, 8));
+    assert_eq!(image.bytes().unwrap().as_slice(), bytes);
+}

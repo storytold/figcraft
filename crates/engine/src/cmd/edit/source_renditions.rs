@@ -404,10 +404,22 @@ impl<'a> SourceMatcher<'a> {
 /// Unique source-image and filter keys present on a paste, including hidden paints. Pasted
 /// documents can still use the source reference as the key of a missing-image placeholder.
 pub fn requested(doc: &Document) -> Vec<(String, ImageFilters)> {
+    requests(doc, false)
+}
+
+/// Only fetch appearances the matcher can bind to a recovered or embedded original.
+pub fn matchable(doc: &Document) -> Vec<(String, ImageFilters)> {
+    requests(doc, true)
+}
+
+fn requests(doc: &Document, require_pixels: bool) -> Vec<(String, ImageFilters)> {
     let mut keys = BTreeMap::new();
     let mut origins = BTreeMap::<&str, String>::new();
     for (i, _) in paints(doc).filter(|(i, _)| !i.filters.is_identity() && !i.filters.model.is_native()) {
         let reference = origins.entry(&i.image).or_insert_with(|| {
+            if require_pixels && doc.images.get(&i.image).is_none_or(figcraft_format::rest::is_missing_image) {
+                return String::new();
+            }
             if super::design_images::valid_reference(&i.image) {
                 return i.image.clone();
             }
@@ -492,6 +504,20 @@ mod tests {
         );
         (doc, key, svg)
     }
+    #[test]
+    fn a_placeholder_can_use_the_cache_but_does_not_request_a_remote_appearance() {
+        let (mut doc, key, _) = fixture();
+        let root = doc.get(doc.pages[0]).unwrap().children[0];
+        assert_eq!(matchable(&doc)[0].0, key);
+        let PaintKind::Image(p) = &mut doc.get_mut(root).unwrap().fills[0].kind else { panic!() };
+        p.image = key.clone();
+        let bytes = figcraft_format::rest::missing_image_placeholder().unwrap().to_vec();
+        let (hash, _, _) = figcraft_format::add_image(&mut doc, bytes).unwrap();
+        doc.images.insert(key.clone(), doc.images[&hash].clone());
+        assert_eq!(requested(&doc)[0].0, key);
+        assert!(matchable(&doc).is_empty());
+    }
+
     #[test]
     fn matched_artwork_keeps_original_bytes_and_applies_to_hidden_duplicates() {
         let (mut doc, key, svg) = fixture();

@@ -206,6 +206,19 @@ pub fn keeps_stored_orientation(bytes: &[u8]) -> bool {
     !matches!(craft_image_codecs::detect(bytes), Some(craft_image_codecs::Format::Heif | craft_image_codecs::Format::Avif))
 }
 
+/// Pixel cost before decoding a pasted raster. A clean aperture can hide most of
+/// the coded picture and an animation frame can be larger than its canvas.
+pub fn raster_decode_pixels(bytes: &[u8]) -> Result<u64, String> {
+    let area = |w: u32, h: u32| u64::from(w) * u64::from(h);
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(craft_image_codecs::detect(bytes), Some(craft_image_codecs::Format::Heif)) {
+        let info = craft_heif::probe(bytes).map_err(|e| e.to_string())?;
+        return Ok(area(info.coded_width, info.coded_height).max(area(info.width, info.height)));
+    }
+    let (w, h) = craft_image_codecs::probe_allocation_size(bytes).map_err(|e| e.to_string())?;
+    Ok(area(w, h))
+}
+
 /// Pixel dimensions of encoded image `bytes` as they decode: as stored (without the EXIF
 /// orientation swap), a HEIF or AVIF as shown ([`keeps_stored_orientation`]), a video its picture.
 fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {

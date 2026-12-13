@@ -2,12 +2,15 @@
 //! and its OpenAPI GetImageFillsResponse schema. Only the first, fixed API origin receives the token.
 use std::time::{Duration, Instant};
 
-use super::{MAX_BYTES, MAX_COUNT, MAX_TOTAL, readable, valid_file_key, valid_reference};
+use super::{MAX_BYTES, MAX_COUNT, MAX_RENDITION_PIXELS, MAX_TOTAL, valid_file_key, valid_reference, validate_raster};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
 mod appearances;
 pub use appearances::fetch_appearances;
+
+/// An expired signed URL may still be recovered through a fresh manifest.
+pub const SIGNED_ACCESS_DENIED: &str = "The source image link has expired or was denied.";
 
 const API: &str = "https://api.figma.com/v1/files";
 const INDEX_LIMIT: usize = 8 * 1024 * 1024;
@@ -68,11 +71,20 @@ fn budgeted(remaining: &mut usize, cap: usize, request: impl FnOnce(usize) -> Tr
 pub struct RecoveryBudget {
     remaining: usize,
     started: Instant,
+    original_pixels: u64,
 }
 
 impl RecoveryBudget {
     pub fn new(remaining: usize) -> Self {
-        Self { remaining: remaining.min(MAX_TOTAL), started: Instant::now() }
+        Self { remaining: remaining.min(MAX_TOTAL), started: Instant::now(), original_pixels: MAX_RENDITION_PIXELS }
+    }
+
+    /// Cached originals and network originals contribute to the same paste payload.
+    pub fn accept_cached_original(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        let left = self.remaining.checked_sub(bytes.len()).ok_or("The paste reached its image byte limit.")?;
+        validate_raster(bytes, &mut self.original_pixels)?;
+        self.remaining = left;
+        Ok(())
     }
 
     pub fn exhausted(&self) -> bool {
@@ -108,6 +120,7 @@ fn get(agent: &ureq::Agent, url: &str, token: Option<&str>, limit: usize, timeou
     }
     let mut response = req.call().map_err(|e| match e {
         ureq::Error::StatusCode(401 | 403) if token.is_some() => "Access denied. Check the token's file_content:read permission and file access.",
+        ureq::Error::StatusCode(401 | 403) => SIGNED_ACCESS_DENIED,
         ureq::Error::StatusCode(404) => "The source file or image could not be found.",
         ureq::Error::StatusCode(429) => "The image service has reached its rate limit. Try pasting again later.",
         _ => "The source image service could not be reached.",
@@ -196,12 +209,14 @@ fn download<'a>(
             Ok(bytes) if !figcraft_format::fig::image_reference(&bytes).eq_ignore_ascii_case(key) => {
                 problem.get_or_insert("The downloaded image did not match its clipboard reference.");
             }
-            Ok(bytes) if readable(&bytes) => {
-                found.insert(key.clone(), bytes);
-            }
-            Ok(_) => {
-                problem.get_or_insert("A source image was unreadable or too large.");
-            }
+            Ok(bytes) => match validate_raster(&bytes, &mut budget.original_pixels) {
+                Ok(()) => {
+                    found.insert(key.clone(), bytes);
+                }
+                Err(why) => {
+                    problem.get_or_insert(why);
+                }
+            },
             Err(e) => {
                 problem.get_or_insert(e);
             }
@@ -222,6 +237,22 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
             .unwrap();
         bytes
+    }
+
+    #[test]
+    fn cached_and_downloaded_originals_share_the_pixel_allowance() {
+        let bytes = raster();
+        let key = figcraft_format::fig::image_reference(&bytes);
+        for (pixels, accepted) in [(11, false), (12, true)] {
+            let mut budget = RecoveryBudget::new(2 * bytes.len());
+            budget.original_pixels = pixels;
+            budget.accept_cached_original(&bytes).unwrap();
+            let (found, problem) =
+                download(std::slice::from_ref(&key), &mut budget, true, |_| Some("https://s3-alpha-sig.figma.com/a"), |_, _, _| Ok(bytes.clone()));
+            assert_eq!(found.contains_key(&key), accepted);
+            assert_eq!(problem.is_none(), accepted);
+            assert!(budget.exhausted());
+        }
     }
 
     #[test]
@@ -259,7 +290,7 @@ mod tests {
 
     #[test]
     fn elapsed_deadline_skips_later_stages_with_bytes_remaining() {
-        let mut budget = RecoveryBudget { remaining: MAX_TOTAL, started: Instant::now() - DEADLINE };
+        let mut budget = RecoveryBudget { remaining: MAX_TOTAL, started: Instant::now() - DEADLINE, original_pixels: MAX_RENDITION_PIXELS };
         let (images, issue) = resolve("source", &["a".repeat(40)], "token", &mut budget, |_, _, _, _| panic!("expired budget issued a request"));
         assert!(images.is_empty() && issue.is_some());
         assert_eq!(budget.remaining, MAX_TOTAL);
