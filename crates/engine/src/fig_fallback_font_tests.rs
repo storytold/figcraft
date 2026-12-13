@@ -36,6 +36,8 @@ fn arabic_comes_from_the_built_in_noto_face_ahead_of_system_fonts() {
     let warnings = fallback_warnings("Hi سلام you", "Inter");
     assert!(warnings.iter().any(|w| w.contains("Noto Sans Arabic")), "{warnings:?}");
     assert!(warnings.iter().all(|w| !w.contains("Arial")), "{warnings:?}");
+    // The Latin words stay with Inter: no fallback is named for text it covers.
+    assert!(fallback_warnings("Hi there", "Inter").is_empty());
 }
 
 #[test]

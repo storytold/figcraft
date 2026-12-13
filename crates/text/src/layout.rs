@@ -591,7 +591,9 @@ fn shape_text(text: &TextData) -> ShapedText {
         }
         // Arabic letters come from the Arabic face the app ships with, ahead of the system's own, so
         // they are as wide on every system and in the files exported from here (#2524).
-        let arabic_order = span_fallbacks.iter().position(|f| f.family == ARABIC_FALLBACK).map(|i| {
+        // Worked out only for a span that has Arabic letters, so no other span copies the list.
+        let has_arabic = chars.get(*start..*end).is_some_and(|span| span.iter().copied().any(is_arabic));
+        let arabic_order = span_fallbacks.iter().position(|f| f.family == ARABIC_FALLBACK).filter(|_| has_arabic).map(|i| {
             let mut order = span_fallbacks.to_vec();
             order.get_mut(..=i).into_iter().for_each(|s| s.rotate_right(1));
             order
