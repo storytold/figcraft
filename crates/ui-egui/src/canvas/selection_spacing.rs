@@ -191,7 +191,11 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId]) {
 
 #[derive(Clone)]
 struct Handle {
+    /// The gap between the two tracks, which a drag on the handle edits.
     value: f64,
+    /// The gap between the two layers the handle sits between, which its label shows: the same as
+    /// `value` unless a cell is narrower than its column, and changed by a drag as much as `value`.
+    shown: f64,
     center: Pos2,
     hit: Rect,
     /// The handle's size (1 = full), from how far the layers beside it reach along it on screen.
@@ -207,7 +211,7 @@ fn bounds(doc: &Document, ids: &[NodeId]) -> Option<figcraft_geom::Rect> {
 /// short (zoomed out, or small layers): it would cover them and take presses meant for them.
 /// A handle sits in the gap between the two layers it joins, not between the tracks' outer
 /// edges: a wide layer that stretches its track past a neighbour would otherwise put the handle
-/// over other layers.
+/// over other layers; its label shows that gap.
 fn handles(app: &FigApp, axis: &Axis) -> Vec<Handle> {
     let Ok(doc) = app.session.doc() else { return vec![] };
     let zoom = app.session.ds().map_or(1.0, |d| d.view.zoom);
@@ -230,11 +234,12 @@ fn handles(app: &FigApp, axis: &Axis) -> Vec<Handle> {
             if hi > lo
                 && let Some(scale) = crate::handles::grip_scale(((hi - lo) * zoom) as f32)
             {
-                let middle = (axis.end(*ra) + axis.start(*rb)) * 0.5;
+                let (end, start) = (axis.end(*ra), axis.start(*rb));
+                let middle = (end + start) * 0.5;
                 let c = (lo + hi) * 0.5;
                 let center = if axis.vertical { app.to_screen(c, middle) } else { app.to_screen(middle, c) };
                 let size = if axis.vertical { vec2(24.0, 10.0) } else { vec2(10.0, 24.0) };
-                out.push(Handle { value: gap, center, hit: Rect::from_center_size(center, size * scale), scale });
+                out.push(Handle { value: gap, shown: start - end, center, hit: Rect::from_center_size(center, size * scale), scale });
             }
             if a.1 <= b.1 {
                 i += 1;
@@ -471,7 +476,7 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
             painter.line_segment([h.center - by, h.center + by], Stroke::new(if hot { 3.0 } else { 2.0 }, PINK));
             if hot {
                 let at = h.center + if axis.vertical { vec2(18.0, 0.0) } else { vec2(0.0, -22.0) };
-                pink_label(painter, widgets::fmt_num(h.value), at);
+                pink_label(painter, widgets::fmt_num(h.shown), at);
             }
         }
     }

@@ -53,6 +53,25 @@ fn mixed_gaps_normalize_and_fractional_negative_gaps_are_supported() {
     assert_eq!(selection_spacing(s.doc().unwrap(), &[a, b, c]).horizontal.unwrap().value, Some(-5.5));
 }
 
+/// A wide layer under a row, lined up with the row's first or last layer, joins that layer's
+/// column, which then reaches over the rest of the row: the columns have no gaps between them to
+/// space, so horizontal spacing is not offered and leaves the row alone; the rows still are.
+#[test]
+fn a_column_reaching_over_the_next_offers_no_spacing_along_it() {
+    for (x, w) in [(0., 210.), (-60., 270.)] {
+        let mut s = Session::new();
+        let row: Vec<_> = [0., 80., 160.].into_iter().map(|x| rect(&mut s, x, 0., 50., 60., None)).collect();
+        let wide = rect(&mut s, x, 100., w, 60., None);
+        let ids = [row.as_slice(), &[wide]].concat();
+        let layout = selection_spacing(s.doc().unwrap(), &ids);
+        assert!(layout.horizontal.is_none(), "wide layer at {x}");
+        assert!(layout.vertical.is_some(), "wide layer at {x}");
+        assert!(s.execute("arrange.spacing", &json!({"ids":ids,"horizontal":40})).is_err());
+        let xs: Vec<_> = row.iter().map(|id| xy(&s, *id).0).collect();
+        assert_eq!(xs, [0., 80., 160.]);
+    }
+}
+
 #[test]
 fn a_scrub_uses_the_original_tracks_after_crossing_and_makes_one_undo_step() {
     let mut s = Session::new();

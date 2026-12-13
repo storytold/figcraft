@@ -103,6 +103,13 @@ fn axis(items: &[(NodeId, Rect)], vertical: bool) -> Option<Axis> {
     if high - low <= EPS {
         return None;
     }
+    // Tracks must follow one another: one that ends at or past where the next ends (a wide layer
+    // lined up with one column of a row, reaching over the others) has no single gap after it,
+    // and a uniform gap would move the row's layers over each other.
+    let end = |b: Rect| if vertical { b.y1 } else { b.x1 };
+    if result.tracks.windows(2).any(|p| p.first().zip(p.get(1)).is_some_and(|(a, b)| end(b.bounds) <= end(a.bounds) + EPS)) {
+        return None;
+    }
     Some(result)
 }
 
