@@ -419,6 +419,9 @@ struct Queue {
     rest: std::collections::VecDeque<Job>,
     /// The loader is gone: the thread ends.
     closed: bool,
+    /// Nothing is read while this is set, so a test sees the order jobs are taken in.
+    #[cfg(test)]
+    held: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -430,7 +433,11 @@ fn next_job(queue: &Shared) -> Option<Job> {
     let (lock, ready) = &**queue;
     let mut q = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     loop {
-        if let Some(job) = q.urgent.pop_front().or_else(|| q.rest.pop_front()) {
+        #[cfg(test)]
+        let held = q.held && !q.closed;
+        #[cfg(not(test))]
+        let held = false;
+        if !held && let Some(job) = q.urgent.pop_front().or_else(|| q.rest.pop_front()) {
             return Some(job);
         }
         if q.closed {
@@ -520,6 +527,16 @@ impl Loader {
             None => out,
         };
         out
+    }
+
+    /// Stop or resume reading ([`Queue::held`]).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn hold(&self, on: bool) {
+        if let Some((queue, _)) = &self.thread {
+            let (lock, ready) = &**queue;
+            lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).held = on;
+            ready.notify_all();
+        }
     }
 }
 
@@ -1270,62 +1287,82 @@ pub(crate) fn type_label(file: &Shown) -> String {
 mod tests {
     use super::*;
 
-    /// A file come into view is read ahead of thousands of others already waiting to be read
-    /// (a folder card's pictures on a page that listed the whole library first).
-    #[test]
-    fn a_file_in_view_is_read_before_a_backlog() {
-        let dir = std::env::temp_dir().join(format!("figcraft-recents-backlog-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let seen = dir.join("seen.figcraft");
-        std::fs::write(&seen, b"not a real file").unwrap();
-        let seen = seen.to_string_lossy().into_owned();
-        let backlog: Vec<String> = (0..100_000).map(|i| dir.join(format!("gone-{i}.figcraft")).to_string_lossy().into_owned()).collect();
-        let ctx = egui::Context::default();
-        let mut r = Recents::default();
-        r.refresh(&ctx, &backlog, 0.0);
-        let first = [seen.clone()];
-        let start = std::time::Instant::now();
-        while r.files.get(&seen).and_then(|k| k.stat).is_none() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(30), "never read");
-            r.refresh_first(&ctx, &first, &backlog, 0.0);
-        }
-        let done = backlog.iter().filter(|p| r.files.get(*p).is_some_and(|k| k.stat.is_some())).count();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(r.files[&seen].stat.is_some_and(|s| s.exists));
-        assert!(done < backlog.len() / 2, "read after {done} of the {} waiting", backlog.len());
-    }
+    /// The reader's order of work (it has a thread of its own only off the web).
+    #[cfg(not(target_arch = "wasm32"))]
+    mod reader {
+        use super::super::*;
 
-    /// A picture already waiting behind thousands of other reads (asked for by a file card) is
-    /// moved ahead of them once a folder card in view wants it too.
-    #[test]
-    fn a_waiting_picture_is_moved_ahead_when_in_view() {
-        let dir = std::env::temp_dir().join(format!("figcraft-recents-rush-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let seen = dir.join("seen.figcraft");
-        std::fs::write(&seen, b"not a real file").unwrap();
-        let seen = seen.to_string_lossy().into_owned();
-        let ctx = egui::Context::default();
-        let mut r = Recents::default();
-        let start = std::time::Instant::now();
-        while r.files.get(&seen).and_then(|k| k.stat).is_none() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(30), "never read");
-            r.refresh(&ctx, std::slice::from_ref(&seen), 0.0);
+        /// A file in a fresh temporary folder, and paths of files that aren't there beside it.
+        fn files(tag: &str, n: usize) -> (std::path::PathBuf, String, Vec<String>) {
+            let dir = std::env::temp_dir().join(format!("figcraft-recents-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let seen = dir.join("seen.figcraft");
+            std::fs::write(&seen, b"not a real file").unwrap();
+            let seen = seen.to_string_lossy().into_owned();
+            let backlog = (0..n).map(|i| dir.join(format!("gone-{i}.figcraft")).to_string_lossy().into_owned()).collect();
+            (dir, seen, backlog)
         }
-        // Its picture is asked for after a backlog, in the ordinary order.
-        let mut all = vec![seen.clone()];
-        all.extend((0..100_000).map(|i| dir.join(format!("gone-{i}.figcraft")).to_string_lossy().into_owned()));
-        r.refresh(&ctx, &all, 0.0);
-        let _ = r.picture(&seen, true, 0.0);
-        let first = [seen.clone()];
-        let start = std::time::Instant::now();
-        while r.files.get(&seen).is_none_or(|k| k.shown.is_none()) {
-            assert!(start.elapsed() < std::time::Duration::from_secs(60), "never read");
-            r.refresh_first(&ctx, &first, &all, 0.0);
+
+        /// How many replies the reader sends before the first one `wanted` picks out.
+        fn replies_before(r: &mut Recents, wanted: impl Fn(&Reply) -> bool) -> usize {
+            let loader = r.loader.as_mut().expect("a reader");
+            let start = std::time::Instant::now();
+            let mut before = 0;
+            loop {
+                for reply in loader.poll() {
+                    if wanted(&reply) {
+                        return before;
+                    }
+                    before += 1;
+                }
+                assert!(start.elapsed() < std::time::Duration::from_secs(60), "never read ({before} others)");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        /// A file come into view is read ahead of others already waiting to be read (a folder card's
+        /// pictures on a page that listed the whole library first).
+        #[test]
+        fn a_file_in_view_is_read_before_a_backlog() {
+            let (dir, seen, backlog) = files("backlog", 2_000);
+            let ctx = egui::Context::default();
+            let mut r = Recents::default();
+            r.refresh(&ctx, &[], 0.0);
+            // Held while the work is queued, so the order it is taken in is what is measured.
+            r.loader.as_ref().expect("a reader").hold(true);
+            r.refresh(&ctx, &backlog, 0.0);
+            r.refresh_first(&ctx, std::slice::from_ref(&seen), &backlog, 0.0);
+            r.loader.as_ref().expect("a reader").hold(false);
+            let before = replies_before(&mut r, |reply| matches!(reply, Reply::Stat(p, _) if *p == seen));
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(before, 0, "read after {before} of the {} waiting", backlog.len());
+        }
+
+        /// A picture already waiting behind other reads (asked for by a file card) is moved ahead of
+        /// them once a folder card in view wants it too.
+        #[test]
+        fn a_waiting_picture_is_moved_ahead_when_in_view() {
+            let (dir, seen, backlog) = files("rush", 2_000);
+            let ctx = egui::Context::default();
+            let mut r = Recents::default();
+            let start = std::time::Instant::now();
+            while r.files.get(&seen).and_then(|k| k.stat).is_none() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(30), "never read");
+                r.refresh(&ctx, std::slice::from_ref(&seen), 0.0);
+            }
+            let mut all = vec![seen.clone()];
+            all.extend(backlog);
+            r.loader.as_ref().expect("a reader").hold(true);
+            // Its picture is asked for after the backlog, in the ordinary order; then it comes into view.
+            r.refresh(&ctx, &all, 0.0);
             let _ = r.picture(&seen, true, 0.0);
+            r.refresh_first(&ctx, std::slice::from_ref(&seen), &all, 0.0);
+            let _ = r.picture(&seen, true, 0.0);
+            r.loader.as_ref().expect("a reader").hold(false);
+            let before = replies_before(&mut r, |reply| matches!(reply, Reply::Preview(p, _, _) if *p == seen));
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(before, 0, "read after {before} of the {} waiting", all.len() - 1);
         }
-        let done = all[1..].iter().filter(|p| r.files.get(*p).is_some_and(|k| k.stat.is_some())).count();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(done < (all.len() - 1) / 2, "read after {done} of the {} waiting", all.len() - 1);
     }
 
     /// `date` keeps the exact "Mon D, YYYY" (UTC) output the hand-rolled days-from-civil code
