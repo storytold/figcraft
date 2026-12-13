@@ -1448,7 +1448,8 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   makes the node's next sibling) and `board.mindMapAdd` (`Cmd/Ctrl+Enter` on a mind map node, also
   while typing in one). Keys no design-file shortcut uses; on a design file they refuse. Holding `Y`
   over a board opens the stamp wheel in the app (`board.stamp` and `board.emote` do the same
-  headless).
+  headless). Pressing an emote on the wheel and keeping the button down plays it again and again at
+  the pointer, following it, until you let go.
 - `view.pan {dx, dy, big?}`: the arrow keys with nothing selected (`key ArrowRight` does the same)
   pan the view by 64 screen pixels a step, 320 with `big` (Shift).
 - `view.multiplayerCursors {on?}` (`Alt+Cmd+\`): show or hide others' cursors in a live session.

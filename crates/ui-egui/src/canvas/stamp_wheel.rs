@@ -193,8 +193,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         return;
     }
     ctx.request_repaint();
-    let (now, pointer, down, clicked) =
-        ctx.input(|i| (i.time, i.pointer.hover_pos(), i.key_down(KEY), i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()));
+    let (now, pointer, down, clicked) = ctx.input(|i| (i.time, i.pointer.hover_pos(), i.key_down(KEY), last_press(i).map(|(_, at)| at)));
     if pointer.is_some() && pointer != w.pointer {
         if w.pointer.is_some() {
             w.hi = pointer.and_then(|p| slot_at(p - w.at, w.board));
@@ -254,13 +253,30 @@ fn ends_press(e: &Event) -> bool {
     matches!(e, Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } | Event::WindowFocused(false))
 }
 
+/// This frame's last primary press: its place among the frame's events and where it went down
+/// (later moves in the frame don't change that).
+fn last_press(i: &egui::InputState) -> Option<(usize, Pos2)> {
+    i.events.iter().enumerate().rev().find_map(|(n, e)| match e {
+        Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some((n, *pos)),
+        _ => None,
+    })
+}
+
 /// Whether this frame's last primary press is still held at its end: nothing after it in the frame
 /// let it go or took the focus away.
 fn press_held(ctx: &egui::Context) -> bool {
-    ctx.input(|i| {
-        let press = i.events.iter().rposition(|e| matches!(e, Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, .. }));
-        i.focused && i.pointer.primary_down() && press.is_some_and(|p| !i.events[p + 1..].iter().any(ends_press))
-    })
+    ctx.input(|i| i.focused && i.pointer.primary_down() && last_press(i).is_some_and(|(p, _)| !i.events[p + 1..].iter().any(ends_press)))
+}
+
+/// Whether an emote stream is going on. One whose press ended this frame stops here, before the
+/// canvas sees the frame's input, so a new press in the same frame reaches the canvas's tool.
+pub fn streaming(app: &mut FigApp, ctx: &egui::Context) -> bool {
+    let Some(s) = app.canvas.emote_stream else { return false };
+    let ended = ctx.input(|i| !i.pointer.primary_down() || !i.focused || i.events.iter().any(ends_press));
+    if ended || app.session.ds().map(|d| (d.uid, d.page)).ok() != Some(s.of) {
+        app.canvas.emote_stream = None;
+    }
+    app.canvas.emote_stream.is_some()
 }
 
 /// Close the wheel; the canvas takes the keyboard back when one of its segments had it.
@@ -301,13 +317,11 @@ pub struct Stream {
 /// frame), the window loses focus (the release may go to another window), the document or page
 /// changes, or an emote fails.
 fn stream(app: &mut FigApp, ctx: &egui::Context) {
-    let Some(mut s) = app.canvas.emote_stream else { return };
-    let (ended, time, pointer) =
-        ctx.input(|i| (!i.pointer.primary_down() || !i.focused || i.events.iter().any(ends_press), i.time, i.pointer.hover_pos()));
-    if ended || app.session.ds().map(|d| (d.uid, d.page)).ok() != Some(s.of) {
-        app.canvas.emote_stream = None;
+    if !streaming(app, ctx) {
         return;
     }
+    let Some(mut s) = app.canvas.emote_stream else { return };
+    let (time, pointer) = ctx.input(|i| (i.time, i.pointer.hover_pos()));
     if time < s.due {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(s.due - time));
         return;

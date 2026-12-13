@@ -242,6 +242,39 @@ fn a_release_and_press_in_one_frame_ends_the_stream() {
 }
 
 #[test]
+fn the_canvas_has_the_pointer_in_the_frame_a_stream_ends() {
+    let (mut u, _, at) = board_with_sticky();
+    start_stream(&mut u, at);
+    let p = at + vec2(60.0, 0.0);
+    point(&mut u, p);
+    assert_ne!(u.app.canvas.last_pointer, Some(u.app.to_page(p)), "the stream has the pointer while it lasts");
+    let q = p + vec2(20.0, 0.0);
+    u.button(q, false);
+    assert_eq!(u.app.canvas.last_pointer, Some(u.app.to_page(q)), "the frame it ends in already reaches the canvas");
+}
+
+#[test]
+fn a_press_on_an_emote_that_moves_on_in_its_frame_streams_that_emote() {
+    let (mut u, _, at) = board_with_sticky();
+    point(&mut u, at);
+    tap(&mut u, KEY);
+    // Pressed on the heart, and in the same frame moved over the first stamp.
+    let (heart, stamp) = (at - vec2(0.0, 50.0), at - vec2(0.0, 100.0));
+    let press = Event::PointerButton { pos: heart, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(heart), press, Event::PointerMoved(stamp)]);
+    assert!(stamps(&u).is_empty(), "no stamp placed");
+    assert!(u.app.canvas.emote_stream.is_some(), "the heart streams");
+    wait_gap(&mut u);
+    let p = stamp + vec2(10.0, 0.0);
+    point(&mut u, p);
+    let want = u.app.to_page(p);
+    let bursts: Vec<_> = u.app.session.ds().unwrap().emotes.iter().map(|b| (b.emote, b.x, b.y)).collect();
+    assert_eq!(bursts.len(), 2, "{bursts:?}");
+    assert!(bursts.iter().all(|b| b.0 == Emote::Heart), "{bursts:?}");
+    assert!((bursts[1].1 - want.x).abs() < 1e-6 && (bursts[1].2 - want.y).abs() < 1e-6, "at the pointer: {bursts:?}");
+}
+
+#[test]
 fn losing_the_window_focus_ends_the_stream() {
     let (mut u, _, at) = board_with_sticky();
     start_stream(&mut u, at);
