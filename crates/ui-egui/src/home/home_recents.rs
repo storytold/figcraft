@@ -344,6 +344,8 @@ struct Known {
     shown: Option<Ready>,
     /// The picture being read, by the file's modification time.
     wanted: Option<Option<u64>>,
+    /// The picture being read was asked for ahead of the rest ([`Recents::refresh_first`]).
+    wanted_rushed: bool,
     /// What the file is, read without its picture ([`Recents::discover_kind`]), and whether that
     /// was asked for.
     kind: Option<figcraft_doc::FileKind>,
@@ -573,6 +575,7 @@ impl Recents {
                         let arrived = if k.shown.is_some() { f64::NEG_INFINITY } else { time };
                         k.shown = Some(Ready { modified, page, texture, kind: preview.kind, arrived });
                         k.wanted = None;
+                        k.wanted_rushed = false;
                     }
                 }
                 Reply::Kind(path, kind) => {
@@ -607,13 +610,19 @@ impl Recents {
     pub(crate) fn picture(&mut self, path: &str, visible: bool, time: f64) -> Option<(Option<Color32>, Option<egui::TextureHandle>, f32)> {
         let k = self.files.get_mut(path)?;
         let stat = k.stat.filter(|s| s.exists)?;
-        let current = k.shown.as_ref().is_some_and(|r| r.modified == stat.modified) || k.wanted == Some(stat.modified);
+        let shown = k.shown.as_ref().is_some_and(|r| r.modified == stat.modified);
+        let queued = k.wanted == Some(stat.modified);
+        let urgent = self.urgent.contains(path);
+        // Not asked for yet, or waiting behind others while it is now wanted first: asked for
+        // (again, ahead of the rest).
         if visible
-            && !current
+            && !shown
+            && (!queued || (urgent && !k.wanted_rushed))
             && let Some(loader) = self.loader.as_mut()
         {
-            loader.submit(Job::Preview(path.to_string(), stat.modified), self.urgent.contains(path));
+            loader.submit(Job::Preview(path.to_string(), stat.modified), urgent);
             k.wanted = Some(stat.modified);
+            k.wanted_rushed = urgent;
         }
         let r = k.shown.as_ref()?;
         Some((r.page, r.texture.clone(), (((time - r.arrived) / FADE_SECS) as f32).clamp(0.0, 1.0)))
@@ -1284,6 +1293,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(r.files[&seen].stat.is_some_and(|s| s.exists));
         assert!(done < backlog.len() / 2, "read after {done} of the {} waiting", backlog.len());
+    }
+
+    /// A picture already waiting behind thousands of other reads (asked for by a file card) is
+    /// moved ahead of them once a folder card in view wants it too.
+    #[test]
+    fn a_waiting_picture_is_moved_ahead_when_in_view() {
+        let dir = std::env::temp_dir().join(format!("figcraft-recents-rush-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seen = dir.join("seen.figcraft");
+        std::fs::write(&seen, b"not a real file").unwrap();
+        let seen = seen.to_string_lossy().into_owned();
+        let ctx = egui::Context::default();
+        let mut r = Recents::default();
+        let start = std::time::Instant::now();
+        while r.files.get(&seen).and_then(|k| k.stat).is_none() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(30), "never read");
+            r.refresh(&ctx, std::slice::from_ref(&seen), 0.0);
+        }
+        // Its picture is asked for after a backlog, in the ordinary order.
+        let mut all = vec![seen.clone()];
+        all.extend((0..100_000).map(|i| dir.join(format!("gone-{i}.figcraft")).to_string_lossy().into_owned()));
+        r.refresh(&ctx, &all, 0.0);
+        let _ = r.picture(&seen, true, 0.0);
+        let first = [seen.clone()];
+        let start = std::time::Instant::now();
+        while r.files.get(&seen).is_none_or(|k| k.shown.is_none()) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "never read");
+            r.refresh_first(&ctx, &first, &all, 0.0);
+            let _ = r.picture(&seen, true, 0.0);
+        }
+        let done = all[1..].iter().filter(|p| r.files.get(*p).is_some_and(|k| k.stat.is_some())).count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(done < (all.len() - 1) / 2, "read after {done} of the {} waiting", all.len() - 1);
     }
 
     /// `date` keeps the exact "Mon D, YYYY" (UTC) output the hand-rolled days-from-civil code

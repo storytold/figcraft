@@ -680,29 +680,26 @@ impl Page {
     }
 }
 
-/// What a page lists: its folders and the paths of its files, before the filters.
+/// What a page lists: its folders and the paths of its files, before the filters. A page that
+/// shows no files (Type ▸ Folders) lists none, so none are read.
 fn contents(p: &Projects, page: &Page, kind: KindFilter) -> (Vec<String>, Vec<String>) {
-    let readable = |path: &&str| allowed(path, Access::Read);
+    fn paths<'a>(kind: KindFilter, all: impl Iterator<Item = &'a str>) -> Vec<String> {
+        if kind.files() { all.filter(|path| allowed(path, Access::Read)).map(str::to_string).collect() } else { Vec::new() }
+    }
     let every_folder = || p.sorted_folders().iter().map(|f| f.id.clone()).collect();
     match page {
         Page::All => {
             // Folders show here only when asked for (Type ▸ Folders).
             let folders = if kind == KindFilter::Folders { every_folder() } else { Vec::new() };
-            (folders, p.files.iter().map(|f| f.path.as_str()).filter(readable).map(str::to_string).collect())
+            (folders, paths(kind, p.files.iter().map(|f| f.path.as_str())))
         }
         Page::Folders => (every_folder(), Vec::new()),
         Page::Favorites => {
             let folders = p.favorites.iter().filter_map(|f| if let Favorite::Folder(id) = f { Some(id.clone()) } else { None }).collect();
-            let files = p
-                .favorites
-                .iter()
-                .filter_map(|f| if let Favorite::File(path) = f { Some(path.as_str()) } else { None })
-                .filter(readable)
-                .map(str::to_string)
-                .collect();
+            let files = paths(kind, p.favorites.iter().filter_map(|f| if let Favorite::File(path) = f { Some(path.as_str()) } else { None }));
             (folders, files)
         }
-        Page::Folder(id) => (Vec::new(), p.files_in(Some(id)).map(|f| f.path.as_str()).filter(readable).map(str::to_string).collect()),
+        Page::Folder(id) => (Vec::new(), paths(kind, p.files_in(Some(id)).map(|f| f.path.as_str()))),
     }
 }
 
@@ -749,8 +746,6 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     let query = app.ui.home_view.projects.filter.trim().to_lowercase();
     let lib = &app.session.projects;
     let (folders, paths) = contents(lib, &page, kind);
-    // A page that shows no files reads none.
-    let paths = if kind.files() { paths } else { Vec::new() };
     let folder_hit = |id: &String| query.is_empty() || lib.folder(id).is_some_and(|f| f.name.to_lowercase().contains(&query));
     let folders: Vec<String> = if kind.folders() { sort_folders(lib, folders.into_iter().filter(folder_hit).collect(), sort) } else { Vec::new() };
     // Only the cards that were in view read their files' pictures.
