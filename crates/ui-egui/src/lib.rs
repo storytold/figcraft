@@ -41,6 +41,8 @@ mod packed;
 pub mod pending_open;
 pub mod popover;
 pub mod present;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod rename_layers;
 pub mod restore;
 pub mod shortcuts;
 pub mod tabs;
@@ -101,6 +103,8 @@ mod image_double_click_tests;
 mod ink_bar_pens_tests;
 #[cfg(test)]
 mod publish_withdraw_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod rename_layers_tests;
 #[cfg(test)]
 mod scrollbar_tests;
 #[cfg(test)]

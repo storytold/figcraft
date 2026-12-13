@@ -112,15 +112,22 @@ offers a few example requests, or the connection choices when nothing is connect
 - **Rename layers.** *Rename layers* (`object.renameFromContent`) names the selected layers and
   everything in them after their content, in one step: the canvas's context menu, the Actions
   palette, and the Agent tab's asks for any selection (*Rename the layers from their content*).
-  The model gets each layer's kind, name, text (its first 160 characters), the component an
-  instance comes from and which layer it is in, at most 300 layers, and applies its names with the
-  same command (`names`), as one undo step. **Only default names change**: a name the app gave
-  ("Frame 12", "Rectangle 3", "Text", "Union") is replaced; a name typed by hand, a text layer
-  named after its own words and an instance named after its component stay, and an instance's
-  contents are not sent (they follow its component). A selection with no default name is refused.
-  With no model connected the command is refused and says so (a notice in the window; the error
-  in CLI and MCP results); while the agent works on another request it says that instead. Without
-  a model, `list: true` returns the same description and `names` applies names an MCP client chose.
+  The window asks the connected model on its own, outside the conversation and with no tools, so
+  the composer's draft, attachments and versions setting are untouched: each layer's kind, name,
+  text (its first 160 characters), the component an instance comes from and the layer it is in,
+  150 layers per request, every layer of the selection. It keeps only names for the layers it asked
+  about and applies them with the same command (`names`), as one undo step; the command checks
+  them again against the selection and the rule. A selection of more than 5,000 layers, or more
+  than 1,000 to rename, is refused before anything is sent. **Only default names change**: a name
+  the app gave ("Frame 12", "Rectangle 3", "Text", "Union") is replaced. A name given by hand
+  (Rename, Batch rename, `node.set {name}`; marked on the layer, so a typed "Frame 12" is kept too),
+  a text layer named after its own first line and an instance named after its component stay, and
+  an instance's contents are not sent (they follow its component). Files from before the mark have
+  none: there a default-looking name is renamed. A selection with no default name is refused.
+  With no model connected the command is refused and says so, whatever is selected (a notice in the
+  window; the error in CLI and MCP results); while a rename is waiting for the model it says that
+  instead. Without a model, `list: true` returns the same description and `names` applies names an
+  MCP client chose, to the layers of `ids` (or the selection) only.
 - **Images.** The composer's **+** pastes an image from the clipboard or attaches a render of the
   selection (`file.export` PNG); ⌘V in the composer attaches a clipboard image; an image dropped
   on the Agent tab is attached instead of placed on the canvas. Images are scaled to 1568 px at

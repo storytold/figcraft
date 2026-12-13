@@ -2,13 +2,19 @@
 //! Agent tab names the selected layers and their descendants after what they hold.
 //!
 //! The rule: only a default name is replaced, the name the app gives a new layer ("Frame 12",
-//! "Rectangle 3", "Text"). A text layer named after its own words, an instance named after its
-//! component and any name a person typed stay as they are. An instance is never renamed and its
-//! contents are not sent: they belong to its component.
+//! "Rectangle 3", "Text"). These stay as they are:
+//! - a name given by hand: `object.rename`, `object.batchRename` and `node.set {name}` mark the
+//!   layer ([`mark_named`]), so even a typed "Frame 12" is kept. Files from before the mark have
+//!   none, and there the name's look alone decides;
+//! - a text layer named after its own words, as `text.create` names it ([`text_layer_name`]);
+//! - an instance, named after its component. Its contents are not sent: they follow the component.
+//!
+//! Without `names` the command hands the layers to the window, which asks the model and comes back
+//! with `names`, checked against the same rule and the same selection and applied as one undo step.
 
 use std::collections::BTreeSet;
 
-use figcraft_doc::{Document, NodeId, NodeKind};
+use figcraft_doc::{Document, Node, NodeId, NodeKind};
 use serde_json::{Value, json};
 
 use crate::agent::AgentModel;
@@ -42,12 +48,18 @@ const DEFAULT_BASES: &[&str] = &[
     "Exclude",
 ];
 
-/// Most layers one request describes (the selection's first ones, in layer order).
-pub const MAX_LAYERS: usize = 300;
+/// The `plugin_data` key marking a name given by hand.
+pub use figcraft_doc::NAMED_BY_HAND_KEY as NAMED_KEY;
+/// Most layers a selection may hold for one rename (all of them are read).
+pub const MAX_LAYERS: usize = 5_000;
+/// Most layers one rename changes.
+pub const MAX_RENAMED: usize = 1_000;
 /// A layer's text is cut to this many characters in the request.
 const MAX_TEXT: usize = 160;
 /// A name the model gives is cut to this many characters.
 pub const MAX_NAME: usize = 120;
+/// The longest name `text.create` takes from a text's first line (characters).
+const TEXT_NAME_CHARS: usize = 64;
 
 /// Is `name` a name the app gave the layer (`Frame 12`, `Rectangle`), not one a person typed?
 pub fn is_default_name(name: &str) -> bool {
@@ -59,6 +71,18 @@ pub fn is_default_name(name: &str) -> bool {
     DEFAULT_BASES.contains(&base)
 }
 
+/// The name a new text layer takes from its text: its first line, cut to 64 characters; `None`
+/// when that line is blank.
+pub fn text_layer_name(characters: &str) -> Option<String> {
+    let first: String = characters.lines().next().unwrap_or("").chars().take(TEXT_NAME_CHARS).collect();
+    (!first.trim().is_empty()).then_some(first)
+}
+
+/// Mark the layer's name as given by hand, so Rename layers keeps it.
+pub fn mark_named(n: &mut Node) {
+    n.plugin_data.insert(NAMED_KEY.into(), "1".into());
+}
+
 /// Inside an instance (its contents follow its component).
 fn in_instance(doc: &Document, id: NodeId) -> bool {
     doc.ancestors(id).iter().any(|a| doc.node(*a).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. })))
@@ -66,15 +90,26 @@ fn in_instance(doc: &Document, id: NodeId) -> bool {
 
 /// May the layer get a new name from its content?
 fn renameable(doc: &Document, id: NodeId) -> bool {
-    doc.node(id)
-        .is_some_and(|n| !matches!(n.kind, NodeKind::Page { .. } | NodeKind::Instance { .. }) && is_default_name(&n.name) && !in_instance(doc, id))
+    let Some(n) = doc.node(id) else { return false };
+    let named_after_text = matches!(&n.kind, NodeKind::Text(t) if text_layer_name(&t.characters).as_deref() == Some(n.name.as_str()));
+    !matches!(n.kind, NodeKind::Page { .. } | NodeKind::Instance { .. })
+        && !n.plugin_data.contains_key(NAMED_KEY)
+        && !named_after_text
+        && is_default_name(&n.name)
+        && !in_instance(doc, id)
 }
 
-/// The layers `roots` and their descendants, in layer order without repeats (an instance without
-/// its contents), as the model reads them; `true` when there were more than [`MAX_LAYERS`].
-fn describe(doc: &Document, roots: &[NodeId]) -> (Vec<Value>, bool) {
+fn too_many(why: String) -> EngineError {
+    EngineError::Disabled(CMD.into(), why)
+}
+
+/// The layers `roots` and all their descendants, in layer order without repeats (an instance
+/// without its contents), as the model reads them. Refused, before anything changes, when the
+/// selection holds more than [`MAX_LAYERS`] layers or more than [`MAX_RENAMED`] to rename.
+fn describe(doc: &Document, roots: &[NodeId]) -> Result<Vec<Value>> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
+    let mut renamed = 0;
     let mut stack: Vec<NodeId> = roots.iter().rev().copied().collect();
     while let Some(id) = stack.pop() {
         let Some(n) = doc.node(id) else { continue };
@@ -82,16 +117,17 @@ fn describe(doc: &Document, roots: &[NodeId]) -> (Vec<Value>, bool) {
             continue;
         }
         if out.len() == MAX_LAYERS {
-            return (out, true);
+            return Err(too_many(format!("the selection holds more than {MAX_LAYERS} layers: select fewer to rename them")));
         }
-        let mut layer = json!({
-            "id": id.0,
-            "kind": n.kind.type_name(),
-            "name": n.name,
-            "rename": renameable(doc, id),
-        });
-        if let Some(parent) = n.parent.filter(|p| seen.contains(p)) {
-            layer["parent"] = json!(parent.0);
+        let rename = renameable(doc, id);
+        renamed += usize::from(rename);
+        if renamed > MAX_RENAMED {
+            return Err(too_many(format!("more than {MAX_RENAMED} layers in the selection have default names: select fewer to rename them")));
+        }
+        let mut layer = json!({"id": id.0, "kind": n.kind.type_name(), "name": n.name, "rename": rename});
+        if let Some(parent) = n.parent.filter(|p| seen.contains(p)).and_then(|p| doc.node(p)) {
+            layer["parent"] = json!(parent.id.0);
+            layer["parentName"] = json!(parent.name);
         }
         let mut open = true;
         match &n.kind {
@@ -112,48 +148,58 @@ fn describe(doc: &Document, roots: &[NodeId]) -> (Vec<Value>, bool) {
             stack.extend(n.children.iter().rev().copied());
         }
     }
-    (out, false)
+    Ok(out)
+}
+
+/// The layers of `roots` the rule lets the command rename.
+fn renameable_in(doc: &Document, roots: &[NodeId]) -> Result<BTreeSet<u64>> {
+    Ok(describe(doc, roots)?.iter().filter(|l| l["rename"] == json!(true)).filter_map(|l| l["id"].as_u64()).collect())
 }
 
 pub(crate) fn rename_from_content(s: &mut Session, p: &Value) -> Result<Value> {
-    if let Some(names) = get(p, "names") {
-        return apply(s, names);
-    }
     let roots = req_targets(CMD, s, p)?;
-    let (layers, truncated) = describe(s.doc()?, &roots);
-    let count = layers.iter().filter(|l| l["rename"] == json!(true)).count();
-    if boolean(p, "list") == Some(true) {
-        return Ok(json!({"layers": layers, "truncated": truncated, "renameable": count}));
+    if let Some(names) = get(p, "names") {
+        return apply(s, &roots, names);
     }
+    if boolean(p, "list") == Some(true) {
+        let layers = describe(s.doc()?, &roots)?;
+        let count = layers.iter().filter(|l| l["rename"] == json!(true)).count();
+        return Ok(json!({"layers": layers, "renameable": count}));
+    }
+    match s.agent_model {
+        AgentModel::None => {
+            return Err(EngineError::Disabled(
+                CMD.into(),
+                "no AI model is connected: connect one in the Agent tab to rename layers from their content".into(),
+            ));
+        }
+        AgentModel::Busy => return Err(EngineError::Disabled(CMD.into(), "layers are already being renamed: try again when that finishes".into())),
+        AgentModel::Ready => {}
+    }
+    let layers = describe(s.doc()?, &roots)?;
+    let count = layers.iter().filter(|l| l["rename"] == json!(true)).count();
     if count == 0 {
         return Err(EngineError::Disabled(
             CMD.into(),
             "no layer in the selection has a default name such as \"Frame 12\" (names given by hand are kept)".into(),
         ));
     }
-    match s.agent_model {
-        AgentModel::None => Err(EngineError::Disabled(
-            CMD.into(),
-            "no AI model is connected: connect one in the Agent tab to rename layers from their content".into(),
-        )),
-        AgentModel::Busy => Err(EngineError::Disabled(CMD.into(), "the agent is working on another request: try again when it finishes".into())),
-        AgentModel::Ready => {
-            let ids: Vec<u64> = roots.iter().map(|i| i.0).collect();
-            s.request_ui("agent.renameLayers", json!({"ids": ids, "layers": layers, "truncated": truncated}));
-            Ok(json!({"sent": count, "truncated": truncated}))
-        }
-    }
+    let ids: Vec<u64> = roots.iter().map(|i| i.0).collect();
+    let doc = s.ds()?.uid;
+    s.request_ui("agent.renameLayers", json!({"doc": doc, "ids": ids, "layers": layers}));
+    Ok(json!({"sent": count}))
 }
 
-/// Apply the names (`{id: name}` or `[{id, name}]`) as one undo step through `object.rename`;
-/// names for layers the rule keeps are skipped.
-fn apply(s: &mut Session, names: &Value) -> Result<Value> {
+/// Apply the names (`{id: name}` or `[{id, name}]`) to the layers of `roots` the rule lets change,
+/// as one undo step through `object.rename`. A name for any other layer, in the selection or not,
+/// is skipped.
+fn apply(s: &mut Session, roots: &[NodeId], names: &Value) -> Result<Value> {
     let pairs: Vec<(Option<NodeId>, Option<&str>)> = match names {
         Value::Object(m) => m.iter().map(|(k, v)| (k.trim().parse().ok().map(NodeId), v.as_str())).collect(),
         Value::Array(a) => a.iter().map(|e| (e.get("id").and_then(id_of), e.get("name").and_then(Value::as_str))).collect(),
         _ => return Err(bad(CMD, "`names` must be an object {id: name} or an array [{id, name}]")),
     };
-    let doc = s.doc()?;
+    let allowed = renameable_in(s.doc()?, roots)?;
     let mut steps = Vec::new();
     let mut renamed = Vec::new();
     let mut skipped = Vec::new();
@@ -162,7 +208,7 @@ fn apply(s: &mut Session, names: &Value) -> Result<Value> {
             return Err(bad(CMD, "each entry of `names` needs a layer id and a name (a string)"));
         };
         let name: String = name.trim().chars().take(MAX_NAME).collect();
-        if name.is_empty() || !renameable(doc, id) || renamed.contains(&id.0) {
+        if name.is_empty() || !allowed.contains(&id.0) || renamed.contains(&id.0) {
             skipped.push(id.0);
             continue;
         }
@@ -172,7 +218,7 @@ fn apply(s: &mut Session, names: &Value) -> Result<Value> {
     if steps.is_empty() {
         return Err(EngineError::Disabled(
             CMD.into(),
-            "none of the names is for a layer with a default name such as \"Frame 12\" (names given by hand are kept)".into(),
+            "none of the names is for a layer of the selection with a default name such as \"Frame 12\" (names given by hand are kept)".into(),
         ));
     }
     s.batch("Rename layers", &steps)?;

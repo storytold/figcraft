@@ -887,6 +887,10 @@ mod guides_key {
 /// `fig.file`); `fig.main` (an instance's pointer at its main) is not among them.
 pub const FIGMA_IDENTITY_KEYS: [&str; 3] = ["fig.guid", "fig.key", "fig.file"];
 
+/// The plugin-data key marking a layer whose name was given by hand (a rename): FigCraft's own
+/// bookkeeping, so renaming layers from their content keeps that name.
+pub const NAMED_BY_HAND_KEY: &str = "figcraft.named";
+
 /// The plugin-data key a REST import leaves on a frame standing in for an instance of a library
 /// component the file doesn't hold: that component's library key (`fig.key` on the main). An
 /// enabled library publishing a component with that key can turn the frame into its instance.

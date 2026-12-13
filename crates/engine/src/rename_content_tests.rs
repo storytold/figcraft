@@ -87,7 +87,7 @@ fn without_a_model_the_command_says_so_and_changes_nothing() {
 
     s.agent_model = AgentModel::Busy;
     let err = s.execute("object.renameFromContent", &json!({"ids": [c.frame]})).unwrap_err();
-    assert!(matches!(&err, EngineError::Disabled(_, why) if why.contains("another request")), "{err}");
+    assert!(matches!(&err, EngineError::Disabled(_, why) if why.contains("already being renamed")), "{err}");
 }
 
 #[test]
@@ -124,7 +124,7 @@ fn names_apply_to_default_named_layers_in_one_undo_step() {
         c.instance.0.to_string(): "Submit",
         c.inside.0.to_string(): "Inner",
     });
-    let v = ex(&mut s, "object.renameFromContent", json!({"names": names}));
+    let v = ex(&mut s, "object.renameFromContent", json!({"ids": [c.frame], "names": names}));
     assert_eq!(name(&s, c.frame), "Sign-in card");
     assert_eq!(name(&s, c.rect), "Card background");
     for (id, kept) in [(c.text, "Sign in"), (c.hand, "Price row"), (c.instance, "Button")] {
@@ -142,8 +142,76 @@ fn names_apply_to_default_named_layers_in_one_undo_step() {
 fn names_for_kept_layers_only_are_refused() {
     let mut s = Session::new();
     let c = card(&mut s);
-    let err = s.execute("object.renameFromContent", &json!({"names": [{"id": c.hand.0, "name": "Row"}]})).unwrap_err();
+    let err = s.execute("object.renameFromContent", &json!({"ids": [c.frame], "names": [{"id": c.hand.0, "name": "Row"}]})).unwrap_err();
     assert!(matches!(err, EngineError::Disabled(..)));
-    assert!(s.execute("object.renameFromContent", &json!({"names": "Row"})).is_err());
+    assert!(s.execute("object.renameFromContent", &json!({"ids": [c.frame], "names": "Row"})).is_err());
     assert_eq!(name(&s, c.hand), "Price row");
+}
+
+#[test]
+fn names_for_layers_outside_the_request_are_skipped() {
+    let mut s = Session::new();
+    let c = card(&mut s);
+    let page = s.page().unwrap();
+    let elsewhere = add(&mut s, page, NodeKind::Rectangle, "Rectangle 9");
+    let names = json!({c.rect.0.to_string(): "Card background", elsewhere.0.to_string(): "Hijacked"});
+    let v = ex(&mut s, "object.renameFromContent", json!({"ids": [c.frame], "names": names}));
+    assert_eq!(name(&s, c.rect), "Card background");
+    assert_eq!(name(&s, elsewhere), "Rectangle 9", "a layer outside the selection keeps its name");
+    assert_eq!(v["skipped"], json!([elsewhere.0]));
+}
+
+#[test]
+fn text_named_after_its_words_and_names_given_by_hand_are_kept_even_when_they_look_default() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let frame = add(&mut s, page, NodeKind::Frame, "Frame 1");
+    let text = idv(&ex(&mut s, "text.create", json!({"x": 0, "y": 0, "text": "Rectangle 3\nsecond line", "parent": frame})));
+    assert_eq!(name(&s, text), "Rectangle 3", "text.create names the layer after its first line");
+    let typed = add(&mut s, frame, NodeKind::Frame, "Frame 7");
+    ex(&mut s, "object.rename", json!({"ids": [typed], "name": "Frame 12"}));
+    let batch = add(&mut s, frame, NodeKind::Rectangle, "Rectangle 1");
+    ex(&mut s, "object.batchRename", json!({"ids": [batch], "name": "Rectangle 5"}));
+    let set = add(&mut s, frame, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "Ellipse 1");
+    ex(&mut s, "node.set", json!({"ids": [set], "name": "Ellipse 2"}));
+    // A layer from before names were marked: its default-looking name alone decides.
+    let older = add(&mut s, frame, NodeKind::Rectangle, "Rectangle 8");
+    let layers = listed(&ex(&mut s, "object.renameFromContent", json!({"ids": [frame], "list": true})));
+    for kept in [text, typed, batch, set] {
+        assert!(layers.contains(&(kept.0, false)), "{kept:?} must be kept: {layers:?}");
+    }
+    assert!(layers.contains(&(older.0, true)));
+    assert!(layers.contains(&(frame.0, true)));
+}
+
+#[test]
+fn without_a_model_a_selection_of_custom_names_still_hears_about_the_model() {
+    let mut s = Session::new();
+    let c = card(&mut s);
+    let err = s.execute("object.renameFromContent", &json!({"ids": [c.hand, c.text]})).unwrap_err();
+    assert!(matches!(&err, EngineError::Disabled(_, why) if why.contains("no AI model")), "{err}");
+}
+
+#[test]
+fn every_default_named_layer_of_a_large_selection_is_sent_and_a_larger_one_refused() {
+    use crate::cmd::edit::rename_content::MAX_RENAMED;
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let frame = add(&mut s, page, NodeKind::Frame, "Frame 1");
+    let rects: Vec<NodeId> = (0..400).map(|i| add(&mut s, frame, NodeKind::Rectangle, &format!("Rectangle {i}"))).collect();
+    s.agent_model = AgentModel::Ready;
+    ex(&mut s, "object.renameFromContent", json!({"ids": [frame]}));
+    let req = s.ui_requests.iter().find(|r| r.kind == "agent.renameLayers").unwrap();
+    let sent = listed(&req.data);
+    assert!(rects.iter().all(|r| sent.contains(&(r.0, true))), "the last layers are sent too");
+
+    let big = add(&mut s, page, NodeKind::Frame, "Frame 2");
+    for i in 0..=MAX_RENAMED {
+        add(&mut s, big, NodeKind::Rectangle, &format!("Rectangle {i}"));
+    }
+    let depth = s.undo_depth().0;
+    let err = s.execute("object.renameFromContent", &json!({"ids": [big]})).unwrap_err();
+    assert!(matches!(&err, EngineError::Disabled(_, why) if why.contains(&MAX_RENAMED.to_string())), "{err}");
+    assert_eq!(s.undo_depth().0, depth);
+    assert!(s.ui_requests.iter().filter(|r| r.kind == "agent.renameLayers").count() == 1, "nothing was sent for the refused one");
 }

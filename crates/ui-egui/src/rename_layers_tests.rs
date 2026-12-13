@@ -1,0 +1,124 @@
+//! Rename layers from their content in the window: what goes to the model, what of its answer is
+//! kept, and that the Agent tab's composer is left as it was.
+
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::rename_layers::{CHUNK, chunks, eligible, parse_names};
+
+#[test]
+fn only_names_for_the_requested_layers_are_read_from_an_answer() {
+    let wanted: BTreeSet<u64> = [4, 7].into();
+    let answer = "Here you go:\n```json\n{\"4\": \" Sign-in card \", \"7\": \"\", \"99\": \"Elsewhere\", \"x\": \"Junk\"}\n```";
+    let names = parse_names(answer, &wanted);
+    assert_eq!(names.into_iter().collect::<Vec<_>>(), vec![(4, "Sign-in card".to_string())]);
+    assert!(parse_names("no JSON at all", &wanted).is_empty());
+}
+
+#[test]
+fn every_layer_to_rename_goes_in_some_request_however_many_there_are() {
+    let layers: Vec<Value> = (0..CHUNK as u64 * 3 + 7).map(|i| json!({"id": i, "rename": i % 2 == 1})).collect();
+    let parts = chunks(&layers);
+    assert!(parts.len() > 1 && parts.iter().all(|p| p.len() <= CHUNK));
+    let sent: BTreeSet<u64> = parts.iter().flat_map(|p| eligible(p)).collect();
+    assert_eq!(sent, eligible(&layers));
+}
+
+/// A stand-in OpenAI-compatible endpoint that answers every request with `answer` and hands the
+/// request bodies over.
+fn stand_in(answer: String) -> Option<(String, std::sync::mpsc::Receiver<String>)> {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let addr = listener.local_addr().ok()?;
+    let (bodies, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let (_, body) = crate::chat_tests::read_request(&stream);
+            let _ = bodies.send(String::from_utf8_lossy(&body).into_owned());
+            let chunk = json!({"choices": [{"delta": {"content": answer}, "finish_reason": "stop"}]});
+            let reply = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            let _ = stream.flush();
+        }
+    });
+    Some((format!("http://{addr}/v1"), received))
+}
+
+fn created(app: &mut crate::FigApp, params: Value) -> Option<u64> {
+    app.session.execute("node.create", &params).ok()?["id"].as_u64()
+}
+
+fn name(app: &crate::FigApp, id: u64) -> Option<String> {
+    Some(app.session.doc().ok()?.node(figcraft_doc::NodeId(id))?.name.clone())
+}
+
+#[test]
+fn a_rename_names_the_selection_in_one_step_and_leaves_the_composer_alone() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let frame = created(&mut app, json!({"type": "frame", "name": "Frame 12", "x": 0, "y": 0, "width": 300, "height": 200})).expect("a frame");
+    let rect = created(&mut app, json!({"type": "rectangle", "name": "Rectangle 3", "parent": frame, "x": 0, "y": 0, "width": 50, "height": 50}))
+        .expect("a rectangle");
+    let hand = created(&mut app, json!({"type": "frame", "name": "Price row", "parent": frame, "x": 0, "y": 60, "width": 50, "height": 50}))
+        .expect("a frame");
+    let elsewhere =
+        created(&mut app, json!({"type": "rectangle", "name": "Rectangle 9", "x": 400, "y": 0, "width": 50, "height": 50})).expect("a rectangle");
+
+    let answer = json!({frame.to_string(): "Sign-in card", rect.to_string(): "Card background", hand.to_string(): "Row",
+        elsewhere.to_string(): "Hijacked"});
+    let (base, received) = stand_in(answer.to_string()).expect("stand-in");
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
+    p.model = "m".into();
+    p.api_key = "k".into();
+    app.chat.agents.providers.push(p);
+
+    // What the person had going in the composer.
+    app.chat.draft = "my unsent words".into();
+    app.chat.agents.variants = 3;
+    let png = app.session.execute("file.export", &json!({"format": "png", "scale": 1.0, "ids": [rect]})).expect("a render");
+    let data = png["data"].as_str().expect("PNG data");
+    let bytes = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(data.split_once(',').map_or(data, |(_, b)| b).trim()).expect("base64")
+    };
+    app.chat.attach_png(&egui::Context::default(), "Reference".into(), &bytes);
+    assert_eq!(app.chat.images.len(), 1);
+
+    crate::chat::publish_model(&mut app);
+    let depth = app.session.undo_depth().0;
+    app.run("object.renameFromContent", json!({"ids": [frame]})).expect("sent");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.chat.rename_job.is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        crate::chat::publish_model(&mut app);
+    }
+    assert!(app.chat.rename_job.is_none(), "the model answered");
+
+    assert_eq!(name(&app, frame).as_deref(), Some("Sign-in card"));
+    assert_eq!(name(&app, rect).as_deref(), Some("Card background"));
+    assert_eq!(name(&app, hand).as_deref(), Some("Price row"), "a hand-given name stays");
+    assert_eq!(name(&app, elsewhere).as_deref(), Some("Rectangle 9"), "a layer outside the request keeps its name");
+    assert_eq!(app.session.undo_depth().0, depth + 1, "one undo step");
+
+    assert_eq!(app.chat.draft, "my unsent words");
+    assert_eq!(app.chat.images.len(), 1, "the attachment stays for the person's own request");
+    assert_eq!(app.chat.agents.variants, 3);
+    assert!(app.chat.entries.is_empty(), "nothing went into the conversation");
+    let body = received.recv_timeout(Duration::from_secs(5)).expect("the request reached the model");
+    let request: Value = serde_json::from_str(&body).expect("JSON");
+    let text = |c: &Value| match c {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
+        _ => String::new(),
+    };
+    let asked: String = request["messages"].as_array().into_iter().flatten().map(|m| text(&m["content"])).collect();
+    assert!(asked.contains(&format!("\"id\":{rect}")) && asked.contains("Rectangle 3"), "{asked}");
+    assert!(!body.contains("my unsent words") && !body.contains("side by side") && !body.contains("image_url"), "{body}");
+    assert!(request.get("tools").is_none(), "the model gets no tools");
+}

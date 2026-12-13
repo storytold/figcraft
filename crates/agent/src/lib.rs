@@ -239,6 +239,53 @@ impl Drop for Worker {
     }
 }
 
+/// One request on its own, outside any conversation and with no tools: the model's whole answer to
+/// `prompt`. A command-line agent runs once without FigCraft's tools. Setting `cancel` stops it.
+pub fn complete(provider: &Provider, system: &str, prompt: &str, cancel: &Arc<AtomicBool>) -> Result<String, String> {
+    let mut text = String::new();
+    match provider.kind {
+        ApiKind::OpenAiCompletions | ApiKind::AnthropicMessages => {
+            let http = http::Http::new();
+            let messages = [neutral::Message::user_text(prompt)];
+            let mut on_text = |t: &str| text.push_str(t);
+            let step = if provider.kind == ApiKind::OpenAiCompletions {
+                openai::stream(&http, provider, system, &messages, &[], "figcraft-one-request", &mut on_text, cancel)?
+            } else {
+                anthropic::stream(&http, provider, system, &messages, &[], "figcraft-one-request", &mut on_text, cancel)?
+            };
+            if !step.text.is_empty() {
+                return Ok(step.text);
+            }
+        }
+        ApiKind::ClaudeCode | ApiKind::Codex | ApiKind::OpenCode => {
+            let program = cli::locate(provider.kind)
+                .ok_or_else(|| format!("{} is not installed on this computer; install it or pick another connection", provider.kind.label()))?;
+            let workdir = std::env::temp_dir().join("figcraft-agent");
+            let turn = cli::Turn {
+                kind: provider.kind,
+                program: &program,
+                model: &provider.model,
+                session: None,
+                prompt,
+                system,
+                mcp_url: "",
+                mcp_token: "",
+                workdir: &workdir,
+                images: &[],
+            };
+            let mut on_text = |t: &str| text.push_str(t);
+            let outcome = cli::run(&turn, &mut on_text, cancel);
+            if outcome.stopped {
+                return Err("stopped".into());
+            }
+            if let Some(e) = outcome.error {
+                return Err(e);
+            }
+        }
+    }
+    Ok(text)
+}
+
 /// The model ids an endpoint lists (`GET {base}/models`).
 pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
     if provider.kind.is_cli() {

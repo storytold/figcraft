@@ -200,6 +200,7 @@ pub struct Turn<'a> {
     pub prompt: &'a str,
     /// FigCraft's rules for the agent, added to the program's own.
     pub system: &'a str,
+    /// FigCraft's tools for the turn; empty: none (a request that only wants text back).
     pub mcp_url: &'a str,
     pub mcp_token: &'a str,
     /// The folder the program runs in (it keeps nothing of the person's there).
@@ -253,11 +254,15 @@ pub fn command(turn: &Turn<'_>, files: &[PathBuf], standalone: bool) -> Command 
     cmd.current_dir(turn.workdir).stdin(if piped { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     match turn.kind {
         ApiKind::ClaudeCode => {
-            let config = json!({"mcpServers": {"figcraft": {
-                "type": "http",
-                "url": turn.mcp_url,
-                "headers": {"Authorization": format!("Bearer {}", turn.mcp_token)},
-            }}});
+            let config = if turn.mcp_url.is_empty() {
+                json!({"mcpServers": {}})
+            } else {
+                json!({"mcpServers": {"figcraft": {
+                    "type": "http",
+                    "url": turn.mcp_url,
+                    "headers": {"Authorization": format!("Bearer {}", turn.mcp_token)},
+                }}})
+            };
             cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
             // Only FigCraft's tools: no shell, no file edits, no other MCP servers.
             cmd.args(["--strict-mcp-config", "--mcp-config"]).arg(config.to_string());
@@ -277,13 +282,15 @@ pub fn command(turn: &Turn<'_>, files: &[PathBuf], standalone: bool) -> Command 
             }
         }
         ApiKind::Codex => {
-            cmd.env(TOKEN_ENV, turn.mcp_token);
             // `exec`'s own options come before `resume`: that subcommand doesn't take them, and a
             // resumed turn must keep the read-only sandbox.
             cmd.arg("exec");
             cmd.args(["--json", "--skip-git-repo-check", "--sandbox", "read-only"]);
-            cmd.arg("-c").arg(format!("mcp_servers.{CODEX_SERVER}.url={}", toml_string(turn.mcp_url)));
-            cmd.arg("-c").arg(format!("mcp_servers.{CODEX_SERVER}.bearer_token_env_var={}", toml_string(TOKEN_ENV)));
+            if !turn.mcp_url.is_empty() {
+                cmd.env(TOKEN_ENV, turn.mcp_token);
+                cmd.arg("-c").arg(format!("mcp_servers.{CODEX_SERVER}.url={}", toml_string(turn.mcp_url)));
+                cmd.arg("-c").arg(format!("mcp_servers.{CODEX_SERVER}.bearer_token_env_var={}", toml_string(TOKEN_ENV)));
+            }
             if !turn.model.trim().is_empty() {
                 cmd.arg("--model").arg(turn.model.trim());
             }
@@ -297,14 +304,19 @@ pub fn command(turn: &Turn<'_>, files: &[PathBuf], standalone: bool) -> Command 
             cmd.arg("--").arg(if piped { "-".to_string() } else { request(turn) });
         }
         ApiKind::OpenCode => {
-            let config = json!({
-                "$schema": "https://opencode.ai/config.json",
-                "mcp": {"figcraft": {
+            let mcp = if turn.mcp_url.is_empty() {
+                json!({})
+            } else {
+                json!({"figcraft": {
                     "type": "remote",
                     "url": turn.mcp_url,
                     "enabled": true,
                     "headers": {"Authorization": format!("Bearer {}", turn.mcp_token)},
-                }},
+                }})
+            };
+            let config = json!({
+                "$schema": "https://opencode.ai/config.json",
+                "mcp": mcp,
                 "agent": {"figcraft": {
                     "description": "Designs in the open FigCraft window",
                     "mode": "primary",
@@ -785,6 +797,30 @@ mod tests {
         assert_eq!(at("--resume").as_deref(), Some("s-1"));
         assert_eq!(at("--").as_deref(), Some("--dangerous-looking prompt"), "the prompt is never read as a flag");
         assert!(!args.iter().any(|a| a == "--model"), "the default model");
+    }
+
+    #[test]
+    fn a_turn_without_figcraft_tools_names_no_server_to_any_program() {
+        let dir = std::env::temp_dir();
+        for kind in [ApiKind::ClaudeCode, ApiKind::Codex, ApiKind::OpenCode] {
+            let turn = Turn {
+                kind,
+                program: Path::new("agent"),
+                model: "",
+                session: None,
+                prompt: "name these",
+                system: "rules",
+                mcp_url: "",
+                mcp_token: "",
+                workdir: &dir,
+                images: &[],
+            };
+            let cmd = command(&turn, &[], false);
+            let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            let env: Vec<String> = cmd.get_envs().filter_map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned())).collect();
+            let all = args.iter().chain(&env).cloned().collect::<Vec<_>>().join(" ");
+            assert!(!all.contains("\"url\"") && !all.contains("mcp_servers.") && !all.contains("Bearer"), "{kind:?}: {all}");
+        }
     }
 
     #[test]

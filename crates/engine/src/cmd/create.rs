@@ -477,11 +477,10 @@ fn create_layer(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let name = string(p, "name").unwrap_or_else(|| {
-        if let NodeKind::Text(td) = &kind {
-            let first: String = td.characters.lines().next().unwrap_or("").chars().take(64).collect();
-            if !first.trim().is_empty() {
-                return first;
-            }
+        if let NodeKind::Text(td) = &kind
+            && let Some(first) = super::edit::rename_content::text_layer_name(&td.characters)
+        {
+            return first;
         }
         if matches!(base, "Frame" | "Section" | "Component" | "Group" | "Document") {
             s.doc().map(|d| d.next_name(base)).unwrap_or_else(|_| base.to_string())
