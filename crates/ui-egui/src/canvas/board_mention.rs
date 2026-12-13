@@ -3,7 +3,7 @@
 //! does); the arrows choose, Enter or Tab or a click puts the mention in (`board.mention`), Escape
 //! dismisses it for that `@`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use egui::{Context, Id, Key, Modifiers, Sense, vec2};
@@ -11,7 +11,7 @@ use figcraft_doc::NodeId;
 use serde_json::json;
 
 use crate::FigApp;
-use crate::comments::{mention_matches, mention_rows, popover_frame};
+use crate::comments::{mention_matches, mention_rows_focus, popover_frame};
 use crate::theme::Tokens;
 
 /// What `board.people` was read for: the `@` typed (the names already mentioned in the file are
@@ -28,33 +28,50 @@ struct People {
     you: String,
 }
 
-/// The names each text layer of the board mentions, with the layer as they were read from it: a
-/// layer is read again only when it changed (another layer than the one typed in, when someone else
-/// or a command edits the board), so typing after an `@` reads no other layer's text.
+/// The names the text layers of a board mention (layers mentioning nobody left out), and the
+/// version of the document (uid and contents) they were read from. A new version is caught up with
+/// from the layers that changed since ([`figcraft_doc::Document::changed_ids`], which skips what
+/// the versions share), so typing after an `@` reads only the layer typed in; the whole board is
+/// read when the cache starts, the document is another, or too much changed at once.
 #[derive(Clone, Debug, Default)]
-struct Mentioned(HashMap<NodeId, (Arc<figcraft_doc::Node>, Vec<String>)>);
+struct Mentioned {
+    doc: Option<(u64, Arc<figcraft_doc::Document>)>,
+    names: HashMap<NodeId, Vec<String>>,
+}
+
+/// More layers changed at once than this and the whole board is read again.
+const CHANGED_AT_MOST: usize = 256;
+
+/// The names text layer `n` mentions.
+fn mentioned_in(n: &figcraft_doc::Node) -> Vec<String> {
+    n.kind.text().map(|t| t.mentions().into_iter().map(|(_, name)| name.to_string()).collect()).unwrap_or_default()
+}
 
 impl Mentioned {
-    /// Catch up with `doc`. True when the names mentioned on it changed.
-    fn refresh(&mut self, doc: &figcraft_doc::Document) -> bool {
-        let mut changed = false;
-        let mut seen = HashSet::new();
-        for n in doc.nodes() {
-            let (Some(t), Some(arc)) = (n.kind.text(), doc.node_arc(n.id)) else { continue };
-            seen.insert(n.id);
-            if self.0.get(&n.id).is_some_and(|(a, _)| Arc::ptr_eq(a, arc)) {
-                continue;
+    /// Catch up with document `uid` as `doc`. True when the names mentioned on it changed.
+    fn refresh(&mut self, uid: u64, doc: &Arc<figcraft_doc::Document>) -> bool {
+        let changed = match &self.doc {
+            Some((u, d)) if *u == uid && Arc::ptr_eq(d, doc) => return false,
+            Some((u, d)) if *u == uid => doc.changed_ids(d, CHANGED_AT_MOST),
+            _ => None,
+        };
+        let mut differs = false;
+        match changed {
+            Some(ids) => {
+                for id in ids {
+                    let now = doc.node(id).map(mentioned_in).unwrap_or_default();
+                    let before = if now.is_empty() { self.names.remove(&id) } else { self.names.insert(id, now.clone()) };
+                    differs |= before.unwrap_or_default() != now;
+                }
             }
-            let names: Vec<String> = t.mentions().into_iter().map(|(_, name)| name.to_string()).collect();
-            let old = self.0.insert(n.id, (arc.clone(), names.clone()));
-            changed |= old.map(|(_, o)| o).unwrap_or_default() != names;
+            None => {
+                let all: HashMap<NodeId, Vec<String>> = doc.nodes().map(|n| (n.id, mentioned_in(n))).filter(|(_, names)| !names.is_empty()).collect();
+                differs = all != self.names;
+                self.names = all;
+            }
         }
-        self.0.retain(|id, (_, names)| {
-            let keep = seen.contains(id);
-            changed |= !keep && !names.is_empty();
-            keep
-        });
-        changed
+        self.doc = Some((uid, doc.clone()));
+        differs
     }
 }
 
@@ -74,6 +91,10 @@ pub struct BoardMentionPick {
     dismissed: Option<At>,
     people: Option<People>,
     mentioned: Mentioned,
+    /// The arrows moved through the names: the one they reached has the keyboard.
+    keyed: bool,
+    /// The option that has the keyboard (given back to the canvas when the picker closes).
+    focused: Option<Id>,
 }
 
 impl BoardMentionPick {
@@ -132,12 +153,15 @@ fn update(app: &mut FigApp) {
     let names = match &found {
         Some((at, q)) => {
             let key = (*at, roster(app));
-            let comments = app.session.doc().map(|d| &d.comments).ok();
+            let ds = app.session.ds().ok();
+            let comments = ds.map(|d| &d.doc.comments);
             // The names mentioned on the board are caught up with on every edit, but only the layers
-            // that changed are read again.
+            // that changed are read again; a frame with the same document (the query or the choice
+            // changed) reads nothing of it.
             let pick = &mut app.ui.board_mention;
-            let mentions_changed = app.session.doc().map(|d| pick.mentioned.refresh(d)).unwrap_or(false);
-            let fresh = !mentions_changed && pick.people.as_ref().is_some_and(|p| p.key == key && Some(&p.comments) == comments);
+            let same = ds.is_some_and(|d| pick.mentioned.doc.as_ref().is_some_and(|(u, doc)| *u == d.uid && Arc::ptr_eq(doc, &d.doc)));
+            let mentions_changed = ds.is_some_and(|d| pick.mentioned.refresh(d.uid, &d.doc));
+            let fresh = !mentions_changed && pick.people.as_ref().is_some_and(|p| p.key == key && (same || Some(&p.comments) == comments));
             if !fresh && let Ok((names, you)) = figcraft_engine::board::mention_people(&app.session) {
                 let comments = comments.cloned().unwrap_or_default();
                 app.ui.board_mention.people = Some(People { key, comments, names, you });
@@ -150,6 +174,7 @@ fn update(app: &mut FigApp) {
     let at = found.map(|(at, _)| at);
     if pick.at != at {
         pick.sel = 0;
+        pick.keyed = false;
     }
     pick.sel = pick.sel.min(names.len().saturating_sub(1));
     pick.at = at;
@@ -176,8 +201,8 @@ pub fn key(app: &mut FigApp, key: Key, m: Modifiers) -> bool {
     }
     let n = pick.names.len();
     match key {
-        Key::ArrowDown => pick.sel = (pick.sel + 1) % n,
-        Key::ArrowUp => pick.sel = (pick.sel + n - 1) % n,
+        Key::ArrowDown => (pick.sel, pick.keyed) = ((pick.sel + 1) % n, true),
+        Key::ArrowUp => (pick.sel, pick.keyed) = ((pick.sel + n - 1) % n, true),
         Key::Escape => {
             pick.dismissed = pick.at.take();
             pick.names.clear();
@@ -194,28 +219,47 @@ pub fn key(app: &mut FigApp, key: Key, m: Modifiers) -> bool {
 /// The picker under the caret, while it offers names.
 pub fn show(app: &mut FigApp, ctx: &Context) {
     update(app);
-    if !app.ui.board_mention.active() {
+    let caret = crate::shortcuts::ime_cursor_rect(app).filter(|_| app.ui.board_mention.active());
+    let Some(caret) = caret else {
+        release(app, ctx);
         return;
-    }
-    let Some(caret) = crate::shortcuts::ime_cursor_rect(app) else { return };
+    };
     let t = Tokens::get(ctx);
     let pick = &app.ui.board_mention;
-    let mut chosen = None;
+    let (mut chosen, mut focused) = (None, None);
     egui::Area::new(Id::unique("board_mention_pick")).order(egui::Order::Foreground).fixed_pos(caret.left_bottom() + vec2(0.0, 4.0)).show(
         ctx,
         |ui| {
             popover_frame(&t).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                 ui.set_width(220.0);
-                chosen = mention_rows(ui, &pick.names, pick.sel);
-                // The keyboard stays in the text: the name the arrows reach is spoken as it changes.
+                // The arrows move the keyboard to the name they reach; typing goes on in the text
+                // all the same. Until they do, the first name is spoken as it changes.
+                (chosen, focused) = mention_rows_focus(ui, &pick.names, pick.sel, pick.keyed);
                 let (_, live) = ui.allocate_exact_size(vec2(0.0, 0.0), Sense::hover());
-                if let Some(name) = pick.names.get(pick.sel) {
+                if !pick.keyed
+                    && let Some(name) = pick.names.get(pick.sel)
+                {
                     crate::a11y::announce(&live, name);
                 }
             });
         },
     );
+    if focused.is_some() {
+        app.ui.board_mention.focused = focused;
+        crate::a11y::set_canvas_part(ctx, focused);
+    }
     if let Some(name) = chosen {
         choose(app, &name);
+    }
+}
+
+/// The picker closed: the canvas takes the keyboard back from the option that had it.
+fn release(app: &mut FigApp, ctx: &Context) {
+    app.ui.board_mention.keyed = false;
+    let Some(row) = app.ui.board_mention.focused.take() else { return };
+    crate::a11y::set_canvas_part(ctx, None);
+    let had = ctx.memory(|m| m.focused().is_none_or(|f| f == row));
+    if had && let Some(c) = crate::a11y::canvas_id(ctx) {
+        ctx.memory_mut(|m| m.request_focus(c));
     }
 }

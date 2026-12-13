@@ -107,6 +107,38 @@ fn a_mention_made_elsewhere_on_the_board_while_the_picker_is_open_is_offered() {
     doc.get_mut(other).unwrap().kind.text_mut().unwrap().mark_mention(0, 4, "Gus", |_| {});
     u.frame(vec![]);
     assert_eq!(u.app.ui.board_mention.names(), ["Gus"]);
+    // And then edits it back to plain text: the only mention of Gus is gone.
+    let doc = u.app.session.doc_mut().unwrap();
+    doc.get_mut(other).unwrap().kind.text_mut().unwrap().replace_range(2, 3, "x");
+    u.frame(vec![]);
+    assert!(u.app.ui.board_mention.names().is_empty(), "nobody is mentioned any more");
+}
+
+#[test]
+fn the_arrows_give_the_keyboard_to_the_name_they_reach_and_typing_goes_on() {
+    let (mut u, t) = typing();
+    u.frame(vec![Event::Text("@an".into())]);
+    u.frame(vec![]);
+    let canvas = crate::a11y::canvas_id(&u.ctx);
+    assert!(canvas.is_some() && u.ctx.memory(|m| m.focused()) == canvas, "the canvas has the keyboard while typing");
+    press(&mut u, Key::ArrowDown);
+    u.frame(vec![]);
+    let option = u.ctx.memory(|m| m.focused());
+    assert!(option.is_some() && option != canvas, "the name reached has the keyboard");
+    assert!(!crate::a11y::field_focused(&u.ctx), "the canvas keys stay on");
+    // Typing goes on in the text; a space doesn't pick the name.
+    u.frame(vec![Event::Text("n ".into())]);
+    u.frame(vec![]);
+    assert_eq!(text(&u, t).characters, "Ask @ann ");
+    u.frame(vec![Event::Text("@an".into())]);
+    u.frame(vec![]);
+    press(&mut u, Key::ArrowDown);
+    u.frame(vec![]);
+    press(&mut u, Key::Enter);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert_eq!(text(&u, t).mentions().len(), 1, "Enter took the name");
+    assert_eq!(u.ctx.memory(|m| m.focused()), canvas, "the canvas has the keyboard back");
 }
 
 #[test]

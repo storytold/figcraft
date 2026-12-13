@@ -661,21 +661,41 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
 
 /// The @mention picker's rows, an avatar and a name each, row `sel` lit: the name clicked.
 pub(crate) fn mention_rows(ui: &mut Ui, names: &[String], sel: usize) -> Option<String> {
+    mention_rows_focus(ui, names, sel, false).0
+}
+
+/// [`mention_rows`], and with `focus` row `sel` takes the keyboard (the arrows reached it): its id
+/// comes back beside the name clicked. Rows are then focusable without taking a click from Enter or
+/// Space (Space is typed into the name looked for); the mouse still picks one.
+pub(crate) fn mention_rows_focus(ui: &mut Ui, names: &[String], sel: usize, focus: bool) -> (Option<String>, Option<Id>) {
     let t = Tokens::get(ui.ctx());
     let mut chosen = None;
+    let mut focused = None;
     for (k, name) in names.iter().enumerate() {
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+        let sense = if focus { Sense::hover() | Sense::focusable_noninteractive() } else { Sense::click() };
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), sense);
         crate::a11y::list_item(&resp, name, k == sel);
+        if focus && k == sel {
+            if !resp.has_focus() {
+                resp.request_focus();
+            }
+            // The picker's keys stay with it: egui moves no focus on, Escape doesn't drop it.
+            let keeps = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+            ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, keeps));
+            crate::a11y::own_focus(&resp);
+            focused = Some(resp.id);
+        }
+        let clicked = resp.clicked() || (focus && resp.hovered() && ui.input(|i| i.pointer.primary_clicked()));
         if k == sel || resp.hovered() {
             ui.painter().rect_filled(r, CornerRadius::same(5), if k == sel { t.selected_row } else { t.hover });
         }
         avatar(ui.painter(), pos2(r.min.x + 14.0, r.center().y), 9.0, name);
         ui.painter().text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, name, regular(12.0), t.text);
-        if resp.clicked() {
+        if clicked {
             chosen = Some(name.clone());
         }
     }
-    chosen
+    (chosen, focused)
 }
 
 /// What the thread popover asked for.
