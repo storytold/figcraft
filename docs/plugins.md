@@ -879,7 +879,7 @@ again from each call back.
   the counts still show it.
   nothing; the manifest is the handoff document the slice PNGs are exported by hand from.
 - **Watchface check** (`watchface-check`, API 4): read-only dial audit for the selected frame(s) — or
-  every `S*_ACTIVE` frame on the page: 466×466 size, AOD twin presence, layers reaching past the r219
+  every `S*_ACTIVE`/`S*_AOD` frame on the page: 466×466 size, AOD twin presence, layers reaching past the r219
   bezel-safe radius (fail) or r205 content boundary (warn) from the dial centre, and `hand_*`/`idx_*`
   presence. The full dial flow (starter, naming, checks, AOD twin) is described in a separate
   guide (`watchfaces.md`) landing in its own PR; a link can be added here once it merges.

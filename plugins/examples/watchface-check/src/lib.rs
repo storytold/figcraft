@@ -1,12 +1,12 @@
 //! Watchface check: read-only dial geometry audit for the selected frame(s) — or,
-//! with no selection, every `S*_ACTIVE` frame on the current page. It reports
+//! with no selection, every `S*_ACTIVE`/`S*_AOD` frame on the current page. It reports
 //! (never fixes): the 466×466 size, AOD twin presence, layers reaching past the
 //! r219 bezel-safe radius from the dial centre (fail) or the r205 content
 //! boundary (warn), and `hand_*`/`idx_*` presence. The rules mirror the local
 //! production audit (`audit_layout.py`); see this plugin's README for the limits
 //! of deriving them from inspection bounds, local size and rotation.
 
-use figcraft_plugin_sdk::{Input, Result, Value, call, entry, json, log, notify};
+use figcraft_plugin_sdk::{Input, Result, Value, call, entry, json, log, notify, serde_json};
 use std::collections::HashSet;
 
 /// Layers examined in one run, at most (the other examples' limit).
@@ -97,7 +97,9 @@ fn is_container_type(ty: &str) -> bool {
 /// A light targeted read (name, type, page bounds, local size, rotation,
 /// visibility, child ids, and own-paint presence). The paint fields answer only
 /// "painted or not" for the container exemption; the engine reports them only
-/// when non-empty, so presence in the reply is the signal.
+/// when non-empty, and a hidden paint entry still arrives (with
+/// `"visible": false`) while the renderer skips it — so presence alone is not
+/// the signal, a visible entry is.
 fn read_light(engine: EngineCall, id: u64) -> Result<LightRead> {
     let node = engine(
         "node.get",
@@ -108,7 +110,9 @@ fn read_light(engine: EngineCall, id: u64) -> Result<LightRead> {
         (Some(w), Some(h)) => Some((w, h)),
         _ => None,
     };
-    let painted = ["fills", "strokes", "effects"].iter().any(|key| node[*key].as_array().is_some_and(|a| !a.is_empty()));
+    let painted = ["fills", "strokes", "effects"]
+        .iter()
+        .any(|key| node[*key].as_array().is_some_and(|a| a.iter().any(|entry| entry["visible"].as_bool().unwrap_or(true))));
     Ok((
         node["name"].as_str().unwrap_or_default().to_string(),
         node["type"].as_str().unwrap_or_default().to_string(),
@@ -245,24 +249,40 @@ fn dims_match(w: f64, h: f64, theta_deg: f64, bw: f64, bh: f64) -> bool {
     (w * c + h * s - bw).abs() <= tol && (w * s + h * c - bh).abs() <= tol
 }
 
-/// The rotations of the ancestors *above* the dial frame consistent with the
-/// reported boxes. Inspection reports each layer's local rotation and its
-/// page axis-aligned box, but not its ancestors, so a dial nested in a
-/// rotated group would otherwise combine local corner vectors with
-/// page-space offsets in different coordinate spaces. Every layer with a
-/// known local size constrains the unknown shared ancestor rotation `A`:
-/// its box dims must match its below-dial rotation plus `A`. A non-square
-/// layer fixes `|cos|`/`|sin|` of its world rotation (two candidates for
-/// `A`); candidates (plus the prior `A = 0`, a dial directly on the page)
-/// that stay consistent with *every* reported box — the dial's included —
-/// survive. Box dims alone cannot fix the sign of `A`, so several candidates
-/// can survive together: the caller keeps them all, picks the smallest
-/// surviving `|A|` only for the reported radii, and treats the overflow
-/// checks as indeterminate when the survivors would classify a layer
-/// differently. An empty result (no candidate consistent — scaled/sheared
-/// ancestors, or boxes contradicting every candidate) falls back to the
+/// One hypothesis for the ancestors *above* the dial frame: a shared
+/// rotation `A` (degrees, modulo 180) and whether that chain reflects the
+/// dial (an odd number of flips — Flip vertical/horizontal — above or on the
+/// frame itself). Inspection derives rotation from a transform's first axis
+/// and reports no reflection, so a flipped dial's descendants accumulate
+/// rotation with the opposite sign; the corner set of a reflected box is the
+/// corner set of a rotation by the effective angle below, so the hypothesis
+/// only needs the effective angle per layer.
+type AncestorCandidate = (f64, bool);
+
+/// A layer's world rotation under a candidate: below-dial accumulation
+/// negated when the chain above it reflects, plus the candidate rotation.
+fn effective_rotation(theta_below: f64, cand: AncestorCandidate) -> f64 {
+    if cand.1 { cand.0 - theta_below } else { theta_below + cand.0 }
+}
+
+/// The ancestor hypotheses consistent with the reported boxes. Inspection
+/// reports each layer's local rotation and its page axis-aligned box, but not
+/// its ancestors, so a dial nested in a rotated group would otherwise combine
+/// local corner vectors with page-space offsets in different coordinate
+/// spaces. Every layer with a known local size constrains the unknown shared
+/// hypothesis: its box dims must match its effective world rotation under
+/// it. A non-square layer fixes `|cos|`/`|sin|` of that rotation (two
+/// effective angles, each read in the normal and the reflected family);
+/// candidates (plus the prior `(0, false)`, an unflipped dial directly on
+/// the page) that stay consistent with *every* reported box — the dial's
+/// included — survive. Box dims alone cannot fix the sign of `A` or the
+/// reflection parity, so several candidates can survive together: the
+/// caller keeps them all, picks the smallest surviving `|A|` only for the
+/// reported radii, and treats the overflow checks as indeterminate when the
+/// survivors would classify a layer differently. An empty result (no
+/// candidate consistent — scaled/sheared ancestors) falls back to the
 /// enclosing-box metric for the frame's layers.
-fn ancestor_candidates(root: &RootInfo, layers: &[LayerInfo]) -> Vec<f64> {
+fn ancestor_candidates(root: &RootInfo, layers: &[LayerInfo]) -> Vec<AncestorCandidate> {
     // (local w, local h, box w, box h, rotation accumulated below the dial)
     let mut constraints: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
     if let (Some((w, h)), Some((_, _, bw, bh))) = (root.size, root.bounds)
@@ -280,9 +300,9 @@ fn ancestor_candidates(root: &RootInfo, layers: &[LayerInfo]) -> Vec<f64> {
         }
     }
     if constraints.is_empty() {
-        return vec![0.0];
+        return vec![(0.0, false)];
     }
-    let mut candidates = vec![0.0];
+    let mut candidates: Vec<AncestorCandidate> = vec![(0.0, false)];
     if let Some(&(w, h, bw, bh, theta_below)) = constraints.iter().find(|&&(w, h, _, _, _)| (w - h).abs() > 0.5) {
         // Solve |cos| and |sin| of the world rotation from the box dims:
         // [w h; h w] * [c; s] = [bw; bh].
@@ -290,8 +310,16 @@ fn ancestor_candidates(root: &RootInfo, layers: &[LayerInfo]) -> Vec<f64> {
         let (c, s) = ((w * bw - h * bh) / det, (w * bh - h * bw) / det);
         if (-0.05..=1.05).contains(&c) && (-0.05..=1.05).contains(&s) {
             let alpha = s.max(0.0).atan2(c.max(0.0)).to_degrees();
-            for cand in [norm180(alpha - theta_below), norm180(-alpha - theta_below)] {
-                if !candidates.iter().any(|&have| (have - cand).abs() < 1e-9) {
+            // Each effective angle read in both families: normally
+            // `A = theta - below`, reflected `A = theta + below`.
+            let generated = [
+                (norm180(alpha - theta_below), false),
+                (norm180(-alpha - theta_below), false),
+                (norm180(alpha + theta_below), true),
+                (norm180(-alpha + theta_below), true),
+            ];
+            for cand in generated {
+                if !candidates.iter().any(|&have| have.1 == cand.1 && (have.0 - cand.0).abs() < 1e-9) {
                     candidates.push(cand);
                 }
             }
@@ -299,7 +327,7 @@ fn ancestor_candidates(root: &RootInfo, layers: &[LayerInfo]) -> Vec<f64> {
     }
     candidates
         .into_iter()
-        .filter(|&cand| constraints.iter().all(|&(w, h, bw, bh, theta_below)| dims_match(w, h, theta_below + cand, bw, bh)))
+        .filter(|&cand| constraints.iter().all(|&(w, h, bw, bh, theta_below)| dims_match(w, h, effective_rotation(theta_below, cand), bw, bh)))
         .collect()
 }
 
@@ -322,7 +350,7 @@ fn overflow_band(ty: &str, reach: f64) -> u8 {
 /// indeterminate for this frame. Layers exempt or invisible in `frame_checks`
 /// are not judged, and a size-less layer's box reach does not depend on the
 /// candidate at all.
-fn ancestor_ambiguous(centre: (f64, f64), layers: &[LayerInfo], candidates: &[f64]) -> bool {
+fn ancestor_ambiguous(centre: (f64, f64), layers: &[LayerInfo], candidates: &[AncestorCandidate]) -> bool {
     if candidates.len() < 2 {
         return false;
     }
@@ -337,8 +365,8 @@ fn ancestor_ambiguous(centre: (f64, f64), layers: &[LayerInfo], candidates: &[f6
             return false;
         };
         let offset = (layer_centre.0 - centre.0, layer_centre.1 - centre.1);
-        let first = overflow_band(&layer.ty, actual_reach(offset, size, layer.rotation + candidates[0]));
-        candidates.iter().skip(1).any(|&cand| overflow_band(&layer.ty, actual_reach(offset, size, layer.rotation + cand)) != first)
+        let first = overflow_band(&layer.ty, actual_reach(offset, size, effective_rotation(layer.rotation, candidates[0])));
+        candidates.iter().skip(1).any(|&cand| overflow_band(&layer.ty, actual_reach(offset, size, effective_rotation(layer.rotation, cand))) != first)
     })
 }
 
@@ -409,7 +437,11 @@ fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, varia
     });
     if variant != "other" {
         checks.push(if twin_present {
-            Check { id: "aod-twin", status: "pass", detail: format!("{} has its AOD twin", root.name) }
+            Check {
+                id: "aod-twin",
+                status: "pass",
+                detail: format!("{} has its {} twin", root.name, if variant == "active" { "AOD" } else { "ACTIVE" }),
+            }
         } else {
             Check {
                 id: "aod-twin",
@@ -424,6 +456,7 @@ fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, varia
     let mut fails: Vec<String> = Vec::new();
     let mut warns: Vec<String> = Vec::new();
     let mut furniture: Vec<(f64, String)> = Vec::new();
+    let mut estimates = 0usize;
     let mut unreadable = 0usize;
     if let Some(centre) = centre {
         for layer in layers {
@@ -456,7 +489,15 @@ fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, varia
                 continue;
             }
             if reach > DIAL_R {
-                fails.push(format!("{} r={reach:.1}", layer.name));
+                // An enclosing-box reach overstates a rotated layer, so on
+                // the unknown-rotation fallback it is an estimate, never a
+                // definitive failure: warn with the estimate named instead.
+                if layer.world_rotation_unknown {
+                    estimates += 1;
+                    warns.push(format!("{} r={reach:.1} (enclosing-box estimate)", layer.name));
+                } else {
+                    fails.push(format!("{} r={reach:.1}", layer.name));
+                }
             } else if reach > DIAL_CONTENT_R {
                 if is_furniture(&layer.name) {
                     furniture.push((reach, layer.name.clone()));
@@ -480,7 +521,15 @@ fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, varia
     checks.push(if let Some(reason) = &overflow_skip {
         Check { id: "overflow-fail", status: "skipped", detail: reason.clone() }
     } else if fails.is_empty() {
-        Check { id: "overflow-fail", status: "pass", detail: format!("no element past r{DIAL_R:.0}") }
+        Check {
+            id: "overflow-fail",
+            status: "pass",
+            detail: if estimates > 0 {
+                format!("no element definitively past r{DIAL_R:.0} ({estimates} enclosing-box estimate(s) in overflow-warn)")
+            } else {
+                format!("no element past r{DIAL_R:.0}")
+            },
+        }
     } else {
         let names: Vec<String> = fails.clone();
         Check { id: "overflow-fail", status: "fail", detail: format!("{} element(s) past r{DIAL_R:.0}: {}", fails.len(), name_list(&names)) }
@@ -542,12 +591,10 @@ fn collect(engine: EngineCall, selection: &[u64], inside: bool) -> Result<(Vec<F
             Some((x, y, w, h)) => ancestor_ambiguous((x + w / 2.0, y + h / 2.0), &layers, &candidates),
             None => false,
         };
-        match candidates.iter().min_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap_or(std::cmp::Ordering::Equal)) {
-            Some(&above) => {
-                if above != 0.0 {
-                    for layer in &mut layers {
-                        layer.rotation += above;
-                    }
+        match candidates.iter().min_by(|a, b| a.0.abs().partial_cmp(&b.0.abs()).unwrap_or(std::cmp::Ordering::Equal)) {
+            Some(&chosen) => {
+                for layer in &mut layers {
+                    layer.rotation = effective_rotation(layer.rotation, chosen);
                 }
             }
             None => {
@@ -635,6 +682,47 @@ fn check_log_lines(frames: &[FrameReport], truncated: bool) -> Vec<String> {
     lines
 }
 
+/// The serialized report must stay under the host's one-message cap
+/// (16 MiB for the single `set_output` call): frame names repeat across the
+/// name field and check details, so a capped discovery of long-named frames
+/// can exceed it from names alone. Bound by truncating long strings in
+/// stages until the serialized report fits with headroom; structure, ids,
+/// statuses and counts are untouched (only over-long text is cut).
+const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
+
+fn truncate_strings(value: &mut Value, cap: usize) {
+    match value {
+        Value::String(s) => {
+            if s.len() > cap {
+                let cut = s.floor_char_boundary(cap.saturating_sub(3));
+                s.truncate(cut);
+                s.push('…');
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                truncate_strings(item, cap);
+            }
+        }
+        Value::Object(map) => {
+            for (_, item) in map {
+                truncate_strings(item, cap);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn bounded_report(mut value: Value) -> Value {
+    for cap in [1024usize, 256, 64] {
+        if serde_json::to_string(&value).map_or(usize::MAX, |s| s.len()) <= MAX_REPORT_BYTES {
+            return value;
+        }
+        truncate_strings(&mut value, cap);
+    }
+    value
+}
+
 fn run_with(engine: EngineCall, selection: &[u64], inside: bool) -> Result<Value> {
     let (frames, truncated, skipped_non_frame) = collect(engine, selection, inside)?;
     let mut fails = 0usize;
@@ -664,13 +752,13 @@ fn run_with(engine: EngineCall, selection: &[u64], inside: bool) -> Result<Value
     let partial_note = if truncated { " — partial: discovery or layer cap reached" } else { "" };
     let skipped_note = if skipped_non_frame > 0 { format!(" ({skipped_non_frame} non-frame selection(s) skipped)") } else { String::new() };
     notify(&format!("Watchface check: {} frame(s), {} fail(s), {} warning(s){partial_note}{skipped_note}", frames.len(), fails, warns));
-    Ok(json!({
+    Ok(bounded_report(json!({
         "frames": frame_values,
         "fails": fails,
         "warnings": warns,
         "truncated": truncated,
         "skippedNonFrame": skipped_non_frame,
-    }))
+    })))
 }
 
 fn run(input: Input) -> Result<Value> {
@@ -838,6 +926,51 @@ mod tests {
                 kids.insert(60, vec![66, 62, 64]);
                 extras.insert(60, figcraft_plugin_sdk::json!({"width": 466, "height": 466}));
                 extras.insert(66, figcraft_plugin_sdk::json!({"width": 40, "height": 4}));
+            }
+            12 => {
+                // A vertically flipped dial: inspection reports the child's
+                // local rotation (+30) but no reflection, so the unflipped
+                // reading puts its corners at r220.0 (fail) while the flipped
+                // reading (-30) reaches r204.6 (inside). Box dims match both,
+                // so overflow is indeterminate, never a guessed failure.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(66, ("comp_tangential".to_string(), "RECTANGLE".to_string(), (414.68, 246.27, 36.64, 23.46)));
+                nodes.insert(62, ("hand_hour".to_string(), "RECTANGLE".to_string(), (320.0, 280.0, 10.0, 120.0)));
+                nodes.insert(64, ("idx_12".to_string(), "RECTANGLE".to_string(), (328.0, 220.0, 10.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![66, 62, 64]);
+                extras.insert(60, figcraft_plugin_sdk::json!({"width": 466, "height": 466}));
+                extras.insert(66, figcraft_plugin_sdk::json!({"rotation": 30, "width": 40, "height": 4}));
+            }
+            13 => {
+                // Mode 5's painted row, but its fill is hidden: the entry
+                // still arrives with visible:false and the renderer draws
+                // nothing, so the container box is exempt like the empty row.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(80, ("comp_stats".to_string(), "FRAME".to_string(), (100.0, 548.0, 466.0, 40.0)));
+                nodes.insert(61, ("comp_steps".to_string(), "RECTANGLE".to_string(), (318.0, 560.0, 30.0, 20.0)));
+                nodes.insert(62, ("hand_hour".to_string(), "RECTANGLE".to_string(), (320.0, 280.0, 10.0, 120.0)));
+                nodes.insert(64, ("idx_12".to_string(), "RECTANGLE".to_string(), (328.0, 220.0, 10.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![80, 62, 64]);
+                kids.insert(80, vec![61]);
+                extras.insert(80, figcraft_plugin_sdk::json!({"fills": [{"type": "SOLID", "visible": false}]}));
+            }
+            14 => {
+                // Enclosing-box fallback: a dial under a 45deg ancestor with
+                // only square layers — no candidate survives (the 0deg prior
+                // contradicts the dial's 659.02 box), so the 22x22 layer at
+                // page offset (145,145) is measured by its box corners
+                // (r227.1) instead of its true corners (r216.3). That reach
+                // is an estimate: warn, never fail.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (3.49, 103.49, 659.02, 659.02)));
+                nodes.insert(66, ("comp_square".to_string(), "RECTANGLE".to_string(), (462.44, 562.44, 31.11, 31.11)));
+                nodes.insert(62, ("hand_hour".to_string(), "RECTANGLE".to_string(), (320.0, 280.0, 10.0, 120.0)));
+                nodes.insert(64, ("idx_12".to_string(), "RECTANGLE".to_string(), (328.0, 220.0, 10.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![66, 62, 64]);
+                extras.insert(60, figcraft_plugin_sdk::json!({"width": 466, "height": 466}));
+                extras.insert(66, figcraft_plugin_sdk::json!({"width": 22, "height": 22}));
             }
             3 => {
                 // 200 sibling dial frames (log-cap fixture): ids 1000..1200.
@@ -1102,6 +1235,80 @@ mod tests {
         assert!(detail.contains("comp_tangential"), "the child warns by name: {detail}");
         assert!(detail.contains("r=208.0"), "reach is the world-corner radius: {detail}");
         assert_eq!(result["fails"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn a_flipped_dial_is_not_failed_on_the_unflipped_reading() {
+        // Mode 12: the +30 reading fails this child at r220.0; the flipped
+        // reading (-30) reaches r204.6. Both fit every box, so overflow
+        // skips as indeterminate instead of reporting the guessed failure.
+        let _guard = test_lock();
+        fake_seed(12);
+        let result = run_fake(fake_engine, &[60], true);
+        let frame = &result["frames"][0];
+        for id in ["overflow-fail", "overflow-warn"] {
+            let overflow = check(frame, id);
+            assert_eq!(overflow["status"], "skipped", "{id} must not guess the reflection parity");
+            assert!(overflow["detail"].as_str().expect("detail").contains("ambiguous"), "{id}: {}", overflow["detail"]);
+        }
+        assert_eq!(result["fails"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn a_container_with_a_hidden_fill_is_paintless() {
+        // Mode 13: comp_stats carries a fill entry with visible:false — the
+        // renderer draws nothing at its box, so the row is exempt exactly
+        // like the fill-free row of mode 4.
+        let _guard = test_lock();
+        fake_seed(13);
+        let result = run_fake(fake_engine, &[60], true);
+        let frame = &result["frames"][0];
+        assert_eq!(check(frame, "overflow-fail")["status"], "pass", "a hidden fill paints nothing at the container box");
+        assert_eq!(result["fails"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn an_enclosing_box_estimate_warns_instead_of_failing() {
+        // Mode 14: no ancestor candidate survives, so the layer is measured
+        // by its enclosing box (r227.1) while its true corners reach r216.3.
+        // The box reach is an upper bound: warn as an estimate, never fail.
+        let _guard = test_lock();
+        fake_seed(14);
+        let result = run_fake(fake_engine, &[60], true);
+        let frame = &result["frames"][0];
+        let fail_check = check(frame, "overflow-fail");
+        assert_eq!(fail_check["status"], "pass", "an estimate must not fail the dial");
+        assert!(fail_check["detail"].as_str().expect("detail").contains("estimate"), "the pass names the estimate: {}", fail_check["detail"]);
+        let warn = check(frame, "overflow-warn");
+        assert_eq!(warn["status"], "warn");
+        let detail = warn["detail"].as_str().expect("detail");
+        assert!(detail.contains("comp_square"), "the estimated layer warns by name: {detail}");
+        assert!(detail.contains("enclosing-box estimate"), "the warn is labelled an estimate: {detail}");
+        assert_eq!(result["fails"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn the_serialized_report_stays_under_the_host_cap() {
+        // 1,400 frames with 4,096-byte names repeated across name + details
+        // would pass the host's 16 MiB one-message cap from names alone;
+        // bounding truncates the long strings and keeps the structure.
+        let long = "N".repeat(4096);
+        let frames: Vec<Value> = (0..1400)
+            .map(|_| {
+                figcraft_plugin_sdk::json!({
+                    "name": long,
+                    "checks": [{"id": "size", "status": "warn", "detail": format!("{long} is 466x466")}],
+                })
+            })
+            .collect();
+        let worst = figcraft_plugin_sdk::json!({"frames": frames, "fails": 0});
+        assert!(
+            figcraft_plugin_sdk::serde_json::to_string(&worst).expect("serializes").len() > super::MAX_REPORT_BYTES,
+            "the fixture really is over budget"
+        );
+        let bounded = super::bounded_report(worst);
+        assert!(figcraft_plugin_sdk::serde_json::to_string(&bounded).expect("serializes").len() <= super::MAX_REPORT_BYTES, "bounded under the cap");
+        assert_eq!(bounded["frames"].as_array().map(Vec::len), Some(1400), "every frame survives bounding");
     }
 
     #[test]

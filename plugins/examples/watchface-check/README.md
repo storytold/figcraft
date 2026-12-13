@@ -24,9 +24,11 @@ centre in page coordinates). Inspection does not report the ancestors above
 the frame itself, so their rotation is recovered from the reported boxes:
 the shared ancestor rotation must keep every layer's and the frame's
 axis-aligned box consistent with its local size and below-frame rotation.
-Box dimensions fix no sign, so several candidates can survive together;
-when they would classify a layer differently, the overflow checks are
-`skipped` as indeterminate instead of guessing an orientation. Output is one log line per check plus a summary result:
+Box dimensions fix neither the sign of that rotation nor a reflection
+above the frame (inspection reports no flip), so several candidates can
+survive together; when they would classify a layer differently, the
+overflow checks are `skipped` as indeterminate instead of guessing an
+orientation. Output is one log line per check plus a summary result:
 `{frames: [{name, width, height, variant, aodTwin, checks: [{id, status, detail}]}], fails, warnings, truncated, skippedNonFrame}`.
 
 ## Limits
@@ -38,11 +40,14 @@ when they would classify a layer differently, the overflow checks are
   stroke and effect reach outside that box is not counted, and sparse shapes
   (spirals, arcs) are still approximations to confirm visually — arcs/progress
   paths are exempt. A layer whose local size was not reported falls back to
-  its axis-aligned box corners, which overstate rotated layers. The same
-  fallback applies to a whole frame when the rotation of the ancestors above
-  it cannot be established consistently from the reported boxes (for example
-  a scaled ancestor); hidden ancestors above the frame are likewise not
-  reported, so effective visibility starts at the frame itself.
+  its axis-aligned box corners, which overstate rotated layers. When no
+  ancestor candidate stays consistent with the reported boxes (for example
+  a scaled ancestor), a layer's enclosing-box reach is reported only as a
+  warning labelled an estimate — it never fails overflow-fail on its own.
+  The serialized report is bounded under the host's one-message cap by
+  truncating over-long strings (frame names repeat across details); hidden
+  ancestors above the frame are likewise not reported, so effective
+  visibility starts at the frame itself.
 - `aodTwin` reflects only the frames this run discovered (selection or page
   scan); a twin outside that set reads as missing.
 - This mirrors the local production audit's rules (r219 fail / r205 warn);
