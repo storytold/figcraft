@@ -872,10 +872,10 @@ fn to_page(ctx: &Ctx, xf: Affine) -> Affine {
 }
 
 /// Whether drop shadows are all that asks for a layer of `n`'s own (see [`needs_layer`]): it is
-/// opaque, blends as its parent does and has no other effect, and its shadows blend normally
-/// (or add nothing). Shadows that blend by another mode are a group among themselves first,
-/// which the layer's path makes.
-fn shadows_only(n: &Node) -> bool {
+/// Whether drop shadows are all that asks for a layer of `n`'s own (see [`needs_layer`]) and its
+/// shadows blend normally (or add nothing), so they can be cast from its outlines alone: the GPU
+/// canvas mirrors this to cast such shadows from the silhouette, exactly as the CPU does.
+pub fn shadows_only(n: &Node) -> bool {
     n.opacity >= 0.999
         && matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough)
         && !n.isolates_children()

@@ -375,7 +375,7 @@ fn has_effects(doc: &Document, n: &Node) -> bool {
             // Drop shadows drawn from the outline are vello's own blurred rects: no image.
             Effects::Shadows(shape) => {
                 let silhouette = figcraft_render::shadow::silhouette(doc, node);
-                shape.shadows.iter().any(|s| !casts_from_outline(&silhouette, s))
+                shape.shadows.iter().any(|s| !casts_from_outline(doc, node, &silhouette, s))
             }
             _ => true,
         };
@@ -1284,7 +1284,7 @@ impl Builder<'_> {
         }
         let silhouette = figcraft_render::shadow::silhouette(self.doc, n);
         let outside = figcraft_render::shadow::cover(self.doc, n).map(|c| outside(&c));
-        let pixel_shadows = shadows.iter().any(|s| !casts_from_outline(&silhouette, s));
+        let pixel_shadows = shadows.iter().any(|s| !casts_from_outline(self.doc, n, &silhouette, s));
         let bounds = KRect::new(x0, y0, x0 + f64::from(w), y0 + f64::from(h));
         // The node's own pixels: its content with its inner shadows, then its layer effects.
         let mut content: Option<Layer> = None;
@@ -1341,9 +1341,9 @@ impl Builder<'_> {
             // page is its separate placement, so a drag keeps the cast shadow.
             let key = self.shadow_key(n, index as u64, layer_xf);
             let (image, at) = match self.layers.kept_shadow(key) {
-                Some(image) => (Some(image), shadow_place(&silhouette, spread, (x0, y0), (dx, dy))),
+                Some(image) => (Some(image), shadow_place(self.doc, n, &silhouette, spread, (x0, y0), (dx, dy))),
                 None => {
-                    if casts_from_outline(&silhouette, s) {
+                    if casts_from_outline(self.doc, n, &silhouette, s) {
                         let Some(sil) = &silhouette else { return Err(Unsupported::Effect) };
                         let mut scene = Scene::new();
                         silhouette_scene(&mut scene, sil, spread, layer_xf, (dx, dy), KRect::new(0.0, 0.0, f64::from(w), f64::from(h)));
@@ -2066,17 +2066,26 @@ fn whole_px(v: f64) -> i32 {
 
 /// Where a shadow's pixels go from the node's layer corner, given how it is cast (a silhouette is
 /// drawn with its offset baked in; pixels are moved by whole device pixels).
-fn shadow_place(silhouette: &Option<Vec<figcraft_render::shadow::Outline>>, spread: f64, at: (f64, f64), (dx, dy): (f64, f64)) -> (f64, f64) {
+fn shadow_place(
+    _doc: &Document,
+    n: &Node,
+    silhouette: &Option<Vec<figcraft_render::shadow::Outline>>,
+    spread: f64,
+    at: (f64, f64),
+    (dx, dy): (f64, f64),
+) -> (f64, f64) {
     match silhouette {
-        Some(_) if spread != 0.0 => at,
+        Some(_) if figcraft_render::shadows_only(n) || spread != 0.0 => at,
         _ => (at.0 + f64::from(whole_px(dx)), at.1 + f64::from(whole_px(dy))),
     }
 }
 
-/// Whether a shadow is cast from the node's outline grown by its spread rather than its pixels —
-/// the CPU's `Caster` rule.
-fn casts_from_outline(silhouette: &Option<Vec<figcraft_render::shadow::Outline>>, s: &figcraft_doc::Shadow) -> bool {
-    silhouette.is_some() && s.spread != 0.0
+/// Whether a shadow is cast from the node's outline rather than its pixels — the CPU's rule: a
+/// layer whose only effects are normally-blended drop shadows (`shadows_only`) casts them from its
+/// outline (`outline_caster`, in `silhouette`), spread or not. Otherwise a shadow spreads from the
+/// outline only when it has a spread.
+fn casts_from_outline(_doc: &Document, n: &Node, silhouette: &Option<Vec<figcraft_render::shadow::Outline>>, s: &figcraft_doc::Shadow) -> bool {
+    silhouette.is_some() && (figcraft_render::shadows_only(n) || s.spread != 0.0)
 }
 
 /// What `n` draws, as one hash: its data with its own placement left out, and its children by

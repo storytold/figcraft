@@ -29,7 +29,8 @@ pub mod shadow;
 
 pub use dots::Dots;
 pub use draw::{
-    at_layer_depth, layer_bounds, layer_depth, node_outline, paint_bounds, stroke_area, stroke_fill, stroke_rule, subtree_outline, ts_path,
+    at_layer_depth, layer_bounds, layer_depth, node_outline, paint_bounds, shadows_only, stroke_area, stroke_fill, stroke_rule, subtree_outline,
+    ts_path,
 };
 pub use export_depth::{ExportDepthError, MAX_EXPORT_DEPTH, check_export_depth, check_export_depth_with_hidden};
 pub use fx::{Accelerator, GlassPaint, set_accelerator};
