@@ -41,11 +41,8 @@ pub fn validate_raster(bytes: &[u8], pixels: &mut u64) -> Result<(), &'static st
     if bytes.len() > MAX_BYTES {
         return Err(INVALID);
     }
-    let count = figcraft_format::raster_decode_pixels(bytes).map_err(|_| INVALID)?;
-    if count == 0 || count > 64_000_000 {
-        return Err(INVALID);
-    }
-    *pixels = pixels.checked_sub(count).ok_or("image data exceeds the paste decoded pixel limit")?;
+    let count =
+        figcraft_format::charge_raster_pixels(bytes, pixels).map_err(|_| INVALID)?.ok_or("image data exceeds the paste decoded pixel limit")?;
     let mut scratch = figcraft_doc::Document::new("Image");
     let (hash, w, h) = figcraft_format::add_image(&mut scratch, bytes.to_vec()).map_err(|_| INVALID)?;
     if w != 0

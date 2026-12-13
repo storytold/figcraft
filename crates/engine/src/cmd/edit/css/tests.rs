@@ -242,7 +242,6 @@ fn embedded_heic_uses_the_coded_area_and_keeps_the_cropped_picture() {
     let mut spec = Spec::new(64, 64, &|_, _| [120, 128, 128]);
     spec.props.push(Prop::Clap(8, 8, 0, 0));
     let bytes = build(&spec);
-    assert_eq!(figcraft_format::raster_decode_pixels(&bytes).unwrap(), 64 * 64);
     let mut pixels = 64 * 64 - 1;
     assert!(super::super::design_images::validate_raster(&bytes, &mut pixels).is_err());
     let mut pixels = 64 * 64;

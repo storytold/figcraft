@@ -36,8 +36,7 @@ impl ImageBudget {
     }
 
     fn decode(&mut self, bytes: Vec<u8>, doc: &mut Document) -> Result<String, &'static str> {
-        let cost = figcraft_format::raster_decode_pixels(&bytes).map_err(|_| INVALID_IMAGE)?;
-        self.remaining = self.remaining.checked_sub(cost).ok_or(IMAGE_BUDGET)?;
+        figcraft_format::charge_raster_pixels(&bytes, &mut self.remaining).map_err(|_| INVALID_IMAGE)?.ok_or(IMAGE_BUDGET)?;
         crate::cmd::create::add_readable_image(doc, bytes).map(|(key, _, _)| key).map_err(|_| INVALID_IMAGE)
     }
 }

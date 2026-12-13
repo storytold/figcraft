@@ -45,3 +45,36 @@ fn file_open_takes_an_avif_as_a_file_of_its_own() {
     ex(&mut s, "file.open", json!({"data": QUADRANTS, "name": "photo.avif"}));
     assert_shows_the_picture(&s);
 }
+
+#[test]
+fn a_cropped_avif_charges_the_canvas_and_stores_the_display_size() {
+    use crate::cmd::edit::design_images::validate_raster;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    // Give the synthetic 33 by 17 fixture above a centred 9 by 5 clean aperture.
+    // Replace its 19-byte colour property with a 40-byte crop at the same index.
+    let mut bytes = STANDARD.decode(QUADRANTS).unwrap();
+    assert_eq!(&bytes[243..247], b"colr");
+    let mut crop = Vec::from(*b"\0\0\0\x28clap");
+    for v in [9u32, 1, 5, 1, 0, 1, 0, 1] {
+        crop.extend(v.to_be_bytes());
+    }
+    bytes.splice(239..258, crop);
+    // Grow meta, iprp and ipco, and move the iloc extent past the new property.
+    for offset in [32, 175, 183, 127] {
+        let field = &mut bytes[offset..offset + 4];
+        let old = u32::from_be_bytes(field[..].try_into().unwrap());
+        field.copy_from_slice(&(old + 21).to_be_bytes());
+    }
+    let (_, w, h) = figcraft_format::prepare_image(bytes.clone()).unwrap();
+    assert_eq!((w, h), (9, 5));
+    let mut pixels = 33 * 17 - 1;
+    assert!(validate_raster(&bytes, &mut pixels).is_err());
+    let mut pixels = 33 * 17;
+    validate_raster(&bytes, &mut pixels).unwrap();
+    assert_eq!(pixels, 0);
+    let mut batch = 2 * 33 * 17 - 1;
+    validate_raster(&bytes, &mut batch).unwrap();
+    assert_eq!(batch, 33 * 17 - 1);
+    assert!(validate_raster(&bytes, &mut batch).is_err());
+}
