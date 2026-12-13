@@ -1649,7 +1649,7 @@ mod tests {
             let key = json!({"ids": [rect], "property": "Position", "time": t, "value": {"Vec2": {"x": x, "y": 15.0}}});
             s.execute("motion.keyframe", &key).unwrap();
         }
-        s.execute("motion.timeline", &json!({"duration": 1000, "fps": 30})).unwrap();
+        // The timeline as the editor makes it (its default frame rate and length).
         let expected = s.execute("motion.export", &json!({})).unwrap();
         let expected = base64::engine::general_purpose::STANDARD.decode(expected["data"].as_str().unwrap()).unwrap();
 

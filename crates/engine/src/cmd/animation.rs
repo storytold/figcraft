@@ -585,12 +585,27 @@ const MAX_EXPORT_PIXELS: f64 = 256.0 * 1024.0 * 1024.0;
 /// The shortest frame most GIF players keep, in hundredths of a second (shorter ones play slower).
 const MIN_GIF_DELAY_CS: u32 = 2;
 
-/// Each timeline frame with its delay in hundredths of a second (GIF's unit): a frame starts where
-/// its time rounds to, so the delays add up to the timeline's length. Up to 50 fps (the rate
-/// [`MIN_GIF_DELAY_CS`] allows) every delay is at least that.
+/// How many timeline frames one GIF frame stands for: 1 up to 50 fps (the rate
+/// [`MIN_GIF_DELAY_CS`] allows), so a faster timeline plays every `n`th frame (60 fps as 30).
+fn gif_step(fps: u32) -> u32 {
+    fps.max(1).div_ceil(100 / MIN_GIF_DELAY_CS)
+}
+
+/// The timeline frames a GIF shows, each with its delay in hundredths of a second (GIF's unit): a
+/// frame starts where its time rounds to and lasts until the next shown one, so the delays add up
+/// to the timeline's length and each is at least [`MIN_GIF_DELAY_CS`] (a shorter last one joins
+/// the frame before it).
 fn gif_schedule(frames: u32, fps: u32) -> Vec<(u32, u32)> {
     let start = |i: u32| (f64::from(i) * 100.0 / f64::from(fps.max(1))).round() as u32;
-    (0..frames).map(|i| (i, start(i + 1) - start(i))).collect()
+    let step = gif_step(fps) as usize;
+    let mut schedule: Vec<(u32, u32)> = (0..frames).step_by(step).map(|i| (i, start(i.saturating_add(step as u32).min(frames)) - start(i))).collect();
+    if schedule.len() > 1 && schedule.last().is_some_and(|&(_, d)| d < MIN_GIF_DELAY_CS) {
+        let (_, tail) = schedule.pop().unwrap_or_default();
+        if let Some(last) = schedule.last_mut() {
+            last.1 += tail;
+        }
+    }
+    schedule
 }
 
 fn motion_gif(s: &mut Session, p: &Value) -> Result<Value> {
@@ -622,22 +637,18 @@ fn motion_gif(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let scale = num(p, "scale").unwrap_or(1.0).clamp(0.01, figcraft_doc::ExportSize::MAX_SCALE);
     let timeline = doc.timelines.get(&page).copied().unwrap_or_default().sanitized();
+    // A timeline faster than GIF plays (50 fps) shows every `step`th frame, at the same speed.
+    let step = gif_step(timeline.fps);
+    let shown = timeline.frame_count().div_ceil(step);
+    if shown > MAX_EXPORT_FRAMES {
+        return Err(refused(format!(
+            "{shown} frames is more than the {MAX_EXPORT_FRAMES} one export renders: shorten the timeline or lower its frame rate"
+        )));
+    }
     let frames = timeline.frame_count();
-    if frames > MAX_EXPORT_FRAMES {
-        return Err(refused(format!(
-            "{frames} frames is more than the {MAX_EXPORT_FRAMES} one export renders: shorten the timeline or lower its frame rate"
-        )));
-    }
-    // GIF can't show every frame of a faster timeline at its speed: refused rather than slowed or thinned.
-    let max_fps = 100 / MIN_GIF_DELAY_CS;
-    if timeline.fps > max_fps {
-        return Err(refused(format!(
-            "GIF frames last at least 1/{max_fps} s, so a {} fps timeline can't play at its speed as a GIF: set the timeline to {max_fps} fps or less",
-            timeline.fps
-        )));
-    }
     let pose = |i: u32| motion::evaluate_measured(doc, page, f64::from(i) * 1000.0 / f64::from(timeline.fps), &LaidOutText);
     let schedule = gif_schedule(frames, timeline.fps);
+    let frames = schedule.len() as u32;
 
     // The PNG export's path: its area (every frame's, so whatever moves stays in), layers and backdrop.
     let ids = [node];
@@ -680,6 +691,14 @@ fn motion_gif(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut warnings = Vec::new();
+    if step > 1 {
+        warnings.push(format!(
+            "GIF frames last at least 1/{} s, so the {} fps timeline shows one frame in {step} ({} fps) at the same speed",
+            100 / MIN_GIF_DELAY_CS,
+            timeline.fps,
+            f64::from(timeline.fps) / f64::from(step)
+        ));
+    }
     if translucent {
         warnings.push(
             "GIF pixels are either opaque or clear: semi-transparent pixels (soft edges, a fading layer over nothing) lose their transparency"
@@ -1491,34 +1510,47 @@ mod tests {
         assert!(!loops(&data(&s.execute("motion.export", &json!({})).expect("export"))));
     }
 
-    /// Up to 50 fps every frame plays at its own time and the GIF lasts the timeline; a faster
-    /// timeline, which GIF can't play at its speed, is refused with the reason.
+    /// Up to 50 fps every frame plays at its own time; a faster timeline shows fewer frames. Either
+    /// way the GIF lasts the timeline and no frame is shorter than GIF players keep.
     #[test]
-    fn every_frame_keeps_its_time_and_a_faster_timeline_is_refused() {
-        for fps in [1, 24, 30, 33, 40, 50] {
-            for duration in [1000, 1010, 333] {
+    fn every_frame_keeps_its_time_and_a_faster_timeline_keeps_its_speed() {
+        for fps in [1, 24, 30, 33, 40, 50, 51, 60, 99, 120, 240, 1000] {
+            for duration in [1000, 1010, 333, 17, 1] {
                 let settings = figcraft_doc::anim::motion::TimelineSettings { duration_ms: duration, fps, looping: false };
                 let frames = settings.frame_count();
                 let schedule = super::gif_schedule(frames, fps);
-                assert_eq!(schedule.len(), frames as usize, "{fps} fps: every frame");
+                if fps <= 50 {
+                    assert_eq!(schedule.len(), frames as usize, "{fps} fps: every frame");
+                } else {
+                    assert!(schedule.len() < frames as usize || frames <= 1, "{fps} fps: fewer frames");
+                }
+                assert!(schedule.windows(2).all(|w| w[0].0 < w[1].0), "{fps} fps: in order");
                 let cs: u32 = schedule.iter().map(|&(_, d)| d).sum();
                 let length = f64::from(frames) * 100.0 / f64::from(fps);
                 assert!((f64::from(cs) - length).abs() <= 0.5, "{fps} fps, {duration} ms: {cs} cs for {length}");
-                assert!(schedule.iter().all(|&(_, d)| d >= super::MIN_GIF_DELAY_CS), "{fps} fps: {schedule:?}");
+                if length >= f64::from(super::MIN_GIF_DELAY_CS) {
+                    assert!(schedule.iter().all(|&(_, d)| d >= super::MIN_GIF_DELAY_CS), "{fps} fps, {duration} ms: {schedule:?}");
+                }
             }
         }
 
+        // The editor's default timeline (60 fps) exports, at its speed, and says how.
         let (mut s, _) = moving_rectangle();
         for fps in [51, 60, 240] {
             s.execute("motion.timeline", &json!({"fps": fps})).expect("fps");
-            let err = s.execute("motion.export", &json!({})).expect_err("too fast for GIF");
-            assert!(err.to_string().contains("50 fps or less"), "{err}");
+            let r = s.execute("motion.export", &json!({})).expect("a fast timeline exports");
+            let frames = gif_frames(&data(&r));
+            let ms: u32 = frames.iter().map(|f| f.delay().numer_denom_ms()).map(|(n, d)| n / d).sum();
+            assert!(frames.len() < fps as usize, "{fps} fps: fewer frames than the timeline");
+            assert_eq!(ms, 1000, "{fps} fps: one second");
+            assert!(r["warnings"].as_array().is_some_and(|w| !w.is_empty()), "{fps} fps: {r}");
         }
         s.execute("motion.timeline", &json!({"fps": 50})).expect("50 fps");
         let r = s.execute("motion.export", &json!({})).expect("export");
         let frames = gif_frames(&data(&r));
         let ms: u32 = frames.iter().map(|f| f.delay().numer_denom_ms()).map(|(n, d)| n / d).sum();
         assert_eq!((frames.len(), ms), (50, 1000), "every frame, one second");
+        assert_eq!(r["warnings"], json!([]), "50 fps loses no frame");
 
         // A `format` that isn't a string is refused, not taken for the default.
         for format in [json!(["gif"]), json!({"gif": true})] {
