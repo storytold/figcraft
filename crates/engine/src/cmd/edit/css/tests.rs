@@ -258,3 +258,38 @@ fn embedded_heic_uses_the_coded_area_and_keeps_the_cropped_picture() {
     assert_eq!((image.width, image.height), (8, 8));
     assert_eq!(image.bytes().unwrap().as_slice(), bytes);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn heic_bitstream_can_exceed_the_declared_picture() {
+    use craft_heif::testdata::{Spec, build};
+    let mut bytes = build(&Spec::new(32, 32, &|_, _| [120, 128, 128]));
+    // The item only displays the first 24 rows of a 32-row coded picture.
+    let tag = bytes.windows(4).position(|s| s == b"ispe").unwrap();
+    bytes[tag + 12..tag + 16].copy_from_slice(&24u32.to_be_bytes());
+    let (_, width, height) = figcraft_format::prepare_image(bytes.clone()).unwrap();
+    assert_eq!((width, height), (32, 24));
+    let mut pixels = 32 * 32 - 1;
+    assert!(super::super::design_images::validate_raster(&bytes, &mut pixels).is_err());
+    let mut pixels = 2 * 32 * 32;
+    super::super::design_images::validate_raster(&bytes, &mut pixels).unwrap();
+    assert_eq!(pixels, 32 * 32);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn heic_bitstream_budget_covers_the_assembled_grid() {
+    use craft_heif::testdata::{Spec, build};
+    let mut bytes = build(&Spec::new(64, 64, &|_, _| [120, 128, 128]));
+    // Leave the four tiles and the grid payload intact. Only the primary
+    // item's declared height changes, so checking each tile alone would pass.
+    let tag = bytes.windows(4).rposition(|s| s == b"ispe").unwrap();
+    bytes[tag + 12..tag + 16].copy_from_slice(&48u32.to_be_bytes());
+    let (_, width, height) = figcraft_format::prepare_image(bytes.clone()).unwrap();
+    assert_eq!((width, height), (64, 48));
+    let mut pixels = 64 * 64 - 1;
+    assert_eq!(figcraft_format::charge_raster_pixels(&bytes, &mut pixels), Ok(None));
+    let mut pixels = 64 * 64;
+    super::super::design_images::validate_raster(&bytes, &mut pixels).unwrap();
+    assert_eq!(pixels, 0);
+}

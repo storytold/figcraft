@@ -211,18 +211,35 @@ pub fn keeps_stored_orientation(bytes: &[u8]) -> bool {
 pub fn charge_raster_pixels(bytes: &[u8], remaining: &mut u64) -> Result<Option<u64>, String> {
     const MAX_IMAGE: u64 = 64_000_000;
     let area = |w: u32, h: u32| u64::from(w) * u64::from(h);
+    #[cfg(not(target_arch = "wasm32"))]
     let format = craft_image_codecs::detect(bytes);
-    let cost = match format {
-        #[cfg(not(target_arch = "wasm32"))]
-        Some(craft_image_codecs::Format::Heif) => {
-            let info = craft_heif::probe(bytes).map_err(|e| e.to_string())?;
-            area(info.coded_width, info.coded_height).max(area(info.width, info.height))
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(format, Some(craft_image_codecs::Format::Heif)) {
+        let info = craft_heif::probe(bytes).map_err(|e| e.to_string())?;
+        let declared = area(info.coded_width, info.coded_height).max(area(info.width, info.height));
+        if declared == 0 || declared > MAX_IMAGE {
+            return Err("invalid or oversized raster".into());
         }
-        _ => {
-            let (w, h) = craft_image_codecs::probe_allocation_size(bytes).map_err(|e| e.to_string())?;
-            area(w, h)
+        if declared > *remaining {
+            return Ok(None);
         }
-    };
+        // HEIF's ispe can be smaller than the SPS picture or grid canvas.
+        // Allow some block padding in the reservation. Only the decoder can
+        // verify the real bounds, so enforce that exact ceiling on every SPS
+        // and the assembled canvas and never refund based on the cropped size.
+        let padded = |edge: u32| u64::from(edge).next_multiple_of(32);
+        let budget = padded(info.coded_width).saturating_mul(padded(info.coded_height)).max(declared);
+        let reserved = budget.min(MAX_IMAGE).min(*remaining);
+        *remaining -= reserved;
+        let options = craft_heif::Options { max_pixels: reserved, ..Default::default() };
+        return match craft_heif::decode(bytes, &options) {
+            Ok(_) => Ok(Some(reserved)),
+            Err(craft_heif::Error::Limit(_)) if reserved < budget.min(MAX_IMAGE) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    let (w, h) = craft_image_codecs::probe_allocation_size(bytes).map_err(|e| e.to_string())?;
+    let cost = area(w, h);
     if cost == 0 || cost > MAX_IMAGE {
         return Err("invalid or oversized raster".into());
     }
