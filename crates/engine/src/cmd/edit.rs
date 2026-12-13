@@ -423,7 +423,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "node.reparent",
             "Move layer into",
-            "{ids?, parent, index? (final position among parent's children, bottom first; default top)}",
+            "{ids?, parent, index? (final position among parent's children, bottom first; default top)}; layers moved into a component set become variants, returned as `variants` when wrapped",
             true,
             |s, p| reparent(s, p, "node.reparent", false)
         ),

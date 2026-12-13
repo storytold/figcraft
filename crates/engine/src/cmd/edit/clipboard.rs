@@ -380,6 +380,8 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     };
     let into_set = as_variants && copy_local && copied_variants_set(doc, &clip.nodes) == Some(parent);
     let mut out = Vec::new();
+    // Instances made of copied mains: pasted into a component set they stay instances.
+    let mut linked = Vec::new();
     let mut all = BTreeMap::new();
     for (root, nodes) in &clip.nodes {
         if clip.source_doc == 0
@@ -410,6 +412,7 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
             doc.get_mut(instance)?.transform = doc.world_transform(parent).inverse() * shift * n.transform;
             keep_a_cropped_images_proportions(doc, instance, parent);
             out.push(instance);
+            linked.push(instance);
             continue;
         }
         let mut map = BTreeMap::new();
@@ -434,6 +437,7 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     if mains_as_instances && copy_local {
         for (copy, instance) in crate::components::mains_to_instances(doc, &all)? {
             out.iter_mut().filter(|c| **c == copy).for_each(|c| *c = instance);
+            linked.push(instance);
         }
         all.retain(|_, c| doc.contains(*c));
     }
@@ -455,6 +459,15 @@ fn paste_layers(s: &mut Session, parent: NodeId, at: Option<(f64, f64)>, as_vari
     }
     drop_dangling_bindings(doc, all.values().copied());
     crate::library::count_inserted(doc, &out);
+    // Layers pasted into a component set become variants of it.
+    if !into_set && doc.node(parent).is_some_and(|p| matches!(p.kind, NodeKind::ComponentSet { .. })) {
+        let layers: Vec<NodeId> = out.iter().copied().filter(|o| !linked.contains(o)).collect();
+        let arriving: Vec<(NodeId, Option<NodeId>)> = layers.iter().map(|l| (*l, None)).collect();
+        for (layer, component) in crate::cmd::component::adopt_into_sets(doc, &arriving)? {
+            out.iter_mut().filter(|o| **o == layer).for_each(|o| *o = component);
+        }
+        crate::cmd::component::fit_set(doc, parent);
+    }
     Ok(out)
 }
 

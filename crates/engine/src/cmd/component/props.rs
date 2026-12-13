@@ -4,9 +4,9 @@ use super::instance::preferred_arg;
 use super::variants::{fit_set, wrap_in_set};
 use super::{
     BTreeMap, Document, NodeId, NodeKind, PROP_BINDING, PropDef, Result, SLOT, Session, Value, VariableType, VariableValue, bad, boolean,
-    default_variant, find_variant, get, id, id_of, inside_instance, instances_of, json, main_of, ok, owning_component, prop_default_value,
-    req_string, req_targets, set_boolean_default, set_value_default, slot_edited, slots_of, string, takes_value, targets, variant_conflicts,
-    variant_name, variant_options, variant_props, variant_set,
+    default_variant, find_variant_bound, find_variant_changing, get, id, id_of, inside_instance, instances_of, json, main_of, ok, owning_component,
+    prop_default_value, req_string, req_targets, set_boolean_default, set_value_default, slot_edited, slots_of, string, takes_value, targets,
+    variant_conflicts, variant_name, variant_options, variant_props, variant_set,
 };
 use crate::components::{instance_prop_list, prop_list};
 
@@ -36,17 +36,17 @@ pub(crate) fn apply_prop_bindings(doc: &mut Document, id: NodeId, sets: &[(Strin
     let component = *component;
     if let Some(set) = variant_set(doc, component) {
         let options = variant_options(doc, set);
-        let current = doc.node(component).map(|c| variant_props(&c.name)).unwrap_or_default();
-        let mut wanted = current.clone();
+        let mut bound = BTreeMap::new();
         for (name, val) in sets {
             if let VariableValue::String(t) = val
                 && options.iter().any(|(o, vals)| o == name && vals.contains(t))
             {
-                wanted.insert(name.clone(), t.clone());
+                bound.insert(name.clone(), t.clone());
             }
         }
-        if wanted != current
-            && let Some(target) = find_variant(doc, set, &wanted)
+        if !bound.is_empty()
+            && let Some(target) = find_variant_bound(doc, set, &bound, component)
+            && target != component
             && let Ok(n) = doc.get_mut(id)
             && let NodeKind::Instance { component: c, .. } = &mut n.kind
         {
@@ -126,7 +126,8 @@ pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(set) = set
             && wanted != doc.node(component).map(|c| variant_props(&c.name)).unwrap_or_default()
         {
-            target = find_variant(doc, set, &wanted).unwrap_or(component);
+            let changed: Vec<String> = props.iter().filter(|(k, _)| options.iter().any(|(o, _)| o == *k)).map(|(k, _)| k.clone()).collect();
+            target = find_variant_changing(doc, set, &wanted, &changed).unwrap_or(component);
         }
         let defs = match doc.node(target).map(|n| &n.kind) {
             Some(NodeKind::Component { props, .. }) => props.clone(),
