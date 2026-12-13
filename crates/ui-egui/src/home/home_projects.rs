@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use egui::{Align2, CornerRadius, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::file_access::{Access, allowed};
 use figcraft_engine::projects::{Favorite, Folder, ProjectFile, Projects};
 use serde_json::{Value, json};
@@ -27,6 +27,8 @@ const VIEW: &str = "projects";
 const PROJECT_EXTENSIONS: &[&str] = &["figcraft", "fig", "sketch"];
 /// How long a failed save waits before it is tried again (seconds).
 const RETRY_SECS: f64 = 10.0;
+/// How many of a folder's files its card shows the pictures of.
+const PREVIEWS: usize = 3;
 
 /// The library has files to organise only where there are paths (not in the browser).
 pub fn available() -> bool {
@@ -341,12 +343,58 @@ enum FolderAction {
     Open(String),
     Rename(String),
     Favorite(String, bool),
+    /// Its colour (`None`: none).
+    Color(String, Option<&'static str>),
     Delete(String),
     /// A file dropped on it.
     Drop(String, String),
 }
 
-/// A folder's menu: Open (in a context menu), Rename, Favorites, Delete.
+/// The folder colours ([`figcraft_engine::projects::FOLDER_COLORS`], in its order): each one's id,
+/// name and tone in the theme.
+pub(crate) fn palette(t: &Tokens) -> [(&'static str, &'static str, Color32); 5] {
+    [
+        ("red", tr_noop("Red"), t.danger),
+        ("yellow", tr_noop("Yellow"), t.warning),
+        ("green", tr_noop("Green"), t.success),
+        ("teal", tr_noop("Teal"), t.accent),
+        ("purple", tr_noop("Purple"), t.component),
+    ]
+}
+
+/// A folder's colour, when it has one: its name (untranslated) and its tone.
+fn color_of(t: &Tokens, f: &Folder) -> Option<(&'static str, Color32)> {
+    let id = f.color.as_deref()?;
+    palette(t).into_iter().find(|(c, _, _)| *c == id).map(|(_, name, ink)| (name, ink))
+}
+
+/// The ink of a folder's icon: its colour, or `plain` without one.
+fn folder_ink(t: &Tokens, f: &Folder, plain: Color32) -> Color32 {
+    color_of(t, f).map_or(plain, |(_, ink)| ink)
+}
+
+/// What a screen reader says for a folder: its name, its colour (so colour is never the only cue)
+/// and what it holds.
+fn spoken(t: &Tokens, p: &Projects, f: &Folder) -> String {
+    let detail = folder_detail(p, &f.id);
+    match color_of(t, f) {
+        Some((name, _)) => format!("{}, {}, {detail}", f.name, tr(name)),
+        None => format!("{}, {detail}", f.name),
+    }
+}
+
+/// A row of the Color submenu: checked when it is the folder's, with a swatch of `ink`.
+fn color_item(ui: &mut Ui, on: bool, label: &str, ink: Option<Color32>) -> bool {
+    let resp = crate::right::menu_row(ui, &format!("{}{label}", if on { "✓ " } else { "    " }), "", 14.0, |p, r, _| {
+        if let Some(ink) = ink {
+            p.circle_filled(pos2(r.max.x - 14.0, r.center().y), 5.0, ink);
+        }
+    });
+    a11y::menu_item(&resp, label, "", Some(on));
+    resp.clicked()
+}
+
+/// A folder's menu: Open (in a context menu), Rename, Favorites, Color, Delete.
 fn folder_menu(ui: &mut Ui, p: &Projects, id: &str, with_open: bool) -> Option<FolderAction> {
     let mut action = None;
     let mut item = |ui: &mut Ui, label: &str, a: FolderAction| {
@@ -362,6 +410,20 @@ fn folder_menu(ui: &mut Ui, p: &Projects, id: &str, with_open: bool) -> Option<F
     item(ui, tr("Rename…"), FolderAction::Rename(id.to_string()));
     let favorite = p.is_favorite(&Favorite::Folder(id.to_string()));
     item(ui, if favorite { tr("Remove from favorites") } else { tr("Add to favorites") }, FolderAction::Favorite(id.to_string(), !favorite));
+    let current = p.folder(id).and_then(|f| f.color.as_deref());
+    let t = Tokens::get(ui.ctx());
+    crate::right::submenu(ui, tr("Color"), |ui| {
+        if color_item(ui, current.is_none(), tr("None"), None) {
+            action = Some(FolderAction::Color(id.to_string(), None));
+            ui.close();
+        }
+        for (c, name, ink) in palette(&t) {
+            if color_item(ui, current == Some(c), tr(name), Some(ink)) {
+                action = Some(FolderAction::Color(id.to_string(), Some(c)));
+                ui.close();
+            }
+        }
+    });
     ui.separator();
     if crate::right::menu_item(ui, tr("Delete folder…"), "") {
         action = Some(FolderAction::Delete(id.to_string()));
@@ -387,6 +449,9 @@ fn folder_action(app: &mut FigApp, action: FolderAction) {
         }
         FolderAction::Favorite(id, on) => {
             app.run("projects.favorite", json!({"folder": id, "on": on}));
+        }
+        FolderAction::Color(id, color) => {
+            app.run("projects.colorFolder", json!({"id": id, "color": color}));
         }
         FolderAction::Delete(id) => open_dialog(app, Dialog::Delete { id }),
         FolderAction::Drop(path, id) => {
@@ -493,17 +558,21 @@ pub(crate) fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, area: Rect) {
                 };
                 let resp = ui.interact(r, Id::unique(("home_favorite", key)), Sense::click());
                 let on = matches!(row, Row::Folder(folder) if current.as_deref() == Some(folder.id.as_str()));
-                a11y::tab(&resp, &name, on);
+                let said = match row {
+                    Row::Folder(folder) => color_of(t, folder).map_or_else(|| name.clone(), |(c, _)| format!("{name}, {}", tr(c))),
+                    Row::File(_) => name.clone(),
+                };
+                a11y::tab(&resp, &said, on);
                 if on || resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::same(5), if on { t.selected_row } else { t.hover });
                 }
                 focus_ring(ui, t, r, &resp, 5);
                 let x = r.min.x + 12.0;
-                let icon = match row {
-                    Row::Folder(_) => Icon::Folder,
-                    Row::File(_) => Icon::Page,
+                let (icon, ink) = match row {
+                    Row::Folder(folder) => (Icon::Folder, folder_ink(t, folder, t.icon)),
+                    Row::File(_) => (Icon::Page, t.icon),
                 };
-                icons::paint(ui.painter(), Rect::from_center_size(pos2(x + 20.0, r.center().y), vec2(16.0, 16.0)), icon, t.icon);
+                icons::paint(ui.painter(), Rect::from_center_size(pos2(x + 20.0, r.center().y), vec2(16.0, 16.0)), icon, ink);
                 let text = widgets::elide_font(ui, &name, r.max.x - x - 40.0, regular(12.0));
                 ui.painter().text(pos2(x + 34.0, r.center().y), Align2::LEFT_CENTER, text, regular(12.0), t.text);
                 match row {
@@ -514,11 +583,13 @@ pub(crate) fn sidebar(app: &mut FigApp, ui: &mut Ui, t: &Tokens, area: Rect) {
                         if resp.clicked() {
                             action = Some(FolderAction::Open(folder.id.clone()));
                         }
-                        crate::right::context_popup(&resp).show(|ui| {
+                        if crate::right::row_menu(&resp, r, |ui| {
                             if let Some(a) = folder_menu(ui, lib, &folder.id, true) {
                                 action = Some(a);
                             }
-                        });
+                        }) {
+                            resp.request_focus();
+                        }
                     }
                     Row::File(path) => {
                         let resp = resp.on_hover_text(*path);
@@ -643,8 +714,15 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     let query = app.ui.home_view.projects.filter.trim().to_lowercase();
     let lib = &app.session.projects;
     let (folders, paths) = contents(lib, &page, kind);
+    let previews = if kind.folders() && view == View::Grid { preview_paths(lib, &folders) } else { HashMap::new() };
     let state = &mut app.ui.home_view.projects.files;
-    state.refresh(ui.ctx(), &paths, time);
+    if previews.is_empty() {
+        state.refresh(ui.ctx(), &paths, time);
+    } else {
+        // The folders' pictures are read with the files'.
+        let all: Vec<String> = paths.iter().cloned().chain(previews.values().flatten().map(|p| p.to_string())).collect();
+        state.refresh(ui.ctx(), &all, time);
+    }
     // What each file is, found out whatever the Type filter: a board not known yet would never
     // be drawn under Boards, so never read as one.
     // Indexed once a frame: up to 50,000 files, looked up for each one shown.
@@ -691,7 +769,7 @@ pub(crate) fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     let lib = &app.session.projects;
     if !folders.is_empty() {
         if let Some(a) = match view {
-            View::Grid => folder_grid(ui, t, lib, &folders),
+            View::Grid => folder_grid(ui, t, lib, &folders, Previews { paths: &previews, state: &mut *state, time, reduce_motion }),
             View::List => folder_list(ui, t, lib, &folders, now),
         } {
             folder_act = Some(a);
@@ -843,7 +921,27 @@ fn folder_detail(p: &Projects, id: &str) -> String {
     trn("{n} files", p.count_in(id), &[])
 }
 
-/// A folder's card or row: a click opens it, a right-click offers its menu, files drop on it.
+/// The first few files of each of `folders` that may be read, whose pictures its card shows. One
+/// pass over the library's files, whatever the number of folders.
+fn preview_paths<'a>(p: &'a Projects, folders: &[String]) -> HashMap<&'a str, Vec<&'a str>> {
+    let mut out: HashMap<&str, Vec<&str>> = HashMap::new();
+    if folders.is_empty() {
+        return out;
+    }
+    let shown: HashSet<&str> = folders.iter().map(String::as_str).collect();
+    for f in &p.files {
+        let Some(id) = f.folder.as_deref().filter(|id| shown.contains(id)) else { continue };
+        let list = out.entry(id).or_default();
+        if list.len() < PREVIEWS && allowed(&f.path, Access::Read) {
+            list.push(f.path.as_str());
+        }
+    }
+    out.retain(|_, l| !l.is_empty());
+    out
+}
+
+/// A folder's card or row: a click opens it, a right-click or Shift+F10 / the Menu key offers its
+/// menu, files drop on it.
 fn folder_interact(ui: &mut Ui, t: &Tokens, p: &Projects, id: &str, resp: &Response, rect: Rect, radius: u8) -> Option<FolderAction> {
     let mut action = None;
     if let Some(path) = dropped_on(ui, t, resp, rect, radius) {
@@ -852,20 +950,60 @@ fn folder_interact(ui: &mut Ui, t: &Tokens, p: &Projects, id: &str, resp: &Respo
     if resp.clicked() {
         action = Some(FolderAction::Open(id.to_string()));
     }
-    crate::right::context_popup(resp).show(|ui| {
+    if crate::right::row_menu(resp, rect, |ui| {
         if let Some(a) = folder_menu(ui, p, id, true) {
             action = Some(a);
         }
-    });
+    }) {
+        resp.request_focus();
+    }
     action
 }
 
-fn folder_grid(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String]) -> Option<FolderAction> {
+/// What the folder cards' pictures are read from: the first files of each folder
+/// ([`preview_paths`]) and the file pictures Home keeps.
+struct Previews<'a> {
+    paths: &'a HashMap<&'a str, Vec<&'a str>>,
+    state: &'a mut crate::home_recents::Recents,
+    time: f64,
+    reduce_motion: bool,
+}
+
+/// The pictures of a folder's first files ([`preview_paths`]) side by side in `area`, each fading in
+/// as it arrives; a file with no picture shows a page glyph. Whether one is still fading in.
+fn paint_previews(ui: &Ui, t: &Tokens, area: Rect, paths: &[&str], pics: &mut Previews<'_>) -> bool {
+    let (time, reduce_motion, state) = (pics.time, pics.reduce_motion, &mut *pics.state);
+    const PAD: f32 = 8.0;
+    let n = paths.len().max(1) as f32;
+    let w = ((area.width() - PAD * (n + 1.0)) / n).max(1.0);
+    let visible = ui.is_rect_visible(area);
+    let mut fading = false;
+    for (i, path) in paths.iter().enumerate() {
+        let r = Rect::from_min_size(pos2(area.min.x + PAD + i as f32 * (w + PAD), area.min.y + PAD), vec2(w, area.height() - 2.0 * PAD));
+        let p = ui.painter();
+        p.rect_filled(r, CornerRadius::same(4), t.canvas);
+        match state.picture(path, visible, time) {
+            Some((page, texture, a)) if page.is_some() || texture.is_some() => {
+                let alpha = if reduce_motion { 1.0 } else { a };
+                fading |= alpha < 1.0;
+                crate::home_recents::paint_picture(p, r, CornerRadius::same(4), page, texture.as_ref(), alpha);
+            }
+            // Being read: the empty tile, the picture fades in.
+            None if !state.missing(path) => {}
+            _ => icons::paint(p, Rect::from_center_size(r.center(), vec2(20.0, 20.0)), Icon::Page, t.icon_secondary),
+        }
+        p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, t.border), StrokeKind::Inside);
+    }
+    fading
+}
+
+fn folder_grid(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String], mut pics: Previews<'_>) -> Option<FolderAction> {
     let (columns, card_w) = grid_columns(ui.available_width());
     let (picture_h, card_h) = card_heights(card_w);
     // Folders take a shorter card: their picture is a mark, not a page.
     let (picture_h, card_h) = ((picture_h * 0.55).round(), card_h - picture_h + (picture_h * 0.55).round());
     let mut action = None;
+    let mut fading = false;
     for row in folders.chunks(columns) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), card_h), Sense::hover());
         for (i, id) in row.iter().enumerate() {
@@ -873,21 +1011,36 @@ fn folder_grid(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String]) -> Opt
             let rect = Rect::from_min_size(pos2(r.min.x + i as f32 * (card_w + crate::home_recents::GAP), r.min.y), vec2(card_w, card_h));
             let resp = ui.interact(rect, Id::unique(("home_folder_card", id)), Sense::click());
             let detail = folder_detail(p, id);
-            a11y::named_button(&resp, &format!("{}, {detail}", f.name));
+            a11y::named_button(&resp, &spoken(t, p, f));
             if !ui.is_rect_visible(rect) {
                 continue;
             }
+            let color = color_of(t, f).map(|(_, ink)| ink);
             let painter = ui.painter();
             painter.rect_filled(rect, CornerRadius::same(8), if resp.hovered() { t.hover } else { t.panel });
             let area = Rect::from_min_size(rect.min, vec2(rect.width(), picture_h)).shrink(1.0);
-            painter.rect_filled(area, CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, t.field);
-            icons::paint(painter, Rect::from_center_size(area.center(), vec2(40.0, 40.0)), Icon::Folder, t.icon_secondary);
+            let top = CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 };
+            painter.rect_filled(area, top, t.field);
+            if let Some(ink) = color {
+                painter.rect_filled(area, top, ink.gamma_multiply(0.18));
+            }
+            let shown = pics.paths;
+            match shown.get(id.as_str()) {
+                Some(paths) => fading |= paint_previews(ui, t, area, paths, &mut pics),
+                None => icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(area.center(), vec2(40.0, 40.0)),
+                    Icon::Folder,
+                    color.unwrap_or(t.icon_secondary),
+                ),
+            }
+            let painter = ui.painter();
             if p.is_favorite(&Favorite::Folder(id.clone())) {
                 favorite_badge(painter, t, pos2(area.max.x - 18.0, area.min.y + 18.0));
             }
             painter.line_segment([pos2(rect.min.x, area.max.y + 0.5), pos2(rect.max.x, area.max.y + 0.5)], Stroke::new(1.0, t.border));
             let y = area.max.y + 1.0 + (card_h - picture_h) / 2.0;
-            icons::paint(painter, Rect::from_center_size(pos2(rect.min.x + 24.0, y), vec2(16.0, 16.0)), Icon::Folder, t.icon);
+            icons::paint(painter, Rect::from_center_size(pos2(rect.min.x + 24.0, y), vec2(16.0, 16.0)), Icon::Folder, color.unwrap_or(t.icon));
             let w = rect.width() - 56.0;
             painter.text(
                 pos2(rect.min.x + 44.0, y - 8.0),
@@ -903,18 +1056,17 @@ fn folder_grid(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String]) -> Opt
                 regular(11.5),
                 t.text_secondary,
             );
-            painter.rect_stroke(
-                rect,
-                CornerRadius::same(8),
-                Stroke::new(1.0, if resp.hovered() { t.border_strong } else { t.border }),
-                StrokeKind::Inside,
-            );
+            let edge = color.unwrap_or(if resp.hovered() { t.border_strong } else { t.border });
+            painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, edge), StrokeKind::Inside);
             focus_ring(ui, t, rect, &resp, 8);
             if let Some(a) = folder_interact(ui, t, p, id, &resp, rect, 8) {
                 action = Some(a);
             }
         }
         ui.add_space(crate::home_recents::GAP);
+    }
+    if fading {
+        ui.ctx().request_repaint();
     }
     action
 }
@@ -927,7 +1079,7 @@ fn folder_list(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String], now: u
         let (r, _) = ui.allocate_exact_size(vec2(width, 44.0), Sense::hover());
         let resp = ui.interact(r, Id::unique(("home_folder_row", id)), Sense::click());
         let detail = folder_detail(p, id);
-        a11y::named_button(&resp, &format!("{}, {detail}", f.name));
+        a11y::named_button(&resp, &spoken(t, p, f));
         if !ui.is_rect_visible(r) {
             continue;
         }
@@ -935,7 +1087,12 @@ fn folder_list(ui: &mut Ui, t: &Tokens, p: &Projects, folders: &[String], now: u
             ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
         }
         focus_ring(ui, t, r, &resp, 5);
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(r.min.x + 20.0, r.center().y), vec2(16.0, 16.0)), Icon::Folder, t.icon);
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(pos2(r.min.x + 20.0, r.center().y), vec2(16.0, 16.0)),
+            Icon::Folder,
+            folder_ink(t, f, t.icon),
+        );
         let name_end = ui
             .painter()
             .text(
@@ -1015,7 +1172,7 @@ pub(crate) fn search(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> 
         for f in &folders {
             let detail = folder_detail(lib, &f.id);
             let row = crate::home::FileRow {
-                mark: Some((Icon::Folder, t.icon)),
+                mark: Some((Icon::Folder, folder_ink(t, f, t.icon))),
                 name: &f.name,
                 ink: t.text,
                 detail: &detail,

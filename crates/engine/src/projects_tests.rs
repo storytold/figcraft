@@ -45,6 +45,28 @@ fn renaming_keeps_the_id_and_refuses_a_name_another_folder_has() {
 }
 
 #[test]
+fn a_folder_colour_is_kept_and_taken_away() {
+    let mut s = kept();
+    let id = run(&mut s, "projects.createFolder", json!({"name": "Lumen"}))["id"].as_str().unwrap().to_string();
+    s.projects.unsaved = false;
+    assert_eq!(run(&mut s, "projects.colorFolder", json!({"id": id, "color": "teal"}))["color"], "teal");
+    assert!(s.projects.unsaved);
+    assert_eq!(restarted(&s.projects).folder(&id).unwrap().color.as_deref(), Some("teal"), "survives a restart");
+    // Only the palette's colours, and only a name or null.
+    for bad in [json!("pink"), json!(3)] {
+        assert!(s.execute("projects.colorFolder", &json!({"id": id, "color": bad})).is_err(), "{bad}");
+    }
+    assert_eq!(s.projects.folder(&id).unwrap().color.as_deref(), Some("teal"), "a refused colour changes nothing");
+    assert_eq!(run(&mut s, "projects.colorFolder", json!({"id": id, "color": null}))["color"], json!(null));
+    assert!(!restarted(&s.projects).to_json().contains("color"), "no colour, nothing written");
+    // A colour this app doesn't know, read from a file, is repaired away.
+    let mut raw: serde_json::Value = serde_json::from_str(&s.projects.to_json()).unwrap();
+    raw["folders"][0]["color"] = json!("chartreuse");
+    let (back, fixes) = Projects::from_json(&raw.to_string()).unwrap();
+    assert_eq!((back.folder(&id).unwrap().color.as_deref(), fixes), (None, 1));
+}
+
+#[test]
 fn the_same_name_twice_gets_a_number() {
     let mut p = Projects::default();
     let a = p.create_folder("Branding", 0).unwrap();
@@ -294,6 +316,7 @@ fn bad_parameters_are_refused_and_change_nothing() {
         ("projects.moveFiles", json!({"paths": "nope"})),
         ("projects.moveFiles", json!({"path": "/a", "folder": "f9"})),
         ("projects.favorite", json!({})),
+        ("projects.colorFolder", json!({"id": "f9", "color": "red"})),
         ("projects.favorite", json!({"folder": "f9"})),
         ("projects.relink", json!({"from": "/a", "to": "/definitely/not/here.figcraft"})),
         ("projects.list", json!({"folder": "f9"})),

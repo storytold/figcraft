@@ -550,6 +550,11 @@ impl Recents {
         Some((r.page, r.texture.clone(), (((time - r.arrived) / FADE_SECS) as f32).clamp(0.0, 1.0)))
     }
 
+    /// Whether `path` was found missing when its dates were last read.
+    pub(crate) fn missing(&self, path: &str) -> bool {
+        self.files.get(path).and_then(|k| k.stat).is_some_and(|s| !s.exists)
+    }
+
     /// What `path` is, once its picture or a read of its own ([`Recents::discover_kind`]) says.
     pub(crate) fn known_kind(&self, path: &str) -> Option<figcraft_doc::FileKind> {
         let k = self.files.get(path)?;
@@ -972,6 +977,28 @@ struct CardPaint<'a> {
     favorite: bool,
 }
 
+/// A file's picture ([`Recents::picture`]) in `area`: its page colour filling it, its thumbnail
+/// fitted inside, both at `alpha` while fading in.
+pub(crate) fn paint_picture(
+    p: &egui::Painter,
+    area: Rect,
+    radius: CornerRadius,
+    page: Option<Color32>,
+    texture: Option<&egui::TextureHandle>,
+    alpha: f32,
+) {
+    if let Some(page) = page {
+        p.rect_filled(area, radius, page.gamma_multiply(alpha));
+    }
+    if let Some(texture) = texture {
+        let size = texture.size_vec2();
+        let inner = area.shrink(area.height() * 0.05);
+        let fit = (inner.width() / size.x.max(1.0)).min(inner.height() / size.y.max(1.0));
+        let image = Rect::from_center_size(inner.center(), size * fit);
+        p.image(texture.id(), image, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(alpha));
+    }
+}
+
 fn card(paint: CardPaint<'_>) {
     let CardPaint { ui, tokens: t, rect, picture_h, response: resp, selected, file, stat, picture, alpha, now, favorite } = paint;
     let p = ui.painter();
@@ -981,16 +1008,7 @@ fn card(paint: CardPaint<'_>) {
     p.rect_filled(area, top, t.canvas);
     match picture {
         Some((page, texture, _)) if stat.exists && (page.is_some() || texture.is_some()) => {
-            if let Some(page) = page {
-                p.rect_filled(area, top, page.gamma_multiply(alpha));
-            }
-            if let Some(texture) = texture {
-                let size = texture.size_vec2();
-                let inner = area.shrink(area.height() * 0.05);
-                let fit = (inner.width() / size.x.max(1.0)).min(inner.height() / size.y.max(1.0));
-                let image = Rect::from_center_size(inner.center(), size * fit);
-                p.image(texture.id(), image, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(alpha));
-            }
+            paint_picture(p, area, top, page, texture.as_ref(), alpha)
         }
         // Being read: the empty area, the picture fades in.
         None if stat.exists => {}

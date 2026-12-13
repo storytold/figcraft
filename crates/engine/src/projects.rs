@@ -24,6 +24,9 @@ pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_NAME: usize = 120;
 /// The name a folder gets when it has none.
 pub const UNTITLED: &str = "Untitled folder";
+/// The colours a folder can be marked with, by the id it is kept under (the app draws each in its
+/// theme's tone).
+pub const FOLDER_COLORS: &[&str] = &["red", "yellow", "green", "teal", "purple"];
 
 /// Why a library file's text wasn't taken.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +86,9 @@ pub struct Folder {
     pub name: String,
     /// Seconds since 1970.
     pub created: u64,
+    /// One of [`FOLDER_COLORS`] (`None`: no colour).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -186,7 +192,7 @@ impl Projects {
         let clean = clean_name(name);
         let name = self.unique_name(if clean.is_empty() { UNTITLED } else { &clean });
         let id = self.new_id().ok_or("no folder ids are left")?;
-        self.folders.push(Folder { id: id.clone(), name, created: now });
+        self.folders.push(Folder { id: id.clone(), name, created: now, color: None });
         self.unsaved = true;
         Ok(id)
     }
@@ -219,6 +225,21 @@ impl Projects {
             && f.name != name
         {
             f.name = name;
+            self.unsaved = true;
+        }
+        Ok(())
+    }
+
+    /// Mark `id` with `color` (one of [`FOLDER_COLORS`]; `None` takes its colour away).
+    pub fn set_folder_color(&mut self, id: &str, color: Option<&str>) -> Result<(), String> {
+        if let Some(c) = color
+            && !FOLDER_COLORS.contains(&c)
+        {
+            return Err(format!("no colour {c}: use one of {}", FOLDER_COLORS.join(", ")));
+        }
+        let f = self.folder_mut(id).ok_or_else(|| format!("no folder {id}"))?;
+        if f.color.as_deref() != color {
+            f.color = color.map(str::to_string);
             self.unsaved = true;
         }
         Ok(())
@@ -380,6 +401,10 @@ impl Projects {
             let clean = if clean.is_empty() { UNTITLED.to_string() } else { clean };
             if clean != f.name {
                 f.name = clean;
+                fixes += 1;
+            }
+            if f.color.as_deref().is_some_and(|c| !FOLDER_COLORS.contains(&c)) {
+                f.color = None;
                 fixes += 1;
             }
         }
