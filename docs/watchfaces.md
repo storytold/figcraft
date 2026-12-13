@@ -103,11 +103,17 @@ the handoff bridge (read-only; it exports no PNGs itself):
    12 o'clock and rotates it from there about its pivot (see Huawei's
    [watch face production guide](https://developer.huawei.com/consumer/en/doc/content/production-example-0000001530293740/)),
    so export each rotating hand — `hand_hour`, `hand_minute`, `hand_second`
-   and their `_aod` variants — from a copy rotated back to 12 o'clock
-   (rotation 0, pointing up — the starter's preview hands sit at
-   304.3° / 51.6° / 216° for 10:08:36) and keep the master file at the preview
-   angles for screenshots. Exporting the preview-rotated hand as drawn would
-   bake that angle into the slice and shift every shipped hand by it. The
+   and their `_aod` variants — from a copy rotated back to 12 o'clock and keep
+   the master file at the preview angles for screenshots. Making that copy
+   takes two steps, because entering 0 in the Rotation field alone preserves
+   the layer's box centre (the preview hand's centre sits offset from the
+   dial centre, so the upright hand would keep that offset): after zeroing
+   the rotation, set the copy's position so the axle lands back on the dial
+   centre — box top-left at (233 − width/2, 233 − hand length) for a hand of
+   the given width and length (the starter's hour hand: x=227.5, y=100). The
+   starter's preview hands sit at 304.3° / 51.6° / 216° for 10:08:36.
+   Exporting the preview-rotated hand as drawn would bake that angle into the
+   slice and shift every shipped hand by it. The
    centre caps are the exception to the `hand_*` prefix: the starter's
    `hand_cap` and `hand_cap_aod` are stationary ellipses that never rotate,
    so export them as drawn — no rotation copy, and no Rotate Point to enter
@@ -172,19 +178,23 @@ the layer's local box, `tightBoundsEstimate` grows it by outside stroke and
 visible shadow/blur reach the way the exporter frames the crop, and
 `offsetFromCenter` is computed from that estimate. A tight-cropped PNG does
 not start at (0,0) — `tightBoundsEstimate` is its canvas position inside the
-frame. For rotating hands, record the Rotate Point inside the tight crop —
-it is the dial centre (233, 233) measured from the upright crop's top-left
-corner in frame coordinates, so on the 12-o'clock copy it lies on the hand's
-axis one hand-length from the tip edge (horizontally centred for a symmetric
-hand). Do not copy the manifest's `pivotCandidate` as the Rotate Point: it
-is the local-box centre, which coincides with the pivot only for a hand
-symmetric about the centre (length equal to tail). The starter's hands are
-not symmetric — on their upright crops the pivot sits, from the top edge,
-133 of 157 px down for the hour hand (box-centre candidate 78.5), 195 of
-223 px for the minute hand (candidate 111.5), and 200 of 248 px for the
-second hand (candidate 124), horizontally centred in each case; entering
-the candidate instead would rotate each hand about the wrong point even
-with Position set to (233, 233). The estimate is always an
+frame. For rotating hands, record the Rotate Point inside the tight crop:
+on the upright crop it lies on the hand's axis (horizontally centred for a
+symmetric hand) one hand-length from the tip edge — half the crop width
+across, and the hand's length down. Measure it from the crop itself, not
+from the dial centre: zeroing a preview hand's rotation preserves its box
+centre, so with the starter's hour hand the dial centre minus that crop's
+top-left comes to about (50.5, 109.2) — outside the 11 px-wide PNG — while
+the axle in that same crop is at (5.5, 133). Do not copy the manifest's
+`pivotCandidate` as the Rotate Point either: it is the local-box centre,
+which coincides with the pivot only for a hand symmetric about the centre
+(length equal to tail). The starter's hands are not symmetric — on their
+upright crops the pivot sits, from the top edge, 133 of 157 px down for the
+hour hand (box-centre candidate 78.5), 195 of 223 px for the minute hand
+(candidate 111.5), and 200 of 248 px for the second hand (candidate 124),
+horizontally centred in each case; entering the candidate instead would
+rotate each hand about the wrong point even with Position set to (233, 233).
+The estimate is always an
 estimate, even where `placementReliable` is `true` — a sharp-mitered star, for
 instance, can paint past the estimate's corners while the flag stays true —
 so verify placements against the actual exports in every case, not only where
