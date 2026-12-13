@@ -3,7 +3,7 @@
 //! does); the arrows choose, Enter or Tab or a click puts the mention in (`board.mention`), Escape
 //! dismisses it for that `@`.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use egui::{Context, Id, Key, Modifiers, Sense, vec2};
@@ -14,15 +14,12 @@ use crate::FigApp;
 use crate::comments::{mention_matches, mention_rows_focus, popover_frame};
 use crate::theme::Tokens;
 
-/// What `board.people` was read for: the `@` typed (the names already mentioned in the file are
-/// read once for it, not on every key typed after it) and a hash of who is in the live session
-/// under which name. The comments it was read with are kept beside it.
-type PeopleKey = (At, u64);
-
-/// `board.people` and your name as last read, with what they were read for.
+/// The names to offer and your name (`board.people`, made from the cached names mentioned on the
+/// board instead of reading every layer), with what they were made from: a hash of who is in the
+/// live session under which name, and the comments.
 #[derive(Clone, Debug)]
 struct People {
-    key: PeopleKey,
+    roster: u64,
     comments: Vec<figcraft_doc::Comment>,
     names: Vec<String>,
     you: String,
@@ -32,11 +29,15 @@ struct People {
 /// version of the document (uid and contents) they were read from. A new version is caught up with
 /// from the layers that changed since ([`figcraft_doc::Document::changed_ids`], which skips what
 /// the versions share), so typing after an `@` reads only the layer typed in; the whole board is
-/// read when the cache starts, the document is another, or too much changed at once.
+/// read when the cache starts, the document is another, or too much changed at once. The version
+/// is let go when its document closes ([`forget_closed`]).
 #[derive(Clone, Debug, Default)]
 struct Mentioned {
     doc: Option<(u64, Arc<figcraft_doc::Document>)>,
-    names: HashMap<NodeId, Vec<String>>,
+    /// By layer id, so in layer order as `board.people` reads them.
+    names: BTreeMap<NodeId, Vec<String>>,
+    /// How many times the whole board was read.
+    scans: u32,
 }
 
 /// More layers changed at once than this and the whole board is read again.
@@ -65,13 +66,30 @@ impl Mentioned {
                 }
             }
             None => {
-                let all: HashMap<NodeId, Vec<String>> = doc.nodes().map(|n| (n.id, mentioned_in(n))).filter(|(_, names)| !names.is_empty()).collect();
+                self.scans += 1;
+                let all: BTreeMap<NodeId, Vec<String>> =
+                    doc.nodes().map(|n| (n.id, mentioned_in(n))).filter(|(_, names)| !names.is_empty()).collect();
                 differs = all != self.names;
                 self.names = all;
             }
         }
         self.doc = Some((uid, doc.clone()));
         differs
+    }
+
+    /// Every name mentioned on the board, in layer order.
+    fn all(&self) -> impl Iterator<Item = &str> {
+        self.names.values().flatten().map(String::as_str)
+    }
+}
+
+/// Let go of the cached version of a document that is no longer open (each frame).
+pub fn forget_closed(app: &mut FigApp) {
+    let Some((uid, _)) = &app.ui.board_mention.mentioned.doc else { return };
+    if !app.session.docs.iter().any(|d| d.uid == *uid) {
+        let pick = &mut app.ui.board_mention;
+        pick.mentioned = Mentioned { scans: pick.mentioned.scans, ..Mentioned::default() };
+        pick.people = None;
     }
 }
 
@@ -91,8 +109,11 @@ pub struct BoardMentionPick {
     dismissed: Option<At>,
     people: Option<People>,
     mentioned: Mentioned,
-    /// The arrows moved through the names: the one they reached has the keyboard.
+    /// The arrows moved through the names: the one they reached can have the keyboard.
     keyed: bool,
+    /// An arrow just moved to a name: it takes the keyboard as it is drawn, once, so the keyboard
+    /// moved elsewhere afterwards (F6) stays there.
+    take_focus: bool,
     /// The option that has the keyboard (given back to the canvas when the picker closes).
     focused: Option<Id>,
 }
@@ -105,6 +126,18 @@ impl BoardMentionPick {
 
     pub fn names(&self) -> &[String] {
         &self.names
+    }
+
+    /// How many times the whole board was read for the names mentioned on it.
+    #[cfg(test)]
+    pub(crate) fn board_scans(&self) -> u32 {
+        self.mentioned.scans
+    }
+
+    /// Whether a version of a document is kept for the names mentioned on it.
+    #[cfg(test)]
+    pub(crate) fn holds_document(&self) -> bool {
+        self.mentioned.doc.is_some()
     }
 }
 
@@ -151,8 +184,8 @@ fn update(app: &mut FigApp) {
     }
     let found = query(app).filter(|(at, _)| app.ui.board_mention.dismissed != Some(*at));
     let names = match &found {
-        Some((at, q)) => {
-            let key = (*at, roster(app));
+        Some((_, q)) => {
+            let roster = roster(app);
             let ds = app.session.ds().ok();
             let comments = ds.map(|d| &d.doc.comments);
             // The names mentioned on the board are caught up with on every edit, but only the layers
@@ -161,10 +194,11 @@ fn update(app: &mut FigApp) {
             let pick = &mut app.ui.board_mention;
             let same = ds.is_some_and(|d| pick.mentioned.doc.as_ref().is_some_and(|(u, doc)| *u == d.uid && Arc::ptr_eq(doc, &d.doc)));
             let mentions_changed = ds.is_some_and(|d| pick.mentioned.refresh(d.uid, &d.doc));
-            let fresh = !mentions_changed && pick.people.as_ref().is_some_and(|p| p.key == key && (same || Some(&p.comments) == comments));
-            if !fresh && let Ok((names, you)) = figcraft_engine::board::mention_people(&app.session) {
+            let fresh = !mentions_changed && pick.people.as_ref().is_some_and(|p| p.roster == roster && (same || Some(&p.comments) == comments));
+            // Made from the cached names, so a new `@` or a change on the board reads no layer.
+            if !fresh && let Ok((names, you)) = figcraft_engine::board::mention_people_with(&app.session, app.ui.board_mention.mentioned.all()) {
                 let comments = comments.cloned().unwrap_or_default();
-                app.ui.board_mention.people = Some(People { key, comments, names, you });
+                app.ui.board_mention.people = Some(People { roster, comments, names, you });
             }
             app.ui.board_mention.people.as_ref().map(|p| mention_matches(&p.names, q, &p.you)).unwrap_or_default()
         }
@@ -201,8 +235,8 @@ pub fn key(app: &mut FigApp, key: Key, m: Modifiers) -> bool {
     }
     let n = pick.names.len();
     match key {
-        Key::ArrowDown => (pick.sel, pick.keyed) = ((pick.sel + 1) % n, true),
-        Key::ArrowUp => (pick.sel, pick.keyed) = ((pick.sel + n - 1) % n, true),
+        Key::ArrowDown => (pick.sel, pick.keyed, pick.take_focus) = ((pick.sel + 1) % n, true, true),
+        Key::ArrowUp => (pick.sel, pick.keyed, pick.take_focus) = ((pick.sel + n - 1) % n, true, true),
         Key::Escape => {
             pick.dismissed = pick.at.take();
             pick.names.clear();
@@ -234,7 +268,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 ui.set_width(220.0);
                 // The arrows move the keyboard to the name they reach; typing goes on in the text
                 // all the same. Until they do, the first name is spoken as it changes.
-                (chosen, focused) = mention_rows_focus(ui, &pick.names, pick.sel, pick.keyed);
+                (chosen, focused) = mention_rows_focus(ui, &pick.names, pick.sel, pick.keyed, pick.take_focus);
                 let (_, live) = ui.allocate_exact_size(vec2(0.0, 0.0), Sense::hover());
                 if !pick.keyed
                     && let Some(name) = pick.names.get(pick.sel)
@@ -244,6 +278,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
             });
         },
     );
+    app.ui.board_mention.take_focus = false;
     if focused.is_some() {
         app.ui.board_mention.focused = focused;
         crate::a11y::set_canvas_part(ctx, focused);
@@ -255,7 +290,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
 
 /// The picker closed: the canvas takes the keyboard back from the option that had it.
 fn release(app: &mut FigApp, ctx: &Context) {
-    app.ui.board_mention.keyed = false;
+    (app.ui.board_mention.keyed, app.ui.board_mention.take_focus) = (false, false);
     let Some(row) = app.ui.board_mention.focused.take() else { return };
     crate::a11y::set_canvas_part(ctx, None);
     let had = ctx.memory(|m| m.focused().is_none_or(|f| f == row));

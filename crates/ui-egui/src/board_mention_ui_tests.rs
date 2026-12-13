@@ -112,6 +112,35 @@ fn a_mention_made_elsewhere_on_the_board_while_the_picker_is_open_is_offered() {
     doc.get_mut(other).unwrap().kind.text_mut().unwrap().replace_range(2, 3, "x");
     u.frame(vec![]);
     assert!(u.app.ui.board_mention.names().is_empty(), "nobody is mentioned any more");
+    // A second `@` reuses what was read too: only the first one read the whole board.
+    u.frame(vec![Event::Text(" @".into())]);
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.board_mention.board_scans(), 1, "the board was read once, as the first @ was typed");
+
+    // Its board closed, the picker lets go of the version it kept.
+    assert!(u.app.ui.board_mention.holds_document());
+    let board = u.app.session.ds().unwrap().uid;
+    let index = u.app.session.docs.iter().position(|d| d.uid == board).unwrap();
+    u.app.session.execute("file.close", &json!({"index": index, "force": true})).unwrap();
+    u.frame(vec![]);
+    assert!(!u.app.ui.board_mention.holds_document());
+}
+
+#[test]
+fn f6_moves_the_keyboard_on_from_a_name_and_the_picker_lets_it_go() {
+    let (mut u, _) = typing();
+    u.frame(vec![Event::Text("@an".into())]);
+    u.frame(vec![]);
+    press(&mut u, Key::ArrowDown);
+    u.frame(vec![]);
+    let option = u.ctx.memory(|m| m.focused());
+    assert!(option.is_some() && option != crate::a11y::canvas_id(&u.ctx));
+    press(&mut u, Key::F6);
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let now = u.ctx.memory(|m| m.focused());
+    assert!(u.app.ui.board_mention.active(), "the picker is still open");
+    assert!(now.is_some() && now != option, "the keyboard went on to the next region and stayed there");
 }
 
 #[test]

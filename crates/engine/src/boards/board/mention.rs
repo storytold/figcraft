@@ -146,11 +146,18 @@ pub(super) fn mentions_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 /// The names to mention, and yours: the people of the live session, everyone in the comments and
 /// every name already mentioned in comments or board text, once each in any case.
 pub fn mention_people(s: &Session) -> Result<(Vec<String>, String)> {
-    let you = acting_name(s);
     let doc = s.doc()?;
-    let comments = people_and_mentioned(doc, &you);
     let board: Vec<&str> = doc.nodes().filter_map(|n| n.kind.text()).flat_map(|t| t.mentions().into_iter().map(|(_, n)| n)).collect();
+    mention_people_with(s, board)
+}
+
+/// [`mention_people`] with the names mentioned in board text given, in layer order (by a caller
+/// that keeps them up to date itself instead of reading every layer).
+pub fn mention_people_with<'a>(s: &Session, board: impl IntoIterator<Item = &'a str>) -> Result<(Vec<String>, String)> {
+    let you = acting_name(s);
+    let comments = people_and_mentioned(s.doc()?, &you);
     let live = s.live().peers.values().map(|p| p.name.as_str());
+    let board = board.into_iter().map(|n| -> &str { n });
     let people = names_once(live.chain(comments.iter().map(String::as_str)).chain(board).filter(|n| !n.trim().is_empty()));
     Ok((people, you))
 }
