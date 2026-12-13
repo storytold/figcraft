@@ -9,9 +9,11 @@ use tiny_skia::Pixmap;
 pub struct GlassPaint<'a> {
     /// The pane's coverage alpha (`cw` × `ch`, one byte a pixel).
     pub alpha: &'a [u8],
-    /// Its distance to the outline, and the smoothed inward normals (same size).
+    /// Its distance to the outline, the smoothed inward normals, and the inward direction the
+    /// backdrop bends along (all the same size).
     pub dist: &'a [f32],
     pub normals: &'a [(f32, f32)],
+    pub toward: &'a [(f32, f32)],
     pub cw: usize,
     pub ch: usize,
     /// The margin the coverage was grown by (`Geometry`'s `m`).
@@ -21,10 +23,15 @@ pub struct GlassPaint<'a> {
     pub w: u32,
     pub h: u32,
     pub pad: u32,
+    /// The lens core depth (pixels, past it nothing bends) and the bevel (the outer band where the
+    /// bend eases and the rim light falls), both in pixels.
     pub depth: f32,
-    pub bend_max: f32,
-    pub fringe: f32,
-    pub power: f32,
+    pub bevel: f32,
+    pub refraction: f32,
+    /// The dispersion split (`dispersion × Glass::DISPERSION_SPREAD`, 0–1), and `splay` (0: towards
+    /// the core; 1: away from the layer's centre).
+    pub dispersion: f32,
+    pub splay: f32,
     pub band: f32,
     pub reach: f32,
     pub floor: f32,

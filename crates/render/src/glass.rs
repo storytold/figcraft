@@ -783,6 +783,9 @@ struct PaneGeometry {
     alpha: Vec<u8>,
     dist: Vec<f32>,
     normals: Vec<(f32, f32)>,
+    /// The inward direction the backdrop bends along at each pixel (towards the core, or along
+    /// the normal for a shape too big to work one out); `None` where it is the normal.
+    toward: Option<Vec<(f32, f32)>>,
     /// What it takes, for the cache's budget.
     bytes: usize,
 }
@@ -811,8 +814,9 @@ fn grid(xf: Affine) -> [u64; 6] {
 }
 
 /// The geometry of a pane with `cov`erage (its shape through `xf`, grown by `m` each way, smoothed
-/// over `r` pixels), from the cache when this pane was drawn before.
-fn geometry(shape: &Outline, xf: Affine, m: u32, r: usize, cov: &Pixmap) -> Arc<PaneGeometry> {
+/// over `r` pixels), from the cache when this pane was drawn before. `reach`: how far in from the
+/// edge the bend heads towards the core (the bend directions depend on it, not on the placement).
+fn geometry(shape: &Outline, xf: Affine, m: u32, r: usize, cov: &Pixmap, reach: f32) -> Arc<PaneGeometry> {
     let (cw, ch) = (cov.width(), cov.height());
     let key: Key = (cw, ch, m, r, grid(xf));
     let cache = GEOMETRY.get_or_init(|| Mutex::new(Vec::new()));
@@ -825,11 +829,16 @@ fn geometry(shape: &Outline, xf: Affine, m: u32, r: usize, cov: &Pixmap) -> Arc<
     }
     let dist = inside_distance(cov);
     let normals = smooth_normals(&dist, cw as usize, ch as usize, r);
+    let toward = bend_directions(&dist, cw as usize, ch as usize, reach, r);
     let alpha: Vec<u8> = cov.data().chunks_exact(4).map(|p| p.get(3).copied().unwrap_or(0)).collect();
-    let bytes = alpha.len() + dist.len() * std::mem::size_of::<f32>() + normals.len() * std::mem::size_of::<(f32, f32)>();
+    let bytes = alpha.len()
+        + dist.len() * std::mem::size_of::<f32>()
+        + normals.len() * std::mem::size_of::<(f32, f32)>()
+        + toward.len() * std::mem::size_of::<(f32, f32)>();
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let g = Arc::new(PaneGeometry { shape: shape.clone(), key, id, cw: cw as usize, ch: ch as usize, alpha, dist, normals, bytes });
+    let g =
+        Arc::new(PaneGeometry { shape: shape.clone(), key, id, cw: cw as usize, ch: ch as usize, alpha, dist, normals, toward: Some(toward), bytes });
     // Kept from the second sight on: a moving pane asks for its geometry every frame, while a
     // resize or a zoom never asks twice (keeping those would only fill memory).
     if seen_geometry(&key)
@@ -868,16 +877,21 @@ pub struct GlassPane {
     pub w: u32,
     pub h: u32,
     pub pad: u32,
+    /// The lens core depth and the bevel (pixels): past `depth + bevel` nothing bends.
     pub depth: f32,
-    pub bend_max: f32,
-    pub fringe: f32,
-    pub power: f32,
+    pub bevel: f32,
+    pub refraction: f32,
+    /// `dispersion × Glass::DISPERSION_SPREAD` (the channel split share), and `splay` (0–1).
+    pub dispersion: f32,
+    pub splay: f32,
     pub band: f32,
     pub reach: f32,
     pub floor: f32,
     pub fall: f32,
     pub intensity: f32,
     pub light: (f32, f32),
+    /// The layer's centre in the pane's pixel frame, which `splay` bends away from.
+    pub centre: (f32, f32),
     /// The deviation the backdrop is blurred by before the pane refracts it (pixels).
     pub frost_sigma: f64,
 }
@@ -894,6 +908,11 @@ impl GlassPane {
     /// The inward normals, smoothed from the distance field.
     pub fn normals(&self) -> &[(f32, f32)] {
         &self.geometry.normals
+    }
+    /// The inward direction the backdrop bends along (towards the core, or along the normal for a
+    /// shape too big to work one out).
+    pub fn toward(&self) -> &[(f32, f32)] {
+        self.geometry.toward.as_deref().unwrap_or(&self.geometry.normals)
     }
     pub fn cw(&self) -> usize {
         self.geometry.cw
@@ -923,22 +942,24 @@ const MAX_LIGHT_PX: f64 = 512.0;
 pub fn pane(g: &Glass, shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64) -> Option<GlassPane> {
     let g = g.sanitized();
     let depth = (g.depth * scale).clamp(1.0, 1024.0);
+    let bevel = (BEVEL * scale).min(1024.0);
     let band = (depth * (0.15 + 0.35 * g.splay)).max(1.0);
     let reach = light_reach(band, g.light_intensity);
     let r = (depth * 0.1).clamp(1.0, 8.0) as usize;
-    // Coverage with a margin, so wherever the layer is cut every distance the pixels read is
-    // exact: the bend's (within `depth`), the light's (within `reach`) and those the normals are
-    // smoothed from (2r + 1 further).
-    let m = depth.max(reach).ceil() as u32 + 4 * r as u32 + 4;
+    // The core the backdrop bends towards lies `reach_dim` in from the edge, so the coverage is
+    // grown by it too (its nearest pixel up to √2 further, so 1.5×; its depths exact within it and
+    // RIDGE_PX), on top of the distances the bend reads and those the normals are smoothed from.
+    let reach_dim = (depth + bevel) as f32;
+    let plain = (depth + bevel).ceil() as u32 + 4 * r as u32 + 4;
+    let m = plain + (1.5 * reach_dim).ceil() as u32 + RIDGE_PX as u32;
     let cov = spread_alpha(std::slice::from_ref(shape), 0.0, Affine::translate((f64::from(m), f64::from(m))) * xf, w + 2 * m, h + 2 * m)?;
-    // The distance field and normals don't move with the pane: a drag finds the ones it worked out
-    // the frame before (see [`geometry`]).
-    let geom = geometry(shape, xf, m, r, &cov);
+    // The distance field, normals and bend directions don't move with the pane: a drag finds the
+    // ones it worked out the frame before (see [`geometry`]).
+    let geom = geometry(shape, xf, m, r, &cov, reach_dim);
     let ang = g.light_angle.to_radians();
     let light = (ang.sin() as f32, -ang.cos() as f32);
-    let bend_max = (g.refraction * depth) as f32;
-    let fringe = (g.dispersion * 0.25) as f32;
-    let power = (6.0 - 5.0 * g.splay) as f32;
+    // The centre of the layer's bounds (in the pane's pixel frame), which `splay` bends away from.
+    let centre_pt = xf * shape.0.bounding_box().center();
     let (band, reach) = (band as f32, reach as f32);
     // The falloff, lowered by its value at `reach` and scaled back to 1 at the edge, so the light
     // fades out to 0 at `reach` instead of stopping there.
@@ -952,15 +973,17 @@ pub fn pane(g: &Glass, shape: &Outline, w: u32, h: u32, xf: Affine, scale: f64) 
         h,
         pad: 0,
         depth: depth as f32,
-        bend_max,
-        fringe,
-        power,
+        bevel: bevel as f32,
+        refraction: g.refraction as f32,
+        dispersion: (g.dispersion * Glass::DISPERSION_SPREAD) as f32,
+        splay: g.splay as f32,
         band,
         reach,
         floor,
         fall,
         intensity,
         light,
+        centre: (centre_pt.x as f32, centre_pt.y as f32),
         frost_sigma: g.frost / 2.0 * scale,
     })
 }
@@ -1149,6 +1172,7 @@ pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Op
             alpha: pane.alpha(),
             dist: pane.dist(),
             normals: pane.normals(),
+            toward: pane.toward(),
             cw: pane.cw(),
             ch: pane.ch(),
             m: pane.m,
@@ -1157,9 +1181,10 @@ pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Op
             h,
             pad,
             depth: pane.depth,
-            bend_max: pane.bend_max,
-            fringe: pane.fringe,
-            power: pane.power,
+            bevel: pane.bevel,
+            refraction: pane.refraction,
+            dispersion: pane.dispersion,
+            splay: pane.splay,
             band: pane.band,
             reach: pane.reach,
             floor: pane.floor,

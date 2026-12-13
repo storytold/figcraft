@@ -15,11 +15,13 @@ use wgpu::{
     TextureViewDescriptor, VertexState,
 };
 
-/// A pane's geometry as the GPU keeps it: coverage alpha, distance to the outline, inward normals.
+/// A pane's geometry as the GPU keeps it: coverage alpha, distance to the outline, inward normals,
+/// and the inward direction the backdrop bends along.
 struct Geometry {
     alpha: Texture,
     dist: Texture,
     normals: Texture,
+    toward: Texture,
     bytes: usize,
 }
 
@@ -63,8 +65,9 @@ impl Glass {
                 texture(2, false),
                 texture(3, false),
                 texture(4, false),
+                texture(5, false),
                 BindGroupLayoutEntry {
-                    binding: 5,
+                    binding: 6,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
@@ -117,7 +120,7 @@ impl Glass {
         if w == 0 || h == 0 || p.cw == 0 || p.ch == 0 || !crate::canvas::fits(device, w, h) {
             return None;
         }
-        let geometry = self.geometry(device, queue, p.geometry, p.alpha, p.dist, p.normals, p.cw, p.ch)?;
+        let geometry = self.geometry(device, queue, p.geometry, p.alpha, p.dist, p.normals, p.toward, p.cw, p.ch)?;
         let frosted = upload(
             device,
             queue,
@@ -149,7 +152,7 @@ impl Glass {
         if w == 0 || h == 0 || p.cw() == 0 || p.ch() == 0 || !crate::canvas::fits(device, w, h) {
             return None;
         }
-        let geometry = self.geometry(device, queue, p.geometry_id(), p.alpha(), p.dist(), p.normals(), p.cw(), p.ch())?;
+        let geometry = self.geometry(device, queue, p.geometry_id(), p.alpha(), p.dist(), p.normals(), p.toward(), p.cw(), p.ch())?;
         let out = device.create_texture(&TextureDescriptor {
             label: Some("figcraft glass layer"),
             size: Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -173,13 +176,13 @@ impl Glass {
         queue: &Queue,
         geometry: &Geometry,
         frosted: &TextureView,
-        params: [f32; 16],
+        params: [f32; 20],
         out: &Texture,
         (w, h): (u32, u32),
     ) -> wgpu::CommandEncoder {
         let uniform = device.create_buffer(&BufferDescriptor {
             label: Some("figcraft glass params"),
-            size: 64,
+            size: 80,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -194,7 +197,8 @@ impl Glass {
                 BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view(&geometry.alpha)) },
                 BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&view(&geometry.dist)) },
                 BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&view(&geometry.normals)) },
-                BindGroupEntry { binding: 5, resource: uniform.as_entire_binding() },
+                BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&view(&geometry.toward)) },
+                BindGroupEntry { binding: 6, resource: uniform.as_entire_binding() },
             ],
         });
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor { label: Some("figcraft glass") });
@@ -231,6 +235,7 @@ impl Glass {
         alpha: &[u8],
         dist: &[f32],
         normals: &[(f32, f32)],
+        toward: &[(f32, f32)],
         cw: usize,
         ch: usize,
     ) -> Option<Arc<Geometry>> {
@@ -254,8 +259,14 @@ impl Glass {
             normal_bytes.extend_from_slice(&y.to_le_bytes());
         }
         let normals = upload(device, queue, "figcraft glass normals", cwu, chu, TextureFormat::Rg32Float, &normal_bytes, cw * 8)?;
-        let bytes = cw * ch * 13;
-        let g = Arc::new(Geometry { alpha, dist, normals, bytes });
+        let mut toward_bytes = Vec::with_capacity(toward.len() * 8);
+        for (x, y) in toward {
+            toward_bytes.extend_from_slice(&x.to_le_bytes());
+            toward_bytes.extend_from_slice(&y.to_le_bytes());
+        }
+        let toward = upload(device, queue, "figcraft glass bend directions", cwu, chu, TextureFormat::Rg32Float, &toward_bytes, cw * 8)?;
+        let bytes = cw * ch * 21;
+        let g = Arc::new(Geometry { alpha, dist, normals, toward, bytes });
         if bytes <= KEPT_BUDGET {
             let mut total: usize = kept.iter().map(|(_, g)| g.bytes).sum();
             while total.saturating_add(bytes) > KEPT_BUDGET && !kept.is_empty() {
@@ -291,17 +302,18 @@ fn upload(device: &Device, queue: &Queue, label: &str, w: u32, h: u32, format: T
     Some(texture)
 }
 
-/// The shader's parameters, in its uniform's order.
-fn values(p: &GlassPaint<'_>) -> [f32; 16] {
+/// The shader's parameters, in its uniform's order (20 f32: 18 used, padded to 80 bytes).
+fn values(p: &GlassPaint<'_>) -> [f32; 20] {
     [
         p.cw as f32,
         p.ch as f32,
         p.m as f32,
         p.pad as f32,
         p.depth,
-        p.bend_max,
-        p.fringe,
-        p.power,
+        p.bevel,
+        p.refraction,
+        p.dispersion,
+        p.splay,
         p.band,
         p.reach,
         p.floor,
@@ -310,20 +322,24 @@ fn values(p: &GlassPaint<'_>) -> [f32; 16] {
         p.light.0,
         p.light.1,
         0.0,
+        0.0,
+        0.0,
+        0.0,
     ]
 }
 
 /// The shader's parameters for a pane from the render crate.
-fn values_of_pane(p: &GlassPane) -> [f32; 16] {
+fn values_of_pane(p: &GlassPane) -> [f32; 20] {
     [
         p.cw() as f32,
         p.ch() as f32,
         p.m as f32,
         p.pad as f32,
         p.depth,
-        p.bend_max,
-        p.fringe,
-        p.power,
+        p.bevel,
+        p.refraction,
+        p.dispersion,
+        p.splay,
         p.band,
         p.reach,
         p.floor,
@@ -331,13 +347,16 @@ fn values_of_pane(p: &GlassPane) -> [f32; 16] {
         p.intensity,
         p.light.0,
         p.light.1,
+        p.centre.0,
+        p.centre.1,
+        0.0,
         0.0,
     ]
 }
 
-/// The pane's parameters as the shader's uniform (64 bytes of f32).
-fn uniform_bytes(values: [f32; 16]) -> [u8; 64] {
-    let mut out = [0u8; 64];
+/// The pane's parameters as the shader's uniform (80 bytes of f32).
+fn uniform_bytes(values: [f32; 20]) -> [u8; 80] {
+    let mut out = [0u8; 80];
     for (i, v) in values.into_iter().enumerate() {
         if let Some(slot) = out.get_mut(i * 4..i * 4 + 4) {
             slot.copy_from_slice(&v.to_le_bytes());
