@@ -189,4 +189,17 @@ fn pixel_line_height_spaces_baselines_of_mixed_sizes() {
         let line = &l.lines[1];
         assert!((line.baseline - (line.top + line.height / 2.0) - lean).abs() < 1e-9, "{why}: baseline {}", line.baseline);
     }
+    // A range edit that leaves the line break at the text's height: the second line's height is
+    // still the 30 px of its break, but its letters set 24, so it doesn't take the big first
+    // line's place in its line; it centres by its own styles (the break's 84 px is the largest).
+    let mut t = text("Ag\nAg\nAg", &f, 84.0);
+    t.style.line_height = LineHeight::Pixels(30.0);
+    let (mut head, mut small) = (t.style.clone(), t.style.clone());
+    head.font_size = 100.0;
+    (small.font_size, small.line_height) = (12.0, LineHeight::Pixels(24.0));
+    t.runs = vec![figcraft_doc::StyleRun { start: 0, end: 2, style: head }, figcraft_doc::StyleRun { start: 3, end: 5, style: small }];
+    let l = layout(&t, None, None);
+    let line = &l.lines[1];
+    let lean = (f.ascent - f.descent) * 84.0 / f.upem / 2.0;
+    assert!((line.baseline - (line.top + line.height / 2.0) - lean).abs() < 1e-9, "mixed pixel heights: baseline {}", line.baseline);
 }

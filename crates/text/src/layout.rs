@@ -222,26 +222,36 @@ fn natural_ratio(face: &Face) -> f64 {
 }
 
 /// A line's ascent, descent, height and cap height, the largest of the styles on the line (or of
-/// the style at the break, for an empty line), and whether every one of them sets its line height
-/// in pixels.
-fn line_metrics(items: &[Item], s: usize, e: usize, metrics: &dyn Fn(usize) -> [f64; 4], fixed_px: &dyn Fn(usize) -> bool) -> ([f64; 4], bool) {
+/// the style at the break, for an empty line), and the line height in pixels every one of them
+/// sets, when they all set the same one (none when any is Auto, a percentage or another height).
+fn line_metrics(
+    items: &[Item],
+    s: usize,
+    e: usize,
+    metrics: &dyn Fn(usize) -> [f64; 4],
+    fixed_px: &dyn Fn(usize) -> Option<f64>,
+) -> ([f64; 4], Option<f64>) {
     let mut m = [0.0_f64; 4];
     let mut seen = usize::MAX;
-    let mut fixed = true;
+    let (mut shared, mut mixed) = (None, false);
     for st in items.get(s..e).unwrap_or(&[]).iter().map(|it| it.style) {
         if st != seen {
             seen = st;
             for (a, b) in m.iter_mut().zip(metrics(st)) {
                 *a = a.max(b);
             }
-            fixed &= fixed_px(st);
+            match (fixed_px(st), shared) {
+                (Some(h), None) => shared = Some(h),
+                (Some(h), Some(p)) if h == p => {}
+                _ => mixed = true,
+            }
         }
     }
     if seen == usize::MAX {
         let st = items.get(s.saturating_sub(1)).map_or(0, |it| it.style);
         return (metrics(st), fixed_px(st));
     }
-    (m, fixed)
+    (m, shared.filter(|_| !mixed))
 }
 
 /// A line's height: one given in pixels as it is (22.5 px lines stay 22.5 apart, as the reference
@@ -1575,17 +1585,20 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             None => [size * 0.8, size * 0.2, line_px(st.line_height, size, 1.2), size * 0.7],
         }
     };
-    let fixed_px = |st_idx: usize| matches!(styles.get(st_idx).unwrap_or(&default_style).line_height, LineHeight::Pixels(_));
+    let fixed_px = |st_idx: usize| match styles.get(st_idx).unwrap_or(&default_style).line_height {
+        LineHeight::Pixels(v) => Some(v),
+        _ => None,
+    };
     let mut first_cap = 0.0;
-    // The last line's pixel line height, when it had one, and how far its baseline sat below its
-    // centre (half its ascent less its descent).
+    // The pixel line height all the last line's styles shared, when they did, and how far its
+    // baseline sat below its centre (half its ascent less its descent).
     let mut prev_fixed: Option<(f64, f64)> = None;
     for (li, (s, e, para_end, para)) in lines.iter().enumerate() {
         if li >= max_lines {
             out.truncated = true;
             break;
         }
-        let ([asc, desc, lh, cap], fixed) = line_metrics(&items, *s, *e, &metrics, &fixed_px);
+        let ([asc, desc, lh, cap], shared_px) = line_metrics(&items, *s, *e, &metrics, &fixed_px);
         if li == 0 {
             first_cap = cap;
         }
@@ -1596,14 +1609,15 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             y += if gap.is_finite() { gap.clamp(0.0, 10_000.0) } else { 0.0 };
         }
         // A line height given in pixels is the distance between baselines whatever the fonts: a
-        // line with the same pixel height as the line before leans from its centre as that one
-        // did, so a font that sits higher or lower in its em doesn't move it. A line with another
-        // height (or Auto, or a percentage) centres its own font in its own line.
-        let lean = match prev_fixed {
-            Some((h, lean)) if fixed && h == lh => lean,
+        // line whose styles all set the pixel height all the line before's set leans from its
+        // centre as that one did, so a font that sits higher or lower in its em doesn't move it
+        // (a paragraph or list gap still adds to the distance). Any other line (a style with
+        // another height, Auto or a percentage) centres its own font in its own line.
+        let lean = match (prev_fixed, shared_px) {
+            (Some((h, lean)), Some(px)) if h == px => lean,
             _ => (asc - desc) / 2.0,
         };
-        prev_fixed = fixed.then_some((lh, lean));
+        prev_fixed = shared_px.map(|px| (px, lean));
         let baseline = y + lh / 2.0 + lean;
         // Trailing spaces don't count for width/alignment.
         let mut vis_end = *e;
