@@ -96,15 +96,21 @@ fn picture_and_sound_end_together_between_frame_boundaries() {
     let (mut s, id) = moving_rectangle();
     let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(1000, 8000));
     ex(&mut s, "motion.audio", json!({"data": wav}));
-    // 380 ms at 24 frames a second: ten frames, the last cut short.
-    ex(&mut s, "motion.timeline", json!({"duration": 380, "fps": 24}));
-    for format in ["mp4", "webm"] {
-        let out = ex(&mut s, "motion.export", json!({"node": id, "format": format}));
-        let bytes = base64::engine::general_purpose::STANDARD.decode(out["data"].as_str().expect("data")).expect("base64");
-        let (picture, _) = Clip::open(Arc::new(bytes.clone())).expect("a video the reader plays").timing();
-        assert!((picture - 0.380).abs() < 0.002, "{format}: the picture ends with the timeline: {picture} s");
-        let sound = figcraft_format::audio::decode(&bytes, usize::MAX, &std::sync::atomic::AtomicBool::new(false)).expect("the video's sound");
-        assert_eq!(sound.frames.len(), sound.rate as usize * 380 / 1000, "{format}: the sound ends with it too");
+    // 380 ms at 24 frames a second: ten frames, the last cut short. 317 ms at 60: twenty frames,
+    // the last a third of a millisecond, which must keep a duration of its own (a frame without one
+    // reads as a whole frame long).
+    for (ms, fps) in [(380u32, 24), (317, 60)] {
+        ex(&mut s, "motion.timeline", json!({"duration": ms, "fps": fps}));
+        for format in ["mp4", "webm"] {
+            let out = ex(&mut s, "motion.export", json!({"node": id, "format": format}));
+            let bytes = base64::engine::general_purpose::STANDARD.decode(out["data"].as_str().expect("data")).expect("base64");
+            let (picture, _) = Clip::open(Arc::new(bytes.clone())).expect("a video the reader plays").timing();
+            let end = f64::from(ms) / 1000.0;
+            assert!((picture - end).abs() < 0.001, "{format} at {fps} fps: the picture ends with the timeline: {picture} s, not {end} s");
+            let go = std::sync::atomic::AtomicBool::new(false);
+            let sound = figcraft_format::audio::decode(&bytes, usize::MAX, &go).expect("the video's sound");
+            assert_eq!(sound.frames.len(), sound.rate as usize * ms as usize / 1000, "{format} at {fps} fps: the sound ends with it too");
+        }
     }
 }
 

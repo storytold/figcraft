@@ -117,7 +117,7 @@ fn encode(doc: &Document, pix: &figcraft_render::Pixmap, e: &str) -> CliResult<V
 /// `--strict` has something to hold it to.
 pub(crate) fn export_reports_losses(format: Option<&str>, out: &str) -> bool {
     let format = format.map_or_else(|| ext(out), str::to_ascii_lowercase);
-    matches!(format.as_str(), "fig" | "jam" | "penpot" | "xml" | "webm")
+    matches!(format.as_str(), "fig" | "jam" | "penpot" | "xml" | "mp4" | "webm")
 }
 
 /// Whether `export` to `out` (in `format`, else by its extension) writes Android Vector Drawables.

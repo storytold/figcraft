@@ -495,6 +495,8 @@ pub struct WebmWriter {
     /// The last frame encoded (its time, whether it is a key frame, its data), written when the
     /// next one comes or at [`finish`](Self::finish), which knows how long it shows.
     held: Option<(i64, bool, Vec<u8>)>,
+    /// Nanoseconds a timestamp tick lasts.
+    tick_ns: u64,
 }
 
 impl WebmWriter {
@@ -522,8 +524,10 @@ impl WebmWriter {
         spec.default_duration_ns = Some(frame_ns);
         let mut tracks = vec![spec];
         // One tick a frame: millisecond ticks would round 1/60 or 1/240 s, and a reader adding the
-        // rounded frames up would loop early or late. Sound comes in packets of 20 ms, which need
-        // finer ticks: then a frame is a whole number of ticks of about a millisecond.
+        // rounded frames up would loop early or late. Sound comes in packets of 20 ms, and its last
+        // frame shows only until the timeline ends, as little as a thousandth of a frame (a
+        // timeline is whole ms, a frame 1000/fps ms): then a frame is a thousand ticks, so the
+        // shortest last frame is still a tick long (a cluster then holds at most 30 frames).
         let mut timestamp_scale = frame_ns;
         if let Some(sound) = &sound {
             // A WebM can't cut a packet short (this writer has no DiscardPadding): the stream must
@@ -531,7 +535,7 @@ impl WebmWriter {
             if sound.padding() > 0 {
                 return Err("the sound would play past the end of the timeline".into());
             }
-            timestamp_scale = frame_ns / (frame_ns / 1_000_000).max(1);
+            timestamp_scale = (frame_ns / 1000).max(1);
             let mut opus = matroska::TrackSpec::new(matroska::TrackKind::Audio, "A_OPUS");
             opus.codec_private = sound.extradata.clone();
             opus.audio = Some((f64::from(MIX_RATE), 2, None));
@@ -543,7 +547,17 @@ impl WebmWriter {
         let opts = matroska::MuxOptions { doc_type: "webm".into(), timestamp_scale, ..matroska::MuxOptions::default() };
         let mux = matroska::MkvWriter::new(std::io::Cursor::new(Vec::new()), tracks, opts).map_err(|e| e.to_string())?;
         let sound = sound.map(|s| (s, 0));
-        Ok(WebmWriter { encoder, mux, drawn: (width as usize, height as usize), coded: (w, h), frame_ns, frames: 0, sound, held: None })
+        Ok(WebmWriter {
+            encoder,
+            mux,
+            drawn: (width as usize, height as usize),
+            coded: (w, h),
+            frame_ns,
+            frames: 0,
+            sound,
+            held: None,
+            tick_ns: timestamp_scale,
+        })
     }
 
     /// Writes the sound's packets that are stored before `until_ns` (all of them with `None`).
@@ -609,7 +623,9 @@ impl WebmWriter {
             let mut shows = self.frame_ns;
             if let Some((sound, _)) = &self.sound {
                 let end_ns = sound.frames * 1_000_000_000 / u64::from(MIX_RATE);
-                shows = end_ns.saturating_sub(u64::try_from(pts).unwrap_or(0)).clamp(1, self.frame_ns);
+                // At least a tick, so the block keeps a duration of its own (a reader would take
+                // a frame without one for a whole frame).
+                shows = end_ns.saturating_sub(u64::try_from(pts).unwrap_or(0)).clamp(self.tick_ns, self.frame_ns);
             }
             self.mux.write_frame(0, pts, key, &data, Some(shows)).map_err(|e| e.to_string())?;
         }
