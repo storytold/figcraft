@@ -207,7 +207,10 @@ fn run(input: Input) -> Result<Value> {
     let Some(&id) = input.selection.first() else {
         return Err("Select the dial frame first".into());
     };
-    let node = call("node.get", &json!({"id": id}))?;
+    // Placement needs only the type, the local size and the page bounds: ask
+    // for just those fields instead of the full inspection payload (the host
+    // still lists immediate children, but each carries only these fields).
+    let node = call("node.get", &json!({"id": id, "fields": ["id", "type", "width", "height", "absoluteBounds"]}))?;
     let opts = Opts::from_input(&input);
     let out = execute(&mut |c, p| call(c, p), &node, &opts)?;
     notify(&format!("Made {} tick-ring layers", out["created"].as_u64().unwrap_or(0)));
