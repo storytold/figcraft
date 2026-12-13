@@ -16,11 +16,15 @@ fn ex(s: &mut Session, cmd: &str, p: Value) -> Value {
 /// Screen A holding a video layer with playback `options` and `interactions` (trigger, action) on
 /// it, and screen B; A presented. An action's `dest` is "video" or "B".
 fn presented(options: Value, interactions: &[(Value, Value)]) -> Harness {
+    presented_clip(figcraft_format::video::test_clip(&[30, 220, 120]).unwrap(), options, interactions)
+}
+
+/// [`presented`], the video layer filled with the video file `bytes`.
+fn presented_clip(bytes: Vec<u8>, options: Value, interactions: &[(Value, Value)]) -> Harness {
     let mut s = Session::new();
     let a = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 300, "height": 400, "name": "A"})));
     let b = id(&ex(&mut s, "frame.create", json!({"x": 400, "y": 0, "width": 300, "height": 400, "name": "B"})));
     let video = id(&ex(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 64, "height": 64, "parent": a})));
-    let bytes = figcraft_format::video::test_clip(&[30, 220, 120]).unwrap();
     let doc = s.doc_mut().unwrap();
     let (hash, ..) = figcraft_format::add_image(doc, bytes).unwrap();
     doc.get_mut(video).unwrap().fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
@@ -113,6 +117,32 @@ fn a_video_that_doesnt_loop_holds_its_last_frame_and_fires_after_video_ends() {
     assert_eq!(screen(&u), json!("A"), "not before its end");
     u.frames(20, Vec::new);
     assert_eq!(screen(&u), json!("B"), "after its end");
+}
+
+#[test]
+fn a_vp8_webm_fill_plays_by_its_options() {
+    let vp8 = || figcraft_format::video::test_vp8_webm(&[30, 220, 120]).unwrap();
+    // Defaults: it plays from the start, muted, and loops past its end.
+    let mut u = presented_clip(vp8(), json!({}), &[]);
+    u.frames(6, Vec::new);
+    let (at, playing, muted) = video(&u);
+    assert!(at > 0.0 && playing && muted, "it plays by itself, muted: {at}");
+    u.frames(20, Vec::new);
+    let (looped, playing, _) = video(&u);
+    assert!(playing && looped > 0.3, "it loops: still playing past its end: {looped}");
+    // Unmuted and without autoplay, it waits on its first frame until played.
+    let mut u = presented_clip(vp8(), json!({"autoplay": false, "mute": false}), &[(key("L"), op("play"))]);
+    u.frames(10, Vec::new);
+    assert_eq!(video(&u), (0.0, false, false), "it waits, unmuted");
+    press(&mut u, Key::L);
+    u.frames(3, Vec::new);
+    let (at, playing, _) = video(&u);
+    assert!(playing && at > 0.0, "played, it moves on: {at}");
+    // Without loop, it holds its last frame.
+    let mut u = presented_clip(vp8(), json!({"loop": false}), &[]);
+    u.frames(30, Vec::new);
+    let (at, playing, _) = video(&u);
+    assert!(!playing && at > 0.2 && at < 0.3, "held on its last frame: {at}");
 }
 
 #[test]
