@@ -14,8 +14,9 @@ impl<'d> Exporter<'d> {
             self.warn("layers nested deeper than 256 levels were left out");
             return;
         }
-        // On a whiteboard a connector's label is its connector's text.
-        if self.board && self.is_carried_label(n) {
+        // On a whiteboard a connector's label is its connector's text, and a mind map's branch is
+        // its child's parent link.
+        if self.board && (self.is_carried_label(n) || self.mind.lines.contains(&id)) {
             return;
         }
         let mut f: Fields = vec![

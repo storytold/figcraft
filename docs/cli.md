@@ -196,9 +196,13 @@ are identical.
   and shapes with text (all 30 kinds, their colours, line, text and size) as FigJam's own objects,
   its connectors as FigJam connectors (each end attached to the layer it joins by its side, or a
   free point; straight, elbow or curved, with a path reshaped by hand; caps, dashes, weight, colour,
-  and the label as the connector's text), and every other layer as `--format fig` writes it. Ink
-  strokes, tables, code blocks, stamps, stickers, mind maps, washi tape and link cards are written
-  as their plain layers, with a `note:`
+  and the label as the connector's text), its mind maps as their nodes (each a frame holding its
+  text, every node but the first naming its parent and its place among its siblings, so the map
+  opens again with every node and branch; the branches' own look, the nodes' text sizes and a fold
+  are not kept, a node with no branch opens as a plain frame and a node holding a picture opens with
+  its map as plain frames, each with a `note:` line), and
+  every other layer as `--format fig` writes it. Ink strokes, tables, code blocks, stamps,
+  stickers, washi tape and link cards are written as their plain layers, with a `note:`
   line each naming the object, so `--strict` refuses them. A sticky or shape holding other layers
   of its own (an image or shape put inside it) keeps them as a plain frame, with a `note:` line too. A design file is refused (export it as `.fig`). Checked by
   opening the file again in FigCraft; not yet checked in FigJam.

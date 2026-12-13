@@ -291,6 +291,85 @@ fn connectors_export_as_a_jam_that_opens_attached_and_styled() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// A mind map's sides, and its outline: each node's depth and text, siblings in order.
+type MindMapShape = (Option<crate::board::MindSides>, Vec<(usize, String)>);
+
+/// Every mind map in `s`'s file.
+fn mind_maps(s: &Session) -> Vec<MindMapShape> {
+    let doc = s.doc().unwrap();
+    let mut maps: Vec<_> = doc
+        .nodes()
+        .filter_map(|n| {
+            let rows = crate::board::mind_outline(doc, n.id);
+            (rows.first()?.id == n.id).then(|| (crate::board::mind_sides(doc, n.id), rows.into_iter().map(|r| (r.depth, r.text)).collect()))
+        })
+        .collect();
+    maps.sort_by(|a: &MindMapShape, b| a.1.cmp(&b.1));
+    maps
+}
+
+/// #246: a board's mind maps export as nodes naming their parents and open again as the same mind
+/// maps: every node with its text, every branch, siblings in order, each map growing its way.
+#[test]
+fn mind_maps_export_as_a_jam_that_opens_with_every_node_and_branch() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let map = |s: &mut Session, x: f64, text: &str, children: &[&str]| {
+        let out = s.execute("board.mindMap", &json!({"x": x, "y": 0, "text": text, "children": children})).unwrap();
+        let kids: Vec<_> = out["children"].as_array().unwrap().iter().map(|k| id(k, "id")).collect();
+        (id(&out, "id"), kids)
+    };
+    let add = |s: &mut Session, to, text: &str| id(&s.execute("board.mindMapAdd", &json!({"id": to, "text": text})).unwrap(), "id");
+    let (_, kids) = map(&mut s, 0.0, "Plan", &["Design", "Build", "Ship"]);
+    add(&mut s, kids[0], "Sketch");
+    let review = add(&mut s, kids[0], "Review");
+    add(&mut s, review, "Sign off");
+    add(&mut s, kids[1], "Code");
+    let (both, kids) = map(&mut s, 2000.0, "Both ways", &["East", "West"]);
+    s.execute("board.mindMapLayout", &json!({"id": both, "layout": "both"})).unwrap();
+    add(&mut s, kids[1], "Far west");
+    let (chart, kids) = map(&mut s, 5000.0, "Chief", &["One", "Two", "Three"]);
+    s.execute("board.mindMapLayout", &json!({"id": chart, "layout": "down"})).unwrap();
+    add(&mut s, kids[2], "Under three");
+    let before = mind_maps(&s);
+    assert_eq!(before.len(), 3);
+    let branches =
+        |s: &Session| s.doc().unwrap().nodes().filter(|n| matches!(&n.board, Some(figcraft_doc::BoardItem::Connector(c)) if c.branch)).count();
+    assert_eq!(branches(&s), 14);
+
+    let path = std::env::temp_dir().join(format!("figcraft-jam-mind-{}.jam", std::process::id()));
+    let out = s.execute("file.export", &json!({"format": "jam", "path": path})).unwrap();
+    let warnings = out["warnings"].to_string();
+    assert!(!warnings.contains("(layer "), "every node maps: {warnings}");
+    let mut opened = Session::new();
+    let o = opened.execute("file.open", &json!({"path": path})).unwrap();
+    assert!(!o["warnings"].to_string().contains("connectors between mind map nodes"), "no branch comes back twice: {}", o["warnings"]);
+    assert_eq!(mind_maps(&opened), before);
+    assert_eq!(branches(&opened), 14);
+    assert!(
+        !opened.doc().unwrap().nodes().any(|n| matches!(&n.board, Some(figcraft_doc::BoardItem::Connector(c)) if !c.branch)),
+        "no branch comes back as a connector of its own"
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+/// What the file can't keep of a mind map is reported: a fold, and a node with no branch.
+#[test]
+fn what_a_jam_cannot_keep_of_a_mind_map_is_reported() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["A"]})).unwrap();
+    let a = id(&out["children"][0], "id");
+    s.execute("board.mindMapAdd", &json!({"id": a, "text": "Under A"})).unwrap();
+    s.execute("board.mindMapFold", &json!({"id": a, "folded": true})).unwrap();
+    let lone = id(&s.execute("board.mindMap", &json!({"x": 1000, "y": 0, "text": "Alone", "children": []})).unwrap(), "id");
+    let warnings = jam_warnings(&mut s);
+    let has = |start: &str, node: figcraft_doc::NodeId| warnings.iter().any(|w| w.starts_with(start) && w.contains(&format!("(layer {})", node.0)));
+    assert!(has("folded mind map node", a), "{warnings:?}");
+    assert!(has("mind map node", lone) && warnings.iter().any(|w| w.contains("has no branch")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with("mind map branches were written")), "{warnings:?}");
+}
+
 /// An ink stroke has no FigJam record here yet: it is written as a plain vector with a warning
 /// naming it, so a strict export refuses the file.
 #[test]
