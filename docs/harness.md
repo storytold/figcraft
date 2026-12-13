@@ -120,8 +120,9 @@ offers a few example requests, or the connection choices when nothing is connect
   150 layers per request, every layer of the selection. Each layer to rename also carries a short
   summary of what it holds, read from the whole selection (up to 12 entries, each once, nearest
   first: texts, overrides in instances included, then components, then hand-given names in the
-  room left), so a container is named from its contents even when they fall in a part of the
-  selection no request names. Only a model
+  room left), so a container is named from its contents even when they fall in another request.
+  Text and components inside it that fall in a part of the selection no request lists (one with
+  nothing to rename) come with it too, up to 40 more entries. Only a model
   connected with an API key is asked: a command-line agent (Claude Code, Codex, OpenCode) runs
   with the tools, hooks and MCP servers of its own setup, so with one connected the command is
   refused and says why, before anything is sent. An answer that isn't the JSON asked for, leaves

@@ -349,6 +349,26 @@ fn is_default(n: &str) -> bool {
 }
 
 #[test]
+fn an_instance_layer_renamed_back_to_its_mains_name_follows_the_main_again() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let main_frame = add(&mut s, page, NodeKind::Frame, "Frame 1");
+    let rect = add(&mut s, main_frame, NodeKind::Rectangle, "Rectangle 1");
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [main_frame]})));
+    let instance = idv(&ex(&mut s, "instance.create", json!({"component": main, "x": 300, "y": 0})));
+    let copy = s.doc().unwrap().node(instance).unwrap().children[0];
+
+    ex(&mut s, "object.rename", json!({"ids": [copy], "name": "Bg"}));
+    assert!(s.doc().unwrap().node(copy).unwrap().overrides.contains("name"));
+    // Renamed by hand back to the main's name: no longer an override.
+    ex(&mut s, "object.rename", json!({"ids": [copy], "name": "Rectangle 1"}));
+    assert!(!s.doc().unwrap().node(copy).unwrap().overrides.contains("name"), "the override is cleared");
+
+    ex(&mut s, "object.rename", json!({"ids": [rect], "name": "Background"}));
+    assert_eq!(name(&s, copy), "Background", "it follows the main's next rename");
+}
+
+#[test]
 fn names_for_kept_layers_only_are_refused() {
     let mut s = Session::new();
     let c = card(&mut s);

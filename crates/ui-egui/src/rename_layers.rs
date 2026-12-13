@@ -67,7 +67,8 @@ pub(crate) fn prompt(layers: &[Value]) -> String {
     format!(
         "Give each layer below with \"rename\": true a short descriptive name for what it is or does, read from its kind, its \
 text, its children (the layers whose \"parent\" is its id), what it \"contains\" (text and components inside it, \
-nearest first), its parent and the component an instance comes from: for \
+nearest first) and \"alsoContains\" (more of what is inside it, from layers not listed here), its parent and the \
+component an instance comes from: for \
 example \"Sign-in card\", \"Price\", \"Primary button\", \"Avatar\". Write the names in the language of the layers' text. \
 Layers with \"rename\": false keep their names and are here only as context. Answer with one JSON object and nothing \
 else: each key the id of a layer with \"rename\": true, as a string, each value its new name.\nLayers: {listed}"
@@ -76,7 +77,9 @@ else: each key the id of a layer with \"rename\": true, as a string, each value 
 
 /// The requests the layers take ([`chunks`]): for each, what the model is asked and the layers it
 /// must name. Each layer to rename carries a summary of what is inside it ([`contents`]), so a
-/// container is named from its contents even where they fall in another request.
+/// container is named from its contents even where they fall in another request, and the text
+/// and components inside it that fall in a part of the selection no request lists ([`elsewhere`]),
+/// so nothing it holds is left out of every request.
 pub(crate) fn requests(layers: &[Value]) -> Vec<(String, BTreeSet<u64>)> {
     let mut children: BTreeMap<u64, Vec<&Value>> = BTreeMap::new();
     for l in layers {
@@ -84,19 +87,25 @@ pub(crate) fn requests(layers: &[Value]) -> Vec<(String, BTreeSet<u64>)> {
             children.entry(parent).or_default().push(l);
         }
     }
-    chunks(layers)
+    let parts = chunks(layers);
+    let asked: BTreeSet<u64> = parts.iter().flat_map(|c| c.iter()).filter_map(|l| l["id"].as_u64()).collect();
+    parts
         .into_iter()
         .map(|c| {
             let listed: Vec<Value> = c
                 .iter()
                 .map(|l| {
-                    let inside =
-                        if l["rename"] == json!(true) { l["id"].as_u64().map(|id| contents(&children, id)).unwrap_or_default() } else { Vec::new() };
                     let mut l = l.clone();
-                    if !inside.is_empty()
-                        && let Some(o) = l.as_object_mut()
-                    {
-                        o.insert("contains".into(), json!(inside));
+                    let Some(id) = l["id"].as_u64().filter(|_| l["rename"] == json!(true)) else { return l };
+                    let inside = contents(&children, id);
+                    let further = elsewhere(&children, id, &asked, &inside);
+                    if let Some(o) = l.as_object_mut() {
+                        if !inside.is_empty() {
+                            o.insert("contains".into(), json!(inside));
+                        }
+                        if !further.is_empty() {
+                            o.insert("alsoContains".into(), json!(further));
+                        }
                     }
                     l
                 })
@@ -104,6 +113,45 @@ pub(crate) fn requests(layers: &[Value]) -> Vec<(String, BTreeSet<u64>)> {
             (prompt(&listed), eligible(c))
         })
         .collect()
+}
+
+/// Most entries a layer carries from the parts of the selection no request lists.
+const ELSEWHERE: usize = 40;
+
+/// The text (overrides in instances included) and components inside layer `id` that are in no
+/// request (`asked` holds every layer a request lists), each once and not already in `contents`,
+/// text first, nearest first, at most [`ELSEWHERE`] entries.
+fn elsewhere(children: &BTreeMap<u64, Vec<&Value>>, id: u64, asked: &BTreeSet<u64>, contents: &[String]) -> Vec<String> {
+    let mut tiers: [Vec<String>; 2] = Default::default();
+    let mut listed: BTreeSet<String> = contents.iter().cloned().collect();
+    let mut queue: std::collections::VecDeque<u64> = [id].into();
+    let mut seen = BTreeSet::from([id]);
+    let cut = |e: &str| e.chars().take(CONTENT_CHARS).collect::<String>();
+    while let Some(at) = queue.pop_front() {
+        for l in children.get(&at).into_iter().flatten() {
+            let Some(child) = l["id"].as_u64() else { continue };
+            if !asked.contains(&child) {
+                let entry = match (l["text"].as_str(), l["component"].as_str()) {
+                    (Some(t), _) if !t.trim().is_empty() => Some((0, cut(t.trim()))),
+                    (_, Some(c)) => Some((1, cut(&format!("instance of {c}")))),
+                    _ => None,
+                };
+                if let Some((tier, e)) = entry
+                    && tiers[tier].len() < ELSEWHERE
+                    && listed.insert(e.clone())
+                {
+                    tiers[tier].push(e);
+                }
+                if tiers[0].len() >= ELSEWHERE {
+                    return tiers[0].clone();
+                }
+            }
+            if seen.insert(child) {
+                queue.push_back(child);
+            }
+        }
+    }
+    tiers.into_iter().flatten().take(ELSEWHERE).collect()
 }
 
 /// Most entries in a layer's summary of its contents.

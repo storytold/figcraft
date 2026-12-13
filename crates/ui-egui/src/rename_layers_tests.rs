@@ -143,6 +143,34 @@ fn an_override_past_many_generic_instances_reaches_the_request_naming_their_fram
     assert_eq!(contains.iter().filter(|e| **e == "Button").count(), 1, "each entry once: {contains:?}");
 }
 
+#[test]
+fn text_in_a_part_no_request_lists_reaches_the_request_naming_its_frame() {
+    // Twelve distinct labels nearest the frame fill its summary; an override far down, in a part
+    // of the selection with nothing to rename, is the clue to what the frame is.
+    let mut layers = vec![json!({"id": 1, "kind": "frame", "name": "Frame 1", "rename": true})];
+    layers
+        .extend((0..12u64).map(
+            |i| json!({"id": 10 + i, "kind": "text", "name": format!("Label {i}"), "text": format!("Label {i}"), "parent": 1, "rename": false}),
+        ));
+    for i in 0..CHUNK as u64 {
+        let label = if i + 1 == CHUNK as u64 { "Place order" } else { "Button" };
+        layers.push(json!({"id": 100 + 2 * i, "kind": "instance", "name": "Button", "component": "Button", "parent": 1, "rename": false}));
+        layers.push(json!({"id": 101 + 2 * i, "kind": "text", "name": "Label", "text": label, "parent": 100 + 2 * i, "rename": false}));
+    }
+    assert_eq!(chunks(&layers).len(), 1, "the rest names nothing");
+    let parts = requests(&layers);
+    assert_eq!(parts.len(), 1);
+    let listed: Value = parts[0].0.split_once("Layers: ").and_then(|(_, l)| serde_json::from_str(l).ok()).unwrap_or_default();
+    let last = 101 + 2 * (CHUNK as u64 - 1);
+    assert!(listed.as_array().is_some_and(|l| !l.iter().any(|l| l["id"] == json!(last))), "the override itself is in no request");
+    let frame = listed.as_array().and_then(|l| l.iter().find(|l| l["id"] == json!(1))).cloned().unwrap_or_default();
+    let entries = |k: &str| frame[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+    assert!(!entries("contains").iter().any(|e| e == "Place order"), "the nearest summary is full");
+    let also = entries("alsoContains");
+    assert!(also.iter().any(|e| e == "Place order"), "{also:?}");
+    assert!(also.len() < 100, "still bounded: {}", also.len());
+}
+
 /// A stand-in OpenAI-compatible endpoint that answers every request with `answer` and hands the
 /// request bodies over.
 fn stand_in(answer: String) -> Option<(String, std::sync::mpsc::Receiver<String>)> {

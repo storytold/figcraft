@@ -79,7 +79,7 @@ pub fn diff_groups(a: &Node, b: &Node) -> Vec<&'static str> {
         (a.opacity != b.opacity || a.blend != b.blend, "opacity"),
         (a.visible != b.visible, "visible"),
         (a.locked != b.locked, "locked"),
-        (a.name != b.name || a.plugin_data.get(figcraft_doc::NAMED_BY_HAND_KEY) != b.plugin_data.get(figcraft_doc::NAMED_BY_HAND_KEY), "name"),
+        (a.name != b.name, "name"),
         (a.corners != b.corners, "corners"),
         ((a.width - b.width).abs() > 1e-6 || (a.height - b.height).abs() > 1e-6, "size"),
         (resizing(a) != resizing(b), "resizing"),
