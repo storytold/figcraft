@@ -164,8 +164,8 @@ fn create_params(s: &Spec, parent: Option<u64>) -> Value {
     params
 }
 
-/// Where the ring goes for the selected node `node` (a `node.get` result): a frame (or
-/// section) hosts the ticks as its children around its own centre; any other layer
+/// Where the ring goes for the selected node `node` (a `node.get` result): a frame,
+/// section or component hosts the ticks as its children around its own centre; any other layer
 /// centres the ring on it, created on the page at its absolute centre. Limitation: a
 /// non-frame selection's ticks land on the page, not inside the selection's parent frame
 /// (`node.get` exposes no parent id).
