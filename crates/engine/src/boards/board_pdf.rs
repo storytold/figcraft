@@ -61,27 +61,63 @@ fn server_message(hosting: &HostInfo) -> usize {
     if hosting.open { file } else { file.max(figcraft_collab::Limits::default().max_message_bytes) }
 }
 
-/// The most bytes of pictures one edit of the file in front may add: half the largest message its
-/// live session carries (the server's, as its hosting says; with no word from it, what a public
-/// server takes by default), and never more than
-/// [`MAX_PICTURE_BYTES`].
-pub(crate) fn picture_budget(s: &Session) -> usize {
-    let live = s.live();
-    if !live.syncing() {
-        return MAX_PICTURE_BYTES;
-    }
-    (live.hosting.as_ref().map_or(OPEN_SERVER_MESSAGE, server_message) / 2).min(MAX_PICTURE_BYTES)
+/// The file in front's tab.
+fn tab(s: &Session) -> Option<u64> {
+    s.ds().ok().map(|d| d.uid)
 }
 
-/// What of [`picture_budget`] the command running may still add: in a live session, edits made
-/// since its last message (earlier commands of a `command.batch`, whose edits go out together at
-/// its end) took the bytes of the pictures they added.
+/// The most bytes of pictures one edit of the file in front may add: half the largest message the
+/// live session that sends its edits carries (a shared branch's are its main file's session; the
+/// server's, as its hosting says; with no word from it, what a public server takes by default),
+/// and never more than [`MAX_PICTURE_BYTES`].
+pub(crate) fn picture_budget(s: &Session) -> usize {
+    match tab(s).and_then(|uid| s.live_outgoing(uid)) {
+        Some((live, _)) => (live.hosting.as_ref().map_or(OPEN_SERVER_MESSAGE, server_message) / 2).min(MAX_PICTURE_BYTES),
+        None => MAX_PICTURE_BYTES,
+    }
+}
+
+/// Bytes of the pictures the file in front gained since its live session last sent it: they go
+/// out with the next message (a `command.batch`'s edits go out together at its end).
+fn pictures_waiting(s: &Session) -> usize {
+    let (Some((_, Some(synced))), Ok(doc)) = (tab(s).and_then(|uid| s.live_outgoing(uid)), s.doc()) else { return 0 };
+    doc.images.iter().filter(|(k, _)| !synced.images.contains_key(*k)).map(|(_, d)| d.bytes().map_or(0, |b| b.len())).sum()
+}
+
+/// What of [`picture_budget`] the command running may still add: the pictures waiting to go out
+/// with its edit took the rest.
 pub(crate) fn pictures_left(s: &Session) -> usize {
-    let whole = picture_budget(s);
-    let live = s.live();
-    let (true, Some(synced), Ok(doc)) = (live.syncing(), live.synced(), s.doc()) else { return whole };
-    let unsent: usize = doc.images.iter().filter(|(k, _)| !synced.images.contains_key(*k)).map(|(_, d)| d.bytes().map_or(0, |b| b.len())).sum();
-    whole.saturating_sub(unsent)
+    picture_budget(s).saturating_sub(pictures_waiting(s))
+}
+
+/// After command `id`: when a PDF's pages wait to go out with the live session's next message,
+/// refuse (and so roll back) a command that leaves more pictures waiting than that message
+/// carries, such as an image placed after the PDF in the same `command.batch`.
+pub(crate) fn check_waiting_pictures(s: &mut Session, id: &str) -> Result<()> {
+    let Some(uid) = tab(s) else { return Ok(()) };
+    if !s.live_outgoing(uid).is_some_and(|(l, _)| l.pdf_pages_waiting) {
+        return Ok(());
+    }
+    let (waiting, whole) = (pictures_waiting(s), picture_budget(s));
+    if waiting == 0 {
+        pdf_pages_sent(s);
+    } else if waiting > whole {
+        return Err(bad(
+            id,
+            format!(
+                "with the pages of a PDF placed in the same edit, its pictures would pass the {} MB placed at once: place fewer at a time",
+                megabytes(whole)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The edit with the PDF's pages went out (or was rolled back): later commands are not checked.
+pub(crate) fn pdf_pages_sent(s: &mut Session) {
+    if let Some(live) = tab(s).and_then(|uid| s.live_outgoing_mut(uid)) {
+        live.pdf_pages_waiting = false;
+    }
 }
 
 /// `bytes` in megabytes for a person: "32", "8.5".
@@ -158,6 +194,10 @@ pub(crate) fn place(s: &mut Session, cmd: &str, bytes: &[u8], name: &str, x: Opt
         x += picture.width + GAP;
     }
     s.set_selection(ids.clone());
+    // Commands after it in the same edit are checked against what is left (`check_waiting_pictures`).
+    if let Some(live) = tab(s).and_then(|uid| s.live_outgoing_mut(uid)) {
+        live.pdf_pages_waiting = true;
+    }
     let mut out = json!({"ids": ids, "total": got.total});
     if got.total > ids.len() {
         let why = if ids.len() == MAX_PAGES {

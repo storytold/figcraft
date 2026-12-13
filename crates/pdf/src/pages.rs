@@ -68,7 +68,8 @@ fn kids_found(xref: &craft_pdf::syntax::xref::XRef) -> bool {
     seen.extend(root.obj_id());
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        let Some(kids) = node.get::<Array>(b"Kids") else { continue };
+        // A page-tree node whose list of pages is missing or unreadable loses that branch.
+        let Some(kids) = node.get::<Array>(b"Kids") else { return false };
         for kid in kids.raw_iter() {
             let dict = match kid {
                 MaybeRef::Ref(r) if !seen.insert(r.into()) => continue,

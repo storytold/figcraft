@@ -119,3 +119,37 @@ fn image_heavy_pdfs_placed_in_one_batch_on_a_public_server_reach_everyone() {
     all_pictures_arrive(&mut a, &mut b);
     server.stop();
 }
+
+/// A PNG of noise, several MB: the picture of a page of [`noisy_pdf`], placed off line.
+fn noisy_png(dir: &TempDir, seed: u64) -> std::path::PathBuf {
+    let pdf = dir.path().join(format!("page-{seed}.pdf"));
+    std::fs::write(&pdf, noisy_pdf(1, seed)).unwrap();
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    s.execute("board.placePdf", &json!({"path": pdf.to_string_lossy()})).unwrap();
+    let png = dir.path().join(format!("noise-{seed}.png"));
+    std::fs::write(&png, s.doc().unwrap().images.values().next().and_then(|d| d.bytes()).unwrap().as_slice()).unwrap();
+    png
+}
+
+#[test]
+fn pictures_placed_after_a_pdf_in_one_batch_on_a_public_server_reach_everyone() {
+    let dir = TempDir::new("pdf-images");
+    let (mut server, mut a, mut b) = public_board(&dir);
+    let pdf = |seed: u64| {
+        let path = dir.path().join(format!("scans-{seed}.pdf"));
+        std::fs::write(&path, noisy_pdf(1, seed)).unwrap();
+        json!({"command": "board.placePdf", "params": {"path": path.to_string_lossy(), "x": 0, "y": 0}})
+    };
+    let image = |seed: u64| json!({"command": "file.import", "params": {"path": noisy_png(&dir, seed).to_string_lossy(), "x": 0, "y": 700}});
+    // Pictures after the PDF's page that its edit's one message can't carry: refused, and nothing
+    // placed.
+    let err = a.execute("command.batch", &json!({"commands": [pdf(3), image(4), image(5), image(6), image(7)]})).unwrap_err().to_string();
+    assert!(err.contains("same edit"), "{err}");
+    assert!(a.doc().unwrap().images.is_empty(), "nothing placed");
+    // One that fits goes out with the page.
+    a.execute("command.batch", &json!({"commands": [pdf(8), image(9)]})).unwrap();
+    assert_eq!(a.doc().unwrap().images.len(), 2);
+    all_pictures_arrive(&mut a, &mut b);
+    server.stop();
+}

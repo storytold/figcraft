@@ -1290,12 +1290,16 @@ one undo step and returns the ids it made:
   pages, and no more than 32 MB of their pictures, come in. In a live session the edit has to fit
   one message the server takes, so the pictures get at most half of it: on a server open to the
   public with its default settings (16 MB files), about 8.5 MB, and as much when the server
-  hasn't said what it takes. `total` counts the pages and `warnings` says how many were left out
-  and why. In `file.import {files}` with a PDF among them, the pictures of all the files share
-  that one budget,
+  hasn't said what it takes. On a shared branch's tab the edits go through the main file's
+  session, and its server sets the budget. `total` counts the pages and `warnings` says how many
+  were left out and why. In `file.import {files}` with a PDF among them, the pictures of all the
+  files share that one budget,
   and a list that leaves a PDF no room for a page is refused. PDFs placed in one `command.batch`
-  share it the same way, as the batch's edits go out together. A damaged or encrypted file (with
-  or without a password), one whose page list names a page it lacks, and one with a page that
+  share it the same way, as the batch's edits go out together, and a later step of the batch that
+  takes the batch's pictures past it (another picture placed after the PDF) is refused, so the
+  whole batch is. A damaged or encrypted file (with
+  or without a password), one whose page list names a page it lacks (or a part of the list that
+  can't be read), and one with a page that
   can't be drawn whole (a picture that fails to decode, or content it names but lacks), is
   refused with the reason; a file over 512 MB is refused
   before it is read or decoded; a design file refuses it.

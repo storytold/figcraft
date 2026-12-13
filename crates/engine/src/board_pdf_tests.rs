@@ -173,6 +173,19 @@ fn a_file_larger_than_a_pdf_may_be_is_refused_before_it_is_read() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A PNG `side` pixels square of noise (which no compression shrinks), `seed` picking it.
+fn noise_png(side: u32, seed: u64) -> Vec<u8> {
+    let mut p = figcraft_render::Pixmap::new(side, side).unwrap();
+    let mut x = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for px in p.data_mut().chunks_exact_mut(4) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        px.copy_from_slice(&[x as u8, (x >> 8) as u8, (x >> 16) as u8, 255]);
+    }
+    figcraft_render::encode_png(&p).unwrap()
+}
+
 /// A PDF of `n` pages 560 points square, each showing a different picture of noise (which no
 /// compression shrinks) at the pixels it is drawn at: about 3.5 MB of picture a page, so two fit in
 /// what one edit of a session on a public server adds and three don't.
@@ -181,15 +194,7 @@ fn heavy_pdf(n: u64, seed: u64) -> String {
     let page = d.first_page().unwrap();
     let frames: Vec<NodeId> = (0..n)
         .map(|i| {
-            let mut p = figcraft_render::Pixmap::new(1120, 1120).unwrap();
-            let mut x = (seed * 1000 + i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            for px in p.data_mut().chunks_exact_mut(4) {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                px.copy_from_slice(&[x as u8, (x >> 8) as u8, (x >> 16) as u8, 255]);
-            }
-            let (hash, _, _) = figcraft_format::add_image(&mut d, figcraft_render::encode_png(&p).unwrap()).unwrap();
+            let (hash, _, _) = figcraft_format::add_image(&mut d, noise_png(1120, seed * 1000 + i)).unwrap();
             let f = d.create(page, NodeKind::Frame, "F", i as f64 * 600.0, 0.0, 560.0, 560.0).unwrap();
             d.get_mut(f).unwrap().fills = vec![Paint::image(hash, figcraft_color::ImageScaleMode::Fill)];
             f
@@ -257,6 +262,53 @@ fn pdfs_placed_in_one_batch_share_its_live_message() {
     let err = room.s(0).execute("command.batch", &json!({"commands": [step(heavy_pdf(2, 7)), step(heavy_pdf(1, 8))]})).unwrap_err().to_string();
     assert!(err.contains("same edit"), "{err}");
     assert!(*room.s(0).doc().unwrap() == before, "nothing placed");
+}
+
+#[test]
+fn an_image_placed_after_a_pdf_in_one_batch_stays_within_its_live_message() {
+    let mut room = Room::new(board().doc().unwrap().clone(), 2, 36);
+    let pdf = |seed| json!({"command": "board.placePdf", "params": {"data": heavy_pdf(1, seed), "x": 0, "y": 0}});
+    let image = |side, seed| {
+        let data = base64::engine::general_purpose::STANDARD.encode(noise_png(side, seed));
+        json!({"command": "file.import", "params": {"data": data, "name": "noise.png", "x": 0, "y": 700}})
+    };
+    // A picture too large for what the PDF's page left: the whole batch is refused.
+    let before = room.s(0).doc().unwrap().clone();
+    let err = room.s(0).execute("command.batch", &json!({"commands": [pdf(9), image(1400, 10)]})).unwrap_err().to_string();
+    assert!(err.contains("same edit"), "{err}");
+    assert!(*room.s(0).doc().unwrap() == before, "nothing placed");
+    // One that fits goes out with the page.
+    let out = room.s(0).execute("command.batch", &json!({"commands": [pdf(11), image(600, 12)]})).unwrap();
+    assert_eq!(ids(&out[0]).len(), 1, "{out}");
+    let largest = room.largest_unsent();
+    assert!(largest > 0 && largest <= OPEN_SERVER_MESSAGE, "{largest} bytes against a public server's {OPEN_SERVER_MESSAGE}");
+    room.settle();
+    room.check();
+    // Once that edit went out, a large picture on its own is no business of the PDF's.
+    room.s(0).execute("file.import", &image(1400, 13)["params"]).unwrap();
+}
+
+#[test]
+fn a_pdf_placed_on_a_shared_branch_stays_within_the_servers_message() {
+    let mut room = Room::new(board().doc().unwrap().clone(), 2, 37);
+    room.settle();
+    let main = room.s(0).active;
+    let branch = room.s(0).execute("branch.create", &json!({"name": "Scans"})).unwrap()["id"].as_str().unwrap().to_string();
+    room.settle();
+    let main_uid = room.s(0).docs[main].uid;
+    assert!(room.s(0).live_branch_shared(main_uid, &branch), "on a shared branch's tab");
+    assert!(crate::board_pdf::picture_budget(room.s(0)) < crate::board_pdf::MAX_PICTURE_BYTES, "the server's budget");
+    let out = room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(6, 14)})).unwrap();
+    let placed = ids(&out);
+    assert!(!placed.is_empty() && placed.len() < 6, "stopped at the budget: {out}");
+    // A branch's edits go out as the next command starts.
+    room.s(0).execute("branch.list", &json!({})).unwrap();
+    let largest = room.largest_unsent();
+    assert!(largest > 0 && largest <= OPEN_SERVER_MESSAGE, "{largest} bytes against a public server's {OPEN_SERVER_MESSAGE}");
+    room.settle();
+    assert!(room.s(0).live_branch_shared(main_uid, &branch), "the server took the edit");
+    room.s(0).execute("doc.switch", &json!({"index": main})).unwrap();
+    room.check();
 }
 
 #[test]

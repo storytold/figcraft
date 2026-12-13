@@ -119,6 +119,10 @@ impl Session {
         let result = self.execute_one(id, params);
         self.exec_depth -= 1;
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
+        // The outermost command's edit has gone out, or was rolled back.
+        if self.at_outermost() {
+            crate::board_pdf::pdf_pages_sent(self);
+        }
         result
     }
 
@@ -183,6 +187,8 @@ impl Session {
             .and_then(|v| self.check_preview(id, &before).map(|()| v))
             .and_then(|v| self.check_live_access(id, &before).map(|()| v))
             .and_then(|v| self.check_finite_geometry(id, &before).map(|()| v))
+            // Pictures past what the live message carries, with a PDF's pages waiting in it.
+            .and_then(|v| crate::board_pdf::check_waiting_pictures(self, id).map(|()| v))
             // Normalising is part of the command: a panic in it rolls the edit back too (#1085).
             .and_then(|mut v| {
                 guard::run(id, || {

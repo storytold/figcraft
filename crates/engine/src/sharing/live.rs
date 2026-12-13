@@ -188,6 +188,10 @@ pub struct Live {
     publish_failed: bool,
     /// The layer the join link named (`&node=`): the file opens on it when it first arrives.
     open_on: Option<NodeId>,
+    /// A PDF's pages were placed in the edit on its way to the next message: until it goes out, a
+    /// command that leaves more pictures waiting than that message carries is refused
+    /// ([`crate::board_pdf`]).
+    pub(crate) pdf_pages_waiting: bool,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work
@@ -283,12 +287,6 @@ impl Live {
     /// Document changes are syncing (the welcome arrived).
     pub fn syncing(&self) -> bool {
         self.client.is_some()
-    }
-
-    /// The document as the session last sent it: edits since then (a group of commands holds
-    /// them) go out together in the next message.
-    pub(crate) fn synced(&self) -> Option<&Arc<Document>> {
-        self.synced.as_ref()
     }
 
     /// Where your changes stand on their way to the server; `None` when nothing of yours goes to
@@ -521,6 +519,28 @@ impl Lives {
                 l.send(id, m);
             }
         }
+    }
+}
+
+impl Session {
+    /// The live session that sends the edits of tab `uid` to a server, with the tab's document as
+    /// it last sent it (edits since then, which a group of commands holds, go out together in the
+    /// next message): the tab's own session, or for a shared branch's tab its main document's
+    /// session and the branch as last sent. `None` when nothing of the tab's goes to a server.
+    pub(crate) fn live_outgoing(&self, uid: u64) -> Option<(&Live, Option<Arc<Document>>)> {
+        match &self.docs.iter().find(|d| d.uid == uid)?.branch_of {
+            Some((main, id)) => {
+                let live = self.live.doc(*main).filter(|l| l.syncing())?;
+                Some((live, live.branch_replicas.get(id).map(|b| b.synced.clone())))
+            }
+            None => self.live.doc(uid).filter(|l| l.syncing()).map(|l| (l, l.synced.clone())),
+        }
+    }
+
+    /// [`Session::live_outgoing`]'s session, to change.
+    pub(crate) fn live_outgoing_mut(&mut self, uid: u64) -> Option<&mut Live> {
+        let uid = self.docs.iter().find(|d| d.uid == uid)?.branch_of.as_ref().map_or(uid, |(main, _)| *main);
+        self.live.doc_mut(uid).filter(|l| l.syncing())
     }
 }
 
