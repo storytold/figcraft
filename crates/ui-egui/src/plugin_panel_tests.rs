@@ -109,6 +109,91 @@ fn the_panel_names_its_controls_and_its_button_calls_the_plugin_back() {
 }
 
 #[test]
+fn plugin_console_announces_errors_and_clears_the_headless_history_by_keyboard() {
+    use crate::component_swap_search_tests::key;
+    let mut u = Ui::new(Session::new());
+    u.ctx.enable_accesskit();
+    u.app.run("plugins.console", json!({}));
+    u.frame(vec![]);
+    let wasm = wat::parse_str(
+        r#"(module (import "figcraft" "log" (func $log (param i32 i32)))
+        (memory (export "memory") 1) (data (i32.const 0) "Oldest line")
+        (func (export "figcraft_run") (param i32) (result i32) (local $i i32)
+          (call $log (i32.const 0) (i32.const 11))
+          (loop $fill (call $log (i32.const 0) (i32.const 0))
+            (br_if $fill (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 254))))
+          unreachable))"#,
+    )
+    .unwrap();
+    let id = "org.test.crash";
+    let manifest = json!({"id": id, "name": "Crash test", "main": "p.wasm"});
+    u.app.session.execute("plugin.import", &json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(wasm)})).unwrap();
+    assert!(u.app.session.execute("plugin.run", &json!({"id": id})).is_err());
+    u.frame(vec![]);
+    let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    let live_error = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)]| {
+        nodes
+            .iter()
+            .find(|(_, n)| {
+                n.live() == Some(egui::accesskit::Live::Polite) && n.label().is_some_and(|s| s.contains("Crash test") && s.contains("Error"))
+            })
+            .map(|(id, _)| *id)
+    };
+    let error_id = live_error(&tree).expect("new error announced");
+    let oldest_visible = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)]| {
+        let viewport = nodes.iter().find(|(_, n)| n.label() == Some("Plugin log history")).unwrap().1.bounds().unwrap();
+        nodes.iter().any(|(_, n)| {
+            n.label().into_iter().chain(n.value()).any(|s| s.contains("Oldest line"))
+                && n.bounds().is_some_and(|r| r.y0 >= viewport.y0 - 1.0 && r.y1 <= viewport.y1 + 1.0)
+        })
+    };
+    assert!(!oldest_visible(&tree));
+    key(&mut u, egui::Key::Home);
+    assert!(oldest_visible(&u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes));
+    key(&mut u, egui::Key::End);
+    let one_log = wat::parse_str(
+        r#"(module (import "figcraft" "log" (func $log (param i32 i32)))
+        (memory (export "memory") 1) (func (export "figcraft_run") (param i32) (result i32)
+        (call $log (i32.const 0) (i32.const 0)) (i32.const 0)))"#,
+    )
+    .unwrap();
+    u.app
+        .session
+        .execute("plugin.import", &json!({"manifest": manifest, "wasm": base64::engine::general_purpose::STANDARD.encode(one_log)}))
+        .unwrap();
+    u.app.session.execute("plugin.run", &json!({"id": id})).unwrap();
+    let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    assert_eq!(live_error(&tree), Some(error_id), "eviction preserves the live node's identity");
+    key(&mut u, egui::Key::Tab);
+    key(&mut u, egui::Key::Tab);
+    key(&mut u, egui::Key::Enter);
+    assert_eq!(u.app.session.execute("plugin.console", &json!({})).unwrap()["lines"], json!([]));
+}
+
+#[test]
+fn scrolling_the_plugin_console_by_keyboard_leaves_the_selected_layer_in_place() {
+    use crate::component_swap_search_tests::key;
+    let mut s = Session::new();
+    let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 30})).unwrap();
+    let a = figcraft_doc::NodeId(r["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    let mut u = Ui::new(s);
+    let y = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().transform.translation().y;
+    // Without the console the key nudges the layer.
+    let start = y(&u);
+    key(&mut u, egui::Key::ArrowDown);
+    let nudged = y(&u);
+    assert!(nudged > start);
+    u.app.run("plugins.console", json!({}));
+    u.frame(vec![]);
+    assert!(u.ctx.memory(|m| m.has_focus(egui::Id::unique("plugin_console_history"))));
+    key(&mut u, egui::Key::ArrowDown);
+    key(&mut u, egui::Key::ArrowUp);
+    key(&mut u, egui::Key::ArrowDown);
+    assert_eq!(y(&u), nudged, "the history took the arrows");
+}
+
+#[test]
 fn an_open_plugin_panel_draws_no_frames_while_idle() {
     Harness::new(session()).assert_idle("a plugin panel");
 }

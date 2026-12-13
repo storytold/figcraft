@@ -79,6 +79,7 @@ impl W {
               (import "figcraft" "ui_show" (func $ui_show (param i32 i32) (result i32)))
               (import "figcraft" "ui_close" (func $ui_close))
               (import "figcraft" "widget_timer" (func $timer (param i32 i32) (result i32)))
+              (import "figcraft" "log" (func $log (param i32 i32)))
               (memory (export "memory") 4)
               {}
               (func $has (param $p i32) (param $l i32) (param $n i32) (result i32) (local $i i32) (local $j i32)
@@ -164,6 +165,28 @@ pub(crate) fn err(s: &mut Session, cmd: &str, p: Value) -> String {
             e.to_string()
         }
     }
+}
+
+#[test]
+fn a_prototypes_widget_callbacks_log_to_the_sessions_console() {
+    use crate::widgets::{CopyTimers, click_on};
+    let mut s = Session::new();
+    let logging = tally(|w| {
+        let (a, l) = w.s("called back");
+        let dec = w.has(r#""target":"dec""#);
+        format!("(call $log (i32.const {a}) (i32.const {l})) (if {dec} (then unreachable))")
+    });
+    install(&mut s, widget_manifest("org.test.tally", "read"), &logging);
+    let (w, _) = insert(&mut s);
+    ex(&mut s, "plugin.console.clear", json!({}));
+    let mut t = CopyTimers::default();
+    let shown = s.doc().unwrap().clone();
+    // A callback on the player's copy that succeeds, then one that logs and traps.
+    let (copy, _) = click_on(&mut s, shown, w, "inc", &mut t).unwrap();
+    assert!(click_on(&mut s, copy, w, "dec", &mut t).is_err());
+    let lines = ex(&mut s, "plugin.console", json!({}))["lines"].clone();
+    let kinds: Vec<_> = lines.as_array().unwrap().iter().map(|l| (l["error"].as_bool().unwrap(), l["message"] == json!("called back"))).collect();
+    assert_eq!(kinds, [(false, true), (false, true), (true, false)]);
 }
 
 #[test]

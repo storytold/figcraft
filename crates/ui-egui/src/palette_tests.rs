@@ -42,6 +42,15 @@ fn sections_group_by_menu_in_catalog_order() {
 }
 
 #[test]
+fn console_search_omits_the_headless_reader() {
+    let app = Ui::new(Session::new());
+    let groups = crate::menus::palette_sections(&app.app, "console", crate::menus::PaletteTab::All);
+    let keys: Vec<_> = groups.iter().flat_map(|(_, rows)| rows.iter().map(|row| row.key.as_str())).collect();
+    assert!(keys.contains(&"command:plugins.console"));
+    assert!(!keys.contains(&"command:plugin.console"));
+}
+
+#[test]
 fn query_filters_to_matches() {
     let groups = crate::menus::command_sections("save");
     let labels: Vec<&str> = groups.iter().flat_map(|(_, rows)| rows.iter().map(|r| r.label.as_str())).collect();
