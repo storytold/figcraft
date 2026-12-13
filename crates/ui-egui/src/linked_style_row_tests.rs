@@ -1,20 +1,20 @@
-//! A Fill linked to a colour style shows as one row, the style's swatch and name, not the style's
-//! name over a row of the paint's own hex value (#3624); detaching the style brings the paint's
-//! own row back.
+//! A Fill linked to a colour style shows the style's name in its paint rows, where a paint's hex
+//! value is, instead of a row of its own above them (#3624). The rows keep their actions (copy,
+//! visibility, remove) without the style being detached, and each paint of the style has its row.
 
 use egui::accesskit::Role;
-use egui::{Pos2, pos2};
+use egui::{Event, Modifiers, PointerButton, Pos2, pos2};
 use figcraft_doc::NodeId;
 use figcraft_engine::Session;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::layers_drag_tests::Ui;
 
-/// A selected rectangle whose fill is linked to the colour style "Brand/primary".
-fn styled_rect() -> (Ui, NodeId) {
+/// A selected rectangle whose fill is linked to the colour style "Brand/primary" of `paints`.
+fn styled_rect(paints: Value) -> (Ui, NodeId) {
     let mut s = Session::new();
     let r = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap());
-    s.execute("style.create", &json!({"type": "paint", "name": "Brand/primary", "value": "#00FF00"})).unwrap();
+    s.execute("style.create", &json!({"type": "paint", "name": "Brand/primary", "value": paints})).unwrap();
     s.execute("style.apply", &json!({"ids": [r], "style": "Brand/primary", "target": "fill"})).unwrap();
     s.execute("select.set", &json!({"ids": [r]})).unwrap();
     let mut u = Ui::new(s);
@@ -23,8 +23,10 @@ fn styled_rect() -> (Ui, NodeId) {
     (u, r)
 }
 
+type Control = (Role, String, String, Pos2);
+
 /// The accessible controls after a frame: role, label, value and centre.
-fn controls(u: &mut Ui) -> Vec<(Role, String, String, Pos2)> {
+fn controls(u: &mut Ui) -> Vec<Control> {
     u.frame(vec![]);
     let out = u.frame_output(vec![]);
     let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
@@ -37,37 +39,85 @@ fn controls(u: &mut Ui) -> Vec<(Role, String, String, Pos2)> {
         .collect()
 }
 
-fn button(c: &[(Role, String, String, Pos2)], name: &str) -> Option<Pos2> {
-    c.iter().find(|(r, l, _, _)| *r == Role::Button && l == name).map(|(_, _, _, p)| *p)
+/// Where the controls named `name` are.
+fn buttons(c: &[Control], name: &str) -> Vec<Pos2> {
+    c.iter().filter(|(_, l, _, _)| l == name).map(|(_, _, _, p)| *p).collect()
 }
 
 /// The Fill section's controls, between its + and the Stroke section's.
-fn fill_section(c: &[(Role, String, String, Pos2)]) -> Vec<(Role, String, String, Pos2)> {
-    let (top, bottom) = (button(c, "Add fill").expect("Add fill"), button(c, "Add stroke").expect("Add stroke"));
+fn fill_section(c: &[Control]) -> Vec<Control> {
+    let (top, bottom) = (buttons(c, "Add fill")[0], buttons(c, "Add stroke")[0]);
     c.iter().filter(|(_, _, _, p)| p.y > top.y + 2.0 && p.y < bottom.y - 2.0).cloned().collect()
 }
 
 /// The rows of the section: the distinct heights of its controls' centres.
-fn rows(section: &[(Role, String, String, Pos2)]) -> usize {
+fn rows(section: &[Control]) -> usize {
     let mut ys: Vec<f32> = section.iter().map(|(_, _, _, p)| p.y).collect();
     ys.sort_by(f32::total_cmp);
     ys.dedup_by(|a, b| (*a - *b).abs() < 8.0);
     ys.len()
 }
 
+/// The style's name in the section's rows, as their chips show it.
+fn style_chips(section: &[Control]) -> Vec<Pos2> {
+    section.iter().filter(|(r, _, v, _)| *r == Role::ComboBox && v == "Brand/primary").map(|(_, _, _, p)| *p).collect()
+}
+
+fn click(u: &mut Ui, p: Pos2) {
+    u.frame(vec![Event::PointerMoved(p)]);
+    for pressed in [true, false] {
+        u.frame(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    u.frame(vec![]);
+}
+
 #[test]
-fn a_styled_fill_is_one_row_without_a_hex_field() {
-    let (mut u, r) = styled_rect();
+fn a_styled_fill_is_one_row_with_the_styles_name_and_the_rows_actions() {
+    let (mut u, r) = styled_rect(json!("#00FF00"));
     let fill = fill_section(&controls(&mut u));
     assert_eq!(rows(&fill), 1, "the style and its colour share one row: {fill:?}");
-    assert!(fill.iter().any(|(role, _, v, _)| *role == Role::ComboBox && v == "Brand/primary"), "the style's name shows: {fill:?}");
+    assert_eq!(style_chips(&fill).len(), 1, "the style's name shows: {fill:?}");
     assert!(!fill.iter().any(|(role, ..)| *role == Role::TextInput), "no hex field beside the style: {fill:?}");
-    // Detaching keeps the colour as the layer's own paint, with its hex row.
-    let detach = button(&fill, "Detach style").expect("a Detach style button");
-    u.button(detach, true);
-    u.button(detach, false);
+    for action in ["Toggle visibility", "Remove", "Hide from exports"] {
+        assert_eq!(buttons(&fill, action).len(), 1, "the row keeps {action}: {fill:?}");
+    }
+    // Detach style shows with the pointer over the row, or the keyboard on the chip, so Tab reaches it.
+    assert!(buttons(&fill, "Detach style").is_empty(), "the chip has the room while nothing is over it: {fill:?}");
+    u.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("style_paint", true, 0usize))));
+    assert_eq!(buttons(&fill_section(&controls(&mut u)), "Detach style").len(), 1, "the keyboard on the chip shows Detach style");
+    u.ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique(("style_paint", true, 0usize))));
+    let chip = style_chips(&fill)[0];
+    u.frame(vec![Event::PointerMoved(chip)]);
+    // Detaching keeps the colour as the layer's own paint, with its hex field.
+    let detach = buttons(&fill_section(&controls(&mut u)), "Detach style")[0];
+    click(&mut u, detach);
     assert!(u.app.session.doc().unwrap().node(r).unwrap().styles.fill.is_none(), "the style is detached");
     let fill = fill_section(&controls(&mut u));
     assert!(fill.iter().any(|(role, ..)| *role == Role::TextInput), "the paint's own hex field is back: {fill:?}");
-    assert!(!fill.iter().any(|(role, _, v, _)| *role == Role::ComboBox && v == "Brand/primary"));
+    assert!(style_chips(&fill).is_empty());
+}
+
+#[test]
+fn a_styled_fill_row_copies_its_paint_and_keeps_the_style() {
+    let (mut u, r) = styled_rect(json!("#00FF00"));
+    let at = style_chips(&fill_section(&controls(&mut u)))[0];
+    // The row's background, in the panel's left margin where no control is.
+    let panel = u.app.ui.right_panel_rect.expect("the Design panel is open");
+    click(&mut u, pos2(panel.min.x + 6.0, at.y));
+    u.frame(vec![Event::Copy]);
+    let (fills, paint) = u.app.session.clipboard.paint.clone().expect("the fill is on the clipboard");
+    let n = u.app.session.doc().unwrap().node(r).unwrap().clone();
+    assert!(fills && paint == n.fills[0], "the styled paint was copied");
+    assert!(n.styles.fill.is_some(), "copying leaves the style linked");
+}
+
+#[test]
+fn each_paint_of_a_styled_fill_has_its_row() {
+    let (mut u, _) = styled_rect(json!([{"type": "solid", "color": "#00FF00"}, {"type": "solid", "color": "#0000FF"}]));
+    let fill = fill_section(&controls(&mut u));
+    assert_eq!(rows(&fill), 2, "a row for each paint, none for the style alone: {fill:?}");
+    assert_eq!(style_chips(&fill).len(), 2, "each row names the style: {fill:?}");
+    let swatches = fill.iter().filter(|(r, l, _, _)| *r == Role::ColorWell && l == "Edit colour").count();
+    assert_eq!(swatches, 2, "each paint's swatch opens its colour: {fill:?}");
+    assert_eq!(buttons(&fill, "Remove").len(), 2);
 }

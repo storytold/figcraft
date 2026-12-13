@@ -416,23 +416,21 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
             ui.close();
         }
     });
-    // A linked colour style stands for the paints it sets: one row with its swatch and name, as a
-    // paint bound to a colour variable shows, not its name over the paints' own values (#3624).
-    // Motion mode keeps the paint rows: their colours carry the keyframes. So does a styled paint
-    // that a variable is bound to as well (a file can have both): its row shows the variable.
-    let var_bound = |n: &Node| (0..list.as_ref().map_or(0, Vec::len)).any(|i| figcraft_engine::cmd::lists::paint_binding_key(n, fills, i).is_some());
-    let linked = if region || keyframe.is_some() || empty || sel.iter().any(|id| doc.node(*id).is_some_and(var_bound)) {
+    // A linked colour style shows in its paints' rows, its name where a paint's hex value is (a
+    // colour variable bound to the paint keeps its name there), not on a row of its own above
+    // them, which read as a second colour (#3624). The rows keep their actions. Motion mode keeps
+    // the style's own row: its paint rows show the colours the keyframes animate.
+    let linked = if region || keyframe.is_some() || empty {
         None
     } else {
-        common(doc, sel, |n| if fills { n.styles.fill.clone() } else { n.styles.stroke.clone() }).flatten()
+        common(doc, sel, |n| if fills { n.styles.fill.clone() } else { n.styles.stroke.clone() })
+            .flatten()
+            .map(|id| doc.style(&id).map_or_else(|| tr("Missing style").to_string(), |s| s.name.clone()))
     };
-    match (&linked, &list) {
-        (Some(style), Some(l)) => style_row(app, ui, doc, &ids, l, fills, style),
-        _ if !region => style_picker::chip(app, ui, doc, &ids, slot),
-        _ => {}
+    if !region && linked.is_none() {
+        style_picker::chip(app, ui, doc, &ids, slot);
     }
     match &list {
-        _ if linked.is_some() => {}
         None => widgets::note(ui, tr("Click + to replace mixed content"), t.text_secondary),
         Some(l) => {
             // The last paint is on top: shown first. Rows drag to reorder.
@@ -441,7 +439,7 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
             let first_solid = l.iter().position(|p| matches!(p.kind, PaintKind::Solid { .. }));
             for (i, p) in l.iter().enumerate().rev() {
                 let animated = keyframe.is_some() && first_solid == Some(i);
-                let r = paint_row(app, ui, &ids, i, p, fills, region, keyframe, animated);
+                let r = paint_row(app, ui, &ids, i, p, fills, region, keyframe, animated, linked.as_deref());
                 if drag.row_clicked(ui, i, r, r, || paint_label(p)) {
                     crate::property_rows::click(app, if fills { PropertyKind::Fill } else { PropertyKind::Stroke }, i, &ids, r);
                 }
@@ -547,48 +545,47 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
     }
 }
 
-/// The one row of a Fill or Stroke linked to colour style `style` (`list`: the paints it set on
-/// `ids`, not empty): the top paint's swatch, which opens the colour picker as a paint row's does,
-/// the style's name, which opens the style picker, and a button detaching the style, which leaves
-/// its paints on the layers as their own rows.
-fn style_row(app: &mut FigApp, ui: &mut Ui, doc: &Document, ids: &[NodeId], list: &[Paint], fills: bool, style: &str) {
+/// In a paint field's text area `text_r`: the name of the colour style `name` the paint comes
+/// from in a chip, which opens the style picker, and a button detaching the style, shown while
+/// the pointer is over the field or the chip or the button has focus (the chip has the room
+/// otherwise, and Tab from the chip reaches the button). Returns whether each was pressed, as
+/// `(open, detach)`.
+fn style_chip(ui: &mut Ui, name: &str, text_r: Rect, id: Id) -> (bool, bool) {
     let t = Tokens::get(ui.ctx());
-    let slot = if fills { StyleSlot::Fill } else { StyleSlot::Stroke };
-    let name = doc.style(style).map_or_else(|| tr("Missing style").to_string(), |s| s.name.clone());
-    // The last paint is on top: the one the swatch shows and the colour picker edits.
-    let Some((top, paint)) = list.iter().enumerate().next_back() else { return };
-    let (mut open_styles, mut detach) = (false, false);
-    row(ui, 32.0, |ui| {
-        let w = (ui.available_width() - 32.0).max(40.0);
-        let (r, _) = ui.allocate_exact_size(vec2(w, FIELD_H), Sense::hover());
-        ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
-        let sw = Rect::from_min_size(pos2(r.min.x + 4.0, r.center().y - 8.0), vec2(16.0, 16.0));
-        let name_r = Rect::from_min_max(pos2(sw.max.x + 4.0, r.min.y), r.max);
-        let resp = ui.interact(name_r, Id::unique(("style_row", fills)), Sense::click());
-        crate::a11y::combo(&resp, tr("Style"), &name, false);
-        if resp.hovered() {
-            ui.painter().rect_stroke(r, CornerRadius::same(5), egui::Stroke::new(1.0, t.field_hover_border), egui::StrokeKind::Inside);
-        }
-        widgets::paint_swatch(ui.painter(), sw, paint);
-        let swatch = ui.interact(sw.expand(2.0), Id::unique(("style_swatch", fills)), Sense::click()).tip(tr("Edit colour"));
-        let value = if crate::a11y::active(ui.ctx()) { widgets::paint_name(paint) } else { String::new() };
-        crate::a11y::color(&swatch, tr("Edit colour"), &value);
-        app.picker_control(crate::colorpicker::PickerTarget::Paint { fills, index: top, ids: ids.to_vec() }, &swatch);
-        crate::bidi::paint_name(ui.painter(), pos2(sw.max.x + 8.0, r.center().y), &name, regular(11.0), t.text, r.max.x - sw.max.x - 16.0);
-        open_styles = resp.on_hover_text(tr("Change style")).clicked();
-        detach = widgets::tight_end(ui, |ui| icons::button(ui, Icon::Detach, 24.0, false, tr("Detach style")).clicked());
-    });
-    if detach {
-        app.run("style.detach", json!({"ids": ids, "which": slot.key()}));
-    } else if open_styles {
-        style_picker::open(app, ui, ids, slot);
+    let r = ui.max_rect();
+    let dr = Rect::from_center_size(pos2(text_r.max.x - 9.0, r.center().y), vec2(18.0, 18.0));
+    let detach_id = id.with("detach");
+    let field = Rect::from_min_max(pos2(text_r.min.x - 28.0, r.min.y), pos2(text_r.max.x + 2.0, r.max.y));
+    let shown = ui.rect_contains_pointer(field) || ui.memory(|m| m.has_focus(detach_id) || m.has_focus(id));
+    let end = if shown { dr.min.x - 2.0 } else { text_r.max.x };
+    let chip = Rect::from_min_max(pos2(text_r.min.x - 2.0, r.min.y + 3.0), pos2(end, r.max.y - 3.0));
+    let resp = ui.interact(chip, id, Sense::click());
+    crate::a11y::combo(&resp, tr("Style"), name, false);
+    let border = if resp.hovered() { t.field_hover_border } else { t.border };
+    ui.painter().rect_filled(chip, CornerRadius::same(4), t.hover);
+    ui.painter().rect_stroke(chip, CornerRadius::same(4), egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    crate::home::focus_ring(ui, &t, chip, &resp, 4);
+    // Grouped names ("Brand/primary") show their last part; the tooltip has the whole name.
+    let short = name.rsplit('/').next().unwrap_or(name);
+    crate::bidi::paint_name(ui.painter(), pos2(chip.min.x + 5.0, chip.center().y), short, regular(11.0), t.text, chip.width() - 10.0);
+    let open = resp.on_hover_text(name).clicked();
+    if !shown {
+        return (open, false);
     }
+    let dresp = ui.interact(dr, detach_id, Sense::click()).tip(tr("Detach style"));
+    if dresp.hovered() {
+        ui.painter().rect_filled(dr, CornerRadius::same(4), t.hover);
+    }
+    icons::paint(ui.painter(), dr.shrink(3.0), Icon::Detach, t.icon_secondary);
+    crate::home::focus_ring(ui, &t, dr, &dresp, 4);
+    (open, dresp.clicked())
 }
 
 /// Paint `i`'s row (swatch, colour or kind, opacity, visibility, remove); returns its area.
 /// One paint's row; `region`: a row of the regions selected in vector edit mode (#1875), which
 /// leaves out what belongs to the layer (its variable binding, the image crop). A click on its
-/// background highlights it for Cmd/Ctrl+C ([`crate::property_rows`]).
+/// background highlights it for Cmd/Ctrl+C ([`crate::property_rows`]). `style`: the name of the
+/// colour style the list is linked to, shown in place of the paint's own value.
 fn paint_row(
     app: &mut FigApp,
     ui: &mut Ui,
@@ -599,9 +596,11 @@ fn paint_row(
     region: bool,
     keyframe: Option<NodeId>,
     animated: bool,
+    style: Option<&str>,
 ) -> Rect {
     let t = Tokens::get(ui.ctx());
     let ids = ids.to_vec();
+    let slot = if fills { StyleSlot::Fill } else { StyleSlot::Stroke };
     let cmd = if fills { "fill.set" } else { "stroke.set" };
     let kind = if fills { PropertyKind::Fill } else { PropertyKind::Stroke };
     let highlight = crate::property_rows::fill(app, kind, i, t.selected_row);
@@ -652,12 +651,20 @@ fn paint_row(
                             ids.iter().all(|id| d.node(*id).is_some_and(|n| if fills { n.fills.len() } else { n.strokes.len() } == 1))
                         });
                         if only {
-                            style_picker::open(app, child, &ids, if fills { StyleSlot::Fill } else { StyleSlot::Stroke });
+                            style_picker::open(app, child, &ids, slot);
                         } else {
                             crate::variable_ui::open(child, &ids, &key, VariableType::Color, text_r.left_bottom());
                         }
                     }
                 }
+                // A paint from a linked colour style shows the style's name, not its own value.
+                _ if style.is_some() => match style_chip(child, style.unwrap_or_default(), text_r, Id::unique(("style_paint", fills, i))) {
+                    (_, true) => {
+                        app.run("style.detach", json!({"ids": ids, "which": slot.key()}));
+                    }
+                    (true, _) => style_picker::open(app, child, &ids, slot),
+                    _ => {}
+                },
                 PaintKind::Solid { color } => {
                     let hex = shown.unwrap_or(*color).to_hex();
                     if let Some(h) =
@@ -689,6 +696,8 @@ fn paint_row(
                 }
             }
         });
+        // The swatch opens the colour picker from the keyboard too: ring it while it has focus.
+        crate::home::focus_ring(ui, &t, sresp.rect, &sresp, 4);
         // A tracked colour is edited by its keyframe diamond, so the swatch leaves the picker closed.
         if !tracked {
             app.picker_control(crate::colorpicker::PickerTarget::Paint { fills, index: i, ids: ids.clone() }, &sresp);
@@ -753,6 +762,11 @@ fn paint_row(
         }
         if can_paste && menu_item(ui, paste, "") {
             app.run(if fills { "fill.paste" } else { "stroke.paste" }, json!({"ids": ids, "index": i}));
+            ui.close();
+        }
+        // The linked style, also where a bound variable's name stands in the row.
+        if style.is_some() && menu_item(ui, tr("Detach style"), "") {
+            app.run("style.detach", json!({"ids": ids, "which": slot.key()}));
             ui.close();
         }
     });
