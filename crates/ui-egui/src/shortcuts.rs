@@ -501,8 +501,17 @@ pub fn run_binding(app: &mut FigApp, id: &str) {
             app.run("tool.place", json!({}));
         }
         "select.children" if !dev && enter_text(app) => {}
+        // The sticky's key (Q) is a board's; in a design file with a layer inside a variant
+        // selected it selects the matching layers in all the set's variants.
+        "tool.sticky" if variant_layer_selected(app) => crate::menus::invoke(app, "select.matching"),
         _ => crate::menus::invoke(app, id),
     }
+}
+
+/// A design file in front with a layer inside a variant first in the selection.
+fn variant_layer_selected(app: &FigApp) -> bool {
+    let Ok(doc) = app.session.doc() else { return false };
+    !figcraft_engine::board::is_board(doc) && app.session.selection().first().is_some_and(|i| figcraft_engine::components::in_variant(doc, *i))
 }
 
 fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, repeat: bool, now: f64, ctx: &Context) -> bool {

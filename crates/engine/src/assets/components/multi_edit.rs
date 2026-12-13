@@ -761,14 +761,51 @@ fn name_path(doc: &Document, root: NodeId, id: NodeId) -> Option<Vec<(String, us
     Some(out)
 }
 
-/// The counterparts of layer `id` inside a variant: the layers at its name path ([`name_path`]) in
-/// the set's other variants, in the set's order, whatever their type. None when `id` isn't a layer
-/// inside a variant of a set (a variant itself, a plain component's layer, any other layer).
+/// Whether `id` is a layer inside a variant of a set (not the variant itself).
+pub fn in_variant(doc: &Document, id: NodeId) -> bool {
+    owning_component(doc, id).is_some_and(|v| v != id && variant_set(doc, v).is_some())
+}
+
+/// The text style an unnamed text layer shows (its text style link, font and size), `None` for any
+/// other layer. Its name is the one its characters give it, so it changes as each variant's text
+/// does: such a layer is matched by its style and place instead of its name.
+fn unnamed_text(n: &Node) -> Option<(Option<&str>, &str, &str, f64)> {
+    let t = n.kind.text()?;
+    let derived = crate::cmd::props::text_layer_name(&t.characters);
+    crate::cmd::props::text_name_is_derived(&n.name, derived.as_ref()).then_some((
+        n.styles.text.as_deref(),
+        t.style.font_family.as_str(),
+        t.style.font_style.as_str(),
+        t.style.font_size,
+    ))
+}
+
+/// The layers Select matching layers pairs with layer `id` inside a variant, in the set's other
+/// variants, in the set's order: the layer of the same type at its name path ([`name_path`]); for
+/// an unnamed text, the unnamed text of the same style at the same place among those in its
+/// parent, whatever it reads. None when `id` isn't a layer inside a variant of a set.
 pub fn variant_counterparts(doc: &Document, id: NodeId) -> Vec<NodeId> {
-    let Some(variant) = owning_component(doc, id).filter(|v| *v != id) else { return Vec::new() };
-    let (Some(set), Some(path)) = (variant_set(doc, variant), name_path(doc, variant, id)) else { return Vec::new() };
-    let others = doc.node(set).map(|n| n.children.as_slice()).unwrap_or_default();
-    others.iter().filter(|o| **o != variant && owning_component(doc, **o) == Some(**o)).filter_map(|o| find(doc, *o, &path)).collect()
+    let Some(n) = doc.node(id).filter(|_| in_variant(doc, id)) else { return Vec::new() };
+    let Some(variant) = owning_component(doc, id) else { return Vec::new() };
+    let Some(set) = variant_set(doc, variant) else { return Vec::new() };
+    let others = doc.node(set).map(|s| s.children.as_slice()).unwrap_or_default();
+    let others = others.iter().copied().filter(|o| *o != variant && owning_component(doc, *o) == Some(*o));
+    let style = unnamed_text(n);
+    match (style, n.parent) {
+        (Some(_), Some(parent)) => {
+            let alike = |p: NodeId| -> Vec<NodeId> {
+                let kids = doc.node(p).map(|pn| pn.children.as_slice()).unwrap_or_default();
+                kids.iter().copied().filter(|c| doc.node(*c).and_then(unnamed_text) == style).collect()
+            };
+            let (Some(path), Some(k)) = (name_path(doc, variant, parent), alike(parent).iter().position(|c| *c == id)) else { return Vec::new() };
+            others.filter_map(|o| find(doc, o, &path).and_then(|p| alike(p).get(k).copied())).collect()
+        }
+        _ => {
+            let Some(path) = name_path(doc, variant, id) else { return Vec::new() };
+            let ty = n.kind.type_name();
+            others.filter_map(|o| find(doc, o, &path)).filter(|t| doc.node(*t).is_some_and(|m| m.kind.type_name() == ty)).collect()
+        }
+    }
 }
 
 /// The layer at `path` ([`name_path`]) below `root`.

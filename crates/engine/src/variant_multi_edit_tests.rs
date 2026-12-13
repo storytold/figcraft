@@ -138,6 +138,49 @@ fn select_matching_in_a_variant_selects_its_counterparts_in_the_set_only() {
     assert!([bg_l, bg_xl, label_l].iter().all(|id| fill(&s, *id) == fill(&s, bg_s)));
 }
 
+/// A set of variants built by `fill`, which puts layers in each variant frame (named by its size).
+fn sized_set(s: &mut Session, sizes: &[&str], fill: impl Fn(&mut Session, NodeId, &str)) -> Vec<NodeId> {
+    let mut variants = Vec::new();
+    for (k, size) in sizes.iter().enumerate() {
+        let f = idv(&ex(s, "frame.create", json!({"x": k as f64 * 200.0, "y": 0, "width": 120, "height": 40, "name": format!("Size={size}")})));
+        fill(s, f, size);
+        variants.push(idv(&ex(s, "component.create", json!({"ids": [f]}))));
+    }
+    ex(s, "component.combineVariants", json!({"ids": variants.clone()}));
+    variants
+}
+
+#[test]
+fn select_matching_pairs_unnamed_texts_by_style_whatever_they_read() {
+    let mut s = Session::new();
+    let variants = sized_set(&mut s, &["Idle", "Busy"], |s, f, size| {
+        let text = if size == "Idle" { "Save" } else { "Saving…" };
+        ex(s, "text.create", json!({"text": text, "x": 10, "y": 10, "parent": f}));
+        // A bigger unnamed text beside it is another layer.
+        ex(s, "text.create", json!({"text": size, "x": 60, "y": 10, "parent": f, "props": {"fontSize": 30}}));
+    });
+    let small = |s: &Session, v: NodeId| kids(s, v).into_iter().find(|c| node(s, *c).kind.text().is_some_and(|t| t.style.font_size < 30.0)).unwrap();
+    let (save, saving) = (small(&s, variants[0]), small(&s, variants[1]));
+    assert_ne!(node(&s, save).name, node(&s, saving).name, "each is named by what it reads");
+    let sel = select_matching(&mut s, &[save]);
+    assert_eq!(sel, [save, saving], "the other variant's text of the same style, not the bigger one");
+}
+
+#[test]
+fn select_matching_leaves_out_a_layer_of_another_kind_under_the_same_name() {
+    let mut s = Session::new();
+    let variants = sized_set(&mut s, &["S", "M", "L"], |s, f, size| {
+        let shape = if size == "M" { "shape.ellipse" } else { "shape.rectangle" };
+        ex(s, shape, json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": f, "props": {"name": "Icon"}}));
+    });
+    let [s_icon, m_icon, l_icon] = [0, 1, 2].map(|k| layer(&s, variants[k], "Icon"));
+    let sel = select_matching(&mut s, &[s_icon]);
+    assert!(sel.contains(&l_icon) && !sel.contains(&m_icon), "the rectangles only: {sel:?}");
+    // So every selected layer takes a corner radius.
+    ex(&mut s, "node.set", json!({"ids": sel, "props": {"cornerRadius": 6}}));
+    assert_eq!(node(&s, l_icon).corners, node(&s, s_icon).corners);
+}
+
 #[test]
 fn select_matching_outside_a_variant_still_matches_name_and_type_on_the_page() {
     let mut s = Session::new();

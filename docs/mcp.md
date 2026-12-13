@@ -3515,8 +3515,11 @@ turned off 0°.
   when the rest of the selection is dragged. `select.all` / `select.inverse` skip hidden and locked
   layers. `select.matching` (Alt+Cmd/Ctrl+A) selects every layer on the page with the name and
   type of the first selected layer; when that layer is inside a variant, it selects instead each
-  selected layer inside a variant and the layer at the same name path in every other variant of
-  its set (the layers `component.multiEditVariants` edits together), so one edit reaches them all.
+  selected layer inside a variant and its match in every other variant of its set, so one edit
+  reaches them all: the layer of the same type at the same name path, or for a text layer still
+  named by its characters, the such text of the same style at the same place in the same parent,
+  whatever it reads. In a design file, Q with a layer inside a variant selected does the same (on
+  boards Q stays the sticky tool).
 - **Transform gestures**: with `pointer`, `shift` keeps proportions, `alt` resizes from the centre
   (both together too), dragging past the opposite edge flips (several layers mirror and flip);
   groups and several layers scale each layer along its own axes, keeping its rotation and flip;

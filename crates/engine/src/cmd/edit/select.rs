@@ -125,13 +125,12 @@ pub(super) fn select_sibling(s: &mut Session, dir: i64) -> Result<Value> {
 }
 
 /// What `select.matching` selects: with the first of `sel` a layer inside a variant, each selected
-/// layer inside a variant and its counterparts in the set's other variants (the layers editing
-/// variants together reaches); otherwise every layer on `page` with the name and type of the first
-/// of `sel`. The canvas previews the same set before the command runs.
+/// layer inside a variant and its counterparts in the set's other variants
+/// ([`crate::components::variant_counterparts`]); otherwise every layer on `page` with the name and
+/// type of the first of `sel`. The canvas previews the same set before the command runs.
 pub fn matching_layers(doc: &Document, page: NodeId, sel: &[NodeId]) -> Vec<NodeId> {
     let Some(first) = sel.first().and_then(|i| doc.node(*i)) else { return Vec::new() };
-    let in_variant =
-        |i: NodeId| crate::components::owning_component(doc, i).is_some_and(|v| v != i && crate::components::variant_set(doc, v).is_some());
+    let in_variant = |i: NodeId| crate::components::in_variant(doc, i);
     if in_variant(first.id) {
         let mut ids: Vec<NodeId> = Vec::new();
         for i in sel.iter().copied().filter(|i| in_variant(*i)) {
