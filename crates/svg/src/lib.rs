@@ -959,7 +959,9 @@ impl W<'_> {
                 // SVG anchors an RTL chunk at its right edge. Isolate each such
                 // line so trailing punctuation follows its own paragraph.
                 let rtl = self.opts.clipboard_name.is_some() && line.rtl;
-                let x = if rtl { line.x + line.width } else { x };
+                // The line box includes paragraph indent and excludes hanging
+                // punctuation. Anchor at the rightmost positioned glyph instead.
+                let x = if rtl { glyphs.iter().map(|g| g.x + g.advance).reduce(f64::max).unwrap_or(x) } else { x };
                 let span = spans
                     .tag("tspan")
                     .attr("x", num(x))

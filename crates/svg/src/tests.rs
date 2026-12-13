@@ -778,10 +778,13 @@ fn clipboard_names_are_limited_before_xml_escaping() {
 }
 
 fn paste_label(text: &str, align: figcraft_doc::TextAlignH, truncate: bool) -> String {
-    use figcraft_doc::{TextAutoResize, TextData};
+    paste_paragraph(figcraft_doc::TextData::new(text), align, truncate)
+}
+
+fn paste_paragraph(mut t: figcraft_doc::TextData, align: figcraft_doc::TextAlignH, truncate: bool) -> String {
+    use figcraft_doc::TextAutoResize;
     figcraft_text::scan_system_fonts();
     let mut doc = Document::new("Label");
-    let mut t = TextData::new(text);
     t.align_h = align;
     t.auto_resize = if truncate { TextAutoResize::Truncate } else { TextAutoResize::None };
     let id = doc.create(doc.first_page().unwrap(), NodeKind::Text(t.into()), "Caption", 0., 0., 180., if truncate { 18. } else { 120. }).unwrap();
@@ -809,4 +812,23 @@ fn clipboard_direction_follows_each_paragraph() {
     let svg = paste_label("Hello!\nשלום!", figcraft_doc::TextAlignH::Left, false);
     assert_eq!(svg.matches("direction=\"rtl\"").count(), 1, "{svg}");
     assert!(svg.contains("שלום!") && svg.contains("Hello!"));
+}
+
+#[test]
+fn positioned_rtl_hebrew_keeps_the_first_line_indent() {
+    let mut text = figcraft_doc::TextData::new("שלום!\nשלום!");
+    text.paragraph_indent = 24.;
+    let svg = paste_paragraph(text, figcraft_doc::TextAlignH::Right, false);
+    assert_eq!(svg.matches("<tspan x=\"156\"").count(), 2, "{svg}");
+    assert_eq!(svg.matches("שלום!").count(), 2, "{svg}");
+}
+
+#[test]
+fn positioned_rtl_hebrew_hangs_the_opening_quote_outside_the_box() {
+    let mut text = figcraft_doc::TextData::new("“שלום”");
+    text.hanging_punctuation = true;
+    let svg = paste_paragraph(text, figcraft_doc::TextAlignH::Right, false);
+    let (_, span) = svg.split_once("<tspan x=\"").unwrap();
+    let (x, _) = span.split_once('"').unwrap();
+    assert!(x.parse::<f64>().unwrap() > 180., "{svg}");
 }
