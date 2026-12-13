@@ -736,6 +736,9 @@ fn a_focused_callout_whose_twin_took_its_place_takes_no_key() {
 #[test]
 fn a_menu_opened_from_the_keyboard_takes_it_and_gives_it_back() {
     let (mut u, under, a, _) = line_over_a_layer();
+    // A callout shows too: another overlay the keyboard could reach behind the menu.
+    u.run("annotation.add", json!({"id": a, "label": "Spacing", "position": {"x": 40.0, "y": 0.0}}));
+    u.run("select.none", json!({}));
     u.ctx.enable_accesskit();
     u.frames(2, Vec::new);
     let (node, ..) = overlay_node(&mut u, "80").expect("the measurement's node");
@@ -754,6 +757,19 @@ fn a_menu_opened_from_the_keyboard_takes_it_and_gives_it_back() {
     assert!(!crate::live_tests::has_text(&shapes, "Remove measurement"), "the menu is closed");
     let (_, selected, focused) = overlay_node(&mut u, "80").unwrap();
     assert!(selected && focused, "back on the measurement, still picked");
+    // Opened again, Shift+Tab out of it (to the overlays behind it) closes it: no key lands behind
+    // a menu still showing.
+    key_press(&mut u, egui::Key::F10, egui::Modifiers::SHIFT);
+    u.frames(2, Vec::new);
+    assert_eq!(focused_node(&mut u).0, egui::accesskit::Role::MenuItem);
+    key_press(&mut u, egui::Key::Tab, egui::Modifiers::SHIFT);
+    u.frames(2, Vec::new);
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    assert!(!crate::live_tests::has_text(&shapes, "Remove measurement"), "the menu closed as the keyboard left it");
+    assert_ne!(focused_node(&mut u).0, egui::accesskit::Role::MenuItem);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.node(a).unwrap().measurements.len() == 1 && doc.node(a).unwrap().annotations.len() == 1);
+    focus_node(&mut u, node);
     // Opened again, Enter on its first item edits the label.
     key_press(&mut u, egui::Key::F10, egui::Modifiers::SHIFT);
     u.frames(2, Vec::new);
@@ -1261,6 +1277,34 @@ fn the_measurement_tool_starts_a_new_one_on_an_edge_already_measured() {
 }
 
 #[test]
+fn a_new_measurement_ends_on_the_layer_it_was_let_go_over() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 400, "height": 400})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80, "parent": f})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 240, "y": 220, "width": 80, "height": 80, "parent": f})).unwrap());
+    let c = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 300, "width": 80, "height": 80, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("select.none", json!({}));
+    u.run("tool.measure", json!({}));
+    u.frames(2, Vec::new);
+    let (on_a, on_b, on_c) = (u.app.to_screen(100.0, 100.0), u.app.to_screen(280.0, 260.0), u.app.to_screen(80.0, 340.0));
+    u.button(on_a, true);
+    u.frame(vec![egui::Event::PointerMoved(on_a + egui::vec2(20.0, 20.0))]);
+    // Let go over b, and on over c before the frame ends.
+    u.frame(vec![
+        egui::Event::PointerMoved(on_b),
+        egui::Event::PointerButton { pos: on_b, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        egui::Event::PointerMoved(on_c),
+    ]);
+    u.frames(2, Vec::new);
+    let doc = u.app.session.doc().unwrap();
+    let kept: Vec<_> = [a, b, c].into_iter().flat_map(|n| doc.node(n).unwrap().measurements.iter().map(move |m| (n, m.to))).collect();
+    let ends_on = |x| kept.iter().any(|&(from, to)| from == x || to == Some(x));
+    assert!(ends_on(b), "kept between a and b: {kept:?}");
+    assert!(!ends_on(c), "c, where the pointer went after, is not measured: {kept:?}");
+}
+
+#[test]
 fn a_shape_tool_draws_over_a_callout() {
     let mut s = Session::new();
     let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
@@ -1365,10 +1409,12 @@ fn a_drag_let_go_off_the_canvas_ends_even_when_the_pointer_comes_back_over_a_pin
     u.frames(2, Vec::new);
     u.button(line, true);
     u.frame(vec![egui::Event::PointerMoved(line + egui::vec2(10.0, 0.0))]);
-    u.frame(vec![egui::Event::PointerMoved(line + egui::vec2(30.0, 0.0))]);
-    // Let go out over the panel on the left, and back over the pin in the same frame.
+    u.frame(vec![egui::Event::PointerMoved(line + egui::vec2(20.0, 0.0))]);
+    // In one frame: on to 30 points along, out over the panel on the left and let go there, and
+    // back over the pin.
     let outside = egui::pos2(u.app.canvas.rect.min.x - 20.0, line.y);
     u.frame(vec![
+        egui::Event::PointerMoved(line + egui::vec2(30.0, 0.0)),
         egui::Event::PointerMoved(outside),
         egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
         egui::Event::PointerMoved(back),

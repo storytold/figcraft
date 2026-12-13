@@ -376,10 +376,11 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     // nothing into the design, and says so once for the whole drop.
     import_dropped(app, &ctx, hover_pos);
     let Some(pos) = hover_pos.filter(|p| app.canvas.rect.contains(*p)) else {
-        // A drag released off the canvas, or off the window, ends where the pointer was last seen.
+        // A drag released off the canvas, or off the window, ends where it was let go this frame
+        // (on the canvas too, before the pointer left it), or else where the pointer was last seen.
         if app.canvas.dragging && !ctx.input(|i| i.pointer.primary_down()) {
             app.canvas.dragging = false;
-            if let Some(at) = hover_pos.or_else(|| app.canvas.last_pointer.map(|p| app.to_screen(p.x, p.y))) {
+            if let Some(at) = crate::dev_mode::released_at(&ctx).or(hover_pos).or_else(|| app.canvas.last_pointer.map(|p| app.to_screen(p.x, p.y))) {
                 send(app, PointerKind::Up, at, &mods);
             }
         }
@@ -531,7 +532,13 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         super::autopan::pan(app, &ctx, pos);
     }
     if let Some(k) = kind {
-        let at = if matches!(k, PointerKind::Down) { press_pos.unwrap_or(pos) } else { pos };
+        // A release goes where the button went up, not where the pointer went next in the frame
+        // (a measurement ends on the layer it was let go over).
+        let at = match k {
+            PointerKind::Down => press_pos.unwrap_or(pos),
+            PointerKind::Up => release_pos.unwrap_or(pos),
+            _ => pos,
+        };
         send(app, k, at, &mods);
         // The pointer also let go within this frame (a quick click, or a slow frame): the tools get
         // the release too, so the press's gesture ends — a quick click with a shape tool still

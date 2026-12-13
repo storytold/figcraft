@@ -617,6 +617,19 @@ pub(crate) fn released_at(ctx: &egui::Context) -> Option<Pos2> {
     })
 }
 
+/// Where the pointer last was inside `rect` this frame before the primary button went up (with no
+/// release this frame, anywhere in it), if it was there at all.
+fn last_inside_before_release(ctx: &egui::Context, rect: Rect) -> Option<Pos2> {
+    ctx.input(|i| {
+        let up = |e: &egui::Event| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. });
+        let end = i.events.iter().position(up).unwrap_or(i.events.len());
+        i.events[..end].iter().rev().find_map(|e| match e {
+            egui::Event::PointerMoved(p) | egui::Event::PointerButton { pos: p, .. } if rect.contains(*p) => Some(*p),
+            _ => None,
+        })
+    })
+}
+
 /// Measurement `what` with its lines dragged `by` (screen) along `across`, the way the line that
 /// was grabbed moves across itself: its offset moved by whole page units (a drag along the line
 /// leaves it as it was) and its lines there.
@@ -766,11 +779,11 @@ fn input_with(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, b: &Buttons) -> 
 fn follow_press(app: &mut FigApp, ctx: &egui::Context, mut p: Press, pos: Pos2, b: &Buttons) {
     let down = b.down;
     // Where the pointer is, or where this frame let go: the drop lands there (let go off the
-    // canvas: where it last was on it).
+    // canvas: where it last was on it, earlier this frame or before).
     let pos = match (down, b.release_at) {
         (true, _) | (false, None) => pos,
         (false, Some(r)) if app.canvas.rect.contains(r) => r,
-        (false, Some(_)) => p.at,
+        (false, Some(_)) => last_inside_before_release(ctx, app.canvas.rect).unwrap_or(p.at),
     };
     p.moved |= (pos - p.from).length() > DRAG_SLOP;
     p.at = pos;
@@ -845,6 +858,11 @@ pub fn focus_stops(app: &mut FigApp, ui: &mut Ui) {
             }
             continue;
         }
+        // An open overlay menu has the keyboard: nothing behind it acts while it shows (it closes
+        // when the keyboard leaves it, see [`menu`]).
+        if app.ui.dev.menu.is_some() {
+            continue;
+        }
         let (delete, enter, menu, escape) = ui.input_mut(|i| {
             let none = egui::Modifiers::NONE;
             (
@@ -901,7 +919,7 @@ pub fn label_line(app: &FigApp) -> Option<usize> {
 }
 
 /// A callout or measurement let go off the canvas (over a panel, or outside the window) lands
-/// where the pointer last was on the canvas.
+/// where the pointer last was on the canvas (earlier in the frame it was let go in, or before).
 pub fn end_released(app: &mut FigApp, ctx: &egui::Context) {
     // So does a right press taken here: its release off the canvas ends the claim.
     if !ctx.input(|i| i.pointer.button_down(egui::PointerButton::Secondary)) {
@@ -912,7 +930,12 @@ pub fn end_released(app: &mut FigApp, ctx: &egui::Context) {
     }
     follow(app);
     app.ui.dev.preview.clear();
-    if let Some(p) = app.ui.dev.press.take().filter(|p| p.moved) {
+    let Some(mut p) = app.ui.dev.press.take() else { return };
+    if let Some(at) = last_inside_before_release(ctx, app.canvas.rect) {
+        p.moved |= (at - p.from).length() > DRAG_SLOP;
+        p.at = at;
+    }
+    if p.moved {
         drop_moved(app, p);
     }
 }
@@ -1040,7 +1063,17 @@ pub fn menu(app: &mut FigApp, ctx: &egui::Context) {
     let away = ctx.cumulative_frame_nr() != opened && ctx.input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer();
     // This Escape closes the menu: what is behind it leaves it alone.
     let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
-    if action.is_some() || relabel || away || escape {
+    // Given the keyboard, the menu closes once it leaves it (Tab or Shift+Tab past its items, a
+    // click elsewhere), so no key lands behind a menu still showing.
+    let left = matches!(app.ui.dev.menu_keys, Some((_, true)))
+        && !ctx
+            .memory(|m| m.focused())
+            .and_then(|f| ctx.viewport(|v| v.prev_pass.widgets.get(f).copied()))
+            .is_some_and(|w| w.layer_id == resp.response.layer_id);
+    if left && action.is_none() && !relabel && !escape {
+        app.ui.dev.menu = None;
+        app.ui.dev.menu_keys = None;
+    } else if action.is_some() || relabel || away || escape {
         app.ui.dev.menu = None;
         // Opened from the keyboard, the keyboard goes back: after Escape to the stop it was opened
         // from, after a pick to the canvas (the label field takes it for Edit label), after a
