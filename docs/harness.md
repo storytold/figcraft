@@ -119,10 +119,13 @@ offers a few example requests, or the connection choices when nothing is connect
 - **Messages.** *Copy* under an answer, *Edit* under the last request (it goes back in the box),
   *Try again* on a failed turn. A request typed while the agent works is queued above the composer
   (removable) and sent when the turn ends; a failed turn holds the queue. A quick action picked in
-  another file while a turn runs waits in that file's conversation and goes once it is on screen.
-  The draft, its images, @-named layers and picked skills stay with their open file: another file's
-  conversation shows an empty composer, they come back with their file, and saving the file under
-  a new name keeps them. Two new files never saved have a conversation each, even with one name.
+  another file while a turn runs waits for that file's conversation and goes once it is on screen,
+  as a queued request does: on its own, leaving whatever the composer holds there. The draft, its
+  images, @-named layers and picked skills stay with their open file: another file's conversation
+  shows an empty composer, and they come back with their file. Saving a file under a new name
+  keeps its conversation going (history, the model's context, queue and composer), kept from then
+  on under the new name; the old name keeps a copy. Two new files never saved have a conversation
+  each, even with one name.
 - **History.** The clock in the header lists this file's chats; *New chat* keeps the last one there.
   Each chat is `<slug>[-<time>].ui.json` / `.context.json`, and `<slug>.current` names the one
   shown. *Delete this chat* removes its files.

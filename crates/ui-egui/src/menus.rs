@@ -358,10 +358,15 @@ pub fn available(id: &str) -> bool {
         && !platform_hides(id)
 }
 
-/// Commands this platform can't run, left out of its menus: the browser can neither start another
-/// app nor see the file it saves, and has no video encoder.
+/// Commands this platform can't run, left out of its menus and the Actions palette.
 fn platform_hides(id: &str) -> bool {
-    cfg!(target_arch = "wasm32") && matches!(id, "image.editInPhotoCraft" | "motion.export")
+    cfg!(target_arch = "wasm32") && browser_lacks(id)
+}
+
+/// Commands the browser can't run: it can neither start another app nor see the file it saves,
+/// has no video encoder, and has one window, so the Agent chat can't move into another.
+pub(crate) fn browser_lacks(id: &str) -> bool {
+    matches!(id, "image.editInPhotoCraft" | "motion.export" | "agent.window")
 }
 
 /// Whether this build runs plugins. The browser version has no plugin runtime (#2720): its main

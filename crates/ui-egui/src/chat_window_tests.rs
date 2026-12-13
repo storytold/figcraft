@@ -107,6 +107,10 @@ fn a_one_window_build_keeps_the_chat_in_the_panel() {
     u.run("agent.window", json!({"on": true}));
     assert_eq!(popped(&u), Value::Null, "the browser has one window");
     assert_eq!(u.app.ui.left_tab, LeftTab::Agent);
+    // The browser's Actions palette doesn't offer it either; the desktop app's search finds it.
+    assert!(crate::menus::browser_lacks("agent.window"));
+    let found = crate::menus::command_sections("chat in a new window").iter().any(|(_, rows)| rows.iter().any(|r| r.key == "command:agent.window"));
+    assert_eq!(found, cfg!(not(target_arch = "wasm32")));
 }
 
 #[test]
@@ -454,23 +458,36 @@ fn png() -> Vec<u8> {
 }
 
 #[test]
-fn saving_the_file_keeps_what_its_composer_holds() {
+fn saving_the_file_keeps_its_conversation_and_what_its_composer_holds() {
     let mut u = agent_tab();
     let second = Second::install(&u);
+    // Conversations kept on disk, as the app keeps them.
+    let dir = std::env::temp_dir().join(format!("figcraft-chat-saved-{}", std::process::id()));
+    let chats = dir.join("agent-chats");
+    let _ = std::fs::create_dir_all(&chats);
+    u.app.chat.chats_dir = Some(chats.clone());
     u.run("agent.window", json!({"on": true}));
     second.frame(&mut u, vec![]);
-    let key = u.app.chat.doc_key.clone();
+    let key = u.app.chat.doc_key.clone().expect("the file's conversation");
+    // Its history, the model's context, a request held in the queue, a draft and an image.
+    u.app.chat.entries = vec![Entry::User("Make a pricing card".into()), Entry::Assistant("Done: one card.".into())];
+    let _ = std::fs::write(chats.join(format!("{key}.context.json")), "[\"the model's context\"]");
+    u.app.chat.queue.push("Then a footer".into());
+    u.app.chat.turn_failed = true;
     u.app.chat.draft = "unsent".into();
     let ctx = u.ctx.clone();
     u.app.chat.attach_png(&ctx, "shot.png".into(), &png());
     assert_eq!(u.app.chat.images.len(), 1);
     // Saved under a name for the first time: the same open file, now with a path.
-    let dir = std::env::temp_dir().join(format!("figcraft-chat-saved-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
     u.run("file.saveAs", json!({"path": dir.join("saved.figcraft").to_string_lossy()}));
     second.frame(&mut u, vec![]);
-    assert_ne!(u.app.chat.doc_key, key, "the conversation of the file under its new name");
+    let now = u.app.chat.doc_key.clone().expect("the file's conversation");
+    assert_ne!(now, key, "kept under the file's new name");
+    assert_eq!(u.app.chat.entries.len(), 2, "its history");
+    assert_eq!(u.app.chat.queue, ["Then a footer"], "its queue");
     assert_eq!((u.app.chat.draft.as_str(), u.app.chat.images.len()), ("unsent", 1), "the draft and its image are still in the composer");
+    let context = std::fs::read_to_string(chats.join(format!("{now}.context.json"))).unwrap_or_default();
+    assert!(context.contains("the model's context"), "the model's context goes on: {context:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -499,8 +516,18 @@ fn a_quick_action_asked_in_another_file_during_a_turn_waits_for_that_file() {
     u.app.chat.agents.providers.push(p);
     u.app.chat.agents.active = u.app.chat.agents.providers.len() - 1;
     u.run("agent.window", json!({"on": true}));
+    // The other file's composer holds a draft and an image of the person's own.
+    crate::windows::as_window(&mut u.app, other, |app| crate::chat::ask(app, None));
+    draw_chat_in(&mut u, other);
+    u.app.chat.draft = "my own".into();
+    let ctx = u.ctx.clone();
+    u.app.chat.attach_png(&ctx, "mine.png".into(), &png());
+    // Then the chat works in the main window's file again.
+    crate::chat::ask(&mut u.app, None);
     second.frame(&mut u, vec![]);
+    assert_eq!(popped(&u)["home"], json!(0));
     let key = u.app.chat.doc_key.clone();
+    assert!(u.app.chat.draft.is_empty() && u.app.chat.images.is_empty(), "the other file's composer waits for it");
     u.app.chat.draft = "unsent".into();
 
     // A turn for the main window's file is running when a quick action is picked in the other one.
@@ -522,6 +549,8 @@ fn a_quick_action_asked_in_another_file_during_a_turn_waits_for_that_file() {
     assert_ne!(u.app.chat.doc_key, key);
     assert_eq!((u.app.chat.window, u.app.chat.document), (Some(other), Some(other_file)), "its tool calls act on the file it was asked in");
     assert_ne!(u.app.chat.document, Some(file));
+    assert!(!u.app.chat.entries.iter().any(|e| matches!(e, Entry::Refs { images, .. } if !images.is_empty())), "sent without the person's image");
+    assert_eq!((u.app.chat.draft.as_str(), u.app.chat.images.len()), ("my own", 1), "the person's draft and image are still in its composer");
 }
 
 #[test]

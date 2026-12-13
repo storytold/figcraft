@@ -397,6 +397,9 @@ pub struct Chat {
     /// The open document whose conversation is on screen (its uid): unlike `doc_key`, it stays
     /// when the file is saved under a new name and differs between two unsaved files.
     live_doc: Option<u64>,
+    /// Quick actions asked for in an open document (by uid) while another one's turn ran, sent once
+    /// its conversation is on screen.
+    waiting: std::collections::HashMap<u64, Vec<String>>,
     /// The last turn ended in an error: queued requests wait for the person.
     pub(crate) turn_failed: bool,
     /// New chat was asked for while a turn was running: it opens once that turn is over.
@@ -780,21 +783,31 @@ impl Chat {
 
     /// Show the conversation of the document now in front (a tab switch, a new file), `uid` being
     /// that open document's. A running turn keeps the conversation it started with. The same
-    /// document saved under a new name keeps what its composer holds.
+    /// document saved under a new name keeps its conversation.
     fn sync_document(&mut self, key: Option<String>, uid: Option<u64>) {
         if self.running {
             return;
         }
-        if self.doc_key == key {
-            self.live_doc = uid;
-            return;
+        if self.doc_key != key {
+            if uid.is_some() && self.live_doc == uid {
+                self.carry_conversation(key);
+            } else {
+                self.show_document(key, uid);
+            }
         }
-        let same_doc = uid.is_some() && self.live_doc == uid;
+        self.live_doc = uid;
+        // Quick actions asked for in this document while another one's turn ran.
+        if let Some(waiting) = uid.and_then(|d| self.waiting.remove(&d)) {
+            self.queue.extend(waiting);
+        }
+    }
+
+    /// Show the conversation of another document, `uid` being that open document's: the one on
+    /// screen keeps its queue and composer until it shows again.
+    fn show_document(&mut self, key: Option<String>, uid: Option<u64>) {
         self.save_entries();
         self.park_queue();
-        if !same_doc {
-            self.park_composer();
-        }
+        self.park_composer();
         self.doc_key = key;
         self.live_doc = uid;
         // The document may have moved on to a newer conversation.
@@ -806,8 +819,40 @@ impl Chat {
         self.design_sent = None;
         self.catalog_sent = None;
         self.pages_sent = None;
-        if !same_doc {
-            self.unpark_composer();
+        self.unpark_composer();
+        if let Some(w) = &self.worker {
+            let _ = w.set_history(self.context_path());
+        }
+    }
+
+    /// The document on screen was saved under a new name (`key`): its conversation goes on as it
+    /// was, with its history, the model's context, queue and composer, now kept under the new
+    /// name. The file under the old name keeps a copy.
+    fn carry_conversation(&mut self, key: Option<String>) {
+        self.save_entries();
+        let was = self.conv();
+        self.doc_key = key;
+        let (Some(was), Some(doc)) = (was, self.doc_key.clone()) else {
+            self.conv_key = None;
+            return;
+        };
+        let taken = |key: &str| {
+            ["ui.json", "context.json"].iter().any(|ext| self.chats_dir.as_ref().is_some_and(|d| d.join(format!("{key}.{ext}")).exists()))
+        };
+        let conv = if taken(&doc) {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            format!("{doc}-{stamp}")
+        } else {
+            doc.clone()
+        };
+        if let Some(dir) = &self.chats_dir {
+            for ext in ["ui.json", "context.json"] {
+                let _ = std::fs::copy(dir.join(format!("{was}.{ext}")), dir.join(format!("{conv}.{ext}")));
+            }
+        }
+        self.conv_key = (conv != doc).then(|| conv.clone());
+        if let Some(path) = self.current_path() {
+            let _ = figcraft_agent::config::write_private(&path, conv.as_bytes());
         }
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
@@ -821,11 +866,27 @@ impl Chat {
         (!k.is_empty() && k != doc && !k.contains(['/', '\\', '.'])).then_some(k)
     }
 
-    /// Queue `request` in document `doc`'s conversation while another file's turn runs: it goes
-    /// once that conversation is on screen again, never into the running one.
-    fn queue_for(&mut self, doc: &str, request: String) {
-        let conv = self.newer_conversation(doc).unwrap_or_else(|| doc.to_string());
-        self.parked.entry(conv).or_default().0.push(request);
+    /// Queue `request` for open document `doc` while another one's turn runs: it goes once that
+    /// document's conversation is on screen again (even under a new name), never into the running
+    /// one.
+    fn queue_for(&mut self, doc: u64, request: String) {
+        self.waiting.entry(doc).or_default().push(request);
+    }
+
+    /// What the composer holds, leaving it empty.
+    fn take_composer(&mut self) -> Composer {
+        Composer {
+            draft: std::mem::take(&mut self.draft),
+            images: std::mem::take(&mut self.images),
+            mentioned: std::mem::take(&mut self.mentioned),
+            skills: std::mem::take(&mut self.picked_skills),
+            hidden: self.hidden.take(),
+        }
+    }
+
+    /// Put `c` back in the composer.
+    fn put_composer(&mut self, c: Composer) {
+        (self.draft, self.images, self.mentioned, self.picked_skills, self.hidden) = (c.draft, c.images, c.mentioned, c.skills, c.hidden);
     }
 
     /// The composer of the document on screen waits for it while another one's conversation
@@ -833,13 +894,7 @@ impl Chat {
     /// loaded), it stays.
     fn park_composer(&mut self) {
         let Some(doc) = self.live_doc else { return };
-        let composer = Composer {
-            draft: std::mem::take(&mut self.draft),
-            images: std::mem::take(&mut self.images),
-            mentioned: std::mem::take(&mut self.mentioned),
-            skills: std::mem::take(&mut self.picked_skills),
-            hidden: self.hidden.take(),
-        };
+        let composer = self.take_composer();
         let empty = composer.draft.is_empty() && composer.images.is_empty() && composer.mentioned.is_empty() && composer.skills.is_empty();
         if !empty || composer.hidden.is_some() {
             self.composers.insert(doc, composer);
@@ -849,7 +904,7 @@ impl Chat {
     /// The composer as it was left for the document now on screen (empty for one that had none).
     fn unpark_composer(&mut self) {
         if let Some(c) = self.live_doc.and_then(|doc| self.composers.remove(&doc)) {
-            (self.draft, self.images, self.mentioned, self.picked_skills, self.hidden) = (c.draft, c.images, c.mentioned, c.skills, c.hidden);
+            self.put_composer(c);
         }
     }
 
@@ -2928,8 +2983,6 @@ fn conversation(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
 fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     let path = app.services.agent_config_path();
     app.chat.ensure_loaded(path);
-    let (key, uid) = on_screen(app);
-    app.chat.sync_document(key, uid);
     app.chat.pump();
     let was_running = app.chat.running;
     let events: Vec<ChatEvent> = app.chat.worker.as_ref().map(|w| w.events.try_iter().collect()).unwrap_or_default();
@@ -2951,11 +3004,15 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
         app.chat.error = None;
         app.chat.focus_composer = true;
     }
+    // With the turn over, the conversation of the file now in front shows before its composer
+    // draws or takes a key.
+    let (key, uid) = on_screen(app);
+    app.chat.sync_document(key, uid);
     // The next queued request goes once the turn is over (not after a failure: the person may want
     // to fix the connection first), and only into the file and conversation it was typed in.
     if !app.chat.running && !app.chat.turn_failed && !app.chat.queue.is_empty() && document_key(app) == app.chat.doc_key {
-        app.chat.draft = app.chat.queue.remove(0);
-        send(app, ctx);
+        let request = app.chat.queue.remove(0);
+        send_queued(app, ctx, request);
     }
     refresh_selection(app);
     app.chat.slash_hits = match &app.chat.slash {
@@ -3152,6 +3209,21 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             set_window(app, ctx, None);
         }
         Some(Action::Use(_) | Action::Remove(_) | Action::RemoveImage(_) | Action::Unqueue(_)) | None => {}
+    }
+}
+
+/// Send a queued `request` as it was queued: what the composer holds meanwhile (a draft, its
+/// images, @-named layers, skills) stays there for the person's own next request.
+fn send_queued(app: &mut FigApp, ctx: &egui::Context, request: String) {
+    let kept = app.chat.take_composer();
+    app.chat.draft = request;
+    send(app, ctx);
+    let unsent = std::mem::take(&mut app.chat.draft);
+    app.chat.put_composer(kept);
+    if !unsent.is_empty() {
+        // Not sent (no connection): it waits at the head of the queue, held like after a failed turn.
+        app.chat.queue.insert(0, unsent);
+        app.chat.turn_failed = true;
     }
 }
 
@@ -3934,10 +4006,10 @@ pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
     let (key, uid) = on_screen(app);
     app.chat.sync_document(key.clone(), uid);
     if app.chat.running && key != app.chat.doc_key {
-        // Another file's turn is running: the request waits in this file's conversation, and the
+        // Another file's turn is running: the request waits for this file's conversation, and the
         // composer keeps what was typed there.
-        if let Some(key) = key {
-            app.chat.queue_for(&key, prompt.to_string());
+        if let Some(uid) = uid {
+            app.chat.queue_for(uid, prompt.to_string());
         }
         return;
     }
