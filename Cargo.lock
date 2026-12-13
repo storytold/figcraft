@@ -3360,6 +3360,7 @@ dependencies = [
  "moxcms",
  "png 0.18.1",
  "rayon",
+ "serde_json",
  "tiny-skia 0.12.0",
 ]
 

@@ -760,7 +760,10 @@ impl crate::scene::Layers for GpuLayers<'_> {
                 Some((_, texture, size)) => (texture.create_view(&wgpu::TextureViewDescriptor::default()), *size),
                 None => (source.clone(), size),
             };
-            let (x0, y0) = (scale_px(x, scale), scale_px(y, scale));
+            // The crop's corner scales like a length but may be 0: rounding it through `scale_px`
+            // (which floors a length at 1) would move a level's crop one pixel in from the layer's
+            // edge and drop its first row/column. Only the size is kept at least one.
+            let (x0, y0) = (scale_at(x, scale), scale_at(y, scale));
             let (cw, ch) =
                 (scale_px(w, scale).min(read_size.0.saturating_sub(x0)).max(1), scale_px(h, scale).min(read_size.1.saturating_sub(y0)).max(1));
             let (level, scratch) =
@@ -970,6 +973,13 @@ pub(crate) fn level_scale(d: f64, (w, h): (u32, u32)) -> f64 {
 fn scale_px(v: u32, scale: f64) -> u32 {
     let scaled = (f64::from(v) * scale).round();
     if scaled.is_finite() { (scaled.max(1.0) as u32).max(1) } else { 1 }
+}
+
+/// A coordinate at `scale` (rounded to the nearest pixel, may be 0 where `scale_px` would clamp a
+/// length to 1).
+fn scale_at(v: u32, scale: f64) -> u32 {
+    let scaled = (f64::from(v) * scale).round();
+    if scaled.is_finite() { scaled.max(0.0) as u32 } else { 0 }
 }
 
 /// The pixels of a progressive blur's `k`th level (its index in `levels`) that the blend can pick,

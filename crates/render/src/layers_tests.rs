@@ -219,6 +219,32 @@ fn a_text_run_with_a_pattern_fill_is_not_kept() {
     assert_eq!(super::layers::kept_bytes(), 0, "a text layer with a patterned run is drawn every frame");
 }
 
+/// An edit in place — [`Document::get_mut`](figcraft_doc::Document::get_mut) on a node that isn't
+/// otherwise shared keeps its `Arc`, so its address is unchanged — draws the kept layer again: its
+/// key follows what the node draws, not where it lives in memory.
+#[test]
+fn a_kept_layer_sees_an_edit_in_place() {
+    let _turn = turn();
+    let mut d = Document::new("edited in place");
+    let p = d.first_page().unwrap();
+    let group = d.create(p, NodeKind::Group, "Group", 20.0, 20.0, 120.0, 120.0).unwrap();
+    d.get_mut(group).unwrap().opacity = 0.5;
+    let child = d.create(group, NodeKind::Rectangle, "Child", 0.0, 0.0, 100.0, 100.0).unwrap();
+    d.get_mut(child).unwrap().fills = vec![Paint::solid(Color::from_hex("E03030").unwrap())];
+    let mut doc = Arc::new(d);
+    let a = view_at(0.0);
+    // Two frames settle the group's layer, which a later frame reuses.
+    let _ = drawn(&doc, p, &a, 71);
+    let before = drawn(&doc, p, &a, 71);
+    // Recolour the child through the sole owner: no `Arc` is cloned, so the node's address (which
+    // an address-keyed cache would hash) stays the same.
+    Arc::get_mut(&mut doc).expect("sole owner after the renders").get_mut(child).unwrap().fills =
+        vec![Paint::solid(Color::from_hex("2040E0").unwrap())];
+    let changed = drawn(&doc, p, &a, 71);
+    assert_ne!(before.data(), changed.data(), "the recolour shows through the kept group");
+    assert_eq!(changed.data(), drawn(&doc, p, &a, 0).data(), "the edited layer is drawn as a fresh render does");
+}
+
 /// An edited layer's older version is dropped with the entry it was kept in: its key never hits
 /// again, and the node it holds is memory the pixel budget doesn't count.
 #[test]

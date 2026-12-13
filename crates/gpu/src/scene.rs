@@ -906,7 +906,8 @@ impl Builder<'_> {
             return Ok(());
         }
         let xf = view.transform();
-        let key = self.shadow_key(mask, u64::MAX - 2, xf * Affine::translate((x0, y0)));
+        let masked: Vec<(NodeId, u64)> = content.iter().filter_map(|id| self.doc.node(*id).map(|cn| (*id, content_hash(self.doc, cn, 0)))).collect();
+        let key = self.shadow_key_masked(mask, u64::MAX - 2, xf * Affine::translate((x0, y0)), &masked);
         let sampler = ImageSampler { x_extend: Extend::Pad, y_extend: Extend::Pad, quality: ImageQuality::Low, alpha: 1.0 };
         if let Some(hit) = self.layers.kept_shadow(key) {
             if let Some(s) = &mut self.scene {
@@ -1586,6 +1587,13 @@ impl Builder<'_> {
         layer_key(self.doc, n, index, xf)
     }
 
+    /// [`shadow_key`] for a masked layer: the contents the mask clips (their hashes) are part of
+    /// the key too, because the key of the mask itself can't see a sibling that changed without
+    /// moving (a recolour or an edit that keeps its bounds).
+    fn shadow_key_masked(&self, mask: &Node, index: u64, xf: Affine, content: &[(NodeId, u64)]) -> (u64, u64) {
+        layer_key_with(self.doc, mask, index, xf, content)
+    }
+
     /// A layer for the node's opacity and blend mode, clipped to what the scene can see: the whole
     /// target (the builder doesn't know the view's bounds here; the canvas keeps its view).
     fn push_layer(&mut self, n: &Node) {
@@ -2031,6 +2039,10 @@ fn silhouette_scene(
     (dx, dy): (f64, f64),
     rect: KRect,
 ) {
+    // As the renderer casts it (`shadow::outline_drop_shadow`): without a spread the offset is
+    // whole device pixels, so the shadow lands where the CPU's does (a fractional offset would put
+    // its penumbra a device pixel off, halved at a zoom that isn't 1×).
+    let (dx, dy) = if spread != 0.0 && dx.is_finite() && dy.is_finite() { (dx, dy) } else { (f64::from(whole_px(dx)), f64::from(whole_px(dy))) };
     let at = KAffine::translate((dx, dy)) * k_affine(layer_xf);
     let white = PColor::new([1.0, 1.0, 1.0, 1.0]);
     for (path, rule) in outlines {
@@ -2133,8 +2145,19 @@ pub(crate) fn layer_rect_for(doc: &Document, id: NodeId, view: &View) -> Option<
 }
 
 fn layer_key(doc: &Document, n: &Node, index: u64, xf: Affine) -> (u64, u64) {
+    layer_key_with(doc, n, index, xf, &[])
+}
+
+/// [`layer_key`], with `masked` — the contents a mask clips — hashed in as well. The mask's own
+/// subtree doesn't hold them, so without them a sibling edited in place (same bounds) would keep
+/// the mask's key and the kept pixels of the old contents.
+fn layer_key_with(doc: &Document, n: &Node, index: u64, xf: Affine, masked: &[(NodeId, u64)]) -> (u64, u64) {
     let mut first = std::collections::hash_map::DefaultHasher::new();
     content_hash(doc, n, 0).hash(&mut first);
+    for (id, h) in masked {
+        id.hash(&mut first);
+        h.hash(&mut first);
+    }
     // What the layer draws from outside its subtree, as in [`step_key`].
     hash_pattern_sources(doc, n, 0, &mut std::collections::HashSet::new(), &mut first);
     figcraft_render::images_id(doc).hash(&mut first);

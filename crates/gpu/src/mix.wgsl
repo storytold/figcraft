@@ -88,12 +88,15 @@ fn sigma_at(k: i32) -> f32 {
 
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    // `pos` is the fragment's centre (`ix + 0.5`); `t0` already carries the pixel centre's half,
+    // so the ramp is sampled at the pixel's own integer coordinates, as the renderer works it out
+    // (`figcraft_render::blur::Ramp`, `t0 + x*tx + y*ty` with integer `x`, `y`).
     let c = vec2<i32>(pos.xy);
     let n = i32(params.count);
     if (n < 2) {
         return at_level(max(n - 1, 0), c);
     }
-    let t = clamp(params.t0 + pos.x * params.tx + pos.y * params.ty, 0.0, 1.0);
+    let t = clamp(params.t0 + f32(c.x) * params.tx + f32(c.y) * params.ty, 0.0, 1.0);
     let s = params.s0 + (params.s1 - params.s0) * t;
     var k = 0;
     for (var i = 0; i < n; i = i + 1) {

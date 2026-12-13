@@ -66,7 +66,7 @@ function Resolve-DxcRelease([string] $TargetDir) {
   New-Item -ItemType Directory -Force -Path $cache | Out-Null
   $archive = Join-Path $cache $DxcArchive
   if (-not (Test-Path -LiteralPath $archive)) {
-    Write-Output "==> DXC $DxcVersion ($DxcArchive)"
+    Write-Host "==> DXC $DxcVersion ($DxcArchive)"
     Invoke-WebRequest -Uri $DxcUrl -OutFile $archive -UseBasicParsing
   }
   # Every build checks the cached archive and unpacks it afresh: what ships (and gets signed) is

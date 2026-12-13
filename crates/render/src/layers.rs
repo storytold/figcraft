@@ -45,8 +45,8 @@ pub(crate) const MAX_LAYER_PIXELS: f64 = 4_194_304.0;
 const BUDGET: usize = 128 << 20;
 
 struct Entry {
-    /// The layer's node, held so its address can't be reused by another node while the entry
-    /// lives (see [`key`]).
+    /// The layer's root node, held so [`put`] can drop an edited node's older versions (they never
+    /// hit again, and the nodes they hold aren't counted in the pixel budget).
     root: Arc<Node>,
     layer: Arc<Layer>,
     bytes: usize,
@@ -128,8 +128,8 @@ fn cacheable_subtree(ctx: &Ctx, n: &Node, depth: usize) -> bool {
 }
 
 /// The kept layer of `n` drawn through `page_xf` (local → page device pixels), if there is one.
-/// `root` is the node itself: the entry's own copy is compared by pointer, so a key that matches
-/// another node (a hash collision, or an address reused after the entry was made) is a miss.
+/// `root` is the node itself: the entry's own copy is compared by pointer, so a value-hash that
+/// matches another node (a collision) is a miss.
 pub(crate) fn get(key: Key, root: &Arc<Node>) -> Option<Arc<Layer>> {
     let mut state = state().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     state.tick += 1;
@@ -241,7 +241,7 @@ pub(crate) fn key(ctx: &Ctx, n: &Node, page_xf: Affine) -> Key {
     // An image that arrived (or changed) after a layer was drawn changes what its paints show
     // without changing a node: a collaborative image entry, an import finishing.
     ctx.images.hash(&mut first);
-    subtree(ctx.doc, n, 0).hash(&mut first);
+    subtree(ctx.doc, n, 0, false).hash(&mut first);
     let mut second = DefaultHasher::new();
     for v in page_xf.as_coeffs().map(f64::to_bits) {
         v.hash(&mut second);
@@ -249,20 +249,41 @@ pub(crate) fn key(ctx: &Ctx, n: &Node, page_xf: Affine) -> Key {
     (first.finish(), second.finish())
 }
 
-/// The identity of a node and everything under it: nodes are shared `Arc`s, so a changed node is a
-/// new address, and a changed child shows here as a changed address too. An address alone could
-/// name another node once the old one is freed, so a [`Entry`] holds its layer's node (the root,
-/// whose change is what moves its children) and [`get`] compares them by pointer: a reused address
-/// then never yields old pixels.
-fn subtree(doc: &Document, n: &Node, depth: usize) -> u64 {
+/// The identity of a node and everything under it, by value: what it draws. Hashed from its data,
+/// not its `Arc` address, so an edit in place — [`Document::get_mut`](figcraft_doc::Document::get_mut)
+/// keeps the address when the node isn't otherwise shared — still changes it. A child is looked up
+/// from `doc`, so its change shows here as a change. `own_transform` says whether the node's own
+/// placement is part of it (for the root it isn't: a drag moves the layer, which [`key`]'s transform
+/// hash sees, without changing what it draws).
+fn subtree(doc: &Document, n: &Node, depth: usize, own_transform: bool) -> u64 {
     let mut h = DefaultHasher::new();
-    (n as *const Node as usize).hash(&mut h);
+    let mut copy = n.clone();
+    if !own_transform {
+        copy.transform = Affine::IDENTITY;
+    }
+    if serde_json::to_writer(HashSink(&mut h), &copy).is_err() {
+        // Unserialisable is as good as changed: make the key unique.
+        (n as *const Node as usize).hash(&mut h);
+    }
     if depth < 64 {
         for c in &n.children {
             if let Some(cn) = doc.node(*c) {
-                subtree(doc, cn, depth + 1).hash(&mut h);
+                subtree(doc, cn, depth + 1, true).hash(&mut h);
             }
         }
     }
     h.finish()
+}
+
+/// A writer that feeds serialized bytes to a hasher (no allocation).
+struct HashSink<'a>(&'a mut DefaultHasher);
+
+impl std::io::Write for HashSink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
