@@ -140,6 +140,11 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "file.export" | "file.exportSvg" => app.ui.export_preview = true,
         "file.exportFramesPdf" => export_page_file(app, id, "pdf"),
         "file.exportPrototypeHtml" => export_page_file(app, id, "html"),
+        // The open page's animation as a GIF, like the timeline's Export button.
+        "motion.export" => match app.session.page() {
+            Ok(page) => export_page_file_with(app, id, "gif", json!({"page": page.0})),
+            Err(_) => export_page_file(app, id, "gif"),
+        },
         "file.exportMarkdown" => {
             let sel = app.session.selection();
             let doc = app.session.doc().ok();
@@ -286,10 +291,17 @@ pub fn invoke(app: &mut FigApp, id: &str) {
 /// a save dialog or a browser download: a PDF page each, or the prototype as HTML; or the selected
 /// document's Markdown, or the timeline's animation as a GIF. The toast counts what was left out.
 pub(crate) fn export_page_file(app: &mut FigApp, id: &str, ext: &str) {
+    export_page_file_with(app, id, ext, json!({}));
+}
+
+/// [`export_page_file`] with the command's other parameters (`params`, an object), fixed when the
+/// export starts: a page given there is the one exported, whichever page is open when the save
+/// dialog answers.
+pub(crate) fn export_page_file_with(app: &mut FigApp, id: &str, ext: &str, params: serde_json::Value) {
     let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
     let file = format!("{name}.{ext}");
     if app.services.downloads() {
-        if let Some(mut r) = app.run(id, json!({}))
+        if let Some(mut r) = app.run(id, params)
             && app.download(&file, &r)
         {
             r["name"] = json!(file);
@@ -299,7 +311,9 @@ pub(crate) fn export_page_file(app: &mut FigApp, id: &str, ext: &str) {
     }
     let id = id.to_string();
     app.pick_save(tr("Export"), &file, &[ext], move |app, p| {
-        if let Some(r) = app.run(&id, json!({"path": p.to_string_lossy()})) {
+        let mut params = params;
+        params["path"] = json!(p.to_string_lossy());
+        if let Some(r) = app.run(&id, params) {
             crate::dialogs::fig_exported(app, &r);
         }
     });

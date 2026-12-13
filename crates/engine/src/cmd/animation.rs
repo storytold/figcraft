@@ -78,7 +78,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         spec!(
             "motion.export",
             "Export animation",
-            "{page?, node?, format? (gif, the default, css or svg), path?, scale? (gif), svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg)} (gif: the page's first visible top-level frame, or `node`, played over the page's timeline: one frame every 1/fps up to the duration, looping forever when the timeline loops and playing once otherwise; returns the file's `path`, or its base64 `data`, with `frames`, `width`, `height` and `warnings` (semi-transparent pixels, which GIF can't keep); a page without animation, or a timeline past 50 fps, which GIF can't play at its speed, is refused. css: one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written. svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)})",
+            "{page?, node?, format? (gif, the default, css or svg), path?, scale? (gif), svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg)} (gif: the page's first visible top-level frame, or `node`, played over the page's timeline: one frame every 1/fps up to the duration, looping forever when the timeline loops and playing once otherwise; returns the file's `path`, or its base64 `data`, with `frames`, `width`, `height` and `warnings` (semi-transparent pixels, which GIF can't keep, and a timeline past 50 fps, the fastest GIF plays, shown at a lower rate: one frame in ceil(fps / 50), at the same speed); a page without animation or visible frame, more than 1000 GIF frames, more than 256 megapixels over all frames, or more than 16,384 px per side is refused with the reason. css: one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written. svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)})",
             false,
             motion_export
         ),
@@ -632,7 +632,10 @@ fn motion_gif(s: &mut Session, p: &Value) -> Result<Value> {
         None => doc
             .top_frames(page)
             .into_iter()
-            .find(|f| doc.node(*f).is_some_and(|n| n.visible))
+            // A frame shows when it and every section it sits in do.
+            .find(|&f| {
+                std::iter::once(f).chain(doc.ancestors(f).into_iter().take_while(|&a| a != page)).all(|n| doc.node(n).is_some_and(|n| n.visible))
+            })
             .ok_or_else(|| refused("the page has no visible frame: pass the layer to export as `node`".into()))?,
     };
     let scale = num(p, "scale").unwrap_or(1.0).clamp(0.01, figcraft_doc::ExportSize::MAX_SCALE);
@@ -1556,6 +1559,23 @@ mod tests {
         for format in [json!(["gif"]), json!({"gif": true})] {
             assert!(s.execute("motion.export", &json!({"format": format})).is_err(), "{format}");
         }
+    }
+
+    /// Without `node`, the export takes the first frame that shows: not one in a hidden section.
+    #[test]
+    fn the_default_frame_skips_one_in_a_hidden_section() {
+        let (mut s, frame) = moving_rectangle();
+        // Above the visible frame, so it comes first among the page's frames.
+        let sec =
+            s.execute("node.create", &json!({"type": "section", "x": 0, "y": -400, "width": 300, "height": 300})).expect("section")["id"].clone();
+        let hidden = s.execute("frame.create", &json!({"parent": sec, "x": 10, "y": -390, "width": 60, "height": 60})).expect("frame")["id"].clone();
+        s.execute("node.set", &json!({"ids": [sec], "props": {"visible": false}})).expect("hide");
+        let tops = s.doc().expect("doc").top_frames(s.page().expect("page"));
+        let ids: Vec<serde_json::Value> = tops.iter().map(|f| json!(f.0)).collect();
+        assert_eq!(ids.first(), Some(&hidden), "the hidden section's frame comes first: {ids:?}");
+        assert!(ids.contains(&frame), "{ids:?}");
+        let r = s.execute("motion.export", &json!({})).expect("export");
+        assert_eq!((r["width"].as_f64(), r["height"].as_f64()), (Some(100.0), Some(40.0)), "{r}");
     }
 
     /// A layer fading over nothing: GIF can't keep its partial transparency, and says so.

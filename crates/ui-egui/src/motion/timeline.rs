@@ -1105,7 +1105,8 @@ fn apply_one(app: &mut FigApp, page: NodeId, act: Act) {
             app.ui.motion.selected = Some(SelectedKey { node: k.node, property: k.property, time_ms: time });
         }
         Act::SetLoop(on) => edit(app, "Loop animation", |a| set_loop(a, page, on)),
-        Act::Export => crate::menus::export_page_file(app, "motion.export", "gif"),
+        // The page stays the one the button was on, whichever is open when the dialog answers.
+        Act::Export => crate::menus::export_page_file_with(app, "motion.export", "gif", serde_json::json!({"page": page.0})),
         Act::Play => {
             if app.ui.motion.playing {
                 app.ui.motion.playing = false;
@@ -1670,6 +1671,39 @@ mod tests {
         }
         assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
         let written = std::fs::read(&path).expect("the button writes the GIF where the dialog said");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written, expected);
+    }
+
+    /// The Actions palette's "Export animation" saves the GIF too, of the page it started on even
+    /// when another page (with no animation) is open by the time the dialog answers.
+    #[test]
+    fn the_palette_export_saves_the_starting_pages_gif() {
+        use base64::Engine as _;
+        use serde_json::json;
+        let mut s = figcraft_engine::Session::new();
+        let frame = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 40})).unwrap()["id"].clone();
+        let rect = s.execute("shape.rectangle", &json!({"parent": frame, "x": 0, "y": 15, "width": 10, "height": 10})).unwrap()["id"].clone();
+        for (t, x) in [(0, 0.0), (1000, 90.0)] {
+            let key = json!({"ids": [rect], "property": "Position", "time": t, "value": {"Vec2": {"x": x, "y": 15.0}}});
+            s.execute("motion.keyframe", &key).unwrap();
+        }
+        let expected = s.execute("motion.export", &json!({})).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD.decode(expected["data"].as_str().unwrap()).unwrap();
+
+        let path = std::env::temp_dir().join(format!("figcraft-palette-export-{}.gif", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.services = Box::new(SaveTo(path.clone()));
+        u.frame(vec![]);
+        crate::menus::invoke(&mut u.app, "motion.export");
+        let other = u.app.session.execute("page.add", &json!({"name": "Still"})).unwrap()["id"].clone();
+        u.app.session.execute("page.select", &json!({"id": other})).unwrap();
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+        let written = std::fs::read(&path).expect("the palette action writes the GIF where the dialog said");
         let _ = std::fs::remove_file(&path);
         assert_eq!(written, expected);
     }
