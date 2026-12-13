@@ -353,6 +353,9 @@ whatever FigCraft's settings say, as above.
   (Cmd/Ctrl+L, also in the layer's right-click menu under Copy as) copies it: `figcraft://node/12`.
   A user can paste that link into a prompt and it works as any tool's `id`/`ids`, and as the
   layer's resource (#2295). It names the layer in the file in front (or the `document` given).
+  It works the other way too: an id or link a tool returned, typed or pasted into the Actions
+  palette (Cmd/Ctrl+K), offers that layer first, and Enter selects it (opening its page) and
+  zooms to it; a page's id opens the page (#3628).
 - `create_node` and `set_properties` take `x`/`y` **relative to the parent frame** (the page when
   there is none, so they are page coordinates then). Groups and boolean groups have no coordinate
   space of their own: a layer in a group is placed in the frame (or on the page) the group is in.

@@ -1,3 +1,5 @@
+use figcraft_doc::NodeId;
+
 use crate::widgets::plugin_tile::{TILE, plugin_tile};
 
 use super::{
@@ -181,13 +183,16 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     let _ = StrokeKind::Inside;
 }
 
-/// The rows a palette tab shows for the query, by section: All has Recents, the commands by menu,
+/// The rows a palette tab shows for the query, by section: All has the layer the query names by
+/// its id or link ([`layer_row`]), Recents, the commands by menu,
 /// then plugins and widgets; Assets this file's components and styles; Plugins & widgets those.
 pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(String, Vec<ActionRow>)> {
     let mut out = match tab {
         PaletteTab::All => {
             let recents = app.session.prefs.recent_actions.iter().filter_map(|key| recent_row(app, key, q)).collect();
-            let mut out = vec![(tr("Recents").to_string(), recents)];
+            // A layer's id or link leads, so Enter goes straight to it.
+            let mut out = vec![(tr("Layers").to_string(), layer_row(app, q).into_iter().collect())];
+            out.push((tr("Recents").to_string(), recents));
             out.extend(command_sections(q));
             out
         }
@@ -202,10 +207,32 @@ pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(S
     out
 }
 
+/// The layer or page a query names by its id, in any form a command takes one (`12`, `0:12`, or
+/// the link Copy link to selection copies, `figcraft://node/12`), when it is on one of this file's
+/// pages: a row that selects it.
+fn layer_row(app: &FigApp, q: &str) -> Option<ActionRow> {
+    let id = q.trim().parse::<NodeId>().ok()?;
+    let doc = app.session.doc().ok()?;
+    let node = doc.node(id)?;
+    // Library copies live outside the pages, and the document's root is no layer.
+    doc.page_of(id).filter(|page| doc.pages.contains(page))?;
+    let hint = if node.is_page() { tr("Page") } else { tr("Layer") };
+    Some(ActionRow { key: format!("layer:{}", id.0), label: node.name.clone(), hint: format!("{hint} {}", id.0), tile: None })
+}
+
 /// Run a palette row: `command:<id>`, `plugin:<plugin>/<command>`, `widget:<plugin>`,
-/// `component:<node>` or `style:<id>`.
+/// `component:<node>`, `style:<id>` or `layer:<node>`.
 pub(crate) fn run_action(app: &mut FigApp, key: &str) {
-    if let Some(id) = key.strip_prefix("command:") {
+    if let Some(node) = key.strip_prefix("layer:") {
+        // A page opens; a layer is selected (its page opening) and zoomed to.
+        let Ok(n) = node.parse::<u64>() else { return };
+        let page = app.session.doc().ok().and_then(|d| d.node(NodeId(n))).is_some_and(|n| n.is_page());
+        if page {
+            app.run("page.select", json!({ "id": n }));
+        } else if app.run("select.set", json!({ "ids": [n] })).is_some() {
+            app.run("view.zoomSelection", json!({}));
+        }
+    } else if let Some(id) = key.strip_prefix("command:") {
         record_recent(app, key);
         invoke(app, id);
     } else if let Some(rest) = key.strip_prefix("plugin:") {
