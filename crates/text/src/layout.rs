@@ -221,6 +221,29 @@ fn natural_ratio(face: &Face) -> f64 {
     ((face.ascent + face.descent + face.line_gap.max(0.0)) / face.upem).max(0.5)
 }
 
+/// A line's ascent, descent, height and cap height, the largest of the styles on the line (or of
+/// the style at the break, for an empty line), and whether every one of them sets its line height
+/// in pixels.
+fn line_metrics(items: &[Item], s: usize, e: usize, metrics: &dyn Fn(usize) -> [f64; 4], fixed_px: &dyn Fn(usize) -> bool) -> ([f64; 4], bool) {
+    let mut m = [0.0_f64; 4];
+    let mut seen = usize::MAX;
+    let mut fixed = true;
+    for st in items.get(s..e).unwrap_or(&[]).iter().map(|it| it.style) {
+        if st != seen {
+            seen = st;
+            for (a, b) in m.iter_mut().zip(metrics(st)) {
+                *a = a.max(b);
+            }
+            fixed &= fixed_px(st);
+        }
+    }
+    if seen == usize::MAX {
+        let st = items.get(s.saturating_sub(1)).map_or(0, |it| it.style);
+        return (metrics(st), fixed_px(st));
+    }
+    (m, fixed)
+}
+
 /// A line's height: one given in pixels as it is (22.5 px lines stay 22.5 apart, as the reference
 /// tool lays them out), one worked out from the font (Auto or a percentage) in whole pixels, halves
 /// rounding up. Heights under a pixel stay as they are, so tiny text keeps its lines apart.
@@ -1552,25 +1575,16 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             None => [size * 0.8, size * 0.2, line_px(st.line_height, size, 1.2), size * 0.7],
         }
     };
+    let fixed_px = |st_idx: usize| matches!(styles.get(st_idx).unwrap_or(&default_style).line_height, LineHeight::Pixels(_));
     let mut first_cap = 0.0;
+    // How far the last line's baseline sits below its centre (half its ascent less its descent).
+    let mut prev_lean: Option<f64> = None;
     for (li, (s, e, para_end, para)) in lines.iter().enumerate() {
         if li >= max_lines {
             out.truncated = true;
             break;
         }
-        // Metrics from the styles present on the line (or the style at the break for empty lines).
-        let [mut asc, mut desc, mut lh, mut cap] = [0.0_f64; 4];
-        let mut seen = usize::MAX;
-        for st in items.get(*s..*e).unwrap_or(&[]).iter().map(|it| it.style) {
-            if st != seen {
-                seen = st;
-                let m = metrics(st);
-                (asc, desc, lh, cap) = (asc.max(m[0]), desc.max(m[1]), lh.max(m[2]), cap.max(m[3]));
-            }
-        }
-        if seen == usize::MAX {
-            [asc, desc, lh, cap] = metrics(items.get(s.saturating_sub(1)).map_or(0, |it| it.style));
-        }
+        let ([asc, desc, lh, cap], fixed) = line_metrics(&items, *s, *e, &metrics, &fixed_px);
         if li == 0 {
             first_cap = cap;
         }
@@ -1580,7 +1594,15 @@ pub fn layout(text: &TextData, box_width: Option<f64>, box_height: Option<f64>) 
             let gap = if in_list(*para) && para.checked_sub(1).is_some_and(in_list) { text.list_spacing } else { text.paragraph_spacing };
             y += if gap.is_finite() { gap.clamp(0.0, 10_000.0) } else { 0.0 };
         }
-        let baseline = y + (lh - (asc + desc)) / 2.0 + asc;
+        // A line height given in pixels is the distance between baselines whatever the fonts:
+        // the line's baseline leans from its centre as the line before's did, so a line in a
+        // font that sits higher or lower in its em doesn't move away from the line above.
+        let lean = match prev_lean {
+            Some(lean) if fixed => lean,
+            _ => (asc - desc) / 2.0,
+        };
+        prev_lean = Some(lean);
+        let baseline = y + lh / 2.0 + lean;
         // Trailing spaces don't count for width/alignment.
         let mut vis_end = *e;
         while vis_end > *s && items.get(vis_end - 1).is_some_and(|it| it.is_space() || is_line_break(it.ch)) {

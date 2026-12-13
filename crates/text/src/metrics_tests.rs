@@ -149,3 +149,36 @@ fn measured_box_sizes() {
         assert_eq!((l.width.ceil(), l.height), (w, h), "{s:?}: line width {}", l.width);
     }
 }
+
+/// A line height in pixels is the distance between baselines even when the lines differ in size
+/// or font (whose ascent and descent sit differently in the em): a later line doesn't move by its
+/// own metrics on top of the line height. Auto lines still sit by their own metrics.
+#[test]
+fn pixel_line_height_spaces_baselines_of_mixed_sizes() {
+    let Some(f) = face() else { return };
+    if (f.ascent - f.descent).abs() < 1e-9 {
+        return;
+    }
+    let mut same = text("Ag", &f, 84.0);
+    same.style.line_height = LineHeight::Pixels(115.0);
+    let first = layout(&same, None, None).lines[0].baseline;
+    let mut t = text("Ag\nAg\nAg", &f, 84.0);
+    t.style.line_height = LineHeight::Pixels(115.0);
+    let mut big = t.style.clone();
+    big.font_size = 100.0;
+    t.runs.push(figcraft_doc::StyleRun { start: 3, end: 5, style: big.clone() });
+    let l = layout(&t, None, None);
+    assert_eq!(l.lines.len(), 3);
+    assert!((l.lines[0].baseline - first).abs() < 1e-9, "the first line keeps its place");
+    for w in l.lines.windows(2) {
+        assert!((w[1].baseline - w[0].baseline - 115.0).abs() < 1e-9, "baselines {} and {}", w[0].baseline, w[1].baseline);
+    }
+    // Auto: the bigger line is centred in its own line by its own ascent and descent.
+    t.style.line_height = LineHeight::Auto;
+    big.line_height = LineHeight::Auto;
+    t.runs = vec![figcraft_doc::StyleRun { start: 3, end: 5, style: big }];
+    let l = layout(&t, None, None);
+    let lean = (f.ascent - f.descent) * 100.0 / f.upem / 2.0;
+    let line = &l.lines[1];
+    assert!((line.baseline - (line.top + line.height / 2.0) - lean).abs() < 1e-9);
+}
