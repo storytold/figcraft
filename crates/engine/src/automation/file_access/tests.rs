@@ -314,53 +314,57 @@ fn a_root_relocated_after_roots_new_is_refused() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn the_unc_anchored_write_creates_deep_parents_and_refuses_escape() {
-    // The UNC variant cannot be exercised against a real share here, but it is
-    // the same anchored traversal the share path uses; run it on a local root.
-    let f = Fixture::new("unc-anchored");
+fn a_network_root_refusal_names_the_root_and_the_asked_path() {
+    // Confined creation/write under a UNC root fails closed (cap-std cannot
+    // anchor mkdir/rename there): the refusal names what was asked and the
+    // root it sits under, without showing the verbatim prefix.
+    let err = super::unc_confined_refusal(Path::new(r"\\?\UNC\server\share\out"), Path::new(r"C:\asked\file.txt"));
+    let msg = format!("{err}");
+    assert!(msg.contains("network write root"), "{msg}");
+    assert!(msg.contains("cap-std#453"), "{msg}");
+    assert!(!msg.contains(r"\\?\"), "no verbatim prefix in the message: {msg}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_regular_file_as_the_final_folder_component_is_refused() {
+    // A regular file is not a folder component — neither as the final
+    // component of a folder creation (where a lenient exists-check could
+    // accept it) nor on the way to a file write. The file stays untouched.
+    let f = Fixture::new("final-file-component");
     let roots = f.rw();
-    let root = std::fs::canonicalize(f.p("root")).unwrap();
-    let dir = &roots.write_dirs[0];
-    let deep = root.join("a/b/c.txt");
-    super::write_anchored_unc(&root, dir, &deep, b"data").unwrap();
-    assert_eq!(std::fs::read(&deep).unwrap(), b"data");
-    // Through it again: replacing the file whole works.
-    super::write_anchored_unc(&root, dir, &deep, b"data2").unwrap();
-    assert_eq!(std::fs::read(&deep).unwrap(), b"data2");
-    // A component that is a link out of the root: anchored traversal refuses
-    // and nothing is created outside.
-    if symlink_dir(&f.0.join("outside"), &f.0.join("root/escape")) {
-        let through = root.join("escape/sub/file.txt");
-        assert!(super::write_anchored_unc(&root, dir, &through, b"x").is_err());
-        assert!(!f.0.join("outside/sub").exists(), "nothing was created outside the root");
-    }
-    // And folder creation by the same traversal refuses the same escape.
-    if symlink_dir(&f.0.join("outside"), &f.0.join("root/escape2")) {
-        assert!(super::ensure_dir_anchored(dir, &root, Path::new("escape2/sub")).is_err());
-        assert!(!f.0.join("outside/sub").exists());
-    }
-    // Replacement failure path: the destination is an existing folder, so the
-    // rename must fail and the staging file be cleaned up through the handle.
-    let as_dir = root.join("x/y/z.txt");
-    std::fs::create_dir_all(&as_dir).unwrap();
-    assert!(super::write_anchored_unc(&root, dir, &as_dir, b"x").is_err());
-    let leftovers: Vec<_> =
-        std::fs::read_dir(root.join("x/y")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".tmp-figcraft")).collect();
-    assert!(leftovers.is_empty(), "staging file was cleaned up after the failed replacement: {leftovers:?}");
-    assert!(as_dir.is_dir());
-    // A regular file on the way is not a folder component, however it is opened.
-    std::fs::write(root.join("afile"), b"x").unwrap();
-    assert!(super::ensure_dir_anchored(dir, &root, Path::new("afile/sub")).is_err());
-    assert!(!root.join("afile").is_dir());
-    // The same file as the *final* component: descending into it fails either
-    // way, so this is the case that pins the is_dir check on the opened folder
-    // itself — without it, a backup-semantics open could accept the file as
-    // the destination folder and staging would be attempted inside it.
-    assert!(super::ensure_dir_anchored(dir, &root, Path::new("afile")).is_err());
-    let through_file = root.join("afile/file.txt");
-    assert!(super::write_anchored_unc(&root, dir, &through_file, b"x").is_err());
-    assert_eq!(std::fs::read(root.join("afile")).unwrap(), b"x", "the file is untouched");
-    assert!(!root.join("afile/file.txt").exists());
+    std::fs::write(f.p("root/afile"), b"x").unwrap();
+    confined(Some(&Arc::new(roots)), || {
+        assert!(super::create_dir_all(&f.p("root/afile")).is_err(), "the file as final component is not a folder to create");
+        assert!(super::create_dir_all(&f.p("root/afile/sub")).is_err());
+        assert!(super::write(&f.p("root/afile/file.txt"), b"x").is_err());
+        assert_eq!(std::fs::read(f.p("root/afile")).unwrap(), b"x", "the file is untouched");
+        assert!(!Path::new(&f.p("root/afile")).is_dir());
+        assert!(!Path::new(&f.p("root/afile/file.txt")).exists());
+        // Replacing an existing *folder* destination still fails cleanly
+        // through the anchored writer, with no staging left behind.
+        let as_dir = f.p("root/x/y/z.txt");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        assert!(super::write(&as_dir, b"x").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(f.p("root/x/y"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-figcraft") || e.file_name().to_string_lossy().contains(".bak-figcraft"))
+            .collect();
+        assert!(leftovers.is_empty(), "no staging or backup left behind: {leftovers:?}");
+        assert!(Path::new(&as_dir).is_dir());
+        // And a normal confined nested write (with an existing destination
+        // to back up and replace) still lands whole.
+        assert!(super::write(&f.p("root/a/b/c.txt"), b"data").is_ok());
+        assert!(super::write(&f.p("root/a/b/c.txt"), b"data2").is_ok());
+        assert_eq!(std::fs::read(f.p("root/a/b/c.txt")).unwrap(), b"data2");
+        let leftovers: Vec<_> = std::fs::read_dir(f.p("root/a/b"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-figcraft") || e.file_name().to_string_lossy().contains(".bak-figcraft"))
+            .collect();
+        assert!(leftovers.is_empty(), "no staging or backup left behind after success: {leftovers:?}");
+    });
 }
 
 #[cfg(windows)]
