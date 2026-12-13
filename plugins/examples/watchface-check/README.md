@@ -22,9 +22,11 @@ rotated by its effective rotation (its own plus its ancestors', including the
 frame's) about its centre, measured from the dial centre (the frame box's
 centre in page coordinates). Inspection does not report the ancestors above
 the frame itself, so their rotation is recovered from the reported boxes:
-the shared ancestor rotation is the candidate that keeps every layer's and
-the frame's axis-aligned box consistent with its local size and below-frame
-rotation (preferring no ancestor rotation when several fit). Output is one log line per check plus a summary result:
+the shared ancestor rotation must keep every layer's and the frame's
+axis-aligned box consistent with its local size and below-frame rotation.
+Box dimensions fix no sign, so several candidates can survive together;
+when they would classify a layer differently, the overflow checks are
+`skipped` as indeterminate instead of guessing an orientation. Output is one log line per check plus a summary result:
 `{frames: [{name, width, height, variant, aodTwin, checks: [{id, status, detail}]}], fails, warnings, truncated, skippedNonFrame}`.
 
 ## Limits

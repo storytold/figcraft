@@ -52,7 +52,7 @@ struct RootInfo {
 /// axis-aligned box of a rotated rectangle is centred on the rectangle), its
 /// local size, its effective rotation (own plus ancestors' *within* the dial,
 /// in Figma degrees — ancestors above the dial frame are folded in afterwards
-/// by `ancestor_rotation`), whether it is a container painting nothing of its
+/// by `ancestor_candidates`), whether it is a container painting nothing of its
 /// own, and whether that world rotation could not be established at all (the
 /// overflow metric then falls back to the axis-aligned box corners).
 struct LayerInfo {
@@ -245,7 +245,7 @@ fn dims_match(w: f64, h: f64, theta_deg: f64, bw: f64, bh: f64) -> bool {
     (w * c + h * s - bw).abs() <= tol && (w * s + h * c - bh).abs() <= tol
 }
 
-/// The rotation of the ancestors *above* the dial frame, recovered from the
+/// The rotations of the ancestors *above* the dial frame consistent with the
 /// reported boxes. Inspection reports each layer's local rotation and its
 /// page axis-aligned box, but not its ancestors, so a dial nested in a
 /// rotated group would otherwise combine local corner vectors with
@@ -255,11 +255,14 @@ fn dims_match(w: f64, h: f64, theta_deg: f64, bw: f64, bh: f64) -> bool {
 /// layer fixes `|cos|`/`|sin|` of its world rotation (two candidates for
 /// `A`); candidates (plus the prior `A = 0`, a dial directly on the page)
 /// that stay consistent with *every* reported box — the dial's included —
-/// survive, and the smallest surviving `|A|` wins. `None` when no candidate
-/// is consistent (scaled/sheared ancestors) or when the boxes that exist
-/// contradict `A = 0` without pinning another value: the caller then falls
-/// back to the enclosing-box metric for the frame's layers.
-fn ancestor_rotation(root: &RootInfo, layers: &[LayerInfo]) -> Option<f64> {
+/// survive. Box dims alone cannot fix the sign of `A`, so several candidates
+/// can survive together: the caller keeps them all, picks the smallest
+/// surviving `|A|` only for the reported radii, and treats the overflow
+/// checks as indeterminate when the survivors would classify a layer
+/// differently. An empty result (no candidate consistent — scaled/sheared
+/// ancestors, or boxes contradicting every candidate) falls back to the
+/// enclosing-box metric for the frame's layers.
+fn ancestor_candidates(root: &RootInfo, layers: &[LayerInfo]) -> Vec<f64> {
     // (local w, local h, box w, box h, rotation accumulated below the dial)
     let mut constraints: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
     if let (Some((w, h)), Some((_, _, bw, bh))) = (root.size, root.bounds)
@@ -277,7 +280,7 @@ fn ancestor_rotation(root: &RootInfo, layers: &[LayerInfo]) -> Option<f64> {
         }
     }
     if constraints.is_empty() {
-        return Some(0.0);
+        return vec![0.0];
     }
     let mut candidates = vec![0.0];
     if let Some(&(w, h, bw, bh, theta_below)) = constraints.iter().find(|&&(w, h, _, _, _)| (w - h).abs() > 0.5) {
@@ -294,14 +297,49 @@ fn ancestor_rotation(root: &RootInfo, layers: &[LayerInfo]) -> Option<f64> {
             }
         }
     }
-    let mut best: Option<f64> = None;
-    for cand in candidates {
-        let consistent = constraints.iter().all(|&(w, h, bw, bh, theta_below)| dims_match(w, h, theta_below + cand, bw, bh));
-        if consistent && best.is_none_or(|have| cand.abs() < have.abs()) {
-            best = Some(cand);
-        }
+    candidates
+        .into_iter()
+        .filter(|&cand| constraints.iter().all(|&(w, h, bw, bh, theta_below)| dims_match(w, h, theta_below + cand, bw, bh)))
+        .collect()
+}
+
+/// The overflow band of a reach for one layer, mirroring `frame_checks`:
+/// 0 = inside r205, 1 = warn band, 2 = fail band. Text warns past r221 and
+/// never fails on its box; other layers fail past r219.
+fn overflow_band(ty: &str, reach: f64) -> u8 {
+    if ty == "TEXT" {
+        u8::from(reach > DIAL_CONTENT_R + 16.0)
+    } else if reach > DIAL_R {
+        2
+    } else {
+        u8::from(reach > DIAL_CONTENT_R)
     }
-    best
+}
+
+/// Whether the layers `frame_checks` would judge classify differently under
+/// two surviving ancestor-rotation candidates — in which case the reported
+/// boxes do not establish the world orientation and the overflow checks are
+/// indeterminate for this frame. Layers exempt or invisible in `frame_checks`
+/// are not judged, and a size-less layer's box reach does not depend on the
+/// candidate at all.
+fn ancestor_ambiguous(centre: (f64, f64), layers: &[LayerInfo], candidates: &[f64]) -> bool {
+    if candidates.len() < 2 {
+        return false;
+    }
+    layers.iter().any(|layer| {
+        if !layer.visible || layer.name.starts_with("bg_") || layer.paintless_container {
+            return false;
+        }
+        if layer.name.starts_with("prog_") || layer.name.contains("_prog") || layer.name.contains("_arc") {
+            return false;
+        }
+        let (Some(layer_centre), Some(size)) = (layer.centre, layer.size) else {
+            return false;
+        };
+        let offset = (layer_centre.0 - centre.0, layer_centre.1 - centre.1);
+        let first = overflow_band(&layer.ty, actual_reach(offset, size, layer.rotation + candidates[0]));
+        candidates.iter().skip(1).any(|&cand| overflow_band(&layer.ty, actual_reach(offset, size, layer.rotation + cand)) != first)
+    })
 }
 
 /// The farthest corner radius of a page axis-aligned box from the dial centre —
@@ -351,8 +389,9 @@ fn name_list(names: &[String]) -> String {
 /// pass/fail) when the frame's layers were not examined — children off, or the
 /// walk cut short by the layer budget: partial never reads as success. The
 /// overflow checks are likewise `skipped`, never pass, when the dial centre or
-/// a visible layer's bounds are unreadable.
-fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, variant: &str, examined: bool) -> Vec<Check> {
+/// a visible layer's bounds are unreadable, or when surviving ancestor-rotation
+/// candidates would classify a judged layer differently (`ambiguous_ancestor`).
+fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, variant: &str, examined: bool, ambiguous_ancestor: bool) -> Vec<Check> {
     let mut checks = Vec::new();
     // Local size first: a rotated 466×466 frame's axis-aligned box is larger
     // than 466 on both axes and must not warn. Fall back to the box dims when
@@ -429,6 +468,8 @@ fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, varia
     }
     let overflow_skip: Option<String> = if !examined {
         Some("not examined (children off or layer cap reached)".to_string())
+    } else if ambiguous_ancestor {
+        Some("ancestor rotation ambiguous from the reported boxes — overflow indeterminate".to_string())
     } else if centre.is_none() {
         Some("dial centre unreadable (frame bounds missing)".to_string())
     } else if unreadable > 0 {
@@ -490,10 +531,19 @@ fn collect(engine: EngineCall, selection: &[u64], inside: bool) -> Result<(Vec<F
         let twin_present = twin.as_deref().is_some_and(|t| names.contains(t));
         let (mut layers, examined) = collect_layers(engine, root, inside, &mut budget, &mut truncated)?;
         // Fold in the rotation of the ancestors above the dial (recovered
-        // from the reported boxes); when it cannot be established, the
-        // layers fall back to their enclosing-box corners.
-        match ancestor_rotation(root, &layers) {
-            Some(above) => {
+        // from the reported boxes). Several candidates can stay consistent
+        // with every box (dims fix no sign): the smallest surviving |A| is
+        // used for the reported radii, but when the survivors would classify
+        // a judged layer differently the world orientation is not
+        // established and the overflow checks skip instead of guessing.
+        // No consistent candidate at all falls back to enclosing-box corners.
+        let candidates = ancestor_candidates(root, &layers);
+        let ambiguous_ancestor = match root.bounds {
+            Some((x, y, w, h)) => ancestor_ambiguous((x + w / 2.0, y + h / 2.0), &layers, &candidates),
+            None => false,
+        };
+        match candidates.iter().min_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap_or(std::cmp::Ordering::Equal)) {
+            Some(&above) => {
                 if above != 0.0 {
                     for layer in &mut layers {
                         layer.rotation += above;
@@ -506,7 +556,7 @@ fn collect(engine: EngineCall, selection: &[u64], inside: bool) -> Result<(Vec<F
                 }
             }
         }
-        let checks = frame_checks(root, &layers, twin_present, variant, examined);
+        let checks = frame_checks(root, &layers, twin_present, variant, examined, ambiguous_ancestor);
         frames.push((root.clone(), checks, twin_present));
     }
     Ok((frames, truncated, skipped_non_frame))
@@ -772,6 +822,23 @@ mod tests {
                 extras.insert(60, figcraft_plugin_sdk::json!({"width": 466, "height": 466}));
                 extras.insert(66, figcraft_plugin_sdk::json!({"rotation": 45, "width": 40, "height": 4}));
             }
+            11 => {
+                // The review's ambiguity case: a 466x466 dial under a -30deg
+                // ancestor (box 636.57x636.57) with one 40x4 child at page
+                // offset (100,-175) and no below-dial rotation. Box dims fix
+                // |cos|/|sin| only, so ancestor candidates +30 and -30 both
+                // fit every reported box — but they place the child's actual
+                // corners at r220.0 (fail) and r204.6 (inside) respectively.
+                // The frame's size extras only; the child reports no rotation.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (14.71, 114.71, 636.57, 636.57)));
+                nodes.insert(66, ("comp_tangential".to_string(), "RECTANGLE".to_string(), (414.68, 246.27, 36.64, 23.46)));
+                nodes.insert(62, ("hand_hour".to_string(), "RECTANGLE".to_string(), (320.0, 280.0, 10.0, 120.0)));
+                nodes.insert(64, ("idx_12".to_string(), "RECTANGLE".to_string(), (328.0, 220.0, 10.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![66, 62, 64]);
+                extras.insert(60, figcraft_plugin_sdk::json!({"width": 466, "height": 466}));
+                extras.insert(66, figcraft_plugin_sdk::json!({"width": 40, "height": 4}));
+            }
             3 => {
                 // 200 sibling dial frames (log-cap fixture): ids 1000..1200.
                 for id in 1000..1200u64 {
@@ -935,18 +1002,44 @@ mod tests {
     }
 
     #[test]
-    fn a_rotated_layer_is_measured_by_its_actual_corners() {
-        // Mode 6: a tangential 40x4 rect rotated 45 degrees whose actual corners
-        // reach ~r208 — inside the fail band by its enclosing box (~r227), inside
-        // only the warn band by its true corners.
+    fn a_rotated_layer_whose_ancestor_angle_is_ambiguous_is_skipped() {
+        // Mode 6: a tangential 40x4 rect rotated 45 degrees (actual corners
+        // r208 at world rotation 45). But at exactly 45 degrees the box dims
+        // are symmetric, so an ancestor rotation of +90 (world rotation 135,
+        // corners r225) fits every reported box too: the candidate angles
+        // classify this layer differently, the world orientation is not
+        // established by the boxes, and overflow must skip rather than guess.
+        // (Mode 10 pins the unambiguous counterpart, where the dial's own box
+        // rules the other candidate out.)
         let _guard = test_lock();
         fake_seed(6);
         let result = run_fake(fake_engine, &[60], true);
         let frame = &result["frames"][0];
-        assert_eq!(check(frame, "overflow-fail")["status"], "pass", "actual corners stay inside r219");
-        let warn = check(frame, "overflow-warn");
-        assert_eq!(warn["status"], "warn", "actual corners still pass r205");
-        assert!(warn["detail"].as_str().expect("detail").contains("comp_tangential"), "the rotated rect warns by name: {}", warn["detail"]);
+        for id in ["overflow-fail", "overflow-warn"] {
+            let overflow = check(frame, id);
+            assert_eq!(overflow["status"], "skipped", "{id} must not guess between the surviving candidates");
+            assert!(overflow["detail"].as_str().expect("detail").contains("ambiguous"), "{id} says why: {}", overflow["detail"]);
+        }
+        assert_eq!(result["fails"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn a_dial_whose_ancestor_sign_is_ambiguous_skips_overflow() {
+        // Mode 11: the review's replay — a -30deg ancestor (true reach
+        // r204.6, inside) vs the equally box-consistent +30 candidate
+        // (r220.0, fail). Choosing either sign would invent a verdict, so
+        // both overflow checks skip; size and presence are unaffected.
+        let _guard = test_lock();
+        fake_seed(11);
+        let result = run_fake(fake_engine, &[60], true);
+        let frame = &result["frames"][0];
+        assert_eq!(check(frame, "size")["status"], "pass");
+        for id in ["overflow-fail", "overflow-warn"] {
+            let overflow = check(frame, id);
+            assert_eq!(overflow["status"], "skipped", "{id} is indeterminate between +30 and -30 ancestor candidates");
+            assert!(overflow["detail"].as_str().expect("detail").contains("ambiguous"), "{id} says why: {}", overflow["detail"]);
+        }
+        assert_eq!(result["fails"].as_u64(), Some(0));
     }
 
     #[test]
