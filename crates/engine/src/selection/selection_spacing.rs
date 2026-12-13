@@ -92,20 +92,6 @@ pub(crate) fn spacing_items(doc: &Document, ids: &[NodeId]) -> Option<Vec<(NodeI
 }
 
 fn axis(items: &[(NodeId, Rect)], vertical: bool) -> Option<Axis> {
-    let result = banded(items, vertical)?;
-    // Tracks must follow one another for one uniform gap: one that ends at or past where the next
-    // ends (a wide layer lined up with one column of a row, reaching over the others) has no
-    // single gap after it, and a uniform gap would move the row's layers over each other.
-    let end = |b: Rect| if vertical { b.y1 } else { b.x1 };
-    if result.tracks.windows(2).any(|p| p.first().zip(p.get(1)).is_some_and(|(a, b)| end(b.bounds) <= end(a.bounds) + EPS)) {
-        return None;
-    }
-    Some(result)
-}
-
-/// The tracks along one axis when the layers form rows, columns or a grid along it: at least two
-/// tracks that share a stretch across it.
-fn banded(items: &[(NodeId, Rect)], vertical: bool) -> Option<Axis> {
     let result = tracks(items, vertical);
     if result.tracks.len() < 2 {
         return None;
@@ -115,6 +101,13 @@ fn banded(items: &[(NodeId, Rect)], vertical: bool) -> Option<Axis> {
     let low = result.tracks.iter().map(|t| cross(t.bounds).0).fold(f64::NEG_INFINITY, f64::max);
     let high = result.tracks.iter().map(|t| cross(t.bounds).1).fold(f64::INFINITY, f64::min);
     if high - low <= EPS {
+        return None;
+    }
+    // Tracks must follow one another for one uniform gap: one that ends at or past where the next
+    // ends (a wide layer lined up with one column of a row, reaching over the others) has no
+    // single gap after it, and a uniform gap would move the row's layers over each other.
+    let end = |b: Rect| if vertical { b.y1 } else { b.x1 };
+    if result.tracks.windows(2).any(|p| p.first().zip(p.get(1)).is_some_and(|(a, b)| end(b.bounds) <= end(a.bounds) + EPS)) {
         return None;
     }
     Some(result)
@@ -142,13 +135,11 @@ impl Gap {
 
 /// The gaps between neighbouring layers along one axis, each layer to the next in its own row
 /// (or column), whatever the other rows hold: a wide layer elsewhere doesn't pair layers across
-/// it. Empty when the selection has no spacing along the axis (see [`selection_spacing`]).
+/// it, however it lines up with them. Each pair stands on its own, so diagonally scattered layers,
+/// which share no row, have none. Empty when the selection's layers may not be moved (see
+/// [`selection_spacing`]).
 pub fn gaps(doc: &Document, ids: &[NodeId], vertical: bool) -> Vec<Gap> {
-    let Some(items) = spacing_items(doc, ids) else { return vec![] };
-    if banded(&items, vertical).is_none() {
-        return vec![];
-    }
-    item_gaps(&items, vertical)
+    spacing_items(doc, ids).map_or_else(Vec::new, |items| item_gaps(&items, vertical))
 }
 
 fn item_gaps(items: &[(NodeId, Rect)], vertical: bool) -> Vec<Gap> {
@@ -176,16 +167,23 @@ fn item_gaps(items: &[(NodeId, Rect)], vertical: bool) -> Vec<Gap> {
 }
 
 /// Page-space moves that set the gap between `before` and `after` along one axis to `value`:
-/// every layer that starts at or past the opening of that gap moves by the change, so the other
-/// gaps keep their size. `None` when the two aren't neighbours along the axis.
+/// `after` and the layers that follow it in its row (or column), each the next of the one before,
+/// move by the change, so the row's other gaps keep their size and other rows stay where they are.
+/// `None` when the two aren't neighbours along the axis.
 pub fn gap_offsets(doc: &Document, ids: &[NodeId], vertical: bool, before: NodeId, after: NodeId, value: f64) -> Option<Vec<(NodeId, f64)>> {
     let items = spacing_items(doc, ids)?;
-    banded(&items, vertical)?;
-    let gap = item_gaps(&items, vertical).into_iter().find(|g| g.before == before && g.after == after)?;
+    let gaps = item_gaps(&items, vertical);
+    let gap = gaps.iter().find(|g| g.before == before && g.after == after)?;
     let shift = value - gap.value();
-    let from = gap.end.min(gap.start) - EPS;
-    let start = |b: Rect| if vertical { b.y0 } else { b.x0 };
-    Some(items.iter().filter(|(_, b)| start(*b) >= from).map(|(id, _)| (*id, shift)).collect())
+    let next: std::collections::HashMap<NodeId, NodeId> = gaps.iter().map(|g| (g.before, g.after)).collect();
+    // Each next layer starts further along, so the chain ends; it is at most one pass long.
+    let mut out = vec![(after, shift)];
+    let mut at = after;
+    while let Some(n) = next.get(&at).filter(|_| out.len() <= items.len()) {
+        out.push((*n, shift));
+        at = *n;
+    }
+    Some(out)
 }
 
 /// Group layers into tracks along one axis (columns for horizontal, rows for vertical) by a

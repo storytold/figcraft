@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::edit::{roots, z_sorted};
 use super::{CommandSpec, ok};
-use crate::params::{boolean, get, num, num_or, req_id, req_num, req_targets, string};
+use crate::params::{boolean, get, id_of, num, num_or, req_id, req_num, req_targets, string};
 use crate::{Result, Session, bad, spec};
 
 const ALIGN_PARAMS: &str = "{ids?, perParent? (each layer to its own parent frame, as Shift with the align buttons)} (in vector edit mode without ids: the selected points, and nothing moves with none selected)";
@@ -767,9 +767,12 @@ fn spacing(s: &mut Session, p: &Value) -> Result<Value> {
     let between = match get(p, "between") {
         None => None,
         Some(v) => {
-            let pair: Option<Vec<u64>> = v.as_array().map(|a| a.iter().filter_map(Value::as_u64).collect());
-            match pair.as_deref() {
-                Some([before, after]) => Some((NodeId(*before), NodeId(*after))),
+            // Exactly two entries, each a layer id: a malformed entry is refused, not skipped.
+            match v.as_array().map(Vec::as_slice) {
+                Some([before, after]) => match (id_of(before), id_of(after)) {
+                    (Some(before), Some(after)) => Some((before, after)),
+                    _ => return Err(bad("arrange.spacing", "`between` takes two layer ids")),
+                },
                 _ => return Err(bad("arrange.spacing", "`between` takes two layer ids")),
             }
         }

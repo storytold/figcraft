@@ -504,11 +504,11 @@ fn wide_scene(x: i32, w: i32) -> (Ui, Vec<NodeId>) {
     (u, ids)
 }
 
-/// A wide layer under a row, lined up with the row's first or last layer, leaves the row's
-/// handles in its own gaps, one in each, and puts none on a layer.
+/// A wide layer under a row, lined up with the row's first or last layer or with none of them,
+/// leaves the row's handles in its own gaps, one in each, and puts none on a layer.
 #[test]
 fn a_wide_layer_under_a_row_leaves_the_rows_handles_in_its_gaps() {
-    for (x, w) in [(100, 210), (40, 270)] {
+    for (x, w) in [(100, 210), (40, 270), (40, 271)] {
         let (mut u, ids) = wide_scene(x, w);
         // Hover a layer, not a gap, so the handles show without being hot.
         let output = u.frame_output(vec![Event::PointerMoved(u.app.to_screen(101., 101.))]);
@@ -557,7 +557,8 @@ fn a_drag_on_a_mixed_gap_changes_only_that_gap() {
 }
 
 /// In a grid whose column is wider than one of its cells, the handle beside that cell sits in
-/// its gap and is labelled with it; a drag widens that gap by as much as the pointer moved.
+/// its gap and is labelled with it; a drag widens that gap by as much as the pointer moved and
+/// leaves the other row's gap as it was.
 #[test]
 fn a_handle_beside_a_narrow_cell_shows_and_drags_its_own_gap() {
     let mut s = Session::new();
@@ -581,12 +582,12 @@ fn a_handle_beside_a_narrow_cell_shows_and_drags_its_own_gap() {
     assert!(labels.iter().any(|l| l == "60"), "labelled with the gap it sits in: {labels:?}");
     let z = u.app.session.ds().unwrap().view.zoom as f32;
     drag(&mut u, p, vec2(10. * z, 0.), true);
-    let gap = |u: &Ui| {
+    let gap = |u: &Ui, a: usize, b: usize| {
         let doc = u.app.session.doc().unwrap();
-        doc.world_bounds(ids[3]).unwrap().x0 - doc.world_bounds(ids[2]).unwrap().x1
+        doc.world_bounds(ids[b]).unwrap().x0 - doc.world_bounds(ids[a]).unwrap().x1
     };
-    assert!((gap(&u) - 70.).abs() < 1e-6, "the gap grew by the drag: {}", gap(&u));
-    assert!(xy(&u, ids[1]).0 > xy(&u, ids[0]).0, "the row keeps its order");
+    assert!((gap(&u, 2, 3) - 70.).abs() < 1e-6, "the gap grew by the drag: {}", gap(&u, 2, 3));
+    assert!((gap(&u, 0, 1) - 30.).abs() < 1e-6, "the upper row's gap is kept: {}", gap(&u, 0, 1));
 }
 
 /// Three 50 x 60 layers 30 apart along a row from (100, 100), or along a column.

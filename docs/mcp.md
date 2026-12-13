@@ -3593,9 +3593,10 @@ children, locked/hidden layers and instance internals are excluded. An axis whos
 follow one another (a track that ends at or past where the next one ends, such as a wide layer
 lined up with the first or last layer of a row) has no uniform spacing and is refused.
 `between: [before, after]` with one of `horizontal` or `vertical` sets only the gap between two
-neighbouring layers (`after` is the next layer past `before` in its row, or column): every layer
-that starts at or past that gap moves by the change, so the other gaps keep their size. This also
-works on such an axis. Interactive callers may pass `fromGesture: true` inside an interaction to
+neighbouring layers (`after` is the next layer past `before` in its row, or column): `after` and
+the layers that follow it in that row move by the change, so the row's other gaps keep their size
+and other rows stay where they are. This also works on such an axis. `between` takes exactly two
+layer ids. Interactive callers may pass `fromGesture: true` inside an interaction to
 keep using its original tracks during a scrub.
 
 Align and distribute as one undo step:

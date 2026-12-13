@@ -60,7 +60,8 @@ fn mixed_gaps_normalize_and_fractional_negative_gaps_are_supported() {
 /// layer to the next, and one of them can be set alone.
 #[test]
 fn a_column_reaching_over_the_next_keeps_the_gaps_of_its_rows() {
-    for (x, w) in [(0., 210.), (-60., 270.)] {
+    // Lined up with the first layer, the last, or (one unit wider) with none of them.
+    for (x, w) in [(0., 210.), (-60., 270.), (-60., 271.)] {
         let mut s = Session::new();
         let row: Vec<_> = [0., 80., 160.].into_iter().map(|x| rect(&mut s, x, 0., 50., 60., None)).collect();
         let wide = rect(&mut s, x, 100., w, 60., None);
@@ -96,10 +97,29 @@ fn one_gap_is_set_alone_and_only_between_neighbours() {
         json!({"ids":[a,b,c],"vertical":10,"between":[a,b]}),
         json!({"ids":[a,b,c],"horizontal":10,"vertical":10,"between":[a,b]}),
         json!({"ids":[a,b,c],"horizontal":10,"between":[a]}),
+        json!({"ids":[a,b,c],"horizontal":10,"between":[a,null,b]}),
+        json!({"ids":[a,b,c],"horizontal":10,"between":[a,"b"]}),
     ] {
         assert!(s.execute("arrange.spacing", &args).is_err(), "{args}");
     }
     assert_eq!([xy(&s, a).0, xy(&s, b).0, xy(&s, c).0], [0., 70., 130.]);
+}
+
+/// In a grid with mixed gaps, setting one gap moves the rest of its own row only: the other row
+/// keeps its layers and gaps, so nothing there is moved over a neighbour.
+#[test]
+fn one_gap_of_a_grid_moves_only_its_own_row() {
+    let mut s = Session::new();
+    // Columns start at 100, 180 and 270; the left cells are 70 and 20 wide, the others 50.
+    let mut cells = vec![];
+    for (y, left) in [(0., 70.), (100., 20.)] {
+        cells.push([rect(&mut s, 100., y, left, 60., None), rect(&mut s, 180., y, 50., 60., None), rect(&mut s, 270., y, 50., 60., None)]);
+    }
+    let ids: Vec<_> = cells.iter().flatten().copied().collect();
+    let [upper, lower] = [cells[0], cells[1]];
+    s.execute("arrange.spacing", &json!({"ids":ids,"horizontal":30,"between":[lower[0],lower[1]]})).unwrap();
+    assert_eq!(lower.map(|id| xy(&s, id).0), [100., 150., 240.], "the lower row's first gap is 30 and its second kept");
+    assert_eq!(upper.map(|id| xy(&s, id).0), [100., 180., 270.], "the upper row stays");
 }
 
 #[test]

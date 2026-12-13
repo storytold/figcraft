@@ -117,8 +117,9 @@ fn toggle_mark(app: &FigApp, ctx: &egui::Context, id: NodeId) {
 
 #[derive(Clone)]
 enum Action {
-    /// `value` is the spacing at the press. Evenly spaced layers keep one gap, so a drag sets every
-    /// gap along the axis; otherwise it sets only the gap `between` the two layers beside the handle.
+    /// `value` is the spacing at the press. When every visible gap along the axis is the same, a
+    /// drag sets them all; otherwise it sets only the gap `between` the two layers beside the
+    /// handle, moving the rest of their row (or column).
     Spacing { vertical: bool, value: f64, last_value: Option<f64>, between: Option<(NodeId, NodeId)> },
     /// `marked` are the layers that move with `source` as one block (empty for one layer).
     Reorder { layout: Arc<ReorderLayout>, source: NodeId, marked: Vec<NodeId>, target: NodeId, swap: bool },
@@ -191,6 +192,36 @@ struct Handle {
     scale: f32,
 }
 
+#[derive(Clone)]
+struct GapCache {
+    document: u64,
+    page: NodeId,
+    doc: Arc<Document>,
+    ids: Vec<NodeId>,
+    /// Horizontal, then vertical gaps, in page space.
+    gaps: [Arc<Vec<Gap>>; 2],
+}
+
+/// The page-space gaps of the selection along one axis, worked out once per document snapshot and
+/// selection and shared by hover and drawing; a drag's preview is a new snapshot, so they follow it.
+fn gap_layout(app: &FigApp, ctx: &egui::Context, vertical: bool) -> Arc<Vec<Gap>> {
+    let Ok(ds) = app.session.ds() else { return Arc::default() };
+    let key = Id::unique("selection_spacing_gaps");
+    let axis = usize::from(vertical);
+    if let Some(cache) = ctx.data(|d| d.get_temp::<GapCache>(key))
+        && cache.document == ds.uid
+        && cache.page == ds.page
+        && cache.ids == ds.selection
+        && Arc::ptr_eq(&cache.doc, &ds.doc)
+    {
+        return cache.gaps.get(axis).cloned().unwrap_or_default();
+    }
+    let gaps = [false, true].map(|v| Arc::new(gaps(&ds.doc, &ds.selection, v)));
+    let out = gaps.get(axis).cloned().unwrap_or_default();
+    ctx.data_mut(|d| d.insert_temp(key, GapCache { document: ds.uid, page: ds.page, doc: ds.doc.clone(), ids: ds.selection.clone(), gaps }));
+    out
+}
+
 fn bounds(doc: &Document, ids: &[NodeId]) -> Option<figcraft_geom::Rect> {
     ids.iter().filter_map(|id| doc.world_bounds(*id)).reduce(|a, b| a.union(b))
 }
@@ -200,11 +231,10 @@ fn bounds(doc: &Document, ids: &[NodeId]) -> Option<figcraft_geom::Rect> {
 /// handle shrinks with the stretch the two layers share across it on screen, and is left out
 /// where that stretch is too short (zoomed out, or small layers): it would cover them and take
 /// presses meant for them.
-fn handles(app: &FigApp, vertical: bool) -> Vec<Handle> {
-    let Ok(ds) = app.session.ds() else { return vec![] };
-    let zoom = ds.view.zoom;
+fn handles(app: &FigApp, ctx: &egui::Context, vertical: bool) -> Vec<Handle> {
+    let zoom = app.session.ds().map_or(1.0, |d| d.view.zoom);
     let mut out = Vec::new();
-    for gap in gaps(&ds.doc, &ds.selection, vertical) {
+    for &gap in gap_layout(app, ctx, vertical).iter() {
         let (lo, hi) = gap.cross;
         let Some(scale) = crate::handles::grip_scale(((hi - lo) * zoom) as f32) else { continue };
         let middle = (gap.end + gap.start) * 0.5;
@@ -384,11 +414,13 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
 fn spacing_hover(app: &mut FigApp, ctx: &egui::Context, ids: Vec<NodeId>, p: Pos2) -> bool {
     let layout = layout(app, ctx, &ids);
     for (vertical, axis) in [(false, layout.horizontal.as_ref()), (true, layout.vertical.as_ref())] {
-        let Some(h) = handles(app, vertical).into_iter().find(|h| h.hit.contains(p)) else { continue };
+        let Some(h) = handles(app, ctx, vertical).into_iter().find(|h| h.hit.contains(p)) else { continue };
         ctx.set_cursor_icon(if vertical { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
         if ctx.input(|i| i.pointer.primary_pressed()) {
-            // Evenly spaced layers stay evenly spaced; otherwise only this gap changes.
-            let action = match axis.and_then(|a| a.value) {
+            // Evenly spaced layers, whose every visible gap is the one spacing, stay evenly spaced;
+            // otherwise (mixed gaps, or a cell narrower than its column) only this gap changes.
+            let even = axis.and_then(|a| a.value).filter(|v| gap_layout(app, ctx, vertical).iter().all(|g| (g.value() - v).abs() <= 0.01));
+            let action = match even {
                 Some(even) => Action::Spacing { vertical, value: even, last_value: Some(even), between: None },
                 None => {
                     let value = h.gap.value();
@@ -443,7 +475,7 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
     }
     let axes = if let Some(Drag { action: Action::Spacing { vertical, .. }, .. }) = &drag { vec![*vertical] } else { vec![false, true] };
     for vertical in axes {
-        for h in handles(app, vertical) {
+        for h in handles(app, ctx, vertical) {
             let hot = hover.is_some_and(|p| h.hit.contains(p)) || drag.is_some();
             let by = (if vertical { vec2(10.0, 0.0) } else { vec2(0.0, 10.0) }) * h.scale;
             painter.line_segment([h.center - by, h.center + by], Stroke::new(if hot { 3.0 } else { 2.0 }, PINK));
