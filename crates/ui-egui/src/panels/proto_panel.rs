@@ -340,6 +340,14 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
         flow_section(app, ui, &doc, page, first);
         widgets::separator(ui);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let screens = crate::chat::selected_screens(&doc, &sel);
+        if screens.len() >= 2 {
+            agent_interactions(app, ui, &doc, &screens);
+            widgets::separator(ui);
+        }
+    }
     let mixed = sel.iter().any(|i| doc.node(*i).map(|n| &n.interactions) != Some(&node.interactions));
     if mixed {
         mixed_interactions(app, ui, &doc, page, &sel);
@@ -349,6 +357,31 @@ pub fn prototype(app: &mut FigApp, ui: &mut Ui) {
     widgets::separator(ui);
     scroll_section(app, ui, &doc, &sel, &node);
     crate::proto_media::playback_section(app, ui, &doc, &sel);
+}
+
+/// Two or more top-level frames selected: ask the agent to link them (next, back and menu layers
+/// to the matching frames, and a flow from the first), or say why it can't.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_interactions(app: &mut FigApp, ui: &mut Ui, doc: &Document, screens: &[NodeId]) {
+    let t = Tokens::get(ui.ctx());
+    let why = crate::chat::interactions_unavailable(app);
+    let names: Vec<&str> = screens.iter().filter_map(|id| doc.node(*id)).map(|n| n.name.as_str()).collect();
+    row(ui, 32.0, |ui| {
+        let label = egui::RichText::new(tr("Add interactions with the agent")).font(regular(11.0));
+        let resp = ui.add_enabled(why.is_none(), egui::Button::new(label));
+        let resp = match why {
+            Some(w) => resp.on_disabled_hover_text(tr(w)),
+            None => resp.on_hover_text(tr("Links next, back and menu layers to the matching frames, and adds a flow from the first frame")),
+        };
+        if resp.clicked() {
+            crate::chat::add_interactions(app);
+        }
+    });
+    let note = match why {
+        Some(w) => tr(w).to_string(),
+        None => trf("Frames it links: {frames}", &[("frames", &names.join(", "))]),
+    };
+    widgets::note(ui, &note, t.text_secondary);
 }
 
 /// Several layers with different interactions: "+" replaces them all with one click interaction

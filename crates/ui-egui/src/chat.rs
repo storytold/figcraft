@@ -176,6 +176,8 @@ pub enum Action {
     Mention(usize),
     /// Rebuild the attached screenshot as editable layers.
     Rebuild,
+    /// Link the selected frames with click interactions and a flow.
+    AddInteractions,
     /// Attach the skill offered at this index for the `/` being typed.
     PickSkill(usize),
     /// Take an attached skill off the next request.
@@ -289,6 +291,9 @@ pub struct Chat {
     mention_closed: Option<usize>,
     /// What kind of layers are selected, for the suggestions above the composer.
     sel_kind: SelKind,
+    /// The selected top-level frames in reading order, when two or more are selected and nothing
+    /// else: the screens Add interactions links.
+    screens: Vec<LayerRef>,
     /// The design system summary last sent in this conversation (its hash): sent again only
     /// when it changed.
     design_sent: Option<u64>,
@@ -1596,7 +1601,10 @@ impl Chat {
                     // Requests for what is selected, and for an attached screenshot.
                     if self.ready() && !self.running && self.draft.trim().is_empty() {
                         let asks: &[&str] = if self.images.is_empty() && !layers.is_empty() { selection_asks(self.sel_kind) } else { &[] };
-                        if !self.images.is_empty() || !asks.is_empty() {
+                        let screens: Vec<&LayerRef> =
+                            if self.images.is_empty() { self.screens.iter().filter(|l| !self.excluded.contains(&l.id)).collect() } else { Vec::new() };
+                        let link = (screens.len() >= 2).then(|| interactions_request(&screens).0);
+                        if !self.images.is_empty() || !asks.is_empty() || link.is_some() {
                             if !self.images.is_empty() {
                                 let label = tr("Rebuild as editable layers");
                                 let resp = pill(ui, t, label, true);
@@ -1604,6 +1612,11 @@ impl Chat {
                                 if resp.on_hover_text(tr("Recreate the attached screenshot as layers with auto layout")).clicked() {
                                     *action = Some(Action::Rebuild);
                                 }
+                            }
+                            if let Some(text) = &link
+                                && ask_row(ui, t, text)
+                            {
+                                *action = Some(Action::AddInteractions);
                             }
                             for ask in asks {
                                 if ask_row(ui, t, tr(ask)) {
@@ -2906,6 +2919,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             app.chat.hidden = Some(REBUILD_PROMPT.to_string());
             send(app, ctx);
         }
+        Some(Action::AddInteractions) => send_interactions(app, ctx),
         Some(Action::RemoveImage(i)) if i < app.chat.images.len() => {
             app.chat.images.remove(i);
         }
@@ -3162,7 +3176,7 @@ fn refresh_selection(app: &mut FigApp) {
     if app.chat.selection.iter().map(|(l, _)| l.id).eq(raw.iter().copied()) {
         // Same layers: only their names may have changed.
         if let Ok(doc) = app.session.doc() {
-            for (l, _) in &mut app.chat.selection {
+            for l in app.chat.selection.iter_mut().map(|(l, _)| l).chain(app.chat.screens.iter_mut()) {
                 if let Some(n) = doc.node(figcraft_doc::NodeId(l.id)) {
                     l.name.clone_from(&n.name);
                 }
@@ -3172,6 +3186,12 @@ fn refresh_selection(app: &mut FigApp) {
     }
     app.chat.excluded.clear();
     app.chat.sel_kind = app.session.doc().map(|doc| selection_kind(doc, &ids)).unwrap_or_default();
+    app.chat.screens = match app.session.doc() {
+        Ok(doc) => {
+            selected_screens(doc, &ids).into_iter().filter_map(|id| doc.node(id).map(|n| LayerRef { id: id.0, name: n.name.clone() })).collect()
+        }
+        Err(_) => Vec::new(),
+    };
     app.chat.selection = match app.session.doc() {
         Ok(doc) => ids
             .iter()
@@ -3498,6 +3518,73 @@ fn selection_asks(kind: SelKind) -> &'static [&'static str] {
         SelKind::Instance => INSTANCE_ASKS,
         SelKind::Frame => FRAME_ASKS,
         SelKind::Other => OTHER_ASKS,
+    }
+}
+
+/// The selected top-level frames in reading order (rows top to bottom, then left to right), when
+/// the selection is two or more of them on one page and nothing else; otherwise none.
+pub(crate) fn selected_screens(doc: &figcraft_doc::Document, ids: &[figcraft_doc::NodeId]) -> Vec<figcraft_doc::NodeId> {
+    if ids.len() < 2 || ids.iter().any(|id| doc.top_level_frame(*id) != Some(*id)) {
+        return Vec::new();
+    }
+    let Some(page) = ids.first().and_then(|id| doc.page_of(*id)) else { return Vec::new() };
+    let ordered: Vec<figcraft_doc::NodeId> = doc.top_frames(page).into_iter().filter(|f| ids.contains(f)).collect();
+    if ordered.len() == ids.len() { ordered } else { Vec::new() }
+}
+
+/// Add interactions for `screens` (in reading order): the request as it shows in the conversation,
+/// naming the frames it touches, and the instructions that go with it to the model.
+pub(crate) fn interactions_request(screens: &[&LayerRef]) -> (String, String) {
+    let names: Vec<String> = screens.iter().map(|l| format!("\u{201c}{}\u{201d}", l.name)).collect();
+    let text = trf("Add interactions between {frames}", &[("frames", &names.join(", "))]);
+    let order: Vec<String> =
+        screens.iter().enumerate().map(|(i, l)| format!("{}. {} (id {})", i + 1, serde_json::Value::from(l.name.as_str()), l.id)).collect();
+    let first = screens.first().map_or(0, |l| l.id);
+    let hidden = format!(
+        "[Make these frames a clickable prototype. The frames, in order:
+{}
+- Change only these frames and the layers inside them. Create, move, restyle or delete no layer, and keep every interaction they already have.
+- Read the layers inside each frame (inspect tools) and find the ones that act as navigation: next, continue, forward or right-arrow buttons; back, previous, close or left-arrow buttons; and the items of a navigation menu, tab bar or link list that name one of these frames.
+- Give each of those layers one On click, Navigate to interaction with `proto.interaction.add` ({{\"id\": layer, \"dest\": frame}}): a next-style layer goes to the next frame in the order, a back-style layer to the previous one, a menu item to the frame its label names. Skip a layer that already has an interaction, and one with no matching frame (no next after the last frame, no previous before the first).
+- Add a flow starting at the first frame with `proto.flow.add` ({{\"start\": {first}}}).
+- Answer with a short list of the links you made (layer, from frame, to frame) and name any frame where you found nothing to link.]",
+        order.join("\n")
+    );
+    (text, hidden)
+}
+
+/// Why Add interactions can't be asked for now, or `None` when it can.
+pub fn interactions_unavailable(app: &FigApp) -> Option<&'static str> {
+    if !app.chat.ready() {
+        Some(crate::i18n::tr_noop("Connect a model in the Agent tab to add interactions with the agent."))
+    } else if app.chat.running {
+        Some(crate::i18n::tr_noop("The agent is working on another request."))
+    } else {
+        None
+    }
+}
+
+/// Send Add interactions for the selected frames the person did not take off the request.
+fn send_interactions(app: &mut FigApp, ctx: &egui::Context) {
+    let screens: Vec<LayerRef> = app.chat.screens.iter().filter(|l| !app.chat.excluded.contains(&l.id)).cloned().collect();
+    if screens.len() < 2 || interactions_unavailable(app).is_some() {
+        return;
+    }
+    let (text, hidden) = interactions_request(&screens.iter().collect::<Vec<_>>());
+    app.chat.draft = text;
+    app.chat.hidden = Some(hidden);
+    send(app, ctx);
+    // A request that could not go must not leave its instructions for the next one.
+    app.chat.hidden = None;
+}
+
+/// Add interactions from the Prototype tab: open the Agent tab with the selected frames attached
+/// and send the request.
+pub fn add_interactions(app: &mut FigApp) {
+    ask(app, None);
+    if let Some(ctx) = app.ui_context.clone() {
+        app.chat.sync_document(document_key(app));
+        send_interactions(app, &ctx);
     }
 }
 

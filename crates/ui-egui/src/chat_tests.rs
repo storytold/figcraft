@@ -467,3 +467,115 @@ fn the_agent_is_told_the_pages_and_a_named_page_means_its_frames() {
     assert!(context.contains("the page"), "{context}");
     assert!(context.contains(&home.to_string()), "the frames on it are what the agent reads");
 }
+
+/// Three screens laid out left to right ("Home", "Details", "Cart"), each with a Next button.
+fn three_screens(s: &mut figcraft_engine::Session) -> Option<[u64; 3]> {
+    let mut ids = [0; 3];
+    for (i, name) in ["Home", "Details", "Cart"].into_iter().enumerate() {
+        let x = i as f64 * 500.0;
+        ids[i] = node(s, json!({"type": "frame", "name": name, "x": x, "y": 0, "width": 390, "height": 844}))?;
+        node(s, json!({"type": "rectangle", "name": "Next", "parent": ids[i], "x": 20, "y": 760, "width": 350, "height": 48}))?;
+    }
+    Some(ids)
+}
+
+#[test]
+fn add_interactions_takes_the_selected_screens_in_reading_order_and_nothing_else() {
+    use figcraft_doc::NodeId;
+    let mut s = figcraft_engine::Session::new();
+    let [home, details, cart] = three_screens(&mut s).expect("screens");
+    let doc = s.doc().expect("a document");
+    let screens = crate::chat::selected_screens(doc, &[NodeId(cart), NodeId(home), NodeId(details)]);
+    assert_eq!(screens, [NodeId(home), NodeId(details), NodeId(cart)], "left to right, whatever order they were picked in");
+    assert!(crate::chat::selected_screens(doc, &[NodeId(home)]).is_empty(), "one frame has nothing to link to");
+    let button = doc.node(NodeId(home)).expect("home").children[0];
+    assert!(crate::chat::selected_screens(doc, &[NodeId(home), button]).is_empty(), "a layer inside a frame is not a screen");
+}
+
+#[test]
+fn add_interactions_sends_the_model_the_frames_it_touches_and_the_flow_start() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let [home, details, cart] = three_screens(&mut app.session).expect("screens");
+    app.session.execute("select.set", &json!({"ids": [cart, details, home]})).expect("selected");
+    app.chat.ensure_loaded(None);
+    let (base, received) = stand_in(json!({"data": []})).expect("stand-in");
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
+    p.model = "m".into();
+    p.api_key = "k".into();
+    app.chat.agents.providers.push(p);
+    app.ui_context = Some(egui::Context::default());
+    assert!(crate::chat::interactions_unavailable(&app).is_none());
+
+    crate::chat::add_interactions(&mut app);
+    assert_eq!(app.ui.left_tab, crate::LeftTab::Agent, "the answer shows in the Agent tab");
+    let shown = app
+        .chat
+        .entries
+        .iter()
+        .find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None })
+        .expect("the request is in the conversation");
+    let at = |text: &str, part: &str| text.find(part).unwrap_or(usize::MAX);
+    assert!(at(&shown, "Home") < at(&shown, "Details") && at(&shown, "Details") < at(&shown, "Cart") && at(&shown, "Cart") < shown.len(), "{shown}");
+    assert!(crate::chat::interactions_unavailable(&app).is_some(), "not again while it works");
+
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("the request reached the model");
+    let asked = &body[at(&body, "The frames, in order:").min(body.len())..];
+    let order: Vec<usize> = [home, details, cart].iter().map(|id| at(asked, &format!("(id {id})"))).collect();
+    assert!(order[0] < order[1] && order[1] < order[2] && order[2] < asked.len(), "every frame by id, in order: {asked}");
+    assert!(body.contains("proto.interaction.add") && body.contains("proto.flow.add"), "{body}");
+    assert!(body.contains(&format!("\\\"start\\\": {home}}}")), "the flow starts at the first frame: {body}");
+}
+
+#[test]
+fn add_interactions_without_a_model_says_why_and_sends_nothing() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let ids = three_screens(&mut app.session).expect("screens");
+    app.session.execute("select.set", &json!({"ids": ids})).expect("selected");
+    app.chat.ensure_loaded(None);
+    app.ui_context = Some(egui::Context::default());
+    assert!(crate::chat::interactions_unavailable(&app).is_some_and(|why| why.contains("model")));
+    crate::chat::add_interactions(&mut app);
+    assert!(!app.chat.running && !app.chat.entries.iter().any(|e| matches!(e, Entry::User(_))), "nothing was sent");
+}
+
+#[test]
+fn the_links_add_interactions_asks_for_play_and_come_back_in_one_answer_undo() {
+    use figcraft_doc::{NodeId, NodeKind};
+    let mut s = figcraft_engine::Session::new();
+    let [home, details, cart] = three_screens(&mut s).expect("screens");
+    let next = |s: &figcraft_engine::Session, f: u64| s.doc().ok().and_then(|d| d.node(NodeId(f))).and_then(|n| n.children.first()).map(|c| c.0);
+    let (a, b) = (next(&s, home).expect("a button"), next(&s, details).expect("a button"));
+    let mut chat = Chat::default();
+    chat.begin_turn(&s);
+    // The calls the request asks for, with the parameters it names.
+    for (command, params) in [
+        ("proto.interaction.add", json!({"id": a, "dest": details})),
+        ("proto.interaction.add", json!({"id": b, "dest": cart})),
+        ("proto.flow.add", json!({"start": home})),
+    ] {
+        let before = chat.before_agent_call(&s).expect("counted");
+        s.execute(command, &params).expect(command);
+        chat.after_agent_call(&s, before);
+    }
+    chat.apply(ChatEvent::Done { stopped: false });
+    chat.finish_turn(&s);
+    let linked = |s: &figcraft_engine::Session| {
+        let Ok(d) = s.doc() else { return (0, 0) };
+        let clicks = [a, b].iter().filter(|l| d.node(NodeId(**l)).is_some_and(|n| !n.interactions.is_empty())).count();
+        let flows = d.pages.first().and_then(|p| d.node(*p)).map_or(0, |n| match &n.kind {
+            NodeKind::Page { flows, .. } => flows.len(),
+            _ => 0,
+        });
+        (clicks, flows)
+    };
+    assert_eq!(linked(&s), (2, 1));
+    let presented = s.execute("proto.present", &json!({"start": home}));
+    assert!(presented.is_ok(), "the flow plays: {presented:?}");
+    let at = chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("a changes line after the answer");
+    assert!(chat.can_undo(at));
+    let Entry::Changes { steps, .. } = &chat.entries[at] else { panic!("a changes line") };
+    for _ in 0..*steps {
+        s.execute("edit.undo", &json!({"scope": "file"})).expect("undone");
+    }
+    assert_eq!(linked(&s), (0, 0), "the answer's Undo takes every link and the flow back");
+}
