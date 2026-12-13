@@ -100,6 +100,10 @@ impl Report {
             note_count: 0,
         };
         report.add_notes(warnings);
+        // Advice about the written file is listed with them, though it isn't counted as left out.
+        if let Some(advice) = result.get("notes").and_then(Value::as_array) {
+            report.add_notes(advice);
+        }
         // The writers' notes are lower-case fragments in English, shown as sentences.
         report.shown = report.shown.iter().map(|n| sentence(n)).collect();
         Some(report)

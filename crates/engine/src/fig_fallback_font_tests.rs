@@ -10,13 +10,18 @@ fn built_in(family: &str) -> bool {
     figcraft_text::find_face(family, "Regular").is_some_and(|f| f.family == family)
 }
 
-/// The export's warnings about fallback fonts, for one text layer.
+/// What the export says about fallback fonts, for one text layer: its notes, and a check that none
+/// of it is among the warnings (what was left out, which `--strict` refuses to write).
 fn fallback_warnings(characters: &str, family: &str) -> Vec<String> {
     let mut s = Session::new();
     let id = s.execute("text.create", &json!({"text": characters, "x": 0, "y": 0})).unwrap()["id"].clone();
     s.execute("node.set", &json!({"id": id, "props": {"fontFamily": family}})).unwrap();
     let r = s.execute("file.export", &json!({"format": "fig"})).unwrap();
-    r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).filter(|w| w.contains("font lacks")).map(String::from).collect()
+    let lacking = |key: &str| -> Vec<String> {
+        r[key].as_array().into_iter().flatten().filter_map(|w| w.as_str()).filter(|w| w.contains("font lacks")).map(String::from).collect()
+    };
+    assert!(lacking("warnings").is_empty(), "{:?}", r["warnings"]);
+    lacking("notes")
 }
 
 #[test]
@@ -42,8 +47,22 @@ fn text_in_the_library_store_is_not_in_the_warning() {
     // Out of the pages, into the store a library import keeps its layers in: the file has no such text.
     let store = doc.ensure_library_store();
     doc.reparent(text, store, None).unwrap();
-    let (_, warnings) = crate::cmd::file::fig_bytes(doc).unwrap();
-    assert!(warnings.iter().all(|w| !w.contains("font lacks")), "{warnings:?}");
+    assert!(crate::cmd::file::fig_notes(doc).is_empty());
+}
+
+#[test]
+fn colour_emoji_are_named_when_the_texts_font_lacks_them() {
+    if !built_in("Inter") {
+        eprintln!("no Inter; skipping");
+        return;
+    }
+    figcraft_text::scan_system_fonts();
+    if !figcraft_text::EMOJI_FAMILIES.iter().any(|f| figcraft_text::find_face(f, "Regular").is_some()) {
+        eprintln!("no colour emoji font; skipping");
+        return;
+    }
+    let notes = fallback_warnings("Hi 😀 there", "Inter");
+    assert!(notes.iter().any(|w| figcraft_text::EMOJI_FAMILIES.iter().any(|f| w.contains(f))), "{notes:?}");
 }
 
 #[test]

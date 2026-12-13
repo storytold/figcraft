@@ -650,16 +650,16 @@ fn shape_text(text: &TextData) -> ShapedText {
     ShapedText { chars, styles, faces, fallbacks, items, bidi, cluster_start, word_breaks, stand_in, installed }
 }
 
-/// The families [`layout`] takes characters of `text` from because the text's own font lacks them.
-/// Colour emoji are left out, as is text whose own family is missing altogether (a stand-in draws
-/// all of it).
+/// The families [`layout`] takes characters of `text` from because the text's own font lacks them
+/// (a colour emoji's font among them), except for text whose own family is missing altogether (a
+/// stand-in draws all of it).
 pub fn fallback_families(text: &TextData) -> BTreeSet<String> {
     let shaped = shape_text(text);
     let mut families = BTreeSet::new();
     for item in &shaped.items {
         let Some(Some(own)) = shaped.faces.get(item.style) else { continue };
         let missing = !shaped.installed.get(item.style).copied().unwrap_or(false);
-        if !missing && !is_line_break(item.ch) && item.face.family != own.family && !item.face.has_color() && !families.contains(&item.face.family) {
+        if !missing && !is_line_break(item.ch) && item.face.family != own.family && !families.contains(&item.face.family) {
             families.insert(item.face.family.clone());
         }
     }
