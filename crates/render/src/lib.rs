@@ -772,6 +772,8 @@ mod boolean_operand_rule_tests;
 #[cfg(test)]
 mod boolean_radius_tests;
 #[cfg(test)]
+mod border_hit_parity_tests;
+#[cfg(test)]
 mod bounds_memo_tests;
 #[cfg(test)]
 mod clip_cover_tests;

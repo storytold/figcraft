@@ -197,48 +197,91 @@ fn hits_side_strokes(n: &Node, path: &BezPath, lp: Point, tol: f64) -> bool {
 /// smoothed corner is held to its own outline: an inside border lies in the shape, and a border
 /// reaching outside lies within its widest side of it.
 fn round_border_covers(n: &Node, path: &BezPath, sides: [f64; 4], out: f64, lp: Point, tol: f64) -> bool {
-    if !figcraft_geom::border_edges(n.width, n.height, n.corners.radii, sides, out).covers(lp, tol) {
-        return false;
-    }
+    let edges = figcraft_geom::border_edges(n.width, n.height, n.corners.radii, sides, out);
     if n.corners.smoothing <= 0.0 || n.corners.uniform() == Some(0.0) {
-        return true;
+        return edges.covers(lp, tol);
     }
-    let widest = sides.into_iter().fold(0.0, f64::max);
-    match n.stroke.align {
-        StrokeAlign::Inside => path.winding(lp) != 0 || near_path(path, lp, tol),
-        _ => path.winding(lp) != 0 || near_path(path, lp, widest * out + tol),
-    }
+    // As the renderer draws it: each edge is smoothed where all its corners are circular, else
+    // it is a plain quarter-ellipse rectangle, and the border is what lies in the outer edge and
+    // out of the hole. An inside border's outer edge is the shape's own outline.
+    let smoothed = |r: Rect, radii: [(f64, f64); 4]| {
+        radii.iter().all(|(rx, ry)| rx == ry).then(|| {
+            let mut p = figcraft_geom::rounded_rect(r.width(), r.height(), radii.map(|(rx, _)| rx), n.corners.smoothing);
+            p.apply_affine(figcraft_geom::Affine::translate((r.x0, r.y0)));
+            p
+        })
+    };
+    let on = |p: &BezPath| p.winding(lp) != 0 || near_path(p, lp, tol);
+    let in_outer = match n.stroke.align {
+        StrokeAlign::Inside => on(path),
+        _ => smoothed(edges.outer, edges.outer_radii).map_or_else(|| edges.in_outer(lp, tol), |p| on(&p)),
+    };
+    in_outer
+        && match edges.inner {
+            None => true,
+            Some(hole) => {
+                smoothed(hole, edges.inner_radii).map_or_else(|| edges.out_of_hole(lp, tol), |p| p.winding(lp) == 0 || near_path(&p, lp, tol))
+            }
+        }
+}
+
+/// `path` stroked `width` wide centred on it, with the node's own joins and miter limit: what the
+/// renderer outlines, so a miter tip is where it is painted.
+pub(crate) fn centred_band(n: &Node, path: &BezPath, width: f64) -> BezPath {
+    use figcraft_geom::kurbo::{Join, Stroke, StrokeOpts, stroke};
+    let join = match n.stroke.join {
+        crate::StrokeJoin::Miter => Join::Miter,
+        crate::StrokeJoin::Bevel => Join::Bevel,
+        crate::StrokeJoin::Round => Join::Round,
+    };
+    let style = Stroke::new(width.clamp(0.0, 1.0e6)).with_join(join).with_miter_limit(n.stroke.miter_limit.clamp(1.0, 100.0));
+    stroke(path.iter(), &style, &StrokeOpts::default(), 0.05)
 }
 
 /// Whether `lp` is on the border of `n` with cut corners (chamfered, concave…), where the
-/// renderer strokes the outline at each side's width and keeps each side's stroke to its own part
-/// of the shape, between the lines from the corners to the middle.
+/// renderer outlines the shape at each side's width (centred; twice the width cut to the inside
+/// or the outside of the shape) and keeps each side's stroke to its own part of the shape, between
+/// the lines from the corners to the middle.
 fn cut_border_covers(n: &Node, path: &BezPath, sides: [f64; 4], lp: Point, tol: f64) -> bool {
     let (w, h) = (n.width, n.height);
+    let widest = sides.into_iter().fold(0.0, f64::max);
+    // How far from the outline a miter tip can reach.
+    let tip = if n.stroke.join == crate::StrokeJoin::Miter { n.stroke.miter_limit.clamp(1.0, 100.0) } else { 1.0 };
+    let reach = widest * tip + tol;
+    if !path.bounding_box().inflate(reach, reach).contains(lp) {
+        return false;
+    }
     let inside = path.winding(lp) != 0;
+    let on_outline = near_path(path, lp, tol);
     let mid = w.min(h) / 2.0;
     let centre = [(mid, mid), (w - mid, mid), (w - mid, h - mid), (mid, h - mid)];
-    let pad = 1.0 + 2.0 * sides.into_iter().fold(0.0, f64::max);
-    let corner = [(-pad, -pad), (w + pad, -pad), (w + pad, h + pad), (-pad, h + pad)];
     let even = sides.iter().all(|s| *s == sides[0]);
     sides.into_iter().enumerate().filter(|(_, weight)| *weight > 0.0).any(|(i, weight)| {
+        let band = centred_band(n, path, if n.stroke.align == StrokeAlign::Center { weight } else { weight * 2.0 });
+        let in_band = band.winding(lp) != 0 || near_path(&band, lp, tol);
+        // Inside and outside keep the half of the band on that side of the outline.
+        let on_side = match n.stroke.align {
+            StrokeAlign::Center => true,
+            StrokeAlign::Inside => inside || on_outline,
+            StrokeAlign::Outside => !inside || on_outline,
+        };
+        if !(in_band && on_side) {
+            return false;
+        }
+        if even {
+            return true;
+        }
+        let b = band.bounding_box();
+        let pad = 1.0 + (-b.x0).max(-b.y0).max(b.x1 - w).max(b.y1 - h).max(0.0);
+        let corner = [(-pad, -pad), (w + pad, -pad), (w + pad, h + pad), (-pad, h + pad)];
         let next = (i + 1) % 4;
-        let in_band = near_path(path, lp, tol)
-            || match n.stroke.align {
-                StrokeAlign::Inside => inside && near_path(path, lp, weight + tol),
-                StrokeAlign::Outside => !inside && near_path(path, lp, weight + tol),
-                StrokeAlign::Center => near_path(path, lp, weight / 2.0 + tol),
-            };
-        in_band
-            && (even || {
-                let mut part = BezPath::new();
-                part.move_to(corner[i]);
-                part.line_to(corner[next]);
-                part.line_to(centre[next]);
-                part.line_to(centre[i]);
-                part.close_path();
-                part.winding(lp) != 0
-            })
+        let mut part = BezPath::new();
+        part.move_to(corner[i]);
+        part.line_to(corner[next]);
+        part.line_to(centre[next]);
+        part.line_to(centre[i]);
+        part.close_path();
+        part.winding(lp) != 0
     })
 }
 
