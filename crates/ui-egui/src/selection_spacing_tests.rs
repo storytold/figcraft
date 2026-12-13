@@ -482,6 +482,31 @@ fn spacing_handles_shrink_with_the_zoom_and_hide_between_small_layers() {
     }
 }
 
+/// A wide layer under a row shares its first layer's column, which then reaches past the rest of
+/// the row; the handles between the row's layers still sit in the gaps between them, one each.
+#[test]
+fn spacing_handles_sit_in_the_gaps_beside_a_wide_layer() {
+    let (mut u, mut ids) = scene(false);
+    let wide = u.app.session.execute("shape.rectangle", &json!({"x":100,"y":200,"width":210,"height":60})).unwrap()["id"].as_u64().unwrap();
+    ids.push(NodeId(wide));
+    u.app.session.execute("select.set", &json!({"ids":ids})).unwrap();
+    // The row's layers span 100..150, 180..230 and 260..310; hover a layer, not a gap.
+    let output = u.frame_output(vec![Event::PointerMoved(u.app.to_screen(101., 101.))]);
+    let upright: Vec<f32> = crate::live_tests::flat(&output.shapes)
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::LineSegment { points: [a, b], stroke } if stroke.color == crate::handles::PINK && a.x == b.x => Some(a.x),
+            _ => None,
+        })
+        .collect();
+    let gap = |x0: f64, x1: f64| (u.app.to_screen(x0, 0.).x, u.app.to_screen(x1, 0.).x);
+    for (lo, hi) in [gap(150., 180.), gap(230., 260.)] {
+        let inside = upright.iter().filter(|x| **x > lo && **x < hi).count();
+        assert_eq!(inside, 1, "one handle in the gap {lo}..{hi}: {upright:?}");
+    }
+    assert_eq!(upright.len(), 2, "no handle away from the gaps: {upright:?}");
+}
+
 /// Three 50 x 60 layers 30 apart along a row from (100, 100), or along a column.
 fn line(vertical: bool) -> (Ui, Vec<NodeId>) {
     if !vertical {

@@ -205,6 +205,9 @@ fn bounds(doc: &Document, ids: &[NodeId]) -> Option<figcraft_geom::Rect> {
 /// The spacing handles of one axis, in screen space. A handle shrinks with the stretch the layers
 /// on both sides of its gap share across it on screen, and is left out where that stretch is too
 /// short (zoomed out, or small layers): it would cover them and take presses meant for them.
+/// A handle sits in the gap between the two layers it joins, not between the tracks' outer
+/// edges: a wide layer that stretches its track past a neighbour would otherwise put the handle
+/// over other layers.
 fn handles(app: &FigApp, axis: &Axis) -> Vec<Handle> {
     let Ok(doc) = app.session.doc() else { return vec![] };
     let zoom = app.session.ds().map_or(1.0, |d| d.view.zoom);
@@ -214,19 +217,20 @@ fn handles(app: &FigApp, axis: &Axis) -> Vec<Handle> {
         let Some((a, b)) = pair.first().zip(pair.get(1)) else { continue };
         let (Some(ab), Some(bb)) = (bounds(doc, &a.ids), bounds(doc, &b.ids)) else { continue };
         let gap = axis.start(bb) - axis.end(ab);
-        let middle = (axis.start(bb) + axis.end(ab)) * 0.5;
         // Intersect neighbouring tracks' cross-axis spans in a sweep: one handle per row/cell,
         // without comparing every object in a large column to every object in the next one.
-        let mut aa: Vec<_> = a.ids.iter().filter_map(|id| doc.world_bounds(*id)).map(cross).collect();
-        let mut bs: Vec<_> = b.ids.iter().filter_map(|id| doc.world_bounds(*id)).map(cross).collect();
-        aa.sort_by(|a, b| a.0.total_cmp(&b.0));
-        bs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut aa: Vec<_> = a.ids.iter().filter_map(|id| doc.world_bounds(*id)).collect();
+        let mut bs: Vec<_> = b.ids.iter().filter_map(|id| doc.world_bounds(*id)).collect();
+        aa.sort_by(|a, b| cross(*a).0.total_cmp(&cross(*b).0));
+        bs.sort_by(|a, b| cross(*a).0.total_cmp(&cross(*b).0));
         let (mut i, mut j) = (0, 0);
-        while let (Some(a), Some(b)) = (aa.get(i), bs.get(j)) {
+        while let (Some(ra), Some(rb)) = (aa.get(i), bs.get(j)) {
+            let (a, b) = (cross(*ra), cross(*rb));
             let (lo, hi) = (a.0.max(b.0), a.1.min(b.1));
             if hi > lo
                 && let Some(scale) = crate::handles::grip_scale(((hi - lo) * zoom) as f32)
             {
+                let middle = (axis.end(*ra) + axis.start(*rb)) * 0.5;
                 let c = (lo + hi) * 0.5;
                 let center = if axis.vertical { app.to_screen(c, middle) } else { app.to_screen(middle, c) };
                 let size = if axis.vertical { vec2(24.0, 10.0) } else { vec2(10.0, 24.0) };
