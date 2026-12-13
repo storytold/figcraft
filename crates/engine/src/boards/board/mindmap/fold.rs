@@ -34,6 +34,22 @@ fn below(kids: &Children, top: NodeId) -> (Vec<NodeId>, Vec<NodeId>) {
     (nodes, lines)
 }
 
+/// The labels in `doc` of the connectors `of` gives a value for, each with that value.
+fn labels_with<T>(doc: &Document, of: impl Fn(NodeId) -> Option<T>) -> Vec<(NodeId, T)> {
+    doc.nodes()
+        .filter_map(|n| match n.board {
+            Some(BoardItem::Label { connector }) => Some((n.id, of(connector)?)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The labels in `doc` of branches `lines`.
+fn labels_of(doc: &Document, lines: &[NodeId]) -> Vec<NodeId> {
+    let lines: BTreeSet<NodeId> = lines.iter().copied().collect();
+    labels_with(doc, |line| lines.contains(&line).then_some(())).into_iter().map(|(label, ())| label).collect()
+}
+
 /// Every layer a fold hides in `doc` (the branches leaving a folded node and every node and branch
 /// under them), with a folded node that hides it: the outermost one.
 pub(super) fn folded_away(doc: &Document, bs: &[Branch]) -> BTreeMap<NodeId, NodeId> {
@@ -47,13 +63,7 @@ pub(super) fn folded_away(doc: &Document, bs: &[Branch]) -> BTreeMap<NodeId, Nod
     }
     // A branch's label goes with its branch.
     if !away.is_empty() {
-        let labels: Vec<(NodeId, NodeId)> = doc
-            .nodes()
-            .filter_map(|n| match n.board {
-                Some(BoardItem::Label { connector }) => Some((n.id, *away.get(&connector)?)),
-                _ => None,
-            })
-            .collect();
+        let labels: Vec<(NodeId, NodeId)> = labels_with(doc, |line| away.get(&line).copied());
         for (label, top) in labels {
             away.entry(label).or_insert(top);
         }
@@ -295,8 +305,9 @@ pub(in super::super) fn mind_map_fold(s: &mut Session, p: &Value) -> Result<Valu
     }
     let folded = boolean(p, "folded").unwrap_or(!was);
     if folded {
-        // The nodes and the branches the fold hides.
-        let hidden: BTreeSet<NodeId> = nodes.iter().chain(&lines).copied().collect();
+        // The nodes and the branches the fold hides, with the branches' labels.
+        let mut hidden: BTreeSet<NodeId> = nodes.iter().chain(&lines).copied().collect();
+        hidden.extend(labels_of(doc, &lines));
         let inside = |i: &NodeId| hidden.contains(&owner_of_text(doc, *i).unwrap_or(*i));
         let editing = s.ds()?.text_edit.as_ref().map(|t| t.id);
         let (typing, picked) = (editing.is_some_and(|t| inside(&t)), s.selection().iter().any(inside));

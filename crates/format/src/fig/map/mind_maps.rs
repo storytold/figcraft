@@ -501,7 +501,8 @@ fn lay_out(map: &Map, read: &[Saved]) -> Option<(Vec<Value>, Vec<Value>)> {
 }
 
 /// A node's layer as FigCraft makes one: a frame hugging its text with no padding, the text on
-/// one line growing as it is typed, the first node's larger and bold. The file's text, its colour,
+/// one line growing as it is typed, the first node's larger and bold. The file's text, its colour
+/// and links,
 /// the layer's id, source and visibility are kept, and its fold (`folded`, with the layers under it
 /// hidden by hand, `kept`, named later by [`kept_hidden_ids`]).
 fn node_layer(saved: &Saved, rect: Rect, root: bool, folded: bool, kept: &Value) -> Option<Value> {
@@ -509,8 +510,34 @@ fn node_layer(saved: &Saved, rect: Rect, root: bool, folded: bool, kept: &Value)
     let size = if root { ROOT_SIZE } else { NODE_SIZE };
     let mut text = saved.text.clone();
     let Value::Object(t) = &mut text else { return None };
+    // The text's links are kept, each with its underline: one on all of it (its style's) and those
+    // on parts of it (style overrides carrying a link, of which only the link is kept). Its other
+    // styling is FigCraft's node text.
+    let link_of = |s: &Value| -> Option<serde_json::Map<String, Value>> {
+        let mut kept = serde_json::Map::from_iter([("hyperlink".to_owned(), s.get("hyperlink")?.clone())]);
+        if let Some(d) = s.get("textDecoration") {
+            kept.insert("textDecoration".into(), d.clone());
+        }
+        Some(kept)
+    };
+    let whole = t.get("style").and_then(link_of);
+    let table: serde_json::Map<String, Value> = t
+        .get("styleOverrideTable")
+        .and_then(Value::as_object)
+        .map(|table| table.iter().filter_map(|(k, v)| Some((k.clone(), Value::Object(link_of(v)?)))).collect())
+        .unwrap_or_default();
+    let linked = |i: &Value| i.as_u64().is_some_and(|i| table.contains_key(&i.to_string()));
+    let ids: Option<Vec<Value>> = t
+        .get("characterStyleOverrides")
+        .and_then(Value::as_array)
+        .filter(|_| !table.is_empty())
+        .map(|ids| ids.iter().map(|i| if linked(i) { i.clone() } else { json!(0) }).collect());
     for k in ["characterStyleOverrides", "styleOverrideTable", "lineTypes", "lineIndentations", "hyperlink", "layoutPositioning", "constraints"] {
         t.remove(k);
+    }
+    if let Some(ids) = ids {
+        t.insert("characterStyleOverrides".into(), Value::Array(ids));
+        t.insert("styleOverrideTable".into(), Value::Object(table));
     }
     if saved.bare {
         // The frame takes the layer's id and source.
@@ -540,6 +567,9 @@ fn node_layer(saved: &Saved, rect: Rect, root: bool, folded: bool, kept: &Value)
             "textAlignHorizontal": "LEFT"
         }),
     );
+    if let (Some(whole), Some(Value::Object(style))) = (whole, t.get_mut("style")) {
+        style.extend(whole);
+    }
     let line = size * LINE_HEIGHT / 100.0;
     let mut node = json!({
         "id": id,

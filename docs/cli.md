@@ -198,7 +198,7 @@ are identical.
   free point; straight, elbow or curved, with a path reshaped by hand; caps, dashes, weight, colour,
   and the label as the connector's text), its mind maps as their nodes (each a frame holding its
   text, every node but the first naming its parent and its place among its siblings, so the map
-  opens again with every node and branch; a map of one node, an org chart and a fold, with what
+  opens again with every node and branch, and the links on a node's text; a map of one node, an org chart and a fold, with what
   it hides and what under it was hidden by hand, are kept, and a branch with a label, or one
   hidden by hand, is written as its connector and opens as the branch, with its label, shown or
   hidden as it was; the other branches' own look and the nodes' text sizes are not kept, with a

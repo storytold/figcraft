@@ -604,6 +604,35 @@ fn a_folded_map_written_as_plain_layers_is_unfolded() {
     assert_eq!(lines, vec![true; 4], "every line shows");
 }
 
+/// A topic's links come back: one on all its text and one on part of it, each where it was.
+#[test]
+fn links_on_mind_map_topics_open_again() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["Docs", "Read more here"]})).unwrap();
+    let text_in = |s: &Session, node| crate::board::text_of(s.doc().unwrap(), node).unwrap();
+    let docs = text_in(&s, id(&out["children"][0], "id"));
+    s.execute("text.link", &json!({"ids": [docs], "url": "https://example.com/docs"})).unwrap();
+    let part = text_in(&s, id(&out["children"][1], "id"));
+    if let figcraft_doc::NodeKind::Text(t) = &mut s.doc_mut().unwrap().node_mut(part).unwrap().kind {
+        let mut style = t.style.clone();
+        style.link = Some("https://example.com/more".into());
+        t.runs = vec![figcraft_doc::StyleRun { start: 5, end: 9, style }];
+    }
+    let (_, opened, _) = jam_round_trip(&mut s, "mind-links");
+    let doc = opened.doc().unwrap();
+    let text = |topic: &str| match &doc.node(crate::board::text_of(doc, mind_node(&opened, topic)).unwrap()).unwrap().kind {
+        figcraft_doc::NodeKind::Text(t) => t.clone(),
+        _ => panic!("{topic} has no text"),
+    };
+    assert_eq!(text("Docs").style.link.as_deref(), Some("https://example.com/docs"));
+    let more = text("Read more here");
+    assert_eq!(more.style.link, None);
+    let linked: Vec<(usize, usize)> =
+        more.runs.iter().filter(|r| r.style.link.as_deref() == Some("https://example.com/more")).map(|r| (r.start, r.end)).collect();
+    assert_eq!(linked, vec![(5, 9)], "the link stays on \"more\"");
+}
+
 /// A `w` × `h` PNG, base64 as `board.mindMapImage` takes it.
 fn png(w: u32, h: u32) -> String {
     use base64::Engine;
