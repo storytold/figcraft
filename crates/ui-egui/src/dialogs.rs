@@ -309,9 +309,6 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 if !cfg!(target_arch = "wasm32") && crate::widgets::checkbox(ui, prefs.gpu_canvas, tr("Draw the canvas on the GPU")) {
                     toggles.push("pref.gpuCanvas");
                 }
-                if !cfg!(target_arch = "wasm32") {
-                    crate::widgets::label(ui, tr("Faster canvas draws on supported pages. Pages the GPU can't draw exactly, and machines without one, stay on the CPU renderer."), t.text_secondary);
-                }
                 // The browser has no files to save to.
                 if !cfg!(target_arch = "wasm32") && crate::widgets::checkbox(ui, prefs.auto_save, tr("Save files automatically")) {
                     toggles.push("pref.autoSave");
