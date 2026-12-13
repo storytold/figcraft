@@ -1,7 +1,8 @@
 //! `motion.export {format: "mp4" | "webm"}`: a page's Motion timeline as video, H.264 in an MP4 or
 //! VP9 in a WebM. Each frame is the timeline evaluated at that frame's time and drawn as a PNG
 //! export of the same layers would draw it, over one area that holds every frame, so moving layers
-//! stay in the picture. [`Frames`] is that step, shared by both formats.
+//! stay in the picture. [`Frames`] is that step, shared by both formats. The page's audio tracks
+//! are mixed as the preview plays them and carried as AAC in an MP4, Opus in a WebM.
 
 use super::LaidOutText;
 use super::smil::{export_setting, exported};
@@ -10,12 +11,14 @@ use crate::params::{num, string};
 use crate::{EngineError, Result, Session, bad};
 use figcraft_doc::anim::motion::{self, TimelineSettings};
 use figcraft_doc::{Document, ExportSetting, ExportSize, NodeId};
-use figcraft_format::video::{MAX_SIDE, Mp4Encoder, WebmWriter};
+use figcraft_format::audio::{self, Sound};
+use figcraft_format::video::{CodecId, MAX_SIDE, Mp4Encoder, Soundtrack, WebmWriter};
 use figcraft_geom::Rect;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 const CMD: &str = "motion.export";
 /// The most frames one video renders (a minute at 60 frames a second).
@@ -34,7 +37,7 @@ pub struct Video {
     /// The encoded picture's size.
     pub width: u32,
     pub height: u32,
-    /// What the video leaves out (a WebM: the page's audio tracks).
+    /// What the video leaves out: audio tracks whose files can't be read or don't fit in memory.
     pub warnings: Vec<String>,
 }
 
@@ -84,10 +87,8 @@ impl Job {
         } else {
             mp4(doc, page, ids, self.scale.unwrap_or(1.0), progress)?
         };
-        let mut r = json!({"format": if self.webm { "webm" } else { "mp4" }, "frames": v.frames, "fps": v.fps, "width": v.width, "height": v.height});
-        if self.webm {
-            r["warnings"] = json!(v.warnings);
-        } else {
+        let mut r = json!({"format": if self.webm { "webm" } else { "mp4" }, "frames": v.frames, "fps": v.fps, "width": v.width, "height": v.height, "warnings": v.warnings});
+        if !self.webm {
             r["duration"] = json!(v.duration_ms);
         }
         deliver(self.path, &v.bytes, r)
@@ -121,25 +122,26 @@ fn deliver(path: Option<PathBuf>, bytes: &[u8], mut r: Value) -> Result<Value> {
 pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], scale: f64, progress: &dyn Fn(u32, u32)) -> Result<Video> {
     let frames = Frames::new(doc, page, ids, ExportSetting::default(), Some(scale))?;
     let timeline = frames.timeline;
-    let mut video = Mp4Encoder::new(frames.width, frames.height, timeline.fps).map_err(EngineError::Other)?;
+    let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Aac)?;
+    let mut video = Mp4Encoder::with_sound(frames.width, frames.height, timeline.fps, sound).map_err(EngineError::Other)?;
     for i in 0..frames.count {
         video.push(&frames.render(i)?).map_err(EngineError::Other)?;
         progress(i + 1, frames.count);
     }
     let (width, height) = video.size();
     let bytes = video.finish(u64::from(timeline.duration_ms)).map_err(EngineError::Other)?;
-    Ok(Video { bytes, frames: frames.count, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height, warnings: Vec::new() })
+    Ok(Video { bytes, frames: frames.count, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height, warnings })
 }
 
 /// `ids` (on `page`) drawn with `setting` as a VP9 WebM of the page's timeline at `scale`, else at
-/// the setting's size of the area the frames cover; refused as [`mp4`] is. Its `warnings` name the
-/// page's audio tracks, which it leaves out. `progress` hears (frames drawn, frames in all) after
-/// each frame.
+/// the setting's size of the area the frames cover, with the page's sound as Opus; refused as
+/// [`mp4`] is. `progress` hears (frames drawn, frames in all) after each frame.
 pub fn webm(doc: &Document, page: NodeId, ids: &[NodeId], setting: ExportSetting, scale: Option<f64>, progress: &dyn Fn(u32, u32)) -> Result<Video> {
     let frames = Frames::new(doc, page, ids, setting, scale)?;
     let timeline = frames.timeline;
+    let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Opus)?;
     let encode_err = |e: String| EngineError::Other(format!("WebM export failed: {e}"));
-    let mut out = WebmWriter::new(frames.width, frames.height, timeline.fps).map_err(encode_err)?;
+    let mut out = WebmWriter::with_sound(frames.width, frames.height, timeline.fps, sound).map_err(encode_err)?;
     for i in 0..frames.count {
         out.push(&frames.render(i)?).map_err(encode_err)?;
         progress(i + 1, frames.count);
@@ -147,13 +149,40 @@ pub fn webm(doc: &Document, page: NodeId, ids: &[NodeId], setting: ExportSetting
     // The size encoded: an odd side is a pixel larger than the render.
     let (width, height) = out.size();
     let bytes = out.finish().map_err(encode_err)?;
-    // shortcut: the video carries pictures only; mux the page's audio tracks once craft-audio encodes Opus or Vorbis.
-    let warnings: Vec<String> = match doc.node(page).map_or(0, |n| motion::audio_of(n).len()) {
-        0 => Vec::new(),
-        1 => vec!["the timeline's audio track is not in the video: the WebM export writes pictures only".into()],
-        n => vec![format!("the timeline's {n} audio tracks are not in the video: the WebM export writes pictures only")],
-    };
     Ok(Video { bytes, frames: frames.count, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height, warnings })
+}
+
+/// The most decoded stereo frames an export keeps at once, across the page's sound files: as much
+/// as the preview keeps (256 MiB).
+const SOUND_BUDGET_FRAMES: usize = (256 << 20) / size_of::<[f32; 2]>();
+
+/// The sound of `page`'s audio tracks over the first `duration_ms` of its timeline, encoded as
+/// `codec`: `None` when no track plays in that time. A track whose file can't be read, or doesn't
+/// fit in memory beside the others, is left out and named in the warnings.
+fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId) -> Result<(Option<Soundtrack>, Vec<String>)> {
+    let tracks = doc.node(page).map(motion::audio_of).unwrap_or_default();
+    let mut decoded: HashMap<&str, std::result::Result<Arc<Sound>, String>> = HashMap::new();
+    let (mut voices, mut warnings) = (Vec::new(), Vec::new());
+    let mut room = SOUND_BUDGET_FRAMES;
+    // A track that starts at or after the end of the timeline isn't heard in the video.
+    for track in tracks.iter().filter(|t| t.start_ms < duration_ms) {
+        let sound = decoded.entry(track.source.as_str()).or_insert_with(|| {
+            let bytes = doc.images.get(&track.source).and_then(|i| i.bytes()).ok_or("the sound file is missing from this document")?;
+            let sound = audio::decode(&bytes, room, &AtomicBool::new(false)).map_err(|e| e.to_string())?;
+            room -= sound.frames.len();
+            Ok(Arc::new(sound))
+        });
+        match sound {
+            Ok(sound) => voices.push((track.clone(), Arc::clone(sound))),
+            Err(why) => warnings.push(format!("the audio track {} is not in the video: {why}", track.name)),
+        }
+    }
+    if voices.is_empty() {
+        return Ok((None, warnings));
+    }
+    let sound =
+        Soundtrack::encode(&voices, duration_ms, codec).map_err(|e| EngineError::Other(format!("the timeline's sound can't be encoded: {e}")))?;
+    Ok((Some(sound), warnings))
 }
 
 /// The frames of a video export: `ids` through the page's timeline, one per frame of its rate,

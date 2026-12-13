@@ -119,6 +119,32 @@ fn stereo(channels: &[Vec<f32>], i: usize) -> [f32; 2] {
     [sum[0] / count[0].max(1.0), sum[1] / count[1].max(1.0)]
 }
 
+/// The rate a video's sound is mixed and encoded at: 48 kHz, which Opus requires and AAC takes.
+pub const MIX_RATE: u32 = 48_000;
+
+/// Frames `from .. from + frames` (at [`MIX_RATE`], from the start of the timeline) of the sound of
+/// `voices`, each track with its decoded file: every track's kept part at its place and volume,
+/// summed and kept within full scale, as the preview plays them; as left and right planes.
+pub fn mix(voices: &[(figcraft_doc::anim::motion::AudioTrack, std::sync::Arc<Sound>)], from: u64, frames: usize) -> [Vec<f32>; 2] {
+    let mut out = [vec![0.0f32; frames], vec![0.0f32; frames]];
+    for (track, sound) in voices {
+        for i in 0..frames {
+            let t_ms = (from + i as u64) as f64 * 1000.0 / f64::from(MIX_RATE);
+            if let Some(at) = track.source_ms(t_ms) {
+                let [l, r] = sound.at_ms(at);
+                out[0][i] += l * track.volume;
+                out[1][i] += r * track.volume;
+            }
+        }
+    }
+    for plane in &mut out {
+        for s in plane {
+            *s = s.clamp(-1.0, 1.0);
+        }
+    }
+    out
+}
+
 /// A WAV file of `ms` of a 440 Hz tone at `rate`, for tests.
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_wav(ms: u32, rate: u32) -> Vec<u8> {
@@ -171,6 +197,30 @@ mod tests {
     #[test]
     fn a_cancelled_decode_stops() {
         assert_eq!(decode(&test_wav(1000, 8000), usize::MAX, &AtomicBool::new(true)).err(), Some(DecodeError::Cancelled));
+    }
+
+    #[test]
+    fn a_mix_plays_each_tracks_kept_part_at_its_place_and_volume() {
+        use super::{MIX_RATE, Sound, mix};
+        use figcraft_doc::anim::motion::AudioTrack;
+        use std::sync::Arc;
+        // A 1 s file that is quiet in its first half and steady in its second, at 1000 frames a second.
+        let sound = Arc::new(Sound { rate: 1000, frames: [vec![[0.0; 2]; 500], vec![[0.4, -0.4]; 500]].concat() });
+        // Its second half, from 100 ms on the timeline, at half volume.
+        let track = AudioTrack { start_ms: 100, trim_in_ms: 500, trim_out_ms: 1000, volume: 0.5, ..AudioTrack::new(0, "Tune", "abc", 1000) };
+        let at = |ms: u64| ms * u64::from(MIX_RATE) / 1000;
+        let [l, r] = mix(&[(track.clone(), sound.clone())], 0, at(700) as usize);
+        assert_eq!((l[at(99) as usize], r[at(99) as usize]), (0.0, 0.0), "quiet before its start");
+        let (l1, r1) = (l[at(300) as usize], r[at(300) as usize]);
+        assert!(l1 > 0.0 && r1 < 0.0 && l1 < 0.4, "the trimmed-in part, quieter: {l1} {r1}");
+        assert_eq!(l[at(650) as usize], 0.0, "quiet after its end");
+        // A block later in the timeline is the same sound as that part of the whole.
+        let [later, _] = mix(&[(track.clone(), sound.clone())], at(300), 10);
+        assert_eq!(later[0], l1);
+        // Two loud tracks together stay within full scale.
+        let loud = AudioTrack { volume: 1.0, ..track };
+        let [sum, _] = mix(&[(loud.clone(), sound.clone()), (loud.clone(), sound.clone()), (loud, sound)], at(300), 1);
+        assert_eq!(sum[0], 1.0);
     }
 
     #[test]
