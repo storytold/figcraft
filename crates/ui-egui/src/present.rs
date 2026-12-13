@@ -65,7 +65,9 @@ pub use chrome::{Pane, PresentTab, PresentWindow, open_window, pane_id, show, sh
 #[cfg(test)]
 pub(crate) use chrome::pane_window;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use chrome::{PANE_TITLE_H, own_title_bar, pane_captions, pane_title_bar, pops_out};
+pub(crate) use chrome::{PANE_TITLE_H, pops_out};
+#[cfg(any(test, not(target_arch = "wasm32")))]
+pub(crate) use chrome::{own_title_bar, pane_captions, pane_title_bar};
 #[cfg(test)]
 use figcraft_doc::proto::name_path;
 pub use layout::Place;

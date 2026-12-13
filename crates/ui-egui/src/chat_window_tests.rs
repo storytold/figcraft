@@ -296,6 +296,17 @@ fn moving_or_closing_the_chat_window_of_another_window_is_saved_while_the_main_w
     assert!(main_woken(&u), "closing it wakes the main window");
     u.frame(vec![]);
     assert_eq!(kept(&u), None);
+
+    // Moved out of the main window, then Ask agent… in the other one: the session follows it there.
+    u.run("agent.window", json!({"on": true}));
+    let owner = |u: &Ui| u.app.session.prefs.session.windows.iter().position(|w| w.agent_window.is_some());
+    assert_eq!(owner(&u), Some(0));
+    idle_main(&u);
+    crate::windows::as_window(&mut u.app, other, |app| crate::chat::ask(app, None));
+    assert_eq!(popped(&u)["home"], json!(other));
+    assert!(main_woken(&u), "the new owner wakes the main window");
+    u.frame(vec![]);
+    assert_eq!(owner(&u), Some(1), "saved with the window it works in now");
 }
 
 #[test]
@@ -316,6 +327,43 @@ fn session_restore_opens_the_chat_window_again_where_it_was() {
     let b = crate::chat::window_builder(place, false);
     assert_eq!(b.position, Some(pos2(120.0, 80.0)), "where it was");
     assert_eq!(b.inner_size, Some(vec2(440.0, 700.0)));
+
+    // Saved where the system never said where it was: the chat's own size, not an editor's.
+    u.run("agent.window", json!({"on": false}));
+    let session = json!({"windows": [{"tabs": [], "agentWindow": {"maximized": false}}]});
+    u.run("session.restore", json!({"session": session}));
+    u.frame(vec![]);
+    let place = &u.app.chat.popped.as_ref().expect("popped").geo;
+    let b = crate::chat::window_builder(place, false);
+    assert_eq!(b.position, None);
+    assert_eq!(b.inner_size, Some(crate::chat::WINDOW_SIZE));
+}
+
+#[test]
+fn returning_the_chat_from_another_window_docks_it_with_its_own_file() {
+    let (mut u, second, other) = two_windows().expect("a second window");
+    let file = u.app.session.ds().expect("the main window's file").uid;
+    u.run("agent.window", json!({"on": true}));
+    // This file's conversation (the test keeps no chats on disk: set once the file is in front).
+    u.app.chat.entries = vec![Entry::User("Make a pricing card".into()), Entry::Assistant("Done: one card.".into())];
+    u.app.chat.draft = "unsent".into();
+    second.frame(&mut u, vec![]);
+    // Return chat to the side panel, in the other window's Agent tab.
+    let ctx = u.ctx.clone();
+    idle_main(&u);
+    crate::windows::as_window(&mut u.app, other, |app| {
+        app.ui.left_tab = LeftTab::Agent;
+        crate::chat::set_window(app, &ctx, Some(false));
+    });
+    assert!(main_woken(&u), "the window it belongs to is asked to draw");
+    // That window's frame takes it back into its panel, with its conversation and draft.
+    second.frame(&mut u, vec![]);
+    assert_eq!(popped(&u), Value::Null);
+    assert_eq!(u.app.ui.left_tab, LeftTab::Agent, "in the panel of the window it was moved out of");
+    assert_eq!((u.app.chat.entries.len(), u.app.chat.draft.as_str()), (2, "unsent"), "its history and draft");
+    assert_eq!(u.app.session.ds().expect("its file").uid, file);
+    assert!(button(&main_tree(&mut u), "Open chat in a new window").is_some(), "the conversation is in its panel");
+    assert_eq!(u.app.chat.draft, "unsent", "still the draft of its own file's conversation");
 }
 
 #[test]

@@ -255,11 +255,14 @@ pub(crate) struct Popped {
     place: Geometry,
     /// Where it is now, for session restore.
     pub(crate) geo: Geometry,
+    /// Asked back into the side panel from another window: it goes back into its own window's
+    /// panel, with its conversation, when that window draws next.
+    returning: bool,
 }
 
 impl Popped {
     pub(crate) fn new(home: u64, place: Geometry) -> Self {
-        Popped { home, place, geo: place }
+        Popped { home, place, geo: place, returning: false }
     }
 }
 
@@ -3640,7 +3643,7 @@ fn chat_viewport() -> egui::ViewportId {
 }
 
 /// The size the chat's own window first opens at.
-const WINDOW_SIZE: egui::Vec2 = vec2(420.0, 720.0);
+pub(crate) const WINDOW_SIZE: egui::Vec2 = vec2(420.0, 720.0);
 
 /// The chat's OS window at `place` (its size, and its position once it has one: a new one goes
 /// where the system puts it), movable, resizable and with the window buttons (minimize, maximize).
@@ -3673,13 +3676,16 @@ pub(crate) fn set_window(app: &mut FigApp, ctx: &egui::Context, on: Option<bool>
     let on = on.unwrap_or(app.chat.popped.is_none());
     app.chat.focus_composer = true;
     if !on {
-        if app.chat.popped.take().is_some() {
-            wake_main(app, ctx);
-            app.ui.versions = Default::default();
-            app.ui.left_tab = crate::LeftTab::Agent;
-            app.ui.open_left_panel();
-            app.chat.remember_tab(true);
+        let Some(p) = app.chat.popped.as_mut() else { return true };
+        let home = if app.windows.exists(p.home) { p.home } else { 0 };
+        if home != app.windows.current {
+            // The conversation is that window's file's: it docks there, as that window draws.
+            p.returning = true;
+            ctx.request_repaint_of(crate::windows::viewport(home));
+            return true;
         }
+        app.chat.popped = None;
+        dock(app, ctx);
         return true;
     }
     if !crate::present::pops_out(ctx) {
@@ -3687,7 +3693,8 @@ pub(crate) fn set_window(app: &mut FigApp, ctx: &egui::Context, on: Option<bool>
     }
     let home = app.windows.current;
     match &mut app.chat.popped {
-        Some(_) => {
+        Some(p) => {
+            p.returning = false;
             ctx.send_viewport_cmd_to(chat_viewport(), egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd_to(chat_viewport(), egui::ViewportCommand::Focus);
         }
@@ -3702,6 +3709,15 @@ pub(crate) fn set_window(app: &mut FigApp, ctx: &egui::Context, on: Option<bool>
         }
     }
     true
+}
+
+/// The conversation back in the side panel of the window drawing now, which it works in.
+fn dock(app: &mut FigApp, ctx: &egui::Context) {
+    wake_main(app, ctx);
+    app.ui.versions = Default::default();
+    app.ui.left_tab = crate::LeftTab::Agent;
+    app.ui.open_left_panel();
+    app.chat.remember_tab(true);
 }
 
 /// The session is kept in the main window's frame: a change to the chat's window made in another
@@ -3774,6 +3790,11 @@ pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
         }
         return;
     }
+    if p.returning {
+        app.chat.popped = None;
+        dock(app, ctx);
+        return;
+    }
     let captions = crate::present::own_title_bar(app.ui.title_bar).then(|| crate::present::pane_captions(&app.ui.captions));
     let builder = window_builder(&p.place, captions.is_some());
     let mut back = false;
@@ -3815,8 +3836,11 @@ pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
     let popped = app.chat.popped.is_some() && ctx.as_ref().is_some_and(crate::present::pops_out);
     if let (true, Some(ctx)) = (popped, &ctx) {
         // In its own window, which comes to the front and works in this window's file from now on.
-        if let Some(p) = app.chat.popped.as_mut() {
-            p.home = app.windows.current;
+        let here = app.windows.current;
+        if let Some(p) = app.chat.popped.as_mut().filter(|p| p.home != here) {
+            p.home = here;
+            // The saved session names the window it belongs to now.
+            wake_main(app, ctx);
         }
         set_window(app, ctx, Some(true));
     } else {
