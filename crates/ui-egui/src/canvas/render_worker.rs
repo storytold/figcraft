@@ -990,12 +990,6 @@ impl Worker {
             || self.surround_done.load(SeqCst) < self.surround_asked.load(SeqCst)
     }
 
-    /// How many jobs have been submitted (tests: a preview asks for its sharp frame once).
-    #[cfg(test)]
-    pub(crate) fn submitted_count(&self) -> u64 {
-        self.submitted
-    }
-
     /// The best of the renders finished since the last poll ([`better`]).
     pub fn poll(&mut self) -> Option<Done> {
         let mut best = None;

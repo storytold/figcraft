@@ -72,7 +72,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
-use eframe::wgpu::{self, AdapterInfo, Backends, DeviceType, Dx12Compiler, Dx12SwapchainKind, InstanceFlags, Limits, PowerPreference};
+use eframe::wgpu::{self, AdapterInfo, Backends, DeviceType, Dx12Compiler, InstanceFlags, Limits, PowerPreference};
 
 /// Which of the [`attempts`] this start is: set by the app itself when it starts again.
 pub const ATTEMPT_ENV: &str = "FIGCRAFT_GRAPHICS_ATTEMPT";
