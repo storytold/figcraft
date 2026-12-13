@@ -730,7 +730,8 @@ whatever FigCraft's settings say, as above.
   frames as the MP4 (see Motion as video below), refused for the same reasons, and writes them as
   a VP9 video in a WebM file, BT.709, each frame lasting 1/fps so the file's duration counts the
   last one. The page's audio tracks are mixed in as the MP4's are, as Opus (48 kHz stereo); a
-  track left out is named in `warnings`.
+  track left out is named in `warnings`. With sound, the last frame ends with the timeline (cut
+  short when the timeline ends between frames), so picture and sound end together.
   A frame is drawn as a PNG export with `contentsOnly` and `includeBoundingBox` draws it, at
   `scale` (default 1), or at `size` (`2x`, `512w`, `512h`, taken over `scale` as `file.export`
   takes it, the width or height being the whole video's). Returns

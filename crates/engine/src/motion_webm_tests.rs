@@ -66,7 +66,8 @@ fn a_trimmed_audio_track_plays_in_the_video_where_it_sits_on_the_timeline() {
     let (mut s, id) = moving_rectangle();
     let silent = ex(&mut s, "motion.export", json!({"node": id, "format": "mp4"}));
     assert!(silent.get("warnings").is_none(), "a page without audio answers as it did: {silent}");
-    let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(2000, 8000));
+    // Half a second of silence, then the tone: a trim from 500 ms plays the tone, the file's start silence.
+    let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav_after(500, 1500, 8000));
     let track = ex(&mut s, "motion.audio", json!({"data": wav}))["id"].clone();
     // 200 ms of the file, from 500 ms into it, plays from 200 ms on the 500 ms timeline.
     ex(&mut s, "motion.audioUpdate", json!({"id": track, "start": 200, "trimIn": 500, "trimOut": 700}));
@@ -85,6 +86,25 @@ fn a_trimmed_audio_track_plays_in_the_video_where_it_sits_on_the_timeline() {
         let (before, during, after) = (loudest(&sound, 0.0, 150.0), loudest(&sound, 250.0, 350.0), loudest(&sound, 450.0, 500.0));
         assert!(during > 0.2, "{format}: the tone plays while the track does: {during}");
         assert!(before < during / 10.0 && after < during / 10.0, "{format}: quiet before and after it: {before} {during} {after}");
+    }
+}
+
+/// A timeline that ends between two frames: the picture and the sound of both formats end
+/// together, at the timeline's end, so a looping player starts both over at once.
+#[test]
+fn picture_and_sound_end_together_between_frame_boundaries() {
+    let (mut s, id) = moving_rectangle();
+    let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(1000, 8000));
+    ex(&mut s, "motion.audio", json!({"data": wav}));
+    // 380 ms at 24 frames a second: ten frames, the last cut short.
+    ex(&mut s, "motion.timeline", json!({"duration": 380, "fps": 24}));
+    for format in ["mp4", "webm"] {
+        let out = ex(&mut s, "motion.export", json!({"node": id, "format": format}));
+        let bytes = base64::engine::general_purpose::STANDARD.decode(out["data"].as_str().expect("data")).expect("base64");
+        let (picture, _) = Clip::open(Arc::new(bytes.clone())).expect("a video the reader plays").timing();
+        assert!((picture - 0.380).abs() < 0.002, "{format}: the picture ends with the timeline: {picture} s");
+        let sound = figcraft_format::audio::decode(&bytes, usize::MAX, &std::sync::atomic::AtomicBool::new(false)).expect("the video's sound");
+        assert_eq!(sound.frames.len(), sound.rate as usize * 380 / 1000, "{format}: the sound ends with it too");
     }
 }
 

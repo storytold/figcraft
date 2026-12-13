@@ -18,7 +18,8 @@ fn webm_carries_a_trimmed_audio_track_where_it_starts() {
     for (time, x) in [(0, 0.0), (400, 30.0)] {
         c.run("motion.keyframe", json!({"ids": [id], "property": "Position", "time": time, "value": {"Vec2": {"x": x, "y": 0.0}}}));
     }
-    let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(2000, 8000));
+    // A second of silence, then a second of tone: a trim from 1 s plays the tone, the file's start silence.
+    let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav_after(1000, 1000, 8000));
     let track = c.run("motion.audio", json!({"data": wav}))["id"].clone();
     // 100 ms of the file, from 1 s into it, from 200 ms on a 400 ms timeline.
     c.run("motion.audioUpdate", json!({"id": track, "start": 200, "trimIn": 1000, "trimOut": 1100}));

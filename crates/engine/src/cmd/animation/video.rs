@@ -162,6 +162,9 @@ pub fn webm(doc: &Document, page: NodeId, ids: &[NodeId], setting: ExportSetting
 /// as the preview keeps (256 MiB).
 const SOUND_BUDGET_FRAMES: usize = (256 << 20) / size_of::<[f32; 2]>();
 
+/// Decoded samples of part of a sound file, and how far into the file they start (ms).
+type Voiced = (Arc<audio::Sound>, f64);
+
 /// The sound of `page`'s audio tracks over the first `duration_ms` of its timeline, encoded as
 /// `codec`: `None` when no track plays in that time. Of each track's file, only the part heard in
 /// the video is decoded and kept, all of them within `budget` frames. A track whose file can't be
@@ -170,22 +173,32 @@ fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId, bu
     let tracks = doc.node(page).map(motion::audio_of).unwrap_or_default();
     let (mut voices, mut warnings) = (Vec::new(), Vec::new());
     let mut room = budget;
+    // What has been decoded: the file, the part of it asked for (ms), and the samples with where
+    // in the file they start. A track playing a part already decoded shares it.
+    let mut decoded: Vec<(&str, (u32, u32), Voiced)> = Vec::new();
     // A track that starts at or after the end of the timeline isn't heard in the video.
     for track in tracks.iter().filter(|t| t.start_ms < duration_ms) {
         // The part of the file that plays before the timeline ends.
         let heard = track.played_ms().min(duration_ms - track.start_ms);
-        let decoded =
-            doc.images.get(&track.source).and_then(|i| i.bytes()).ok_or_else(|| "the sound file is missing from this document".to_string()).and_then(
-                |bytes| {
-                    audio::decode_range(&bytes, track.trim_in_ms, track.trim_in_ms.saturating_add(heard), room, &AtomicBool::new(false))
-                        .map_err(|e| e.to_string())
-                },
-            );
-        match decoded {
-            Ok((sound, from_ms)) => {
-                room -= sound.frames.len();
-                voices.push(Voice { track: track.clone(), sound, from_ms });
-            }
+        let (from, to) = (track.trim_in_ms, track.trim_in_ms.saturating_add(heard));
+        let shared = decoded.iter().find(|(source, (f, t), _)| *source == track.source && *f <= from && to <= *t);
+        let sound = match shared {
+            Some((_, _, (sound, from_ms))) => Ok((Arc::clone(sound), *from_ms)),
+            None => doc
+                .images
+                .get(&track.source)
+                .and_then(|i| i.bytes())
+                .ok_or_else(|| "the sound file is missing from this document".to_string())
+                .and_then(|bytes| audio::decode_range(&bytes, from, to, room, &AtomicBool::new(false)).map_err(|e| e.to_string()))
+                .map(|(sound, from_ms)| {
+                    room -= sound.frames.len();
+                    let sound = Arc::new(sound);
+                    decoded.push((track.source.as_str(), (from, to), (Arc::clone(&sound), from_ms)));
+                    (sound, from_ms)
+                }),
+        };
+        match sound {
+            Ok((sound, from_ms)) => voices.push(Voice { track: track.clone(), sound, from_ms }),
             Err(why) => warnings.push(format!("the audio track {} is not in the video: {why}", track.name)),
         }
     }
@@ -326,5 +339,34 @@ mod tests {
         // A budget below the two parts leaves one out, named.
         let (_, warnings) = soundtrack(doc, page, 500, CodecId::Opus, 2_000).expect("a soundtrack");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    /// Two tracks playing the same part of the same file share one decoding: both are heard, at
+    /// their own places, within a budget that holds that part once.
+    #[test]
+    fn tracks_playing_the_same_part_of_a_file_share_its_samples() {
+        let mut s = Session::new();
+        // A second of silence, then a second of tone.
+        let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav_after(1000, 1000, 8000));
+        for start in [0, 300] {
+            let id = s.execute("motion.audio", &json!({"data": wav})).expect("add")["id"].clone();
+            s.execute("motion.audioUpdate", &json!({"id": id, "start": start, "trimIn": 1000, "trimOut": 1150})).expect("trim");
+        }
+        let page = s.ds().expect("doc").page;
+        // 150 ms of the file is 1201 frames: the budget holds it once, not twice.
+        let (sound, warnings) = soundtrack(s.doc().expect("doc"), page, 500, CodecId::Opus, 2_000).expect("a soundtrack");
+        assert!(warnings.is_empty(), "both tracks play: {warnings:?}");
+        // Heard through a WebM of one white frame.
+        let mut webm = figcraft_format::video::WebmWriter::with_sound(2, 2, 2, sound).expect("a writer");
+        webm.push(&[255; 16]).expect("a frame");
+        let bytes = webm.finish().expect("a file");
+        let heard = figcraft_format::audio::decode(&bytes, usize::MAX, &std::sync::atomic::AtomicBool::new(false)).expect("its sound");
+        let loudest = |from: usize, to: usize| {
+            let at = |ms: usize| ms * heard.rate as usize / 1000;
+            heard.frames[at(from)..at(to)].iter().fold(0.0f32, |m, [l, r]| m.max(l.abs()).max(r.abs()))
+        };
+        let (first, between, second) = (loudest(30, 120), loudest(190, 270), loudest(330, 420));
+        assert!(first > 0.2 && second > 0.2, "both tracks are heard: {first} {second}");
+        assert!(between < first / 10.0, "quiet between them: {between}");
     }
 }

@@ -142,7 +142,8 @@ pub const MIX_RATE: u32 = 48_000;
 /// A track with the part of its file it needs decoded ([`decode_range`]).
 pub struct Voice {
     pub track: figcraft_doc::anim::motion::AudioTrack,
-    pub sound: Sound,
+    /// Shared by the tracks that play the same part of the same file.
+    pub sound: std::sync::Arc<Sound>,
     /// How far into the file `sound` starts, in ms.
     pub from_ms: f64,
 }
@@ -173,8 +174,17 @@ pub fn mix(voices: &[Voice], from: u64, frames: usize) -> [Vec<f32>; 2] {
 /// A WAV file of `ms` of a 440 Hz tone at `rate`, for tests.
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_wav(ms: u32, rate: u32) -> Vec<u8> {
-    let frames = (u64::from(rate) * u64::from(ms) / 1000) as usize;
-    let tone: Vec<f32> = (0..frames).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 0.5).collect();
+    test_wav_after(0, ms, rate)
+}
+
+/// A WAV file at `rate` that is silent for `silent_ms`, then plays `ms` of a 440 Hz tone, for
+/// tests that tell a part of a file from its start.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_wav_after(silent_ms: u32, ms: u32, rate: u32) -> Vec<u8> {
+    let at = |ms: u32| (u64::from(rate) * u64::from(ms) / 1000) as usize;
+    let (quiet, frames) = (at(silent_ms), at(silent_ms) + at(ms));
+    let tone: Vec<f32> =
+        (0..frames).map(|i| if i < quiet { 0.0 } else { (i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 0.5 }).collect();
     let buf = craft_audio::AudioBuffer { sample_rate: rate, channels: vec![tone] };
     craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap_or_default()
 }
@@ -232,7 +242,7 @@ mod tests {
         let half = || Sound { rate: 1000, frames: vec![[0.4, -0.4]; 501] };
         // That half, from 100 ms on the timeline, at half volume.
         let track = AudioTrack { start_ms: 100, trim_in_ms: 500, trim_out_ms: 1000, volume: 0.5, ..AudioTrack::new(0, "Tune", "abc", 1000) };
-        let voice = |track: &AudioTrack| Voice { track: track.clone(), sound: half(), from_ms: 500.0 };
+        let voice = |track: &AudioTrack| Voice { track: track.clone(), sound: std::sync::Arc::new(half()), from_ms: 500.0 };
         let at = |ms: u64| ms * u64::from(MIX_RATE) / 1000;
         let [l, r] = mix(&[voice(&track)], 0, at(700) as usize);
         assert_eq!((l[at(99) as usize], r[at(99) as usize]), (0.0, 0.0), "quiet before its start");

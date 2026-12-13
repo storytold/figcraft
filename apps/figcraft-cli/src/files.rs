@@ -878,7 +878,8 @@ mod tests {
     fn a_video_export_carries_a_trimmed_audio_track_where_it_starts() {
         let dir = temp_dir("video-sound");
         let wav = dir.join("tone.wav");
-        std::fs::write(&wav, figcraft_format::audio::test_wav(2000, 8000)).unwrap();
+        // A second of silence, then a second of tone: a trim from 1 s plays the tone, the file's start silence.
+        std::fs::write(&wav, figcraft_format::audio::test_wav_after(1000, 1000, 8000)).unwrap();
         let mut s = Session::new();
         let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
         for (time, x) in [(0, 0), (400, 40)] {

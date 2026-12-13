@@ -492,6 +492,9 @@ pub struct WebmWriter {
     /// The sound, and how many of its packets are written: each goes in before the first frame
     /// that shows after it starts, so the file holds picture and sound side by side.
     sound: Option<(Soundtrack, usize)>,
+    /// The last frame encoded (its time, whether it is a key frame, its data), written when the
+    /// next one comes or at [`finish`](Self::finish), which knows how long it shows.
+    held: Option<(i64, bool, Vec<u8>)>,
 }
 
 impl WebmWriter {
@@ -540,7 +543,7 @@ impl WebmWriter {
         let opts = matroska::MuxOptions { doc_type: "webm".into(), timestamp_scale, ..matroska::MuxOptions::default() };
         let mux = matroska::MkvWriter::new(std::io::Cursor::new(Vec::new()), tracks, opts).map_err(|e| e.to_string())?;
         let sound = sound.map(|s| (s, 0));
-        Ok(WebmWriter { encoder, mux, drawn: (width as usize, height as usize), coded: (w, h), frame_ns, frames: 0, sound })
+        Ok(WebmWriter { encoder, mux, drawn: (width as usize, height as usize), coded: (w, h), frame_ns, frames: 0, sound, held: None })
     }
 
     /// Writes the sound's packets that are stored before `until_ns` (all of them with `None`).
@@ -588,15 +591,28 @@ impl WebmWriter {
         // A profile 0 frame header: frame marker, profile, show_existing_frame, then frame_type (0: key).
         let key = data.first().is_some_and(|b| b & 0b0000_1100 == 0);
         let at = self.frames.saturating_mul(self.frame_ns);
+        // The frame before shows a whole frame: one follows it.
+        if let Some((pts, key, data)) = self.held.take() {
+            self.mux.write_frame(0, pts, key, &data, Some(self.frame_ns)).map_err(|e| e.to_string())?;
+        }
         self.write_sound(Some(at))?;
-        let pts = i64::try_from(at).map_err(|e| e.to_string())?;
-        self.mux.write_frame(0, pts, key, &data, Some(self.frame_ns)).map_err(|e| e.to_string())?;
+        self.held = Some((i64::try_from(at).map_err(|e| e.to_string())?, key, data));
         self.frames += 1;
         Ok(())
     }
 
-    /// The finished file.
+    /// The finished file. With sound, the last frame shows until the sound ends, at the end of the
+    /// timeline (a timeline between frame boundaries cuts it short), so picture and sound end
+    /// together and a looping player starts both over at once.
     pub fn finish(mut self) -> Result<Vec<u8>, String> {
+        if let Some((pts, key, data)) = self.held.take() {
+            let mut shows = self.frame_ns;
+            if let Some((sound, _)) = &self.sound {
+                let end_ns = sound.frames * 1_000_000_000 / u64::from(MIX_RATE);
+                shows = end_ns.saturating_sub(u64::try_from(pts).unwrap_or(0)).clamp(1, self.frame_ns);
+            }
+            self.mux.write_frame(0, pts, key, &data, Some(shows)).map_err(|e| e.to_string())?;
+        }
         self.write_sound(None)?;
         Ok(self.mux.finish().map_err(|e| e.to_string())?.into_inner())
     }
