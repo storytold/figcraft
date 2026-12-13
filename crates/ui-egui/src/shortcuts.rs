@@ -56,18 +56,36 @@ const UNSHIFTED_SYMBOLS: [Key; 11] = [
 /// the key's position differs from the symbol) counts without the Shift. Characters egui has no key
 /// for (`ü`, `ж`) already arrive as the key at that position.
 pub fn lookup(context: keymap::Context, key: Key, physical: Option<Key>, m: Modifiers) -> Option<&'static keymap::Binding> {
+    lookup_where(context, key, physical, m, |_| true)
+}
+
+/// [`lookup`] among the bindings [`applies`] lets through for the app as it is.
+fn lookup_live(app: &FigApp, context: keymap::Context, key: Key, physical: Option<Key>, m: Modifiers) -> Option<&'static keymap::Binding> {
+    lookup_where(context, key, physical, m, |b| applies(app, b))
+}
+
+fn lookup_where(
+    context: keymap::Context,
+    key: Key,
+    physical: Option<Key>,
+    m: Modifiers,
+    keep: impl Fn(&keymap::Binding) -> bool,
+) -> Option<&'static keymap::Binding> {
     let mut held = mods(m);
     if held.shift && physical.is_some_and(|p| p != key) && UNSHIFTED_SYMBOLS.contains(&key) {
         held.shift = false;
     }
-    keymap::lookup(platform(), context, key.name(), held)
+    keymap::lookup_where(platform(), context, key.name(), held, keep)
 }
 
-/// Whether binding `b` is live for the app as it is. Cmd/Ctrl+Enter adds a mind map node's child
-/// only from a mind map node (selected, or being typed in); anywhere else the key is nobody's on
-/// the canvas and ends the edit while typing, as before the binding.
+/// Whether binding `b` is live for the app as it is: a board's binding on a board, a design
+/// file's in a design file (Q is the sticky's on a board and selects matching layers in all
+/// variants in a design file). Cmd/Ctrl+Enter adds a mind map node's child only from a mind map
+/// node (selected, or being typed in); anywhere else the key is nobody's on the canvas and ends the
+/// edit while typing, as before the binding.
 pub(crate) fn applies(app: &FigApp, b: &keymap::Binding) -> bool {
-    b.id != "board.mindMapAdd" || figcraft_engine::board::mind_node_target(&app.session).is_some()
+    b.scope.fits(app.session.doc().is_ok_and(figcraft_engine::board::is_board))
+        && (b.id != "board.mindMapAdd" || figcraft_engine::board::mind_node_target(&app.session).is_some())
 }
 
 /// The commands whose shortcuts still apply on the home screen, where the keymap doesn't run.
@@ -501,17 +519,8 @@ pub fn run_binding(app: &mut FigApp, id: &str) {
             app.run("tool.place", json!({}));
         }
         "select.children" if !dev && enter_text(app) => {}
-        // The sticky's key (Q) is a board's; in a design file with a layer inside a variant
-        // selected it selects the matching layers in all the set's variants.
-        "tool.sticky" if variant_layer_selected(app) => crate::menus::invoke(app, "select.matching"),
         _ => crate::menus::invoke(app, id),
     }
-}
-
-/// A design file in front with a layer inside a variant first in the selection.
-fn variant_layer_selected(app: &FigApp) -> bool {
-    let Ok(doc) = app.session.doc() else { return false };
-    !figcraft_engine::board::is_board(doc) && app.session.selection().first().is_some_and(|i| figcraft_engine::components::in_variant(doc, *i))
 }
 
 fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, repeat: bool, now: f64, ctx: &Context) -> bool {
@@ -582,7 +591,7 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
             return true;
         }
     }
-    if let Some(b) = lookup(keymap::Context::Canvas, key, physical, m).filter(|b| applies(app, b)) {
+    if let Some(b) = lookup_live(app, keymap::Context::Canvas, key, physical, m) {
         // Copy/cut/paste arrive as clipboard events on most platforms.
         if matches!(b.id, "edit.copy" | "edit.cut" | "edit.paste") {
             return true;
@@ -1126,7 +1135,7 @@ fn text_line_index(app: &FigApp, id: figcraft_doc::NodeId, p: figcraft_geom::Poi
 
 /// Shortcuts live while editing text (Bold, lists, alignment, size/weight/spacing steps, Save…).
 fn text_shortcut(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers) -> bool {
-    match lookup(keymap::Context::Text, key, physical, m).filter(|b| applies(app, b)) {
+    match lookup_live(app, keymap::Context::Text, key, physical, m) {
         Some(b) => {
             crate::menus::invoke(app, b.id);
             true

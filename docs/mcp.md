@@ -3517,9 +3517,11 @@ turned off 0°.
   type of the first selected layer; when that layer is inside a variant, it selects instead each
   selected layer inside a variant and its match in every other variant of its set, so one edit
   reaches them all: the layer of the same type at the same name path, or for a text layer still
-  named by its characters, the such text of the same style at the same place in the same parent,
-  whatever it reads. In a design file, Q with a layer inside a variant selected does the same (on
-  boards Q stays the sticky tool).
+  named by its characters, the such text of the same text style (link, font, size, spacing, case,
+  axes) in the parent at the same name path, at the same rank when they are ranked by where they
+  sit (top to bottom, then left to right), whatever it reads. `select.matchingVariants` (Q in
+  design files; a board's Q is the sticky tool) does the same but is refused unless the first
+  selected layer is inside a variant.
 - **Transform gestures**: with `pointer`, `shift` keeps proportions, `alt` resizes from the centre
   (both together too), dragging past the opposite edge flips (several layers mirror and flip);
   groups and several layers scale each layer along its own axes, keeping its rotation and flip;

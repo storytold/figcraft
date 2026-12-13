@@ -156,6 +156,16 @@ pub(super) fn select_matching(s: &mut Session, _p: &Value) -> Result<Value> {
     Ok(json!({"selection": ids}))
 }
 
+/// `select.matchingVariants`: Select matching layers, for a layer inside a variant only (Q in a
+/// design file).
+pub(super) fn select_matching_variants(s: &mut Session, p: &Value) -> Result<Value> {
+    let first = s.selection().first().copied();
+    if !first.is_some_and(|i| s.doc().is_ok_and(|d| crate::components::in_variant(d, i))) {
+        return Err(EngineError::Disabled("select.matchingVariants".into(), "select a layer inside a variant".into()));
+    }
+    select_matching(s, p)
+}
+
 pub(super) fn select_same(s: &mut Session, same: impl Fn(&Node, &Node) -> bool) -> Result<Value> {
     let doc = s.doc()?;
     let sel = s.selection();

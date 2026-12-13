@@ -766,36 +766,54 @@ pub fn in_variant(doc: &Document, id: NodeId) -> bool {
     owning_component(doc, id).is_some_and(|v| v != id && variant_set(doc, v).is_some())
 }
 
-/// The text style an unnamed text layer shows (its text style link, font and size), `None` for any
-/// other layer. Its name is the one its characters give it, so it changes as each variant's text
-/// does: such a layer is matched by its style and place instead of its name.
-fn unnamed_text(n: &Node) -> Option<(Option<&str>, &str, &str, f64)> {
+/// The text of an unnamed text layer, `None` for any other layer. Its name is the one its
+/// characters give it, so it changes as each variant's text does: such a layer is matched by its
+/// style and place instead of its name.
+fn unnamed_text(n: &Node) -> Option<&TextData> {
     let t = n.kind.text()?;
     let derived = crate::cmd::props::text_layer_name(&t.characters);
-    crate::cmd::props::text_name_is_derived(&n.name, derived.as_ref()).then_some((
-        n.styles.text.as_deref(),
-        t.style.font_family.as_str(),
-        t.style.font_style.as_str(),
-        t.style.font_size,
-    ))
+    crate::cmd::props::text_name_is_derived(&n.name, derived.as_ref()).then_some(t)
+}
+
+/// Whether two texts show the same text style: the same text style link and every field a text
+/// style sets (font, size, line height, letter spacing, decoration, case, position, axes).
+fn same_text_style(a: &Node, b: &Node, ta: &TextData, tb: &TextData) -> bool {
+    a.styles.text == b.styles.text
+        && ta.style.style_id == tb.style.style_id
+        && ta.style.shows_text_style(&tb.style)
+        && tb.style.shows_text_style(&ta.style)
+}
+
+/// Where layer `n` sits in its parent: its centre in the parent's space, as (y, x).
+fn place(n: &Node) -> (f64, f64) {
+    let c = n.transform * Point::new(n.width / 2.0, n.height / 2.0);
+    (c.y, c.x)
 }
 
 /// The layers Select matching layers pairs with layer `id` inside a variant, in the set's other
 /// variants, in the set's order: the layer of the same type at its name path ([`name_path`]); for
-/// an unnamed text, the unnamed text of the same style at the same place among those in its
-/// parent, whatever it reads. None when `id` isn't a layer inside a variant of a set.
+/// an unnamed text, among the unnamed texts of the same style in the parent at the same name path,
+/// the one at the same rank when they are ranked by where they sit (top to bottom, then left to
+/// right), whatever it reads and whatever the stacking order. None when `id` isn't a layer inside
+/// a variant of a set.
 pub fn variant_counterparts(doc: &Document, id: NodeId) -> Vec<NodeId> {
     let Some(n) = doc.node(id).filter(|_| in_variant(doc, id)) else { return Vec::new() };
     let Some(variant) = owning_component(doc, id) else { return Vec::new() };
     let Some(set) = variant_set(doc, variant) else { return Vec::new() };
     let others = doc.node(set).map(|s| s.children.as_slice()).unwrap_or_default();
     let others = others.iter().copied().filter(|o| *o != variant && owning_component(doc, *o) == Some(*o));
-    let style = unnamed_text(n);
-    match (style, n.parent) {
-        (Some(_), Some(parent)) => {
+    match (unnamed_text(n), n.parent) {
+        (Some(text), Some(parent)) => {
+            // The parent's unnamed texts of this one's style, ranked by where they sit.
             let alike = |p: NodeId| -> Vec<NodeId> {
                 let kids = doc.node(p).map(|pn| pn.children.as_slice()).unwrap_or_default();
-                kids.iter().copied().filter(|c| doc.node(*c).and_then(unnamed_text) == style).collect()
+                let mut same: Vec<&Node> =
+                    kids.iter().filter_map(|c| doc.node(*c)).filter(|c| unnamed_text(c).is_some_and(|t| same_text_style(n, c, text, t))).collect();
+                same.sort_by(|a, b| {
+                    let (pa, pb) = (place(a), place(b));
+                    pa.0.total_cmp(&pb.0).then(pa.1.total_cmp(&pb.1))
+                });
+                same.into_iter().map(|c| c.id).collect()
             };
             let (Some(path), Some(k)) = (name_path(doc, variant, parent), alike(parent).iter().position(|c| *c == id)) else { return Vec::new() };
             others.filter_map(|o| find(doc, o, &path).and_then(|p| alike(p).get(k).copied())).collect()

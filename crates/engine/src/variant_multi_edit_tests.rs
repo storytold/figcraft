@@ -167,6 +167,39 @@ fn select_matching_pairs_unnamed_texts_by_style_whatever_they_read() {
 }
 
 #[test]
+fn select_matching_ranks_same_style_unnamed_texts_by_where_they_sit_not_their_stacking() {
+    let mut s = Session::new();
+    // A heading above a subtitle in both variants, made in the opposite order in the second.
+    let variants = sized_set(&mut s, &["A", "B"], |s, f, size| {
+        let lines = if size == "A" { [("Title", 5), ("Sub", 25)] } else { [("More text", 25), ("Heading", 5)] };
+        for (text, y) in lines {
+            ex(s, "text.create", json!({"text": text, "x": 10, "y": y, "parent": f}));
+        }
+    });
+    let top = |s: &Session, v: NodeId| kids(s, v).into_iter().min_by(|a, b| y_of(s, *a).total_cmp(&y_of(s, *b))).unwrap();
+    let (title, heading) = (top(&s, variants[0]), top(&s, variants[1]));
+    assert_ne!(kids(&s, variants[0]).iter().position(|c| *c == title), kids(&s, variants[1]).iter().position(|c| *c == heading));
+    assert_eq!(select_matching(&mut s, &[title]), [title, heading], "the text on top matches the text on top");
+}
+
+fn y_of(s: &Session, id: NodeId) -> f64 {
+    node(s, id).transform.translation().y
+}
+
+#[test]
+fn select_matching_leaves_out_an_unnamed_text_with_other_letter_spacing() {
+    let mut s = Session::new();
+    let variants = sized_set(&mut s, &["A", "B"], |s, f, size| {
+        let t = idv(&ex(s, "text.create", json!({"text": size, "x": 10, "y": 10, "parent": f})));
+        if size == "B" {
+            ex(s, "node.set", json!({"id": t, "props": {"letterSpacing": 3}}));
+        }
+    });
+    let a = kids(&s, variants[0])[0];
+    assert_eq!(select_matching(&mut s, &[a]), [a], "same font and size, other letter spacing: another style");
+}
+
+#[test]
 fn select_matching_leaves_out_a_layer_of_another_kind_under_the_same_name() {
     let mut s = Session::new();
     let variants = sized_set(&mut s, &["S", "M", "L"], |s, f, size| {

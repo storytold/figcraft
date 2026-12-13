@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError, RwLock};
 
 use serde_json::{Value, json};
 
-use super::{Binding, Context, Group, KEYS, NAMED, Platform, bindings, display, parse, same_mods};
+use super::{Binding, Context, Group, KEYS, NAMED, Platform, Scope, bindings, display, parse, same_mods};
 use crate::cmd::CommandSpec;
 use crate::params::{boolean, get, req_string};
 use crate::{Result, Session, bad, spec};
@@ -121,6 +121,7 @@ fn intern(id: &'static str, keys: &[String]) -> &'static Binding {
         mac: Box::leak(mac.into_boxed_slice()),
         other: &[],
         context: default.map_or(Context::Canvas, |d| d.context),
+        scope: default.map_or(Scope::Any, |d| d.scope),
     }));
     made.push(b);
     b
@@ -166,11 +167,13 @@ fn overlap(a: Context, b: Context) -> bool {
     a == b || a == Context::Both || b == Context::Both
 }
 
-/// The other commands `spec` already runs on `platform` where `id`'s keys work.
+/// The other commands `spec` already runs on `platform` where `id`'s keys work (in the same
+/// context and the same files).
 pub fn holders(id: &str, spec: &str, platform: Platform) -> Vec<&'static str> {
-    let context = KEYS.iter().find(|b| b.id == id).map_or(Context::Canvas, |b| b.context);
+    let own = KEYS.iter().find(|b| b.id == id);
+    let (context, scope) = own.map_or((Context::Canvas, Scope::Any), |b| (b.context, b.scope));
     let mut out = Vec::new();
-    for b in active().filter(|b| b.id != id && overlap(b.context, context)) {
+    for b in active().filter(|b| b.id != id && overlap(b.context, context) && b.scope.overlaps(scope)) {
         if b.keys(platform).iter().any(|k| same_chord(k, spec, platform)) && !out.contains(&b.id) {
             out.push(b.id);
         }
