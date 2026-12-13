@@ -212,13 +212,22 @@ fn the_chat_window_stays_open_over_home_and_closes_back_into_the_panel() {
 /// The main window and a second window with a saved file of its own (a session keeps the windows
 /// of saved files).
 fn two_windows() -> Option<(Ui, Second, u64)> {
+    two_windows_with(true)
+}
+
+/// The main window and a second window with a file of its own: saved, or like the main window's
+/// a new file never saved, with the same name.
+fn two_windows_with(saved: bool) -> Option<(Ui, Second, u64)> {
     let mut u = agent_tab();
     let second = Second::install(&u);
-    u.run("file.new", json!({}));
-    let dir = std::env::temp_dir().join(format!("figcraft-chat-window-{}-{:?}", std::process::id(), std::thread::current().id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("other.figcraft");
-    u.run("file.saveAs", json!({"path": path.to_string_lossy()}));
+    let name = u.app.session.ds().ok()?.doc.name.clone();
+    u.run("file.new", json!({"name": name}));
+    if saved {
+        let dir = std::env::temp_dir().join(format!("figcraft-chat-window-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("other.figcraft");
+        u.run("file.saveAs", json!({"path": path.to_string_lossy()}));
+    }
     let index = u.app.session.docs.len() - 1;
     let other = crate::windows::open(&mut u.app, &u.ctx, Some(index), None, None).ok()?;
     u.frame(vec![]);
@@ -371,20 +380,33 @@ fn the_chat_window_is_kept_when_the_window_it_left_is_not() {
 
 #[test]
 fn returning_the_chat_from_another_window_docks_it_with_its_own_file() {
-    let (mut u, second, other) = two_windows().expect("a second window");
-    let file = u.app.session.ds().expect("the main window's file").uid;
+    returns_with_its_own_file(true).expect("two windows and their files");
+}
+
+#[test]
+fn returning_the_chat_keeps_two_new_files_of_one_name_apart() {
+    returns_with_its_own_file(false).expect("two windows and their files");
+}
+
+/// The chat moved out of the main window, returned from the other one (whose file is `saved`, or
+/// is new with the main window's file's name), then each window's Agent panel drawn in turn.
+fn returns_with_its_own_file(saved: bool) -> Option<()> {
+    let (mut u, second, other) = two_windows_with(saved)?;
+    let file = u.app.session.ds().ok()?.uid;
+    if !saved {
+        let unsaved: Vec<_> = u.app.session.docs.iter().map(|d| (d.path.clone(), d.doc.name.clone())).collect();
+        assert!(unsaved.len() == 2 && unsaved.iter().all(|d| d == &unsaved[0] && d.0.is_none()), "two new files of one name: {unsaved:?}");
+    }
     // Conversations kept on disk, as the app keeps them, so each file's comes back.
-    let dir = std::env::temp_dir().join(format!("figcraft-chat-return-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("figcraft-chat-return-{}-{saved}", std::process::id()));
     u.app.chat.chats_dir = Some(dir.clone());
     u.run("agent.window", json!({"on": true}));
     let key = u.app.chat.doc_key.clone();
     // This file's conversation, an unsent draft and an attached image.
     u.app.chat.entries = vec![Entry::User("Make a pricing card".into()), Entry::Assistant("Done: one card.".into())];
     u.app.chat.draft = "unsent".into();
-    let mut png = Vec::new();
-    image::RgbaImage::new(2, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).expect("a png");
     let ctx = u.ctx.clone();
-    u.app.chat.attach_png(&ctx, "shot.png".into(), &png);
+    u.app.chat.attach_png(&ctx, "shot.png".into(), &png());
     assert_eq!(u.app.chat.images.len(), 1);
     second.frame(&mut u, vec![]);
     // Return chat to the side panel, in the other window's Agent tab.
@@ -399,7 +421,7 @@ fn returning_the_chat_from_another_window_docks_it_with_its_own_file() {
     assert_eq!(popped(&u), Value::Null);
     assert_eq!(u.app.ui.left_tab, LeftTab::Agent, "in the panel of the window it was moved out of");
     assert_eq!((u.app.chat.entries.len(), u.app.chat.draft.as_str()), (2, "unsent"), "its history and draft");
-    assert_eq!(u.app.session.ds().expect("its file").uid, file);
+    assert_eq!(u.app.session.ds().ok()?.uid, file);
     assert!(button(&main_tree(&mut u), "Open chat in a new window").is_some(), "the conversation is in its panel");
     assert_eq!(u.app.chat.draft, "unsent", "still the draft of its own file's conversation");
 
@@ -421,6 +443,85 @@ fn returning_the_chat_from_another_window_docks_it_with_its_own_file() {
     assert_eq!(u.app.chat.doc_key, key);
     assert_eq!((u.app.chat.entries.len(), u.app.chat.draft.as_str(), u.app.chat.images.len()), (2, "unsent", 1));
     let _ = std::fs::remove_dir_all(&dir);
+    Some(())
+}
+
+/// A PNG of two by two pixels.
+fn png() -> Vec<u8> {
+    let mut png = Vec::new();
+    let _ = image::RgbaImage::new(2, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
+    png
+}
+
+#[test]
+fn saving_the_file_keeps_what_its_composer_holds() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    let key = u.app.chat.doc_key.clone();
+    u.app.chat.draft = "unsent".into();
+    let ctx = u.ctx.clone();
+    u.app.chat.attach_png(&ctx, "shot.png".into(), &png());
+    assert_eq!(u.app.chat.images.len(), 1);
+    // Saved under a name for the first time: the same open file, now with a path.
+    let dir = std::env::temp_dir().join(format!("figcraft-chat-saved-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    u.run("file.saveAs", json!({"path": dir.join("saved.figcraft").to_string_lossy()}));
+    second.frame(&mut u, vec![]);
+    assert_ne!(u.app.chat.doc_key, key, "the conversation of the file under its new name");
+    assert_eq!((u.app.chat.draft.as_str(), u.app.chat.images.len()), ("unsent", 1), "the draft and its image are still in the composer");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One frame of window `window`, which draws the chat's window when the chat works in its file.
+fn draw_chat_in(u: &mut Ui, window: u64) {
+    let ctx = u.ctx.clone();
+    let mut input = RawInput { viewport_id: crate::windows::viewport(window), ..Default::default() };
+    input.viewports.insert(crate::windows::viewport(window), ViewportInfo::default());
+    let app = &mut u.app;
+    ctx.run_ui(input, |ui| {
+        crate::windows::as_window(app, window, |app| crate::chat::show_window(app, ui.ctx()));
+    })
+    .textures_delta
+    .clear();
+}
+
+#[test]
+fn a_quick_action_asked_in_another_file_during_a_turn_waits_for_that_file() {
+    let (mut u, second, other) = two_windows().expect("a second window");
+    let file = u.app.session.ds().expect("the main window's file").uid;
+    let other_file = u.app.windows.list.iter().find(|w| w.id == other).and_then(|w| w.docs.first().copied()).expect("its file");
+    let base = edits_once().expect("stand-in");
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
+    p.model = "m".into();
+    p.api_key = "k".into();
+    u.app.chat.agents.providers.push(p);
+    u.app.chat.agents.active = u.app.chat.agents.providers.len() - 1;
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    let key = u.app.chat.doc_key.clone();
+    u.app.chat.draft = "unsent".into();
+
+    // A turn for the main window's file is running when a quick action is picked in the other one.
+    u.app.chat.running = true;
+    crate::windows::as_window(&mut u.app, other, |app| crate::chat::ask(app, Some("Add a frame")));
+    assert_eq!(popped(&u)["home"], json!(other), "the chat's window works in that file from now on");
+    assert!(u.app.chat.queue.is_empty(), "not queued behind the running turn's conversation");
+    assert_eq!(
+        (u.app.chat.doc_key.clone(), u.app.chat.draft.as_str()),
+        (key.clone(), "unsent"),
+        "the running conversation and its draft as they were"
+    );
+
+    // The turn ends: the chat's window, drawn in the other window's frames now, sends the request
+    // in that file's conversation, acting on that file.
+    u.app.chat.running = false;
+    draw_chat_in(&mut u, other);
+    assert!(u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "Add a frame")), "sent in that file's conversation");
+    assert_ne!(u.app.chat.doc_key, key);
+    assert_eq!((u.app.chat.window, u.app.chat.document), (Some(other), Some(other_file)), "its tool calls act on the file it was asked in");
+    assert_ne!(u.app.chat.document, Some(file));
 }
 
 #[test]

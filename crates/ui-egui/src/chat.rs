@@ -391,9 +391,12 @@ pub struct Chat {
     /// Queued requests of other conversations (by conversation key), kept until that conversation
     /// is on screen again, with whether its last turn failed.
     parked: std::collections::HashMap<String, (Vec<String>, bool)>,
-    /// What the composer held for each file's conversation while another file's shows (by
-    /// conversation key): a draft never goes to a file it wasn't typed for.
-    composers: std::collections::HashMap<String, Composer>,
+    /// What the composer held for each open document while another one's conversation shows (by
+    /// the document's uid): a draft never goes to a file it wasn't typed for.
+    composers: std::collections::HashMap<u64, Composer>,
+    /// The open document whose conversation is on screen (its uid): unlike `doc_key`, it stays
+    /// when the file is saved under a new name and differs between two unsaved files.
+    live_doc: Option<u64>,
     /// The last turn ended in an error: queued requests wait for the person.
     pub(crate) turn_failed: bool,
     /// New chat was asked for while a turn was running: it opens once that turn is over.
@@ -775,22 +778,27 @@ impl Chat {
         Some(dir.join(format!("{key}.ui.json")))
     }
 
-    /// Show the conversation of the document now in front (a tab switch, a new file). A running
-    /// turn keeps the conversation it started with.
-    fn sync_document(&mut self, key: Option<String>) {
-        if self.running || self.doc_key == key {
+    /// Show the conversation of the document now in front (a tab switch, a new file), `uid` being
+    /// that open document's. A running turn keeps the conversation it started with. The same
+    /// document saved under a new name keeps what its composer holds.
+    fn sync_document(&mut self, key: Option<String>, uid: Option<u64>) {
+        if self.running {
             return;
         }
+        if self.doc_key == key {
+            self.live_doc = uid;
+            return;
+        }
+        let same_doc = uid.is_some() && self.live_doc == uid;
         self.save_entries();
         self.park_queue();
-        self.park_composer();
+        if !same_doc {
+            self.park_composer();
+        }
         self.doc_key = key;
+        self.live_doc = uid;
         // The document may have moved on to a newer conversation.
-        self.conv_key = self
-            .current_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty() && Some(k) != self.doc_key.as_ref() && !k.contains(['/', '\\', '.']));
+        self.conv_key = self.doc_key.as_deref().and_then(|doc| self.newer_conversation(doc));
         self.entries = self.load_entries();
         self.unpark_queue();
         self.approvals.clear();
@@ -798,18 +806,33 @@ impl Chat {
         self.design_sent = None;
         self.catalog_sent = None;
         self.pages_sent = None;
-        self.unpark_composer();
+        if !same_doc {
+            self.unpark_composer();
+        }
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
         }
     }
 
-    /// The composer of the conversation on screen waits for it while another file's shows. With
-    /// no file's conversation on screen yet (what was typed before the first one loaded), it stays.
+    /// The conversation document `doc` moved on to, when it is not the document's first one.
+    fn newer_conversation(&self, doc: &str) -> Option<String> {
+        let path = self.chats_dir.as_ref()?.join(format!("{doc}.current"));
+        let k = std::fs::read_to_string(path).ok()?.trim().to_string();
+        (!k.is_empty() && k != doc && !k.contains(['/', '\\', '.'])).then_some(k)
+    }
+
+    /// Queue `request` in document `doc`'s conversation while another file's turn runs: it goes
+    /// once that conversation is on screen again, never into the running one.
+    fn queue_for(&mut self, doc: &str, request: String) {
+        let conv = self.newer_conversation(doc).unwrap_or_else(|| doc.to_string());
+        self.parked.entry(conv).or_default().0.push(request);
+    }
+
+    /// The composer of the document on screen waits for it while another one's conversation
+    /// shows. With no document's conversation on screen yet (what was typed before the first one
+    /// loaded), it stays.
     fn park_composer(&mut self) {
-        if self.doc_key.is_none() {
-            return;
-        }
+        let Some(doc) = self.live_doc else { return };
         let composer = Composer {
             draft: std::mem::take(&mut self.draft),
             images: std::mem::take(&mut self.images),
@@ -819,14 +842,13 @@ impl Chat {
         };
         let empty = composer.draft.is_empty() && composer.images.is_empty() && composer.mentioned.is_empty() && composer.skills.is_empty();
         if !empty || composer.hidden.is_some() {
-            self.composers.insert(self.conv().unwrap_or_default(), composer);
+            self.composers.insert(doc, composer);
         }
     }
 
-    /// The composer as it was left for the conversation now on screen (empty for one that had
-    /// none).
+    /// The composer as it was left for the document now on screen (empty for one that had none).
     fn unpark_composer(&mut self) {
-        if let Some(c) = self.composers.remove(&self.conv().unwrap_or_default()) {
+        if let Some(c) = self.live_doc.and_then(|doc| self.composers.remove(&doc)) {
             (self.draft, self.images, self.mentioned, self.picked_skills, self.hidden) = (c.draft, c.images, c.mentioned, c.skills, c.hidden);
         }
     }
@@ -2806,14 +2828,26 @@ pub(crate) fn friendly_error(e: &str) -> String {
     }
 }
 
-/// The document the panel's conversation belongs to: its path, or its name while unsaved.
+/// The document the panel's conversation belongs to: its path, or while unsaved its name and the
+/// open document itself (two new files share a name, never a conversation).
 fn document_key(app: &FigApp) -> Option<String> {
     let ds = app.session.ds().ok()?;
     let raw = match &ds.path {
         Some(path) => path.clone(),
-        None => format!("untitled:{}", ds.doc.name),
+        None => format!("untitled:{}:{}:{}", ds.doc.name, run_stamp(), ds.uid),
     };
     Some(slug(&raw))
+}
+
+/// When this run of the app started: open documents' uids start over in each run.
+fn run_stamp() -> u128 {
+    static STAMP: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    *STAMP.get_or_init(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0))
+}
+
+/// The conversation's file and open document on screen, for [`Chat::sync_document`].
+fn on_screen(app: &FigApp) -> (Option<String>, Option<u64>) {
+    (document_key(app), app.session.ds().ok().map(|d| d.uid))
 }
 
 /// A file-name-safe slug of `raw` with a hash of the whole string, so two files never share a
@@ -2894,7 +2928,8 @@ fn conversation(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
 fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     let path = app.services.agent_config_path();
     app.chat.ensure_loaded(path);
-    app.chat.sync_document(document_key(app));
+    let (key, uid) = on_screen(app);
+    app.chat.sync_document(key, uid);
     app.chat.pump();
     let was_running = app.chat.running;
     let events: Vec<ChatEvent> = app.chat.worker.as_ref().map(|w| w.events.try_iter().collect()).unwrap_or_default();
@@ -3896,7 +3931,16 @@ pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
     refresh_selection(app);
     let Some(prompt) = prompt else { return };
     // The request is this file's: its conversation is on screen before the prompt goes in.
-    app.chat.sync_document(document_key(app));
+    let (key, uid) = on_screen(app);
+    app.chat.sync_document(key.clone(), uid);
+    if app.chat.running && key != app.chat.doc_key {
+        // Another file's turn is running: the request waits in this file's conversation, and the
+        // composer keeps what was typed there.
+        if let Some(key) = key {
+            app.chat.queue_for(&key, prompt.to_string());
+        }
+        return;
+    }
     app.chat.draft = prompt.to_string();
     if !app.chat.ready() {
         return;
