@@ -150,6 +150,40 @@ fn a_gap_shared_with_another_row_is_not_set_alone() {
     assert_eq!(xy(&s, tall), (180., 0.));
 }
 
+/// A tall layer reaching into the next row moves with its own row's gap, but not into a layer of
+/// that row hidden behind a nearer one (no gap of its own to the tall layer): that is refused, and
+/// a smaller change that leaves room is not.
+#[test]
+fn a_gap_edit_does_not_run_a_layer_into_another_row() {
+    let mut s = Session::new();
+    let upper = rect(&mut s, 100., 0., 50., 60., None);
+    let tall = rect(&mut s, 180., 0., 50., 160., None);
+    let hidden = rect(&mut s, 100., 100., 70., 60., None);
+    let nearer = rect(&mut s, 175., 100., 75., 60., None);
+    let ids = [upper, tall, hidden, nearer];
+    let found: Vec<_> = gaps(s.doc().unwrap(), &ids, false).iter().map(|g| (g.before, g.after, g.alone)).collect();
+    assert!(found.contains(&(upper, tall, true)) && !found.iter().any(|g| (g.0, g.1) == (hidden, tall)), "{found:?}");
+    assert!(s.execute("arrange.spacing", &json!({"ids":ids,"horizontal":10,"between":[upper,tall]})).is_err());
+    assert_eq!(xy(&s, tall), (180., 0.));
+    s.execute("arrange.spacing", &json!({"ids":ids,"horizontal":25,"between":[upper,tall]})).unwrap();
+    assert_eq!(xy(&s, tall), (175., 0.));
+}
+
+/// A tall layer joins an upper layer to one in the row below: a gap of the upper row can't change
+/// alone, as it would move the lower row's layer too.
+#[test]
+fn a_gap_edit_does_not_move_another_rows_layer() {
+    let mut s = Session::new();
+    let upper = rect(&mut s, 100., 0., 50., 60., None);
+    let tall = rect(&mut s, 180., 0., 50., 160., None);
+    let lower = rect(&mut s, 280., 100., 50., 60., None);
+    let ids = [upper, tall, lower];
+    let found: Vec<_> = gaps(s.doc().unwrap(), &ids, false).iter().map(|g| (g.before, g.after, g.alone)).collect();
+    assert_eq!(found, [(upper, tall, false), (tall, lower, true)]);
+    assert!(s.execute("arrange.spacing", &json!({"ids":ids,"horizontal":40,"between":[upper,tall]})).is_err());
+    assert_eq!([xy(&s, tall).0, xy(&s, lower).0], [180., 280.]);
+}
+
 #[test]
 fn a_scrub_uses_the_original_tracks_after_crossing_and_makes_one_undo_step() {
     let mut s = Session::new();

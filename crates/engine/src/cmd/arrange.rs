@@ -791,8 +791,9 @@ fn spacing(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("arrange.spacing", "spacing out of range"));
         }
         let moves = match &between {
-            Some((before, after)) => crate::selection_spacing::gap_offsets(&base, &ids, vertical, *before, *after, value)
-                .ok_or_else(|| bad("arrange.spacing", "`between` names no two neighbouring layers along this axis"))?,
+            Some((before, after)) => {
+                crate::selection_spacing::gap_offsets(&base, &ids, vertical, *before, *after, value).map_err(|e| bad("arrange.spacing", e))?
+            }
             None => axis.as_ref().ok_or_else(|| bad("arrange.spacing", "selection has no spacing on this axis"))?.offsets(value),
         };
         any = true;

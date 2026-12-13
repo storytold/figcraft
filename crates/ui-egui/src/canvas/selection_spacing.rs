@@ -139,6 +139,9 @@ struct Drag {
     plain: bool,
     /// Shift alone was held at the press: a release that is no drag marks or unmarks the ring.
     mark: bool,
+    /// A step of the gesture was refused and the person was told; the preview stays at the last
+    /// step that worked, and later refusals in the same gesture don't repeat it.
+    told: bool,
 }
 
 fn start_drag(app: &mut FigApp, ctx: &egui::Context, ids: Vec<NodeId>, p: Pos2, action: Action) {
@@ -154,7 +157,7 @@ fn start_drag(app: &mut FigApp, ctx: &egui::Context, ids: Vec<NodeId>, p: Pos2, 
     if app.session.begin_interaction(label).is_ok()
         && let Ok(ds) = app.session.ds()
     {
-        let drag = Drag { ids, action, start: p, uid: ds.uid, page: ds.page, moved: false, plain, mark };
+        let drag = Drag { ids, action, start: p, uid: ds.uid, page: ds.page, moved: false, plain, mark, told: false };
         app.ui.layers_focus = false;
         app.ui.pages_focus = None;
         app.ui.key_box = None;
@@ -326,7 +329,11 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
                             }
                             match app.session.execute("arrange.spacing", &args) {
                                 Ok(_) => *last_value = Some(value),
-                                Err(e) => app.toast(e.to_string()),
+                                Err(e) if !drag.told => {
+                                    drag.told = true;
+                                    app.toast(e.to_string());
+                                }
+                                Err(_) => {}
                             }
                         }
                     }
