@@ -228,8 +228,9 @@ pub(crate) struct SentRequest {
     skills: Vec<String>,
     image_names: Vec<String>,
     images: Vec<figcraft_agent::neutral::Image>,
-    /// A prepared request (Add interactions): one answer, never design variants.
-    single: bool,
+    /// A prepared request's layers (Add interactions): Try again sends it as it went, again as a
+    /// request of its own, leaving the composer alone.
+    prepared_layers: Option<Vec<LayerRef>>,
 }
 
 /// A request the app wrote rather than the composer: what the bubble shows, the instructions the
@@ -1608,9 +1609,9 @@ impl Chat {
                         });
                         ui.add_space(4.0);
                     }
-                    // Requests for what is selected, and for an attached screenshot.
-                    let screens: Vec<&LayerRef> =
-                        if self.images.is_empty() { self.screens.iter().filter(|l| !self.excluded.contains(&l.id)).collect() } else { Vec::new() };
+                    // Requests for what is selected, and for an attached screenshot. Add interactions
+                    // takes none of the composer's attachments, so it shows whatever is attached.
+                    let screens: Vec<&LayerRef> = self.screens.iter().filter(|l| !self.excluded.contains(&l.id)).collect();
                     let link = (screens.len() >= 2).then(|| interactions_request(&screens).0);
                     if !self.ready()
                         && let Some(text) = &link
@@ -2953,16 +2954,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
                 app.chat.focus_composer = true;
             }
         }
-        Some(Action::Retry) => {
-            if let Some(request) = app.chat.last_sent.clone() {
-                app.chat.draft = request.text.clone();
-                app.chat.retry = Some(request);
-                send(app, ctx);
-            } else if let Some(text) = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }) {
-                app.chat.draft = text;
-                send(app, ctx);
-            }
-        }
+        Some(Action::Retry) => retry_last(app, ctx),
         Some(Action::Unqueue(i)) if i < app.chat.queue.len() => {
             app.chat.queue.remove(i);
         }
@@ -3063,6 +3055,21 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     send_request(app, ctx, None);
 }
 
+/// Try again: send the last request as it went.
+pub(crate) fn retry_last(app: &mut FigApp, ctx: &egui::Context) {
+    if let Some(SentRequest { text, hidden, prepared_layers: Some(layers), .. }) = app.chat.last_sent.clone() {
+        // A prepared request goes again with the frames it named, leaving the composer alone.
+        send_request(app, ctx, Some(Prepared { text, hidden, layers }));
+    } else if let Some(request) = app.chat.last_sent.clone() {
+        app.chat.draft = request.text.clone();
+        app.chat.retry = Some(request);
+        send(app, ctx);
+    } else if let Some(text) = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }) {
+        app.chat.draft = text;
+        send(app, ctx);
+    }
+}
+
 /// Send the composer's request, or a `prepared` one that leaves the composer as it is.
 fn send_request(app: &mut FigApp, ctx: &egui::Context, prepared: Option<Prepared>) {
     let text = prepared.as_ref().map_or_else(|| app.chat.draft.trim().to_string(), |p| p.text.clone());
@@ -3085,7 +3092,8 @@ fn send_request(app: &mut FigApp, ctx: &egui::Context, prepared: Option<Prepared
     }
     let keep_composer = prepared.is_some();
     let retry = if keep_composer { None } else { app.chat.retry.take() };
-    let single = keep_composer || retry.as_ref().is_some_and(|r| r.single);
+    let single = keep_composer;
+    let prepared_layers = prepared.as_ref().map(|p| p.layers.clone());
     let layers: Vec<LayerRef> = match &prepared {
         Some(p) => p.layers.clone(),
         None => {
@@ -3124,7 +3132,7 @@ fn send_request(app: &mut FigApp, ctx: &egui::Context, prepared: Option<Prepared
         skills: skill_names.clone(),
         image_names: image_names.clone(),
         images: images.clone(),
-        single,
+        prepared_layers,
     });
     // A prepared request does one job on given layers: no alternative designs.
     let variants = if single { 1 } else { app.chat.agents.variants.clamp(1, 3) };
@@ -3585,7 +3593,7 @@ pub(crate) fn interactions_request(screens: &[&LayerRef]) -> (String, String) {
 {}
 - Change only these frames and the layers inside them. Create, move, restyle or delete no layer, and keep every interaction they already have.
 - Read the layers inside each frame (inspect tools) and find the ones that act as navigation: next, continue, forward or right-arrow buttons; back, previous, close or left-arrow buttons; and the items of a navigation menu, tab bar or link list that name one of these frames.
-- Give each of those layers one On click, Navigate to interaction with `proto.interaction.add` ({{\"id\": layer, \"dest\": frame}}): a next-style layer goes to the next frame in the order, a back-style layer to the previous one, a menu item to the frame its label names. Skip a layer that already has an interaction, and one with no matching frame (no next after the last frame, no previous before the first).
+- Give each of those layers one On click, Navigate to interaction with `proto.interaction.add` ({{\"id\": layer, \"dest\": frame}}): a next-style layer goes to the next frame in the order, a back-style layer to the previous one, a menu item to the frame its label names. `proto.interaction.add` adds beside what a layer has: a layer whose interactions use other triggers only (hover, key, drag, a delay) still gets its On click. Skip a layer that already reacts to a click or a tap (On click, On tap, While pressing, Mouse down or up), and one with no matching frame (no next after the last frame, no previous before the first).
 - Add a flow starting at the first frame with `proto.flow.add` ({{\"start\": {first}}}).
 - Answer with a short list of the links you made (layer, from frame, to frame) and name any frame where you found nothing to link.]",
         order.join("\n")

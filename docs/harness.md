@@ -42,9 +42,11 @@ offers a few example requests, or the connection choices when nothing is connect
   the layers that read as next, back or menu items to the matching frames with On click, Navigate
   to interactions (`proto.interaction.add`) and adds a flow starting at the first frame
   (`proto.flow.add`), the frames taken in reading order as they stand when it is sent. It changes
-  no layers and keeps existing interactions. The composer's draft, images, skills and @ names stay
-  for the next request, and the variants setting does not apply. With no model connected both
-  places say so instead. The answer's Undo removes every interaction and the flow it added.
+  no layers and keeps existing interactions: a layer with only hover, key or drag interactions gets
+  its On click beside them, one that already reacts to a click is skipped. The composer's draft,
+  images, skills and @ names stay for the next request, and the variants setting does not apply;
+  Try again sends it again with the same frames. With no model connected both places say so
+  instead. The answer's Undo removes every interaction and the flow it added.
 - **Design system.** A request carries the file's styles (`style.list`), variables
   (`variable.list`) and components (names and ids; a variant set once), with an instruction to
   build with them (`{$var}`, `fillStyle`, `textStyle`, `effectStyle`, `instance.create`) and to

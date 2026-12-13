@@ -380,7 +380,8 @@ fn stand_in(models: serde_json::Value) -> Option<(String, std::sync::mpsc::Recei
     scripted(models, Vec::new())
 }
 
-/// [`stand_in`] whose first chat requests get `replies` (one streamed chunk each), in order.
+/// [`stand_in`] whose first chat requests get `replies` (one streamed chunk each), in order; a
+/// `null` reply refuses its request.
 fn scripted(models: serde_json::Value, replies: Vec<serde_json::Value>) -> Option<(String, std::sync::mpsc::Receiver<String>)> {
     use std::io::Write;
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
@@ -391,15 +392,18 @@ fn scripted(models: serde_json::Value, replies: Vec<serde_json::Value>) -> Optio
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let (request, body) = read_request(&stream);
-            let (kind, reply) = if request.starts_with("GET") {
-                ("application/json", models.to_string())
+            let (status, kind, reply) = if request.starts_with("GET") {
+                ("200 OK", "application/json", models.to_string())
             } else {
                 let _ = bodies.send(String::from_utf8_lossy(&body).into_owned());
                 let done = json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]});
-                let chunk = replies.next().unwrap_or(done);
-                ("text/event-stream", format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+                match replies.next().unwrap_or(done) {
+                    serde_json::Value::Null => ("400 Bad Request", "application/json", json!({"error": {"message": "refused"}}).to_string()),
+                    chunk => ("200 OK", "text/event-stream", format!("data: {chunk}\n\ndata: [DONE]\n\n")),
+                }
             };
-            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+            let _ =
+                write!(stream, "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
             let _ = stream.flush();
         }
     });
@@ -566,6 +570,57 @@ fn add_interactions_without_a_model_says_why_and_sends_nothing() {
 }
 
 #[test]
+fn try_again_resends_add_interactions_with_its_frames_and_leaves_the_composer_alone() {
+    let mut s = figcraft_engine::Session::new();
+    let [home, details, cart] = three_screens(&mut s).expect("screens");
+    let banner =
+        node(&mut s, json!({"type": "rectangle", "name": "Unrelated banner", "x": 0, "y": 1200, "width": 300, "height": 60})).expect("created");
+    s.execute("select.set", &json!({"ids": [home, details, cart]})).expect("selected");
+    let mut u = crate::present_tests::Ui::new(s);
+    // The model refuses the first request.
+    let received = connect(&mut u.app, vec![serde_json::Value::Null]).expect("stand-in");
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    u.app.ui.open_left_panel();
+    u.frame(vec![]);
+    let settle = |u: &mut crate::present_tests::Ui| {
+        for _ in 0..1500 {
+            if !u.app.chat.running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+            u.frame(vec![]);
+        }
+        assert!(!u.app.chat.running, "the turn ended");
+    };
+    crate::chat::add_interactions(&mut u.app);
+    settle(&mut u);
+    assert!(received.recv_timeout(Duration::from_secs(10)).is_ok(), "the first request went");
+    while received.try_recv().is_ok() {}
+
+    // Meanwhile the person selected something else and started another request.
+    u.app.session.execute("select.set", &json!({"ids": [banner]})).expect("selected");
+    u.frame(vec![]);
+    u.app.chat.draft = "Make the banner taller".into();
+    u.app.chat.mentioned.push((crate::chat::LayerRef { id: banner, name: "Unrelated banner".into() }, crate::icons::Icon::Rectangle));
+    let ctx = u.ctx.clone();
+    crate::chat::retry_last(&mut u.app, &ctx);
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("Try again reached the model");
+    settle(&mut u);
+
+    let at = |text: &str, part: &str| text.find(part).unwrap_or(usize::MAX);
+    let asked = &body[at(&body, "The frames, in order:").min(body.len())..];
+    assert!([home, details, cart].iter().all(|id| asked.contains(&format!("(id {id})"))), "the same frames: {asked}");
+    // The layers it carries are the frames (the banner shows only in the file's page list).
+    let attached = &body[at(&body, "attached these layers to the request:").min(body.len())..];
+    let attached = attached.split("Work on them").next().unwrap_or_default();
+    assert!(["Home", "Details", "Cart"].iter().all(|n| attached.contains(n)), "the frames are attached: {attached}");
+    assert!(!attached.contains("Unrelated banner"), "not the new selection or the layer named in the draft: {attached}");
+    assert!(!body.contains("Make the banner taller"), "nor the draft: {body}");
+    assert_eq!(u.app.chat.draft, "Make the banner taller", "the draft is still there");
+    assert_eq!(u.app.chat.mentioned.len(), 1, "and the layer named in it");
+}
+
+#[test]
 fn the_agent_tab_offers_add_interactions_without_a_model_and_says_why_it_is_unavailable() {
     let mut s = figcraft_engine::Session::new();
     let ids = three_screens(&mut s).expect("screens");
@@ -583,6 +638,19 @@ fn the_agent_tab_offers_add_interactions_without_a_model_and_says_why_it_is_unav
     u.app.session.execute("select.set", &json!({"ids": ids})).expect("selected");
     u.frame(vec![]);
     assert!(shown(&mut u), "three screens selected: the ask shows, with why it can't run");
+
+    // An image attached to the next request changes nothing about it.
+    let png = u.app.session.execute("file.export", &json!({"format": "png", "scale": 0.1, "ids": [ids[0]]})).expect("exported");
+    let data = png["data"].as_str().unwrap_or_default();
+    let data = data.split_once(',').map_or(data, |(_, b)| b);
+    let bytes = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(data.trim()).expect("a PNG")
+    };
+    let ctx = u.ctx.clone();
+    u.app.chat.attach_png(&ctx, "Screen".into(), &bytes);
+    assert_eq!(u.app.chat.images.len(), 1, "attached");
+    assert!(shown(&mut u), "still offered, and still says why, with an image attached");
 }
 
 /// One streamed answer that runs these engine commands, each with `run_command`.
