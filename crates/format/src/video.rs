@@ -4,10 +4,11 @@
 //! a [`Player`].
 //!
 //! Read: MP4 and MOV files with an H.264 video track, and WebM files whose video track one of the
-//! decoders here reads (VP9, AV1, or H.264); their sound is not played. A WebM whose video can't be
-//! decoded (VP8, say) is refused with the decoder's reason ([`webm_size`]).
-//! shortcut: H.264, VP9 and AV1 only; turn on craft-video's `hevc-decode` when HEVC phone videos
-//! matter.
+//! decoders here reads (VP9, VP8, AV1, or H.264); their sound is not played. A WebM whose video
+//! can't be decoded (damaged, cut short, or in a codec not built in) is refused with the reason
+//! ([`webm_size`]).
+//! shortcut: H.264, VP9, VP8 and AV1 only; turn on craft-video's `hevc-decode` when HEVC phone
+//! videos matter.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -120,7 +121,7 @@ fn cut_short(file: &MkvFile) -> bool {
 
 /// For a WebM in `bytes`, read once: its picture size when it plays (it is whole and its first
 /// frame decodes), else why it can't be placed (the demuxer's or the decoder's reason: that this
-/// build has no VP8 decoder, say). `None` for anything that isn't a WebM.
+/// build has no decoder for its codec, say). `None` for anything that isn't a WebM.
 pub fn webm_size(bytes: &[u8]) -> Option<Result<(u32, u32), String>> {
     if !looks_like_webm(bytes) {
         return None;
@@ -649,6 +650,20 @@ pub fn test_vp9_webm(lumas: &[u8]) -> Option<Vec<u8>> {
         frames.push((data, key));
     }
     test_mkv("V_VP9", Vec::new(), (SIDE, SIDE), frames)
+}
+
+/// A WebM with a VP8 track of one grey 32 × 32 frame per `lumas` entry at 10 frames a second,
+/// each a key frame, for tests. Its blocks carry no durations.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_vp8_webm(lumas: &[u8]) -> Option<Vec<u8>> {
+    use craft_video::vp8::{Vp8Params, encode_rgba};
+    const SIDE: u32 = 32;
+    let mut frames = Vec::new();
+    for l in lumas {
+        let rgba: Vec<u8> = std::iter::repeat_n([*l, *l, *l, 255], (SIDE * SIDE) as usize).flatten().collect();
+        frames.push((encode_rgba(&rgba, SIDE, SIDE, &Vp8Params::default()).ok()?.data, true));
+    }
+    test_mkv("V_VP8", Vec::new(), (SIDE, SIDE), frames)
 }
 
 /// A WebM of one video track of Matroska codec `codec_id` (`V_VP9`, say), its codec private
