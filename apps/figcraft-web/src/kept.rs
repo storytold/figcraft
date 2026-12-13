@@ -99,6 +99,30 @@ impl KeptContrast {
     }
 }
 
+/// Enhanced contrast as the page last told the screen reader: the browser gets no accessibility
+/// updates from the canvas, so a change is said again in the page's own live region.
+pub struct ContrastNews {
+    on: bool,
+}
+
+impl ContrastNews {
+    /// What the page starts with (no news: the reader hears the page as it loads).
+    pub fn new(prefs: &Prefs) -> Self {
+        Self { on: prefs.enhanced_contrast }
+    }
+
+    /// The message to say for a change since the last one (an English catalog key, the one the
+    /// window's own announcement uses), or `None`.
+    pub fn news(&mut self, prefs: &Prefs) -> Option<&'static str> {
+        let now = prefs.enhanced_contrast;
+        if now == self.on {
+            return None;
+        }
+        self.on = now;
+        Some(if now { "Enhanced contrast on" } else { "Enhanced contrast off" })
+    }
+}
+
 /// Your own keys as the page keeps them: a shortcuts file, as Save… writes it. `None`: every
 /// command has its default keys, so nothing is kept (the stored copy goes).
 pub fn shortcuts(prefs: &Prefs) -> Option<String> {
@@ -158,8 +182,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        KeptContrast, KeptShortcuts, KeptTimerMusic, contrast, restore_contrast, restore_name, restore_shortcuts, restore_timer_music, shortcuts,
-        timer_music,
+        ContrastNews, KeptContrast, KeptShortcuts, KeptTimerMusic, contrast, restore_contrast, restore_name, restore_shortcuts, restore_timer_music,
+        shortcuts, timer_music,
     };
 
     /// The keymap's own keys are one table for the whole process here: tests that change them take
@@ -203,6 +227,23 @@ mod tests {
         let mine = kept.changed(&stale.prefs).expect("the volume changed here");
         kept.written(mine);
         assert_eq!(kept.changed(&stale.prefs), None, "written once");
+    }
+
+    /// Turning Enhanced contrast on and then off gives the page's live region one message each way,
+    /// once; a page that starts with it on says nothing until it changes.
+    #[test]
+    fn each_enhanced_contrast_change_is_said_once() {
+        let mut s = Session::new();
+        let mut news = ContrastNews::new(&s.prefs);
+        assert_eq!(news.news(&s.prefs), None);
+        s.execute("pref.enhancedContrast", &json!({"on": true})).unwrap();
+        assert_eq!(news.news(&s.prefs), Some("Enhanced contrast on"));
+        assert_eq!(news.news(&s.prefs), None, "said once");
+        s.execute("pref.enhancedContrast", &json!({})).unwrap();
+        assert_eq!(news.news(&s.prefs), Some("Enhanced contrast off"));
+        let mut restored = Session::new();
+        restore_contrast(&mut restored, Some("on".into()));
+        assert_eq!(ContrastNews::new(&restored.prefs).news(&restored.prefs), None, "the kept setting isn't news");
     }
 
     /// Enhanced contrast turned on in one page is on in the next before it draws, and off is kept

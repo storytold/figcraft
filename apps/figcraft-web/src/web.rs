@@ -126,6 +126,7 @@ pub fn start() {
                     let shortcuts = crate::kept::KeptShortcuts::new(&session.prefs);
                     let music = crate::kept::KeptTimerMusic::new(&session.prefs);
                     let contrast = crate::kept::KeptContrast::new(&session.prefs);
+                    let contrast_news = crate::kept::ContrastNews::new(&session.prefs);
                     let mut fig = FigApp::new(
                         session,
                         Box::new(WebServices {
@@ -135,6 +136,7 @@ pub fn start() {
                             shortcuts,
                             music,
                             contrast,
+                            contrast_news,
                             sound: crate::sound::WebSound::new(),
                         }),
                     );
@@ -284,6 +286,41 @@ fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window().and_then(|w| w.local_storage().ok().flatten())
 }
 
+/// The id of the page's polite live region ([`announce`]).
+const LIVE_REGION_ID: &str = "figcraft-announce";
+
+/// Say `text` to the screen reader through a polite live region of the page's own, made once and
+/// kept for the page's life, out of sight. The canvas's accessibility updates don't reach the
+/// browser, so what the window announces that a reader must hear goes here too.
+fn announce(text: &str) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    let region = match document.get_element_by_id(LIVE_REGION_ID) {
+        Some(region) => region,
+        None => {
+            let Ok(region) = document.create_element("div") else { return };
+            region.set_id(LIVE_REGION_ID);
+            for (name, value) in [
+                ("role", "status"),
+                ("aria-live", "polite"),
+                ("aria-atomic", "true"),
+                (
+                    "style",
+                    "position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0",
+                ),
+            ] {
+                let _ = region.set_attribute(name, value);
+            }
+            let Some(body) = document.body() else { return };
+            if let Err(e) = body.append_child(&region) {
+                log::warn!("couldn't add the page's live region: {e:?}");
+                return;
+            }
+            region
+        }
+    };
+    region.set_text_content(Some(text));
+}
+
 /// The `content` of the page's `<meta name="…">`, if it has one.
 fn page_meta(name: &str) -> Option<String> {
     let document = web_sys::window()?.document()?;
@@ -390,6 +427,8 @@ struct WebServices {
     music: crate::kept::KeptTimerMusic,
     /// Enhanced contrast as the storage holds it as far as this page knows: only a change here is written.
     contrast: crate::kept::KeptContrast,
+    /// Enhanced contrast as the page's live region last said it ([`announce`]).
+    contrast_news: crate::kept::ContrastNews,
     /// The board timer's music ([`crate::sound`]).
     sound: crate::sound::WebSound,
 }
@@ -495,6 +534,11 @@ impl Services for WebServices {
     /// Only your name, your timer music, Enhanced contrast and your own shortcuts are kept ([`crate::kept`]): the rest
     /// starts afresh with each page.
     fn save_prefs(&mut self, prefs: &figcraft_engine::Prefs) {
+        // The window announces the change through the canvas's accessibility tree, which the
+        // browser never gets: say it in the page's own live region too, even when nothing is kept.
+        if let Some(news) = self.contrast_news.news(prefs) {
+            announce(figcraft_ui_egui::i18n::tr(news));
+        }
         let Some(storage) = local_storage() else { return };
         if let Err(e) = storage.set_item(NAME_KEY, &prefs.user_name) {
             log::warn!("couldn't keep your name: {e:?}");
