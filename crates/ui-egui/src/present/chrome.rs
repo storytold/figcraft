@@ -789,8 +789,9 @@ fn pane_viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("proto_preview_window")
 }
 
-/// Height of the title bar the preview's window draws where the app draws its own.
-const PANE_TITLE_H: f32 = 32.0;
+/// Height of the title bar the preview's window (and the Agent chat's) draws where the app draws
+/// its own.
+pub(crate) const PANE_TITLE_H: f32 = 32.0;
 
 /// Whether the preview's window draws its own title bar: where the app draws its own, since the
 /// system's caption is taken off every window of the app there.
@@ -830,17 +831,17 @@ pub(crate) fn pane_captions(captions: &craft_window::policy::Captions) -> craft_
     craft_window::policy::Captions { family: captions.family, layout: craft_window::Layout::parse(layout) }
 }
 
-/// The preview window's own title bar along `bar`: its name, empty space that drags the window
-/// (double-click maximizes; the system snaps it to the screen's edges), and the window buttons.
-/// True when its Close was clicked.
-pub(crate) fn pane_title_bar(ui: &mut Ui, captions: &craft_window::policy::Captions, bar: Rect) -> bool {
+/// The preview window's own title bar along `bar` (the Agent chat's window draws the same): its
+/// name `title`, empty space that drags the window (double-click maximizes; the system snaps it to
+/// the screen's edges), and the window buttons. True when its Close was clicked.
+pub(crate) fn pane_title_bar(ui: &mut Ui, captions: &craft_window::policy::Captions, bar: Rect, title: &str) -> bool {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(bar, CornerRadius::ZERO, t.tab_bar);
     ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, t.border));
     let (left, right, close) = tabs::caption_buttons(captions, ui, bar);
     let x = bar.min.x + left + 10.0;
-    let title = ui.painter().with_clip_rect(Rect::from_min_max(pos2(x, bar.min.y), pos2(bar.max.x - right, bar.max.y)));
-    title.text(pos2(x, bar.center().y), Align2::LEFT_CENTER, tr("Prototype preview"), regular(12.0), t.text_secondary);
+    let name = ui.painter().with_clip_rect(Rect::from_min_max(pos2(x, bar.min.y), pos2(bar.max.x - right, bar.max.y)));
+    name.text(pos2(x, bar.center().y), Align2::LEFT_CENTER, title, regular(12.0), t.text_secondary);
     tabs::drag_free_space(ui, bar, bar.min.x + left, bar.max.x - right);
     close
 }
@@ -911,7 +912,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
             if let Some(captions) = &captions {
                 tabs::resize_edges(ui.ctx());
                 let bar = Rect::from_min_size(rect.min, vec2(rect.width(), PANE_TITLE_H));
-                if pane_title_bar(ui, captions, bar) {
+                if pane_title_bar(ui, captions, bar, tr("Prototype preview")) {
                     action = Some(BarAction::PopOut);
                 }
                 rect.min.y = bar.max.y;

@@ -541,6 +541,16 @@ pub fn specs() -> Vec<CommandSpec> {
             s.request_ui("window.focus", json!({"id": id}));
             ok()
         }),
+        spec!(
+            "agent.window",
+            "Agent chat in a new window",
+            "{on? (true: the Agent tab's conversation moves into an OS window of its own, for another screen; false: back into the side panel; default: switches)}  the same conversation, composer and file: turns still act on the file of the window it was moved out of. The desktop app only (a no-op headless and in the browser, which has one window)",
+            false,
+            |s, p| {
+                s.request_ui("agent.window", json!({"on": boolean(p, "on")}));
+                ok()
+            }
+        ),
         spec!("view.nextRegion", "Focus next region", "{}", false, |s, _| region(s, 1)),
         spec!("view.previousRegion", "Focus previous region", "{}", false, |s, _| region(s, -1)),
         spec!(

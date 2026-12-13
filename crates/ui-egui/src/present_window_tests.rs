@@ -79,12 +79,12 @@ impl Second {
         self.0.lock().unwrap().tree.take().expect("the window's own AccessKit update")
     }
 
-    fn key(&self, u: &mut Ui, key: Key) {
+    pub(crate) fn key(&self, u: &mut Ui, key: Key) {
         let k = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
         self.frame(u, vec![k(true), k(false)]);
     }
 
-    fn click(&self, u: &mut Ui, at: Pos2) {
+    pub(crate) fn click(&self, u: &mut Ui, at: Pos2) {
         let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         self.frame(u, vec![Event::PointerMoved(at), button(true)]);
         self.frame(u, vec![button(false)]);
@@ -103,7 +103,7 @@ impl Second {
         find_painted(&self.0.lock().unwrap().shapes, label)
     }
 
-    fn type_text(&self, u: &mut Ui, text: &str) {
+    pub(crate) fn type_text(&self, u: &mut Ui, text: &str) {
         self.frame(u, vec![Event::Text(text.into())]);
     }
 
@@ -112,7 +112,7 @@ impl Second {
     }
 
     /// The system asks the window to close.
-    fn close(&self, u: &mut Ui) {
+    pub(crate) fn close(&self, u: &mut Ui) {
         self.0.lock().unwrap().close = true;
         u.frames(2, Vec::new);
     }

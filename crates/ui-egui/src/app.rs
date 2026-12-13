@@ -585,6 +585,8 @@ impl FigApp {
             shortcuts::clear_field_save_marker(&ctx);
         } else {
             present::show_pane(self, &ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::chat::show_window(self, &ctx);
             comments::keys(self, &ctx);
             dev_compare::keys(self, &ctx);
             branch_ui::keys(self, &ctx);

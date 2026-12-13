@@ -106,6 +106,11 @@ impl FigApp {
             "importReport": self.ui.import_report.as_ref().map(import_report::Report::inspect),
         });
         state["previewWindow"] = json!(self.ui.preview.as_ref().map(|p| p.window));
+        // The Agent tab's conversation in a window of its own: the window it was moved out of.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            state["agentWindow"] = json!(self.chat.popped.as_ref().map(|p| json!({"home": p.home})));
+        }
         state["presentWindow"] = json!(self.ui.present_window.as_ref().map(|w| w.pres.inspect()));
         state["homeSearch"] = json!(self.ui.home_view.file_query);
         state["homeProjects"] = crate::home_projects::inspect(self);

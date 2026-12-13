@@ -133,7 +133,7 @@ impl Bar {
         input.viewports.entry(ViewportId::ROOT).or_default().maximized = Some(self.maximized);
         let captions = &self.captions;
         let mut closed = false;
-        let mut out = self.ctx.run_ui(input, |ui| closed = crate::present::pane_title_bar(ui, captions, BAR));
+        let mut out = self.ctx.run_ui(input, |ui| closed = crate::present::pane_title_bar(ui, captions, BAR, "Prototype preview"));
         out.textures_delta.clear();
         (out.viewport_output.get(&ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default(), closed)
     }

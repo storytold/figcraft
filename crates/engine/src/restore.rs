@@ -67,6 +67,33 @@ pub struct SavedWindow {
     /// Its tab groups, which `tabs` name by their place here.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<SavedGroup>,
+    /// The Agent tab's conversation was in an OS window of its own, moved out of this window:
+    /// where that window was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_window: Option<SavedPlace>,
+}
+
+/// Where a window of the interface's own (not one with tabs) was: as [`SavedWindow`] has it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedPlace {
+    pub rect: Option<[f32; 4]>,
+    pub maximized: bool,
+    pub monitor: Option<[f32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+}
+
+impl SavedPlace {
+    fn read(v: &Value) -> Option<Self> {
+        v.as_object()?;
+        Some(Self {
+            rect: rect(v.get("rect")),
+            maximized: v.get("maximized").and_then(Value::as_bool).unwrap_or(false),
+            monitor: rect(v.get("monitor")),
+            scale: scale(v.get("scale")),
+        })
+    }
 }
 
 /// A window's tab group.
@@ -123,6 +150,11 @@ fn numbers<const N: usize>(v: Option<&Value>) -> Option<[f64; N]> {
 fn rect(v: Option<&Value>) -> Option<[f32; 4]> {
     let r = numbers::<4>(v)?.map(|n| n as f32);
     (r[0].abs() <= FAR && r[1].abs() <= FAR && SIDE.contains(&r[2]) && SIDE.contains(&r[3])).then_some(r)
+}
+
+/// The pixels a point a screen can have.
+fn scale(v: Option<&Value>) -> Option<f32> {
+    v?.as_f64().map(|s| s as f32).filter(|s| SCALE.contains(s))
 }
 
 /// A short text without control characters (`None`: not one, or longer than `max`).
@@ -206,7 +238,7 @@ impl SavedWindow {
             maximized: flag("maximized"),
             fullscreen: flag("fullscreen"),
             monitor: rect(v.get("monitor")),
-            scale: v.get("scale").and_then(Value::as_f64).map(|s| s as f32).filter(|s| SCALE.contains(s)),
+            scale: scale(v.get("scale")),
             tabs,
             front,
             left_tab: text(v.get("leftTab"), 32).unwrap_or_default(),
@@ -214,6 +246,7 @@ impl SavedWindow {
             left_collapsed: flag("leftCollapsed"),
             panel_widths: numbers::<2>(v.get("panelWidths")).map(|w| w.map(|w| (w as f32).clamp(0.0, 10_000.0))),
             groups,
+            agent_window: v.get("agentWindow").and_then(SavedPlace::read),
         })
     }
 }
@@ -808,7 +841,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "session.restore",
             "Restore last session",
-            "{session? (a saved session, as the control channel's `ui.inspect` gives it under `session.saved`: {windows: [{tabs: [{path, branch?} | {server, file}, page?, view?: [cx, cy, zoom], group? (its place in groups)], front?, groups?: [{name, color, folded}] (its tab groups), rect?: [x, y, width, height], scale? (pixels a point of its screen: rect is in its points; without it, in the main window's), maximized?, fullscreen?}]}; default: the one kept with the preferences, or the last run's when this run started without it)} → {windows, opened (tabs opened now), joining (your online files on their way from their servers), unreachable: [names of your online files whose server couldn't be reached: each is a tab all the same, which says why, until `session.retry`], missing: [names of files that are gone]}: opens the saved windows' tabs again in order, with their page and view (a file that is open already is used as it is), and the app puts them in their windows where they were (a window that would be off every screen moves onto one). An online file whose server fails the join later becomes such a tab too. Headless (CLI, MCP): the tabs only",
+            "{session? (a saved session, as the control channel's `ui.inspect` gives it under `session.saved`: {windows: [{tabs: [{path, branch?} | {server, file}, page?, view?: [cx, cy, zoom], group? (its place in groups)], front?, groups?: [{name, color, folded}] (its tab groups), rect?: [x, y, width, height], scale? (pixels a point of its screen: rect is in its points; without it, in the main window's), maximized?, fullscreen?, agentWindow?: {rect?, scale?, maximized?} (the Agent tab's conversation in a window of its own, moved out of this one: it opens there again)}]}; default: the one kept with the preferences, or the last run's when this run started without it)} → {windows, opened (tabs opened now), joining (your online files on their way from their servers), unreachable: [names of your online files whose server couldn't be reached: each is a tab all the same, which says why, until `session.retry`], missing: [names of files that are gone]}: opens the saved windows' tabs again in order, with their page and view (a file that is open already is used as it is), and the app puts them in their windows where they were (a window that would be off every screen moves onto one). An online file whose server fails the join later becomes such a tab too. Headless (CLI, MCP): the tabs only",
             false,
             restore
         ),

@@ -4,7 +4,7 @@
 //! where a screen still shows it ([`place`]).
 
 use egui::{Context, Pos2, Vec2, ViewportCommand, ViewportId};
-use figcraft_engine::restore::{Placed, SavedSession, SavedTab, SavedWindow};
+use figcraft_engine::restore::{Placed, SavedPlace, SavedSession, SavedTab, SavedWindow};
 use serde_json::{Value, json};
 
 use crate::{FigApp, LeftTab, RightTab, ToastClock, UiState};
@@ -363,6 +363,37 @@ fn panels(ui: &mut UiState, saved: &SavedWindow) {
     }
 }
 
+/// Where the Agent tab's conversation is in a window of its own, when it was moved out of window
+/// `id`.
+fn agent_window(app: &FigApp, id: u64) -> Option<SavedPlace> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(p) = app.chat.popped.as_ref().filter(|p| p.home == id) {
+        let geo = &p.geo;
+        return Some(SavedPlace {
+            rect: geo.rect(),
+            maximized: geo.left_maximized(),
+            monitor: geo.monitor(&app.monitors, &app.restore.screens),
+            scale: geo.scale.filter(|_| geo.rect().is_some()),
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, id);
+    None
+}
+
+/// The Agent tab's conversation goes back into its own window where it was, when it had been
+/// moved out of `saved`, now window `id`.
+fn agent_back(app: &mut FigApp, ctx: &Context, id: u64, saved: &SavedWindow) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(place) = &saved.agent_window {
+        let at = SavedWindow { rect: place.rect, maximized: place.maximized, monitor: place.monitor, scale: place.scale, ..SavedWindow::default() };
+        let geo = Geometry::of(&at, &app.monitors, &app.restore.screens);
+        crate::chat::restore_window(app, ctx, id, geo);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, ctx, id, saved);
+}
+
 /// The windows and tabs open now (the main window draws: `app.ui` is its own).
 pub(crate) fn snapshot(app: &FigApp) -> SavedSession {
     let wins = &app.windows;
@@ -386,6 +417,7 @@ pub(crate) fn snapshot(app: &FigApp) -> SavedSession {
             left_collapsed: ui.left_collapsed,
             panel_widths: Some([ui.left_width, ui.right_width]),
             groups,
+            agent_window: agent_window(app, id),
         }
     };
     let main = window(0, &wins.main, &app.ui, app.session.ds().ok().map(|d| d.uid));
@@ -612,6 +644,7 @@ fn apply(app: &mut FigApp, ctx: &Context, placed: Vec<Placed>) {
             panels(&mut app.ui, &p.saved);
             app.session.prefs.panel_widths = (app.ui.left_width, app.ui.right_width);
             crate::windows::take_tabs(app, 0, &p.docs, p.front.filter(|_| !keep_front));
+            agent_back(app, ctx, 0, &p.saved);
         } else if one || (p.docs.is_empty() && !app.session.restore.joining().any(|(w, _)| w == k)) {
             // Its tabs (none open yet) are the main window's.
             crate::windows::take_tabs(app, 0, &p.docs, None);
@@ -623,6 +656,7 @@ fn apply(app: &mut FigApp, ctx: &Context, placed: Vec<Placed>) {
                 w.restored = Some(k);
             }
             crate::windows::take_tabs(app, id, &p.docs, p.front);
+            agent_back(app, ctx, id, &p.saved);
         }
     }
     app.windows.focused = 0;

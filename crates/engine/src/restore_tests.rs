@@ -12,7 +12,7 @@ use figcraft_collab::message::{Admin, AdminReply, ClientMsg, HostInfo};
 use serde_json::{Value, json};
 
 use crate::live::{Access, Event, HostOptions, LiveLink, Presence, PublishOptions, Role, SessionInfo, Shared, Status};
-use crate::restore::{Arrival, MAX_TABS, MAX_WINDOWS, SavedGroup, SavedSession, SavedTab, SavedWindow};
+use crate::restore::{Arrival, MAX_TABS, MAX_WINDOWS, SavedGroup, SavedPlace, SavedSession, SavedTab, SavedWindow};
 use crate::{Prefs, Session};
 
 const SERVER: &str = "wss://share.example/";
@@ -83,6 +83,12 @@ fn a_saved_session_survives_the_preferences_file() {
                 left_collapsed: true,
                 panel_widths: Some([300.0, 280.0]),
                 groups: vec![SavedGroup { name: "Work".into(), color: "red".into(), folded: true }],
+                agent_window: Some(SavedPlace {
+                    rect: Some([2000.0, 40.0, 420.0, 720.0]),
+                    maximized: false,
+                    monitor: Some([1920.0, 0.0, 1920.0, 1080.0]),
+                    scale: Some(1.5),
+                }),
             },
             window(vec![tab("/home/me/b.figcraft")], 0),
         ],

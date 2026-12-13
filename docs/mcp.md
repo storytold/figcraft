@@ -2599,6 +2599,10 @@ opens one (a new file, the file at `path`, or open file `index` moved out of its
 `title`, `files`, `active`, `focused`). Tools act on the window in front (the last one opened, focused or clicked):
 focus a window before working on its files, and pass its id to `screenshot {window}` to see it.
 Headless (one session, no windows) and in the browser the two commands do nothing.
+`agent.window {on?}` moves the Agent tab's conversation into an OS window of its own (`true`), or
+back into the side panel (`false`; without `on` it switches); its turns keep acting on the file of
+the window it was moved out of, and `inspect_ui` reports it as `agentWindow` (`{home}`, the id of
+that window, or `null`). Headless and in the browser it does nothing.
 
 ### Naming the document
 

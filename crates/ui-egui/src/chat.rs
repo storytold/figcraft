@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 
 use crate::control::{ControlReply, ControlRequest, RequestGate};
 use crate::i18n::{tr, trf};
+use crate::restore::Geometry;
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{self, PAD};
 use crate::{FigApp, a11y, icons};
@@ -195,6 +196,8 @@ pub enum Action {
     Unqueue(usize),
     OpenChat(String),
     DeleteChat(String),
+    /// Move the conversation into a window of its own, or back into the side panel.
+    PopOut,
 }
 
 struct Approval {
@@ -242,6 +245,23 @@ const SUGGESTIONS: &[&str] = &[
     crate::i18n::tr_noop("Turn the selection into a component with variants"),
     crate::i18n::tr_noop("Check the selection for spacing and contrast problems"),
 ];
+
+/// The conversation in an OS window of its own.
+pub(crate) struct Popped {
+    /// The window it was moved out of: it shows the file in front there, and its turns act there.
+    pub(crate) home: u64,
+    /// Where it opened: the only place and size its viewport asks for, so egui never moves or
+    /// resizes it back (as the app's other windows, [`crate::windows::Window`]).
+    place: Geometry,
+    /// Where it is now, for session restore.
+    pub(crate) geo: Geometry,
+}
+
+impl Popped {
+    pub(crate) fn new(home: u64, place: Geometry) -> Self {
+        Popped { home, place, geo: place }
+    }
+}
 
 /// The chat panel's state, kept on the window.
 #[derive(Default)]
@@ -315,7 +335,12 @@ pub struct Chat {
     composer_id: Option<egui::Id>,
     /// The window and document the conversation works in, pinned when a request is sent: a turn
     /// must not follow the person to another tab or window halfway through.
-    window: Option<u64>,
+    pub(crate) window: Option<u64>,
+    /// The conversation is in an OS window of its own instead of the side panel ([`show_window`]).
+    pub(crate) popped: Option<Popped>,
+    /// Whether the header offers to move the conversation into a window of its own (`false`) or
+    /// back into the side panel (`true`); `None` where the build has one window. Set as it draws.
+    pop: Option<bool>,
     pub(crate) document: Option<u64>,
     /// The conversation on screen belongs to this file (a slug of its path or name).
     pub(crate) doc_key: Option<String>,
@@ -1333,6 +1358,17 @@ impl Chat {
             row.add_space(4.0);
             row.label(RichText::new(tr("Agent")).font(semibold(13.0)).color(t.text));
             row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // At the end, where the build can open another window.
+                if let Some(windowed) = self.pop {
+                    let (icon, name) = if windowed {
+                        (icons::Icon::PopIn, tr("Return chat to the side panel"))
+                    } else {
+                        (icons::Icon::PopOut, tr("Open chat in a new window"))
+                    };
+                    if icon_button(ui, icon, name) {
+                        *action = Some(Action::PopOut);
+                    }
+                }
                 if icon_button(ui, icons::Icon::Dots, tr("Connections")) {
                     *action = Some(Action::OpenSettings);
                 }
@@ -2781,9 +2817,21 @@ fn icon_button(ui: &mut Ui, icon: icons::Icon, name: &str) -> bool {
     resp.on_hover_text(name).clicked()
 }
 
-/// The Agent tab, filling the left panel.
+/// The Agent tab, filling the left panel: the conversation, or while it is in a window of its own,
+/// a way to that window and back.
 pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
+    if app.chat.popped.is_some() && crate::present::pops_out(&ctx) {
+        elsewhere(app, ui, &ctx);
+        return;
+    }
+    conversation(app, ui, &ctx);
+}
+
+/// The conversation with its header, composer and screens, in the side panel or in its own window.
+fn conversation(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
+    let ctx = ctx.clone();
+    app.chat.pop = crate::present::pops_out(&ctx).then_some(app.chat.popped.is_some());
     prepare(app, ui, &ctx);
     let action = if app.chat.skills_open {
         app.chat.skills_ui(ui)
@@ -3020,6 +3068,9 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             }
             app.chat.push_provider();
         }
+        Some(Action::PopOut) => {
+            set_window(app, ctx, None);
+        }
         Some(Action::Use(_) | Action::Remove(_) | Action::RemoveImage(_) | Action::Unqueue(_)) | None => {}
     }
 }
@@ -3090,7 +3141,8 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     app.chat.entries.push(Entry::User(text));
     app.chat.entries.push(Entry::Assistant(String::new()));
     app.chat.running = true;
-    app.chat.window = Some(app.windows.focused);
+    // In a window of its own, the conversation works in the window it was moved out of.
+    app.chat.window = Some(app.chat.popped.as_ref().map_or(app.windows.focused, |p| p.home));
     app.chat.begin_turn(&app.session);
     let sent = app.chat.worker.as_ref().map(|w| w.send_turn_with(model_text, context, images));
     if let Some(Err(e)) = sent {
@@ -3582,16 +3634,178 @@ fn take_dropped_images(app: &mut FigApp, ctx: &egui::Context, panel: egui::Rect)
     }
 }
 
+/// The chat's own OS window.
+fn chat_viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("agent_chat_window")
+}
+
+/// The size the chat's own window first opens at.
+const WINDOW_SIZE: egui::Vec2 = vec2(420.0, 720.0);
+
+/// The chat's OS window at `place` (its size, and its position once it has one: a new one goes
+/// where the system puts it), movable, resizable and with the window buttons (minimize, maximize).
+/// With `own_title_bar` the system draws no frame and the window draws its title bar itself, as
+/// the preview's window does there. The same `place` every frame: egui never moves or resizes the
+/// window back.
+pub(crate) fn window_builder(place: &Geometry, own_title_bar: bool) -> egui::ViewportBuilder {
+    let extra = if own_title_bar { crate::present::PANE_TITLE_H } else { 0.0 };
+    let builder = egui::ViewportBuilder::default()
+        .with_title(tr("Agent"))
+        .with_inner_size(place.size)
+        .with_min_inner_size(vec2(300.0, 360.0 + extra))
+        .with_resizable(true)
+        .with_minimize_button(true)
+        .with_maximize_button(true)
+        .with_maximized(place.maximized)
+        .with_decorations(!own_title_bar)
+        .with_drag_and_drop(true);
+    match place.pos {
+        Some(p) => builder.with_position(p),
+        None => builder,
+    }
+}
+
+/// Move the conversation into an OS window of its own (`on`; `None` switches), or back into the
+/// side panel of the window drawing now. Already in its window, it comes to the front and works in
+/// the file of the window drawing now. A build with one window (the browser) keeps it in the
+/// panel: `false` then.
+pub(crate) fn set_window(app: &mut FigApp, ctx: &egui::Context, on: Option<bool>) -> bool {
+    let on = on.unwrap_or(app.chat.popped.is_none());
+    app.chat.focus_composer = true;
+    if !on {
+        if app.chat.popped.take().is_some() {
+            app.ui.versions = Default::default();
+            app.ui.left_tab = crate::LeftTab::Agent;
+            app.ui.open_left_panel();
+            app.chat.remember_tab(true);
+        }
+        return true;
+    }
+    if !crate::present::pops_out(ctx) {
+        return false;
+    }
+    let home = app.windows.current;
+    match &mut app.chat.popped {
+        Some(p) => {
+            p.home = home;
+            ctx.send_viewport_cmd_to(chat_viewport(), egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(chat_viewport(), egui::ViewportCommand::Focus);
+        }
+        None => {
+            app.chat.popped = Some(Popped::new(home, Geometry { size: WINDOW_SIZE, ..Geometry::default() }));
+            // The panel it leaves shows the file's layers again.
+            if app.ui.left_tab == crate::LeftTab::Agent {
+                app.ui.left_tab = crate::LeftTab::File;
+            }
+            app.chat.remember_tab(false);
+        }
+    }
+    true
+}
+
+/// `agent.window {on?}`: the conversation in a window of its own, or back in the side panel. A
+/// build with one window keeps it in the panel and says so.
+pub(crate) fn window_request(app: &mut FigApp, on: Option<bool>) {
+    if let Some(ctx) = app.ui_context.clone()
+        && !set_window(app, &ctx, on)
+    {
+        app.toast(tr("The chat can't open in a new window here: this build has one window."));
+    }
+}
+
+/// Put the conversation back in its own window at `geo`, moved out of window `home` (session
+/// restore). Not where the build has one window.
+pub(crate) fn restore_window(app: &mut FigApp, ctx: &egui::Context, home: u64, geo: Geometry) {
+    if crate::present::pops_out(ctx) {
+        app.chat.popped = Some(Popped::new(home, geo));
+    }
+}
+
+/// The Agent tab while the conversation is in its own window: where it is, and a way back.
+fn elsewhere(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
+    let t = Tokens::get(ctx);
+    ui.add_space(20.0);
+    heading(ui, &t, tr("The chat is in its own window"), tr("Close that window, or return the chat here, to have it in this panel again."));
+    let (mut show, mut back) = (false, false);
+    inset(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            show = primary_button(ui, &t, tr("Show chat window"));
+            let resp = ui.add(egui::Button::new(RichText::new(tr("Return chat to the side panel")).font(regular(10.5)).color(t.text)));
+            a11y::named_button(&resp, tr("Return chat to the side panel"));
+            back = resp.clicked();
+        });
+    });
+    if show {
+        set_window(app, ctx, Some(true));
+    }
+    if back {
+        set_window(app, ctx, Some(false));
+    }
+}
+
+/// Draw the conversation in its own window while it is there: in the frame of the window it was
+/// moved out of (call once per frame), whose file it shows and works in, as the side panel would.
+/// That window gone, it works in the main window. Closing it puts the conversation back in the
+/// side panel.
+pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
+    let Some(home) = app.chat.popped.as_ref().map(|p| p.home) else { return };
+    if !crate::present::pops_out(ctx) {
+        app.chat.popped = None;
+        return;
+    }
+    let home = if app.windows.exists(home) { home } else { 0 };
+    let Some(p) = app.chat.popped.as_mut() else { return };
+    p.home = home;
+    if home != app.windows.current {
+        // The agent's thread wakes the main window: while a turn runs, the window the chat draws
+        // in follows, so what it streams shows.
+        if app.windows.current == 0 && app.chat.running {
+            ctx.request_repaint_of(crate::windows::viewport(home));
+        }
+        return;
+    }
+    let captions = crate::present::own_title_bar(app.ui.title_bar).then(|| crate::present::pane_captions(&app.ui.captions));
+    let builder = window_builder(&p.place, captions.is_some());
+    let mut back = false;
+    ctx.show_viewport_immediate(chat_viewport(), builder, |ui, _| {
+        let own = ui.ctx().clone();
+        let t = Tokens::get(&own);
+        let mut rect = ui.max_rect();
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, t.panel);
+        if let Some(captions) = &captions {
+            crate::tabs::resize_edges(&own);
+            let bar = egui::Rect::from_min_size(rect.min, vec2(rect.width(), crate::present::PANE_TITLE_H));
+            back |= crate::present::pane_title_bar(ui, captions, bar, tr("Agent"));
+            rect.min.y = bar.max.y;
+        }
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| conversation(app, ui, &own));
+        if let Some(p) = app.chat.popped.as_mut() {
+            p.geo.track(&own);
+            p.geo.settle(&own);
+        }
+        back |= own.input(|i| i.viewport().close_requested());
+    });
+    if back {
+        set_window(app, ctx, Some(false));
+    }
+}
+
 /// Open the Agent tab with the selection attached and the composer ready; with `prompt`, send it
 /// (or queue it behind a running request). The canvas's context menu and ⌘⇧M come here.
 pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
     let ctx = app.ui_context.clone();
     let path = app.services.agent_config_path();
     app.chat.ensure_loaded(path);
-    app.ui.versions = Default::default();
-    app.ui.left_tab = crate::LeftTab::Agent;
-    app.ui.open_left_panel();
-    app.chat.remember_tab(true);
+    let popped = app.chat.popped.is_some() && ctx.as_ref().is_some_and(crate::present::pops_out);
+    if let (true, Some(ctx)) = (popped, &ctx) {
+        // In its own window, which comes to the front and works in this window's file from now on.
+        set_window(app, ctx, Some(true));
+    } else {
+        app.ui.versions = Default::default();
+        app.ui.left_tab = crate::LeftTab::Agent;
+        app.ui.open_left_panel();
+        app.chat.remember_tab(true);
+    }
     app.chat.settings_open = false;
     app.chat.excluded.clear();
     refresh_selection(app);

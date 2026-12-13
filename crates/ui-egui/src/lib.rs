@@ -79,6 +79,8 @@ mod board_ui_tests;
 mod bound_paint_chip_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod chat_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod chat_window_tests;
 #[cfg(test)]
 mod cjk_ui_size_tests;
 #[cfg(test)]

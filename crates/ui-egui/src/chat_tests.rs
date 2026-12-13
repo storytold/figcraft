@@ -376,7 +376,7 @@ pub(crate) fn read_request(stream: &std::net::TcpStream) -> (String, Vec<u8>) {
 
 /// A stand-in OpenAI-compatible endpoint: `GET /models` gets `models`, and every chat request
 /// is handed over and answered "Done.".
-fn stand_in(models: serde_json::Value) -> Option<(String, std::sync::mpsc::Receiver<String>)> {
+pub(crate) fn stand_in(models: serde_json::Value) -> Option<(String, std::sync::mpsc::Receiver<String>)> {
     use std::io::Write;
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let addr = listener.local_addr().ok()?;
