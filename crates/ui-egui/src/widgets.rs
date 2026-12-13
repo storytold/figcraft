@@ -1799,6 +1799,10 @@ pub fn slider(
     let x_of = |v: f64| track.min.x + ((v - min) / span).clamp(0.0, 1.0) as f32 * track.width();
     let p = ui.painter();
     p.rect_filled(track, CornerRadius::same(2), t.slider_rest());
+    // Enhanced contrast outlines the whole track, so its reach shows at 3:1 even at the minimum.
+    if t.contrast {
+        p.rect_stroke(track, CornerRadius::same(2), Stroke::new(1.0, t.border), StrokeKind::Outside);
+    }
     if let Some(m) = mark {
         let dx = x_of(m);
         p.line_segment([pos2(dx, track.min.y - 3.0), pos2(dx, track.max.y + 3.0)], Stroke::new(1.0, t.border_strong));

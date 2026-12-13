@@ -558,3 +558,63 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
         app.ui.shortcut_rebind = None;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Rebind, Row, row};
+    use crate::theme::Tokens;
+    use egui::{Color32, Shape};
+
+    /// The keycap edges and the dots painted for `r` in theme `t`, with `rebind` changing a key.
+    fn indicators(t: Tokens, r: &Row, rebind: Option<&Rebind>) -> (Vec<Color32>, Vec<Color32>) {
+        let ctx = crate::framework::headless_context();
+        crate::theme::apply_with(&ctx, t, true);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            row(ui, &t, r, 320.0, rebind);
+        });
+        out.textures_delta.clear();
+        let (mut edges, mut dots) = (Vec::new(), Vec::new());
+        for s in crate::live_tests::flat(&out.shapes) {
+            match s {
+                Shape::Rect(x) if x.fill == Color32::TRANSPARENT && x.stroke.width > 0.0 => edges.push(x.stroke.color),
+                Shape::Circle(x) => dots.push(x.fill),
+                _ => {}
+            }
+        }
+        (edges, dots)
+    }
+
+    /// With enhanced contrast in either theme, the key being recorded and a key the user chose are
+    /// outlined 3:1 apart from the keycap and the row under it, and the dot marking a changed row
+    /// stands 3:1 apart from the row whether it is hovered or not.
+    #[test]
+    fn shortcut_indicators_stand_out_with_enhanced_contrast() {
+        let c = |x: Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+        let apart = |what: &str, a: Color32, b: Color32, dark: bool| {
+            let ratio = c(a).contrast(c(b));
+            assert!(ratio >= 3.0, "dark {dark}: {what} {a:?} on {b:?} is {ratio:.2}:1");
+        };
+        let id = "file.versionHistory";
+        let custom = Row { id: Some(id), label: "Version history".into(), keys: vec!["Ctrl+Alt+H".into()], custom: true };
+        let recording = Rebind { id, recording: true, ..Rebind::default() };
+        for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
+            let (edges, dots) = indicators(t, &custom, Some(&recording));
+            assert!(!edges.is_empty() && dots.is_empty(), "dark {}: the recording keycap", t.dark);
+            for e in edges {
+                apart("the recording keycap's edge", e, t.field, t.dark);
+                apart("the recording keycap's edge", e, t.hover, t.dark);
+            }
+            let (edges, dots) = indicators(t, &custom, None);
+            assert!(!edges.is_empty() && !dots.is_empty(), "dark {}: the changed keycap and its dot", t.dark);
+            for e in edges {
+                apart("a changed keycap's edge", e, t.field, t.dark);
+                apart("a changed keycap's edge", e, t.panel, t.dark);
+                apart("a changed keycap's edge", e, t.hover, t.dark);
+            }
+            for d in dots {
+                apart("the changed row's dot", d, t.panel, t.dark);
+                apart("the changed row's dot", d, t.hover, t.dark);
+            }
+        }
+    }
+}

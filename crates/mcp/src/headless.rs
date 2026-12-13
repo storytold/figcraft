@@ -563,6 +563,11 @@ mod prefs_tests {
         let failed = json!({"onError": "continue", "commands": [{"command": "pref.enhancedContrast", "params": {"on": null}}]});
         second.call("engine.execute", json!({"command": "command.batch", "params": failed})).unwrap();
         assert!(Headless::new().with_prefs_file(file.clone()).session.prefs.enhanced_contrast, "a failed step keeps nothing");
+        // A batch that turns it off and then fails is rolled back: the session and the file keep on.
+        let aborted = json!({"commands": [{"command": "pref.enhancedContrast", "params": {"on": false}}, {"command": "does.not.exist"}]});
+        assert!(first.call("engine.execute", json!({"command": "command.batch", "params": aborted})).is_err());
+        assert!(first.session.prefs.enhanced_contrast, "the session is back on");
+        assert!(Headless::new().with_prefs_file(file.clone()).session.prefs.enhanced_contrast, "a rolled-back batch keeps nothing");
         let leftovers = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).filter(|e| e.path() != file).count();
         assert_eq!(leftovers, 0, "no temporary files left behind");
         let _ = std::fs::remove_dir_all(&dir);

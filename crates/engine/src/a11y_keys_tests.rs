@@ -76,6 +76,36 @@ fn enhanced_contrast_is_a_preference_kept_at_once() {
     assert!(!old.enhanced_contrast, "older settings files read as off");
 }
 
+/// A batch that turns Enhanced contrast on and then fails puts it back, with nothing left to keep:
+/// on its own, and nested in a batch that goes on after errors.
+#[test]
+fn a_failed_batch_puts_enhanced_contrast_back() {
+    let set_then_fail = json!({"commands": [
+        {"command": "pref.enhancedContrast", "params": {"on": true}},
+        {"command": "does.not.exist"},
+    ]});
+    let nested = json!({"onError": "continue", "commands": [{"command": "command.batch", "params": set_then_fail.clone()}]});
+    for (name, batch) in [("aborting", set_then_fail), ("nested", nested)] {
+        let mut s = Session::new();
+        let r = s.execute("command.batch", &batch);
+        if name == "aborting" {
+            assert!(r.is_err(), "the batch fails");
+        }
+        assert!(!s.prefs.enhanced_contrast, "{name}: off again");
+        assert!(!s.prefs_unsaved, "{name}: nothing to keep");
+        assert!(!s.ui_requests.iter().any(|u| u.kind == crate::cmd::view::CONTRAST_SET), "{name}: no save signal");
+    }
+    // Another preference the failed batch changed is still kept.
+    let mut s = Session::new();
+    let both = json!({"commands": [
+        {"command": "pref.enhancedContrast", "params": {"on": true}},
+        {"command": "view.autoHideNavBar", "params": {"on": true}},
+        {"command": "does.not.exist"},
+    ]});
+    assert!(s.execute("command.batch", &both).is_err());
+    assert!(!s.prefs.enhanced_contrast && s.prefs.nav_bar_auto_hide && s.prefs_unsaved, "contrast back, the other change still to keep");
+}
+
 #[test]
 fn interface_size_is_relative_to_the_system_and_persists() {
     let mut s = Session::new();

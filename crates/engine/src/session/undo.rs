@@ -34,6 +34,10 @@ struct GroupCheckpoint {
     closed_tabs: Vec<String>,
     /// The way back to an instance: a failed group, its selection and page undone, keeps it.
     return_point: Option<cmd::component::ReturnPoint>,
+    /// The preferences at the start: a failed group puts back Enhanced contrast (it restyles the
+    /// window and is kept at once), and the save flag when nothing else in the preferences changed.
+    prefs: crate::Prefs,
+    prefs_unsaved: bool,
 }
 
 impl Session {
@@ -439,6 +443,8 @@ impl Session {
             ui_requests: self.ui_requests.len(),
             document_selection_revision: self.document_selection_revision,
             last_command: self.last_command.clone(),
+            prefs: self.prefs.clone(),
+            prefs_unsaved: self.prefs_unsaved,
             widget_timers: self.plugins.timers.clone(),
             closed_tabs: self.closed_tabs.clone(),
             return_point: self.return_point.clone(),
@@ -485,6 +491,10 @@ impl Session {
         self.pending_events.truncate(before.pending_events);
         // UI requests are deferred group effects, just like collaboration events.
         self.ui_requests.truncate(before.ui_requests);
+        self.prefs.enhanced_contrast = before.prefs.enhanced_contrast;
+        if self.prefs == before.prefs {
+            self.prefs_unsaved = before.prefs_unsaved;
+        }
         self.document_selection_revision = before.document_selection_revision;
         self.closed_tabs = before.closed_tabs;
         self.return_point = before.return_point;

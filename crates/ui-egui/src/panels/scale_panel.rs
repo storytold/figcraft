@@ -135,7 +135,7 @@ fn anchor_picker(ui: &mut Ui, cur: (u8, u8)) -> Option<(u8, u8)> {
             let resp = ui.interact(hit, Id::unique(("scale_anchor_dot", col, row)), Sense::click());
             let on = (col, row) == cur;
             if on {
-                ui.painter().rect_filled(Rect::from_center_size(c, vec2(7.0, 7.0)), CornerRadius::same(2), t.accent);
+                ui.painter().rect_filled(Rect::from_center_size(c, vec2(7.0, 7.0)), CornerRadius::same(2), t.indicator());
             } else {
                 let dot = Rect::from_center_size(c, vec2(if resp.hovered() { 6.0 } else { 4.0 }, if resp.hovered() { 6.0 } else { 4.0 }));
                 ui.painter().rect_filled(dot, CornerRadius::same(1), if resp.hovered() { t.icon } else { t.icon_secondary });
@@ -163,6 +163,38 @@ mod tests {
         assert_eq!(scale_about(b, (0, 0), 1e6).map(|s| s.0), Some(100.0));
         for k in [1.0, 0.0, -2.0, f64::NAN, f64::INFINITY] {
             assert_eq!(scale_about(b, (0, 0), k), None, "{k}");
+        }
+    }
+
+    /// With enhanced contrast in either theme, the chosen anchor stands 3:1 apart from the field it
+    /// is drawn on; the plain themes keep the accent.
+    #[test]
+    fn the_chosen_anchor_stands_out_with_enhanced_contrast() {
+        use crate::theme::Tokens;
+        use egui::Color32;
+        let c = |x: Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+        let chosen = |t: Tokens| {
+            let ctx = crate::framework::headless_context();
+            crate::theme::apply_with(&ctx, t, true);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::anchor_picker(ui, (1, 1));
+            });
+            out.textures_delta.clear();
+            crate::live_tests::flat(&out.shapes)
+                .into_iter()
+                .find_map(|s| match s {
+                    egui::Shape::Rect(r) if (r.rect.width() - 7.0).abs() < 0.01 => Some(r.fill),
+                    _ => None,
+                })
+                .expect("the chosen anchor")
+        };
+        for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
+            let fill = chosen(t);
+            let ratio = c(fill).contrast(c(t.field));
+            assert!(ratio >= 3.0, "dark {}: the chosen anchor {fill:?} on the field is {ratio:.2}:1", t.dark);
+        }
+        for t in [Tokens::light(), Tokens::dark()] {
+            assert_eq!(chosen(t), t.accent);
         }
     }
 }

@@ -865,23 +865,27 @@ mod tests {
     }
 
     /// A slider's filled part, painted with `t` applied: its colour and the rest of the track's.
-    fn slider_track(t: Tokens) -> (Color32, Color32) {
+    /// A slider at `value` (0 to 1) painted with `t` applied: its filled part's colour (none at the
+    /// minimum), the rest of the track's, and the track's outline when it has one.
+    fn slider_track(t: Tokens, value: f64) -> (Option<Color32>, Color32, Option<Color32>) {
         let ctx = crate::framework::headless_context();
         apply_with(&ctx, t, true);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            crate::widgets::slider(ui, egui::Id::unique("opacity"), 0.0..=1.0, None, Some(0.5), 160.0, "Opacity");
+            crate::widgets::slider(ui, egui::Id::unique("opacity"), 0.0..=1.0, None, Some(value), 160.0, "Opacity");
         });
         out.textures_delta.clear();
         let rects: Vec<_> = crate::live_tests::flat(&out.shapes)
             .into_iter()
             .filter_map(|s| match s {
-                egui::Shape::Rect(r) if r.rect.height() <= 4.0 && r.fill != Color32::TRANSPARENT => Some(r),
+                egui::Shape::Rect(r) if r.rect.height() <= 4.0 => Some(r),
                 _ => None,
             })
             .collect();
-        let whole = rects.iter().max_by(|a, b| a.rect.width().total_cmp(&b.rect.width())).expect("the track");
-        let filled = rects.iter().find(|r| r.rect.width() < whole.rect.width()).expect("the filled part");
-        (filled.fill, whole.fill)
+        let filled: Vec<_> = rects.iter().filter(|r| r.fill != Color32::TRANSPARENT).collect();
+        let whole = filled.iter().max_by(|a, b| a.rect.width().total_cmp(&b.rect.width())).expect("the track");
+        let part = filled.iter().find(|r| r.rect.width() > 0.5 && r.rect.width() < whole.rect.width()).map(|r| r.fill);
+        let outline = rects.iter().find(|r| r.rect == whole.rect && r.stroke.width > 0.0).map(|r| r.stroke.color);
+        (part, whole.fill, outline)
     }
 
     #[test]
@@ -893,9 +897,16 @@ mod tests {
                 assert!(ratio >= 3.0, "{theme}: {what} {fg:?} on {bg:?} is {ratio:.2}:1");
             };
             // A slider's filled part on the panel and against the rest of its track.
-            let (filled, rest) = slider_track(t);
+            let (filled, rest, outline) = slider_track(t, 0.5);
+            let filled = filled.expect("a filled part halfway");
             at_least(filled, t.panel, "a slider's filled part");
             at_least(filled, rest, "a slider's filled part against the rest");
+            // The track's reach shows at the minimum too (a muted volume), and halfway.
+            for value in [0.0, 0.5] {
+                let (_, _, outline_here) = slider_track(t, value);
+                at_least(outline_here.expect("the track is outlined"), t.panel, "a slider track's outline");
+            }
+            assert!(outline.is_some());
             // A custom or recording keycap's edge on its field fill and the (hovered) row, and the
             // custom-shortcut dot on the row.
             for bg in [t.field, t.hover, t.panel] {
@@ -904,7 +915,7 @@ mod tests {
         }
         // The plain themes keep their accent indicators.
         for t in [Tokens::light(), Tokens::dark()] {
-            assert_eq!(slider_track(t), (t.accent, t.border));
+            assert_eq!(slider_track(t, 0.5), (Some(t.accent), t.border, None));
         }
     }
 
