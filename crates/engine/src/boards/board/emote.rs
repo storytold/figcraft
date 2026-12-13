@@ -74,11 +74,15 @@ impl EmoteBurst {
     }
 }
 
-/// Keep `burst` on `ds` to show, letting the finished ones go.
+/// Keep `burst` on `ds` to show, letting the finished ones go. When too many show, the oldest goes,
+/// but never your newest: it holds your next one back for [`EMOTE_GAP`], however many others arrive.
 pub(crate) fn record(ds: &mut DocState, burst: EmoteBurst) {
     ds.emotes.retain(|b| b.age() < EMOTE_SECS);
     if ds.emotes.len() >= MAX_BURSTS {
-        ds.emotes.remove(0);
+        let mine = ds.emotes.iter().rposition(|b| b.by.is_none());
+        if let Some(i) = (0..ds.emotes.len()).find(|&i| Some(i) != mine) {
+            ds.emotes.remove(i);
+        }
     }
     ds.emotes.push(burst);
 }

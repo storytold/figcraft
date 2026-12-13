@@ -124,19 +124,35 @@ fn letting_go_over_an_emote_plays_it_and_leaves_the_board_as_it_was() {
     assert!(std::sync::Arc::ptr_eq(&ds.doc, &doc) && undo_steps(&u) == steps, "an emote is no edit");
 }
 
+/// Let a stream's gap pass, on the wall clock (the command's cap) and the input clock (the stream's
+/// schedule).
+fn wait_gap(u: &mut Ui) {
+    std::thread::sleep(std::time::Duration::from_secs_f64(EMOTE_GAP));
+    let now = u.ctx.input(|i| i.time);
+    u.advance_clock(now + EMOTE_GAP);
+}
+
+/// The wheel opened at `at` and the heart emote pressed and held: a stream has started.
+fn start_stream(u: &mut Ui, at: Pos2) {
+    point(u, at);
+    tap(u, KEY);
+    u.button(at - vec2(0.0, 50.0), true);
+    assert!(!crate::stamp_wheel::open(&u.app) && u.app.canvas.emote_stream.is_some());
+}
+
+fn emote_count(u: &Ui) -> usize {
+    u.app.session.ds().unwrap().emotes.len()
+}
+
 #[test]
 fn an_emote_clicked_streams_from_the_pointer_until_the_button_goes_up() {
     let (mut u, _, at) = board_with_sticky();
     let (steps, doc) = (undo_steps(&u), u.app.session.ds().unwrap().doc.clone());
-    let gap = std::time::Duration::from_secs_f64(EMOTE_GAP);
-    point(&mut u, at);
-    tap(&mut u, KEY);
-    // Pressed on the heart emote and held, moving right.
-    u.button(at - vec2(0.0, 50.0), true);
-    assert!(!crate::stamp_wheel::open(&u.app));
+    start_stream(&mut u, at);
     let mut want = vec![u.app.to_page(at)];
+    // Held, moving right.
     for k in 1..=3 {
-        std::thread::sleep(gap);
+        wait_gap(&mut u);
         let p = at + vec2(40.0 * k as f32, 0.0);
         point(&mut u, p);
         want.push(u.app.to_page(p));
@@ -149,10 +165,54 @@ fn an_emote_clicked_streams_from_the_pointer_until_the_button_goes_up() {
     // Let go: no more.
     let end = at + vec2(120.0, 0.0);
     u.button(end, false);
-    std::thread::sleep(gap);
+    wait_gap(&mut u);
     point(&mut u, end + vec2(10.0, 0.0));
-    assert_eq!(u.app.session.ds().unwrap().emotes.len(), want.len(), "letting go stops it");
+    assert_eq!(emote_count(&u), want.len(), "letting go stops it");
     assert!(std::sync::Arc::ptr_eq(&u.app.session.ds().unwrap().doc, &doc) && undo_steps(&u) == steps, "the drag edited nothing");
+}
+
+#[test]
+fn a_stream_sends_nothing_until_its_next_burst_is_due() {
+    let (mut u, _, at) = board_with_sticky();
+    start_stream(&mut u, at);
+    let journal = u.app.session.journal.clone();
+    // The command would play again (the wall clock has passed the gap), but the stream's schedule
+    // hasn't: these frames send nothing.
+    std::thread::sleep(std::time::Duration::from_secs_f64(EMOTE_GAP));
+    for k in 1..=3 {
+        point(&mut u, at + vec2(5.0 * k as f32, 0.0));
+    }
+    assert_eq!(emote_count(&u), 1);
+    assert!(u.app.session.journal == journal, "no commands between bursts");
+    wait_gap(&mut u);
+    point(&mut u, at + vec2(30.0, 0.0));
+    assert_eq!(emote_count(&u), 2, "then one when it's due");
+}
+
+#[test]
+fn a_release_and_press_in_one_frame_ends_the_stream() {
+    let (mut u, _, at) = board_with_sticky();
+    start_stream(&mut u, at);
+    let p = at + vec2(60.0, 0.0);
+    let button = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(p), button(false), button(true)]);
+    assert!(u.app.canvas.emote_stream.is_none(), "the press that picked it is over");
+    wait_gap(&mut u);
+    point(&mut u, p + vec2(10.0, 0.0));
+    assert_eq!(emote_count(&u), 1, "the new press streams nothing");
+}
+
+#[test]
+fn losing_the_window_focus_ends_the_stream() {
+    let (mut u, _, at) = board_with_sticky();
+    start_stream(&mut u, at);
+    // The button goes up in another window: this one never hears the release.
+    u.frame(vec![Event::WindowFocused(false)]);
+    u.frame(vec![Event::WindowFocused(true)]);
+    wait_gap(&mut u);
+    point(&mut u, at + vec2(20.0, 0.0));
+    assert!(u.app.canvas.emote_stream.is_none());
+    assert_eq!(emote_count(&u), 1, "no bursts after the focus went");
 }
 
 #[test]

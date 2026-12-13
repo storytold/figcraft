@@ -71,6 +71,20 @@ fn emotes_closer_together_than_the_gap_play_nothing() {
 }
 
 #[test]
+fn a_flood_of_others_emotes_does_not_clear_your_gap() {
+    let mut s = board();
+    let at = json!({"kind": "heart", "x": 0, "y": 0});
+    assert_eq!(s.execute("board.emote", &at).unwrap()["played"], true);
+    let page = s.ds().unwrap().page;
+    for _ in 0..200 {
+        let burst = crate::board::EmoteBurst { emote: Emote::Clap, page, x: 0.0, y: 0.0, at: web_time::Instant::now(), by: Some("Ada".into()) };
+        crate::board::record_emote(s.ds_mut().unwrap(), burst);
+    }
+    assert!(s.ds().unwrap().emotes.iter().any(|b| b.by.is_none()), "yours stays among the others");
+    assert_eq!(s.execute("board.emote", &at).unwrap()["played"], false, "still too soon");
+}
+
+#[test]
 fn an_emote_reaches_the_others_in_a_live_session() {
     // The host plays one on its board.
     let (mut a, script) = session();

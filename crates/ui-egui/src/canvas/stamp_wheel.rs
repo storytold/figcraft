@@ -6,7 +6,7 @@
 
 use egui::{Color32, CornerRadius, Event, Key, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use figcraft_doc::{NodeId, Stamp};
-use figcraft_engine::board::{EMOTE_SECS, Emote};
+use figcraft_engine::board::{EMOTE_GAP, EMOTE_SECS, Emote};
 use figcraft_geom::BezPath;
 use serde_json::json;
 
@@ -241,7 +241,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                 let played = place(app, i, w.page, w.board).is_some();
                 // An emote clicked streams from the pointer while the button stays down.
                 if played && clicked.is_some() && matches!(slots(w.board).nth(i), Some(Slot::Emote(_))) {
-                    app.canvas.emote_stream = Some(Stream { slot: i, board: w.board, of: w.of });
+                    app.canvas.emote_stream = Some(Stream { slot: i, board: w.board, of: w.of, due: now + EMOTE_GAP });
                 }
             }
         }
@@ -277,23 +277,44 @@ pub struct Stream {
     slot: usize,
     board: bool,
     of: (u64, NodeId),
+    /// The input time the next burst is due at.
+    due: f64,
 }
 
-/// Each frame of a stream: the emote again at the pointer over the canvas (the command plays at
-/// most one burst per [`figcraft_engine::board::EMOTE_GAP`], so a live session isn't flooded). It
-/// ends when the button goes up, the document or page changes, or an emote fails.
+/// Each frame of a stream: when a burst is due ([`EMOTE_GAP`] after the last, so a live session
+/// isn't flooded; the command enforces it too), the emote again at the pointer over the canvas. It
+/// ends when the press that picked it ends (the button let go, even if pressed again in the same
+/// frame), the window loses focus (the release may go to another window), the document or page
+/// changes, or an emote fails.
 fn stream(app: &mut FigApp, ctx: &egui::Context) {
-    let Some(s) = app.canvas.emote_stream else { return };
-    let (down, pointer) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.hover_pos()));
-    if !down || app.session.ds().map(|d| (d.uid, d.page)).ok() != Some(s.of) {
+    let Some(mut s) = app.canvas.emote_stream else { return };
+    let (ended, time, pointer) = ctx.input(|i| {
+        let ended = !i.pointer.primary_down()
+            || !i.focused
+            || i.events.iter().any(|e| {
+                matches!(e, Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } | Event::WindowFocused(false))
+            });
+        (ended, i.time, i.pointer.hover_pos())
+    });
+    if ended || app.session.ds().map(|d| (d.uid, d.page)).ok() != Some(s.of) {
         app.canvas.emote_stream = None;
         return;
     }
-    ctx.request_repaint();
+    if time < s.due {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(s.due - time));
+        return;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(EMOTE_GAP));
     let Some(at) = pointer.filter(|p| app.canvas.rect.contains(*p)) else { return };
     let p = app.to_page(at);
-    if place(app, s.slot, (p.x, p.y), s.board).is_none() {
-        app.canvas.emote_stream = None;
+    match place(app, s.slot, (p.x, p.y), s.board) {
+        None => app.canvas.emote_stream = None,
+        // Held back by the command's own cap (a frame early): try again on the next frame.
+        Some(r) if r["played"] == false => ctx.request_repaint(),
+        Some(_) => {
+            s.due = time + EMOTE_GAP;
+            app.canvas.emote_stream = Some(s);
+        }
     }
 }
 
