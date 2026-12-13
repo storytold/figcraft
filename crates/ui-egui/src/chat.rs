@@ -3235,6 +3235,9 @@ fn ask_row(ui: &mut Ui, t: &Tokens, text: &str) -> bool {
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(4), t.hover);
     }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, CornerRadius::same(4), Stroke::new(2.0, t.focus), egui::StrokeKind::Inside);
+    }
     ui.painter().text(pos2(rect.min.x + 4.0, rect.center().y), egui::Align2::LEFT_CENTER, "↳", regular(10.5), t.text_tertiary);
     let shown = widgets::elide_font(ui, text, (w - 22.0).max(30.0), regular(10.5));
     let color = if resp.hovered() { t.text } else { t.text_secondary };

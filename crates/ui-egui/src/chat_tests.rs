@@ -515,12 +515,14 @@ fn the_tone_dial_is_set_by_arrow_keys_and_its_rewrite_is_reached_by_tab() {
     for _ in 0..5 {
         tone_frame(&ctx, &mut tone, true, &[Key::ArrowRight]);
     }
+    let formality = tone[0];
+    // Up right after Tab moves the length slider, and the presses after it stay there too: none of
+    // them sends the keyboard up to the formality slider.
     tone_frame(&ctx, &mut tone, true, &[Key::Tab]);
-    // Up moves along the axis too, as long as the slider has the keyboard.
-    tone_frame(&ctx, &mut tone, true, &[Key::ArrowRight]);
-    for _ in 0..4 {
+    for _ in 0..5 {
         tone_frame(&ctx, &mut tone, true, &[Key::ArrowUp]);
     }
+    assert_eq!(tone[0], formality, "the formality axis did not move");
     assert_eq!(tone_label(tone), "Tone: casual, expanded", "{tone:?}");
     // Tab goes on to the rewrite, and Enter sends it, as an edit in place.
     tone_frame(&ctx, &mut tone, true, &[Key::Tab]);
