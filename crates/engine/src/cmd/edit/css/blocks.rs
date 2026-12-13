@@ -51,6 +51,11 @@ impl Context {
 }
 
 pub(super) fn parts(text: &str, delimiter: u8) -> impl Iterator<Item = &str> {
+    fields(text, delimiter).filter(|s| !s.is_empty())
+}
+
+// A missing comma-separated layer invalidates the whole declaration.
+pub(super) fn fields(text: &str, delimiter: u8) -> impl Iterator<Item = &str> {
     let mut context = Context::default();
     // str::split asks the predicate about each character in order.
     text.split(move |c: char| {
@@ -58,7 +63,6 @@ pub(super) fn parts(text: &str, delimiter: u8) -> impl Iterator<Item = &str> {
         context.at_top(byte) && if delimiter == b' ' { byte.is_ascii_whitespace() } else { byte == delimiter }
     })
     .map(str::trim)
-    .filter(|s| !s.is_empty())
 }
 
 fn annotation(text: &str) -> bool {
@@ -126,24 +130,32 @@ pub(super) fn without_inline_comments(text: &str) -> std::borrow::Cow<'_, str> {
     let mut context = Context::default();
     let (mut start, mut i) = (0, 0);
     let mut in_declaration = false;
+    let mut url_depth = None;
     let bytes = text.as_bytes();
     while i < bytes.len() {
         let b = bytes[i];
+        let literal = context.quote != 0 || context.escaped;
+        if !literal && url_depth.is_none() && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let Some(end) = text[i + 2..].find("*/") else { return Cow::Borrowed(text) };
+            if in_declaration || context.depth > 0 {
+                out.push_str(&text[start..i]);
+                out.push(' ');
+                start = i + end + 4;
+            }
+            i += end + 4;
+            continue;
+        }
         if context.at_top(b) {
             match b {
-                b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                    let Some(end) = text[i + 2..].find("*/") else { return Cow::Borrowed(text) };
-                    if in_declaration {
-                        out.push_str(&text[start..i]);
-                        out.push(' ');
-                        start = i + end + 4;
-                    }
-                    i += end + 4;
-                    continue;
-                }
                 b';' | b'{' | b'}' => in_declaration = false,
                 _ if !b.is_ascii_whitespace() => in_declaration = true,
                 _ => {}
+            }
+        } else if !literal {
+            if b == b'(' && url_depth.is_none() && bytes[i.saturating_sub(3)..i].eq_ignore_ascii_case(b"url") {
+                url_depth = Some(context.depth);
+            } else if url_depth.is_some_and(|depth| context.depth < depth) {
+                url_depth = None;
             }
         }
         i += 1;

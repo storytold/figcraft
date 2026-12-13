@@ -378,6 +378,8 @@ fn apply_compositing(node: &mut Node, key: &str, value: &str, properties: &BTree
     true
 }
 
+const MISSING_CONTAINING_BOX: &str = "CSS omits the containing box needed to resolve percentage-based positions";
+
 // Invalid declarations are ignored by the cascade. Keep a diagnostic, then let the
 // remaining declarations determine the final layout, visibility and effect order.
 fn discard_invalid_declarations(block: &mut Block<'_>, notes: &mut Vec<String>) {
@@ -388,7 +390,13 @@ fn discard_invalid_declarations(block: &mut Block<'_>, notes: &mut Vec<String>) 
             ("flex-direction", v) => matches!(v, "row" | "column"),
             ("color" | "background-color", v) => css_color(v).is_some(),
             ("width" | "height", v) => v == "auto" || length(v).is_some_and(|n| n >= 0.0),
-            ("left" | "top", v) => v == "auto" || length(v).is_some() || v.contains('%'),
+            ("left" | "top", v) => {
+                if paint::function(v, "calc").is_some_and(|expr| expr.contains('%')) {
+                    notes.push(MISSING_CONTAINING_BOX.into());
+                    return false;
+                }
+                v == "auto" || length(v).is_some() || v.strip_suffix('%').and_then(number).is_some()
+            }
             ("position", v) => matches!(v, "absolute" | "relative" | "static"),
             ("box-sizing", v) => matches!(v, "border-box" | "content-box"),
             ("overflow", v) => matches!(v, "visible" | "hidden" | "clip"),
@@ -396,7 +404,7 @@ fn discard_invalid_declarations(block: &mut Block<'_>, notes: &mut Vec<String>) 
             ("isolation", v) => matches!(v, "isolate" | "auto"),
             ("background" | "background-image", v) => paint::valid_background(v, key == "background"),
             ("filter" | "backdrop-filter", v) => v == "none" || paint::function(v, "blur").and_then(px).is_some_and(|n| n >= 0.0),
-            ("text-shadow" | "box-shadow", v) => v == "none" || parts(v, b',').all(|shadow| paint::shadow(shadow, Color::BLACK).is_some()),
+            ("text-shadow" | "box-shadow", v) => v == "none" || blocks::fields(v, b',').all(|shadow| paint::shadow(shadow, Color::BLACK).is_some()),
             _ => true,
         };
         if !valid {
@@ -406,12 +414,23 @@ fn discard_invalid_declarations(block: &mut Block<'_>, notes: &mut Vec<String>) 
     });
 }
 
-// Shadows and blurs append effects to the node. Only the winning declaration of
-// each property contributes, in its original position relative to other effects.
+// Only the winning declarations contribute effects and compositing, in source order.
 fn effective_declarations<'a>(block: &'a Block<'_>) -> impl Iterator<Item = &'a (String, &'a str)> {
     let mut last = BTreeMap::new();
     for (index, (key, _)) in block.props.iter().enumerate() {
-        if matches!(key.as_str(), "filter" | "backdrop-filter" | "text-shadow" | "box-shadow" | "background" | "background-image") {
+        if matches!(
+            key.as_str(),
+            "filter"
+                | "backdrop-filter"
+                | "text-shadow"
+                | "box-shadow"
+                | "background"
+                | "background-image"
+                | "isolation"
+                | "mix-blend-mode"
+                | "left"
+                | "top"
+        ) {
             last.insert(key, index);
         }
     }
@@ -465,7 +484,7 @@ fn apply_declarations(
             // These flat layer blocks have no DOM ancestry or viewport size. In particular,
             // a larger preceding rectangle is not necessarily this layer's containing block.
             "left" | "top" if v.contains('%') => {
-                notes.push("CSS omits the containing box needed to resolve percentage-based positions".into());
+                notes.push(MISSING_CONTAINING_BOX.into());
                 true
             }
             "left" | "top" => true,

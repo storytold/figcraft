@@ -123,6 +123,56 @@ fn invalid_declarations_preserve_valid_dimensions_paint_clipping_and_blending() 
 }
 
 #[test]
+fn malformed_percentages_do_not_displace_supported_positions() {
+    let mut s = Session::new();
+    let css = "width:20px;left:42px;left:garbage%;top:-5px;top:10%%;";
+    let r = s.execute(CMD, &json!({"css":css})).unwrap();
+    let n = s.doc().unwrap().get(s.selection()[0]).unwrap();
+    assert_eq!(n.transform, Affine::translate((42., -5.)));
+    assert!(!r["warnings"].to_string().contains("containing box"));
+    let r = s.execute(CMD, &json!({"css":"width:20px; left:12.5%;"})).unwrap();
+    assert!(r["warnings"].to_string().contains("containing box"));
+}
+
+#[test]
+fn comments_inside_functions_preserve_quoted_text_and_url_bytes() {
+    let css = "width:20px; transform:matrix(1, /* note */ 0,0,1,10,20);";
+    let mut s = Session::new();
+    let r = s.execute(CMD, &json!({"css":css})).unwrap();
+    let n = s.doc().unwrap().get(s.selection()[0]).unwrap();
+    assert_eq!(n.transform, Affine::translate((10., 20.)));
+    assert!(r["warnings"].as_array().unwrap().is_empty());
+    let text = "color:rgb(12,/* ; ) */34,56); background:URL(data:,/*keep*/); content:'/*keep*/';";
+    assert_eq!(blocks::without_inline_comments(text), text.replace("/* ; ) */", " "));
+}
+
+#[test]
+fn empty_paint_fields_cannot_clear_an_earlier_fill() {
+    for invalid in ["none,", ",none", "none,,red", "linear-gradient(red,,blue)"] {
+        let mut s = Session::new();
+        let css = format!("width:20px;background:red;background:{invalid};");
+        let r = s.execute(CMD, &json!({"css":css})).unwrap();
+        let n = s.doc().unwrap().get(s.selection()[0]).unwrap();
+        assert_eq!(n.fills, [Paint::solid(css_color("red").unwrap())], "{invalid}");
+        assert!(r["warnings"].to_string().contains("unsupported background"));
+    }
+    assert!(paint::valid_background("url('a,b'),linear-gradient(rgb(1,2,3),red)", true));
+}
+
+#[test]
+fn compositing_uses_only_final_valid_declarations() {
+    for (decl, expected) in [
+        ("isolation:auto;mix-blend-mode:multiply;mix-blend-mode:normal;", BlendMode::PassThrough),
+        ("mix-blend-mode:multiply;isolation:isolate;mix-blend-mode:normal;", BlendMode::Normal),
+        ("mix-blend-mode:multiply;isolation:auto;mix-blend-mode:bad;", BlendMode::Multiply),
+    ] {
+        let mut s = Session::new();
+        s.execute(CMD, &json!({"css":format!("font-style:italic;{decl}")})).unwrap();
+        assert_eq!(s.doc().unwrap().get(s.selection()[0]).unwrap().blend, expected);
+    }
+}
+
+#[test]
 fn empty_matrix_coefficients_cannot_move_a_layer() {
     let mut s = Session::new();
     let r = s.execute(CMD, &json!({"css":"width:20px; transform:matrix(1,,0,0,1,10,20);"})).unwrap();

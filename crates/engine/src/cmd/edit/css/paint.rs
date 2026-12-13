@@ -45,11 +45,11 @@ impl ImageBudget {
 // Validate the declaration before it can displace a previous paint. Do not resolve
 // URLs or spend any of the paste's image allowance on overridden declarations.
 pub(super) fn valid_background(value: &str, shorthand: bool) -> bool {
-    let mut layers = parts(value, b',').peekable();
-    if layers.peek().is_none() {
-        return false;
-    }
+    let mut layers = super::blocks::fields(value, b',').peekable();
     while let Some(layer) = layers.next() {
+        if layer.is_empty() {
+            return false;
+        }
         if layer == "none" || (shorthand && layers.peek().is_none() && super::css_color(layer).is_some()) {
             continue;
         }
@@ -110,7 +110,7 @@ pub(super) fn function<'a>(value: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn linear(value: &str, (w, h): (f64, f64)) -> Option<Gradient> {
-    let mut args = parts(value, b',').peekable();
+    let mut args = super::blocks::fields(value, b',').peekable();
     let first = *args.peek()?;
     let angle = first.strip_suffix("deg").and_then(number).or(match first {
         "to top" => Some(0.0),
