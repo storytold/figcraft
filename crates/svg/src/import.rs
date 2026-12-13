@@ -718,9 +718,10 @@ fn options(data: &[u8], images: &images::Embedded) -> usvg::Options<'static> {
     let mut o = usvg::Options { image_href_resolver: images.resolver(), ..Default::default() };
     if data.windows(4).any(|w| w == b"text") {
         text::prepare(&mut o);
-        // usvg drops direction before building its chunks. Give our isolated
-        // RTL spans a physical right anchor while it still sees the attributes.
-        o.style_sheet = Some(r#"tspan[direction="rtl"][unicode-bidi="isolate"][text-anchor="start"] { text-anchor: end }"#.into());
+        // usvg drops direction before building its chunks. Supply a physical
+        // right anchor only for spans emitted by our clipboard writer. A single
+        // attribute selector lets a document class override this default.
+        o.style_sheet = Some(r#"[data-figcraft-rtl-start="true"] { text-anchor: end }"#.into());
     }
     o
 }

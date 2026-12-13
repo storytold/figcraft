@@ -981,6 +981,7 @@ impl W<'_> {
                     .attr("y", num(y / sy))
                     .attr_opt("direction", rtl.then_some("rtl"))
                     .attr_opt("text-anchor", rtl.then_some("start"))
+                    .attr_opt("data-figcraft-rtl-start", rtl.then_some("true"))
                     .attr_opt("unicode-bidi", rtl.then_some("isolate"));
                 condensed(span, glyphs).text(&text);
             }
