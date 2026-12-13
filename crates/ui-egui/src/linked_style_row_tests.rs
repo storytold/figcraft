@@ -121,3 +121,45 @@ fn each_paint_of_a_styled_fill_has_its_row() {
     assert_eq!(swatches, 2, "each paint's swatch opens its colour: {fill:?}");
     assert_eq!(buttons(&fill, "Remove").len(), 2);
 }
+
+#[test]
+fn a_variable_picked_from_a_rows_chip_binds_that_paint_only() {
+    let (mut u, r) = styled_rect(json!([{"type": "solid", "color": "#00FF00"}, {"type": "solid", "color": "#0000FF"}]));
+    u.app.run("variable.createCollection", json!({"name": "Theme"}));
+    u.app.run("variable.create", json!({"collection": "Theme", "name": "brand", "type": "color", "value": "#FF0000"}));
+    // The top paint's row (index 1) comes first, above the first paint's (index 0).
+    let mut chips = style_chips(&fill_section(&controls(&mut u)));
+    chips.sort_by(|a, b| a.y.total_cmp(&b.y));
+    click(&mut u, chips[0]);
+    assert!(u.app.ui.style_picker.is_some(), "the chip opens the style picker");
+    let row = controls(&mut u).into_iter().find(|(role, l, _, _)| *role == Role::RadioButton && l == "brand").expect("the variable's row");
+    click(&mut u, row.3);
+    let n = u.app.session.doc().unwrap().node(r).unwrap().clone();
+    let bound = |i| figcraft_engine::cmd::lists::paint_binding_key(&n, true, i).and_then(|k| n.bound.get(k)).is_some();
+    assert!(bound(1), "the row's paint is bound: {:?}", n.bound);
+    assert!(!bound(0), "the first paint is left alone: {:?}", n.bound);
+}
+
+#[test]
+fn a_text_whose_characters_have_their_own_fill_shows_that_fill() {
+    let mut s = Session::new();
+    let t = NodeId(s.execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap()["id"].as_u64().unwrap());
+    s.execute("style.create", &json!({"type": "paint", "name": "Brand/primary", "value": "#00FF00"})).unwrap();
+    s.execute("style.apply", &json!({"ids": [t], "style": "Brand/primary", "target": "fill"})).unwrap();
+    // Every character coloured while editing, as the selected text's Fill row does it: the
+    // characters get a fill of their own.
+    s.execute("text.edit.begin", &json!({"id": t})).unwrap();
+    s.execute("text.style", &json!({"id": t, "start": 0, "end": 5, "textFills": [{"type": "solid", "color": "#FF0000"}]})).unwrap();
+    s.execute("text.edit.end", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    let n = s.doc().unwrap().node(t).unwrap().clone();
+    let red = figcraft_color::Color::from_hex("#FF0000").unwrap().to_hex();
+    let shown = figcraft_engine::cmd::lists::character_fills(&n).and_then(|f| f.first().and_then(|p| p.solid_color()).map(|c| c.to_hex()));
+    assert!(n.styles.fill.is_some() && shown.as_deref() == Some(red.as_str()), "the setup: a red override on a styled text");
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    let fill = fill_section(&controls(&mut u));
+    assert!(style_chips(&fill).is_empty(), "the characters' red is not shown as the style's: {fill:?}");
+    assert!(fill.iter().any(|(role, _, v, _)| *role == Role::TextInput && *v == red), "the red shows as its hex: {fill:?}");
+    assert!(!buttons(&fill, "Detach style").is_empty(), "the style stays in reach on a row of its own: {fill:?}");
+}

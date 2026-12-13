@@ -419,8 +419,9 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
     // A linked colour style shows in its paints' rows, its name where a paint's hex value is (a
     // colour variable bound to the paint keeps its name there), not on a row of its own above
     // them, which read as a second colour (#3624). The rows keep their actions. Motion mode keeps
-    // the style's own row: its paint rows show the colours the keyframes animate.
-    let linked = if region || keyframe.is_some() || empty {
+    // the style's own row: its paint rows show the colours the keyframes animate. So does a text
+    // whose characters have fills of their own: its rows show those, not the style's.
+    let linked = if region || keyframe.is_some() || empty || (fills && !sel.iter().all(|id| doc.node(*id).is_none_or(layer_fills_shown))) {
         None
     } else {
         common(doc, sel, |n| if fills { n.styles.fill.clone() } else { n.styles.stroke.clone() })
@@ -545,19 +546,49 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
     }
 }
 
+/// Whether the Fill section's paints of `n` are its layer's own list: not a text whose characters
+/// carry fills of their own (which a layer's style link doesn't set).
+fn layer_fills_shown(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Text(t) => t.style.fills.is_none() && t.runs.iter().all(|r| r.style.fills.is_none()),
+        _ => true,
+    }
+}
+
+/// What was pressed in a [`style_chip`].
+#[derive(Clone, Copy, PartialEq)]
+enum ChipPress {
+    Open,
+    Detach,
+    Crop,
+}
+
 /// In a paint field's text area `text_r`: the name of the colour style `name` the paint comes
 /// from in a chip, which opens the style picker, and a button detaching the style, shown while
 /// the pointer is over the field or the chip or the button has focus (the chip has the room
-/// otherwise, and Tab from the chip reaches the button). Returns whether each was pressed, as
-/// `(open, detach)`.
-fn style_chip(ui: &mut Ui, name: &str, text_r: Rect, id: Id) -> (bool, bool) {
+/// otherwise, and Tab from the chip reaches the button). `crop`: an image paint's Crop image
+/// button at the end, as an image row has it.
+fn style_chip(ui: &mut Ui, name: &str, text_r: Rect, id: Id, crop: bool) -> Option<ChipPress> {
     let t = Tokens::get(ui.ctx());
     let r = ui.max_rect();
-    let dr = Rect::from_center_size(pos2(text_r.max.x - 9.0, r.center().y), vec2(18.0, 18.0));
+    let cr = Rect::from_center_size(pos2(text_r.max.x - 9.0, r.center().y), vec2(18.0, 18.0));
+    let mut pressed = None;
+    let max_x = if crop {
+        let cresp = ui.interact(cr, id.with("crop"), Sense::click()).tip(tr("Crop image"));
+        icons::paint(ui.painter(), cr.shrink(3.0), Icon::Crop, if cresp.hovered() { t.icon } else { t.icon_secondary });
+        crate::home::focus_ring(ui, &t, cr, &cresp, 4);
+        if cresp.clicked() {
+            pressed = Some(ChipPress::Crop);
+        }
+        cr.min.x - 2.0
+    } else {
+        text_r.max.x
+    };
+    let dr = Rect::from_center_size(pos2(max_x - 9.0, r.center().y), vec2(18.0, 18.0));
     let detach_id = id.with("detach");
     let field = Rect::from_min_max(pos2(text_r.min.x - 28.0, r.min.y), pos2(text_r.max.x + 2.0, r.max.y));
     let shown = ui.rect_contains_pointer(field) || ui.memory(|m| m.has_focus(detach_id) || m.has_focus(id));
-    let end = if shown { dr.min.x - 2.0 } else { text_r.max.x };
+    let end = if shown { dr.min.x - 2.0 } else { max_x };
     let chip = Rect::from_min_max(pos2(text_r.min.x - 2.0, r.min.y + 3.0), pos2(end, r.max.y - 3.0));
     let resp = ui.interact(chip, id, Sense::click());
     crate::a11y::combo(&resp, tr("Style"), name, false);
@@ -568,9 +599,11 @@ fn style_chip(ui: &mut Ui, name: &str, text_r: Rect, id: Id) -> (bool, bool) {
     // Grouped names ("Brand/primary") show their last part; the tooltip has the whole name.
     let short = name.rsplit('/').next().unwrap_or(name);
     crate::bidi::paint_name(ui.painter(), pos2(chip.min.x + 5.0, chip.center().y), short, regular(11.0), t.text, chip.width() - 10.0);
-    let open = resp.on_hover_text(name).clicked();
+    if resp.on_hover_text(name).clicked() {
+        pressed = Some(ChipPress::Open);
+    }
     if !shown {
-        return (open, false);
+        return pressed;
     }
     let dresp = ui.interact(dr, detach_id, Sense::click()).tip(tr("Detach style"));
     if dresp.hovered() {
@@ -578,7 +611,10 @@ fn style_chip(ui: &mut Ui, name: &str, text_r: Rect, id: Id) -> (bool, bool) {
     }
     icons::paint(ui.painter(), dr.shrink(3.0), Icon::Detach, t.icon_secondary);
     crate::home::focus_ring(ui, &t, dr, &dresp, 4);
-    (open, dresp.clicked())
+    if dresp.clicked() {
+        pressed = Some(ChipPress::Detach);
+    }
+    pressed
 }
 
 /// Paint `i`'s row (swatch, colour or kind, opacity, visibility, remove); returns its area.
@@ -658,13 +694,21 @@ fn paint_row(
                     }
                 }
                 // A paint from a linked colour style shows the style's name, not its own value.
-                _ if style.is_some() => match style_chip(child, style.unwrap_or_default(), text_r, Id::unique(("style_paint", fills, i))) {
-                    (_, true) => {
-                        app.run("style.detach", json!({"ids": ids, "which": slot.key()}));
+                // Its chip opens the style picker for this paint: a colour variable picked there
+                // binds to it, a style goes on the whole list.
+                _ if style.is_some() => {
+                    let crop = fills && ids.len() == 1 && matches!(p.kind, PaintKind::Image(_));
+                    match style_chip(child, style.unwrap_or_default(), text_r, Id::unique(("style_paint", fills, i)), crop) {
+                        Some(ChipPress::Detach) => {
+                            app.run("style.detach", json!({"ids": ids, "which": slot.key()}));
+                        }
+                        Some(ChipPress::Crop) => {
+                            app.run("image.crop", json!({"ids": ids, "index": i}));
+                        }
+                        Some(ChipPress::Open) => style_picker::open_for_row(app, child, &ids, slot, i),
+                        None => {}
                     }
-                    (true, _) => style_picker::open(app, child, &ids, slot),
-                    _ => {}
-                },
+                }
                 PaintKind::Solid { color } => {
                     let hex = shown.unwrap_or(*color).to_hex();
                     if let Some(h) =

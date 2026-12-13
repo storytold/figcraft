@@ -218,6 +218,15 @@ pub fn open(app: &mut FigApp, ui: &Ui, ids: &[NodeId], slot: StyleSlot) {
         Some(Picker { slot, ids: ids.to_vec(), y, query: String::new(), edit: None, source: Source::All, colors: None, reveal: true, paint: 0 });
 }
 
+/// [`open`] from the row of paint `paint` of a Fill or Stroke `slot`: a colour variable picked
+/// binds to that paint (a style still goes on the whole slot).
+pub fn open_for_row(app: &mut FigApp, ui: &Ui, ids: &[NodeId], slot: StyleSlot, paint: usize) {
+    open(app, ui, ids, slot);
+    if let Some(p) = &mut app.ui.style_picker {
+        p.paint = paint;
+    }
+}
+
 /// Open the picker for a Selection colors row, level with the pointer: the style or colour
 /// variable picked applies to the row's paints `targets`, and Detach and `+` act on them.
 pub fn open_for_colors(app: &mut FigApp, ui: &Ui, targets: &[PaintTarget]) {
