@@ -109,6 +109,18 @@ offers a few example requests, or the connection choices when nothing is connect
   with the selection attached and the composer focused) and *Agent quick actions* (tidy up, make a
   component with variants, three variations, a contrast check), which send at once. ⌘⇧M
   (Ctrl+Shift+M) does what *Ask agent…* does.
+- **Rename layers.** *Rename layers* (`object.renameFromContent`) names the selected layers and
+  everything in them after their content, in one step: the canvas's context menu, the Actions
+  palette, and the Agent tab's asks for any selection (*Rename the layers from their content*).
+  The model gets each layer's kind, name, text (its first 160 characters), the component an
+  instance comes from and which layer it is in, at most 300 layers, and applies its names with the
+  same command (`names`), as one undo step. **Only default names change**: a name the app gave
+  ("Frame 12", "Rectangle 3", "Text", "Union") is replaced; a name typed by hand, a text layer
+  named after its own words and an instance named after its component stay, and an instance's
+  contents are not sent (they follow its component). A selection with no default name is refused.
+  With no model connected the command is refused and says so (a notice in the window; the error
+  in CLI and MCP results); while the agent works on another request it says that instead. Without
+  a model, `list: true` returns the same description and `names` applies names an MCP client chose.
 - **Images.** The composer's **+** pastes an image from the clipboard or attaches a render of the
   selection (`file.export` PNG); ⌘V in the composer attaches a clipboard image; an image dropped
   on the Agent tab is attached instead of placed on the canvas. Images are scaled to 1568 px at

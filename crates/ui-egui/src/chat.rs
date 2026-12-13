@@ -176,6 +176,8 @@ pub enum Action {
     Mention(usize),
     /// Rebuild the attached screenshot as editable layers.
     Rebuild,
+    /// Rename the layers going with the request from their content (`object.renameFromContent`).
+    RenameLayers,
     /// Attach the skill offered at this index for the `/` being typed.
     PickSkill(usize),
     /// Take an attached skill off the next request.
@@ -1610,6 +1612,10 @@ impl Chat {
                                     *action = Some(Action::SendText(tr(ask).to_string()));
                                 }
                             }
+                            // Any selection: name its default-named layers after their content.
+                            if !asks.is_empty() && ask_row(ui, t, tr(RENAME_ASK)) {
+                                *action = Some(Action::RenameLayers);
+                            }
                             ui.add_space(4.0);
                         }
                     }
@@ -2906,6 +2912,10 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             app.chat.hidden = Some(REBUILD_PROMPT.to_string());
             send(app, ctx);
         }
+        Some(Action::RenameLayers) => {
+            let ids: Vec<u64> = app.chat.selection.iter().map(|(l, _)| l.id).filter(|id| !app.chat.excluded.contains(id)).collect();
+            app.run("object.renameFromContent", json!({"ids": ids}));
+        }
         Some(Action::RemoveImage(i)) if i < app.chat.images.len() => {
             app.chat.images.remove(i);
         }
@@ -3634,7 +3644,12 @@ pub(crate) fn context_menu(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> bool {
     if let Some(q) = quick {
         picked = Some(Some(q));
     }
+    let rename = crate::menus::item(ui, &crate::i18n::command(RENAME_COMMAND, "Rename layers"), "", true, false, t);
     crate::menus::separator(ui);
+    if rename {
+        app.run(RENAME_COMMAND, json!({}));
+        return true;
+    }
     match picked {
         Some(prompt) => {
             let prompt = prompt.map(str::to_string);
@@ -3643,6 +3658,52 @@ pub(crate) fn context_menu(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> bool {
         }
         None => false,
     }
+}
+
+/// The command that renames layers from their content.
+const RENAME_COMMAND: &str = "object.renameFromContent";
+/// The Agent tab's ask for it, and the request it sends.
+const RENAME_ASK: &str = crate::i18n::tr_noop("Rename the layers from their content");
+
+/// Tell the engine whether the Agent tab can take a request, for the commands that hand work to it
+/// (`object.renameFromContent`).
+pub fn publish_model(app: &mut FigApp) {
+    use figcraft_engine::agent::AgentModel;
+    app.session.agent_model = match (app.chat.ready(), app.chat.running) {
+        (false, _) => AgentModel::None,
+        (true, false) => AgentModel::Ready,
+        (true, true) => AgentModel::Busy,
+    };
+}
+
+/// `object.renameFromContent` found layers to rename and a model connected: send the model the
+/// layers and the rule as a request of the Agent tab. The model applies its names through the same
+/// command, which keeps every name the rule keeps.
+pub(crate) fn rename_layers(app: &mut FigApp, data: &Value) {
+    if !app.chat.ready() || app.chat.running {
+        app.toast(tr("The agent can't take the request now: connect a model or wait for it to finish."));
+        return;
+    }
+    let truncated = data.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+    app.chat.hidden = Some(rename_instruction(data.get("layers").unwrap_or(&Value::Null), truncated));
+    ask(app, Some(tr(RENAME_ASK)));
+    // A request that could not start must not hand its layers to the next one.
+    app.chat.hidden = None;
+}
+
+/// What the model is asked, besides the request the bubble shows: the layers (as
+/// `object.renameFromContent` lists them), the rule, and the one call that applies the names.
+pub(crate) fn rename_instruction(layers: &Value, truncated: bool) -> String {
+    let more = if truncated { " Only the first layers are listed; leave the rest." } else { "" };
+    format!(
+        "[Rename layers from their content. Give each layer listed below with \"rename\": true a short descriptive name \
+for what it is or does, read from its kind, its text, its children and the components it holds (for example \
+\"Sign-in card\", \"Price\", \"Primary button\", \"Avatar\"), in the language of its text. Layers with \"rename\": false \
+keep their names: they were named by hand, after their own text or after their component, and are listed only as \
+context (\"parent\" is the id of the layer a layer is in).{more} Apply every name in one call and change nothing else: \
+run_command {{\"command\": \"{RENAME_COMMAND}\", \"params\": {{\"names\": {{\"<id>\": \"<name>\"}}}}}}. Then answer \
+in one line how many layers were renamed.]\nLayers: {layers}"
+    )
 }
 
 /// ⌘⇧M (Ctrl+Shift+M): open the Agent tab with the selection attached.

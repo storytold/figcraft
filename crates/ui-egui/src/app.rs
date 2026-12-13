@@ -319,6 +319,8 @@ impl FigApp {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
+        crate::chat::publish_model(self);
+        #[cfg(not(target_arch = "wasm32"))]
         crate::chat::shortcut(self, &ctx);
         // A field that had the keyboard when the frame began keeps its keys from the shortcuts
         // even if it lets go during the frame (Enter commits it), or as it began (egui drops the
