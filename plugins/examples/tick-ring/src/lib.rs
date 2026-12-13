@@ -145,6 +145,9 @@ fn specs(cx: f64, cy: f64, o: &Opts) -> Vec<Spec> {
 
 /// One tick's `shape.rectangle` params: created at TL = centre - (w/2, h/2) with the
 /// rotation in `props`, so the about-centre rotation leaves the centre on the orbit point.
+/// `props.absolute` keeps the tick out of a selected frame's auto layout, whose
+/// normalization would otherwise replace the orbit position with a row position; it has
+/// no effect on ordinary frames or on children of the page.
 fn create_params(s: &Spec, parent: Option<u64>) -> Value {
     let mut params = json!({
         "x": s.cx - s.w / 2.0,
@@ -153,7 +156,7 @@ fn create_params(s: &Spec, parent: Option<u64>) -> Value {
         "height": s.h,
         "name": s.name,
         "select": false,
-        "props": {"rotation": s.rotation},
+        "props": {"rotation": s.rotation, "absolute": true},
     });
     if let Some(p) = parent {
         params["parent"] = json!(p);
@@ -256,6 +259,7 @@ mod tests {
         let steps = created_params(&calls);
         assert!(steps.iter().all(|s| s["parent"].as_u64() == Some(9)), "ticks are children of the frame");
         assert!(steps.iter().all(|s| s["props"]["rotation"].as_f64().is_some()), "rotation set in props");
+        assert!(steps.iter().all(|s| s["props"]["absolute"] == true), "ticks ignore any auto layout on the frame");
         assert!(steps.iter().all(|s| s["select"] == false));
         let names: Vec<String> = steps.iter().map(|s| s["name"].as_str().unwrap_or_default().to_string()).collect();
         assert_eq!(names.first().map(String::as_str), Some("mtick_0"));
@@ -328,6 +332,43 @@ mod tests {
         let names: Vec<String> = created_params(&calls).iter().map(|s| s["name"].as_str().unwrap_or_default().to_string()).collect();
         assert!(!names.iter().any(|n| n == "mtick_15"));
         assert!(names.iter().any(|n| n == "mtick_14") && names.iter().any(|n| n == "mtick_16"));
+    }
+
+    #[test]
+    fn ticks_in_a_horizontal_auto_layout_frame_stay_on_the_orbit() {
+        // A selected horizontal auto-layout frame packs its flow children into a row and
+        // only `child_layout.absolute` keeps a child's transform (`flow_children` and
+        // `place_flow_line` in crates/layout/src/lib.rs). Replay the recorded creations
+        // through that rule: with `props.absolute` every tick keeps its orbit centre,
+        // without it the same run would land on the row instead.
+        let node = json!({
+            "id": 12, "type": "FRAME", "width": 466, "height": 466,
+            "layout": {"mode": "horizontal", "gap": 10, "padding": [10, 10, 10, 10]},
+        });
+        let (calls, out) = fake_execute(&node, &Opts::default());
+        assert_eq!(out["created"].as_u64(), Some(73));
+        let steps = created_params(&calls);
+        assert!(steps.iter().all(|s| s["parent"].as_u64() == Some(12)), "ticks are children of the frame");
+        assert!(steps.iter().all(|s| s["props"]["absolute"] == true), "ticks are outside the frame's auto layout");
+        let o = Opts::default();
+        let made = specs(233.0, 233.0, &o);
+        let mut row_moves = 0;
+        for (i, (s, p)) in made.iter().zip(&steps).enumerate() {
+            let (w, h) = (p["width"].as_f64().unwrap_or_default(), p["height"].as_f64().unwrap_or_default());
+            // Left padding, then each flow item a gap after the one before it.
+            let (row_x, row_y) = (10.0 + made[..i].iter().map(|m| m.w + 10.0).sum::<f64>(), 10.0);
+            let (x, y) = if p["props"]["absolute"].as_bool() == Some(true) {
+                (p["x"].as_f64().unwrap_or_default(), p["y"].as_f64().unwrap_or_default())
+            } else {
+                (row_x, row_y)
+            };
+            let (tx, ty, _) = target_of(s, &o);
+            assert!((x + w / 2.0 - tx).abs() < 1e-9 && (y + h / 2.0 - ty).abs() < 1e-9, "{} centre after layout", s.name);
+            if (row_x - p["x"].as_f64().unwrap_or_default()).abs() > 1.0 || (row_y + h / 2.0 - ty).abs() > 1e-9 {
+                row_moves += 1;
+            }
+        }
+        assert!(row_moves > 70, "the row would move the ticks, so the test notices a missing `absolute`");
     }
 
     #[test]
