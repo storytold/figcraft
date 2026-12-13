@@ -340,3 +340,42 @@ fn a_layer_that_took_the_id_of_one_asked_about_is_not_renamed_for_it() {
     assert_eq!(name(&app, other).as_deref(), Some("Rectangle 3"), "the new layer keeps its name");
     assert_eq!(name(&app, frame).as_deref(), Some("Sign-in card"), "the layer still there is renamed");
 }
+
+#[test]
+fn a_layer_left_after_another_selected_one_was_deleted_is_still_renamed() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let kept = created(&mut app, json!({"type": "frame", "name": "Frame 1", "x": 0, "y": 0, "width": 100, "height": 100})).expect("a frame");
+    let gone = created(&mut app, json!({"type": "frame", "name": "Frame 2", "x": 200, "y": 0, "width": 100, "height": 100})).expect("a frame");
+    connect(&mut app, json!({kept.to_string(): "Header", gone.to_string(): "Footer"}).to_string()).expect("stand-in");
+    app.run("object.renameFromContent", json!({"ids": [kept, gone]})).expect("sent");
+    app.run("edit.delete", json!({"ids": [gone]}));
+    until_answered(&mut app);
+    crate::chat::publish_model(&mut app);
+    assert!(app.chat.rename_job.is_none(), "the model answered");
+    assert_eq!(name(&app, kept).as_deref(), Some("Header"));
+    assert_eq!(name(&app, gone), None);
+}
+
+#[test]
+fn text_overridden_in_an_instance_tells_the_model_what_its_frame_is() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let button = created(&mut app, json!({"type": "frame", "name": "Frame 1", "x": 0, "y": 0, "width": 100, "height": 40})).expect("a frame");
+    created(&mut app, json!({"type": "text", "characters": "Button", "parent": button, "x": 0, "y": 0})).expect("a label");
+    let main = app.session.execute("component.create", &json!({"ids": [button]})).ok().and_then(|v| v["id"].as_u64()).expect("a component");
+    let screen = created(&mut app, json!({"type": "frame", "name": "Frame 3", "x": 300, "y": 0, "width": 300, "height": 300})).expect("a frame");
+    let instance = app
+        .session
+        .execute("instance.create", &json!({"component": main, "parent": screen}))
+        .ok()
+        .and_then(|v| v["id"].as_u64())
+        .expect("an instance");
+    let label = app.session.doc().ok().and_then(|d| d.node(figcraft_doc::NodeId(instance)).map(|n| n.children[0].0)).expect("its label");
+    app.session.execute("node.set", &json!({"id": label, "props": {"characters": "Place order"}})).expect("overridden");
+    let listed = app.session.execute("object.renameFromContent", &json!({"ids": [screen], "list": true})).expect("listed");
+    let parts = requests(listed["layers"].as_array().map_or(&[][..], Vec::as_slice));
+    let (asked, _) = &parts[0];
+    let layers: Value = asked.split_once("Layers: ").and_then(|(_, l)| serde_json::from_str(l).ok()).unwrap_or_default();
+    let frame = layers.as_array().and_then(|l| l.iter().find(|l| l["id"] == json!(screen))).cloned().unwrap_or_default();
+    let contains: Vec<&str> = frame["contains"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(contains.contains(&"Place order"), "{contains:?}");
+}

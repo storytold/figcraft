@@ -279,7 +279,14 @@ fn apply(app: &mut FigApp, job: &Job, names: BTreeMap<u64, String>) {
         app.toast(tr("The model gave no names for these layers."));
         return;
     }
-    if let Some(v) = app.run("object.renameFromContent", json!({"ids": job.roots, "names": names})) {
+    // A layer selected then deleted meanwhile drops out; the others are still renamed.
+    let roots: Vec<u64> =
+        job.roots.iter().copied().filter(|id| app.session.doc().is_ok_and(|d| d.node(figcraft_doc::NodeId(*id)).is_some())).collect();
+    if roots.is_empty() {
+        app.toast(tr("The model gave no names for these layers."));
+        return;
+    }
+    if let Some(v) = app.run("object.renameFromContent", json!({"ids": roots, "names": names})) {
         let n = v["renamed"].as_array().map_or(0, Vec::len);
         app.toast(trf("Layers renamed: {n}", &[("n", &n)]));
     }

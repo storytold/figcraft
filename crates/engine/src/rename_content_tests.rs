@@ -58,7 +58,7 @@ fn default_names_are_told_from_names_given_by_hand() {
 }
 
 #[test]
-fn the_listing_marks_default_names_only_and_leaves_instance_contents_out() {
+fn the_listing_marks_default_names_only_and_lists_instance_contents_as_context() {
     let mut s = Session::new();
     let c = card(&mut s);
     let v = ex(&mut s, "object.renameFromContent", json!({"ids": [c.frame], "list": true}));
@@ -68,7 +68,7 @@ fn the_listing_marks_default_names_only_and_leaves_instance_contents_out() {
     assert!(layers.contains(&(c.text.0, false)));
     assert!(layers.contains(&(c.hand.0, false)));
     assert!(layers.contains(&(c.instance.0, false)));
-    assert!(!layers.iter().any(|(id, _)| *id == c.inside.0), "an instance's contents belong to its component");
+    assert!(layers.contains(&(c.inside.0, false)), "an instance's contents are context, never renamed: they follow its component");
     let instance = v["layers"].as_array().unwrap().iter().find(|l| l["id"] == json!(c.instance.0)).unwrap();
     assert_eq!(instance["component"], json!("Button"));
     let text = v["layers"].as_array().unwrap().iter().find(|l| l["id"] == json!(c.text.0)).unwrap();
@@ -241,6 +241,84 @@ fn undo_on_the_page_of_an_instance_takes_back_a_rename_of_its_component() {
     assert_eq!(name(&s, copy), "Rectangle 1", "undo there takes back the rename");
     assert_eq!(name(&s, rect), "Rectangle 1");
     assert!(s.doc().unwrap().node(older).is_some(), "not the older edit");
+}
+
+#[test]
+fn text_overridden_in_an_instance_is_listed_as_context_and_never_renamed() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let button = add(&mut s, page, NodeKind::Frame, "Frame 1");
+    ex(&mut s, "text.create", json!({"text": "Button", "x": 0, "y": 0, "parent": button}));
+    let main = idv(&ex(&mut s, "component.create", json!({"ids": [button]})));
+    let screen = add(&mut s, page, NodeKind::Frame, "Frame 3");
+    let instance = idv(&ex(&mut s, "instance.create", json!({"component": main, "parent": screen})));
+    let label = s.doc().unwrap().node(instance).unwrap().children[0];
+    ex(&mut s, "node.set", json!({"id": label, "props": {"characters": "Place order"}}));
+    let v = ex(&mut s, "object.renameFromContent", json!({"ids": [screen], "list": true}));
+    let listed = v["layers"].as_array().unwrap();
+    let text = listed.iter().find(|l| l["id"] == json!(label.0)).expect("the instance's label is listed");
+    assert_eq!(text["text"], json!("Place order"));
+    assert_eq!(text["rename"], json!(false), "it follows its component");
+    assert_eq!(text["parent"], json!(instance.0));
+    let renamed = ex(
+        &mut s,
+        "object.renameFromContent",
+        json!({"ids": [screen], "names": {label.0.to_string(): "Order label", screen.0.to_string(): "Checkout"}}),
+    );
+    assert_eq!(renamed["skipped"], json!([label.0]));
+}
+
+#[test]
+fn a_child_selected_before_its_frame_keeps_its_parent_link() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let frame = add(&mut s, page, NodeKind::Frame, "Frame 1");
+    let text = idv(&ex(&mut s, "text.create", json!({"text": "Order summary", "x": 0, "y": 0, "parent": frame})));
+    let v = ex(&mut s, "object.renameFromContent", json!({"ids": [text, frame], "list": true}));
+    let listed = v["layers"].as_array().unwrap();
+    let t = listed.iter().find(|l| l["id"] == json!(text.0)).unwrap();
+    assert_eq!(t["parent"], json!(frame.0), "{listed:?}");
+    assert_eq!(listed.iter().filter(|l| l["id"] == json!(text.0)).count(), 1, "listed once");
+}
+
+#[test]
+fn a_library_copy_named_by_id_is_left_alone() {
+    let dir = std::env::temp_dir().join(format!("figcraft-rename-library-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
+    let mut lib = Session::new();
+    let f = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 40, "name": "Button"})));
+    ex(&mut lib, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 40, "parent": f}));
+    ex(&mut lib, "component.create", json!({"ids": [f]}));
+    let lid = ex(&mut lib, "library.publish", json!({"description": "Kit"}))["id"].as_str().unwrap().to_string();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let placed = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Button", "x": 300, "y": 300})));
+    let main = match s.doc().unwrap().node(placed).unwrap().kind {
+        NodeKind::Instance { component, .. } => component,
+        _ => panic!("not an instance"),
+    };
+    let copy = s.doc().unwrap().node(main).unwrap().children[0];
+    let inside = s.doc().unwrap().node(placed).unwrap().children[0];
+    assert!(s.doc().unwrap().is_remote(copy));
+    let (before, depth) = (name(&s, copy), s.undo_depth().0);
+    assert!(is_default(&before), "{before}");
+
+    let listed = listed(&ex(&mut s, "object.renameFromContent", json!({"ids": [main], "list": true})));
+    assert!(listed.contains(&(copy.0, false)), "a library's copy is not renamed");
+    let err = s.execute("object.renameFromContent", &json!({"ids": [main], "names": {copy.0.to_string(): "Background"}})).unwrap_err();
+    assert!(matches!(err, EngineError::Disabled(..)), "{err}");
+    assert_eq!(name(&s, copy), before);
+    assert_eq!(name(&s, inside), before, "its instances keep the name too");
+    assert_eq!(s.undo_depth().0, depth);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn is_default(n: &str) -> bool {
+    crate::cmd::edit::rename_content::is_default_name(n)
 }
 
 #[test]

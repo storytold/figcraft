@@ -8,7 +8,9 @@
 //!   none, and there the name's look alone decides;
 //! - a text layer named after its own words, as `text.create` and the text editor name it
 //!   (`cmd::props::text_layer_name`);
-//! - an instance, named after its component. Its contents are not sent: they follow the component.
+//! - an instance, named after its component, and its contents, which follow the component. They
+//!   are sent as context only: their text (overrides included) says what the instance is for;
+//! - a library's copy (read-only here).
 //!
 //! Without `names` the command hands the layers to the window, which asks the model and comes back
 //! with `names`, checked against the same rule and the same selection and applied as one undo step.
@@ -102,14 +104,16 @@ fn renameable(doc: &Document, id: NodeId) -> bool {
         && !named_after_text
         && is_default_name(&n.name)
         && !in_instance(doc, id)
+        // A library's copy is read-only: it changes in the library file.
+        && !doc.is_remote(id)
 }
 
 fn too_many(why: String) -> EngineError {
     EngineError::Disabled(CMD.into(), why)
 }
 
-/// The layers `roots` and all their descendants, in layer order without repeats (an instance
-/// without its contents), as the model reads them. Refused, before anything changes, when the
+/// The layers `roots` and all their descendants, in layer order without repeats (an instance's
+/// contents as context, never renamed), as the model reads them. Refused, before anything changes, when the
 /// selection holds more than [`MAX_LAYERS`] layers or more than [`MAX_RENAMED`] to rename.
 fn describe(doc: &Document, roots: &[NodeId]) -> Result<Vec<Value>> {
     let mut seen = BTreeSet::new();
@@ -130,11 +134,6 @@ fn describe(doc: &Document, roots: &[NodeId]) -> Result<Vec<Value>> {
             return Err(too_many(format!("more than {MAX_RENAMED} layers in the selection have default names: select fewer to rename them")));
         }
         let mut layer = json!({"id": id.0, "kind": n.kind.type_name(), "name": n.name, "rename": rename});
-        if let Some(parent) = n.parent.filter(|p| seen.contains(p)).and_then(|p| doc.node(p)) {
-            layer["parent"] = json!(parent.id.0);
-            layer["parentName"] = json!(parent.name);
-        }
-        let mut open = true;
         match &n.kind {
             NodeKind::Text(t) => {
                 let text: String = t.characters.chars().take(MAX_TEXT).collect();
@@ -144,13 +143,21 @@ fn describe(doc: &Document, roots: &[NodeId]) -> Result<Vec<Value>> {
                 if let Some(c) = doc.node(*component) {
                     layer["component"] = json!(c.name);
                 }
-                open = false;
             }
             _ => {}
         }
         out.push(layer);
-        if open {
-            stack.extend(n.children.iter().rev().copied());
+        // An instance's contents too, as context only: their text (overrides included) says what
+        // the instance is used for.
+        stack.extend(n.children.iter().rev().copied());
+    }
+    // Each layer's parent, when it is listed too: a child selected ahead of its parent is listed
+    // first, so this comes once every layer is known.
+    for layer in &mut out {
+        let parent = layer["id"].as_u64().and_then(|id| doc.node(NodeId(id))?.parent).filter(|p| seen.contains(p)).and_then(|p| doc.node(p));
+        if let Some(parent) = parent {
+            layer["parent"] = json!(parent.id.0);
+            layer["parentName"] = json!(parent.name);
         }
     }
     Ok(out)
@@ -248,16 +255,18 @@ fn apply(s: &mut Session, roots: &[NodeId], names: &Value) -> Result<Value> {
     // Directly, in one undo step: each name is for one layer only, so the matching layers of
     // other variants keep theirs even when variants are edited together. The checks every edit
     // goes through (a version shown read-only, a live session's access, library copies) run inside
-    // the group, after normalising, so a refused rename leaves the undo and redo history as they
+    // the group, before normalising (which settles the layers the edit touched, as a command's
+    // own checks see them first), so a refused rename leaves the undo and redo history as they
     // were.
     s.grouped("Rename layers", |s| {
         let before = s.ds()?.doc.clone();
         let doc = s.doc_mut()?;
         plan.iter().try_for_each(|(id, name)| rename(doc, &[*id], name))?;
-        // Instances follow a renamed component now, so the step records the pages they are on
-        // (Undo from one of those pages takes the rename back).
-        crate::normalize(doc, &before);
-        s.check_grouped_edit(CMD, before)
+        s.check_grouped_edit(CMD, before.clone())?;
+        // Instances follow a renamed component now, inside the group, so the step records the
+        // pages they are on (Undo from one of those pages takes the rename back).
+        crate::normalize(s.doc_mut()?, &before);
+        Ok(())
     })?;
     Ok(json!({"renamed": renamed, "skipped": skipped}))
 }

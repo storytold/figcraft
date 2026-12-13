@@ -129,14 +129,17 @@ offers a few example requests, or the connection choices when nothing is connect
   together, and with the instances that follow a renamed component in the same step, so Undo
   from an instance's page takes it back. Names that arrive during a drag or resize wait for it to
   end; names that arrive after switching to Inspect are dropped, and so is a name for a layer that
-  was removed meanwhile, even if a new layer took its id. The command checks them again against the selection and
+  was removed meanwhile, even if a new layer took its id (the other selected layers are still
+  renamed). The command checks them again against the selection and
   the rule, skips a name a layer already has (it stays a default name), and refuses them, leaving
   undo and redo as they were, while an earlier version is shown. A selection of more than 5,000
   layers, or more than 1,000 to rename, is refused before anything is sent. **Only default names change**: a name
   the app gave ("Frame 12", "Rectangle 3", "Text", "Union") is replaced. A name given by hand
   (Rename, Batch rename, `node.set {name}`; marked on the layer, so a typed "Frame 12" is kept too),
-  a text layer named after its own first line and an instance named after its component stay, and
-  an instance's contents are not sent (they follow its component). Files from before the mark have
+  a text layer named after its own first line, an instance named after its component and a
+  library's read-only copy stay. An instance's contents follow its component and are never
+  renamed, but they are sent as context: their text, overrides included, says what the instance is
+  for. Files from before the mark have
   none: there a default-looking name is renamed. A selection with no default name is refused.
   With no model connected the command is refused and says so, whatever is selected (a notice in the
   window; the error in CLI and MCP results); while a rename is waiting for the model it says that
