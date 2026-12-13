@@ -31,6 +31,8 @@ pub(super) struct MindTree {
     marked: BTreeSet<NodeId>,
     /// The first nodes of the maps written as trees that grow down as org charts.
     down: BTreeSet<NodeId>,
+    /// The side (`left`, `right`) of its first node each first node's child grows on.
+    sides: BTreeMap<NodeId, &'static str>,
     /// The layers of maps written as plain layers that only a fold hid: they are written shown.
     pub(super) unfolded: BTreeSet<NodeId>,
     /// The layers of every map that only a fold hides (its nodes, branches and their labels): a
@@ -96,7 +98,10 @@ impl<'d> Exporter<'d> {
     /// rebuild it from is written as plain frames and connectors, with a note.
     pub(super) fn read_mind_tree(&mut self) {
         let doc = self.doc;
-        let is_node = |id: NodeId| self.ids.contains_key(&id) && doc.node(id).is_some_and(|n| matches!(n.board, Some(BoardItem::MindNode { .. })));
+        // The mind map nodes written.
+        let mind_nodes: BTreeSet<NodeId> =
+            doc.nodes().filter(|n| self.ids.contains_key(&n.id) && matches!(n.board, Some(BoardItem::MindNode { .. }))).map(|n| n.id).collect();
+        let is_node = |id: NodeId| mind_nodes.contains(&id);
         // Each labelled connector's label.
         let labels: BTreeMap<NodeId, NodeId> = doc
             .nodes()
@@ -107,6 +112,8 @@ impl<'d> Exporter<'d> {
             .collect();
         // Child → (branch, parent, the side the branch leaves its parent by).
         let mut arriving: BTreeMap<NodeId, (NodeId, NodeId, Side)> = BTreeMap::new();
+        // Every branch joining two nodes: one that isn't the branch arriving at its node is reported.
+        let mut joining = Vec::new();
         for n in doc.nodes() {
             let Some(BoardItem::Connector(Connector { from: End::Node { node: a, side, .. }, to: End::Node { node: b, .. }, branch: true, .. })) =
                 n.board
@@ -116,10 +123,18 @@ impl<'d> Exporter<'d> {
             if a == b || !is_node(a) || !is_node(b) || !self.ids.contains_key(&n.id) {
                 continue;
             }
+            joining.push(n);
             let entry = arriving.entry(b).or_insert((n.id, a, side));
             if n.id < entry.0 {
                 *entry = (n.id, a, side);
             }
+        }
+        let taken: BTreeSet<NodeId> = arriving.values().map(|a| a.0).collect();
+        for n in joining.into_iter().filter(|n| !taken.contains(&n.id)) {
+            self.warn(&format!(
+                "{} reaches a node that has another branch, so it was written as a connector of its own",
+                named("mind map branch", n)
+            ));
         }
         // Siblings in the editor's order: left to right in an org chart, top to bottom on a side.
         let mut siblings: BTreeMap<NodeId, Vec<(f64, NodeId)>> = BTreeMap::new();
@@ -174,6 +189,15 @@ impl<'d> Exporter<'d> {
             if !firsts.is_empty() && firsts.iter().all(|k| arriving.get(k).is_some_and(|a| a.2 == Side::Bottom)) {
                 tree.down.insert(root);
             }
+            // Each of the first node's children keeps the side it grows on: where it lies may be
+            // stale (a fold leaves it behind when the first node moves).
+            for k in &firsts {
+                match arriving.get(k).map(|a| a.2) {
+                    Some(Side::Left) => _ = tree.sides.insert(*k, "left"),
+                    Some(Side::Right) => _ = tree.sides.insert(*k, "right"),
+                    _ => {}
+                }
+            }
             for kid in &map[1..] {
                 if let Some(&place) = parents.get(kid) {
                     tree.parents.insert(*kid, place);
@@ -186,6 +210,13 @@ impl<'d> Exporter<'d> {
                 }
             }
             tree.fold_hidden.extend(hidden);
+        }
+        // Nodes in a loop of branches reach no first node: they keep their frames and connectors.
+        for n in doc.nodes().filter(|n| is_node(n.id) && parents.contains_key(&n.id) && !seen.contains(&n.id)) {
+            self.warn(&format!(
+                "{} hangs from a loop of branches with no first node, so it was written as a frame joined by connectors",
+                named("mind map node", n)
+            ));
         }
         if !tree.marked.is_empty() {
             self.warn("mind map branches were written as their nodes' parent links: their colour, ends, dashes and weight, and the nodes' text sizes, reopen as FigCraft's own");
@@ -224,6 +255,9 @@ impl<'d> Exporter<'d> {
         }
         if self.mind.down.contains(&n.id) {
             kept.insert("layout".into(), serde_json::Value::String("down".into()));
+        }
+        if let Some(side) = self.mind.sides.get(&n.id) {
+            kept.insert("side".into(), serde_json::Value::String((*side).into()));
         }
         let kept = serde_json::Value::Object(kept).to_string();
         let entry = o(vec![("pluginID", s(MIND_NODE_STASH.0)), ("value", s(&kept)), ("key", s(MIND_NODE_STASH.1))]);

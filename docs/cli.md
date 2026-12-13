@@ -198,14 +198,16 @@ are identical.
   free point; straight, elbow or curved, with a path reshaped by hand; caps, dashes, weight, colour,
   and the label as the connector's text), its mind maps as their nodes (each a frame holding its
   text, every node but the first naming its parent and its place among its siblings, so the map
-  opens again with every node and branch, and the links on a node's text; a map of one node, an org chart and a fold, with what
+  opens again with every node and branch, and the font, emphasis, colour and links on a node's
+  text; a map of one node, the side each branch grows on, an org chart and a fold, with what
   it hides and what under it was hidden by hand, are kept, and a branch with a label, or one
   hidden by hand, is written as its connector and opens as the branch, with its label, shown or
   hidden as it was; the other branches' own look and the nodes' text sizes are not kept, with a
   `note:` line; a map with a node holding a picture, drawing a box, turned, in another frame or
   section than its first node, or more than a million units from its page's or frame's origin is
   written as frames joined by connectors, unfolded (a layer hidden by hand stays hidden), with a
-  `note:` line naming the node), and
+  `note:` line naming the node; a second branch reaching a node is written as a connector, and
+  nodes in a loop of branches as frames joined by connectors, each with a `note:` line), and
   every other layer as `--format fig` writes it. Ink strokes, tables, code blocks, stamps,
   stickers, washi tape and link cards are written as their plain layers, with a `note:`
   line each naming the object, so `--strict` refuses them. A sticky or shape holding other layers

@@ -35,7 +35,8 @@ use super::{
 /// The plugin id and key under which a mind map node FigCraft wrote is marked as one: an object,
 /// `folded: true` when its branches are folded, and on a first node `layout: "down"` when its map
 /// grows down as an org chart. A folded node lists the layers under it hidden by hand
-/// (`keptHidden`: each `{layer: <record GUID>}`, or `{labelOf: <connector record GUID>}`).
+/// (`keptHidden`: each `{layer: <record GUID>}`, or `{labelOf: <connector record GUID>}`), and a
+/// first node's child the side of it its branch grows on (`side`: `left` or `right`).
 pub(crate) const MIND_NODE_STASH: (&str, &str) = ("figcraft", "mindNode");
 /// Longest such plugin data read: a fold's list of a map's layers fits.
 const MAX_MIND_STASH: usize = 1 << 20;
@@ -50,6 +51,9 @@ struct Mark {
     down: bool,
     /// A fold's `keptHidden`, as written (`Null` when none).
     kept: Value,
+    /// On a child of a first node, the side of it the child's branch grows on (`side`: `left` or
+    /// `right`), as saved: where the child lies may be stale (a fold left it behind).
+    left: Option<bool>,
 }
 
 /// The first node's text size and the other nodes', their line height (percent) and letter
@@ -79,6 +83,10 @@ struct Map {
     folded: Vec<bool>,
     /// Each folded node's layers hidden by hand ([`Mark::kept`]).
     kept: Vec<Value>,
+    /// Each node FigCraft marked as its own: it keeps its text's font.
+    ours: Vec<bool>,
+    /// Each node's saved side of the first node ([`Mark::left`]).
+    left: Vec<Option<bool>>,
     /// Whether the map grows down as an org chart, when FigCraft marked its first node: the
     /// layout it was saved with, ahead of where its nodes lie.
     down: Option<bool>,
@@ -104,6 +112,11 @@ fn mind_mark(node: &Kv) -> Option<Mark> {
         folded: kept.get("folded").and_then(Value::as_bool) == Some(true),
         down: kept.get("layout").and_then(Value::as_str) == Some("down"),
         kept: kept.get("keptHidden").filter(|k| k.is_array()).cloned().unwrap_or(Value::Null),
+        left: match kept.get("side").and_then(Value::as_str) {
+            Some("left") => Some(true),
+            Some("right") => Some(false),
+            _ => None,
+        },
     })
 }
 
@@ -242,7 +255,9 @@ fn read_maps(changes: &[Kv]) -> (Vec<Map>, usize, usize) {
             let folded = nodes.iter().map(|n| marks.get(n).is_some_and(|m| m.folded)).collect();
             let kept = nodes.iter().map(|n| marks.get(n).filter(|m| m.folded).map_or(Value::Null, |m| m.kept.clone())).collect();
             let down = marks.get(root).map(|m| m.down);
-            maps.push(Map { nodes, parents, folded, kept, down });
+            let ours = nodes.iter().map(|n| marks.contains_key(n)).collect();
+            let left = nodes.iter().map(|n| marks.get(n).and_then(|m| m.left)).collect();
+            maps.push(Map { nodes, parents, folded, kept, ours, left, down });
         } else {
             big += 1;
         }
@@ -470,7 +485,7 @@ fn lay_out(map: &Map, read: &[Saved]) -> Option<(Vec<Value>, Vec<Value>)> {
         let p = map.parents[k]?;
         ways[k] = match () {
             () if down => Way::Down,
-            () if p == 0 && read[k].centre.x < root.x => Way::Left,
+            () if p == 0 && map.left[k].unwrap_or(read[k].centre.x < root.x) => Way::Left,
             () if p == 0 => Way::Right,
             () => ways[p],
         };
@@ -493,45 +508,58 @@ fn lay_out(map: &Map, read: &[Saved]) -> Option<(Vec<Value>, Vec<Value>)> {
     }
     let places: Vec<Point> = places.into_iter().collect::<Option<_>>()?;
     let rects: Vec<Rect> = places.iter().zip(&sizes).map(|(p, s)| Rect::from_origin_size(*p, *s)).collect();
-    let nodes: Vec<Value> = (0..n).map(|k| node_layer(&read[k], rects[k], k == 0, map.folded[k], &map.kept[k])).collect::<Option<_>>()?;
+    let nodes: Vec<Value> =
+        (0..n).map(|k| node_layer(&read[k], rects[k], k == 0, map.ours[k], map.folded[k], &map.kept[k])).collect::<Option<_>>()?;
     let ids: Vec<&str> = nodes.iter().map(|v| v["id"].as_str()).collect::<Option<_>>()?;
     let branches =
         (1..n).map(|k| map.parents[k].and_then(|p| branch_layer((ids[p], rects[p]), (ids[k], rects[k]), ways[k]))).collect::<Option<_>>()?;
     Some((nodes, branches))
 }
 
+/// The text styling a node keeps on part of its text (a style override): its font face and weight,
+/// italics, decoration, case, colour and link. Its size, line height and spacing are FigCraft's
+/// node text.
+const INLINE: [&str; 9] =
+    ["fontFamily", "fontStyle", "fontWeight", "fontPostScriptName", "italic", "textDecoration", "textCase", "fills", "hyperlink"];
+/// What a node keeps of its text's own style: its decoration, case and link, and when FigCraft
+/// wrote it (`ours`), its font face and weight too (from another app a node takes FigCraft's).
+const WHOLE: [&str; 3] = ["textDecoration", "textCase", "hyperlink"];
+const WHOLE_OURS: [&str; 5] = ["fontFamily", "fontStyle", "fontWeight", "fontPostScriptName", "italic"];
+
 /// A node's layer as FigCraft makes one: a frame hugging its text with no padding, the text on
-/// one line growing as it is typed, the first node's larger and bold. The file's text, its colour
-/// and links,
-/// the layer's id, source and visibility are kept, and its fold (`folded`, with the layers under it
-/// hidden by hand, `kept`, named later by [`kept_hidden_ids`]).
-fn node_layer(saved: &Saved, rect: Rect, root: bool, folded: bool, kept: &Value) -> Option<Value> {
+/// one line growing as it is typed, the first node's larger and bold. The file's text, its colour,
+/// its inline styling ([`INLINE`], [`WHOLE`]; `ours`: FigCraft wrote it), the layer's id, source and
+/// visibility are kept, and its fold (`folded`, with the layers under it hidden by hand, `kept`,
+/// named later by [`kept_hidden_ids`]).
+fn node_layer(saved: &Saved, rect: Rect, root: bool, ours: bool, folded: bool, kept: &Value) -> Option<Value> {
     let id = saved.layer.get("id")?.as_str()?.to_owned();
     let size = if root { ROOT_SIZE } else { NODE_SIZE };
     let mut text = saved.text.clone();
     let Value::Object(t) = &mut text else { return None };
-    // The text's links are kept, each with its underline: one on all of it (its style's) and those
-    // on parts of it (style overrides carrying a link, of which only the link is kept). Its other
-    // styling is FigCraft's node text.
-    let link_of = |s: &Value| -> Option<serde_json::Map<String, Value>> {
-        let mut kept = serde_json::Map::from_iter([("hyperlink".to_owned(), s.get("hyperlink")?.clone())]);
-        if let Some(d) = s.get("textDecoration") {
-            kept.insert("textDecoration".into(), d.clone());
-        }
-        Some(kept)
+    let pick = |s: &Value, keys: &[&str]| -> serde_json::Map<String, Value> {
+        keys.iter().filter_map(|k| Some(((*k).to_owned(), s.get(*k)?.clone()))).collect()
     };
-    let whole = t.get("style").and_then(link_of);
+    let mut whole = t.get("style").map(|s| pick(s, &WHOLE)).unwrap_or_default();
+    if ours {
+        whole.extend(t.get("style").map(|s| pick(s, &WHOLE_OURS)).unwrap_or_default());
+    }
     let table: serde_json::Map<String, Value> = t
         .get("styleOverrideTable")
         .and_then(Value::as_object)
-        .map(|table| table.iter().filter_map(|(k, v)| Some((k.clone(), Value::Object(link_of(v)?)))).collect())
+        .map(|table| {
+            table
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::Object(pick(v, &INLINE))))
+                .filter(|(_, v)| v.as_object().is_some_and(|o| !o.is_empty()))
+                .collect()
+        })
         .unwrap_or_default();
-    let linked = |i: &Value| i.as_u64().is_some_and(|i| table.contains_key(&i.to_string()));
+    let styled = |i: &Value| i.as_u64().is_some_and(|i| table.contains_key(&i.to_string()));
     let ids: Option<Vec<Value>> = t
         .get("characterStyleOverrides")
         .and_then(Value::as_array)
         .filter(|_| !table.is_empty())
-        .map(|ids| ids.iter().map(|i| if linked(i) { i.clone() } else { json!(0) }).collect());
+        .map(|ids| ids.iter().map(|i| if styled(i) { i.clone() } else { json!(0) }).collect());
     for k in ["characterStyleOverrides", "styleOverrideTable", "lineTypes", "lineIndentations", "hyperlink", "layoutPositioning", "constraints"] {
         t.remove(k);
     }
@@ -567,7 +595,7 @@ fn node_layer(saved: &Saved, rect: Rect, root: bool, folded: bool, kept: &Value)
             "textAlignHorizontal": "LEFT"
         }),
     );
-    if let (Some(whole), Some(Value::Object(style))) = (whole, t.get_mut("style")) {
+    if let Some(Value::Object(style)) = t.get_mut("style") {
         style.extend(whole);
     }
     let line = size * LINE_HEIGHT / 100.0;

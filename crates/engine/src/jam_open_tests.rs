@@ -633,6 +633,85 @@ fn links_on_mind_map_topics_open_again() {
     assert_eq!(linked, vec![(5, 9)], "the link stays on \"more\"");
 }
 
+/// A folded map moved past the nodes its fold left behind opens growing the way it did: unfolded,
+/// its children are on the side they were.
+#[test]
+fn a_folded_map_moved_past_its_hidden_nodes_keeps_its_sides() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["A", "B"]})).unwrap();
+    let root = id(&out, "id");
+    s.execute("board.mindMapFold", &json!({"id": root, "folded": true})).unwrap();
+    s.execute("transform.move", &json!({"ids": [root], "dx": 3000, "dy": 0})).unwrap();
+    let before = mind_maps(&s);
+    assert_eq!(before[0].0, Some(crate::board::MindSides::Right));
+    let (_, mut opened, _) = jam_round_trip(&mut s, "mind-moved-fold");
+    let root2 = mind_node(&opened, "Root");
+    opened.execute("board.mindMapFold", &json!({"id": root2, "folded": false})).unwrap();
+    assert_eq!(crate::board::mind_sides(opened.doc().unwrap(), root2), Some(crate::board::MindSides::Right));
+    let doc = opened.doc().unwrap();
+    let r = doc.world_bounds(root2).unwrap();
+    for kid in ["A", "B"] {
+        assert!(doc.world_bounds(mind_node(&opened, kid)).unwrap().x0 > r.x1, "{kid} grows right of the root");
+    }
+}
+
+/// Bold and italic text on part of a topic, and an underline on all of another, come back.
+#[test]
+fn emphasis_in_mind_map_topics_opens_again() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["Make it bold", "All of it"]})).unwrap();
+    let text_in = |s: &Session, node| crate::board::text_of(s.doc().unwrap(), node).unwrap();
+    let part = text_in(&s, id(&out["children"][0], "id"));
+    if let figcraft_doc::NodeKind::Text(t) = &mut s.doc_mut().unwrap().node_mut(part).unwrap().kind {
+        let (mut bold, mut italic) = (t.style.clone(), t.style.clone());
+        bold.font_style = "Bold".into();
+        italic.font_style = "Medium Italic".into();
+        t.runs = vec![figcraft_doc::StyleRun { start: 0, end: 4, style: italic }, figcraft_doc::StyleRun { start: 8, end: 12, style: bold }];
+    }
+    let all = text_in(&s, id(&out["children"][1], "id"));
+    s.execute("text.underline", &json!({"ids": [all]})).unwrap();
+    let (_, opened, _) = jam_round_trip(&mut s, "mind-emphasis");
+    let doc = opened.doc().unwrap();
+    let text = |topic: &str| match &doc.node(crate::board::text_of(doc, mind_node(&opened, topic)).unwrap()).unwrap().kind {
+        figcraft_doc::NodeKind::Text(t) => t.clone(),
+        _ => panic!("{topic} has no text"),
+    };
+    let made = text("Make it bold");
+    let styled: Vec<(usize, usize, &str)> =
+        made.runs.iter().filter(|r| r.style.font_style != made.style.font_style).map(|r| (r.start, r.end, r.style.font_style.as_str())).collect();
+    assert_eq!(styled, vec![(0, 4, "Medium Italic"), (8, 12, "Bold")]);
+    assert_eq!(text("All of it").style.decoration, figcraft_doc::TextDecoration::Underline);
+}
+
+/// A second branch reaching a node, and nodes in a loop of branches, can't be a map's tree: they
+/// are written as connectors and frames, each with a note.
+#[test]
+fn branches_outside_a_maps_tree_are_reported() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["A", "B"]})).unwrap();
+    let a = id(&out["children"][0], "id");
+    let second = id(&out["children"][1], "connector");
+    s.execute("board.reattach", &json!({"id": second, "end": "to", "target": a})).unwrap();
+    let out = s.execute("board.mindMap", &json!({"x": 3000, "y": 0, "text": "Top", "children": ["X"]})).unwrap();
+    let x = id(&out["children"][0], "id");
+    let y = id(&s.execute("board.mindMapAdd", &json!({"id": x, "text": "Y"})).unwrap(), "id");
+    s.execute("board.reattach", &json!({"id": id(&out["children"][0], "connector"), "end": "from", "target": y})).unwrap();
+    let warnings = jam_warnings(&mut s);
+    let doc = s.doc().unwrap();
+    let extra: Vec<_> =
+        doc.nodes().filter(|n| matches!(&n.board, Some(figcraft_doc::BoardItem::Connector(c)) if c.branch && c.to.node() == Some(a))).collect();
+    assert_eq!(extra.len(), 2, "two branches reach A");
+    let later = extra.iter().map(|n| n.id).max().unwrap();
+    assert!(
+        warnings.iter().any(|w| w.starts_with("mind map branch") && w.contains(&format!("(layer {})", later.0)) && w.contains("another branch")),
+        "{warnings:?}"
+    );
+    assert!(warnings.iter().any(|w| w.contains(&format!("(layer {})", x.0)) && w.contains("loop of branches")), "{warnings:?}");
+}
+
 /// A `w` × `h` PNG, base64 as `board.mindMapImage` takes it.
 fn png(w: u32, h: u32) -> String {
     use base64::Engine;
