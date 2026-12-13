@@ -114,8 +114,9 @@ fn axis(items: &[(NodeId, Rect)], vertical: bool) -> Option<Axis> {
 }
 
 /// The gap between two neighbouring layers of a smart selection: `after` is the nearest layer
-/// past `before` along the axis among those sharing a stretch across it with `before` (the next
-/// layer in its row for horizontal gaps, in its column for vertical ones).
+/// past `before` along the axis over some stretch across it (the next layer in its row for
+/// horizontal gaps, in its column for vertical ones). A layer beside several smaller ones, such
+/// as a wide layer above a row, has a gap to each.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gap {
     pub before: NodeId,
@@ -123,8 +124,11 @@ pub struct Gap {
     /// Where `before` ends and `after` starts along the axis; `start - end` is the gap.
     pub end: f64,
     pub start: f64,
-    /// The stretch across the axis the two layers share.
+    /// The stretch across the axis where `after` is the nearest layer past `before`.
     pub cross: (f64, f64),
+    /// The gap can be set on its own ([`gap_offsets`]): moving `after` and what follows it changes
+    /// no other gap, as it would where `after` is also the neighbour of a layer in another row.
+    pub alone: bool,
 }
 
 impl Gap {
@@ -139,7 +143,14 @@ impl Gap {
 /// which share no row, have none. Empty when the selection's layers may not be moved (see
 /// [`selection_spacing`]).
 pub fn gaps(doc: &Document, ids: &[NodeId], vertical: bool) -> Vec<Gap> {
-    spacing_items(doc, ids).map_or_else(Vec::new, |items| item_gaps(&items, vertical))
+    let Some(items) = spacing_items(doc, ids) else { return vec![] };
+    let mut gaps = item_gaps(&items, vertical);
+    let next = next_of(&gaps);
+    let alone: Vec<bool> = gaps.iter().map(|g| downstream(&next, g).is_some()).collect();
+    for (g, alone) in gaps.iter_mut().zip(alone) {
+        g.alone = alone;
+    }
+    gaps
 }
 
 fn item_gaps(items: &[(NodeId, Rect)], vertical: bool) -> Vec<Gap> {
@@ -151,39 +162,86 @@ fn item_gaps(items: &[(NodeId, Rect)], vertical: bool) -> Vec<Gap> {
     for (i, (id, a)) in items.iter().enumerate() {
         let (a0, a1) = along(*a);
         let (c0, c1) = cross(*a);
-        // The first later layer that shares a stretch across the axis and reaches further along
-        // it; one that starts with this one or lies within it is beside it, not after it.
-        let next = items.iter().skip(i + 1).find(|(_, b)| {
+        // Later layers that reach further along the axis, nearest first, each the neighbour over
+        // the stretch across it that no nearer one covers; one that starts with this one or lies
+        // within it is beside it, not after it.
+        let mut covered: Vec<(f64, f64)> = Vec::new();
+        for (after, b) in items.iter().skip(i + 1) {
             let (b0, b1) = along(*b);
             let (d0, d1) = cross(*b);
-            b0 > a0 + EPS && b1 > a1 + EPS && c1.min(d1) - c0.max(d0) > EPS
-        });
-        if let Some((after, b)) = next {
-            let (d0, d1) = cross(*b);
-            out.push(Gap { before: *id, after: *after, end: a1, start: along(*b).0, cross: (c0.max(d0), c1.min(d1)) });
+            let shared = (c0.max(d0), c1.min(d1));
+            if b0 <= a0 + EPS || b1 <= a1 + EPS || shared.1 - shared.0 <= EPS {
+                continue;
+            }
+            if let Some(open) = longest_open(shared, &covered) {
+                out.push(Gap { before: *id, after: *after, end: a1, start: b0, cross: open, alone: false });
+                covered.push(shared);
+            }
+            if longest_open((c0, c1), &covered).is_none() {
+                break;
+            }
         }
     }
     out
 }
 
+/// The longest part of `span` that none of `covered` overlaps, if any is longer than `EPS`.
+fn longest_open(span: (f64, f64), covered: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let mut cuts: Vec<(f64, f64)> = covered.iter().map(|c| (c.0.max(span.0), c.1.min(span.1))).filter(|c| c.1 > c.0).collect();
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut best: Option<(f64, f64)> = None;
+    let mut at = span.0;
+    for (lo, hi) in cuts.into_iter().chain(std::iter::once((span.1, span.1))) {
+        if lo - at > EPS && best.is_none_or(|b| lo - at > b.1 - b.0) {
+            best = Some((at, lo));
+        }
+        at = at.max(hi);
+    }
+    best
+}
+
+/// The neighbours past each layer, and the ones before it.
+type Next = [std::collections::HashMap<NodeId, Vec<NodeId>>; 2];
+
+fn next_of(gaps: &[Gap]) -> Next {
+    let mut next = Next::default();
+    for g in gaps {
+        next[0].entry(g.before).or_default().push(g.after);
+        next[1].entry(g.after).or_default().push(g.before);
+    }
+    next
+}
+
+/// `gap.after` and every layer that follows it, each the neighbour past one before it: what moves
+/// when `gap` alone changes. `None` when that would change another gap too, because one of them
+/// is also the neighbour past a layer that doesn't move (a tall layer beside two rows).
+fn downstream(next: &Next, gap: &Gap) -> Option<std::collections::HashSet<NodeId>> {
+    let [past, before] = next;
+    let mut moving = std::collections::HashSet::from([gap.after]);
+    let mut todo = vec![gap.after];
+    while let Some(at) = todo.pop() {
+        for n in past.get(&at).into_iter().flatten() {
+            if moving.insert(*n) {
+                todo.push(*n);
+            }
+        }
+    }
+    // Every gap into what moves, but the edited one, must start at a layer that moves too.
+    let other = moving.iter().any(|m| before.get(m).into_iter().flatten().any(|b| !moving.contains(b) && (*b, *m) != (gap.before, gap.after)));
+    (!other && !moving.contains(&gap.before)).then_some(moving)
+}
+
 /// Page-space moves that set the gap between `before` and `after` along one axis to `value`:
-/// `after` and the layers that follow it in its row (or column), each the next of the one before,
-/// move by the change, so the row's other gaps keep their size and other rows stay where they are.
-/// `None` when the two aren't neighbours along the axis.
+/// `after` and the layers that follow it in its row (or column) move by the change, so the row's
+/// other gaps keep their size and other rows stay where they are. `None` when the two aren't
+/// neighbours along the axis, or when the move would change another gap too (see [`Gap::alone`]).
 pub fn gap_offsets(doc: &Document, ids: &[NodeId], vertical: bool, before: NodeId, after: NodeId, value: f64) -> Option<Vec<(NodeId, f64)>> {
     let items = spacing_items(doc, ids)?;
     let gaps = item_gaps(&items, vertical);
     let gap = gaps.iter().find(|g| g.before == before && g.after == after)?;
     let shift = value - gap.value();
-    let next: std::collections::HashMap<NodeId, NodeId> = gaps.iter().map(|g| (g.before, g.after)).collect();
-    // Each next layer starts further along, so the chain ends; it is at most one pass long.
-    let mut out = vec![(after, shift)];
-    let mut at = after;
-    while let Some(n) = next.get(&at).filter(|_| out.len() <= items.len()) {
-        out.push((*n, shift));
-        at = *n;
-    }
-    Some(out)
+    let moving = downstream(&next_of(&gaps), gap)?;
+    Some(items.iter().filter(|(id, _)| moving.contains(id)).map(|(id, _)| (*id, shift)).collect())
 }
 
 /// Group layers into tracks along one axis (columns for horizontal, rows for vertical) by a

@@ -3595,8 +3595,10 @@ lined up with the first or last layer of a row) has no uniform spacing and is re
 `between: [before, after]` with one of `horizontal` or `vertical` sets only the gap between two
 neighbouring layers (`after` is the next layer past `before` in its row, or column): `after` and
 the layers that follow it in that row move by the change, so the row's other gaps keep their size
-and other rows stay where they are. This also works on such an axis. `between` takes exactly two
-layer ids. Interactive callers may pass `fromGesture: true` inside an interaction to
+and other rows stay where they are. This also works on such an axis. A layer beside several
+smaller ones (a wide layer above a row) has a gap to each. The edit is refused when it would also
+change a gap in another row, as with a tall layer that is the neighbour of a layer in each of two
+rows. `between` takes exactly two layer ids. Interactive callers may pass `fromGesture: true` inside an interaction to
 keep using its original tracks during a scrub.
 
 Align and distribute as one undo step:

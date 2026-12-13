@@ -529,6 +529,61 @@ fn a_wide_layer_under_a_row_leaves_the_rows_handles_in_its_gaps() {
     }
 }
 
+/// A wide layer above a row of smaller ones has a handle over each of them, not one at a side.
+#[test]
+fn a_wide_layer_above_a_row_has_a_handle_over_each_layer() {
+    let mut s = Session::new();
+    let mut ids = vec![NodeId(s.execute("shape.rectangle", &json!({"x":100,"y":100,"width":210,"height":60})).unwrap()["id"].as_u64().unwrap())];
+    for x in [100, 180, 260] {
+        ids.push(NodeId(s.execute("shape.rectangle", &json!({"x":x,"y":200,"width":50,"height":60})).unwrap()["id"].as_u64().unwrap()));
+    }
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    let mut u = Ui::new(s);
+    let output = u.frame_output(vec![Event::PointerMoved(u.app.to_screen(101., 101.))]);
+    let (top, bottom) = (u.app.to_screen(0., 160.).y, u.app.to_screen(0., 200.).y);
+    let flat: Vec<f32> = bars(&output).iter().filter(|p| p.y > top && p.y < bottom).map(|p| p.x).collect();
+    for x0 in [100., 180., 260.] {
+        let (lo, hi) = (u.app.to_screen(x0, 0.).x, u.app.to_screen(x0 + 50., 0.).x);
+        assert_eq!(flat.iter().filter(|x| **x > lo && **x < hi).count(), 1, "one handle over the layer at {x0}: {flat:?}");
+    }
+}
+
+/// The texts drawn this frame within 40 points of `near` (a handle's label beside it).
+fn labels(output: &egui::FullOutput, near: Pos2) -> Vec<String> {
+    crate::live_tests::flat(&output.shapes)
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) if egui::Rect::from_min_size(t.pos, t.galley.size()).center().distance(near) < 40. => {
+                Some(t.galley.text().trim().to_owned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// While a drag moves the layers onto and past one another, the pressed handle stays with its two
+/// layers and its label shows the spacing being applied.
+#[test]
+fn the_dragged_handle_stays_and_shows_its_gap_as_layers_cross() {
+    let (mut u, ids) = scene(false);
+    let p = u.app.to_screen(165., 130.);
+    let z = u.app.session.ds().unwrap().view.zoom as f32;
+    // From 30 to -50 (the layers start together), then to -55 (they have passed each other).
+    drag(&mut u, p, vec2(-80. * z, 0.), false);
+    for (by, gap) in [(-80., "-50"), (-85., "-55")] {
+        let at = p + vec2(by * z, 0.);
+        u.frame(vec![Event::PointerMoved(at)]);
+        let output = u.frame_output(vec![Event::PointerMoved(at)]);
+        let b = u.app.session.doc().unwrap().world_bounds(ids[1]).unwrap();
+        assert!((b.x0 - u.app.session.doc().unwrap().world_bounds(ids[0]).unwrap().x1 - gap.parse::<f64>().unwrap()).abs() < 1e-6);
+        let bars = bars(&output);
+        assert_eq!(bars.len(), 1, "the pressed handle alone, at {gap}");
+        // Not the gap of the layers' new order (-45 once they have passed each other).
+        assert_eq!(labels(&output, bars[0]), [gap], "its label, at {gap}");
+    }
+    u.button(p + vec2(-85. * z, 0.), false);
+}
+
 /// With mixed gaps, a handle is labelled with its own gap and a drag on it widens that gap alone:
 /// the next gap in the row keeps its size and nothing overlaps.
 #[test]

@@ -122,6 +122,34 @@ fn one_gap_of_a_grid_moves_only_its_own_row() {
     assert_eq!(upper.map(|id| xy(&s, id).0), [100., 180., 270.], "the upper row stays");
 }
 
+/// A wide layer above a row of smaller ones has a gap to each of them, over each one's stretch,
+/// whichever comes first in the document.
+#[test]
+fn a_wide_layer_has_a_gap_to_each_layer_beside_it() {
+    let mut s = Session::new();
+    let wide = rect(&mut s, 0., 0., 210., 60., None);
+    let row: Vec<_> = [0., 80., 160.].into_iter().map(|x| rect(&mut s, x, 100., 50., 60., None)).collect();
+    let ids = [&[wide], row.as_slice()].concat();
+    let found: Vec<_> = gaps(s.doc().unwrap(), &ids, true).iter().map(|g| (g.before, g.after, g.cross, g.value())).collect();
+    let expected: Vec<_> = row.iter().zip([0., 80., 160.]).map(|(id, x)| (wide, *id, (x, x + 50.), 40.)).collect();
+    assert_eq!(found, expected);
+}
+
+/// A tall layer beside two rows is the neighbour of a layer in each: setting one of those gaps
+/// alone would move it and change the other row's gap too, maybe over its layer, so it is refused.
+#[test]
+fn a_gap_shared_with_another_row_is_not_set_alone() {
+    let mut s = Session::new();
+    let upper = rect(&mut s, 100., 0., 70., 60., None);
+    let lower = rect(&mut s, 100., 100., 20., 60., None);
+    let tall = rect(&mut s, 180., 0., 50., 160., None);
+    let ids = [upper, lower, tall];
+    let found: Vec<_> = gaps(s.doc().unwrap(), &ids, false).iter().map(|g| (g.before, g.after, g.value(), g.alone)).collect();
+    assert_eq!(found, [(upper, tall, 10., false), (lower, tall, 60., false)]);
+    assert!(s.execute("arrange.spacing", &json!({"ids":ids,"horizontal":30,"between":[lower,tall]})).is_err());
+    assert_eq!(xy(&s, tall), (180., 0.));
+}
+
 #[test]
 fn a_scrub_uses_the_original_tracks_after_crossing_and_makes_one_undo_step() {
     let mut s = Session::new();

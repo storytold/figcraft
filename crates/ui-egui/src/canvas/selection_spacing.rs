@@ -119,8 +119,9 @@ fn toggle_mark(app: &FigApp, ctx: &egui::Context, id: NodeId) {
 enum Action {
     /// `value` is the spacing at the press. When every visible gap along the axis is the same, a
     /// drag sets them all; otherwise it sets only the gap `between` the two layers beside the
-    /// handle, moving the rest of their row (or column).
-    Spacing { vertical: bool, value: f64, last_value: Option<f64>, between: Option<(NodeId, NodeId)> },
+    /// handle, moving the rest of their row (or column). `gap` is the pressed handle's gap at the
+    /// press: its two layers keep the handle and its label while the gesture moves them.
+    Spacing { vertical: bool, value: f64, last_value: Option<f64>, between: Option<(NodeId, NodeId)>, gap: Gap },
     /// `marked` are the layers that move with `source` as one block (empty for one layer).
     Reorder { layout: Arc<ReorderLayout>, source: NodeId, marked: Vec<NodeId>, target: NodeId, swap: bool },
 }
@@ -230,20 +231,33 @@ fn bounds(doc: &Document, ids: &[NodeId]) -> Option<figcraft_geom::Rect> {
 /// next in its row (or column), so a wide layer in another row never puts one over a layer. A
 /// handle shrinks with the stretch the two layers share across it on screen, and is left out
 /// where that stretch is too short (zoomed out, or small layers): it would cover them and take
-/// presses meant for them.
+/// presses meant for them. A gap that can't be dragged is left out too: one whose change would
+/// also change a gap in another row (see [`Gap::alone`]), unless the layers are evenly spaced and
+/// a drag keeps them so.
 fn handles(app: &FigApp, ctx: &egui::Context, vertical: bool) -> Vec<Handle> {
+    let even = even(app, ctx, vertical).is_some();
+    gap_layout(app, ctx, vertical).iter().filter(|g| g.alone || even).filter_map(|g| handle(app, vertical, *g)).collect()
+}
+
+/// The handle of `gap` on screen, `None` where the stretch it spans across the axis is too short.
+fn handle(app: &FigApp, vertical: bool, gap: Gap) -> Option<Handle> {
     let zoom = app.session.ds().map_or(1.0, |d| d.view.zoom);
-    let mut out = Vec::new();
-    for &gap in gap_layout(app, ctx, vertical).iter() {
-        let (lo, hi) = gap.cross;
-        let Some(scale) = crate::handles::grip_scale(((hi - lo) * zoom) as f32) else { continue };
-        let middle = (gap.end + gap.start) * 0.5;
-        let c = (lo + hi) * 0.5;
-        let center = if vertical { app.to_screen(c, middle) } else { app.to_screen(middle, c) };
-        let size = if vertical { vec2(24.0, 10.0) } else { vec2(10.0, 24.0) };
-        out.push(Handle { gap, center, hit: Rect::from_center_size(center, size * scale), scale });
-    }
-    out
+    let (lo, hi) = gap.cross;
+    let scale = crate::handles::grip_scale(((hi - lo) * zoom) as f32)?;
+    let middle = (gap.end + gap.start) * 0.5;
+    let c = (lo + hi) * 0.5;
+    let center = if vertical { app.to_screen(c, middle) } else { app.to_screen(middle, c) };
+    let size = if vertical { vec2(24.0, 10.0) } else { vec2(10.0, 24.0) };
+    Some(Handle { gap, center, hit: Rect::from_center_size(center, size * scale), scale })
+}
+
+/// The spacing along one axis when the layers are evenly spaced: the tracks share one gap and every
+/// visible gap between neighbours is that gap, so a drag can keep them all equal.
+fn even(app: &FigApp, ctx: &egui::Context, vertical: bool) -> Option<f64> {
+    let ids = app.session.selection();
+    let layout = layout(app, ctx, &ids);
+    let axis = if vertical { layout.vertical.as_ref() } else { layout.horizontal.as_ref() };
+    axis.and_then(|a| a.value).filter(|v| gap_layout(app, ctx, vertical).iter().all(|g| (g.value() - v).abs() <= 0.01))
 }
 
 fn available(app: &FigApp) -> bool {
@@ -287,7 +301,7 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
         let down = ctx.input(|i| i.pointer.primary_down());
         if let Some(p) = pos {
             match &mut drag.action {
-                Action::Spacing { vertical, value: original, last_value, between } => {
+                Action::Spacing { vertical, value: original, last_value, between, .. } => {
                     let zoom = app.session.ds().map_or(1.0, |d| d.view.zoom).max(1e-6);
                     let distance = if *vertical { p.y - drag.start.y } else { p.x - drag.start.x };
                     drag.moved |= distance.abs() >= 3.0;
@@ -412,26 +426,37 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Option<Pos2>, hovered: 
 
 /// A spacing handle under the pointer at `p` sets the cursor, and a press on it starts a drag.
 fn spacing_hover(app: &mut FigApp, ctx: &egui::Context, ids: Vec<NodeId>, p: Pos2) -> bool {
-    let layout = layout(app, ctx, &ids);
-    for (vertical, axis) in [(false, layout.horizontal.as_ref()), (true, layout.vertical.as_ref())] {
+    for vertical in [false, true] {
         let Some(h) = handles(app, ctx, vertical).into_iter().find(|h| h.hit.contains(p)) else { continue };
         ctx.set_cursor_icon(if vertical { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
         if ctx.input(|i| i.pointer.primary_pressed()) {
-            // Evenly spaced layers, whose every visible gap is the one spacing, stay evenly spaced;
-            // otherwise (mixed gaps, or a cell narrower than its column) only this gap changes.
-            let even = axis.and_then(|a| a.value).filter(|v| gap_layout(app, ctx, vertical).iter().all(|g| (g.value() - v).abs() <= 0.01));
-            let action = match even {
-                Some(even) => Action::Spacing { vertical, value: even, last_value: Some(even), between: None },
-                None => {
-                    let value = h.gap.value();
-                    Action::Spacing { vertical, value, last_value: Some(value), between: Some((h.gap.before, h.gap.after)) }
-                }
+            // Evenly spaced layers stay evenly spaced; otherwise (mixed gaps, or a cell narrower
+            // than its column) only this gap changes.
+            let gap = h.gap;
+            let action = match even(app, ctx, vertical) {
+                Some(even) => Action::Spacing { vertical, value: even, last_value: Some(even), between: None, gap },
+                None => Action::Spacing { vertical, value: gap.value(), last_value: Some(gap.value()), between: Some((gap.before, gap.after)), gap },
             };
             start_drag(app, ctx, ids, p, action);
         }
         return true;
     }
     false
+}
+
+/// The pressed handle during a spacing drag, where its two layers are now: it stays with them and
+/// shows their gap even when the gesture moves layers past one another.
+fn active_handle(app: &FigApp, vertical: bool, gap: Gap) -> Option<Handle> {
+    let doc = app.session.doc().ok()?;
+    let (a, b) = (doc.world_bounds(gap.before)?, doc.world_bounds(gap.after)?);
+    let live = if vertical { Gap { end: a.y1, start: b.y0, ..gap } } else { Gap { end: a.x1, start: b.x0, ..gap } };
+    // Shown even where it would be left out at rest: it is the one being dragged.
+    handle(app, vertical, live).or_else(|| {
+        let middle = (live.end + live.start) * 0.5;
+        let c = (live.cross.0 + live.cross.1) * 0.5;
+        let center = if vertical { app.to_screen(c, middle) } else { app.to_screen(middle, c) };
+        Some(Handle { gap: live, center, hit: Rect::from_center_size(center, vec2(10.0, 10.0)), scale: 0.5 })
+    })
 }
 
 pub fn draw(app: &FigApp, painter: &egui::Painter) {
@@ -473,16 +498,19 @@ pub fn draw(app: &FigApp, painter: &egui::Painter) {
         }
         return;
     }
-    let axes = if let Some(Drag { action: Action::Spacing { vertical, .. }, .. }) = &drag { vec![*vertical] } else { vec![false, true] };
-    for vertical in axes {
-        for h in handles(app, ctx, vertical) {
-            let hot = hover.is_some_and(|p| h.hit.contains(p)) || drag.is_some();
-            let by = (if vertical { vec2(10.0, 0.0) } else { vec2(0.0, 10.0) }) * h.scale;
-            painter.line_segment([h.center - by, h.center + by], Stroke::new(if hot { 3.0 } else { 2.0 }, PINK));
-            if hot {
-                let at = h.center + if vertical { vec2(18.0, 0.0) } else { vec2(0.0, -22.0) };
-                pink_label(painter, widgets::fmt_num(h.gap.value()), at);
-            }
+    // While dragging, the pressed handle alone, with the layers it was pressed between.
+    let shown: Vec<(bool, Handle)> = if let Some(Drag { action: Action::Spacing { vertical, gap, .. }, .. }) = &drag {
+        active_handle(app, *vertical, *gap).map(|h| (*vertical, h)).into_iter().collect()
+    } else {
+        [false, true].into_iter().flat_map(|v| handles(app, ctx, v).into_iter().map(move |h| (v, h))).collect()
+    };
+    for (vertical, h) in shown {
+        let hot = hover.is_some_and(|p| h.hit.contains(p)) || drag.is_some();
+        let by = (if vertical { vec2(10.0, 0.0) } else { vec2(0.0, 10.0) }) * h.scale;
+        painter.line_segment([h.center - by, h.center + by], Stroke::new(if hot { 3.0 } else { 2.0 }, PINK));
+        if hot {
+            let at = h.center + if vertical { vec2(18.0, 0.0) } else { vec2(0.0, -22.0) };
+            pink_label(painter, widgets::fmt_num(h.gap.value()), at);
         }
     }
 }
