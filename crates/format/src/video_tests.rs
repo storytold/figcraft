@@ -1,11 +1,11 @@
-//! Video fills: a clip made here (H.264 in an MP4, AV1 in a WebM) reads as a video, shows its
+//! Video fills: a clip made here (H.264 in an MP4, AV1, VP9 or VP8 in a WebM) reads as a video, shows its
 //! first frame and plays its frames in order, looping; a WebM that can't be decoded says why.
 
 use std::sync::Arc;
 
 use craft_video::frame::{ColorFamily, Plane, Samples, Subsampling, VideoFrame};
 
-use crate::video::{Clip, Player, poster, rgba, test_clip, test_mkv, test_vp9_webm, test_webm};
+use crate::video::{Clip, Player, poster, rgba, test_clip, test_mkv, test_vp8_webm, test_vp9_webm, test_webm};
 
 const SIDE: u32 = 32;
 
@@ -153,10 +153,54 @@ fn a_truncated_or_junk_vp9_webm_is_refused_without_a_panic() {
 }
 
 #[test]
-fn a_vp8_or_damaged_webm_is_refused_with_a_reason() {
-    let vp8 = webm_of("V_VP8", vec![vec![0; 16]]);
-    let reason = crate::video::webm_size(&vp8).unwrap().unwrap_err();
-    assert!(reason.contains("VP8"), "{reason}");
+fn a_vp8_webm_is_placed_at_its_size_with_its_first_frame_and_plays_looping() {
+    let bytes = test_vp8_webm(&[30, 220, 120, 70]).unwrap();
+    assert!(crate::video::looks_like_movie(&bytes));
+    assert_eq!(crate::video::size(&bytes), Some((SIDE, SIDE)));
+    assert_eq!(crate::video::webm_size(&bytes), Some(Ok((SIDE, SIDE))));
+    let mut doc = figcraft_doc::Document::new("v");
+    let (hash, w, h) = crate::add_image(&mut doc, bytes.clone()).unwrap();
+    assert_eq!((w, h), (SIDE, SIDE), "a VP8 WebM is placed at its own size");
+    assert_eq!(doc.images[&hash].bytes().as_deref().map(Vec::as_slice), Some(bytes.as_slice()), "the file is kept as it came");
+    let first = poster(&bytes).unwrap();
+    assert_eq!((first.width, first.height), (SIDE, SIDE));
+    let mut p = Player::new(Clip::open(Arc::new(bytes)).unwrap()).unwrap();
+    let at = |p: &mut Player, t: f64| grey(&p.frame_at(t).unwrap());
+    let shown: Vec<u8> = [0.0, 0.12, 0.25, 0.35].iter().map(|t| at(&mut p, *t)).collect();
+    assert!(shown[0].abs_diff(grey(&first)) <= 3, "the poster is the frame at the start: {shown:?}");
+    assert!(shown[0] < shown[3] && shown[3] < shown[2] && shown[2] < shown[1], "{shown:?}");
+    assert!(at(&mut p, 0.41).abs_diff(shown[0]) <= 3, "past its end the clip starts again");
+    assert!(at(&mut p, 0.15).abs_diff(shown[1]) <= 3, "going back decodes from the start");
+}
+
+#[test]
+fn a_junk_or_truncated_vp8_webm_is_refused_with_a_reason() {
+    // Junk where the frames should be: the track opens, but no frame decodes.
+    let junk = webm_of("V_VP8", vec![vec![0; 16]]);
+    assert!(poster(&junk).is_none());
+    let reason = crate::video::webm_size(&junk).unwrap().unwrap_err();
+    assert!(reason.contains("WebM"), "{reason}");
+    let mut doc = figcraft_doc::Document::new("v");
+    assert!(crate::add_image(&mut doc, junk).is_err());
+    // Cut short at any length: refused, never a panic.
+    let whole = test_vp8_webm(&[40, 200]).unwrap();
+    for len in 0..whole.len() {
+        let cut = &whole[..len];
+        assert!(!matches!(crate::video::webm_size(cut), Some(Ok(_))), "cut at {len} of {} is placed", whole.len());
+        let _ = poster(cut);
+    }
+    // Cut inside its last frame: refused, though its first frame is whole.
+    let mut cut = whole;
+    cut.truncate(cut.len() - 20);
+    assert!(poster(&cut).is_some(), "its first frame is intact");
+    let reason = crate::video::webm_size(&cut).unwrap().unwrap_err();
+    assert!(reason.contains("cut short"), "{reason}");
+    assert!(crate::add_image(&mut doc, cut).is_err());
+    assert!(doc.images.is_empty());
+}
+
+#[test]
+fn a_damaged_webm_is_refused_with_a_reason() {
     let mut cut = test_webm(&[40, 200]).unwrap();
     cut.truncate(24);
     assert!(crate::video::webm_size(&cut).is_some_and(|r| r.is_err()));

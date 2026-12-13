@@ -121,6 +121,8 @@ pub struct CanvasState {
     zoom_drag: Option<Pos2>,
     /// The stamp wheel, while it is open (Y held on a board).
     pub wheel: Option<stamp_wheel::Wheel>,
+    /// An emote clicked on the wheel, streaming from the pointer while its button stays down.
+    pub emote_stream: Option<stamp_wheel::Stream>,
     /// Images picked to place one at a time, while some wait ([`place_queue`]).
     pub placing: Option<place_queue::Queue>,
     pub last_pointer: Option<Point>,
@@ -235,6 +237,7 @@ impl Default for CanvasState {
             cursor: None,
             zoom_tool: None,
             wheel: None,
+            emote_stream: None,
             placing: None,
             zoom_drag: None,
             last_pointer: None,
@@ -559,7 +562,8 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     }
     let key_box = app.ui.key_box;
     crate::a11y::canvas(&mut app.ui.nav, &resp, || key_box.map_or_else(|| describe(&app.session), describe_box));
-    // A board is never presented: its images are read by their alt text on the canvas itself.
+    // A board is never presented: its images are read by their alt text on the canvas itself, and
+    // its objects in reading order.
     if crate::a11y::active(&ctx)
         && let Ok(ds) = app.session.ds()
         && figcraft_engine::board::is_board(&ds.doc)
@@ -568,7 +572,9 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
             let (sx, sy) = ds.view.page_to_screen(x, y);
             pos2(rect.min.x + sx as f32, rect.min.y + sy as f32)
         };
-        crate::a11y::image_alts(ui, &ds.doc, ds.page, rect, |b| Rect::from_min_max(at(b.x0, b.y0), at(b.x1, b.y1)));
+        let place = |b: figcraft_geom::Rect| Rect::from_min_max(at(b.x0, b.y0), at(b.x1, b.y1));
+        crate::a11y::image_alts(ui, &ds.doc, ds.page, rect, place);
+        crate::a11y::board_objects(ui, &ds.doc, ds.page, &ds.selection, place);
     }
     if let Ok(ds) = app.session.ds_mut() {
         let resized = (ds.view.vw - f64::from(rect.width())).abs() > 0.5 || (ds.view.vh - f64::from(rect.height())).abs() > 0.5;

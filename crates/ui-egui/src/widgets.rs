@@ -1824,20 +1824,26 @@ pub fn slider(
 /// What the keys do to a [`slider`] that has the keyboard: the left and down arrows take a
 /// twentieth of the range off, the right and up arrows add one (a hundredth with Shift), Home and
 /// End go to either end. A mixed value moves from the start. The arrows stay with the slider
-/// instead of moving the keyboard elsewhere.
+/// instead of moving the keyboard elsewhere, the first one after the slider took the keyboard
+/// included.
 fn slider_keys(ui: &Ui, resp: &Response, value: Option<f64>, min: f64, max: f64) -> Option<f64> {
     if !resp.has_focus() {
         return None;
     }
     ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
     let now = value.unwrap_or(min);
-    ui.input_mut(|i| {
+    let mut arrows = 0;
+    let to = ui.input_mut(|i| {
         let step = (max - min) / if i.modifiers.shift { 100.0 } else { 20.0 };
         use egui::Key;
         let mods = i.modifiers;
         let steps = [(Key::ArrowLeft, -1.0), (Key::ArrowDown, -1.0), (Key::ArrowRight, 1.0), (Key::ArrowUp, 1.0)]
             .into_iter()
-            .map(|(key, dir)| i.count_and_consume_key(mods, key) as f64 * dir)
+            .map(|(key, dir)| {
+                let n = i.count_and_consume_key(mods, key);
+                arrows += n;
+                n as f64 * dir
+            })
             .sum::<f64>();
         let to = if i.consume_key(mods, Key::Home) {
             min
@@ -1849,7 +1855,14 @@ fn slider_keys(ui: &Ui, resp: &Response, value: Option<f64>, min: f64, max: f64)
             return None;
         };
         Some(to.clamp(min, max))
-    })
+    });
+    // The lock only holds from the frame after the slider took the keyboard (by Tab, say): an
+    // arrow pressed before that is the slider's too, so the move to the next control it would
+    // also make is called off.
+    if arrows > 0 {
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    to
 }
 
 /// [`swatch`] with the screen reader's name for the field it belongs to, so a panel's swatches

@@ -36,6 +36,12 @@ offers a few example requests, or the connection choices when nothing is connect
   selected show above it (text: rewrite, translate, type hierarchy; a component: states, a check,
   a description; frames: spacing, auto layout, variations; instances and other layers their own).
   A click sends one.
+- **Tone dial.** With text selected, two sliders under the suggestions set the tone of a rewrite:
+  Formal to Casual and Concise to Expanded, each in five steps. Tab reaches them and the arrow keys
+  move each along its axis (Home and End go to either end). The line below names the tone, read
+  out as it changes. **Rewrite in this tone** sends the request: the agent edits the selected text
+  layers in place, as one version whatever the Versions setting says. The answer's Undo takes the
+  rewrite back. With no model connected, the dial says so and offers **Connect a model…** instead.
 - **Design system.** A request carries the file's styles (`style.list`), variables
   (`variable.list`) and components (names and ids; a variant set once), with an instruction to
   build with them (`{$var}`, `fillStyle`, `textStyle`, `effectStyle`, `instance.create`) and to
