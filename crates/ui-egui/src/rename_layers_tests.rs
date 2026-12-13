@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::rename_layers::{CHUNK, ask_all, chunks, context_requests, current_names, eligible, parse_names, requests, summarize};
+use crate::rename_layers::{
+    CHUNK, SUMMARY_IDS, SUMMARY_KEYS, ask_all, chunks, context_requests, current_names, eligible, parse_names, requests, summarize,
+};
 
 #[test]
 fn only_names_for_the_requested_layers_are_read_from_an_answer() {
@@ -160,7 +162,7 @@ fn every_part_no_request_lists_is_summed_up_for_the_request_naming_its_frame() {
 
     // Each part past the frame's own request is asked about once, for the frame that holds it.
     let context = context_requests(&layers);
-    assert!(context.len() > 1 && context.iter().all(|(_, holders)| holders.contains(&1)));
+    assert!(context.len() > 1 && context.iter().all(|(_, holders)| holders.values().any(|ups| ups.contains(&1))));
     let mut asked_about = 0;
     let summaries = summarize(&context, |request| {
         asked_about += 1;
@@ -274,6 +276,66 @@ fn a_late_override_in_a_part_that_also_renames_layers_reaches_its_frame() {
     let summaries = summarize(&context, |request| Ok(model_summaries(request, &layers, |texts| texts.join(", ")))).expect("summed up");
     let outer = also_contains(&layers, &summaries, 1);
     assert!(outer.iter().any(|e| e.contains("Place order")), "{outer:?}");
+
+    // Labels that start the same for longer than a summary entry keeps: the late one differs only
+    // past that, so the frame's summary doesn't quote it.
+    let lead = "Choose how you would like to receive your order: delivery to your door, ";
+    assert!(lead.chars().count() > 60);
+    let mut layers = vec![json!({"id": 1, "kind": "frame", "name": "Frame 1", "rename": true})];
+    layers.extend(
+        (0..CHUNK as u64 - 1)
+            .map(|i| json!({"id": 10 + i, "kind": "text", "name": "Label", "text": format!("{lead}option {i}"), "parent": 1, "rename": false})),
+    );
+    layers.push(json!({"id": 800, "kind": "rectangle", "name": "Rectangle 4", "parent": 1, "rename": true}));
+    layers.push(json!({"id": 802, "kind": "text", "name": "Label", "text": format!("{lead}or Place order"), "parent": 1, "rename": false}));
+    let context = context_requests(&layers);
+    assert!(context.iter().any(|(r, _)| summarize_map(r).get(&1).is_some_and(|held| held.contains(&802))), "the late label is summed up");
+    let summaries = summarize(&context, |request| Ok(model_summaries(request, &layers, |texts| texts.join(", ")))).expect("summed up");
+    let outer = also_contains(&layers, &summaries, 1);
+    assert!(outer.iter().any(|e| e.contains("Place order")), "{outer:?}");
+}
+
+#[test]
+fn deeply_nested_frames_are_summed_up_in_requests_a_model_can_answer() {
+    // Sixty default-named frames, each inside the one before, fill the first request; the next part
+    // holds a label in each of them, so every frame misses a different set of labels.
+    let depth = 60u64;
+    let mut layers: Vec<Value> = (0..depth)
+        .map(|i| {
+            let mut f = json!({"id": 1 + i, "kind": "frame", "name": format!("Frame {i}"), "rename": true});
+            if i > 0 {
+                f["parent"] = json!(i);
+            }
+            f
+        })
+        .collect();
+    layers.extend(
+        (0..CHUNK as u64 - depth).map(|i| json!({"id": 1000 + i, "kind": "rectangle", "name": "Rectangle", "parent": depth, "rename": true})),
+    );
+    layers.extend(
+        (0..depth).map(|i| json!({"id": 5000 + i, "kind": "text", "name": "Label", "text": format!("Label {i}"), "parent": 1 + i, "rename": false})),
+    );
+    assert_eq!(chunks(&layers).len(), 1);
+
+    // A model that writes at most SUMMARY_KEYS phrases and reads at most SUMMARY_IDS ids plus one
+    // part's layers: a request asking for more is answered short.
+    let context = context_requests(&layers);
+    assert!(context.len() > 1, "split over several requests");
+    let summaries = summarize(&context, |request| {
+        let wanted = summarize_map(request);
+        let ids: usize = wanted.values().map(Vec::len).sum();
+        let answer = model_summaries(request, &layers, |texts| texts.join(", "));
+        Ok(if wanted.len() > SUMMARY_KEYS || ids > SUMMARY_IDS + CHUNK { "{\"1\": \"cut off".into() } else { answer })
+    })
+    .expect("every request answered in full");
+
+    // Each frame's phrase is about its own labels only.
+    for i in 0..depth {
+        let also = also_contains(&layers, &summaries, 1 + i);
+        let outside = (0..i).map(|j| format!("Label {j},")).find(|l| also.iter().any(|e| format!("{e},").contains(l.as_str())));
+        assert!(outside.is_none(), "frame {i} is told about {outside:?}: {also:?}");
+    }
+    assert!(!also_contains(&layers, &summaries, 1).is_empty());
 }
 
 /// A stand-in OpenAI-compatible endpoint that answers every request with `answer` and hands the

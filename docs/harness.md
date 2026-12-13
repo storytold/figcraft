@@ -124,7 +124,10 @@ offers a few example requests, or the connection choices when nothing is connect
   What a layer to rename holds beyond its own request and that summary (text, components or
   hand-given names, in any later part of 150 layers, whether that part renames layers or not) is
   first summed up by the model: one phrase per layer and part (up to 200 characters), about that
-  layer's own contents only, quoting the telling text. The layer carries those phrases, so an
+  layer's own contents only, quoting the telling text; text counts as covered only when the
+  summary quotes the same whole text, not just its first 60 characters. Layers that hold the same
+  layers of a part share one phrase, and one request asks for at most 20 phrases about at most
+  600 layer ids, so deeply nested frames split over several requests. The layer carries those phrases, so an
   override deep in a long list still reaches the request naming its frame, and a nested frame is
   not described by its sibling's text. A file shown at an earlier version, or one
   that can't be edited in a live session, is refused before the model is asked. Only a model

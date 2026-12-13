@@ -134,23 +134,31 @@ string, each value its phrase.\nSummarize: {}\nLayers: {listed}",
 
 /// What a layer tells about the layers holding it: its text (overrides in instances included),
 /// the component an instance comes from, or a name given by hand, in that order of weight (the
-/// tier, 0 to 2), cut to [`CONTENT_CHARS`].
+/// tier, 0 to 2), whole: a summary cuts it to [`CONTENT_CHARS`].
 fn entry(l: &Value) -> Option<(usize, String)> {
-    let cut = |e: &str| e.chars().take(CONTENT_CHARS).collect::<String>();
     match (l["text"].as_str(), l["component"].as_str()) {
-        (Some(t), _) if !t.trim().is_empty() => Some((0, cut(t.trim()))),
-        (_, Some(c)) => Some((1, cut(&format!("instance of {c}")))),
-        _ if l["rename"] == json!(false) => l["name"].as_str().map(|n| (2, cut(n))),
+        (Some(t), _) if !t.trim().is_empty() => Some((0, t.trim().to_string())),
+        (_, Some(c)) => Some((1, format!("instance of {c}"))),
+        _ if l["rename"] == json!(false) => l["name"].as_str().map(|n| (2, n.to_string())),
         _ => None,
     }
 }
 
+/// Most layers to rename one context request asks phrases for.
+pub(crate) const SUMMARY_KEYS: usize = 20;
+/// Most layer ids one context request lists under them.
+pub(crate) const SUMMARY_IDS: usize = 600;
+
 /// What the model is asked to sum up the layers each layer to rename holds that the request
 /// naming it ([`requests`]) neither lists nor carries in its summary ([`contents`]): one request
 /// per [`CHUNK`] layers, whether or not that part renames layers too, with nothing to ask for a
-/// part every layer to rename already sees in full. Each layer to rename gets a phrase of its
-/// own, about what it holds only; the requests' second halves are the layers the phrases are for.
-pub(crate) fn context_requests(layers: &[Value]) -> Vec<(String, BTreeSet<u64>)> {
+/// part every layer to rename already sees in full. Each layer to rename gets a phrase about what
+/// it holds only; layers to rename that hold the very same layers of a part (frames nested in one
+/// another) share one, asked once. A part's phrases are split over requests of at most
+/// [`SUMMARY_KEYS`] phrases and [`SUMMARY_IDS`] listed ids, each listing only the layers its
+/// phrases are about. A request's second half maps each key the answer must have to the layers to
+/// rename its phrase is for.
+pub(crate) fn context_requests(layers: &[Value]) -> Vec<(String, BTreeMap<u64, Vec<u64>>)> {
     let parent: BTreeMap<u64, u64> = layers.iter().filter_map(|l| Some((l["id"].as_u64()?, l["parent"].as_u64()?))).collect();
     let part: BTreeMap<u64, usize> = layers.iter().enumerate().filter_map(|(i, l)| Some((l["id"].as_u64()?, i / CHUNK))).collect();
     let renamed = eligible(layers);
@@ -160,32 +168,54 @@ pub(crate) fn context_requests(layers: &[Value]) -> Vec<(String, BTreeSet<u64>)>
             children.entry(up).or_default().push(l);
         }
     }
+    // What each layer to rename's own summary quotes, whole.
     let mut summed: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
-    layers
-        .chunks(CHUNK)
-        .enumerate()
-        .filter_map(|(k, c)| {
-            // Layer to rename -> the layers of this part it holds that its request misses.
-            let mut wanted: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-            for l in c {
-                let (Some(id), Some((_, e))) = (l["id"].as_u64(), entry(l)) else { continue };
-                let (mut at, mut seen) = (id, BTreeSet::from([id]));
-                while let Some(&up) = parent.get(&at) {
-                    if !seen.insert(up) {
-                        break;
-                    }
-                    if renamed.contains(&up) && part.get(&up) != Some(&k) {
-                        let known = summed.entry(up).or_insert_with(|| contents(&children, up).into_iter().collect::<BTreeSet<_>>());
-                        if !known.contains(&e) {
-                            wanted.entry(up).or_default().push(id);
-                        }
-                    }
-                    at = up;
+    let mut out = Vec::new();
+    for (k, c) in layers.chunks(CHUNK).enumerate() {
+        // Layer to rename -> the layers of this part it holds that its request misses.
+        let mut wanted: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for l in c {
+            let (Some(id), Some((_, e))) = (l["id"].as_u64(), entry(l)) else { continue };
+            let (mut at, mut seen) = (id, BTreeSet::from([id]));
+            while let Some(&up) = parent.get(&at) {
+                if !seen.insert(up) {
+                    break;
                 }
+                if renamed.contains(&up) && part.get(&up) != Some(&k) {
+                    let known = summed.entry(up).or_insert_with(|| summary(&children, up).into_iter().map(|(_, full)| full).collect());
+                    if !known.contains(&e) {
+                        wanted.entry(up).or_default().push(id);
+                    }
+                }
+                at = up;
             }
-            (!wanted.is_empty()).then(|| (context_prompt(c, &wanted), wanted.into_keys().collect()))
-        })
-        .collect()
+        }
+        // The same layers held -> the layers to rename holding them, which share a phrase.
+        let mut shared: BTreeMap<Vec<u64>, Vec<u64>> = BTreeMap::new();
+        for (up, held) in wanted {
+            shared.entry(held).or_default().push(up);
+        }
+        let mut batch: Vec<(Vec<u64>, Vec<u64>)> = Vec::new();
+        let flush = |batch: &mut Vec<(Vec<u64>, Vec<u64>)>, out: &mut Vec<(String, BTreeMap<u64, Vec<u64>>)>| {
+            if batch.is_empty() {
+                return;
+            }
+            let asked: BTreeSet<u64> = batch.iter().flat_map(|(held, _)| held.iter().copied()).collect();
+            let listed: Vec<Value> = c.iter().filter(|l| l["id"].as_u64().is_some_and(|id| asked.contains(&id))).cloned().collect();
+            let keys: BTreeMap<u64, Vec<u64>> = batch.iter().map(|(held, ups)| (ups[0], held.clone())).collect();
+            let phrases_for: BTreeMap<u64, Vec<u64>> = batch.drain(..).map(|(_, ups)| (ups[0], ups)).collect();
+            out.push((context_prompt(&listed, &keys), phrases_for));
+        };
+        for (held, ups) in shared {
+            let ids = batch.iter().map(|(h, _)| h.len()).sum::<usize>();
+            if batch.len() >= SUMMARY_KEYS || (!batch.is_empty() && ids + held.len() > SUMMARY_IDS) {
+                flush(&mut batch, &mut out);
+            }
+            batch.push((held, ups));
+        }
+        flush(&mut batch, &mut out);
+    }
+    out
 }
 
 /// The phrases in an answer to a [`context_requests`] prompt for the layers of `wanted`, when it
@@ -196,17 +226,18 @@ pub(crate) fn parse_summaries(answer: &str, wanted: &BTreeSet<u64>) -> Option<BT
 }
 
 /// Every part's phrases ([`context_requests`]), asked with `ask`, gathered by the layer to rename
-/// each is about. An answer that leaves one out is asked for once more; when that one falls short
-/// too, or a request fails, the whole rename fails.
+/// each is about (every layer sharing it). An answer that leaves one out is asked for once more;
+/// when that one falls short too, or a request fails, the whole rename fails.
 pub(crate) fn summarize(
-    parts: &[(String, BTreeSet<u64>)],
+    parts: &[(String, BTreeMap<u64, Vec<u64>>)],
     mut ask: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<BTreeMap<u64, Vec<String>>, String> {
     let mut summaries: BTreeMap<u64, Vec<String>> = BTreeMap::new();
-    for (request, wanted) in parts {
+    for (request, phrases_for) in parts {
+        let wanted: BTreeSet<u64> = phrases_for.keys().copied().collect();
         let mut answered = None;
         for _ in 0..2 {
-            answered = parse_summaries(&ask(request)?, wanted);
+            answered = parse_summaries(&ask(request)?, &wanted);
             if answered.is_some() {
                 break;
             }
@@ -214,8 +245,10 @@ pub(crate) fn summarize(
         let Some(part) = answered else {
             return Err(tr("the model's answer left out some of the layers; nothing was renamed").to_string());
         };
-        for (id, summary) in part {
-            summaries.entry(id).or_default().push(summary);
+        for (key, summary) in part {
+            for id in phrases_for.get(&key).into_iter().flatten() {
+                summaries.entry(*id).or_default().push(summary.clone());
+            }
         }
     }
     Ok(summaries)
@@ -231,18 +264,24 @@ const CONTENT_CHARS: usize = 60;
 /// components its instances come from, then names given by hand, in whatever room is left. The
 /// whole selection is read, so text in a part of it no request names still reaches the model.
 fn contents(children: &BTreeMap<u64, Vec<&Value>>, id: u64) -> Vec<String> {
+    summary(children, id).into_iter().map(|(cut, _)| cut).collect()
+}
+
+/// [`contents`], each entry with the whole of what it was cut from ([`entry`]), so a later layer
+/// whose text only starts the same can be told apart from the one the summary quotes.
+fn summary(children: &BTreeMap<u64, Vec<&Value>>, id: u64) -> Vec<(String, String)> {
     // Text, components, hand-given names.
-    let mut tiers: [Vec<String>; 3] = Default::default();
+    let mut tiers: [Vec<(String, String)>; 3] = Default::default();
     let mut listed = BTreeSet::new();
     let mut queue: std::collections::VecDeque<u64> = [id].into();
     let mut seen = BTreeSet::from([id]);
     'walk: while let Some(at) = queue.pop_front() {
         for l in children.get(&at).into_iter().flatten() {
-            if let Some((tier, e)) = entry(l)
-                && tiers[tier].len() < CONTENTS
-                && listed.insert(e.clone())
-            {
-                tiers[tier].push(e);
+            if let Some((tier, full)) = entry(l) {
+                let cut: String = full.chars().take(CONTENT_CHARS).collect();
+                if tiers[tier].len() < CONTENTS && listed.insert(cut.clone()) {
+                    tiers[tier].push((cut, full));
+                }
             }
             // Enough text: nothing further away would make the cut.
             if tiers[0].len() >= CONTENTS {
