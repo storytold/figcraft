@@ -207,15 +207,31 @@ pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(S
     out
 }
 
-/// The layer or page a query names by its id, in any form a command takes one (`12`, `0:12`, or
-/// the link Copy link to selection copies, `figcraft://node/12`), when it is on one of this file's
+/// The id a query is as a whole: `12`, `0:12`, or the link Copy link to selection copies,
+/// `figcraft://node/12`. Text that only ends in a number (`ratio 16:9`) is a search, not an id.
+fn id_query(q: &str) -> Option<NodeId> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let t = q.trim();
+    let bare = t.strip_prefix(NodeId::LINK_PREFIX).unwrap_or(t);
+    let whole = match bare.split_once(':') {
+        Some((a, b)) => bare.len() == t.len() && digits(a) && digits(b),
+        None => digits(bare),
+    };
+    if whole { t.parse().ok() } else { None }
+}
+
+/// The layer or page a query names by its id ([`id_query`]), when it is on one of this file's
 /// pages: a row that selects it.
 fn layer_row(app: &FigApp, q: &str) -> Option<ActionRow> {
-    let id = q.trim().parse::<NodeId>().ok()?;
+    let id = id_query(q)?;
     let doc = app.session.doc().ok()?;
     let node = doc.node(id)?;
-    // Library copies live outside the pages, and the document's root is no layer.
+    // Library copies live outside the pages, the document's root is no layer, and a divider is
+    // no page to open.
     doc.page_of(id).filter(|page| doc.pages.contains(page))?;
+    if doc.is_divider(id) {
+        return None;
+    }
     let hint = if node.is_page() { tr("Page") } else { tr("Layer") };
     Some(ActionRow { key: format!("layer:{}", id.0), label: node.name.clone(), hint: format!("{hint} {}", id.0), tile: None })
 }
@@ -224,12 +240,16 @@ fn layer_row(app: &FigApp, q: &str) -> Option<ActionRow> {
 /// `component:<node>`, `style:<id>` or `layer:<node>`.
 pub(crate) fn run_action(app: &mut FigApp, key: &str) {
     if let Some(node) = key.strip_prefix("layer:") {
-        // A page opens; a layer is selected (its page opening) and zoomed to.
+        // A page opens; a layer's page opens (as Go to page does, so the page left keeps its
+        // view), then the layer is selected and zoomed to.
         let Ok(n) = node.parse::<u64>() else { return };
-        let page = app.session.doc().ok().and_then(|d| d.node(NodeId(n))).is_some_and(|n| n.is_page());
-        if page {
-            app.run("page.select", json!({ "id": n }));
-        } else if app.run("select.set", json!({ "ids": [n] })).is_some() {
+        let Ok(doc) = app.session.doc() else { return };
+        let Some(page) = doc.page_of(NodeId(n)) else { return };
+        let is_page = page == NodeId(n);
+        if app.session.page().ok() != Some(page) && app.run("page.select", json!({ "id": page.0 })).is_none() {
+            return;
+        }
+        if !is_page && app.run("select.set", json!({ "ids": [n] })).is_some() {
             app.run("view.zoomSelection", json!({}));
         }
     } else if let Some(id) = key.strip_prefix("command:") {
@@ -337,6 +357,10 @@ fn section(ui: &mut Ui, t: &Tokens, name: &str, rows: impl FnOnce(&mut Ui)) {
 fn draw_row(ui: &mut Ui, t: &Tokens, s: &figcraft_engine::Session, row: &ActionRow, highlighted: bool) -> egui::Response {
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+    // Read out as drawn: the label, then the hint (a shortcut, or which layer an id names); the
+    // highlighted row, which Enter runs, is the selected option.
+    let name = if row.hint.is_empty() { row.label.clone() } else { format!("{}, {}", row.label, row.hint) };
+    crate::a11y::list_item(&resp, &name, highlighted);
     // The highlight pill stays inside the row: it never touches the panel's edges.
     let pill = r.shrink2(vec2(4.0, 1.0));
     if highlighted {
