@@ -942,6 +942,27 @@ fn whole_layer(dev: Rect) -> Option<(f64, f64, f64, f64)> {
     (fits && x0.is_finite() && y0.is_finite()).then_some((x0, y0, w, h))
 }
 
+/// A layer's rect in page device pixels: `(x0, y0, w, h)`.
+type LayerRect = (f64, f64, f64, f64);
+
+/// The rect of a layer to draw: `settled`, the cache key once the layer is drawn a second time
+/// unchanged, keeps the whole layer when it fits ([`whole_layer`]); else the layer is cut to the
+/// visible area of `dev` in `view`. Also returns the key to keep it under, when the whole of it is
+/// drawn (and so may be kept).
+fn layer_keep_rect(settled: Option<(u64, u64)>, dev: Rect, view: Rect) -> (LayerRect, Option<(u64, u64)>) {
+    let whole = settled.and_then(|_| whole_layer(dev));
+    let kept = settled.filter(|_| whole.is_some());
+    let rect = match whole {
+        Some(r) => r,
+        None => {
+            let vis = dev.intersect(view);
+            let (x0, y0) = (vis.x0.floor(), vis.y0.floor());
+            (x0, y0, vis.x1.ceil() - x0, vis.y1.ceil() - y0)
+        }
+    };
+    (rect, kept)
+}
+
 thread_local! {
     /// How deep the layer being drawn on this thread is. A pattern fill draws its source inside the
     /// layer's paint, which has no depth of its own: it goes on from here, so one depth cap bounds
@@ -1065,18 +1086,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     if let Some(outlines) = &cast_outline
         && shadows_only(n)
     {
-        // Nothing else asks for a layer: the shadows go onto the pixmap and the node over them.
-        let cover = shadow::hiding_cover(ctx.doc, n);
-        let hidden = shadows_hidden(n, xf, (pw, ph));
-        for s in n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::DropShadow(s) = &e.kind { Some(s) } else { None }) {
-            if (!hidden || s.show_behind)
-                && let Some((sh, at)) =
-                    shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), 1.0, ctx.accelerate)
-            {
-                composite(pix, at, &sh, 1.0, s.blend);
-            }
-        }
-        draw_content(ctx, pix, n, xf, depth, None);
+        draw_outline_shadows_only(ctx, pix, n, xf, outlines, (pw, ph), depth);
         return;
     }
     let view = match &cast_outline {
@@ -1097,16 +1107,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     // missing once the view moves over it. Only layers whose shadows come from their pixels (not
     // their outline) and that blend as a layer can be kept.
     let settled = key.filter(|k| root.is_some() && !blended && cast_outline.is_none() && layers::settled(*k));
-    let whole = settled.and_then(|_| whole_layer(dev));
-    let kept = settled.filter(|_| whole.is_some());
-    let (x0, y0, w, h) = match whole {
-        Some(r) => r,
-        None => {
-            let vis = dev.intersect(view);
-            let (x0, y0) = (vis.x0.floor(), vis.y0.floor());
-            (x0, y0, vis.x1.ceil() - x0, vis.y1.ceil() - y0)
-        }
-    };
+    let (whole, kept) = layer_keep_rect(settled, dev, view);
+    let (x0, y0, w, h) = whole;
     // The kept layer's place on the page (whole device pixels: `cacheable` checked it).
     let anchor = (x0 as i32 + ctx.page_at.0.round() as i32, y0 as i32 + ctx.page_at.1.round() as i32);
     if !(x0.is_finite() && y0.is_finite() && w >= 1.0 && h >= 1.0) {
@@ -1294,6 +1296,24 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         return;
     }
     composite(pix, (lx, ly), &layer, op, n.blend);
+}
+
+/// A layer whose only effects are drop shadows cast from its outline: they go onto `pix` under the
+/// node's content, and the node over them — no separate layer (see the early return in
+/// [`draw_layer`]). `pw` × `ph`: the pixmap's size.
+#[allow(clippy::too_many_arguments)]
+fn draw_outline_shadows_only(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, outlines: &[shadow::Outline], (pw, ph): (u32, u32), depth: usize) {
+    let cover = shadow::hiding_cover(ctx.doc, n);
+    let hidden = shadows_hidden(n, xf, (pw, ph));
+    for s in n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::DropShadow(s) = &e.kind { Some(s) } else { None }) {
+        if (!hidden || s.show_behind)
+            && let Some((sh, at)) =
+                shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), 1.0, ctx.accelerate)
+        {
+            composite(pix, at, &sh, 1.0, s.blend);
+        }
+    }
+    draw_content(ctx, pix, n, xf, depth, None);
 }
 
 /// Whether pass-through layer `n` draws straight onto the canvas after its shadows instead of as

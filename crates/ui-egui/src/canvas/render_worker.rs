@@ -1147,6 +1147,7 @@ mod gpu_job_tests {
             solo: None,
             proof: false,
             dots: None,
+            dark_sections: false,
             uid: 1,
             highlighter_generation: None,
             live: figcraft_render::Live::default(),

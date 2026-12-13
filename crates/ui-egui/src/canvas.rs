@@ -401,6 +401,12 @@ impl CanvasState {
         {
             self.sharp = Some((texture, view));
         }
+        // A CPU frame is the texture now: the GPU canvas's is stale.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.gpu_tex = None;
+            self.gpu_uv = [0.0, 0.0, 1.0, 1.0];
+        }
         self.take_pixels(ctx, done.image, filter);
         self.tex_frame = (done.frame != 0 && !done.coarse).then_some(done.frame);
         self.tex_view = Some(done.view);
@@ -730,14 +736,22 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     let gpu = app.canvas.gpu_tex.filter(|_| app.canvas.tex_of == shown && app.canvas.tex_view.is_some());
     #[cfg(target_arch = "wasm32")]
     let gpu: Option<egui::TextureId> = None;
-    let image = if let Some((tex, v)) = app.canvas.shown_texture(shown) {
+    let image = if let Some(gpu_id) = gpu {
+        // The GPU canvas's own texture, reprojected onto the current view.
+        let v = app.canvas.tex_view.clone();
+        v.map(|v| {
+            let tl = app.to_screen(v.origin.0, v.origin.1);
+            let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0);
+            let pixel_preview = app.session.ds().ok().and_then(|ds| ds.view.pixel_preview_scale()) == Some(v.scale);
+            (gpu_id, presented_image_rect(tl, &v, zoom, ppp, pixel_preview))
+        })
+    } else if let Some((tex, v)) = app.canvas.shown_texture(shown) {
         // Re-project the last render onto the current view.
         let tl = app.to_screen(v.origin.0, v.origin.1);
         let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0);
         let pixel_preview = app.session.ds().ok().and_then(|ds| ds.view.pixel_preview_scale()) == Some(v.scale);
         let image_rect = presented_image_rect(tl, v, zoom, ppp, pixel_preview);
-        let id = gpu.unwrap_or_else(|| tex.id());
-        Some((id, image_rect))
+        Some((tex.id(), image_rect))
     } else {
         None
     };
@@ -882,7 +896,18 @@ fn accept_render(app: &mut FigApp, ctx: &egui::Context, done: Done, shown: Optio
         return;
     }
     let (done_at, coarse) = (done.at, done.coarse);
-    app.canvas.take_render(ctx, done, filter);
+    if drawn_on_gpu {
+        // The GPU canvas is the texture now: bookkeeping only (no CPU image to take). Its view and
+        // request let `shows` and the reprojection treat it like any other image.
+        app.canvas.tex_view = Some(done.view);
+        app.canvas.tex_of = Some((done.uid, done.page));
+        app.canvas.tex_coarse = done.coarse;
+        app.canvas.tex_seq = done.seq;
+        app.canvas.tex_frame = None;
+        app.canvas.sharp = None;
+    } else {
+        app.canvas.take_render(ctx, done, filter);
+    }
     drag_sprite::arrived(&mut app.canvas, done_at, coarse);
 }
 
