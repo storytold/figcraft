@@ -1025,27 +1025,36 @@ fn the_save_shortcut_saves_from_a_field_with_what_was_typed() {
 
 /// The macOS menu bar's Save, chosen while a panel field has the keyboard, reaches the window as
 /// its key ([`crate::windows::press_in_focused`]): the field commits what was typed before the
-/// file is saved, as with the key typed in the window.
+/// file is saved, as with the key typed in the window. Also when Save's key is a Control chord,
+/// which macOS's menu bar takes too.
 #[test]
 fn save_pressed_from_outside_the_window_saves_a_fields_typed_value() {
-    let (mut u, a, _) = setup();
-    let dir = std::env::temp_dir().join(format!("figcraft-save-from-menu-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("doc.figcraft");
-    u.app.session.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
-    let (p, _) = field(&mut u, "X");
-    click(&mut u, p);
-    u.frame(vec![Event::Text("77".into())]);
-    let chord = craft_keymap::Chord::parse(crate::shortcuts::shortcut("file.save").unwrap()).unwrap();
-    crate::windows::press_in_focused(&u.app, &u.ctx, chord);
-    for _ in 0..4 {
-        u.frame(vec![]);
+    for (key, x) in [(None, 77.0), (Some("Ctrl+S"), 66.0)] {
+        let (mut u, a, _) = setup();
+        if let Some(key) = key {
+            u.app.run("pref.shortcut", json!({"id": "file.save", "keys": [key], "replace": true})).unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("figcraft-save-from-menu-{}-{x}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.figcraft");
+        u.app.session.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+        let (p, _) = field(&mut u, "X");
+        click(&mut u, p);
+        u.frame(vec![Event::Text(x.to_string())]);
+        let chord = craft_keymap::Chord::parse(crate::shortcuts::shortcut("file.save").unwrap()).unwrap();
+        crate::windows::press_in_focused(&u.app, &u.ctx, chord);
+        for _ in 0..4 {
+            u.frame(vec![]);
+        }
+        crate::control_async::finish_saves(&mut u.app);
+        assert_eq!(geom(&u, a).0, x, "{key:?}: what was typed is committed");
+        assert!(!u.app.session.ds().unwrap().is_dirty(), "{key:?}: saved");
+        assert_eq!(saved_x(&path, a), x, "{key:?}: the file on disk has the typed value");
+        if key.is_some() {
+            u.app.run("pref.shortcut", json!({"id": "file.save", "reset": true}));
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
-    crate::control_async::finish_saves(&mut u.app);
-    assert_eq!(geom(&u, a).0, 77.0, "what was typed is committed");
-    assert!(!u.app.session.ds().unwrap().is_dirty(), "saved");
-    assert_eq!(saved_x(&path, a), 77.0, "the file on disk has the typed value");
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

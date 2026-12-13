@@ -509,8 +509,15 @@ pub fn read_recent_files(app: &mut FigApp, ctx: &egui::Context) {
     let recents = &mut app.ui.home_view.recents;
     recents.list(ctx, &app.session.prefs.recent_files);
     recents.ask_again();
-    let (paths, time) = (recents.menu_files.1.clone(), ctx.input(|i| i.time));
-    recents.refresh(ctx, &paths, time);
+    let time = ctx.input(|i| i.time);
+    // Until the list is the one refreshed: a list the refresh takes in has its new files asked about.
+    loop {
+        let paths = recents.menu_files.1.clone();
+        recents.refresh(ctx, &paths, time);
+        if paths == recents.menu_files.1 {
+            break;
+        }
+    }
 }
 
 /// Take in what the recent files' reader found since ([`read_recent_files`]), and have it list the

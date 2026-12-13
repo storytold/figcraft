@@ -341,7 +341,8 @@ pub(crate) fn prepare_field_save(app: &FigApp, ctx: &Context) -> Option<AfterFie
     note_platform(ctx);
     let (command, key, modifiers) = ctx.input(|i| {
         i.events.iter().find_map(|e| match e {
-            Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } if modifiers.command => {
+            // ⌘ or ⌃: on macOS Save can be given a Control chord too, which the menu bar presses.
+            Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } if modifiers.command || modifiers.ctrl => {
                 lookup(keymap::Context::Canvas, *key, *physical_key, *modifiers)
                     .filter(|b| FROM_A_FIELD.contains(&b.id))
                     .map(|b| (b.id, *key, *modifiers))
