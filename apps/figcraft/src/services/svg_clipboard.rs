@@ -165,6 +165,28 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_mixed_copy_keeps_live_text_in_both_native_representations() {
+        use figcraft_engine::{Session, cmd::file::copy_editable_svg};
+        use serde_json::json;
+        let mut s = Session::new();
+        let rect = s.execute("shape.rectangle", &json!({"width":100,"height":40})).unwrap();
+        let label = s.execute("text.create", &json!({"text":"Live label","x":5,"y":5})).unwrap();
+        s.execute("select.set", &json!({"ids":[rect["id"],label["id"]]})).unwrap();
+        let svg = copy_editable_svg(s.doc().unwrap(), &s.selection()).unwrap();
+        assert!(svg.contains("<text") && svg.contains("Live label"));
+        let temp = tempfile::tempdir().unwrap();
+        let file = store(&temp.path().join("cache"), &svg, "Mixed").unwrap();
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        assert!(write_item(&board, &file, &svg));
+        let item = board.pasteboardItems().unwrap().firstObject().unwrap();
+        let url = item.stringForType(&NSString::from_str("public.file-url")).unwrap();
+        let received = NSURL::URLWithString(&url).unwrap().to_file_path().unwrap();
+        assert_eq!(fs::read(received).unwrap(), svg.as_bytes());
+        assert_eq!(item.dataForType(&NSString::from_str("public.utf8-plain-text")).unwrap().to_vec(), svg.as_bytes());
+        board.clearContents();
+    }
+
+    #[test]
     fn cache_expires_its_own_versions_and_leaves_unrelated_files_and_links_alone() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("cache");

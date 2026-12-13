@@ -184,6 +184,38 @@ fn raster_view(b: Rect, k: f64) -> Option<View> {
     Some(View { origin: (b.x0, b.y0), scale: k, width: w as u32, height: h as u32 })
 }
 
+// Clipboard readers may only use XML ids for layer names. Escape separators with
+// the same notation the importer reads, retaining the original in data-name.
+fn clipboard_id(name: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in name.chars().take(200).enumerate() {
+        if ch.is_ascii() && !(ch.is_ascii_alphabetic() || (i > 0 && (ch.is_ascii_digit() || matches!(ch, '-' | '.')))) {
+            out.push_str(&format!("_x{:02X}_", ch as u32));
+        } else if xml_char(ch) {
+            out.push(ch);
+        }
+    }
+    if craft_xml::is_name(&out) { out } else { "layer".into() }
+}
+
+// Live SVG text has a single font and a single fill. Keep outlines for styling that
+// would otherwise get lost or leave a detached stroke behind when editing a label.
+fn simple_label(n: &Node) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    t.runs.is_empty()
+        && t.features.is_empty()
+        && t.style.variations.is_empty()
+        && t.style.position == figcraft_doc::TextPosition::None
+        && t.style.decoration == figcraft_doc::TextDecoration::None
+        && t.style.case == figcraft_doc::TextCase::Original
+        && t.list == figcraft_doc::ListStyle::None
+        && t.paragraphs.is_empty()
+        && t.max_lines == 0
+        && !n.has_visible_stroke()
+        && !n.is_mask
+        && matches!(n.fills.as_slice(), [p] if p.visible && matches!(p.kind, PaintKind::Solid { .. }))
+}
+
 /// CSS `mix-blend-mode` value for a blend mode other than normal (else `None`).
 fn blend_css(b: figcraft_color::BlendMode) -> Option<&'static str> {
     if matches!(b, figcraft_color::BlendMode::Normal | figcraft_color::BlendMode::PassThrough) { None } else { Some(b.css()) }
@@ -541,7 +573,7 @@ impl W<'_> {
         let cast = n.without_ignored_spread();
         let n = cast.as_deref().unwrap_or(n);
         let xf = xf * n.transform;
-        let id_val = self.opts.include_ids.then(|| self.unique_id(&n.name));
+        let id_val = self.opts.include_ids.then(|| if clipboard { self.unique_id(&clipboard_id(&n.name)) } else { self.unique_id(&n.name) });
         if self.raster_whole(id, n, id_val.as_deref()) {
             return;
         }
@@ -596,7 +628,8 @@ impl W<'_> {
     fn render_node(&mut self, paint: NodePaint<'_>) {
         let NodePaint { node: n, xf, depth, paint_clip, kid_clip, inherited, outline, grains, size: (w, h) } = paint;
         let closed = figcraft_doc::geometry::is_closed(n) || matches!(n.kind, NodeKind::BooleanOp { .. } | NodeKind::Text(_));
-        let live_text = if self.opts.outline_text { None } else { self.text_element(n, xf) };
+        let live_text =
+            if self.opts.outline_text || (self.opts.clipboard_name.is_some() && !simple_label(n)) { None } else { self.text_element(n, xf) };
         let run_paths = if live_text.is_none() { text_run_paths(n) } else { None };
         if let Some(t) = &live_text {
             self.body.raw(t);
@@ -611,6 +644,10 @@ impl W<'_> {
                     }
                 }
             }
+        } else if let Some(background) = self.clipboard_background(n) {
+            self.open_clip(paint_clip.as_deref());
+            self.body.raw(&background);
+            self.close_clip(paint_clip.as_deref());
         } else if let Some((path, rule)) = &outline
             && closed
         {
@@ -1047,6 +1084,27 @@ impl W<'_> {
             .attr("href", format_args!("data:image/png;base64,{b64}"))
             .empty();
         Some(out.finish())
+    }
+
+    // A frame can have a cropped image behind editable children. Sample the fill
+    // stack only. The enclosing group still applies opacity and effects once, and
+    // the normal stroke, clip and child paths still run.
+    fn clipboard_background(&self, n: &Node) -> Option<String> {
+        self.opts.clipboard_name.as_ref()?;
+        if n.children.is_empty()
+            || !matches!(n.kind, NodeKind::Frame | NodeKind::Component { .. } | NodeKind::Instance { .. } | NodeKind::ComponentSet { .. })
+            || !n.fills.iter().any(|p| p.visible && matches!(p.kind, PaintKind::Image(_)))
+        {
+            return None;
+        }
+        let view = raster_view(backdrop::shape_bounds(self.doc, n.id)?, RASTER_SCALE)?;
+        let mut doc = self.doc.clone();
+        let layer = doc.node_mut(n.id)?;
+        layer.visible = true;
+        layer.children.clear();
+        layer.strokes.clear();
+        let pix = figcraft_render::render_alone(&doc, n.id, &view, Alone::Plain, self.mask.is_some())?;
+        self.image(&pix, &view, None, None)
     }
 
     /// Node `id`'s background blurs and glass as an image over its shape, drawn by the renderer

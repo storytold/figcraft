@@ -3,7 +3,7 @@
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_engine::catalog::{MENU, SEP};
-use figcraft_engine::cmd::file::{clipboard_selection_name, copy_svg};
+use figcraft_engine::cmd::file::{clipboard_selection_name, copy_editable_svg, copy_svg};
 use serde_json::{Value, json};
 
 use crate::FigApp;
@@ -272,7 +272,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             let rich = doc.filter(|_| !partial).and_then(|d| figcraft_engine::textedit::layers_rich_text(d, &ids));
             let plain = doc.filter(|_| !partial).and_then(|d| text_layers_text(d, &ids));
             let name = doc.map_or("Selection", |d| clipboard_selection_name(d, &ids)).to_owned();
-            let svg = doc.filter(|_| !partial && plain.is_none()).and_then(|d| copy_svg(d, &ids));
+            let svg = doc.filter(|_| !partial && plain.is_none()).and_then(|d| copy_editable_svg(d, &ids));
             let native_cut_only = id == "edit.cut" && !app.control_synthetic && !partial && !ids.is_empty() && plain.is_none() && svg.is_none();
             let ran = app.run(id, json!({}));
             if native_cut_only && ran.is_some() {
