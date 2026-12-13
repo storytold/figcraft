@@ -652,12 +652,6 @@ fn run_script_keeping(
     for (i, (step, v)) in steps.iter().zip(scope.results()).enumerate() {
         outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
     }
-    let on = s.prefs.enhanced_contrast;
-    if let Some(path) = prefs.filter(|_| contrast_set || on != contrast_before)
-        && let Err(why) = figcraft_mcp::keep_contrast(path, on)
-    {
-        errln!(io, "warning: {}", plain(&why));
-    }
     if let Some(out) = out {
         let ds = s.ds().map_err(|e| CliError::Failed(e.to_string()))?;
         refuse_dropping_images_from_script(input.map(|input| (input, input_images_left_out)), ds, out)?;
@@ -668,6 +662,13 @@ fn run_script_keeping(
             write_doc(&ds.doc, ds.page, out, strict, io)?;
         }
         errln!(io, "wrote {out}");
+    }
+    // Kept only once the whole run went through, the output written too.
+    let on = s.prefs.enhanced_contrast;
+    if let Some(path) = prefs.filter(|_| contrast_set || on != contrast_before)
+        && let Err(why) = figcraft_mcp::keep_contrast(path, on)
+    {
+        errln!(io, "warning: {}", plain(&why));
     }
     Ok(0)
 }
@@ -740,6 +741,14 @@ mod tests {
         assert!(figcraft_mcp::Headless::new().with_prefs_file(prefs.clone()).session.prefs.enhanced_contrast, "a fresh session starts with it");
         assert_eq!(run(r#"[{"command":"pref.enhancedContrast","params":{"on":false}},{"command":"no.such"}]"#), 1);
         assert_eq!(figcraft_mcp::kept_contrast(&prefs), Some(true), "a failed script keeps nothing");
+        // An output it can't write (its folder is a file) fails the run after every step went through.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "").unwrap();
+        let out = blocker.join("out.figcraft");
+        std::fs::write(&script, r#"[{"command":"pref.enhancedContrast","params":{"on":false}}]"#).unwrap();
+        let wrote = run_script_keeping(script.to_str().unwrap(), None, Some(out.to_str().unwrap()), false, Some(&prefs), io!());
+        assert!(!matches!(wrote, Ok(0)), "the output can't be written");
+        assert_eq!(figcraft_mcp::kept_contrast(&prefs), Some(true), "a run whose output failed keeps nothing");
         assert_eq!(run(r#"[{"command":"pref.enhancedContrast"}]"#), 0);
         assert_eq!(figcraft_mcp::kept_contrast(&prefs), Some(false), "a toggle starts from the kept value");
         let _ = std::fs::remove_dir_all(&dir);

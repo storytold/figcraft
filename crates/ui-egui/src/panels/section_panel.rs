@@ -91,8 +91,15 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                 ui.painter().rect_filled(r, CornerRadius::same(9), crate::theme::doc_c32(ui.ctx(), shown));
                 let hex = light.to_hex();
                 let on = current.as_ref().and_then(|c| c.as_ref()).is_some_and(|h| *h == hex);
-                let stroke = if on { Stroke::new(2.0, crate::theme::ACCENT) } else { Stroke::new(1.0, t.border) };
-                ui.painter().rect_stroke(r, CornerRadius::same(9), stroke, egui::StrokeKind::Inside);
+                if on && t.contrast {
+                    // A ring of its own a pixel outside the swatch, so it stands 3:1 apart from the
+                    // panel whatever the swatch's tone.
+                    ui.painter().rect_stroke(r, CornerRadius::same(9), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(r.expand(1.0), CornerRadius::same(10), Stroke::new(2.0, t.indicator()), egui::StrokeKind::Outside);
+                } else {
+                    let stroke = if on { Stroke::new(2.0, crate::theme::ACCENT) } else { Stroke::new(1.0, t.border) };
+                    ui.painter().rect_stroke(r, CornerRadius::same(9), stroke, egui::StrokeKind::Inside);
+                }
                 let name = tr(name);
                 crate::a11y::radio(&resp, name, on);
                 if resp.on_hover_text(name).clicked() {
@@ -154,4 +161,48 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     }
     ui.add_space(4.0);
     widgets::separator(ui);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::layers_drag_tests::Ui;
+    use egui::{Color32, Shape};
+    use figcraft_engine::Session;
+    use serde_json::json;
+
+    /// With enhanced contrast in either theme, the chosen section colour is ringed 3:1 apart from
+    /// the panel, whichever of the colours it is.
+    #[test]
+    fn the_chosen_section_colour_stands_out_with_enhanced_contrast() {
+        let c = |x: Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+        for theme in ["view.themeLight", "view.themeDark"] {
+            for (light, _) in figcraft_doc::SECTION_COLORS {
+                let mut s = Session::new();
+                let sec = s.execute("node.create", &json!({"type": "section", "x": 0, "y": 0, "width": 200, "height": 200})).unwrap()["id"].clone();
+                s.execute("node.set", &json!({"ids": [sec], "props": {"fills": [format!("#{}", light.to_hex())]}})).unwrap();
+                s.execute("select.set", &json!({"ids": [sec]})).unwrap();
+                s.execute(theme, &json!({})).unwrap();
+                s.prefs.enhanced_contrast = true;
+                let mut u = Ui::new(s);
+                u.frame(vec![]);
+                let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+                let t = crate::theme::Tokens::get(&u.ctx);
+                assert!(t.contrast);
+                let rings: Vec<Color32> = shapes
+                    .iter()
+                    .filter_map(|s| match s {
+                        Shape::Rect(r)
+                            if r.stroke_kind == egui::StrokeKind::Outside && (r.rect.width() - 20.0).abs() < 0.01 && r.stroke.width >= 2.0 =>
+                        {
+                            Some(r.stroke.color)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(rings.len(), 1, "{theme} {}: one swatch is ringed", light.to_hex());
+                let ratio = c(rings[0]).contrast(c(t.panel));
+                assert!(ratio >= 3.0, "{theme} {}: the ring {:?} on the panel is {ratio:.2}:1", light.to_hex(), rings[0]);
+            }
+        }
+    }
 }

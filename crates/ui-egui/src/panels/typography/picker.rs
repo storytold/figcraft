@@ -360,6 +360,8 @@ fn picker(
                             let hovered = resp.hovered() || hi == Some(i);
                             if hovered {
                                 ui.painter().rect_filled(rect, CornerRadius::same(5), t.accent);
+                                // The bright fill alone is faint on a light popup: enhanced contrast edges it.
+                                crate::widgets::paint_filled_edge(ui, rect, 5, &t);
                             }
                             let col = if hovered { t.accent_on } else { t.text };
                             if current.is_some_and(|c| c.eq_ignore_ascii_case(f)) {
@@ -510,6 +512,45 @@ mod tests {
 
     fn key(key: egui::Key) -> egui::Event {
         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// With enhanced contrast in either theme, the family Down highlights (Enter's pick, while the
+    /// search field keeps the keyboard) is edged 3:1 apart from the popup, and its name reads on
+    /// the highlight.
+    #[test]
+    fn the_highlighted_family_stands_out_with_enhanced_contrast() {
+        use egui::Color32;
+        let c = |x: Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+        let s = doc_with_text();
+        let doc = s.doc().unwrap();
+        for t in [crate::theme::Tokens::light_contrast(), crate::theme::Tokens::dark_contrast()] {
+            let ctx = crate::framework::headless_context();
+            crate::theme::apply_with(&ctx, t, true);
+            ctx.data_mut(|d| d.insert_temp(Id::unique("font_filter"), Filter::InFile));
+            frame(&ctx, doc, vec![]);
+            click(&ctx, doc, FIELD.center());
+            frame(&ctx, doc, vec![key(egui::Key::ArrowDown)]);
+            let (_, shown) = frame(&ctx, doc, vec![]);
+            let shapes = crate::live_tests::flat(&shown);
+            let row = shapes
+                .iter()
+                .find_map(|s| match s {
+                    egui::Shape::Rect(r) if r.fill == t.accent => Some(r.rect),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("dark {}: a family is highlighted", t.dark));
+            let edge = shapes
+                .iter()
+                .find_map(|s| match s {
+                    egui::Shape::Rect(r) if r.rect == row && r.fill == Color32::TRANSPARENT && r.stroke.width > 0.0 => Some(r.stroke.color),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("dark {}: the highlighted family is edged", t.dark));
+            let ratio = c(edge).contrast(c(t.panel));
+            assert!(ratio >= 3.0, "dark {}: the highlight's edge {edge:?} on the popup is {ratio:.2}:1", t.dark);
+            let ratio = c(t.accent_on).contrast(c(t.accent));
+            assert!(ratio >= 4.5, "dark {}: the family's name on the highlight is {ratio:.2}:1", t.dark);
+        }
     }
 
     /// Hovering a family previews it in the document: In this file keeps listing what the file used

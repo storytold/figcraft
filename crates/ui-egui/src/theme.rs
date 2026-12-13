@@ -400,7 +400,7 @@ fn visuals(t: Tokens) -> Visuals {
     }
     v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: t.shadow };
     v.window_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: t.shadow };
-    v.text_cursor.stroke = Stroke::new(1.0, ACCENT);
+    v.text_cursor.stroke = Stroke::new(1.0, t.mark());
     v
 }
 
@@ -918,10 +918,16 @@ mod tests {
             for bg in [t.field, t.hover, t.panel] {
                 at_least(t.indicator(), bg, "an active indicator");
             }
+            // A position mark (the alignment grid, a prototype's easing curve and its dot) on the
+            // field it is drawn in, and a hovered layer's outline on the panel.
+            for bg in [t.field, t.panel] {
+                at_least(t.mark(), bg, "a position mark");
+            }
         }
         // The plain themes keep their accent indicators.
         for t in [Tokens::light(), Tokens::dark()] {
             assert_eq!(slider_track(t, 0.5), (Some(t.accent), t.border, None));
+            assert_eq!(t.mark(), ACCENT);
         }
     }
 
@@ -975,12 +981,17 @@ mod tests {
             at_least(ink_on(t.success), t.success, 4.5, "badge text");
             at_least(t.menu_dim_on(true), t.menu_hover, 4.5, "value on a hovered menu row");
             at_least(t.menu_dim_on(false), t.menu, 4.5, "value on a menu row");
+            // The caret where typing lands, on the field being edited and on a panel's own text box.
+            for bg in [t.field, t.panel] {
+                at_least(visuals(t).text_cursor.stroke.color, bg, 3.0, "text caret");
+            }
         }
         // The plain themes keep their look: primary buttons unedged, badges white.
         for t in [Tokens::light(), Tokens::dark()] {
             assert_eq!(primary_button(t, None).1, None);
             assert_eq!(ink_on(t.success), Color32::WHITE);
             assert_eq!(visuals(t).widgets.active.bg_stroke.color, ACCENT);
+            assert_eq!(visuals(t).text_cursor.stroke.color, ACCENT);
         }
     }
 

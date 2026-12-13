@@ -129,3 +129,40 @@ fn a_hidden_component_name_keeps_the_dim_text_floor_of_3_to_1() {
         }
     }
 }
+
+/// With enhanced contrast in either theme, a selected layer's row and a selected component's row
+/// are outlined 3:1 apart from the panel while the keyboard is elsewhere (selected on the canvas),
+/// not only tinted.
+#[test]
+fn selected_rows_are_outlined_with_enhanced_contrast() {
+    for dark in [false, true] {
+        let mut s = Session::new();
+        let r = id(s.execute("shape.rectangle", &json!({"x": 200, "y": 0, "width": 20, "height": 20, "props": {"name": "Plain"}})).unwrap());
+        let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 40, "props": {"name": "Button"}})).unwrap());
+        let c = id(s.execute("component.create", &json!({"ids": [f]})).unwrap());
+        s.execute(if dark { "view.themeDark" } else { "view.themeLight" }, &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [r, c]})).unwrap();
+        s.prefs.enhanced_contrast = true;
+        let mut u = Ui::new(s);
+        u.frame(vec![]);
+        let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+        let t = Tokens::get(&u.ctx);
+        assert!(t.contrast);
+        let focused = u.ctx.memory(|m| m.focused()).and_then(|f| u.ctx.read_response(f)).map(|r| r.rect);
+        for name in ["Plain", "Button"] {
+            let at = name_pos(&shapes, name);
+            assert!(!focused.is_some_and(|f| f.contains(at)), "the keyboard is away from {name}'s row (dark {dark})");
+            let edge = shapes
+                .iter()
+                .find_map(|sh| match sh {
+                    Shape::Rect(x) if x.fill == Color32::TRANSPARENT && x.stroke.width > 0.0 && x.rect.contains(at) && x.rect.width() > 100.0 => {
+                        Some(x.stroke.color)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name}'s selected row is outlined (dark {dark})"));
+            let ratio = color(edge).contrast(color(t.panel));
+            assert!(ratio >= 3.0, "{name}'s row outline {edge:?} is {ratio:.2}:1 on the panel (dark {dark})");
+        }
+    }
+}
