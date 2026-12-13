@@ -1234,6 +1234,10 @@ fn a_border_on_cut_corners_is_hit_where_it_is_painted() {
         ((200.0, 100.0), 50.0, CornerStyle::Chamfer, [30.0, 0.0, 0.0, 0.0], StrokeAlign::Inside, (36.0, 34.0), true),
         // The same distance from the cut, but under the left border, which has no width.
         ((200.0, 100.0), 50.0, CornerStyle::Chamfer, [0.0; 4], StrokeAlign::Inside, (36.0, 34.0), false),
+        // Only the top has a width: the part of the cut on the top's side of the diagonal is
+        // its border; the mirror image, on the left's side, is not.
+        ((200.0, 100.0), 50.0, CornerStyle::Chamfer, [30.0, 0.0, 0.0, 0.0], StrokeAlign::Inside, (36.0, 34.0), true),
+        ((200.0, 100.0), 50.0, CornerStyle::Chamfer, [30.0, 0.0, 0.0, 0.0], StrokeAlign::Inside, (34.0, 36.0), false),
         ((200.0, 100.0), 50.0, CornerStyle::Chamfer, [30.0, 0.0, 0.0, 0.0], StrokeAlign::Inside, (100.0, 50.0), false),
         // Past the cut corner there is no shape to border.
         ((200.0, 100.0), 50.0, CornerStyle::Chamfer, [30.0, 0.0, 0.0, 0.0], StrokeAlign::Inside, (5.0, 5.0), false),
@@ -1268,6 +1272,26 @@ fn a_border_on_smoothed_corners_is_hit_where_it_is_painted() {
     let hit = |x: f64, y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 2.0, None);
     assert_eq!(hit(5000.0, 9500.0), Some(r));
     assert_eq!(hit(270.0, 9000.0), None);
+}
+
+#[test]
+fn a_border_outside_smoothed_corners_is_hit_where_it_is_painted() {
+    // Widths that differ across a corner make its outer edge an ellipse, not a smoothed curve, and
+    // the border is the ring between that edge and the shape's own (smoothed) outline.
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 1500.0, 1500.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills.clear();
+    n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    (n.stroke.weight, n.stroke.sides, n.stroke.align) = (0.0, Some([0.0, 0.0, 3.0, 0.0]), StrokeAlign::Outside);
+    (n.corners.radii, n.corners.smoothing) = ([300.0; 4], 1.0);
+    let hit = |x: f64, y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 2.0, None);
+    // Painted: between the smoothed corner and the ellipse round it.
+    assert_eq!(hit(5.0, 1246.0), Some(r));
+    // Not the border: the middle of the shape, and the straight run of the left side, no border.
+    assert_eq!(hit(750.0, 750.0), None);
+    assert_eq!(hit(-10.0, 700.0), None);
 }
 
 #[test]

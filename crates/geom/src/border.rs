@@ -49,14 +49,26 @@ impl BorderEdges {
     /// Whether `p` is on the border, or within about `tol` of it. Corner smoothing is not taken
     /// into account.
     pub fn covers(&self, p: Point, tol: f64) -> bool {
-        let grow = |radii: CornerPairs, by: f64| radii.map(|(rx, ry)| if rx > 0.0 { ((rx + by).max(0.0), (ry + by).max(0.0)) } else { (rx, ry) });
-        if !in_corner_rect(self.outer.inflate(tol, tol), grow(self.outer_radii, tol), p) {
-            return false;
-        }
+        self.in_outer(p, tol) && self.out_of_hole(p, tol)
+    }
+
+    /// Whether `p` is inside the outer edge, or within about `tol` of it.
+    pub fn in_outer(&self, p: Point, tol: f64) -> bool {
+        in_corner_rect(self.outer.inflate(tol, tol), grow(self.outer_radii, tol), p)
+    }
+
+    /// Whether `p` is outside the hole the border leaves (there is none where the widths meet), or
+    /// within about `tol` of its edge.
+    pub fn out_of_hole(&self, p: Point, tol: f64) -> bool {
         self.inner.is_none_or(|inner| {
             inner.width() <= 2.0 * tol || inner.height() <= 2.0 * tol || !in_corner_rect(inner.inflate(-tol, -tol), grow(self.inner_radii, -tol), p)
         })
     }
+}
+
+/// `radii` grown by `by` (shrunk when negative), square corners staying square.
+fn grow(radii: CornerPairs, by: f64) -> CornerPairs {
+    radii.map(|(rx, ry)| if rx > 0.0 { ((rx + by).max(0.0), (ry + by).max(0.0)) } else { (rx, ry) })
 }
 
 /// Whether `p` is in rectangle `r` with a quarter ellipse at each corner.
