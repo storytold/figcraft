@@ -232,3 +232,91 @@ fn pasting_a_set_as_instances_into_a_set_gives_the_instance() {
     let doc = s.doc().unwrap();
     assert!(matches!(doc.node(pasted).unwrap().kind, NodeKind::Instance { .. }), "{:?}", doc.node(pasted).unwrap().kind);
 }
+
+/// Let go of `layer` (by the pointer) at (`x`, `y`), after a drag with a move halfway.
+fn drag_to(s: &mut Session, layer: NodeId, x: f64, y: f64) -> crate::Result<()> {
+    let from = s.doc().unwrap().bounds_of(&[layer]).unwrap().center();
+    s.pointer(&PointerEvent::at(PointerKind::Down, from.x, from.y, 1.0))?;
+    s.pointer(&PointerEvent::at(PointerKind::Move, (from.x + x) / 2.0, (from.y + y) / 2.0, 1.0))?;
+    s.pointer(&PointerEvent::at(PointerKind::Move, x, y, 1.0))?;
+    s.pointer(&PointerEvent::at(PointerKind::Up, x, y, 1.0))
+}
+
+#[test]
+fn a_layer_dragged_into_an_auto_layout_set_becomes_a_variant() {
+    let mut s = Session::new();
+    let set = set(&mut s);
+    ex(&mut s, "node.set", json!({"id": set, "props": {"layout": "horizontal", "padding": 0, "gap": 0}}));
+    let rect = id(&ex(&mut s, "shape.rectangle", json!({"x": 600, "y": 0, "width": 40, "height": 40})));
+    let into = s.doc().unwrap().bounds_of(&[set]).unwrap().center();
+    drag_to(&mut s, rect, into.x, into.y).unwrap();
+    let doc = s.doc().unwrap();
+    let variant = doc.node(rect).unwrap().parent.unwrap();
+    assert_ne!(variant, set, "left plain in the set");
+    assert!(matches!(doc.node(variant).unwrap().kind, NodeKind::Component { .. }), "{:?}", doc.node(variant).unwrap().kind);
+    assert_eq!(doc.node(variant).unwrap().parent, Some(set));
+}
+
+#[test]
+fn the_last_layer_of_an_instances_slot_stays_when_dragged_into_a_set() {
+    use crate::components::tests::{copy_of, kids};
+    use crate::slot_tests::slot_card;
+    let mut s = Session::new();
+    let (c, _, content, _) = slot_card(&mut s);
+    ex(&mut s, "component.editProperty", json!({"id": c, "name": "Content", "minItems": 1}));
+    let i = id(&ex(&mut s, "instance.create", json!({"component": c, "x": 400, "y": 0})));
+    let slot = copy_of(&s, i, content);
+    let only = kids(&s, slot);
+    assert_eq!(only.len(), 1);
+    // A set to let go in, away from the card.
+    let target = set(&mut s);
+    ex(&mut s, "node.set", json!({"id": target, "props": {"x": 1200, "y": 0, "width": 400, "height": 400}}));
+    let into = s.doc().unwrap().bounds_of(&[target]).unwrap();
+    // The layer selected, so the press on it drags it, not the instance.
+    ex(&mut s, "select.set", json!({"ids": [only[0]]}));
+    let _ = drag_to(&mut s, only[0], into.x0 + 300.0, into.y0 + 300.0);
+    assert_eq!(kids(&s, slot), only, "the slot's last layer went into the set");
+    assert_eq!(s.doc().unwrap().node(target).unwrap().children.len(), 2);
+}
+
+#[test]
+fn variables_naming_two_variants_each_in_part_settle_on_one() {
+    use figcraft_doc::VariableValue;
+    let mut s = Session::new();
+    let set = named_set(&mut s, &["State=A, Size=Small", "State=B, Size=Large"]);
+    let kids = s.doc().unwrap().node(set).unwrap().children.clone();
+    let inst = id(&ex(&mut s, "instance.create", json!({"component": kids[0], "x": 600, "y": 0})));
+    let bindings = [("State".to_string(), VariableValue::String("B".into())), ("Size".to_string(), VariableValue::String("Small".into()))];
+    let shown = |s: &Session| match &s.doc().unwrap().node(inst).unwrap().kind {
+        NodeKind::Instance { component, .. } => *component,
+        other => panic!("{other:?}"),
+    };
+    // Each refresh reads the same variables; none may switch to the other variant again.
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        crate::cmd::component::apply_prop_bindings(s.doc_mut().unwrap(), inst, &bindings);
+        seen.push(shown(&s));
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
+    // The first property outweighs the next, and a new value for it is followed.
+    assert_eq!(seen[0], kids[1]);
+    let back = [("State".to_string(), VariableValue::String("A".into())), ("Size".to_string(), VariableValue::String("Small".into()))];
+    crate::cmd::component::apply_prop_bindings(s.doc_mut().unwrap(), inst, &back);
+    assert_eq!(shown(&s), kids[0]);
+}
+
+#[test]
+fn a_plain_layer_named_like_a_variant_is_not_one() {
+    let mut s = Session::new();
+    let set = named_set(&mut s, &["State=A", "State=B"]);
+    let rect = id(&ex(&mut s, "shape.rectangle", json!({"x": 600, "y": 0, "width": 40, "height": 40})));
+    let doc = s.doc_mut().unwrap();
+    // Put in without becoming a variant, as a file from elsewhere can have it.
+    doc.reparent(rect, set, None).unwrap();
+    doc.get_mut(rect).unwrap().name = "State=Pill".into();
+    let wanted = std::collections::BTreeMap::from([("State".to_string(), "Pill".to_string())]);
+    let found = crate::components::find_variant(doc, set, &wanted);
+    assert!(found.is_some_and(|f| f != rect), "{found:?}");
+    let found = crate::components::find_variant_changing(doc, set, &wanted, &["State".to_string()]);
+    assert!(found.is_some_and(|f| f != rect), "{found:?}");
+}

@@ -197,8 +197,20 @@ impl Session {
                     let sources = if duplicate { ids.clone() } else { Vec::new() };
                     let moving = if duplicate { sel } else { ids };
                     let doc = self.doc()?.clone();
-                    // Each layer with the parent it had, for what arrives in a component set.
-                    let was: Vec<(NodeId, Option<NodeId>)> = moving.iter().map(|m| (*m, doc.node(*m).and_then(|n| n.parent))).collect();
+                    // Each layer with the parent it had before the drag, for what arrives in a component
+                    // set. The preview may have moved it already (into an auto layout set's slot), so
+                    // the gesture's first document says where it was; a copy's is its source's.
+                    let first = self.ds()?.interaction.as_ref().map(|it| it.doc.clone());
+                    let was: Vec<(NodeId, Option<NodeId>)> = moving
+                        .iter()
+                        .enumerate()
+                        .map(|(k, m)| {
+                            let origin = if duplicate && sources.len() == moving.len() { sources.get(k).copied().unwrap_or(*m) } else { *m };
+                            let parent =
+                                first.as_ref().and_then(|f| f.node(origin)).map_or_else(|| doc.node(*m).and_then(|n| n.parent), |n| n.parent);
+                            (*m, parent)
+                        })
+                        .collect();
                     let in_al =
                         moving.iter().any(|m| doc.node(*m).and_then(|n| n.parent).and_then(|p| doc.node(p)).is_some_and(|p| p.layout.is_some()));
                     let target = drop_target.unwrap_or(page);
@@ -225,13 +237,17 @@ impl Session {
                     let wrapped = crate::cmd::component::adopt_into_sets(self.ds_mut()?.doc_mut(), &was)?;
                     crate::normalize(self.ds_mut()?.doc_mut(), &doc);
                     self.select_instead(&wrapped);
+                    // What is checked is the layers dropped, as they were in the document the gesture
+                    // began with, and the components that now hold them.
+                    let dropped = moving.clone();
                     let moving: Vec<NodeId> =
                         moving.iter().map(|m| wrapped.iter().find(|(layer, _)| layer == m).map_or(*m, |(_, component)| *component)).collect();
+                    let checked = [dropped, moving.clone()].concat();
                     // Reordering or dragging layers out of an instance (outside its slots), or
                     // moving layers inside one, are edits only its main can make, and a slot takes
                     // only what its settings allow: the gesture is undone.
-                    if self.refused(&moving, true) {
-                        refusal = self.slot_refused(&moving);
+                    if self.refused(&checked, true) {
+                        refusal = self.slot_refused(&checked);
                         self.cancel_interaction()?;
                     } else {
                         self.select_dropped_stacks();

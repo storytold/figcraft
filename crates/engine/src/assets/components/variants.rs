@@ -79,31 +79,63 @@ pub fn variants_with(doc: &Document, set: NodeId, prop: &str, value: &str) -> Ve
 /// [`find_variant`] for a change of the properties `changed`: without a variant matching all of
 /// `wanted`, one that has the new values of `changed` wins over one that keeps more of the others.
 pub fn find_variant_changing(doc: &Document, set: NodeId, wanted: &BTreeMap<String, String>, changed: &[String]) -> Option<NodeId> {
-    let s = doc.node(set)?;
     let has = |c: &NodeId, wanted: &BTreeMap<String, String>| {
         doc.node(*c).map(|n| variant_props(&n.name)).is_some_and(|p| wanted.iter().all(|(k, v)| p.get(k) == Some(v)))
     };
-    if let Some(exact) = s.children.iter().copied().find(|c| has(c, wanted)) {
+    if let Some(exact) = variants_in(doc, set).find(|c| has(c, wanted)) {
         return Some(exact);
     }
     let asked: BTreeMap<String, String> = wanted.iter().filter(|(k, _)| changed.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     let score = |c: &NodeId| doc.node(*c).map(|n| variant_props(&n.name)).map(|p| wanted.iter().filter(|(k, v)| p.get(*k) == Some(*v)).count());
-    s.children
-        .iter()
-        .copied()
+    variants_in(doc, set)
         .filter(|c| !asked.is_empty() && has(c, &asked))
         .max_by_key(|c| score(c).unwrap_or(0))
         .or_else(|| find_variant(doc, set, wanted))
 }
 
+/// The variant of `set` that the property values `bound` (variables' values) ask for, chosen the
+/// same way whichever variant an instance shows now, so a refresh settles and never flips between
+/// two variants that each match some of them: the one matching the most properties, the properties
+/// in the order the set lists them (the first outweighs the rest); then the one that keeps
+/// the most of the other properties of `current`; then `current` itself, then the first in layer
+/// order. A value that no variant has is skipped by the caller.
+pub fn find_variant_bound(doc: &Document, set: NodeId, bound: &BTreeMap<String, String>, current: NodeId) -> Option<NodeId> {
+    let order: Vec<String> = variant_options(doc, set).into_iter().map(|(name, _)| name).collect();
+    let now = doc.node(current).map(|n| variant_props(&n.name)).unwrap_or_default();
+    let key = |c: NodeId| {
+        let props = doc.node(c).map(|n| variant_props(&n.name)).unwrap_or_default();
+        let matches: Vec<bool> = order.iter().filter(|o| bound.contains_key(*o)).map(|o| props.get(o) == bound.get(o)).collect();
+        let kept = now.iter().filter(|(k, v)| !bound.contains_key(*k) && props.get(*k) == Some(*v)).count();
+        (matches, kept, c == current)
+    };
+    let mut best = None;
+    for c in variants_in(doc, set) {
+        let k = key(c);
+        if best.as_ref().is_none_or(|(_, b)| k > *b) {
+            best = Some((c, k));
+        }
+    }
+    best.map(|(c, _)| c)
+}
+
+/// The variants of `set`: its component children, in layer order (a plain layer named like a
+/// variant is not one).
+fn variants_in(doc: &Document, set: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    doc.node(set)
+        .map(|s| s.children.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .copied()
+        .filter(|c| doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. })))
+}
+
 /// The variant in `set` matching `wanted` best: all given properties equal, or else the most.
 pub fn find_variant(doc: &Document, set: NodeId, wanted: &BTreeMap<String, String>) -> Option<NodeId> {
-    let s = doc.node(set)?;
     let score = |c: &NodeId| doc.node(*c).map(|n| variant_props(&n.name)).map(|p| wanted.iter().filter(|(k, v)| p.get(*k) == Some(*v)).count());
-    if let Some(exact) = s.children.iter().copied().find(|c| score(c) == Some(wanted.len())) {
+    if let Some(exact) = variants_in(doc, set).find(|c| score(c) == Some(wanted.len())) {
         return Some(exact);
     }
-    s.children.iter().copied().filter(|c| score(c).is_some()).max_by_key(|c| score(c).unwrap_or(0))
+    variants_in(doc, set).filter(|c| score(c).is_some()).max_by_key(|c| score(c).unwrap_or(0))
 }
 
 /// Check that every instance mirrors its main's layer structure (tests and diagnostics): each
