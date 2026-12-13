@@ -493,6 +493,7 @@ fn home_tab(app: &mut FigApp, ui: &mut Ui, t: &Tokens, x: f32, rect: Rect) -> f3
     crate::a11y::tab(&hresp, tr("Home"), home_active);
     if home_active {
         ui.painter().rect_filled(hr, CornerRadius::ZERO, t.tab_active);
+        active_marker(ui.painter(), hr, t);
     } else if hresp.hovered() {
         ui.painter().rect_filled(hr, CornerRadius::ZERO, t.hover);
     }
@@ -661,6 +662,14 @@ struct TabPaint<'a> {
     rtl: bool,
 }
 
+/// The active tab's fill is only a shade off the strip: enhanced contrast also underlines it in
+/// the indicator colour, 3:1 or more on the strip.
+fn active_marker(painter: &egui::Painter, r: Rect, t: &Tokens) {
+    if t.contrast {
+        painter.rect_filled(Rect::from_min_max(pos2(r.min.x, r.max.y - 2.0), r.max), CornerRadius::ZERO, t.indicator());
+    }
+}
+
 /// Draws a document tab: background, icon, name, live mark, unsaved dot and close button.
 fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
     let TabPaint {
@@ -685,6 +694,7 @@ fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
     let painter = ui.painter().with_clip_rect(r);
     if active {
         painter.rect_filled(paint_r, CornerRadius::ZERO, t.tab_active.linear_multiply(progress));
+        active_marker(&painter, paint_r, t);
     } else if hovered || close_hovered {
         painter.rect_filled(paint_r, CornerRadius::ZERO, t.hover.linear_multiply(progress));
     }
@@ -744,6 +754,7 @@ fn present_tab(ui: &mut Ui, t: &Tokens, tab: &PresentTab, r: Rect, active: bool,
     let hovered = resp.hovered() || cresp.hovered();
     if active {
         ui.painter().rect_filled(r, CornerRadius::ZERO, t.tab_active);
+        active_marker(ui.painter(), r, t);
     } else if hovered {
         ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
     }

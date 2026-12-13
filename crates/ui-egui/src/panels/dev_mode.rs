@@ -236,6 +236,13 @@ struct Callout {
     height: f32,
 }
 
+/// The ink of a category's name on its pill of colour `fill`: white, or with enhanced contrast
+/// white or black, whichever reads 4.5:1 or more on it (any category colour).
+fn badge_ink(t: &Tokens, fill: Color32) -> Color32 {
+    let c = |x: Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+    if t.contrast && c(Color32::BLACK).contrast(c(fill)) > c(Color32::WHITE).contrast(c(fill)) { Color32::BLACK } else { Color32::WHITE }
+}
+
 /// Height of a callout's category line.
 const CATEGORY_H: f32 = 18.0;
 
@@ -265,7 +272,8 @@ impl Callout {
             let w = g.size().x.min(CALLOUT_W - 30.0);
             let pill = Rect::from_min_size(pos2(x, y - 1.0), vec2(w + 10.0, 14.0));
             painter.rect_filled(pill, CornerRadius::same(4), color);
-            painter.with_clip_rect(pill.shrink2(vec2(5.0, 0.0))).galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
+            let ink = badge_ink(t, color);
+            painter.with_clip_rect(pill.shrink2(vec2(5.0, 0.0))).galley_with_override_text_color(pill.center() - g.size() / 2.0, g, ink);
             y += CATEGORY_H;
         }
         if let Some(g) = self.note {
@@ -1241,5 +1249,30 @@ pub fn focus_bar(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
             app.run("dev.unfocus", json!({}));
         }
         None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::badge_ink;
+    use crate::theme::Tokens;
+    use egui::Color32;
+
+    /// With enhanced contrast in either theme, a category's name reads 4.5:1 or more on its pill in
+    /// every category colour (the built-in ones among them); the plain themes keep white.
+    #[test]
+    fn category_names_read_on_every_category_colour_with_enhanced_contrast() {
+        let c = |x: Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+        for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
+            let ctx = crate::framework::headless_context();
+            crate::theme::apply_with(&ctx, t, true);
+            for color in figcraft_doc::AnnotationCategory::COLORS {
+                let fill = crate::theme::doc_c32(&ctx, color);
+                let ink = badge_ink(&t, fill);
+                let ratio = c(ink).contrast(c(fill));
+                assert!(ratio >= 4.5, "dark {}: {ink:?} on the {fill:?} pill is {ratio:.2}:1", t.dark);
+            }
+        }
+        assert_eq!(badge_ink(&Tokens::light(), Color32::from_rgb(0xD9, 0x7A, 0x06)), Color32::WHITE);
     }
 }

@@ -776,6 +776,11 @@ fn quick_action_state(ui: &Ui, resp: &egui::Response, cmd: &str, tip: &str) {
     }
     if on {
         ui.painter().rect_filled(resp.rect, CornerRadius::same(5), t.pressed);
+        // The pressed fill alone is faint, and both states share the icon: enhanced contrast
+        // outlines it too.
+        if t.contrast {
+            ui.painter().rect_stroke(resp.rect, CornerRadius::same(5), Stroke::new(1.5, t.indicator()), egui::StrokeKind::Inside);
+        }
     } else if resp.hovered() {
         ui.painter().rect_filled(resp.rect, CornerRadius::same(5), t.hover);
     }

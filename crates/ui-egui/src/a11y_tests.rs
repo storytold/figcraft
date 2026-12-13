@@ -655,6 +655,44 @@ fn the_mask_button_is_a_toggle_pressed_while_it_releases_masks() {
     assert_eq!(find(&nodes, Role::Button, "Use as mask").toggled(), Some(Toggled::False));
 }
 
+/// With enhanced contrast in either theme, the pressed mask button (a mask selected on the canvas,
+/// the keyboard elsewhere) is outlined 3:1 apart from the panel, not only filled a shade off it.
+#[test]
+fn the_pressed_mask_button_is_outlined_with_enhanced_contrast() {
+    let c = |x: egui::Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+    for theme in ["view.themeLight", "view.themeDark"] {
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap()["id"].clone();
+        s.execute("object.mask", &json!({"ids": [r]})).unwrap();
+        s.execute("select.set", &json!({"ids": [r]})).unwrap();
+        s.execute(theme, &json!({})).unwrap();
+        s.prefs.enhanced_contrast = true;
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.frame(vec![]);
+        let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+        let t = crate::theme::Tokens::get(&u.ctx);
+        assert!(t.contrast);
+        let pressed: Vec<egui::Rect> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(x) if x.fill == t.pressed => Some(x.rect),
+                _ => None,
+            })
+            .collect();
+        let edge = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(x) if x.fill == egui::Color32::TRANSPARENT && x.stroke.width > 0.0 && pressed.contains(&x.rect) => {
+                    Some(x.stroke.color)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{theme}: the pressed mask button is outlined"));
+        let ratio = c(edge).contrast(c(t.panel));
+        assert!(ratio >= 3.0, "{theme}: its outline {edge:?} on the panel is {ratio:.2}:1");
+    }
+}
+
 /// Every text drawn on a highlighted (hovered or keyboard) row of the frame that gave `out`, and the
 /// row's fill.
 fn texts_on_lit_rows(out: &egui::FullOutput, lit: egui::Color32) -> Vec<(String, egui::Color32)> {

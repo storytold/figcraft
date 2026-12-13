@@ -376,3 +376,35 @@ fn gnome_layout_puts_the_buttons_where_the_desktop_does() {
     u.click(at(Caption::Close));
     assert!(u.frame(vec![]).contains(&ViewportCommand::Close));
 }
+
+/// With enhanced contrast in either theme, the active file's tab is underlined 3:1 apart from the
+/// strip, and only that tab: the fill alone is a shade off the strip.
+#[test]
+fn the_active_tab_is_underlined_with_enhanced_contrast() {
+    let c = |x: egui::Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+    for theme in ["view.themeLight", "view.themeDark"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute(theme, &json!({})).unwrap();
+        s.prefs.enhanced_contrast = true;
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.frame(vec![]);
+        let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+        let t = crate::theme::Tokens::get(&u.ctx);
+        assert!(t.contrast);
+        let marks: Vec<egui::Rect> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) if r.fill == t.indicator() && r.rect.max.y <= crate::tabs::HEIGHT + 0.5 && r.rect.height() <= 2.5 => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(marks.len(), 1, "{theme}: one tab of three is underlined: {marks:?}");
+        assert!(marks[0].width() > 60.0, "{theme}: under a file's tab, not Home");
+        let ratio = c(t.indicator()).contrast(c(t.tab_bar));
+        assert!(ratio >= 3.0, "{theme}: the underline on the strip is {ratio:.2}:1");
+    }
+}

@@ -641,7 +641,7 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, lines: &[Vec<(f32, f32)>]) 
     }
     let knob = pos2(rect.min.x + hsb.s * rect.width(), rect.min.y + (1.0 - hsb.b) * rect.height());
     ui.painter().circle_stroke(knob, 6.0, Stroke::new(2.0, Color32::WHITE));
-    ui.painter().circle_stroke(knob, 7.0, Stroke::new(1.0, Color32::from_black_alpha(80)));
+    ui.painter().circle_stroke(knob, 7.0, Stroke::new(1.0, knob_edge(&Tokens::get(ui.ctx()))));
     (changed, resp.drag_stopped() || resp.clicked())
 }
 
@@ -671,11 +671,31 @@ fn hue_slider(ui: &mut Ui, rect: Rect, hsb: &mut Hsb) -> (bool, bool) {
         .unwrap_or((false, false))
 }
 
+/// The dark edge around a knob's white ring, drawn over the colours being edited: a soft shadow,
+/// or with enhanced contrast solid black, so the white ring or its edge stands 3:1 or more apart
+/// from any colour under it (white at the square's light corner, black at its dark one).
+pub(crate) fn knob_edge(t: &Tokens) -> Color32 {
+    if t.contrast { Color32::BLACK } else { Color32::from_black_alpha(80) }
+}
+
+/// The rings around gradient stop `r` (selected or not) as (rect, stroke), innermost first: a white
+/// ring, or the accent's for the selected stop; with enhanced contrast a white ring inside a black
+/// one, twice as thick on the selected stop, so one of the two stands apart from any stop colour
+/// and the ramp around it.
+pub(crate) fn stop_rings(t: &Tokens, r: Rect, selected: bool) -> Vec<(Rect, Stroke)> {
+    if t.contrast {
+        let w = if selected { 2.0 } else { 1.0 };
+        vec![(r, Stroke::new(w, Color32::WHITE)), (r.expand(w), Stroke::new(w, Color32::BLACK))]
+    } else {
+        vec![(r, Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { crate::theme::ACCENT } else { Color32::WHITE }))]
+    }
+}
+
 fn slider_knob(ui: &mut Ui, rect: Rect, t: f32, id: Id) -> Option<(f32, bool)> {
     let resp = ui.interact(rect.expand(4.0), id, Sense::click_and_drag());
     let x = rect.min.x + t.clamp(0.0, 1.0) * rect.width();
     ui.painter().circle_stroke(pos2(x, rect.center().y), rect.height() / 2.0 + 1.0, Stroke::new(2.0, Color32::WHITE));
-    ui.painter().circle_stroke(pos2(x, rect.center().y), rect.height() / 2.0 + 2.0, Stroke::new(1.0, Color32::from_black_alpha(80)));
+    ui.painter().circle_stroke(pos2(x, rect.center().y), rect.height() / 2.0 + 2.0, Stroke::new(1.0, knob_edge(&Tokens::get(ui.ctx()))));
     if (resp.dragged() || resp.clicked() || resp.drag_started())
         && let Some(p) = resp.interact_pointer_pos()
     {
@@ -1050,12 +1070,9 @@ fn gradient_controls(
         let r = Rect::from_center_size(pos2(x, bar.center().y), vec2(12.0, 18.0));
         let resp = ui.interact(r, Id::unique(("cp_stopk", i)), Sense::click_and_drag());
         ui.painter().rect_filled(r, CornerRadius::same(3), doc_c32(ui.ctx(), s.color.with_alpha(1.0)));
-        ui.painter().rect_stroke(
-            r,
-            CornerRadius::same(3),
-            Stroke::new(if i == sel { 2.0 } else { 1.0 }, if i == sel { crate::theme::ACCENT } else { Color32::WHITE }),
-            StrokeKind::Outside,
-        );
+        for (ring, stroke) in stop_rings(t, r, i == sel) {
+            ui.painter().rect_stroke(ring, CornerRadius::same(3), stroke, StrokeKind::Outside);
+        }
         if resp.clicked() || resp.drag_started() {
             sel = i;
         }
@@ -2036,6 +2053,74 @@ mod tests {
     use super::*;
     use crate::layers_drag_tests::Ui;
     use figcraft_engine::Session;
+
+    fn lum(x: Color32) -> figcraft_color::Color {
+        figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0)
+    }
+
+    /// The best contrast any of `rings` reaches on `under`.
+    fn best(rings: &[Color32], under: Color32) -> f32 {
+        rings.iter().map(|r| lum(*r).contrast(lum(under))).fold(0.0, f32::max)
+    }
+
+    /// With enhanced contrast in either theme, the saturation/brightness knob painted at the
+    /// square's white corner, its black corner and its full hue keeps a ring 3:1 apart from the
+    /// colour under it.
+    #[test]
+    fn the_colour_knob_stands_out_on_any_colour_with_enhanced_contrast() {
+        for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
+            let ctx = crate::framework::headless_context();
+            crate::theme::apply_with(&ctx, t, true);
+            for (s, b) in [(0.0, 1.0), (0.0, 0.0), (1.0, 1.0)] {
+                let mut hsb = Hsb { h: 160.0, s, b };
+                let mut under = Color32::WHITE;
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    sv_square(ui, Rect::from_min_size(pos2(20.0, 20.0), vec2(AREA, AREA)), &mut hsb, &[]);
+                    under = if b == 0.0 {
+                        Color32::BLACK
+                    } else if s == 0.0 {
+                        Color32::WHITE
+                    } else {
+                        hue_color(ui.ctx(), 160.0)
+                    };
+                });
+                out.textures_delta.clear();
+                let rings: Vec<Color32> = crate::live_tests::flat(&out.shapes)
+                    .into_iter()
+                    .filter_map(|sh| match sh {
+                        egui::Shape::Circle(c) if c.stroke.width > 0.0 => Some(c.stroke.color),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(!rings.is_empty(), "the knob is painted");
+                let ratio = best(&rings, under);
+                assert!(ratio >= 3.0, "dark {}: the knob's rings {rings:?} on {under:?} reach {ratio:.2}:1", t.dark);
+            }
+        }
+    }
+
+    /// With enhanced contrast in either theme, a gradient stop's rings keep one 3:1 apart from the
+    /// stop's own colour and the ramp around it, whether that is the accent green, white or black,
+    /// and the selected stop's rings are wider than the others'.
+    #[test]
+    fn gradient_stops_stand_out_on_any_colour_with_enhanced_contrast() {
+        let r = Rect::from_center_size(pos2(50.0, 20.0), vec2(12.0, 18.0));
+        for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
+            let selected = stop_rings(&t, r, true);
+            let other = stop_rings(&t, r, false);
+            let width = |rings: &[(Rect, Stroke)]| rings.iter().map(|(_, s)| s.width).sum::<f32>();
+            assert!(width(&selected) > width(&other), "the selected stop is told apart by more than colour");
+            for under in [crate::theme::ACCENT, Color32::WHITE, Color32::BLACK, Color32::from_rgb(0x80, 0x80, 0x80)] {
+                for rings in [&selected, &other] {
+                    let colours: Vec<Color32> = rings.iter().map(|(_, s)| s.color).collect();
+                    let ratio = best(&colours, under);
+                    assert!(ratio >= 3.0, "dark {}: the stop's rings {colours:?} on {under:?} reach {ratio:.2}:1", t.dark);
+                }
+            }
+        }
+        // The plain themes keep the selected stop's accent ring.
+        assert_eq!(stop_rings(&Tokens::light(), r, true)[0].1.color, crate::theme::ACCENT);
+    }
 
     #[test]
     fn dragging_records_only_the_final_colour_in_recent_colors() {
