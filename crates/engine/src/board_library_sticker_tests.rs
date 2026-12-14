@@ -1,0 +1,187 @@
+//! Stickers from the file's enabled libraries: `board.stickers` lists and searches them beside the
+//! built-in ones, `board.sticker {component}` and the Stamp tool place one as an instance stuck to
+//! the object under it, counted as an insertion, and the stickers used last are kept with the
+//! preferences.
+
+use figcraft_doc::{BoardItem, NodeId, NodeKind};
+use figcraft_geom::Point;
+use serde_json::{Value, json};
+
+use crate::board::StickerRef;
+use crate::board_tests::{board, id, node};
+use crate::tools::{PointerEvent, PointerKind, ToolId};
+use crate::{Prefs, Session};
+
+/// A library file named `name` publishing a component for each of `components`, saved where a
+/// board can enable it: its path.
+fn library_file(name: &str, components: &[&str]) -> String {
+    let mut a = Session::new();
+    a.execute("file.rename", &json!({"name": name})).unwrap();
+    for (i, c) in components.iter().enumerate() {
+        let f = id(&a.execute("frame.create", &json!({"x": i as f64 * 200.0, "y": 0, "width": 80, "height": 60, "name": c})).unwrap(), "id");
+        a.execute("component.create", &json!({"ids": [f]})).unwrap();
+    }
+    a.execute("library.publish", &json!({})).unwrap();
+    let tag: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+    let path = std::env::temp_dir().join(format!("figcraft-stickers-{tag}-{}-{:?}.figcraft", std::process::id(), std::thread::current().id()));
+    a.execute("file.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// A board with library `path` enabled: the session and the library's id.
+fn board_with(path: &str) -> (Session, String) {
+    let mut s = board();
+    let lib = s.execute("library.add", &json!({"path": path})).unwrap()["id"].as_str().unwrap().to_string();
+    (s, lib)
+}
+
+fn names(list: &Value) -> Vec<String> {
+    list.as_array().unwrap().iter().map(|k| k["name"].as_str().unwrap().to_string()).collect()
+}
+
+fn library_stickers(s: &Session) -> Vec<NodeId> {
+    s.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::Sticker { sticker: None, .. }))).map(|n| n.id).collect()
+}
+
+#[test]
+fn with_no_sticker_library_enabled_only_the_built_in_stickers_show() {
+    let mut s = board();
+    let built_in = names(&s.execute("board.stickers", &json!({})).unwrap());
+    assert_eq!(built_in.len(), figcraft_doc::Sticker::ALL.len());
+    // A library whose components aren't stickers adds none.
+    let path = library_file("Kit", &["Button", "Card"]);
+    s.execute("library.add", &json!({"path": path})).unwrap();
+    assert_eq!(names(&s.execute("board.stickers", &json!({})).unwrap()), built_in);
+    assert!(crate::board::sticker_libraries(&mut s, "", false).is_empty());
+    assert!(s.execute("board.sticker", &json!({"component": "Button"})).is_err(), "not a sticker");
+}
+
+#[test]
+fn a_library_sticker_is_found_by_search_placed_stuck_to_its_sticky_and_counted() {
+    let path = library_file("Kit", &["Heart sticker", "Stickers/Star", "Button"]);
+    let (mut s, lib) = board_with(&path);
+    let all = s.execute("board.stickers", &json!({})).unwrap();
+    let listed = names(&all);
+    assert!(listed.contains(&"Heart sticker".to_string()) && listed.contains(&"Stickers/Star".to_string()), "{listed:?}");
+    assert!(!listed.contains(&"Button".to_string()), "only the components named as stickers");
+    let heart = all.as_array().unwrap().iter().find(|k| k["name"] == "Heart sticker").unwrap().clone();
+    assert_eq!((heart["library"].as_str(), heart["libraryName"].as_str()), (Some(lib.as_str()), Some("Kit")));
+    // Part of a name, in any case, filters the list.
+    assert_eq!(names(&s.execute("board.stickers", &json!({"query": "HEA"})).unwrap()), ["Heart sticker"]);
+    assert!(names(&s.execute("board.stickers", &json!({"query": "rocket"})).unwrap()).iter().all(|n| n.contains("Rocket")));
+
+    let sticky = id(&s.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap(), "id");
+    let steps = s.undo_depth().0;
+    let r = s.execute("board.sticker", &json!({"component": heart["component"], "x": 60, "y": 70})).unwrap();
+    let k = id(&r, "id");
+    assert_eq!((r["name"].as_str(), r["library"].as_str()), (Some("Heart sticker"), Some(lib.as_str())));
+    assert_eq!(s.undo_depth().0, steps + 1, "one undo step");
+    assert_eq!(s.selection(), vec![k]);
+    let n = node(&s, k);
+    assert!(matches!(n.kind, NodeKind::Instance { .. }), "an instance of the library component");
+    assert!(matches!(n.board, Some(BoardItem::Sticker { sticker: None, on: Some(o), .. }) if o == sticky));
+    assert_eq!(s.doc().unwrap().world_bounds(k).unwrap().center(), Point::new(60.0, 70.0));
+    // One insertion of that component in the library's usage.
+    let key = NodeId(heart["component"].as_u64().unwrap());
+    let inserted: u32 = s.doc().unwrap().libraries.inserted.iter().filter(|c| c.library == lib && c.key == key).map(|c| c.count).sum();
+    assert_eq!(inserted, 1);
+    // It moves with its sticky, as the built-in stickers do.
+    s.execute("transform.move", &json!({"ids": [sticky], "dx": 0, "dy": 300})).unwrap();
+    assert_eq!(s.doc().unwrap().world_bounds(k).unwrap().center(), Point::new(60.0, 370.0));
+    // Saved and read back, it is still a sticker on its sticky.
+    let (back, _) = figcraft_format::from_json(&figcraft_format::to_json(s.doc().unwrap()).unwrap().to_string()).unwrap();
+    assert_eq!(back.node(k).unwrap().board, node(&s, k).board);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(library_stickers(&s).is_empty(), "undo takes it away");
+}
+
+#[test]
+fn every_component_of_a_sticker_library_is_a_sticker() {
+    let path = library_file("Team stickers", &["Party hat", "Balloon"]);
+    let (mut s, _) = board_with(&path);
+    let listed = names(&s.execute("board.stickers", &json!({})).unwrap());
+    assert!(listed.contains(&"Party hat".to_string()) && listed.contains(&"Balloon".to_string()), "{listed:?}");
+    let groups = crate::board::sticker_libraries(&mut s, "ball", false);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].stickers.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["Balloon"]);
+    s.execute("board.sticker", &json!({"component": "Party hat", "x": 0, "y": 0})).unwrap();
+    assert_eq!(library_stickers(&s).len(), 1);
+}
+
+#[test]
+fn the_stamp_tool_places_the_library_sticker_picked() {
+    let path = library_file("Kit", &["Heart sticker"]);
+    let (mut s, lib) = board_with(&path);
+    s.execute("tool.stamp", &json!({"component": "Heart sticker"})).unwrap();
+    assert!(matches!(&s.tool.board.sticker, Some(StickerRef::Library { library, .. }) if *library == lib));
+    for x in [100.0, 400.0] {
+        s.pointer(&PointerEvent::at(PointerKind::Down, x, 100.0, 1.0)).unwrap();
+        s.pointer(&PointerEvent::at(PointerKind::Up, x, 100.0, 1.0)).unwrap();
+    }
+    assert_eq!(library_stickers(&s).len(), 2, "one per click, the tool staying");
+    assert_eq!(s.tool.tool, ToolId::Stamp);
+    // Picking a built-in sticker or a stamp leaves the library one.
+    s.execute("tool.stamp", &json!({"sticker": "sun"})).unwrap();
+    assert_eq!(s.tool.board.sticker, Some(figcraft_doc::Sticker::Sun.into()));
+}
+
+#[test]
+fn the_stickers_used_last_are_kept_with_the_preferences() {
+    let path = library_file("Kit", &["Heart sticker", "Star sticker"]);
+    let (mut s, lib) = board_with(&path);
+    s.prefs_unsaved = false;
+    s.execute("board.sticker", &json!({"name": "sun"})).unwrap();
+    s.execute("board.sticker", &json!({"component": "Heart sticker"})).unwrap();
+    s.execute("board.sticker", &json!({"name": "sun"})).unwrap();
+    assert!(s.prefs_unsaved, "kept at once");
+    let recents = names(&s.execute("board.stickers", &json!({"recents": true})).unwrap());
+    assert_eq!(recents, ["Sun sticker", "Heart sticker"], "newest first, each once");
+    // After a restart: the preferences are read back from their file.
+    let saved = serde_json::to_value(&s.prefs).unwrap();
+    let back: Prefs = serde_json::from_value(saved).unwrap();
+    let (mut again, _) = board_with(&path);
+    again.prefs = back;
+    let list = again.execute("board.stickers", &json!({"recents": true})).unwrap();
+    assert_eq!(names(&list), ["Sun sticker", "Heart sticker"]);
+    assert_eq!(list[1]["library"].as_str(), Some(lib.as_str()));
+    // Without the library the file can't place it: it isn't offered.
+    again.execute("library.remove", &json!({"id": lib})).unwrap();
+    assert_eq!(names(&again.execute("board.stickers", &json!({"recents": true})).unwrap()), ["Sun sticker"]);
+    // A hand-edited file: unreadable entries are left out, and the row keeps its length.
+    let mut junk = vec![json!({"sticker": "skull"}), json!(7), json!({"library": 3})];
+    junk.extend((0..20).map(|i| json!({"library": "x", "component": i})));
+    let read: Prefs = serde_json::from_value(json!({"sticker_recents": junk})).unwrap();
+    assert_eq!(read.sticker_recents.len(), crate::board::MAX_RECENT_STICKERS);
+    assert!(read.sticker_recents.iter().all(|r| matches!(r, StickerRef::Library { .. })));
+}
+
+#[test]
+fn library_stickers_refuse_bad_input() {
+    let path = library_file("Kit", &["Heart sticker", "Button"]);
+    let (mut s, _) = board_with(&path);
+    for p in [
+        json!({"component": "Nope"}),
+        json!({"component": "Button"}),
+        json!({"component": ""}),
+        json!({"component": true}),
+        json!({"component": "Heart sticker", "name": "sun"}),
+        json!({"component": "Heart sticker", "library": "Elsewhere"}),
+        json!({"component": "Heart sticker", "library": 4}),
+        json!({"component": "Heart sticker", "x": f64::MAX}),
+    ] {
+        assert!(s.execute("board.sticker", &p).is_err(), "{p}");
+    }
+    assert!(library_stickers(&s).is_empty());
+    assert!(s.prefs.sticker_recents.is_empty(), "nothing placed, nothing remembered");
+    for p in [
+        json!({"sticker": "sun", "component": "Heart sticker"}),
+        json!({"component": "Button"}),
+        json!({"stamp": "heart", "component": "Heart sticker"}),
+    ] {
+        assert!(s.execute("tool.stamp", &p).is_err(), "{p}");
+    }
+    for p in [json!({"query": 3}), json!({"recents": "yes"})] {
+        assert!(s.execute("board.stickers", &p).is_err(), "{p}");
+    }
+}

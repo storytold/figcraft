@@ -1712,10 +1712,10 @@ pub fn published_main(doc: &mut Document, src: &Document, src_path: Option<&str>
 }
 
 /// Refuse edits of library copies, except by library commands (and imports of other files,
-/// which bring their copies along).
+/// which bring their copies along, and a board's library sticker, which copies its component in).
 pub fn check_read_only(cmd: &str, before: &Document, after: &Document) -> std::result::Result<(), String> {
     // Pastes from other files bring the library copies their instances use.
-    if cmd.starts_with("library.") || cmd == "file.import" || cmd.starts_with("edit.paste") {
+    if cmd.starts_with("library.") || cmd == "file.import" || cmd.starts_with("edit.paste") || cmd == "board.sticker" {
         return Ok(());
     }
     if !variables_unchanged(before, after) {

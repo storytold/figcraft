@@ -116,7 +116,7 @@ fn the_stamp_flyout_picks_a_sticker_that_a_click_places() {
     let of = Stamp::ALL.len() + Sticker::ALL.len();
     let rocket = Stamp::ALL.len() + Sticker::ALL.iter().position(|k| *k == Sticker::Rocket).unwrap();
     pick_option(&mut u, 7, rocket, of);
-    assert_eq!((u.app.session.tool.tool, u.app.session.tool.board.sticker), (ToolId::Stamp, Some(Sticker::Rocket)));
+    assert_eq!((u.app.session.tool.tool, u.app.session.tool.board.sticker.clone()), (ToolId::Stamp, Some(Sticker::Rocket.into())));
     // Opened again, it lists every sticker by name, the picked one on.
     let caret = pos2(group_x(&u, 7) + 42.0, pill(&u).center().y);
     click(&mut u, caret);
@@ -130,9 +130,71 @@ fn the_stamp_flyout_picks_a_sticker_that_a_click_places() {
     click(&mut u, at);
     let doc = u.app.session.doc().unwrap();
     let placed = doc.nodes().find(|n| matches!(n.board, Some(BoardItem::Sticker { .. }))).expect("a sticker placed");
-    assert!(matches!(placed.board, Some(BoardItem::Sticker { sticker: Sticker::Rocket, on: Some(o), .. }) if o == sticky));
+    assert!(matches!(placed.board, Some(BoardItem::Sticker { sticker: Some(Sticker::Rocket), on: Some(o), .. }) if o == sticky));
     let c = doc.world_bounds(placed.id).unwrap().center();
     assert!((c.x - 100.0).abs() < 1.0 && (c.y - 100.0).abs() < 1.0, "at the click: {c:?}");
+}
+
+/// The named controls on screen and where they are. AccessKit must be on.
+fn named(u: &mut Ui) -> Vec<(String, Rect)> {
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    nodes
+        .iter()
+        .filter_map(|(_, n)| Some((n.label()?, n.bounds()?)))
+        .map(|(l, b)| (l.to_string(), Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))))
+        .collect()
+}
+
+/// With a sticker library enabled, the Stamp flyout lists its stickers by name under the library's
+/// name; the search keeps those whose name holds what is typed, the built-in ones too; one picked,
+/// a click on the board places an instance of its component stuck to the sticky there, and the
+/// flyout's Recents then offer it.
+#[test]
+fn the_stamp_flyout_searches_and_picks_library_stickers() {
+    let mut lib = Session::new();
+    lib.execute("file.rename", &json!({"name": "Kit"})).unwrap();
+    for (i, name) in ["Heart sticker", "Star sticker", "Button"].into_iter().enumerate() {
+        let f = id(&lib.execute("frame.create", &json!({"x": i as f64 * 200.0, "y": 0, "width": 60, "height": 60, "name": name})).unwrap());
+        lib.execute("component.create", &json!({"ids": [f.0]})).unwrap();
+    }
+    lib.execute("library.publish", &json!({})).unwrap();
+    let path = std::env::temp_dir().join(format!("figcraft-ui-stickers-{}-{:?}.figcraft", std::process::id(), std::thread::current().id()));
+    lib.execute("file.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let mut u = board();
+    u.app.session.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
+    let sticky = id(&u.app.session.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap());
+    u.ctx.enable_accesskit();
+    let caret = pos2(group_x(&u, 7) + 42.0, pill(&u).center().y);
+    click(&mut u, caret);
+    let shown = named(&mut u);
+    let has = |shown: &[(String, Rect)], name: &str| shown.iter().any(|(l, _)| l == name);
+    for name in ["Search stickers", "Kit", "Heart sticker", "Star sticker", "Sun sticker"] {
+        assert!(has(&shown, name), "{name} in the flyout");
+    }
+    assert!(!has(&shown, "Button"), "only stickers");
+    // Typed into the search, only the matching stickers stay.
+    let field = shown.iter().find(|(l, _)| l == "Search stickers").unwrap().1;
+    click(&mut u, field.center());
+    u.frame(vec![Event::Text("HEA".into())]);
+    let shown = named(&mut u);
+    assert!(has(&shown, "Heart sticker"));
+    assert!(!has(&shown, "Star sticker") && !has(&shown, "Sun sticker"), "the others are filtered out");
+    let heart = shown.iter().find(|(l, _)| l == "Heart sticker").unwrap().1;
+    click(&mut u, heart.center());
+    assert!(matches!(&u.app.session.tool.board.sticker, Some(figcraft_engine::board::StickerRef::Library { .. })));
+    assert_eq!(u.app.ui.tool_flyout, None, "a pick closes the flyout");
+    let at = u.app.to_screen(100.0, 100.0);
+    click(&mut u, at);
+    let doc = u.app.session.doc().unwrap();
+    let placed = doc.nodes().find(|n| matches!(n.board, Some(BoardItem::Sticker { sticker: None, .. }))).expect("a library sticker placed");
+    assert!(matches!(placed.kind, figcraft_doc::NodeKind::Instance { .. }));
+    assert!(matches!(placed.board, Some(BoardItem::Sticker { on: Some(o), .. }) if o == sticky));
+    // Opened again with the search cleared, its Recents offer it.
+    u.ctx.data_mut(|d| d.remove::<String>(egui::Id::unique("sticker_query")));
+    click(&mut u, caret);
+    let shown = named(&mut u);
+    assert!(has(&shown, "Recents"));
+    assert!(shown.iter().filter(|(l, _)| l == "Heart sticker").count() >= 2, "in Recents and in its library");
 }
 
 #[test]

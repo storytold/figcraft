@@ -298,6 +298,8 @@ mod board_ink_lasso_tests;
 #[cfg(test)]
 mod board_ink_pens_tests;
 #[cfg(test)]
+mod board_library_sticker_tests;
+#[cfg(test)]
 mod board_link_tests;
 #[cfg(test)]
 mod board_mention_tests;
