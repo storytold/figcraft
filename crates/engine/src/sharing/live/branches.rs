@@ -507,6 +507,44 @@ impl Session {
         Ok(true)
     }
 
+    /// Whether shared branch `id` of document `uid` merges the way a server from before reviews
+    /// takes it: its main batch first, then the branch's state.
+    pub(crate) fn live_merges_in_two_steps(&self, uid: u64, id: &str) -> bool {
+        self.live_branch_shared(uid, id) && self.live.doc(uid).is_some_and(|l| !l.reviewed_merges)
+    }
+
+    /// Most recent main-document `ClientMsg::Changes` batch id sent for live document `main_uid`.
+    pub(crate) fn live_last_batch(&self, main_uid: u64) -> Option<u64> {
+        self.live.doc(main_uid).and_then(|l| l.last_batch)
+    }
+
+    /// On a server from before reviews: flush the main-document merge batch for shared branch
+    /// `branch_id` and defer `SetState(Merged)` until the server confirms that batch
+    /// (`before_batch`: the last batch id sent before the merge was recorded).
+    pub(crate) fn live_branch_merge(&mut self, main_uid: u64, branch_id: &str, before_batch: Option<u64>) {
+        self.live_edit(main_uid, Some("Merge branch"));
+        let sent = self.live_last_batch(main_uid).filter(|b| Some(*b) != before_batch);
+        if let Some(batch_id) = sent {
+            if let Some(live) = self.live.doc_mut(main_uid) {
+                live.pending_merges.insert(batch_id, branch_id.to_string());
+            }
+        } else {
+            self.live_branch_set_state(main_uid, branch_id, BranchState::Merged);
+        }
+    }
+
+    /// Complete or roll back a deferred two-step merge once the server accepts or rejects its
+    /// main-document batch.
+    pub(super) fn live_branch_merge_finished(&mut self, main_uid: u64, branch_id: &str, accepted: bool) {
+        if accepted {
+            self.live_branch_set_state(main_uid, branch_id, BranchState::Merged);
+        } else if let Some(m) = self.docs.iter_mut().find(|d| d.uid == main_uid)
+            && let Some(b) = m.branches_mut().iter_mut().find(|b| b.id == branch_id && b.state == BranchState::Merged)
+        {
+            b.state = BranchState::Active;
+        }
+    }
+
     /// Tell the server that shared branch `branch_id` was merged or archived.
     pub(crate) fn live_branch_set_state(&mut self, main_uid: u64, branch_id: &str, state: BranchState) {
         let Some(session_id) = self

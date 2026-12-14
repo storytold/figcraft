@@ -166,6 +166,12 @@ pub struct Live {
     /// The server supports shared branches (it sent [`ServerMsg::Branches`] after the welcome).
     pub shared_branches: bool,
     pub(super) reviewed_merges: bool,
+    /// On a server from before branch reviews (it never said `reviewed_merges`), shared-branch
+    /// merges waiting for their main `ClientMsg::Changes` batch (`batch_id`) to be accepted
+    /// before marking the branch `Merged` (`batch_id` -> `branch_id`).
+    pending_merges: BTreeMap<u64, String>,
+    /// Batch id of the most recent main-document `ClientMsg::Changes` sent in this session.
+    last_batch: Option<u64>,
     /// Synced replicas of each shared branch on this client.
     branch_replicas: BTreeMap<String, branches::SyncedBranch>,
     pending_reviews: BTreeMap<String, std::collections::VecDeque<branches::PendingReview>>,

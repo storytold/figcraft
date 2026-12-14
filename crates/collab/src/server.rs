@@ -282,6 +282,8 @@ pub struct Server {
     signals: BTreeSet<u32>,
     /// The connected clients that read shared branches.
     branches_capable: BTreeSet<u32>,
+    /// Of those, the ones that read branch reviews (the others merge the way they did before).
+    reviews_capable: BTreeSet<u32>,
     /// Legacy editors admitted without shared branches may safely resume that connection.
     main_only: BTreeSet<u32>,
     reviews: BTreeMap<String, Reviewers>,
@@ -427,6 +429,7 @@ impl Server {
             replay_new_branches: BTreeSet::new(),
             signals: BTreeSet::new(),
             branches_capable: BTreeSet::new(),
+            reviews_capable: BTreeSet::new(),
             main_only: Default::default(),
             reviews: Default::default(),
             guest_numbers: Default::default(),
@@ -795,17 +798,20 @@ impl Server {
         }
         let resume = hello.resume.filter(|r| r.session == self.session && self.issued.contains_key(&r.client_id) && self.may_resume(r));
         let reads_shared = reads_branches(&hello.client_version);
-        let branches = reads_shared && hello.client_version.split_whitespace().any(|w| w == crate::message::BRANCH_REVIEWS);
-        let legacy = reads_shared && !branches;
-        // A previous server could have given this client a shared branch. Its queue could
-        // contain the main half of a split merge, indistinguishable from a normal edit.
+        let reviews = reads_shared && hello.client_version.split_whitespace().any(|w| w == crate::message::BRANCH_REVIEWS);
+        // A client from before reviews merges a shared branch in two steps (the main edit, then
+        // the branch's state), which can't wait for a review: while no active branch has one, it
+        // shares branches as it always did; once one has, it works on main alone.
+        let legacy = reads_shared && !reviews && self.reviews_in_use();
+        // It may have had shared branches meanwhile, its queue holding the main half of such a
+        // merge, indistinguishable from a normal edit.
         if legacy
             && access == Access::Edit
             && hello.resume.is_some()
             && resume.is_none_or(|r| !self.main_only.contains(&r.client_id))
             && !self.branches.is_empty()
         {
-            return Err(refuse("open a fresh main-only session or upgrade to resume shared branches"));
+            return Err(refuse("this session's branches are under review now: update FigCraft to rejoin, or open a fresh main-only session"));
         }
         if self.peers.len() >= self.limits.max_peers && resume.is_none_or(|r| !self.peers.contains_key(&r.client_id)) {
             return Err(refuse("the session is full"));
@@ -869,6 +875,7 @@ impl Server {
         if changed {
             self.note(Journal::MainOnly { client: id, main_only });
         }
+        let branches = reads_shared && !main_only;
         let branch_versions = branches && reads_branch_versions(&hello.client_version);
         let name = if hello.name.is_empty() {
             let number = if let Some(number) = self.guest_numbers.get(&id) {
@@ -928,14 +935,21 @@ impl Server {
         }
         if branches {
             self.branches_capable.insert(id);
-            outs.push(Outgoing::To(id, ServerMsg::Branch(Box::new(BranchEvent::ReviewsReady))));
+            if reviews {
+                self.reviews_capable.insert(id);
+                outs.push(Outgoing::To(id, ServerMsg::Branch(Box::new(BranchEvent::ReviewsReady))));
+            } else {
+                self.reviews_capable.remove(&id);
+            }
             outs.push(Outgoing::To(id, readable(ServerMsg::Branches(self.wire_branches_within_limit()), reads)));
-
-            for b in &self.branches {
-                outs.push(Outgoing::To(id, self.review_snapshot(&b.id)));
+            if reviews {
+                for b in &self.branches {
+                    outs.push(Outgoing::To(id, self.review_snapshot(&b.id)));
+                }
             }
         } else {
             self.branches_capable.remove(&id);
+            self.reviews_capable.remove(&id);
         }
         if branch_versions {
             self.branch_versions_capable.insert(id);
@@ -973,6 +987,7 @@ impl Server {
         self.signals.remove(&id);
         self.high_five_capable.remove(&id);
         self.branches_capable.remove(&id);
+        self.reviews_capable.remove(&id);
         self.branch_versions_capable.remove(&id);
         self.reads.remove(&id);
         self.high_fives.remove(&id);
@@ -1128,6 +1143,12 @@ impl Server {
         self.log_bytes
     }
 
+    /// Whether an active shared branch has reviewers: clients from before reviews then can't
+    /// merge, so they don't get shared branches.
+    fn reviews_in_use(&self) -> bool {
+        self.branches.iter().any(|b| b.status == BranchStatus::Active && self.reviews.get(&b.id).is_some_and(|rows| !rows.is_empty()))
+    }
+
     fn changes_requested(&self, id: &str) -> bool {
         self.reviews.get(id).is_some_and(|rows| rows.values().any(|r| r.decision == Decision::ChangesRequested))
     }
@@ -1160,7 +1181,7 @@ impl Server {
         }
         let target = merge.as_ref().and_then(|(id, ..)| self.branches.iter().position(|b| b.id == *id && b.status == BranchStatus::Active));
         let review_error = if let Some((id, rev, confirmed)) = &merge {
-            if !self.branches_capable.contains(&from) || target.is_none() {
+            if !self.reviews_capable.contains(&from) || target.is_none() {
                 Some("the shared branch is no longer available for merge")
             } else if !confirmed && self.changes_requested(id) {
                 Some("changes have been requested. Confirm to merge anyway")
@@ -1588,16 +1609,20 @@ impl Server {
     }
 
     fn broadcast_reviews(&self, id: &str) -> Vec<Outgoing> {
-        self.branches_capable.iter().map(|peer| Outgoing::To(*peer, self.review_snapshot(id))).collect()
+        self.reviews_capable.iter().map(|peer| Outgoing::To(*peer, self.review_snapshot(id))).collect()
     }
 
     fn branch_review(&mut self, from: u32, id: String, reviewer: String, review: BranchReview) -> Vec<Outgoing> {
-        if !self.branches_capable.contains(&from) {
+        if !self.reviews_capable.contains(&from) {
             return Vec::new();
         }
         let reject = |reason: &str| {
             vec![Outgoing::To(from, ServerMsg::Branch(Box::new(BranchEvent::ReviewRejected { id: id.clone(), reason: reason.to_owned() })))]
         };
+        // Someone here merges the way earlier versions do, without waiting for reviews.
+        if self.branches_capable.iter().any(|c| !self.reviews_capable.contains(c)) {
+            return reject("someone in this session uses an earlier version of FigCraft without branch reviews: reviews can start once they update");
+        }
         let Some(branch) = self.branches.iter_mut().find(|b| b.id == id && b.status == BranchStatus::Active) else {
             return reject("reviews require an active shared branch");
         };
@@ -1627,7 +1652,7 @@ impl Server {
         branch.rev = rev;
         self.reviews.entry(id.clone()).or_default().insert(reviewer.clone(), review.clone());
         self.note(Journal::Reviewed { id, rev, reviewer, review });
-        self.branches_capable.iter().map(|peer| Outgoing::To(*peer, event.clone())).collect()
+        self.reviews_capable.iter().map(|peer| Outgoing::To(*peer, event.clone())).collect()
     }
 
     fn branch_node_ids_ok(&self, from: u32, changes: &[Change], existing: &[&Document], deleted: Option<&BTreeSet<NodeId>>) -> bool {
@@ -1950,7 +1975,9 @@ impl Server {
     }
 
     fn branch_set_state(&mut self, from: u32, id: &str, status: BranchStatus) -> Vec<Outgoing> {
-        if status == BranchStatus::Merged {
+        // A client from before reviews merges in two steps, this the second ([`join_as`] gives it
+        // shared branches only while none is under review, and no review starts while it's here).
+        if status == BranchStatus::Merged && self.reviews_capable.contains(&from) {
             return self.branch_reject(from, id, "submit the merge together with its document batch");
         }
         if status == BranchStatus::Active {

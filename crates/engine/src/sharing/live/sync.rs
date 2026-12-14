@@ -60,6 +60,9 @@ impl Session {
         let Some(client) = live.client.as_mut() else { return };
         match client.edit_with(&doc, label) {
             Ok(msg) => {
+                if let Some(figcraft_collab::ClientMsg::Changes { batch_id, .. }) = &msg {
+                    live.last_batch = Some(*batch_id);
+                }
                 live.synced = Some(doc);
                 self.live.send(id, msg);
             }
@@ -198,6 +201,8 @@ impl Session {
         let mut still_waiting = Vec::new();
         let mut out = Vec::new();
         let mut changed_main = false;
+        // Branches whose merges the server accepted in this pass.
+        let mut accepted = Vec::new();
         let started = web_time::Instant::now();
         let mut processed = 0usize;
         while let Some(m) = waiting.next() {
@@ -241,6 +246,17 @@ impl Session {
                 }
                 _ => {}
             }
+            // A merge made the way a server from before reviews takes it: its main batch decides.
+            let merge_outcome = match &m {
+                ServerMsg::Changes(acc) => self.live.sessions.get_mut(&id).and_then(|live| {
+                    let me = live.client.as_ref()?.id();
+                    (acc.author == me).then(|| live.pending_merges.remove(&acc.batch_id)).flatten().map(|bid| (bid, true))
+                }),
+                ServerMsg::Reject { batch_id, .. } => {
+                    self.live.sessions.get_mut(&id).and_then(|live| live.pending_merges.remove(batch_id)).map(|bid| (bid, false))
+                }
+                _ => None,
+            };
             let Some(live) = self.live.sessions.get_mut(&id) else { return };
             let Some(client) = live.client.as_mut() else { return };
             // The server no longer knows this client (it restarted without its saved state, say):
@@ -274,7 +290,11 @@ impl Session {
                 }
             }
             let merges = client.take_merges();
+            accepted.extend(merges.iter().map(|(branch, _)| branch.clone()));
             self.record_merges(uid, merges);
+            if let Some((branch_id, accepted)) = merge_outcome {
+                self.live_branch_merge_finished(uid, &branch_id, accepted);
+            }
         }
         if !still_waiting.is_empty()
             && let Some(live) = self.live.sessions.get_mut(&id)
@@ -288,9 +308,25 @@ impl Session {
             let doc = super::events::with_own_library(&self.docs, uid, client.document().clone());
             // Edits the server refused were rolled back: say why (the UI's toast).
             let notices: Vec<String> = client.take_notices().iter().map(figcraft_collab::Notice::message).collect();
+            // A merge the server refused, with edits made on top of it that can't do without it
+            // (they waited for its decision and went without it): the design as you had it.
+            let refused = self.docs.iter_mut().find(|d| d.uid == uid).and_then(|ds| {
+                let p = ds.pending_merge.as_ref().filter(|p| !client.merging(&p.branch) && !accepted.contains(&p.branch))?;
+                let mine = p.taken_out_of(&ds.doc).is_err().then(|| ds.doc.clone());
+                ds.pending_merge = None;
+                mine
+            });
             live.synced = Some(doc.clone());
-            if !notices.is_empty() {
-                self.message = Some(notices.join("; "));
+            let mut said = notices.join("; ");
+            if let Some(mine) = refused {
+                let name = format!("{} (with the refused merge)", mine.name);
+                let mut copy = crate::DocState::new((*mine).clone(), None);
+                std::sync::Arc::make_mut(&mut copy.doc).name = name.clone();
+                self.docs.push(copy);
+                said = format!("{said}; your edits that build on the merge are open beside it as “{name}”").trim_start_matches("; ").to_owned();
+            }
+            if !said.is_empty() {
+                self.message = Some(said);
             }
             self.live.send(id, out);
             self.apply_remote(uid, doc);

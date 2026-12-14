@@ -551,6 +551,11 @@ impl Client {
                 i += 1;
                 continue;
             }
+            // What was made on top of a merge the server hasn't decided waits for its decision:
+            // refused, it is made again without the merge ([`Client::without_refused_merge`]).
+            if self.pending.iter().take(i).any(|q| q.merge.is_some()) {
+                break;
+            }
             if matches!(p.kind, BatchKind::Undo | BatchKind::Redo) {
                 if i > 0 {
                     break;
@@ -808,6 +813,25 @@ impl Client {
             self.pending.retain(|q| q.step != Some(id) || q.batch_id < p.batch_id || q.sent);
         }
         self.notices.push(Notice::Rejected { batch_id: p.batch_id, kind: p.kind, reason });
+        if p.merge.is_some() {
+            self.without_refused_merge();
+        }
+    }
+
+    /// A merge was refused (the confirmed state is the server's): the batches made on top of it,
+    /// which waited for its decision, keep what still applies without it. What built on the
+    /// merge alone (an edit to a layer it brought) is left out rather than sent to be refused; the
+    /// app keeps the design it was made in.
+    fn without_refused_merge(&mut self) {
+        let mut v = self.confirmed.clone();
+        for p in self.pending.iter_mut().filter(|p| !p.sent) {
+            let before = v.clone();
+            let _ = v.apply(&p.changes, Mode::Lenient);
+            if let Ok(d) = diff(&before, v.document()) {
+                p.changes = d.changes;
+                v = d.replica;
+            }
+        }
     }
 
     /// Back after a dropped connection: catch up (missed batches, or a snapshot when the server

@@ -105,6 +105,9 @@ pub struct Recovering {
     /// The copy holds a branch merge the server never decided: it opens beside the file, never
     /// sent as an ordinary edit.
     undecided: bool,
+    /// The copy's note came from an earlier version, not bound to the copy it was written for:
+    /// what the copy holds beyond the server's file can't be told apart, so it opens beside it.
+    unbound: bool,
 }
 
 /// A name as shown: no control characters, at most 256 characters.
@@ -329,13 +332,17 @@ impl Session {
         }
         // New layers must be this client's to create (the server refuses anyone else's ids).
         let own = |changes: &[Change]| changes.iter().all(|c| !matches!(c, Change::Create { id, .. } if id.0 >> 32 != u64::from(me.client_id)));
-        if r.undecided {
+        if r.undecided || r.unbound {
             let mut copy = *r.copy;
             std::sync::Arc::make_mut(&mut copy.doc).name = format!("{name} (recovered copy)");
             self.docs.push(copy);
-            self.message = Some(format!(
-                "Your last changes to {name} build on a branch merge the server never decided: they are open beside it as “{name} (recovered copy)”"
-            ));
+            self.message = Some(if r.undecided {
+                format!(
+                    "Your last changes to {name} build on a branch merge the server never decided: they are open beside it as “{name} (recovered copy)”"
+                )
+            } else {
+                format!("Your last changes to {name}, kept by an earlier version of FigCraft, are open beside it as “{name} (recovered copy)”")
+            });
             return;
         }
         if me == r.at && client.access() == Access::Edit && ahead.as_deref().is_ok_and(own) {
@@ -555,8 +562,9 @@ fn recover_file(s: &mut Session, p: &Value) -> Result<Value> {
     // The whole document is asked for (no change is "after" this number): the app has no state
     // of its own to catch up from.
     let undecided = p.get("undecided").and_then(Value::as_bool).unwrap_or(false);
+    let unbound = p.get("unbound").and_then(Value::as_bool).unwrap_or(false);
     let session = join_recorded(s, CMD, i, Some(Resume { seq: u64::MAX, ..at }))?;
-    s.live.recovering.push(Recovering { session, copy, at, undecided });
+    s.live.recovering.push(Recovering { session, copy, at, undecided, unbound });
     Ok(json!({"session": session, "status": "connecting"}))
 }
 
@@ -676,7 +684,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "collab.recoverFile",
             "Recover online file",
-            "{path (a recovery copy of one of your online files), file, server?, session, client, seq, secret? (who the app was in the file when the copy was written, and the server's last change it had: from the note beside the copy), undecided? (true: the copy holds a branch merge the server never decided)} → {session, status: \"connecting\"}: joins the file again as its owner and keeps the copy until the file arrives. Then: the server has everything in the copy → nothing more; an undecided merge in the copy → the copy opens beside the file as “<name> (recovered copy)”, nothing sent; the copy has changes of yours the server never confirmed and nothing else changed there → they are applied on top as one edit (\"Recovered changes\", synced to everyone); anything else changed meanwhile → the copy opens beside the file as “<name> (recovered copy)”; the file can't be joined → the copy opens as an unsaved document. The session's message says which",
+            "{path (a recovery copy of one of your online files), file, server?, session, client, seq, secret? (who the app was in the file when the copy was written, and the server's last change it had: from the note beside the copy), undecided? (true: the copy holds a branch merge the server never decided), unbound? (true: the note came from an earlier version, not bound to this copy)} → {session, status: \"connecting\"}: joins the file again as its owner and keeps the copy until the file arrives. Then: the server has everything in the copy → nothing more; an undecided merge in the copy, or an unbound note → the copy opens beside the file as “<name> (recovered copy)”, nothing sent; the copy has changes of yours the server never confirmed and nothing else changed there → they are applied on top as one edit (\"Recovered changes\", synced to everyone); anything else changed meanwhile → the copy opens beside the file as “<name> (recovered copy)”; the file can't be joined → the copy opens as an unsaved document. The session's message says which",
             false,
             recover_file
         ),

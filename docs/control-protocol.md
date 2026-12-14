@@ -219,10 +219,13 @@ editor's display name, including when an agent runs them.
 
 Use `branch.requestReview {"reviewer":"Lee"}` to invite Lee. As Lee, use
 `branch.requestChanges {"note":"Check spacing"}` or `branch.approve {"note":"Ready"}`.
-Each command accepts a branch `id` or uses the current branch tab. Read decisions with
-`branch.review`. While anyone requests changes, choose **Merge anyway** or pass
+Each command accepts a branch `id` or uses the current branch tab, and runs on its own: inside
+`command.batch` or a group it is refused, since a failed batch couldn't take a decision back. Read
+decisions with `branch.review`. While anyone requests changes, choose **Merge anyway** or pass
 `"confirmChangesRequested": true` to `branch.merge`. Merge conflicts still require resolutions. Shared merges return `pending: true, merged: false`
-until the server decides. Shared branches require a server that supports revision-checked merges.
+until the server decides. On a server from before branch reviews, shared branches merge as they
+did before (`merged: true` at once, its main edit first and then the branch's state) and the review
+commands say the server has no review support.
 If branch or main edits are awaiting acknowledgement, retry the merge after they sync. Read the final
 state with `branch.list`. The review dialog keeps its
 conflict choices on refusal. Use `branch.reviewDrafts` to retrieve unsubmitted notes and

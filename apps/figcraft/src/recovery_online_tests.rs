@@ -232,6 +232,31 @@ fn a_copy_ahead_of_the_server_has_its_edits_applied_and_sent() {
 }
 
 #[test]
+fn a_note_from_an_earlier_version_joins_the_file_again_and_opens_the_copy_beside_it() {
+    let root = root("earlier-note");
+    let (mut s, script, mut server, _) = shared();
+    s.execute("shape.ellipse", &json!({"x": 30, "y": 0, "width": 10, "height": 10})).unwrap();
+    script.lock().unwrap().sent.clear();
+    let left = crash(&s, &root);
+    // The note as an earlier version wrote it: the server first, no hash of its copy.
+    let note = left.join(format!("{}.online", s.docs[0].uid));
+    let written = std::fs::read_to_string(&note).unwrap();
+    std::fs::write(&note, written.split_once('\n').unwrap().1).unwrap();
+    let (mut next, script, r, opened) = restart(&s, &root);
+    assert_eq!(opened, 0, "it waits for its file");
+    assert_eq!(script.lock().unwrap().joined.len(), 1, "the file is joined again");
+    assert!(std::fs::read_to_string(&note).unwrap().ends_with("\nunbound"), "a later start is as careful");
+    arrive(&mut next, &script, &mut server);
+    assert!(next.message.take().is_some_and(|m| m.contains("earlier version")));
+    assert!(next.docs.iter().any(|d| d.doc.name == "Homepage (recovered copy)" && layers(&d.doc) == 2), "the copy, beside the file");
+    while next.live_poll() && next.live_backlog() {}
+    assert!(script.lock().unwrap().sent.iter().all(|m| !matches!(m, ClientMsg::Changes { .. })), "nothing is sent");
+    assert_eq!(layers(server.document()), 1, "the server's file is as it was");
+    drop(r);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn an_online_copy_stays_while_what_it_became_cant_be_copied() {
     let root = root("ahead-blocked");
     let (mut s, script, mut server, _) = shared();

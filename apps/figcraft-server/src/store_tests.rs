@@ -620,7 +620,10 @@ fn interrupted_compaction_keeps_the_latest_main_only_admission() {
                 head_diff: vec![],
             })),
         );
-        // An older build joins without branches, then comes back as one that reads them.
+        let review = figcraft_doc::branch_review::BranchReview { decision: figcraft_doc::branch_review::Decision::Requested, note: String::new() };
+        server.receive(ada, ClientMsg::Branch(Box::new(BranchReq::Review { id: "b".into(), reviewer: "Lee".into(), review })));
+        // With the branch under review, an older build joins without branches, then comes back
+        // as one that reads them.
         let ClientMsg::Hello(current) = Client::hello("f", "", "Lee", "#0088FF") else { panic!() };
         let words = current.client_version.split_whitespace().filter(|w| *w != BRANCH_REVIEWS);
         let old = Hello { client_version: words.collect::<Vec<_>>().join(" "), ..current.clone() };

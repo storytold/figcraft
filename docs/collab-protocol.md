@@ -126,10 +126,19 @@ fit FigCraft's architecture:
   clients compare pending submissions with the server's snapshot before resending.
   A shared merge carries the branch ID, confirmed branch revision, document batch and explicit
   confirmation together. The server checks the revision and current decisions before applying
-  the batch and closing the branch.
-  Clients that cannot submit an atomic merge join the main document only. They can edit main
-  throughout a review. The server withholds shared branches and ignores their branch requests.
-  A legacy editor whose previous main-only connection cannot be verified must join fresh.
+  the batch and closing the branch. The client sends nothing it made after the merge until the
+  server decides: if the merge is refused, those batches go out without what only the merge
+  brought, and the app opens the edits that built on it beside the file as a copy.
+  Clients from before reviews (`branches` without `branch-reviews-v2`) merge in two steps, the
+  main batch and then `SetState(Merged)`, which can't wait for a review. While no active branch has
+  reviewers they get shared branches and merge that way, as before, and are sent no review
+  messages; a `Review` request is refused while one of them is connected with branches, saying
+  that they need to update. Once an active branch has reviewers, such clients join the main
+  document only: they can edit main throughout a review, and the server withholds shared branches
+  and ignores their branch requests. One of them whose previous main-only connection cannot be
+  verified must join fresh (its queue could hold half of a two-step merge).
+  A current client on a server from before reviews (no `ReviewsReady`) merges in two steps too,
+  and its review commands say the server has no review support.
   A merge based on main before another editor’s changes must be reviewed again.
 - **A shared branch's version history** (versions saved by hand or autosaved on its tab, and its
   own entries for its creation and updates from main) syncs too when the client also announces

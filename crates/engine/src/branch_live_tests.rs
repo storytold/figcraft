@@ -1383,46 +1383,43 @@ fn shared_branch_merge_rechecks_the_head_after_a_peer_edit() {
 }
 
 #[test]
-fn shared_branch_on_an_older_server_cannot_queue_a_split_merge() {
-    use crate::live::Status;
-    use figcraft_collab::{Client, ClientMsg, Outgoing, ServerMsg};
+fn a_shared_branch_on_a_server_from_before_reviews_merges_as_it_did() {
+    use figcraft_collab::{Client, ClientMsg, Outgoing};
     let (mut s, script) = session();
     let doc = base();
     let (frame, rect) = frame_and_rect(&doc);
     ok(&mut s, "collab.join", json!({"link":"figcraft://join?host=a:1&file=f&token=t"}));
-    let (mut server, peer, welcome) = serve_as(&doc, Access::Edit);
-    push(&script, vec![Event::Welcome { info: info(Role::Guest, peer), peers: vec![] }, welcome, Event::Sync(ServerMsg::Branches(vec![]))]);
-    poll(&mut s);
-    let main = s.active;
-    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
-    ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Branch only"}}));
-    s.live_sync();
-    push(&script, relay(&script, &mut server, peer));
-    poll(&mut s);
-    ok(&mut s, "doc.switch", json!({"index":main}));
-    ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"Ordinary main edit"}}));
-    assert!(s.execute("branch.merge", &json!({"id":id})).is_err());
-    // The transport loses everything sent since the last acknowledgement.
-    script.lock().unwrap().msgs.clear();
-    push(&script, vec![Event::Status(Status::Reconnecting { attempt: 1 })]);
-    poll(&mut s);
-    server = figcraft_collab::Server::restore(server.state().unwrap(), "", Default::default()).unwrap();
+    // The server takes this client as a build from before reviews: what a server from before them
+    // sends it (shared branches, nothing about reviews) and takes from it (merges in two steps).
+    let mut server = figcraft_collab::Server::new(doc.clone(), "", Default::default());
     let ClientMsg::Hello(mut h) = Client::hello("f", "", "Me", "") else { panic!() };
-    h.resume = s.live().client().map(Client::resume);
-    let (resumed, events) = server.join(h).unwrap();
-    assert_eq!(resumed, peer);
+    h.client_version = h.client_version.split_whitespace().filter(|w| *w != figcraft_collab::message::BRANCH_REVIEWS).collect::<Vec<_>>().join(" ");
+    let (peer, outs) = server.join_as(h, Access::Edit).unwrap();
     let mut incoming = vec![Event::Welcome { info: info(Role::Guest, peer), peers: vec![] }];
-    incoming.extend(events.into_iter().filter_map(|o| match o {
+    incoming.extend(outs.into_iter().filter_map(|o| match o {
         Outgoing::To(to, m) if to == peer => Some(Event::Sync(m)),
         _ => None,
     }));
     push(&script, incoming);
     poll(&mut s);
-    push(&script, relay(&script, &mut server, peer));
-    poll(&mut s);
-    assert_eq!(server.document().node(frame).unwrap().name, "Ordinary main edit");
-    assert_ne!(server.document().node(rect).unwrap().name, "Branch only");
-    assert_eq!(server.state().unwrap().branches[0].status, figcraft_collab::BranchStatus::Active);
+    let main = s.active;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+    ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Branch only"}}));
+    exchange(&mut s, &script, &mut server, peer);
+    // Reviews need a server that keeps them, and say so.
+    let refused = s.execute("branch.requestReview", &json!({"id":id,"reviewer":"Pat"})).unwrap_err().to_string();
+    assert!(refused.contains("review support"), "{refused}");
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"Main edit"}}));
+    let merged = ok(&mut s, "branch.merge", json!({"id":id}));
+    assert_eq!(merged["merged"], true);
+    // The main batch, then the branch's state once that is accepted.
+    exchange(&mut s, &script, &mut server, peer);
+    exchange(&mut s, &script, &mut server, peer);
+    assert_eq!(server.document().node(rect).unwrap().name, "Branch only");
+    assert_eq!(server.document().node(frame).unwrap().name, "Main edit");
+    assert_eq!(server.state().unwrap().branches[0].status, figcraft_collab::BranchStatus::Merged);
+    assert_eq!(ok(&mut s, "branch.list", json!({}))[0]["state"], "merged");
 }
 
 #[test]
@@ -1653,6 +1650,42 @@ fn merge_waiting() -> (Session, Arc<Mutex<Script>>, figcraft_collab::Server, u32
     assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
     ok(&mut s, "doc.switch", json!({"index":main}));
     (s, script, server, peer, id, frame, rect)
+}
+
+#[test]
+fn edits_on_top_of_a_merge_the_server_refuses_go_on_without_it_or_beside_the_file() {
+    use figcraft_collab::{BranchReq, Client, ClientMsg};
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let (mut s, script, mut server, peer, id, frame, _) = merge_waiting();
+    let name_of = |s: &Session, page: NodeId| s.ds().unwrap().doc.node(page).map(|n| n.name.clone());
+    let added = |s: &Session| s.ds().unwrap().doc.pages.iter().copied().find(|p| name_of(s, *p).is_some_and(|n| n.starts_with("Proposed page")));
+    // Before the server decides: an edit to the page the merge brings, and one to main's own frame.
+    let page = added(&s).expect("the merge brings the page");
+    ok(&mut s, "node.set", json!({"id":page,"props":{"name":"Proposed page, edited"}}));
+    ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"Independent edit"}}));
+    s.live_sync();
+    let changes = |script: &Arc<Mutex<Script>>| script.lock().unwrap().msgs.iter().filter(|m| matches!(m, ClientMsg::Changes { .. })).count();
+    assert_eq!(changes(&script), 0, "they wait for the merge's decision");
+    // Someone asks for changes before the merge reaches the server: it is refused.
+    let ClientMsg::Hello(h) = Client::hello("f", "", "Lee", "") else { panic!() };
+    let (lee, _) = server.join(h).unwrap();
+    let id = id.as_str().unwrap().to_owned();
+    for decision in [Decision::Requested, Decision::ChangesRequested] {
+        let review = BranchReview { decision, note: String::new() };
+        server.receive(lee, ClientMsg::Branch(Box::new(BranchReq::Review { id: id.clone(), reviewer: "Lee".into(), review })));
+    }
+    exchange(&mut s, &script, &mut server, peer);
+    exchange(&mut s, &script, &mut server, peer);
+    let on_server = |page: &str| server.document().pages.iter().any(|p| server.document().node(*p).is_some_and(|n| n.name.starts_with(page)));
+    assert!(!on_server("Proposed page"), "the merge isn't in the file");
+    assert_eq!(server.document().node(frame).unwrap().name, "Independent edit", "what didn't build on it went");
+    assert!(added(&s).is_none(), "the file is as the server has it");
+    let beside = s.docs.iter().find(|d| d.doc.name.ends_with("(with the refused merge)")).expect("a copy beside the file");
+    assert!(
+        beside.doc.pages.iter().any(|p| beside.doc.node(*p).is_some_and(|n| n.name == "Proposed page, edited")),
+        "the edit that built on the merge is kept"
+    );
+    assert!(s.message.as_deref().is_some_and(|m| m.contains("with the refused merge")));
 }
 
 /// The rectangle's name in the file at `path`, opened anew (and then deleted).

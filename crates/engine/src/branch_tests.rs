@@ -453,6 +453,25 @@ fn named_decisions_warn_before_merge_and_can_be_revised() {
 }
 
 #[test]
+fn a_failed_batch_leaves_no_review_decision_behind() {
+    let (mut s, _, _) = branched();
+    s.prefs.user_name = "Lee".into();
+    let batch = |cmd: &str| {
+        let params = if cmd == "branch.requestReview" { json!({"reviewer":"Lee"}) } else { json!({"note":"Not like this"}) };
+        json!({"commands": [
+            {"command": cmd, "params": params},
+            {"command": "node.set", "params": {"ids": [999_999], "props": {"name": "x"}}}
+        ]})
+    };
+    assert!(s.execute("command.batch", &batch("branch.requestReview")).is_err());
+    assert_eq!(ok(&mut s, "branch.review", json!({}))["reviewers"], json!({}), "no invitation from a failed batch");
+    ok(&mut s, "branch.requestReview", json!({"reviewer":"Lee"}));
+    assert!(s.execute("command.batch", &batch("branch.requestChanges")).is_err());
+    assert_eq!(ok(&mut s, "branch.review", json!({}))["reviewers"]["Lee"]["decision"], "requested");
+    assert!(ok(&mut s, "branch.merge", json!({}))["merged"].as_bool().unwrap(), "no warning from a failed batch");
+}
+
+#[test]
 fn a_delivered_download_saves_the_review_it_holds_and_not_one_made_since() {
     let (mut s, id, _) = branched();
     s.active = 0;

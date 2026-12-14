@@ -23,7 +23,8 @@
 //!
 //! A document that is one of your online files has a note beside its copy (`<uid>.online`, written
 //! after the copy it describes and headed by its content hash, so it counts only beside that very
-//! copy; a copy without one of its own opens as any other): the server, the file's id, and who the app was in the file with
+//! copy; a copy without one of its own opens as any other, and one an earlier version wrote, with no
+//! hash, still joins its file again, the copy opening beside it with nothing sent): the server, the file's id, and who the app was in the file with
 //! the last change of the server's it had, and whether the copy holds a branch merge the server
 //! never decided (then it always opens beside the file); never a token. The next start joins that file again
 //! as its owner (`collab.recoverFile`) and **keeps the copy until the outcome is known**: the
@@ -606,8 +607,18 @@ fn online_note(copy: &Path) -> Option<String> {
         }
     };
     let (hash, text) = note.split_once('\n')?;
-    read_copy(copy).is_ok_and(|bytes| figcraft_format::image_hash(&bytes) == hash.trim()).then(|| text.to_string())
+    let hash = hash.trim();
+    // A note from an earlier version starts with the server, not a hash: which copy it was written
+    // for can't be told, so its file is joined again and the copy only opens beside it ([`UNBOUND`]).
+    if !(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Some(format!("{}\n{UNBOUND}", note.trim_end()));
+    }
+    read_copy(copy).is_ok_and(|bytes| figcraft_format::image_hash(&bytes) == hash).then(|| text.to_string())
 }
+
+/// The last line of an online note read from an earlier version's ([`online_note`]): kept when the
+/// note is written again, so the copy never counts as one the server can take changes from.
+const UNBOUND: &str = "unbound";
 
 /// The copy at `file` is of one of your online files (its verified [`online_note`]): join that
 /// file again as its owner, keeping the copy to compare with what arrives. The session, or `None`
@@ -620,8 +631,10 @@ fn rejoin_online(file: &Path, note: &str, s: &mut Session) -> Option<u64> {
     let (session, client, seq) = (at.next()??, at.next()??, at.next()??);
     // Absent in notes written before ids had secrets.
     let secret = at.next().flatten().unwrap_or(0);
-    let undecided = lines.next() == Some("undecided merge");
-    let params = json!({"path": file.to_string_lossy(), "server": server, "file": id, "session": session, "client": client, "seq": seq, "secret": secret, "undecided": undecided});
+    let marks: Vec<&str> = lines.collect();
+    let undecided = marks.contains(&"undecided merge");
+    let unbound = marks.contains(&UNBOUND);
+    let params = json!({"path": file.to_string_lossy(), "server": server, "file": id, "session": session, "client": client, "seq": seq, "secret": secret, "undecided": undecided, "unbound": unbound});
     s.execute("collab.recoverFile", &params).ok()?.get("session")?.as_u64()
 }
 

@@ -84,21 +84,23 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({}))
             }
         ),
-        spec!("branch.requestReview", "Request branch review", "{id?, reviewer, note?}  ask a display name to review the branch", false, |s, p| {
-            set_review(s, p, "branch.requestReview", Decision::Requested)
+        spec!(
+            "branch.requestReview",
+            "Request branch review",
+            "{id?, reviewer, note?}  ask a display name to review the branch (on its own, not in a batch)",
+            false,
+            |s, p| { set_review(s, p, "branch.requestReview", Decision::Requested) }
+        ),
+        spec!("branch.approve", "Approve branch", "{id?, note?}  approve as the current reviewer (on its own, not in a batch)", false, |s, p| {
+            set_review(s, p, "branch.approve", Decision::Approved)
         }),
-        spec!("branch.approve", "Approve branch", "{id?, note?}  approve as the current reviewer", false, |s, p| set_review(
-            s,
-            p,
-            "branch.approve",
-            Decision::Approved
-        )),
-        spec!("branch.requestChanges", "Request branch changes", "{id?, note?}  request changes as the current reviewer", false, |s, p| set_review(
-            s,
-            p,
+        spec!(
             "branch.requestChanges",
-            Decision::ChangesRequested
-        )),
+            "Request branch changes",
+            "{id?, note?}  request changes as the current reviewer (on its own, not in a batch)",
+            false,
+            |s, p| set_review(s, p, "branch.requestChanges", Decision::ChangesRequested)
+        ),
         spec!(
             "branch.updateFromMain",
             "Update from main",
@@ -493,6 +495,11 @@ fn list(s: &Session) -> Result<Value> {
 }
 
 fn set_review(s: &mut Session, p: &Value, cmd: &str, decision: Decision) -> Result<Value> {
+    // A failed batch or group puts the designs back, but can't take back a decision already kept
+    // with the branch or sent to the session's server.
+    if s.group_depth > 0 {
+        return Err(disabled(cmd, "a review decision can't be part of a batch or group: run it on its own"));
+    }
     let (mi, bi) = locate(s, cmd, string(p, "id").as_deref())?;
     let main = &s.docs[mi];
     let uid = main.uid;
@@ -656,7 +663,10 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     let doc = Arc::new(doc);
     let mut out = json!({"changes": plan.changes(from).len(), "conflicts": plan.conflicts.len()});
     if from == Side::Branch {
-        let guarded = s.submit_reviewed_merge(main_uid, &id, &doc, confirmed).map_err(|why| disabled(cmd, why))?;
+        // A server from before reviews merges in two steps, as it always did: the main batch,
+        // then the branch's state once that is accepted.
+        let two_steps = s.live_merges_in_two_steps(main_uid, &id);
+        let guarded = !two_steps && s.submit_reviewed_merge(main_uid, &id, &doc, confirmed).map_err(|why| disabled(cmd, why))?;
         let m = s.docs.get_mut(mi).ok_or(EngineError::NoDocument)?;
         let (selection, page) = (m.selection.clone(), m.page);
         // The main file's history keeps it as it was before the merge, then the merge itself; the
@@ -671,7 +681,11 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
             crate::cmd::file::add_version(m, &format!("Merged “{name}”"), "", false);
             m.branches_mut()[bi].state = BranchState::Merged;
         }
+        let before_batch = s.live_last_batch(main_uid);
         s.record(main_uid, Some("Merge branch"), main, selection, page);
+        if two_steps {
+            s.live_branch_merge(main_uid, &id, before_batch);
+        }
         close_tabs(s, main_uid, Some(&id));
         // The branch keeps what it added under the ids it merged with, and the highest id the
         // merge gave: later branches and merges in your space start above it ([`live_window`]),
