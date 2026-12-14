@@ -135,6 +135,63 @@ fn touch(u: &mut Ui, phase: egui::TouchPhase, p: Pos2, last: Pos2) {
     });
 }
 
+/// One frame of finger `id`'s touch at `p` in the browser's order: the pointer events come first,
+/// and every finger's start presses and every lift releases at `pointer`, where the pointer is.
+fn web_touch(u: &mut Ui, id: u64, phase: egui::TouchPhase, p: Pos2, pointer: Pos2) {
+    let finger = Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos: p, force: None };
+    let button = |pressed| Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(match phase {
+        egui::TouchPhase::Start => vec![Event::PointerMoved(pointer), button(true), finger],
+        egui::TouchPhase::Move => vec![Event::PointerMoved(pointer), finger],
+        _ => vec![button(false), Event::PointerGone, finger],
+    });
+}
+
+/// In the browser's order, a second finger down before the drag goes and lifted first neither
+/// ends the drag nor places the shape; the shape goes where the first finger lifts.
+#[test]
+fn a_browser_touch_drag_follows_the_finger_that_pressed() {
+    let mut u = panel();
+    let tile = find(&mut u, "Server").expect("the server tile");
+    let (other, lift) = (u.app.canvas.rect.center(), u.app.canvas.rect.center() + egui::vec2(-120.0, 70.0));
+    web_touch(&mut u, 7, egui::TouchPhase::Start, tile, tile);
+    web_touch(&mut u, 8, egui::TouchPhase::Start, other, tile);
+    for k in 1..=10 {
+        let p = tile + (lift - tile) * (k as f32 / 10.0);
+        web_touch(&mut u, 7, egui::TouchPhase::Move, p, p);
+    }
+    web_touch(&mut u, 8, egui::TouchPhase::End, other, lift);
+    u.frame(vec![]);
+    assert!(shapes(&u).is_empty(), "the second finger's lift placed nothing");
+    web_touch(&mut u, 7, egui::TouchPhase::Move, lift, lift);
+    web_touch(&mut u, 7, egui::TouchPhase::End, lift, lift);
+    u.frame(vec![]);
+    let placed = shapes(&u);
+    assert_eq!(placed.len(), 1, "the first finger's lift placed the shape");
+    let (want, at) = (u.app.to_page(lift), u.app.session.doc().unwrap().world_bounds(placed[0].0).unwrap().center());
+    assert!((at.x - want.x).abs() < 1.0 && (at.y - want.y).abs() < 1.0, "{at:?} where the first finger lifted {want:?}");
+}
+
+/// The pressing finger's touch cancelled ends a browser touch drag: nothing is placed after it.
+#[test]
+fn a_cancelled_browser_touch_ends_the_drag() {
+    let mut u = panel();
+    let tile = find(&mut u, "Server").expect("the server tile");
+    let spot = u.app.canvas.rect.center();
+    web_touch(&mut u, 7, egui::TouchPhase::Start, tile, tile);
+    for k in 1..=10 {
+        let p = tile + (spot - tile) * (k as f32 / 10.0);
+        web_touch(&mut u, 7, egui::TouchPhase::Move, p, p);
+    }
+    web_touch(&mut u, 7, egui::TouchPhase::Cancel, spot, spot);
+    u.frame(vec![]);
+    assert!(shapes(&u).is_empty(), "the cancel placed nothing");
+    u.button(spot, true);
+    u.button(spot, false);
+    u.frame(vec![]);
+    assert!(shapes(&u).is_empty(), "the cancelled drag placed nothing");
+}
+
 /// A finger dragging a tile from `from` that last moves to `last` and lifts at `lift`.
 fn touch_drag(u: &mut Ui, from: Pos2, last: Pos2, lift: Pos2) {
     touch(u, egui::TouchPhase::Start, from, from);
