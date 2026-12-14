@@ -51,7 +51,7 @@ pub(crate) use emote::{record as record_emote, session_emote_cmd};
 pub(crate) use figcraft_doc::stamp_target;
 pub(crate) use ink_shape::{InkHold, preview_points};
 pub use link::web_address;
-pub use mention::{mention_people, mention_people_with};
+pub use mention::{board_reads, count_board_read, mention_people, mention_people_with};
 pub(crate) use pens::read as read_pens;
 pub use pens::{InkPen, MAX_PENS, active_pen};
 pub use sticker::specs as sticker_specs;

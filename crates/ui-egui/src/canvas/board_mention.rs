@@ -16,7 +16,7 @@ use crate::theme::Tokens;
 
 /// The names to offer and your name (`board.people`, made from the cached names mentioned on the
 /// board instead of reading every layer), with what they were made from: a hash of who is in the
-/// live session under which name, and the comments.
+/// live session under which name, the comments and your name.
 #[derive(Clone, Debug)]
 struct People {
     roster: u64,
@@ -36,8 +36,6 @@ struct Mentioned {
     doc: Option<(u64, Arc<figcraft_doc::Document>)>,
     /// By layer id, so in layer order as `board.people` reads them.
     names: BTreeMap<NodeId, Vec<String>>,
-    /// How many times the whole board was read.
-    scans: u32,
 }
 
 /// More layers changed at once than this and the whole board is read again.
@@ -66,7 +64,7 @@ impl Mentioned {
                 }
             }
             None => {
-                self.scans += 1;
+                figcraft_engine::board::count_board_read();
                 let all: BTreeMap<NodeId, Vec<String>> =
                     doc.nodes().map(|n| (n.id, mentioned_in(n))).filter(|(_, names)| !names.is_empty()).collect();
                 differs = all != self.names;
@@ -83,13 +81,19 @@ impl Mentioned {
     }
 }
 
-/// Let go of the cached version of a document that is no longer open (each frame).
+/// Let go of the cached version of a document that is no longer open, in every window's picker
+/// (each frame of the main window, while it holds its own state and the other windows hold theirs).
 pub fn forget_closed(app: &mut FigApp) {
-    let Some((uid, _)) = &app.ui.board_mention.mentioned.doc else { return };
-    if !app.session.docs.iter().any(|d| d.uid == *uid) {
-        let pick = &mut app.ui.board_mention;
-        pick.mentioned = Mentioned { scans: pick.mentioned.scans, ..Mentioned::default() };
-        pick.people = None;
+    let docs = &app.session.docs;
+    let forget = |pick: &mut BoardMentionPick| {
+        if pick.mentioned.doc.as_ref().is_some_and(|(uid, _)| !docs.iter().any(|d| d.uid == *uid)) {
+            pick.mentioned = Mentioned::default();
+            pick.people = None;
+        }
+    };
+    forget(&mut app.ui.board_mention);
+    for w in &mut app.windows.list {
+        forget(&mut w.pane.ui.board_mention);
     }
 }
 
@@ -126,12 +130,6 @@ impl BoardMentionPick {
 
     pub fn names(&self) -> &[String] {
         &self.names
-    }
-
-    /// How many times the whole board was read for the names mentioned on it.
-    #[cfg(test)]
-    pub(crate) fn board_scans(&self) -> u32 {
-        self.mentioned.scans
     }
 
     /// Whether a version of a document is kept for the names mentioned on it.
@@ -186,6 +184,8 @@ fn update(app: &mut FigApp) {
     let names = match &found {
         Some((_, q)) => {
             let roster = roster(app);
+            // Who you are now (Your name may have changed in Preferences): your name isn't offered.
+            let you = figcraft_engine::cmd::comment::acting_name(&app.session);
             let ds = app.session.ds().ok();
             let comments = ds.map(|d| &d.doc.comments);
             // The names mentioned on the board are caught up with on every edit, but only the layers
@@ -194,7 +194,8 @@ fn update(app: &mut FigApp) {
             let pick = &mut app.ui.board_mention;
             let same = ds.is_some_and(|d| pick.mentioned.doc.as_ref().is_some_and(|(u, doc)| *u == d.uid && Arc::ptr_eq(doc, &d.doc)));
             let mentions_changed = ds.is_some_and(|d| pick.mentioned.refresh(d.uid, &d.doc));
-            let fresh = !mentions_changed && pick.people.as_ref().is_some_and(|p| p.roster == roster && (same || Some(&p.comments) == comments));
+            let fresh = !mentions_changed
+                && pick.people.as_ref().is_some_and(|p| p.roster == roster && p.you == you && (same || Some(&p.comments) == comments));
             // Made from the cached names, so a new `@` or a change on the board reads no layer.
             if !fresh && let Ok((names, you)) = figcraft_engine::board::mention_people_with(&app.session, app.ui.board_mention.mentioned.all()) {
                 let comments = comments.cloned().unwrap_or_default();
@@ -213,6 +214,12 @@ fn update(app: &mut FigApp) {
     pick.sel = pick.sel.min(names.len().saturating_sub(1));
     pick.at = at;
     pick.names = names;
+}
+
+/// [`update`], for a window that draws no frame in a test.
+#[cfg(test)]
+pub(crate) fn update_now(app: &mut FigApp) {
+    update(app);
 }
 
 /// Put the mention of `name` in, in place of the `@query`.
@@ -260,6 +267,10 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     };
     let t = Tokens::get(ctx);
     let pick = &app.ui.board_mention;
+    // A name has the keyboard (or had it, and typing narrowed the names so its row went): the name
+    // now chosen takes it. The keyboard moved elsewhere (F6, another control) stays there.
+    let owns = pick.keyed && pick.focused.is_some() && ctx.memory(|m| m.focused().is_none_or(|f| Some(f) == pick.focused));
+    let take = pick.take_focus || owns;
     let (mut chosen, mut focused) = (None, None);
     egui::Area::new(Id::unique("board_mention_pick")).order(egui::Order::Foreground).fixed_pos(caret.left_bottom() + vec2(0.0, 4.0)).show(
         ctx,
@@ -267,12 +278,10 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
             popover_frame(&t).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                 ui.set_width(220.0);
                 // The arrows move the keyboard to the name they reach; typing goes on in the text
-                // all the same. Until they do, the first name is spoken as it changes.
-                (chosen, focused) = mention_rows_focus(ui, &pick.names, pick.sel, pick.keyed, pick.take_focus);
+                // all the same. While no name has it, the chosen name is spoken as it changes.
+                (chosen, focused) = mention_rows_focus(ui, &pick.names, pick.sel, pick.keyed, take);
                 let (_, live) = ui.allocate_exact_size(vec2(0.0, 0.0), Sense::hover());
-                if !pick.keyed
-                    && let Some(name) = pick.names.get(pick.sel)
-                {
+                if !take && let Some(name) = pick.names.get(pick.sel) {
                     crate::a11y::announce(&live, name);
                 }
             });

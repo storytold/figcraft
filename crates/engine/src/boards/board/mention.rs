@@ -143,9 +143,27 @@ pub(super) fn mentions_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"mentions": mentions_on(s.doc()?, &pages)}))
 }
 
+thread_local! {
+    /// How many times this thread read every layer of a board for the names mentioned on it.
+    static BOARD_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread read every layer of a board for the names mentioned on it
+/// ([`mention_people`], or a cache filling itself through [`count_board_read`]): a caller that keeps
+/// its own cache checks it reads the board only when it has to.
+pub fn board_reads() -> u64 {
+    BOARD_READS.with(std::cell::Cell::get)
+}
+
+/// Count a read of every layer of a board for the names mentioned on it ([`board_reads`]).
+pub fn count_board_read() {
+    BOARD_READS.with(|n| n.set(n.get() + 1));
+}
+
 /// The names to mention, and yours: the people of the live session, everyone in the comments and
 /// every name already mentioned in comments or board text, once each in any case.
 pub fn mention_people(s: &Session) -> Result<(Vec<String>, String)> {
+    count_board_read();
     let doc = s.doc()?;
     let board: Vec<&str> = doc.nodes().filter_map(|n| n.kind.text()).flat_map(|t| t.mentions().into_iter().map(|(_, n)| n)).collect();
     mention_people_with(s, board)
