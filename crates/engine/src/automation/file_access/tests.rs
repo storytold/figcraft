@@ -95,11 +95,16 @@ fn unix_eperm_is_a_denial_when_the_volume_supports_hard_links() {
 }
 
 /// Opening a FIFO for reading must not block: `copy_backup`'s source open
-/// carries `O_NONBLOCK` on Unix, so a destination swapped for a named pipe
-/// after the metadata check opens immediately (and the caller's handle
-/// check then refuses it) instead of hanging the export until a writer
-/// appears. Without the flag this test hangs rather than fails.
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+/// carries `O_NONBLOCK` on the Unix targets where a correct flag value is
+/// wired (Linux generic and the BSDs/macOS use different literals), so a
+/// destination swapped for a named pipe after the metadata check opens
+/// immediately (and the caller's handle check then refuses it) instead of
+/// hanging the export until a writer appears. Without the flag this test
+/// hangs rather than fails.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"),
+    not(target_arch = "wasm32")
+))]
 #[test]
 fn opening_a_fifo_for_read_does_not_block() {
     let d = std::env::temp_dir().join(format!("figcraft-fifo-{}", std::process::id()));
@@ -115,6 +120,26 @@ fn opening_a_fifo_for_read_does_not_block() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Writing over an existing FIFO completes on Unix: the backup branch
+/// accepts any non-directory entry and hard-linking the FIFO succeeds, so
+/// the backup-identity capture must not open the destination for reading
+/// (that blocks until a writer appears). The staged rename then replaces
+/// the FIFO like any other destination.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn writing_over_an_existing_fifo_completes() {
+    let f = Fixture::new("fifo-dest");
+    let fifo = f.p("root/pipe");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success());
+    assert!(made, "mkfifo failed");
+    let roots = f.rw();
+    confined(Some(&Arc::new(roots)), || {
+        super::write(f.p("root/pipe"), b"bytes").expect("writing over a FIFO must not hang");
+    });
+    assert_eq!(std::fs::read(f.p("root/pipe")).unwrap(), b"bytes");
+    assert!(std::fs::metadata(f.p("root/pipe")).unwrap().is_file(), "the FIFO was replaced by the regular file");
+}
+
 /// A probe that cannot even create its probe file is inconclusive (not
 /// "unsupported"): with the directory read-only, every probe attempt fails
 /// before linking, so a bare `EPERM` keeps refusing instead of falling back.
@@ -127,6 +152,11 @@ fn an_inconclusive_probe_keeps_an_eperm_refusal() {
     std::fs::create_dir_all(&d).unwrap();
     let dir = cap_std::fs::Dir::open_ambient_dir(&d, cap_std::ambient_authority()).unwrap();
     std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Precondition, asserted so a privileged runner (which can create the
+    // probe file despite 0555 and would otherwise pass this test through
+    // the successful-probe path) fails loudly here instead of silently
+    // leaving the inconclusive branch uncovered.
+    assert_eq!(super::hardlink_probe(&dir), None, "precondition: the probe is inconclusive in a read-only directory");
     let eperm = std::io::Error::from_raw_os_error(1);
     assert!(!super::link_unsupported(&dir, &eperm), "no probe evidence, no fallback");
     std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();

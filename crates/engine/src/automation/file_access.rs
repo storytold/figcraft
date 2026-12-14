@@ -952,28 +952,42 @@ fn file_identity(file: &cap_std::fs::File) -> Option<same_file::Handle> {
 }
 
 /// The identity of the entry `name` in `parent`, opened through the parent
-/// handle (attributes-only on Windows, read elsewhere): captured for the
+/// handle (attributes-only on Windows, read elsewhere; on Unix always
+/// `None` — the metadata identity path in [`dest_is_staged`] applies there,
+/// and opening the destination could block on a FIFO): captured for the
 /// destination at backup time so the commit can re-verify that the file
 /// about to be replaced is still the one the backup was taken from.
 /// `None` (a write-only destination that cannot be opened even for
-/// attributes) simply skips the handle check; the metadata identity path
-/// in [`dest_is_staged`] still applies on Unix.
+/// attributes) simply skips the handle check.
 #[cfg(not(target_arch = "wasm32"))]
 fn identity_at(parent: &cap_std::fs::Dir, name: &Path) -> Option<same_file::Handle> {
-    #[cfg(windows)]
+    // Unix never opens the destination here: `dest_is_staged` compares by
+    // metadata (dev/ino) through the parent handle, and a read-open of a
+    // destination that is (or was swapped for) a FIFO would block until a
+    // writer appears — the backup branch accepts any non-directory entry,
+    // FIFOs included, and hard-linking one succeeds.
+    #[cfg(unix)]
     {
-        use cap_std::fs::OpenOptionsExt as _;
-        let mut attr_opts = cap_std::fs::OpenOptions::new();
-        attr_opts.access_mode(0x0080).custom_flags(0x0200_0000);
-        if let Ok(f) = parent.open_with(name, &attr_opts)
-            && let Some(id) = file_identity(&f)
-        {
-            return Some(id);
-        }
+        let _ = (parent, name);
+        None
     }
-    let mut read_opts = cap_std::fs::OpenOptions::new();
-    read_opts.read(true);
-    parent.open_with(name, &read_opts).ok().and_then(|f| file_identity(&f))
+    #[cfg(not(unix))]
+    {
+        #[cfg(windows)]
+        {
+            use cap_std::fs::OpenOptionsExt as _;
+            let mut attr_opts = cap_std::fs::OpenOptions::new();
+            attr_opts.access_mode(0x0080).custom_flags(0x0200_0000);
+            if let Ok(f) = parent.open_with(name, &attr_opts)
+                && let Some(id) = file_identity(&f)
+            {
+                return Some(id);
+            }
+        }
+        let mut read_opts = cap_std::fs::OpenOptions::new();
+        read_opts.read(true);
+        parent.open_with(name, &read_opts).ok().and_then(|f| file_identity(&f))
+    }
 }
 
 /// Whether the anchored parent `parent_dir` still sits at its authorized
@@ -1034,6 +1048,16 @@ fn dest_is_staged(
     }
     #[cfg(not(unix))]
     let _ = staged_meta;
+    // A special file (FIFO/socket/device) is never the staged regular
+    // file: answer without opening it — a read-open of a FIFO blocks
+    // until a writer appears. (Directories keep the unknown path below:
+    // their read-open simply fails.)
+    if let Ok(m) = parent.metadata(name)
+        && !m.is_file()
+        && !m.is_dir()
+    {
+        return Some(false);
+    }
     let staged_id = staged_id?;
     // Windows: an attributes-only handle (`FILE_READ_ATTRIBUTES`) identifies
     // the file without read access to its data — a destination replaced
@@ -1614,6 +1638,12 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 let mut backed_dest: Option<(Option<cap_std::fs::Metadata>, Option<same_file::Handle>)> = None;
                 let backed_up: Option<PathBuf> = match parent_dir.metadata(file_name) {
                     Ok(old) if !old.is_dir() => {
+                        // Capture BEFORE creating the backup: capturing by
+                        // reopening the name after the backup could record
+                        // a concurrent writer's replacement as the backup
+                        // source (the backup still holds the older file),
+                        // and the pre-commit check would then pass it.
+                        backed_dest = Some((Some(old.clone()), identity_at(&parent_dir, Path::new(file_name))));
                         let mut bak = None;
                         let mut backup_error: Option<std::io::Error> = None;
                         for _ in 0..16 {
@@ -1644,10 +1674,7 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                             }
                         }
                         match bak {
-                            Some(bak) => {
-                                backed_dest = Some((Some(old.clone()), identity_at(&parent_dir, Path::new(file_name))));
-                                Some(bak)
-                            }
+                            Some(bak) => Some(bak),
                             None => {
                                 let _ = parent_dir.remove_file(&tmp);
                                 drop(parent_dir);
