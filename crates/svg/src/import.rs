@@ -565,13 +565,20 @@ fn outlined_stroke(cx: &mut Ctx, p: &usvg::Path, s: &usvg::Stroke, path: &BezPat
         .with_miter_limit(props.miter_limit)
         .with_dashes(f64::from(s.dashoffset()), pattern.clone());
     let mut outlines: Vec<BezPath> = Vec::new();
+    // Dashes laid out so far, over all subpaths: each restarts the pattern, so many short ones
+    // can add up past what the length alone allows.
+    let mut placed = 0.0;
     for sub in figcraft_geom::split_subpaths(&stroked) {
         outlines.push(kurbo::stroke(sub.iter(), &style, &kurbo::StrokeOpts::default(), 0.01));
-        // A zero-length dash draws only its cap, a dot the outliner leaves out: drawn here where
-        // the file's own pattern puts it.
+        // A dash with no length on the line draws only its caps, a dot the outliner leaves out:
+        // drawn here where the file's own pattern puts it.
         if matches!(props.cap_start, StrokeCap::Round | StrokeCap::Square) {
-            let spans = dash_spans(&pattern, f64::from(s.dashoffset()), sub.perimeter(0.05)).unwrap_or_default();
-            outlines.extend(spans.iter().filter(|d| d.dot).filter_map(|d| cap_dot(&sub, d.from, props.weight, props.cap_start)));
+            let spans = dash_spans(&pattern, f64::from(s.dashoffset()), sub.perimeter(0.05))?;
+            placed += spans.len() as f64;
+            if placed > MAX_OUTLINED_DASHES {
+                return None;
+            }
+            outlines.extend(cap_dots(&sub, spans.iter().filter(|d| d.dot).map(|d| d.from), props.weight, props.cap_start));
         }
     }
     for o in &mut outlines {
@@ -611,8 +618,9 @@ fn file_pattern(s: &usvg::Stroke) -> Option<Vec<f64>> {
     (total > 0.0 && total.is_finite() && pattern.iter().all(|d| d.is_finite() && *d >= 0.0)).then_some(pattern)
 }
 
-/// One dash of a pattern along a line, in arc length (cut to the line); `dot` for a zero-length
-/// one, which draws only its caps.
+/// One dash of a pattern along a line, in arc length (cut to the line); `dot` for one with no
+/// length left on the line (a zero-length dash, or one the offset ends right at the line's start),
+/// which draws only its caps.
 struct DashSpan {
     from: f64,
     to: f64,
@@ -632,7 +640,8 @@ fn dash_spans(pattern: &[f64], offset: f64, len: f64) -> Option<Vec<DashSpan>> {
     while pos <= len {
         let d = pattern.get(i % pattern.len()).copied().unwrap_or(0.0);
         if i % 2 == 0 && pos + d >= 0.0 {
-            out.push(DashSpan { from: pos.max(0.0), to: (pos + d).min(len), dot: d == 0.0 });
+            let (from, to) = (pos.max(0.0), (pos + d).min(len));
+            out.push(DashSpan { from, to, dot: to - from <= 1e-9 });
         }
         pos += d;
         i += 1;
@@ -652,24 +661,29 @@ fn paints_any(path: &BezPath, s: &usvg::Stroke) -> bool {
     })
 }
 
-/// The cap a zero-length dash draws at arc length `at` along `sub`, for a stroke `width` wide:
-/// a disc for round caps, a square along the line for square ones.
-fn cap_dot(sub: &BezPath, at: f64, width: f64, cap: StrokeCap) -> Option<BezPath> {
+/// The caps zero-length dashes draw at arc lengths `ats` (in order) along `sub`, for a stroke
+/// `width` wide: a disc for round caps, a square along the line for square ones. One walk along
+/// the path, each segment measured once.
+fn cap_dots(sub: &BezPath, ats: impl IntoIterator<Item = f64>, width: f64, cap: StrokeCap) -> Vec<BezPath> {
     use figcraft_geom::kurbo::{Circle, ParamCurve as _, ParamCurveArclen as _};
     let r = width / 2.0;
+    let mut segs = sub.segments().map(|seg| (seg, seg.arclen(1e-3)));
+    let Some(mut cur) = segs.next() else { return Vec::new() };
     let mut acc = 0.0;
-    let segs: Vec<_> = sub.segments().collect();
-    let count = segs.len();
-    for (k, seg) in segs.into_iter().enumerate() {
-        let l = seg.arclen(1e-3);
-        if at > acc + l && k + 1 < count {
-            acc += l;
-            continue;
+    let mut out = Vec::new();
+    for at in ats {
+        // On to the segment `at` falls in (the last one keeps what runs past its end).
+        while at > acc + cur.1 {
+            let Some(next) = segs.next() else { break };
+            acc += cur.1;
+            cur = next;
         }
+        let (seg, l) = cur;
         let t = if l > 0.0 { seg.inv_arclen((at - acc).clamp(0.0, l), 1e-3) } else { 0.0 };
         let p = seg.eval(t);
         if cap == StrokeCap::Round {
-            return Some(Circle::new(p, r).to_path(0.01));
+            out.push(Circle::new(p, r).to_path(0.01));
+            continue;
         }
         let d = seg.eval((t + 1e-4).min(1.0)) - seg.eval((t - 1e-4).max(0.0));
         let u = if d.hypot() > 0.0 { d / d.hypot() } else { figcraft_geom::Vec2::new(1.0, 0.0) };
@@ -680,9 +694,9 @@ fn cap_dot(sub: &BezPath, at: f64, width: f64, cap: StrokeCap) -> Option<BezPath
         sq.line_to(p + a + n);
         sq.line_to(p - a + n);
         sq.close_path();
-        return Some(sq);
+        out.push(sq);
     }
-    None
+    out
 }
 
 /// Which of a path's paints a layer takes, and the lines its stroke follows (see
@@ -811,6 +825,8 @@ pub(crate) fn stroke_props(s: &usvg::Stroke, k: f64, lines: &[(f64, bool)]) -> f
             _ => StrokeJoin::Miter,
         },
         miter_limit: f64::from(s.miterlimit().get()),
+        // Square-capped dashes are the dash cap that draws a zero-length dash as a square dot.
+        dash_cap: (cap == StrokeCap::Square && !dashes.is_empty()).then_some(StrokeCap::Square),
         dashes,
         dash_offset: offset,
         ..Default::default()

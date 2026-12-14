@@ -1781,8 +1781,10 @@ the nearest one and warns when a custom pattern has no Penpot equivalent. SVG im
 offsets is imported with its stroke outlined (one filled layer in the stroke's paint, dashed with
 the file's own dash lengths, phase and dots in the file's own coordinates), and a dashed path that
 traces a rectangle or ellipse from another start point stays a vector, so its dashes stay where
-they were. A dashed stroke whose every line falls in a gap of the file's pattern is left out (a
-fill stays). SVG export writes a stroke
+they were. A dash with no length on a line (a zero-length one, or one the offset ends right at the
+line's start) draws its round or square cap as a dot, and square-capped dashes import with the
+`square` dash cap. A dashed stroke whose every line falls in a gap of the file's pattern is left
+out (a fill stays). SVG export writes a stroke
 with dashes on corners as its outline when it has an open or more than one subpath.
 Points' own caps and joins (`vector.edit.strokeCap`, `vector.edit.strokeJoin`) apply to dashed
 strokes too: a dash running through a point draws that point's join there, and a dash at the start

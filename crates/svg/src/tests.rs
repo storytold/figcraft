@@ -620,6 +620,26 @@ fn a_dot_the_offset_lands_on_starts_the_runs() {
     }
 }
 
+/// An offset that ends a dash right at a line's start leaves the dash's cap there, as the file
+/// draws it, with round and with square caps (runs of 8 and 12, so the stroke is outlined).
+#[test]
+fn a_dash_the_offset_ends_at_the_start_keeps_its_cap() {
+    for cap in ["round", "square"] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><path d="M10 100 L18 100 M10 100 L22 100" fill="none" stroke="#000" stroke-width="4" stroke-linecap="{cap}" stroke-dasharray="10 100" stroke-dashoffset="10"/></svg>"##
+        );
+        assert_eq!(inked_at(&svg, &[(9.5, 100.5), (14.5, 100.5)]), vec![true, false], "{cap}: the cap, then the gap");
+    }
+}
+
+/// Zero-length dashes with square caps on a single line, which stays an editable stroke, draw as
+/// square dots, as in the file.
+#[test]
+fn square_dots_of_an_editable_stroke_are_drawn() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><path d="M10 100 L60 100" fill="none" stroke="#000" stroke-width="4" stroke-linecap="square" stroke-dasharray="0 10"/></svg>"##;
+    assert_eq!(inked_at(svg, &[(20.5, 100.5), (15.5, 100.5)]), vec![true, false], "a dot, then a gap");
+}
+
 /// A dashed stroke whose lines all fall in a gap paints nothing, whether it is one line, runs that
 /// take the same offset or the outline of a filled shape (whose fill stays).
 #[test]
