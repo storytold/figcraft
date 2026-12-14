@@ -228,7 +228,8 @@ offers a few example requests, or the connection choices when nothing is connect
   side panel*. It stays open while that window shows Home or a presentation. Closing the window, or its *Return chat to the side panel* button, puts the
   conversation back in the side panel with its history. The window publishes its own screen-reader
   tree, and session restore opens it again where it was, at its size (`agentWindow` on the window it came out
-  of). Not in the browser build, which has one window: the button isn't there, nor the command in the Actions palette.
+  of). The control channel's `inspect` reports it as `agentWindow`: `{home}`, the window it was
+  moved out of, or `null` while it is in the side panel. Not in the browser build, which has one window: the button isn't there, nor the command in the Actions palette.
 
 ## What it is
 

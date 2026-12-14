@@ -419,6 +419,8 @@ pub struct Chat {
     /// The open document `selection` and `excluded` are of (its uid): another file's layers with
     /// the same ids are another selection.
     selection_doc: Option<u64>,
+    /// When quitting stops waiting for the agent ([`settle`]), once the app has begun to close.
+    settle_by: Option<std::time::Instant>,
     /// Selected layers the person took off the next request; forgotten when the selection changes.
     excluded: Vec<u64>,
     /// Images going with the next request.
@@ -429,8 +431,9 @@ pub struct Chat {
     /// it finishes.
     pub(crate) queue: Vec<Composer>,
     /// Queued requests of other conversations (by conversation key), kept until that conversation
-    /// is on screen again, with whether its last turn failed.
-    parked: std::collections::HashMap<String, (Vec<Composer>, bool)>,
+    /// is on screen again, with whether its last turn failed and the open document they were typed
+    /// in (its uid): they go when that document closes.
+    parked: std::collections::HashMap<String, (Vec<Composer>, bool, Option<u64>)>,
     /// What the composer held for each open document while another one's conversation shows (by
     /// the document's uid): a draft never goes to a file it wasn't typed for.
     composers: std::collections::HashMap<u64, Composer>,
@@ -1095,14 +1098,14 @@ impl Chat {
         if let Some(conv) = self.conv()
             && !self.queue.is_empty()
         {
-            self.parked.insert(conv, (std::mem::take(&mut self.queue), self.turn_failed));
+            self.parked.insert(conv, (std::mem::take(&mut self.queue), self.turn_failed, self.live_doc));
         }
         self.queue.clear();
     }
 
     /// The requests that waited for the conversation now on screen.
     fn unpark_queue(&mut self) {
-        (self.queue, self.turn_failed) = self.conv().and_then(|c| self.parked.remove(&c)).unwrap_or_default();
+        (self.queue, self.turn_failed, _) = self.conv().and_then(|c| self.parked.remove(&c)).unwrap_or_default();
     }
 
     /// Keep the conversation on disk (the last 200 lines), beside the agent's own context.
@@ -3150,12 +3153,14 @@ impl Chat {
         self.composers.retain(|uid, _| open.contains(uid));
         self.waiting.retain(|uid, _| open.contains(uid));
         self.doc_keys.retain(|uid, _| open.contains(uid));
+        self.parked.retain(|_, (_, _, uid)| uid.is_none_or(|uid| open.contains(&uid)));
     }
 
     /// The open documents something is kept for.
     #[cfg(test)]
     pub(crate) fn kept_for(&self) -> std::collections::BTreeSet<u64> {
-        self.composers.keys().chain(self.waiting.keys()).chain(self.doc_keys.keys()).copied().collect()
+        let parked = self.parked.values().filter_map(|(_, _, uid)| *uid);
+        self.composers.keys().chain(self.waiting.keys()).chain(self.doc_keys.keys()).copied().chain(parked).collect()
     }
 }
 
@@ -3207,7 +3212,18 @@ fn run_stamp() -> u128 {
 
 /// The conversation's file and open document on screen, for [`Chat::sync_document`].
 fn on_screen(app: &FigApp) -> (Option<String>, Option<u64>) {
-    (document_key(app), app.session.ds().ok().map(|d| d.uid))
+    match chat_file(app) {
+        Some(uid) => (document_key(app), Some(uid)),
+        None => (None, None),
+    }
+}
+
+/// The open document in front that the chat may show and act on (its uid): in a window of its own,
+/// only one of the window it was moved out of, never one another window has in front (that window's
+/// last tab closed).
+fn chat_file(app: &FigApp) -> Option<u64> {
+    let front = app.session.ds().ok()?.uid;
+    (app.chat.popped.is_none() || app.windows.of(front) == owner(app)).then_some(front)
 }
 
 /// Where earlier versions kept the chat of open document `ds` when it is a branch or an online
@@ -3338,15 +3354,17 @@ pub fn background(app: &mut FigApp, ctx: &egui::Context) {
 /// How long quitting waits for the agent to finish what it was given: a turn whose answer is on
 /// its way, its context kept, a conversation moved to a saved copy. A turn still waiting on its
 /// model past that is not waited for.
-const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+pub(crate) const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The app is closing (the main window's close, or the desktop shutdown, which an exit can reach
 /// without it): the agent finishes what it was given, for [`SETTLE_LIMIT`] at most, then what it
 /// sent that no frame took in yet goes into the conversation, and a turn it ended is saved,
 /// however recently the chat was drawn.
+/// Both of those can run for one quit: they share one deadline, so it waits [`SETTLE_LIMIT`] in all.
 pub fn settle(app: &mut FigApp) {
+    let by = *app.chat.settle_by.get_or_insert_with(|| std::time::Instant::now() + SETTLE_LIMIT);
     let Some(worker) = app.chat.worker.as_ref() else { return };
-    worker.flush(SETTLE_LIMIT);
+    worker.flush(by.saturating_duration_since(std::time::Instant::now()));
     take_events_unseen(app);
 }
 
@@ -3425,6 +3443,16 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
     match action {
         // Waiting to move on to another window's file, it takes no request.
         Some(Action::Send | Action::SendText(_)) if app.chat.handing_over() => {}
+        // What acts on the canvas acts only on the file whose conversation shows, in the chat's own
+        // window: never on one another tab or window has in front.
+        Some(
+            Action::SelectLayer(_)
+            | Action::ShowLayers(_)
+            | Action::UndoChanges(_)
+            | Action::RedoChanges(_)
+            | Action::RenameLayers
+            | Action::AttachRender,
+        ) if !shows_this_file(app) => {}
         Some(Action::Send) => send(app, ctx),
         Some(Action::SendText(text)) => {
             app.chat.draft = text;
@@ -3851,8 +3879,10 @@ fn selected_layers(app: &FigApp) -> Vec<(LayerRef, icons::Icon)> {
 }
 
 /// Whether the file in front is the one whose conversation shows (or none shows yet).
+/// Never one the chat may not act on ([`chat_file`]).
 fn shows_this_file(app: &FigApp) -> bool {
-    app.chat.live_doc.is_none() || app.session.ds().ok().map(|d| d.uid) == app.chat.live_doc
+    let Some(front) = chat_file(app) else { return false };
+    app.chat.live_doc.is_none() || Some(front) == app.chat.live_doc
 }
 
 fn is_paste_key(e: &egui::Event) -> bool {
@@ -4593,9 +4623,14 @@ pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
     let ctx = app.ui_context.clone();
     let path = app.services.agent_config_path();
     app.chat.ensure_loaded(path);
+    // A request queued behind a turn that ended while no frame drew the chat goes first, in its own
+    // file, as the chat's next frame would send it: this file's request then waits its turn.
+    if let Some(ctx) = &ctx {
+        send_queued_in_its_file(app, ctx);
+    }
     let popped = app.chat.popped.is_some() && ctx.as_ref().is_some_and(crate::present::pops_out);
     // The file in front where it was asked: its conversation is the one asked for.
-    let (key, uid) = on_screen(app);
+    let (key, uid) = (document_key(app), app.session.ds().ok().map(|d| d.uid));
     let elsewhere = app.chat.running && key != app.chat.doc_key;
     if let (true, Some(ctx)) = (popped, &ctx) {
         // In its own window, which comes to the front and works in this window's file from now on;
