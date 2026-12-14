@@ -6,6 +6,7 @@
 //! shows its library's group.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{CornerRadius, Id, Rect, Response, Sense, Ui, pos2, vec2};
 use figcraft_doc::NodeId;
@@ -59,6 +60,9 @@ fn reveal_id() -> Id {
 
 /// The rendered library sticker thumbnails, by library, its version and the component.
 type Thumbs = HashMap<(String, u64, NodeId), Option<egui::TextureHandle>>;
+
+/// The thumbnails as kept between frames: shared, so a frame updates them in place.
+type SharedThumbs = Arc<Mutex<Thumbs>>;
 
 fn thumbs_id() -> Id {
     Id::unique("sticker_thumbs")
@@ -122,7 +126,10 @@ impl Stickers {
             ui.data_mut(|d| d.insert_temp(query_id(), query));
         }
         let mut y = field.max.y + 8.0;
-        let mut thumbs: Thumbs = ui.data(|d| d.get_temp(thumbs_id())).unwrap_or_default();
+        let cache = ui.data_mut(|d| d.get_temp_mut_or_default::<SharedThumbs>(thumbs_id()).clone());
+        let mut thumbs = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        // Only the pictures of the enabled libraries' current versions are kept.
+        thumbs.retain(|(id, version, _), _| self.all.iter().any(|l| l.id == *id && l.library.manifest.version == *version));
         let mut budget = RENDERS_PER_FRAME;
         let now = &app.session.tool.board.sticker;
         if !self.recents.is_empty() {
@@ -156,12 +163,12 @@ impl Stickers {
                 for l in &self.libraries {
                     let (head, _) = ui.allocate_exact_size(vec2(area.width(), HEADING_H), Sense::hover());
                     heading(ui, head, &l.name, rtl, &t);
-                    // The group a recent sticker's menu asked for scrolls into view, its first
-                    // sticker focused.
+                    // The group a recent sticker's menu asked for scrolls into view; its first
+                    // sticker takes the focus once it is in view (a cell out of view isn't
+                    // drawn, which would drop the focus).
                     let mut revealing = reveal.as_deref() == Some(l.id.as_str());
                     if revealing {
                         ui.scroll_to_rect(head, Some(egui::Align::TOP));
-                        ui.data_mut(|d| d.remove::<String>(reveal_id()));
                     }
                     for row in l.stickers.chunks(cols) {
                         let (line, _) = ui.allocate_exact_size(vec2(area.width(), STEP), Sense::hover());
@@ -170,15 +177,17 @@ impl Stickers {
                             let cell = crate::widgets::flip_rect(rtl, line, cell);
                             let key = StickerRef::Library { library: l.id.clone(), component: k.component };
                             // Only the cells in view are drawn (and rendered).
-                            if !revealing && !ui.is_rect_visible(cell) {
+                            if !ui.is_rect_visible(cell) {
+                                revealing = false;
                                 continue;
                             }
                             let art = thumb(ui.ctx(), &mut thumbs, &mut budget, l, k.component);
                             let resp = sticker_cell(ui, cell, ("sticker_lib", &l.id, k.component.0), &k.name, now.as_ref() == Some(&key), &art, &t);
-                            if revealing {
+                            if revealing && ui.clip_rect().contains_rect(cell) {
                                 resp.request_focus();
-                                revealing = false;
+                                ui.data_mut(|d| d.remove::<String>(reveal_id()));
                             }
+                            revealing = false;
                             if picked.is_none() {
                                 picked = act(app, ui, &resp, &key, &art, flyout, &t);
                             }
@@ -192,10 +201,17 @@ impl Stickers {
             let x = crate::widgets::flip_x(rtl, r, r.min.x + 2.0);
             ui.painter().text(pos2(x, y + HEADING_H / 2.0), crate::widgets::start_align(rtl), tr("No stickers match"), regular(11.0), t.menu_dim);
         }
+        if reveal.is_some() {
+            if self.libraries.iter().any(|l| reveal.as_deref() == Some(l.id.as_str())) {
+                // Scrolling to the group: its first sticker takes the focus once it is in view.
+                ui.ctx().request_repaint();
+            } else {
+                ui.data_mut(|d| d.remove::<String>(reveal_id()));
+            }
+        }
         if budget == 0 {
             ui.ctx().request_repaint();
         }
-        ui.data_mut(|d| d.insert_temp(thumbs_id(), thumbs));
         picked
     }
 }
@@ -265,28 +281,34 @@ fn paint_art(painter: &egui::Painter, r: Rect, art: &Art, t: &Tokens) {
     }
 }
 
-/// What sticker `k`'s cell `resp` (showing `art`) asks for: picked when clicked; while dragged its
-/// art follows the pointer, and let go over the board outside the flyout `flyout`, it is placed
-/// there.
+/// What sticker `k`'s cell `resp` (showing `art`) asks for: picked when clicked; while dragged with
+/// the primary button its art follows the pointer, and released over the board outside the flyout
+/// `flyout`, it is placed where the button came up. A drag Escape cancels, or one with another
+/// button, places nothing.
 fn act(app: &FigApp, ui: &Ui, resp: &Response, k: &StickerRef, art: &Art, flyout: Rect, t: &Tokens) -> Option<Pick> {
     if resp.clicked() {
         return Some(Pick::Choose(params(k)));
     }
-    let at = ui.ctx().pointer_latest_pos();
-    if resp.dragged()
-        && let Some(p) = at
+    if resp.dragged_by(egui::PointerButton::Primary)
+        && let Some(p) = ui.ctx().pointer_latest_pos()
     {
         let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("sticker_drag")));
         paint_art(&painter, Rect::from_center_size(p, vec2(CELL, CELL)), art, t);
     }
-    let over_board = |p: &egui::Pos2| app.canvas.rect.contains(*p) && !flyout.contains(*p);
-    if resp.drag_stopped()
-        && let Some(p) = at.filter(over_board)
-    {
-        let p = app.to_page(p);
-        return Some(Pick::Drop(drop_params(k, p.x, p.y)));
+    if !resp.drag_stopped_by(egui::PointerButton::Primary) {
+        return None;
     }
-    None
+    // Where the primary button came up this frame (none when Escape cancelled the drag), not
+    // where the pointer went after.
+    let released = ui.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+            _ => None,
+        })
+    });
+    let p = released.filter(|p| app.canvas.rect.contains(*p) && !flyout.contains(*p))?;
+    let p = app.to_page(p);
+    Some(Pick::Drop(drop_params(k, p.x, p.y)))
 }
 
 /// The menu of a recent library sticker's cell `resp` (a secondary click, or Shift+F10 while it
