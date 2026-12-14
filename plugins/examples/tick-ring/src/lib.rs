@@ -174,11 +174,16 @@ fn placement(node: &Value) -> Option<(f64, f64, Option<u64>)> {
     let h = node["height"].as_f64().filter(|v| v.is_finite() && *v > 0.0);
     // `node.get` reports the engine's uppercase type names (`NodeKind::type_name`).
     let ty = node["type"].as_str().unwrap_or_default();
-    if matches!(ty, "FRAME" | "SECTION" | "COMPONENT") {
-        Some((w? / 2.0, h? / 2.0, node["id"].as_u64()))
-    } else {
-        page_centre(node, w, h).map(|(cx, cy)| (cx, cy, None))
+    if matches!(ty, "FRAME" | "SECTION" | "COMPONENT")
+        && let (Some(w), Some(h)) = (w, h)
+    {
+        return Some((w / 2.0, h / 2.0, node["id"].as_u64()));
     }
+    // A hosting node whose local size is unusable — a Markdown document at
+    // a fixed width of zero, say — still reports absolute bounds, so fall
+    // through to page placement instead of giving up here (as #3685's
+    // placement handled it).
+    page_centre(node, w, h).map(|(cx, cy)| (cx, cy, None))
 }
 
 /// The node's centre in page coordinates from its `absoluteBounds` — the
@@ -371,6 +376,26 @@ mod tests {
         // mtick_0 (major 3x18) at page centre (273, 263) minus radius 204 up.
         assert_eq!(calls[0]["x"].as_f64(), Some(271.5));
         assert_eq!(calls[0]["y"].as_f64(), Some(50.0));
+    }
+
+    #[test]
+    fn a_zero_width_markdown_document_still_gets_the_ring_on_the_page() {
+        // The engine accepts a Markdown document at a fixed width of zero
+        // and still reports its absolute bounds (width 0, at its x/y).
+        // Placement must not bail out on the unusable local width before
+        // trying those bounds, as the page placement merged in #3685 did
+        // not: the ring centres on the bounds (the document's x line).
+        let node = json!({
+            "id": 9, "type": "FRAME", "width": 0, "height": 466, "markdown": "# Notes",
+            "absoluteBounds": {"x": 40, "y": 30, "width": 0, "height": 466}
+        });
+        let (calls, out) = fake_execute(&node, &Opts::default());
+        assert_eq!(out["created"].as_u64(), Some(73), "the ring is still created");
+        let steps = created_params(&calls);
+        assert!(steps.iter().all(|s| s.get("parent").is_none()), "no tick is parented to the Markdown document");
+        // Centre (40, 263): mtick_0 (major 3x18) TL = (40 - 3/2, 263 - 204 - 18/2).
+        assert_eq!(steps[0]["x"].as_f64(), Some(38.5));
+        assert_eq!(steps[0]["y"].as_f64(), Some(50.0));
     }
 
     #[test]
