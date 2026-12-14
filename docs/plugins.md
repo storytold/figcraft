@@ -479,6 +479,14 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `commands` | The menu commands, each `{id, label, params?}`. Without any, the plugin has one, `run`, unless it declares a widget or a code generator. |
 | `params[]` | `{name, label?, type, default?, options?, min?, max?}`; `type` is `text`, `number` (clamped to `min`/`max`), `boolean`, `select` (one of `options`, a menu), `list` (one of `options`, shown as a list), `slider` (a number between `min` and `max`, both required, shown as a slider with its value beside it) or `color` (hex, `#RRGGBB` or `#RRGGBBAA`). A default that doesn't fit is dropped. |
 
+## Reading a layer without its children
+
+`node.get {id}` lists the layer's children one level down, each with the same `fields`, so a frame
+with many long-named children can answer with more than the largest reply (16 MB). To read only the
+layer itself, pass `depth: 0`: the reply has the layer's own fields and `childCount` in place of
+`children`. Fetch the child ids on their own (`node.get {id, fields: ["children"]}`) only when you
+go on into them. `depth` goes up to 64.
+
 ## Reading images
 
 A plugin can't read files, but it can read the images the document holds: `image.data {image}` (the

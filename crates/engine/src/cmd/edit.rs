@@ -415,11 +415,19 @@ pub fn specs() -> Vec<CommandSpec> {
             ok()
         }),
         spec!("node.set", "Set properties", super::props::KEYS, true, set),
-        spec!("node.get", "Get layer", "{id, fields?: [node keys], outline?: bool (not with fields)}", false, |s, p| {
-            let i = req_id("node.get", p, "id")?;
-            let options = crate::inspect::InspectOptions::parse(p).map_err(|e| bad("node.get", e))?;
-            Ok(crate::inspect::node_json_with_options(s.doc()?, i, 1, &options))
-        }),
+        spec!(
+            "node.get",
+            "Get layer",
+            "{id, depth? (levels of children; default 1, at most 64; 0: the layer alone, with childCount), fields?: [node keys], outline?: bool (not with fields)}",
+            false,
+            |s, p| {
+                let i = req_id("node.get", p, "id")?;
+                // The control channel's `node.get` caps its depth the same way.
+                let depth = opt_index("node.get", p, "depth")?.unwrap_or(1).min(64);
+                let options = crate::inspect::InspectOptions::parse(p).map_err(|e| bad("node.get", e))?;
+                Ok(crate::inspect::node_json_with_options(s.doc()?, i, depth, &options))
+            }
+        ),
         spec!(
             "node.find",
             "Find layers",
