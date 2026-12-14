@@ -365,3 +365,66 @@ fn an_outline_only_layers_pattern_is_not_followed() {
     let applied = d.with_repeats_applied(&[g]).unwrap();
     assert_eq!(applied.nodes().filter(|n| n.name == "Filled").count(), 3, "the cutter stays in each copy");
 }
+
+/// A repeated vector mask lets what it masks show through its transparent layers too: its outline
+/// is all its shown layers' shapes. Picked there in a later copy, not in the gap after it.
+#[test]
+fn a_masked_layer_is_picked_through_a_transparent_layer_of_a_repeated_vector_mask() {
+    let mut d = Document::new("repeated vector mask");
+    let page = d.first_page().unwrap();
+    let black = || vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    // Mask copies at 0..20, 30..50 and 60..80, each solid on its left half and clear on its right.
+    let mask = d.create(page, NodeKind::Group, "Mask", 0.0, 0.0, 20.0, 10.0).unwrap();
+    for (x, opacity) in [(0.0, 1.0), (10.0, 0.0)] {
+        let r = d.create(mask, NodeKind::Rectangle, "R", x, 0.0, 10.0, 10.0).unwrap();
+        let n = d.get_mut(r).unwrap();
+        (n.fills, n.opacity) = (black(), opacity);
+    }
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.mask_type) = (true, crate::MaskType::Vector);
+    m.repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 10.0 }));
+    let bar = d.create(page, NodeKind::Rectangle, "Bar", 0.0, 0.0, 80.0, 10.0).unwrap();
+    d.get_mut(bar).unwrap().fills = black();
+    let at = Point::new(45.0, 5.0);
+    assert_eq!(d.hit_test(page, at, 0.0, None), Some(bar), "through the clear half of the second copy");
+    assert!(crate::geometry::layers_at(&d, page, at, 0.0, None).iter().any(|(i, _)| *i == bar));
+    assert_eq!(d.hit_test(page, Point::new(55.0, 5.0), 0.0, None), None, "in the gap");
+}
+
+/// A boolean operand whose own fill tiles a repeated source, and which another layer tiles in
+/// turn: as that pattern's source its paints are drawn, so the source's copies are made.
+#[test]
+fn an_operand_that_is_also_a_pattern_source_brings_its_own_pattern_along() {
+    let mut d = Document::new("operand source");
+    let page = d.first_page().unwrap();
+    let source = d.create(page, NodeKind::Group, "Source", 300.0, 0.0, 10.0, 10.0).unwrap();
+    d.create(source, NodeKind::Rectangle, "S", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(source).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 2.0 }));
+    let g = d.create(page, NodeKind::Group, "G", 0.0, 0.0, 20.0, 20.0).unwrap();
+    // The tiling layer first, so the walk meets the operand as an operand before as a source.
+    let tiler = d.create(g, NodeKind::Rectangle, "Tiler", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let bo = d.create(g, NodeKind::BooleanOp { op: crate::BoolOp::Union }, "Union", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let operand = filled(&mut d, bo, source);
+    d.get_mut(tiler).unwrap().fills = vec![pattern(operand, true)];
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 2, offset: 2.0 }));
+    let applied = d.with_repeats_applied(&[g]).unwrap();
+    assert_eq!(applied.node(source).unwrap().repeat_shown(), None, "the source's copies are made");
+}
+
+/// Nothing in a fully transparent alpha mask is drawn: a pattern there of an oversized repeat
+/// doesn't stop the export, and the mask stays to end its run.
+#[test]
+fn a_clear_alpha_masks_patterns_are_not_followed() {
+    let mut d = Document::new("clear mask");
+    let page = d.first_page().unwrap();
+    let source = oversized(&mut d, page);
+    let g = d.create(page, NodeKind::Group, "G", 0.0, 200.0, 20.0, 20.0).unwrap();
+    let mask = d.create(g, NodeKind::Group, "Mask", 0.0, 0.0, 20.0, 20.0).unwrap();
+    filled(&mut d, mask, source);
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.opacity) = (true, 0.0);
+    d.create(g, NodeKind::Rectangle, "Masked", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 2, offset: 2.0 }));
+    let applied = d.with_repeats_applied(&[g]).unwrap();
+    assert_eq!(applied.nodes().filter(|n| n.is_mask).count(), 2, "the mask stays in each copy");
+}

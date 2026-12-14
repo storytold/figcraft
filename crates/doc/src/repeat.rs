@@ -227,27 +227,31 @@ impl Document {
         // What the writers draw: no hidden or fully transparent layer, but a mask still masks, and
         // in an outline (a boolean's operands, a vector mask's layers) the shown layers count
         // however transparent.
+        // Nothing in a fully transparent alpha or luminance mask is drawn (the mask still ends a run).
         let shown = |d: &Document, i: &NodeId, at: Drawn| {
-            d.node(*i).is_some_and(|n| with_hidden || n.visible && (n.is_mask || at.outline || n.opacity > 0.0 || n.opacity.is_nan()))
+            d.node(*i).is_some_and(|n| with_hidden || !at.void && n.visible && (n.is_mask || at.outline || n.opacity > 0.0 || n.opacity.is_nan()))
         };
         // Whose pattern paints are drawn: not those in an outline only, nor fully transparent ones.
         let paints = |n: &Node, at: Drawn| with_hidden || (!at.unpainted && !n.outline_only() && (n.opacity > 0.0 || n.opacity.is_nan()));
         // The layers drawn, the tops they are drawn from (and how deep in patterns), and the layers
         // left out among their children. Level by level, so a source counts as deep as it is drawn.
-        let (mut drawn, mut hidden, mut tops) = (HashSet::new(), Vec::new(), Vec::new());
+        // A layer is visited once for each way it is drawn: an operand's outline is drawn without
+        // its paints, which it may still tile as a pattern's source.
+        let (mut drawn, mut visited, mut hidden, mut tops) = (HashSet::new(), HashSet::new(), Vec::new(), Vec::new());
         let mut level: Vec<NodeId> = roots.iter().filter(|r| shown(self, r, Drawn::TOP)).copied().collect();
         for depth in 0..=MAX_PATTERN_DEPTH {
             let mut next = Vec::new();
             for r in level {
-                if drawn.contains(&r) || self.node(r).is_none() {
+                if visited.contains(&(r, Drawn::TOP)) || self.node(r).is_none() {
                     continue;
                 }
                 tops.push((r, depth));
                 let mut walk = vec![(r, Drawn::TOP)];
                 while let Some((n, at)) = walk.pop().and_then(|(i, at)| Some((self.node(i)?, at))) {
-                    if !drawn.insert(n.id) {
+                    if !visited.insert((n.id, at)) {
                         continue;
                     }
+                    drawn.insert(n.id);
                     if paints(n, at) {
                         next.extend(drawn_sources(self, n).filter(|s| shown(self, s, Drawn::TOP)));
                     }
@@ -291,10 +295,10 @@ impl Document {
         while let Some((top, depth)) = tops.pop() {
             let mut walk = vec![(top, depth, Drawn::TOP)];
             while let Some((id, depth, at)) = walk.pop() {
-                if done.get(&id).is_some_and(|k| *k <= depth) {
+                if done.get(&(id, at)).is_some_and(|k| *k <= depth) {
                     continue;
                 }
-                done.insert(id, depth);
+                done.insert((id, at), depth);
                 made += d.expand_repeat(id, MAX_APPLIED_LAYERS - made)?;
                 let Some(n) = d.node(id) else { continue };
                 let inner = at.inside(n);
@@ -310,22 +314,29 @@ impl Document {
 
 /// How a layer in an export is drawn, by the layers around it: `outline` in an outline (a
 /// boolean's operand, a vector mask's layer), where its shape counts however transparent it is;
-/// `unpainted` where its paints aren't drawn (only that outline is).
-#[derive(Clone, Copy)]
+/// `unpainted` where its paints aren't drawn (only that outline is); `void` in a fully transparent
+/// alpha or luminance mask, where nothing is drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Drawn {
     outline: bool,
     unpainted: bool,
+    void: bool,
 }
 
 impl Drawn {
     /// A layer drawn by itself: a root of the export, or a pattern source.
-    const TOP: Drawn = Drawn { outline: false, unpainted: false };
+    const TOP: Drawn = Drawn { outline: false, unpainted: false, void: false };
 
     /// How the layers in `n` are drawn.
     fn inside(self, n: &Node) -> Drawn {
         let boolean = matches!(n.kind, NodeKind::BooleanOp { .. });
         let vector_mask = n.is_mask && n.mask_type == crate::MaskType::Vector;
-        Drawn { outline: self.outline || boolean || vector_mask, unpainted: self.unpainted || boolean || n.outline_only() }
+        let clear_mask = n.is_mask && !vector_mask && !(n.opacity > 0.0 || n.opacity.is_nan());
+        Drawn {
+            outline: self.outline || boolean || vector_mask,
+            unpainted: self.unpainted || boolean || n.outline_only(),
+            void: self.void || clear_mask,
+        }
     }
 }
 

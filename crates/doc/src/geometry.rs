@@ -221,12 +221,15 @@ pub fn masked_out(doc: &Document, parent: &Node, c: NodeId, pt: Point) -> bool {
 /// Whether mask `id` lets what it masks show at `pt`: where it covers, unless it is fully
 /// transparent (a vector mask masks with its outline, whatever its opacity).
 fn lets_through(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
-    (n.mask_type == crate::MaskType::Vector || n.opacity > 0.0) && covers(doc, id, n, pt, depth)
+    let vector = n.mask_type == crate::MaskType::Vector;
+    (vector || n.opacity > 0.0) && covers(doc, id, n, pt, depth, vector)
 }
 
 /// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw:
 /// shown masks among them, and what lies over a mask only where that mask covers the point).
-fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
+/// With `outline` (a vector mask), where its outline is: the shapes of all its shown layers,
+/// however transparent.
+fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize, outline: bool) -> bool {
     if depth >= 512 {
         return false;
     }
@@ -239,6 +242,9 @@ fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool
     let mut copies = Vec::new();
     crate::each_repeat(doc, n, |t| copies.push(world * t.inverse() * world.inverse() * pt));
     copies.into_iter().any(|q| {
+        if outline {
+            return n.children.iter().filter_map(|c| doc.node(*c).map(|k| (*c, k))).any(|(c, k)| k.visible && covers(doc, c, k, q, depth + 1, true));
+        }
         // Whether the nearest mask so far lets the point through (as in `masked_out`, a hidden one
         // masks nothing); each child's coverage is worked out once.
         let mut through = true;
@@ -249,7 +255,7 @@ fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool
                 if k.visible && k.show_mask && k.opacity > 0.0 && through {
                     return true;
                 }
-            } else if through && k.visible && k.opacity > 0.0 && covers(doc, *c, k, q, depth + 1) {
+            } else if through && k.visible && k.opacity > 0.0 && covers(doc, *c, k, q, depth + 1, false) {
                 return true;
             }
         }
