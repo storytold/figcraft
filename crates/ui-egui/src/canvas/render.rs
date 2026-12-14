@@ -136,8 +136,15 @@ pub(super) fn request_render(
     };
     let outlined = if ds.view.outlines_selection { ds.selection.clone() } else { vec![] };
     let proof = ds.view.proof_srgb && !doc.color_profile.is_srgb();
-    // The GPU rasterizer is a desktop feature and off unless the preferences ask for it.
-    let gpu = cfg!(not(target_arch = "wasm32")) && app.session.prefs.gpu_canvas;
+    // The GPU rasterizer is a desktop feature and off unless the preferences ask for it. Only a
+    // window that has the wgpu renderer can show the texture it draws: a detached editor window
+    // swaps in its own `CanvasState` whose `render_state` stays empty (only the root window is
+    // given one), so it must stay on the CPU — a GPU frame there could not be registered and would
+    // present as an empty image instead of rendering the page.
+    #[cfg(not(target_arch = "wasm32"))]
+    let gpu = app.session.prefs.gpu_canvas && app.canvas.render_state.is_some();
+    #[cfg(target_arch = "wasm32")]
+    let gpu = false;
     let outline_extras = figcraft_render::Outline { hidden: ds.view.outline_hidden, bounds: ds.view.outline_bounds, light: false };
     let dark_sections = crate::theme::Tokens::get(ctx).dark;
     // Render beyond the visible viewport. During a pan the previous texture then still covers
