@@ -94,6 +94,22 @@ fn is_container_type(ty: &str) -> bool {
     matches!(ty, "FRAME" | "GROUP" | "COMPONENT" | "COMPONENT_SET" | "SECTION" | "INSTANCE")
 }
 
+/// Bounds a layer/frame name at read time (at most 512 chars: first 384,
+/// an ellipsis, last 127) so no downstream copy — root names, layer names
+/// in details, clones into the report JSON — can carry an unbounded string
+/// and blow the sandbox memory cap before any report limiter runs. The
+/// suffix is preserved because variant/twin logic keys on it (`_ACTIVE`/
+/// `_AOD`), and the prefix because presence logic keys on it (`hand_`/`idx_`).
+fn bounded_name(name: &str) -> String {
+    let total = name.chars().count();
+    if total <= 512 {
+        return name.to_string();
+    }
+    let prefix: String = name.chars().take(384).collect();
+    let suffix: String = name.chars().skip(total - 127).collect();
+    format!("{prefix}…{suffix}")
+}
+
 /// A light targeted read (name, type, page bounds, local size, rotation,
 /// visibility, child ids, and own-paint presence). The paint fields answer only
 /// "painted or not" for the container exemption; the engine reports them only
@@ -114,7 +130,7 @@ fn read_light(engine: EngineCall, id: u64) -> Result<LightRead> {
         .iter()
         .any(|key| node[*key].as_array().is_some_and(|a| a.iter().any(|entry| entry["visible"].as_bool().unwrap_or(true))));
     Ok((
-        node["name"].as_str().unwrap_or_default().to_string(),
+        bounded_name(node["name"].as_str().unwrap_or_default()),
         node["type"].as_str().unwrap_or_default().to_string(),
         bounds_of(&node),
         size,
@@ -275,7 +291,10 @@ fn effective_rotation(theta_below: f64, cand: AncestorCandidate) -> f64 {
 /// effective angles, each read in the normal and the reflected family);
 /// candidates (plus the prior `(0, false)`, an unflipped dial directly on
 /// the page) that stay consistent with *every* reported box — the dial's
-/// included — survive. Box dims alone cannot fix the sign of `A` or the
+/// included — survive. Each survivor's mirror to the opposite reflection
+/// parity is also kept when it fits every box, so square-only dials (no
+/// non-square box to generate a flipped candidate) keep both parities.
+/// Box dims alone cannot fix the sign of `A` or the
 /// reflection parity, so several candidates can survive together: the
 /// caller keeps them all, picks the smallest surviving `|A|` only for the
 /// reported radii, and treats the overflow checks as indeterminate when the
@@ -325,10 +344,27 @@ fn ancestor_candidates(root: &RootInfo, layers: &[LayerInfo]) -> Vec<AncestorCan
             }
         }
     }
-    candidates
+    let mut survivors: Vec<AncestorCandidate> = candidates
         .into_iter()
         .filter(|&cand| constraints.iter().all(|&(w, h, bw, bh, theta_below)| dims_match(w, h, effective_rotation(theta_below, cand), bw, bh)))
-        .collect()
+        .collect();
+    // Keep reflection ambiguity when every layer is square: no non-square
+    // box ever generated a flipped candidate above, but a flipped parity
+    // can still fit every square box (dims use |cos|/|sin|). Mirror each
+    // survivor to the opposite parity when the mirror also satisfies all
+    // constraints, so a square-only dial retains both parities and the
+    // caller's ambiguity check can skip rather than guess.
+    let snapshot = survivors.clone();
+    for &(angle, flipped) in &snapshot {
+        let mirrored = (angle, !flipped);
+        if survivors.iter().any(|&have| have.1 == mirrored.1 && (have.0 - mirrored.0).abs() < 1e-9) {
+            continue;
+        }
+        if constraints.iter().all(|&(w, h, bw, bh, theta_below)| dims_match(w, h, effective_rotation(theta_below, mirrored), bw, bh)) {
+            survivors.push(mirrored);
+        }
+    }
+    survivors
 }
 
 /// The overflow band of a reach for one layer, mirroring `frame_checks`:
@@ -626,7 +662,8 @@ impl Clone for RootInfo {
 /// Detail log lines must stay under the sandbox log caps (1,000 lines, 8 KiB per
 /// line, 1 MiB total — breaching any aborts the run before notify/result): emit
 /// at most this many check lines, then one disclosure line naming how many were
-/// omitted. The full detail always survives in the result JSON.
+/// omitted. The full detail survives in the result JSON, subject to its
+/// size bound (and names bounded at read time).
 const MAX_CHECK_LOG_LINES: usize = 900;
 /// Per-line byte cap for log output (sandbox limit is 8 KiB/line).
 const MAX_LOG_LINE_BYTES: usize = 8000;
@@ -636,8 +673,8 @@ const MAX_LOG_TOTAL_BYTES: usize = 512 * 1024;
 const LOG_DISCLOSURE_RESERVE: usize = 128;
 
 /// Truncates one log line to `max` bytes at a UTF-8 character boundary, with an
-/// ellipsis when cut. Frame names may be truncated *in the log only* — the
-/// result JSON always carries the full name.
+/// ellipsis when cut. Frame names may be truncated *in the log*; the
+/// result JSON carries names bounded at read time, subject to its size bound.
 fn truncate_log_line(line: &str, max: usize) -> String {
     if line.len() <= max {
         return line.to_string();
@@ -677,7 +714,9 @@ fn check_log_lines(frames: &[FrameReport], truncated: bool) -> Vec<String> {
         );
     }
     if omitted > 0 {
-        lines.push(format!("watchface-check: …and {omitted} more check line(s) not logged (full detail in the result JSON)"));
+        lines.push(format!(
+            "watchface-check: …and {omitted} more check line(s) not logged (full detail in the result JSON, subject to its size bound)"
+        ));
     }
     lines
 }
@@ -751,14 +790,17 @@ fn run_with(engine: EngineCall, selection: &[u64], inside: bool) -> Result<Value
     }
     let partial_note = if truncated { " — partial: discovery or layer cap reached" } else { "" };
     let skipped_note = if skipped_non_frame > 0 { format!(" ({skipped_non_frame} non-frame selection(s) skipped)") } else { String::new() };
-    notify(&format!("Watchface check: {} frame(s), {} fail(s), {} warning(s){partial_note}{skipped_note}", frames.len(), fails, warns));
-    Ok(bounded_report(json!({
+    // Bound the report before notifying, so the notification never precedes
+    // (or claims) an unbounded result.
+    let report = bounded_report(json!({
         "frames": frame_values,
         "fails": fails,
         "warnings": warns,
         "truncated": truncated,
         "skippedNonFrame": skipped_non_frame,
-    })))
+    }));
+    notify(&format!("Watchface check: {} frame(s), {} fail(s), {} warning(s){partial_note}{skipped_note}", frames.len(), fails, warns));
+    Ok(report)
 }
 
 fn run(input: Input) -> Result<Value> {
@@ -971,6 +1013,24 @@ mod tests {
                 kids.insert(60, vec![66, 62, 64]);
                 extras.insert(60, figcraft_plugin_sdk::json!({"width": 466, "height": 466}));
                 extras.insert(66, figcraft_plugin_sdk::json!({"width": 22, "height": 22}));
+            }
+            15 => {
+                // Square-only dial: every sized layer is square, so no
+                // non-square box generates a reflected candidate. The
+                // 40x40 child at page centre (493,543) (offset (160,110)
+                // from the dial centre (333,433)) with local rotation
+                // +30deg reaches r221.0 unreflected (fail band) but
+                // r216.5 reflected at -30deg (warn band); its box dims
+                // (54.64 = 40*(cos30+sin30)) fit both parities, so
+                // overflow is indeterminate, never a guessed failure.
+                nodes.insert(60, ("S01_ACTIVE".to_string(), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(66, ("comp_square".to_string(), "RECTANGLE".to_string(), (465.68, 515.68, 54.64, 54.64)));
+                nodes.insert(62, ("hand_hour".to_string(), "RECTANGLE".to_string(), (320.0, 280.0, 10.0, 120.0)));
+                nodes.insert(64, ("idx_12".to_string(), "RECTANGLE".to_string(), (328.0, 220.0, 10.0, 20.0)));
+                kids.insert(77, vec![60]);
+                kids.insert(60, vec![66, 62, 64]);
+                extras.insert(60, figcraft_plugin_sdk::json!({"width": 466, "height": 466}));
+                extras.insert(66, figcraft_plugin_sdk::json!({"rotation": 30, "width": 40, "height": 40}));
             }
             3 => {
                 // 200 sibling dial frames (log-cap fixture): ids 1000..1200.
@@ -1285,6 +1345,35 @@ mod tests {
         assert!(detail.contains("comp_square"), "the estimated layer warns by name: {detail}");
         assert!(detail.contains("enclosing-box estimate"), "the warn is labelled an estimate: {detail}");
         assert_eq!(result["fails"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn a_square_only_dial_keeps_reflection_ambiguity() {
+        // Mode 15: every sized layer is square, so both reflection
+        // parities fit every reported box. The unreflected reading (+30)
+        // reaches the fail band while the reflected reading (-30) reaches
+        // only the warn band, so overflow skips as ambiguous instead of
+        // reporting the unreflected candidate as a definitive failure.
+        let _guard = test_lock();
+        fake_seed(15);
+        let result = run_fake(fake_engine, &[60], true);
+        let frame = &result["frames"][0];
+        for id in ["overflow-fail", "overflow-warn"] {
+            let overflow = check(frame, id);
+            assert_eq!(overflow["status"], "skipped", "{id} must not guess the reflection parity on a square-only dial");
+            assert!(overflow["detail"].as_str().expect("detail").contains("ambiguous"), "{id}: {}", overflow["detail"]);
+        }
+        assert_eq!(result["fails"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn bounded_name_caps_long_names_preserving_prefix_and_suffix() {
+        assert_eq!(super::bounded_name("S01_ACTIVE"), "S01_ACTIVE", "short names are unchanged");
+        let long = format!("hand_{}_ACTIVE", "x".repeat(600));
+        let bounded = super::bounded_name(&long);
+        assert!(bounded.chars().count() <= 512, "bounded to 512 chars, got {}", bounded.chars().count());
+        assert!(bounded.starts_with("hand_"), "prefix preserved: {bounded:.20}…");
+        assert!(bounded.ends_with("_ACTIVE"), "suffix preserved for variant/twin logic: …{}", &bounded[bounded.len() - 20..]);
     }
 
     #[test]
