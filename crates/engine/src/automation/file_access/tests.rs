@@ -30,24 +30,35 @@ fn generated_export_paths_escape_device_components_and_preserve_other_names() {
     }
 }
 
-/// Hard-link failure classification: the copy-backup fallback triggers only
-/// on "no hard links here" answers (Unsupported, Windows
-/// ERROR_INVALID_FUNCTION, Unix EPERM from VFAT), never on ordinary
-/// permission/not-found errors — those must refuse, not fall back.
+/// Hard-link failure classification (`link_unsupported`, the production
+/// classifier): the copy/rename fallback triggers only on positive
+/// "no hard links here" evidence (an `Unsupported`-kind error, or on
+/// Windows `ERROR_INVALID_FUNCTION`), never on ordinary
+/// permission/not-found errors — those must refuse, not fall back. Bare
+/// Unix `EPERM` is deliberately not classified here: `link_unsupported`
+/// requires probe evidence for it (see
+/// `unix_eperm_is_a_denial_when_the_volume_supports_hard_links`).
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn hardlink_fallback_classification() {
     use std::io::ErrorKind;
-    assert!(super::hardlink_unsupported(&std::io::Error::new(ErrorKind::Unsupported, "x")));
-    assert!(!super::hardlink_unsupported(&std::io::Error::new(ErrorKind::PermissionDenied, "x")));
-    assert!(!super::hardlink_unsupported(&std::io::Error::new(ErrorKind::NotFound, "x")));
-    assert!(!super::hardlink_unsupported(&std::io::Error::new(ErrorKind::AlreadyExists, "x")));
-    // Raw OS error 1: ERROR_INVALID_FUNCTION (Windows) / EPERM (Unix) — the
-    // "filesystem has no hard links" answer on both platforms.
+    let d = std::env::temp_dir().join(format!("figcraft-hlclass-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let dir = cap_std::fs::Dir::open_ambient_dir(&d, cap_std::ambient_authority()).unwrap();
+    let unsupported = |e: &std::io::Error| super::link_unsupported(&dir, e);
+    assert!(unsupported(&std::io::Error::new(ErrorKind::Unsupported, "x")));
+    assert!(!unsupported(&std::io::Error::new(ErrorKind::PermissionDenied, "x")));
+    assert!(!unsupported(&std::io::Error::new(ErrorKind::NotFound, "x")));
+    assert!(!unsupported(&std::io::Error::new(ErrorKind::AlreadyExists, "x")));
+    // Raw OS error 1 is `ERROR_INVALID_FUNCTION` on Windows (exFAT's
+    // no-hard-links answer); on Unix it is bare EPERM, which this
+    // classifier never accepts without probe evidence.
+    #[cfg(windows)]
+    assert!(unsupported(&std::io::Error::from_raw_os_error(1)));
     #[cfg(any(windows, unix))]
-    assert!(super::hardlink_unsupported(&std::io::Error::from_raw_os_error(1)));
-    #[cfg(any(windows, unix))]
-    assert!(!super::hardlink_unsupported(&std::io::Error::from_raw_os_error(13)));
+    assert!(!unsupported(&std::io::Error::from_raw_os_error(13)));
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// On a volume that supports hard links (any local temp dir), a Unix

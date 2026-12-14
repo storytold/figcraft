@@ -1079,7 +1079,9 @@ fn link_unsupported(parent: &cap_std::fs::Dir, e: &std::io::Error) -> bool {
     #[cfg(windows)]
     {
         let _ = parent;
-        hardlink_unsupported(e)
+        // Windows `ERROR_INVALID_FUNCTION` (1) — exFAT's hard-link answer,
+        // which Rust classifies as Uncategorized.
+        e.raw_os_error() == Some(1)
     }
     #[cfg(unix)]
     {
@@ -1097,7 +1099,7 @@ fn link_unsupported(parent: &cap_std::fs::Dir, e: &std::io::Error) -> bool {
     #[cfg(not(any(windows, unix)))]
     {
         let _ = parent;
-        hardlink_unsupported(e)
+        false
     }
 }
 
@@ -1158,39 +1160,6 @@ fn unc_parent_gate(parent_dir: &cap_std::fs::Dir, parent_path: &Path, backed_up:
     }
     let _ = remove_anchored(parent_dir, tmp);
     Err(EngineError::Other("automation path rejected: the destination folder changed while it was being written".to_string()))
-}
-
-/// Whether a hard-link failure means the filesystem simply has no hard
-/// links (the caller then falls back to a *copy* backup — never to an
-/// unbacked replace): `ErrorKind::Unsupported`, plus the platform
-/// "no hard links here" answers Rust misclassifies — Windows
-/// `ERROR_INVALID_FUNCTION` (1, exFAT) and Unix `EPERM` (1, VFAT/FAT32
-/// `link(2)`).
-#[cfg(not(target_arch = "wasm32"))]
-fn hardlink_unsupported(e: &std::io::Error) -> bool {
-    if e.kind() == std::io::ErrorKind::Unsupported {
-        return true;
-    }
-    // Windows `ERROR_INVALID_FUNCTION` (1) — exFAT's hard-link answer, which
-    // Rust classifies as Uncategorized.
-    #[cfg(windows)]
-    {
-        e.raw_os_error() == Some(1)
-    }
-    #[cfg(unix)]
-    {
-        // Linux `EPERM` covers both real permission denials and filesystems
-        // without hard links (VFAT/FAT32 returns EPERM from link(2)). The
-        // fallback from here is a copy backup: a true permission denial
-        // surfaces when the copy is attempted and refuses there, while a
-        // hard-link-less volume keeps working — repeat exports on FAT32
-        // must not abort at the backup step.
-        e.raw_os_error() == Some(1)
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        false
-    }
 }
 
 /// Copy the destination `src_name` in `parent` to the fresh name `bak_name`
