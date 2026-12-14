@@ -311,10 +311,18 @@ impl FigApp {
         }
         let doc = if pin { self.session.ds().ok().filter(|d| self.shows(d.uid)).map(|d| d.uid) } else { None };
         let future = start(self.services.as_mut());
-        self.pending_dialog = Some(PendingDialog { future, picked: None, done: Box::new(done), doc, window: self.windows.current });
+        self.dialogs_started += 1;
+        let id = self.dialogs_started;
+        self.pending_dialog = Some(PendingDialog { future, picked: None, done: Box::new(done), doc, window: self.windows.current, id });
         if let Some(ctx) = &self.ui_context {
             ctx.request_repaint();
         }
+    }
+
+    /// The number of the dialog still pending, if one is: it settles (picked, cancelled, or its
+    /// file closed) when there is none, or another one.
+    pub(crate) fn pending_dialog_id(&self) -> Option<u64> {
+        self.pending_dialog.as_ref().map(|d| d.id)
     }
 
     /// Once the dialog has a path, its continuation runs in the window that holds its file, with

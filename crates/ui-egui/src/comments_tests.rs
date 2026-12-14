@@ -959,13 +959,18 @@ fn control(u: &mut Ui, role: egui::accesskit::Role, label: &str) -> Option<egui:
 
 /// Drop `files` (name, bytes) with the pointer at `at`.
 fn drop_files(u: &mut Ui, at: Pos2, files: &[(&str, Vec<u8>)]) {
+    drop_files_with(u, at, files, Vec::new());
+}
+
+/// [`drop_files`] with `events` in the same frame.
+fn drop_files_with(u: &mut Ui, at: Pos2, files: &[(&str, Vec<u8>)], events: Vec<Event>) {
     use crate::devmode_tail_tests::DroppedBytes;
     let dropped = files.iter().map(|(n, b)| Arc::new(DroppedBytes(std::path::PathBuf::from(n), b.clone())) as egui::DroppedFileHandle).collect();
     u.time += 1.0 / 60.0;
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, u.size)),
         time: Some(u.time),
-        events: vec![Event::PointerMoved(at)],
+        events: [vec![Event::PointerMoved(at)], events].concat(),
         dropped_files: dropped,
         ..Default::default()
     };
@@ -1081,6 +1086,74 @@ fn a_reply_waits_for_an_image_still_being_picked() {
     writing_reply(&mut u, id, "Looks good");
     key(&mut u, Key::Enter, Modifiers::NONE);
     assert_eq!(replies(&u).iter().map(|r| (r.text.as_str(), r.attachments.len())).collect::<Vec<_>>(), [("Looks good", 1)]);
+}
+
+#[test]
+fn an_image_dropped_with_the_key_that_posts_the_presenters_draft_stays_with_its_text() {
+    let (mut u, _, _, frame_min) = present_comment_mode();
+    click(&mut u, frame_min + vec2(120.0, 90.0));
+    u.frame(vec![Event::Text("With a picture".into())]);
+    let composer = u.ctx.memory(|m| m.area_rect(egui::Id::unique("comment_draft"))).expect("the draft's composer");
+    let enter = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    drop_files_with(&mut u, composer.center(), &[("idea.png", png())], vec![enter(true), enter(false)]);
+    u.frames(2, Vec::new);
+    assert_eq!(comment_count(&u), 0, "the draft waits for the image");
+    let draft = u.app.ui.comments.draft.clone();
+    assert_eq!(draft.as_ref().map(|d| d.2.as_str()), Some("With a picture"), "and keeps its text: {draft:?}");
+    assert_eq!(comments(&u)["pending"], json!(["idea.png"]));
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    let doc = u.app.session.doc().unwrap();
+    let posted = doc.comments.iter().map(|c| (c.first.text.as_str(), c.first.attachments.len())).collect::<Vec<_>>();
+    assert_eq!(posted, [("With a picture", 1)]);
+}
+
+#[test]
+fn a_finished_image_pick_leaves_the_composer_out_of_a_later_dialog() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut s = Session::new();
+    let id = add(&mut s, 100.0, 100.0, "Review", "Sam");
+    let released = Arc::new(AtomicBool::new(false));
+    let mut u = Ui::new(s);
+    u.app.services = Box::new(Slow(released.clone()));
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    u.app.ui.comments.show(id);
+    u.frames(2, Vec::new);
+    let button = control(&mut u, egui::accesskit::Role::Button, "Attach image or GIF").expect("reply attachment button");
+    click(&mut u, button.center());
+    released.store(true, Ordering::SeqCst);
+    u.frames(3, Vec::new);
+    assert_eq!(comments(&u)["pending"], json!(["late.png"]));
+    // Another dialog, opened for something else, is still open when the reply is sent.
+    released.store(false, Ordering::SeqCst);
+    u.app.pick_file("Open", &["fig"], false, |_, _| {});
+    writing_reply(&mut u, id, "Looks good");
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    let replies = u.app.session.doc().unwrap().comment(id).unwrap().replies.clone();
+    assert_eq!(replies.iter().map(|r| (r.text.as_str(), r.attachments.len())).collect::<Vec<_>>(), [("Looks good", 1)]);
+}
+
+#[test]
+fn a_drop_while_another_image_is_being_read_says_so() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut s = Session::new();
+    let id = add(&mut s, 100.0, 100.0, "Review", "Sam");
+    let released = Arc::new(AtomicBool::new(false));
+    let mut u = Ui::new(s);
+    u.app.services = Box::new(Slow(released.clone()));
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    u.app.ui.comments.show(id);
+    u.frames(2, Vec::new);
+    let button = control(&mut u, egui::accesskit::Role::Button, "Attach image or GIF").expect("reply attachment button");
+    click(&mut u, button.center());
+    let composer = u.ctx.memory(|m| m.area_rect(egui::Id::unique("comment_thread"))).expect("the thread's composer");
+    let nodes = u.app.session.doc().unwrap().nodes().count();
+    u.app.ui.toast = None;
+    drop_files(&mut u, composer.center(), &[("second.png", png())]);
+    assert!(u.app.ui.toast.is_some(), "the drop isn't lost without a word");
+    assert_eq!(u.app.session.doc().unwrap().nodes().count(), nodes, "nor placed on the canvas");
+    released.store(true, Ordering::SeqCst);
+    u.frames(3, Vec::new);
+    assert_eq!(comments(&u)["pending"], json!(["late.png"]), "the first read still arrives");
 }
 
 #[test]

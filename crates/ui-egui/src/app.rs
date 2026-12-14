@@ -62,6 +62,7 @@ impl FigApp {
             monitors_ppp: None,
             restore: crate::restore::Restore::default(),
             pending_dialog: None,
+            dialogs_started: 0,
             ui_context: None,
             automation_roots: None,
             #[cfg(not(target_arch = "wasm32"))]

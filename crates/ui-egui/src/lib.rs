@@ -650,6 +650,8 @@ struct PendingDialog {
     doc: Option<u64>,
     /// The window it was opened from.
     window: u64,
+    /// Which dialog it is (one started later has a larger number).
+    id: u64,
 }
 
 impl UiState {
@@ -1204,6 +1206,8 @@ pub struct FigApp {
     restore: restore::Restore,
     /// Native dialogs complete asynchronously so their modal event loop never re-enters winit.
     pending_dialog: Option<PendingDialog>,
+    /// How many dialogs have been started: the number of the pending one ([`PendingDialog::id`]).
+    dialogs_started: u64,
     /// The latest UI context schedules the first poll and wakes the app when a dialog completes.
     ui_context: Option<egui::Context>,
     /// The automation roots the app was started with: every frame and control request runs
