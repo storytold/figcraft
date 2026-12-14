@@ -1160,10 +1160,11 @@ pub fn preedit(s: &mut Session, text: &str, cursor: Option<usize>) -> Result<()>
 }
 
 /// Delete the selected characters in each edited layer (Cut); a layer with only a caret keeps
-/// its text. Returns whether the first layer's text changed.
+/// its text. Returns whether any edited layer's text changed.
 pub fn delete_selection(s: &mut Session) -> Result<bool> {
+    let mut any = false;
     each_layer(s, |s| {
-        edit_if(s, |t, te| {
+        let changed = edit_if(s, |t, te| {
             let (a, b) = range(te);
             if a == b {
                 return false;
@@ -1172,8 +1173,11 @@ pub fn delete_selection(s: &mut Session) -> Result<bool> {
             te.caret = a;
             te.anchor = a;
             true
-        })
-    })
+        })?;
+        any |= changed;
+        Ok(changed)
+    })?;
+    Ok(any)
 }
 
 /// Longest composition shown (IMEs compose a phrase at a time).

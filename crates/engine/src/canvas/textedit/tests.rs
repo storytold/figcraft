@@ -1045,6 +1045,21 @@ fn cut_command_removes_only_selected_characters() {
     assert_eq!(data(&s, ids[1]).characters, "Two");
 }
 
+/// `text.edit.cut` reports the cut when only a layer edited alongside the first had a selection.
+#[test]
+fn cut_command_reports_a_cut_made_only_in_another_layer() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["A", "BC"]);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Home"})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Right"})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Right", "shift": true})).unwrap();
+    let r = s.execute("text.edit.cut", &json!({})).unwrap();
+    assert_eq!((r["text"].as_str(), r["cut"].as_bool()), (Some("C"), Some(true)));
+    assert_eq!(data(&s, ids[0]).characters, "A");
+    assert_eq!(data(&s, ids[1]).characters, "B");
+}
+
 /// An IME's byte-counted delete takes the same number of characters from every layer: one
 /// two-byte character in the first is one character in the others.
 #[test]

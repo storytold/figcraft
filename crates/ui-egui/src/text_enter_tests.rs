@@ -161,6 +161,27 @@ fn cutting_in_several_text_layers_copies_each_selection_and_keeps_a_caret_only_l
     assert_eq!([text(&u, ids[0]), text(&u, ids[1]), text(&u, ids[2])], ["", "", "Gamma"]);
 }
 
+/// Edit ▸ Cut while several text layers are edited cuts the selected characters, as the keyboard's
+/// Cut does: a layer with only a caret keeps its text and no layer is removed.
+#[test]
+fn menu_cut_in_several_text_layers_cuts_characters_not_layers() {
+    let mut s = Session::new();
+    let ids: Vec<NodeId> = ["Alpha", "Beta"]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| NodeId(s.execute("text.create", &json!({"text": t, "x": 20, "y": 20 + 60 * i})).unwrap()["id"].as_u64().unwrap()))
+        .collect();
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    // Part of Alpha selected ("lph"), Beta with only a caret.
+    let te = s.ds_mut().unwrap().text_edit.as_mut().expect("editing both");
+    (te.anchor, te.caret) = (1, 4);
+    te.others[0].anchor = te.others[0].caret;
+    let mut u = Ui::new(s);
+    crate::menus::invoke(&mut u.app, "edit.cut");
+    assert!(ids.iter().all(|id| u.app.session.doc().unwrap().node(*id).is_some()), "no layer is removed");
+    assert_eq!([text(&u, ids[0]), text(&u, ids[1])], ["Aa", "Beta"]);
+}
+
 #[test]
 fn a_new_file_takes_the_page_colour_of_the_theme_and_keeps_it() {
     let mut s = Session::new();

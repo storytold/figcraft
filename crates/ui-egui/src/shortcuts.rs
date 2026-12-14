@@ -1008,6 +1008,15 @@ fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent) {
 /// deletes the selection exactly like a user's Cut; only the OS clipboard write is fenced.
 fn copy_or_cut(app: &mut FigApp, ctx: &Context, cut: bool) {
     let before = ime_stamp(app);
+    text_copy_or_cut(app, cut);
+    if ime_stamp(app) != before {
+        note_ime_application_change(app, ctx);
+    }
+}
+
+/// [`copy_or_cut`] for the Edit menu as well: the selected characters go to the clipboard and, on
+/// Cut, out of every edited layer (`text.edit.cut`), never the layers themselves.
+pub(crate) fn text_copy_or_cut(app: &mut FigApp, cut: bool) {
     let selected = figcraft_engine::textedit::selected_text(&app.session).filter(|t| !t.is_empty());
     if !app.control_synthetic
         && let Some(text) = &selected
@@ -1018,9 +1027,6 @@ fn copy_or_cut(app: &mut FigApp, ctx: &Context, cut: bool) {
     if cut && selected.is_some() {
         // The same selection-only Cut automation runs: layers with only a caret keep their text.
         app.run("text.edit.cut", json!({}));
-    }
-    if ime_stamp(app) != before {
-        note_ime_application_change(app, ctx);
     }
 }
 
