@@ -333,6 +333,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 continue;
             }
             let open_before: Vec<u64> = app.session.docs.iter().map(|d| d.uid).collect();
+            let presented = app.windows.last_presented(app.windows.current);
             app.run("plugin.event", json!({"id": id, "changes": true}));
             ctx.request_repaint();
             // A file another window owns opens there; this window keeps the tab it showed. A tab
@@ -345,6 +346,12 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 && let Some(i) = app.session.docs.iter().position(|d| d.uid == source)
             {
                 app.session.active = i;
+                // `run` recorded the other window's file as this one's presentation.
+                if let Some(before) = presented.filter(|(shown, _)| *shown == source) {
+                    app.windows.restore_presented(app.windows.current, before);
+                } else {
+                    app.observe_presentation();
+                }
                 crate::windows::reveal_doc(app, ctx, opened);
             }
         }

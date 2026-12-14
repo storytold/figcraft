@@ -117,7 +117,7 @@ impl Session {
         let mark = crate::fonts::stand_ins_mark(self);
         let file = self.docs.get(self.active).map(|d| d.uid);
         self.exec_depth += 1;
-        let result = self.execute_one(id, params);
+        let mut result = self.execute_one(id, params);
         self.exec_depth -= 1;
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
         if self.at_outermost() {
@@ -128,6 +128,14 @@ impl Session {
             let automatic = id == "plugin.event" && params["changes"] == true;
             if let Some(left) = file.filter(|_| !automatic && now != file) {
                 self.plugins.expire_switches(left);
+            }
+            // A callback whose widget is gone (it deleted it) reports its panel closed.
+            if matches!(id, "plugin.run" | "plugin.event")
+                && let Ok(out) = result.as_mut()
+                && out.get("panel").is_some()
+                && let Some(plugin) = out["plugin"].as_str().map(str::to_owned)
+            {
+                out["panel"] = self.plugins.panel(&plugin).map_or(Value::Null, crate::plugins::OpenPanel::describe);
             }
         }
         if id == "plugin.event"

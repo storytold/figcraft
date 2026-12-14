@@ -575,6 +575,132 @@ fn deleting_a_widget_closes_the_panel_it_opened() {
     assert!(crate::plugins::pending_panel_events(&s).is_empty(), "later changes call no panel");
 }
 
+/// Install widget plugin `dial` (API 16, may edit): a click opens branch `opens` (if any) and then
+/// its panel, a panel callback whose input has `when` calls `then` (if any), anything else draws it.
+fn dial(s: &mut Session, opens: Option<&Value>, when: &str, then: Option<(&str, Value)>) {
+    let mut w = crate::widgets_tests::W::default();
+    let clicked = w.has(r#""target":"open""#);
+    let open = opens.map(|id| w.call("branch.open", &json!({"id": id}))).unwrap_or_default();
+    let called = w.has(when);
+    let then = then.map(|(command, params)| w.call(command, &params)).unwrap_or_default();
+    let show = w.show(&panel("Watching"));
+    let render = w.render(&json!({"root": {"type": "frame", "children": [{"type": "rectangle", "target": "open"}]}}));
+    let wasm =
+        w.build(&format!("(if {clicked} (then {open} {show} (return (i32.const 0)))) (if {called} (then {then} (return (i32.const 0)))) {render}"));
+    let mut m = manifest("dial", "write", &[]);
+    m["api"] = json!(16);
+    m["widget"] = json!(true);
+    install(s, m, &wasm);
+}
+
+#[test]
+fn a_widget_change_callback_cannot_create_a_branch() {
+    let mut s = Session::new();
+    dial(&mut s, None, r#""changes""#, Some(("branch.create", json!({"name": "Draft"}))));
+    let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
+    ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
+    rect(&mut s, 30.0);
+    let out = ex(&mut s, "plugin.event", json!({"id": "dial", "changes": true}));
+    assert!(out["output"].to_string().contains("changes the file's branches"), "{out}");
+    assert_eq!(ex(&mut s, "branch.list", json!({})), json!([]), "no branch was made");
+}
+
+#[test]
+fn a_widget_panel_stays_open_while_an_earlier_version_shows() {
+    let mut s = Session::new();
+    let earlier = s.ds().unwrap().doc.clone();
+    dial(&mut s, None, r#""control""#, None);
+    let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
+    ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
+    s.ds_mut().unwrap().start_preview("v", "Earlier", 0, earlier);
+    ui(&mut s);
+    assert!(s.plugins.panel("dial").is_some(), "the version shown has no widget, the file still does");
+    assert!(s.ds_mut().unwrap().end_preview());
+    ui(&mut s);
+    assert!(s.plugins.panel("dial").is_some());
+}
+
+#[test]
+fn a_widget_click_that_opens_a_branch_keeps_its_panel_in_the_widget_s_file() {
+    let mut s = Session::new();
+    dial(&mut s, None, r#""control""#, None);
+    let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
+    let source = s.ds().unwrap().uid;
+    let branch = ex(&mut s, "branch.create", json!({"name": "Draft"}))["id"].clone();
+    let index = s.docs.iter().position(|d| d.uid == source).unwrap();
+    ex(&mut s, "doc.switch", json!({"index": index}));
+    dial(&mut s, Some(&branch), r#""control""#, None);
+    ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
+    assert_ne!(s.ds().unwrap().uid, source, "the click opened the branch");
+    assert_eq!(s.plugins.panel("dial").unwrap().opening_file, Some(source));
+}
+
+#[test]
+fn a_callback_that_deletes_its_widget_reports_its_panel_closed() {
+    let mut s = Session::new();
+    dial(&mut s, None, r#""control""#, None);
+    let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
+    dial(&mut s, None, r#""control""#, Some(("edit.delete", json!({"ids": [widget]}))));
+    ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
+    let out = ex(&mut s, "plugin.event", json!({"id": "dial", "control": "go"}));
+    assert!(s.plugins.panel("dial").is_none());
+    assert!(out["panel"].is_null(), "{out}");
+}
+
+#[test]
+fn an_undo_in_a_failed_batch_leaves_callbacks_writable() {
+    let mut s = Session::new();
+    watch(&mut s, "writer", 4);
+    rect(&mut s, 0.0);
+    ex(&mut s, "plugin.event", json!({"id": "writer", "changes": true}));
+    let result = s.grouped("Undo then fail", |s| {
+        s.execute("edit.undo", &json!({}))?;
+        Err::<(), _>(EngineError::Other("rollback".into()))
+    });
+    assert!(result.is_err());
+    let layers = layer_count(&s);
+    rect(&mut s, 5.0);
+    ex(&mut s, "plugin.event", json!({"id": "writer", "changes": true}));
+    assert_eq!(layer_count(&s), layers + 2, "the callback after the rolled-back undo could edit");
+}
+
+#[test]
+fn undoing_a_widget_s_insertion_closes_its_panel() {
+    let mut s = Session::new();
+    dial(&mut s, None, r#""control""#, None);
+    let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
+    ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
+    let id = serde_json::from_value(widget).unwrap();
+    while s.ds().unwrap().doc.node(id).is_some() {
+        assert!(s.undo().unwrap());
+    }
+    assert!(s.plugins.panel("dial").is_none());
+}
+
+#[test]
+fn a_failed_batch_with_a_live_undo_keeps_the_widget_s_panel() {
+    use crate::live::{Event, Role};
+    use crate::live_tests::{info, push, serve, session};
+
+    let (mut s, script) = session();
+    let (_server, id, welcome) = serve(s.doc().unwrap());
+    ex(&mut s, "collab.join", json!({"link": "figcraft://join?host=a:1&file=f&token=t"}));
+    push(&script, vec![Event::Welcome { info: info(Role::Guest, id), peers: vec![] }, welcome]);
+    s.live_poll();
+    dial(&mut s, None, r#""control""#, None);
+    let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
+    ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
+    let node = serde_json::from_value(widget).unwrap();
+    let result = s.grouped("Undo then fail", |s| {
+        s.execute("edit.undo", &json!({}))?;
+        assert!(s.doc()?.node(node).is_none(), "the undo took the widget out");
+        Err::<(), _>(EngineError::Other("rollback".into()))
+    });
+    assert!(matches!(result, Err(EngineError::Other(_))), "{result:?}");
+    assert!(s.doc().unwrap().node(node).is_some());
+    assert!(s.plugins.panel("dial").is_some(), "the rolled-back undo closed no panel");
+}
+
 #[test]
 fn a_panel_round_trip_keeps_state_and_edits_are_one_undo_step_per_callback() {
     let mut s = Session::new();

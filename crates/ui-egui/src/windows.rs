@@ -121,6 +121,17 @@ impl Windows {
         self.presented.insert(id, (document, self.presentation_generation));
         (document, self.presentation_generation)
     }
+
+    /// What window `id` last presented: its file and generation (see [`Self::presentation`]).
+    pub(crate) fn last_presented(&self, id: u64) -> Option<(u64, u64)> {
+        self.presented.get(&id).copied()
+    }
+
+    /// Put back what window `id` presented before a command that only passed through another
+    /// file (a callback whose file opened in another window): it never stopped showing it.
+    pub(crate) fn restore_presented(&mut self, id: u64, before: (u64, u64)) {
+        self.presented.insert(id, before);
+    }
 }
 
 /// Window `id`'s egui viewport.

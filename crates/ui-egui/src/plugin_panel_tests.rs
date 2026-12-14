@@ -326,9 +326,12 @@ fn a_callback_that_opens_another_windows_tab_keeps_this_windows_tab() {
     let count = |u: &Ui, uid| u.app.session.docs.iter().find(|d| d.uid == uid).map(|d| d.doc.node(d.page).unwrap().children.len()).unwrap();
     let before = count(&u, main);
     let shown = |u: &Ui| u.app.windows.list.iter().find(|w| w.id == win).and_then(|w| w.active);
+    let presented = u.app.windows.last_presented(0);
+    assert_eq!(presented.map(|(uid, _)| uid), Some(main));
     u.frame(vec![]);
     assert_eq!(shown(&u), Some(branch), "the first callback opened the branch in its window");
     assert_eq!(u.app.session.ds().unwrap().uid, main, "the main window keeps the tab it showed");
+    assert_eq!(u.app.windows.last_presented(0), presented, "the main window never stopped showing its tab");
     assert_eq!(count(&u, main), before + 1, "the second panel got its event for its own file");
     // The second panel's edit is a real change for the opener: it answers it once, then stays idle.
     u.app.run("plugin.close", json!({"id": "org.test.panel"})).unwrap();

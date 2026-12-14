@@ -52,6 +52,9 @@ pub struct Runtime {
     pub panels: Vec<OpenPanel>,
     /// Editor state at the start of an automatic callback, kept through outer command validation.
     delivering: Option<PanelContext>,
+    /// A widget panel's change callback is running: it must stay in the widget's file, and the
+    /// branch commands whose effects a rolled-back group can't undo are refused.
+    pinned: bool,
     /// Where plugins installed from a directory are kept (the app sets a folder of the user's;
     /// without one, such plugins last for the session only).
     pub install_dir: Option<std::path::PathBuf>,
@@ -86,7 +89,7 @@ impl Runtime {
             p.read_only_files.retain(|uid| is_open(*uid));
             p.opening_file.is_none_or(|uid| {
                 let tab = docs.iter().find(|d| d.uid == uid);
-                tab.is_some_and(|d| p.widget.is_none_or(|w| d.doc.node(w).is_some()))
+                tab.is_some_and(|d| p.widget.is_none_or(|w| d.document_itself().node(w).is_some()))
             })
         });
     }
@@ -126,7 +129,7 @@ pub struct OpenPanel {
     /// callback wakes no panel that had caught up with the tab it left.
     switched_to: Option<PanelContext>,
     /// Files with a history or remote change pending, including tabs the panel hasn't seen yet.
-    read_only_files: HashSet<u64>,
+    pub(crate) read_only_files: HashSet<u64>,
     /// The panel has changed editor state from an automatic callback.
     edited_on_change: bool,
     /// API 5: the widget whose callback opened the panel; its callbacks can redraw it.
@@ -174,19 +177,26 @@ pub fn pending_panel_events(s: &Session) -> Vec<String> {
 }
 
 /// Show `panel` as plugin `m`'s one open panel (replacing any it has), keeping `instance` loaded
-/// for its callbacks. `opener` is the command that opened it, its parameters and its undo step's name.
+/// for its callbacks. `opener` is the command that opened it, its parameters and its undo step's name;
+/// `widget` the file and id of the widget that opened it.
 pub(crate) fn open_panel(
     s: &mut Session,
     m: &Manifest,
     opener: (&str, Value, String),
     panel: Panel,
     instance: Instance,
-    widget: Option<figcraft_doc::NodeId>,
+    widget: Option<(u64, figcraft_doc::NodeId)>,
 ) {
     let (command, params, label) = opener;
     let values = panel.values(&Map::new());
     close_panel(s, &m.id);
-    let observed = s.ds().ok().filter(|_| m.api >= 16).map(PanelContext::new);
+    // A widget's panel belongs to the widget's file, even if its callback switched tabs first.
+    let file = match widget {
+        Some((file, _)) => s.docs.iter().find(|d| d.uid == file),
+        None => s.ds().ok(),
+    };
+    let observed = file.filter(|_| m.api >= 16).map(PanelContext::new);
+    let widget = widget.map(|(_, w)| w);
     s.plugins.panels.push(OpenPanel {
         manifest: m.clone(),
         command: command.into(),
@@ -237,7 +247,7 @@ impl OpenPanel {
         if self.panel.title.is_empty() { &self.manifest.name } else { &self.panel.title }
     }
 
-    fn describe(&self) -> Value {
+    pub(crate) fn describe(&self) -> Value {
         let p = &self.panel;
         json!({"plugin": self.manifest.id, "command": self.command, "title": self.title(), "placement": p.placement, "controls": p.controls, "values": self.values})
     }
@@ -277,6 +287,9 @@ const DENIED: &[&str] = &[
 ];
 /// Read-only exceptions to [`DENIED`].
 const ALLOWED: &[&str] = &["doc.list", "version.list"];
+
+/// Commands that change a file's branches.
+const BRANCH_EDITS: [&str; 4] = ["branch.create", "branch.updateFromMain", "branch.merge", "branch.archive"];
 
 /// Why a plugin may not call `command` with `params` (before running it), if it may not. A plugin
 /// with `permissions.libraries` or `permissions.teamLibraries` may call `library.add`, whose `path`
@@ -338,7 +351,7 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
     }
     // Branches live beside the document (not in its undo history or its `Arc`), so the write
     // checks below don't see them change.
-    if m.permissions.access == Access::Read && matches!(command, "branch.create" | "branch.updateFromMain" | "branch.merge" | "branch.archive") {
+    if m.permissions.access == Access::Read && BRANCH_EDITS.contains(&command) {
         return Some(format!("`{command}` changes the file's branches, and {} may only read it", m.name));
     }
     None
@@ -529,6 +542,9 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         let params: Value = serde_json::from_str(params).map_err(|e| format!("params for `{command}` aren't JSON: {e}"))?;
         if let Some(why) = refusal(self.manifest, command, &params) {
             return Err(why);
+        }
+        if self.s.plugins.pinned && BRANCH_EDITS.contains(&command) {
+            return Err(format!("`{command}` changes the file's branches, which a widget's change callback can't do"));
         }
         // An image (up to 256 MB) whose reply couldn't fit is refused before it is loaded or encoded.
         if command == "image.data" {
@@ -1124,7 +1140,10 @@ fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value)
             let before = PanelContext::new(s.ds()?);
             // A widget timer would call back later with the installed manifest's permissions.
             let timers = s.plugins.timers.clone();
-            let out = invoke(s).map_err(|(error, keep)| {
+            let pinned = std::mem::replace(&mut s.plugins.pinned, stays);
+            let out = invoke(s);
+            s.plugins.pinned = pinned;
+            let out = out.map_err(|(error, keep)| {
                 usable = keep;
                 error
             })?;

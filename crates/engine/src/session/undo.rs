@@ -30,6 +30,9 @@ struct GroupCheckpoint {
     /// Widget timers pending at the start: a failed group brings back the ones it fired or
     /// cancelled and drops the ones it asked for (an undo of the user's never does).
     widget_timers: Vec<crate::widgets::PendingTimer>,
+    /// Which files' changes each plugin panel may only read (an undo or a remote change marks
+    /// them): a failed group's history steps never happened.
+    read_only_files: Vec<(String, std::collections::HashSet<u64>)>,
     /// Closed tabs the group reopened (or closed) come back off (or on) the list on failure.
     closed_tabs: Vec<String>,
     /// The way back to an instance: a failed group, its selection and page undone, keeps it.
@@ -167,6 +170,9 @@ impl Session {
         let changed = self.travel(back, false)?;
         if changed {
             crate::plugins::settle_panel_history(self);
+            if self.at_outermost() {
+                self.plugins.prune_panels(&self.docs);
+            }
         }
         Ok(changed)
     }
@@ -458,6 +464,7 @@ impl Session {
             document_selection_revision: self.document_selection_revision,
             last_command: self.last_command.clone(),
             widget_timers: self.plugins.timers.clone(),
+            read_only_files: self.plugins.panels.iter().map(|p| (p.manifest.id.clone(), p.read_only_files.clone())).collect(),
             closed_tabs: self.closed_tabs.clone(),
             return_point: self.return_point.clone(),
             tab_groups: self.tab_groups.clone(),
@@ -514,6 +521,11 @@ impl Session {
             self.last_command = before.last_command;
         }
         crate::widgets::restore_timers(self, before.widget_timers);
+        for (id, files) in before.read_only_files {
+            if let Some(panel) = self.plugins.panels.iter_mut().find(|p| p.manifest.id == id) {
+                panel.read_only_files = files;
+            }
+        }
     }
 }
 
