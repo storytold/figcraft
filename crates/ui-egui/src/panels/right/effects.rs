@@ -1,8 +1,8 @@
 use super::menu::{context_popup, menu_check, menu_item, menu_popup, row, row_context_menu, row_rect, row_target};
 use super::{
     Blur, BlurType, Document, Effect, EffectKind, FieldEdit, FigApp, Glass, GridAlign, GridKind, Icon, Id, LayoutGrid, Lead, ListDrag,
-    MAX_BLUR_RADIUS, NodeId, Noise, NoiseMode, Paint, Sense, Shadow, StyleSlot, Texture, Ui, VariableType, common, icons, json, move_flags,
-    moved_index, remove_flags, removed_index, style_picker, tr, trf, trn, vec2, widgets,
+    MAX_BLUR_RADIUS, NodeId, Noise, NoiseMode, Paint, Shadow, StyleSlot, Texture, Ui, VariableType, common, icons, json, move_flags, moved_index,
+    remove_flags, removed_index, style_picker, tr, trf, trn, vec2, widgets,
 };
 use crate::property_rows::PropertyKind;
 use figcraft_doc::{Shader, ShaderPattern};
@@ -533,10 +533,19 @@ pub(super) fn grids(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId
     if let Some((from, to)) = drag.finish(ui) {
         app.run("grid.move", json!({"ids": ids, "from": from, "to": to}));
         move_flags(ui, "grid_open", list.len(), from, to);
+        if let Some(crate::colorpicker::PickerTarget::Grid { index, .. }) = &mut app.ui.picker {
+            *index = moved_index(*index, from, to);
+        }
     }
-    // Open settings stay with their grids, or go with theirs.
+    // Open settings and an open colour picker stay with their grids, or go with theirs.
     if let Some(i) = removed {
         remove_flags(ui, "grid_open", list.len(), i);
+        if let Some(crate::colorpicker::PickerTarget::Grid { index, .. }) = &mut app.ui.picker {
+            match removed_index(*index, i) {
+                Some(k) => *index = k,
+                None => app.ui.picker = None,
+            }
+        }
     }
 }
 
@@ -659,17 +668,30 @@ fn grid_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], list: &[LayoutGr
             }
         }
     }
-    // The colour: swatch, hex and alpha.
+    // The colour: swatch (opens the colour picker), hex and opacity, like a fill's row.
     widgets::sublabels(ui, tr("Color"), None);
     row(ui, 32.0, |ui| {
-        let (sw, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-        widgets::paint_swatch(ui.painter(), sw, &Paint::solid(g.color));
-        if let Some(h) = widgets::text_field(ui, Id::unique(("grid_hex", i)), &g.color.to_hex(), 80.0, "")
-            && let Some(c) = figcraft_color::Color::from_hex_or_name(&h)
-        {
+        let mut hex = None;
+        let (sw, e) = widgets::paint_field(
+            ui,
+            Id::unique(("grid_swatch", i)),
+            Id::unique(("grid_alpha", i)),
+            &Paint::solid(g.color),
+            ui.available_width(),
+            |child, r| {
+                hex = widgets::text_field_inline(
+                    child,
+                    Id::unique(("grid_hex", i)),
+                    &g.color.to_hex(),
+                    r.shrink2(vec2(0.0, 4.0)),
+                    crate::theme::regular(11.0),
+                );
+            },
+        );
+        app.picker_control(crate::colorpicker::PickerTarget::Grid { ids: ids.to_vec(), index: i }, &sw);
+        if let Some(c) = hex.and_then(|h| figcraft_color::Color::from_hex_or_name(&h)) {
             app.run("node.set", set(&|x| x.color = c.with_alpha(x.color.a)));
         }
-        let e = widgets::number_field(ui, Id::unique(("grid_alpha", i)), Lead::None, Some((f64::from(g.color.a) * 100.0).round()), "%", 56.0, 1.0);
         app.field_run(e, "node.set", |v| set(&|x| x.color = x.color.with_alpha((v / 100.0).clamp(0.0, 1.0) as f32)));
     });
 }

@@ -37,6 +37,11 @@ pub enum PickerTarget {
         /// A duo noise's second colour.
         secondary: bool,
     },
+    /// The colour of layout grid `index` of the layers.
+    Grid {
+        ids: Vec<NodeId>,
+        index: usize,
+    },
     /// The fill of a character range of a text layer being edited.
     TextRange {
         id: NodeId,
@@ -106,6 +111,7 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
             list.get(*index).cloned()
         }
         PickerTarget::Effect { ids, index, secondary } => doc.node(*ids.first()?)?.effects.get(*index)?.color(*secondary).map(Paint::solid),
+        PickerTarget::Grid { ids, index } => Some(Paint::solid(doc.node(*ids.first()?)?.grids.get(*index)?.color)),
         PickerTarget::TextRange { id, start, .. } => range_fills(doc, *id, *start)?.into_iter().next(),
         PickerTarget::Variable { id, mode } => match doc.variables.get_by_id(id)?.values.get(mode)? {
             figcraft_doc::VariableValue::Color(c) => {
@@ -151,6 +157,13 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
                 *c = paint.solid_color().unwrap_or(Color::BLACK);
             }
             ("effect.set", json!({"ids": ids, "index": index, "effect": e}))
+        }
+        // The grid list as the layers share it (the panel only offers a common one), with grid
+        // `index` in the new colour.
+        PickerTarget::Grid { ids, index } => {
+            let mut grids = ids.first().and_then(|i| Some(app.session.doc().ok()?.node(*i)?.grids.clone()))?;
+            grids.get_mut(*index)?.color = paint.solid_color().unwrap_or(Color::BLACK);
+            ("node.set", json!({"ids": ids, "props": {"grids": grids}}))
         }
         PickerTarget::TextRange { id, start, end } => ("text.style", json!({"id": id, "start": start, "end": end, "textFills": [paint]})),
         PickerTarget::Variable { id, mode } => {
@@ -1192,7 +1205,9 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     // rather than keep editing layers that are no longer selected. Image-adjustment paints are
     // retargeted first (`sync_picker_target`), and the same layers in another order stay open.
     let stale = match &target {
-        PickerTarget::Paint { ids, .. } | PickerTarget::Effect { ids, .. } => !same_layers(ids, &app.session.selection()),
+        PickerTarget::Paint { ids, .. } | PickerTarget::Effect { ids, .. } | PickerTarget::Grid { ids, .. } => {
+            !same_layers(ids, &app.session.selection())
+        }
         PickerTarget::TextRange { id, .. } => !app.session.selection().contains(id),
         PickerTarget::Ink { tool } => *tool != app.session.tool.tool,
         _ => false,
@@ -1244,6 +1259,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         if !matches!(
             target,
             PickerTarget::Effect { .. }
+                | PickerTarget::Grid { .. }
                 | PickerTarget::PageBackground
                 | PickerTarget::Variable { .. }
                 | PickerTarget::PluginField { .. }
@@ -1255,6 +1271,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         if !matches!(
             target,
             PickerTarget::Effect { .. }
+                | PickerTarget::Grid { .. }
                 | PickerTarget::PageBackground
                 | PickerTarget::Variable { .. }
                 | PickerTarget::PluginField { .. }
@@ -2083,3 +2100,7 @@ mod image_tests;
 #[cfg(test)]
 #[path = "colorpicker_retarget_tests.rs"]
 mod retarget_tests;
+
+#[cfg(test)]
+#[path = "colorpicker_grid_tests.rs"]
+mod grid_tests;
