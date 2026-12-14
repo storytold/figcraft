@@ -832,7 +832,7 @@ whatever FigCraft's settings say, as above.
   part (`trimIn` to `trimOut`) from its `start`, at its `volume`, over the timeline's duration and
   cut at its end. Each file is decoded as the timeline reaches its track, so any number of tracks
   of any length fit. A track whose file is missing or can't be read is left out, one whose file
-  stops being readable partway stops there, and one whose trim starts past its file's end is
+  stops being readable partway, or ends before its trim does, stops there, and one whose trim starts past its file's end is
   silent; each is named in `warnings`. A page without audio has no sound track. It
   answers `{format, frames, fps, duration (ms), width, height}` (and `warnings` when a track was
   left out or cut) with `path` and `bytes`, or base64 `data` without `path`. Refused with the reason, before anything is drawn: when nothing there is

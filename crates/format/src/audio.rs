@@ -158,13 +158,18 @@ impl std::fmt::Display for Lost {
     }
 }
 
-/// One voice's file being decoded as its track plays.
+/// One voice's file, decoded as its track plays: opened when the timeline reaches the track and
+/// let go of once its trimmed part has played.
 struct Stream<'a> {
     voice: usize,
     track: &'a figcraft_doc::anim::motion::AudioTrack,
-    /// `None` once the file has ended (or can't be read further).
-    dec: Option<Decoder<'a>>,
+    bytes: &'a [u8],
     rate: u32,
+    /// Whether the file has been opened for the track (it may have been let go of since).
+    started: bool,
+    /// While the track plays: the file being decoded, `None` once it has ended (or can't be read
+    /// further).
+    dec: Option<Decoder<'a>>,
     /// The file's frame `held[0]` is.
     base: u64,
     held: std::collections::VecDeque<[f32; 2]>,
@@ -172,9 +177,32 @@ struct Stream<'a> {
     failed: Option<String>,
     /// Whether the track has played any of its file.
     heard: bool,
+    /// Whether the file ended before the track's trimmed part did.
+    short: bool,
 }
 
 impl Stream<'_> {
+    /// Opens the file where the track's trimmed part starts, rather than decoding the file up to
+    /// it; a file that can't seek is read from its start.
+    fn start(&mut self) {
+        self.started = true;
+        let first = u64::from(self.rate) * u64::from(self.track.trim_in_ms) / 1000;
+        let opened = opened(self.bytes).and_then(|mut dec| match dec.seek(first) {
+            Ok(base) if base <= first => Ok((dec, base)),
+            _ => opened(self.bytes).map(|dec| (dec, 0)),
+        });
+        match opened {
+            Ok((dec, base)) => (self.dec, self.base) = (Some(dec), base),
+            Err(why) => self.failed = Some(why),
+        }
+    }
+
+    /// Lets go of the file and its samples once the track has played.
+    fn stop(&mut self) {
+        self.dec = None;
+        self.held = Default::default();
+    }
+
     /// The file's frame `i`, decoding on until it is held; `None` before what is held or past the
     /// file's end.
     fn frame(&mut self, i: u64) -> Option<[f32; 2]> {
@@ -212,45 +240,51 @@ impl Stream<'_> {
             self.held.pop_front();
             self.base += 1;
         }
-        let Some([l0, r0]) = self.frame(i) else { return [0.0; 2] };
+        let Some([l0, r0]) = self.frame(i) else {
+            // Past the file's end after playing some of it: the track stops early, unless only by
+            // the rounding of the file's length up to a whole ms.
+            let missing_ms = i as f64 * 1000.0 / f64::from(self.rate);
+            self.short |= self.heard && missing_ms < f64::from(self.track.trim_out_ms) - 1.0;
+            return [0.0; 2];
+        };
         self.heard = true;
+        // The frame after only blends; the file ending there cuts nothing short.
         let [l1, r1] = self.frame(i + 1).unwrap_or([l0, r0]);
         [l0 + (l1 - l0) * f, r0 + (r1 - r0) * f]
     }
 }
 
 impl<'a> Mixer<'a> {
-    /// A mixer of `voices`, each file opened where its track's trimmed part starts; the voices
-    /// whose file can't be read are left out, and [`Mixer::finish`] names them.
+    /// A mixer of `voices`; the voices whose file can't be read are left out, and
+    /// [`Mixer::finish`] names them. Each file is only opened here to check it: it is decoded
+    /// once the timeline reaches its track.
     pub fn new(voices: &'a [Voice]) -> Self {
         let (mut streams, mut lost) = (Vec::new(), Vec::new());
         for (voice, v) in voices.iter().enumerate() {
-            let mut dec = match opened(&v.bytes) {
-                Ok(dec) => dec,
+            let rate = match opened(&v.bytes) {
+                Ok(dec) => dec.info().sample_rate,
                 Err(why) => {
                     lost.push((voice, Lost::Unreadable(why)));
                     continue;
                 }
             };
-            let rate = dec.info().sample_rate;
             if rate == 0 {
                 lost.push((voice, Lost::Unreadable("this sound file holds no sound".into())));
                 continue;
             }
-            // Straight to the trimmed part, rather than decoding the file up to it; a file that
-            // can't seek is read from its start.
-            let first = u64::from(rate) * u64::from(v.track.trim_in_ms) / 1000;
-            let (dec, base) = match dec.seek(first) {
-                Ok(base) if base <= first => (dec, base),
-                _ => match opened(&v.bytes) {
-                    Ok(dec) => (dec, 0),
-                    Err(why) => {
-                        lost.push((voice, Lost::Unreadable(why)));
-                        continue;
-                    }
-                },
-            };
-            streams.push(Stream { voice, track: &v.track, dec: Some(dec), rate, base, held: Default::default(), failed: None, heard: false });
+            streams.push(Stream {
+                voice,
+                track: &v.track,
+                bytes: &v.bytes,
+                rate,
+                started: false,
+                dec: None,
+                base: 0,
+                held: Default::default(),
+                failed: None,
+                heard: false,
+                short: false,
+            });
         }
         Mixer { streams, lost }
     }
@@ -265,14 +299,21 @@ impl<'a> Mixer<'a> {
     /// plays them; as left and right planes. Blocks are mixed in order.
     pub fn mix(&mut self, from: u64, frames: usize) -> [Vec<f32>; 2] {
         let mut out = [vec![0.0f32; frames], vec![0.0f32; frames]];
+        let ms = |frame: u64| frame as f64 * 1000.0 / f64::from(MIX_RATE);
         for s in &mut self.streams {
             for i in 0..frames {
-                let t_ms = (from + i as u64) as f64 * 1000.0 / f64::from(MIX_RATE);
-                if let Some(at) = s.track.source_ms(t_ms) {
+                if let Some(at) = s.track.source_ms(ms(from + i as u64)) {
+                    if !s.started {
+                        s.start();
+                    }
                     let [l, r] = s.at_ms(at);
                     out[0][i] += l * s.track.volume;
                     out[1][i] += r * s.track.volume;
                 }
+            }
+            // The track's trimmed part has played by the end of this block.
+            if s.started && ms(from + frames as u64) >= f64::from(s.track.end_ms()) {
+                s.stop();
             }
         }
         for plane in &mut out {
@@ -289,8 +330,15 @@ impl<'a> Mixer<'a> {
         self.streams.iter().map(|s| s.held.len()).sum()
     }
 
+    /// Files open for decoding, across the voices.
+    #[cfg(test)]
+    fn open(&self) -> usize {
+        self.streams.iter().filter(|s| s.dec.is_some()).count()
+    }
+
     /// Once the timeline is mixed to the end: the voices (by their index) not, or not all, in it,
-    /// and why. A track that started before the end and never found its file's samples is silent.
+    /// and why. A track that started before the end and never found its file's samples is silent;
+    /// one whose file ended before its trimmed part did stops early.
     pub fn finish(self) -> Vec<(usize, Lost)> {
         let mut lost = self.lost;
         for s in self.streams {
@@ -298,6 +346,7 @@ impl<'a> Mixer<'a> {
                 Some(why) if s.heard => lost.push((s.voice, Lost::CutShort(why))),
                 Some(why) => lost.push((s.voice, Lost::Unreadable(why))),
                 None if !s.heard => lost.push((s.voice, Lost::Silent)),
+                None if s.short => lost.push((s.voice, Lost::CutShort("its file ends before the part it plays does".into()))),
                 None => {}
             }
         }
@@ -438,13 +487,49 @@ mod tests {
     fn tracks_that_cant_play_are_named_with_why() {
         let wav = test_wav(500, 8000);
         let track = |trim_in_ms| AudioTrack { trim_in_ms, trim_out_ms: 1000, ..AudioTrack::new(0, "Tune", "abc", 1000) };
-        // A file that isn't sound; one whose trim starts past its real end; one that plays.
-        let voices =
-            [Voice { track: track(0), bytes: std::sync::Arc::new(b"not a sound file".to_vec()) }, voice(&track(700), &wav), voice(&track(0), &wav)];
+        // A file that isn't sound; one whose trim starts past its real end; one whose trim runs on
+        // past it; one that plays all its trim.
+        let whole = AudioTrack { trim_out_ms: 500, ..track(0) };
+        let voices = [
+            Voice { track: track(0), bytes: std::sync::Arc::new(b"not a sound file".to_vec()) },
+            voice(&track(700), &wav),
+            voice(&track(0), &wav),
+            voice(&whole, &wav),
+        ];
         let mut mixer = Mixer::new(&voices);
         mixer.mix(0, MIX_RATE as usize);
         let lost = mixer.finish();
-        assert!(matches!(lost.as_slice(), [(0, Lost::Unreadable(_)), (1, Lost::Silent)]), "{lost:?}");
+        assert!(matches!(lost.as_slice(), [(0, Lost::Unreadable(_)), (1, Lost::Silent), (2, Lost::CutShort(_))]), "{lost:?}");
+        // A timeline that ends before the file does cuts nothing short.
+        let voices = [voice(&track(0), &wav)];
+        let mut mixer = Mixer::new(&voices);
+        mixer.mix(0, MIX_RATE as usize * 2 / 5);
+        assert!(mixer.finish().is_empty());
+    }
+
+    /// Short trims one after another of one file: each track's file is open only while it plays.
+    #[test]
+    fn a_tracks_file_is_open_only_while_it_plays() {
+        let wav = test_wav(2000, 8000);
+        let voices: Vec<Voice> = (0..10)
+            .map(|n| {
+                voice(
+                    &AudioTrack { start_ms: n * 100, trim_in_ms: n * 100, trim_out_ms: n * 100 + 100, ..AudioTrack::new(0, "Tune", "abc", 2000) },
+                    &wav,
+                )
+            })
+            .collect();
+        let mut mixer = Mixer::new(&voices);
+        assert_eq!(mixer.open(), 0, "none open before the timeline reaches them");
+        let block = MIX_RATE as usize / 20;
+        let mut most = 0;
+        for n in 0..20 {
+            mixer.mix(n * block as u64, block);
+            most = most.max(mixer.open());
+        }
+        assert_eq!(most, 1, "one open at a time");
+        assert_eq!((mixer.open(), mixer.held()), (0, 0), "all let go once played");
+        assert!(mixer.finish().is_empty());
     }
 
     #[test]
