@@ -351,6 +351,10 @@ pub struct Renders {
     preview: Retained,
     /// The last full render's document, page and scale.
     last: Option<(u64, NodeId, f64)>,
+    /// The view of the last frame drawn at full resolution (not a coarse preview). A job whose view
+    /// matches it bit for bit is an *edit* at the very place already on screen — drawn full and shown,
+    /// never a coarse preview (see [`Self::gpu_wants_preview`]).
+    last_view: Option<(u64, NodeId, View)>,
     last_shown: Option<(u64, NodeId, View)>,
     /// How long the last render from scratch took.
     full_ms: f64,
@@ -432,6 +436,7 @@ impl Renders {
             full: Retained::default(),
             preview: Retained::default(),
             last: None,
+            last_view: None,
             last_shown: None,
             full_ms: 0.0,
             preview_after_ms: ms,
@@ -544,6 +549,16 @@ impl Renders {
     /// what says a zoomed-out view is quick again (a drag there is sharp, and no cheaper).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn gpu_wants_preview(&self, job: &Job) -> bool {
+        // A coarse preview stands in for a *moving* view (a pan or a zoom outrunning a full frame).
+        // An edit at the view already drawn full — the very same view bit for bit — is not an
+        // interaction: its frame is drawn at the screen's resolution and shown at once, never a
+        // coarse preview that `shows` would then drop while an older refined frame stays up (that
+        // made an edit invisible until the view moved).
+        let same_place_drawn_full =
+            self.last_view.as_ref().is_some_and(|(uid, page, view)| *uid == job.uid && *page == job.page && same_view(view, &job.view));
+        if same_place_drawn_full {
+            return false;
+        }
         !job.refine && job.zoom_preview && self.full_ms >= GPU_PREVIEW_AFTER_MS && self.last == Some((job.uid, job.page, job.view.scale))
     }
 
@@ -578,6 +593,9 @@ impl Renders {
         };
         if !coarse {
             self.last = Some((job.uid, job.page, job.view.scale));
+            // The view this full-resolution frame shows: an edit at the very same view is drawn
+            // full too (never previewed), see [`Self::gpu_wants_preview`].
+            self.last_view = Some((job.uid, job.page, job.view.clone()));
             self.full_ms = ms;
         }
         Some(d)
@@ -1195,6 +1213,27 @@ mod gpu_job_tests {
         assert!(!r.gpu_wants_preview(&Job { zoom_preview: false, ..j.clone() }), "pixel preview is sharp");
         r.full_ms = 5.0;
         assert!(!r.gpu_wants_preview(&j), "a quick frame is not previewed");
+    }
+
+    /// An edit at the view already on screen is drawn full and shown, never a coarse preview. A
+    /// coarse frame at the same place is dropped by `shows` while the older refined frame stays up,
+    /// so previewing an edit left it invisible until the view moved (the glass-pane bug: edit a
+    /// property, nothing changes until you pan or drag).
+    #[test]
+    fn an_edit_at_the_drawn_view_is_never_previewed() {
+        let d = Document::new("edit not preview");
+        let p = d.first_page().unwrap();
+        let j = job(d, p);
+        let mut r = Renders::with_threshold(0.0);
+        // A slow full frame was drawn at exactly this view: `last_view` records it.
+        r.full_ms = 30.0;
+        r.last = Some((j.uid, j.page, j.view.scale));
+        r.last_view = Some((j.uid, j.page, j.view.clone()));
+        // An edit (same view, same doc/page/scale) must be drawn full, not previewed.
+        assert!(!r.gpu_wants_preview(&j), "an edit at the drawn view is drawn full, never a preview");
+        // A pan (the same zoom and size but the origin moved) is an interaction: it may preview.
+        let panned = Job { view: View { origin: (j.view.origin.0 + 40.0, j.view.origin.1), ..j.view.clone() }, ..j.clone() };
+        assert!(r.gpu_wants_preview(&panned), "a pan off the drawn view is previewed while it moves");
     }
 
     #[test]
