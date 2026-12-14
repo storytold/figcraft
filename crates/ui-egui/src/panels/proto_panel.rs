@@ -40,6 +40,17 @@ pub fn editor(ctx: &egui::Context) -> Option<(NodeId, usize)> {
     ctx.data(|d| d.get_temp(editor_id()))
 }
 
+/// The area the interaction editor popover is drawn in.
+fn editor_area() -> Id {
+    Id::unique("proto_editor_area")
+}
+
+/// Where the interaction editor popover was last drawn, while it is open.
+pub(crate) fn editor_rect(ctx: &egui::Context) -> Option<Rect> {
+    editor(ctx)?;
+    ctx.memory(|m| m.area_rect(editor_area()))
+}
+
 /// Delete the selected interaction (when one is active in the Prototype tab).
 /// Returns true if an interaction was deleted.
 pub fn delete_selected_interaction(app: &mut FigApp, ctx: &egui::Context) -> bool {
@@ -690,7 +701,7 @@ fn editor_popover(app: &mut FigApp, ctx: &egui::Context, popover: InteractionPop
     let x = crate::popover::beside_panel(panel, width, 8.0, app.ui.mirrored);
     let pos = pos2(x, y.min(screen.max.y - 420.0).max(screen.min.y + 48.0));
     let mut close = false;
-    egui::Area::new(Id::unique("proto_editor_area")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+    egui::Area::new(editor_area()).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::new()
             .fill(t.panel)
             .stroke(Stroke::new(1.0, t.border))
@@ -1116,23 +1127,34 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
             });
             if let Some(bg) = background {
                 row(ui, 32.0, |ui| {
-                    widgets::swatch(ui, &Paint::solid(bg), 16.0);
+                    let sw = widgets::swatch(ui, &Paint::solid(bg), 16.0);
+                    app.picker_control(crate::colorpicker::PickerTarget::OverlayBackground { slot: slot.clone() }, &sw);
                     if let Some(h) = widgets::text_field(ui, slot.id("proto_ovbg"), &bg.to_hex(), 96.0, "")
                         && let Some(c) = figcraft_color::Color::from_hex_or_name(&h)
                     {
                         set_action(app, slot, Action::OpenOverlay { dest, position, close_on_outside, background: Some(c), offset, anchor });
                     }
                     let alpha = (bg.a * 100.0).round();
-                    if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
-                        widgets::number_field(ui, slot.id("proto_ovbg_a"), Lead::None, Some(f64::from(alpha)), "%", 64.0, 1.0)
-                        && v.is_finite()
-                    {
+                    let edit = widgets::number_field(ui, slot.id("proto_ovbg_a"), Lead::None, Some(f64::from(alpha)), "%", 64.0, 1.0);
+                    let (v, scrub) = match edit {
+                        Some(FieldEdit::Set(v)) => (v, None),
+                        Some(FieldEdit::Scrub(v, done)) => (v, Some(done)),
+                        None => return,
+                    };
+                    // A scrub shows on the overlay's backdrop as it moves and undoes as one step.
+                    if scrub.is_some() {
+                        let _ = app.session.begin_interaction("Overlay background");
+                    }
+                    if v.is_finite() {
                         let a = v.clamp(0.0, 100.0) as f32 / 100.0;
                         set_action(
                             app,
                             slot,
                             Action::OpenOverlay { dest, position, close_on_outside, background: Some(bg.with_alpha(a)), offset, anchor },
                         );
+                    }
+                    if scrub == Some(true) {
+                        let _ = app.session.commit_interaction();
                     }
                 });
             }

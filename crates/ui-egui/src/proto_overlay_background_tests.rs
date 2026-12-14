@@ -1,0 +1,170 @@
+//! An Open overlay action's background in the interaction editor: its swatch opens the colour
+//! picker, whose colour and alpha reach the presenter's backdrop, and a scrub of its opacity
+//! applies while dragging and undoes in one step.
+
+use egui::accesskit::Role;
+use egui::{Event, Id, Key, Modifiers, Pos2, Rect, pos2};
+use figcraft_color::Color;
+use figcraft_doc::NodeId;
+use figcraft_doc::proto::{Action, OverlayPosition};
+use figcraft_engine::Session;
+use serde_json::json;
+
+use crate::colorpicker::PickerTarget;
+use crate::layers_drag_tests::Ui;
+use crate::proto_editor::Slot;
+
+fn id(v: serde_json::Value) -> NodeId {
+    NodeId(v["id"].as_u64().unwrap())
+}
+
+/// The backdrop the action starts with.
+fn dim() -> Color {
+    Color::new(0.0, 0.0, 0.0, 0.25)
+}
+
+/// Frame A with a button that opens frame O as an overlay over a dimmed backdrop, the button
+/// selected and its interaction open in the Prototype panel's editor.
+fn setup() -> (Ui, NodeId, NodeId, NodeId) {
+    let mut s = Session::new();
+    let a = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 400, "height": 300, "name": "A"})).unwrap());
+    let o = id(s.execute("frame.create", &json!({"x": 500, "y": 0, "width": 200, "height": 100, "name": "O"})).unwrap());
+    let btn = id(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 120, "height": 40, "parent": a})).unwrap());
+    let action = Action::OpenOverlay {
+        dest: o,
+        position: OverlayPosition::Center,
+        close_on_outside: true,
+        background: Some(dim()),
+        offset: None,
+        anchor: Default::default(),
+    };
+    s.execute("proto.interaction.add", &json!({"id": btn, "trigger": {"type": "onClick"}, "action": action})).unwrap();
+    s.execute("select.set", &json!({"ids": [btn]})).unwrap();
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    u.app.ui.right_tab = crate::RightTab::Prototype;
+    crate::proto_panel::open_editor(&u.ctx, Some((btn, 0)));
+    u.ctx.data_mut(|d| d.insert_temp(Id::unique(("proto_open_action", btn, 0usize)), vec![0usize]));
+    settle(&mut u);
+    (u, a, o, btn)
+}
+
+fn settle(u: &mut Ui) {
+    for _ in 0..4 {
+        u.frame(vec![]);
+    }
+}
+
+fn slot(btn: NodeId) -> Slot {
+    Slot { node: btn, k: 0, path: vec![0] }
+}
+
+/// The background the button's Open overlay action has now.
+fn background(u: &Ui, btn: NodeId) -> Option<Color> {
+    match u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions.first() {
+        Some(Action::OpenOverlay { background, .. }) => *background,
+        other => panic!("not an Open overlay action: {other:?}"),
+    }
+}
+
+fn undo_steps(u: &Ui) -> usize {
+    u.app.session.ds().unwrap().history.undo.len()
+}
+
+fn click(u: &mut Ui, p: Pos2) {
+    u.button(p, true);
+    u.button(p, false);
+    u.frame(vec![]);
+}
+
+fn rect_of(u: &Ui, id: Id) -> Rect {
+    u.ctx.read_response(id).unwrap_or_else(|| panic!("nothing drawn as {id:?}")).rect
+}
+
+/// The middle of the background row's swatch: the control named "Color" on the hex field's row,
+/// before it.
+fn swatch(u: &mut Ui, btn: NodeId) -> Pos2 {
+    let hex = rect_of(u, slot(btn).id("proto_ovbg").with("click"));
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    nodes
+        .iter()
+        .map(|(_, n)| n)
+        .filter(|n| n.label() == Some("Color") && n.role() != Role::Unknown)
+        .filter_map(|n| n.bounds())
+        .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+        .find(|p| (p.y - hex.center().y).abs() < hex.height() / 2.0 && p.x < hex.min.x)
+        .expect("a swatch before the background's hex field")
+}
+
+#[test]
+fn the_swatch_opens_the_picker_and_a_picked_colour_shows_behind_the_overlay() {
+    let (mut u, a, o, btn) = setup();
+    let steps = undo_steps(&u);
+    let at = swatch(&mut u, btn);
+    click(&mut u, at);
+    let target = PickerTarget::OverlayBackground { slot: slot(btn) };
+    assert_eq!(u.app.ui.picker, Some(target.clone()), "the swatch opens the picker on this background");
+    settle(&mut u);
+    assert_eq!(u.app.ui.picker, Some(target), "it stays open while the layer is selected");
+    assert_eq!(undo_steps(&u), steps, "opening it changes nothing");
+
+    // A colour typed into the picker's hex field keeps the background's alpha.
+    let hex = rect_of(&u, Id::unique("cp_hex").with("click"));
+    click(&mut u, hex.center());
+    u.frame(vec![Event::Text("FF0000".into())]);
+    let enter = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    u.frame(vec![enter(true), enter(false)]);
+    settle(&mut u);
+    let red = background(&u, btn).expect("still a background");
+    assert_eq!(red.to_rgba8(), Color::new(1.0, 0.0, 0.0, dim().a).to_rgba8());
+    assert_eq!(undo_steps(&u), steps + 1, "one undo step");
+
+    // A drag of the picker's alpha changes only the alpha, as one more step.
+    let alpha = rect_of(&u, Id::unique("cp_a").with("lead")).center();
+    drag(&mut u, alpha, 30.0, |_| {});
+    let more = background(&u, btn).expect("still a background");
+    assert!(more.a > red.a, "the alpha went up: {} then {}", red.a, more.a);
+    assert_eq!(more.with_alpha(1.0).to_rgba8(), red.with_alpha(1.0).to_rgba8(), "the colour stays");
+    assert_eq!(undo_steps(&u), steps + 2);
+
+    // The presenter's backdrop behind the opened overlay is the picked one.
+    crate::colorpicker::close(&mut u.app);
+    u.app.run("proto.present", json!({"start": a}));
+    u.frame(vec![]);
+    let hot = u.app.ui.present.as_ref().map(crate::present::Presenter::inspect).unwrap()["hotspots"][0]["rect"].clone();
+    let n = |i: usize| hot[i].as_f64().unwrap() as f32;
+    click(&mut u, Rect::from_min_max(pos2(n(0), n(1)), pos2(n(2), n(3))).center());
+    let p = u.app.ui.present.as_ref().unwrap();
+    assert_eq!(p.overlays.iter().map(|ov| (ov.id, ov.background)).collect::<Vec<_>>(), vec![(o, Some(more))]);
+}
+
+#[test]
+fn a_scrub_of_the_opacity_applies_while_dragging_and_undoes_in_one_step() {
+    let (mut u, _, _, btn) = setup();
+    let steps = undo_steps(&u);
+    let from = rect_of(&u, slot(btn).id("proto_ovbg_a").with("lead")).center();
+    let mut seen = Vec::new();
+    drag(&mut u, from, 40.0, |u| seen.push(background(u, btn).map(|c| c.a)));
+    let live = seen.iter().flatten().copied().filter(|a| *a > dim().a).count();
+    assert!(live > 1, "the alpha rises while the pointer moves: {seen:?}");
+    let after = background(&u, btn).expect("still a background");
+    assert!(after.a > dim().a, "{} then {}", dim().a, after.a);
+    assert_eq!(after.with_alpha(1.0).to_rgba8(), dim().with_alpha(1.0).to_rgba8(), "only the alpha changed");
+    assert_eq!(undo_steps(&u), steps + 1, "the whole drag is one undo step");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "one undo restores it");
+}
+
+/// Press at `from`, move `dx` points right in steps (calling `during` after each), and let go.
+fn drag(u: &mut Ui, from: Pos2, dx: f32, mut during: impl FnMut(&Ui)) {
+    let press = |p, pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(from), press(from, true)]);
+    for k in 1..=10 {
+        u.frame(vec![Event::PointerMoved(pos2(from.x + dx * k as f32 / 10.0, from.y))]);
+        during(u);
+    }
+    let to = pos2(from.x + dx, from.y);
+    u.frame(vec![Event::PointerMoved(to), press(to, false)]);
+    u.frame(vec![]);
+}

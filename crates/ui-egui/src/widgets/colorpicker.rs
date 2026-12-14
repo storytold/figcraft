@@ -57,6 +57,11 @@ pub enum PickerTarget {
     Ink {
         tool: figcraft_engine::ToolId,
     },
+    /// The background behind an Open overlay action's overlay: the action at `slot` of a layer's
+    /// interaction, written with `proto.action.set` as the panel's hex field does.
+    OverlayBackground {
+        slot: crate::proto_editor::Slot,
+    },
     /// A colour field of a plugin's panel or parameters form. A drag only shows `pending`; the
     /// plugin hears of the colour when the drag ends.
     PluginField {
@@ -120,6 +125,12 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
             let ink = app.session.tool.ink(*tool)?;
             Some(Paint::solid(ink.color.unwrap_or(figcraft_engine::tools::PENCIL_STROKE.0)))
         }
+        PickerTarget::OverlayBackground { slot } => {
+            let c = overlay_background(doc, slot)?;
+            let mut p = Paint::solid(c.with_alpha(1.0));
+            p.opacity = c.a;
+            Some(p)
+        }
         PickerTarget::PluginField { plugin, control, pending } => {
             let hex = match pending {
                 Some(hex) => hex.clone(),
@@ -168,7 +179,25 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
             let c = paint.solid_color().unwrap_or(Color::BLACK);
             ("tool.ink", json!({"tool": tool.id(), "color": c.to_css_hex()}))
         }
+        PickerTarget::OverlayBackground { slot } => {
+            let doc = app.session.doc().ok()?;
+            let it = doc.node(slot.node)?.interactions.get(slot.k)?;
+            let mut action = figcraft_engine::cmd::proto_actions::action_at(&it.actions, &slot.path)?.clone();
+            let figcraft_doc::proto::Action::OpenOverlay { background: Some(bg), .. } = &mut action else { return None };
+            *bg = paint.solid_color().unwrap_or(*bg);
+            let ids = crate::proto_panel::targets_for(app, slot.node);
+            ("proto.action.set", json!({"ids": ids, "index": slot.k, "path": slot.path, "action": action}))
+        }
     })
+}
+
+/// The background colour of the Open overlay action at `slot`, while it has one.
+fn overlay_background(doc: &figcraft_doc::Document, slot: &crate::proto_editor::Slot) -> Option<Color> {
+    let it = doc.node(slot.node)?.interactions.get(slot.k)?;
+    match figcraft_engine::cmd::proto_actions::action_at(&it.actions, &slot.path)? {
+        figcraft_doc::proto::Action::OpenOverlay { background, .. } => *background,
+        _ => None,
+    }
 }
 
 /// Write `paint` to the target. `live` edits are part of an ongoing drag.
@@ -1194,6 +1223,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     let stale = match &target {
         PickerTarget::Paint { ids, .. } | PickerTarget::Effect { ids, .. } => !same_layers(ids, &app.session.selection()),
         PickerTarget::TextRange { id, .. } => !app.session.selection().contains(id),
+        PickerTarget::OverlayBackground { slot } => !app.session.selection().contains(&slot.node),
         PickerTarget::Ink { tool } => *tool != app.session.tool.tool,
         _ => false,
     };
@@ -1214,7 +1244,19 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         PickerTarget::PluginField { plugin, .. } => crate::plugins_ui::field_window(app, ctx, plugin).map(|r| pos2(r.min.x - 248.0, r.min.y)),
         _ => None,
     };
-    let open = beside.map(Open::At).unwrap_or_else(|| beside_design_panel(app, screen, app.ui.picker_button.map_or(140.0, |r| r.min.y)));
+    let top = app.ui.picker_button.map_or(140.0, |r| r.min.y);
+    // An overlay background is edited in the interaction editor, which sits beside the Design
+    // panel: the picker goes beside that editor rather than over it.
+    let editor = match &target {
+        PickerTarget::OverlayBackground { .. } => crate::proto_panel::editor_rect(ctx),
+        _ => None,
+    };
+    let open = match (beside, editor) {
+        (Some(p), _) => Open::At(p),
+        (None, Some(r)) if app.ui.mirrored => Open::AnchorMirrored(pos2(r.max.x + 8.0, top)),
+        (None, Some(r)) => Open::Anchor(pos2(r.min.x - 8.0, top)),
+        (None, None) => beside_design_panel(app, screen, top),
+    };
     // The colour picker's own header — title 16 in, the X 8 in from the right — is the shared
     // popover's chrome now; the picker keeps its body. Its area id is [`window_id`], the one the
     // style picker looks up to tell a press in here from one outside.
@@ -1248,6 +1290,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
                 | PickerTarget::Variable { .. }
                 | PickerTarget::PluginField { .. }
                 | PickerTarget::Ink { .. }
+                | PickerTarget::OverlayBackground { .. }
         ) {
             paint_type_row(ui, app, &target, &mut paint);
         }
@@ -1259,6 +1302,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
                 | PickerTarget::Variable { .. }
                 | PickerTarget::PluginField { .. }
                 | PickerTarget::Ink { .. }
+                | PickerTarget::OverlayBackground { .. }
         ) {
             blend_row(ui, app, &target, &mut paint);
         }
