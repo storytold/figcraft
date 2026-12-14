@@ -218,12 +218,31 @@ pub(crate) fn edited_at(s: &Session, p: figcraft_geom::Point, pad: f64) -> Optio
     edited(te).find(|id| ds.doc.world_bounds(*id).is_some_and(|b| b.inflate(pad, pad).contains(p)))
 }
 
+/// Whether a click in layer `id` narrows the edit to it: it is one of several layers being edited.
+fn narrows_to(s: &Session, id: NodeId) -> Result<bool> {
+    Ok(s.ds()?.text_edit.as_ref().is_some_and(|te| !te.others.is_empty() && edited(te).any(|e| e == id)))
+}
+
+/// Before a click in layer `id` narrows the edit ([`edit_only`]) or picks its character: a
+/// composition in progress is abandoned, and the selected text it replaced comes back first, so no
+/// layer goes as emptied for text that was never committed and the click finds the text it shows.
+pub(crate) fn before_narrowing(s: &mut Session, id: NodeId) -> Result<()> {
+    if narrows_to(s, id)? {
+        restore_composed_over(s)?;
+    }
+    Ok(())
+}
+
 /// A click in layer `id`, one of those being edited, puts a caret in that layer alone: editing
 /// goes on there, in the same session and undo step, and the other layers stop taking keys; those
 /// left empty go, as when the edit ends. When `id` went with them (an emptied main component's
 /// text takes its instances' copies), the edit ends instead and this returns false.
 pub(crate) fn edit_only(s: &mut Session, id: NodeId) -> Result<bool> {
-    let Some(te) = s.ds()?.text_edit.as_ref().filter(|te| !te.others.is_empty() && edited(te).any(|e| e == id)) else { return Ok(true) };
+    if !narrows_to(s, id)? {
+        return Ok(true);
+    }
+    before_narrowing(s, id)?;
+    let Some(te) = s.ds()?.text_edit.as_ref() else { return Ok(true) };
     let left: Vec<NodeId> = edited(te).filter(|e| *e != id).collect();
     let before = s.ds()?.doc.clone();
     remove_emptied(s, left, &before)?;
@@ -380,11 +399,18 @@ fn removed_on_end(doc: &Document, te: &TextEdit) -> Vec<NodeId> {
 /// The document as [`end`] leaves it, for the layers it removes: those and what normalising takes
 /// with them gone. `None` when ending the running edit (or no edit) removes nothing.
 fn after_end(s: &Session) -> Result<Option<Document>> {
-    let doc = s.doc()?;
-    let Some(te) = s.ds()?.text_edit.as_ref() else { return Ok(None) };
+    let ds = s.ds()?;
+    // Ending first cancels a composition, putting back the selected text it replaced.
+    let (doc, te): (&Document, &TextEdit) = match composed_over(ds) {
+        Some((before, te)) => (before, te),
+        None => match ds.text_edit.as_ref() {
+            Some(te) => (&ds.doc, te),
+            None => return Ok(None),
+        },
+    };
     let gone = removed_on_end(doc, te);
     if gone.is_empty() {
-        return Ok(None);
+        return Ok(composed_over(ds).map(|(before, _)| (**before).clone()));
     }
     let mut after = doc.clone();
     for id in gone {
@@ -1204,15 +1230,23 @@ pub fn delete_selection(s: &mut Session) -> Result<bool> {
 /// done) otherwise.
 fn restore_composed_over(s: &mut Session) -> Result<bool> {
     let ds = s.ds_mut()?;
-    let Some((before, after, te)) = ds.composing_over.take() else { return Ok(false) };
-    let composing = ds.text_edit.as_ref().is_some_and(|t| t.preedit.is_some() && t.editing_session == te.editing_session);
-    if !composing || !std::sync::Arc::ptr_eq(&ds.doc, &after) {
+    let Some((before, te)) = composed_over(ds).map(|(d, t)| (d.clone(), t.clone())) else {
+        ds.composing_over = None;
         return Ok(false);
-    }
+    };
+    ds.composing_over = None;
     ds.doc = before;
     ds.text_edit = Some(te);
     ds.revision += 1;
     Ok(true)
+}
+
+/// The document and edit a cancelled composition goes back to ([`restore_composed_over`]): set
+/// while one started over selected text is still being composed and nothing else changed since.
+fn composed_over(ds: &crate::DocState) -> Option<(&std::sync::Arc<Document>, &TextEdit)> {
+    let (before, after, te) = ds.composing_over.as_ref()?;
+    let composing = ds.text_edit.as_ref().is_some_and(|t| t.preedit.is_some() && t.editing_session == te.editing_session);
+    (composing && std::sync::Arc::ptr_eq(&ds.doc, after)).then_some((before, te))
 }
 
 /// Longest composition shown (IMEs compose a phrase at a time).

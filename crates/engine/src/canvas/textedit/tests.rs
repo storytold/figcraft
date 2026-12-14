@@ -1084,6 +1084,59 @@ fn a_cancelled_composition_over_several_layers_keeps_their_text() {
     }
 }
 
+/// A click into one of several layers while a composition replaces their selected text abandons
+/// the composition: every layer gets its text back before the others left empty would go.
+#[test]
+fn a_click_during_a_composition_over_several_layers_keeps_their_text() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["One", "Two"]);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    preedit(&mut s, "に", None).unwrap();
+    assert_eq!(data(&s, ids[0]).characters, "", "composing replaces the selections");
+    let b = s.doc().unwrap().world_bounds(ids[1]).expect("the layer has bounds");
+    let (x, y) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
+    s.pointer(&ev(PointerKind::Down, x, y, false)).unwrap();
+    s.pointer(&ev(PointerKind::Up, x, y, false)).unwrap();
+    assert_eq!(s.ds().unwrap().text_edit.as_ref().map(|te| te.id), Some(ids[1]), "editing goes on in the clicked layer");
+    end(&mut s).unwrap();
+    assert_eq!(data(&s, ids[0]).characters, "One");
+    assert_eq!(data(&s, ids[1]).characters, "Two");
+}
+
+/// A batch that ends the edit during a composition and then fails leaves the composition able to
+/// put the selected text back when it is cancelled.
+#[test]
+fn a_failed_batch_keeps_a_composition_able_to_put_text_back() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["One", "Two"]);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    preedit(&mut s, "に", None).unwrap();
+    let commands = json!({"commands": [{"command": "text.edit.end", "params": {}}, {"command": "no.such.command", "params": {}}]});
+    assert!(s.execute("command.batch", &commands).is_err());
+    preedit(&mut s, "", None).unwrap();
+    end(&mut s).unwrap();
+    assert_eq!(data(&s, ids[0]).characters, "One");
+    assert_eq!(data(&s, ids[1]).characters, "Two");
+}
+
+/// During a composition that emptied the selected layers, starting to edit one of them is checked
+/// against their text as ending the edit puts it back, not refused as if they would go.
+#[test]
+fn beginning_during_a_composition_checks_the_text_it_replaced() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["One", "Two"]);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    preedit(&mut s, "に", None).unwrap();
+    s.execute("text.edit.begin", &json!({"ids": [ids[0]]})).unwrap();
+    assert_eq!(s.ds().unwrap().text_edit.as_ref().map(|te| te.id), Some(ids[0]));
+    assert_eq!(data(&s, ids[1]).characters, "Two");
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    preedit(&mut s, "に", None).unwrap();
+    s.execute("text.edit.begin", &json!({"id": ids[1]})).unwrap();
+    assert_eq!(s.ds().unwrap().text_edit.as_ref().map(|te| te.id), Some(ids[1]));
+    assert_eq!(data(&s, ids[0]).characters, "One");
+}
+
 /// An IME's byte-counted delete takes the same number of characters from every layer: one
 /// two-byte character in the first is one character in the others.
 #[test]
