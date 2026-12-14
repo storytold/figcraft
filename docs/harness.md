@@ -183,6 +183,35 @@ offers a few example requests, or the connection choices when nothing is connect
   instead. A call that names a file behind the tab in front (`document`) is refused too, before the
   model is asked: the names would come back to the file in front. Without a model, `list: true` returns the same description and `names` applies names an
   MCP client chose, to the layers of `ids` (or the selection) only.
+- **Generate vector.** *Generate vector* (`vector.generate {prompt, size?, stroke?}`) draws a
+  description, such as "a settings gear", as an icon of editable vector layers. Type the
+  description in the Agent tab's composer and choose **Make an editable icon** above it (the
+  description is drawn, not sent to the agent), or pick the empty conversation's *Draw a settings
+  gear icon with rounded strokes*. From the Actions palette it opens the Agent tab for the
+  description (the browser version has no Agent tab and doesn't list it). The window asks the connected model on its own, outside the conversation and with
+  no tools, for SVG drawn with strokes on a 24-unit grid, and imports the answer with FigCraft's
+  own SVG importer: a frame of vector layers named after the description, whose strokes stay
+  strokes, with their weight, caps and joins, not outlined. The frame is what gets selected: to
+  edit points, select a shape inside it (double-click into the frame, or pick it in the layers
+  panel) and press Enter for vector edit mode. It is sized so its longer side is `size` (24 px by default; strokes scale with it,
+  or are all `stroke` px wide when that is given), placed in the middle of the one selected frame
+  (put inside it), else in the middle of the view, selected, and recorded as one undo step. The
+  place, page included, is taken when the command runs: selecting another frame or going to
+  another page while the model draws doesn't move it (it is selected only when it lands on the
+  page shown), and a frame deleted meanwhile leaves the drawing in the middle of that frame's
+  page's view (as that page was last left). The importer's limits apply: markup it can't read (an
+  answer cut off before `</svg>` included) is refused with its reason, and so is a drawing with no
+  shapes, or with text or images, which have no points to edit; nothing changes then. An answer
+  the model was cut off in at its length limit is never placed: the window says so, with what the
+  importer says of the SVG it began. When the importer had to leave parts out (past its depth or
+  layer limits, or something it can't represent), the notice after placing says what. The description stays in the
+  composer until the drawing is placed, so after a failure it is there to try again. With no model connected, or only a
+  command-line agent, the command is refused and says why before anything is sent; one drawing is
+  made at a time, and a file shown at an earlier version, one that can't be edited in a live
+  session, or one behind the tab in front is refused too. A drawing that arrives during a drag
+  waits for it to end; one that arrives in Inspect or after another file came to the front is
+  dropped. With `svg` (markup of an MCP client's own) no model is asked, and `parent`, `x` and
+  `y` choose the frame and the point the middle goes to.
 - **Images.** The composer's **+** pastes an image from the clipboard or attaches a render of the
   selection (`file.export` PNG); ⌘V in the composer attaches a clipboard image; an image dropped
   on the Agent tab is attached instead of placed on the canvas. Images are scaled to 1568 px at
