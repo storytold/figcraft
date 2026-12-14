@@ -1774,8 +1774,11 @@ dashed stroke, and `null` clears it (dashes then take `startCap` and `endCap`, t
 offset moves the dashes back; 0, the default, leaves them where the fit puts them), and
 `node.set {dashCorners: true}` centres a dash on every corner and spreads the dashes evenly along
 each side between corners. `node.get` shows both only when set. `.fig` and Penpot files have no
-place for either: those exports keep the dash pattern, leave the placement out and say so in their
-warnings.
+place for either: those exports leave the placement out and say so in their warnings. A `.fig`
+export keeps the dash pattern as it is; Penpot has only preset stroke styles, so its export writes
+the nearest one and warns when a custom pattern has no Penpot equivalent. SVG import converts
+`stroke-dashoffset` for each subpath's own fit of the pattern; a path whose subpaths need different
+offsets is imported with its stroke outlined (one filled layer in the stroke's paint).
 Points' own caps and joins (`vector.edit.strokeCap`, `vector.edit.strokeJoin`) apply to dashed
 strokes too: a dash running through a point draws that point's join there, and a dash at the start
 or end of an open path takes that point's cap; every other dash end keeps the dash cap.

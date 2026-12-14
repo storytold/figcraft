@@ -442,18 +442,23 @@ fn path(cx: &mut Ctx, p: &usvg::Path, parent: NodeId, base: Affine) {
             } else {
                 &path
             };
-            // A stroke whose subpaths need different dash offsets takes a layer for each offset.
+            // A stroke whose subpaths need different dash offsets can't be one layer's stroke: it
+            // becomes its outline, each part dashed with its own offset, painted once as a fill
+            // so where parts overlap is painted once too.
             let parts = by_dash_offset(stroked, stroke, length_scale(world));
-            if split_fill || parts.len() > 1 {
-                let mut layers = Vec::with_capacity(parts.len() + 1);
+            let outlined = stroke.filter(|_| parts.len() > 1).and_then(|s| outlined_stroke(cx, p, s, &parts, at, world));
+            if split_fill || outlined.is_some() {
+                let mut layers = Vec::with_capacity(2);
                 if fill.is_some() {
                     let name = format!("{} fill", layer_name(p.id(), "Vector"));
                     let fill_only = Node::new(cx.doc.alloc_id(), vector(&closed, true), name, bb.width(), bb.height());
                     layers.push(paint_path(cx, p, fill_only, at, world, Paints { fill: true, stroke: false, lines: &[] }));
                 }
-                for part in &parts {
-                    let stroke_only = Node::new(cx.doc.alloc_id(), vector(part, false), layer_name(p.id(), "Vector"), bb.width(), bb.height());
-                    let lines = stroked_lines(part);
+                if let Some(n) = outlined {
+                    layers.push(n);
+                } else {
+                    let stroke_only = Node::new(cx.doc.alloc_id(), vector(stroked, false), layer_name(p.id(), "Vector"), bb.width(), bb.height());
+                    let lines = stroked_lines(stroked);
                     layers.push(paint_path(cx, p, stroke_only, at, world, Paints { fill: false, stroke: true, lines: &lines }));
                 }
                 if p.paint_order() == usvg::PaintOrder::StrokeAndFill {
@@ -478,6 +483,40 @@ fn path(cx: &mut Ctx, p: &usvg::Path, parent: NodeId, base: Affine) {
     n.corners.radii = [radius; 4];
     let n = paint_path(cx, p, n, transform, world, Paints { fill: true, stroke: true, lines: &lines });
     cx.add(n, parent);
+}
+
+/// The stroke `s` of path `p` (its subpaths in layer coordinates at `at`, grouped into `parts` that
+/// each take one dash offset) as a filled outline layer: each part dashed as a stroke with its own
+/// offset would draw it, all of them joined into one shape painted with the stroke's paint, so a
+/// translucent stroke's overlaps show once, as in the file. `None` when it outlines to nothing.
+fn outlined_stroke(cx: &mut Ctx, p: &usvg::Path, s: &usvg::Stroke, parts: &[BezPath], at: Affine, world: Affine) -> Option<Node> {
+    let k = length_scale(world);
+    let outlines: Vec<BezPath> = parts
+        .iter()
+        .map(|part| {
+            let part = as_stroked(part);
+            figcraft_pathops::stroke_outline(&part, &stroke_props(s, k, &stroked_lines(&part)), false)
+        })
+        .collect();
+    let (mut outline, rule) = match figcraft_pathops::boolean(&outlines, figcraft_doc::BoolOp::Union) {
+        Ok(u) => (u, WindingRule::EvenOdd),
+        Err(_) => (outlines.iter().flat_map(|o| o.elements().iter().copied()).collect(), WindingRule::NonZero),
+    };
+    let ob = outline.bounding_box();
+    if outline.elements().is_empty() || ![ob.x0, ob.y0, ob.x1, ob.y1].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    outline.apply_affine(Affine::translate((-ob.x0, -ob.y0)));
+    let mut network = VectorNetwork::from_path(&outline);
+    for r in &mut network.regions {
+        r.winding = rule;
+    }
+    let mut n = Node::new(cx.doc.alloc_id(), NodeKind::Vector { network: network.into() }, layer_name(p.id(), "Vector"), ob.width(), ob.height());
+    n.transform = at * Affine::translate((ob.x0, ob.y0));
+    n.strokes.clear();
+    let target = Target { to_node: n.transform.inverse() * world, size: (n.width, n.height) };
+    n.fills = paint::paint(cx, s.paint(), s.opacity().get(), target).into_iter().collect();
+    Some(n)
 }
 
 /// Which of a path's paints a layer takes, and the lines its stroke follows (see
@@ -638,8 +677,38 @@ pub(crate) fn dash_offset(dashes: &[f64], offset: f64, len: f64, closed: bool) -
 
 /// Each subpath of `path` with its length and whether it closes, as [`stroke_props`] takes them.
 fn stroked_lines(path: &BezPath) -> Vec<(f64, bool)> {
-    use figcraft_geom::kurbo::{PathEl, Shape as _};
-    figcraft_geom::split_subpaths(path).iter().map(|sub| (sub.perimeter(0.05), matches!(sub.elements().last(), Some(PathEl::ClosePath)))).collect()
+    use figcraft_geom::kurbo::Shape as _;
+    figcraft_geom::split_subpaths(path).iter().map(|sub| (sub.perimeter(0.05), closes(sub))).collect()
+}
+
+/// Whether subpath `sub` is stroked as a closed loop once it is a layer: it ends in a close, or
+/// (as `VectorNetwork::from_path` reads it) two or more segments bring it back to its start.
+fn closes(sub: &BezPath) -> bool {
+    use figcraft_geom::kurbo::PathEl;
+    let els = sub.elements();
+    if matches!(els.last(), Some(PathEl::ClosePath)) {
+        return true;
+    }
+    let start = match els.first() {
+        Some(PathEl::MoveTo(p)) => *p,
+        _ => return false,
+    };
+    let segments = els.iter().filter(|e| !matches!(e, PathEl::MoveTo(_))).count();
+    segments >= 2 && els.last().and_then(|e| e.end_point()).is_some_and(|end| (end - start).hypot() <= 1e-6)
+}
+
+/// `path` with each subpath that [`closes`] without a close given one, as its layer strokes it.
+fn as_stroked(path: &BezPath) -> BezPath {
+    use figcraft_geom::kurbo::PathEl;
+    let mut out = BezPath::new();
+    for sub in figcraft_geom::split_subpaths(path) {
+        let add = closes(&sub) && !matches!(sub.elements().last(), Some(PathEl::ClosePath));
+        out.extend(sub.elements().iter().copied());
+        if add {
+            out.close_path();
+        }
+    }
+    out
 }
 
 /// The subpaths of `path` grouped by the dash offset stroke `s` (on a layer whose lengths are

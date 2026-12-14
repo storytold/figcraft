@@ -180,33 +180,37 @@ fn an_open_path_starts_half_a_dash_in_and_takes_other_offsets() {
 }
 
 /// A closed outline and an open line in one path need different dash offsets for the same
-/// `stroke-dashoffset` (the line starts half a dash in by itself), so each takes a layer of its own
-/// with its own offset.
+/// `stroke-dashoffset` (the line starts half a dash in by itself), and a layer has one: the stroke
+/// becomes one filled outline in the stroke's paint, each part dashed with its own offset.
 #[test]
-fn a_path_with_closed_and_open_subpaths_takes_a_layer_for_each_offset() {
+fn a_path_whose_subpaths_need_different_offsets_becomes_one_outline() {
     let (d, f) = import(
         r##"<path id="mixed" d="M0 100 L40 100 L20 140 Z M60 100 L100 100" fill="none" stroke="#000" stroke-dasharray="4 2" stroke-dashoffset="2"/><path id="same" d="M0 0 L40 0 L20 40 Z M60 0 L100 0 L80 40 Z" fill="none" stroke="#000" stroke-dasharray="4 2" stroke-dashoffset="2"/>"##,
     );
-    let mut offsets: Vec<f64> = nodes(&d, f, "mixed").iter().map(|n| n.stroke.dash_offset).collect();
-    offsets.sort_by(f64::total_cmp);
-    assert_eq!(offsets, vec![0.0, 2.0], "the triangle starts 2 in, the line half a dash in by itself");
-    assert_eq!(nodes(&d, f, "same").len(), 1, "subpaths that take the same offset stay one layer");
+    let mixed = nodes(&d, f, "mixed");
+    assert_eq!(mixed.len(), 1, "one layer");
+    assert!(!mixed[0].fills.is_empty() && mixed[0].strokes.is_empty(), "the stroke's outline, filled with its paint");
+    let same = nodes(&d, f, "same");
+    assert_eq!(same.len(), 1, "subpaths that take the same offset stay one layer");
+    assert_eq!((same[0].stroke.dash_offset, same[0].strokes.len()), (2.0, 1), "a stroke with its offset");
 }
 
 /// A filled and stroked path with an open subpath becomes a fill layer and a stroke layer: the
 /// stroke layer is open, so it starts half a dash in like any open path and that offset is left
-/// out; a filled and stroked path that closes stays one layer whose offset is applied.
+/// out; one whose subpaths need different offsets has its stroke outlined; a filled and stroked
+/// path that closes stays one layer whose offset is applied.
 #[test]
 fn a_filled_and_stroked_open_path_splits_and_its_stroke_layer_is_open() {
     let (d, f) = import(
         r##"<path id="both" d="M0 0 L40 0 L40 40" fill="#F00" stroke="#000" stroke-dasharray="4 2" stroke-dashoffset="2"/><path id="bothmixed" d="M0 60 L40 60 L20 100 Z M60 60 L100 60 L100 100" fill="#F00" stroke="#000" stroke-dasharray="4 2" stroke-dashoffset="2"/><path id="bothclosed" d="M0 120 L40 120 L20 160 Z" fill="#F00" stroke="#000" stroke-dasharray="4 2" stroke-dashoffset="2"/>"##,
     );
-    for (id, offsets) in [("both", vec![0.0]), ("bothmixed", vec![0.0, 2.0])] {
-        let strokes = nodes(&d, f, id);
-        assert!(strokes.iter().all(|n| n.fills.is_empty() && !n.strokes.is_empty()), "{id}: the stroke layers carry the stroke alone");
-        let mut got: Vec<f64> = strokes.iter().map(|n| n.stroke.dash_offset).collect();
-        got.sort_by(f64::total_cmp);
-        assert_eq!(got, offsets, "{id}: an open stroke starts half a dash in by itself, a closed one 2 in");
+    let both = node(&d, f, "both");
+    assert!(both.fills.is_empty() && !both.strokes.is_empty(), "the stroke layer carries the stroke alone");
+    assert_eq!(both.stroke.dash_offset, 0.0, "an open stroke starts half a dash in by itself");
+    let outlined = nodes(&d, f, "bothmixed");
+    assert_eq!(outlined.len(), 1);
+    assert!(outlined[0].strokes.is_empty() && outlined[0].fills.len() == 1, "the stroke outlined, in the stroke's paint");
+    for id in ["both", "bothmixed"] {
         let fill_layer = node(&d, f, &format!("{id} fill"));
         assert!(!fill_layer.fills.is_empty() && fill_layer.strokes.is_empty(), "{id}: the fill layer carries the fill alone");
     }

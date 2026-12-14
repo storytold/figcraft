@@ -506,20 +506,19 @@ fn corner_centred_dashes_on_an_open_path_survive_export_and_import() {
     assert!(differ < inked / 50, "{differ} of {inked} pixels moved: {svg}");
 }
 
-/// Whether the imported `svg` draws ink at each of `points` on the page.
-fn inked_at(svg: &str, points: &[(f64, f64)]) -> Vec<bool> {
+/// The red channel the imported `svg` draws at each of `points` on the page.
+fn red_at(svg: &str, points: &[(f64, f64)]) -> Vec<u8> {
     let mut d = Document::new("t");
     let p = d.first_page().unwrap();
     import_svg(&mut d, svg.as_bytes(), p, 0.0, 0.0, "x").unwrap();
     let v = figcraft_render::View { origin: (0.0, 0.0), scale: 1.0, width: 200, height: 200 };
     let px = figcraft_render::render_view_single(&d, p, &v, &figcraft_render::Options::default()).unwrap();
-    points
-        .iter()
-        .map(|(x, y)| {
-            let i = ((*y as usize) * 200 + *x as usize) * 4;
-            px.data().get(i).is_some_and(|r| *r < 100)
-        })
-        .collect()
+    points.iter().map(|(x, y)| px.data().get(((*y as usize) * 200 + *x as usize) * 4).copied().unwrap_or(255)).collect()
+}
+
+/// Whether the imported `svg` draws black ink at each of `points` on the page.
+fn inked_at(svg: &str, points: &[(f64, f64)]) -> Vec<bool> {
+    red_at(svg, points).into_iter().map(|r| r < 100).collect()
 }
 
 /// A `stroke-dashoffset` on an open line the pattern doesn't fit, and on a path with a closed and
@@ -539,6 +538,20 @@ fn an_imported_dash_offset_starts_each_line_where_the_file_does() {
         vec![true, true],
         "a closed and an open subpath"
     );
+    // A triangle that comes back to its start without a close is a loop on its layer, which runs
+    // the pattern from its start: 2 in is in the first dash.
+    assert_eq!(inked_at(&svg("M10 140 L50 140 L50 170 L10 140"), &[(11.5, 140.5)]), vec![true], "a loop without a close");
+}
+
+/// Overlapping dashed runs that need different offsets keep a translucent stroke painted once,
+/// as the file paints its one stroke: where both runs have a dash is no darker than one run.
+#[test]
+fn overlapping_runs_of_a_translucent_dashed_stroke_paint_once() {
+    // Runs 40 and 30 long on the same line, both in a dash at the start.
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><path d="M10 100 L50 100 M10 100 L40 100" fill="none" stroke="#000" stroke-opacity="0.5" stroke-width="4" stroke-dasharray="10 10" stroke-dashoffset="2"/><path d="M10 150 L50 150" fill="none" stroke="#000" stroke-opacity="0.5" stroke-width="4"/></svg>"##;
+    let [both, one] = red_at(svg, &[(11.5, 100.5), (11.5, 150.5)])[..] else { panic!() };
+    assert!(one < 200, "the plain stroke draws there: {one}");
+    assert!(both.abs_diff(one) < 12, "both runs {both}, one stroke {one}");
 }
 
 /// The `stroke-linecap` a dashed or solid line with a round start cap and `dash_cap` writes.
