@@ -355,3 +355,106 @@ fn timeline_bars_keys_and_fields_stand_out_with_enhanced_contrast() {
         }
     }
 }
+
+/// With enhanced contrast the playhead, the easing link between two keys (before and after it is
+/// selected) and the keys of a hidden track all stand out at 3:1 from the panel and the row tints.
+#[test]
+fn playhead_links_and_hidden_keys_stand_out_with_enhanced_contrast() {
+    let c = |x: egui::Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+    let stroke = |m: &egui::epaint::ColorMode| match m {
+        egui::epaint::ColorMode::Solid(col) => Some(*col),
+        _ => None,
+    };
+    for theme in ["view.themeLight", "view.themeDark"] {
+        let (mut u, layer) = setup();
+        u.app.session.execute(theme, &json!({})).unwrap();
+        u.app.session.prefs.enhanced_contrast = true;
+        u.app.ui.motion.playhead_ms = 0.0;
+        crate::motion::inspector::commit_anim_value(&mut u.app, layer, AnimProperty::Opacity, AnimValue::Scalar(1.0));
+        u.app.ui.motion.playhead_ms = 1000.0;
+        crate::motion::inspector::commit_anim_value(&mut u.app, layer, AnimProperty::Opacity, AnimValue::Scalar(0.0));
+        u.app.ui.motion.playhead_ms = 500.0;
+        u.app.session.doc_mut().unwrap().get_mut(layer).unwrap().motion.track_mut(AnimProperty::Opacity).unwrap().visible = false;
+        let paint = |u: &mut Ui| {
+            u.frame(vec![]);
+            crate::live_tests::flat(&u.frame_output(vec![]).shapes)
+        };
+        let check = |theme: &str, what: &str, col: egui::Color32, t: &crate::theme::Tokens| {
+            for bg in [t.panel, t.selected_row, t.selected_row_child] {
+                let ratio = c(col).contrast(c(bg));
+                assert!(ratio >= 3.0, "{theme}: {what} {col:?} on {bg:?} is {ratio:.2}:1");
+            }
+        };
+        let shapes = paint(&mut u);
+        let t = crate::theme::Tokens::get(&u.ctx);
+        assert!(t.contrast);
+        // The hidden track's diamonds: small four-point outlines.
+        let keys: Vec<(egui::Pos2, egui::Color32)> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Path(p) if p.points.len() == 4 && p.stroke.width > 0.0 && egui::Rect::from_points(&p.points).width() < 14.0 => {
+                    stroke(&p.stroke.color).map(|col| (egui::Rect::from_points(&p.points).center(), col))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(keys.len() >= 2, "{theme}: the hidden track's keys are painted");
+        for (_, col) in &keys {
+            check(theme, "a hidden track's key", *col, &t);
+        }
+        // The playhead: its round head, and the line from its centre down.
+        let head = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Circle(x) if (x.radius - 5.5).abs() < 0.1 => Some((x.center, x.fill)),
+                _ => None,
+            })
+            .expect("the playhead's head is painted");
+        check(theme, "the playhead's head", head.1, &t);
+        let line = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::LineSegment { points, stroke } if points[0].x == head.0.x && points[1].x == head.0.x && points[1].y > head.0.y => {
+                    Some(stroke.color)
+                }
+                _ => None,
+            })
+            .expect("the playhead's line is painted");
+        check(theme, "the playhead's line", line, &t);
+        // The link between two keys of one row: it runs from one diamond's tip to the next's, the
+        // same short way in from each centre.
+        let centres: Vec<egui::Pos2> = keys.iter().map(|k| k.0).collect();
+        let link = |shapes: &[egui::Shape]| {
+            shapes.iter().find_map(|s| match s {
+                egui::Shape::LineSegment { points, stroke } => {
+                    let [a, b] = *points;
+                    let ends = centres.iter().filter(|k| (k.y - a.y).abs() < 0.5 && (b.y - a.y).abs() < 0.5);
+                    let starts = ends.clone().any(|k| a.x - k.x > 0.0 && a.x - k.x < 14.0);
+                    let stops = ends.clone().any(|k| k.x - b.x > 0.0 && k.x - b.x < 14.0);
+                    (starts && stops).then_some((*stroke, a.y))
+                }
+                _ => None,
+            })
+        };
+        let (rest, cy) = link(&shapes).expect("the easing link is painted before it is selected");
+        check(theme, "a resting easing link", rest.color, &t);
+        u.app.ui.motion.selection.insert(crate::motion::SelItem::Segment(layer, AnimProperty::Opacity, 0));
+        let shapes = paint(&mut u);
+        let (chosen, _) = link(&shapes).expect("the selected easing link is painted");
+        check(theme, "a selected easing link", chosen.color, &t);
+        assert!(chosen.width > rest.width, "{theme}: the selected link is heavier than a resting one");
+        let badge: Vec<egui::Color32> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(x) if (x.rect.width() - 16.0).abs() < 0.5 && (x.rect.center().y - cy).abs() < 0.5 && x.stroke.width > 0.0 => {
+                    Some(x.stroke.color)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!badge.is_empty(), "{theme}: the selected link's easing badge is outlined");
+        for col in badge {
+            check(theme, "the easing badge's outline", col, &t);
+        }
+    }
+}

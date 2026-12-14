@@ -661,8 +661,8 @@ fn draw_rows(
     // The head sits on the ruler's tick line (bottom of the header) so the axis reads against the
     // time scale instead of floating at the top of the band.
     let y0 = header_top + HEADER_H - 6.0;
-    ui.painter().line_segment([pos2(px, y0), pos2(px, body.max.y)], Stroke::new(1.0, t.accent));
-    ui.painter().circle_filled(pos2(px, y0 + 1.0), 5.5, t.accent);
+    ui.painter().line_segment([pos2(px, y0), pos2(px, body.max.y)], Stroke::new(1.0, t.indicator()));
+    ui.painter().circle_filled(pos2(px, y0 + 1.0), 5.5, t.indicator());
     acts
 }
 
@@ -844,6 +844,9 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
     let RowFrame { shift, scale, scroll, settings, t, .. } = *f;
     let RowGeom { i, cy, track_x, track_right, .. } = *g;
     let alpha = if visible { 1.0 } else { 0.35 };
+    // A hidden track's keys still drag: enhanced contrast keeps them at full strength (its eye
+    // says it is hidden), the plain themes dim them.
+    let key_alpha = if t.contrast { 1.0 } else { alpha };
     let x_of = |time: f64| track_x + TIME_PAD + (time as f32) * scale - scroll;
     let time_of = |x: f32| (((x - track_x - TIME_PAD + scroll) / scale).max(0.0)) as f64;
     let dur = settings.duration_ms.max(1) as f64;
@@ -882,7 +885,11 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
         let seg_sel = seg_starts.contains(&w[0]);
         // The link between two keys is always there — only its weight and the mid-point curve badge
         // change with the selection.
-        let line = if seg_sel { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, t.accent.gamma_multiply(0.35 * alpha)) };
+        let line = match (seg_sel, t.contrast) {
+            (true, _) => Stroke::new(2.0, t.indicator()),
+            (false, true) => Stroke::new(1.0, t.indicator()),
+            (false, false) => Stroke::new(1.0, t.accent.gamma_multiply(0.35 * alpha)),
+        };
         // Run from the diamonds' left/right tips, not their centres, so a hollow key's interior is not
         // crossed by the line.
         let off = KF_R.min((xb - xa) / 2.0);
@@ -892,7 +899,7 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
             let c = pos2((xa + xb) / 2.0, cy);
             let gr = Rect::from_center_size(c, vec2(16.0, 16.0));
             ui.painter().rect_filled(gr, CornerRadius::same(3), t.panel);
-            ui.painter().rect_stroke(gr, CornerRadius::same(3), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(gr, CornerRadius::same(3), Stroke::new(1.0, t.indicator()), egui::StrokeKind::Inside);
             if let Some(ease) = seg_easing(app, row.node, prop, w[0]) {
                 mini_curve(ui.painter(), c, ease, t.text);
             }
@@ -911,8 +918,8 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
         let selected = lit.contains(&time);
         // Two states: selected is a solid accent diamond; every other key is a hollow one with the same
         // accent outline — green either way, never a dim grey.
-        let fill = if selected { t.indicator().gamma_multiply(alpha) } else { egui::Color32::TRANSPARENT };
-        let edge = Stroke::new(1.0, t.indicator().gamma_multiply(alpha));
+        let fill = if selected { t.indicator().gamma_multiply(key_alpha) } else { egui::Color32::TRANSPARENT };
+        let edge = Stroke::new(1.0, t.indicator().gamma_multiply(key_alpha));
         ui.painter().add(Shape::convex_polygon(
             vec![c + vec2(0.0, -KF_R), c + vec2(KF_R, 0.0), c + vec2(0.0, KF_R), c + vec2(-KF_R, 0.0)],
             fill,
