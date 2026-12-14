@@ -725,6 +725,9 @@ fn gpu_job(job: &Job) -> bool {
         && !job.proof
         && job.dots.is_none()
         && job.doc.color_profile.is_srgb()
+        // A live highlighter preview is a CPU image on a texture of its own; the GPU path hands
+        // back a texture with no CPU image, which would replace the stroke with a blank preview.
+        && job.highlighter_generation.is_none()
 }
 
 /// The GPU canvas's frame for `job`, if it can draw the page and this job asks nothing of it that
@@ -736,7 +739,7 @@ fn gpu_frame(job: &Job, view: &View) -> Option<figcraft_gpu::canvas::Frame> {
     }
     // The canvas keeps the window's own size: a preview fills its top-left part (the frame says
     // which), so alternating previews and full frames reallocate nothing.
-    figcraft_gpu::canvas::present(&job.doc, job.page, view, (job.view.width, job.view.height))
+    figcraft_gpu::canvas::present(&job.doc, job.page, view, (job.view.width, job.view.height), job.dark_sections)
 }
 
 /// The coarse preview of the whole of `job`'s view, kept in `retained`.

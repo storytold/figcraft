@@ -287,6 +287,28 @@ pub fn step_is_self_contained(doc: &Document, ids: &[NodeId]) -> bool {
     !ids.iter().filter_map(|id| doc.node(*id)).any(|n| n.visible && nests_backdrop(doc, n, 0))
 }
 
+/// Whether page-level node `n`'s blend mode needs the pixels already accumulated under it in the
+/// segmented frame. A segmented page lays each run's pixels (rasterized over transparency) over the
+/// accumulation source-over, so a Multiply (or other non-normal) node would blend against
+/// transparency, not the artwork below the segment boundary — a different result from the CPU (which
+/// draws the whole page in one pass). When this holds, `present` draws the page on the CPU instead.
+/// A plus-darker node is fine: it goes through the plus pass, which reads the accumulation.
+pub fn blends_with_backdrop(n: &Node) -> bool {
+    n.visible && !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough | BlendMode::PlusDarker)
+}
+
+/// Whether the CPU groups `n`'s drop shadows into one layer composited as Normal: a shadow with a
+/// blend of its own (not Normal, some alpha) on a layer that isn't pass-through (a Normal layer
+/// counts). The GPU draws such a shadow with its own blend straight into the scene, which darkens
+/// the artwork under it where the CPU's single Normal composite would not, so [`Builder::node`]
+/// refuses these (the CPU draws the frame), matching the CPU's export.
+pub fn groups_shadows(n: &Node) -> bool {
+    n.blend != BlendMode::PassThrough
+        && n.effects
+            .iter()
+            .any(|e| e.visible && matches!(&e.kind, figcraft_doc::EffectKind::DropShadow(s) if s.blend != BlendMode::Normal && s.color.a > 0.0))
+}
+
 /// Draw `ids` (children of `page`, in order) into `out`, a page-level node at a time: each node's
 /// encoded scene is kept between frames under its key, so a drag re-encodes only what it changed.
 pub fn draw_into(doc: &Document, page: NodeId, view: &View, layers: &mut dyn Layers, ids: &[NodeId], out: &mut Scene) -> Result<(), Unsupported> {
@@ -321,6 +343,7 @@ fn draw_top(
         out.append(&kept, None);
         return Ok(());
     }
+    let dark_sections = layers.dark_sections();
     let mut b = Builder {
         doc,
         scene: Some(Scene::new()),
@@ -331,6 +354,7 @@ fn draw_top(
         no_strokes: Vec::new(),
         as_content: Vec::new(),
         blend_as_normal: if as_normal { vec![id] } else { Vec::new() },
+        dark_sections,
     };
     b.node(id, view.transform(), 0)?;
     let Some(scene) = b.scene.take() else { return Ok(()) };
@@ -410,6 +434,7 @@ pub fn draw_backdrop_into(
         return Err(Unsupported::Mask);
     }
     let Some(effect) = backdrop_of(n) else { return Err(Unsupported::Effect) };
+    let dark_sections = layers.dark_sections();
     let mut b = Builder {
         doc,
         scene: Some(Scene::new()),
@@ -420,6 +445,7 @@ pub fn draw_backdrop_into(
         no_strokes: Vec::new(),
         as_content: Vec::new(),
         blend_as_normal: Vec::new(),
+        dark_sections,
     };
     // A blur's pixels are its padded layer (a rectangle, so the shape clips them); a pane's pixels
     // are its layer, with the shape's own coverage in the alpha.
@@ -514,6 +540,11 @@ pub trait Layers {
     /// Keep `scene` as the encoded scene for `key` (the GPU canvas does; exports and the probe
     /// build every frame).
     fn keep_node(&mut self, _key: u64, _scene: Arc<Scene>) {}
+    /// Whether the interface is dark, so sections draw in dark tones (`Options::dark_sections`).
+    /// The GPU canvas reads it from the job; other callers (exports, the probe, tests) leave it off.
+    fn dark_sections(&self) -> bool {
+        false
+    }
 }
 
 /// Accepts effect layers without drawing them (the feature check).
@@ -630,6 +661,7 @@ pub fn supported(doc: &Document, page: NodeId) -> Result<(), Unsupported> {
         no_strokes: Vec::new(),
         as_content: Vec::new(),
         blend_as_normal: Vec::new(),
+        dark_sections: false,
     };
     b.children(page, Affine::IDENTITY, 0)
 }
@@ -668,6 +700,8 @@ struct Builder<'a> {
     /// Nodes whose plus-darker blend the canvas applies itself (a step of their own): drawn here
     /// without it.
     blend_as_normal: Vec<NodeId>,
+    /// The interface is dark: sections draw in dark tones (`figcraft_render::Options::dark_sections`).
+    dark_sections: bool,
 }
 
 /// What a node's visible effects need of the GPU, if anything.
@@ -906,7 +940,22 @@ impl Builder<'_> {
             return Ok(());
         }
         let xf = view.transform();
-        let masked: Vec<(NodeId, u64)> = content.iter().filter_map(|id| self.doc.node(*id).map(|cn| (*id, content_hash(self.doc, cn, 0)))).collect();
+        // What the composite shows: each masked sibling's *drawn* content, its own placement
+        // included (`node_hash(.., true)`): a sibling moved within `content`'s bounds changes where
+        // its pixels land, so it must change the key even though the crop and mask don't. Their
+        // pattern sources are hashed too — an edit to a source outside the subtree changes the
+        // pixels without changing the node.
+        let masked: Vec<(NodeId, u64)> = content
+            .iter()
+            .filter_map(|id| {
+                self.doc.node(*id).map(|cn| {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    node_hash(self.doc, cn, 0, true).hash(&mut h);
+                    hash_pattern_sources(self.doc, cn, 0, &mut std::collections::HashSet::new(), &mut h);
+                    (*id, h.finish())
+                })
+            })
+            .collect();
         let key = self.shadow_key_masked(mask, u64::MAX - 2, xf * Affine::translate((x0, y0)), &masked);
         let sampler = ImageSampler { x_extend: Extend::Pad, y_extend: Extend::Pad, quality: ImageQuality::Low, alpha: 1.0 };
         if let Some(hit) = self.layers.kept_shadow(key) {
@@ -975,6 +1024,7 @@ impl Builder<'_> {
             no_strokes: self.no_strokes.clone(),
             as_content: self.as_content.clone(),
             blend_as_normal: self.blend_as_normal.clone(),
+            dark_sections: self.dark_sections,
         };
         f(&mut b)?;
         Ok(b.scene.unwrap_or_default())
@@ -993,6 +1043,24 @@ impl Builder<'_> {
         }
         if n.is_mask && !self.as_content.contains(&id) {
             return Err(Unsupported::Mask);
+        }
+        // A section on a dark interface draws in dark tones (the CPU's `toned`): the same node with
+        // its colours toned, which its fills, shadows and content then read. Kept local to this
+        // node; children are toned on their own visits.
+        let toned;
+        let n = if self.dark_sections
+            && let Some(t) = n.section_in_dark()
+        {
+            toned = t;
+            toned.as_ref()
+        } else {
+            n
+        };
+        // The CPU groups a blended drop shadow on a non-pass-through layer into one Normal-composited
+        // layer; drawing it with its own blend straight into the scene (as the GPU does) would darken
+        // the artwork under it. Leave such a frame to the CPU so it matches the export.
+        if groups_shadows(n) {
+            return Err(Unsupported::Effect);
         }
         match effects_of(self.doc, n) {
             Effects::None => {}
@@ -1104,6 +1172,7 @@ impl Builder<'_> {
             no_strokes: above.strokes,
             as_content: Vec::new(),
             blend_as_normal: Vec::new(),
+            dark_sections: self.dark_sections,
         };
         if let Some(s) = &mut below.scene {
             let bg = background(self.doc, page);
@@ -1212,6 +1281,7 @@ impl Builder<'_> {
             no_strokes: self.no_strokes.clone(),
             as_content: self.as_content.clone(),
             blend_as_normal: self.blend_as_normal.clone(),
+            dark_sections: self.dark_sections,
         };
         // The content only: the node's opacity and blend mode apply to the result, not inside it.
         sub.content(n, layer.transform() * parent * n.transform, depth)?;

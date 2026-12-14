@@ -3,6 +3,7 @@
 //! the parity tests use.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use figcraft_doc::{Document, NodeId};
@@ -55,6 +56,9 @@ pub struct CanvasGpu {
     frame: (u32, u32),
     /// The region the last frame filled (what [`Self::read`] reads).
     last_frame: (u32, u32),
+    /// Whether the interface is dark, so sections draw in dark tones (set per frame by `present`;
+    /// the scene builder reads it through [`crate::scene::Layers::dark_sections`]).
+    dark_sections: bool,
     /// A copy of the page, for a pass that reads it as it writes it (plus-darker).
     under: Option<Scratch>,
     /// Layer textures a frame is done with, for the next frame's layers: a drag of a blurred card
@@ -163,6 +167,7 @@ impl CanvasGpu {
             segment: None,
             frame: (width, height),
             last_frame: (width, height),
+            dark_sections: false,
             under: None,
             layers_pool: Vec::new(),
             steps: Vec::new(),
@@ -202,9 +207,34 @@ impl CanvasGpu {
         self.targets.get(self.last).map(|t| &t.view)
     }
 
+    /// Whether the current frame draws sections in dark tones (`Options::dark_sections`).
+    pub fn dark_sections(&self) -> bool {
+        self.dark_sections
+    }
+
+    /// Set whether the current frame draws sections in dark tones (per frame, from the job).
+    pub fn set_dark_sections(&mut self, dark: bool) {
+        self.dark_sections = dark;
+    }
+
     /// Which buffer the last frame is in.
     pub fn slot(&self) -> u8 {
         self.last as u8
+    }
+
+    /// The buffer egui is currently sampling, from a lock-free flag the UI sets when it begins to
+    /// show a GPU frame ([`note_displayed`]) — the render thread must not write into it, or the
+    /// pixels under the showing texture change before the UI replaces it. Kept out of the canvas so
+    /// the UI can read/set it without the render thread's lock.
+    fn displayed(&self) -> Option<usize> {
+        displayed_slot().load(Ordering::Acquire).checked_sub(1).map(|v| v as usize)
+    }
+
+    /// The buffer a new frame may be drawn into: `next`, unless that is the buffer egui is sampling
+    /// right now ([`Self::displayed`]), in which case another — so a frame drawn ahead of the UI
+    /// never overwrites the pixels it is showing. See [`write_slot_of`].
+    fn write_slot(&self) -> Option<usize> {
+        write_slot_of(self.targets.len(), self.next, self.displayed())
     }
 
     /// The generation of the textures (changes when they are reallocated).
@@ -268,14 +298,14 @@ impl CanvasGpu {
     pub fn render(&mut self, device: &Device, queue: &Queue, scene: &Scene, background: figcraft_color::Color) -> Option<TextureView> {
         let (width, height) = self.frame_size();
         let params = RenderParams { base_color: crate::scene::pcolor(background), width, height, antialiasing_method: AaConfig::Area };
-        let count = self.targets.len();
-        let target = self.targets.get_mut(self.next)?;
+        let index = self.write_slot()?;
+        let target = self.targets.get_mut(index)?;
         match self.renderer.render_to_texture(device, queue, scene, &target.view, &params) {
             Ok(()) => {
                 let view = target.view.clone();
-                self.last = self.next;
+                self.last = index;
                 self.last_frame = (width, height);
-                self.next = (self.next + 1) % count;
+                self.next = (index + 1) % self.targets.len();
                 Some(view)
             }
             Err(e) => {
@@ -386,7 +416,7 @@ impl CanvasGpu {
 
     /// Put the accumulated page on screen (into the next buffer).
     pub(crate) fn present_layer(&mut self, device: &Device, queue: &Queue, src: &Texture) -> Option<TextureView> {
-        let index = self.next;
+        let index = self.write_slot()?;
         let target = self.targets.get(index)?;
         let (width, height) = self.frame_size();
         if src.width() != width || src.height() != height {
@@ -849,6 +879,10 @@ impl crate::scene::Layers for GpuLayers<'_> {
     fn keep_node(&mut self, key: u64, scene: Arc<Scene>) {
         self.canvas.keep_node_scene(key, scene);
     }
+
+    fn dark_sections(&self) -> bool {
+        self.canvas.dark_sections()
+    }
 }
 
 impl GpuLayers<'_> {
@@ -1015,8 +1049,11 @@ pub(crate) fn level_crop(
         return full;
     }
     let (tx, ty) = (dx / len2, dy / len2);
-    // The ramp's `t` at a pixel, as the blend works it out (`mix.wgsl`).
-    let t0 = (0.5 - a.0) * tx + (0.5 - a.1) * ty + 0.5 * tx + 0.5 * ty;
+    // The ramp's `t` at pixel (0, 0), as the blend works it out (`mix.rs`/`mix.wgsl`: the shader
+    // samples the ramp at the pixel's own integer coordinate `c`, with `t0` already carrying the
+    // half-pixel for the pixel centre). The crop's bands are computed from this same `t0`, so they
+    // match the levels the shader picks — no second half-pixel here.
+    let t0 = (0.5 - a.0) * tx + (0.5 - a.1) * ty;
     // The band in `t` where the deviation is between the neighbours' (cut to the ramp's own range).
     let (mut lt, mut ht) = ((lo - s0) / d, (hi - s0) / d);
     if lt > ht {
@@ -1269,6 +1306,41 @@ pub fn install(device: Arc<Device>, queue: Arc<Queue>) -> bool {
     })
 }
 
+/// The buffer a new frame may be drawn into: the usual next one, else — when egui is still
+/// sampling it (`displayed`) — the other, never the one just drawn (`last`); `None` when neither
+/// buffer is free (see [`CanvasGpu::write_slot`]).
+/// The buffer a new frame may be drawn into: `next`, unless that is the buffer egui is sampling
+/// right now (`displayed`), in which case another one. A buffer the UI has queued but not yet shown
+/// is fair to overwrite — only the newest frame is ever shown (`better`/`seq` pick it), so only the
+/// buffer egui samples *this instant* must stay untouched. With two or more buffers one is always
+/// free; `None` only if there is a single buffer and it is the shown one (never in practice).
+pub(crate) fn write_slot_of(count: usize, next: usize, displayed: Option<usize>) -> Option<usize> {
+    match displayed {
+        Some(blocked) if blocked == next => (0..count).find(|i| *i != blocked),
+        _ => Some(next),
+    }
+}
+
+/// The buffer egui is currently sampling (0-based + 1, 0 = none), set by the UI thread when it shows
+/// a GPU frame and cleared when it stops. Lock-free so the render thread reads it without the
+/// canvas lock; see [`note_displayed`]/[`clear_displayed`]/[`CanvasGpu::write_slot`].
+fn displayed_slot() -> &'static AtomicU8 {
+    static SLOT: AtomicU8 = AtomicU8::new(0);
+    &SLOT
+}
+
+/// Record that egui is now sampling buffer `slot`: no frame is drawn into it until
+/// [`clear_displayed`], so a frame drawn ahead of the UI never overwrites the pixels it shows.
+pub fn note_displayed(slot: u8) {
+    displayed_slot().store(slot.saturating_add(1), Ordering::Release);
+}
+
+/// The UI stopped sampling the displayed buffer (it shows another image, a CPU render, or
+/// nothing): every buffer is free to draw into again.
+pub fn clear_displayed() {
+    displayed_slot().store(0, Ordering::Release);
+}
+
 /// Why the last [`present`] left the frame to the CPU; `None` when it drew it.
 fn refusal_slot() -> &'static Mutex<Option<&'static str>> {
     static LAST: Mutex<Option<&'static str>> = Mutex::new(None);
@@ -1294,7 +1366,7 @@ fn refusal(reason: &'static str) -> Option<Frame> {
 /// frame drawn at the screen's own resolution, and a smaller `view` (an interaction preview asked
 /// for by [`crate::render_worker`]'s counterpart in the UI) fills the canvas's top-left corner in
 /// [`Frame::uv`] instead — so a preview needs no reallocation and no new texture registration.
-pub fn present(doc: &Document, page: NodeId, view: &View, canvas: (u32, u32)) -> Option<Frame> {
+pub fn present(doc: &Document, page: NodeId, view: &View, canvas: (u32, u32), dark_sections: bool) -> Option<Frame> {
     let t0 = std::time::Instant::now();
     let log = std::env::var("FIGCRAFT_PRESENT_LOG").is_ok();
     let Some(backend) = backend() else { return refusal("not installed") };
@@ -1322,6 +1394,7 @@ pub fn present(doc: &Document, page: NodeId, view: &View, canvas: (u32, u32)) ->
     canvas.resize(&backend.device, canvas_size.0, canvas_size.1);
     canvas.trim_layer_images();
     canvas.set_frame(view.width, view.height);
+    canvas.set_dark_sections(dark_sections);
     let plan = match crate::scene::plan(doc, page) {
         Ok(plan) => plan,
         Err(e) => return refusal(e.reason()),
@@ -1330,6 +1403,12 @@ pub fn present(doc: &Document, page: NodeId, view: &View, canvas: (u32, u32)) ->
     // A page with a backdrop node or a plus-darker layer is drawn in segments (a container with a
     // nested backdrop is a step of its own there too, so the layers before it are kept).
     let segmented = plan.iter().any(|s| matches!(s, crate::scene::Step::Backdrop(_) | crate::scene::Step::PlusDarker(_)));
+    // A segmented page lays each run over the accumulation source-over: a page-level node with a
+    // blend mode of its own would blend against transparency rather than the artwork below a
+    // boundary, so such a page stays on the CPU (correctness over the GPU path).
+    if segmented && doc.node(page).is_some_and(|p| p.children.iter().filter_map(|id| doc.node(*id)).any(crate::scene::blends_with_backdrop)) {
+        return refusal("a blended layer over a backdrop effect");
+    }
     let texture = if segmented {
         match segmented_frame(&backend.device, &backend.queue, canvas, doc, page, view, &plan, background) {
             Some(texture) => texture,

@@ -124,6 +124,24 @@ fn diff(a: &Pixmap, b: &Pixmap) -> (u8, f64, (u32, u32), usize) {
 }
 
 #[test]
+fn a_frame_is_never_drawn_into_the_buffer_egui_shows() {
+    use crate::canvas::write_slot_of;
+    // Nothing displayed: the usual next buffer.
+    assert_eq!(write_slot_of(2, 0, None), Some(0));
+    assert_eq!(write_slot_of(2, 1, None), Some(1));
+    // The next buffer is the one egui samples now: draw into the other, whichever it is.
+    assert_eq!(write_slot_of(2, 0, Some(0)), Some(1));
+    assert_eq!(write_slot_of(2, 1, Some(1)), Some(0));
+    assert_eq!(write_slot_of(3, 0, Some(0)), Some(1));
+    // A buffer egui shows that isn't the next one doesn't matter: the next is free.
+    assert_eq!(write_slot_of(2, 1, Some(0)), Some(1));
+    // A stale `displayed` that no buffer matches, or `next` itself past the count, never blocks.
+    assert_eq!(write_slot_of(2, 0, Some(7)), Some(0));
+    // The pathological single buffer egui is showing: nothing free (never happens; two buffers).
+    assert_eq!(write_slot_of(1, 0, Some(0)), None);
+}
+
+#[test]
 fn the_gpu_canvas_matches_the_cpu_render() {
     if device().is_none() {
         eprintln!("no GPU adapter: skipping");
@@ -1319,6 +1337,67 @@ fn the_gpu_draws_the_paint_variations() {
     );
     assert!(worst <= 128, "a channel differs by {worst} (mean {mean:.3})");
     assert!(mean <= 1.5, "the mean difference is {mean:.3}");
+}
+
+/// A drop shadow with its own blend mode on a non-pass-through layer, and a node with a
+/// background blur (so the page is drawn in segments): neither may draw on the GPU, because it
+/// would composite differently from the CPU (the first groups the shadows, the second blends the
+/// run against transparency rather than the page). They stay on the CPU so a frame matches export.
+#[test]
+fn blended_shadows_and_segmented_blends_stay_on_the_cpu() {
+    let mut d = Document::new("gpu blended");
+    let p = d.first_page().unwrap();
+    let card = d.create(p, NodeKind::Rectangle, "card", 40.0, 40.0, 160.0, 120.0).unwrap();
+    {
+        let n = d.get_mut(card).unwrap();
+        n.blend = BlendMode::Normal;
+        n.fills = vec![Paint::solid(Color::from_hex("E03030").unwrap_or(Color::WHITE))];
+        let mut e = Effect::drop_shadow();
+        if let EffectKind::DropShadow(s) = &mut e.kind {
+            s.blend = BlendMode::Multiply;
+            s.color.a = 0.8;
+        }
+        n.effects = vec![e];
+    }
+    // `groups_shadows` sees it, and the scene builder refuses it.
+    assert!(scene::groups_shadows(d.node(card).unwrap()));
+    assert_eq!(scene::supported(&d, p), Err(scene::Unsupported::Effect), "a grouped (blended) shadow stays on the CPU");
+
+    // A Normal opacity layer with a blended shadow is refused too (a Normal layer still groups).
+    let normal = d.create(p, NodeKind::Rectangle, "normal", 220.0, 40.0, 120.0, 60.0).unwrap();
+    {
+        let n = d.get_mut(normal).unwrap();
+        n.blend = BlendMode::Normal;
+        n.opacity = 0.5;
+        let mut e = Effect::drop_shadow();
+        if let EffectKind::DropShadow(s) = &mut e.kind {
+            s.blend = BlendMode::Screen;
+        }
+        n.effects = vec![e];
+    }
+    assert!(scene::groups_shadows(d.node(normal).unwrap()), "a Normal layer still groups its blended shadow");
+
+    // A Normal-blend shadow is fine on the GPU (the usual case), whether the shadow blends normally.
+    let plain = d.create(p, NodeKind::Rectangle, "plain", 360.0, 40.0, 120.0, 60.0).unwrap();
+    d.get_mut(plain).unwrap().effects = vec![Effect::drop_shadow()];
+    assert!(!scene::groups_shadows(d.node(plain).unwrap()), "a normal shadow is drawn on the GPU");
+
+    // A page-level blend over a backdrop effect must stay on the CPU (the segmented compositor
+    // draws each run source-over onto the accumulation, losing the blend against the artwork).
+    let mut seg = Document::new("gpu segmented blend");
+    let sp = seg.first_page().unwrap();
+    let under = seg.create(sp, NodeKind::Rectangle, "under", 20.0, 20.0, 200.0, 200.0).unwrap();
+    seg.get_mut(under).unwrap().fills = vec![Paint::solid(Color::from_hex("FFFFFF").unwrap_or(Color::WHITE))];
+    let glass = seg.create(sp, NodeKind::Rectangle, "glass", 40.0, 40.0, 120.0, 120.0).unwrap();
+    seg.get_mut(glass).unwrap().fills = vec![Paint::solid(Color::from_hex("FFFFFF").unwrap_or(Color::BLACK))];
+    seg.get_mut(glass).unwrap().effects = vec![Effect { kind: EffectKind::Glass(figcraft_doc::Glass::default()), visible: true }];
+    let over = seg.create(sp, NodeKind::Rectangle, "over", 20.0, 20.0, 200.0, 200.0).unwrap();
+    seg.get_mut(over).unwrap().fills = vec![Paint::solid(Color::from_hex("808080").unwrap_or(Color::WHITE))];
+    seg.get_mut(over).unwrap().blend = BlendMode::Multiply;
+    assert!(scene::blends_with_backdrop(seg.node(over).unwrap()));
+    // The device is only needed to be sure the refuse path is what `present` takes; no adapter is
+    // needed for the classifier above.
+    assert!(scene::plan(&seg, sp).is_ok());
 }
 
 /// Drop shadows of shapes that aren't one rounded rect (an ellipse, a star, a polygon, per-corner

@@ -486,6 +486,12 @@ pub(crate) fn blur(device: &Device, queue: &Queue, blur: &Blur, p: &mut Pixmap, 
     if w == 0 || h == 0 || p.data().len() < (w as usize).saturating_mul(h as usize) * 4 {
         return false;
     }
+    // Check the device can hold the texture before allocating it: a CPU-fallback render's effect
+    // pixmap carries the viewport's margins and can exceed the device's limit, and `take`/`write_texture`
+    // would be a validation error (a panic) before `boxes` got the chance to return `false`.
+    if !crate::canvas::fits(device, w, h) {
+        return false;
+    }
     let size = Extent3d { width: w, height: h, depth_or_array_layers: 1 };
     let upload = blur.take(device, "figcraft blur in", (w, h), TextureFormat::Rgba8Unorm, TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST);
     queue.write_texture(

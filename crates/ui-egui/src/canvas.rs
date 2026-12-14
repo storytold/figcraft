@@ -406,6 +406,8 @@ impl CanvasState {
         {
             self.gpu_tex = None;
             self.gpu_uv = [0.0, 0.0, 1.0, 1.0];
+            // The GPU buffers are not on screen any more: free them to be drawn into again.
+            figcraft_gpu::canvas::clear_displayed();
         }
         self.take_pixels(ctx, done.image, filter);
         self.tex_frame = (done.frame != 0 && !done.coarse).then_some(done.frame);
@@ -420,6 +422,16 @@ impl CanvasState {
     fn sharper(&self) -> Option<&(egui::TextureHandle, figcraft_render::View)> {
         let preview = self.tex_view.as_ref().filter(|_| self.tex_coarse)?;
         self.sharp.as_ref().filter(|(_, v)| v.scale > preview.scale)
+    }
+
+    /// Drop the CPU image the canvas kept (`tex_pixels`), so a GPU frame on screen is not read as
+    /// the old CPU image's pixels: the eyedropper's hover swatch, and `pixel_under`, would otherwise
+    /// give the previous frame's colours through the new view. The GPU texture stays the shown one.
+    fn clear_cpu_texture(&mut self) {
+        self.texture = None;
+        self.tex_pixels = None;
+        self.tex_skipped = false;
+        self.tex_frame = None;
     }
 
     /// Put a finished render's pixels on the texture, and on the copy kept of it
@@ -905,6 +917,15 @@ fn accept_render(app: &mut FigApp, ctx: &egui::Context, done: Done, shown: Optio
         app.canvas.tex_seq = done.seq;
         app.canvas.tex_frame = None;
         app.canvas.sharp = None;
+        // Drop the stale CPU image so the eyedropper's hover swatch (which reads `tex_pixels`) can't
+        // sample the old frame's pixels through the new view.
+        app.canvas.clear_cpu_texture();
+        // egui now samples this GPU buffer: the render thread must not draw into it until a newer
+        // frame replaces it (see `CanvasGpu::write_slot`).
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(frame) = done.gpu.as_ref() {
+            figcraft_gpu::canvas::note_displayed(frame.slot);
+        }
     } else {
         app.canvas.take_render(ctx, done, filter);
     }
