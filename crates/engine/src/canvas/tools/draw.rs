@@ -161,6 +161,20 @@ impl Session {
         Ok(())
     }
 
+    /// Whether a drop of `moving` is undone, and why (`Some(None)`: undone without a word).
+    fn drop_refusal(&self, moving: &[NodeId]) -> Result<Option<Option<String>>> {
+        // A drop into a repeated group that would leave a repeat past the copies drawn together
+        // loses copies without a word, as `node.reparent` would.
+        let ds = self.ds()?;
+        if let Some(why) = ds.interaction.as_ref().and_then(|it| crate::session::repeat_refusal(&ds.doc, &it.doc)) {
+            return Ok(Some(Some(why)));
+        }
+        // Reordering or dragging layers out of an instance (outside its slots), or moving layers
+        // inside one, are edits only its main can make, and a slot takes only what its settings
+        // allow.
+        Ok(self.refused(moving, true).then(|| self.slot_refused(moving)))
+    }
+
     pub(super) fn up(&mut self, ev: &PointerEvent) -> Result<()> {
         // Alt or Space went down or up since the last move: the drop is a copy or a move, into the
         // frame under the pointer or not, as the release has it.
@@ -219,11 +233,8 @@ impl Session {
                         }
                         crate::normalize(ds.doc_mut(), &before);
                     }
-                    // Reordering or dragging layers out of an instance (outside its slots), or
-                    // moving layers inside one, are edits only its main can make, and a slot takes
-                    // only what its settings allow: the gesture is undone.
-                    if self.refused(&moving, true) {
-                        refusal = self.slot_refused(&moving);
+                    if let Some(why) = self.drop_refusal(&moving)? {
+                        refusal = why;
                         self.cancel_interaction()?;
                     } else {
                         self.select_dropped_stacks();

@@ -56,18 +56,35 @@ const UNSHIFTED_SYMBOLS: [Key; 11] = [
 /// the key's position differs from the symbol) counts without the Shift. Characters egui has no key
 /// for (`ü`, `ж`) already arrive as the key at that position.
 pub fn lookup(context: keymap::Context, key: Key, physical: Option<Key>, m: Modifiers) -> Option<&'static keymap::Binding> {
+    lookup_where(context, key, physical, m, |_| true)
+}
+
+/// [`lookup`] among the bindings [`applies`] lets through for the app as it is.
+fn lookup_live(app: &FigApp, context: keymap::Context, key: Key, physical: Option<Key>, m: Modifiers) -> Option<&'static keymap::Binding> {
+    lookup_where(context, key, physical, m, |b| applies(app, b))
+}
+
+fn lookup_where(
+    context: keymap::Context,
+    key: Key,
+    physical: Option<Key>,
+    m: Modifiers,
+    keep: impl Fn(&keymap::Binding) -> bool,
+) -> Option<&'static keymap::Binding> {
     let mut held = mods(m);
     if held.shift && physical.is_some_and(|p| p != key) && UNSHIFTED_SYMBOLS.contains(&key) {
         held.shift = false;
     }
-    keymap::lookup(platform(), context, key.name(), held)
+    keymap::lookup_where(platform(), context, key.name(), held, keep)
 }
 
-/// Whether binding `b` is live for the app as it is. Cmd/Ctrl+Enter adds a mind map node's child
-/// only from a mind map node (selected, or being typed in); anywhere else the key is nobody's on
-/// the canvas and ends the edit while typing, as before the binding.
+/// Whether binding `b` is live for the app as it is: a board's binding on a board, a design
+/// file's in a design file (Q is the sticky's on a board and selects matching layers in all
+/// variants in a design file). Cmd/Ctrl+Enter adds a mind map node's child only from a mind map
+/// node (selected, or being typed in); anywhere else the key is nobody's on the canvas and ends the
+/// edit while typing, as before the binding.
 pub(crate) fn applies(app: &FigApp, b: &keymap::Binding) -> bool {
-    b.id != "board.mindMapAdd" || figcraft_engine::board::mind_node_target(&app.session).is_some()
+    b.scope.fits(in_board(app)) && (b.id != "board.mindMapAdd" || figcraft_engine::board::mind_node_target(&app.session).is_some())
 }
 
 /// The commands whose shortcuts still apply on the home screen, where the keymap doesn't run.
@@ -194,7 +211,8 @@ pub(crate) fn handle_input(
     // An image-only clipboard brings no paste event with text: the desktop shell sends an image
     // paste event instead, and in the browser it's the key press that pastes.
     let paste_event = events.iter().any(|e| matches!(e, Event::Paste(_)));
-    let paste_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command && cmd_binding(Key::V, *modifiers) == Some("edit.paste")));
+    let board = in_board(app);
+    let paste_key = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command && cmd_binding(board, Key::V, *modifiers) == Some("edit.paste")));
     if paste.image || (paste_key && !paste_event) {
         crate::menus::paste(app, None, None);
     }
@@ -211,7 +229,7 @@ pub(crate) fn handle_input(
             Event::Key { key, pressed, repeat, modifiers, .. } => {
                 held = *modifiers;
                 if *key == Key::C && *pressed && !*repeat && modifiers.command {
-                    c_ran = cmd_binding(Key::C, *modifiers);
+                    c_ran = cmd_binding(board, Key::C, *modifiers);
                 }
             }
             _ => {}
@@ -221,7 +239,7 @@ pub(crate) fn handle_input(
             // chord held at the event picks the command, unless its key press already ran it (the
             // key path leaves a plain Copy to the event).
             Event::Copy => {
-                let id = cmd_binding(Key::C, held).unwrap_or("edit.copy");
+                let id = cmd_binding(board, Key::C, held).unwrap_or("edit.copy");
                 if c_ran.take() != Some(id) || id == "edit.copy" {
                     crate::menus::invoke(app, id);
                 }
@@ -426,9 +444,14 @@ pub(crate) fn release_field_for_save(response: &egui::Response) {
 
 /// The command Cmd/Ctrl+`key` runs with `m` held too (for V: `edit.paste`, `edit.pasteOver` with
 /// Shift, `edit.pasteProperties` with Alt), or `None` for a chord nothing is bound to. The keymap
-/// decides.
-fn cmd_binding(key: Key, m: Modifiers) -> Option<&'static str> {
-    lookup(keymap::Context::Canvas, key, Some(key), Modifiers { command: true, ..m }).map(|b| b.id)
+/// decides, among the bindings live in a board (`board`) or a design file.
+fn cmd_binding(board: bool, key: Key, m: Modifiers) -> Option<&'static str> {
+    lookup_where(keymap::Context::Canvas, key, Some(key), Modifiers { command: true, ..m }, |b| b.scope.fits(board)).map(|b| b.id)
+}
+
+/// Whether the file in front is a board (its keys are a board's).
+fn in_board(app: &FigApp) -> bool {
+    app.session.doc().is_ok_and(figcraft_engine::board::is_board)
 }
 
 /// What this frame's paste and copy events ask for ([`paste_events`]).
@@ -451,6 +474,7 @@ pub struct PasteEvents {
 /// Call at the start of every frame: it reads the raw events, which keys consumed by panels or the
 /// presenter still carry.
 pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
+    let board = in_board(app);
     let held = &mut app.ui.held;
     let mut out = PasteEvents { held: *held, ..Default::default() };
     ctx.input(|i| {
@@ -460,7 +484,7 @@ pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
                 // A key carries the modifiers held at it, with or without a modifier change event.
                 Event::Key { modifiers, .. } => *held = *modifiers,
                 // Without Cmd/Ctrl held it's another paste key (Shift+Insert, a Paste key).
-                Event::Paste(_) if held.command => out.drop_text |= cmd_binding(Key::V, *held) != Some("edit.paste"),
+                Event::Paste(_) if held.command => out.drop_text |= cmd_binding(board, Key::V, *held) != Some("edit.paste"),
                 Event::PasteImage(_) => out.image = true,
                 // Keys let go in another window never come back as releases.
                 Event::WindowFocused(false) => *held = Modifiers::NONE,
@@ -573,7 +597,7 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
             return true;
         }
     }
-    if let Some(b) = lookup(keymap::Context::Canvas, key, physical, m).filter(|b| applies(app, b)) {
+    if let Some(b) = lookup_live(app, keymap::Context::Canvas, key, physical, m) {
         // Copy/cut/paste arrive as clipboard events on most platforms.
         if matches!(b.id, "edit.copy" | "edit.cut" | "edit.paste") {
             return true;
@@ -914,6 +938,10 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
                 }
                 skip_text = true;
             }
+            // The board text's @mention picker takes its keys first.
+            Event::Key { key, pressed: true, modifiers: m, .. } if crate::board_mention::key(app, *key, *m) => {
+                skip_text = true;
+            }
             Event::Key { key, physical_key, pressed: true, modifiers: m, .. } if text_key_event(app, ctx, *key, *physical_key, *m) => {
                 skip_text = true;
             }
@@ -1117,7 +1145,7 @@ fn text_line_index(app: &FigApp, id: figcraft_doc::NodeId, p: figcraft_geom::Poi
 
 /// Shortcuts live while editing text (Bold, lists, alignment, size/weight/spacing steps, Save…).
 fn text_shortcut(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers) -> bool {
-    match lookup(keymap::Context::Text, key, physical, m).filter(|b| applies(app, b)) {
+    match lookup_live(app, keymap::Context::Text, key, physical, m) {
         Some(b) => {
             crate::menus::invoke(app, b.id);
             true
@@ -1200,7 +1228,7 @@ fn ime_target(app: &FigApp) -> Option<ImeTarget> {
 }
 
 /// The caret rectangle for the current edit (inside the composition while composing).
-fn ime_cursor_rect(app: &FigApp) -> Option<egui::Rect> {
+pub(crate) fn ime_cursor_rect(app: &FigApp) -> Option<egui::Rect> {
     let te = app.session.ds().ok()?.text_edit.clone()?;
     let preedit = app.preedit_view();
     let doc = preedit.map(|p| &*p.doc).or_else(|| app.session.doc().ok())?;

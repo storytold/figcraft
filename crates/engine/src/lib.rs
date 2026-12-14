@@ -135,8 +135,8 @@ pub use doc_state::{DocState, Footprint, History, HistoryEntry, Interaction, PRE
 pub use error::{EngineError, Result, bad};
 pub use file_views::{FileView, MAX_FILE_VIEWS, PageView};
 pub use prefs::{
-    AgentSettings, Clipboard, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES, UiRequest, WhenAppClosed,
-    agents_consent, clamp_ui_scale,
+    ACCENT_PRESETS, AgentSettings, Clipboard, DEFAULT_ACCENT, DefaultProps, MAX_RECENT_ACTIONS, Prefs, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_SIZES,
+    UiRequest, WhenAppClosed, agents_consent, clamp_ui_scale, parse_accent,
 };
 pub use session::Forward;
 pub use view_state::ViewState;
@@ -208,6 +208,12 @@ pub struct Session {
     pub agent: Option<String>,
     /// Where an attached AI agent last worked ([`Session::agent_presence_at`]): display only.
     pub agent_presence: Option<agent::AgentPresence>,
+    /// Whether the window's Agent tab has a model to send to, set by the app each frame
+    /// (`object.renameFromContent` asks it); headless sessions leave it at `None`.
+    pub agent_model: agent::AgentModel,
+    /// A call is acting on a file brought forward from behind the tab in front
+    /// ([`Session::bring_forward`]); the user's tab comes back when it ends.
+    pub(crate) behind_front: bool,
     /// The instance "Go to main component" came from, while the main it went to is still the
     /// selection there (`component.returnToInstance`).
     pub(crate) return_point: Option<cmd::component::ReturnPoint>,
@@ -293,6 +299,8 @@ mod board_ink_lasso_tests;
 mod board_ink_pens_tests;
 #[cfg(test)]
 mod board_link_tests;
+#[cfg(test)]
+mod board_mention_tests;
 #[cfg(test)]
 mod board_mermaid_tests;
 #[cfg(test)]
@@ -777,6 +785,8 @@ mod proto_run_tests;
 mod proto_tail_tests;
 #[cfg(test)]
 mod raw_tests;
+#[cfg(test)]
+mod rename_content_tests;
 #[cfg(test)]
 mod reopen_tests;
 #[cfg(test)]

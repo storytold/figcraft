@@ -628,7 +628,8 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         errln!(io, "the script's document changes were rolled back");
         return Ok(1);
     }
-    for (i, (step, v)) in steps.iter().zip(scope.results()).enumerate() {
+    // A plugin panel the script's end closed (its widget is gone) reports as closed.
+    for (i, (step, v)) in steps.iter().zip(s.batch_results(scope)).enumerate() {
         outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
     }
     if let Some(out) = out {

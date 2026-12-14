@@ -180,6 +180,8 @@ as the user (the name from Preferences).
 With `"onError": "continue"` in its params, `command.batch` rolls back only the steps that fail,
 runs the rest and returns one `{step, command, ok, result}` or `{step, command, ok, error}` object
 per step; the request succeeds even when some steps fail (see [MCP server](mcp.md)).
+In a live session's file, `edit.undo` and `edit.redo` are refused inside a batch: they reach
+collaborators at once, so a batch that failed later could not take them back.
 
 `file.refresh {automatic?}` reloads externally changed native files that have no local edits, gestures,
 text/version previews, live session or open branch tabs. It keeps tab identity, view, and any
@@ -271,8 +273,10 @@ structure. `characters` is cut after 120 characters (Unicode scalars), with ASCI
 only when longer. When `visible` is selected (by either option), every node has an explicit
 boolean; without options the output stays sparse. `outline: true` with `fields` is an error;
 `outline: false` with `fields` is allowed. Document metadata is unchanged. Through
-`engine.execute`, the engine command `node.get` takes the same options but no `depth`; it always
-returns one level of children.
+`engine.execute` (and from a plug-in), the engine command `node.get` takes the same options,
+`depth` included (default 1, at most 64); a negative or fractional `depth` is an error. `depth: 0`
+returns the layer alone, with `childCount` in place of its children, so a reply stays small
+however many children the layer has.
 
 ```json
 {"id":5,"method":"document.inspect","params":{"depth":6,"outline":true}}
@@ -342,8 +346,8 @@ popover has Local network chosen and Advanced open (`local`, `advanced`), and wh
 document can't be edited now (`readOnly`: the "View only", "Can comment" or "Publishing" reason, else null); the
 session itself is `engine.execute {command: "collab.peers"}` (sharing with a join code, hosting,
 joining and publishing are `collab.share`, `collab.host`, `collab.join` and `collab.publish`, opening invite links `collab.registerLinks`,
-see [mcp.md](mcp.md#live-sessions)). The app also joins the invite link it
-was started with (`figcraft "figcraft://join?…"`). `online` is the home screen's Online section:
+see [mcp.md](mcp.md#live-sessions)). An invite link the app was
+started with (`figcraft "figcraft://join?…"`) only opens the Join dialog, and the person confirms the join. `online` is the home screen's Online section:
 whether it shows (`open`), your online files as its rows read (`files: [{file, name, detail,
 shared, state, hasOwnerToken}]`; never a token or a link of yours), whether the servers are being
 asked (`checking`), how many couldn't say (`problems`), and the file whose removal is being

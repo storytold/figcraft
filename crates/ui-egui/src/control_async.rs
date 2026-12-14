@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use egui::Context;
+use figcraft_engine::cmd::animation::GifJob;
 use figcraft_engine::cmd::animation::video::Job as VideoJob;
 use figcraft_engine::cmd::file::{CompletedNativeSave, PreparedNativeSave, export_ids};
 use figcraft_engine::file_access::Roots;
@@ -36,16 +37,49 @@ pub(crate) struct AsyncControl {
     /// that one is committed, whichever tab is in front by then, under the file access roots the
     /// choice was made in (an agent's shortcut keeps its own).
     save_again: Vec<(u64, Option<Arc<Roots>>)>,
-    /// The video File ▸ Export animation as MP4… or File ▸ Export… is writing, one at a time.
+    /// The video or GIF File ▸ Export animation as MP4… or as GIF…, File ▸ Export… or the
+    /// timeline's Export button is writing, one at a time.
     video: Option<VideoExport>,
 }
 
-/// A video export running on its worker: the frames it has drawn and has in all, the last count
-/// shown, and its outcome (the command's result, or why it failed).
+/// A video or GIF export running on its worker: whether it is a GIF, the frames it has drawn and
+/// has in all, the last count shown, and its outcome (the command's result, or why it failed).
 struct VideoExport {
+    gif: bool,
     progress: Arc<[AtomicU32; 2]>,
     shown: u32,
     done: Receiver<Result<Value, String>>,
+}
+
+/// A `motion.export` slow enough to run on a worker: a video (MP4, WebM) or a GIF, read on the UI
+/// thread from a snapshot of its document.
+enum MotionJob {
+    Video(VideoJob),
+    Gif(GifJob),
+}
+
+impl MotionJob {
+    fn is_call(cmd: &str, p: &Value) -> bool {
+        VideoJob::is_call(cmd, p) || GifJob::is_call(cmd, p)
+    }
+
+    fn prepare(s: &figcraft_engine::Session, p: &Value) -> figcraft_engine::Result<MotionJob> {
+        if GifJob::is_call("motion.export", p) { GifJob::prepare(s, p).map(MotionJob::Gif) } else { VideoJob::prepare(s, p).map(MotionJob::Video) }
+    }
+
+    fn write_to(self, path: PathBuf) -> MotionJob {
+        match self {
+            MotionJob::Video(j) => MotionJob::Video(j.write_to(path)),
+            MotionJob::Gif(j) => MotionJob::Gif(j.write_to(path)),
+        }
+    }
+
+    fn run(self, progress: &dyn Fn(u32, u32)) -> figcraft_engine::Result<Value> {
+        match self {
+            MotionJob::Video(j) => j.run(progress),
+            MotionJob::Gif(j) => j.run(progress),
+        }
+    }
 }
 
 impl Default for AsyncControl {
@@ -111,11 +145,18 @@ fn finish(app: &mut FigApp, done: DoneSave) {
 /// a worker thread, from a snapshot of the document: the window stays responsive, the toast counts
 /// the frames drawn, and says where the file went (and what it left out) or why it failed.
 pub(crate) fn spawn_video_export(app: &mut FigApp, path: PathBuf, format: &str) {
-    if app.async_control.video.is_some() {
-        app.toast(tr("A video is already being exported"));
+    spawn_motion_export(app, path, json!({"format": format}));
+}
+
+/// Export the Motion timeline as `params` asks `motion.export` (a video, or a GIF of the page and
+/// rate it names) to `path` on a worker thread, as [`spawn_video_export`] does.
+pub(crate) fn spawn_motion_export(app: &mut FigApp, path: PathBuf, params: Value) {
+    if let Some(v) = &app.async_control.video {
+        app.toast(if v.gif { tr("A GIF is already being exported") } else { tr("A video is already being exported") });
         return;
     }
-    let job = match VideoJob::prepare(&app.session, &json!({"format": format})) {
+    let gif = GifJob::is_call("motion.export", &params);
+    let job = match MotionJob::prepare(&app.session, &params) {
         Ok(job) => job.write_to(path),
         Err(e) => return app.show_error(e.to_string()),
     };
@@ -140,8 +181,8 @@ pub(crate) fn spawn_video_export(app: &mut FigApp, path: PathBuf, format: &str) 
     });
     match spawned {
         Ok(_) => {
-            app.async_control.video = Some(VideoExport { progress, shown: 0, done });
-            app.toast(tr("Exporting video…"));
+            app.async_control.video = Some(VideoExport { gif, progress, shown: 0, done });
+            app.toast(if gif { tr("Exporting GIF…") } else { tr("Exporting video…") });
         }
         Err(e) => app.show_error(e.to_string()),
     }
@@ -159,15 +200,22 @@ fn poll_video(app: &mut FigApp) {
             }
         }
         Err(TryRecvError::Disconnected) => {
+            let gif = v.gif;
             app.async_control.video = None;
-            app.show_error(tr("The video export stopped before it finished").to_string());
+            let why = if gif { tr("The GIF export stopped before it finished") } else { tr("The video export stopped before it finished") };
+            app.show_error(why.to_string());
         }
         Err(TryRecvError::Empty) => {
             let (drawn, all) = (v.progress[0].load(Ordering::Relaxed), v.progress[1].load(Ordering::Relaxed));
             if drawn != v.shown && all > 0 {
                 v.shown = drawn;
                 // Replaces the toast in place: the notifications keep only the start and the end.
-                let msg = trf("Exporting video: frame {drawn} of {all}", &[("drawn", &drawn.to_string()), ("all", &all.to_string())]);
+                let counts: [(&str, &dyn std::fmt::Display); 2] = [("drawn", &drawn), ("all", &all)];
+                let msg = if v.gif {
+                    trf("Exporting GIF: frame {drawn} of {all}", &counts)
+                } else {
+                    trf("Exporting video: frame {drawn} of {all}", &counts)
+                };
                 app.ui.toast = Some((msg, crate::clock::ToastClock::Raised));
             }
         }
@@ -242,7 +290,7 @@ pub(crate) fn spawn_ui_save(app: &mut FigApp) -> bool {
 }
 
 /// Intercept slow control requests (`ui.render`, native `engine.execute("file.save")` and
-/// `engine.execute("motion.export", {format: "mp4" | "webm"})`) and run them off the UI thread. Returns
+/// `engine.execute("motion.export", {format: "mp4" | "webm" | "gif"})`) and run them off the UI thread. Returns
 /// `None` when the request was handled or spawned asynchronously, or `Some(r)` to fall through to
 /// normal synchronous `control::handle`.
 pub(crate) fn try_dispatch(app: &mut FigApp, ctx: &Context, r: ControlRequest) -> Option<ControlRequest> {
@@ -262,15 +310,16 @@ pub(crate) fn try_dispatch(app: &mut FigApp, ctx: &Context, r: ControlRequest) -
 
 fn is_video_export(r: &ControlRequest) -> bool {
     let cmd = r.params.get("command").and_then(Value::as_str).unwrap_or_default();
-    r.method == "engine.execute" && VideoJob::is_call(cmd, r.params.get("params").unwrap_or(&Value::Null))
+    // No params at all is a GIF too.
+    r.method == "engine.execute" && MotionJob::is_call(cmd, r.params.get("params").unwrap_or(&json!({})))
 }
 
-/// An agent's MP4 or WebM export: read on the UI thread from a snapshot of its document, then rendered,
-/// encoded and written on a worker under the request's file access roots; the reply is the
-/// command's result.
+/// An agent's MP4, WebM or GIF export: read on the UI thread from a snapshot of its document, then
+/// rendered, encoded and written on a worker under the request's file access roots; the reply is
+/// the command's result.
 fn dispatch_video(app: &mut FigApp, ctx: &Context, r: ControlRequest) {
     let params = r.params.get("params").cloned().unwrap_or_else(|| json!({}));
-    let job = in_document(app, &r.params, |s| VideoJob::prepare(s, &params).map_err(|e| e.to_string()));
+    let job = in_document(app, &r.params, |s| MotionJob::prepare(s, &params).map_err(|e| e.to_string()));
     let job = match job {
         Ok(job) => job,
         Err(err) => {
@@ -425,6 +474,50 @@ mod video_tests {
         let webm = inside.join("slide.webm");
         assert_eq!(export(&webm).unwrap()["format"], "webm", "the command's result");
         assert!(figcraft_format::video::size(&std::fs::read(&webm).unwrap()).is_some(), "a video the reader plays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An agent's `motion.export` GIF (no `format` is a GIF) runs on a worker like a video, and
+    /// answers the command's result; a request confined to one folder can't write outside it.
+    #[test]
+    fn an_agents_gif_export_runs_on_a_worker_within_its_roots() {
+        use crate::control::ControlRequest;
+        use figcraft_engine::file_access::Roots;
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("figcraft-gif-mcp-{}", std::process::id()));
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        let mut s = Session::new();
+        let frame = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 40, "height": 20})).unwrap()["id"].clone();
+        let r = s.execute("shape.rectangle", &json!({"parent": frame, "x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        for (time, x) in [(0, 0), (500, 30)] {
+            s.execute("motion.keyframe", &json!({"ids": [r], "property": "Position", "time": time, "value": {"Vec2": {"x": x, "y": 0}}})).unwrap();
+        }
+        s.execute("motion.timeline", &json!({"duration": 500, "fps": 20})).unwrap();
+        let mut app = FigApp::new(s, Box::new(crate::NoServices));
+        let inside_path = inside.display().to_string();
+        let roots = Arc::new(Roots::new(std::slice::from_ref(&inside_path), std::slice::from_ref(&inside_path)).unwrap());
+        let mut export = |path: &std::path::Path| {
+            let (reply, rx) = std::sync::mpsc::channel();
+            let params = json!({"command": "motion.export", "params": {"path": path.to_string_lossy()}});
+            let r = ControlRequest {
+                roots: Some(Arc::clone(&roots)),
+                id: json!(1),
+                method: "engine.execute".into(),
+                params,
+                reply,
+                state: Default::default(),
+            };
+            assert!(super::try_dispatch(&mut app, &egui::Context::default(), r).is_none(), "exported on a worker");
+            rx.recv().unwrap().result
+        };
+        let out = inside.join("slide.gif");
+        let r = export(&out).unwrap();
+        assert_eq!((r["format"].as_str(), r["frames"].as_u64()), (Some("gif"), Some(10)), "the command's result");
+        assert!(std::fs::read(&out).unwrap().starts_with(b"GIF8"), "a GIF");
+        let outside = dir.join("outside.gif");
+        assert!(export(&outside).is_err(), "outside its roots");
+        assert!(!outside.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

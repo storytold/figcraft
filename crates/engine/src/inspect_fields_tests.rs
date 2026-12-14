@@ -533,14 +533,36 @@ fn node_get_uses_options_but_keeps_its_existing_depth_and_selection() {
     let history = s.undo_depth();
     let default = node_json(s.doc().unwrap(), frame, 1);
     assert_eq!(run(&mut s, "node.get", json!({"id": frame})), default);
+    assert_eq!(run(&mut s, "node.get", json!({"id": frame, "depth": 1})), default);
     let compact = run(&mut s, "node.get", json!({"id": frame, "fields": []}));
     assert!(compact["children"].is_array(), "the engine command still inspects to depth 1");
-    let error = s.execute("node.get", &json!({"id": frame, "fields": [], "depth": 0})).unwrap_err();
-    assert!(error.to_string().contains("unknown parameter `depth`"), "{error}");
+    for depth in [json!(-1), json!(0.5)] {
+        assert!(s.execute("node.get", &json!({"id": frame, "depth": depth})).is_err(), "{depth}");
+    }
     keys(&compact, &["id", "children", "childCount"]);
     assert!(s.execute("node.get", &json!({"id": frame, "outline": true, "fields": []})).is_err());
     assert_eq!(s.selection(), selection);
     assert_eq!(s.undo_depth(), history);
+}
+
+/// `depth: 0` reads the layer alone: a wide frame of long-named children answers with the frame's
+/// own fields and a child count, so a reply stays small however many children there are (#3655).
+#[test]
+fn node_get_at_depth_zero_leaves_the_children_out() {
+    let mut s = Session::new();
+    let frame = create(&mut s, json!({"type": "frame", "name": "Wide", "width": 100, "height": 100}));
+    let long = "n".repeat(4096);
+    for _ in 0..64 {
+        create(&mut s, json!({"type": "rectangle", "parent": frame, "name": long}));
+    }
+    let shallow = run(&mut s, "node.get", json!({"id": frame, "depth": 0, "fields": ["name"]}));
+    assert_eq!(shallow, json!({"id": shallow["id"], "name": "Wide", "childCount": 64}));
+    let wide = run(&mut s, "node.get", json!({"id": frame, "fields": ["name"]}));
+    assert_eq!(wide["children"].as_array().map(Vec::len), Some(64), "depth 1 still lists the children");
+    let size = |v: &Value| serde_json::to_string(v).unwrap().len();
+    assert!(size(&shallow) < long.len() && size(&wide) > 64 * long.len());
+    // Deeper than the tree is no different from the tree's own depth; deeper than the cap is capped.
+    assert_eq!(run(&mut s, "node.get", json!({"id": frame, "depth": 1000})), node_json(s.doc().unwrap(), frame, 64));
 }
 
 /// Text and stroke settings a layer stores are reported, under the names `node.set` takes, so a

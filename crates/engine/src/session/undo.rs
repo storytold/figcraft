@@ -3,6 +3,9 @@ use super::{
     Value, cmd, components, figcraft_collab, json, normalize, textpreview,
 };
 
+/// Why undo and redo of a live session's file are refused inside a batch.
+const LIVE_HISTORY_IN_GROUP: &str = "in a live session, undo and redo reach collaborators at once: run them on their own, not in a batch";
+
 struct GroupDocCheckpoint {
     uid: u64,
     doc: Arc<Document>,
@@ -30,6 +33,9 @@ struct GroupCheckpoint {
     /// Widget timers pending at the start: a failed group brings back the ones it fired or
     /// cancelled and drops the ones it asked for (an undo of the user's never does).
     widget_timers: Vec<crate::widgets::PendingTimer>,
+    /// Which files' changes each open plugin panel, by its serial, may only read (an undo or a
+    /// remote change marks them): a failed group's history steps never happened.
+    read_only_files: Vec<(u64, std::collections::HashSet<u64>)>,
     /// Closed tabs the group reopened (or closed) come back off (or on) the list on failure.
     closed_tabs: Vec<String>,
     /// The way back to an instance: a failed group, its selection and page undone, keeps it.
@@ -155,12 +161,23 @@ impl Session {
 
     /// Undo the file's last step, on whichever page it was made (and go there).
     pub fn undo(&mut self) -> Result<bool> {
-        self.travel(true, false)
+        self.travel_file(true)
     }
 
     /// Redo the file's next step, on whichever page it was made (and go there).
     pub fn redo(&mut self) -> Result<bool> {
-        self.travel(false, false)
+        self.travel_file(false)
+    }
+
+    fn travel_file(&mut self, back: bool) -> Result<bool> {
+        let changed = self.travel(back, false)?;
+        if changed {
+            crate::plugins::settle_panel_history(self);
+            if self.at_outermost() {
+                self.plugins.prune_panels(&self.docs);
+            }
+        }
+        Ok(changed)
     }
 
     /// Undo; with `page_only` the newest step of the page shown, staying on that page (#3421).
@@ -189,9 +206,13 @@ impl Session {
             return Ok(true);
         }
         let live = self.ds().is_ok_and(|d| self.live_doc(d.uid));
+        let id = if back { "edit.undo" } else { "edit.redo" };
+        // A live session's undo goes out to collaborators at once, which a failed group can't take back.
+        if live && self.group_depth > 0 {
+            return Err(EngineError::Disabled(id.into(), LIVE_HISTORY_IN_GROUP.into()));
+        }
         let ds = self.ds_mut()?;
         if ds.preview.is_some() {
-            let id = if back { "edit.undo" } else { "edit.redo" };
             return Err(EngineError::Disabled(id.into(), PREVIEW_READ_ONLY.into()));
         }
         if let Some(it) = ds.interaction.take()
@@ -290,23 +311,26 @@ impl Session {
     /// except inside a nested `command.batch` step: its references are to its own steps.
     pub fn batch(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
-        self.grouped(label, |s| {
+        let (reported, results) = self.grouped(label, |s| {
             for step in steps {
                 s.batch_step(&mut scope, &step.command, &step.params)?;
             }
-            Ok(scope.into_results())
-        })
+            Ok((scope.reported(), scope.into_results()))
+        })?;
+        self.plugins.reported = Some(crate::plugins::Reported::Steps(reported));
+        Ok(results)
     }
 
     /// Run every step, rolling back failed steps and returning each outcome, still as one undo step.
     pub(crate) fn batch_continue(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
-        self.grouped(label, |s| {
+        let (outcomes, reported) = self.grouped(label, |s| {
             let mut outcomes = Vec::with_capacity(steps.len());
             for (i, step) in steps.iter().enumerate() {
                 let outcome = match s.checkpointed(None, |s| s.execute_batch_step(&scope, &step.command, &step.params)) {
                     Ok(v) => {
-                        scope.push(v.clone());
+                        let reported = s.plugins.reported.take();
+                        scope.push_reporting(v.clone(), reported);
                         json!({"step": i, "command": step.command, "ok": true, "result": v})
                     }
                     Err(EngineError::Waiting) => return Err(EngineError::Waiting),
@@ -317,8 +341,10 @@ impl Session {
                 };
                 outcomes.push(outcome);
             }
-            Ok(outcomes)
-        })
+            Ok((outcomes, scope.reported()))
+        })?;
+        self.plugins.reported = Some(crate::plugins::Reported::Outcomes(reported));
+        Ok(outcomes)
     }
 
     /// The next step of a batch: the references in `params` resolve against `scope` (the steps
@@ -327,8 +353,24 @@ impl Session {
     /// so its steps resolve references the same way, inside its own [`Session::grouped`].
     pub fn batch_step(&mut self, scope: &mut BatchScope, cmd: &str, params: &Value) -> Result<()> {
         let v = self.execute_batch_step(scope, cmd, params)?;
-        scope.push(v);
+        let reported = self.plugins.reported.take();
+        scope.push_reporting(v, reported);
         Ok(())
+    }
+
+    /// The results of the steps a caller ran with [`Session::batch_step`] inside its own group,
+    /// once that group has ended: each plugin panel a step reports stays as the step left it,
+    /// unless the group's end closed that very panel (its widget is gone, say), which reports
+    /// `null`, as in `command.batch`'s results. Takes the scope, so the results are settled where
+    /// they are rather than copied.
+    pub fn batch_results(&self, scope: BatchScope) -> Vec<Value> {
+        let reported = crate::plugins::Reported::Steps(scope.reported());
+        let mut results = Value::Array(scope.into_results());
+        crate::plugins::settle_reported(&mut results, &reported, &self.plugins.pruned);
+        match results {
+            Value::Array(results) => results,
+            _ => Vec::new(),
+        }
     }
 
     fn execute_batch_step(&mut self, scope: &BatchScope, cmd: &str, params: &Value) -> Result<Value> {
@@ -344,6 +386,8 @@ impl Session {
         self.docs = keep;
         if self.group_depth > 0 {
             self.closed_in_group.extend(gone);
+        } else if self.at_outermost() && !gone.is_empty() {
+            self.plugins.prune_panels(&self.docs);
         }
     }
 
@@ -403,6 +447,10 @@ impl Session {
             for ds in &mut self.docs {
                 ds.history.group_step = None;
             }
+            // A rollback can also drop tabs opened inside the group, so check every panel's owner.
+            if self.at_outermost() {
+                self.plugins.prune_panels(&self.docs);
+            }
             self.closed_in_group.clear();
             self.flush_pending_events();
         }
@@ -444,6 +492,7 @@ impl Session {
             document_selection_revision: self.document_selection_revision,
             last_command: self.last_command.clone(),
             widget_timers: self.plugins.timers.clone(),
+            read_only_files: self.plugins.panels.iter().map(|p| (p.serial, p.read_only_files.clone())).collect(),
             closed_tabs: self.closed_tabs.clone(),
             return_point: self.return_point.clone(),
             tab_groups: self.tab_groups.clone(),
@@ -500,6 +549,13 @@ impl Session {
             self.last_command = before.last_command;
         }
         crate::widgets::restore_timers(self, before.widget_timers);
+        // A panel the group opened (a plugin's panel opened again too) had seen none of its
+        // history steps either.
+        let mut saved = before.read_only_files;
+        for panel in &mut self.plugins.panels {
+            let at = saved.iter().position(|(serial, _)| *serial == panel.serial);
+            panel.read_only_files = at.map(|at| saved.swap_remove(at).1).unwrap_or_default();
+        }
     }
 }
 

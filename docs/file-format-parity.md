@@ -114,7 +114,9 @@ scales and empty-style clears; they have not been checked in other software.
   the font size as a raw multiplier; letter spacing, case, decoration, links), alignment, auto resize,
   truncation, paragraph spacing and indent, list spacing, hanging punctuation and hanging lists, vertical trim, list types and styled runs with their fills (indexed
   by UTF-16 unit); components (description, boolean, text, instance swap and slot properties and
-  the layers bound to them, with their values also as variable data), component sets (the set holds
+  the layers bound to them, with their values also as variable data; both publishability flags,
+  `isSymbolPublishable` and `isPublishable`, set on components and sets, false for a name starting
+  with `.` or `_`; not yet confirmed to list them in a publish dialog, #3651), component sets (the set holds
   the definitions, variant properties included with their values in order; each variant has its
   own copy of each definition and its variant values, and its layers and instances name that
   copy), instances (their main, property values, what the instance

@@ -56,6 +56,120 @@ pub(crate) fn finite_check_candidates(doc: &Document, before: &Document) -> Vec<
     doc.changed_ids(before, usize::MAX).unwrap_or_default()
 }
 
+/// Why an edit from `before` to `doc` loses repeat copies without a word, if it does: it leaves a
+/// repeat it touches past `MAX_REPEAT_LOAD` copies with the repeats around it (one capped before
+/// stays as it was), or puts a copy beyond the number range. Commands ([`Session::execute`]) and
+/// canvas drops refuse such an edit.
+pub(crate) fn repeat_refusal(doc: &Document, before: &Document) -> Option<String> {
+    let candidates = finite_check_candidates(doc, before);
+    let repeated =
+        |d: &Document, i: NodeId| std::iter::successors(d.node(i), |n| n.parent.and_then(|p| d.node(p))).any(|n| n.repeat_shown().is_some());
+    let capped = |d: &Document, i: NodeId| d.node(i).is_some_and(|n| n.repeat_shown().is_some() && d.shown_repeat(n).is_none());
+    // Only a layer under (or with) a repeat, before or after the edit, can change what a repeat in
+    // its subtree draws (clearing an outer repeat frees the inner ones).
+    let newly = candidates
+        .iter()
+        .filter(|i| repeated(doc, **i) || repeated(before, **i))
+        .flat_map(|i| doc.subtree(*i))
+        .find(|i| capped(doc, *i) && !capped(before, *i));
+    if newly.is_some() {
+        return Some(format!("repeat: repeats inside repeats draw at most {} copies together", figcraft_doc::MAX_REPEAT_LOAD));
+    }
+    // A finite gap or size can still put a later copy beyond the number range (its place is the
+    // gap times its index, and a copy inside a copy multiplies both): refuse a repeat, or a box,
+    // that would, as for a layer's own place. Checked on the boxes as normalising left them, from
+    // the outermost repeat around the edit down through every layer inside it, and from the
+    // repeats inside a layer the edit moved (its layers move on the page with it). Each outermost
+    // repeat is checked once per version, however many of its layers the edit changed.
+    let mut checked: std::collections::HashMap<(bool, NodeId), bool> = std::collections::HashMap::new();
+    let mut overflows = |after: bool, g: NodeId| {
+        let d = if after { doc } else { before };
+        let outermost = std::iter::successors(d.node(g), |n| n.parent.and_then(|p| d.node(p))).filter(|n| n.repeat_shown().is_some()).last();
+        outermost.is_some_and(|n| *checked.entry((after, n.id)).or_insert_with(|| copies_overflow(d, n.id)))
+    };
+    let moved = candidates.iter().filter(|i| match (doc.node(**i), before.node(**i)) {
+        (Some(n), Some(b)) => n.transform != b.transform || n.parent != b.parent,
+        _ => false,
+    });
+    let mut seen = std::collections::HashSet::new();
+    let mut below = Vec::new();
+    for m in moved {
+        // A layer inside another moved one was walked with it.
+        if doc.ancestors(*m).iter().any(|a| seen.contains(a)) || !seen.insert(*m) {
+            continue;
+        }
+        below.extend(doc.subtree(*m).into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.repeat_shown().is_some())));
+    }
+    let groups = candidates.iter().flat_map(|i| [Some(*i), doc.node(*i).and_then(|n| n.parent)]).flatten().chain(below);
+    for g in groups.filter_map(|g| doc.node(g)) {
+        if overflows(true, g.id) && !overflows(false, g.id) {
+            return Some(format!("repeat: the copies of \"{}\" would reach beyond the number range", g.name));
+        }
+    }
+    None
+}
+
+/// Whether a copy of a layer in `top` lands beyond the number range: in `top`'s own space, where
+/// the renderer measures the copies' bounds, or on the page, where it draws them.
+fn copies_overflow(d: &Document, top: NodeId) -> bool {
+    copies_overflow_from(d, top, figcraft_geom::Affine::IDENTITY) || copies_overflow_from(d, top, d.world_transform(top))
+}
+
+/// [`copies_overflow`] from `top` placed by `start`: each layer placed through each drawn repeat
+/// (copies of copies multiplying) and the layers further in. The copies drawn together stay under
+/// `MAX_REPEAT_LOAD`. Walked with a stack of its own, one layer and copy at a time, so neither the
+/// depth nor the number of layers side by side times their copies piles up.
+fn copies_overflow_from(d: &Document, top: NodeId, start: figcraft_geom::Affine) -> bool {
+    let finite = |t: &figcraft_geom::Affine| t.as_coeffs().iter().all(|c| c.is_finite());
+    // Where a layer's copies are, or `None` past the range.
+    let placed = |n: &figcraft_doc::Node, at: figcraft_geom::Affine| -> Option<Vec<figcraft_geom::Affine>> {
+        let placed: Vec<figcraft_geom::Affine> = match d.shown_repeat(n) {
+            Some(r) => r.copies(n.width, n.height).map(|t| at * t).collect(),
+            None => vec![at],
+        };
+        placed.iter().all(finite).then_some(placed)
+    };
+    let Some(top) = d.node(top) else { return false };
+    let Some(first) = placed(top, start) else { return true };
+    // Each layer on the way down: its copies' places and the next of its layers and copies to visit.
+    let mut stack = vec![(top, first, 0, 0)];
+    while let Some((n, copies, child, copy)) = stack.last_mut() {
+        let Some(c) = n.children.get(*child).and_then(|c| d.node(*c)) else {
+            if *child >= n.children.len() {
+                stack.pop();
+            } else {
+                *child += 1;
+            }
+            continue;
+        };
+        let Some(p) = copies.get(*copy) else {
+            stack.pop();
+            continue;
+        };
+        let inner = *p * c.transform;
+        *copy += 1;
+        if *copy == copies.len() {
+            (*child, *copy) = (*child + 1, 0);
+        }
+        if !finite(&inner) {
+            return true;
+        }
+        if !c.children.is_empty() {
+            let Some(next) = placed(c, inner) else { return true };
+            stack.push((c, next, 0, 0));
+        }
+    }
+    false
+}
+
+/// Why a repeat edit is refused in a live session whose server is older than repeats.
+const LIVE_NO_REPEATS: &str = "this file's server is older than repeats and couldn't keep them: update the server to repeat groups in this file";
+
+/// Commands that put back a document the file had (or run steps checked on their own), which the
+/// repeat checks don't refuse: a refusal would roll the document back, but not the history or
+/// version state they moved.
+const REINSTATES: &[&str] = &["edit.undo", "edit.redo", "command.batch", "version.preview", "version.exitPreview", "version.restore"];
+
 /// Whether command `id` (`history`: it edits the document) keeps a waiting vector edit click's
 /// point first (`Session::settle_click`): an edit, a file command, a version command (a preview
 /// shows another document and drops the open edit) or a change of edit mode. Queries and view
@@ -115,10 +229,39 @@ impl Session {
     /// as it was.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let mark = crate::fonts::stand_ins_mark(self);
+        let file = self.docs.get(self.active).map(|d| d.uid);
+        if self.at_outermost() {
+            self.plugins.pruned.clear();
+        }
+        // Set by the command if its result reports plugin panels.
+        self.plugins.reported = None;
         self.exec_depth += 1;
-        let result = self.execute_one(id, params);
+        let mut result = self.execute_one(id, params);
         self.exec_depth -= 1;
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
+        if self.at_outermost() {
+            self.plugins.prune_panels(&self.docs);
+            // A callback whose widget is gone (it deleted it) reports its panel closed. Inside a
+            // caller's own group, the caller settles the results ([`Session::batch_results`]).
+            if let (Ok(out), Some(reported)) = (result.as_mut(), self.plugins.reported.take()) {
+                crate::plugins::settle_reported(out, &reported, &self.plugins.pruned);
+            }
+            // Leaving a tab yourself (a panel's button too) ends what a change callback's own
+            // switch to it hid.
+            let now = self.docs.get(self.active).map(|d| d.uid);
+            let automatic = id == "plugin.event" && params["changes"] == true;
+            if let Some(left) = file.filter(|_| !automatic && now != file) {
+                self.plugins.expire_switches(left);
+            }
+        }
+        if id == "plugin.event"
+            && params["changes"] == true
+            && let Some(plugin) = params["id"].as_str()
+        {
+            crate::plugins::settle_panel_event(self, plugin);
+        } else if matches!(id, "edit.undo" | "edit.redo") && result.as_ref().is_ok_and(|v| v["undone"] == true || v["redone"] == true) {
+            crate::plugins::settle_panel_history(self);
+        }
         result
     }
 
@@ -131,6 +274,10 @@ impl Session {
     fn execute_one(&mut self, id: &str, params: &Value) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         crate::cmd::refuse_unknown_params(id, params)?;
+        // Polling for panel changes must not commit a gesture or dismiss a temporary preview.
+        if id == "plugin.event" && params["changes"] == true && self.ds().is_ok_and(crate::plugins::defer_panel_events) {
+            return Ok(Value::Null);
+        }
         // A disk refresh manages its own saved baselines and skips busy/live documents. Running
         // edit bookkeeping here would end previews, normalise replacements and mark them dirty.
         if id == "file.refresh" {
@@ -189,7 +336,9 @@ impl Session {
                     self.normalize_edit(spec, &before, &mut v);
                     Ok(v)
                 })
-            });
+            })
+            // After normalising, which refits boxes and carries main components to their instances.
+            .and_then(|v| self.check_repeats(id, &before).map(|()| v));
         match &result {
             Ok(_) => {
                 let tab_before = before.as_ref().map(|b| b.3);
@@ -252,6 +401,18 @@ impl Session {
         }
     }
 
+    /// The checks a command's edit of the active file goes through, for an edit a command makes in
+    /// an undo group of its own: run inside the group, a refusal rolls the group back before it
+    /// records anything. `before` is the file before the edit.
+    pub(crate) fn check_grouped_edit(&self, id: &str, before: Arc<Document>) -> Result<()> {
+        let ds = self.ds()?;
+        let before = Some((before, ds.selection.clone(), ds.page, ds.uid));
+        self.check_instance_structure(id, &before)
+            .and_then(|()| self.check_preview(id, &before))
+            .and_then(|()| self.check_live_access(id, &before))
+            .and_then(|()| self.check_finite_geometry(id, &before))
+    }
+
     /// A version shown in place of the document is read-only: refuse an edit (it is rolled back).
     fn check_preview(&self, id: &str, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) -> Result<()> {
         let Some((bdoc, _, _, uid)) = before else { return Ok(()) };
@@ -274,6 +435,39 @@ impl Session {
         let untouched = |n: &Node| bdoc.node_arc(n.id).zip(ds.doc.node_arc(n.id)).is_some_and(|(a, b)| Arc::ptr_eq(a, b));
         match finite_check_candidates(&ds.doc, bdoc).iter().filter_map(|i| ds.doc.node(*i)).find(|n| broken(n) && !untouched(n)) {
             Some(n) => Err(bad(id, format!("\"{}\" would get a position or size beyond the number range", n.name))),
+            None => Ok(()),
+        }
+    }
+
+    /// Repeats inside repeats draw at most `MAX_REPEAT_LOAD` copies together: refuse an edit (a new
+    /// repeat, a move into a repeated group, …) that would leave a repeat it touches past that, so
+    /// no copy goes missing without a word. One capped before stays as it was.
+    fn check_repeats(&self, id: &str, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) -> Result<()> {
+        let Some((bdoc, _, _, uid)) = before else { return Ok(()) };
+        let Some(ds) = self.docs.iter().find(|d| d.uid == *uid) else { return Ok(()) };
+        let effective = match (&self.last_command, id) {
+            (Some((last, _)), "edit.repeat") => last.as_str(),
+            _ => id,
+        };
+        // Undo, Redo and the versions bring back a state the document had (and move the history or
+        // the preview, which a refusal would not put back). A batch's steps were each checked as
+        // they ran, so the batch adds nothing of its own to check.
+        if Arc::ptr_eq(&ds.doc, bdoc) || REINSTATES.contains(&effective) {
+            return Ok(());
+        }
+        // A server older than repeats couldn't decode one, so the edit would never reach the
+        // others (or the server's copy of the file): refuse it rather than show what isn't shared.
+        // A branch tab syncs through its main document's session.
+        let session_uid = ds.branch_of.as_ref().map_or(*uid, |(main, _)| *main);
+        if self.live_drops_repeats(session_uid) && ds.doc.nodes().any(|n| n.repeat.is_some() && bdoc.get(n.id).map_or(true, |b| b.repeat != n.repeat))
+        {
+            return Err(EngineError::Disabled(id.to_string(), LIVE_NO_REPEATS.into()));
+        }
+        if effective == "object.applyRepeat" {
+            cmd::structure::repeat::check_cells(id, bdoc, &ds.doc)?;
+        }
+        match repeat_refusal(&ds.doc, bdoc) {
+            Some(why) => Err(bad(id, why)),
             None => Ok(()),
         }
     }
@@ -507,5 +701,29 @@ impl Session {
                 ds.history.group_step = Some(ds.history.undo.len());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod repeat_depth_tests {
+    use figcraft_doc::{Document, NodeKind, Repeat, RepeatKind};
+
+    /// A repeat above a long chain of frames is checked down to its last layer without running out
+    /// of stack.
+    #[test]
+    fn a_repeat_above_deeply_nested_frames_is_checked() {
+        let mut before = Document::new("deep");
+        let page = before.first_page().unwrap();
+        let g = before.create(page, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+        let mut at = g;
+        for _ in 0..100_000 {
+            at = before.create(at, NodeKind::Frame, "Inner", 0.0, 0.0, 10.0, 10.0).unwrap();
+        }
+        let mut doc = before.clone();
+        doc.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 2, offset: 4.0 }));
+        assert_eq!(super::repeat_refusal(&doc, &before), None);
+        doc.get_mut(at).unwrap().transform = figcraft_geom::Affine::translate((1e308, 0.0));
+        doc.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 2, offset: 1e308 }));
+        assert!(super::repeat_refusal(&doc, &before).is_some(), "the last layer's copy is past the range");
     }
 }

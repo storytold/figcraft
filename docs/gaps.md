@@ -960,18 +960,22 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   lights up the layers that match the selection before Select matching; pasting into several
   selected frames puts a copy in each (several copied layers spread over the frames in order;
   `edit.paste` treats the selection as a target only when it holds one frame); typing into several
-  selected text layers at once (`TextEdit` holds one layer); editing matching layers across all
-  variants of a set together, toggled with a key; Find and replace across all pages, filtered by
+  selected text layers at once (`TextEdit` holds one layer); Find and replace across all pages, filtered by
   layer type, with a results list to step through and Replace on the picked results
   (`edit.findReplace` walks the current page, and the window has Find and Replace all only); a "+"
   beside a hovered frame that adds a copy next to it and pushes its neighbours aside, or an empty
   frame of the same size with Alt (boards have these handles, design frames don't).
 - **Build:** a per-parent mode for `arrange.align`; a match preview drawn by the canvas from the
   same matcher as `select.matching`; `edit.paste {targets}`; a multi-layer text edit session in
-  `doc_state` that applies each keystroke to every layer; a variant multi-edit mode that maps a
-  layer to its counterparts by name path; a page scope, type filter and results list for
-  `edit.findReplace`; the frame "+" as a canvas handle running `edit.duplicate` with a push.
+  `doc_state` that applies each keystroke to every layer; a page scope, type filter and results
+  list for `edit.findReplace`; the frame "+" as a canvas handle running `edit.duplicate` with a push.
 - **Done when:** each of these works from the canvas and through its command, one undo step each.
+- **Landed (#3633):** matching layers across variants. Editing them together is
+  `component.multiEditVariants` (Alt+Shift+Cmd/Ctrl+M). Selecting them is
+  `select.matchingVariants` (Q in design files; on boards Q stays the sticky tool), with a layer
+  inside a variant selected: the layer of the same type at the same name path in each other
+  variant, or for a text named by its characters, the text of the same text style it pairs with by
+  x and y in the same parent. Select matching layers (`select.matching`) stays page-wide.
 - **Sources:** the reference tool's help center articles on alignment (360039956914), matching
   objects (21523793229463), copy and paste (4409078832791), editing in bulk (21635177948567), find
   and replace (9141292269847) and frames (360041539473).

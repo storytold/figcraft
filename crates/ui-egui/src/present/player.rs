@@ -7,8 +7,8 @@ use super::navigate::next_delay;
 use super::scroll::page_settings;
 use super::transition::lerp;
 use super::{
-    ACCENT, Align2, Arc, Color32, CornerRadius, Device, Icon, NodeKind, PresentScale, Presenter, Rect, Sense, Stroke, StrokeKind, Tip, Tokens, Ui,
-    icons, pos2, regular, semibold, tr, tr_noop, vec2,
+    Align2, Arc, Color32, CornerRadius, Device, Icon, NodeKind, PresentScale, Presenter, Rect, Sense, Stroke, StrokeKind, Tip, Tokens, Ui, icons,
+    pos2, regular, semibold, tr, tr_noop, vec2,
 };
 
 /// One frame of the player in `rect`: the top bar, then the prototype (on its device) below.
@@ -196,6 +196,9 @@ fn alt_texts(ui: &Ui, l: &Layout, current: figcraft_doc::NodeId, shown_area: Rec
     crate::a11y::image_alts(ui, &l.disp, root, clip.intersect(shown_area), |b| place.rect(b));
 }
 
+/// How far the inspected layer's outline, halo included, reaches outside it.
+const INSPECT_HALO: f32 = 3.5;
+
 /// Inspecting: the layer under the pointer becomes the inspected one; it is outlined.
 fn inspect_hover(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context, l: &Layout, area: Rect) {
     let (root, place, clip) = l.active(p.current);
@@ -207,7 +210,17 @@ fn inspect_hover(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context
     if let Some(id) = p.inspected.filter(|id| *id == root || l.disp.is_ancestor(root, *id))
         && let Some(b) = l.disp.world_bounds(id)
     {
-        painter.with_clip_rect(clip).rect_stroke(place.rect(b), CornerRadius::ZERO, Stroke::new(1.5, ACCENT), StrokeKind::Outside);
+        let t = Tokens::get(ctx);
+        let mark = crate::theme::accent_over(&t, t.canvas);
+        // A layer reaching the screen's edges is outlined inside them, where the outline still shows;
+        // one too thin for that (a line along an edge) keeps its own bounds, clipped to the screen.
+        let whole = place.rect(b);
+        let inset = whole.intersect(clip.shrink(INSPECT_HALO));
+        let r = if inset.is_positive() { inset } else { whole };
+        let clipped = painter.with_clip_rect(clip);
+        // A contrasting halo outside the line keeps it visible over any colour the prototype has.
+        clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(INSPECT_HALO, crate::theme::ink_on(mark)), StrokeKind::Outside);
+        clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5, mark), StrokeKind::Outside);
     }
 }
 
@@ -284,7 +297,7 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
         }
         let on = (act == BarAction::Comments && p.view.comments) || (act == BarAction::Inspect && p.view.inspect);
         if on {
-            ui.painter().rect_filled(br, CornerRadius::same(5), t.accent);
+            crate::theme::accent_box(ui.painter(), &t, br, CornerRadius::same(5), t.accent);
         } else if resp.hovered() {
             ui.painter().rect_filled(br, CornerRadius::same(5), hover);
         }

@@ -228,7 +228,7 @@ pub struct DevItem {
 pub fn dev_mode_allows(id: &str) -> bool {
     const OWN: [&str; 7] = ["annotation.", "dev.", "devMode.", "devResource.", "codeConnect.", "responsive.", "comment."];
     // Edits recorded as one grouped undo step, so their spec says no history of its own.
-    const GROUPED: [&str; 1] = ["data.fill"];
+    const GROUPED: [&str; 2] = ["data.fill", "object.renameFromContent"];
     match id.strip_prefix("tool.") {
         Some(t) => crate::tools::ToolId::from_id(t).is_some_and(crate::tools::ToolId::works_in_dev_mode),
         None if id == "file.revert" || GROUPED.contains(&id) => false,
