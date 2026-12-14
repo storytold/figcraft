@@ -192,7 +192,14 @@ pub fn show_folds(app: &mut FigApp, ctx: &egui::Context) {
                 };
                 p.rect_filled(rect, FOLD_RADIUS, fill);
                 p.rect_stroke(rect, FOLD_RADIUS, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
-                let ink = if hot || fold.folded { egui::Color32::WHITE } else { t.text_secondary };
+                // On the accent, ink that reads on it (black on a white or near-white accent).
+                let ink = if hot {
+                    crate::theme::ink_on(accent)
+                } else if fold.folded {
+                    egui::Color32::WHITE
+                } else {
+                    t.text_secondary
+                };
                 if fold.folded {
                     p.text(rect.center(), egui::Align2::CENTER_CENTER, &label, font, ink);
                 } else {

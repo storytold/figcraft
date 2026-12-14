@@ -20,7 +20,7 @@ use crate::FigApp;
 use crate::a11y;
 use crate::i18n::{tr, tr_noop, trf, trn};
 use crate::icons::{self, Icon};
-use crate::theme::{ACCENT, Tokens, regular, semibold};
+use crate::theme::{Tokens, regular, semibold};
 use crate::widgets;
 
 /// The gap between cards, across and down.
@@ -1008,13 +1008,15 @@ fn card(paint: CardPaint<'_>) {
     if favorite {
         crate::home_projects::favorite_badge(p, t, pos2(area.max.x - 18.0, area.min.y + 18.0));
     }
+    let ground = if resp.hovered() { t.hover } else { t.panel };
     if selected {
-        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, crate::theme::accent_over(t, ground)), StrokeKind::Inside);
     } else {
         p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, if resp.hovered() { t.border_strong } else { t.border }), StrokeKind::Inside);
-        if resp.has_focus() {
-            p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, t.focus), StrokeKind::Outside);
-        }
+    }
+    // The keyboard's card shows the focus ring, selected or not.
+    if resp.has_focus() {
+        p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(2.0, t.focus), StrokeKind::Outside);
     }
 }
 

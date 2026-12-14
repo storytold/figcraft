@@ -1662,6 +1662,16 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   0.75 to 3 (outside the range it stops at the nearest end; `"auto"` is 1). Omit `scale` to read it.
   The canvas zoom is separate. A window too small for a size above 100 % draws a smaller one until
   it is larger; the choice is kept. In the browser the interface always follows the browser's zoom.
+- `pref.accentColor {color?}`: the interface's accent colour (selection outlines and handles,
+  focus rings, active tools and toggles, primary buttons, selected rows and text selection; also
+  Preferences ▸ Accent color). `color` is a preset name (`green`, the default, `blue`, `purple`,
+  `orange`), `default`, or a hex colour (`#0D99FF`, `#08F`, with or without `#`); anything else is
+  refused and the accent stays. The light and dark themes each derive readable shades of it.
+  Collaborators' colours do not change. Kept in the preferences as `accent` (`#RRGGBB`; not saved
+  for the default). Attached to an open window, this changes the desktop app's accent and it is
+  saved with its preferences; a `--headless` server changes only its own session, and the choice
+  is gone when that process exits. Omit `color` to read it. Returns `{color, preset}` (`preset` is null for a
+  custom colour).
 - `pref.shortcut {id, keys?, reset?, replace?}`: a command's own keys (#2036), kept in the
   preferences: `keys` (`["Shift+Cmd+L"]`, the keymap's notation, Cmd being Ctrl on Windows and
   Linux; at most 4; `[]` for none) replace its default keys on every platform, and a command with
