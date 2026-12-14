@@ -37,10 +37,13 @@ pub enum PickerTarget {
         /// A duo noise's second colour.
         secondary: bool,
     },
-    /// The colour of layout grid `index` of the layers.
+    /// The colour of layout grid `index` of the layers, made with [`grid_target`].
     Grid {
         ids: Vec<NodeId>,
         index: usize,
+        /// The list's other grids, in order, when it was opened: while the layers' list differs
+        /// from them (an undo reordered it), `index` may be another grid, and the picker closes.
+        others: Vec<figcraft_doc::LayoutGrid>,
     },
     /// The fill of a character range of a text layer being edited.
     TextRange {
@@ -79,6 +82,35 @@ fn style_paints(doc: &figcraft_doc::Document, id: &str) -> Option<Vec<Paint>> {
     }
 }
 
+/// The picker of grid `index` of `ids`, whose shared grid list is `list`.
+pub fn grid_target(ids: Vec<NodeId>, list: &[figcraft_doc::LayoutGrid], index: usize) -> PickerTarget {
+    let others = list.iter().enumerate().filter(|(k, _)| *k != index).map(|(_, g)| g.clone()).collect();
+    PickerTarget::Grid { ids, index, others }
+}
+
+/// The grid list `ids` share, while it is still the one a [`PickerTarget::Grid`] was opened on.
+fn grid_list(
+    doc: &figcraft_doc::Document,
+    ids: &[NodeId],
+    index: usize,
+    others: &[figcraft_doc::LayoutGrid],
+) -> Option<Vec<figcraft_doc::LayoutGrid>> {
+    let list = &doc.node(*ids.first()?)?.grids;
+    let same = ids.iter().all(|id| doc.node(*id).is_some_and(|n| n.grids == *list));
+    let unchanged =
+        index < list.len() && list.len() == others.len() + 1 && list.iter().enumerate().filter(|(k, _)| *k != index).map(|(_, g)| g).eq(others);
+    (same && unchanged).then(|| list.clone())
+}
+
+/// Keep an open grid picker on its grid after the panel moved or removed grids: `to` maps its old
+/// index to the new one (`None`: its grid went, and the picker closes).
+pub(crate) fn follow_grid(app: &mut FigApp, to: impl FnOnce(usize) -> Option<usize>) {
+    let Some(PickerTarget::Grid { ids, index, .. }) = &app.ui.picker else { return };
+    let (ids, index) = (ids.clone(), *index);
+    let list = ids.first().and_then(|id| Some(app.session.doc().ok()?.node(*id)?.grids.clone()));
+    app.ui.picker = to(index).zip(list).map(|(k, list)| grid_target(ids, &list, k));
+}
+
 /// The fills a text range paints with (its own, else the layer's).
 pub fn range_fills(doc: &figcraft_doc::Document, id: NodeId, start: usize) -> Option<Vec<Paint>> {
     let n = doc.node(id)?;
@@ -111,7 +143,7 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
             list.get(*index).cloned()
         }
         PickerTarget::Effect { ids, index, secondary } => doc.node(*ids.first()?)?.effects.get(*index)?.color(*secondary).map(Paint::solid),
-        PickerTarget::Grid { ids, index } => Some(Paint::solid(doc.node(*ids.first()?)?.grids.get(*index)?.color)),
+        PickerTarget::Grid { ids, index, others } => Some(Paint::solid(grid_list(doc, ids, *index, others)?.get(*index)?.color)),
         PickerTarget::TextRange { id, start, .. } => range_fills(doc, *id, *start)?.into_iter().next(),
         PickerTarget::Variable { id, mode } => match doc.variables.get_by_id(id)?.values.get(mode)? {
             figcraft_doc::VariableValue::Color(c) => {
@@ -158,10 +190,10 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
             }
             ("effect.set", json!({"ids": ids, "index": index, "effect": e}))
         }
-        // The grid list as the layers share it (the panel only offers a common one), with grid
+        // The grid list the layers share, still the one the picker was opened on, with grid
         // `index` in the new colour.
-        PickerTarget::Grid { ids, index } => {
-            let mut grids = ids.first().and_then(|i| Some(app.session.doc().ok()?.node(*i)?.grids.clone()))?;
+        PickerTarget::Grid { ids, index, others } => {
+            let mut grids = grid_list(app.session.doc().ok()?, ids, *index, others)?;
             grids.get_mut(*index)?.color = paint.solid_color().unwrap_or(Color::BLACK);
             ("node.set", json!({"ids": ids, "props": {"grids": grids}}))
         }

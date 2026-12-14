@@ -533,19 +533,12 @@ pub(super) fn grids(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId
     if let Some((from, to)) = drag.finish(ui) {
         app.run("grid.move", json!({"ids": ids, "from": from, "to": to}));
         move_flags(ui, "grid_open", list.len(), from, to);
-        if let Some(crate::colorpicker::PickerTarget::Grid { index, .. }) = &mut app.ui.picker {
-            *index = moved_index(*index, from, to);
-        }
+        crate::colorpicker::follow_grid(app, |k| Some(moved_index(k, from, to)));
     }
     // Open settings and an open colour picker stay with their grids, or go with theirs.
     if let Some(i) = removed {
         remove_flags(ui, "grid_open", list.len(), i);
-        if let Some(crate::colorpicker::PickerTarget::Grid { index, .. }) = &mut app.ui.picker {
-            match removed_index(*index, i) {
-                Some(k) => *index = k,
-                None => app.ui.picker = None,
-            }
-        }
+        crate::colorpicker::follow_grid(app, |k| removed_index(k, i));
     }
 }
 
@@ -679,16 +672,17 @@ fn grid_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], list: &[LayoutGr
             &Paint::solid(g.color),
             ui.available_width(),
             |child, r| {
-                hex = widgets::text_field_inline(
+                hex = widgets::text_field_inline_named(
                     child,
                     Id::unique(("grid_hex", i)),
                     &g.color.to_hex(),
                     r.shrink2(vec2(0.0, 4.0)),
                     crate::theme::regular(11.0),
+                    tr("Hex"),
                 );
             },
         );
-        app.picker_control(crate::colorpicker::PickerTarget::Grid { ids: ids.to_vec(), index: i }, &sw);
+        app.picker_control(crate::colorpicker::grid_target(ids.to_vec(), list, i), &sw);
         if let Some(c) = hex.and_then(|h| figcraft_color::Color::from_hex_or_name(&h)) {
             app.run("node.set", set(&|x| x.color = c.with_alpha(x.color.a)));
         }
