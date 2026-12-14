@@ -439,6 +439,14 @@ fn visiting_a_tab_a_callback_opened_tells_observers_again() {
         ex(s, "doc.switch", json!({"index": index}));
     };
     let main = s.ds().unwrap().uid;
+    // Two tabs of another window.
+    let elsewhere: Vec<u64> = (0..2)
+        .map(|_| {
+            ex(&mut s, "file.new", json!({}));
+            s.ds().unwrap().uid
+        })
+        .collect();
+    switch(&mut s, main);
     let branch = ex(&mut s, "branch.create", json!({"name": "Draft"}))["id"].clone();
     let draft = s.ds().unwrap().uid;
     let shape = rect(&mut s, 0.0);
@@ -456,10 +464,51 @@ fn visiting_a_tab_a_callback_opened_tells_observers_again() {
     notify(&mut s, "opener");
     assert_eq!(s.ds().unwrap().uid, draft, "the callback opened the branch");
     assert!(crate::plugins::pending_panel_events(&s).is_empty(), "its own switch wakes no observer");
+    // The other window draws (its tab is the session's while it does) and switches its tabs.
+    let index = |s: &Session, uid| s.docs.iter().position(|d| d.uid == uid).unwrap();
+    s.active = index(&s, elsewhere[0]);
+    switch(&mut s, elsewhere[1]);
+    s.active = index(&s, draft);
+    assert!(crate::plugins::pending_panel_events(&s).is_empty(), "navigating in another window wakes no observer");
     switch(&mut s, main);
     switch(&mut s, draft);
     assert!(crate::plugins::pending_panel_events(&s).contains(&"observer".to_string()), "a visit is a change");
     assert_eq!(notify(&mut s, "observer")["output"]["selection"], json!([shape]), "the observer sees the branch's selection");
+}
+
+#[test]
+fn a_panel_button_leaving_a_callback_opened_tab_ends_its_suppression() {
+    let mut s = Session::new();
+    let switch = |s: &mut Session, uid| {
+        let index = s.docs.iter().position(|d| d.uid == uid).unwrap();
+        ex(s, "doc.switch", json!({"index": index}));
+    };
+    let main = s.ds().unwrap().uid;
+    let mut branches = Vec::new();
+    for name in ["A", "B"] {
+        let id = ex(&mut s, "branch.create", json!({"name": name}))["id"].clone();
+        branches.push((id, s.ds().unwrap().uid));
+        switch(&mut s, main);
+    }
+    let [(a_id, a), (b_id, b)] = [branches[0].clone(), branches[1].clone()];
+    switch(&mut s, a);
+    watch(&mut s, "observer", 0);
+    // Its change callback opens B; its button goes back to A.
+    let mut w = Wat::default();
+    let steps = [w.show(&panel("Opener")), w.call("branch.open", &json!({"id": b_id})), w.call("branch.open", &json!({"id": a_id}))];
+    let mut m = manifest("opener", "write", &[]);
+    m["api"] = json!(15);
+    install(&mut s, m, &w.build(&steps));
+    ex(&mut s, "plugin.run", json!({"id": "opener"}));
+    rect(&mut s, 30.0);
+    ex(&mut s, "plugin.event", json!({"id": "observer", "changes": true}));
+    ex(&mut s, "plugin.event", json!({"id": "opener", "changes": true}));
+    assert_eq!(s.ds().unwrap().uid, b, "the change callback opened B");
+    assert!(crate::plugins::pending_panel_events(&s).is_empty());
+    ex(&mut s, "plugin.event", json!({"id": "opener", "control": "go"}));
+    assert_eq!(s.ds().unwrap().uid, a, "the button went back to A");
+    switch(&mut s, b);
+    assert!(crate::plugins::pending_panel_events(&s).contains(&"observer".to_string()), "visiting B again is a change");
 }
 
 #[test]

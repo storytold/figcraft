@@ -332,12 +332,15 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
             if !app.session.plugins.panel(&id).is_some_and(|p| p.has_pending_event(&app.session)) {
                 continue;
             }
+            let open_before: Vec<u64> = app.session.docs.iter().map(|d| d.uid).collect();
             app.run("plugin.event", json!({"id": id, "changes": true}));
             ctx.request_repaint();
-            // A file another window owns opens there; this window keeps the tab it showed.
+            // A file another window owns opens there; this window keeps the tab it showed. A tab
+            // the callback created is this window's own once the frame ends (`windows::adopt`).
             let now = app.session.ds().map(|ds| ds.uid).ok();
             if let (Some(source), Some(opened)) = (file, now)
                 && opened != source
+                && open_before.contains(&opened)
                 && !app.shows(opened)
                 && let Some(i) = app.session.docs.iter().position(|d| d.uid == source)
             {

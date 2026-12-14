@@ -133,6 +133,90 @@ fn repainting_a_detached_file_does_not_notify_another_windows_panel() {
     assert_eq!(layers(&u), 2, "the owner's real edit still runs the callback");
 }
 
+/// One frame of detached window `win`.
+fn draw_window(u: &mut Ui, win: u64) {
+    let vp = crate::windows::viewport(win);
+    let mut input = egui::RawInput { viewport_id: vp, ..Default::default() };
+    input.viewports.insert(vp, egui::ViewportInfo::default());
+    let mut out = u.ctx.run_ui(input, |ui| crate::windows::draw(&mut u.app, win, ui));
+    out.textures_delta.clear();
+}
+
+#[test]
+fn switching_tabs_in_another_window_keeps_a_callback_switch_quiet() {
+    let mut u = Ui::new(Session::new());
+    let main = u.app.session.ds().unwrap().uid;
+    let index = |u: &Ui, uid| u.app.session.docs.iter().position(|d| d.uid == uid).unwrap();
+    let id = u.app.run("branch.create", json!({"name": "Draft"})).unwrap()["id"].clone();
+    let draft = u.app.session.ds().unwrap().uid;
+    // The main window keeps two tabs of its own.
+    let elsewhere: Vec<u64> = (0..2)
+        .map(|_| {
+            u.app.run("file.new", json!({})).unwrap();
+            u.app.session.ds().unwrap().uid
+        })
+        .collect();
+    u.app.run("doc.switch", json!({"index": index(&u, main)})).unwrap();
+    // An observer that edits when told, and an opener whose callback opens Draft.
+    open_panel(&mut u.app.session, 15);
+    let opener = module_calling(&json!({"title": "Opener", "controls": []}), "branch.open", &json!({"id": id}).to_string());
+    open_plugin(&mut u.app.session, "org.test.opener", 15, &opener);
+    u.ctx.set_embed_viewports(false);
+    let win = crate::windows::open(&mut u.app, &u.ctx, None, None, None).unwrap();
+    crate::windows::take_tabs(&mut u.app, win, &[main, draft], Some(main));
+    u.frame(vec![]);
+    u.app.run("doc.switch", json!({"index": index(&u, elsewhere[0])})).unwrap();
+    u.frame(vec![]);
+    let count = |u: &Ui, uid| u.app.session.docs.iter().find(|d| d.uid == uid).map(|d| d.doc.node(d.page).unwrap().children.len()).unwrap();
+    u.app.session.active = index(&u, main);
+    u.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    u.app.session.active = index(&u, elsewhere[0]);
+    for _ in 0..3 {
+        draw_window(&mut u, win);
+    }
+    let shown = |u: &Ui| u.app.windows.list.iter().find(|w| w.id == win).and_then(|w| w.active);
+    assert_eq!(shown(&u), Some(draft), "the opener opened Draft in its window");
+    assert_eq!(count(&u, draft), 0, "the opener's own switch wakes no observer");
+    u.frame(vec![]);
+    u.app.run("doc.switch", json!({"index": index(&u, elsewhere[1])})).unwrap();
+    u.frame(vec![]);
+    for _ in 0..2 {
+        draw_window(&mut u, win);
+    }
+    assert_eq!(count(&u, draft), 0, "switching tabs in the main window wakes no observer in Draft's window");
+}
+
+#[test]
+fn a_callback_in_a_detached_window_that_opens_a_new_tab_keeps_it_there() {
+    let mut u = Ui::new(Session::new());
+    let main = u.app.session.ds().unwrap().uid;
+    let id = u.app.run("branch.create", json!({"name": "Draft"})).unwrap()["id"].clone();
+    // Draft has no tab until the callback opens it.
+    u.app.run("file.close", json!({"force": true})).unwrap();
+    assert_eq!(u.app.session.ds().unwrap().uid, main);
+    // The main window keeps a tab of its own.
+    u.app.run("file.new", json!({})).unwrap();
+    let main_index = u.app.session.docs.iter().position(|d| d.uid == main).unwrap();
+    u.app.run("doc.switch", json!({"index": main_index})).unwrap();
+    let opener = module_calling(&json!({"title": "Opener", "controls": []}), "branch.open", &json!({"id": id}).to_string());
+    open_plugin(&mut u.app.session, "org.test.opener", 15, &opener);
+    u.ctx.set_embed_viewports(false);
+    let win = crate::windows::open(&mut u.app, &u.ctx, None, None, None).unwrap();
+    crate::windows::take_tabs(&mut u.app, win, &[main], Some(main));
+    u.frame(vec![]);
+    let index = u.app.session.docs.iter().position(|d| d.uid == main).unwrap();
+    let before: Vec<u64> = u.app.session.docs.iter().map(|d| d.uid).collect();
+    u.app.session.active = index;
+    u.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    for _ in 0..3 {
+        draw_window(&mut u, win);
+    }
+    let opened = u.app.session.docs.iter().map(|d| d.uid).find(|uid| !before.contains(uid)).expect("the callback opened Draft");
+    assert_eq!(u.app.windows.of(opened), win, "the new tab is the detached window's");
+    let shown = u.app.windows.list.iter().find(|w| w.id == win).and_then(|w| w.active);
+    assert_eq!(shown, Some(opened), "and it shows there");
+}
+
 #[test]
 fn switching_tabs_before_dialogs_draw_does_not_notify_the_source_panel() {
     let mut u = Ui::new(session_with_api(15));

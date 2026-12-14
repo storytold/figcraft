@@ -91,10 +91,11 @@ impl Runtime {
         });
     }
 
-    /// Forget the tabs change callbacks switched to, other than `active`: the user navigated.
-    pub(crate) fn expire_switches(&mut self, active: Option<u64>) {
+    /// Forget that change callbacks switched to tab `left`: the user navigated away from it.
+    /// Navigation between other tabs (another window's, say) keeps what it hid.
+    pub(crate) fn expire_switches(&mut self, left: u64) {
         for p in &mut self.panels {
-            if p.switched_to.as_ref().is_some_and(|to| Some(to.file) != active) {
+            if p.switched_to.as_ref().is_some_and(|to| to.file == left) {
                 p.switched_to = None;
             }
         }

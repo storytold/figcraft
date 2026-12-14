@@ -122,10 +122,12 @@ impl Session {
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
         if self.at_outermost() {
             self.plugins.prune_panels(&self.docs);
-            // Moving to another tab yourself ends what a panel callback's own tab switch hid.
+            // Leaving a tab yourself (a panel's button too) ends what a change callback's own
+            // switch to it hid.
             let now = self.docs.get(self.active).map(|d| d.uid);
-            if id != "plugin.event" && now != file {
-                self.plugins.expire_switches(now);
+            let automatic = id == "plugin.event" && params["changes"] == true;
+            if let Some(left) = file.filter(|_| !automatic && now != file) {
+                self.plugins.expire_switches(left);
             }
         }
         if id == "plugin.event"
