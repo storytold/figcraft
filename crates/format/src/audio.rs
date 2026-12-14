@@ -76,49 +76,32 @@ impl std::fmt::Display for DecodeError {
 /// The samples of sound file `bytes`, block by block, mixed down to stereo; at most [`MAX_MS`],
 /// refused rather than kept past `budget` frames, and stopped between blocks once `cancel` is set.
 pub fn decode(bytes: &[u8], budget: usize, cancel: &std::sync::atomic::AtomicBool) -> Result<Sound, DecodeError> {
-    decode_range(bytes, 0, MAX_MS, budget, cancel).map(|(sound, _)| sound)
-}
-
-/// [`decode`], keeping only the frames from `from_ms` to `to_ms` into the file (and the one after,
-/// which the last one blends into): those frames, and how far into the file the first of them is,
-/// in ms. Only what is kept counts against `budget`.
-pub fn decode_range(
-    bytes: &[u8],
-    from_ms: u32,
-    to_ms: u32,
-    budget: usize,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> Result<(Sound, f64), DecodeError> {
     let mut dec = opened(bytes).map_err(DecodeError::Unreadable)?;
     let rate = dec.info().sample_rate;
     if rate == 0 {
         return Err(DecodeError::Unreadable("this sound file holds no sound".into()));
     }
-    let at = |ms: u32| (u64::from(rate) * u64::from(ms.min(MAX_MS)) / 1000) as usize;
-    let (first, cap) = (at(from_ms), at(to_ms).saturating_add(1).min(at(MAX_MS)));
+    let cap = (u64::from(rate) * u64::from(MAX_MS) / 1000) as usize;
     let mut frames = Vec::new();
     if dec.length_known() {
-        let known = usize::try_from(dec.info().frames).unwrap_or(usize::MAX).min(cap).saturating_sub(first);
+        let known = usize::try_from(dec.info().frames).unwrap_or(usize::MAX).min(cap);
         if known > budget {
             return Err(DecodeError::TooBig);
         }
         frames.reserve_exact(known);
     }
-    // Frames of the file read so far.
-    let mut read = 0usize;
-    while read < cap {
+    while frames.len() < cap {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(DecodeError::Cancelled);
         }
         let Some(block) = dec.next_block().map_err(|e| DecodeError::Unreadable(format!("this sound file can't be read: {e}")))? else { break };
-        let (start, end) = (first.saturating_sub(read).min(block.frames()), (cap - read).min(block.frames()));
-        if frames.len() + end.saturating_sub(start) > budget {
+        let n = block.frames().min(cap - frames.len());
+        if frames.len() + n > budget {
             return Err(DecodeError::TooBig);
         }
-        frames.extend((start..end).map(|i| stereo(&block.channels, i)));
-        read += block.frames();
+        frames.extend((0..n).map(|i| stereo(&block.channels, i)));
     }
-    Ok((Sound { rate, frames }, first as f64 * 1000.0 / f64::from(rate)))
+    Ok(Sound { rate, frames })
 }
 
 /// Frame `i` of planar `channels` as left and right: the even channels (left, centre…) on the
@@ -139,36 +122,188 @@ fn stereo(channels: &[Vec<f32>], i: usize) -> [f32; 2] {
 /// The rate a video's sound is mixed and encoded at: 48 kHz, which Opus requires and AAC takes.
 pub const MIX_RATE: u32 = 48_000;
 
-/// A track with the part of its file it needs decoded ([`decode_range`]).
+/// A timeline's audio track and the bytes of its sound file, for a video's sound ([`Mixer`]).
 pub struct Voice {
     pub track: figcraft_doc::anim::motion::AudioTrack,
-    /// Shared by the tracks that play the same part of the same file.
-    pub sound: std::sync::Arc<Sound>,
-    /// How far into the file `sound` starts, in ms.
-    pub from_ms: f64,
+    pub bytes: std::sync::Arc<Vec<u8>>,
 }
 
-/// Frames `from .. from + frames` (at [`MIX_RATE`], from the start of the timeline) of the sound of
-/// `voices`: every track's kept part at its place and volume, summed and kept within full scale,
-/// as the preview plays them; as left and right planes.
-pub fn mix(voices: &[Voice], from: u64, frames: usize) -> [Vec<f32>; 2] {
-    let mut out = [vec![0.0f32; frames], vec![0.0f32; frames]];
-    for v in voices {
-        for i in 0..frames {
-            let t_ms = (from + i as u64) as f64 * 1000.0 / f64::from(MIX_RATE);
-            if let Some(at) = v.track.source_ms(t_ms) {
-                let [l, r] = v.sound.at_ms(at - v.from_ms);
-                out[0][i] += l * v.track.volume;
-                out[1][i] += r * v.track.volume;
+/// Mixes the timeline's tracks block by block for a video's sound, each file decoded as the
+/// timeline reaches it: only the few samples around where each track plays are held, however long
+/// the tracks are or how many there are.
+pub struct Mixer<'a> {
+    streams: Vec<Stream<'a>>,
+    /// The voices left out, and why.
+    lost: Vec<(usize, Lost)>,
+}
+
+/// Why a track isn't, or isn't all, in a video's sound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lost {
+    /// Its file can't be read: the track is left out.
+    Unreadable(String),
+    /// Its file can't be read past a point: the track stops there.
+    CutShort(String),
+    /// Its file ends before the trimmed part starts: the track is silent.
+    Silent,
+}
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(why) => write!(f, "is not in the video: {why}"),
+            Self::CutShort(why) => write!(f, "stops early in the video: {why}"),
+            Self::Silent => f.write_str("is silent in the video: its file ends before the part it plays"),
+        }
+    }
+}
+
+/// One voice's file being decoded as its track plays.
+struct Stream<'a> {
+    voice: usize,
+    track: &'a figcraft_doc::anim::motion::AudioTrack,
+    /// `None` once the file has ended (or can't be read further).
+    dec: Option<Decoder<'a>>,
+    rate: u32,
+    /// The file's frame `held[0]` is.
+    base: u64,
+    held: std::collections::VecDeque<[f32; 2]>,
+    /// Why the file stopped before its end.
+    failed: Option<String>,
+    /// Whether the track has played any of its file.
+    heard: bool,
+}
+
+impl Stream<'_> {
+    /// The file's frame `i`, decoding on until it is held; `None` before what is held or past the
+    /// file's end.
+    fn frame(&mut self, i: u64) -> Option<[f32; 2]> {
+        while self.base + self.held.len() as u64 <= i {
+            // Let go of what is before `i` and the frame before it (which `i` may blend from)
+            // before decoding on.
+            while self.base + 1 < i && !self.held.is_empty() {
+                self.held.pop_front();
+                self.base += 1;
+            }
+            let dec = self.dec.as_mut()?;
+            match dec.next_block() {
+                Ok(Some(block)) => self.held.extend((0..block.frames()).map(|f| stereo(&block.channels, f))),
+                Ok(None) => self.dec = None,
+                Err(e) => {
+                    self.failed = Some(format!("this sound file can't be read: {e}"));
+                    self.dec = None;
+                }
             }
         }
+        let at = usize::try_from(i.checked_sub(self.base)?).ok()?;
+        self.held.get(at).copied()
     }
-    for plane in &mut out {
-        for s in plane {
-            *s = s.clamp(-1.0, 1.0);
+
+    /// The sound `ms` into the file, between its two nearest frames (silence past its end), as
+    /// [`Sound::at_ms`] has it; the frames before those two are let go, as the timeline only
+    /// moves on.
+    fn at_ms(&mut self, ms: f64) -> [f32; 2] {
+        let at = ms * f64::from(self.rate) / 1000.0;
+        if at.is_nan() || at < 0.0 {
+            return [0.0; 2];
         }
+        let (i, f) = (at as u64, at.fract() as f32);
+        while self.base < i && !self.held.is_empty() {
+            self.held.pop_front();
+            self.base += 1;
+        }
+        let Some([l0, r0]) = self.frame(i) else { return [0.0; 2] };
+        self.heard = true;
+        let [l1, r1] = self.frame(i + 1).unwrap_or([l0, r0]);
+        [l0 + (l1 - l0) * f, r0 + (r1 - r0) * f]
     }
-    out
+}
+
+impl<'a> Mixer<'a> {
+    /// A mixer of `voices`, each file opened where its track's trimmed part starts; the voices
+    /// whose file can't be read are left out, and [`Mixer::finish`] names them.
+    pub fn new(voices: &'a [Voice]) -> Self {
+        let (mut streams, mut lost) = (Vec::new(), Vec::new());
+        for (voice, v) in voices.iter().enumerate() {
+            let mut dec = match opened(&v.bytes) {
+                Ok(dec) => dec,
+                Err(why) => {
+                    lost.push((voice, Lost::Unreadable(why)));
+                    continue;
+                }
+            };
+            let rate = dec.info().sample_rate;
+            if rate == 0 {
+                lost.push((voice, Lost::Unreadable("this sound file holds no sound".into())));
+                continue;
+            }
+            // Straight to the trimmed part, rather than decoding the file up to it; a file that
+            // can't seek is read from its start.
+            let first = u64::from(rate) * u64::from(v.track.trim_in_ms) / 1000;
+            let (dec, base) = match dec.seek(first) {
+                Ok(base) if base <= first => (dec, base),
+                _ => match opened(&v.bytes) {
+                    Ok(dec) => (dec, 0),
+                    Err(why) => {
+                        lost.push((voice, Lost::Unreadable(why)));
+                        continue;
+                    }
+                },
+            };
+            streams.push(Stream { voice, track: &v.track, dec: Some(dec), rate, base, held: Default::default(), failed: None, heard: false });
+        }
+        Mixer { streams, lost }
+    }
+
+    /// Whether any voice's file could be opened.
+    pub fn is_empty(&self) -> bool {
+        self.streams.is_empty()
+    }
+
+    /// Frames `from .. from + frames` (at [`MIX_RATE`], from the start of the timeline): every
+    /// track's kept part at its place and volume, summed and kept within full scale, as the preview
+    /// plays them; as left and right planes. Blocks are mixed in order.
+    pub fn mix(&mut self, from: u64, frames: usize) -> [Vec<f32>; 2] {
+        let mut out = [vec![0.0f32; frames], vec![0.0f32; frames]];
+        for s in &mut self.streams {
+            for i in 0..frames {
+                let t_ms = (from + i as u64) as f64 * 1000.0 / f64::from(MIX_RATE);
+                if let Some(at) = s.track.source_ms(t_ms) {
+                    let [l, r] = s.at_ms(at);
+                    out[0][i] += l * s.track.volume;
+                    out[1][i] += r * s.track.volume;
+                }
+            }
+        }
+        for plane in &mut out {
+            for s in plane {
+                *s = s.clamp(-1.0, 1.0);
+            }
+        }
+        out
+    }
+
+    /// Frames of the files held, across the voices.
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        self.streams.iter().map(|s| s.held.len()).sum()
+    }
+
+    /// Once the timeline is mixed to the end: the voices (by their index) not, or not all, in it,
+    /// and why. A track that started before the end and never found its file's samples is silent.
+    pub fn finish(self) -> Vec<(usize, Lost)> {
+        let mut lost = self.lost;
+        for s in self.streams {
+            match s.failed {
+                Some(why) if s.heard => lost.push((s.voice, Lost::CutShort(why))),
+                Some(why) => lost.push((s.voice, Lost::Unreadable(why))),
+                None if !s.heard => lost.push((s.voice, Lost::Silent)),
+                None => {}
+            }
+        }
+        lost.sort_by_key(|(voice, _)| *voice);
+        lost
+    }
 }
 
 /// A WAV file of `ms` of a 440 Hz tone at `rate`, for tests.
@@ -191,7 +326,8 @@ pub fn test_wav_after(silent_ms: u32, ms: u32, rate: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DecodeError, MAX_MS, decode, length_ms, stereo, test_wav};
+    use super::{DecodeError, Lost, MAX_MS, MIX_RATE, Mixer, Voice, decode, length_ms, stereo, test_wav, test_wav_after};
+    use figcraft_doc::anim::motion::AudioTrack;
     use std::sync::atomic::AtomicBool;
 
     static GO: AtomicBool = AtomicBool::new(false);
@@ -234,41 +370,81 @@ mod tests {
         assert_eq!(decode(&test_wav(1000, 8000), usize::MAX, &AtomicBool::new(true)).err(), Some(DecodeError::Cancelled));
     }
 
-    #[test]
-    fn a_mix_plays_each_tracks_kept_part_at_its_place_and_volume() {
-        use super::{MIX_RATE, Sound, Voice, mix};
-        use figcraft_doc::anim::motion::AudioTrack;
-        // The second half of a 1 s file, decoded alone: steady, at 1000 frames a second.
-        let half = || Sound { rate: 1000, frames: vec![[0.4, -0.4]; 501] };
-        // That half, from 100 ms on the timeline, at half volume.
-        let track = AudioTrack { start_ms: 100, trim_in_ms: 500, trim_out_ms: 1000, volume: 0.5, ..AudioTrack::new(0, "Tune", "abc", 1000) };
-        let voice = |track: &AudioTrack| Voice { track: track.clone(), sound: std::sync::Arc::new(half()), from_ms: 500.0 };
-        let at = |ms: u64| ms * u64::from(MIX_RATE) / 1000;
-        let [l, r] = mix(&[voice(&track)], 0, at(700) as usize);
-        assert_eq!((l[at(99) as usize], r[at(99) as usize]), (0.0, 0.0), "quiet before its start");
-        let (l1, r1) = (l[at(300) as usize], r[at(300) as usize]);
-        assert!(l1 > 0.0 && r1 < 0.0 && l1 < 0.4, "the trimmed-in part, quieter: {l1} {r1}");
-        assert_eq!(l[at(650) as usize], 0.0, "quiet after its end");
-        // A block later in the timeline is the same sound as that part of the whole.
-        let [later, _] = mix(&[voice(&track)], at(300), 10);
-        assert_eq!(later[0], l1);
-        // Two loud tracks together stay within full scale.
-        let loud = AudioTrack { volume: 1.0, ..track };
-        let [sum, _] = mix(&[voice(&loud), voice(&loud), voice(&loud)], at(300), 1);
-        assert_eq!(sum[0], 1.0);
+    fn voice(track: &AudioTrack, wav: &[u8]) -> Voice {
+        Voice { track: track.clone(), bytes: std::sync::Arc::new(wav.to_vec()) }
     }
 
     #[test]
-    fn a_range_keeps_only_its_part_of_the_file_within_the_budget() {
-        // 2 s at 8000 frames a second: the whole file doesn't fit a budget of 1000 frames.
-        let wav = test_wav(2000, 8000);
-        assert_eq!(decode(&wav, 1000, &GO).err(), Some(DecodeError::TooBig));
-        let (part, from_ms) = super::decode_range(&wav, 500, 600, 1000, &GO).expect("the part fits");
-        assert!(part.frames.len() > 800 && part.frames.len() <= 1000, "100 ms and the frame after: {}", part.frames.len());
-        assert_eq!(from_ms, 500.0);
-        // The same sound as the whole file has there.
+    fn a_mix_plays_each_tracks_kept_part_at_its_place_and_volume() {
+        // Silent for half a second, then a tone: the trim keeps only the tone.
+        let wav = test_wav_after(500, 500, 8000);
+        // That half, from 100 ms on the timeline, at half volume.
+        let track = AudioTrack { start_ms: 100, trim_in_ms: 500, trim_out_ms: 1000, volume: 0.5, ..AudioTrack::new(0, "Tune", "abc", 1000) };
+        let at = |ms: u64| (ms * u64::from(MIX_RATE) / 1000) as usize;
+        let voices = [voice(&track, &wav)];
+        let mut mixer = Mixer::new(&voices);
+        let [l, r] = mixer.mix(0, at(700));
+        let loudest = |from: u64, to: u64| l[at(from)..at(to)].iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert_eq!(loudest(0, 100), 0.0, "quiet before its start");
+        assert!(loudest(110, 590) > 0.2 && loudest(110, 590) <= 0.25, "the trimmed-in tone, at half volume");
+        assert_eq!(l, r, "a mono file on both sides");
+        assert_eq!(loudest(600, 700), 0.0, "quiet after its end");
+        assert!(mixer.finish().is_empty());
+        // Loud tracks together stay within full scale.
+        let loud = AudioTrack { volume: 1.0, ..track };
+        let voices = [voice(&loud, &wav), voice(&loud, &wav), voice(&loud, &wav)];
+        let [sum, _] = Mixer::new(&voices).mix(0, at(700));
+        assert!(sum.iter().all(|s| s.abs() <= 1.0) && sum.iter().any(|s| s.abs() > 0.99));
+    }
+
+    /// Mixed block by block from a file decoded as it plays, a track sounds as it does from the
+    /// whole file decoded at once, between frames too, at a rate that doesn't divide the mix's.
+    #[test]
+    fn a_streamed_track_sounds_as_the_whole_file_does() {
+        let wav = test_wav(1000, 22_050);
         let whole = decode(&wav, usize::MAX, &GO).unwrap();
-        assert_eq!(part.at_ms(40.0), whole.at_ms(540.0));
+        let track = AudioTrack { start_ms: 30, trim_in_ms: 19, trim_out_ms: 900, ..AudioTrack::new(0, "Tune", "abc", 1000) };
+        let voices = [voice(&track, &wav)];
+        let mut mixer = Mixer::new(&voices);
+        // Short blocks, so many of them meet between two of the file's frames.
+        let block = 77;
+        for n in 0..(MIX_RATE as u64 / block) {
+            let from = n * block;
+            let [l, _] = mixer.mix(from, block as usize);
+            for (i, got) in l.iter().enumerate() {
+                let t_ms = (from + i as u64) as f64 * 1000.0 / f64::from(MIX_RATE);
+                let want = track.source_ms(t_ms).map_or(0.0, |ms| whole.at_ms(ms)[0]);
+                assert!((got - want).abs() < 1e-6, "at {t_ms} ms: {got} against {want}");
+            }
+        }
+    }
+
+    /// However long the track, only the samples around where it plays are held.
+    #[test]
+    fn a_long_track_is_mixed_without_holding_its_file() {
+        let wav = test_wav(10_000, 8000);
+        let track = AudioTrack::new(0, "Tune", "abc", 10_000);
+        let voices = [voice(&track, &wav)];
+        let mut mixer = Mixer::new(&voices);
+        let mut most = 0;
+        for second in 0..10 {
+            mixer.mix(second * u64::from(MIX_RATE), MIX_RATE as usize);
+            most = most.max(mixer.held());
+        }
+        assert!(most > 0 && most < 8000, "less than a second of the file held at a time: {most}");
+    }
+
+    #[test]
+    fn tracks_that_cant_play_are_named_with_why() {
+        let wav = test_wav(500, 8000);
+        let track = |trim_in_ms| AudioTrack { trim_in_ms, trim_out_ms: 1000, ..AudioTrack::new(0, "Tune", "abc", 1000) };
+        // A file that isn't sound; one whose trim starts past its real end; one that plays.
+        let voices =
+            [Voice { track: track(0), bytes: std::sync::Arc::new(b"not a sound file".to_vec()) }, voice(&track(700), &wav), voice(&track(0), &wav)];
+        let mut mixer = Mixer::new(&voices);
+        mixer.mix(0, MIX_RATE as usize);
+        let lost = mixer.finish();
+        assert!(matches!(lost.as_slice(), [(0, Lost::Unreadable(_)), (1, Lost::Silent)]), "{lost:?}");
     }
 
     #[test]

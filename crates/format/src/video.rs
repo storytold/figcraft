@@ -20,7 +20,7 @@ use craft_media::matroska::{self, MkvFile};
 use craft_video::frame::{ColorFamily, Plane, VideoFrame};
 use craft_video::{TrackDecoder, TrackDecoderOptions, VideoError};
 
-use crate::audio::{self, MIX_RATE, Voice};
+use crate::audio::{Lost, MIX_RATE, Mixer, Voice};
 use crate::movie::looks_like_webm;
 
 /// The codecs a [`Soundtrack`] is encoded as.
@@ -428,10 +428,16 @@ const SOUND_BLOCK: usize = MIX_RATE as usize;
 const OPUS_PACKET: u64 = 960;
 
 impl Soundtrack {
-    /// The sound of `voices` (each track with its decoded file) over the first `duration_ms` of
-    /// the timeline, as `codec` ([`CodecId::Aac`](craft_audio::CodecId::Aac) or
-    /// [`CodecId::Opus`](craft_audio::CodecId::Opus)).
-    pub fn encode(voices: &[Voice], duration_ms: u32, codec: craft_audio::CodecId) -> Result<Soundtrack, String> {
+    /// The sound of `voices` (each track with its file) over the first `duration_ms` of the
+    /// timeline, as `codec` ([`CodecId::Aac`](craft_audio::CodecId::Aac) or
+    /// [`CodecId::Opus`](craft_audio::CodecId::Opus)), each file decoded as the timeline reaches
+    /// it; `None` when no voice's file can be read. Also the voices (by index) not, or not all, in
+    /// it, and why.
+    pub fn encode(voices: &[Voice], duration_ms: u32, codec: craft_audio::CodecId) -> Result<(Option<Soundtrack>, Vec<(usize, Lost)>), String> {
+        let mut mixer = Mixer::new(voices);
+        if mixer.is_empty() {
+            return Ok((None, mixer.finish()));
+        }
         let options = craft_audio::EncodeOptions::default();
         let mut enc = craft_audio::PacketEncoder::new(codec, &options, MIX_RATE, 2).map_err(|e| e.to_string())?;
         let frames = u64::from(duration_ms) * u64::from(MIX_RATE) / 1000;
@@ -451,7 +457,7 @@ impl Soundtrack {
         let mut at = 0;
         while at < frames {
             let n = (frames - at).min(SOUND_BLOCK as u64) as usize;
-            packets.extend(enc.encode(&audio::mix(voices, at, n), n).map_err(|e| e.to_string())?);
+            packets.extend(enc.encode(&mixer.mix(at, n), n).map_err(|e| e.to_string())?);
             at += n as u64;
         }
         packets.extend(enc.finish().map_err(|e| e.to_string())?);
@@ -462,7 +468,7 @@ impl Soundtrack {
             let skip = u16::try_from(priming).map_err(|e| e.to_string())?;
             extradata.get_mut(10..12).ok_or("the Opus stream header is too short")?.copy_from_slice(&skip.to_le_bytes());
         }
-        Ok(Soundtrack { packets, extradata, priming, frames })
+        Ok((Some(Soundtrack { packets, extradata, priming, frames }), mixer.finish()))
     }
 
     /// Samples of the encoded stream after the timeline's last one (none for Opus, whose stream

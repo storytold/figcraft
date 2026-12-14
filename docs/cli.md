@@ -238,7 +238,8 @@ are identical.
   WebM file, refused for the same reasons. It is `motion.export {format: "webm"}`.
 - Both video formats carry the page's audio tracks, mixed as the timeline preview plays them
   (each track's trimmed part from its start, at its volume, cut at the end of the timeline): AAC
-  in an MP4, Opus in a WebM. A track whose sound file can't be read is left out with a `note:`
+  in an MP4, Opus in a WebM. A track whose sound file can't be read is left out (or stops where
+  it can't be read further, or is silent when its trim starts past the file's end) with a `note:`
   line naming it; with `--strict`, nothing is written instead.
 - `--strict` (with `fig`, `jam`, `penpot`, `xml`, `mp4` or `webm`, the formats that report what they can't hold) turns
   those notes into a failure: when the export would leave out or change anything, nothing is
