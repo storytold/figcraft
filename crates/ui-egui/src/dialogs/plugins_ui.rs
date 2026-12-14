@@ -345,7 +345,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
                 && let Some(i) = app.session.docs.iter().position(|d| d.uid == source)
             {
                 app.session.active = i;
-                crate::windows::focus_doc(app, ctx, opened);
+                crate::windows::reveal_doc(app, ctx, opened);
             }
         }
     }

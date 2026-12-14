@@ -419,6 +419,18 @@ pub fn focus_doc(app: &mut FigApp, ctx: &Context, uid: u64) {
         }
         return;
     }
+    // Leaving that window's tab is your navigation there, as `doc.switch` is in this one.
+    let left = if win == 0 { app.windows.main_active } else { app.windows.list.iter().find(|w| w.id == win).and_then(|w| w.active) };
+    if let Some(left) = left.filter(|left| *left != uid) {
+        app.session.plugins.expire_switches(left);
+    }
+    reveal_doc(app, ctx, uid);
+}
+
+/// Show open document `uid` in the other window that owns it and bring that window to the front
+/// ([`focus_doc`] without its navigation bookkeeping: a plugin's change callback opened it).
+pub(crate) fn reveal_doc(app: &mut FigApp, ctx: &Context, uid: u64) {
+    let win = app.windows.of(uid);
     if win == 0 {
         app.windows.main_active = Some(uid);
     } else if let Some(w) = app.windows.list.iter_mut().find(|w| w.id == win) {

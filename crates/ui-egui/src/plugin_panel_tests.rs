@@ -184,6 +184,16 @@ fn switching_tabs_in_another_window_keeps_a_callback_switch_quiet() {
         draw_window(&mut u, win);
     }
     assert_eq!(count(&u, draft), 0, "switching tabs in the main window wakes no observer in Draft's window");
+    // The branch menu, from the main window, shows Main in Draft's window and then Draft again:
+    // that is your navigation, so Draft is a change for the observer.
+    for uid in [main, draft] {
+        crate::windows::focus_doc(&mut u.app, &u.ctx.clone(), uid);
+        for _ in 0..2 {
+            draw_window(&mut u, win);
+        }
+    }
+    assert_eq!(shown(&u), Some(draft));
+    assert_ne!(count(&u, draft), 0, "the observer heard about Draft after you came back to it");
 }
 
 #[test]

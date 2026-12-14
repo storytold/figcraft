@@ -93,7 +93,7 @@ impl Runtime {
 
     /// Forget that change callbacks switched to tab `left`: the user navigated away from it.
     /// Navigation between other tabs (another window's, say) keeps what it hid.
-    pub(crate) fn expire_switches(&mut self, left: u64) {
+    pub fn expire_switches(&mut self, left: u64) {
         for p in &mut self.panels {
             if p.switched_to.as_ref().is_some_and(|to| to.file == left) {
                 p.switched_to = None;
@@ -1103,7 +1103,8 @@ fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value)
         open.manifest.api,
         json!({"api": open.manifest.api, "command": open.command, "params": open.params, "selection": s.selection(), "event": event, "values": open.values}),
     );
-    let observe_only = event.get("changes").is_some() && open.read_only_files.remove(&s.ds()?.uid);
+    let automatic = event.get("changes").is_some();
+    let observe_only = automatic && open.read_only_files.remove(&s.ds()?.uid);
     let mut manifest = std::borrow::Cow::Borrowed(&open.manifest);
     if observe_only && manifest.permissions.access != Access::Read {
         manifest.to_mut().permissions.access = Access::Read;
@@ -1112,7 +1113,10 @@ fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value)
         Some(w) => crate::widgets::panel_callback(s, &manifest, &open.label, &mut open.instance, input, w),
         None => call_plugin(s, &manifest, &open.label, &mut open.instance, &input.to_string()),
     };
-    let called = if observe_only {
+    // A widget's redraw and timers apply to the active tab: a change callback may not leave the
+    // widget's file first (its branch can hold a widget with the same id).
+    let stays = automatic && open.widget.is_some();
+    let called = if observe_only || stays {
         // Hold live sync and history until both host commands and any widget redraw have finished.
         let requests = s.ui_requests.len();
         let mut usable = true;
@@ -1124,8 +1128,11 @@ fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value)
                 usable = keep;
                 error
             })?;
-            if before.changes(s.ds()?).next().is_some() || s.plugins.timers != timers {
+            if observe_only && (before.changes(s.ds()?).next().is_some() || s.plugins.timers != timers) {
                 return Err(bad("plugin.event", "history and remote change notifications are read-only"));
+            }
+            if s.ds()?.uid != before.file {
+                return Err(bad("plugin.event", "a widget's change callback cannot switch tabs"));
             }
             Ok(out)
         });

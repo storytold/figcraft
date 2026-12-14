@@ -360,6 +360,47 @@ fn a_rejected_widget_redraw_consumes_the_notification() {
 }
 
 #[test]
+fn a_widget_change_callback_cannot_redraw_the_copy_in_a_branch() {
+    use crate::widgets_tests::W;
+
+    let module = |branch: &Value| {
+        let mut w = W::default();
+        let clicked = w.has(r#""target":"open""#);
+        let changed = w.has(r#""changes""#);
+        let show = w.show(&panel("Watching"));
+        let open = w.call("branch.open", &json!({"id": branch}));
+        let two = json!({"root": {"type": "frame", "children": [{"type": "rectangle", "target": "open"}, {"type": "rectangle"}]}});
+        let redraw = w.render(&two);
+        let render = w.render(&json!({"root": {"type": "frame", "children": [{"type": "rectangle", "target": "open"}]}}));
+        w.build(&format!("(if {clicked} (then {show} (return (i32.const 0)))) (if {changed} (then {open} {redraw} (return (i32.const 0)))) {render}"))
+    };
+    let mut s = Session::new();
+    let mut m = manifest("dial", "write", &[]);
+    m["api"] = json!(16);
+    m["widget"] = json!(true);
+    install(&mut s, m.clone(), &module(&Value::Null));
+    let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
+    let source = s.ds().unwrap().uid;
+    // The branch holds a copy of the widget, with the same id.
+    let branch = ex(&mut s, "branch.create", json!({"name": "Draft"}))["id"].clone();
+    let draft = s.ds().unwrap().uid;
+    let index = s.docs.iter().position(|d| d.uid == source).unwrap();
+    ex(&mut s, "doc.switch", json!({"index": index}));
+    install(&mut s, m, &module(&branch));
+    ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
+    let children = |s: &Session, uid| {
+        let ds = s.docs.iter().find(|d| d.uid == uid).unwrap();
+        ds.doc.node(serde_json::from_value(widget.clone()).unwrap()).unwrap().children.len()
+    };
+    let before = children(&s, draft);
+    rect(&mut s, 30.0);
+    assert!(event_err(&mut s, json!({"id": "dial", "changes": true})).contains("cannot switch tabs"));
+    assert_eq!(children(&s, draft), before, "the branch's copy of the widget is untouched");
+    assert_eq!(s.ds().unwrap().uid, source, "the switch was rolled back");
+    assert!(s.plugins.panel("dial").is_some(), "the panel stays open");
+}
+
+#[test]
 fn a_history_notification_cannot_schedule_a_widget_timer() {
     use crate::widgets_tests::W;
 
