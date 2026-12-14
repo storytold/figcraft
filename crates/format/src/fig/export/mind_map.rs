@@ -27,6 +27,9 @@ pub(super) struct MindTree {
     parents: BTreeMap<NodeId, (NodeId, usize)>,
     /// The branches the nodes' parent links stand for: not written as layers.
     pub(super) lines: BTreeSet<NodeId>,
+    /// The branches of the maps written as trees that are written as connectors (labelled, or
+    /// hidden by hand): only these are marked for FigCraft as their node's branch.
+    pub(super) branches: BTreeSet<NodeId>,
     /// Every node of the maps written as trees: each is marked as a FigCraft mind map node.
     marked: BTreeSet<NodeId>,
     /// The first nodes of the maps written as trees that grow down as org charts.
@@ -94,7 +97,7 @@ fn fold_hidden(
 impl<'d> Exporter<'d> {
     /// Read the tree of every mind map on the board from its branches: the branch arriving at a
     /// node with the lowest id is its parent's, as the editor reads it. A branch joining layers that
-    /// aren't written or aren't nodes stays a connector. A map whose nodes the reader couldn't
+    /// aren't written nodes stays a connector, with a note when it is written. A map whose nodes the reader couldn't
     /// rebuild it from is written as plain frames and connectors, with a note.
     pub(super) fn read_mind_tree(&mut self) {
         let doc = self.doc;
@@ -114,13 +117,19 @@ impl<'d> Exporter<'d> {
         let mut arriving: BTreeMap<NodeId, (NodeId, NodeId, Side)> = BTreeMap::new();
         // Every branch joining two nodes: one that isn't the branch arriving at its node is reported.
         let mut joining = Vec::new();
+        // Written branches with an end off the written nodes (moved onto a shape, or a free end).
+        let mut astray = Vec::new();
         for n in doc.nodes() {
-            let Some(BoardItem::Connector(Connector { from: End::Node { node: a, side, .. }, to: End::Node { node: b, .. }, branch: true, .. })) =
-                n.board
-            else {
+            let Some(BoardItem::Connector(Connector { from, to, branch: true, .. })) = n.board else { continue };
+            if !self.ids.contains_key(&n.id) {
+                continue;
+            }
+            let (End::Node { node: a, side, .. }, End::Node { node: b, .. }) = (from, to) else {
+                astray.push(n);
                 continue;
             };
-            if a == b || !is_node(a) || !is_node(b) || !self.ids.contains_key(&n.id) {
+            if a == b || !is_node(a) || !is_node(b) {
+                astray.push(n);
                 continue;
             }
             joining.push(n);
@@ -135,6 +144,9 @@ impl<'d> Exporter<'d> {
                 "{} reaches a node that has another branch, so it was written as a connector of its own",
                 named("mind map branch", n)
             ));
+        }
+        for n in astray {
+            self.warn(&format!("{} doesn't join two mind map nodes, so it was written as a connector of its own", named("mind map branch", n)));
         }
         // Siblings in the editor's order: left to right in an org chart, top to bottom on a side.
         let mut siblings: BTreeMap<NodeId, Vec<(f64, NodeId)>> = BTreeMap::new();
@@ -191,11 +203,13 @@ impl<'d> Exporter<'d> {
             }
             // Each of the first node's children keeps the side it grows on: where it lies may be
             // stale (a fold leaves it behind when the first node moves).
+            // As the editor reads a branch's start: from the left it grows left, from the bottom
+            // down (an org chart, above), from any other side (the top, or `Auto`) right.
             for k in &firsts {
                 match arriving.get(k).map(|a| a.2) {
                     Some(Side::Left) => _ = tree.sides.insert(*k, "left"),
-                    Some(Side::Right) => _ = tree.sides.insert(*k, "right"),
-                    _ => {}
+                    Some(Side::Bottom) | None => {}
+                    Some(_) => _ = tree.sides.insert(*k, "right"),
                 }
             }
             for kid in &map[1..] {
@@ -204,8 +218,12 @@ impl<'d> Exporter<'d> {
                     // A labelled branch is written as its connector, which carries the label, and so
                     // is one hidden by hand, which keeps its visibility; the reader draws the others.
                     let by_hand = |line: NodeId| !hidden.contains(&line) && doc.node(line).is_some_and(|l| !l.visible);
-                    if let Some(&(line, _, _)) = arriving.get(kid).filter(|a| !labels.contains_key(&a.0) && !by_hand(a.0)) {
-                        tree.lines.insert(line);
+                    if let Some(&(line, _, _)) = arriving.get(kid) {
+                        if labels.contains_key(&line) || by_hand(line) {
+                            tree.branches.insert(line);
+                        } else {
+                            tree.lines.insert(line);
+                        }
                     }
                 }
             }
@@ -219,7 +237,7 @@ impl<'d> Exporter<'d> {
             ));
         }
         if !tree.marked.is_empty() {
-            self.warn("mind map branches were written as their nodes' parent links: their colour, ends, dashes and weight, and the nodes' text sizes, reopen as FigCraft's own");
+            self.warn("mind map branches were written as their nodes' parent links: their colour, ends, dashes and weight, and the nodes' text sizes, line heights, letter spacing and variable font axis values, reopen as FigCraft's own");
         }
         self.mind = tree;
     }

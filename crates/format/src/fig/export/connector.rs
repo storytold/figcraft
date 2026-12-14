@@ -102,7 +102,7 @@ impl<'d> Exporter<'d> {
         // A branch's label keeps its own visibility, as it is with its map unfolded: the record's is
         // the branch's, and a fold hides both.
         let label_shown = c.branch.then(|| self.carried_label(n).map(|(l, _)| l.visible || self.mind.fold_hidden.contains(&l.id))).flatten();
-        if let Some(kept) = kept_for_figcraft(c, reversed, label_shown) {
+        if let Some(kept) = kept_for_figcraft(c, reversed, self.mind.branches.contains(&n.id), label_shown) {
             let entry = o(vec![("pluginID", s(CONNECTOR_STASH.0)), ("value", s(&kept)), ("key", s(CONNECTOR_STASH.1))]);
             match f.iter_mut().find(|(k, _)| *k == "pluginData") {
                 Some((_, Kv::Array(list))) => list.push(entry),
@@ -181,20 +181,23 @@ impl<'d> Exporter<'d> {
 /// What connector `c` has that the format can't say, as plugin data for FigCraft
 /// ([`CONNECTOR_STASH`]): which caps (start, end) are reversed triangles (`reversed`), and the side
 /// an end placed on its layer by hand leaves by (the format's magnet is the side's middle, so such
-/// an end is written without one). A mind map's branch is marked (`branch`), with its label's own
-/// visibility (`labelVisible`, from `label_shown`). `None` when there's nothing to keep.
-fn kept_for_figcraft(c: &Connector, reversed: [bool; 2], label_shown: Option<bool>) -> Option<String> {
+/// an end is written without one). The branch a mind map's tree takes for its node is marked
+/// (`tree_branch`, `branch`); a mind map's branch keeps its label's own visibility (`labelVisible`,
+/// from `label_shown`). `None` when there's nothing to keep.
+fn kept_for_figcraft(c: &Connector, reversed: [bool; 2], tree_branch: bool, label_shown: Option<bool>) -> Option<String> {
     let mut kept = serde_json::Map::new();
     if reversed.contains(&true) {
         kept.insert("reversedCaps".into(), serde_json::json!(reversed));
     }
-    // A mind map's branch written as its connector (it carries a label): the reader takes it for
-    // the branch of the map it joins.
-    if c.branch {
+    // A tree's branch written as its connector (it carries a label): the reader takes it for the
+    // branch of the map it joins. Another branch joining the same nodes stays a connector.
+    if tree_branch {
         kept.insert("branch".into(), serde_json::json!(true));
-        if let Some(shown) = label_shown {
-            kept.insert("labelVisible".into(), serde_json::json!(shown));
-        }
+    }
+    if c.branch
+        && let Some(shown) = label_shown
+    {
+        kept.insert("labelVisible".into(), serde_json::json!(shown));
     }
     for (key, end) in [("fromSide", &c.from), ("toSide", &c.to)] {
         if let End::Node { side, at: Some(_), .. } = end

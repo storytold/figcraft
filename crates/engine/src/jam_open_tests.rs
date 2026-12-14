@@ -634,13 +634,17 @@ fn links_on_mind_map_topics_open_again() {
 }
 
 /// A folded map moved past the nodes its fold left behind opens growing the way it did: unfolded,
-/// its children are on the side they were.
+/// its children are on the side they were, also one whose branch leaves by no side of its own.
 #[test]
 fn a_folded_map_moved_past_its_hidden_nodes_keeps_its_sides() {
     use crate::board_tests::id;
     let mut s = crate::board_tests::board();
-    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["A", "B"]})).unwrap();
+    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["A", "B", "C"]})).unwrap();
     let root = id(&out, "id");
+    let auto = id(&out["children"][2], "connector");
+    s.execute("board.reattach", &json!({"id": auto, "end": "from", "target": root, "side": "auto"})).unwrap();
+    let Some(figcraft_doc::BoardItem::Connector(c)) = &s.doc().unwrap().node(auto).unwrap().board else { panic!("a branch") };
+    assert!(c.branch && matches!(c.from, figcraft_doc::End::Node { side: figcraft_doc::Side::Auto, .. }));
     s.execute("board.mindMapFold", &json!({"id": root, "folded": true})).unwrap();
     s.execute("transform.move", &json!({"ids": [root], "dx": 3000, "dy": 0})).unwrap();
     let before = mind_maps(&s);
@@ -651,9 +655,63 @@ fn a_folded_map_moved_past_its_hidden_nodes_keeps_its_sides() {
     assert_eq!(crate::board::mind_sides(opened.doc().unwrap(), root2), Some(crate::board::MindSides::Right));
     let doc = opened.doc().unwrap();
     let r = doc.world_bounds(root2).unwrap();
-    for kid in ["A", "B"] {
+    for kid in ["A", "B", "C"] {
         assert!(doc.world_bounds(mind_node(&opened, kid)).unwrap().x0 > r.x1, "{kid} grows right of the root");
     }
+}
+
+/// A second branch between the same two nodes, with a label, opens as a connector of its own
+/// carrying that label beside the map's own branch, which carries none.
+#[test]
+fn a_labelled_second_branch_between_two_nodes_stays_a_connector() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["A", "B"]})).unwrap();
+    let a = id(&out["children"][0], "id");
+    let second = id(&out["children"][1], "connector");
+    s.execute("board.reattach", &json!({"id": second, "end": "to", "target": a})).unwrap();
+    s.execute("board.label", &json!({"id": second, "text": "again"})).unwrap();
+    let (_, opened, _) = jam_round_trip(&mut s, "mind-second-label");
+    let doc = opened.doc().unwrap();
+    let (root, a) = (mind_node(&opened, "Root"), mind_node(&opened, "A"));
+    let joining: Vec<(figcraft_doc::NodeId, bool)> = doc
+        .nodes()
+        .filter_map(|n| match &n.board {
+            Some(figcraft_doc::BoardItem::Connector(c)) if c.from.node() == Some(root) && c.to.node() == Some(a) => Some((n.id, c.branch)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(joining.len(), 2, "both lines come back: {joining:?}");
+    let labelled: Vec<figcraft_doc::NodeId> = doc
+        .nodes()
+        .filter_map(|n| match n.board {
+            Some(figcraft_doc::BoardItem::Label { connector }) => Some(connector),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labelled.len(), 1);
+    assert!(joining.contains(&(labelled[0], false)), "the label is on the connector of its own: {joining:?}");
+    assert!(joining.iter().any(|j| j.1 && j.0 != labelled[0]), "the map's branch carries no label: {joining:?}");
+    assert_eq!(labels(&opened).keys().collect::<Vec<_>>(), vec!["again"]);
+}
+
+/// A branch with an end moved onto a board shape is written as a connector, with a note naming it.
+#[test]
+fn a_branch_moved_onto_a_shape_is_reported() {
+    use crate::board_tests::id;
+    let mut s = crate::board_tests::board();
+    let out = s.execute("board.mindMap", &json!({"x": 0, "y": 0, "text": "Root", "children": ["A", "B"]})).unwrap();
+    let line = id(&out["children"][1], "connector");
+    let shape = id(&s.execute("board.shape", &json!({"x": 600, "y": 400, "width": 100, "height": 100})).unwrap(), "id");
+    s.execute("board.reattach", &json!({"id": line, "end": "to", "target": shape})).unwrap();
+    let Some(figcraft_doc::BoardItem::Connector(c)) = &s.doc().unwrap().node(line).unwrap().board else { panic!("a connector") };
+    assert!(c.branch && c.to.node() == Some(shape), "still a branch, now ending on the shape");
+    let (warnings, opened, _) = jam_round_trip(&mut s, "mind-onto-shape");
+    assert!(
+        warnings.iter().any(|w| w.starts_with("mind map branch") && w.contains(&format!("(layer {})", line.0)) && w.contains("two mind map nodes")),
+        "{warnings:?}"
+    );
+    assert_eq!(connector_kinds(&opened), (1, 1), "the map's branch to A, and the line to the shape");
 }
 
 /// Bold and italic text on part of a topic, and an underline on all of another, come back.

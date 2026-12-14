@@ -202,11 +202,12 @@ are identical.
   text; a map of one node, the side each branch grows on, an org chart and a fold, with what
   it hides and what under it was hidden by hand, are kept, and a branch with a label, or one
   hidden by hand, is written as its connector and opens as the branch, with its label, shown or
-  hidden as it was; the other branches' own look and the nodes' text sizes are not kept, with a
-  `note:` line; a map with a node holding a picture, drawing a box, turned, in another frame or
+  hidden as it was; the other branches' own look and the nodes' text sizes, line heights, letter
+  spacing and variable font axis values are not kept, with a `note:` line; a map with a node holding a picture, drawing a box, turned, in another frame or
   section than its first node, or more than a million units from its page's or frame's origin is
   written as frames joined by connectors, unfolded (a layer hidden by hand stays hidden), with a
-  `note:` line naming the node; a second branch reaching a node is written as a connector, and
+  `note:` line naming the node; a second branch reaching a node, or a branch with an end moved off the map's nodes
+  (onto a shape, or a free point), is written as a connector, and
   nodes in a loop of branches as frames joined by connectors, each with a `note:` line), and
   every other layer as `--format fig` writes it. Ink strokes, tables, code blocks, stamps,
   stickers, washi tape and link cards are written as their plain layers, with a `note:`
