@@ -188,7 +188,12 @@ pub(crate) fn open_panel(
 
 impl OpenPanel {
     pub fn has_pending_event(&self, s: &Session) -> bool {
-        s.ds().is_ok_and(|ds| !defer_panel_events(ds) && self.changes(ds).next().is_some())
+        s.ds().is_ok_and(|ds| self.has_pending_event_in(ds))
+    }
+
+    /// Whether open file `ds` has changes waiting for this panel, active or not.
+    pub fn has_pending_event_in(&self, ds: &crate::DocState) -> bool {
+        !defer_panel_events(ds) && self.changes(ds).next().is_some()
     }
 
     fn observes_file(&self, uid: u64) -> bool {
@@ -1123,7 +1128,8 @@ fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value)
 /// another editing handler that already caught up. Panels still owed an event keep it.
 pub(crate) fn settle_panel_event(s: &mut Session, id: &str) {
     let Some(before) = s.plugins.delivering.take() else { return };
-    let Some(ds) = s.docs.get(s.active) else { return };
+    // Settle against the file the event was delivered for, even if the callback switched tabs.
+    let Some(ds) = s.docs.iter().find(|d| d.uid == before.file).or_else(|| s.docs.get(s.active)) else { return };
     let edited = before.changes(ds).next().is_some();
     for panel in &mut s.plugins.panels {
         if panel.manifest.id == id {

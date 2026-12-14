@@ -181,6 +181,66 @@ fn a_callback_that_opens_another_windows_tab_ends_the_frames_deliveries() {
     let ds = u.app.session.ds().unwrap();
     assert_eq!(ds.uid, branch, "the first callback opened the branch");
     assert!(ds.doc.node(ds.page).unwrap().children.is_empty(), "the second panel did not edit the branch");
+    let main_layers = |u: &Ui| u.app.session.docs.iter().find(|d| d.uid == main).map(|d| d.doc.node(d.page).unwrap().children.len()).unwrap();
+    let before = main_layers(&u);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.ds().unwrap().uid, main, "the opener's event was consumed for the file it was delivered for");
+    assert_eq!(main_layers(&u), before + 1, "the second panel got its event for its own file");
+    // The second panel's edit is a real change for the opener: it answers it once, then stays idle.
+    u.app.run("plugin.close", json!({"id": "org.test.panel"})).unwrap();
+    u.frame(vec![]);
+    for _ in 0..3 {
+        u.frame(vec![]);
+        assert_eq!(u.app.session.ds().unwrap().uid, main, "the opener does not requeue itself");
+    }
+    let branch_doc = u.app.session.docs.iter().find(|d| d.uid == branch).unwrap();
+    assert!(branch_doc.doc.node(branch_doc.page).unwrap().children.is_empty(), "the branch stays untouched");
+    assert_eq!(u.app.windows.of(branch), win, "the branch stays in its window");
+}
+
+#[test]
+fn a_remote_edit_wakes_the_idle_detached_window_whose_panel_it_concerns() {
+    use figcraft_engine::figcraft_collab::message::{ClientMsg, ServerMsg};
+    use figcraft_engine::figcraft_collab::{Client, Limits, Outgoing, Server};
+    use figcraft_engine::live::Event;
+
+    let (mut h, rect) = crate::live_tests::Harness::new();
+    h.joined();
+    // Hana stays connected to rename the rectangle later.
+    let mut server = Server::new(h.app.session.doc().unwrap().clone(), "", Limits::default());
+    let ClientMsg::Hello(host) = Client::hello("f", "", "Hana", "") else { panic!("no hello") };
+    let (hana_id, outs) = server.join(host).unwrap();
+    let Some(Outgoing::To(_, welcome)) = outs.into_iter().next() else { panic!("no welcome") };
+    let mut hana = Client::join(welcome).unwrap();
+    let ClientMsg::Hello(me) = Client::hello("f", "", "Ada", "") else { panic!("no hello") };
+    let (_, outs) = server.join(me).unwrap();
+    let w = outs.into_iter().find_map(|o| if let Outgoing::To(_, w @ ServerMsg::Welcome { .. }) = o { Some(w) } else { None }).unwrap();
+    h.send(vec![Event::Sync(w)]);
+    h.frames(2);
+    assert!(h.app.session.live_shared());
+
+    let shared = h.app.session.ds().unwrap().uid;
+    open_panel(&mut h.app.session, 15);
+    h.ctx.set_embed_viewports(false);
+    let win = crate::windows::open(&mut h.app, &h.ctx, None, None, None).unwrap();
+    let other = h.app.session.ds().unwrap().uid;
+    crate::windows::take_tabs(&mut h.app, win, &[shared, other], Some(shared));
+    let vp = crate::windows::viewport(win);
+    let woken = |out: &egui::FullOutput| out.viewport_output.get(&vp).is_some_and(|v| v.repaint_delay.is_zero());
+    h.frames(2);
+    assert!(!woken(&h.frame_output(vec![])), "the detached window is idle");
+
+    let mut renamed = hana.document().clone();
+    renamed.node_mut(rect).unwrap().name = "Renamed".into();
+    let batch = hana.edit(&renamed).unwrap().unwrap();
+    for o in server.receive(hana_id, batch) {
+        if let Outgoing::All(m @ ServerMsg::Changes(_)) = o {
+            h.send(vec![Event::Sync(m)]);
+        }
+    }
+    assert!(woken(&h.frame_output(vec![])), "the collaborator's edit wakes the window that delivers it");
+    let ds = h.app.session.docs.iter().find(|d| d.uid == shared).unwrap();
+    assert_eq!(ds.doc.node(rect).unwrap().name, "Renamed");
 }
 
 #[test]

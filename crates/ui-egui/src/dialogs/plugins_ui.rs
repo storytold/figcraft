@@ -344,6 +344,20 @@ fn window_panels(app: &FigApp) -> impl Iterator<Item = &OpenPanel> {
     app.session.plugins.panels.iter().filter(move |p| p.opening_file.is_none_or(|uid| showing_active && app.shows(uid)))
 }
 
+/// Wake the detached windows whose shown file has changes waiting for one of their panels: a
+/// window delivers them only when it draws, and a change from elsewhere (a collaborator's edit)
+/// does not repaint it.
+pub fn wake_detached_panels(app: &FigApp, ctx: &Context) {
+    let s = &app.session;
+    for w in &app.windows.list {
+        let Some(ds) = w.active.and_then(|uid| s.docs.iter().find(|d| d.uid == uid)) else { continue };
+        let pending = s.plugins.panels.iter().any(|p| p.opening_file.is_some_and(|uid| app.windows.of(uid) == w.id) && p.has_pending_event_in(ds));
+        if pending {
+            ctx.request_repaint_of(crate::windows::viewport(w.id));
+        }
+    }
+}
+
 fn is_docked(p: &OpenPanel) -> bool {
     p.panel.placement == Placement::Sidebar
 }
