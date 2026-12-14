@@ -385,14 +385,22 @@ and a note in its instructions saying so:
   version, `version.compare` for the whole file), `version.list`, `inspect.assets`,
   `inspect.readyForDev`, comments, variables and styles;
 - `offer_export`, which lists the assets in and under layers (export settings, icons as SVG, images
-  as PNG) as a card in the conversation with an **Export** button. Nothing is written until
-  the person clicks it; the click runs the Inspect tab's own export (a save dialog for one file, a
-  folder for several).
+  as PNG) as a card in the conversation with an **Export** button. The card shows the first few
+  entries and a header that opens to list every one. Nothing is written until the person clicks
+  Export; the click runs the Inspect tab's own export (a save dialog for one file, a folder for
+  several). It works only while the file the list came from is in front. If the assets changed
+  since (one added under a listed frame, one gone, another format), nothing is written: the card
+  shows the list as it is now, to be confirmed again.
 
-Asking for a frame's React code gets `inspect.code`'s text as it is; asking what changed since a
-saved version gets the comparison's list. Any other tool, including one the model remembers from
-earlier in the conversation, is refused with a message saying Developer Mode only inspects, and so
-is a call made after the person switched to Developer Mode during a turn. A command-line agent gets
+Asking for a frame's React code shows `inspect.code`'s text whole, in a code block with Copy,
+however much of it the model is sent (a tool result is clipped for the model). Asking what changed
+since a saved version gets the comparison's list.
+
+Any other tool is refused with a message saying Developer Mode only inspects. That includes one
+the model remembers from earlier in the conversation, and a call made after the person switched to
+Developer Mode during a turn. A turn sent in Developer Mode stays read-only to its end, even if the
+person switches back to Design meanwhile. The window checks every call the agent makes, whether
+the Agent tab is showing or not, and runs only reads while either holds. A command-line agent gets
 the same tool list and refusals from FigCraft's endpoint; its own tools (its shell, its file edits)
 are the program's and are not FigCraft's to limit. The panel says it is in Developer Mode above the
 composer, offers reading requests on an empty conversation, and leaves out the editing asks and the

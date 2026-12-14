@@ -57,6 +57,9 @@ pub enum ChatEvent {
     Permission { id: String, name: String, args: Value, reason: String, reply: Sender<bool> },
     /// Assets the agent offers to export (Developer Mode): written only when the person confirms.
     ExportOffer(Vec<crate::readonly::OfferedAsset>),
+    /// Code a layer's `inspect.code` returned (Developer Mode), whole: shown as it is, however
+    /// much of it the model was sent.
+    Code { language: String, code: String },
     /// Tokens used so far.
     Usage(Usage),
     /// The request failed (network, provider, a bad answer).
@@ -86,8 +89,8 @@ pub struct Agent {
     /// Developer Mode, shared with the panel: a turn started while it is set gets the read-only
     /// tools, and any other call is refused while it is set or the turn started with it.
     pub read_only: Arc<AtomicBool>,
-    /// The running turn started in Developer Mode.
-    turn_read_only: bool,
+    /// The running turn started in Developer Mode (shared with a command-line agent's endpoint).
+    turn_read_only: Arc<AtomicBool>,
     did_edit: bool,
     reviewed: bool,
     /// The panel's event stream, for tool calls a command-line agent makes over MCP (they arrive
@@ -158,7 +161,7 @@ impl Agent {
             permission: Arc::new(AtomicU8::new(0)),
             review: Arc::new(AtomicBool::new(true)),
             read_only: Arc::new(AtomicBool::new(false)),
-            turn_read_only: false,
+            turn_read_only: Arc::new(AtomicBool::new(false)),
             did_edit: false,
             reviewed: false,
             sink: None,
@@ -213,7 +216,7 @@ impl Agent {
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
         let context = context.filter(|c| !c.trim().is_empty());
-        self.turn_read_only = self.read_only.load(Ordering::Relaxed);
+        self.turn_read_only.store(self.read_only.load(Ordering::Relaxed), Ordering::Relaxed);
         if self.provider.kind.is_cli() {
             let prompt = context.map_or_else(|| text.to_string(), |c| format!("{c}\n\n{text}"));
             return self.run_cli_turn(&prompt, &images, out, cancel);
@@ -387,6 +390,7 @@ impl Agent {
                 edited: self.cli_edited.clone(),
                 skills: self.skills.clone(),
                 read_only: self.read_only.clone(),
+                turn_read_only: self.turn_read_only.clone(),
             };
             let endpoint = crate::mcp_http::start(self.backend.clone(), gate).map_err(|e| format!("can't serve FigCraft's tools: {e}"))?;
             self.endpoint = Some(endpoint);
@@ -394,7 +398,8 @@ impl Agent {
         let endpoint = self.endpoint.as_ref().ok_or_else(|| "can't serve FigCraft's tools".to_string())?;
         let workdir = self.workdir.clone().unwrap_or_else(|| std::env::temp_dir().join("figcraft-agent"));
         let session = self.cli_session.as_ref().filter(|(k, _)| *k == kind).map(|(_, s)| s.clone());
-        let system = if self.turn_read_only { format!("{}\n\n---\n{}", app_rules(), crate::readonly::NOTE) } else { app_rules() };
+        let system =
+            if self.turn_read_only.load(Ordering::Relaxed) { format!("{}\n\n---\n{}", app_rules(), crate::readonly::NOTE) } else { app_rules() };
         let turn = crate::cli::Turn {
             kind,
             program: &program,
@@ -558,6 +563,10 @@ impl Agent {
             title: tool_title(&call.name, &call.args),
             text: summarize(&text),
         });
+        // The person gets the code whole; the model only what fits.
+        if let Some((language, code)) = crate::readonly::shown_code(&call.name, &call.args, &result) {
+            out(ChatEvent::Code { language, code });
+        }
         Block::ToolResult { id: call.id, name: call.name, ok: !result.is_error, text, images }
     }
 
@@ -668,12 +677,16 @@ impl Agent {
 
     /// The instructions and tools the running turn sends: the read-only ones in Developer Mode.
     fn instructions(&self) -> (&str, &[Value]) {
-        if self.turn_read_only { (self.read_system.as_str(), self.read_tools.as_slice()) } else { (self.system.as_str(), self.tools.as_slice()) }
+        if self.turn_read_only.load(Ordering::Relaxed) {
+            (self.read_system.as_str(), self.read_tools.as_slice())
+        } else {
+            (self.system.as_str(), self.tools.as_slice())
+        }
     }
 
     /// Developer Mode holds for this call: the turn started in it, or the person turned it on since.
     fn reading_only(&self) -> bool {
-        self.turn_read_only || self.read_only.load(Ordering::Relaxed)
+        self.turn_read_only.load(Ordering::Relaxed) || self.read_only.load(Ordering::Relaxed)
     }
 
     /// Characters every API request carries besides the conversation: the instructions and the
@@ -1829,5 +1842,62 @@ mod tests {
         assert!(result(4).contains("Developer Mode only inspects") && result(5).contains("Developer Mode only inspects"), "edits are refused");
         assert!(commands.iter().all(|c| c.starts_with("inspect.") || c == "version.compare"), "nothing was written: {commands:?}");
         assert_eq!(s.undo_depth(), depth, "and the file is unchanged");
+    }
+
+    #[test]
+    fn code_longer_than_the_model_is_sent_reaches_the_conversation_whole() {
+        use figcraft_engine::Session;
+        let mut s = Session::new();
+        let f = s.execute("node.create", &json!({"type": "frame", "name": "Long page", "width": 400, "height": 400})).expect("a frame")["id"]
+            .as_u64()
+            .expect("its id");
+        let words = "A paragraph long enough that a few hundred of them make more code than one tool result carries. ".repeat(3);
+        for i in 0..300 {
+            s.execute("node.create", &json!({"type": "text", "parent": f, "y": i * 20, "text": format!("{i} {words}")})).expect("a text");
+        }
+        let code = s.execute("inspect.code", &json!({"id": f, "language": "react"})).expect("code")["code"].as_str().expect("text").to_string();
+        assert!(code.len() > TOOL_TEXT_MAX, "longer than the model is sent: {}", code.len());
+
+        let call = json!({"name": crate::readonly::READ_TOOL, "arguments": json!({"command": "inspect.code", "params": {"id": f, "language": "react"}}).to_string()});
+        let (base, bodies) = stand_in(json!({"data": [{"id": "m", "context_window": 1_000_000, "max_output_tokens": 8_192}]}), move |n| {
+            if n == 1 {
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": call}]}, "finish_reason": "tool_calls"}]})
+            } else {
+                json!({"choices": [{"delta": {"content": "Here it is."}, "finish_reason": "stop"}]})
+            }
+        });
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        let shown = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = shown.clone();
+        let turn = std::thread::spawn(move || {
+            let mut p = Provider::new("Stand-in", ApiKind::OpenAiCompletions, &base);
+            p.model = "m".into();
+            p.api_key = "k".into();
+            let mut agent = Agent::new(p, remote);
+            agent.read_only.store(true, Ordering::Relaxed);
+            let out = move |e: ChatEvent| {
+                if let ChatEvent::Code { language, code } = e
+                    && let Ok(mut o) = seen.lock()
+                {
+                    o.push((language, code));
+                }
+            };
+            agent.run_turn("the React code of the page", None, &out, &Arc::new(AtomicBool::new(false)))
+        });
+        while !turn.is_finished() {
+            let Ok(call) = bridge.calls.recv_timeout(std::time::Duration::from_millis(20)) else { continue };
+            let command = call.params["command"].as_str().unwrap_or_default().to_string();
+            let _ = call.reply.send(s.execute(&command, &call.params["params"]).map_err(|e| e.to_string()));
+        }
+        turn.join().expect("the turn ends").expect("and succeeds");
+
+        let shown = shown.lock().map(|o| o.clone()).unwrap_or_default();
+        assert_eq!(shown.len(), 1, "one block of code");
+        assert_eq!(shown[0].0, "react");
+        assert!(shown[0].1 == code, "the conversation shows inspect.code's text whole");
+        let sent: Vec<String> = bodies.try_iter().collect();
+        let v: Value = serde_json::from_str(sent.last().map_or("", String::as_str)).unwrap_or(Value::Null);
+        let to_model = v["messages"].as_array().and_then(|m| m.iter().rev().find(|x| x["role"] == "tool")).cloned().unwrap_or(Value::Null);
+        assert!(to_model["content"].as_str().is_some_and(|t| t.len() < code.len()), "while the model gets a clipped copy");
     }
 }

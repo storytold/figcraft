@@ -65,7 +65,7 @@ fn a_tool_call_becomes_a_control_request_and_its_answer_comes_back() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut requests = Vec::new();
     while requests.is_empty() && Instant::now() < deadline {
-        requests = chat.take_bridge_calls(None);
+        requests = chat.take_bridge_calls(None, false);
         if requests.is_empty() {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -609,25 +609,124 @@ impl crate::Services for Folder {
     }
 }
 
-#[test]
-fn offered_assets_are_written_only_when_the_person_exports_them() {
-    let dir = std::env::temp_dir().join(format!("figcraft-agent-offer-{}", std::process::id()));
+/// Two frames with export settings in the file in front, and the folder exports go to (empty).
+fn two_assets(tag: &str) -> Option<(crate::FigApp, std::path::PathBuf, Vec<u64>)> {
+    let dir = std::env::temp_dir().join(format!("figcraft-agent-offer-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut s = figcraft_engine::Session::new();
-    let mut assets = Vec::new();
+    let mut ids = Vec::new();
     for name in ["Logo", "Badge"] {
-        let id = node(&mut s, json!({"type": "frame", "name": name, "width": 32, "height": 32})).expect("a frame");
-        s.execute("export.add", &json!({"ids": [id]})).expect("an export setting");
-        assets.push(figcraft_agent::readonly::OfferedAsset { id, name: name.into(), kind: "export".into(), exports: vec!["PNG 1x".into()] });
+        let id = node(&mut s, json!({"type": "frame", "name": name, "width": 32, "height": 32}))?;
+        s.execute("export.add", &json!({"ids": [id]})).ok()?;
+        ids.push(id);
     }
-    let mut app = crate::FigApp::new(s, Box::new(Folder(dir.clone())));
+    Some((crate::FigApp::new(s, Box::new(Folder(dir.clone()))), dir, ids))
+}
+
+/// The agent offers the assets of `ids` in the file in front, as `offer_export` does in a turn:
+/// the card's index.
+fn offer(app: &mut crate::FigApp, ids: &[u64]) -> Option<usize> {
+    let listed = app.session.execute("inspect.assets", &json!({"ids": ids})).ok()?;
+    let assets: Vec<figcraft_agent::readonly::OfferedAsset> = serde_json::from_value(listed["assets"].clone()).ok()?;
+    app.chat.begin_turn(&app.session);
     app.chat.apply(figcraft_agent::ChatEvent::ExportOffer(assets));
-    let i = app.chat.entries.iter().position(|e| matches!(e, Entry::Exports(_))).expect("the offer is a card");
+    app.chat.entries.iter().rposition(|e| matches!(e, Entry::Exports { .. }))
+}
+
+fn files_in(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0)
+}
+
+#[test]
+fn offered_assets_are_written_only_when_the_person_exports_them() {
+    let (mut app, dir, ids) = two_assets("click").expect("a file with two assets");
+    let i = offer(&mut app, &ids).expect("the offer is a card");
     assert!(!dir.exists(), "nothing is written by the offer");
 
     crate::chat::export_offered(&mut app, i);
     app.poll_dialog(&egui::Context::default());
-    let written = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
-    assert_eq!(written, 2, "Export writes both into the folder picked");
+    assert_eq!(files_in(&dir), 2, "Export writes both into the folder picked");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_offer_exports_nothing_from_another_file_with_the_same_layer_ids() {
+    let (mut app, dir, ids) = two_assets("other-file").expect("a file with two assets");
+    let i = offer(&mut app, &ids).expect("the offer is a card");
+    // Another file in front, holding layers with the same ids and export settings of its own.
+    app.session.execute("file.new", &json!({})).expect("a new file");
+    for name in ["Logo", "Badge"] {
+        let id = node(&mut app.session, json!({"type": "frame", "name": name, "width": 32, "height": 32})).expect("a frame");
+        app.session.execute("export.add", &json!({"ids": [id]})).expect("an export setting");
+    }
+    assert!(ids.iter().all(|id| app.session.doc().is_ok_and(|d| d.contains(figcraft_doc::NodeId(*id)))), "the ids overlap");
+
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(files_in(&dir), 0, "nothing is exported from the wrong file");
+    assert!(app.chat.error.is_some(), "and the panel says why");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_asset_added_after_the_offer_is_shown_before_anything_is_exported() {
+    let (mut app, dir, ids) = two_assets("changed").expect("a file with two assets");
+    let i = offer(&mut app, &ids).expect("the offer is a card");
+    // An image-sized icon frame added under an offered frame, with an export setting of its own.
+    let inner = node(&mut app.session, json!({"type": "frame", "name": "Inner", "parent": ids[0], "width": 8, "height": 8})).expect("a child");
+    app.session.execute("export.add", &json!({"ids": [inner]})).expect("an export setting");
+
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(files_in(&dir), 0, "the list changed: nothing is written");
+    let listed = match &app.chat.entries[i] {
+        Entry::Exports { assets, .. } => assets.iter().map(|a| a.id).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    assert!(listed.contains(&inner), "the card now lists it: {listed:?}");
+
+    // Confirmed again, the refreshed list is what is written.
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(files_in(&dir), 3, "every listed asset, the new one included");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_window_refuses_an_edit_for_a_developer_mode_turn_whatever_the_agent_tab_shows() {
+    // `developer_mode` / `turn` / whether the edit reaches the control queue.
+    for (developer_mode, turn, runs) in [(true, false, false), (false, true, false), (false, false, true)] {
+        let (bridge, remote) = figcraft_agent::bridge::pair("Test Agent", Arc::new(|| {}));
+        let mut chat = Chat::default();
+        chat.bridge = Some(bridge);
+        chat.running = true;
+        chat.turn_read_only = turn;
+        let agent = std::thread::spawn(move || remote.request("engine.execute", json!({"command": "node.create", "params": {"type": "frame"}})));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut requests = Vec::new();
+        while requests.is_empty() && !agent.is_finished() && Instant::now() < deadline {
+            requests = chat.take_bridge_calls(None, developer_mode);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The panel was never drawn: the agent's own flag still follows the window.
+        assert_eq!(chat.read_only, developer_mode);
+        if runs {
+            assert_eq!(requests.len(), 1, "outside Developer Mode the call runs");
+            // Unanswered: the agent thread is let go.
+            drop(requests);
+            chat.pump();
+        } else {
+            assert!(requests.is_empty(), "{developer_mode} {turn}: the edit is not run");
+            let answer = agent.join().expect("the agent thread");
+            assert!(answer.is_err_and(|e| e.contains("Developer Mode only inspects")), "and the agent is told why");
+        }
+    }
+}
+
+#[test]
+fn inspect_code_is_kept_whole_in_the_conversation() {
+    let mut chat = Chat::default();
+    let code = "export function Card() {}\n".repeat(5_000);
+    chat.apply(figcraft_agent::ChatEvent::Code { language: "react".into(), code: code.clone() });
+    assert!(matches!(chat.entries.last(), Some(Entry::Code { code: c, .. }) if *c == code), "the block holds the code as Inspect made it");
 }

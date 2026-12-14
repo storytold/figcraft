@@ -547,7 +547,8 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
     {
         crate::control_async::poll(app, ctx);
         let roots = app.automation_roots.clone();
-        let calls = app.chat.take_bridge_calls(roots);
+        let developer_mode = crate::chat::developer_mode(app);
+        let calls = app.chat.take_bridge_calls(roots, developer_mode);
         app.control_queue.extend(calls);
     }
     let now = app.clock.now();

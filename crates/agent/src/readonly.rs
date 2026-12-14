@@ -36,12 +36,42 @@ pub const READ_COMMANDS: &[&str] = &[
     "style.list",
 ];
 
+/// The engine commands the reading tools run beside [`READ_COMMANDS`] (`design_context`,
+/// `component_mappings`, `design_documents`).
+const HELPER_COMMANDS: &[&str] = &["codeConnect.list", "library.list"];
+
+/// The window methods the reading tools call beside `engine.execute`.
+const READ_METHODS: &[&str] = &["document.inspect", "node.get", "ui.render", "ui.screenshot", "ui.inspect"];
+
+/// Whether the window may run one call (`method` with `params`) for a Developer Mode turn: what
+/// the reading tools send, and nothing else. The window checks every call with it, so a tool the
+/// agent's own gate let through by mistake still changes nothing.
+pub fn dispatch_allows(method: &str, params: &Value) -> bool {
+    match method {
+        "engine.execute" => params.get("command").and_then(Value::as_str).is_some_and(|c| READ_COMMANDS.contains(&c) || HELPER_COMMANDS.contains(&c)),
+        m => READ_METHODS.contains(&m),
+    }
+}
+
+/// The code an `inspect.code` call made through [`READ_TOOL`] returned, whole, and its language:
+/// the conversation shows it as it is, however much of it the model is sent.
+pub fn shown_code(name: &str, args: &Value, result: &ToolResult) -> Option<(String, String)> {
+    if name != READ_TOOL || result.is_error || args.get("command").and_then(Value::as_str) != Some("inspect.code") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(result.first_text()).ok()?;
+    let code = v.get("code").and_then(Value::as_str)?.to_string();
+    let language = v.get("language").and_then(Value::as_str).unwrap_or_default().to_string();
+    Some((language, code))
+}
+
 /// What a model in Developer Mode is told, after the usual instructions.
 pub const NOTE: &str = "Developer Mode is on: the user is inspecting this file for handoff. You read it and never change it. \
 Your tools only read: you can't create, edit, select, undo or save anything, and you don't write files. If the user asks for a change, \
 say that Developer Mode only inspects and that they can switch to Design (Shift+D) to edit; the instructions above about editing don't apply.\n\
 - Code: `read_command` with `inspect.code` {id, language} (react, html, css, tailwind, vue, swiftui, compose, flutter…), or \
-`inspect.componentCode` for a component. Give the code it returns as it is, in one fenced block, without rewriting it.\n\
+`inspect.componentCode` for a component. The user sees what `inspect.code` returns whole, in a block of its own with a Copy button: \
+don't repeat or rewrite it; say briefly what it is and anything worth knowing about it.\n\
 - What changed: `read_command` with `dev.compare` {id, version?} for a frame or section (since it was marked ready for dev, or since \
 a saved version from `version.list`), or `version.compare` {from} for the whole file. Report the changes it lists.\n\
 - Assets: `offer_export` with the layers. It shows the user the files with an Export button; nothing is written until they click \
@@ -192,6 +222,18 @@ mod tests {
         assert!(refusal("run_command", &json!({"command": "inspect.code"})).is_some(), "the general command tool is refused whatever it names");
         assert!(refusal("create_node", &json!({"type": "frame"})).is_some());
         assert_eq!(refusal("get_node", &json!({"id": 1})), None);
+        // The window's own check: reading calls pass, edits and gestures don't.
+        assert!(dispatch_allows("engine.execute", &json!({"command": "inspect.code"})));
+        assert!(dispatch_allows("node.get", &json!({"id": 1})));
+        for (method, params) in [
+            ("engine.execute", json!({"command": "node.create"})),
+            ("engine.execute", json!({"command": "file.exportLayers"})),
+            ("engine.execute", json!({})),
+            ("ui.pointer", json!({})),
+            ("ui.type", json!({})),
+        ] {
+            assert!(!dispatch_allows(method, &params), "{method} {params}");
+        }
         // Every one of them exists and keeps no undo step: none of them edits.
         for c in READ_COMMANDS {
             let spec = figcraft_engine::cmd::find_command(c);
