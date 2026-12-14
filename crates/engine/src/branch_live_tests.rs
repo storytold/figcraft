@@ -1084,3 +1084,48 @@ fn versions_too_large_for_a_lowered_limit_stay_with_everyone_after_a_restart() {
     let kept = room.server.state().unwrap();
     assert_eq!(kept.branch_versions[0].versions.len(), 3, "the server didn't lose it either");
 }
+
+/// Main saves a brush while a peer takes the shared branch's last brush place: updating the branch
+/// from main is refused, and the updater's branch keeps the base the server has (what review and
+/// merging go by), so a retry once the place is free brings the brush into both halves.
+#[test]
+fn a_refused_update_from_main_leaves_the_branch_base_the_servers() {
+    let mut doc = base();
+    doc.brushes = (1..figcraft_doc::MAX_BRUSHES)
+        .map(|k| figcraft_doc::BrushShape { name: format!("Brush {k}"), scatter: false, path: "M0 -0.5L1 0L0 0.5Z".into() })
+        .collect();
+    let mut room = Room::new(doc, 2, 43);
+    room.settle();
+    let main0 = room.s(0).active;
+    let id = ok(room.s(0), "branch.create", json!({"name": "Brushes"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    let star = |s: &mut Session| ok(s, "node.create", json!({"type": "star", "x": 0, "y": 0, "width": 40, "height": 40}))["id"].as_u64().unwrap();
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    let on_main = star(room.s(0));
+    ok(room.s(0), "stroke.saveBrush", json!({"ids": [on_main], "name": "Leaf"}));
+    room.settle();
+    ok(room.s(1), "branch.open", json!({"id": id}));
+    let on_branch = star(room.s(1));
+    // Wave reaches the server, but not yet person 0, who updates from main meanwhile.
+    ok(room.s(1), "stroke.saveBrush", json!({"ids": [on_branch], "name": "Wave"}));
+    room.deliver_up(1);
+    let leaf = |s: &Session| {
+        let b = s.docs.iter().flat_map(|d| d.branches.iter()).find(|b| b.id == id).unwrap();
+        let has = |d: &Document| d.brushes.iter().any(|x| x.name == "Leaf");
+        (has(&b.base), has(&b.head))
+    };
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    ok(room.s(0), "branch.updateFromMain", json!({"id": id}));
+    room.settle();
+    assert!(room.s(0).message.as_deref().is_some_and(|m| m.contains("refused") && m.contains("Leaf")), "{:?}", room.s(0).message);
+    assert_eq!(leaf(room.s(0)), (false, false), "the updater's branch is the server's again");
+    assert_eq!(leaf(room.s(1)), (false, false));
+    // Once the place is free, the retry goes from the server's base and brings Leaf in.
+    ok(room.s(1), "stroke.deleteBrush", json!({"name": "Wave"}));
+    room.settle();
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    assert_eq!(ok(room.s(0), "branch.updateFromMain", json!({"id": id}))["updated"], true);
+    room.settle();
+    assert_eq!(leaf(room.s(0)), (true, true));
+    assert_eq!(leaf(room.s(1)), (true, true));
+}

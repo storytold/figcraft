@@ -132,6 +132,15 @@ impl Room {
         true
     }
 
+    /// Deliver what person `i` sent to the server, while what it sends on waits to be delivered.
+    pub(crate) fn deliver_up(&mut self, i: usize) {
+        self.pump();
+        while let Some(msg) = self.people[i].up.pop_front() {
+            let out = self.server.receive(self.people[i].id, msg);
+            self.route(out);
+        }
+    }
+
     pub(crate) fn settle(&mut self) {
         let mut n = 0;
         while self.step() {

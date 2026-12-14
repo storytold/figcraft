@@ -1398,6 +1398,9 @@ impl Server {
         if older {
             keep_brush_shapes(&[branch.base.document(), main], &mut base_changes);
             keep_brush_shapes(&[branch.head.document(), main], &mut head_changes);
+            if let Some(why) = overwrites_branch_brush(branch.base.document(), branch.head.document(), &head_changes) {
+                return self.branch_reject(from, id, why);
+            }
         }
         let (base_changes, head_changes) = (&base_changes[..], &head_changes[..]);
         if !self.branch_node_ids_ok(from, base_changes, &[branch.base.document(), branch.head.document()], Some(&branch.deleted))
@@ -1708,6 +1711,36 @@ fn brushes_beyond(main: &Document, base: &Document) -> Option<String> {
         let want = n.stroke.brush.as_ref().filter(|b| b.custom.is_some())?;
         let had = base.node(n.id).and_then(|m| m.stroke.brush.as_ref())?;
         (had.preset == want.preset && had.custom != want.custom).then(|| format!("brush {:?} on {}: {WHY}", want.preset, n.name))
+    })
+}
+
+/// Where `head_changes` (repaired by [`keep_brush_shapes`]) from a peer that can't read saved
+/// brushes would undo a branch's outline change it can't see: a layer whose brush the branch
+/// changed to another outline under the same name (to such a peer, no change), which the changes
+/// set to another brush, or none, or delete with the layer or one it sits in. `None` when no such
+/// edit is lost; the refusal otherwise, naming the brush and the layer, so the update is made from
+/// a build that sees both sides of it.
+fn overwrites_branch_brush(base: &Document, head: &Document, head_changes: &[Change]) -> Option<String> {
+    head.nodes().find_map(|n| {
+        let mine = n.stroke.brush.as_ref().filter(|b| b.custom.is_some())?;
+        let had = base.node(n.id).and_then(|m| m.stroke.brush.as_ref())?;
+        if had.preset != mine.preset || had.custom == mine.custom {
+            return None;
+        }
+        let gone = head.ancestors(n.id);
+        let lost = head_changes.iter().any(|c| match c {
+            Change::Set { id, prop: Prop::Stroke, value } if *id == n.id => {
+                value.read::<figcraft_doc::StrokeProps>("stroke").map_or(true, |s| s.brush.as_ref() != Some(mine))
+            }
+            Change::Delete { id } => *id == n.id || gone.contains(id),
+            _ => false,
+        });
+        lost.then(|| {
+            format!(
+                "brush {:?} on {}: the branch changed this brush, and this version can't tell that change apart from main's; update the branch from main in a newer version",
+                mine.preset, n.name
+            )
+        })
     })
 }
 

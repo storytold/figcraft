@@ -74,9 +74,8 @@ fn scatter_is_spaced_capped_and_repeatable() {
     assert!(moves(&outline(&line(1e6), 1.0, &props(1.0, &dense), &dense).unwrap()) <= MAX_COPIES + 1);
 }
 
-/// Scatter copies run along the whole stroke, line after line: many lines each shorter than the
-/// spacing still get copies, many lines each long enough for one stay within the copy budget, and
-/// a stroke too short for a single copy draws as a plain stroke.
+/// Scatter copies stay within the copy budget however many lines the path has, and a stroke with
+/// no line long enough for a copy draws as a plain stroke.
 #[test]
 fn scatter_copies_are_budgeted_across_every_line() {
     let dashes = |count: usize, len: f64| {
@@ -90,9 +89,8 @@ fn scatter_copies_are_budgeted_across_every_line() {
     };
     let moves = |p: &BezPath| p.elements().iter().filter(|e| matches!(e, figcraft_geom::kurbo::PathEl::MoveTo(_))).count();
     let b = brush("dots");
-    // 2 000 dashes 1 long, a copy every 15: copies, though no dash is long enough for one alone.
-    let short = outline(&dashes(2_000, 1.0), 10.0, &props(10.0, &b), &b).expect("copies along the whole stroke");
-    assert!(moves(&short) > 100, "{} copies", moves(&short));
+    // 2 000 dashes 1 long, a copy every 15: no dash is long enough for one, so a plain stroke.
+    assert!(outline(&dashes(2_000, 1.0), 10.0, &props(10.0, &b), &b).is_none());
     // 9 000 dashes each long enough for a copy at the budget's spacing (one every 54): still
     // within the budget.
     let dense = Brush { spacing: 0.0, ..brush("dots") };
@@ -118,6 +116,14 @@ fn scatter_copies_start_again_on_each_segment_within_the_budget() {
     // A dot every 12: at 6 and 18 on the first segment, at 6 on the second.
     assert_eq!(moves(&out), 3);
     assert_ne!(out.winding(Point::new(104.0, 0.0)), 0, "the second segment has its dot");
+    // Two segments each shorter than half the spacing: no dot on either, and no carry across the
+    // gap putting one on the second, so a plain stroke.
+    let mut short = BezPath::new();
+    for x in [0.0, 100.0] {
+        short.move_to((x, 0.0));
+        short.line_to((x + 5.0, 0.0));
+    }
+    assert!(outline(&short, 8.0, &props(8.0, &b), &b).is_none());
 }
 
 /// A reversed brush on a straight line is the forward one turned half a turn about the line's

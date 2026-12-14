@@ -719,11 +719,11 @@ fn stretch(out: &mut BezPath, flat: &[(bool, Point)], line: &Polyline, steps: us
 }
 
 /// Copies of `unit` along `lines`, `brush.spacing` weights apart, jittered, and whether any was
-/// laid. Each line starts its own copies half a spacing in, while all of them fit the budget of
-/// copies. Otherwise (too many copies, or no line long enough for one) they run along the whole
-/// stroke, one line after the other, spaced out as far as the budget needs, so it holds however
-/// many lines the path has. Reversed, they are laid from the last line's end back to the first
-/// line's start, each pointing back along the path.
+/// laid. Each line starts its own copies half a spacing in, so a line shorter than that has none,
+/// while all of them fit the budget of copies. Past the budget they run along the whole stroke,
+/// one line after the other, spaced out as far as the budget needs, so it holds however many lines
+/// the path has. Reversed, they are laid from the last line's end back to the first line's start,
+/// each pointing back along the path.
 fn scatter(out: &mut BezPath, unit: &BezPath, lines: &[Polyline], width: f64, brush: &Brush, scale: &dyn Fn(f64) -> f64) -> bool {
     let total: f64 = lines.iter().map(Polyline::length).sum();
     let b = brush.sanitized();
@@ -732,7 +732,7 @@ fn scatter(out: &mut BezPath, unit: &BezPath, lines: &[Polyline], width: f64, br
     // How many copies each line laid on its own would take.
     let own = |len: f64| if len > spacing / 2.0 { ((len - spacing / 2.0) / spacing).floor() + 1.0 } else { 0.0 };
     let wanted: f64 = lines.iter().map(|l| own(l.length())).sum();
-    let each_line = wanted >= 1.0 && wanted <= copies as f64;
+    let each_line = wanted <= copies as f64;
     let step = if each_line { spacing } else { spacing.max(total / copies as f64) };
     // The copy's number along the whole stroke (also what its jitter is drawn from).
     let mut i = 0u64;

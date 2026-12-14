@@ -596,6 +596,38 @@ fn an_older_peers_update_keeps_a_branchs_own_brush_outline() {
     assert_eq!(drawn(&head), (4.0, Some(branch_own)), "the head keeps the branch's outline");
 }
 
+/// The branch reapplies the saved Star (a newer outline than the layer had) while main takes the
+/// brush off that layer. An older peer sees the branch's stroke as unchanged and sends main's for
+/// both halves: its update is refused, naming the brush, rather than undoing the branch's edit
+/// without a conflict, and the branch stays as it was.
+#[test]
+fn an_older_peers_update_cant_undo_a_branchs_brush_edit_it_cant_see() {
+    let (old, saved) = (star_brush("M0 -0.5L0.3 0.4L-0.3 0.4Z"), star_brush("M0 0.5L0.3 -0.4L-0.3 -0.4Z"));
+    let (mut d, _, _, rect) = doc();
+    d.node_mut(rect).unwrap().stroke.brush = Some(old);
+    d.brushes = vec![saved.custom.as_deref().unwrap().clone()];
+    let mut server = Server::new(d, "tok", Limits::default());
+    let older = crate::message::client_version().replace(" brushes", "");
+    let (old_id, _) = join_as(&mut server, Hello { client_version: older, ..hello("Old") }, Access::Edit);
+    let new_id = join_editor(&mut server, "Ada");
+    server.receive(new_id, create_req("b1", "Brushes", server.seq(), Vec::new(), Vec::new()));
+    let mut on_branch = server.document().node(rect).unwrap().stroke.clone();
+    on_branch.brush = Some(saved);
+    let edit = BranchReq::Edit { id: "b1".into(), changes: vec![set_stroke(rect, &on_branch)] };
+    assert!(!is_rejected(&server.receive(new_id, ClientMsg::Branch(Box::new(edit))), new_id));
+    let mut on_main = server.document().node(rect).unwrap().stroke.clone();
+    on_main.brush = None;
+    server.receive(new_id, ClientMsg::Changes { base_seq: server.seq(), batch_id: 1, changes: vec![set_stroke(rect, &on_main)] });
+    let before = branch_docs(&mut server);
+    let sent = vec![set_stroke(rect, &on_main)];
+    let why = rejection(&update(&mut server, old_id, sent.clone(), sent), old_id);
+    assert!(why.as_deref().is_some_and(|w| w.contains("Star")), "{why:?}");
+    assert_eq!(branch_docs(&mut server), before);
+    // Deleting the layer would lose the edit the same way.
+    let why = rejection(&update(&mut server, old_id, Vec::new(), vec![Change::Delete { id: rect }]), old_id);
+    assert!(why.as_deref().is_some_and(|w| w.contains("Star")), "{why:?}");
+}
+
 /// An update from main brings a brush into a branch that someone filled to the limit while the
 /// update was on its way: it fits the base but not the head, so the whole update is refused, naming
 /// the brush, rather than the head going without it.

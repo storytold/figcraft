@@ -160,7 +160,8 @@ impl Session {
         let Some(sb) = live.branch_replicas.get_mut(branch_id) else { return };
         let Ok(bd) = diff(&sb.base, new_base) else { return };
         let Ok(hd) = diff(&sb.view, new_head) else { return };
-        sb.base = bd.replica;
+        // `sb.base` stays the server's until it echoes the update (or refuses it, when the
+        // branch's base goes back to it).
         sb.view = hd.replica;
         sb.synced = new_head.clone();
         sb.pending.push(hd.changes.clone());
@@ -431,9 +432,12 @@ impl Session {
         sb.view = sb.confirmed.clone();
         let rollback = Arc::new(sb.confirmed.document().clone());
         sb.synced = rollback.clone();
+        // A refused update from main leaves the base the server has too.
+        let base = Arc::new(sb.base.document().clone());
         if let Some(m) = self.docs.iter_mut().find(|d| d.uid == main_uid)
             && let Some(b) = m.branches.iter_mut().find(|b| b.id == id)
         {
+            b.base = base;
             b.head = rollback.clone();
         }
         self.update_open_branch_tab(session_id, main_uid, id, rollback);

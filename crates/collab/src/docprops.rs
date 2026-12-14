@@ -454,6 +454,10 @@ fn diff_brushes(a: &[BrushShape], b: &[BrushShape], out: &mut Vec<Change>) -> Re
 /// peer's edit is admitted (to the document or a shared branch), not when changes apply, so
 /// merges, replays and catch-ups that bring the same name in still apply.
 pub(crate) fn brush_refusal(doc: &Document, changes: &[Change]) -> Option<String> {
+    let is_brush = |c: &Change| matches!(c, Change::Put { entry: Entry::Brush(_), .. } | Change::Remove { entry: Entry::Brush(_) });
+    if !changes.iter().any(is_brush) {
+        return None;
+    }
     let mut brushes = doc.brushes.clone();
     for c in changes {
         match c {
