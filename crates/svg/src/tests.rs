@@ -582,6 +582,31 @@ fn overlapping_runs_of_a_translucent_dashed_stroke_paint_once() {
     assert!(gap > 230, "the gap the file has stays a gap: {gap}");
 }
 
+/// An outlined dashed stroke (its runs need different offsets) is dashed as the file dashes it:
+/// stretched with the path by a non-uniform scale, with round dots for zero-length dashes, and
+/// not at all where every run falls in a gap.
+#[test]
+fn outlined_dashed_strokes_follow_the_files_dashing() {
+    let doc = |body: &str| format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">{body}</svg>"##);
+    // Runs of 20 and 15 stretched to 40 and 30: the first dash, 0 to 8, is 10 to 26 on the page,
+    // and 8 to 18 a gap.
+    let stretched = doc(
+        r##"<g transform="scale(2 1)"><path d="M5 100 L25 100 M5 100 L20 100" fill="none" stroke="#000" stroke-width="4" stroke-dasharray="10 10" stroke-dashoffset="2"/></g>"##,
+    );
+    assert_eq!(inked_at(&stretched, &[(23.5, 100.5), (30.5, 100.5)]), vec![true, false], "the dashes stretch with the path");
+    // Dot, gap, dash, gap, 2 in: a dash from 18 to 23 (its caps to 16 and 25), a dot at 28, a gap
+    // before 16.
+    let dash_dot = doc(
+        r##"<path d="M10 100 L50 100 M10 100 L40 100" fill="none" stroke="#000" stroke-width="4" stroke-linecap="round" stroke-dasharray="0 10 5 5" stroke-dashoffset="2"/>"##,
+    );
+    assert_eq!(inked_at(&dash_dot, &[(28.5, 100.5), (20.5, 100.5), (12.5, 100.5)]), vec![true, true, false], "a dot, a dash and a gap");
+    // Runs of 20 and 30, 20 into [10, 100]: both lie in the gap.
+    let gapped = doc(
+        r##"<path d="M10 100 L30 100 M10 100 L40 100" fill="none" stroke="#000" stroke-width="4" stroke-dasharray="10 100" stroke-dashoffset="20"/>"##,
+    );
+    assert_eq!(inked_at(&gapped, &[(12.5, 100.5), (25.5, 100.5), (38.5, 100.5)]), vec![false; 3], "nothing painted");
+}
+
 /// The `stroke-linecap` a dashed or solid line with a round start cap and `dash_cap` writes.
 fn linecap(dashes: Vec<f64>, dash_cap: Option<figcraft_doc::StrokeCap>) -> Option<String> {
     let mut d = Document::new("dash cap");

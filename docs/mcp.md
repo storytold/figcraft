@@ -1779,7 +1779,8 @@ export keeps the dash pattern as it is; Penpot has only preset stroke styles, so
 the nearest one and warns when a custom pattern has no Penpot equivalent. SVG import converts
 `stroke-dashoffset` for each subpath's own fit of the pattern; a path whose subpaths need different
 offsets is imported with its stroke outlined (one filled layer in the stroke's paint, dashed with
-the file's own dash lengths and phase), and a dashed path that traces a rectangle or ellipse from
+the file's own dash lengths, phase and dots in the file's own coordinates; none when every run
+falls in a gap), and a dashed path that traces a rectangle or ellipse from
 another start point stays a vector, so its dashes stay where they were. SVG export writes a stroke
 with dashes on corners as its outline when it has an open or more than one subpath.
 Points' own caps and joins (`vector.edit.strokeCap`, `vector.edit.strokeJoin`) apply to dashed
