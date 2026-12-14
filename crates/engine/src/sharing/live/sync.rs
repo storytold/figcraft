@@ -233,6 +233,13 @@ impl Session {
             processed += 1;
             match m {
                 ServerMsg::Branches(list) => {
+                    // What waited for a busy tab came before this list (a reconnect's), which has
+                    // it. An acknowledgement of an edit of yours that changed nothing would settle
+                    // the edit the reconnect sends again instead, so it goes.
+                    let me = self.live.sessions.get(&id).and_then(|l| l.client.as_ref()).map(|c| c.id());
+                    still_waiting.retain(|m| {
+                        !matches!(m, ServerMsg::Branch(ev) if matches!(&**ev, BranchEvent::Edited { author, changes, .. } if Some(*author) == me && changes.is_empty()))
+                    });
                     self.live_branches_welcome(id, list);
                     continue;
                 }
@@ -352,7 +359,7 @@ impl Session {
     /// waited here (behind a gesture or preview, or in this same poll). The file's tab stops what
     /// it shows over its design (a gesture is cancelled, previews end, as when an undecided merge
     /// is rolled back) so that all of it applies; behind a busy branch tab, the branch's review
-    /// answers and review lists still do. A review or merge the server accepted is then neither kept as a draft nor
+    /// answers, review lists and closures (merged or archived) still do, in order. A review or merge the server accepted is then neither kept as a draft nor
     /// rolled back as undecided.
     pub(super) fn live_take_decisions(&mut self, id: SessionId) {
         let Some(uid) = self.live.sessions.get(&id).filter(|l| !l.deferred.is_empty()).and_then(|l| l.doc_uid) else { return };
@@ -376,7 +383,10 @@ impl Session {
         let waiting = self.live.sessions.get_mut(&id).map(|l| std::mem::take(&mut l.deferred)).unwrap_or_default();
         for m in waiting {
             if let ServerMsg::Branch(ev) = m
-                && matches!(*ev, BranchEvent::Reviewed { .. } | BranchEvent::ReviewRejected { .. } | BranchEvent::Reviews { .. })
+                && matches!(
+                    *ev,
+                    BranchEvent::Reviewed { .. } | BranchEvent::ReviewRejected { .. } | BranchEvent::Reviews { .. } | BranchEvent::State { .. }
+                )
             {
                 self.live_branch_event(id, *ev);
             }

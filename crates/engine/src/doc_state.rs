@@ -42,6 +42,15 @@ impl PendingMerge {
         }
         let pick = |_: &merge::Key| keep.then_some(Side::Branch);
         let (mut out, touched) = plan.merge(&self.before, Side::Branch, &pick).map_err(|e| e.to_string())?;
+        // A layer made since may show an image only the merge brought (a copy of one of its
+        // layers): the image stays with it.
+        for hash in figcraft_doc::used_images(&out) {
+            if !out.images.contains_key(&hash)
+                && let Some(image) = doc.images.get(&hash)
+            {
+                out.images.insert(hash, image.clone());
+            }
+        }
         out.name.clone_from(&doc.name);
         out.mark_dirty(touched);
         crate::normalize(&mut out, &self.before);

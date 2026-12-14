@@ -1589,6 +1589,22 @@ fn a_review_list_waiting_behind_a_branch_preview_confirms_a_note_at_the_end_of_t
 }
 
 #[test]
+fn a_branch_closed_behind_a_branch_preview_is_closed_at_the_end_of_the_session() {
+    use figcraft_collab::{BranchEvent, BranchStatus, ServerMsg};
+    let (mut s, script, mut server, peer) = reviewing_guest(&base());
+    let main = s.docs[s.active].uid;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].as_str().unwrap().to_owned();
+    exchange(&mut s, &script, &mut server, peer);
+    // The branch's tab shows a version when someone archives it, and the session ends.
+    ok(&mut s, "version.preview", json!({"index":0}));
+    let archived = BranchEvent::State { id: id.clone(), author: peer + 1, status: BranchStatus::Archived, rev: 9 };
+    push(&script, vec![Event::Sync(ServerMsg::Branch(Box::new(archived))), Event::Ended { reason: "The server stopped".into() }]);
+    poll(&mut s);
+    let m = s.docs.iter().find(|d| d.uid == main).unwrap();
+    assert!(m.branches.iter().any(|b| b.id == id && b.state == figcraft_format::BranchState::Archived), "the server had closed it");
+}
+
+#[test]
 fn rejoining_after_a_lost_merge_keeps_later_edits_but_not_the_merge() {
     let doc = base();
     let (frame, rect) = frame_and_rect(&doc);
@@ -1608,6 +1624,40 @@ fn rejoining_after_a_lost_merge_keeps_later_edits_but_not_the_merge() {
     assert_eq!(doc.node(frame).unwrap().name, "After merge");
     assert_ne!(doc.node(rect).unwrap().name, "Proposal", "the undecided merge isn't replayed as an edit");
     assert_eq!(server.state().unwrap().branches[0].status, figcraft_collab::BranchStatus::Active);
+}
+
+#[test]
+fn a_session_that_fails_for_good_settles_the_merge_and_rejoining_brings_back_what_the_server_took() {
+    // The merge never reached the server, or it did and only its answer was lost.
+    for reached in [false, true] {
+        let doc = base();
+        let (frame, rect) = frame_and_rect(&doc);
+        let (mut s, script, mut server, peer) = reviewing_guest(&doc);
+        let main = s.active;
+        let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+        exchange(&mut s, &script, &mut server, peer);
+        ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Proposal"}}));
+        exchange(&mut s, &script, &mut server, peer);
+        assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
+        ok(&mut s, "doc.switch", json!({"index":main}));
+        ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"After merge"}}));
+        if reached {
+            s.live_sync();
+            let _ = relay(&script, &mut server, peer);
+        }
+        lose_session(&mut s, &script, &mut server, peer);
+        // Nothing can decide it now: the design goes back to what it was without it, and the
+        // branch can be worked on.
+        let ds = s.ds().unwrap();
+        assert_ne!(ds.doc.node(rect).unwrap().name, "Proposal", "reached {reached}");
+        assert_eq!(ds.doc.node(frame).unwrap().name, "After merge");
+        assert!(ds.pending_merge.is_none());
+        rejoin(&mut s, &script, &mut server);
+        let ds = s.ds().unwrap();
+        assert_eq!(ds.doc.node(rect).unwrap().name == "Proposal", reached, "the server's version decides");
+        assert_eq!(server.document().node(rect).unwrap().name == "Proposal", reached, "nothing takes the merge back or resends it");
+        assert_eq!(server.document().node(frame).unwrap().name, "After merge");
+    }
 }
 
 #[test]
@@ -1720,6 +1770,113 @@ fn a_frame_deleted_once_a_refused_merge_emptied_it_stays_on_main_with_its_layers
     assert!(beside.doc.node(frame).is_none() && beside.doc.node(rect).is_some(), "the deletion is kept there");
 }
 
+#[test]
+fn an_edit_someone_made_first_settles_and_leaves_the_branch_mergeable() {
+    // Whichever reaches the server second changes nothing; over these orders, both do.
+    for seed in 97..103 {
+        let mut room = Room::new(base(), 2, seed);
+        room.settle();
+        let (_, rect) = frame_and_rect(room.server.document());
+        let id = ok(room.s(0), "branch.create", json!({}))["id"].clone();
+        room.settle();
+        ok(room.s(1), "branch.open", json!({"id":id}));
+        // Both make the same change at once.
+        for i in 0..2 {
+            ok(room.s(i), "node.set", json!({"id":rect,"props":{"name":"Same"}}));
+        }
+        room.settle();
+        let merged = room.s(1).execute("branch.merge", &json!({"id":id}));
+        assert!(merged.is_ok(), "seed {seed}: {merged:?}");
+        room.settle();
+        assert_eq!(room.server.document().node(rect).unwrap().name, "Same");
+    }
+}
+
+#[test]
+fn an_acknowledgement_from_before_a_reconnect_settles_nothing_sent_after_it() {
+    use figcraft_collab::{BranchReq, Change, Client, ClientMsg, Json, Outgoing, Prop};
+    let doc = base();
+    let (frame, rect) = frame_and_rect(&doc);
+    let (mut s, script, mut server, peer) = reviewing_guest(&doc);
+    let id = ok(&mut s, "branch.create", json!({}))["id"].as_str().unwrap().to_owned();
+    exchange(&mut s, &script, &mut server, peer);
+    // Someone makes the same rename first; the answers to both wait for a gesture here.
+    let ClientMsg::Hello(h) = Client::hello("f", "", "Lee", "") else { panic!() };
+    let (lee, _) = server.join(h).unwrap();
+    ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Same"}}));
+    s.live_sync();
+    let theirs = vec![Change::Set { id: rect, prop: Prop::Name, value: Json::of(&"Same").unwrap() }];
+    let mut events: Vec<Event> = server
+        .receive(lee, ClientMsg::Branch(Box::new(BranchReq::Edit { id: id.clone(), changes: theirs })))
+        .into_iter()
+        .filter_map(|o| match o {
+            Outgoing::All(m) => Some(Event::Sync(m)),
+            Outgoing::To(to, m) if to == peer => Some(Event::Sync(m)),
+            Outgoing::Others(from, m) if from == lee => Some(Event::Sync(m)),
+            _ => None,
+        })
+        .collect();
+    s.begin_interaction("Rename").unwrap();
+    events.extend(relay(&script, &mut server, peer));
+    push(&script, events);
+    poll(&mut s);
+    // The connection drops and comes back before the gesture ends, which then makes an edit.
+    push(&script, vec![Event::Status(crate::live::Status::Reconnecting { attempt: 1 })]);
+    poll(&mut s);
+    server.leave(peer);
+    let ClientMsg::Hello(mut h) = Client::hello("f", "", "Me", "") else { panic!() };
+    h.resume = s.live_of(s.docs[crate::branches::file_tab(&s)].uid).client().map(Client::resume);
+    let (peer, out) = server.join(h).unwrap();
+    let mut incoming = vec![Event::Welcome { info: info(Role::Guest, peer), peers: vec![] }];
+    incoming.extend(out.into_iter().filter_map(|o| match o {
+        Outgoing::To(to, m) if to == peer => Some(Event::Sync(m)),
+        _ => None,
+    }));
+    push(&script, incoming);
+    poll(&mut s);
+    s.preview(|d, _| {
+        d.node_mut(frame).unwrap().name = "Gesture".into();
+        Ok(())
+    })
+    .unwrap();
+    s.commit_interaction().unwrap();
+    s.live_sync();
+    poll(&mut s);
+    assert_eq!(s.ds().unwrap().doc.node(frame).unwrap().name, "Gesture", "the answer from before isn't this edit's");
+    assert!(s.execute("branch.merge", &json!({"id":id})).is_err_and(|e| e.to_string().contains("confirm")), "the edit isn't confirmed yet");
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "branch.merge", json!({"id":id}));
+}
+
+#[test]
+fn a_busy_branch_tab_that_cannot_take_the_servers_change_keeps_its_own_design_beside_it() {
+    let mut room = Room::new(base(), 2, 95);
+    room.settle();
+    let (frame, _) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({}))["id"].clone();
+    let other: NodeId =
+        serde_json::from_value(ok(room.s(0), "node.create", json!({"type":"frame","x":400,"y":0,"width":100,"height":100}))["id"].clone()).unwrap();
+    room.settle();
+    // Mid-gesture, the frame goes into the other frame here while the connection drops; someone
+    // puts the other frame into this one meanwhile. Each is fine alone; together they would make
+    // a loop.
+    room.s(0).begin_interaction("Move").unwrap();
+    room.s(0).preview(|d, _| Ok(d.reparent(frame, other, None)?)).unwrap();
+    room.disconnect(0);
+    ok(room.s(1), "branch.open", json!({"id":id}));
+    ok(room.s(1), "node.reparent", json!({"ids":[other],"parent":frame}));
+    room.settle();
+    room.reconnect(0);
+    room.settle();
+    room.s(0).commit_interaction().unwrap();
+    room.settle();
+    let s = room.s(0);
+    assert_eq!(s.ds().unwrap().doc.node(other).unwrap().parent, Some(frame), "the tab shows the branch as the server has it");
+    let beside = s.docs.iter().find(|d| d.doc.node(frame).is_some_and(|n| n.parent == Some(other))).expect("the design as it was here, beside it");
+    assert!(beside.branch_of.is_none(), "a copy of its own");
+    assert!(s.message.as_deref().is_some_and(|m| m.contains(&beside.doc.name)), "{:?}", s.message);
+}
+
 /// The rectangle's name in the file at `path`, opened anew (and then deleted).
 fn saved_name(path: &std::path::Path, rect: NodeId) -> String {
     reopen(path).doc().unwrap().node(rect).unwrap().name.clone()
@@ -1804,6 +1961,34 @@ fn an_edit_on_top_of_a_waiting_merge_is_never_saved_without_it() {
     exchange(&mut s, &script, &mut server, peer);
     ok(&mut s, "file.saveAs", json!({"path":path}));
     assert_eq!(reopen(&path).doc().unwrap().node(rect).unwrap().name, "Final");
+}
+
+#[test]
+fn a_copy_of_a_waiting_merges_image_layer_saves_with_its_image() {
+    use base64::Engine as _;
+    let doc = base();
+    let (mut s, script, mut server, peer) = reviewing_guest(&doc);
+    let main = s.active;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+    exchange(&mut s, &script, &mut server, peer);
+    let image = image::RgbaImage::from_fn(20, 10, |x, y| image::Rgba([x as u8, y as u8, 120, 255]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+    let placed = ok(&mut s, "file.import", json!({"files":[{"data":data,"name":"photo.png"}],"x":0,"y":300}));
+    let layer = crate::params::id_of(&placed["ids"][0]).unwrap();
+    exchange(&mut s, &script, &mut server, peer);
+    assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    // A copy of the layer the merge brings, made while the server decides: it is the file's own.
+    let copy = crate::params::id_of(&ok(&mut s, "edit.duplicate", json!({"ids":[layer]}))["ids"][0]).unwrap();
+    let path = temp_file("copy-of-merged-image");
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    let reopened = reopen(&path);
+    let doc = reopened.doc().unwrap();
+    let used = figcraft_doc::used_images(doc);
+    assert!(doc.node(copy).is_some() && !used.is_empty(), "the copy is saved with its fill");
+    assert!(used.iter().all(|hash| doc.images.contains_key(hash)), "and the image it shows");
 }
 
 #[test]

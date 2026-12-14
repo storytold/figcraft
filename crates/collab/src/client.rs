@@ -144,20 +144,32 @@ fn find_step<'a>(undo: &'a mut [Step], redo: &'a mut [Step], id: u64) -> Option<
 /// more when made again without a refused merge (`made`, from `before`): every layer it deletes,
 /// creates, moves or changes there ends up the same where it was made, and its document-level
 /// changes were made there too. What it leaves out (a change to a layer only the merge brought)
-/// is fine; what it adds (a layer the merge had moved out of a frame it deletes) is not.
+/// is fine; what it adds is not: a layer it deletes that it didn't delete there (one the merge
+/// had moved out of, or deleted from, a frame it deletes), or an order of children it changes
+/// that isn't the order it made there (a layer the merge had moved elsewhere, reordered here
+/// among other siblings).
 fn same_effect(before: &Replica, made: &Diff, with_before: &Replica, with_after: &Replica) -> bool {
     let (vb, va, wb, wa) = (before.document(), made.replica.document(), with_before.document(), with_after.document());
     let Ok(there) = diff(with_before, wa) else { return false };
     if !made.changes.iter().filter(|c| c.node().is_none()).all(|c| there.changes.contains(c)) {
         return false;
     }
+    // The children `n` has here are in the order they have where the batch was made, and the
+    // batch changed that order there too.
+    let same_order = |id: NodeId, n: &figcraft_doc::Node| {
+        wb.node(id)
+            .zip(wa.node(id))
+            .is_some_and(|(w, m)| w.children != m.children && m.children.iter().filter(|c| n.children.contains(c)).eq(n.children.iter()))
+    };
     let Some(ids) = va.changed_ids(vb, usize::MAX) else { return false };
     ids.into_iter().all(|id| match (vb.node(id), va.node(id)) {
-        (Some(_), None) => wa.node(id).is_none(),
+        (Some(_), None) => wb.node(id).is_some() && wa.node(id).is_none(),
         (None, Some(n)) => wb.node(id).is_none() && wa.node(id).is_some_and(|m| m.parent == n.parent),
-        (Some(o), Some(n)) => wa
-            .node(id)
-            .is_some_and(|m| (o.parent == n.parent || m.parent == n.parent) && Prop::FIELDS.iter().all(|p| !p.differs(o, n) || !p.differs(n, m))),
+        (Some(o), Some(n)) => {
+            wa.node(id)
+                .is_some_and(|m| (o.parent == n.parent || m.parent == n.parent) && Prop::FIELDS.iter().all(|p| !p.differs(o, n) || !p.differs(n, m)))
+                && (o.children == n.children || same_order(id, n))
+        }
         (None, None) => true,
     })
 }

@@ -318,10 +318,15 @@ impl Session {
         let Some(sb) = live.branch_replicas.get_mut(branch_id) else { return };
         // The branch moved on while the tab was busy: the tab takes it, keeping its own changes
         // since, rather than sending back the design it still shows (that would undo the rest).
-        let mut caught_up = None;
+        // When its changes and the branch's can't go together (each moving a frame into the
+        // other), it takes the branch, and its own design opens beside the file.
+        let (mut caught_up, mut lost) = (None, None);
         if let Some(base) = sb.tab_base.take() {
             let head = sb.view.document();
-            let merged = on_top(&base, &doc, head).unwrap_or_else(|| head.clone());
+            let merged = on_top(&base, &doc, head).unwrap_or_else(|| {
+                lost = Some(doc.clone());
+                head.clone()
+            });
             doc = Arc::new(for_tab(&merged, client, next));
             caught_up = Some(doc.clone());
         }
@@ -338,6 +343,18 @@ impl Session {
                 b.head = doc.clone();
             }
             self.apply_remote(tab_uid, doc);
+        }
+        if let Some(mine) = lost {
+            let name = format!("{} (your changes that couldn't sync)", mine.name);
+            let mut copy = crate::DocState::new((*mine).clone(), None);
+            Arc::make_mut(&mut copy.doc).name = name.clone();
+            self.docs.push(copy);
+            let branch =
+                self.docs.iter().find(|d| d.uid == main_uid).and_then(|m| m.branches.iter().find(|b| b.id == branch_id)).map(|b| b.name.clone());
+            let branch = branch.unwrap_or_else(|| mine.name.clone());
+            self.message = Some(format!(
+                "Your changes on branch “{branch}” couldn't go together with what was synced meanwhile: they are open beside it as “{name}”"
+            ));
         }
         let Some(live) = self.live.doc_mut(main_uid) else { return };
         let Some(sb) = live.branch_replicas.get_mut(branch_id) else { return };
@@ -391,24 +408,32 @@ impl Session {
 
     /// A shown merge is the file's to save once its session's client no longer waits on it:
     /// accepted, refused (and rolled back), or dropped by a rejoin that replaced the design. A tab
-    /// whose session is gone (left, or over for good with nothing to rejoin) never hears: it goes
-    /// back to its design without the merge, keeping the edits made since. Whether any tab changed.
+    /// whose session is gone (left, or over for good with nothing to rejoin) never hears, nor does
+    /// one whose session can't go on by itself until it is joined again: it goes back to its
+    /// design without the merge, keeping the edits made since (joining again then starts from the
+    /// server's state without the merge, and the server's version has it if it took it). Whether
+    /// any tab changed.
     pub(crate) fn live_merges_decided(&mut self) -> bool {
         let mut changed = false;
         for i in 0..self.docs.len() {
             let ds = &self.docs[i];
+            let uid = ds.uid;
             let Some(p) = &ds.pending_merge else { continue };
-            let live = self.live.doc(ds.uid);
-            if live.is_some_and(|l| l.client.as_ref().is_none_or(|c| c.merging(&p.branch))) {
+            let live = self.live.doc(uid);
+            let stranded = live.is_some_and(|l| l.client.is_none() && l.rejoinable());
+            if !stranded && live.is_some_and(|l| l.client.as_ref().is_none_or(|c| c.merging(&p.branch))) {
                 continue;
             }
-            if live.is_none() {
+            if live.is_none() || stranded {
                 // Not inside a command group: a failed one puts its documents back as they were,
                 // the merge in them, so the marker that keeps it out of saves stays until it ends.
                 if self.group_depth > 0 {
                     continue;
                 }
                 self.merge_left_undecided(i);
+                if let Some(held) = self.live.doc_mut(uid).and_then(|l| l.stranded.as_mut()) {
+                    held.confirmed = held.before_merges.clone();
+                }
             }
             self.docs[i].pending_merge = None;
             changed = true;
@@ -789,7 +814,12 @@ impl Session {
         // client holds it waited for a busy tab while a reconnect installed the branch from the
         // server's list: that list already has it, and applying it again would take the branch
         // (and the revision a merge is checked against) back.
+        // An edit of yours that changed nothing (someone made the same change first) is
+        // acknowledged at the revision the branch already has: it settles that edit.
         let covered = match &ev {
+            BranchEvent::Edited { id, rev, author, changes } if *author == me && changes.is_empty() => {
+                self.live.doc(main_uid).and_then(|l| l.branch_replicas.get(id)).is_some_and(|b| *rev < b.rev || b.pending.is_empty())
+            }
             BranchEvent::Edited { id, rev, .. } | BranchEvent::UpdatedFromMain { id, rev, .. } | BranchEvent::Reviewed { id, rev, .. } => {
                 self.live.doc(main_uid).and_then(|l| l.branch_replicas.get(id)).is_some_and(|b| *rev <= b.rev)
             }

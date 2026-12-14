@@ -202,6 +202,10 @@ struct Stranded {
     /// The server's state when it stopped, with any merge still awaiting its decision: what's
     /// different from it in the tab is your own work (an undecided merge isn't resent as an edit).
     confirmed: Box<figcraft_collab::Replica>,
+    /// The server's state when it stopped, without those merges: what `confirmed` becomes once
+    /// the tab goes back to its design without them ([`Session::live_merges_decided`]), so joining
+    /// again neither resends nor takes back a merge (the server's version has it if it took it).
+    before_merges: Box<figcraft_collab::Replica>,
     /// Who you were: the layers you made are in that client's id space.
     resume: Resume,
 }
@@ -239,7 +243,12 @@ impl Live {
     fn hold(&mut self) {
         let joined = self.info.as_ref().filter(|i| i.role == Role::Guest && !i.link.is_empty());
         if let (None, Some(client), Some(info)) = (&self.stranded, &self.client, joined) {
-            self.stranded = Some(Stranded { link: info.link.clone(), confirmed: Box::new(client.confirmed_with_merges()), resume: client.resume() });
+            self.stranded = Some(Stranded {
+                link: info.link.clone(),
+                confirmed: Box::new(client.confirmed_with_merges()),
+                before_merges: Box::new(client.confirmed().clone()),
+                resume: client.resume(),
+            });
         }
     }
 

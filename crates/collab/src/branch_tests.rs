@@ -1574,19 +1574,59 @@ fn capacity_refused_branch_merge_leaves_no_checkpoint_on_snapshot_resume() {
 
 #[test]
 fn a_frame_deleted_once_a_refused_merge_emptied_it_keeps_its_layers_on_main() {
-    let (doc, page, frame, rect) = doc();
+    // The merge moves the rectangle out of the frame, or deletes it; the frame, empty then, is
+    // deleted while the merge waits for its decision.
+    let moved = |d: &mut Document, page: NodeId, rect: NodeId| d.reparent(rect, page, None).unwrap();
+    let deleted = |d: &mut Document, _: NodeId, rect: NodeId| d.remove(rect).unwrap();
+    for merge in [&moved as &dyn Fn(&mut Document, NodeId, NodeId), &deleted] {
+        let (server, page, frame, rect) = after_a_refused_merge(merge, &|d, _, frame| d.remove(frame).unwrap());
+        // Here the frame still holds the rectangle: deleting it would delete a layer nobody deleted.
+        assert_eq!(server.document().node(rect).unwrap().parent, Some(frame));
+        assert!(server.document().node(frame).is_some());
+        assert_eq!(server.document().node(page).unwrap().name, "Renamed page", "what doesn't build on the merge goes out");
+    }
+}
+
+#[test]
+fn a_layer_reordered_where_a_refused_merge_moved_it_keeps_its_old_siblings_order() {
+    // The merge moves the rectangle out of the frame, where another layer stays, below the frame
+    // on the page; the rectangle is then put above the frame while the merge waits for its
+    // decision.
+    let moved = |d: &mut Document, page: NodeId, rect: NodeId| {
+        for at in [300.0, 400.0, 500.0] {
+            d.create(page, NodeKind::Frame, "Later", at, 0.0, 50.0, 50.0).unwrap();
+        }
+        d.reparent(rect, page, Some(0)).unwrap();
+    };
+    let (server, _, frame, rect) = after_a_refused_merge(&moved, &|d, page, _| {
+        let rect = d.node(page).unwrap().children[0];
+        d.reparent(rect, page, None).unwrap();
+    });
+    let kids = &server.document().node(frame).unwrap().children;
+    assert_eq!(kids.first(), Some(&rect), "the frame's layers keep their order");
+    assert_eq!(server.document().node(rect).unwrap().parent, Some(frame));
+}
+
+/// A server and a client on the test document with one more layer in its frame (above the
+/// rectangle): `merge` makes the branch's change (given the page and the rectangle) and merges it;
+/// `after` edits main (given the page and the frame) while the merge waits, the page is renamed,
+/// and then the server refuses the merge. The ids: page, frame, rectangle.
+fn after_a_refused_merge(
+    merge: &dyn Fn(&mut Document, NodeId, NodeId),
+    after: &dyn Fn(&mut Document, NodeId, NodeId),
+) -> (Server, NodeId, NodeId, NodeId) {
+    let (mut doc, page, frame, rect) = doc();
+    doc.create(frame, NodeKind::Rectangle, "Other", 60.0, 10.0, 40.0, 40.0).unwrap();
     let mut server = Server::new(doc, "tok", Limits::default());
     let (peer, out) = server.join(hello("Ada")).unwrap();
     let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!() };
     let mut c = Client::join(welcome).unwrap();
     server.receive(peer, create_req("b", "Draft", 0, vec![], vec![]));
     let rev = server.state().unwrap().branches[0].rev;
-    // The merge moves the rectangle out of the frame; the frame, empty then, is deleted, and the
-    // page renamed, while the merge waits for its decision.
     let mut doc = c.document().clone();
-    doc.reparent(rect, page, None).unwrap();
+    merge(&mut doc, page, rect);
     let Some(ClientMsg::Merge { batch_id, .. }) = c.merge_branch(&doc, "b", rev, false).unwrap() else { panic!() };
-    doc.remove(frame).unwrap();
+    after(&mut doc, page, frame);
     assert!(c.edit(&doc).unwrap().is_none());
     doc.node_mut(page).unwrap().name = "Renamed page".into();
     assert!(c.edit(&doc).unwrap().is_none());
@@ -1596,10 +1636,7 @@ fn a_frame_deleted_once_a_refused_merge_emptied_it_keeps_its_layers_on_main() {
             server.receive(peer, msg);
         }
     }
-    // Here the frame still holds the rectangle: deleting it would delete a layer nobody deleted.
-    assert_eq!(server.document().node(rect).unwrap().parent, Some(frame));
-    assert!(server.document().node(frame).is_some());
-    assert_eq!(server.document().node(page).unwrap().name, "Renamed page", "what doesn't build on the merge goes out");
+    (server, page, frame, rect)
 }
 
 #[test]
