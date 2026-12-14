@@ -2168,10 +2168,14 @@ fn requests_for_several_branches_in_one_reconnect_are_all_said() {
         branches.iter().map(|id| Event::Sync(ServerMsg::Branch(Box::new(list(id))))).collect()
     };
     s.message = None;
-    push(&script, lists());
+    // Someone joining after the lists, in the same poll, is said as well and hides neither.
+    let mut batch = lists();
+    batch.push(Event::PeerJoined(crate::live_tests::peer(77, "Ada")));
+    push(&script, batch);
     s.live_poll();
     let said = s.message.take().unwrap_or_default();
     assert!(said.contains("Header") && said.contains("Footer"), "both are said: {said}");
+    assert!(said.contains("Ada joined"), "the join is still said: {said}");
     // The same lists again (another reconnect): nothing new to say.
     push(&script, lists());
     s.live_poll();

@@ -441,7 +441,6 @@ impl Session {
             return;
         }
         self.live_closed();
-        self.live_invites_said();
         let ids: Vec<SessionId> = self.live.sessions.values().filter(|l| l.status == Status::Live && mine(l.doc_uid)).map(|l| l.id).collect();
         for id in ids {
             self.live_deferred(id);
@@ -452,6 +451,7 @@ impl Session {
             self.live_present(id);
             self.live_kept(id);
         }
+        self.live_invites_say();
     }
 
     /// Hand your presence in session `id` to the link when it changed.

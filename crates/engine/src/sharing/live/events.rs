@@ -177,7 +177,6 @@ impl Session {
             return false;
         }
         self.library_notices_due();
-        self.live_invites_said();
         // Also with no events: leaving a session sends none. A merge rolled back is a change to show
         // (and its message to say).
         let decided = self.live_merges_decided();
@@ -213,6 +212,7 @@ impl Session {
         }
         self.live_merges_decided();
         self.online_recoveries();
+        self.live_invites_say();
         true
     }
 

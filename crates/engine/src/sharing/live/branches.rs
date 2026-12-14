@@ -713,23 +713,26 @@ impl Session {
         }
     }
 
-    /// Branch `name` asks for your review: said in one message with the other requests this poll
-    /// or sync brought (a reconnect brings each branch's list).
+    /// Branch `name` asks for your review: said with the other requests this poll or sync brought
+    /// (a reconnect brings each branch's list) once it is done.
     fn announce_invite(&mut self, name: String) {
         self.live.invites.push(name);
-        let names: Vec<String> = self.live.invites.iter().map(|n| format!("“{n}”")).collect();
-        if let [rest @ .., last] = names.as_slice() {
-            self.message = Some(if rest.is_empty() {
-                format!("You were asked to review branch {last}")
-            } else {
-                format!("You were asked to review branches {} and {last}", rest.join(", "))
-            });
-        }
     }
 
-    /// A poll or sync starts: the review requests it brings are said afresh.
-    pub(super) fn live_invites_said(&mut self) {
-        self.live.invites.clear();
+    /// A poll or sync is done: the review requests it brought are said in one message, ahead of
+    /// any other notice it left (a peer joining after them doesn't hide them).
+    pub(super) fn live_invites_say(&mut self) {
+        let names: Vec<String> = self.live.invites.drain(..).map(|n| format!("“{n}”")).collect();
+        let Some((last, rest)) = names.split_last() else { return };
+        let said = if rest.is_empty() {
+            format!("You were asked to review branch {last}")
+        } else {
+            format!("You were asked to review branches {} and {last}", rest.join(", "))
+        };
+        self.message = Some(match self.message.take() {
+            Some(other) => format!("{said}. {other}"),
+            None => said,
+        });
     }
 
     /// A live shared-branch update from the server.
