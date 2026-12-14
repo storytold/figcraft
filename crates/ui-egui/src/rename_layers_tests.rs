@@ -713,6 +713,49 @@ fn a_model_with_room_only_for_names_names_a_layer_with_nothing_in_it() {
 }
 
 #[test]
+fn phrases_the_model_cuts_short_while_joining_them_are_joined_without_it() {
+    // A frame holding hundreds of labels past its own request. The model cuts short a request to
+    // sum up more than a few of them, so the frame is given many phrases, more than its naming
+    // request keeps room for; and it cuts short every request to join them.
+    let mut layers = vec![json!({"id": 1, "kind": "frame", "name": "Frame 1", "rename": true})];
+    for i in 0..3 * CHUNK as u64 {
+        layers.push(json!({"id": 100 + 2 * i, "kind": "instance", "name": "Row", "component": "Row", "parent": 1, "rename": false}));
+        layers.push(json!({"id": 101 + 2 * i, "kind": "text", "name": "Label", "text": format!("Item {i}"), "parent": 100 + 2 * i, "rename": false}));
+    }
+    let budget = Budget::default();
+    let (mut cut, mut joining, mut naming) = (0, 0, Vec::new());
+    let names = name_layers(&layers, budget, |request| {
+        if request.contains("\nPhrases: ") {
+            joining += 1;
+            return Err(figcraft_agent::CUT_SHORT.into());
+        }
+        if request.contains("\nSummarize: ") {
+            if summarize_map(request).values().map(Vec::len).sum::<usize>() > 8 {
+                cut += 1;
+                return Err(figcraft_agent::CUT_SHORT.into());
+            }
+            return Ok(model_summaries(request, &layers, |texts| {
+                format!("Rows from {} on, each with a label of its own and an action at the end, {}", texts[0], "and more ".repeat(8))
+            }));
+        }
+        naming.push(request.to_string());
+        Ok(model_answer(request))
+    })
+    .expect("named although the model cut its answers short");
+    assert_eq!(names.get(&1).map(String::as_str), Some("Section 1"));
+    assert!(cut > 0, "summary requests were cut short and asked again in halves");
+    assert!(joining > 0, "the phrases were too many for the naming request");
+    // The frame's naming request carries the phrases joined, within the room it keeps for them.
+    let (phrases, listed) = naming.iter().map(|r| naming_parts(r)).find(|(_, l)| l.iter().any(|l| l["id"] == json!(1))).unwrap_or_default();
+    let frame = listed.iter().find(|l| l["id"] == json!(1)).cloned().unwrap_or_default();
+    let also: Vec<&String> =
+        frame["alsoContains"].as_array().into_iter().flatten().filter_map(|n| phrases.get(usize::try_from(n.as_u64()?).ok()?)).collect();
+    assert_eq!(also.len(), 1, "one phrase: {also:?}");
+    assert!(also[0].contains("Rows from Item") && tokens(&json!(also[0]).to_string()) < rl::PHRASE_ROOM, "{also:?}");
+    assert!(naming.iter().all(|r| tokens(r) <= budget.input));
+}
+
+#[test]
 fn joining_phrases_full_of_escapes_ends_within_a_small_window() {
     // Phrases whose quoting takes several times their length: kept to the room a request keeps for
     // one, so two of them always fit a window with room for two, and joining ends.

@@ -58,6 +58,18 @@ fn default_names_are_told_from_names_given_by_hand() {
 }
 
 #[test]
+fn a_document_named_by_the_app_is_renamed() {
+    let mut s = Session::new();
+    let doc = idv(&ex(&mut s, "node.create", json!({"type": "document", "markdown": "# Release notes"})));
+    assert!(name(&s, doc).starts_with("Document"), "{}", name(&s, doc));
+    s.agent_model = AgentModel::Ready;
+    let v = ex(&mut s, "object.renameFromContent", json!({"ids": [doc]}));
+    assert_eq!(v["sent"], json!(1));
+    ex(&mut s, "object.renameFromContent", json!({"ids": [doc], "names": {doc.0.to_string(): "Release notes"}}));
+    assert_eq!(name(&s, doc), "Release notes");
+}
+
+#[test]
 fn the_listing_marks_default_names_only_and_lists_instance_contents_as_context() {
     let mut s = Session::new();
     let c = card(&mut s);

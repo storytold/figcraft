@@ -42,6 +42,7 @@ const DEFAULT_BASES: &[&str] = &[
     "Vector",
     "Text",
     "Image",
+    "Document",
     "Component",
     "Component set",
     "Instance",
