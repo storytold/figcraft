@@ -279,6 +279,17 @@ endpoint's models (`GET {base}/models`) as the check that the key works, then pi
 `config::pick_model`: the preset's preferred family, newest first, skipping small and non-chat
 models. A refused key, an unreachable host and a missing local server each get a plain message.
 
+**Use another endpoint** has one card, **Custom endpoint**, for any other server that speaks the
+OpenAI Completions dialect (a model server you run, a company gateway, a hosted service): its
+address, an optional key and an optional model id. A pasted request address (`…/chat/completions`
+or `…/models`) is cut back to the API root, and an address that carries a user name or key is
+refused. **Connect** asks `GET {base}/models`: a list fills the model picker and, when no model was
+typed, `config::pick_model` chooses one. A server with no list, or one whose list fails, connects
+with the typed model, and the Connections screen says why there is no list; with no model typed it
+asks for one. A refused key (401 or 403) never connects. The connection is named after the host,
+so connecting the same host again replaces it and keeps its tuned settings; the key is stored with
+the others in `agents.json`.
+
 Everything else — endpoint, key, model by hand, reasoning, reads images, prices, the review pass —
 is under **Advanced** on the Connections screen. Switching model or connection is the model chip
 in the composer.

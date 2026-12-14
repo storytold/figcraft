@@ -164,6 +164,8 @@ pub enum Action {
     RefreshCli,
     /// Connect the API-key preset with this index, using the key typed on its card.
     ConnectKey(usize),
+    /// Connect the endpoint typed on the custom endpoint card.
+    ConnectCustom,
     /// Make the provider with this index the one requests go to.
     Use(usize),
     /// Choose this model on the active provider.
@@ -238,6 +240,9 @@ pub(crate) struct SentRequest {
 /// An API-key connection being tried: the preset, and the provider with its model list once the
 /// endpoint answered.
 type KeyTrial = (usize, Receiver<Result<Provider, String>>);
+
+/// A typed-in endpoint being checked: the connection, and why its model list couldn't be used.
+type CustomTrial = Receiver<Result<(Provider, Option<String>), String>>;
 
 /// The installed command-line agents, as last checked.
 type CliCheck = Receiver<Vec<(ApiKind, CliStatus)>>;
@@ -344,6 +349,16 @@ pub struct Chat {
     key_card: Option<usize>,
     key_draft: String,
     trial: Option<KeyTrial>,
+    /// The custom endpoint card: open, what is typed in it, and its check on the way.
+    custom_open: bool,
+    custom_url: String,
+    custom_key: String,
+    custom_model: String,
+    custom_trial: Option<CustomTrial>,
+    /// Give the card's address field the keyboard on the next frame (the card was just opened).
+    focus_custom: bool,
+    /// Said under the connections when a custom endpoint connected without its model list.
+    pub(crate) note: Option<String>,
     /// The installed command-line agents, and a check on its way.
     cli: Vec<(ApiKind, CliStatus)>,
     cli_check: Option<CliCheck>,
@@ -1196,6 +1211,7 @@ impl Chat {
         };
         self.agents.active = index;
         self.error = None;
+        self.note = None;
         self.push_provider();
     }
 
@@ -1253,8 +1269,77 @@ impl Chat {
         self.trial = Some((index, rx));
     }
 
+    /// Try the endpoint typed on the custom card: list its models off the UI thread; without a list
+    /// the model typed by hand is used.
+    fn try_custom(&mut self, ctx: &egui::Context) {
+        self.note = None;
+        let mut provider = match Provider::custom(&self.custom_url, &self.custom_key, &self.custom_model) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error = Some(address_error(e).to_string());
+                return;
+            }
+        };
+        // An endpoint connected before keeps its tuned settings.
+        if let Some(old) = self.agents.providers.iter().find(|p| p.name == provider.name && p.kind == provider.kind) {
+            provider.context_window = old.context_window;
+            provider.max_tokens = old.max_tokens;
+            provider.vision = old.vision;
+            provider.reasoning = old.reasoning;
+            provider.price_in = old.price_in;
+            provider.price_out = old.price_out;
+        }
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(figcraft_agent::try_custom(provider));
+            ctx.request_repaint();
+        });
+        self.error = None;
+        self.custom_trial = Some(rx);
+    }
+
+    /// The answer to [`Chat::try_custom`]: connect, or say why not.
+    fn custom_answer(&mut self, answer: Result<(Provider, Option<String>), String>) {
+        match answer {
+            Ok((provider, unlisted)) => {
+                self.custom_open = false;
+                self.custom_url.clear();
+                self.custom_key.clear();
+                self.custom_model.clear();
+                let no_model = provider.model.is_empty();
+                self.connect(provider);
+                if no_model {
+                    self.error = Some(tr("Connected, but the provider listed no chat model. Pick one under Advanced.").to_string());
+                } else if let Some(why) = unlisted {
+                    self.note = Some(trf("The server didn't list its models ({reason}), so the model you typed is used.", &[("reason", &why)]));
+                }
+                // Stay on the Connections screen while there is something to read there.
+                self.settings_open = self.error.is_some() || self.note.is_some();
+            }
+            Err(e) => {
+                let friendly = friendly_error(&e);
+                self.error = Some(if friendly == e && self.custom_model.trim().is_empty() {
+                    trf("The server didn't list its models ({reason}). Type the model id and connect again.", &[("reason", &e)])
+                } else {
+                    friendly
+                });
+            }
+        }
+    }
+
     /// Answers that arrived from background checks.
     fn poll(&mut self) {
+        if let Some(rx) = &self.custom_trial {
+            match rx.try_recv() {
+                Ok(answer) => {
+                    self.custom_trial = None;
+                    self.custom_answer(answer);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.custom_trial = None,
+            }
+        }
         if let Some(rx) = &self.cli_check {
             match rx.try_recv() {
                 Ok(found) => {
@@ -2010,11 +2095,95 @@ impl Chat {
                 self.error = None;
             }
         }
+        ui.add_space(8.0);
+        section(ui, t, tr("Use another endpoint"));
+        caption(ui, t, tr("Any server with an OpenAI-compatible API, on this computer or online, such as a gateway or a model you run yourself."));
+        self.custom_card(ui, t, action);
         if let Some(e) = &self.error {
             ui.add_space(4.0);
             inset(ui, |ui| {
-                ui.label(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
+                let resp = ui.label(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
+                a11y::announce(&resp, e);
             });
+        }
+        if let Some(n) = &self.note {
+            ui.add_space(4.0);
+            inset(ui, |ui| {
+                let resp = ui.label(RichText::new(n.as_str()).font(regular(10.5)).color(t.text_secondary));
+                a11y::announce(&resp, n);
+            });
+        }
+    }
+
+    /// The card for an endpoint the person types in: its address, a key if it needs one, and the
+    /// model when the server doesn't list its models.
+    fn custom_card(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
+        let name = tr("Custom endpoint");
+        let open = self.custom_open;
+        let trying = self.custom_trial.is_some();
+        let clicked = card(ui, t, name, !open, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width((ui.available_width() - 84.0).max(60.0));
+                    ui.label(RichText::new(name).font(semibold(12.0)).color(t.text));
+                    ui.label(RichText::new(tr("Your own address, key and model")).font(regular(10.5)).color(t.text_secondary));
+                });
+                if !open {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("›").font(semibold(14.0)).color(t.text_tertiary));
+                    });
+                }
+            });
+            if !open {
+                return;
+            }
+            let w = ui.available_width();
+            let label = |ui: &mut Ui, text: &str| {
+                ui.add_space(6.0);
+                ui.label(RichText::new(text).font(regular(10.0)).color(t.text_secondary));
+            };
+            label(ui, tr("Address"));
+            let url_id = ui.scope_id().with("custom-url");
+            let focus_now = std::mem::take(&mut self.focus_custom);
+            if focus_now {
+                ui.memory_mut(|m| m.request_focus(url_id.with("click")));
+            }
+            if let Some(v) = widgets::text_field_named(ui, url_id, &self.custom_url, w, tr("Address")) {
+                self.custom_url = v.trim().to_string();
+            }
+            let example = trf("For example {address}", &[("address", &"http://localhost:8000/v1")]);
+            ui.label(RichText::new(example).font(regular(10.0)).color(t.text_tertiary));
+            label(ui, tr("API key (optional)"));
+            if let Some(v) = widgets::secret_field_named(ui, ui.scope_id().with("custom-key"), &self.custom_key, w, tr("API key (optional)")) {
+                self.custom_key = v.trim().to_string();
+            }
+            let name = tr("Model (optional when the server lists its models)");
+            label(ui, name);
+            if let Some(v) = widgets::text_field_named(ui, ui.scope_id().with("custom-model"), &self.custom_model, w, name) {
+                self.custom_model = v.trim().to_string();
+            }
+            ui.add_space(6.0);
+            // A stable id: the field being edited adds a child to this card, and a button whose id
+            // moved with it would lose the keyboard that Tab just gave it.
+            let row = egui::UiBuilder::new().scope_id(ui.scope_id().with("custom-connect")).layout(Layout::right_to_left(Align::Center));
+            ui.scope_builder(row, |ui| {
+                if trying {
+                    ui.spinner();
+                    ui.label(RichText::new(tr("Checking…")).font(regular(10.5)).color(t.text_secondary));
+                } else if primary_button(ui, t, tr("Connect")) {
+                    *action = Some(Action::ConnectCustom);
+                }
+            });
+            // The card was just opened: bring all of it into view.
+            if focus_now {
+                ui.scroll_to_rect(ui.min_rect(), None);
+            }
+        });
+        if clicked && !open {
+            self.custom_open = true;
+            self.focus_custom = true;
+            self.error = None;
+            self.note = None;
         }
     }
 
@@ -2734,6 +2903,16 @@ fn fmt_price(v: f64) -> String {
 }
 
 /// What an endpoint's refusal means for the person connecting.
+/// What the custom endpoint card says about an address it can't use.
+fn address_error(e: figcraft_agent::AddressError) -> &'static str {
+    match e {
+        figcraft_agent::AddressError::NotWeb | figcraft_agent::AddressError::NoHost => {
+            tr("Type the server's address, starting with http:// or https://.")
+        }
+        figcraft_agent::AddressError::Credentials => tr("Put the key in the API key field, not in the address."),
+    }
+}
+
 pub(crate) fn friendly_error(e: &str) -> String {
     let lower = e.to_ascii_lowercase();
     if lower.contains("401")
@@ -2984,6 +3163,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             app.chat.settings_open = false;
             app.chat.key_card = None;
             app.chat.error = None;
+            app.chat.note = None;
             app.chat.focus_composer = true;
         }
         Some(Action::ToggleAuto) => {
@@ -3033,6 +3213,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             }
         }
         Some(Action::ConnectKey(i)) => app.chat.try_key(i, ctx),
+        Some(Action::ConnectCustom) => app.chat.try_custom(ctx),
         Some(Action::Use(i)) if i < app.chat.agents.providers.len() => {
             app.chat.agents.active = i;
             app.chat.push_provider();

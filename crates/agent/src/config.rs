@@ -218,12 +218,52 @@ impl Provider {
         Self::new(preset.name, preset.kind, preset.base_url)
     }
 
+    /// A connection to an endpoint the person types in, one that speaks the Chat Completions
+    /// dialect: a model server on this computer, a company gateway or any compatible service.
+    /// `url` is the API root; a pasted request address (`.../chat/completions` or `.../models`)
+    /// is cut back to it. `key` may be empty for a server that needs none, and `model` may be
+    /// empty when the server lists its models. The connection is named after the host, so one
+    /// server is one row.
+    pub fn custom(url: &str, key: &str, model: &str) -> Result<Self, AddressError> {
+        let mut root = url.trim().trim_end_matches('/');
+        for tail in ["/chat/completions", "/models"] {
+            if root.len() > tail.len() && root.to_ascii_lowercase().ends_with(tail) {
+                root = root[..root.len() - tail.len()].trim_end_matches('/');
+            }
+        }
+        let lower = root.to_ascii_lowercase();
+        let Some(rest) = ["http://", "https://"].iter().find_map(|s| lower.starts_with(s).then(|| &root[s.len()..])) else {
+            return Err(AddressError::NotWeb);
+        };
+        let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if host.is_empty() {
+            return Err(AddressError::NoHost);
+        }
+        if host.contains('@') {
+            return Err(AddressError::Credentials);
+        }
+        let mut p = Self::new(host, ApiKind::OpenAiCompletions, root);
+        p.api_key = key.trim().to_string();
+        p.model = model.trim().to_string();
+        Ok(p)
+    }
+
     /// A connection to an installed command-line agent.
     pub fn from_cli(cli: &CliPreset) -> Self {
         let mut p = Self::new(cli.name, cli.kind, "");
         p.models = cli.models.iter().map(|m| m.to_string()).collect();
         p
     }
+}
+
+/// Why a typed-in endpoint address ([`Provider::custom`]) can't be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressError {
+    /// It doesn't start with `http://` or `https://`.
+    NotWeb,
+    NoHost,
+    /// It carries a user name or key (`https://user:key@host`), which belongs in the key field.
+    Credentials,
 }
 
 /// A provider the person connects with an API key (or nothing, for a local server); the model is
@@ -513,6 +553,28 @@ mod tests {
         let local = ids(&["nomic-embed", "llama4"]);
         assert_eq!(pick_model(&[], &local).as_deref(), Some("llama4"), "not an embedding model");
         assert_eq!(pick_model(&["x"], &[]), None);
+    }
+
+    #[test]
+    fn a_custom_endpoint_is_cut_back_to_its_api_root_and_named_after_its_host() {
+        let p = Provider::custom(" http://localhost:8000/v1/chat/completions/ ", "", "qwen3").expect("a local server");
+        assert_eq!(p.base_url, "http://localhost:8000/v1");
+        assert_eq!(p.endpoint(), "http://localhost:8000/v1/chat/completions", "not doubled");
+        assert_eq!(p.name, "localhost:8000");
+        assert_eq!(p.kind, ApiKind::OpenAiCompletions);
+        assert!(p.ready(), "no key is needed once a model is typed");
+        let listed = Provider::custom("https://gateway.example.test/api/v1/models", " sk-x ", "").expect("a gateway");
+        assert_eq!(listed.base_url, "https://gateway.example.test/api/v1");
+        assert_eq!(listed.api_key, "sk-x");
+        assert!(!listed.ready(), "no model until the list answers or one is typed");
+    }
+
+    #[test]
+    fn a_custom_endpoint_needs_a_web_address_without_credentials() {
+        assert_eq!(Provider::custom("localhost:8000/v1", "", "m").err(), Some(AddressError::NotWeb), "no scheme");
+        assert_eq!(Provider::custom("ftp://host/v1", "", "m").err(), Some(AddressError::NotWeb));
+        assert_eq!(Provider::custom("http:///v1", "", "m").err(), Some(AddressError::NoHost));
+        assert_eq!(Provider::custom("https://user:sk-secret@host.test/v1", "", "m").err(), Some(AddressError::Credentials));
     }
 
     #[test]

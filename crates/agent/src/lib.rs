@@ -30,7 +30,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use serde_json::Value;
 
-pub use config::{AgentsFile, ApiKind, CliPreset, PRESETS, Permission, Preset, Provider, SUBSCRIPTIONS, pick_model};
+pub use config::{AddressError, AgentsFile, ApiKind, CliPreset, PRESETS, Permission, Preset, Provider, SUBSCRIPTIONS, pick_model};
 pub use session::{AGENT_NAME, Agent, ChatEvent, approval, system_prompt};
 
 /// Token counts one request used.
@@ -312,6 +312,32 @@ pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
     Ok(ids)
 }
 
+/// Connect to an endpoint the person typed in ([`Provider::custom`]): ask it for its models and
+/// settle the connection with [`settle_custom`].
+pub fn try_custom(provider: Provider) -> Result<(Provider, Option<String>), String> {
+    let listed = list_models(&provider);
+    settle_custom(provider, listed)
+}
+
+/// What connecting to a typed-in endpoint comes to once its model list answered. A list fills the
+/// picker and, when no model was typed, chooses one. Many compatible servers have no list, or a
+/// broken one, so without it the model typed by hand is used, with the reason kept for the panel
+/// (`Some`). A refused key, or no list and no typed model, is an error.
+pub fn settle_custom(mut provider: Provider, listed: Result<Vec<String>, String>) -> Result<(Provider, Option<String>), String> {
+    match listed {
+        Ok(models) => {
+            if provider.model.is_empty() {
+                provider.model = pick_model(&[], &models).unwrap_or_default();
+            }
+            provider.models = models;
+            Ok((provider, None))
+        }
+        Err(e) if e.starts_with("401") || e.starts_with("403") => Err(e),
+        Err(e) if provider.model.is_empty() => Err(e),
+        Err(e) => Ok((provider, Some(e))),
+    }
+}
+
 /// The limits an endpoint reports for one model, in tokens; `None` where it reports none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ModelLimits {
@@ -409,6 +435,68 @@ mod history_present_tests {
         assert!(!history_present(&file.join("child")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod custom_endpoint_tests {
+    use super::{Provider, settle_custom};
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_listed_model_is_chosen_only_when_none_was_typed() {
+        let (p, note) = settle_custom(Provider::custom("http://127.0.0.1:9/v1", "", "").unwrap(), Ok(ids(&["embed-small", "chat-large"]))).unwrap();
+        assert_eq!(p.model, "chat-large");
+        assert!(p.models.len() > 1 && note.is_none());
+        let typed = Provider::custom("http://127.0.0.1:9/v1", "", "my-alias").unwrap();
+        let (p, _) = settle_custom(typed, Ok(ids(&["chat-large"]))).unwrap();
+        assert_eq!(p.model, "my-alias", "a server may take ids it doesn't list");
+    }
+
+    /// A local server that answers every request with `status` and `body`, as a model server
+    /// without (or with) a model list does.
+    fn server(status: &'static str, body: &'static str) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[test]
+    fn a_server_without_a_model_list_connects_with_the_typed_model() {
+        let base = server("404 Not Found", r#"{"error": {"message": "no such route"}}"#);
+        let (p, note) = super::try_custom(Provider::custom(&base, "", "local-model").unwrap()).unwrap();
+        assert_eq!(p.model, "local-model");
+        assert!(note.is_some_and(|n| n.contains("404")));
+        assert!(super::try_custom(Provider::custom(&base, "", "").unwrap()).is_err(), "no list and no model");
+        let listing = server("200 OK", r#"{"data": [{"id": "served-model"}]}"#);
+        let (p, note) = super::try_custom(Provider::custom(&listing, "", "").unwrap()).unwrap();
+        assert_eq!((p.model.as_str(), note), ("served-model", None));
+    }
+
+    #[test]
+    fn a_refused_key_is_not_taken_for_a_missing_list() {
+        let typed = Provider::custom("https://gw.example.test/v1", "wrong", "m").unwrap();
+        assert!(settle_custom(typed.clone(), Err("401: invalid key".into())).is_err());
+        assert!(settle_custom(typed, Err("403: forbidden".into())).is_err());
     }
 }
 

@@ -564,3 +564,77 @@ fn a_tone_rewrite_goes_as_one_version_whatever_the_versions_setting_says() {
     let side_by_side = versions.trim().split(':').next().unwrap_or_default();
     assert!(!body.contains(side_by_side), "no side-by-side versions for an edit in place: {body}");
 }
+
+/// A stand-in server with no model list: `GET /models` answers 404, as many local servers do.
+fn without_model_list() -> Option<String> {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let addr = listener.local_addr().ok()?;
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = read_request(&stream);
+            let body = r#"{"error": {"message": "no such route"}}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.flush();
+        }
+    });
+    Some(format!("http://{addr}/v1"))
+}
+
+/// The custom endpoint card works from the keyboard alone: Tab reaches it, Enter opens it with the
+/// keyboard in its address field, Tab moves between the fields and Enter connects; a server without
+/// a model list connects with the model typed, and the panel says why.
+#[test]
+fn a_custom_endpoint_connects_from_the_keyboard() {
+    use egui::{Event, Key, Modifiers};
+    let base = without_model_list().expect("stand-in");
+    let mut u = crate::layers_drag_tests::Ui::new(figcraft_engine::Session::new());
+    u.ctx.enable_accesskit();
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let press = |u: &mut crate::layers_drag_tests::Ui, key: Key| {
+        for pressed in [true, false] {
+            u.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+        }
+        u.frame(vec![]);
+    };
+    let focused = |u: &crate::layers_drag_tests::Ui| crate::a11y::focused_name(&u.ctx);
+    // F6 moves the keyboard into the panel, then Tab goes through it.
+    press(&mut u, Key::F6);
+    press(&mut u, Key::F6);
+    let mut seen = Vec::new();
+    while focused(&u) != "Custom endpoint" {
+        assert!(seen.len() < 200, "Tab never reached the card: {seen:?}");
+        press(&mut u, Key::Tab);
+        seen.push(focused(&u));
+    }
+    press(&mut u, Key::Enter);
+    assert_eq!(focused(&u), "Address", "the open card gives its address field the keyboard");
+    press(&mut u, Key::Enter);
+    u.frame(vec![Event::Text(base.clone())]);
+    press(&mut u, Key::Tab);
+    assert_eq!(focused(&u), "API key (optional)");
+    press(&mut u, Key::Tab);
+    assert!(focused(&u).starts_with("Model"), "{}", focused(&u));
+    press(&mut u, Key::Enter);
+    u.frame(vec![Event::Text("local-model".into())]);
+    press(&mut u, Key::Tab);
+    assert_eq!(focused(&u), "Connect");
+    press(&mut u, Key::Enter);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while u.app.chat.agents.providers.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        u.frame(vec![]);
+    }
+    let p = u.app.chat.agents.active().expect("connected");
+    assert_eq!((p.base_url.as_str(), p.model.as_str()), (base.as_str(), "local-model"));
+    assert!(p.api_key.is_empty(), "no key was typed");
+    assert!(u.app.chat.note.as_deref().is_some_and(|n| n.contains("404")), "{:?}", u.app.chat.note);
+}
