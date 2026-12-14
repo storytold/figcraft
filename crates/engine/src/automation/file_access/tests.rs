@@ -314,6 +314,33 @@ fn a_root_relocated_after_roots_new_is_refused() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn parallel_creation_of_the_same_missing_folder_succeeds_for_both() {
+    // Two confined writers racing to create the same missing parent chain:
+    // the loser of a component `mkdir` race must observe the folder as
+    // found (not `AlreadyExists` failure) and go on to write its file.
+    let f = Fixture::new("parallel-create");
+    let roots = Arc::new(f.rw());
+    let mut handles = Vec::new();
+    for name in ["one.txt", "two.txt"] {
+        let roots = Arc::clone(&roots);
+        let dir = f.p("root/a/b/c");
+        let file = f.p(&format!("root/a/b/c/{name}"));
+        handles.push(std::thread::spawn(move || {
+            confined(Some(&roots), || {
+                super::create_dir_all(dir).expect("parallel creation succeeds for both");
+                super::write(file, name.as_bytes()).expect("the write lands");
+            });
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("writer thread finished");
+    }
+    assert_eq!(std::fs::read(f.p("root/a/b/c/one.txt")).unwrap(), b"one.txt");
+    assert_eq!(std::fs::read(f.p("root/a/b/c/two.txt")).unwrap(), b"two.txt");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn a_network_root_refusal_names_the_root_and_the_asked_path() {
     // Confined creation/write under a UNC root fails closed (cap-std cannot
     // anchor mkdir/rename there): the refusal names what was asked and the
