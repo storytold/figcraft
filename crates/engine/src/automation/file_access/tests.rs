@@ -803,7 +803,13 @@ fn write_refuses_to_recreate_a_removed_write_root() {
     let f = Fixture::new("removed-root");
     let roots = Arc::new(f.rw());
     confined(Some(&roots), || {
-        std::fs::remove_dir_all(f.0.join("root")).unwrap();
+        // The retained root handle can keep the folder from being removed at
+        // all (Windows): then there is no removed root to refuse, and the
+        // Unix-only scenario below is skipped rather than failed.
+        if std::fs::remove_dir_all(f.0.join("root")).is_err() || f.0.join("root").exists() {
+            eprintln!("skipped: this system won't remove a folder with an open handle");
+            return;
+        }
         let p = f.p("root/out/frame.png");
         assert!(roots.check(Path::new(&p), Access::Write).is_err(), "a removed root no longer confines");
         assert!(super::write(&p, b"x").is_err(), "the write is refused");
