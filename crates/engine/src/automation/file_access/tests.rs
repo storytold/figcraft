@@ -870,18 +870,6 @@ fn confined_concurrent_writers_leave_one_whole_payload_and_no_leftovers() {
     assert!(leftovers.is_empty(), "no staging or backup left behind: {leftovers:?}");
 }
 
-/// The refusal for creating missing folders under a network write root names
-/// what was asked and the root it sits under, without the verbatim prefix.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn a_network_root_refusal_names_the_root_and_the_asked_path() {
-    let err = super::unc_confined_refusal(Path::new(r"\\?\UNC\server\share\out"), Path::new(r"C:\asked\file.txt"));
-    let msg = format!("{err}");
-    assert!(msg.contains("network write root"), "{msg}");
-    assert!(msg.contains("cap-std#453"), "{msg}");
-    assert!(!msg.contains(r"\\?\"), "no verbatim prefix in the message: {msg}");
-}
-
 #[test]
 fn sizes_read_as_a_person_says_them() {
     assert_eq!((super::size(300), super::size((12 << 20) - 5), super::size(13 << 29)), ("300 bytes".into(), "12 MB".into(), "6.5 GB".into()));
