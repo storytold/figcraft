@@ -77,6 +77,11 @@ a saved version from `version.list`), or `version.compare` {from} for the whole 
 - Assets: `offer_export` with the layers. It shows the user the files with an Export button; nothing is written until they click \
 it, so never say the assets were exported.";
 
+/// What a conversation that went on from Developer Mode is told once the user is back in Design:
+/// the earlier note no longer holds.
+pub const LEFT_NOTE: &str = "Developer Mode is off now: the user is back in Design. The earlier note about only reading no \
+longer applies; you can change the design with your tools again, following the instructions you were given at the start.";
+
 /// One asset offered for export, as the panel lists it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OfferedAsset {

@@ -100,6 +100,9 @@ pub struct Agent {
     pub workdir: Option<PathBuf>,
     /// The command-line agent's conversation to resume, and which program it belongs to.
     cli_session: Option<(ApiKind, String)>,
+    /// Whether that conversation's last turn read only (Developer Mode): a resumed conversation
+    /// may not be given its instructions again, so a turn in the other mode says so itself.
+    cli_read_only: Option<bool>,
     /// FigCraft's tools served to a command-line agent, started on its first turn.
     endpoint: Option<crate::mcp_http::Endpoint>,
     /// Set by the endpoint when the command-line agent changed the document this turn.
@@ -167,6 +170,7 @@ impl Agent {
             sink: None,
             workdir: None,
             cli_session: None,
+            cli_read_only: None,
             endpoint: None,
             cli_edited: Arc::new(AtomicBool::new(false)),
             skills: Arc::new(std::sync::RwLock::new(crate::skills::builtins())),
@@ -180,6 +184,7 @@ impl Agent {
     pub fn set_provider(&mut self, provider: Provider) {
         if self.cli_session.as_ref().is_some_and(|(kind, _)| *kind != provider.kind) {
             self.cli_session = None;
+            self.cli_read_only = None;
         }
         self.provider = provider;
     }
@@ -198,6 +203,7 @@ impl Agent {
         self.messages.clear();
         self.usage = Usage::default();
         self.cli_session = None;
+        self.cli_read_only = None;
     }
 
     /// Run one request to completion. Reports everything through `out`; returns the error the
@@ -385,6 +391,24 @@ impl Agent {
         Ok(())
     }
 
+    /// The request a command-line agent is sent for `prompt`. A `resumed` conversation may not be
+    /// given FigCraft's instructions again (some programs take them on the first turn only), so a
+    /// turn whose mode differs from the conversation's last one starts with that mode's note:
+    /// Developer Mode's when it is on now, or that it is off again.
+    fn cli_request(&self, prompt: &str, resumed: bool) -> String {
+        let now = self.turn_read_only.load(Ordering::Relaxed);
+        let note = match (resumed, self.cli_read_only) {
+            (true, Some(was)) if was != now => Some(if now { crate::readonly::NOTE } else { crate::readonly::LEFT_NOTE }),
+            // Its last mode unknown: Developer Mode is said again rather than taken for granted.
+            (true, None) if now => Some(crate::readonly::NOTE),
+            _ => None,
+        };
+        match note {
+            Some(note) => format!("{note}\n\n---\n\n{prompt}"),
+            None => prompt.to_string(),
+        }
+    }
+
     /// Run the command-line agent once; `true` when the person stopped it.
     fn cli_pass(
         &mut self,
@@ -413,14 +437,15 @@ impl Agent {
         let endpoint = self.endpoint.as_ref().ok_or_else(|| "can't serve FigCraft's tools".to_string())?;
         let workdir = self.workdir.clone().unwrap_or_else(|| std::env::temp_dir().join("figcraft-agent"));
         let session = self.cli_session.as_ref().filter(|(k, _)| *k == kind).map(|(_, s)| s.clone());
-        let system =
-            if self.turn_read_only.load(Ordering::Relaxed) { format!("{}\n\n---\n{}", app_rules(), crate::readonly::NOTE) } else { app_rules() };
+        let read_only = self.turn_read_only.load(Ordering::Relaxed);
+        let system = if read_only { format!("{}\n\n---\n{}", app_rules(), crate::readonly::NOTE) } else { app_rules() };
+        let prompt = self.cli_request(prompt, session.is_some());
         let turn = crate::cli::Turn {
             kind,
             program: &program,
             model: &self.provider.model,
             session: session.as_deref(),
-            prompt,
+            prompt: &prompt,
             system: &system,
             mcp_url: &endpoint.url,
             mcp_token: &endpoint.token,
@@ -432,6 +457,7 @@ impl Agent {
         if let Some(s) = outcome.session {
             self.cli_session = Some((kind, s));
         }
+        self.cli_read_only = Some(read_only);
         self.usage.input = self.usage.input.saturating_add(outcome.usage.input);
         self.usage.output = self.usage.output.saturating_add(outcome.usage.output);
         out(ChatEvent::Usage(self.usage));
@@ -623,7 +649,8 @@ impl Agent {
             Some((k, s)) => (Some(*k), Some(s.clone())),
             None => (None, None),
         };
-        let file = ContextFile { version: 1, messages: self.messages.clone(), usage: self.usage, cli_kind, cli_session };
+        let cli_read_only = self.cli_session.as_ref().and(self.cli_read_only);
+        let file = ContextFile { version: 1, messages: self.messages.clone(), usage: self.usage, cli_kind, cli_session, cli_read_only };
         let bytes = serde_json::to_vec(&file).map_err(|e| format!("can't encode the conversation: {e}"))?;
         crate::config::write_private(path, &bytes)
     }
@@ -638,6 +665,7 @@ impl Agent {
         self.messages = file.messages;
         self.usage = file.usage;
         self.cli_session = file.cli_kind.zip(file.cli_session);
+        self.cli_read_only = file.cli_read_only;
         // Not trimmed here: the next request trims it once the model's own limits are known, so
         // a conversation the model has room for keeps its older steps.
         Ok(())
@@ -948,6 +976,9 @@ struct ContextFile {
     cli_kind: Option<ApiKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cli_session: Option<String>,
+    /// Whether its last turn read only (Developer Mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cli_read_only: Option<bool>,
 }
 
 /// Whether a tool call can change what the canvas looks like (so a look at it is worth a review).
@@ -1783,6 +1814,41 @@ mod tests {
             assert!(tools.iter().any(|x| x == t), "{t} is back: {tools:?}");
         }
         assert!(!body.contains("Developer Mode is on"), "and the note is gone");
+    }
+
+    #[test]
+    fn a_resumed_command_line_conversation_is_told_when_developer_mode_changes() {
+        let mut agent = agent_for("https://api.example.com/v1", "m");
+        agent.cli_session = Some((ApiKind::Codex, "s-1".into()));
+        // One conversation, as `cli_pass` runs its turns: the mode each turn reads in, and
+        // whether its request starts with Developer Mode's note, with the note that it is off,
+        // or with neither.
+        let mut turn = |read_only: bool| {
+            agent.turn_read_only.store(read_only, Ordering::Relaxed);
+            let sent = agent.cli_request("next", agent.cli_session.is_some());
+            agent.cli_read_only = Some(read_only);
+            (sent.starts_with(crate::readonly::NOTE), sent.starts_with(crate::readonly::LEFT_NOTE), sent.ends_with("next"))
+        };
+        assert_eq!(turn(false), (false, false, true), "Design, as it started: the prompt alone");
+        assert_eq!(turn(true), (true, false, true), "into Developer Mode: its note comes first");
+        assert_eq!(turn(true), (false, false, true), "still in it: not again");
+        assert_eq!(turn(false), (false, true, true), "back to Design: the note no longer holds");
+        assert_eq!(turn(false), (false, false, true), "and once is enough");
+
+        // A new conversation gets the mode in its instructions instead.
+        agent.turn_read_only.store(true, Ordering::Relaxed);
+        assert_eq!(agent.cli_request("first", false), "first");
+
+        // The mode is kept with a saved conversation, so reopened it is still told of a change.
+        let dir = std::env::temp_dir().join(format!("figcraft-cli-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("chat.context.json");
+        agent.save_history(&path).expect("saved");
+        let mut back = agent_for("https://api.example.com/v1", "m");
+        back.load_history(&path).expect("loaded");
+        back.turn_read_only.store(true, Ordering::Relaxed);
+        assert!(back.cli_request("next", true).starts_with(crate::readonly::NOTE), "it was in Design when saved");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
