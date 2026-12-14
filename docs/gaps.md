@@ -1147,10 +1147,14 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
   anchored writer (`crates/engine/src/automation/file_access.rs`) verifies pathnames and
   identities at every step std/cap-std allows, and four residuals remain, each blocked on a
   platform primitive rather than on more checks:
-  - point-in-time verification vs retained handles (a folder renamed mid-write, cleanup or
-    rollback racing a concurrent export, a rejected commit displacing a newer file): closing
-    the final single-syscall windows needs `renameat2`-style no-replace/exchange operations —
-    Linux-only, a direct `rustix` dependency, with no Windows or UNC equivalent;
+  - point-in-time verification vs retained handles, in two distinct parts: a folder renamed
+    mid-write can still receive staging bytes or a created subfolder before the next pathname
+    check refuses — no rename primitive changes this, because a retained handle follows the
+    moved folder by design (the pathname check is a tripwire, not a lock); and, separately,
+    publication races (a rejected commit displacing a newer file, rollback replacing a
+    concurrent export) whose final check-then-rename windows `renameat2`-style
+    no-replace/exchange operations would close — Linux-only, a direct `rustix` dependency,
+    with no Windows or UNC equivalent;
   - UNC pathname operations (backup, publication, commit, restore resolve absolute paths
     independently of the verified parent handle): upstream cap-std#453;
   - copied recovery backups on Windows inherit the parent folder's ACL (std carries only the

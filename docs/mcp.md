@@ -194,7 +194,10 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   headless or for the open window. Attached MCP takes neither flag; the attached app's roots govern
   its file access.
 - The roots must be existing folders: a missing one, or a file, stops the server at startup.
-  `initialize`'s `instructions` name the folders, so the agent knows where it may work.
+  `initialize`'s `instructions` name the folders, so the agent knows where it may work. (Until
+  gap 46 closes: registration opens write roots for reading on macOS and Windows, so a
+  write-and-search-only drop folder can be refused there; on Windows a registered root also
+  cannot be renamed or deleted while the session runs.)
 - **What is covered:** everything a call does, because the engine reaches the file system through
   one module (`crates/engine/src/automation/file_access.rs`), and `crates/engine/clippy.toml` refuses `std::fs`
   anywhere else in the engine, so a command added later is covered too. That is `open_file` (and the
