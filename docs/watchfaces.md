@@ -178,16 +178,20 @@ the layer's local box, `tightBoundsEstimate` grows it by outside stroke and
 visible shadow/blur reach the way the exporter frames the crop, and
 `offsetFromCenter` is computed from that estimate. A tight-cropped PNG does
 not start at (0,0) — `tightBoundsEstimate` is its canvas position inside the
-frame. For rotating hands, record the Rotate Point inside the tight crop:
-on the upright crop it lies on the hand's axis one hand-length from the tip
-edge — the hand's length down, and horizontally the axle's distance from
-the crop's left edge as exported at 1×. Measure that horizontal distance
-from the export origin, not by halving the PNG width: at 1× FigCraft
-rounds the starter's 2.5 px-wide second-hand crop up to a 3 px PNG while
-keeping the crop origin fixed, so the axle is 1.25 px from the left edge —
-halving the PNG width would give 1.5 px. An asymmetric shadow or blur can
-also shift the crop origin away from the tip, so read the offset from the
-actual export bounds. Measure it from the crop itself, not
+frame. For rotating hands, record the Rotate Point inside the tight crop,
+measuring **both** coordinates from the export origin (the PNG's top-left as
+exported at 1×, which is the top-left of the painted bounds including
+effects): on the upright crop the axle lies on the hand's axis one
+hand-length from the tip edge, horizontally at the axle's distance from the
+crop's left edge. Do not derive either coordinate from the PNG size or the
+hand's length alone. Horizontally, at 1× FigCraft rounds the starter's
+2.5 px-wide second-hand crop up to a 3 px PNG while keeping the crop origin
+fixed, so the axle is 1.25 px from the left edge — halving the PNG width
+would give 1.5 px. Vertically the same applies: a shadow that extends the
+starter hour hand's crop 8 px above its tip puts the axle 141 px below the
+PNG's top edge, not 133 px. An asymmetric shadow or blur can likewise shift
+the crop origin away from the tip, so read both offsets from the actual
+export bounds. Measure it from the crop itself, not
 from the dial centre: zeroing a preview hand's rotation preserves its box
 centre, so with the starter's hour hand the dial centre minus that crop's
 top-left comes to about (50.5, 109.2) — outside the 11 px-wide PNG — while
