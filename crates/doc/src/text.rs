@@ -1055,6 +1055,11 @@ impl TextData {
 
     /// The @mentions in this text: each one's char range and the name it mentions, in order.
     pub fn mentions(&self) -> Vec<(Range<usize>, &str)> {
+        self.mention_spans().into_iter().map(|(r, m)| (r, m.name.as_str())).collect()
+    }
+
+    /// [`Self::mentions`] with each one's record.
+    fn mention_spans(&self) -> Vec<(Range<usize>, &Mention)> {
         if self.runs.iter().all(|r| r.style.mention.is_none()) {
             return Vec::new();
         }
@@ -1068,7 +1073,7 @@ impl TextData {
                 _ => out.push((a..b, m)),
             }
         }
-        out.into_iter().map(|(r, m)| (r, m.name.as_str())).collect()
+        out
     }
 
     /// Drop empty/out-of-range runs and runs equal to the base style, and merge touching equal runs.
@@ -1081,14 +1086,19 @@ impl TextData {
         let base = self.style.clone();
         if self.runs.iter().any(|r| r.style.mention.is_some()) {
             let chars: Vec<char> = self.characters.chars().collect();
-            let broken: Vec<Range<usize>> = self
-                .mentions()
+            let broken: Vec<(Range<usize>, String, u32)> = self
+                .mention_spans()
                 .into_iter()
-                .filter(|(r, name)| chars.get(r.clone()).is_none_or(|c| c.first() != Some(&'@') || !c.iter().skip(1).copied().eq(name.chars())))
-                .map(|(r, _)| r)
+                .filter(|(r, m)| chars.get(r.clone()).is_none_or(|c| c.first() != Some(&'@') || !c.iter().skip(1).copied().eq(m.name.chars())))
+                .map(|(r, m)| (r, m.name.clone(), m.key))
                 .collect();
+            // A run of a broken mention may start before what it still shows (a run ahead of it grew
+            // over its first chars): any run of that mention reaching into it goes plain.
             for r in &mut self.runs {
-                if broken.iter().any(|b| b.contains(&r.start)) {
+                let of_broken = broken.iter().any(|(b, name, key)| {
+                    r.start < b.end && b.start < r.end && r.style.mention.as_deref().is_some_and(|m| m.name == *name && m.key == *key)
+                });
+                if of_broken {
                     r.style.unmention();
                 }
             }

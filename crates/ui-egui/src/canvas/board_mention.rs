@@ -147,7 +147,7 @@ fn query(app: &FigApp) -> Option<(At, String)> {
         return None;
     }
     let te = ds.text_edit.as_ref().filter(|te| te.caret == te.anchor && te.preedit.is_none())?;
-    if figcraft_engine::board::is_code_text(&ds.doc, te.id) {
+    if !figcraft_engine::board::takes_mentions(&ds.doc, te.id) {
         return None;
     }
     let (at, q) = ds.doc.node(te.id)?.kind.text()?.mention_trigger(te.caret)?;
@@ -260,7 +260,8 @@ pub fn key(app: &mut FigApp, key: Key, m: Modifiers) -> bool {
 /// The picker under the caret, while it offers names.
 pub fn show(app: &mut FigApp, ctx: &Context) {
     update(app);
-    let caret = crate::shortcuts::ime_cursor_rect(app).filter(|_| app.ui.board_mention.active());
+    // The caret is laid out only while the picker shows.
+    let caret = if app.ui.board_mention.active() { crate::shortcuts::ime_cursor_rect(app) } else { None };
     let Some(caret) = caret else {
         release(app, ctx);
         return;

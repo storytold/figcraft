@@ -29,10 +29,21 @@ fn mention_look(s: &mut TextStyle) {
 fn name_param(cmd: &str, p: &Value) -> Result<String> {
     let name = string(p, "name").unwrap_or_default();
     let name = name.trim().trim_start_matches('@').trim();
-    if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+    if !mentionable_name(name) {
         return Err(bad(cmd, format!("`name` is a person's name of 1 to {MAX_NAME} characters on one line")));
     }
     Ok(name.to_string())
+}
+
+/// Whether text layer `text` takes mentions: not a code block's text, nor a widget's editable field
+/// (its plugin keeps only the characters, as long as its settings allow).
+pub fn takes_mentions(doc: &Document, text: NodeId) -> bool {
+    !is_code_text(doc, text) && crate::extensions::widgets::field_of(doc, text).is_none()
+}
+
+/// Whether `name` is one a mention takes: 1 to [`MAX_NAME`] characters, no control characters.
+pub fn mentionable_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() <= MAX_NAME && !name.chars().any(char::is_control)
 }
 
 /// The board object text `text` belongs to (a label's connector), or the text itself.
@@ -66,7 +77,15 @@ pub(super) fn mention_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let id = opt_id(cmd, p, "id")?;
     let edited = s.ds()?.text_edit.as_ref().map(|t| t.id);
     let editing = edited.filter(|t| id.is_none_or(|i| s.doc().is_ok_and(|d| text_target(d, i) == Some(*t))));
-    let code = |doc: &Document, t: NodeId| if is_code_text(doc, t) { Err(bad(cmd, "code blocks take no mentions")) } else { Ok(t) };
+    let code = |doc: &Document, t: NodeId| {
+        if is_code_text(doc, t) {
+            Err(bad(cmd, "code blocks take no mentions"))
+        } else if !takes_mentions(doc, t) {
+            Err(bad(cmd, "a widget's fields take no mentions"))
+        } else {
+            Ok(t)
+        }
+    };
     if let Some(t) = editing {
         code(s.doc()?, t)?;
         textedit::insert_mention(s, &name, mention_look)?;
@@ -176,7 +195,8 @@ pub fn mention_people_with<'a>(s: &Session, board: impl IntoIterator<Item = &'a 
     let comments = people_and_mentioned(s.doc()?, &you);
     let live = s.live().peers.values().map(|p| p.name.as_str());
     let board = board.into_iter().map(|n| -> &str { n });
-    let people = names_once(live.chain(comments.iter().map(String::as_str)).chain(board).filter(|n| !n.trim().is_empty()));
+    // Only names `board.mention` takes: a comment author's name may be longer or hold control chars.
+    let people = names_once(live.chain(comments.iter().map(String::as_str)).chain(board).filter(|n| mentionable_name(n.trim())));
     Ok((people, you))
 }
 

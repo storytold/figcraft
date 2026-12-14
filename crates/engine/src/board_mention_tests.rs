@@ -265,6 +265,38 @@ fn a_linked_text_style_changed_under_a_mention_shows_when_it_is_edited_away() {
 }
 
 #[test]
+fn replacing_a_mentions_at_after_formatted_text_leaves_no_mention() {
+    let mut td = TextData::new("Hi @Ada");
+    td.restyle(0, 3, |st| st.font_size = 30.0);
+    td.mark_mention(3, 7, "Ada", |st| st.set_font_style("Bold"));
+    // The `@` alone replaced: the run before it grows over what is typed in its place.
+    td.replace_range(3, 4, "x");
+    assert_eq!((td.characters.as_str(), td.mentions().len()), ("Hi xAda", 0));
+    assert!(td.runs.iter().all(|r| r.style.mention.is_none()) && td.style.mention.is_none(), "{:?}", td.runs);
+}
+
+#[test]
+fn a_widgets_field_takes_no_mention_and_names_it_cant_take_arent_offered() {
+    let (mut s, w) = crate::board_widgets_tests::board_with_note();
+    let field = node(&s, w).children[0];
+    // Named outright, and while it is being typed in.
+    assert!(s.execute("board.mention", &json!({"id": field, "name": "Ada"})).is_err());
+    textedit::begin(&mut s, field, Some(0), false).unwrap();
+    textedit::insert(&mut s, "@").unwrap();
+    assert!(s.execute("board.mention", &json!({"name": "Ada"})).is_err());
+    assert_eq!(text(&s, field).mentions().len(), 0);
+    textedit::end(&mut s).unwrap();
+
+    // A comment author's name longer than a mention takes, or with a control char, isn't offered.
+    let long = "L".repeat(81);
+    for author in [long.as_str(), "Tab\tName", "Bo"] {
+        s.execute("comment.add", &json!({"x": 0, "y": -300, "text": "Hi", "author": author})).unwrap();
+    }
+    let people = s.execute("board.people", &json!({})).unwrap()["people"].clone();
+    assert_eq!(people, json!(["Bo"]));
+}
+
+#[test]
 fn the_mention_command_right_after_a_mention_leaves_it_and_adds_another() {
     let mut s = board();
     let (_, t) = sticky(&mut s, "");
