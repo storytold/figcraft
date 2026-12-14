@@ -44,8 +44,9 @@ offers a few example requests, or the connection choices when nothing is connect
   (`proto.flow.add`), the frames taken in reading order as they stand when it is sent. It changes
   no layers and keeps existing interactions: a layer with only hover, key or drag interactions gets
   its On click beside them, one that already reacts to a click is skipped. The composer's draft,
-  images, skills and @ names stay for the next request, and the variants setting does not apply;
-  Try again sends it again with the same frames. With no model connected both places say so
+  images, skills and @ names stay for the next request, and the variants setting and the
+  self-review (which may restyle the canvas) do not apply; Try again sends it again with the same
+  frames. With no model connected both places say so
   instead. The answer's Undo removes every interaction and the flow it added.
 - **Design system.** A request carries the file's styles (`style.list`), variables
   (`variable.list`) and components (names and ids; a variant set once), with an instruction to

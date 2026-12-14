@@ -277,8 +277,8 @@ pub struct Chat {
     pub running: bool,
     pub auto: bool,
     pub usage: Usage,
-    /// The undo depth the turn started at.
-    turn_mark: Option<usize>,
+    /// Where the undo history stood when the turn started.
+    turn_mark: Option<HistoryMark>,
     /// The document as the turn found it, and as the last finished step left it: comparing
     /// them with the document now tells which layers an answer, or a step, changed.
     turn_doc: Option<Arc<figcraft_doc::Document>>,
@@ -382,6 +382,9 @@ pub struct Chat {
     last_sent: Option<SentRequest>,
     /// Try again: the request `send` repeats instead of reading the composer.
     retry: Option<SentRequest>,
+    /// The running turn is a prepared request (Add interactions) that changes only what it
+    /// names: the self-review, which may restyle the canvas, does not run after it.
+    no_review: bool,
     /// Undo steps the agent's own calls added this turn (minus the ones they undid); anything
     /// else that changed the undo history was the person's.
     agent_steps: i64,
@@ -849,14 +852,16 @@ impl Chat {
         self.step_doc = None;
         let Some(now) = doc_of(session, self.document) else { return };
         let layers = changed_layers(&before, &now);
-        // Undo steps count only on the document the turn worked in, while it is in front.
-        let (mut steps, depth) = match (mark, self.history_now) {
-            (Some(mark), Some((uid, (depth, _)))) if Some(uid) == self.document => (depth.saturating_sub(mark), depth),
+        // Undo steps count only on the document the turn worked in, while it is in front. They are
+        // counted from the step that was on top when the turn began, not from the history's
+        // length: a full history drops its oldest step for each new one and stays as long.
+        let (moved, depth) = match (&mark, self.history_now) {
+            (Some(mark), Some((uid, (depth, _)))) if Some(uid) == self.document => (mark.moved(session), depth),
             _ => (0, 0),
         };
+        let mut steps = usize::try_from(moved).unwrap_or(0);
         // Undo answer takes back only the agent's steps: when the person also changed the
         // history during the turn, the steps are mixed, and it is not offered.
-        let moved = depth as i64 - mark.unwrap_or(depth) as i64;
         self.check_agent_doc(session);
         if steps > 0 && (moved != self.agent_steps || self.mixed) {
             steps = 0;
@@ -1079,7 +1084,7 @@ impl Chat {
         self.running = true;
         self.document = session.ds().ok().map(|d| d.uid);
         self.turn_doc = session.ds().ok().map(|d| d.doc.clone());
-        self.turn_mark = Some(session.undo_depth().0);
+        self.turn_mark = HistoryMark::of(session);
         self.agent_steps = 0;
         self.agent_doc = self.turn_doc.clone();
         self.mixed = false;
@@ -1097,17 +1102,18 @@ impl Chat {
         }
     }
 
-    /// One of the agent's calls is about to run: its undo depth on the turn's document while that
+    /// One of the agent's calls is about to run: where the undo history of the turn's document
+    /// stands, while that
     /// is in front, for [`after_agent_call`](Self::after_agent_call).
-    pub(crate) fn before_agent_call(&mut self, session: &figcraft_engine::Session) -> Option<usize> {
+    pub(crate) fn before_agent_call(&mut self, session: &figcraft_engine::Session) -> Option<HistoryMark> {
         self.check_agent_doc(session);
-        session.ds().ok().filter(|d| Some(d.uid) == self.document).map(|_| session.undo_depth().0)
+        session.ds().ok().filter(|d| Some(d.uid) == self.document).and_then(|_| HistoryMark::of(session))
     }
 
     /// The agent's call ran: count its undo steps and keep the document as it left it.
-    pub(crate) fn after_agent_call(&mut self, session: &figcraft_engine::Session, before: usize) {
+    pub(crate) fn after_agent_call(&mut self, session: &figcraft_engine::Session, before: HistoryMark) {
         if session.ds().ok().is_some_and(|d| Some(d.uid) == self.document) {
-            self.agent_steps += session.undo_depth().0 as i64 - before as i64;
+            self.agent_steps += before.moved(session);
         }
         self.agent_doc = doc_of(session, self.document);
     }
@@ -1199,8 +1205,14 @@ impl Chat {
             && let Some(w) = &self.worker
         {
             let _ = w.set_provider(p);
-            w.set_review(self.agents.review);
+            w.set_review(self.review_now());
         }
+    }
+
+    /// Whether the worker reviews the canvas after its changes: the setting, except during a
+    /// prepared request's turn.
+    fn review_now(&self) -> bool {
+        self.agents.review && !(self.running && self.no_review)
     }
 
     /// Add `provider`, replacing a connection of the same name, and make it the active one.
@@ -2507,6 +2519,41 @@ fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo:
     picked
 }
 
+/// Where the active document's undo history stood: its depth and the step on top. Steps added
+/// since count from that step, so they still count at the history's limit, where each new step
+/// drops the oldest one and the depth stays the same.
+pub(crate) struct HistoryMark {
+    depth: usize,
+    top: Option<Arc<figcraft_doc::Document>>,
+    live: bool,
+}
+
+impl HistoryMark {
+    fn of(session: &figcraft_engine::Session) -> Option<Self> {
+        let ds = session.ds().ok()?;
+        let live = session.live_doc(ds.uid);
+        Some(Self { depth: session.undo_depth().0, top: ds.history.undo.last().map(|h| h.doc.clone()), live })
+    }
+
+    /// The undo steps added since the mark (negative when steps were undone).
+    fn moved(&self, session: &figcraft_engine::Session) -> i64 {
+        let depth = session.undo_depth().0;
+        let by_depth = depth as i64 - self.depth as i64;
+        let Ok(ds) = session.ds() else { return by_depth };
+        // A live document's history is the shared session's: only its depth is known here.
+        if self.live || session.live_doc(ds.uid) {
+            return by_depth;
+        }
+        let undo = &ds.history.undo;
+        let Some(top) = &self.top else { return undo.len() as i64 };
+        match undo.iter().rposition(|h| Arc::ptr_eq(&h.doc, top)) {
+            Some(at) => (undo.len() - 1 - at) as i64,
+            // The marked step was undone, or dropped as the oldest.
+            None => by_depth,
+        }
+    }
+}
+
 /// The document with uid `uid`, open in the session.
 fn doc_of(session: &figcraft_engine::Session, uid: Option<u64>) -> Option<Arc<figcraft_doc::Document>> {
     let uid = uid?;
@@ -3090,7 +3137,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
     }
 }
 
-fn send(app: &mut FigApp, ctx: &egui::Context) {
+pub(crate) fn send(app: &mut FigApp, ctx: &egui::Context) {
     send_request(app, ctx, None);
 }
 
@@ -3207,7 +3254,12 @@ fn send_request(app: &mut FigApp, ctx: &egui::Context, prepared: Option<Prepared
     app.chat.running = true;
     app.chat.window = Some(app.windows.focused);
     app.chat.begin_turn(&app.session);
-    let sent = app.chat.worker.as_ref().map(|w| w.send_turn_with(model_text, context, images));
+    app.chat.no_review = single;
+    let review = app.chat.review_now();
+    let sent = app.chat.worker.as_ref().map(|w| {
+        w.set_review(review);
+        w.send_turn_with(model_text, context, images)
+    });
     if let Some(Err(e)) = sent {
         app.chat.entries.push(Entry::Error(e));
         app.chat.running = false;
@@ -3625,9 +3677,19 @@ pub(crate) fn selected_screens(doc: &figcraft_doc::Document, ids: &[figcraft_doc
     if ids.len() < 2 || ids.iter().any(|id| doc.top_level_frame(*id) != Some(*id)) {
         return Vec::new();
     }
-    let Some(page) = ids.first().and_then(|id| doc.page_of(*id)) else { return Vec::new() };
-    let ordered: Vec<figcraft_doc::NodeId> = doc.top_frames(page).into_iter().filter(|f| ids.contains(f)).collect();
-    if ordered.len() == ids.len() { ordered } else { Vec::new() }
+    let page = doc.page_of(ids[0]);
+    // Only the selected frames are ordered, the way the page lists its frames: by their top, then
+    // their left edge.
+    if ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len() {
+        return Vec::new();
+    }
+    let mut ordered = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(b) = doc.world_bounds(*id).filter(|_| page.is_some() && doc.page_of(*id) == page) else { return Vec::new() };
+        ordered.push((*id, b));
+    }
+    ordered.sort_by(|a, b| a.1.y0.total_cmp(&b.1.y0).then(a.1.x0.total_cmp(&b.1.x0)));
+    ordered.into_iter().map(|(id, _)| id).collect()
 }
 
 /// Add interactions as offered and as it shows in the conversation, naming `screens`.

@@ -245,6 +245,33 @@ fn an_agent_step_the_person_undid_and_replaced_is_not_offered_for_undo() {
 }
 
 #[test]
+fn an_answer_on_a_full_undo_history_is_still_undone_as_a_whole() {
+    use figcraft_doc::NodeId;
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    app.session.ds_mut().expect("a document").history.limit = 3;
+    let mut earlier = Vec::new();
+    for i in 0..4 {
+        earlier.push(node(&mut app.session, json!({"type": "rectangle", "x": i * 30, "y": 0, "width": 20, "height": 20})).expect("created"));
+    }
+    let full = app.session.undo_depth().0;
+    app.chat.begin_turn(&app.session);
+    let ours = [
+        agent_node(&mut app.chat, &mut app.session, json!({"type": "rectangle", "x": 0, "y": 100, "width": 20, "height": 20})).expect("created"),
+        agent_node(&mut app.chat, &mut app.session, json!({"type": "ellipse", "x": 40, "y": 100, "width": 20, "height": 20})).expect("created"),
+    ];
+    assert_eq!(app.session.undo_depth().0, full, "a full history drops its oldest step for each new one");
+    app.chat.apply(ChatEvent::Done { stopped: false });
+    app.chat.finish_turn(&app.session);
+    let at = app.chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("a changes line after the answer");
+    assert!(app.chat.can_undo(at), "Undo answer is offered");
+
+    crate::chat::undo_changes(&mut app, at, true);
+    let doc = app.session.doc().expect("a document");
+    assert!(ours.iter().all(|id| !doc.contains(NodeId(*id))), "both of the answer's layers are gone");
+    assert!(earlier.iter().all(|id| doc.contains(NodeId(*id))), "and nothing from before it");
+}
+
+#[test]
 fn an_at_sign_starts_a_mention_only_at_a_word_start_and_before_the_cursor() {
     use crate::chat::token_query;
     assert_eq!(token_query("fix @But", 8, '@'), Some((4, "But".to_string())));
@@ -880,4 +907,37 @@ fn an_add_interactions_answer_plays_in_the_presenter_and_its_undo_takes_it_all_b
     let at = u.app.chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("a changes line after the answer");
     crate::chat::undo_changes(&mut u.app, at, true);
     assert_eq!(linked(&u), (0, 0), "the answer's Undo takes every link and the flow back");
+}
+
+#[test]
+fn add_interactions_is_not_self_reviewed_where_other_requests_are() {
+    let mut s = figcraft_engine::Session::new();
+    let [home, details, cart] = three_screens(&mut s).expect("screens");
+    let next = |s: &figcraft_engine::Session, f: u64| {
+        s.doc().ok().and_then(|d| d.node(figcraft_doc::NodeId(f))).and_then(|n| n.children.first()).map(|c| c.0)
+    };
+    let (home_next, details_next) = (next(&s, home).expect("a button"), next(&s, details).expect("a button"));
+    s.execute("select.set", &json!({"ids": [home, details, cart]})).expect("selected");
+    let link = |id: u64, dest: u64| tool_calls(&[("proto.interaction.add", json!({"id": id, "dest": dest}))]);
+    let done = json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]});
+    // Add interactions links a layer and is done; the ordinary request after it links another.
+    let (mut u, received) = agent_tab(s, vec![link(home_next, details), done, link(details_next, cart)]).expect("stand-in");
+    // Self-review on, with a model that reads images.
+    u.app.chat.agents.review = true;
+    if let Some(p) = u.app.chat.agents.providers.last_mut() {
+        p.vision = true;
+    }
+    let reviewed = |received: &std::sync::mpsc::Receiver<String>| received.try_iter().any(|body| body.contains("Automatic self-review"));
+
+    crate::chat::add_interactions(&mut u.app);
+    assert!(u.app.chat.running, "sent");
+    settle(&mut u);
+    assert!(!reviewed(&received), "Add interactions changes only its links: no review that would restyle the canvas");
+
+    u.app.chat.draft = "Link Details to Cart".into();
+    let ctx = u.ctx.clone();
+    crate::chat::send(&mut u.app, &ctx);
+    assert!(u.app.chat.running, "sent");
+    settle(&mut u);
+    assert!(reviewed(&received), "an ordinary request that edits is still reviewed");
 }
