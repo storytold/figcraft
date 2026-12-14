@@ -1393,3 +1393,43 @@ fn an_emptied_layer_a_slot_needs_stays_while_the_others_go() {
     assert_eq!(data(&s, other).characters, "Alpha");
     assert!(!data(&s, needed).characters.is_empty());
 }
+
+/// Two variants' "Label" texts ("Small", "Large") with editing matching layers in all variants on.
+fn two_variant_labels(s: &mut Session) -> [NodeId; 2] {
+    use crate::components::tests::{ex, idv, kids};
+    let mut variants = Vec::new();
+    for (k, word) in ["Small", "Large"].into_iter().enumerate() {
+        let f = idv(&ex(s, "frame.create", json!({"x": k as f64 * 200.0, "y": 0, "width": 120, "height": 40, "name": format!("Size={word}")})));
+        ex(s, "text.create", json!({"text": word, "x": 10, "y": 10, "parent": f, "props": {"name": "Label"}}));
+        variants.push(idv(&ex(s, "component.create", json!({"ids": [f]}))));
+    }
+    ex(s, "component.combineVariants", json!({"ids": variants.clone()}));
+    ex(s, "component.multiEditVariants", json!({"on": true}));
+    [kids(s, variants[0])[0], kids(s, variants[1])[0]]
+}
+
+/// With matching layers in all variants edited together, two variants' labels edited in one
+/// session each keep their own typing, through the commands and when the edit ends, and one undo
+/// puts both back.
+#[test]
+fn variant_labels_edited_together_keep_their_own_text() {
+    let mut s = Session::new();
+    let [small, large] = two_variant_labels(&mut s);
+    let steps = s.ds().unwrap().history.undo.len();
+    s.execute("text.edit.begin", &json!({"ids": [small, large]})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "!"})).unwrap();
+    assert_eq!((data(&s, small).characters, data(&s, large).characters), ("Small!".into(), "Large!".into()));
+    s.execute("text.edit.end", &json!({})).unwrap();
+    assert_eq!((data(&s, small).characters, data(&s, large).characters), ("Small!".into(), "Large!".into()));
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps + 1, "one undo step");
+    s.undo().unwrap();
+    assert_eq!((data(&s, small).characters, data(&s, large).characters), ("Small".into(), "Large".into()));
+
+    // On the canvas too.
+    begin_many(&mut s, &[small, large]).unwrap();
+    key(&mut s, "End", false, false, false).unwrap();
+    insert(&mut s, "?").unwrap();
+    end(&mut s).unwrap();
+    assert_eq!((data(&s, small).characters, data(&s, large).characters), ("Small?".into(), "Large?".into()));
+}

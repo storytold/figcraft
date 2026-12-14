@@ -746,3 +746,21 @@ fn an_empty_preedit_then_a_zero_delete_and_commit_over_a_selection_is_input_meth
     assert_eq!(text(&u, t), "aにd");
     assert_eq!(out.change_cause, ImeChangeCause::InputMethod);
 }
+
+/// Asserts a key release between the empty preedit and the commit over a composed selection,
+/// which changes nothing, leaves the commit its `InputMethod` cause.
+#[test]
+fn a_key_release_between_the_empty_preedit_and_the_commit_keeps_the_input_method_cause() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let t = text_layer(&mut s, "abcd");
+    let mut u = Ui::new(s);
+    figcraft_engine::textedit::begin(&mut u.app.session, t, Some(1), false).unwrap();
+    figcraft_engine::textedit::set_caret(&mut u.app.session, 3, true).unwrap(); // "bc"
+    ime(&mut u, vec![]);
+    ime(&mut u, vec![preedit("に")]);
+
+    let out = ime_descriptor(&mut u, vec![preedit(""), key(Key::Enter, false), Event::Ime(ImeEvent::Commit("に".into()))]);
+    assert_eq!(text(&u, t), "aにd");
+    assert_eq!(out.change_cause, ImeChangeCause::InputMethod);
+}

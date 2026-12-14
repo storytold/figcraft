@@ -922,9 +922,9 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
         if reject_ime && matches!(ev, Event::Ime(_)) {
             continue;
         }
-        if !matches!(ev, Event::Ime(_)) {
-            ime_seen = None;
-        }
+        // Another event lets go of the held text only when it changed the text, the selection or
+        // the IME's owner (a key release changes none of them).
+        let unchanged = (!matches!(ev, Event::Ime(_)) && ime_seen.is_some()).then(|| (ime_stamp(app), ime_target(app)));
         match ev {
             Event::Text(t) => {
                 if !std::mem::take(&mut skip_text) {
@@ -953,6 +953,9 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
                 skip_text = true;
             }
             _ => {}
+        }
+        if unchanged.is_some_and(|mark| mark != (ime_stamp(app), ime_target(app))) {
+            ime_seen = None;
         }
     }
     // Triple-click on the edited text selects its line (double-click is handled by the engine).
@@ -1073,6 +1076,8 @@ pub(crate) fn text_copy_or_cut(app: &mut FigApp, cut: bool) {
     {
         app.clipboard_set_text(text);
         app.ui.text_copy = figcraft_engine::textedit::selected_rich_text(&app.session);
+        // The clipboard holds these characters now, not an earlier layer copy with the same text.
+        app.ui.last_copy = None;
     }
     if cut && selected.is_some() {
         // The same selection-only Cut automation runs: layers with only a caret keep their text.

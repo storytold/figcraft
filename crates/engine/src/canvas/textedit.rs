@@ -369,6 +369,7 @@ pub fn end(s: &mut Session) -> Result<()> {
         let typed = ds.doc.clone();
         let doc = ds.doc_mut();
         crate::components::mirror_variant_edits(doc, &start, crate::components::VariantEdit { text: Some(te.id), ..Default::default() });
+        keep_typed(doc, &typed, te.others.iter().map(|o| o.id));
         crate::normalize(doc, &typed);
     }
     s.commit_interaction()?;
@@ -378,6 +379,17 @@ pub fn end(s: &mut Session) -> Result<()> {
     }
     ds.revision += 1;
     Ok(())
+}
+
+/// Put the layers `ids`, edited with the first one, back in `doc` as `typed` has them: the first
+/// layer's typing carried to its matching layers in the other variants doesn't overwrite a layer
+/// the session types into itself.
+pub(crate) fn keep_typed(doc: &mut Document, typed: &Document, ids: impl IntoIterator<Item = NodeId>) {
+    for id in ids {
+        if let (Some(n), Some(t)) = (doc.node_mut(id), typed.node(id)) {
+            *n = t.clone();
+        }
+    }
 }
 
 /// Whether text layer `id` was left empty and goes when its edit ends: a layer inside an instance,

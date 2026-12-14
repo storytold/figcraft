@@ -105,6 +105,24 @@ fn tab_edits_the_label_in_the_next_row_of_a_form() {
     assert_eq!(text(&u, labels[1]), "Writer", "kept as the instance's own text");
 }
 
+/// Copying characters equal to an earlier layer copy's clipboard text replaces that layer copy:
+/// a later paste no longer takes the system clipboard for the earlier layers.
+#[test]
+fn a_text_copy_matching_an_earlier_layer_copy_replaces_it() {
+    let mut s = Session::new();
+    let a = NodeId(s.execute("text.create", &json!({"text": "hello", "x": 20, "y": 20})).unwrap()["id"].as_u64().unwrap());
+    let b = NodeId(s.execute("text.create", &json!({"text": "hello", "x": 20, "y": 80})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    let mut u = Ui::new(s);
+    crate::menus::invoke(&mut u.app, "edit.copy");
+    assert_eq!(u.app.ui.last_copy.as_deref(), Some("hello"), "the layer copy is mirrored");
+    u.app.session.execute("text.edit.begin", &json!({"id": b})).unwrap();
+    u.frame_output(vec![Event::Copy]);
+    assert_eq!(u.app.ui.last_copy, None, "the clipboard now holds characters, not the layer");
+    crate::menus::invoke(&mut u.app, "edit.cut");
+    assert_eq!(u.app.ui.last_copy, None);
+}
+
 #[test]
 fn copying_and_cutting_selected_text_use_clipboard_service() {
     use std::{cell::RefCell, rc::Rc};
