@@ -502,9 +502,10 @@ pub fn run_binding(app: &mut FigApp, id: &str) {
     let dev = app.ui.right_tab == crate::RightTab::Inspect;
     match id {
         "select.none" => {
-            if let Some(ctx) = &app.ui_context
-                && crate::proto_panel::close_editor(ctx)
+            if let Some(ctx) = app.ui_context.clone()
+                && crate::proto_panel::close_editor(&ctx)
             {
+                crate::proto_panel::finish_lost_scrub(app, &ctx);
                 return;
             }
             if let Err(e) = app.session.escape() {
@@ -535,6 +536,8 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
         return true;
     }
     if key == Key::Escape && crate::proto_panel::close_editor(ctx) {
+        // A scrub in the editor ends with it, before the next key can edit or undo.
+        crate::proto_panel::finish_lost_scrub(app, ctx);
         return true;
     }
     if key == Key::Escape && crate::selection_spacing::cancel(app, ctx) {

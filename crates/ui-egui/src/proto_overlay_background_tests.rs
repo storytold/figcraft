@@ -63,7 +63,48 @@ fn build(s: &mut Session) -> (NodeId, NodeId, NodeId) {
 
 /// The picker on the button's overlay background in the open file.
 fn target(u: &Ui, btn: NodeId) -> PickerTarget {
-    PickerTarget::OverlayBackground { slot: slot(btn), document: u.app.session.ds().unwrap().uid }
+    let action = u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions[0].clone();
+    PickerTarget::OverlayBackground {
+        slot: slot(btn),
+        document: u.app.session.ds().unwrap().uid,
+        action: crate::colorpicker::overlay_identity(&action),
+    }
+}
+
+/// Where the opacity field of the open file's background row is scrubbed from.
+fn opacity_lead(u: &Ui, btn: NodeId) -> Pos2 {
+    rect_of(u, slot(btn).id("proto_ovbg_a").with(u.app.session.ds().unwrap().uid).with("lead")).center()
+}
+
+/// Press on the background's opacity and scrub it a little way right, holding the button; returns
+/// where the press was and the alpha scrubbed to.
+fn start_scrub(u: &mut Ui, btn: NodeId) -> (Pos2, f32) {
+    let from = opacity_lead(u, btn);
+    u.frame(vec![Event::PointerMoved(from), pointer(from, true)]);
+    for k in 1..=5 {
+        u.frame(vec![Event::PointerMoved(pos2(from.x + 8.0 * k as f32, from.y))]);
+    }
+    let scrubbed = background(u, btn).expect("a background").a;
+    assert!(scrubbed > dim().a, "the scrub applied: {scrubbed}");
+    (from, scrubbed)
+}
+
+fn pointer(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+}
+
+fn key(key: Key, modifiers: Modifiers) -> Vec<Event> {
+    let ev = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    vec![ev(true), ev(false)]
+}
+
+/// Cmd on macOS, Ctrl elsewhere, as egui reports it.
+fn cmd() -> Modifiers {
+    if crate::shortcuts::platform() == figcraft_engine::keymap::Platform::Mac {
+        Modifiers::MAC_CMD | Modifiers::COMMAND
+    } else {
+        Modifiers::CTRL | Modifiers::COMMAND
+    }
 }
 
 fn settle(u: &mut Ui) {
@@ -160,7 +201,7 @@ fn the_swatch_opens_the_picker_and_a_picked_colour_shows_behind_the_overlay() {
 fn a_scrub_of_the_opacity_applies_while_dragging_and_undoes_in_one_step() {
     let (mut u, _, _, btn) = setup();
     let steps = undo_steps(&u);
-    let from = rect_of(&u, slot(btn).id("proto_ovbg_a").with("lead")).center();
+    let from = opacity_lead(&u, btn);
     let mut seen = Vec::new();
     drag(&mut u, from, 40.0, |u| seen.push(background(u, btn).map(|c| c.a)));
     let live = seen.iter().flatten().copied().filter(|a| *a > dim().a).count();
@@ -173,42 +214,98 @@ fn a_scrub_of_the_opacity_applies_while_dragging_and_undoes_in_one_step() {
     assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "one undo restores it");
 }
 
-/// An opacity scrub cut short by its editor closing with the button still down — by Escape, or
-/// from elsewhere (the control channel's `protoEditor: null`, a press on the canvas) — stays as
-/// its own undo step, and the next edit gets another.
+/// Close the interaction editor under a scrub: by Escape, or from elsewhere (the control
+/// channel's `protoEditor: null`, a press on the canvas), which the next frame sees.
+fn close_editor(u: &mut Ui, by_escape: bool, then: Vec<Event>) {
+    if by_escape {
+        u.frame([key(Key::Escape, Modifiers::NONE), then].concat());
+    } else {
+        crate::proto_panel::open_editor(&u.ctx, None);
+        u.frame(then);
+    }
+    assert_eq!(crate::proto_panel::editor(&u.ctx), None, "the editor closed (Escape: {by_escape})");
+}
+
+/// An opacity scrub cut short by its editor closing with the button still down is its own undo
+/// step at once: the undo key in the very next input undoes just the scrub.
 #[test]
-fn an_opacity_scrub_cut_short_by_the_editor_closing_keeps_its_own_undo_step() {
-    let esc = |pressed| Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+fn undo_right_after_the_editor_closes_under_a_scrub_undoes_the_scrub() {
     for by_escape in [true, false] {
         let (mut u, _, _, btn) = setup();
         let steps = undo_steps(&u);
-        let from = rect_of(&u, slot(btn).id("proto_ovbg_a").with("lead")).center();
-        let press = Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
-        u.frame(vec![Event::PointerMoved(from), press]);
-        for k in 1..=5 {
-            u.frame(vec![Event::PointerMoved(pos2(from.x + 8.0 * k as f32, from.y))]);
-        }
-        let scrubbed = background(&u, btn).expect("a background").a;
-        assert!(scrubbed > dim().a, "the scrub applied: {scrubbed}");
-        if by_escape {
-            u.frame(vec![esc(true), esc(false)]);
-        } else {
-            crate::proto_panel::open_editor(&u.ctx, None);
-        }
-        settle(&mut u);
-        assert_eq!(crate::proto_panel::editor(&u.ctx), None, "the editor closed (Escape: {by_escape})");
+        let (from, _) = start_scrub(&mut u, btn);
+        // Escape and the undo key in one batch; or the undo key in the frame after the close.
+        close_editor(&mut u, by_escape, key(Key::Z, cmd()));
         assert!(u.app.session.ds().unwrap().interaction.is_none(), "the scrub was finished (Escape: {by_escape})");
-        assert_eq!(undo_steps(&u), steps + 1, "the scrub is one undo step (Escape: {by_escape})");
-        let to = pos2(from.x + 40.0, from.y);
-        u.frame(vec![Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
-        // The next edit gets its own step: undoing it leaves the scrubbed opacity.
+        assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "the scrub undone (Escape: {by_escape})");
+        assert_eq!(undo_steps(&u), steps, "nothing older undone (Escape: {by_escape})");
+        u.frame(vec![pointer(pos2(from.x + 40.0, from.y), false)]);
+    }
+}
+
+/// The next edit after the editor closes under a scrub gets its own undo step.
+#[test]
+fn an_edit_right_after_the_editor_closes_under_a_scrub_gets_its_own_step() {
+    for by_escape in [true, false] {
+        let (mut u, _, _, btn) = setup();
+        let steps = undo_steps(&u);
+        let (from, scrubbed) = start_scrub(&mut u, btn);
+        close_editor(&mut u, by_escape, vec![]);
         u.app.run("node.set", json!({"ids": [btn], "props": {"name": "Open menu"}}));
-        assert_eq!(undo_steps(&u), steps + 2);
+        assert_eq!(undo_steps(&u), steps + 2, "the scrub and the edit (Escape: {by_escape})");
         assert!(u.app.session.undo().unwrap());
-        assert_eq!(background(&u, btn).map(|c| c.a), Some(scrubbed));
+        assert_eq!(background(&u, btn).map(|c| c.a), Some(scrubbed), "undoing the edit keeps the scrub (Escape: {by_escape})");
         assert!(u.app.session.undo().unwrap());
         assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()));
+        u.frame(vec![pointer(pos2(from.x + 40.0, from.y), false)]);
     }
+}
+
+/// A scrub held while another file with the same layer and action comes to the front stays in
+/// its own file: it is finished there as one step, and the other file's field takes none of it.
+#[test]
+fn a_scrub_held_across_a_file_switch_stays_in_its_file() {
+    let (mut u, _, _, btn) = setup();
+    let steps = undo_steps(&u);
+    let (from, scrubbed) = start_scrub(&mut u, btn);
+    u.app.run("file.new", json!({"name": "Other"}));
+    let (_, _, other) = build(&mut u.app.session);
+    assert_eq!(other, btn, "the same layer id in the other file");
+    let other_steps = undo_steps(&u);
+    open_editor(&mut u, btn);
+    // The pointer goes on moving and lets go over the other file's field.
+    for k in 6..=10 {
+        u.frame(vec![Event::PointerMoved(pos2(from.x + 8.0 * k as f32, from.y))]);
+    }
+    u.frame(vec![pointer(pos2(from.x + 80.0, from.y), false)]);
+    settle(&mut u);
+    assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "the other file's background is untouched");
+    assert_eq!(undo_steps(&u), other_steps, "and its history");
+    assert!(u.app.session.ds().unwrap().interaction.is_none());
+    let first = &u.app.session.docs[0];
+    let Some(Action::OpenOverlay { background: Some(bg), .. }) = first.doc.node(btn).unwrap().interactions[0].actions.first() else {
+        panic!("the first file's action")
+    };
+    assert_eq!(bg.a, scrubbed, "the first file keeps the scrub it made");
+    assert!(first.interaction.is_none(), "finished in its own file");
+    assert_eq!(first.history.undo.len(), steps + 1, "as one undo step");
+}
+
+/// Another action moved into the picker's place dismisses it rather than taking its colours.
+#[test]
+fn the_picker_closes_when_another_action_takes_its_place() {
+    let (mut u, a, _, btn) = setup();
+    let second = json!({"type": "openOverlay", "dest": a, "background": "#FF000080"});
+    u.app.run("proto.action.add", json!({"id": btn, "index": 0, "action": second}));
+    settle(&mut u);
+    let at = swatch(&mut u, btn);
+    click(&mut u, at);
+    assert_eq!(u.app.ui.picker, Some(target(&u, btn)));
+    u.app.run("proto.action.move", json!({"id": btn, "index": 0, "path": [0], "to": 1}));
+    settle(&mut u);
+    assert_eq!(u.app.ui.picker, None, "the picker was for the action that moved away");
+    let actions = u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions.clone();
+    assert!(matches!(actions[1], Action::OpenOverlay { background: Some(c), .. } if c.to_rgba8() == dim().to_rgba8()));
 }
 
 #[test]

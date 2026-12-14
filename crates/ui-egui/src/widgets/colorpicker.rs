@@ -59,10 +59,13 @@ pub enum PickerTarget {
     },
     /// The background behind an Open overlay action's overlay: the action at `slot` of a layer's
     /// interaction, written with `proto.action.set` as the panel's hex field does. It belongs to
-    /// `document` (its uid) and the interaction editor open on that interaction.
+    /// `document` (its uid), the interaction editor open on that interaction, and `action` (the
+    /// action it was opened on, as [`overlay_identity`] gives it): another action taking that place
+    /// dismisses it.
     OverlayBackground {
         slot: crate::proto_editor::Slot,
         document: u64,
+        action: figcraft_doc::proto::Action,
     },
     /// A colour field of a plugin's panel or parameters form. A drag only shows `pending`; the
     /// plugin hears of the colour when the drag ends.
@@ -127,15 +130,10 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
             let ink = app.session.tool.ink(*tool)?;
             Some(Paint::solid(ink.color.unwrap_or(figcraft_engine::tools::PENCIL_STROKE.0)))
         }
-        PickerTarget::OverlayBackground { slot, document } => {
-            if app.session.ds().ok()?.uid != *document {
-                return None;
-            }
-            let c = overlay_background(doc, slot)?;
-            let mut p = Paint::solid(c.with_alpha(1.0));
-            p.opacity = c.a;
-            Some(p)
-        }
+        PickerTarget::OverlayBackground { slot, document, action } => match owned_overlay(app, slot, *document, action)? {
+            figcraft_doc::proto::Action::OpenOverlay { background, .. } => background.map(Paint::solid),
+            _ => None,
+        },
         PickerTarget::PluginField { plugin, control, pending } => {
             let hex = match pending {
                 Some(hex) => hex.clone(),
@@ -184,13 +182,8 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
             let c = paint.solid_color().unwrap_or(Color::BLACK);
             ("tool.ink", json!({"tool": tool.id(), "color": c.to_css_hex()}))
         }
-        PickerTarget::OverlayBackground { slot, document } => {
-            let ds = app.session.ds().ok()?;
-            if ds.uid != *document {
-                return None;
-            }
-            let it = ds.doc.node(slot.node)?.interactions.get(slot.k)?;
-            let mut action = figcraft_engine::cmd::proto_actions::action_at(&it.actions, &slot.path)?.clone();
+        PickerTarget::OverlayBackground { slot, document, action } => {
+            let mut action = owned_overlay(app, slot, *document, action)?;
             let figcraft_doc::proto::Action::OpenOverlay { background: Some(bg), .. } = &mut action else { return None };
             *bg = paint.solid_color().unwrap_or(*bg);
             crate::proto_editor::set_action_command(app, slot, &action)
@@ -198,13 +191,31 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
     })
 }
 
-/// The background colour of the Open overlay action at `slot`, while it has one.
-fn overlay_background(doc: &figcraft_doc::Document, slot: &crate::proto_editor::Slot) -> Option<Color> {
-    let it = doc.node(slot.node)?.interactions.get(slot.k)?;
-    match figcraft_engine::cmd::proto_actions::action_at(&it.actions, &slot.path)? {
-        figcraft_doc::proto::Action::OpenOverlay { background, .. } => *background,
-        _ => None,
+/// What tells an overlay background picker's action from another: the action without its
+/// background, which the picker itself changes.
+pub(crate) fn overlay_identity(action: &figcraft_doc::proto::Action) -> figcraft_doc::proto::Action {
+    let mut a = action.clone();
+    if let figcraft_doc::proto::Action::OpenOverlay { background, .. } = &mut a {
+        *background = None;
     }
+    a
+}
+
+/// The action at `slot` of the open file, while that file is `document` and the action is still
+/// the one the picker was opened on (`identity`): not one moved, replaced or changed into its place.
+fn owned_overlay(
+    app: &FigApp,
+    slot: &crate::proto_editor::Slot,
+    document: u64,
+    identity: &figcraft_doc::proto::Action,
+) -> Option<figcraft_doc::proto::Action> {
+    let ds = app.session.ds().ok()?;
+    if ds.uid != document {
+        return None;
+    }
+    let it = ds.doc.node(slot.node)?.interactions.get(slot.k)?;
+    let action = figcraft_engine::cmd::proto_actions::action_at(&it.actions, &slot.path)?;
+    (overlay_identity(action) == *identity).then(|| action.clone())
 }
 
 /// Write `paint` to the target. `live` edits are part of an ongoing drag.
@@ -1233,7 +1244,8 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         // An overlay background's picker belongs to its file and the interaction editor it was
         // opened from: another tab, or that editor closed, dismisses it. A colour drag held open
         // in the file it came from is committed there.
-        PickerTarget::OverlayBackground { slot, document } => {
+        // Another action moved, replaced or changed into its place: `current_paint` finds none.
+        PickerTarget::OverlayBackground { slot, document, .. } => {
             let own_file = matches!(app.session.ds(), Ok(d) if d.uid == *document);
             if !own_file {
                 finish_document(app, *document);

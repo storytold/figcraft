@@ -73,12 +73,15 @@ fn keep_scrub(ctx: &egui::Context, document: u64, slot: &Slot) {
     });
 }
 
-/// Finish an overlay background opacity scrub whose row went away before the drag ended (the
-/// interaction editor closed under it, the layer was deselected): it is committed as its own
-/// undo step in the file it was made in, so later edits get theirs. Called every frame.
+/// Finish an overlay background opacity scrub whose row went away before the drag ended: its
+/// interaction editor closed or moved to another interaction, another file came to the front, or
+/// the row wasn't drawn last frame (the layer deselected, the panel hidden). It is committed as its
+/// own undo step in the file it was made in, before any other edit or undo can join or drop it:
+/// called as a frame starts, before the shortcuts, and when Escape closes the editor.
 pub(crate) fn finish_lost_scrub(app: &mut FigApp, ctx: &egui::Context) {
-    let Some((document, _, at)) = ctx.data(|d| d.get_temp::<(u64, Slot, u64)>(ovbg_scrub_id())) else { return };
-    if at + 1 >= ctx.cumulative_pass_nr() {
+    let Some((document, slot, at)) = ctx.data(|d| d.get_temp::<(u64, Slot, u64)>(ovbg_scrub_id())) else { return };
+    let shown = at + 1 >= ctx.cumulative_pass_nr() && app.session.ds().is_ok_and(|d| d.uid == document) && editor(ctx) == Some((slot.node, slot.k));
+    if shown {
         return;
     }
     ctx.data_mut(|d| d.remove::<(u64, Slot, u64)>(ovbg_scrub_id()));
@@ -1169,18 +1172,23 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
             if let Some(bg) = background {
                 row(ui, 32.0, |ui| {
                     let sw = widgets::swatch(ui, &Paint::solid(bg), 16.0);
-                    if let Ok(ds) = app.session.ds() {
-                        let target = crate::colorpicker::PickerTarget::OverlayBackground { slot: slot.clone(), document: ds.uid };
-                        app.picker_control(target, &sw);
-                    }
+                    let document = app.session.ds().map_or(0, |d| d.uid);
+                    let target = crate::colorpicker::PickerTarget::OverlayBackground {
+                        slot: slot.clone(),
+                        document,
+                        action: crate::colorpicker::overlay_identity(action),
+                    };
+                    app.picker_control(target, &sw);
                     if let Some(h) = widgets::text_field(ui, slot.id("proto_ovbg"), &bg.to_hex(), 96.0, "")
                         && let Some(c) = figcraft_color::Color::from_hex_or_name(&h)
                     {
                         set_action(app, slot, Action::OpenOverlay { dest, position, close_on_outside, background: Some(c), offset, anchor });
                     }
                     let alpha = (bg.a * 100.0).round();
-                    let edit = widgets::number_field(ui, slot.id("proto_ovbg_a"), Lead::None, Some(f64::from(alpha)), "%", 64.0, 1.0);
-                    let document = app.session.ds().map_or(0, |d| d.uid);
+                    // The file's own field: a drag held across a tab switch doesn't reach another
+                    // file's field for the same layer and action.
+                    let field = slot.id("proto_ovbg_a").with(document);
+                    let edit = widgets::number_field(ui, field, Lead::None, Some(f64::from(alpha)), "%", 64.0, 1.0);
                     let (v, scrub) = match edit {
                         Some(FieldEdit::Set(v)) => (v, None),
                         Some(FieldEdit::Scrub(v, done)) => (v, Some(done)),
