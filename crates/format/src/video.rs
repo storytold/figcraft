@@ -422,6 +422,10 @@ pub struct Soundtrack {
     frames: u64,
 }
 
+/// A timeline's encoded sound ([`Soundtrack::encode`]), `None` when no track's file can be read,
+/// and the tracks (by their voice's index) not, or not all, in it, with why.
+pub type Encoded = (Option<Soundtrack>, Vec<(usize, Lost)>);
+
 /// Mixed and encoded a second at a time, so a long timeline's sound is never held unencoded.
 const SOUND_BLOCK: usize = MIX_RATE as usize;
 /// Samples in one Opus packet from craft-audio's encoder (20 ms at 48 kHz).
@@ -433,7 +437,7 @@ impl Soundtrack {
     /// [`CodecId::Opus`](craft_audio::CodecId::Opus)), each file decoded as the timeline reaches
     /// it; `None` when no voice's file can be read. Also the voices (by index) not, or not all, in
     /// it, and why.
-    pub fn encode(voices: &[Voice], duration_ms: u32, codec: craft_audio::CodecId) -> Result<(Option<Soundtrack>, Vec<(usize, Lost)>), String> {
+    pub fn encode(voices: &[Voice], duration_ms: u32, codec: craft_audio::CodecId) -> Result<Encoded, String> {
         let mut mixer = Mixer::new(voices);
         if mixer.is_empty() {
             return Ok((None, mixer.finish()));

@@ -168,7 +168,7 @@ fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId) ->
     // Each track heard in the video (a track that starts at or after the end of the timeline
     // isn't), with its file.
     let voices: Vec<Voice> = tracks
-        .into_iter()
+        .iter()
         .filter(|t| t.start_ms < duration_ms)
         .filter_map(|track| match doc.images.get(&track.source).and_then(|i| i.bytes()) {
             Some(bytes) => Some(Voice { track: track.clone(), bytes }),
