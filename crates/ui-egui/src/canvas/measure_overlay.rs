@@ -64,7 +64,7 @@ pub fn draw(app: &FigApp, painter: &egui::Painter, t: &Tokens, avoid: Option<Rec
         .collect();
     let lines: Vec<(Pos2, Pos2, Vec2)> = labels.iter().zip(&galleys).map(|((a, b, ..), g)| (*a, *b, g.size() + PAD * 2.0)).collect();
     let mut hits = Vec::new();
-    for ((r, g), (a, b, text, owner)) in place_labels(&lines, avoid.as_slice()).into_iter().zip(galleys).zip(&labels) {
+    for ((r, g), (a, b, text, owner)) in place_labels(&lines, avoid.as_slice(), clip).into_iter().zip(galleys).zip(&labels) {
         painter.rect_filled(r, CornerRadius::same(3), t.guide);
         painter.galley(r.min + PAD, g, Color32::WHITE);
         if let Some(l) = owner
@@ -110,8 +110,9 @@ fn clip_segment(a: (f64, f64), b: (f64, f64), r: Rect) -> Option<(Pos2, Pos2)> {
 /// Label boxes for lines `(a, b, label size)` in screen space: centred on the line when it is long
 /// enough to show around the label, else (or when that spot is taken) slid along it, then beside it
 /// (below a horizontal line, right of a vertical one, then the other side, further out each time)
-/// until it clears `avoid` and every label placed before it.
-pub fn place_labels(lines: &[(Pos2, Pos2, Vec2)], avoid: &[Rect]) -> Vec<Rect> {
+/// until it clears `avoid` and every label placed before it; each moved the least way into
+/// `within` (the canvas), so none is cut at its edge.
+pub fn place_labels(lines: &[(Pos2, Pos2, Vec2)], avoid: &[Rect], within: Rect) -> Vec<Rect> {
     let mut placed: Vec<Rect> = avoid.to_vec();
     for (a, b, size) in lines {
         let mid = pos2((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
@@ -137,13 +138,27 @@ pub fn place_labels(lines: &[(Pos2, Pos2, Vec2)], avoid: &[Rect]) -> Vec<Rect> {
         }
         let free = |r: &Rect| !placed.iter().any(|p| p.expand(GAP / 2.0).intersects(*r));
         // Past every candidate (dozens of labels on one spot): stack below everything placed.
-        let r = centres.into_iter().map(|c| Rect::from_center_size(c, *size)).find(free).unwrap_or_else(|| {
+        let r = centres.into_iter().map(|c| inside(Rect::from_center_size(c, *size), within)).find(free).unwrap_or_else(|| {
             let bottom = placed.iter().map(|p| p.max.y).fold(mid.y, f32::max);
-            Rect::from_min_size(pos2(mid.x - size.x / 2.0, bottom + GAP), *size)
+            inside(Rect::from_min_size(pos2(mid.x - size.x / 2.0, bottom + GAP), *size), within)
         });
         placed.push(r);
     }
     placed.split_off(avoid.len())
+}
+
+/// Box `r` moved the least way into `within` (one wider or taller than it: to its left or top).
+fn inside(r: Rect, within: Rect) -> Rect {
+    let shift = |lo: f32, hi: f32, min: f32, max: f32| {
+        if lo < min || hi - lo > max - min {
+            min - lo
+        } else if hi > max {
+            max - hi
+        } else {
+            0.0
+        }
+    };
+    r.translate(vec2(shift(r.min.x, r.max.x, within.min.x, within.max.x), shift(r.min.y, r.max.y, within.min.y, within.max.y)))
 }
 
 #[cfg(test)]
@@ -196,14 +211,14 @@ mod tests {
 
     #[test]
     fn long_lines_carry_their_label_in_the_middle() {
-        let r = place_labels(&[(pos2(0.0, 50.0), pos2(200.0, 50.0), SIZE), (pos2(50.0, 0.0), pos2(50.0, 300.0), SIZE)], &[]);
+        let r = place_labels(&[(pos2(0.0, 50.0), pos2(200.0, 50.0), SIZE), (pos2(50.0, 0.0), pos2(50.0, 300.0), SIZE)], &[], Rect::EVERYTHING);
         assert_eq!(r[0].center(), pos2(100.0, 50.0));
         assert_eq!(r[1].center(), pos2(50.0, 150.0));
     }
 
     #[test]
     fn short_lines_put_the_label_beside_them() {
-        let r = place_labels(&[(pos2(0.0, 50.0), pos2(10.0, 50.0), SIZE), (pos2(50.0, 0.0), pos2(50.0, 6.0), SIZE)], &[]);
+        let r = place_labels(&[(pos2(0.0, 50.0), pos2(10.0, 50.0), SIZE), (pos2(50.0, 0.0), pos2(50.0, 6.0), SIZE)], &[], Rect::EVERYTHING);
         assert!(r[0].min.y > 50.0, "below a short horizontal line: {:?}", r[0]);
         assert!(r[1].min.x > 50.0, "right of a short vertical line: {:?}", r[1]);
     }
@@ -213,23 +228,41 @@ mod tests {
         // Zoomed far out: every line collapses onto one spot.
         let crowd: Vec<(Pos2, Pos2, egui::Vec2)> =
             (0..100).map(|i| (pos2(10.0, 10.0), pos2(10.0 + (i % 2) as f32 * 0.5, 10.0 + (i % 3) as f32 * 0.5), SIZE)).collect();
-        assert!(no_overlaps(&place_labels(&crowd, &[])));
+        assert!(no_overlaps(&place_labels(&crowd, &[], Rect::EVERYTHING)));
         // Parallel lines a few pixels apart.
         let close: Vec<(Pos2, Pos2, egui::Vec2)> = (0..6).map(|i| (pos2(0.0, i as f32 * 3.0), pos2(100.0, i as f32 * 3.0), SIZE)).collect();
-        let r = place_labels(&close, &[]);
+        let r = place_labels(&close, &[], Rect::EVERYTHING);
         assert!(no_overlaps(&r));
         assert_eq!(r[0].center(), pos2(50.0, 0.0), "the first keeps its place");
+    }
+
+    #[test]
+    fn long_labels_by_the_canvas_edges_stay_whole_on_it() {
+        let canvas = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 300.0));
+        let long = vec2(300.0, 14.0);
+        // A short level line by the left edge, an upright one by the right, a line by the bottom.
+        let lines = [
+            (pos2(4.0, 100.0), pos2(14.0, 100.0), long),
+            (pos2(396.0, 40.0), pos2(396.0, 50.0), long),
+            (pos2(200.0, 296.0), pos2(210.0, 296.0), long),
+        ];
+        let r = place_labels(&lines, &[], canvas);
+        assert!(r.iter().all(|r| canvas.contains_rect(*r)), "{r:?}");
+        assert!(no_overlaps(&r), "{r:?}");
+        // Wider than the canvas: from its left edge.
+        let r = place_labels(&[(pos2(200.0, 100.0), pos2(210.0, 100.0), vec2(500.0, 14.0))], &[], canvas);
+        assert_eq!(r[0].min.x, canvas.min.x);
     }
 
     #[test]
     fn labels_keep_clear_of_the_size_label() {
         let size = Rect::from_center_size(pos2(50.0, 100.0), vec2(60.0, 16.0));
         // A long line slides its label along itself, past the size label.
-        let r = place_labels(&[(pos2(50.0, 80.0), pos2(50.0, 200.0), SIZE)], &[size]);
+        let r = place_labels(&[(pos2(50.0, 80.0), pos2(50.0, 200.0), SIZE)], &[size], Rect::EVERYTHING);
         assert_eq!(r.len(), 1);
         assert!(!r[0].intersects(size) && r[0].center().x == 50.0, "{:?}", r[0]);
         // A short one moves beside it.
-        let r = place_labels(&[(pos2(50.0, 90.0), pos2(50.0, 110.0), SIZE)], &[size]);
+        let r = place_labels(&[(pos2(50.0, 90.0), pos2(50.0, 110.0), SIZE)], &[size], Rect::EVERYTHING);
         assert!(!r[0].intersects(size), "{:?}", r[0]);
     }
 }

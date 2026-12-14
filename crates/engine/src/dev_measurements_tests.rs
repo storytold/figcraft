@@ -172,6 +172,21 @@ fn an_edge_measurement_whose_sides_come_to_line_up_stays_as_a_marker() {
 }
 
 #[test]
+fn a_side_of_no_length_is_kept_as_a_marker_and_still_measured_to() {
+    let (mut s, _, a, _) = setup();
+    // A level line: its left side has no length.
+    let l = id_of(&ok(&mut s, "shape.line", json!({"x": 20, "y": 80, "width": 100}))["id"]).unwrap();
+    let h = s.doc().unwrap().world_bounds(l).unwrap();
+    assert!(h.y1 - h.y0 <= 1e-9, "a level line: {h:?}");
+    ok(&mut s, "devMode.addMeasurement", json!({"from": l, "side": "left"}));
+    assert_eq!(labels(&mut s, Some(l)), [vec!["0"]], "a marker to pick");
+    // And it is still a side to measure to from another layer.
+    ok(&mut s, "devMode.addMeasurement", json!({"from": a, "to": l, "side": "bottom", "toSide": "top"}));
+    let all = labels(&mut s, Some(a));
+    assert!(all.iter().any(|ls| ls.iter().any(|t| t != "0")), "{all:?}");
+}
+
+#[test]
 fn a_measurement_between_two_layers_that_come_to_touch_stays_as_a_marker() {
     let (mut s, _, a, b) = setup();
     ok(&mut s, "devMode.addMeasurement", json!({"from": a, "to": b, "label": "Gap"}));

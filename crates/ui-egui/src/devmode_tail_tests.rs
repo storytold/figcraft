@@ -683,6 +683,12 @@ fn a_long_measurement_label_fits_across_the_canvas() {
     let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
     let (_, _, size) = crate::live_tests::texts(&shapes).into_iter().find(|(t, ..)| *t == long).expect("the label is drawn");
     assert!(size.x < u.app.canvas.rect.width(), "{} across a canvas of {}", size.x, u.app.canvas.rect.width());
+    // Its label field holds all of it.
+    let at = crate::dev_mode::first_label(&u.app).expect("a label drawn");
+    for pressed in [true, false, true, false] {
+        u.button(at, pressed);
+    }
+    assert_eq!(crate::dev_mode::label_text(&u.app), Some(long.as_str()));
 }
 
 /// A frame with a layer filling it (`under`) and a measurement between two layers over it, drawn,
@@ -844,6 +850,38 @@ fn tab_from_the_canvas_reaches_a_measurement_with_the_measurement_tool() {
     let doc = u.app.session.doc().unwrap();
     assert!(doc.node(a).unwrap().measurements.is_empty() && doc.contains(under));
     assert_eq!(u.ctx.memory(|m| m.focused()), crate::a11y::canvas_id(&u.ctx));
+}
+
+#[test]
+fn tab_and_shift_tab_step_through_the_measurements() {
+    let mut s = Session::new();
+    let ids: Vec<_> =
+        (0..3).map(|i| id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 40 + i * 120, "width": 120, "height": 60})).unwrap())).collect();
+    let mut u = Ui::new(s);
+    for (n, label) in ids.iter().zip(["One", "Two", "Three"]) {
+        u.run("devMode.addMeasurement", json!({"from": n, "side": "top", "label": label}));
+    }
+    u.run("select.none", json!({}));
+    u.run("tool.measure", json!({}));
+    u.ctx.enable_accesskit();
+    u.frames(2, Vec::new);
+    focus_canvas(&mut u);
+    let on = |u: &mut Ui| focused_node(u).1;
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        key_press(&mut u, egui::Key::Tab, egui::Modifiers::NONE);
+        u.frames(2, Vec::new);
+        seen.push(on(&mut u));
+    }
+    assert!(seen.iter().all(|s| s.contains("measurement")), "{seen:?}");
+    assert!(seen[0] != seen[1] && seen[1] != seen[2] && seen[0] != seen[2], "each Tab goes on to the next: {seen:?}");
+    key_press(&mut u, egui::Key::Tab, egui::Modifiers::SHIFT);
+    u.frames(2, Vec::new);
+    assert_eq!(on(&mut u), seen[1], "Shift+Tab goes back");
+    key_press(&mut u, egui::Key::Tab, egui::Modifiers::SHIFT);
+    u.frames(2, Vec::new);
+    assert_eq!(on(&mut u), seen[0]);
+    assert!(u.app.session.selection().is_empty(), "no layer is selected on the way");
 }
 
 #[test]
@@ -1448,6 +1486,35 @@ fn the_measurement_tool_starts_a_new_one_on_an_edge_already_measured() {
 }
 
 #[test]
+fn a_measurement_dragged_from_a_kept_one_starts_where_it_was_pressed_though_the_view_moved() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 400, "height": 400})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80, "parent": f})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 240, "y": 220, "width": 80, "height": 80, "parent": f})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("devMode.addMeasurement", json!({"from": a, "side": "top"}));
+    u.run("select.none", json!({}));
+    u.run("tool.measure", json!({}));
+    u.frames(2, Vec::new);
+    let line = kept_line(&u, |_| true);
+    u.button(line, true);
+    // The view pans before the drag passes the slop.
+    if let Ok(ds) = u.app.session.ds_mut() {
+        ds.view.cx -= 200.0 / ds.view.zoom;
+        ds.revision += 1;
+    }
+    u.frame(vec![]);
+    let to = u.app.to_screen(280.0, 260.0);
+    u.frame(vec![egui::Event::PointerMoved(line + (to - line) * 0.5)]);
+    u.frame(vec![egui::Event::PointerMoved(to)]);
+    u.button(to, false);
+    u.frames(2, Vec::new);
+    let doc = u.app.session.doc().unwrap();
+    let kept: Vec<_> = [a, b, f].into_iter().flat_map(|n| doc.node(n).unwrap().measurements.iter().map(move |m| (n, m.to))).collect();
+    assert!(kept.iter().any(|&(from, to)| (from == a && to == Some(b)) || (from == b && to == Some(a))), "between a and b: {kept:?}");
+}
+
+#[test]
 fn a_click_on_a_measurement_along_a_layer_edge_picks_it_for_delete() {
     let mut s = Session::new();
     let keep = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 300, "width": 80, "height": 80})).unwrap());
@@ -1615,7 +1682,12 @@ fn a_drag_from_a_kept_measurement_let_go_off_the_canvas_measures_as_it_was_let_g
         u.frames(2, Vec::new);
         assert!(!crate::dev_mode::pressing(&u.app));
         assert_eq!(u.app.session.doc().unwrap().node(layers[1]).unwrap().measurements[0], kept, "the kept one stays where it was");
+        // One new measurement: from the frame pressed on (a plain press over c's edge in it) to the
+        // layer around it, as let go over nothing; not to a, passed on the way.
         let doc = u.app.session.doc().unwrap();
+        let g = layers[3];
+        let around = doc.node(g).unwrap().parent;
+        assert_eq!(new_measurements(&u, layers), [(g, around)], "batched: {batched}");
         layers.map(|n| doc.node(n).unwrap().measurements.clone())
     });
     assert_eq!(batched, split, "the same measurements however the input came");
@@ -1778,6 +1850,36 @@ fn measure_with_cmd_let_go_after_the_button(pan: bool) {
 }
 
 #[test]
+fn a_callout_dragged_past_its_reach_shows_and_lands_at_its_edge() {
+    let mut s = Session::new();
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 90, "width": 120, "height": 40})).unwrap());
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Design;
+    u.run("annotation.add", json!({"id": b, "label": "Note", "position": {"x": 40.0, "y": 0.0}}));
+    u.run("select.none", json!({}));
+    // Zoomed far out: a short drag covers more than a note's place may be off its layer.
+    if let Ok(ds) = u.app.session.ds_mut() {
+        ds.view.zoom = 0.001;
+        ds.revision += 1;
+    }
+    u.frames(2, Vec::new);
+    let bounds = u.app.session.doc().unwrap().world_bounds(b).unwrap();
+    let callout = u.app.to_screen(bounds.x1 + 40.0, bounds.y0) + egui::vec2(10.0, 10.0);
+    assert_eq!(crate::dev_mode::callouts_at(&u.app, callout), 1, "the callout is there");
+    let to = callout + egui::vec2(400.0, 0.0);
+    u.button(callout, true);
+    for x in [100.0, 400.0] {
+        u.frame(vec![egui::Event::PointerMoved(callout + egui::vec2(x, 0.0))]);
+    }
+    u.frame(vec![]);
+    assert_eq!(crate::dev_mode::callouts_at(&u.app, to), 0, "the drag shows it stopped at its reach");
+    u.button(to, false);
+    u.frames(2, Vec::new);
+    let at = u.app.session.doc().unwrap().node(b).unwrap().annotations[0].position.expect("placed");
+    assert_eq!(at[0], figcraft_engine::annotations::MAX_POSITION, "dropped there too, not put back");
+}
+
+#[test]
 fn a_shape_tool_draws_over_a_callout() {
     let mut s = Session::new();
     let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
@@ -1838,6 +1940,41 @@ fn the_label_field_opens_over_the_label_double_clicked() {
         u.button(at, pressed);
     }
     assert_eq!(crate::dev_mode::label_line(&u.app), Some(line));
+}
+
+#[test]
+fn closing_the_label_field_keeps_a_label_changed_elsewhere_meanwhile() {
+    let mut s = Session::new();
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("devMode.addMeasurement", json!({"from": a, "side": "top", "label": "Old"}));
+    u.run("select.none", json!({}));
+    u.frames(2, Vec::new);
+    let empty = u.app.canvas.rect.right_bottom() - egui::vec2(6.0, 6.0);
+    let label = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().measurements[0].label.clone();
+    for typed in [false, true] {
+        // Opened by a double-click on the label (past the last click's double-click time), typed
+        // in or not...
+        u.frames(40, Vec::new);
+        let at = crate::dev_mode::first_label(&u.app).expect("a label drawn");
+        for pressed in [true, false, true, false] {
+            u.button(at, pressed);
+        }
+        u.frames(2, Vec::new);
+        assert!(crate::dev_mode::label_line(&u.app).is_some(), "the label field is open ({typed})");
+        if typed {
+            u.frame(vec![egui::Event::Text(" mine".into())]);
+        }
+        // ...the label changed elsewhere, then a click away closes the field.
+        let newer = format!("Newer {typed}");
+        u.app.session.execute("devMode.editMeasurement", &json!({"from": a, "index": 0, "label": newer})).unwrap();
+        u.frame(vec![]);
+        u.button(empty, true);
+        u.button(empty, false);
+        u.frames(2, Vec::new);
+        assert!(crate::dev_mode::label_line(&u.app).is_none(), "closed ({typed})");
+        assert_eq!(label(&u).as_deref(), Some(newer.as_str()), "the newer label stays ({typed})");
+    }
 }
 
 #[test]

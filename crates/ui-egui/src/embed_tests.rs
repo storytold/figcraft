@@ -134,6 +134,8 @@ fn a_kept_measurement_is_read_but_not_edited_from_the_keyboard() {
     let focus = ActionRequest { action: Action::Focus, target_tree: TreeId::ROOT, target_node: node, data: None };
     h.frame(vec![Event::AccessKitActionRequest(focus)]);
     h.frames(1);
+    let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    assert_eq!(tree.focus, node, "the measurement has the keyboard");
     let before = h.app.session.doc().unwrap().clone();
     for k in [Key::Enter, Key::Delete] {
         h.frame(key(k, Modifiers::NONE));

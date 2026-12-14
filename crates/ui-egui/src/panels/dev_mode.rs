@@ -142,9 +142,8 @@ pub struct DevUi {
     lines: std::cell::RefCell<Vec<(Pos2, Pos2, LineOf)>>,
     /// A measurement's lines where a drag would leave them, drawn instead of its own.
     preview: Vec<Guide>,
-    /// The measurement whose label is being edited on the canvas, the line whose label it is over,
-    /// the text typed so far, and whether its field had the keyboard yet.
-    label_edit: Option<(Picked, usize, String, bool)>,
+    /// The measurement whose label is being edited on the canvas.
+    label_edit: Option<LabelEdit>,
     /// The menu a right-click on a callout or measurement opened: where, for what (and which of a
     /// measurement's lines), and the frame it opened in.
     menu: Option<(Pos2, Picked, usize, u64)>,
@@ -238,6 +237,20 @@ fn print(v: impl std::hash::Hash) -> u64 {
     std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(v)
 }
 
+/// A measurement's label being edited on the canvas ([`label_editor`]).
+#[derive(Clone, Debug)]
+struct LabelEdit {
+    what: Picked,
+    /// The line whose label the field is over.
+    line: usize,
+    /// The text typed so far.
+    text: String,
+    /// The label as it was when the field opened: one changed elsewhere since is not written over.
+    start: String,
+    /// Whether the field had the keyboard yet.
+    focused: bool,
+}
+
 /// A press on a callout or a measurement: a drag past the slop moves it.
 #[derive(Clone, Copy, Debug)]
 struct Press {
@@ -256,6 +269,9 @@ struct Press {
     to_tool: bool,
     /// The modifiers held when it went down.
     mods: egui::Modifiers,
+    /// Where it went down on the page: a press handed to the tool starts there, however the view
+    /// moved since.
+    start: figcraft_geom::Point,
 }
 
 /// Keep what the canvas holds (the picked callout or measurement, a press, its menu, the label
@@ -283,7 +299,7 @@ fn follow(app: &mut FigApp) {
     let picked = dev.picked.take().map(|(w, sel)| (find(w), sel));
     let press = dev.press.take().and_then(|p| Some(Press { what: find(p.what)?, ..p }));
     let menu = dev.menu.take().and_then(|(at, w, line, frame)| Some((at, find(w)?, line, frame)));
-    let label_edit = dev.label_edit.take().and_then(|(w, line, text, focused)| Some((find(w)?, line, text, focused)));
+    let label_edit = dev.label_edit.take().and_then(|e| Some(LabelEdit { what: find(e.what)?, ..e }));
     match picked {
         Some((Some(w), sel)) => dev.picked = Some((w, sel)),
         Some((None, sel)) => dev.gone = Some(sel),
@@ -425,7 +441,14 @@ pub fn draw(app: &mut FigApp, painter: &egui::Painter) {
             if rect.min.y <= clip.max.y {
                 placed.push(rect);
             }
-            let rect = rect.translate(dragged.filter(|d| d.what == what).map_or(Vec2::ZERO, |d| d.at - d.from));
+            // Dragged: where the drop would leave it (within the reach a note's place has).
+            let rect = match dragged.filter(|d| d.what == what) {
+                Some(d) => {
+                    let [dx, dy] = callout_position(app, b, d.origin, d.at - d.from);
+                    Rect::from_min_size(app.to_screen(b.x1 + dx, b.y0 + dy), rect.size())
+                }
+                None => rect,
+            };
             if away(k, a) {
                 // Away from its layer: a line from the layer's nearest point to the callout.
                 let on_layer = r.clamp(rect.center());
@@ -796,7 +819,7 @@ fn input_with(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, b: &Buttons) -> 
         pick(app, what);
     }
     if pressed {
-        let p = Press { what, from: pos, at: pos, origin, line, across, moved: false, to_tool, mods };
+        let p = Press { what, from: pos, at: pos, origin, line, across, moved: false, to_tool, mods, start: app.to_page(pos) };
         if down {
             app.ui.dev.press = Some(p);
         } else {
@@ -961,13 +984,18 @@ pub fn focus_stops(app: &mut FigApp, ui: &mut Ui) {
 
 /// Tab (Shift+Tab: back) on the canvas while the Annotation or Measurement tool is chosen: the
 /// keyboard goes to the first (last) callout or kept measurement drawn, which picks it. With
-/// another tool, or none drawn, Tab is the canvas's own (the next layer). True when it moved.
+/// another tool, or none drawn, Tab is the canvas's own (the next layer). With a stop focused, Tab
+/// steps on through the stops in their order, as egui moves the keyboard. True when the key was
+/// the overlays'.
 pub fn tab_into(app: &FigApp, ctx: &egui::Context, back: bool) -> bool {
     use figcraft_engine::ToolId;
+    let order = &app.ui.dev.stop_order;
+    if ctx.memory(|m| m.focused()).is_some_and(|f| order.contains(&f)) {
+        return true;
+    }
     if !matches!(app.session.tool.tool, ToolId::Annotation | ToolId::Measure) {
         return false;
     }
-    let order = &app.ui.dev.stop_order;
     let Some(to) = (if back { order.last() } else { order.first() }).copied() else { return false };
     // With Escape already the stop's: one pressed before the stop draws again still reaches it.
     ctx.memory_mut(|m| m.request_focus_with_filter(to, stop_keys()));
@@ -1006,7 +1034,13 @@ pub fn first_label(app: &FigApp) -> Option<Pos2> {
 /// Which line's label the canvas label field is over, while one is open.
 #[cfg(test)]
 pub fn label_line(app: &FigApp) -> Option<usize> {
-    app.ui.dev.label_edit.as_ref().map(|e| e.1)
+    app.ui.dev.label_edit.as_ref().map(|e| e.line)
+}
+
+/// The text in the canvas label field, while one is open.
+#[cfg(test)]
+pub fn label_text(app: &FigApp) -> Option<&str> {
+    app.ui.dev.label_edit.as_ref().map(|e| e.text.as_str())
 }
 
 /// A callout or measurement let go off the canvas (over a panel, or outside the window) lands
@@ -1049,11 +1083,20 @@ fn hand_over(app: &mut FigApp, p: Press, m: egui::Modifiers, release: Option<(Po
     app.ui.dev.preview.clear();
     if measuring {
         (app.ui.dev.picked, app.ui.dev.gone) = (None, None);
-        crate::canvas::input::hand_press_to_tool(app, (p.from, p.mods), p.at, &m, release);
+        crate::canvas::input::hand_press_to_tool(app, (p.start, p.mods), p.at, &m, release);
     } else if release.is_none() {
         app.ui.dev.press = Some(p);
     }
     true
+}
+
+/// The place a callout of the layer with bounds `b`, its corner at screen `origin`, takes dragged
+/// `by`: off the layer's top-right corner in page units, rounded to tenths and kept within the
+/// reach `annotation.edit` takes, so the drag shows where the drop lands.
+fn callout_position(app: &FigApp, b: figcraft_geom::Rect, origin: Pos2, by: Vec2) -> [f64; 2] {
+    let at = app.to_page(origin + by);
+    let place = |v: f64| ((v * 10.0).round() / 10.0).clamp(-annotations::MAX_POSITION, annotations::MAX_POSITION);
+    [place(at.x - b.x1), place(at.y - b.y0)]
 }
 
 /// Leave a dragged callout or measurement where it was let go.
@@ -1061,9 +1104,8 @@ fn drop_moved(app: &mut FigApp, p: Press) {
     match p.what {
         Picked::Annotation(id, index, _) => {
             let Some(b) = app.session.doc().ok().and_then(|d| d.world_bounds(id)) else { return };
-            let at = app.to_page(p.origin + (p.at - p.from));
-            let round = |v: f64| (v * 10.0).round() / 10.0;
-            app.run("annotation.edit", json!({"id": id, "index": index, "position": {"x": round(at.x - b.x1), "y": round(at.y - b.y0)}}));
+            let [x, y] = callout_position(app, b, p.origin, p.at - p.from);
+            app.run("annotation.edit", json!({"id": id, "index": index, "position": {"x": x, "y": y}}));
             // Our own move: the note in its place is still the one it was.
             if let Ok(ds) = app.session.ds() {
                 app.ui.dev.doc_seen = Arc::downgrade(&ds.doc);
@@ -1126,10 +1168,11 @@ pub fn key(app: &mut FigApp, key: Key) -> bool {
 
 /// The canvas field that edits measurement `what`'s label over the label of its line `line`,
 /// starting from the label it has.
-fn label_edit_of(app: &FigApp, what: Picked, line: usize) -> Option<(Picked, usize, String, bool)> {
+fn label_edit_of(app: &FigApp, what: Picked, line: usize) -> Option<LabelEdit> {
     let Picked::Measurement(from, index, _) = what else { return None };
     let m = app.session.doc().ok()?.node(from)?.measurements.get(index)?;
-    Some((what, line, m.label.clone().unwrap_or_default(), false))
+    let start = m.label.clone().unwrap_or_default();
+    Some(LabelEdit { what, line, text: start.clone(), start, focused: false })
 }
 
 /// Edit measurement `index` from `from`'s label on the canvas (the Inspect tab's pencil), over its
@@ -1232,9 +1275,14 @@ pub fn menu(app: &mut FigApp, ctx: &egui::Context) {
 }
 
 /// The field that edits a measurement's label on the canvas, over the label: Enter or a click
-/// away keeps it (empty: the measured distance again), Escape leaves it as it was.
+/// away keeps it (empty: the measured distance again), Escape leaves it as it was. Closed with its
+/// text untouched it writes nothing; typed in while the label was changed elsewhere (a
+/// collaborator, an agent), the newer label stays and a notice says the edit was not kept.
 pub fn label_editor(app: &mut FigApp, ctx: &egui::Context) {
-    let Some((what @ Picked::Measurement(from, index, print), line, mut text, focused)) = app.ui.dev.label_edit.take() else { return };
+    let Some(LabelEdit { what: what @ Picked::Measurement(from, index, print), line, mut text, start, focused }) = app.ui.dev.label_edit.take()
+    else {
+        return;
+    };
     let Some(m) = app.ui.dev.measured.iter().find(|m| placed_pick(m) == what) else { return };
     // The line whose label was clicked (its first labelled one, if that went).
     let line = if m.lines.get(line).is_some_and(|g| g.label.is_some()) { line } else { m.lines.iter().position(|g| g.label.is_some()).unwrap_or(0) };
@@ -1263,12 +1311,18 @@ pub fn label_editor(app: &mut FigApp, ctx: &egui::Context) {
     } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
         return;
     } else if resp.lost_focus() || !resp.has_focus() {
-        if text.trim() != m.measurement.label.as_deref().unwrap_or_default() {
-            app.run("devMode.editMeasurement", json!({"from": from, "index": index, "label": text}));
+        let stored = m.measurement.label.as_deref().unwrap_or_default();
+        // Untouched: nothing to write, whatever the label became meanwhile.
+        if text != start {
+            if stored != start {
+                app.toast(tr("The measurement's label was changed elsewhere while you edited it: your edit was not kept."));
+            } else if text.trim() != stored {
+                app.run("devMode.editMeasurement", json!({"from": from, "index": index, "label": text}));
+            }
         }
         return;
     }
-    app.ui.dev.label_edit = Some((what, line, text, true));
+    app.ui.dev.label_edit = Some(LabelEdit { what, line, text, start, focused: true });
 }
 
 /// One annotation as a card: its category, its note (up to six lines) and its pinned properties

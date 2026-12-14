@@ -47,7 +47,8 @@ impl Placed {
     }
 }
 
-/// The line along side `side` of box `b`, labelled with that side's length.
+/// The line along side `side` of box `b`, labelled with that side's length; a side of no length
+/// (a level line's top, say) is a marker labelled 0, so it stays on the canvas to pick.
 fn side_line(b: Rect, side: Side) -> Vec<Guide> {
     let (p, q) = match side {
         Side::Top => (Point::new(b.x0, b.y0), Point::new(b.x1, b.y0)),
@@ -57,7 +58,7 @@ fn side_line(b: Rect, side: Side) -> Vec<Guide> {
         Side::Auto => return Vec::new(),
     };
     let mut out = Vec::new();
-    measured(&mut out, p, q);
+    distance_or_marker(&mut out, p, q);
     out
 }
 
