@@ -330,6 +330,8 @@ impl FigApp {
         let paste = shortcuts::paste_events(self, &ctx);
         // A dialog that closed acts first, in the window it was opened from.
         self.poll_dialog(&ctx);
+        // A GIF made for a download takes a step a frame.
+        crate::menus::poll_gif_export(self);
         #[cfg(not(target_arch = "wasm32"))]
         crate::design_paste::poll(self);
         // Control requests run first so their results reflect this frame.

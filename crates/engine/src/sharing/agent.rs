@@ -130,6 +130,15 @@ impl Session {
         self.agent_follow.take().is_some()
     }
 
+    /// The view of file `doc` moved by (`dx`, `dy`) without the user moving it
+    /// ([`Session::view_kept_in_place`]): the agent follow's last view moves along.
+    pub(crate) fn agent_follow_shift(&mut self, doc: u64, dx: f64, dy: f64) {
+        if let Some(f) = self.agent_follow.as_mut().filter(|f| f.doc == doc) {
+            f.shown.1 += dx;
+            f.shown.2 += dy;
+        }
+    }
+
     /// The file whose view follows the agent, while one does.
     pub fn agent_follow_doc(&self) -> Option<u64> {
         self.agent_follow.as_ref().map(|f| f.doc)

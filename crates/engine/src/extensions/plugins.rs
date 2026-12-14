@@ -78,7 +78,7 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// Close API 15 panels whose opening tab, or the widget in it that opened them, is gone, once
+    /// Close API 16 panels whose opening tab, or the widget in it that opened them, is gone, once
     /// a command or group has settled.
     pub(crate) fn prune_panels(&mut self, docs: &[crate::DocState]) {
         let is_open = |uid| docs.iter().any(|d| d.uid == uid);
@@ -119,7 +119,7 @@ pub struct OpenPanel {
     pub panel: Panel,
     pub values: Map<String, Value>,
     instance: Instance,
-    /// The file whose window owns this API 15 panel.
+    /// The file whose window owns this API 16 panel.
     pub opening_file: Option<u64>,
     observed: Option<PanelContext>,
     /// The tab a change callback switched to, as it was then: seen too, so a switch made by a
@@ -133,7 +133,7 @@ pub struct OpenPanel {
     pub widget: Option<figcraft_doc::NodeId>,
 }
 
-/// State last seen by an API 15 panel. The weak reference identifies the copy-on-write
+/// State last seen by an API 16 panel. The weak reference identifies the copy-on-write
 /// document across edits and undo without keeping old documents alive.
 #[derive(Clone, Debug)]
 struct PanelContext {
@@ -186,7 +186,7 @@ pub(crate) fn open_panel(
     let (command, params, label) = opener;
     let values = panel.values(&Map::new());
     close_panel(s, &m.id);
-    let observed = s.ds().ok().filter(|_| m.api >= 15).map(PanelContext::new);
+    let observed = s.ds().ok().filter(|_| m.api >= 16).map(PanelContext::new);
     s.plugins.panels.push(OpenPanel {
         manifest: m.clone(),
         command: command.into(),
@@ -313,7 +313,7 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
         return Some("plugins can't read files: pass the font as `data`".into());
     }
     // `path` here is a file on disk (elsewhere it is a vector path or an action's place).
-    if matches!(command, "variable.export" | "codeConnect.export" | "component.playground") && get(params, "path").is_some() {
+    if matches!(command, "variable.export" | "codeConnect.export" | "component.playground" | "motion.export") && get(params, "path").is_some() {
         return Some("plugins can't write files: leave out `path` to get the result back".into());
     }
     if command == "codeConnect.import" && get(params, "path").is_some() {
@@ -322,6 +322,9 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
     // Variables JSON may be given as a path: only objects and JSON text for plugins.
     if command == "variable.import" && get(params, "variables").and_then(Value::as_str).is_some_and(|t| !t.trim_start().starts_with('{')) {
         return Some("plugins can't read files: pass the variables JSON itself".into());
+    }
+    if command == "inspect.code" && string(params, "language").is_some_and(|l| crate::codegen::CodeLang::from_id(&l).is_none()) {
+        return Some("plugins cannot invoke another code generator".into());
     }
     // A saved version is the file's history, which plugins can't read (`version.` is denied).
     if command == "dev.compare" && get(params, "version").is_some_and(|v| !v.is_null()) {
@@ -409,7 +412,7 @@ fn own_asset(s: &Session, m: &Manifest, name: &str) -> std::result::Result<(std:
     };
     let assets = folder.join(crate::plugin_directory::ASSETS);
     let file = assets.join(name);
-    let own = app_installed(s, p, &file);
+    let own = app_installed(s.plugins.install_dir.as_deref(), p, &file);
     let linked = |path: &std::path::Path| crate::file_access::link_metadata(path).is_ok_and(|m| m.is_symlink());
     if as_app(own, || linked(&assets) || linked(&file)) {
         return Err(format!("`{name}` is a link: {} can only use files in its own folder", m.name));
@@ -443,8 +446,8 @@ pub fn icon(s: &Session, id: &str) -> Option<PluginIcon> {
 
 /// Whether `file` of plugin `p` lies in the app's own install folder (a plugin installed from a
 /// directory), not among the files automation roots confine.
-fn app_installed(s: &Session, p: &InstalledPlugin, file: &std::path::Path) -> bool {
-    p.source.is_some() && s.plugins.install_dir.as_deref().is_some_and(|d| crate::file_access::within_app_folder(file, d))
+fn app_installed(install_dir: Option<&std::path::Path>, p: &InstalledPlugin, file: &std::path::Path) -> bool {
+    p.source.is_some() && install_dir.is_some_and(|d| crate::file_access::within_app_folder(file, d))
 }
 
 /// Run `f` past automation roots when `own` (the app's own files), else confined as usual.
@@ -747,6 +750,13 @@ pub(crate) fn installed<'a>(s: &'a Session, cmd: &str, id: &str) -> Result<&'a I
     s.prefs.plugins.iter().find(|p| p.manifest.id == id).ok_or_else(|| bad(cmd, format!("no plugin `{id}` is installed")))
 }
 
+/// Recheck persisted manifests before loading a module. Preferences can be edited by hand.
+pub(crate) fn validated_install(s: &Session, cmd: &str, id: &str) -> Result<InstalledPlugin> {
+    let mut p = installed(s, cmd, id)?.clone();
+    p.manifest = Manifest::from_value(&json!(p.manifest)).map_err(|e| bad(cmd, e))?;
+    Ok(p)
+}
+
 /// Read a file of at most `max` bytes.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file(path: &std::path::Path, max: usize) -> Result<Vec<u8>> {
@@ -783,23 +793,28 @@ pub(crate) fn module_file(manifest_file: &std::path::Path, m: &Manifest) -> Resu
 /// The module of an installed plugin: from the session, else read again from disk (so a rebuilt
 /// development plugin runs its new code).
 pub(crate) fn module_of(s: &Session, p: &InstalledPlugin) -> Result<Arc<Vec<u8>>> {
-    if let Some(m) = s.plugins.modules.get(&p.manifest.id) {
-        return Ok(m.clone());
+    load_module(s.plugins.modules.get(&p.manifest.id).cloned(), s.plugins.install_dir.as_deref(), p)
+}
+
+/// Load from a snapshot of the install, including when a generator runs on a worker.
+pub(crate) fn load_module(memory: Option<Arc<Vec<u8>>>, install_dir: Option<&std::path::Path>, p: &InstalledPlugin) -> Result<Arc<Vec<u8>>> {
+    if let Some(m) = memory {
+        return Ok(m);
     }
     let Some(path) = &p.path else {
         return Err(EngineError::Other(format!("{} was imported without a manifest file: import it again", p.manifest.name)));
     };
-    module_from_disk(s, p, path)
+    module_from_disk(install_dir, p, path)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn module_from_disk(s: &Session, p: &InstalledPlugin, path: &str) -> Result<Arc<Vec<u8>>> {
+fn module_from_disk(install_dir: Option<&std::path::Path>, p: &InstalledPlugin, path: &str) -> Result<Arc<Vec<u8>>> {
     let file = std::path::Path::new(path);
-    as_app(app_installed(s, p, file), || module_file(file, &p.manifest).map(Arc::new))
+    as_app(app_installed(install_dir, p, file), || module_file(file, &p.manifest).map(Arc::new))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn module_from_disk(_: &Session, _: &InstalledPlugin, path: &str) -> Result<Arc<Vec<u8>>> {
+fn module_from_disk(_: Option<&std::path::Path>, _: &InstalledPlugin, path: &str) -> Result<Arc<Vec<u8>>> {
     Err(EngineError::Other(format!("{path}: there are no files in the browser")))
 }
 
@@ -962,9 +977,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
 /// Run plugin `id`'s `command` with `params` as one undo step.
 pub fn run(s: &mut Session, id: &str, command: Option<&str>, params: &Value, fuel: Option<f64>) -> Result<Value> {
     let cmd = "plugin.run";
-    let mut p = installed(s, cmd, id)?.clone();
-    // Checked again: the preferences file may have been edited by hand.
-    p.manifest = Manifest::from_value(&json!(p.manifest)).map_err(|e| bad(cmd, e))?;
+    let p = validated_install(s, cmd, id)?;
     let m = &p.manifest;
     let c = m.command(command).ok_or_else(|| bad(cmd, format!("{} has no command `{}`", m.name, command.unwrap_or_default())))?;
     let params = c.resolve_params(params).map_err(|e| bad(cmd, e))?;
@@ -1056,8 +1069,8 @@ fn event(s: &mut Session, p: &Value) -> Result<Value> {
     let at = s.plugins.panels.iter().position(|o| o.manifest.id == id).ok_or_else(|| bad(cmd, format!("`{id}` has no panel open")))?;
     let open = s.plugins.panels.get(at).ok_or_else(|| bad(cmd, "no panel is open"))?;
     if p.get("changes") == Some(&Value::Bool(true)) {
-        if open.manifest.api < 15 {
-            return Err(bad(cmd, "editor changes need plugin API 15"));
+        if open.manifest.api < 16 {
+            return Err(bad(cmd, "editor changes need plugin API 16"));
         }
         let ds = s.ds()?;
         let changes: Vec<_> = open.changes(ds).collect();
@@ -1260,7 +1273,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.event",
             "Use plugin panel control",
-            "{id, control?, value?, changes?} presses a control, sets a field or delivers pending editor changes (changes: true, API 15) as one undo step → like plugin.run",
+            "{id, control?, value?, changes?} presses a control, sets a field or delivers pending editor changes (changes: true, API 16) as one undo step → like plugin.run",
             false,
             event
         ),

@@ -361,7 +361,7 @@ fn window_panels(app: &FigApp) -> impl Iterator<Item = &OpenPanel> {
     app.session.plugins.panels.iter().filter(move |p| p.opening_file.is_none_or(|uid| showing_active && app.shows(uid)))
 }
 
-/// Each open API 15 panel and the window that owns it.
+/// Each open API 16 panel and the window that owns it.
 pub fn panel_windows_now(app: &FigApp) -> Vec<(String, u64)> {
     app.session.plugins.panels.iter().filter_map(|p| Some((p.manifest.id.clone(), app.windows.of(p.opening_file?)))).collect()
 }

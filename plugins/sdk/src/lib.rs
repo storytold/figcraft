@@ -59,7 +59,7 @@ pub type Result<T> = core::result::Result<T, String>;
 pub struct Input {
     /// The manifest command the user picked.
     pub command: String,
-    /// Its parameters, with defaults filled in.
+    /// Its parameters, with defaults filled in. An API 15 code generator receives the inspected layer in `params["layer"]`.
     pub params: Value,
     /// The selected layer ids.
     pub selection: Vec<u64>,
@@ -93,10 +93,10 @@ pub struct Widget {
     pub timer: Option<String>,
 }
 
-/// A panel control interaction or (API 15) a batch of editor changes.
+/// A panel control interaction or (API 16) a batch of editor changes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Event {
-    /// Editor changes coalesced into this callback (API 15): selection, page or document.
+    /// Editor changes coalesced into this callback (API 16): selection, page or document.
     pub changes: Vec<String>,
     /// The control's name (empty for editor changes).
     pub control: String,

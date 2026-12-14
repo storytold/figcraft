@@ -45,7 +45,7 @@ pub use connectors::{END_HANDLE_PX, selected_connector_ends};
 use connectors::{connector_cmd, reattach};
 pub use derived::{cuts_text, route};
 pub(crate) use derived::{refit_after_layout, settle_routes, settle_stamps, settle_text, shape_widths};
-pub use emote::{EMOTE_SECS, Emote, EmoteBurst};
+pub use emote::{EMOTE_GAP, EMOTE_SECS, Emote, EmoteBurst};
 pub(crate) use emote::{record as record_emote, session_emote_cmd};
 pub(crate) use figcraft_doc::stamp_target;
 pub(crate) use ink_shape::{InkHold, preview_points};
@@ -103,9 +103,9 @@ pub fn sticky_or_shape_at(doc: &Document, page: NodeId, p: Point, except: Option
     }
     find(doc, page, p, except, 0)
 }
-pub use edit::label_of;
 pub(crate) use edit::{copied_items, copy_map, rejoin};
 use edit::{fit_shapes, label_cmd, set_color, set_style};
+pub use edit::{label_of, label_size};
 pub use items::{CONNECTED_GAP, connected_place};
 pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
 use items::{add_connected, ink_cmd, next_sticky, shape_cmd, stamp_cmd, sticky_cmd};
@@ -447,7 +447,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.emote",
             "Emote",
-            "{kind: heart|thumbsUp|laugh|fire|clap, x, y (on the page)} → {kind, x, y, shared (others in the live session see it too)}  a reaction that floats up and fades at the point for about a second and a half; not in the file and not an undo step",
+            "{kind: heart|thumbsUp|laugh|fire|clap, x, y (on the page)} → {kind, x, y, shared (others in the live session see it too), played (false within 0.15 s of your last one: nothing plays), retryIn? (then: seconds until one would)}  a reaction that floats up and fades at the point for about a second and a half; not in the file and not an undo step",
             false,
             emote::emote_cmd
         ),

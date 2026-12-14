@@ -36,8 +36,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::{
-    ChildLayout, ContentAlign, CrossAlign, DocError, Document, MainAlign, Node, NodeId, NodeKind, PropDef, Sizing, SlotSettings, TextAutoResize,
-    TextData,
+    ChildLayout, ContentAlign, CrossAlign, DocError, Document, MainAlign, Node, NodeGuid, NodeId, NodeKind, PropDef, Sizing, SlotSettings,
+    TextAutoResize, TextData,
 };
 use figcraft_geom::Affine;
 use serde_json::Value;
@@ -63,7 +63,7 @@ pub use guard::{check_override_edit, check_slot_edit, check_structure_edit, refu
 pub use instances::{PROP_BINDING, copy_in_file, create_instance, create_instance_at, mains_to_instances, sync_instance};
 pub(crate) use instances::{copy_group, path_map};
 pub use map::{MapEntry, NO_DESCRIPTION, NO_DOCS_URL, dependency_map};
-pub use multi_edit::{VariantEdit, mirror_variant_edits};
+pub use multi_edit::{VariantEdit, in_variant, mirror_variant_edits, variant_counterparts};
 pub use patch::sync_after_edit;
 #[cfg(test)]
 pub(crate) use patch::{FULL_REBUILD, PATCHED};

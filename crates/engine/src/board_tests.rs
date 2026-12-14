@@ -41,6 +41,17 @@ pub(crate) fn drawn(s: &Session, id: NodeId) -> Vec<Point> {
     network.vertices.iter().map(|v| w * v.point()).collect()
 }
 
+/// Fix connector `id`'s label at `w` × `h`, the size fonts would draw its text at (tests may have
+/// none, which leaves labels hugging nothing); the label's id.
+pub(crate) fn size_label(s: &mut Session, id: NodeId, (w, h): (f64, f64)) -> NodeId {
+    let label = crate::board::label_of(s.doc().unwrap(), id).unwrap();
+    let n = s.doc_mut().unwrap().node_mut(label).unwrap();
+    (n.width, n.height) = (w, h);
+    n.child_layout.sizing_h = figcraft_doc::Sizing::Fixed;
+    n.child_layout.sizing_v = figcraft_doc::Sizing::Fixed;
+    label
+}
+
 pub(crate) fn near(a: Point, b: Point) -> bool {
     (a - b).hypot() < 1e-6
 }

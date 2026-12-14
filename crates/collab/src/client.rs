@@ -6,9 +6,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use figcraft_doc::{Document, ImageData, NodeId};
 
-use crate::change::{Change, Prop};
+use crate::change::{Change, Prop, strip_guid_changes};
 use crate::history::{BACK, BatchKind, FWD, Notice, Step, Touches};
-use crate::message::{Accepted, Access, CatchUp, ClientMsg, Hello, ImageRef, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg};
+use crate::message::{
+    Accepted, Access, BranchReq, BranchVersionReq, CatchUp, ClientMsg, Hello, ImageRef, PROTOCOL, Peer, Presence, Processed, Resume, ServerMsg,
+    Signal,
+};
 use crate::replica::{Mode, Replica};
 use crate::{Diff, Error, NoRecompute, Recompute, diff};
 
@@ -65,6 +68,10 @@ pub struct Client {
     notices: Vec<Notice>,
     /// What the server lets this client do (a viewer's edits are refused).
     access: Access,
+    /// Whether the server said it reads layer tokens ([`Signal::NODE_GUID`]): until it does
+    /// (an older server never does, a restart resets it), outgoing batches leave the token
+    /// properties out, as the server leaves them out for peers that don't announce `node-guid`.
+    server_reads_guid: bool,
 }
 
 /// The document a catch-up with the whole document carries (a snapshot, a delta snapshot, or a lean
@@ -147,7 +154,7 @@ impl Client {
 
     /// Start from the server's `Welcome` (which must carry a snapshot).
     pub fn join(welcome: ServerMsg) -> Result<Client, Error> {
-        let ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret } = welcome else {
+        let ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable } = welcome else {
             return Err(Error::Protocol("expected a welcome with the document".into()));
         };
         let Some(mut confirmed) = whole(catch_up)? else {
@@ -176,6 +183,9 @@ impl Client {
             history_limit: HISTORY_LIMIT,
             notices: Vec::new(),
             access,
+            // The welcome itself carries the capability: applied atomically at join, before
+            // any flush on this connection can race a separate signal.
+            server_reads_guid: guid_capable,
         })
     }
 
@@ -441,6 +451,49 @@ impl Client {
         self.pending.push_back(Pending { batch_id, base_seq: self.seq, changes, kind, step, rebased: false, sent: false });
     }
 
+    /// The server said it reads layer tokens ([`Signal::NODE_GUID`]): batches may carry token
+    /// properties again. Transport paths that never hand signals to [`receive`](Self::receive)
+    /// (the engine's live events) report it here.
+    pub fn note_server_reads_guid(&mut self) {
+        self.server_reads_guid = true;
+    }
+
+    /// `msg` as this client may send it to its server: until the server said it reads layer
+    /// tokens, token properties are stripped from every change-carrying message — document
+    /// batches ([`flush`](Self::flush) included), branch create/edit/update diffs and
+    /// branch-version saves alike — as the server strips them for peers that don't announce
+    /// `node-guid`. Everything else goes whole.
+    pub fn outgoing(&self, msg: ClientMsg) -> ClientMsg {
+        if self.server_reads_guid {
+            return msg;
+        }
+        match msg {
+            ClientMsg::Changes { base_seq, batch_id, changes } => ClientMsg::Changes { base_seq, batch_id, changes: strip_guid_changes(changes) },
+            ClientMsg::Branch(mut req) => {
+                match &mut *req {
+                    BranchReq::Create { base_diff, head_diff, .. } => {
+                        *base_diff = strip_guid_changes(std::mem::take(base_diff));
+                        *head_diff = strip_guid_changes(std::mem::take(head_diff));
+                    }
+                    BranchReq::Edit { changes, .. } => *changes = strip_guid_changes(std::mem::take(changes)),
+                    BranchReq::UpdateFromMain { base_changes, head_changes, .. } => {
+                        *base_changes = strip_guid_changes(std::mem::take(base_changes));
+                        *head_changes = strip_guid_changes(std::mem::take(head_changes));
+                    }
+                    BranchReq::SetState { .. } => {}
+                }
+                ClientMsg::Branch(req)
+            }
+            ClientMsg::BranchVersion(mut req) => {
+                if let BranchVersionReq::Save { version, .. } = &mut *req {
+                    version.diff = strip_guid_changes(std::mem::take(&mut version.diff));
+                }
+                ClientMsg::BranchVersion(req)
+            }
+            other => other,
+        }
+    }
+
     /// The waiting batches that can go now, in order (see [`Pending::sent`]).
     fn flush(&mut self, recompute: &dyn Recompute) -> Vec<ClientMsg> {
         let mut out = Vec::new();
@@ -462,14 +515,17 @@ impl Client {
                     continue;
                 }
             }
-            let Some(p) = self.pending.get_mut(i) else { break };
-            if p.changes.is_empty() {
-                // A follow-up with nothing to bring up to date.
-                self.pending.remove(i);
-                continue;
-            }
-            p.sent = true;
-            out.push(ClientMsg::Changes { base_seq: p.base_seq, batch_id: p.batch_id, changes: p.changes.clone() });
+            let (base_seq, batch_id, changes) = {
+                let Some(p) = self.pending.get_mut(i) else { break };
+                if p.changes.is_empty() {
+                    // A follow-up with nothing to bring up to date.
+                    self.pending.remove(i);
+                    continue;
+                }
+                p.sent = true;
+                (p.base_seq, p.batch_id, p.changes.clone())
+            };
+            out.push(self.outgoing(ClientMsg::Changes { base_seq, batch_id, changes }));
             i += 1;
         }
         out
@@ -531,8 +587,14 @@ impl Client {
     }
 
     /// The connection dropped: keep editing; batches wait for [`reconnect`](Self::reconnect).
+    /// The server's token readiness belonged to that connection: it is forgotten here, so a
+    /// reconnect (even to a rolled-back build at the same address) starts strip-first until the
+    /// new connection says otherwise. A welcome that replaces this client *within* a live
+    /// connection (a session restart, [`restart`](Self::restart)) is not a disconnect and
+    /// keeps it.
     pub fn disconnect(&mut self) {
         self.online = false;
+        self.server_reads_guid = false;
     }
 
     /// The first message of a new connection after [`disconnect`](Self::disconnect): `hello`
@@ -582,6 +644,11 @@ impl Client {
                 self.presence.remove(&client_id);
                 Ok(Vec::new())
             }
+            // The server saying it reads layer tokens: from here on they ride along in batches.
+            ServerMsg::Signal { signal, .. } if signal.kind == Signal::READY && signal.text == Signal::NODE_GUID => {
+                self.server_reads_guid = true;
+                Ok(Vec::new())
+            }
             // Cursor chat, spotlights, what a server says about its hosting and library notices
             // are the app's (the transport hands them over).
             // Images are the transport's: it fills them into a lean welcome.
@@ -589,6 +656,7 @@ impl Client {
             | ServerMsg::Images { .. }
             | ServerMsg::Signal { .. }
             | ServerMsg::Hosting(_)
+            | ServerMsg::HostingGuid(_)
             | ServerMsg::Reported { .. }
             | ServerMsg::Resolved { .. }
             | ServerMsg::Branches(_)
@@ -596,10 +664,12 @@ impl Client {
             | ServerMsg::LibraryPublished { .. }
             | ServerMsg::BranchVersion(_) => Ok(Vec::new()),
             ServerMsg::Welcome { .. } if self.online => Err(Error::Protocol("already joined".into())),
-            ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret } => {
+            ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable } => {
                 if session != self.session || client_id != self.id {
-                    return self.restart(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret });
+                    return self.restart(ServerMsg::Welcome { session, client_id, seq, catch_up, processed, peers, access, secret, guid_capable });
                 }
+                // The welcome's own capability applies before the rejoin flushes queued batches.
+                self.server_reads_guid = guid_capable;
                 self.secret = secret;
                 self.access = access;
                 self.rejoin(seq, catch_up, &processed, peers, recompute)
@@ -779,6 +849,9 @@ impl Client {
         let lost = self.pending.iter().filter(|p| p.kind != BatchKind::FollowUp).count();
         let notices = std::mem::take(&mut self.notices);
         let limit = self.history_limit;
+        // No flag preservation here: the welcome itself carries this connection's capability
+        // (applied by `join` before anything flushes), and a disconnect already cleared the
+        // old connection's, so a rolled-back server's welcome read as incapable stands.
         *self = Client::join(welcome)?;
         self.notices = notices;
         self.history_limit = limit;

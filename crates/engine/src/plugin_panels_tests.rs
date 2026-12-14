@@ -117,9 +117,9 @@ fn event_err(s: &mut Session, p: Value) -> String {
 }
 
 #[test]
-fn editor_changes_coalesce_per_panel_and_require_api_15() {
+fn editor_changes_coalesce_per_panel_and_require_api_16() {
     let mut s = Session::new();
-    for (id, api) in [("old", 14), ("current", 15)] {
+    for (id, api) in [("old", 15), ("current", 16)] {
         let mut m = v2(id);
         m["api"] = json!(api);
         let mut w = Wat::default();
@@ -146,14 +146,14 @@ fn editor_changes_coalesce_per_panel_and_require_api_15() {
     assert_eq!(ex(&mut s, "plugin.event", drain.clone())["output"]["event"]["changes"], json!(["page"]));
     ex(&mut s, "page.rename", json!({"name": "Renamed"}));
     assert_eq!(ex(&mut s, "plugin.event", drain)["output"]["event"]["changes"], json!(["document"]));
-    assert!(event_err(&mut s, json!({"id": "old", "changes": true})).contains("API 15"));
+    assert!(event_err(&mut s, json!({"id": "old", "changes": true})).contains("API 16"));
     assert!(crate::plugins::pending_panel_events(&s).is_empty());
 }
 
 /// Edit on the first `edits` callbacks, then refresh the displayed panel.
 fn watch(s: &mut Session, id: &str, edits: usize) {
     let mut m = manifest(id, if edits > 0 { "write" } else { "read" }, &[]);
-    m["api"] = json!(15);
+    m["api"] = json!(16);
     let mut w = Wat::default();
     let show = w.show(&panel("Watching"));
     let mut steps = vec![show];
@@ -295,7 +295,7 @@ fn a_history_callback_cannot_archive_a_branch() {
     ex(&mut s, "doc.switch", json!({"index": 0}));
     rect(&mut s, 0.0);
     let mut m = v2("writer");
-    m["api"] = json!(15);
+    m["api"] = json!(16);
     let mut w = Wat::default();
     let show = w.show(&panel("Watching"));
     let archive = w.call("branch.archive", &json!({"id": branch["id"]}));
@@ -338,7 +338,7 @@ fn a_rejected_widget_redraw_consumes_the_notification() {
     let render = w.render(&json!({"root": {"type": "frame", "children": [{"type": "rectangle", "target": "open"}]}}));
     let wasm = w.build(&format!("(if {clicked} (then {show} (return (i32.const 0)))) {render}"));
     let mut m = manifest("dial", "read", &[]);
-    m["api"] = json!(15);
+    m["api"] = json!(16);
     m["widget"] = json!(true);
     install(&mut s, m, &wasm);
     let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
@@ -372,7 +372,7 @@ fn a_history_notification_cannot_schedule_a_widget_timer() {
     let render = w.render(&json!({"root": {"type": "frame", "children": [{"type": "rectangle", "target": "open"}]}}));
     let wasm = w.build(&format!("(if {clicked} (then {show} (return (i32.const 0)))) (if {changed} (then {timer} (return (i32.const 0)))) {render}"));
     let mut m = manifest("dial", "write", &[]);
-    m["api"] = json!(15);
+    m["api"] = json!(16);
     m["widget"] = json!(true);
     install(&mut s, m, &wasm);
     let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
@@ -402,7 +402,7 @@ fn a_collaborator_deleting_the_widget_closes_its_panel_without_a_callback() {
     let render = w.render(&json!({"root": {"type": "frame", "children": [{"type": "rectangle", "target": "open"}]}}));
     let wasm = w.build(&format!("(if {clicked} (then {show} (return (i32.const 0)))) {render}"));
     let mut m = manifest("dial", "write", &[]);
-    m["api"] = json!(15);
+    m["api"] = json!(16);
     m["widget"] = json!(true);
     install(&mut s, m, &wasm);
     let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
@@ -455,7 +455,7 @@ fn visiting_a_tab_a_callback_opened_tells_observers_again() {
     let mut w = Wat::default();
     let steps = [w.show(&panel("Opener")), w.call("branch.open", &json!({"id": branch}))];
     let mut m = manifest("opener", "write", &[]);
-    m["api"] = json!(15);
+    m["api"] = json!(16);
     install(&mut s, m, &w.build(&steps));
     ex(&mut s, "plugin.run", json!({"id": "opener"}));
     rect(&mut s, 30.0);
@@ -497,7 +497,7 @@ fn a_panel_button_leaving_a_callback_opened_tab_ends_its_suppression() {
     let mut w = Wat::default();
     let steps = [w.show(&panel("Opener")), w.call("branch.open", &json!({"id": b_id})), w.call("branch.open", &json!({"id": a_id}))];
     let mut m = manifest("opener", "write", &[]);
-    m["api"] = json!(15);
+    m["api"] = json!(16);
     install(&mut s, m, &w.build(&steps));
     ex(&mut s, "plugin.run", json!({"id": "opener"}));
     rect(&mut s, 30.0);
@@ -522,7 +522,7 @@ fn deleting_a_widget_closes_the_panel_it_opened() {
     let render = w.render(&json!({"root": {"type": "frame", "children": [{"type": "rectangle", "target": "open"}]}}));
     let wasm = w.build(&format!("(if {clicked} (then {show} (return (i32.const 0)))) {render}"));
     let mut m = manifest("dial", "write", &[]);
-    m["api"] = json!(15);
+    m["api"] = json!(16);
     m["widget"] = json!(true);
     install(&mut s, m, &wasm);
     let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();

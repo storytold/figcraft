@@ -114,7 +114,7 @@ fn layers(u: &Ui) -> usize {
 
 #[test]
 fn repainting_a_detached_file_does_not_notify_another_windows_panel() {
-    let mut u = Ui::new(session_with_api(15));
+    let mut u = Ui::new(session_with_api(16));
     u.ctx.set_embed_viewports(false);
     let win = crate::windows::open(&mut u.app, &u.ctx, None, None, None).unwrap();
     let vp = crate::windows::viewport(win);
@@ -158,9 +158,9 @@ fn switching_tabs_in_another_window_keeps_a_callback_switch_quiet() {
         .collect();
     u.app.run("doc.switch", json!({"index": index(&u, main)})).unwrap();
     // An observer that edits when told, and an opener whose callback opens Draft.
-    open_panel(&mut u.app.session, 15);
+    open_panel(&mut u.app.session, 16);
     let opener = module_calling(&json!({"title": "Opener", "controls": []}), "branch.open", &json!({"id": id}).to_string());
-    open_plugin(&mut u.app.session, "org.test.opener", 15, &opener);
+    open_plugin(&mut u.app.session, "org.test.opener", 16, &opener);
     u.ctx.set_embed_viewports(false);
     let win = crate::windows::open(&mut u.app, &u.ctx, None, None, None).unwrap();
     crate::windows::take_tabs(&mut u.app, win, &[main, draft], Some(main));
@@ -199,7 +199,7 @@ fn a_callback_in_a_detached_window_that_opens_a_new_tab_keeps_it_there() {
     let main_index = u.app.session.docs.iter().position(|d| d.uid == main).unwrap();
     u.app.run("doc.switch", json!({"index": main_index})).unwrap();
     let opener = module_calling(&json!({"title": "Opener", "controls": []}), "branch.open", &json!({"id": id}).to_string());
-    open_plugin(&mut u.app.session, "org.test.opener", 15, &opener);
+    open_plugin(&mut u.app.session, "org.test.opener", 16, &opener);
     u.ctx.set_embed_viewports(false);
     let win = crate::windows::open(&mut u.app, &u.ctx, None, None, None).unwrap();
     crate::windows::take_tabs(&mut u.app, win, &[main], Some(main));
@@ -219,7 +219,7 @@ fn a_callback_in_a_detached_window_that_opens_a_new_tab_keeps_it_there() {
 
 #[test]
 fn switching_tabs_before_dialogs_draw_does_not_notify_the_source_panel() {
-    let mut u = Ui::new(session_with_api(15));
+    let mut u = Ui::new(session_with_api(16));
     u.ctx.set_embed_viewports(false);
     let win = crate::windows::open(&mut u.app, &u.ctx, None, None, None).unwrap();
     u.frame(vec![]);
@@ -238,7 +238,7 @@ fn switching_tabs_before_dialogs_draw_does_not_notify_the_source_panel() {
 
 #[test]
 fn closing_the_opening_tab_ends_its_panel_in_a_detached_window() {
-    let mut u = Ui::new(session_with_api(15));
+    let mut u = Ui::new(session_with_api(16));
     let opening = u.app.session.ds().unwrap().uid;
     u.ctx.set_embed_viewports(false);
     let win = crate::windows::open(&mut u.app, &u.ctx, None, None, None).unwrap();
@@ -279,7 +279,7 @@ fn branch_openers_settle(cycles: &[&[usize]]) {
     for (k, cycle) in cycles.iter().enumerate() {
         let plugin = format!("org.test.opener{k}");
         let args: Vec<&str> = cycle.iter().map(|&b| branches[b].as_str()).collect();
-        open_plugin(&mut u.app.session, &plugin, 15, &module_cycling(&json!({"title": plugin, "controls": []}), "branch.open", &args));
+        open_plugin(&mut u.app.session, &plugin, 16, &module_cycling(&json!({"title": plugin, "controls": []}), "branch.open", &args));
     }
     u.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     let mut shown = Vec::new();
@@ -310,8 +310,8 @@ fn a_callback_that_opens_another_windows_tab_keeps_this_windows_tab() {
     let index = |u: &Ui, uid| u.app.session.docs.iter().position(|d| d.uid == uid).unwrap();
     u.app.run("doc.switch", json!({"index": index(&u, main)})).unwrap();
     let opener = module_calling(&json!({"title": "Opener", "controls": []}), "branch.open", &json!({"id": id}).to_string());
-    open_plugin(&mut u.app.session, "org.test.opener", 15, &opener);
-    open_panel(&mut u.app.session, 15);
+    open_plugin(&mut u.app.session, "org.test.opener", 16, &opener);
+    open_panel(&mut u.app.session, 16);
     u.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     let count = |u: &Ui, uid| u.app.session.docs.iter().find(|d| d.uid == uid).map(|d| d.doc.node(d.page).unwrap().children.len()).unwrap();
     let before = count(&u, main);
@@ -336,13 +336,13 @@ fn a_callback_that_opens_another_windows_tab_keeps_this_windows_tab() {
 fn a_panel_closed_by_an_earlier_callback_in_the_frame_is_not_called() {
     let mut u = Ui::new(Session::new());
     let manifest =
-        json!({"id": "org.test.widget", "name": "Widget test", "main": "w.wasm", "api": 15, "widget": true, "permissions": {"access": "write"}});
+        json!({"id": "org.test.widget", "name": "Widget test", "main": "w.wasm", "api": 16, "widget": true, "permissions": {"access": "write"}});
     let wasm = base64::engine::general_purpose::STANDARD.encode(widget_module());
     u.app.run("plugin.import", json!({"manifest": manifest, "wasm": wasm})).unwrap();
     let widget = u.app.run("widget.insert", json!({"plugin": "org.test.widget", "x": 0, "y": 0})).unwrap()["id"].clone();
     // The first panel's callback deletes the widget whose panel opens after it.
     let deleter = module_calling(&json!({"title": "Deleter", "controls": []}), "edit.delete", &json!({"ids": [widget]}).to_string());
-    open_plugin(&mut u.app.session, "org.test.deleter", 15, &deleter);
+    open_plugin(&mut u.app.session, "org.test.deleter", 16, &deleter);
     u.app.run("widget.click", json!({"id": widget, "target": "open"})).unwrap();
     u.app.run("shape.rectangle", json!({"x": 40, "y": 0, "width": 10, "height": 10})).unwrap();
     assert_eq!(figcraft_engine::plugins::pending_panel_events(&u.app.session), ["org.test.deleter", "org.test.widget"]);
@@ -362,7 +362,7 @@ fn a_remote_widget_deletion_closes_its_panel_and_wakes_the_idle_detached_window(
     remote_change_in_a_detached_window(true);
 }
 
-/// A widget plugin (API 15) whose click on `open` shows a panel and whose other calls draw it.
+/// A widget plugin (API 16) whose click on `open` shows a panel and whose other calls draw it.
 fn widget_module() -> Vec<u8> {
     const INPUT: usize = 100_000;
     let quoted = |v: &str| v.replace('"', "\\\"");
@@ -415,7 +415,7 @@ fn remote_change_in_a_detached_window(widget: bool) {
     let (mut h, rect) = crate::live_tests::Harness::new();
     let id = "org.test.widget";
     let target = if widget {
-        let manifest = json!({"id": id, "name": "Widget test", "main": "w.wasm", "api": 15, "widget": true, "permissions": {"access": "write"}});
+        let manifest = json!({"id": id, "name": "Widget test", "main": "w.wasm", "api": 16, "widget": true, "permissions": {"access": "write"}});
         let wasm = base64::engine::general_purpose::STANDARD.encode(widget_module());
         h.app.session.execute("plugin.import", &json!({"manifest": manifest, "wasm": wasm})).unwrap();
         let placed = h.app.session.execute("widget.insert", &json!({"plugin": id, "x": 0, "y": 0})).unwrap()["id"].clone();
@@ -442,7 +442,7 @@ fn remote_change_in_a_detached_window(widget: bool) {
         h.app.session.execute("widget.click", &json!({"id": target, "target": "open"})).unwrap();
         assert!(h.app.session.plugins.panel(id).is_some());
     } else {
-        open_panel(&mut h.app.session, 15);
+        open_panel(&mut h.app.session, 16);
     }
     h.ctx.set_embed_viewports(false);
     let win = crate::windows::open(&mut h.app, &h.ctx, None, None, None).unwrap();
@@ -485,7 +485,7 @@ fn a_remote_archive_closes_the_branch_panel_before_the_next_frame() {
     h.sync();
     let branch = h.app.run("branch.create", json!({"name": "Draft"})).unwrap();
     let opening = h.app.session.ds().unwrap().uid;
-    open_panel(&mut h.app.session, 15);
+    open_panel(&mut h.app.session, 16);
     h.ctx.set_embed_viewports(false);
     let win = crate::windows::open(&mut h.app, &h.ctx, None, None, None).unwrap();
     let other = h.app.session.ds().unwrap().uid;
@@ -502,7 +502,7 @@ fn a_remote_archive_closes_the_branch_panel_before_the_next_frame() {
 
 #[test]
 fn editor_changes_call_the_panel_once_after_the_pointer_is_released() {
-    let mut u = Ui::new(session_with_api(15));
+    let mut u = Ui::new(session_with_api(16));
     u.frame(vec![]);
     let at = Pos2::new(4.0, 4.0);
     u.button(at, true);

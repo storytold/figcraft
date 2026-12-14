@@ -101,6 +101,39 @@ pub(crate) fn run_err(s: &mut Session, id: &str) -> String {
 }
 
 #[test]
+fn codegen_discovery_and_generation_follow_the_selected_layer() {
+    let mut s = Session::new();
+    let mut m = manifest("names", "read", &[]);
+    m["api"] = json!(15);
+    m["codegen"] = json!({"language": "Layer ID", "extension": "txt"});
+    // Turn the selected id array's brackets into quotes to return the id as code text.
+    let wasm = script(
+        &[],
+        OnRefusal::Fail,
+        r#"
+        (i32.store8 (i32.const 60000) (i32.const 34))
+        (i32.store8 (i32.add (i32.const 59999) (local.get $sel)) (i32.const 34))
+    "#,
+    );
+    install(&mut s, m.clone(), &wasm);
+    let languages = ex(&mut s, "inspect.code", json!({"listLanguages": true}));
+    assert!(languages["languages"].as_array().unwrap().contains(&json!({"id": "plugin:names", "label": "Layer ID", "extension": "txt"})));
+    for (x, language) in [(0.0, "plugin:names"), (20.0, "Layer ID")] {
+        let id = rect(&mut s, x);
+        ex(&mut s, "select.set", json!({"ids": [id]}));
+        let snippet = ex(&mut s, "inspect.code", json!({"language": language}));
+        assert_eq!(snippet["language"], "plugin:names");
+        assert_eq!(snippet["code"], id.0.to_string());
+        assert_eq!(snippet["extension"], "txt");
+    }
+    m["id"] = json!("other");
+    install(&mut s, m, &wasm);
+    let ambiguous = s.execute("inspect.code", &json!({"language": "Layer ID"})).unwrap_err();
+    assert!(ambiguous.to_string().contains("multiple plugins"));
+    assert!(s.execute("inspect.code", &json!({"language": "plugin:other"})).is_ok());
+}
+
+#[test]
 fn a_run_reads_the_selection_and_its_edits_are_one_undo_step() {
     let mut s = Session::new();
     let a = rect(&mut s, 0.0);
@@ -182,6 +215,10 @@ fn files_dialogs_history_and_plugins_are_off_limits() {
     let mut s = Session::new();
     let a = rect(&mut s, 0.0);
     ex(&mut s, "select.set", json!({"ids": [a]}));
+    // Animated, so a GIF export would otherwise write.
+    for (t, v) in [(0, 1.0), (500, 0.5)] {
+        ex(&mut s, "motion.keyframe", json!({"ids": [a], "property": "Opacity", "time": t, "value": {"Scalar": v}}));
+    }
     let dir = std::env::temp_dir().join(format!("figcraft-plugin-deny-{}", std::process::id()));
     let target = dir.join("stolen.figcraft").to_string_lossy().into_owned();
     let refused = [
@@ -199,6 +236,7 @@ fn files_dialogs_history_and_plugins_are_off_limits() {
         ("codeConnect.export", json!({"path": target})),
         ("codeConnect.import", json!({"path": "/etc/passwd"})),
         ("component.playground", json!({"id": a, "path": target})),
+        ("motion.export", json!({"node": a, "path": target})),
         ("variable.import", json!({"variables": "/etc/passwd"})),
         ("collab.recoverFile", json!({"path": "copy.figcraft", "file": "x", "session": 1, "client": 1, "seq": 0})),
         ("window.new", json!({"path": "C:/Windows/win.ini"})),

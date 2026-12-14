@@ -542,7 +542,10 @@ impl<B: Backend> Hub<B> {
         }
         log::info!("live session: connection {conn} manages files");
         let (comments, expiry) = (message::reads_comments(&m.client_version), message::reads_link_expiry(&m.client_version));
-        self.take_in(conn, c, Kind::Managing { comments, expiry }, &ServerMsg::Admin(Box::new(AdminReply::Ready)));
+        // A client announcing node-guid may publish token properties; say so in the ready answer
+        // so its upload can carry them (clients that don't announce it get the plain ready).
+        let reply = if message::reads_node_guid(&m.client_version) { AdminReply::ReadyGuid } else { AdminReply::Ready };
+        self.take_in(conn, c, Kind::Managing { comments, expiry }, &ServerMsg::Admin(Box::new(reply)));
     }
 
     fn open_library(&mut self, conn: u64, o: OpenLibrary, c: Pending) {
@@ -585,7 +588,11 @@ impl<B: Backend> Hub<B> {
         };
         let owns = (!o.owner.is_empty()).then(|| o.file.clone());
         let (comments, expiry) = (message::reads_comments(&o.client_version), message::reads_link_expiry(&o.client_version));
-        self.take_in(conn, c, Kind::Hosting { owns, comments, expiry }, &ServerMsg::Hosting(Box::new(info)));
+        // A client announcing node-guid learns from this answer that a publish upload on it may
+        // carry token properties; everyone else gets the plain hosting answer as always.
+        let reply =
+            if message::reads_node_guid(&o.client_version) { ServerMsg::HostingGuid(Box::new(info)) } else { ServerMsg::Hosting(Box::new(info)) };
+        self.take_in(conn, c, Kind::Hosting { owns, comments, expiry }, &reply);
     }
 
     /// A join code: the file it opens and the token to join it with, then the connection closes
