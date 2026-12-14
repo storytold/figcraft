@@ -120,8 +120,12 @@ impl Session {
         let mut result = self.execute_one(id, params);
         self.exec_depth -= 1;
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
+        let mut closed = Vec::new();
         if self.at_outermost() {
+            let open = crate::plugins::open_serials(self);
             self.plugins.prune_panels(&self.docs);
+            let kept = crate::plugins::open_serials(self);
+            closed = open.into_iter().filter(|n| !kept.contains(n)).collect();
             // Leaving a tab yourself (a panel's button too) ends what a change callback's own
             // switch to it hid.
             let now = self.docs.get(self.active).map(|d| d.uid);
@@ -129,10 +133,13 @@ impl Session {
             if let Some(left) = file.filter(|_| !automatic && now != file) {
                 self.plugins.expire_switches(left);
             }
-            // A callback whose widget is gone (it deleted it) reports its panel closed.
-            if let Ok(out) = result.as_mut() {
-                crate::plugins::settle_reports(self, id, params, out);
-            }
+        }
+        // A callback whose widget is gone (it deleted it) reports its panel closed. Inside a
+        // caller's own group, the panels settle when that ends.
+        if self.exec_depth == 0
+            && let Ok(out) = result.as_mut()
+        {
+            crate::plugins::settle_reports(id, params, out, &closed);
         }
         if id == "plugin.event"
             && params["changes"] == true

@@ -55,6 +55,8 @@ pub struct Runtime {
     /// A widget panel's change callback is running: it must stay in the widget's file, and the
     /// branch commands whose effects a rolled-back group can't undo are refused.
     pinned: bool,
+    /// Panels opened this session: each one's [`OpenPanel::serial`].
+    opened: u64,
     /// Where plugins installed from a directory are kept (the app sets a folder of the user's;
     /// without one, such plugins last for the session only).
     pub install_dir: Option<std::path::PathBuf>,
@@ -134,6 +136,8 @@ pub struct OpenPanel {
     edited_on_change: bool,
     /// API 5: the widget whose callback opened the panel; its callbacks can redraw it.
     pub widget: Option<figcraft_doc::NodeId>,
+    /// Which panel this is: a plugin's next panel (it opens one again) has another.
+    pub(crate) serial: u64,
 }
 
 /// State last seen by an API 16 panel. The weak reference identifies the copy-on-write
@@ -211,6 +215,10 @@ pub(crate) fn open_panel(
         read_only_files: HashSet::new(),
         edited_on_change: false,
         widget,
+        serial: {
+            s.plugins.opened += 1;
+            s.plugins.opened
+        },
     });
 }
 
@@ -585,6 +593,7 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         let r = as_app(own, || {
             self.s.grouped(command, |s| {
                 let doc = s.ds()?.doc.clone();
+                let tab = s.ds()?.uid;
                 let v = match &checks {
                     Some(links) => crate::cmd::library::check_links(s, links, true)?,
                     None => s.execute(command, &params)?,
@@ -593,6 +602,10 @@ impl figcraft_plugin::Host for EngineHost<'_> {
                 s.ui_requests.truncate(ui_before);
                 if opened_ui {
                     return Err(EngineError::Disabled(command.into(), "it opens a dialog or panel, which plugins can't".into()));
+                }
+                // Not even for a visit (to a library's main, say): it could edit the file there.
+                if s.plugins.pinned && s.ds()?.uid != tab {
+                    return Err(EngineError::Disabled(command.into(), "it switches tabs, which a widget's change callback can't do".into()));
                 }
                 if read_only && !Arc::ptr_eq(&doc, &s.ds()?.doc) {
                     return Err(EngineError::Disabled(command.into(), "it changed the document, and this plugin may only read it".into()));
@@ -1071,19 +1084,30 @@ fn report(s: &Session, id: &str, command: &str, mut out: RunOutput) -> Value {
         out.logs.push("widget_timer: ignored, only a widget's callback can ask for a timer".into());
     }
     let output = serde_json::from_str::<Value>(&out.output).unwrap_or(Value::String(out.output));
-    let panel = s.plugins.panel(id).map(OpenPanel::describe);
-    json!({"plugin": id, "command": command, "output": output, "logs": out.logs, "calls": out.calls, "fuel": out.fuel, "panel": panel})
+    let open = s.plugins.panel(id);
+    let panel = open.map(OpenPanel::describe);
+    // Which panel it was, until the outermost command settles (see [`settle_reports`]).
+    let serial = open.map(|p| p.serial);
+    json!({"plugin": id, "command": command, "output": output, "logs": out.logs, "calls": out.calls, "fuel": out.fuel, "panel": panel, PANEL_SERIAL: serial})
 }
 
-/// Show each plugin panel that `out`, the result of command `id` run with `params` (a batch's
-/// steps too), reports as it is now that the panels have settled.
-pub(crate) fn settle_reports(s: &Session, id: &str, params: &Value, out: &mut Value) {
+/// The key under which a callback's result names its panel until [`settle_reports`] takes it out.
+const PANEL_SERIAL: &str = "panelSerial";
+
+/// The panels open now, by [`OpenPanel::serial`].
+pub(crate) fn open_serials(s: &Session) -> Vec<u64> {
+    s.plugins.panels.iter().map(|p| p.serial).collect()
+}
+
+/// In `out`, the result of command `id` run with `params` (a batch's steps too): each plugin
+/// callback's report keeps the panel as it was then, unless settling closed that panel (one of
+/// `closed`, say its widget is gone), which it reports as `null`.
+pub(crate) fn settle_reports(id: &str, params: &Value, out: &mut Value, closed: &[u64]) {
     match id {
         "plugin.run" | "plugin.event" => {
-            if out.get("panel").is_some()
-                && let Some(plugin) = out["plugin"].as_str().map(str::to_owned)
-            {
-                out["panel"] = s.plugins.panel(&plugin).map_or(Value::Null, OpenPanel::describe);
+            let serial = out.as_object_mut().and_then(|o| o.remove(PANEL_SERIAL)).and_then(|v| v.as_u64());
+            if serial.is_some_and(|n| closed.contains(&n)) {
+                out["panel"] = Value::Null;
             }
         }
         "command.batch" => {
@@ -1093,7 +1117,7 @@ pub(crate) fn settle_reports(s: &Session, id: &str, params: &Value, out: &mut Va
             for (step, result) in steps.iter().zip(results) {
                 let result = if outcomes { result.get_mut("result") } else { Some(result) };
                 if let (Some(result), Some(command)) = (result, string(step, "command")) {
-                    settle_reports(s, &command, get(step, "params").unwrap_or(&Value::Null), result);
+                    settle_reports(&command, get(step, "params").unwrap_or(&Value::Null), result, closed);
                 }
             }
         }

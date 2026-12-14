@@ -656,6 +656,57 @@ fn a_batch_reports_the_panel_its_callback_closed() {
 }
 
 #[test]
+fn each_batch_step_reports_the_panel_as_it_left_it() {
+    let mut s = Session::new();
+    watch(&mut s, "observer", 0);
+    // Each callback redraws the panel with a title of its own.
+    let set = |n: u32| json!({"command": "plugin.event", "params": {"id": "observer", "control": "n", "value": n}});
+    let out = ex(&mut s, "command.batch", json!({"commands": [set(5), set(7)]}));
+    assert_eq!(out[0]["panel"]["title"], "Refresh 0", "{out}");
+    assert_eq!(out[1]["panel"]["title"], "Refresh 1", "{out}");
+    assert!(!out.to_string().contains("panelSerial"), "which panel it was stays inside: {out}");
+}
+
+#[test]
+fn a_widget_change_callback_cannot_visit_a_library_and_come_back() {
+    use crate::widgets_tests::W;
+
+    let path = std::env::temp_dir().join(format!("figcraft-panel-visit-{}.figcraft", std::process::id())).to_string_lossy().into_owned();
+    let mut lib = Session::new();
+    let chip = ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Chip"}))["id"].clone();
+    ex(&mut lib, "component.create", json!({"ids": [chip]}));
+    let library = ex(&mut lib, "library.publish", json!({"description": "Kit"}))["id"].clone();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    let placed = ex(&mut s, "library.place", json!({"library": library, "component": "Chip", "x": 0, "y": 100}))["id"].clone();
+    // The change callback goes to the chip's main in the library's file, draws there and comes back.
+    let mut w = W::default();
+    let clicked = w.has(r#""target":"open""#);
+    let changed = w.has(r#""changes""#);
+    let show = w.show(&panel("Watching"));
+    let visit = w.call("component.goToMain", &json!({"id": placed}));
+    let draw = w.call("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10}));
+    let back = w.call("component.returnToInstance", &json!({}));
+    let render = w.render(&json!({"root": {"type": "frame", "children": [{"type": "rectangle", "target": "open"}]}}));
+    let wasm = w.build(&format!(
+        "(if {clicked} (then {show} (return (i32.const 0)))) (if {changed} (then {visit} {draw} {back} (return (i32.const 0)))) {render}"
+    ));
+    let mut m = manifest("dial", "write", &[]);
+    m["api"] = json!(16);
+    m["widget"] = json!(true);
+    install(&mut s, m, &wasm);
+    let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
+    ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
+    let (source, tabs) = (s.ds().unwrap().uid, s.docs.len());
+    rect(&mut s, 30.0);
+    let out = ex(&mut s, "plugin.event", json!({"id": "dial", "changes": true}));
+    let _ = std::fs::remove_file(&path);
+    assert!(out["output"].to_string().contains("switches tabs"), "{out}");
+    assert_eq!((s.ds().unwrap().uid, s.docs.len()), (source, tabs), "no library tab was left open");
+}
+
+#[test]
 fn a_callback_that_deletes_its_widget_reports_its_panel_closed() {
     let mut s = Session::new();
     dial(&mut s, None, r#""control""#, None);
@@ -682,6 +733,25 @@ fn an_undo_in_a_failed_batch_leaves_callbacks_writable() {
     rect(&mut s, 5.0);
     ex(&mut s, "plugin.event", json!({"id": "writer", "changes": true}));
     assert_eq!(layer_count(&s), layers + 2, "the callback after the rolled-back undo could edit");
+}
+
+#[test]
+fn a_panel_reopened_in_a_failed_batch_after_an_undo_stays_writable() {
+    let mut s = Session::new();
+    watch(&mut s, "writer", 4);
+    rect(&mut s, 0.0);
+    ex(&mut s, "plugin.event", json!({"id": "writer", "changes": true}));
+    ex(&mut s, "edit.undo", json!({}));
+    // The undo is pending for the old panel; the new one opens after it.
+    let result = s.grouped("Reopen, fail", |s| {
+        s.execute("plugin.run", &json!({"id": "writer"}))?;
+        Err::<(), _>(EngineError::Other("rollback".into()))
+    });
+    assert!(result.is_err());
+    let layers = layer_count(&s);
+    rect(&mut s, 5.0);
+    ex(&mut s, "plugin.event", json!({"id": "writer", "changes": true}));
+    assert_eq!(layer_count(&s), layers + 2, "the new panel never saw the undo, so its callback could edit");
 }
 
 #[test]
