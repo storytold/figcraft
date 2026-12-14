@@ -1,8 +1,8 @@
 # Parity checklist
 
-> **Generated:** 2026-12-13 by `cargo xtask parity`. Do not edit by hand.
+> **Generated:** 2026-12-14 by `cargo xtask parity`. Do not edit by hand.
 
-FigCraft commands registered for the incumbent's main menu and toolbar (795 commands in the engine).
+FigCraft commands registered for the incumbent's main menu and toolbar (802 commands in the engine).
 
 **221 / 221 menu items (100.0%)**
 
