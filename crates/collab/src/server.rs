@@ -869,7 +869,7 @@ impl Server {
                 return Err(Error::Invalid(format!("new node {id} isn't in client {from}'s id space")));
             }
         }
-        if let Some(why) = docprops::brush_saved_meanwhile(self.state.document(), changes) {
+        if let Some(why) = docprops::brush_refusal(self.state.document(), changes) {
             return Err(Error::Invalid(why));
         }
         let mut next = self.state.clone();
@@ -1264,7 +1264,7 @@ impl Server {
             return self.branch_reject(from, &id, "branch base couldn't be applied");
         };
         let head_diff = self.as_meant(from, base.document(), &head_diff);
-        if let Some(why) = docprops::brush_saved_meanwhile(base.document(), &head_diff) {
+        if let Some(why) = docprops::brush_refusal(base.document(), &head_diff) {
             return self.branch_reject(from, &id, why);
         }
         if self.branch_entries_ok(from, self.state.document(), &base_diff, base.document(), &[], None).is_none()
@@ -1312,7 +1312,7 @@ impl Server {
         };
         let branch = &self.branches[bi];
         let changes = &self.as_meant(from, branch.head.document(), changes)[..];
-        if let Some(why) = docprops::brush_saved_meanwhile(branch.head.document(), changes) {
+        if let Some(why) = docprops::brush_refusal(branch.head.document(), changes) {
             return self.branch_reject(from, id, why);
         }
         // A version in the branch's history may bring back what was deleted since (a restore).
@@ -1378,19 +1378,30 @@ impl Server {
             return self.branch_reject(from, id, "the branch isn't active");
         };
         let branch = &self.branches[bi];
-        let base_changes = &self.as_meant(from, branch.base.document(), base_changes)[..];
-        let head_changes = &self.as_meant(from, branch.head.document(), head_changes)[..];
+        // A peer that can't read saved brushes brings main in without its outlines: they come from
+        // main itself first (what the update brings), then from the branch.
+        let older = !self.reads(from).brushes;
+        let main = self.state.document();
+        let (mut base_changes, mut head_changes) = (base_changes.to_vec(), head_changes.to_vec());
+        if older {
+            keep_brush_shapes(&[main, branch.base.document()], &mut base_changes);
+            keep_brush_shapes(&[main, branch.head.document()], &mut head_changes);
+        }
+        let (base_changes, head_changes) = (&base_changes[..], &head_changes[..]);
         if !self.branch_node_ids_ok(from, base_changes, &[branch.base.document(), branch.head.document()], Some(&branch.deleted))
             || !self.branch_node_ids_ok(from, head_changes, &[branch.base.document(), branch.head.document()], Some(&branch.deleted))
         {
             return self.branch_reject(from, id, "branch update uses a node id outside your id space");
         }
-        let Some((next_base, _)) = self.apply_branch(&branch.base, base_changes) else {
+        let Some((mut next_base, _)) = self.apply_branch(&branch.base, base_changes) else {
             return self.branch_reject(from, id, "branch base update couldn't be applied");
         };
-        let Some((next_head, deleted)) = self.apply_branch(&branch.head, head_changes) else {
+        let Some((mut next_head, deleted)) = self.apply_branch(&branch.head, head_changes) else {
             return self.branch_reject(from, id, "branch head update couldn't be applied");
         };
+        if older && follow_main_brushes(main, &mut next_base, &mut next_head).is_err() {
+            return self.branch_reject(from, id, "branch update couldn't bring main's brush outlines along");
+        }
         if self
             .branch_entries_ok(
                 from,
@@ -1667,6 +1678,34 @@ fn keep_brush_shapes(sources: &[&Document], changes: &mut [Change]) {
             _ => {}
         }
     }
+}
+
+/// After an update from main by a peer that can't read saved brushes, the branch's `base` and
+/// `head` draw with main's brush outlines: such a peer can't tell a brush replaced on main under
+/// the same name from the one the branch had, so it may send no change at all for it. The base,
+/// which follows main, takes main's outline wherever a layer draws with a brush of the same name;
+/// the head takes it where the branch left that brush as its base had it (as a three-way merge
+/// would), and keeps its own where the branch changed it.
+fn follow_main_brushes(main: &Document, base: &mut Replica, head: &mut Replica) -> Result<(), Error> {
+    let brush = |d: &Document, id: NodeId| d.node(id).and_then(|n| n.stroke.brush.clone());
+    let with_outline = |d: &Document, id: NodeId, custom: &Option<Box<figcraft_doc::BrushShape>>| -> Result<Option<Change>, Error> {
+        let Some(mut stroke) = d.node(id).map(|n| n.stroke.clone()) else { return Ok(None) };
+        let Some(b) = stroke.brush.as_mut() else { return Ok(None) };
+        b.custom.clone_from(custom);
+        Ok(Some(Change::Set { id, prop: Prop::Stroke, value: Json::of(&stroke)? }))
+    };
+    let (mut base_fixes, mut head_fixes) = (Vec::new(), Vec::new());
+    for n in main.nodes() {
+        let Some(want) = n.stroke.brush.as_ref().filter(|b| b.custom.is_some()) else { continue };
+        let Some(had) = brush(base.document(), n.id).filter(|b| b.preset == want.preset && b.custom != want.custom) else { continue };
+        base_fixes.extend(with_outline(base.document(), n.id, &want.custom)?);
+        if brush(head.document(), n.id).is_some_and(|b| b.preset == had.preset && b.custom == had.custom) {
+            head_fixes.extend(with_outline(head.document(), n.id, &want.custom)?);
+        }
+    }
+    base.apply(&base_fixes, Mode::Strict)?;
+    head.apply(&head_fixes, Mode::Strict)?;
+    Ok(())
 }
 
 /// [`keep_brush_shapes`] for layer `id`'s stroke `value`.

@@ -474,6 +474,78 @@ fn an_older_peers_update_from_main_keeps_brush_outlines() {
     assert_eq!(rep.document().node(rect).unwrap().stroke.brush, Some(brush), "the branch's head");
 }
 
+/// Main replaces the outline of the saved brush a layer draws with, under the same name, after the
+/// branch was made; an older peer, which can't see the difference, updates the branch from main,
+/// sending nothing for the stroke or only the weight it can see change. Either way the branch's
+/// base and head draw with main's new outline.
+#[test]
+fn an_older_peers_update_from_main_follows_a_brush_replaced_under_its_name() {
+    let star = |path: &str| {
+        let shape = figcraft_doc::BrushShape { name: "Star".into(), scatter: true, path: path.into() };
+        figcraft_doc::Brush { custom: Some(Box::new(shape)), ..figcraft_doc::Brush::new("Star") }
+    };
+    let (old, new) = (star("M0 -0.5L0.3 0.4L-0.3 0.4Z"), star("M0 0.5L0.3 -0.4L-0.3 -0.4Z"));
+    for weight_too in [false, true] {
+        let (mut d, _, _, rect) = doc();
+        d.node_mut(rect).unwrap().stroke.brush = Some(old.clone());
+        let mut server = Server::new(d, "tok", Limits::default());
+        let older = crate::message::client_version().replace(" brushes", "");
+        let (old_id, _) = join_as(&mut server, Hello { client_version: older, ..hello("Old") }, Access::Edit);
+        let a_id = join_editor(&mut server, "Ada");
+        server.receive(a_id, create_req("b1", "Brushes", server.seq(), Vec::new(), Vec::new()));
+        // Main replaces the brush on the rectangle (and, the second time, changes its weight).
+        let mut stroke = server.document().node(rect).unwrap().stroke.clone();
+        stroke.brush = Some(new.clone());
+        if weight_too {
+            stroke.weight = 4.0;
+        }
+        let set = |s: &figcraft_doc::StrokeProps| Change::Set { id: rect, prop: Prop::Stroke, value: Json::of(s).unwrap() };
+        server.receive(a_id, ClientMsg::Changes { base_seq: server.seq(), batch_id: 1, changes: vec![set(&stroke)] });
+        assert_eq!(server.document().node(rect).unwrap().stroke.brush, Some(new.clone()));
+        // What the older peer sends: the weight it sees change, the stroke without its outline.
+        let mut read = stroke.clone();
+        read.brush.as_mut().unwrap().custom = None;
+        let changes = if weight_too { vec![set(&read)] } else { Vec::new() };
+        let update = BranchReq::UpdateFromMain { id: "b1".into(), base_changes: changes.clone(), head_changes: changes };
+        assert!(!is_rejected(&server.receive(old_id, ClientMsg::Branch(Box::new(update))), old_id));
+        let (_, out) = join_as(&mut server, hello("Cy"), Access::Edit);
+        let list = out.into_iter().find_map(|o| if let Outgoing::To(_, ServerMsg::Branches(l)) = o { Some(l) } else { None }).unwrap();
+        let mut rep = server.replica().clone();
+        rep.apply(&list[0].base_diff, crate::Mode::Lenient).unwrap();
+        let drawn = |rep: &crate::Replica| rep.document().node(rect).map(|n| (n.stroke.weight, n.stroke.brush.clone())).unwrap();
+        let want = (stroke.weight, Some(new.clone()));
+        assert_eq!(drawn(&rep), want, "the branch's base, weight too: {weight_too}");
+        rep.apply(&list[0].head_diff, crate::Mode::Lenient).unwrap();
+        assert_eq!(drawn(&rep), want, "the branch's head, weight too: {weight_too}");
+    }
+}
+
+/// Two people saving different brushes on a shared branch with one place left before the limit:
+/// the first takes it and the second is refused, naming its brush and the limit, rather than its
+/// save being dropped without a word.
+#[test]
+fn the_last_brush_place_on_a_shared_branch_is_refused_aloud() {
+    let (mut d, _, _, _) = doc();
+    d.brushes = (1..figcraft_doc::MAX_BRUSHES)
+        .map(|k| figcraft_doc::BrushShape { name: format!("Brush {k}"), scatter: false, path: "M0 -0.5L1 0L0 0.5Z".into() })
+        .collect();
+    let mut server = Server::new(d, "tok", Limits::default());
+    let a = join_editor(&mut server, "Ada");
+    let b = join_editor(&mut server, "Bo");
+    server.receive(a, create_req("b1", "Brushes", server.seq(), Vec::new(), Vec::new()));
+    let edit = |server: &mut Server, who: u32, c: Change| {
+        server.receive(who, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![c] })))
+    };
+    assert!(!is_rejected(&edit(&mut server, a, new_brush("Leaf", "M0 -0.5L1 0L0 0.5Z")), a));
+    let outs = edit(&mut server, b, new_brush("Wave", "M0 0.5L1 0L0 -0.5Z"));
+    assert!(
+        matches!(outs.as_slice(), [Outgoing::To(to, ServerMsg::Branch(ev))]
+            if *to == b && matches!(ev.as_ref(), BranchEvent::Rejected { reason, .. }
+                if reason.contains("Wave") && reason.contains(&figcraft_doc::MAX_BRUSHES.to_string()))),
+        "{outs:?}"
+    );
+}
+
 /// A branch-capable peer built before document plugin data gets shared branches without it: in the
 /// branch list it joins with, and in creations and edits.
 #[test]

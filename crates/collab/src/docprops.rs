@@ -445,24 +445,39 @@ fn diff_brushes(a: &[BrushShape], b: &[BrushShape], out: &mut Vec<Change>) -> Re
     Ok(())
 }
 
-/// The refusal for a live edit (`changes`, to `doc`) that adds a brush under a name `doc` has
-/// saved already: someone saved one of that name meanwhile, and saving never replaces a brush
-/// unasked. Checked where a peer's edit is admitted (to the document or a shared branch), not when
-/// changes apply, so merges, replays and catch-ups that bring the same name in still apply.
-pub(crate) fn brush_saved_meanwhile(doc: &Document, changes: &[Change]) -> Option<String> {
-    changes.iter().find_map(|c| match c {
-        Change::Put { entry: Entry::Brush(name), value }
-            if value.0.get(NEW_BRUSH) == Some(&serde_json::Value::Bool(true)) && doc.brushes.iter().any(|x| x.name == *name) =>
-        {
-            Some(format!("brush: a brush named {name:?} was saved meanwhile; save this one under another name"))
+/// Why a live edit (`changes`, to `doc`) can't save the brushes it saves, if it can't: it adds
+/// a brush under a name `doc` has saved already (someone saved one of that name meanwhile, and
+/// saving never replaces a brush unasked), or a brush past the limits [`put_brush`] keeps (someone
+/// took the last place meanwhile). The edit's brush changes are tried in order on a copy of the
+/// list, so the edit is refused whole, naming the brush, before any of it is kept: a shared
+/// branch, which applies leniently, would otherwise drop the brush without a word. Checked where a
+/// peer's edit is admitted (to the document or a shared branch), not when changes apply, so
+/// merges, replays and catch-ups that bring the same name in still apply.
+pub(crate) fn brush_refusal(doc: &Document, changes: &[Change]) -> Option<String> {
+    let mut brushes = doc.brushes.clone();
+    for c in changes {
+        match c {
+            Change::Put { entry: Entry::Brush(name), value } => {
+                if value.0.get(NEW_BRUSH) == Some(&serde_json::Value::Bool(true)) && brushes.iter().any(|x| x.name == *name) {
+                    return Some(format!("brush: a brush named {name:?} was saved meanwhile; save this one under another name"));
+                }
+                if let Err(e) = put_brush(&mut brushes, name, value) {
+                    return Some(match e {
+                        Error::Invalid(why) => format!("{why} ({name:?} isn't saved)"),
+                        other => other.to_string(),
+                    });
+                }
+            }
+            Change::Remove { entry: Entry::Brush(name) } => brushes.retain(|x| x.name != *name),
+            _ => {}
         }
-        _ => None,
-    })
+    }
+    None
 }
 
-/// Put saved brush `name` (a peer's claim): replaced where it is, or added at the end within the
-/// limits `stroke.saveBrush` keeps.
-fn put_brush(doc: &mut Document, name: &str, value: &Json) -> Result<(), Error> {
+/// Put saved brush `name` (a peer's claim) into `brushes`: replaced where it is, or added at the
+/// end within the limits `stroke.saveBrush` keeps.
+fn put_brush(brushes: &mut Vec<BrushShape>, name: &str, value: &Json) -> Result<(), Error> {
     let shape: BrushShape = value.read("brush")?;
     if shape.name != name {
         return Err(Error::Invalid(format!("brush: {:?} is put under the name {name:?}", shape.name)));
@@ -470,12 +485,12 @@ fn put_brush(doc: &mut Document, name: &str, value: &Json) -> Result<(), Error> 
     if name.trim().is_empty() || name.chars().count() > MAX_BRUSH_NAME {
         return Err(Error::Invalid(format!("brush: a name has 1–{MAX_BRUSH_NAME} characters")));
     }
-    if let Some(x) = doc.brushes.iter_mut().find(|x| x.name == name) {
+    if let Some(x) = brushes.iter_mut().find(|x| x.name == name) {
         *x = shape;
-    } else if doc.brushes.len() >= MAX_BRUSHES {
+    } else if brushes.len() >= MAX_BRUSHES {
         return Err(Error::Invalid(format!("brush: a file keeps at most {MAX_BRUSHES} brushes")));
     } else {
-        doc.brushes.push(shape);
+        brushes.push(shape);
     }
     Ok(())
 }
@@ -657,7 +672,7 @@ pub(crate) fn apply_indexed(doc: &mut Document, change: &Change, index: &mut Ind
                 doc.timelines.insert(*k, value.read("timeline settings")?);
             }
             Entry::PluginData(id, k) => put_plugin_data(doc, id, k, value, index)?,
-            Entry::Brush(k) => put_brush(doc, k, value)?,
+            Entry::Brush(k) => put_brush(&mut doc.brushes, k, value)?,
         },
         Change::Remove { entry } => match entry {
             Entry::Style(k) => STYLES.remove(doc, k, index),
