@@ -192,6 +192,8 @@ node_props! {
     Markdown => markdown,
     DocsUrl => docs_url,
     Guid => guid,
+    // Appended, so earlier postcard discriminants stay as they are.
+    Repeat => repeat,
 }
 
 /// A document-level property. Lists of entries with ids (styles, comments, variable collections,
@@ -371,54 +373,61 @@ pub(crate) struct Reads {
     pub plugin_data: bool,
     /// [`Prop::Guid`] ([`crate::message::NODE_GUID`]).
     pub node_guid: bool,
+    /// [`Prop::Repeat`] ([`crate::message::REPEAT`]).
+    pub repeat: bool,
 }
 
 impl Reads {
-    pub(crate) const ALL: Reads = Reads { design_review: true, plugin_data: true, node_guid: true };
+    pub(crate) const ALL: Reads = Reads { design_review: true, plugin_data: true, node_guid: true, repeat: true };
+    /// A peer that reads none of them.
+    pub(crate) const NONE: Reads = Reads { design_review: false, plugin_data: false, node_guid: false, repeat: false };
 
     pub(crate) fn of(client_version: &str) -> Self {
+        use crate::message::{reads_design_review, reads_node_guid, reads_plugin_data, reads_repeat};
         Reads {
-            design_review: crate::message::reads_design_review(client_version),
-            plugin_data: crate::message::reads_plugin_data(client_version),
-            node_guid: crate::message::reads_node_guid(client_version),
+            design_review: reads_design_review(client_version),
+            plugin_data: reads_plugin_data(client_version),
+            node_guid: reads_node_guid(client_version),
+            repeat: reads_repeat(client_version),
         }
     }
 
     /// Whether the peer can decode `change` as it stands. A `Create` still carrying a
-    /// [`Prop::Guid`] property is not decodable for a peer that doesn't announce
-    /// [`crate::message::NODE_GUID`] either; [`keep`](Self::keep) strips the property first, after
-    /// which the creation reads fine.
+    /// [`Prop::Guid`] or [`Prop::Repeat`] property is not decodable for a peer that doesn't
+    /// announce [`crate::message::NODE_GUID`] or [`crate::message::REPEAT`] either;
+    /// [`keep`](Self::keep) strips the property first, after which the creation reads fine.
     pub(crate) fn reads(self, change: &Change) -> bool {
+        let creates = |prop: Prop| matches!(change, Change::Create { props, .. } if props.iter().any(|(p, _)| *p == prop));
         match change {
             c if c.is_design_review() => self.design_review,
             Change::Put { entry: Entry::PluginData(..), .. } | Change::Remove { entry: Entry::PluginData(..) } => self.plugin_data,
             Change::Set { prop: Prop::Guid, .. } => self.node_guid,
-            Change::Create { props, .. } if props.iter().any(|(p, _)| *p == Prop::Guid) => self.node_guid,
+            Change::Set { prop: Prop::Repeat, .. } => self.repeat,
+            Change::Create { .. } => (self.node_guid || !creates(Prop::Guid)) && (self.repeat || !creates(Prop::Repeat)),
             _ => true,
         }
     }
 
-    /// `change` without the token property a peer that doesn't announce
-    /// [`crate::message::NODE_GUID`] can't decode, or `None` when nothing of it remains for them
-    /// (a token-only `Set`). The creation itself stays: the layer exists for them too, only its
-    /// token doesn't travel (their replica derives one deterministically, see `replica`).
-    fn without_guid(self, change: Change) -> Option<Change> {
-        if self.node_guid {
-            return Some(change);
-        }
+    /// `change` without the properties the peer can't decode: a layer's token (unless it announces
+    /// [`crate::message::NODE_GUID`]) and a group's repeat (unless it announces
+    /// [`crate::message::REPEAT`]), or `None` when nothing of it remains for them (a `Set` of one
+    /// of those). The creation itself stays: the layer exists for them too, only the property
+    /// doesn't travel (their replica derives a token deterministically, see `replica`).
+    fn without_unread(self, change: Change) -> Option<Change> {
+        let unread = |p: &Prop| (*p == Prop::Guid && !self.node_guid) || (*p == Prop::Repeat && !self.repeat);
         match change {
             Change::Create { id, kind, parent, position, mut props } => {
-                props.retain(|(p, _)| *p != Prop::Guid);
+                props.retain(|(p, _)| !unread(p));
                 Some(Change::Create { id, kind, parent, position, props })
             }
-            Change::Set { prop: Prop::Guid, .. } => None,
+            Change::Set { prop, .. } if unread(&prop) => None,
             other => Some(other),
         }
     }
 
     /// What the peer reads of `changes` (a batch, a catch-up delta or snapshot), order kept.
     pub(crate) fn keep(self, changes: Vec<Change>) -> Vec<Change> {
-        if self == Self::ALL { changes } else { changes.into_iter().filter_map(|c| self.without_guid(c)).filter(|c| self.reads(c)).collect() }
+        if self == Self::ALL { changes } else { changes.into_iter().filter_map(|c| self.without_unread(c)).filter(|c| self.reads(c)).collect() }
     }
 }
 
@@ -426,7 +435,7 @@ impl Reads {
 /// reads them (and what publishing uploads, which go out before any session exists to negotiate
 /// on). Creations stay, token-only sets drop, order kept.
 pub fn strip_guid_changes(changes: Vec<Change>) -> Vec<Change> {
-    Reads { design_review: true, plugin_data: true, node_guid: false }.keep(changes)
+    Reads { node_guid: false, ..Reads::ALL }.keep(changes)
 }
 
 impl Entry {
@@ -481,4 +490,13 @@ impl Entry {
             Entry::DevSnapshot(_) | Entry::Image(_) | Entry::Ballot(_) | Entry::Timeline(_) | Entry::PluginData(..) => None,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_new_property_keeps_the_wire_tags_older_clients_know() {
+    let tag = |p: Prop| postcard::to_allocvec(&p).unwrap()[0];
+    // Markdown's tag as builds before repeats sent it.
+    assert_eq!(tag(Prop::Markdown), 49);
+    assert!(tag(Prop::Repeat) > tag(Prop::Markdown) && tag(Prop::Repeat) > tag(Prop::DocsUrl));
 }

@@ -161,6 +161,10 @@ pub struct Live {
     /// a client replaced by a welcome inherits it for the same connection (and a signal that
     /// lands before its welcome isn't lost).
     pub server_reads_guid: bool,
+    /// The host reads groups' repeats (it said so with `ready_for(repeat)`), kept as
+    /// [`server_reads_guid`](Self::server_reads_guid) is: until then a repeat edit couldn't reach
+    /// it, so the app refuses one.
+    pub server_reads_repeat: bool,
     /// The hands raised for high-fives, yours among them (under your client id).
     pub hands: Hands,
     /// The branches of the session's file made or last updated from main in this session: every
