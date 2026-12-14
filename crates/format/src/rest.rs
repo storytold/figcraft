@@ -453,6 +453,8 @@ pub(crate) struct Ctx<'a> {
     flows: Vec<(NodeId, String, String)>,
     /// Board connectors and labels, resolved once every layer is imported (their ends name layers).
     pending_boards: Vec<(NodeId, &'a Value)>,
+    /// Folded mind map nodes whose `keptHidden` names layers, resolved with the board items.
+    pending_kept: Vec<(NodeId, &'a Value)>,
     /// Layers with prototype interactions, resolved once every layer is imported.
     protos: Vec<(NodeId, &'a Value)>,
     /// Layers that carry overlay settings (position, background, outside clicks), by REST id.
@@ -499,6 +501,7 @@ impl<'a> Ctx<'a> {
             set_defs: BTreeMap::new(),
             flows: Vec::new(),
             pending_boards: Vec::new(),
+            pending_kept: Vec::new(),
             protos: Vec::new(),
             overlay_meta: BTreeMap::new(),
             var_kinds: BTreeMap::new(),
@@ -861,7 +864,13 @@ impl<'a> Ctx<'a> {
                 text(b, "language").and_then(figcraft_doc::CodeLanguage::from_id).map(|language| figcraft_doc::BoardItem::CodeBlock { language })
             }
             Some("table") if frame => Some(figcraft_doc::BoardItem::Table),
-            Some("mindNode") if frame => Some(figcraft_doc::BoardItem::MindNode { folded: false, kept_hidden: Default::default() }),
+            Some("mindNode") if frame => {
+                let folded = b.get("folded").and_then(Value::as_bool) == Some(true);
+                if folded && !list(b, "keptHidden").is_empty() {
+                    self.pending_kept.push((n.id, b));
+                }
+                Some(figcraft_doc::BoardItem::MindNode { folded, kept_hidden: Default::default() })
+            }
             _ => None,
         };
         match item {
@@ -971,6 +980,14 @@ impl<'a> Ctx<'a> {
         }
         if unresolved > 0 {
             self.warn(format!("{unresolved} stamps weren't stuck to the object under them: the board has too many layers to look through"));
+        }
+        // A folded mind map node's record of the layers under it hidden by hand (`keptHidden`, REST
+        // ids): those it names that came in.
+        for (id, b) in std::mem::take(&mut self.pending_kept) {
+            let kept: BTreeSet<NodeId> = list(b, "keptHidden").iter().filter_map(Value::as_str).filter_map(|r| self.ids.get(r).copied()).collect();
+            if let Some(figcraft_doc::BoardItem::MindNode { kept_hidden, .. }) = self.doc.node_mut(id).and_then(|n| n.board.as_mut()) {
+                *kept_hidden = kept;
+            }
         }
     }
 

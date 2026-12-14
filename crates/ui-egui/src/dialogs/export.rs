@@ -29,12 +29,14 @@ fn result_file_name(result: &Value) -> String {
 
 /// The `.fig` result stays an export: native save state is unchanged, and omissions are reported,
 /// counted in a toast and listed in the export report (also for the page exports: frames to PDF,
-/// prototype as HTML).
+/// prototype as HTML, the animation as GIF).
 pub(crate) fn fig_exported(app: &mut FigApp, result: &Value) {
     let file = result_file_name(result);
     let left_out = result["warnings"].as_array().map_or(0, Vec::len);
     app.toast(match left_out {
         0 => trf("Exported {name}", &[("name", &file)]),
+        // An animation GIF changes semi-transparent pixels.
+        n if result["format"] == "gif" => trn("Exported {name}; {n} kinds of content were changed or left out", n, &[("name", &file)]),
         n => trn("Exported {name}; {n} kinds of content were left out", n, &[("name", &file)]),
     });
     crate::import_report::capture_export(app, &file, result);

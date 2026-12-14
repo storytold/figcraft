@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::Session;
 use crate::keymap::Group::{self, *};
-use crate::keymap::{Context, GESTURES, KEYS, Platform, display, lookup, parse};
+use crate::keymap::{Context, GESTURES, KEYS, Platform, display, lookup_in, parse};
 use crate::params::id_of;
 use crate::vectoredit::VTool;
 
@@ -226,6 +226,8 @@ static ROWS: &[Row] = &[
     doc(Selection, "Select all", &["Cmd+A"], &[], Bound("select.all"), ""),
     doc(Selection, "Invert the selection", &["Shift+Cmd+A"], &[], Bound("select.inverse"), ""),
     doc(Selection, "Select matching layers", &["Alt+Cmd+A"], &["Ctrl+Alt+A"], Bound("select.matching"), ""),
+    doc(Selection, "Select matching layers across variants", &["Q"], &[], Bound("select.matchingVariants"),
+        "design files only (a layer inside a variant selected); on boards Q is the sticky tool"),
     doc(Selection, "Deselect", &["Escape"], &[], Bound("select.none"), "steps out of editing first"),
     doc(Selection, "Select the parent", &["Shift+Enter", "\\"], &[], Bound("select.parent"), ""),
     doc(Selection, "Next sibling", &["Tab"], &[], Bound("select.next"), ""),
@@ -348,10 +350,11 @@ fn chord(p: Platform, spec: &str) -> (bool, bool, bool, bool, String) {
     (m.shift, m.alt, cmd, ctrl, k.to_ascii_uppercase())
 }
 
-/// The commands a chord fires on the canvas and while editing text.
-fn fires(p: Platform, spec: &str) -> [Option<&'static str>; 2] {
+/// The commands a chord fires on the canvas and while editing text, in a design file and on a
+/// board.
+fn fires(p: Platform, spec: &str) -> Vec<Option<&'static str>> {
     let (m, k) = parse(spec).unwrap_or_else(|| panic!("`{spec}` doesn't parse"));
-    [Context::Canvas, Context::Text].map(|c| lookup(p, c, k, m).map(|b| b.id))
+    [Context::Canvas, Context::Text].into_iter().flat_map(|c| [false, true].map(|board| lookup_in(p, c, board, k, m).map(|b| b.id))).collect()
 }
 
 /// Keys of gesture rows name a key, not a chord to look up.
@@ -424,7 +427,7 @@ fn counts_match_the_docs() {
     let reserved = documented.iter().filter(|r| !r.reserved.is_empty()).count();
     let pinned = ROWS.len() - documented.len();
     // docs/ui-parity.md quotes these.
-    assert_eq!((documented.len(), bound, moved, missing, reserved, pinned), (137, 136, 1, 0, 2, 64));
+    assert_eq!((documented.len(), bound, moved, missing, reserved, pinned), (138, 137, 1, 0, 2, 64));
 }
 
 #[test]

@@ -252,6 +252,18 @@ impl Session {
         }
     }
 
+    /// The checks a command's edit of the active file goes through, for an edit a command makes in
+    /// an undo group of its own: run inside the group, a refusal rolls the group back before it
+    /// records anything. `before` is the file before the edit.
+    pub(crate) fn check_grouped_edit(&self, id: &str, before: Arc<Document>) -> Result<()> {
+        let ds = self.ds()?;
+        let before = Some((before, ds.selection.clone(), ds.page, ds.uid));
+        self.check_instance_structure(id, &before)
+            .and_then(|()| self.check_preview(id, &before))
+            .and_then(|()| self.check_live_access(id, &before))
+            .and_then(|()| self.check_finite_geometry(id, &before))
+    }
+
     /// A version shown in place of the document is read-only: refuse an edit (it is rolled back).
     fn check_preview(&self, id: &str, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) -> Result<()> {
         let Some((bdoc, _, _, uid)) = before else { return Ok(()) };

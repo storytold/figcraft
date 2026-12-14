@@ -14,8 +14,9 @@ impl<'d> Exporter<'d> {
             self.warn("layers nested deeper than 256 levels were left out");
             return;
         }
-        // On a whiteboard a connector's label is its connector's text.
-        if self.board && self.is_carried_label(n) {
+        // On a whiteboard a connector's label is its connector's text, and a mind map's branch is
+        // its child's parent link.
+        if self.board && (self.is_carried_label(n) || self.mind.lines.contains(&id)) {
             return;
         }
         let mut f: Fields = vec![
@@ -214,7 +215,8 @@ impl<'d> Exporter<'d> {
     /// Fields every layer kind shares.
     pub(super) fn common(&mut self, n: &Node, parent: Option<&Node>, f: &mut Fields) {
         f.extend([
-            ("visible", b(n.visible)),
+            // A layer hidden only by the fold of a mind map written as plain layers shows.
+            ("visible", b(n.visible || self.mind.unfolded.contains(&n.id))),
             ("locked", b(n.locked)),
             ("opacity", fl(n.opacity.into())),
             ("blendMode", e(blend_name(n.blend))),
@@ -345,7 +347,7 @@ impl<'d> Exporter<'d> {
         // The identity a paste records (#2022) and the library key an import leaves on an unlinked
         // instance (#2442) are FigCraft's own bookkeeping, not plugin data.
         let own = |k: &str| {
-            matches!(k, "fig.main" | "fig.mainFile" | figcraft_doc::FIGMA_MAIN_KEY | figcraft_doc::FIGMA_MAIN_PROPS)
+            matches!(k, "fig.main" | "fig.mainFile" | figcraft_doc::FIGMA_MAIN_KEY | figcraft_doc::FIGMA_MAIN_PROPS | figcraft_doc::NAMED_BY_HAND_KEY)
                 || figcraft_doc::FIGMA_IDENTITY_KEYS.contains(&k)
         };
         if n.plugin_data.keys().any(|k| !own(k)) {

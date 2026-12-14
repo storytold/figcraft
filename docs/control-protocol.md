@@ -271,8 +271,10 @@ structure. `characters` is cut after 120 characters (Unicode scalars), with ASCI
 only when longer. When `visible` is selected (by either option), every node has an explicit
 boolean; without options the output stays sparse. `outline: true` with `fields` is an error;
 `outline: false` with `fields` is allowed. Document metadata is unchanged. Through
-`engine.execute`, the engine command `node.get` takes the same options but no `depth`; it always
-returns one level of children.
+`engine.execute` (and from a plug-in), the engine command `node.get` takes the same options,
+`depth` included (default 1, at most 64); a negative or fractional `depth` is an error. `depth: 0`
+returns the layer alone, with `childCount` in place of its children, so a reply stays small
+however many children the layer has.
 
 ```json
 {"id":5,"method":"document.inspect","params":{"depth":6,"outline":true}}

@@ -30,6 +30,7 @@ mod ink;
 mod ink_shape;
 mod items;
 mod link;
+mod mention;
 mod mindmap;
 mod pens;
 mod reshape;
@@ -45,11 +46,12 @@ pub use connectors::{END_HANDLE_PX, selected_connector_ends};
 use connectors::{connector_cmd, reattach};
 pub use derived::{cuts_text, route};
 pub(crate) use derived::{refit_after_layout, settle_routes, settle_stamps, settle_text, shape_widths};
-pub use emote::{EMOTE_SECS, Emote, EmoteBurst};
+pub use emote::{EMOTE_GAP, EMOTE_SECS, Emote, EmoteBurst};
 pub(crate) use emote::{record as record_emote, session_emote_cmd};
 pub(crate) use figcraft_doc::stamp_target;
 pub(crate) use ink_shape::{InkHold, preview_points};
 pub use link::web_address;
+pub use mention::{board_reads, count_board_read, mention_people, mention_people_with, takes_mentions};
 pub(crate) use pens::read as read_pens;
 pub use pens::{InkPen, MAX_PENS, active_pen};
 pub use sticker::specs as sticker_specs;
@@ -431,6 +433,27 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("board.label", "Connector label", "{id (a connector; default the selection), text (empty removes it)} → {id, label}", true, label_cmd),
         spec!(
+            "board.mention",
+            "Mention someone",
+            "{name (who: a name from board.people, or any name; a leading @ is fine), id? (a sticky, shape, text, mind map node or connector; default the text being typed in, else the selection)} → {id (the object), text (its text layer), name}  `@name` as a mention, bold and blue: while typing, in place of the selection or the @ typed before the caret, then a space; otherwise at the end of the object's text (a connector without a label gets one). Not in code blocks. Edited to read anything else, it is plain text again",
+            true,
+            mention::mention_cmd
+        ),
+        spec!(
+            "board.mentions",
+            "List mentions",
+            "{page? (a page id, or \"all\"; default the current page)} → {mentions: [{id (the sticky, shape, text, mind map node or connector), text (its text layer), page, name, start, end (chars of the text)}]}",
+            false,
+            mention::mentions_cmd
+        ),
+        spec!(
+            "board.people",
+            "People to mention",
+            "{} → {people (the people of the live session, everyone in the comments and every name already @mentioned in comments or board text, once each in any case), you}  the names typing @ in board text offers",
+            false,
+            mention::people_cmd
+        ),
+        spec!(
             "board.stamp",
             "Stamp",
             "{x, y (its centre on the page), stamp: thumbsUp|heart|plusOne|star|question|check} → {id}  a badge with your name on hover",
@@ -447,7 +470,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.emote",
             "Emote",
-            "{kind: heart|thumbsUp|laugh|fire|clap, x, y (on the page)} → {kind, x, y, shared (others in the live session see it too)}  a reaction that floats up and fades at the point for about a second and a half; not in the file and not an undo step",
+            "{kind: heart|thumbsUp|laugh|fire|clap, x, y (on the page)} → {kind, x, y, shared (others in the live session see it too), played (false within 0.15 s of your last one: nothing plays), retryIn? (then: seconds until one would)}  a reaction that floats up and fades at the point for about a second and a half; not in the file and not an undo step",
             false,
             emote::emote_cmd
         ),
