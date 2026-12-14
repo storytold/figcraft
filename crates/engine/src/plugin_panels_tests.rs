@@ -388,6 +388,29 @@ fn a_history_notification_cannot_schedule_a_widget_timer() {
 }
 
 #[test]
+fn deleting_a_widget_closes_the_panel_it_opened() {
+    use crate::widgets_tests::W;
+
+    let mut s = Session::new();
+    let mut w = W::default();
+    let clicked = w.has(r#""target":"open""#);
+    let show = w.show(&panel("Watching"));
+    let render = w.render(&json!({"root": {"type": "frame", "children": [{"type": "rectangle", "target": "open"}]}}));
+    let wasm = w.build(&format!("(if {clicked} (then {show} (return (i32.const 0)))) {render}"));
+    let mut m = manifest("dial", "write", &[]);
+    m["api"] = json!(15);
+    m["widget"] = json!(true);
+    install(&mut s, m, &wasm);
+    let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
+    ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
+    assert!(s.plugins.panel("dial").is_some());
+    ex(&mut s, "edit.delete", json!({"ids": [widget]}));
+    assert!(s.plugins.panel("dial").is_none(), "the widget's panel closed with it");
+    rect(&mut s, 30.0);
+    assert!(crate::plugins::pending_panel_events(&s).is_empty(), "later changes call no panel");
+}
+
+#[test]
 fn a_panel_round_trip_keeps_state_and_edits_are_one_undo_step_per_callback() {
     let mut s = Session::new();
     let mut w = Wat::default();

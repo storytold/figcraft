@@ -162,6 +162,34 @@ fn closing_the_opening_tab_ends_its_panel_in_a_detached_window() {
 }
 
 #[test]
+fn panels_that_open_different_branches_settle() {
+    let mut u = Ui::new(Session::new());
+    let source = u.app.session.ds().unwrap().uid;
+    let index = |u: &Ui, uid| u.app.session.docs.iter().position(|d| d.uid == uid).unwrap();
+    let (mut branches, mut tabs) = (Vec::new(), Vec::new());
+    for name in ["One", "Two"] {
+        branches.push(u.app.run("branch.create", json!({"name": name})).unwrap()["id"].clone());
+        tabs.push(u.app.session.ds().unwrap().uid);
+        u.app.run("doc.switch", json!({"index": index(&u, source)})).unwrap();
+    }
+    for (plugin, id) in ["org.test.one", "org.test.two"].into_iter().zip(&branches) {
+        let opener = module_calling(&json!({"title": plugin, "controls": []}), "branch.open", &json!({"id": id}).to_string());
+        open_plugin(&mut u.app.session, plugin, 15, &opener);
+    }
+    u.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let mut shown = Vec::new();
+    for _ in 0..8 {
+        u.frame(vec![]);
+        shown.push(u.app.session.ds().unwrap().uid);
+    }
+    assert!(tabs.iter().all(|t| shown.contains(t)), "each panel opened its branch: {shown:?}");
+    assert!(figcraft_engine::plugins::pending_panel_events(&u.app.session).is_empty(), "the panels stop switching tabs");
+    let settled = u.app.session.ds().unwrap().uid;
+    u.frame(vec![]);
+    assert_eq!(u.app.session.ds().unwrap().uid, settled);
+}
+
+#[test]
 fn a_callback_that_opens_another_windows_tab_keeps_this_windows_tab() {
     let mut u = Ui::new(Session::new());
     let first = u.app.session.ds().unwrap().uid;

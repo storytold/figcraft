@@ -78,12 +78,16 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// Close API 15 panels whose opening tab is gone, once a command or group has settled.
+    /// Close API 15 panels whose opening tab, or the widget in it that opened them, is gone, once
+    /// a command or group has settled.
     pub(crate) fn prune_panels(&mut self, docs: &[crate::DocState]) {
         let is_open = |uid| docs.iter().any(|d| d.uid == uid);
         self.panels.retain_mut(|p| {
             p.read_only_files.retain(|uid| is_open(*uid));
-            p.opening_file.is_none_or(is_open)
+            p.opening_file.is_none_or(|uid| {
+                let tab = docs.iter().find(|d| d.uid == uid);
+                tab.is_some_and(|d| p.widget.is_none_or(|w| d.doc.node(w).is_some()))
+            })
         });
     }
 
