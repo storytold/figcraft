@@ -305,3 +305,63 @@ fn a_transparent_boolean_operand_stays_in_the_export_copy() {
     let applied = d.with_repeats_applied(&[page]).unwrap();
     assert_eq!(applied.nodes().filter(|n| n.name == "Cutter").count(), 3);
 }
+
+/// A repeated mask lets what it masks show through each of its copies: a click there picks the
+/// masked layer, and one in a gap between copies picks nothing.
+#[test]
+fn a_masked_layer_is_picked_through_every_copy_of_its_mask() {
+    let mut d = Document::new("repeated mask");
+    let page = d.first_page().unwrap();
+    let black = || vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    // Mask copies at 0..10, 20..30 and 40..50; the masked bar spans them all.
+    let mask = d.create(page, NodeKind::Group, "Mask", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let dot = d.create(mask, NodeKind::Rectangle, "Dot", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(dot).unwrap().fills = black();
+    let m = d.get_mut(mask).unwrap();
+    m.is_mask = true;
+    m.repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 10.0 }));
+    let bar = d.create(page, NodeKind::Rectangle, "Bar", 0.0, 0.0, 50.0, 10.0).unwrap();
+    d.get_mut(bar).unwrap().fills = black();
+    for x in [5.0, 25.0, 45.0] {
+        assert_eq!(d.hit_test(page, Point::new(x, 5.0), 0.0, None), Some(bar), "through the copy at {x}");
+        let listed = crate::geometry::layers_at(&d, page, Point::new(x, 5.0), 0.0, None);
+        assert!(listed.iter().any(|(i, _)| *i == bar), "listed at {x}: {listed:?}");
+    }
+    assert_eq!(d.hit_test(page, Point::new(15.0, 5.0), 0.0, None), None, "in the gap");
+}
+
+/// A vector mask's shown layers shape its outline however transparent, so a repeat's export copy
+/// keeps them in every copy.
+#[test]
+fn a_transparent_layer_of_a_vector_mask_stays_in_the_export_copy() {
+    let mut d = Document::new("vector mask");
+    let page = d.first_page().unwrap();
+    let g = d.create(page, NodeKind::Group, "G", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let mask = d.create(g, NodeKind::Group, "Mask", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.create(mask, NodeKind::Rectangle, "Solid", 0.0, 0.0, 10.0, 20.0).unwrap();
+    let clear = d.create(mask, NodeKind::Rectangle, "Clear", 10.0, 0.0, 10.0, 20.0).unwrap();
+    d.get_mut(clear).unwrap().opacity = 0.0;
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.mask_type) = (true, crate::MaskType::Vector);
+    d.create(g, NodeKind::Rectangle, "Masked", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 4.0 }));
+    let applied = d.with_repeats_applied(&[page]).unwrap();
+    assert_eq!(applied.nodes().filter(|n| n.name == "Clear").count(), 3);
+}
+
+/// What only shapes an outline doesn't tile its pattern paints: a transparent boolean cutter
+/// filled with a pattern of an oversized repeat doesn't bring that repeat into the export.
+#[test]
+fn an_outline_only_layers_pattern_is_not_followed() {
+    let mut d = Document::new("cutter pattern");
+    let page = d.first_page().unwrap();
+    let source = oversized(&mut d, page);
+    let g = d.create(page, NodeKind::Group, "G", 0.0, 200.0, 20.0, 20.0).unwrap();
+    let bo = d.create(g, NodeKind::BooleanOp { op: crate::BoolOp::Subtract }, "Cut", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.create(bo, NodeKind::Rectangle, "Base", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let cutter = filled(&mut d, bo, source);
+    d.get_mut(cutter).unwrap().opacity = 0.0;
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 4.0 }));
+    let applied = d.with_repeats_applied(&[g]).unwrap();
+    assert_eq!(applied.nodes().filter(|n| n.name == "Filled").count(), 3, "the cutter stays in each copy");
+}

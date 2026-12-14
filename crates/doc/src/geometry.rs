@@ -233,21 +233,28 @@ fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool
     if hits_node_itself(doc, id, n, pt, 0.0, false, None) {
         return true;
     }
-    // Whether the nearest mask so far lets the point through (as in `masked_out`, a hidden one masks
-    // nothing); each child's coverage is worked out once.
-    let mut through = true;
-    for c in &n.children {
-        let Some(k) = doc.node(*c) else { continue };
-        if k.is_mask {
-            through = !k.visible || lets_through(doc, *c, k, pt, depth + 1);
-            if k.visible && k.show_mask && k.opacity > 0.0 && through {
+    // Each copy of a repeated group's layers: the point taken back to where the copy's layers
+    // sit uncopied.
+    let world = doc.world_transform(id);
+    let mut copies = Vec::new();
+    crate::each_repeat(doc, n, |t| copies.push(world * t.inverse() * world.inverse() * pt));
+    copies.into_iter().any(|q| {
+        // Whether the nearest mask so far lets the point through (as in `masked_out`, a hidden one
+        // masks nothing); each child's coverage is worked out once.
+        let mut through = true;
+        for c in &n.children {
+            let Some(k) = doc.node(*c) else { continue };
+            if k.is_mask {
+                through = !k.visible || lets_through(doc, *c, k, q, depth + 1);
+                if k.visible && k.show_mask && k.opacity > 0.0 && through {
+                    return true;
+                }
+            } else if through && k.visible && k.opacity > 0.0 && covers(doc, *c, k, q, depth + 1) {
                 return true;
             }
-        } else if through && k.visible && k.opacity > 0.0 && covers(doc, *c, k, pt, depth + 1) {
-            return true;
         }
-    }
-    false
+        false
+    })
 }
 
 /// Like [`hit_leaf`], but only within layer `root` (it included).
