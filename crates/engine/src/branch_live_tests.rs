@@ -1085,9 +1085,27 @@ fn versions_too_large_for_a_lowered_limit_stay_with_everyone_after_a_restart() {
     assert_eq!(kept.branch_versions[0].versions.len(), 3, "the server didn't lose it either");
 }
 
+/// Whether shared branch `id`'s base and head, as person `s` has them, save a brush named Leaf.
+fn has_leaf(s: &Session, id: &str) -> (bool, bool) {
+    let b = s.docs.iter().flat_map(|d| d.branches.iter()).find(|b| b.id == id).unwrap();
+    let has = |d: &Document| d.brushes.iter().any(|x| x.name == "Leaf");
+    (has(&b.base), has(&b.head))
+}
+
+/// A star on person `s`'s active tab, its id.
+fn star(s: &mut Session) -> u64 {
+    ok(s, "node.create", json!({"type": "star", "x": 0, "y": 0, "width": 40, "height": 40}))["id"].as_u64().unwrap()
+}
+
+/// How many steps person `s` can undo on the tab of branch `id`.
+fn branch_undo(s: &Session, id: &str) -> usize {
+    s.docs.iter().find(|d| d.branch_of.as_ref().is_some_and(|(_, b)| b == id)).map_or(0, |t| t.history.undo.len())
+}
+
 /// Main saves a brush while a peer takes the shared branch's last brush place: updating the branch
 /// from main is refused, and the updater's branch keeps the base the server has (what review and
-/// merging go by), so a retry once the place is free brings the brush into both halves.
+/// merging go by) and the branch tab its undo history, so a retry once the place is free brings
+/// the brush into both halves.
 #[test]
 fn a_refused_update_from_main_leaves_the_branch_base_the_servers() {
     let mut doc = base();
@@ -1098,8 +1116,11 @@ fn a_refused_update_from_main_leaves_the_branch_base_the_servers() {
     room.settle();
     let main0 = room.s(0).active;
     let id = ok(room.s(0), "branch.create", json!({"name": "Brushes"}))["id"].as_str().unwrap().to_string();
+    // Something to undo on the branch.
+    star(room.s(0));
     room.settle();
-    let star = |s: &mut Session| ok(s, "node.create", json!({"type": "star", "x": 0, "y": 0, "width": 40, "height": 40}))["id"].as_u64().unwrap();
+    let undo = branch_undo(room.s(0), &id);
+    assert!(undo > 0);
     ok(room.s(0), "doc.switch", json!({"index": main0}));
     let on_main = star(room.s(0));
     ok(room.s(0), "stroke.saveBrush", json!({"ids": [on_main], "name": "Leaf"}));
@@ -1108,24 +1129,88 @@ fn a_refused_update_from_main_leaves_the_branch_base_the_servers() {
     let on_branch = star(room.s(1));
     // Wave reaches the server, but not yet person 0, who updates from main meanwhile.
     ok(room.s(1), "stroke.saveBrush", json!({"ids": [on_branch], "name": "Wave"}));
-    room.deliver_up(1);
-    let leaf = |s: &Session| {
-        let b = s.docs.iter().flat_map(|d| d.branches.iter()).find(|b| b.id == id).unwrap();
-        let has = |d: &Document| d.brushes.iter().any(|x| x.name == "Leaf");
-        (has(&b.base), has(&b.head))
-    };
+    room.send_up(1);
     ok(room.s(0), "doc.switch", json!({"index": main0}));
     ok(room.s(0), "branch.updateFromMain", json!({"id": id}));
+    assert_eq!(branch_undo(room.s(0), &id), 0, "an update clears the branch's undo history");
     room.settle();
     assert!(room.s(0).message.as_deref().is_some_and(|m| m.contains("refused") && m.contains("Leaf")), "{:?}", room.s(0).message);
-    assert_eq!(leaf(room.s(0)), (false, false), "the updater's branch is the server's again");
-    assert_eq!(leaf(room.s(1)), (false, false));
+    assert_eq!(has_leaf(room.s(0), &id), (false, false), "the updater's branch is the server's again");
+    assert_eq!(has_leaf(room.s(1), &id), (false, false));
+    assert_eq!(branch_undo(room.s(0), &id), undo, "the refused update gave the undo history back");
     // Once the place is free, the retry goes from the server's base and brings Leaf in.
     ok(room.s(1), "stroke.deleteBrush", json!({"name": "Wave"}));
     room.settle();
     ok(room.s(0), "doc.switch", json!({"index": main0}));
     assert_eq!(ok(room.s(0), "branch.updateFromMain", json!({"id": id}))["updated"], true);
     room.settle();
-    assert_eq!(leaf(room.s(0)), (true, true));
-    assert_eq!(leaf(room.s(1)), (true, true));
+    assert_eq!(has_leaf(room.s(0), &id), (true, true));
+    assert_eq!(has_leaf(room.s(1), &id), (true, true));
+}
+
+/// While an update from main waits for the server, main deletes the brush it brings in: another
+/// update is refused until the first is answered, and then takes the deletion into both halves, so
+/// Leaf saved on main again survives merging the branch.
+#[test]
+fn a_second_update_from_main_waits_for_the_first() {
+    let mut room = Room::new(base(), 2, 47);
+    room.settle();
+    let main0 = room.s(0).active;
+    let id = ok(room.s(0), "branch.create", json!({"name": "Brushes"}))["id"].as_str().unwrap().to_string();
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    let on_main = star(room.s(0));
+    ok(room.s(0), "stroke.saveBrush", json!({"ids": [on_main], "name": "Leaf"}));
+    room.settle();
+    ok(room.s(0), "branch.updateFromMain", json!({"id": id}));
+    room.send_up(0);
+    // Main deletes Leaf before the server's answer reaches person 0.
+    ok(room.s(1), "stroke.deleteBrush", json!({"name": "Leaf"}));
+    room.send_up(1);
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    assert!(room.s(0).execute("branch.updateFromMain", &json!({"id": id})).is_err(), "one update at a time");
+    room.settle();
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    ok(room.s(0), "branch.updateFromMain", json!({"id": id}));
+    room.settle();
+    assert_eq!(has_leaf(room.s(0), &id), (false, false));
+    assert_eq!(has_leaf(room.s(1), &id), (false, false));
+    // Saved on main again, Leaf stays when the branch merges.
+    ok(room.s(1), "stroke.saveBrush", json!({"ids": [on_main], "name": "Leaf"}));
+    room.settle();
+    assert_eq!(ok(room.s(0), "branch.merge", json!({"id": id}))["merged"], true);
+    room.settle();
+    assert!(room.server.document().brushes.iter().any(|b| b.name == "Leaf"));
+}
+
+/// The connection drops before the server gets an update from main: on reconnect the update is
+/// dropped whole (neither half sent again as an edit), the branch tab gets its undo history back,
+/// the person is told to update again, and doing so brings Leaf into both halves.
+#[test]
+fn an_update_from_main_lost_in_a_disconnect_is_dropped_whole() {
+    let mut room = Room::new(base(), 2, 53);
+    room.settle();
+    let main0 = room.s(0).active;
+    let id = ok(room.s(0), "branch.create", json!({"name": "Brushes"}))["id"].as_str().unwrap().to_string();
+    star(room.s(0));
+    room.settle();
+    let undo = branch_undo(room.s(0), &id);
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    let on_main = star(room.s(0));
+    ok(room.s(0), "stroke.saveBrush", json!({"ids": [on_main], "name": "Leaf"}));
+    room.settle();
+    ok(room.s(0), "branch.updateFromMain", json!({"id": id}));
+    // On its way, and lost.
+    room.pump();
+    room.disconnect(0);
+    room.reconnect(0);
+    room.settle();
+    assert!(room.s(0).message.as_deref().is_some_and(|m| m.contains("update it again")), "{:?}", room.s(0).message);
+    assert_eq!(has_leaf(room.s(0), &id), (false, false));
+    assert_eq!(has_leaf(room.s(1), &id), (false, false), "the head didn't get Leaf as an edit");
+    assert_eq!(branch_undo(room.s(0), &id), undo, "the branch tab's undo history is back");
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    ok(room.s(0), "branch.updateFromMain", json!({"id": id}));
+    room.settle();
+    assert_eq!(has_leaf(room.s(0), &id), (true, true));
+    assert_eq!(has_leaf(room.s(1), &id), (true, true));
 }

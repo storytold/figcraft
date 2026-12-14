@@ -458,6 +458,10 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
         return Err(disabled(cmd, why));
     }
     let live = s.live_client_id(cmd, main_uid)?;
+    // One update at a time: the next is made against the base the server answers this one with.
+    if from == Side::Main && s.live_branch_updating(main_uid, &id) {
+        return Err(disabled(cmd, "the last update from main is still waiting for the server; try again when it has answered"));
+    }
     let picks = resolutions(cmd, p)?;
     // Flush any local edits on a shared branch before merging into main so the server already
     // holds every node/entry the merge brings in.
@@ -557,14 +561,15 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
         out["merged"] = json!(true);
         out["index"] = json!(s.active);
     } else {
+        let mut history = (Vec::new(), Vec::new());
         if let Some(t) = tab_of(s, main_uid, &id).and_then(|t| s.docs.get_mut(t)) {
             show(t, doc.clone());
             if let Some(v) = &versions {
                 t.versions = v.clone();
             }
             // Undo can't step back past the new base: that would undo main's changes on the branch.
-            t.history.undo.clear();
-            t.history.redo.clear();
+            // (Kept until a shared branch's update is answered: a refused one gives it back.)
+            history = (std::mem::take(&mut t.history.undo), std::mem::take(&mut t.history.redo));
         }
         if let Some(b) = s.docs.get_mut(mi).and_then(|m| m.branches_mut().get_mut(bi)) {
             b.base = main.clone();
@@ -579,7 +584,7 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
         }
         if live.is_some() {
             s.live_branch_base(main_uid, &id);
-            s.live_branch_update_from_main(main_uid, &id, &main, &doc);
+            s.live_branch_update_from_main(main_uid, &id, &main, &doc, history);
         }
         note(s, mi, bi, UPDATED);
         out["updated"] = json!(true);

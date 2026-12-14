@@ -10,7 +10,7 @@ use figcraft_format::{Branch, BranchState};
 
 use super::types::SessionId;
 use super::{Session, busy};
-use crate::branches;
+use crate::{HistoryEntry, branches};
 
 /// Synced state of one shared branch on this client.
 pub(super) struct SyncedBranch {
@@ -28,6 +28,17 @@ pub(super) struct SyncedBranch {
     pub(super) confirmed_on_server: bool,
     /// Original create request while awaiting server confirmation.
     pub(super) pending_create: Option<BranchReq>,
+    /// The update from main sent and not yet answered: one at a time.
+    pub(super) update: Option<UpdateInFlight>,
+}
+
+/// An update from main on its way to the server.
+pub(super) struct UpdateInFlight {
+    /// Where its head changes are in `pending`, while they are there.
+    at: Option<usize>,
+    /// The branch tab's undo and redo history from before it, back if the server refuses it.
+    undo: Vec<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
 }
 
 impl SyncedBranch {
@@ -96,6 +107,7 @@ impl Session {
                     synced,
                     confirmed_on_server: false,
                     pending_create: Some(req.clone()),
+                    update: None,
                 },
             );
         }
@@ -150,8 +162,23 @@ impl Session {
         self.live_branch_versions_sync(main_uid);
     }
 
-    /// Tell the server that shared branch `branch_id` was updated from main.
-    pub(crate) fn live_branch_update_from_main(&mut self, main_uid: u64, branch_id: &str, new_base: &Arc<Document>, new_head: &Arc<Document>) {
+    /// Whether an update from main of shared branch `branch_id` (of main document `main_uid`) is
+    /// still waiting for the server's answer: another would be made against a base the server may
+    /// not end up with.
+    pub(crate) fn live_branch_updating(&self, main_uid: u64, branch_id: &str) -> bool {
+        self.live.doc(main_uid).and_then(|l| l.branch_replicas.get(branch_id)).is_some_and(|sb| sb.update.is_some())
+    }
+
+    /// Tell the server that shared branch `branch_id` was updated from main. `history` is the
+    /// branch tab's undo and redo history from before the update, back if the server refuses it.
+    pub(crate) fn live_branch_update_from_main(
+        &mut self,
+        main_uid: u64,
+        branch_id: &str,
+        new_base: &Arc<Document>,
+        new_head: &Arc<Document>,
+        history: (Vec<HistoryEntry>, Vec<HistoryEntry>),
+    ) {
         let Some(live) = self.live.doc_mut(main_uid) else { return };
         if !live.shared_branches || !live.client.as_ref().is_some_and(|c| c.access() == Access::Edit) {
             return;
@@ -164,6 +191,8 @@ impl Session {
         // branch's base goes back to it).
         sb.view = hd.replica;
         sb.synced = new_head.clone();
+        let (undo, redo) = history;
+        sb.update = Some(UpdateInFlight { at: Some(sb.pending.len()), undo, redo });
         sb.pending.push(hd.changes.clone());
         let req = BranchReq::UpdateFromMain { id: branch_id.to_string(), base_changes: bd.changes, head_changes: hd.changes };
         self.live.send(session_id, [ClientMsg::Branch(Box::new(req))]);
@@ -248,10 +277,21 @@ impl Session {
         }
         // Re-send any branch created right before a disconnect that never reached the server.
         if can_edit {
-            for (id, old) in previous {
+            for (id, mut old) in previous {
                 if !old.confirmed_on_server
                     && let Some(create_req) = old.pending_create.clone()
                 {
+                    // An update from main made before the branch reached the server goes too.
+                    if let Some(u) = old.update.take() {
+                        if let Some(at) = u.at.filter(|k| *k < old.pending.len()) {
+                            old.pending.remove(at);
+                        }
+                        if let BranchReq::Create { name, .. } = &create_req {
+                            self.message = Some(format!(
+                                "The connection dropped before the server answered the update from main of branch “{name}”; update it again"
+                            ));
+                        }
+                    }
                     resend.push(ClientMsg::Branch(Box::new(create_req)));
                     for batch in &old.pending {
                         if !batch.is_empty() {
@@ -289,6 +329,20 @@ impl Session {
         let mut pending = Vec::new();
         let mut view_rep = head_rep.clone();
         let mut to_send = None;
+        // An update from main the server hadn't answered is dropped whole: its base half can't be
+        // sent again as an edit, and the server's branch already has it if it got there.
+        let mut dropped = None;
+        let previous = previous.map(|mut old| {
+            if let Some(u) = old.update.take() {
+                if let Some(at) = u.at.filter(|k| *k < old.pending.len()) {
+                    old.pending.remove(at);
+                }
+                self.message =
+                    Some(format!("The connection dropped before the server answered the update from main of branch “{}”; update it again", wb.name));
+                dropped = Some((u.undo, u.redo));
+            }
+            old
+        });
         if can_edit
             && wb.status == BranchStatus::Active
             && let Some(old) = previous
@@ -324,6 +378,7 @@ impl Session {
                     synced: head_doc.clone(),
                     confirmed_on_server: true,
                     pending_create: None,
+                    update: None,
                 },
             );
         }
@@ -347,6 +402,13 @@ impl Session {
             }
         }
         self.update_open_branch_tab(session_id, main_uid, &id, head_doc);
+        // The dropped update gives the branch tab back the history it cleared, as a refused one does.
+        if let Some((undo, redo)) = dropped
+            && let Some(t) = branches::tab_of(self, main_uid, &id).and_then(|t| self.docs.get_mut(t))
+        {
+            t.history.undo = undo;
+            t.history.redo = redo;
+        }
         to_send
     }
 
@@ -428,6 +490,17 @@ impl Session {
             self.message = Some(format!("Shared branch wasn't synced: {reason}"));
             return;
         }
+        // The server answers in order, so this is the refusal of the oldest request still waiting:
+        // the update from main when its changes come first in `pending` (or no longer are there).
+        let refused_update = if sb.update.as_ref().is_some_and(|u| u.at.is_none_or(|k| k == 0)) {
+            sb.update.take()
+        } else {
+            // An edit sent before it: its changes leave `pending` with the rest, and it is still on its way.
+            if let Some(u) = sb.update.as_mut() {
+                u.at = None;
+            }
+            None
+        };
         sb.pending.clear();
         sb.view = sb.confirmed.clone();
         let rollback = Arc::new(sb.confirmed.document().clone());
@@ -441,6 +514,13 @@ impl Session {
             b.head = rollback.clone();
         }
         self.update_open_branch_tab(session_id, main_uid, id, rollback);
+        // A refused update from main gives the branch tab back the history it cleared.
+        if let Some(u) = refused_update
+            && let Some(t) = branches::tab_of(self, main_uid, id).and_then(|t| self.docs.get_mut(t))
+        {
+            t.history.undo = u.undo;
+            t.history.redo = u.redo;
+        }
         self.message = Some(format!("Shared branch change refused: {reason}"));
     }
 
@@ -495,6 +575,7 @@ impl Session {
                     synced: head_doc.clone(),
                     confirmed_on_server: true,
                     pending_create: None,
+                    update: None,
                 },
             );
         }
@@ -529,6 +610,9 @@ impl Session {
         }
         if own_echo && !sb.pending.is_empty() {
             sb.pending.remove(0);
+            if let Some(u) = sb.update.as_mut() {
+                u.at = u.at.and_then(|k| k.checked_sub(1));
+            }
         }
         sb.rebuild_view();
         let head_doc = Arc::new(sb.view.document().clone());
@@ -555,7 +639,8 @@ impl Session {
         if sb.base.apply(base_changes, Mode::Lenient).is_err() || sb.confirmed.apply(head_changes, Mode::Lenient).is_err() {
             return;
         }
-        if own_echo && !sb.pending.is_empty() {
+        // Its own update answered: its head changes leave `pending` (when still there).
+        if own_echo && sb.update.take().is_some_and(|u| u.at == Some(0)) && !sb.pending.is_empty() {
             sb.pending.remove(0);
         }
         sb.rebuild_view();

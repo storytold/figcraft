@@ -100,7 +100,7 @@ impl Room {
     }
 
     /// What everyone sent (the UI calls `live_sync` every frame).
-    fn pump(&mut self) {
+    pub(crate) fn pump(&mut self) {
         for p in &mut self.people {
             p.s.live_sync();
             let msgs = std::mem::take(&mut p.script.lock().unwrap().msgs);
@@ -130,15 +130,6 @@ impl Room {
         }
         self.pump();
         true
-    }
-
-    /// Deliver what person `i` sent to the server, while what it sends on waits to be delivered.
-    pub(crate) fn deliver_up(&mut self, i: usize) {
-        self.pump();
-        while let Some(msg) = self.people[i].up.pop_front() {
-            let out = self.server.receive(self.people[i].id, msg);
-            self.route(out);
-        }
     }
 
     pub(crate) fn settle(&mut self) {
