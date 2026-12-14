@@ -147,6 +147,9 @@ pub struct CanvasState {
     /// Since when (egui time) a vector edit click that added a point waits to be known as a click
     /// ([`figcraft_engine::Session::click_pending`]).
     click_pending_since: Option<f64>,
+    /// The modifiers held as the last frame ended: where this frame's events start from, to tell
+    /// what was held when a button went down or up ([`input::button_events`]).
+    held: egui::Modifiers,
 }
 
 #[cfg(test)]
@@ -246,6 +249,7 @@ impl Default for CanvasState {
             pen_force: None,
             wheel_is_mouse: false,
             click_pending_since: None,
+            held: egui::Modifiers::NONE,
         }
     }
 }

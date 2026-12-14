@@ -314,6 +314,34 @@ fn space_at_release(i: &egui::InputState) -> Option<bool> {
     })
 }
 
+/// Where the primary button last went down and up this frame, each with the modifiers held then.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ButtonEvents {
+    press: Option<(Pos2, egui::Modifiers)>,
+    release: Option<(Pos2, egui::Modifiers)>,
+}
+
+/// This frame's primary press and release, the modifiers at each followed through the frame's
+/// events from `held` (as the last frame ended). A frame whose events change no modifier held the
+/// same ones throughout. A button event's own modifiers are not taken: a shell may leave them out.
+pub(super) fn button_events(i: &egui::InputState, held: egui::Modifiers) -> ButtonEvents {
+    let changes =
+        i.events.iter().any(|e| matches!(e, egui::Event::ModifiersChanged(_) | egui::Event::Key { .. } | egui::Event::WindowFocused(false)));
+    let mut now = if changes { held } else { i.modifiers };
+    let mut out = ButtonEvents::default();
+    for e in &i.events {
+        match e {
+            egui::Event::ModifiersChanged(m) | egui::Event::Key { modifiers: m, .. } => now = *m,
+            egui::Event::WindowFocused(false) => now = egui::Modifiers::NONE,
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                *(if *pressed { &mut out.press } else { &mut out.release }) = Some((*pos, now));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// A callout or kept measurement held by the pointer: settled by this frame's release when there
 /// is one (off the canvas: where it was last on it), or else moved to where the pointer is. True
 /// when the overlay took the frame.
@@ -335,6 +363,8 @@ fn overlay_press(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<Pos2>)
 /// the pointer (a comment pin, a ruler guide, a gradient or padding handle): the tool's cursor
 /// then doesn't show.
 pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> bool {
+    let buttons = ui.ctx().input(|i| button_events(i, app.canvas.held));
+    app.canvas.held = ui.ctx().input(|i| i.modifiers);
     settle_click(app, ui.ctx());
     if crate::proto_canvas::input(app, ui, resp) {
         // A prototype gesture is a press on the canvas too: the Pages list gives up the keyboard.
@@ -380,8 +410,9 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
         // (on the canvas too, before the pointer left it), or else where the pointer was last seen.
         if app.canvas.dragging && !ctx.input(|i| i.pointer.primary_down()) {
             app.canvas.dragging = false;
-            if let Some(at) = crate::dev_mode::released_at(&ctx).or(hover_pos).or_else(|| app.canvas.last_pointer.map(|p| app.to_screen(p.x, p.y))) {
-                send(app, PointerKind::Up, at, &mods);
+            let last = || hover_pos.or_else(|| app.canvas.last_pointer.map(|p| app.to_screen(p.x, p.y))).map(|at| (at, mods));
+            if let Some((at, m)) = buttons.release.or_else(last) {
+                send(app, PointerKind::Up, at, &m);
             }
         }
         pan_past_edge(app, &ctx, &mods);
@@ -490,21 +521,10 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     let primary_pressed = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
     let primary_down = ctx.input(|i| i.pointer.primary_down());
     let primary_released = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
-    // The press and the release carry their own positions: both in one frame (a quick click or a
-    // slow frame) would otherwise send the press from the hover position the pointer ended at.
-    let (press_pos, release_pos) = ctx.input(|i| {
-        let (mut press, mut release) = (None, None);
-        for e in &i.events {
-            if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } = e {
-                if *pressed {
-                    press = Some(*pos);
-                } else {
-                    release = Some(*pos);
-                }
-            }
-        }
-        (press, release)
-    });
+    // The press and the release carry their own positions and modifiers: both in one frame (a
+    // quick click or a slow frame) would otherwise send the press from the hover position the
+    // pointer ended at, and a modifier let go after the release would change what it lands on.
+    let (press, release) = (buttons.press, buttons.release);
     let kind = if primary_pressed && resp.hovered() {
         app.canvas.dragging = true;
         app.ui.context_menu = None;
@@ -534,18 +554,19 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     if let Some(k) = kind {
         // A release goes where the button went up, not where the pointer went next in the frame
         // (a measurement ends on the layer it was let go over).
-        let at = match k {
-            PointerKind::Down => press_pos.unwrap_or(pos),
-            PointerKind::Up => release_pos.unwrap_or(pos),
-            _ => pos,
+        let (at, m) = match k {
+            PointerKind::Down => press.unwrap_or((pos, mods)),
+            PointerKind::Up => release.unwrap_or((pos, mods)),
+            _ => (pos, mods),
         };
-        send(app, k, at, &mods);
+        send(app, k, at, &m);
         // The pointer also let go within this frame (a quick click, or a slow frame): the tools get
         // the release too, so the press's gesture ends — a quick click with a shape tool still
         // draws and returns to Move, and a double-click right after drawing finds the Move tool.
         if matches!(k, PointerKind::Down) && primary_released {
             app.canvas.dragging = false;
-            send(app, PointerKind::Up, release_pos.unwrap_or(pos), &mods);
+            let (at, m) = release.unwrap_or((pos, mods));
+            send(app, PointerKind::Up, at, &m);
         }
     }
     frame_for_ink_hold(app, &ctx);

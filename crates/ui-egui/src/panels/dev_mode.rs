@@ -974,8 +974,16 @@ fn remove(app: &mut FigApp, what: Picked) {
 /// takes the next of these keys while that selection stands, so it never reaches the layer. True
 /// when the key was taken.
 pub fn key(app: &mut FigApp, key: Key) -> bool {
-    follow(app);
     let ours = matches!(key, Key::Delete | Key::Backspace | Key::Escape);
+    // While a callout's or measurement's menu shows, these keys are the menu's: Escape closes it
+    // (what it was opened on stays picked), Delete and Backspace do nothing behind it.
+    if ours && app.ui.dev.menu.is_some() {
+        if key == Key::Escape {
+            (app.ui.dev.menu, app.ui.dev.menu_keys) = (None, None);
+        }
+        return true;
+    }
+    follow(app);
     if let Some(sel) = app.ui.dev.gone.take()
         && sel == app.session.selection()
     {

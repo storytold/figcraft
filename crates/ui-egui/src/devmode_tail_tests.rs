@@ -948,6 +948,32 @@ fn a_right_press_let_go_off_the_canvas_claims_no_later_right_click() {
 }
 
 #[test]
+fn delete_leaves_a_measurement_whose_menu_is_open() {
+    let (mut u, under, a, on_line) = line_over_a_layer();
+    let right = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+    u.frame(vec![egui::Event::PointerMoved(on_line), right(on_line, true)]);
+    u.frame(vec![right(on_line, false)]);
+    u.frame(vec![]);
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    assert!(crate::live_tests::has_text(&shapes, "Remove measurement"), "its menu is open");
+    // The canvas has the keyboard: Delete there removes nothing behind the menu.
+    key_press(&mut u, egui::Key::Delete, egui::Modifiers::NONE);
+    u.frames(2, Vec::new);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.contains(under), "the layer under it stays");
+    assert_eq!(doc.node(a).unwrap().measurements.len(), 1, "the measurement stays");
+    // Escape closes the menu; Delete then removes the measurement still picked.
+    key_press(&mut u, egui::Key::Escape, egui::Modifiers::NONE);
+    u.frames(2, Vec::new);
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    assert!(!crate::live_tests::has_text(&shapes, "Remove measurement"), "the menu is closed");
+    key_press(&mut u, egui::Key::Delete, egui::Modifiers::NONE);
+    u.frames(2, Vec::new);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.contains(under) && doc.node(a).unwrap().measurements.is_empty());
+}
+
+#[test]
 fn hovering_a_kept_measurement_clears_the_tools_hover() {
     let (mut u, under, _, on_line) = line_over_a_layer();
     // Over the layer under the line, away from it: the layer is hovered.
@@ -1302,6 +1328,40 @@ fn a_new_measurement_ends_on_the_layer_it_was_let_go_over() {
     let ends_on = |x| kept.iter().any(|&(from, to)| from == x || to == Some(x));
     assert!(ends_on(b), "kept between a and b: {kept:?}");
     assert!(!ends_on(c), "c, where the pointer went after, is not measured: {kept:?}");
+}
+
+#[test]
+fn a_new_measurement_keeps_the_modifiers_held_when_it_was_let_go() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 400, "height": 400})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80, "parent": f})).unwrap());
+    // A layer, and an unfilled frame over it: a plain pick takes the frame, Cmd/Ctrl the layer
+    // behind it.
+    let c = id(&s.execute("shape.rectangle", &json!({"x": 240, "y": 240, "width": 60, "height": 60, "parent": f})).unwrap());
+    let g =
+        id(&s.execute("frame.create", &json!({"x": 200, "y": 200, "width": 160, "height": 160, "parent": f, "props": {"fill": "none"}})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("select.none", json!({}));
+    u.run("tool.measure", json!({}));
+    u.frames(2, Vec::new);
+    let (on_a, on_c) = (u.app.to_screen(100.0, 100.0), u.app.to_screen(270.0, 270.0));
+    let cmd = egui::Modifiers::COMMAND;
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: cmd };
+    // Held down with Cmd/Ctrl (the layer behind the frame, not the frame)...
+    u.frame(vec![egui::Event::ModifiersChanged(cmd), egui::Event::PointerMoved(on_a), button(on_a, true)]);
+    u.frame(vec![egui::Event::ModifiersChanged(cmd), egui::Event::PointerMoved(on_a + egui::vec2(20.0, 20.0))]);
+    // ...let go over that layer, and Cmd/Ctrl let go too before the frame ends.
+    u.frame(vec![
+        egui::Event::ModifiersChanged(cmd),
+        egui::Event::PointerMoved(on_c),
+        button(on_c, false),
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+    ]);
+    u.frames(2, Vec::new);
+    let doc = u.app.session.doc().unwrap();
+    let kept: Vec<_> = [a, g, c].into_iter().flat_map(|n| doc.node(n).unwrap().measurements.iter().map(move |m| (n, m.to))).collect();
+    assert!(kept.iter().any(|&(from, to)| from == c || to == Some(c)), "kept to the layer behind: {kept:?}");
+    assert!(!kept.iter().any(|&(from, to)| from == g || to == Some(g)), "not to the frame over it: {kept:?}");
 }
 
 #[test]
