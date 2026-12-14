@@ -135,16 +135,44 @@ fn touch(u: &mut Ui, phase: egui::TouchPhase, p: Pos2, last: Pos2) {
     });
 }
 
-/// One frame of finger `id`'s touch at `p` in the browser's order: the pointer events come first,
-/// and every finger's start presses and every lift releases at `pointer`, where the pointer is.
-fn web_touch(u: &mut Ui, id: u64, phase: egui::TouchPhase, p: Pos2, pointer: Pos2) {
+/// Finger `id`'s touch at `p` in the browser's order: the pointer events come first, every
+/// finger's start presses and every lift releases at `pointer`, where the pointer is; a cancel
+/// comes alone, leaving the button down.
+fn web_events(id: u64, phase: egui::TouchPhase, p: Pos2, pointer: Pos2) -> Vec<Event> {
     let finger = Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos: p, force: None };
     let button = |pressed| Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-    u.frame(match phase {
+    match phase {
         egui::TouchPhase::Start => vec![Event::PointerMoved(pointer), button(true), finger],
         egui::TouchPhase::Move => vec![Event::PointerMoved(pointer), finger],
-        _ => vec![button(false), Event::PointerGone, finger],
-    });
+        egui::TouchPhase::End => vec![button(false), Event::PointerGone, finger],
+        egui::TouchPhase::Cancel => vec![finger],
+    }
+}
+
+/// One frame of [`web_events`].
+fn web_touch(u: &mut Ui, id: u64, phase: egui::TouchPhase, p: Pos2, pointer: Pos2) {
+    u.frame(web_events(id, phase, p, pointer));
+}
+
+/// Whether a shape is being dragged out of the panel.
+fn dragging(u: &Ui) -> bool {
+    u.ctx.data(|d| d.get_temp::<BoardShape>(crate::panels::shapes_panel::drag_id())).is_some()
+}
+
+/// A browser touch cancelled in the frame its move begins the drag ends the drag there.
+#[test]
+fn a_browser_touch_cancelled_as_its_drag_begins_ends_it() {
+    let mut u = panel();
+    let tile = find(&mut u, "Server").expect("the server tile");
+    let spot = u.app.canvas.rect.center();
+    web_touch(&mut u, 7, egui::TouchPhase::Start, tile, tile);
+    u.frame(vec![]);
+    let mut events = web_events(7, egui::TouchPhase::Move, spot, spot);
+    events.extend(web_events(7, egui::TouchPhase::Cancel, spot, spot));
+    u.frame(events);
+    assert!(!dragging(&u), "the cancel ended the drag at once");
+    u.frame(vec![]);
+    assert!(!dragging(&u) && shapes(&u).is_empty(), "nothing is dragged or placed");
 }
 
 /// In the browser's order, a second finger down before the drag goes and lifted first neither

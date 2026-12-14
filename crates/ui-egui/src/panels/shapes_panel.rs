@@ -29,7 +29,7 @@ fn query_id() -> Id {
 }
 
 /// The shape being dragged out of the panel.
-fn drag_id() -> Id {
+pub(crate) fn drag_id() -> Id {
     Id::unique("more_shapes_drag")
 }
 
@@ -234,9 +234,11 @@ fn finger_id() -> Id {
 /// otherwise ([`gesture`]) places nothing.
 fn drag_feedback(app: &mut FigApp, ui: &mut Ui, fresh: bool) {
     let shape = ui.data(|d| d.get_temp::<BoardShape>(drag_id()));
-    // Until a drag goes on, the finger pressing is kept, for the drag it may begin.
-    if shape.is_none() || fresh {
-        let held = ui.data(|d| d.get_temp::<Finger>(finger_id()));
+    // Until a drag goes on, the finger pressing is kept, for the drag it may begin. Once it has
+    // begun, its finger stays until the drag sees that finger's end (which can come in the frame
+    // the drag begins).
+    let held = ui.data(|d| d.get_temp::<Finger>(finger_id()));
+    if shape.is_none() || (fresh && held.is_none()) {
         match ui.input(|i| pressing_finger(&i.events, held, i.pointer.primary_down(), i.any_touches())) {
             Some(f) => ui.data_mut(|d| {
                 d.insert_temp(finger_id(), f);
