@@ -213,7 +213,8 @@ fn settings_json(ps: &PrototypeSettings) -> Value {
     json!({
         "ok": true,
         "device": ps.device,
-        "background": format!("#{}", ps.background.to_hex()),
+        // With its opacity when not opaque, so a background read back and written again stays as it was.
+        "background": ps.background.to_css_hex(),
         "rotation": ps.rotation,
         "color": ps.device_color().map(|c| c.name),
         "screen": screen,

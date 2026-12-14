@@ -289,14 +289,30 @@ fn prototype_background_picker_closes_on_another_tab_and_finishes_its_drag_there
 
 #[test]
 fn prototype_background_picker_closes_on_another_page() {
-    let mut app = FigApp::new(Session::new(), Box::new(crate::NoServices));
-    app.ui.picker = Some(PickerTarget::PrototypeBackground);
-    assert!(sync_picker_target(&mut app));
-    let page = serde_json::from_value::<NodeId>(app.session.execute("page.add", &json!({})).unwrap()["id"].clone()).unwrap();
-    app.session.execute("page.select", &json!({"id": page})).unwrap();
+    for drag in [false, true] {
+        let mut app = FigApp::new(Session::new(), Box::new(crate::NoServices));
+        let first = app.session.page().unwrap();
+        let target = PickerTarget::PrototypeBackground;
+        app.ui.picker = Some(target.clone());
+        let page = serde_json::from_value::<NodeId>(app.session.execute("page.add", &json!({})).unwrap()["id"].clone()).unwrap();
+        app.session.execute("page.select", &json!({"id": first})).unwrap();
+        assert!(sync_picker_target(&mut app));
+        let steps = app.session.ds().unwrap().history.undo.len();
+        if drag {
+            write(&mut app, &target, &Paint::solid(Color::from_hex("#11223380").unwrap()), true);
+        }
+        app.session.execute("page.select", &json!({"id": page})).unwrap();
 
-    assert!(!sync_picker_target(&mut app));
-    assert!(app.ui.picker.is_none());
+        assert!(!sync_picker_target(&mut app));
+        assert!(app.ui.picker.is_none());
+        let ds = app.session.ds().unwrap();
+        assert!(ds.interaction.is_none(), "a drag is finished");
+        if drag {
+            assert_eq!(ds.history.undo.len(), steps + 1);
+            let last = ds.history.undo.last().unwrap();
+            assert_eq!((last.label.as_str(), last.page), ("Color", first), "filed under the page it was made on");
+        }
+    }
 }
 
 #[test]

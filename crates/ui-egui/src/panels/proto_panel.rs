@@ -540,15 +540,16 @@ fn settings(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
                 app.run("proto.settings", p);
             }
             Some(done) => {
-                // A scrub belongs to the document it began in. One that was ended for it (its tab
-                // or row went away) or began in another tab changes nothing here until let go.
+                // A scrub belongs to the document and page it began on. One that was ended for it
+                // (its tab, page or row went away) or began elsewhere changes nothing here until
+                // let go.
                 let owner_id = background_scrub_doc_id(&ctx);
-                let owner = ctx.data(|d| d.get_temp::<u64>(owner_id));
-                let uid = app.session.ds().map(|d| d.uid).ok();
+                let owner = ctx.data(|d| d.get_temp::<(u64, NodeId)>(owner_id));
+                let here = app.session.ds().map(|d| (d.uid, d.page)).ok();
                 let open = app.session.ds().is_ok_and(|d| d.interaction.as_ref().is_some_and(|it| it.label == BACKGROUND_SCRUB));
-                let ours = owner.is_none() || (owner == uid && open);
-                if ours && let Some(uid) = uid {
-                    ctx.data_mut(|d| d.insert_temp(owner_id, uid));
+                let ours = owner.is_none() || (owner == here && open);
+                if ours && let Some(here) = here {
+                    ctx.data_mut(|d| d.insert_temp(owner_id, here));
                     let _ = app.session.begin_interaction(BACKGROUND_SCRUB);
                     let _ = app.session.execute("proto.settings", &p);
                     if done {
@@ -568,32 +569,31 @@ fn background_drawn_id(ctx: &egui::Context) -> Id {
     Id::unique("proto_bg_drawn").with(ctx.viewport_id())
 }
 
-/// Where this window notes the document its background scrub began in, until the pointer is let go.
+/// Where this window notes the document and page its background scrub began on, until the
+/// pointer is let go.
 fn background_scrub_doc_id(ctx: &egui::Context) -> Id {
     Id::unique("proto_bg_scrub_doc").with(ctx.viewport_id())
 }
 
 /// Once a frame, after the panels: a background opacity scrub whose row is gone (another tab or
 /// page, a selection, the panel hidden) can't be let go there, so it ends as one undo step now,
-/// in the document it began in. Otherwise the edits after it would join its undo step.
+/// in the document and on the page it began on. Otherwise the edits after it would join its
+/// undo step.
 pub(crate) fn end_background_scrub(app: &mut FigApp, ctx: &egui::Context) {
     let (owner_id, drawn_id, frame) = (background_scrub_doc_id(ctx), background_drawn_id(ctx), ctx.cumulative_frame_nr());
-    let Some(owner) = ctx.data(|d| d.get_temp::<u64>(owner_id)) else { return };
-    let open = app.session.docs.iter().position(|d| d.uid == owner && d.interaction.as_ref().is_some_and(|it| it.label == BACKGROUND_SCRUB));
-    if let Some(index) = open {
+    let Some((uid, page)) = ctx.data(|d| d.get_temp::<(u64, NodeId)>(owner_id)) else { return };
+    let open = app.session.docs.iter().any(|d| d.uid == uid && d.interaction.as_ref().is_some_and(|it| it.label == BACKGROUND_SCRUB));
+    if open {
         let drawn = ctx.data(|d| d.get_temp::<u64>(drawn_id)) == Some(frame);
-        let here = app.session.ds().is_ok_and(|d| d.uid == owner) && drawn && app.ui.right_tab == crate::RightTab::Prototype;
-        if here {
+        let shown = app.session.ds().is_ok_and(|d| d.uid == uid && d.page == page);
+        if shown && drawn && app.ui.right_tab == crate::RightTab::Prototype {
             return;
         }
-        let active = app.session.active;
-        app.session.active = index;
-        let _ = app.session.commit_interaction();
-        app.session.active = active;
+        let _ = app.session.commit_interaction_on(uid, page);
     }
     // The rest of a drag that was ended for it changes nothing; the next one starts afresh.
     if !ctx.input(|i| i.pointer.primary_down()) {
-        ctx.data_mut(|d| d.remove::<u64>(owner_id));
+        ctx.data_mut(|d| d.remove::<(u64, NodeId)>(owner_id));
     }
 }
 

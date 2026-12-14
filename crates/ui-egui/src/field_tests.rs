@@ -2341,6 +2341,47 @@ fn a_prototype_background_scrub_ends_in_its_own_file_on_a_tab_switch() {
     assert_eq!((settings(&u, owner).responsive, settings(&u, owner).background), (before.responsive, scrubbed));
 }
 
+/// A background opacity scrub cut off by going to the next page ends on its own page, as an undo
+/// step of that page; the rest of the drag doesn't change the next page's background.
+#[test]
+fn a_prototype_background_scrub_ends_on_its_own_page_on_a_page_switch() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    let second = NodeId(s.execute("page.add", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("page.select", &json!({"id": first})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.frame(vec![]);
+    let background = |u: &Ui, page: NodeId| match &u.app.session.doc().unwrap().node(page).unwrap().kind {
+        figcraft_doc::NodeKind::Page { prototype, .. } => prototype.background,
+        _ => panic!("the page"),
+    };
+    let (before, second_before) = (background(&u, first), background(&u, second));
+    let steps = undo_steps(&u);
+    let from = lead(&u, Id::unique("proto_bg_a"));
+    let m = Modifiers::NONE;
+    let press = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
+    u.frame_with(vec![Event::PointerMoved(from), press(from, true)], m);
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 5.0 * k as f32, from.y))], m);
+    }
+    let scrubbed = background(&u, first);
+    assert!(scrubbed.a < before.a, "the scrub is live");
+    key(&mut u, Key::PageDown, m);
+    assert_eq!(u.app.session.page().unwrap(), second);
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the scrub ended with its page");
+    for k in 1..=5 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 50.0 - 5.0 * k as f32, from.y))], m);
+    }
+    u.frame_with(vec![press(pos2(from.x - 75.0, from.y), false)], m);
+    u.frame(vec![]);
+    assert_eq!(background(&u, second), second_before, "the rest of the drag leaves the next page alone");
+    assert_eq!(background(&u, first), scrubbed);
+    let history = &u.app.session.ds().unwrap().history.undo;
+    assert_eq!(history.len(), steps + 1, "one step for the scrub");
+    assert_eq!(history.last().map(|entry| entry.page), Some(first), "filed under the page it was made on");
+}
+
 /// The shared page colour row uses the sidebar's width without hiding either field.
 #[test]
 fn page_background_colour_and_opacity_fit_a_resized_sidebar() {

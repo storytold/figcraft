@@ -313,7 +313,12 @@ fn sync_picker_target(app: &mut FigApp) -> bool {
         && image_owner
         && owner_page != page
     {
-        close_picker(app);
+        // A colour drag still open was made on the page the picker was opened on: its undo step
+        // belongs there, not to the page shown now.
+        if app.session.ds().is_ok_and(|d| d.interaction.as_ref().is_some_and(|it| it.label == "Color")) {
+            let _ = app.session.commit_interaction_on(uid, owner_page);
+        }
+        clear_picker_ui(app);
         return false;
     }
     // An image paint and a page's prototype background belong to the document and page they were
