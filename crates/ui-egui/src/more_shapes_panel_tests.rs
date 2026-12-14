@@ -121,24 +121,65 @@ fn escape_cancels_a_drag() {
     assert!(shapes(&u).is_empty(), "the cancelled drag placed nothing");
 }
 
-/// A touch lifts with its release and then the pointer going in one frame: the shape is placed
-/// where the finger lifted.
+/// One frame of a finger's touch at `p`, with the pointer events made for it (as the native shell
+/// sends them: a lift's release carries the last point the finger moved to, `last`, and the
+/// pointer then goes).
+fn touch(u: &mut Ui, phase: egui::TouchPhase, p: Pos2, last: Pos2) {
+    let (device_id, id) = (egui::TouchDeviceId(1), egui::TouchId(7));
+    let finger = Event::Touch { device_id, id, phase, pos: p, force: None };
+    let button = |pressed| Event::PointerButton { pos: last, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(match phase {
+        egui::TouchPhase::Start => vec![finger, Event::PointerMoved(p), button(true)],
+        egui::TouchPhase::Move => vec![finger, Event::PointerMoved(p)],
+        _ => vec![finger, button(false), Event::PointerGone],
+    });
+}
+
+/// A finger dragging a tile from `from` that last moves to `last` and lifts at `lift`.
+fn touch_drag(u: &mut Ui, from: Pos2, last: Pos2, lift: Pos2) {
+    touch(u, egui::TouchPhase::Start, from, from);
+    for k in 1..=10 {
+        let p = from + (last - from) * (k as f32 / 10.0);
+        touch(u, egui::TouchPhase::Move, p, p);
+    }
+    touch(u, egui::TouchPhase::End, lift, last);
+    u.frame(vec![]);
+}
+
+/// A touch drop goes where the finger lifts, not where it last moved: lifted on the board just
+/// past the panel's edge, the shape is placed there; lifted back over the panel, nothing is.
 #[test]
 fn a_touch_drop_places_the_shape_where_the_finger_lifts() {
     let mut u = panel();
     let tile = find(&mut u, "Server").expect("the server tile");
-    let drop = u.app.canvas.rect.center() + egui::vec2(-90.0, 40.0);
-    u.drag_to(tile, drop);
-    u.frame(vec![
-        Event::PointerMoved(drop),
-        Event::PointerButton { pos: drop, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
-        Event::PointerGone,
-    ]);
-    u.frame(vec![]);
+    let edge = u.app.canvas.rect.min.x;
+    let (inside, outside) = (Pos2::new(edge - 10.0, tile.y), Pos2::new(edge + 60.0, u.app.canvas.rect.center().y));
+    touch_drag(&mut u, tile, inside, outside);
     let placed = shapes(&u);
     assert_eq!(placed.len(), 1, "the touch drop placed the shape");
-    let (want, at) = (u.app.to_page(drop), u.app.session.doc().unwrap().world_bounds(placed[0].0).unwrap().center());
+    let (want, at) = (u.app.to_page(outside), u.app.session.doc().unwrap().world_bounds(placed[0].0).unwrap().center());
     assert!((at.x - want.x).abs() < 1.0 && (at.y - want.y).abs() < 1.0, "{at:?} where the finger lifted {want:?}");
+
+    let tile = find(&mut u, "Server").expect("the server tile");
+    touch_drag(&mut u, tile, Pos2::new(edge + 60.0, tile.y), Pos2::new(edge - 10.0, tile.y));
+    assert_eq!(shapes(&u).len(), 1, "lifted over the panel, nothing more is placed");
+}
+
+/// The bar over a selected shape floats over the board: a shape let go on it isn't placed under it.
+#[test]
+fn a_drop_on_the_selection_bar_places_nothing() {
+    let mut u = panel();
+    let tile = find(&mut u, "Server").expect("the server tile");
+    u.app.run("board.shape", json!({"x": 0, "y": 0, "shape": "rectangle", "text": "Hi"}));
+    let placed = shapes(&u).len();
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let bar = crate::board_ui_tests::bar(&u).expect("the bar over the selection shows").center();
+    assert!(u.app.canvas.rect.contains(bar), "the bar floats over the canvas");
+    u.drag_to(tile, bar);
+    u.button(bar, false);
+    u.frame(vec![]);
+    assert_eq!(shapes(&u).len(), placed, "nothing is placed under the bar");
 }
 
 /// A drag whose release was lost outside the window, or that the window losing focus ended,

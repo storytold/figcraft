@@ -150,23 +150,55 @@ enum Gesture {
     Cancelled,
 }
 
+/// The finger dragging a shape, once one is seen.
+type Finger = (egui::TouchDeviceId, egui::TouchId);
+
 /// What this frame's `events` do to a drag held with the primary button (`fresh`: it started this
-/// frame, whose press began it). Its release ends it at the point the release carries (a touch's
-/// release is followed by the pointer going, which leaves no position to look up). The window
-/// losing focus, a touch cancelled, or a new primary press (the drag's release was missed) end it
-/// without a drop, as does Escape. Other buttons don't end it.
-fn gesture(events: &[egui::Event], fresh: bool) -> Gesture {
+/// frame, whose press began it); `finger` is the touch dragging it, taken from the first touch seen.
+/// A mouse drag ends at the point its release carries. A touch drag ends where its finger lifts:
+/// the release made for it carries the last point the finger moved to, which can lie elsewhere,
+/// and the pointer then goes, leaving no position to look up. The window losing focus, a touch
+/// cancelled, or a new primary press (the drag's release was missed) end it without a drop, as
+/// does Escape. Other buttons and other fingers don't end it.
+fn gesture(events: &[egui::Event], fresh: bool, finger: &mut Option<Finger>) -> Gesture {
     use egui::{Event, PointerButton, TouchPhase};
+    let mut released = None;
     for e in events {
         match e {
-            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => return Gesture::Dropped(*pos),
-            Event::PointerButton { button: PointerButton::Primary, pressed: true, .. } if !fresh => return Gesture::Cancelled,
-            Event::WindowFocused(false) | Event::Touch { phase: TouchPhase::Cancel, .. } => return Gesture::Cancelled,
-            Event::Key { key: egui::Key::Escape, pressed: true, .. } => return Gesture::Cancelled,
+            Event::Touch { device_id, id, phase, pos, .. } => {
+                let this = (*device_id, *id);
+                if finger.is_none() && matches!(phase, TouchPhase::Start | TouchPhase::Move) {
+                    *finger = Some(this);
+                }
+                if *finger == Some(this) {
+                    match phase {
+                        TouchPhase::End => return Gesture::Dropped(*pos),
+                        TouchPhase::Cancel => return Gesture::Cancelled,
+                        _ => {}
+                    }
+                }
+            }
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
+                released = released.or(Some(*pos));
+            }
+            Event::PointerButton { button: PointerButton::Primary, pressed: true, .. } if !fresh && released.is_none() => {
+                return Gesture::Cancelled;
+            }
+            Event::WindowFocused(false) if released.is_none() => return Gesture::Cancelled,
+            Event::Key { key: egui::Key::Escape, pressed: true, .. } if released.is_none() => return Gesture::Cancelled,
             _ => {}
         }
     }
-    Gesture::Going
+    // A finger's drop comes with its touch's end, looked for above.
+    match released {
+        Some(p) if finger.is_none() => Gesture::Dropped(p),
+        Some(_) => Gesture::Cancelled,
+        None => Gesture::Going,
+    }
+}
+
+fn finger_id() -> Id {
+    Id::unique("more_shapes_drag_finger")
 }
 
 /// While a shape is dragged out with the primary button: its outline under the pointer. Let go of
@@ -175,30 +207,43 @@ fn gesture(events: &[egui::Event], fresh: bool) -> Gesture {
 /// found up without a release seen, places nothing.
 fn drag_feedback(app: &mut FigApp, ui: &mut Ui, fresh: bool) {
     let Some(shape) = ui.data(|d| d.get_temp::<BoardShape>(drag_id())) else { return };
-    let (pointer, down, end) = ui.input(|i| (i.pointer.hover_pos().or(i.pointer.latest_pos()), i.pointer.primary_down(), gesture(&i.events, fresh)));
+    let mut finger = if fresh { None } else { ui.data(|d| d.get_temp::<Finger>(finger_id())) };
+    let (pointer, down, end) =
+        ui.input(|i| (i.pointer.hover_pos().or(i.pointer.latest_pos()), i.pointer.primary_down(), gesture(&i.events, fresh, &mut finger)));
     match end {
         Gesture::Going if down => {
+            if let Some(f) = finger {
+                ui.data_mut(|d| d.insert_temp(finger_id(), f));
+            }
             if let Some(p) = pointer {
                 ghost(ui, p, shape);
             }
             ui.ctx().request_repaint();
         }
         Gesture::Dropped(p) => {
-            ui.data_mut(|d| d.remove::<BoardShape>(drag_id()));
+            end_drag(ui);
             if on_board(app, ui.ctx(), p) {
                 let at = app.to_page(p);
                 place(app, shape, at.x, at.y);
             }
         }
-        _ => ui.data_mut(|d| {
-            d.remove::<BoardShape>(drag_id());
-        }),
+        _ => end_drag(ui),
     }
 }
 
-/// Whether screen point `p` is on the board: on the canvas and not over the floating toolbar.
+/// Forgets the shape being dragged and its finger.
+fn end_drag(ui: &Ui) {
+    ui.data_mut(|d| {
+        d.remove::<BoardShape>(drag_id());
+        d.remove::<Finger>(finger_id());
+    });
+}
+
+/// Whether screen point `p` is on the board: on the canvas, with no toolbar, bar over the
+/// selection or other floating layer in front of it there.
 fn on_board(app: &FigApp, ctx: &egui::Context, p: Pos2) -> bool {
-    app.canvas.rect.contains(p) && !crate::toolbar::bar_rect(app, ctx).contains(p)
+    let canvas = crate::a11y::canvas_id(ctx).and_then(|id| ctx.read_response(id)).map(|r| r.layer_id);
+    app.canvas.rect.contains(p) && canvas.is_some() && ctx.layer_id_at(p) == canvas && !crate::toolbar::bar_rect(app, ctx).contains(p)
 }
 
 /// The dragged shape's outline on the tooltip layer at `p`.

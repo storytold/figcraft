@@ -64,7 +64,7 @@ fn bar_shown(ctx: &egui::Context) -> bool {
 }
 
 /// The bar over the selection, when it shows.
-fn bar(u: &Ui) -> Option<Rect> {
+pub(crate) fn bar(u: &Ui) -> Option<Rect> {
     bar_shown(&u.ctx).then(|| u.ctx.memory(|m| m.area_rect(egui::Id::unique("board_bar")))).flatten()
 }
 
