@@ -117,6 +117,8 @@ mod async_dialog_tests;
 #[cfg(test)]
 mod blend_preview_tests;
 #[cfg(test)]
+mod board_reading_order_tests;
+#[cfg(test)]
 mod bool_menu_icon_tests;
 #[cfg(test)]
 mod branch_ui_tests;
@@ -241,6 +243,8 @@ mod icon_button_size_tests;
 #[cfg(test)]
 mod idle_tests;
 #[cfg(test)]
+mod image_alt_tests;
+#[cfg(test)]
 mod ime_tests;
 #[cfg(test)]
 mod import_report_tests;
@@ -274,6 +278,8 @@ mod layout_settings_tests;
 mod library_beacon_tests;
 #[cfg(test)]
 mod link_paste_tests;
+#[cfg(test)]
+mod linked_style_row_tests;
 #[cfg(test)]
 mod live_chat_tests;
 #[cfg(test)]
@@ -452,6 +458,8 @@ mod style_folder_rename_tests;
 mod style_props_tests;
 #[cfg(test)]
 mod tab_copy_id_tests;
+#[cfg(test)]
+mod tab_groups_tests;
 #[cfg(test)]
 mod table_paste_tests;
 #[cfg(test)]
@@ -731,6 +739,8 @@ pub struct UiState {
     pub agent_settings: bool,
     /// A menu command that needs a value before the engine can run it.
     pub menu_input: Option<dialogs::MenuInput>,
+    /// The GIF being made a step a frame for a browser download (`menus::poll_gif_export`).
+    pub gif_export: Option<menus::GifDownload>,
     /// File ▸ Rename: the file name in the left panel starts its inline rename on the next frame.
     pub rename_file: bool,
     /// What the interface size drew last frame and whether the window held it back. Set by
@@ -1012,6 +1022,7 @@ impl Default for UiState {
             preferences: false,
             agent_settings: false,
             menu_input: None,
+            gif_export: None,
             rename_file: false,
             ui_scale: ui_scale::plan(1.0, None, None),
             shortcuts_panel: false,

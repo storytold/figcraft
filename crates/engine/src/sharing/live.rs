@@ -147,9 +147,17 @@ pub struct Live {
     pub spotlight: Option<u32>,
     /// You spotlight: everyone follows you.
     pub spotlighting: bool,
+    /// You already followed the spotlighter by hand when their spotlight started (with
+    /// `pref.followSpotlight` off): that follow outlasts the spotlight.
+    follow_kept: bool,
     /// The host passes high-fives on (it said so after its `ready`; a host that reads signals but
     /// is older than high-fives doesn't).
     pub high_fives: bool,
+    /// The host reads layer tokens (it said so with `ready_for(nodeGuid)`): this session's sync
+    /// client sends token properties from then on. Kept on the session, not just the client, so
+    /// a client replaced by a welcome inherits it for the same connection (and a signal that
+    /// lands before its welcome isn't lost).
+    pub server_reads_guid: bool,
     /// The hands raised for high-fives, yours among them (under your client id).
     pub hands: Hands,
     /// The branches of the session's file made or last updated from main in this session: every
@@ -214,6 +222,7 @@ impl Live {
     /// Stop following. False when you weren't following anyone.
     fn unfollow(&mut self) -> bool {
         self.followed = None;
+        self.follow_kept = false;
         self.follow.take().is_some()
     }
 
@@ -487,8 +496,20 @@ impl Lives {
         }
     }
 
-    /// Messages for session `id`'s server, in order.
+    /// Messages for session `id`'s server, in order. Every message goes through the session
+    /// client's outgoing negotiation first (token properties stripped until the server said it
+    /// reads them), so branch and branch-version sends — which bypass the client's own flush —
+    /// are covered too.
     fn send(&mut self, id: SessionId, msgs: impl IntoIterator<Item = ClientMsg>) {
+        let msgs: Vec<ClientMsg> = {
+            let client = self.sessions.get(&id).and_then(|l| l.client.as_ref());
+            msgs.into_iter()
+                .map(|m| match client {
+                    Some(c) => c.outgoing(m),
+                    None => m,
+                })
+                .collect()
+        };
         if let Some(l) = self.link.as_mut() {
             for m in msgs {
                 l.send(id, m);
@@ -564,6 +585,10 @@ pub fn editing_hint(names: &[&str]) -> Option<String> {
         [first, rest @ ..] => format!("{first} and {} others are {verb}", rest.len()),
     })
 }
+
+/// The end of the message saying someone started a spotlight you don't follow
+/// (`pref.followSpotlight` off): their name comes before it, and the UI says it in its language.
+pub const SPOTLIGHTING_SUFFIX: &str = " is spotlighting";
 
 /// Why team libraries aren't available (no network link, or the browser build).
 pub const NO_TEAM_LIBRARIES: &str = "team libraries on a server need the desktop app or the MCP server";

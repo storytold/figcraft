@@ -42,9 +42,9 @@ use std::collections::BTreeSet;
 pub use change::Target;
 pub use change::{Change, DocProp, Entry, Json, Prop};
 pub use client::{Client, HISTORY_LIMIT};
-pub use diff::{Diff, diff};
+pub use diff::{Diff, diff, diff_restoring};
 pub use docprops::{hashed_images, hashes_to, put_images};
-pub use figcraft_doc::{Document, NodeId};
+pub use figcraft_doc::{Document, NodeGuid, NodeId};
 pub use history::{BatchKind, Notice};
 pub use message::{
     Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, EditingText, Hello, Peer,

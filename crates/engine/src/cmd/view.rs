@@ -87,6 +87,7 @@ const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("pref.autoSave", |p| p.auto_save),
     ("pref.startOnHome", |p| p.start_on_home),
     ("pref.keepUnsaved", |p| p.keep_unsaved),
+    ("pref.followSpotlight", |p| p.follow_spotlight),
 ];
 
 /// Whether the View or Preferences menu's toggle `id` is on (the menus show a check mark); `None` for a command
@@ -637,6 +638,21 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("pref.autoSave", "Save files automatically", "{on?}", false, |s, p| pref(s, p, |x| &mut x.auto_save)),
         spec!("pref.startOnHome", "Start on the Home screen", "{on?}", false, |s, p| pref(s, p, |x| &mut x.start_on_home)),
         spec!("pref.keepUnsaved", "Keep unsaved files when quitting", "{on?}", false, |s, p| pref(s, p, |x| &mut x.keep_unsaved)),
+        spec!(
+            "pref.followSpotlight",
+            "Follow when someone spotlights",
+            "{on?}  on (the default), a spotlight someone starts in a live session takes your view and page along; off, they stay where they are and the spotlight's banner offers to follow → {on}",
+            false,
+            |s, p| {
+                // Only an omitted `on` toggles: a value that isn't on or off changes nothing.
+                if p.get("on").is_some() && boolean(p, "on").is_none() {
+                    return Err(bad("pref.followSpotlight", "`on` must be true or false"));
+                }
+                // Kept at once: the browser keeps it across reloads.
+                s.prefs_unsaved = true;
+                pref(s, p, |x| &mut x.follow_spotlight)
+            }
+        ),
         spec!("pref.nudge", "Nudge amount", "{small?, big?}", false, |s, p| {
             s.prefs.nudge_small = num(p, "small").unwrap_or(s.prefs.nudge_small).clamp(0.01, 1000.0);
             s.prefs.nudge_big = num(p, "big").unwrap_or(s.prefs.nudge_big).clamp(0.01, 10000.0);
@@ -1018,6 +1034,18 @@ mod start_on_home_tests {
         assert_eq!(super::checked(&s, "pref.keepUnsaved"), Some(false));
         let old: crate::Prefs = serde_json::from_value(json!({"theme": "dark"})).unwrap();
         assert!(!old.keep_unsaved);
+    }
+
+    #[test]
+    fn follow_spotlight_refuses_a_bad_value_and_asks_to_be_kept() {
+        let mut s = Session::new();
+        assert!(s.prefs.follow_spotlight, "on by default");
+        for bad in [json!({"on": {}}), json!({"on": "maybe"}), json!({"on": [true]}), json!({"on": null})] {
+            assert!(s.execute("pref.followSpotlight", &bad).is_err(), "{bad}");
+            assert!(s.prefs.follow_spotlight && !s.prefs_unsaved, "{bad} changed nothing");
+        }
+        assert_eq!(s.execute("pref.followSpotlight", &json!({})).unwrap()["on"], false);
+        assert!(s.prefs_unsaved, "a change is kept at once");
     }
 
     #[test]

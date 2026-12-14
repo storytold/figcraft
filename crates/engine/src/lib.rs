@@ -31,8 +31,10 @@ pub mod proto_run;
 pub mod restore;
 mod selection;
 mod sharing;
+pub mod tab_groups;
 pub use assets::components;
 pub use assets::library;
+pub use assets::library_builtin;
 pub use assets::library_relink;
 pub use assets::library_server;
 pub use assets::library_swap;
@@ -46,6 +48,7 @@ pub use automation::inspect;
 pub use automation::params;
 pub use boards::board;
 pub use boards::board_grid;
+pub use boards::board_mermaid;
 pub use boards::board_table;
 pub use boards::board_templates;
 pub use boards::timer_music;
@@ -191,6 +194,8 @@ pub struct Session {
     pub projects: projects::Projects,
     /// Session restore: the last run's session while it is on offer, online files on their way.
     pub restore: restore::State,
+    /// The tab bar's groups of tabs (`tabGroup.*`).
+    pub tab_groups: tab_groups::TabGroups,
     /// Live agent events (comment changes), shared with the control channel's `events.poll`.
     pub events: Arc<events::EventLog>,
     /// Events recorded inside a group: (kind, document, path, data).
@@ -289,6 +294,8 @@ mod board_ink_pens_tests;
 #[cfg(test)]
 mod board_link_tests;
 #[cfg(test)]
+mod board_mermaid_tests;
+#[cfg(test)]
 mod board_mindmap_down_tests;
 #[cfg(test)]
 mod board_mindmap_drag_tests;
@@ -316,6 +323,8 @@ mod board_stack_tests;
 mod board_sticker_tests;
 #[cfg(test)]
 mod board_table_columns_tests;
+#[cfg(test)]
+mod board_table_csv_export_tests;
 #[cfg(test)]
 mod board_table_paste_tests;
 #[cfg(test)]
@@ -441,6 +450,8 @@ mod duplicate_map_tests;
 #[cfg(test)]
 mod duplicate_spacing_tests;
 #[cfg(test)]
+mod dynamic_stroke_tests;
+#[cfg(test)]
 mod effects_tests;
 #[cfg(test)]
 mod events_tests;
@@ -513,6 +524,8 @@ mod huge_stroke_tests;
 #[cfg(test)]
 mod id_params_behaviour_tests;
 #[cfg(test)]
+mod image_alt_tests;
+#[cfg(test)]
 mod image_crop_tests;
 #[cfg(test)]
 mod image_data_tests;
@@ -566,6 +579,8 @@ mod lazy_image_save_tests;
 mod library_asset_counts_tests;
 #[cfg(test)]
 mod library_beacon_tests;
+#[cfg(test)]
+mod library_builtin_tests;
 #[cfg(test)]
 mod library_mode_counts_tests;
 #[cfg(test)]

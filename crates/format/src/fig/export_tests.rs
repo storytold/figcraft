@@ -544,8 +544,15 @@ impl Gen {
                 Easing::Gentle,
                 Easing::CustomBezier { x1: 0.25, y1: 0.125, x2: 0.5, y2: 1.0 },
             ]);
-            let it =
-                Interaction { trigger, actions: vec![action], transition, duration_ms: 10 * (1 + self.r.below(100) as u32), easing, delay_ms: 0 };
+            let it = Interaction {
+                trigger,
+                actions: vec![action],
+                transition,
+                duration_ms: 10 * (1 + self.r.below(100) as u32),
+                easing,
+                delay_ms: 0,
+                bound: Default::default(),
+            };
             let fixed = self.r.chance(20);
             let n = self.doc.node_mut(id).unwrap();
             n.interactions.push(it);
@@ -761,6 +768,8 @@ fn canon(doc: &Document) -> Vec<Value> {
             let mut v = serde_json::to_value(&n).unwrap();
             // Written even when it's the identity: near-identity read back must compare.
             v["transform"] = serde_json::json!(n.transform.as_coeffs());
+            // `.fig` has nowhere to keep a layer's token; importing mints a new one.
+            v.as_object_mut().unwrap().remove("guid");
             v
         })
         .collect()
@@ -1199,6 +1208,7 @@ fn junk_documents_never_panic() {
                 duration_ms: u32::MAX,
                 easing: Easing::default(),
                 delay_ms: u32::MAX,
+                bound: Default::default(),
             });
             match &mut n.kind {
                 NodeKind::Vector { network } => {
@@ -1891,8 +1901,15 @@ fn video_triggers_and_actions_round_trip() {
         v(other, VideoOp::SkipBackward, 2.5),
         v(clip, VideoOp::SkipTo, 0.1),
     ];
-    let it =
-        |trigger, actions| Interaction { trigger, actions, transition: Transition::Instant, duration_ms: 300, easing: Easing::EaseOut, delay_ms: 0 };
+    let it = |trigger, actions| Interaction {
+        trigger,
+        actions,
+        transition: Transition::Instant,
+        duration_ms: 300,
+        easing: Easing::EaseOut,
+        delay_ms: 0,
+        bound: Default::default(),
+    };
     doc.node_mut(clip).unwrap().interactions = vec![
         it(Trigger::AfterVideoEnds, vec![v(other, VideoOp::Play, 0.0)]),
         it(Trigger::VideoTime { secs: 0.2 }, vec![v(clip, VideoOp::Pause, 0.0)]),

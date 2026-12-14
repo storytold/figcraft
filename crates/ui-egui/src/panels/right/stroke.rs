@@ -3,6 +3,7 @@ use super::{
     Brush, Color32, Document, FigApp, Icon, Id, Lead, NodeId, NodeKind, Pos2, Rect, Stroke, StrokeAlign, StrokeCap, StrokeJoin, StrokeProps, Tokens,
     Ui, Value, WidthPoint, WidthPreset, WidthProfile, a11y, common, icons, json, pos2, tr, widgets,
 };
+use figcraft_doc::DynamicStroke;
 
 /// A width profile drawn as a filled band across `rect` (thickest point = full height); `None`
 /// draws a uniform stroke.
@@ -156,73 +157,130 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
     else {
         return;
     };
-    let with = |f: &dyn Fn(&mut Brush)| {
-        let mut nb = b.clone();
-        f(&mut nb);
-        serde_json::to_value(nb.sanitized()).unwrap_or_default()
-    };
-    let fields = [
-        BrushField {
+    let fields: [SettingField<Brush>; 4] = [
+        SettingField {
             id: "brush_spacing",
             label: tr("Spacing"),
             icon: Icon::Gap,
             name: tr("Brush spacing"),
-            value: b.spacing,
+            value: Some(b.spacing),
             suffix: "×",
             step: 0.1,
             set: |nb, v| nb.spacing = v,
         },
-        BrushField {
+        SettingField {
             id: "brush_scatter",
             label: tr("Scatter"),
             icon: Icon::Dots,
             name: tr("Brush scatter"),
-            value: b.scatter,
+            value: Some(b.scatter),
             suffix: "×",
             step: 0.1,
             set: |nb, v| nb.scatter = v,
         },
-        BrushField {
+        SettingField {
             id: "brush_size_jitter",
             label: tr("Size jitter"),
             icon: Icon::Scale,
             name: tr("Brush size jitter"),
-            value: b.size_jitter * 100.0,
+            value: Some(b.size_jitter * 100.0),
             suffix: "%",
             step: 1.0,
             set: |nb, v| nb.size_jitter = v / 100.0,
         },
-        BrushField {
+        SettingField {
             id: "brush_rotation_jitter",
             label: tr("Rotation jitter"),
             icon: Icon::Rotate,
             name: tr("Brush rotation jitter"),
-            value: b.rotation_jitter * 100.0,
+            value: Some(b.rotation_jitter * 100.0),
             suffix: "%",
             step: 1.0,
             set: |nb, v| nb.rotation_jitter = v / 100.0,
         },
     ];
-    for f in fields {
-        widgets::setting_row(ui, f.label, |ui| {
-            let e =
-                widgets::number_field(ui, Id::unique(f.id), Lead::Icon(f.icon, f.name), Some(f.value), f.suffix, widgets::SETTING_CONTROL, f.step);
-            app.field(ids, "brush", e, |v| with(&|nb| (f.set)(nb, v)));
-        });
-    }
+    setting_rows(app, ui, ids, "brush", &b, fields, |nb| serde_json::to_value(nb.sanitized()).unwrap_or_default());
 }
 
-/// One of a scatter brush's number rows: its field id, row label, icon and accessible name, the
-/// value shown with its suffix and arrow step, and how a typed value sets the brush.
-struct BrushField {
+/// Stroke settings ▸ Dynamic: how often and how far the stroke wobbles from its path, and how
+/// smoothly it turns. A wiggle of 0 is no wobble: the stroke follows its path again.
+fn dynamic_rows(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
+    // Each row compares only its own value (mixed shows none) and sets only it, so the layers keep
+    // their other values. A stroke that doesn't wobble shows a wiggle of 0 and the other defaults;
+    // typing any of them starts from the defaults, so it wobbles at once.
+    let off = DynamicStroke { wiggle: 0.0, ..DynamicStroke::default() };
+    let shown = |f: fn(&DynamicStroke) -> f64| common(doc, sel, |n| f(n.stroke.dynamic.as_deref().unwrap_or(&off)));
+    let fields: [SettingField<Value>; 3] = [
+        SettingField {
+            id: "dynamic_frequency",
+            label: tr("Frequency"),
+            icon: Icon::Gap,
+            name: tr("Dynamic stroke frequency"),
+            value: shown(|d| d.frequency),
+            suffix: "",
+            step: 1.0,
+            set: |d, v| d["frequency"] = json!(v),
+        },
+        SettingField {
+            id: "dynamic_wiggle",
+            label: tr("Wiggle"),
+            icon: Icon::Pencil,
+            name: tr("Dynamic stroke wiggle"),
+            value: shown(|d| d.wiggle),
+            suffix: "",
+            step: 0.5,
+            set: |d, v| d["wiggle"] = json!(v),
+        },
+        SettingField {
+            id: "dynamic_smoothing",
+            label: tr("Smoothing"),
+            icon: Icon::CornerSmoothing,
+            name: tr("Dynamic stroke smoothing"),
+            value: shown(|d| d.smoothing * 100.0),
+            suffix: "%",
+            step: 1.0,
+            set: |d, v| d["smoothing"] = json!(v / 100.0),
+        },
+    ];
+    // `node.set` keeps the values a partial `dynamicStroke` leaves out, and drops a wiggle of 0.
+    setting_rows(app, ui, sel, "dynamicStroke", &json!({}), fields, |v| v);
+}
+
+/// One number row of a stroke setting `T` (a brush, a dynamic stroke): its field id, row label,
+/// icon and accessible name, the value shown (`None`: mixed) with its suffix and arrow step, and
+/// how a typed value sets it.
+struct SettingField<T> {
     id: &'static str,
     label: &'static str,
     icon: Icon,
     name: &'static str,
-    value: f64,
+    value: Option<f64>,
     suffix: &'static str,
     step: f64,
-    set: fn(&mut Brush, f64),
+    set: fn(&mut T, f64),
+}
+
+/// `fields` as rows setting the prop `key` of `ids`: each typed value set on a copy of `base`,
+/// written by `json`.
+fn setting_rows<T: Clone, const N: usize>(
+    app: &mut FigApp,
+    ui: &mut Ui,
+    ids: &[NodeId],
+    key: &str,
+    base: &T,
+    fields: [SettingField<T>; N],
+    json: impl Fn(T) -> Value,
+) {
+    for f in fields {
+        widgets::setting_row(ui, f.label, |ui| {
+            let e = widgets::number_field(ui, Id::unique(f.id), Lead::Icon(f.icon, f.name), f.value, f.suffix, widgets::SETTING_CONTROL, f.step);
+            app.field(ids, key, e, |v| {
+                let mut copy = base.clone();
+                (f.set)(&mut copy, v);
+                json(copy)
+            });
+        });
+    }
 }
 
 /// Dash pattern `dashes` with its first dash (`i` 0) or first gap (`i` 1) set to `v`, or both while
@@ -418,9 +476,14 @@ pub struct Settings {
     pub pop: crate::popover::Popover,
     doc: u64,
     ids: Vec<NodeId>,
-    /// The Brush tab (else Basic).
-    brush: bool,
+    /// The tab shown: Basic, Dynamic or Brush.
+    tab: usize,
 }
+
+/// The popover's tabs, in order.
+const BASIC: usize = 0;
+const DYNAMIC: usize = 1;
+const BRUSH: usize = 2;
 
 /// The stroke row's dots button: toggles the advanced stroke settings popover.
 pub(super) fn settings_toggle(app: &mut FigApp, ui: &mut Ui) {
@@ -445,7 +508,7 @@ pub(super) fn settings_toggle(app: &mut FigApp, ui: &mut Ui) {
 /// The advanced stroke settings for the selection in front, on their Basic tab.
 pub(crate) fn open_settings(app: &FigApp) -> Option<Settings> {
     let pop = crate::popover::Popover::new("stroke_settings", tr("Stroke")).pad(12.0);
-    app.session.ds().ok().map(|d| Settings { pop, doc: d.uid, ids: app.session.selection(), brush: false })
+    app.session.ds().ok().map(|d| Settings { pop, doc: d.uid, ids: app.session.selection(), tab: BASIC })
 }
 
 /// Escape with the advanced stroke settings open closes them (the selection stays); false when they
@@ -472,30 +535,34 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let open = crate::colorpicker::beside_design_panel(app, screen, top);
     let holds: Vec<Rect> = app.ui.stroke_settings_button.into_iter().collect();
     let hold = crate::popover::Hold { rects: &holds, escape: false };
-    let mut brush = s.brush;
-    let closed = s.pop.show(ctx, open, hold, |ui| settings_body(app, ui, &doc, &ids, &mut brush));
-    s.brush = brush;
+    let mut tab = s.tab;
+    let closed = s.pop.show(ctx, open, hold, |ui| settings_body(app, ui, &doc, &ids, &mut tab));
+    s.tab = tab;
     if !closed {
         app.ui.stroke_settings = Some(s);
     }
 }
 
-/// The popover's body: a Basic / Brush switch over the two sets of rows. Basic has the style (with
-/// its dash and gap or its dashes, and the dash cap), the width profile, the join with its miter
-/// angle and the end points of open paths; Brush the brush with its own fields, and the width
-/// profile again, so switching tabs never hides it.
-fn settings_body(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], brush: &mut bool) {
+/// The popover's body: a Basic / Dynamic / Brush switch over three sets of rows. Basic has the
+/// style (with its dash and gap or its dashes, and the dash cap), the width profile, the join with
+/// its miter angle and the end points of open paths; Dynamic the wobble's frequency, wiggle and
+/// smoothing; Brush the brush with its own fields, and the width profile again, so switching
+/// between Basic and Brush never hides it.
+fn settings_body(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId], tab: &mut usize) {
     let ids = sel.to_vec();
-    if let Some(i) = widgets::segmented_text(ui, &[tr("Basic"), tr("Brush")], usize::from(*brush)) {
-        *brush = i == 1;
+    if let Some(i) = widgets::segmented_text(ui, &[tr("Basic"), tr("Dynamic|stroke"), tr("Brush")], *tab) {
+        *tab = i;
     }
     ui.add_space(8.0);
     // Each row compares only its own setting, so layers that differ elsewhere don't read "Mixed".
     let profile = common(doc, sel, |n| n.stroke.profile().cloned());
-    if *brush {
-        brush_row(app, ui, &ids, common(doc, sel, |n| n.stroke.brush.clone()));
-        width_profile_row(app, ui, &ids, profile);
-        return;
+    match *tab {
+        DYNAMIC => return dynamic_rows(app, ui, doc, sel),
+        BRUSH => {
+            brush_row(app, ui, &ids, common(doc, sel, |n| n.stroke.brush.clone()));
+            return width_profile_row(app, ui, &ids, profile);
+        }
+        _ => {}
     }
     let weight = common(doc, sel, |n| n.stroke.weight).unwrap_or(1.0).max(1.0);
     let dashes = common(doc, sel, |n| n.stroke.dashes.clone());

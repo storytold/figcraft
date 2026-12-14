@@ -1067,6 +1067,9 @@ impl<'a> Exporter<'a> {
         if props.sides.is_some() && !strokes.is_empty() {
             self.warn("Per-side stroke widths have no Penpot equivalent; exported with one width");
         }
+        if props.dynamic.is_some() && !strokes.is_empty() {
+            self.warn("Dynamic strokes have no Penpot equivalent; exported as plain strokes");
+        }
         strokes
     }
 
@@ -1421,6 +1424,7 @@ impl<'a> Exporter<'a> {
         }
         let mut out = Vec::new();
         for interaction in &node.interactions {
+            self.unbound_timing(node, interaction);
             for action in &interaction.actions {
                 if let Some(item) = self.interaction(id, node, interaction, action) {
                     out.push(item);
@@ -1430,18 +1434,30 @@ impl<'a> Exporter<'a> {
         Some(Value::Array(out))
     }
 
+    /// Penpot has no variables: say, for each timing field bound to one, whether its current value
+    /// was written, approximated or left out.
+    fn unbound_timing(&mut self, node: &Node, interaction: &Interaction) {
+        if interaction.bound.is_empty() || event_type(&interaction.trigger).is_none() {
+            return;
+        }
+        // Only these actions carry an animation, and an instant transition writes none.
+        let animated = !matches!(interaction.transition, Transition::Instant)
+            && interaction.actions.iter().any(|a| matches!(a, Action::Navigate { .. } | Action::OpenOverlay { .. } | Action::CloseOverlay));
+        for field in interaction.bound.keys() {
+            let what = match field.as_str() {
+                "duration" if animated => "written as its current value",
+                "easing" if animated && penpot_easing(interaction.easing).is_none() => "approximated as ease",
+                "easing" if animated => "written as its current value",
+                _ => "left out, as Penpot has no place for it here",
+            };
+            self.warn(format!("The interaction {field} on '{}' came from a variable; it was {what}", node.name));
+        }
+    }
+
     fn interaction(&mut self, id: NodeId, node: &Node, interaction: &Interaction, action: &Action) -> Option<Value> {
-        let event = match interaction.trigger {
-            Trigger::OnClick | Trigger::MouseUp => "click",
-            Trigger::OnPress | Trigger::MouseDown => "mouse-press",
-            Trigger::OnHover => "mouse-over",
-            Trigger::MouseEnter => "mouse-enter",
-            Trigger::MouseLeave => "mouse-leave",
-            Trigger::AfterDelay { .. } => "after-delay",
-            _ => {
-                self.warn(format!("Prototype trigger on '{}' has no Penpot equivalent and was left out", node.name));
-                return None;
-            }
+        let Some(event) = event_type(&interaction.trigger) else {
+            self.warn(format!("Prototype trigger on '{}' has no Penpot equivalent and was left out", node.name));
+            return None;
         };
         let mut out = Map::new();
         out.insert("eventType".into(), json!(event));
@@ -1513,13 +1529,7 @@ impl<'a> Exporter<'a> {
     }
 
     fn animation(&mut self, interaction: &Interaction, overlay: bool) -> Option<Value> {
-        let easing = match interaction.easing {
-            Easing::Linear => "linear",
-            Easing::EaseIn => "ease-in",
-            Easing::EaseOut => "ease-out",
-            Easing::EaseInOut => "ease-in-out",
-            _ => "ease",
-        };
+        let easing = penpot_easing(interaction.easing).unwrap_or("ease");
         let direction = |d: Direction| match d {
             Direction::Left => "left",
             Direction::Right => "right",
@@ -1768,6 +1778,7 @@ impl<'a> Exporter<'a> {
                                 VariableType::Number => "number",
                                 VariableType::String => "string",
                                 VariableType::Boolean => "boolean",
+                                VariableType::Easing => continue,
                             };
                             (kind, json!(format!("{{{target_name}}}")))
                         }
@@ -1777,6 +1788,8 @@ impl<'a> Exporter<'a> {
                         }
                         // `flattened` leaves none: this format has no shape for a calculation.
                         VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => continue,
+                        // Penpot tokens have no easing type.
+                        VariableValue::Easing(_) => continue,
                         VariableValue::Number(n) => ("number", json!(num_text(*n))),
                         VariableValue::String(s) => ("string", json!(s)),
                         VariableValue::Boolean(b) => ("boolean", json!(b.to_string())),
@@ -1858,4 +1871,28 @@ fn bool_type(op: BoolOp) -> &'static str {
         BoolOp::Intersect => "intersection",
         BoolOp::Exclude => "exclude",
     }
+}
+
+/// A trigger's Penpot `eventType`, or none for one Penpot hasn't.
+fn event_type(trigger: &Trigger) -> Option<&'static str> {
+    Some(match trigger {
+        Trigger::OnClick | Trigger::MouseUp => "click",
+        Trigger::OnPress | Trigger::MouseDown => "mouse-press",
+        Trigger::OnHover => "mouse-over",
+        Trigger::MouseEnter => "mouse-enter",
+        Trigger::MouseLeave => "mouse-leave",
+        Trigger::AfterDelay { .. } => "after-delay",
+        _ => return None,
+    })
+}
+
+/// An easing's Penpot name, or none for one Penpot hasn't (written as `ease`).
+fn penpot_easing(easing: Easing) -> Option<&'static str> {
+    Some(match easing {
+        Easing::Linear => "linear",
+        Easing::EaseIn => "ease-in",
+        Easing::EaseOut => "ease-out",
+        Easing::EaseInOut => "ease-in-out",
+        _ => return None,
+    })
 }

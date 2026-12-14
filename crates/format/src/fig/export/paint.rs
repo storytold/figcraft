@@ -189,6 +189,9 @@ impl<'d> Exporter<'d> {
         if sp.brush.is_some() {
             self.warn("brush strokes were written as plain strokes");
         }
+        if sp.dynamic.is_some() {
+            self.warn("dynamic strokes were written as plain strokes");
+        }
         if [sp.cap_start, sp.cap_end].contains(&StrokeCap::ReversedTriangle) {
             self.warn("reversed triangle stroke ends were written as triangle arrows");
         }

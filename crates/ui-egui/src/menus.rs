@@ -51,6 +51,8 @@ pub const UI_COMMANDS: &[&str] = &[
     "edit.copyAsPng",
     "edit.copyLink",
     "file.copyId",
+    // `motion.export {format: "gif"}` through a save dialog (and a frame rate, when asked).
+    "motion.exportGif",
 ];
 
 /// Engine commands that need parameters whose values [`invoke`] asks for in a dialog, so the
@@ -146,6 +148,11 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "file.exportPrototypeHtml" => export_page_file(app, id, "html", json!({})),
         #[cfg(not(target_arch = "wasm32"))]
         "motion.export" => export_motion(app, "mp4"),
+        // The open page's animation as a GIF, like the timeline's Export button.
+        "motion.exportGif" => {
+            let page = app.session.page().ok();
+            export_motion_gif(app, page);
+        }
         "file.exportMarkdown" => {
             let sel = app.session.selection();
             let doc = app.session.doc().ok();
@@ -310,6 +317,119 @@ pub fn invoke(app: &mut FigApp, id: &str) {
     }
 }
 
+/// The Motion timeline of `page` (else the open page) of the file in front as an animated GIF.
+/// When there is something to choose first, a dialog asks for it
+/// ([`crate::dialogs::MenuInput::GifExport`]): which frame, when more than one visible frame is
+/// animated, and a lower rate, when the timeline is faster than a GIF plays. Otherwise
+/// [`export_motion_gif_at`] the animated frame at the timeline's rate.
+pub(crate) fn export_motion_gif(app: &mut FigApp, page: Option<figcraft_doc::NodeId>) {
+    let Some(page) = page.or_else(|| app.session.page().ok()) else { return };
+    let Ok(ds) = app.session.ds() else { return };
+    let (doc, fps) = (ds.uid, ds.doc.timelines.get(&page).copied().unwrap_or_default().sanitized().fps);
+    let frames = figcraft_engine::cmd::animation::gif_frames(&ds.doc, page);
+    if frames.len() > 1 || fps > figcraft_engine::cmd::animation::MAX_GIF_FPS {
+        app.ui.menu_input = Some(crate::dialogs::MenuInput::GifExport { doc, page, fps, frames, node: None });
+        return;
+    }
+    // No frame or one: the command exports that one, or says why it can't.
+    export_motion_gif_at(app, doc, page, None, None);
+}
+
+/// `page`'s Motion timeline in the file `doc` (a document uid) as an animated GIF of `node` (else
+/// the page's first animated frame) at `fps` (else the timeline's rate): through a save dialog,
+/// drawn and encoded off the UI thread as a video is, or as a browser download made a step a frame
+/// ([`poll_gif_export`]). The file and page are fixed when the export starts, so they are the ones
+/// exported whichever is open when the dialog answers; a file closed meanwhile exports nothing.
+pub(crate) fn export_motion_gif_at(app: &mut FigApp, doc: u64, page: figcraft_doc::NodeId, node: Option<figcraft_doc::NodeId>, fps: Option<u32>) {
+    let mut params = json!({"format": "gif", "page": page.0});
+    if let Some(node) = node {
+        params["node"] = json!(node.0);
+    }
+    if let Some(fps) = fps {
+        params["fps"] = json!(fps);
+    }
+    // The file the export started in, in front while its dialog opens (the dialog keeps it).
+    let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
+        app.toast(tr("The file to export was closed"));
+        return;
+    };
+    let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
+    let file = format!("{name}.gif");
+    #[cfg(not(target_arch = "wasm32"))]
+    if !app.services.downloads() {
+        app.pick_save(tr("Export"), &file, &["gif"], move |app, path| {
+            // The dialog brings the file back in front only in a window that shows it: its tab
+            // may have moved to another window meanwhile, so it is found again here.
+            let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
+                app.toast(tr("The file to export was closed"));
+                return;
+            };
+            crate::control_async::spawn_motion_export(app, path, params);
+            app.session.put_back(forward);
+        });
+        app.session.put_back(forward);
+        return;
+    }
+    start_gif_download(app, file, &params);
+    app.session.put_back(forward);
+}
+
+/// A GIF export a browser download takes, made a step a frame so the editor keeps answering.
+pub struct GifDownload {
+    run: figcraft_engine::cmd::animation::GifRun,
+    /// The download's file name, and the last progress shown.
+    name: String,
+    shown: u32,
+}
+
+/// Start the GIF `params` asks for as a download ([`poll_gif_export`] makes it).
+fn start_gif_download(app: &mut FigApp, name: String, params: &serde_json::Value) {
+    if app.ui.gif_export.is_some() {
+        app.toast(tr("A GIF is already being exported"));
+        return;
+    }
+    match figcraft_engine::cmd::animation::GifJob::prepare(&app.session, params) {
+        Ok(job) => {
+            app.ui.gif_export = Some(GifDownload { run: job.start(), name, shown: 0 });
+            app.toast(tr("Exporting GIF…"));
+            if let Some(ctx) = &app.ui_context {
+                ctx.request_repaint();
+            }
+        }
+        Err(e) => app.show_error(e.to_string()),
+    }
+}
+
+/// Each frame: one step of the GIF download under way, its progress in the toast, and once it is
+/// done the download and what it left out (or why it failed).
+pub(crate) fn poll_gif_export(app: &mut FigApp) {
+    let Some(mut g) = app.ui.gif_export.take() else { return };
+    match g.run.step() {
+        Some(Ok(mut r)) => {
+            if app.download(&g.name, &r) {
+                r["name"] = json!(g.name);
+                crate::dialogs::fig_exported(app, &r);
+            }
+        }
+        Some(Err(e)) => app.show_error(e.to_string()),
+        None => {
+            let (done, all) = g.run.progress();
+            // Frames drawn so far, of the frames in all: each is measured, then drawn.
+            let (drawn, frames) = (done.saturating_sub(all / 2), all / 2);
+            if drawn != g.shown && drawn > 0 {
+                g.shown = drawn;
+                // Replaces the toast in place: the notifications keep only the start and the end.
+                let msg = crate::i18n::trf("Exporting GIF: frame {drawn} of {all}", &[("drawn", &drawn), ("all", &frames)]);
+                app.ui.toast = Some((msg, crate::clock::ToastClock::Raised));
+            }
+            if let Some(ctx) = &app.ui_context {
+                ctx.request_repaint();
+            }
+            app.ui.gif_export = Some(g);
+        }
+    }
+}
+
 /// The page's Motion timeline in `format`: JSON at once, a video (`mp4`, `webm`) rendered and
 /// encoded off the UI thread, since a long animation would freeze the window.
 pub(crate) fn export_motion(app: &mut FigApp, format: &'static str) {
@@ -326,8 +446,9 @@ pub(crate) fn export_motion(app: &mut FigApp, format: &'static str) {
 
 /// Every visible top-level frame of the page in one file (`id` writes it with `params`, `ext` names
 /// it), through a save dialog or a browser download: a PDF page each, or the prototype as HTML; the
-/// selected document's Markdown, or the page's Motion timeline as JSON. The toast counts what was
-/// left out.
+/// selected document's Markdown, or the page's Motion timeline as JSON or a GIF. `params` is fixed
+/// when the export starts: a page given there is the one exported, whichever page is open when the
+/// save dialog answers. The toast counts what was left out.
 pub(crate) fn export_page_file(app: &mut FigApp, id: &str, ext: &str, params: Value) {
     let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
     let file = format!("{name}.{ext}");

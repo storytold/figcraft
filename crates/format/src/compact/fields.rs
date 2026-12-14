@@ -13,8 +13,8 @@ use figcraft_doc::geom::Affine;
 use figcraft_doc::proto::{Interaction, Overflow, ScrollPosition};
 use figcraft_doc::{
     Annotation, AutoLayout, BoardItem, BoolOp, ChildLayout, CodeLink, CollectionId, Constraints, Corners, DevResource, DevStatus, Effect,
-    ExportSetting, Guide, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeKind, Region, Repeat, Segment, Shared,
-    StrokeProps, StyleRefs, TextData, TextStyle, VariableId, VectorNetwork, Vertex,
+    ExportSetting, Guide, LayoutGrid, LetterSpacing, LineHeight, MaskType, Measurement, ModeId, Node, NodeGuid, NodeKind, Region, Repeat, Segment,
+    Shared, StrokeProps, StyleRefs, TextData, TextStyle, VariableId, VectorNetwork, Vertex,
 };
 use serde::Serialize;
 use serde::de::MapAccess;
@@ -111,6 +111,7 @@ compact_mirror_fields! {
         "styles" => styles: StyleRefs => eq_plain,
     ],
     value: [
+        "guid" => guid: NodeGuid => eq_plain,
         "name" => name: String => eq_plain,
         "visible" => visible: bool => eq_plain,
         "locked" => locked: bool => eq_plain,
@@ -164,6 +165,7 @@ compact_mirror_fields! {
 fn every_node_field_visited(n: &Node) {
     let Node {
         id: _,
+        guid: _,
         name: _,
         kind: _,
         parent: _,
@@ -423,7 +425,7 @@ fn eq_stroke(a: &StrokeProps, b: &StrokeProps) -> bool {
         (Some(x), Some(y)) => x.iter().zip(&y).all(|(l, r)| eq_f64(l, r)),
         _ => false,
     };
-    sides_ok && eq_opt_exact(&a.width_profile, &b.width_profile) && eq_opt_exact(&a.brush, &b.brush)
+    sides_ok && eq_opt_exact(&a.width_profile, &b.width_profile) && eq_opt_exact(&a.brush, &b.brush) && eq_opt_exact(&a.dynamic, &b.dynamic)
 }
 
 fn eq_json<T: Serialize + ?Sized>(a: &T, b: &T) -> bool {

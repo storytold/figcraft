@@ -430,6 +430,9 @@ fn a_live_failure_the_ui_knows_is_read_back_for_translation() {
     let reason = TOO_LARGE_TO_JOIN.replace("{mb}", "1024");
     assert!(matches!(crate::live::failure_text(&reason), std::borrow::Cow::Owned(t) if t == reason));
     assert!(matches!(crate::live::failure_text("Couldn't reach the server"), std::borrow::Cow::Borrowed(_)));
+    // Someone's spotlight you don't follow is said with the banner's translated text.
+    let spotlight = format!("Hana{}", figcraft_engine::live::SPOTLIGHTING_SUFFIX);
+    assert!(matches!(crate::live::failure_text(&spotlight), std::borrow::Cow::Owned(t) if t == "Hana is spotlighting"));
 }
 
 #[test]

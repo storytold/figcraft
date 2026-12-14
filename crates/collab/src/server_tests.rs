@@ -1,9 +1,9 @@
 //! The server's ordering and validation, and the client's reconciliation, message by message.
 
-use figcraft_doc::{Document, Node, NodeId, NodeKind};
+use figcraft_doc::{Document, Node, NodeGuid, NodeId, NodeKind};
 
 use crate::change::{Change, DocProp, Entry, Json, Prop};
-use crate::message::{CatchUp, ClientMsg, Hello, PROTOCOL, Presence, ServerMsg, client_version, reads_design_review};
+use crate::message::{CatchUp, ClientMsg, Hello, PROTOCOL, Presence, ServerMsg, Signal, client_version, reads_design_review, reads_node_guid};
 use crate::replica::Mode;
 use crate::{Client, Limits, NoRecompute, Outgoing, Server};
 
@@ -437,6 +437,252 @@ fn a_review_edit_reaches_only_the_peers_that_read_it() {
     let crate::message::CatchUp::Snapshot(changes) = catch_up else { panic!("not a snapshot") };
     assert!(changes.iter().all(|c| !c.is_design_review()), "{changes:?}");
     assert!(changes.iter().any(|c| matches!(c, Change::SetDoc { prop: DocProp::Name, .. })), "{changes:?}");
+}
+
+/// The token equivalent of [`a_review_edit_reaches_only_the_peers_that_read_it`]: a capable
+/// peer's creations and token edits reach a peer built before tokens existed with the token left
+/// out (the creation itself still arrives), and a newcomer that doesn't announce `node-guid`
+/// catches up with a filtered snapshot instead of the cached delta snapshot (whose guid deltas
+/// it couldn't decode).
+#[test]
+fn a_capable_peers_tokens_reach_only_peers_that_read_them() {
+    assert!(reads_node_guid(&client_version()));
+    // An otherwise current peer that just doesn't announce the token word.
+    let old_version = client_version().replace(" node-guid", "");
+    assert!(!reads_node_guid(&old_version));
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    // `join` dropped the server's ready_for signals; deliver the token one a real join receives,
+    // so this client's batches carry tokens (until then it strips them, see the client-side test).
+    capable.receive(ServerMsg::Signal { client_id: capable.id(), signal: Signal::ready_for(Signal::NODE_GUID) }, &NoRecompute).unwrap();
+    let (old_id, out) = s.join(hello_of(&old_version)).unwrap();
+    let old = {
+        let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+        Client::join(welcome).unwrap()
+    };
+    assert_eq!(old.id(), old_id);
+    let carries_guid = |ms: &[ServerMsg]| {
+        accepted_changes(ms).iter().any(|c| match c {
+            Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Guid),
+            Change::Set { prop: Prop::Guid, .. } => true,
+            _ => false,
+        })
+    };
+
+    // The capable peer makes a layer: its batch carries the token property.
+    let msg = edit(&mut capable, |d| {
+        d.create(frame, NodeKind::Rectangle, "Made", 0.0, 0.0, 10.0, 10.0).unwrap();
+    });
+    let ClientMsg::Changes { changes, .. } = &msg else { panic!("not a batch") };
+    assert!(
+        changes.iter().any(|c| matches!(c, Change::Create { props, .. } if props.iter().any(|(p, _)| *p == Prop::Guid))),
+        "the author's batch carries the token: {changes:?}"
+    );
+    let made = changes.iter().find_map(|c| c.node()).expect("the creation");
+    let out = s.receive(capable.id(), msg);
+    let for_old = for_client(&out, old.id());
+    assert!(!carries_guid(&for_old), "no token reaches the old peer: {for_old:?}");
+    assert!(
+        accepted_changes(&for_old).iter().any(|c| matches!(c, Change::Create { id, .. } if *id == made)),
+        "the layer itself still arrives: {for_old:?}"
+    );
+    let for_new = for_client(&out, capable.id());
+    assert!(carries_guid(&for_new), "the capable peer hears the token whole: {for_new:?}");
+
+    // A token-only edit is left out entirely for the old peer (an empty batch, still sequenced).
+    let msg = edit(&mut capable, |d| d.get_mut(made).unwrap().guid = NodeGuid::fresh());
+    let out = s.receive(capable.id(), msg);
+    let for_old = for_client(&out, old.id());
+    assert!(accepted_changes(&for_old).is_empty(), "nothing readable in a token-only batch: {for_old:?}");
+    assert!(for_old.iter().any(|m| matches!(m, ServerMsg::Changes(_))), "the old peer still takes the sequence step: {for_old:?}");
+
+    // A newcomer that doesn't announce the token catches up with a snapshot (never the cached
+    // delta snapshot), with no token property anywhere and the layer itself present.
+    let (_, out) = s.join(hello_of(&old_version)).unwrap();
+    let Some(Outgoing::To(_, ServerMsg::Welcome { catch_up, .. })) =
+        out.into_iter().find(|o| matches!(o, Outgoing::To(_, ServerMsg::Welcome { .. })))
+    else {
+        panic!("no welcome");
+    };
+    let CatchUp::Snapshot(changes) = catch_up else { panic!("not a snapshot") };
+    assert!(
+        changes.iter().all(|c| match c {
+            Change::Create { props, .. } => props.iter().all(|(p, _)| *p != Prop::Guid),
+            Change::Set { prop: Prop::Guid, .. } => false,
+            _ => true,
+        }),
+        "{changes:?}"
+    );
+    assert!(changes.iter().any(|c| matches!(c, Change::Create { id, .. } if *id == made)), "{changes:?}");
+
+    // A capable newcomer still gets the delta snapshot, token included.
+    let (_, out) = s.join(hello("tok")).unwrap();
+    let Some(Outgoing::To(_, welcome @ ServerMsg::Welcome { .. })) =
+        out.into_iter().find(|o| matches!(o, Outgoing::To(_, ServerMsg::Welcome { .. })))
+    else {
+        panic!("no welcome");
+    };
+    let joined = Client::join(welcome).unwrap();
+    assert_eq!(joined.document().node(made).unwrap().guid, s.document().node(made).unwrap().guid);
+}
+
+/// Tokens are captured as each delete lands, not from the pre-batch tree: a layer moved into a
+/// subtree this same batch deletes (or created inside it) is tombstoned with its token too, and
+/// a tokenless restoration of it rejoins that identity.
+#[test]
+fn a_layer_moved_into_a_deleted_subtree_keeps_its_token_in_the_tombstone() {
+    let (mut d, page, frame) = doc();
+    let x = d.create(page, NodeKind::Rectangle, "X", 50.0, 0.0, 10.0, 10.0).unwrap();
+    let x_guid = d.node(x).unwrap().guid;
+    let mut s = Server::new(d, "tok", Limits::default());
+    let a = join(&mut s);
+    let y = NodeId((u64::from(a.id()) << 32) | 77);
+    let batch = vec![
+        Change::Create {
+            id: y,
+            kind: Json::of(&NodeKind::Rectangle).unwrap(),
+            parent: Some(frame),
+            position: "a0".into(),
+            props: vec![(Prop::Name, Json::of("Y").unwrap())],
+        },
+        Change::Set { id: x, prop: Prop::Parent, value: Json::of(&Some(frame)).unwrap() },
+        Change::Delete { id: frame },
+    ];
+    let out = s.receive(a.id(), ClientMsg::Changes { base_seq: 0, batch_id: 1, changes: batch });
+    assert!(out.iter().all(|o| !matches!(o, Outgoing::To(_, ServerMsg::Refused { .. }))), "accepted: {out:?}");
+    assert!(!s.document().contains(x) && !s.document().contains(y) && !s.document().contains(frame));
+    let tombstones = &s.state().unwrap().deleted_guids;
+    assert_eq!(tombstones.get(&x), Some(&x_guid), "moved-in layer tombstoned with its token");
+    let y_guid = tombstones.get(&y).copied().expect("created-in-batch layer tombstoned too");
+    assert!(!y_guid.is_zero());
+
+    // A tokenless restoration of the moved-in layer rejoins its token.
+    let restore = Change::Create {
+        id: x,
+        kind: Json::of(&NodeKind::Rectangle).unwrap(),
+        parent: Some(page),
+        position: "a0".into(),
+        props: vec![(Prop::Name, Json::of("X").unwrap())],
+    };
+    let out = s.receive(a.id(), ClientMsg::Changes { base_seq: 1, batch_id: 2, changes: vec![restore] });
+    assert!(out.iter().all(|o| !matches!(o, Outgoing::To(_, ServerMsg::Refused { .. }))), "restoration accepted: {out:?}");
+    assert_eq!(s.document().node(x).unwrap().guid, x_guid, "restoration kept the moved-in layer's token");
+}
+
+/// The other direction of the same negotiation: a client doesn't know the server reads layer
+/// tokens until the server says so (a `ready_for(nodeGuid)` signal after the welcome). Until
+/// then its batches leave the token properties out — an older server couldn't decode them at
+/// all — and once told, they ride along.
+#[test]
+fn a_client_strips_tokens_until_the_server_says_it_reads_them() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    // A welcome that carries no token capability (the hello never announced node-guid), and no
+    // signals delivered after it: this client is exactly as informed as one talking to a
+    // server from before tokens existed.
+    let old_version = client_version().replace(" node-guid", "");
+    let (_, out) = s.join(hello_of(&old_version)).unwrap();
+    let welcome = out
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::To(_, w @ ServerMsg::Welcome { .. }) => Some(w),
+            _ => None,
+        })
+        .unwrap();
+    let mut c = Client::join(welcome).unwrap();
+    let carries_guid = |changes: &[Change]| {
+        changes.iter().any(|ch| match ch {
+            Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Guid),
+            Change::Set { prop: Prop::Guid, .. } => true,
+            _ => false,
+        })
+    };
+    let msg = edit(&mut c, |d| {
+        d.create(frame, NodeKind::Rectangle, "Made", 0.0, 0.0, 10.0, 10.0).unwrap();
+    });
+    let ClientMsg::Changes { changes, .. } = &msg else { panic!("not a batch") };
+    assert!(!carries_guid(changes), "no token rides before the server says it reads them: {changes:?}");
+    let seq = s.seq();
+    let _ = s.receive(c.id(), msg);
+    assert_eq!(s.seq(), seq + 1, "the stripped batch still takes its sequence step");
+
+    // The server says it reads tokens.
+    c.receive(ServerMsg::Signal { client_id: c.id(), signal: Signal::ready_for(Signal::NODE_GUID) }, &NoRecompute).unwrap();
+    let msg = edit(&mut c, |d| {
+        d.create(frame, NodeKind::Rectangle, "Made2", 20.0, 0.0, 10.0, 10.0).unwrap();
+    });
+    let ClientMsg::Changes { changes, .. } = &msg else { panic!("not a batch") };
+    assert!(carries_guid(changes), "tokens ride along once the server said so: {changes:?}");
+
+    // And a fresh join's answers really carry the announcement.
+    let (_, out) = s.join(hello("tok")).unwrap();
+    assert!(
+        out.iter().any(
+            |o| matches!(o, Outgoing::To(_, ServerMsg::Signal { signal, .. }) if signal.kind == Signal::READY && signal.text == Signal::NODE_GUID)
+        ),
+        "join announces node-guid: {out:?}"
+    );
+}
+
+/// A legacy peer deletes a layer and undoes the deletion: its restoration goes out tokenless
+/// (stripped for a server it believes older), but the server's tombstone rejoins the deleted
+/// layer's token before applying and relaying, so capable peers keep the identity instead of
+/// deriving a new one.
+#[test]
+fn a_tokenless_restoration_rejoins_the_deleted_layers_token() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    // The legacy peer joins with a hello that never announced tokens (its welcome carries no
+    // capability, and no signals are delivered to it here): its sends strip, its receipts strip.
+    let old_version = client_version().replace(" node-guid", "");
+    let (_, out) = s.join(hello_of(&old_version)).unwrap();
+    let welcome = out
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::To(_, w @ ServerMsg::Welcome { .. }) => Some(w),
+            _ => None,
+        })
+        .unwrap();
+    let mut legacy = Client::join(welcome).unwrap();
+    let deliver = |c: &mut Client, out: &[Outgoing]| {
+        for m in for_client(out, c.id()) {
+            c.receive(m, &NoRecompute).unwrap();
+        }
+    };
+
+    let msg = edit(&mut capable, |d| {
+        d.create(frame, NodeKind::Rectangle, "Made", 0.0, 0.0, 10.0, 10.0).unwrap();
+    });
+    let ClientMsg::Changes { changes, .. } = &msg else { panic!("not a batch") };
+    let made = changes.iter().find_map(|c| c.node()).expect("the creation");
+    let out = s.receive(capable.id(), msg);
+    deliver(&mut capable, &out);
+    deliver(&mut legacy, &out);
+    let guid = s.document().node(made).unwrap().guid;
+    assert!(!guid.is_zero(), "the server holds a real token for the layer");
+
+    let msg = edit(&mut legacy, |d| {
+        d.remove(made).unwrap();
+    });
+    let out = s.receive(legacy.id(), msg);
+    deliver(&mut capable, &out);
+    deliver(&mut legacy, &out);
+    assert!(s.document().node(made).is_none());
+    assert_eq!(s.state().unwrap().deleted_guids.get(&made), Some(&guid), "the tombstone remembers the token");
+
+    let msgs = legacy.undo(&NoRecompute).unwrap();
+    let undo_msg = msgs.into_iter().find(|m| matches!(m, ClientMsg::Changes { .. })).expect("the undo batch");
+    let ClientMsg::Changes { changes, .. } = &undo_msg else { panic!("not a batch") };
+    assert!(
+        changes.iter().all(|c| !matches!(c, Change::Create { props, .. } if props.iter().any(|(p, _)| *p == Prop::Guid))),
+        "tokenless on the wire: {changes:?}"
+    );
+    let out = s.receive(legacy.id(), undo_msg);
+    assert_eq!(s.document().node(made).unwrap().guid, guid, "the server rejoins the tombstone identity");
+    deliver(&mut capable, &out);
+    assert_eq!(capable.document().node(made).unwrap().guid, guid, "capable peer keeps the same token");
 }
 
 /// A review-only batch advances the server sequence for every peer. An older peer must still be
