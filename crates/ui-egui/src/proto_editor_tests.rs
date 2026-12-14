@@ -176,10 +176,9 @@ fn the_interaction_editor_shows_conditionals_and_picks_their_variables() {
     assert_eq!(condition(&u, btn, 0), "done == done");
 }
 
-/// A set variable action on a colour variable: a click on its swatch opens the colour picker for
-/// the action's value, and a hex typed without alpha keeps the alpha the value had.
-#[test]
-fn a_set_variable_colour_opens_the_picker_and_keeps_its_alpha() {
+/// The interaction editor open on the button's set variable action, which gives colour variable
+/// `tint` the fixed #11223344: (harness, button, the action's slot).
+fn color_action() -> (Ui, NodeId, Slot) {
     let (mut s, _, _, btn) = setup();
     s.execute("variable.create", &json!({"collection": "State", "name": "tint", "type": "color", "value": "#0D6EFD"})).unwrap();
     let action = json!({"type": "setVariable", "variable": "tint", "value": "#11223344"});
@@ -190,14 +189,32 @@ fn a_set_variable_colour_opens_the_picker_and_keeps_its_alpha() {
     crate::proto_panel::open_editor(&u.ctx, Some((btn, 0)));
     u.ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("proto_open_action", btn, 0usize)), vec![0usize]));
     u.frames(3, Vec::new);
-    let slot = Slot { node: btn, k: 0, path: vec![0] };
+    (u, btn, Slot { node: btn, k: 0, path: vec![0] })
+}
+
+/// The fixed value of the button's set variable action.
+fn set_value(u: &Ui, btn: NodeId) -> Value {
+    match &u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions[0] {
+        Action::SetVariable { value, .. } => value.clone(),
+        a => panic!("{a:?}"),
+    }
+}
+
+/// A set variable action on a colour variable: a click on its swatch opens the colour picker for
+/// the action's value, Escape closes the picker before the editor, and a hex typed without alpha
+/// keeps the alpha the value had.
+#[test]
+fn a_set_variable_colour_opens_the_picker_and_keeps_its_alpha() {
+    let (mut u, btn, slot) = color_action();
     let swatch = u.ctx.read_response(slot.id("proto_set_swatch")).expect("the colour row shows a swatch").rect;
     click(&mut u, swatch.center());
     u.frames(2, Vec::new);
     let target = crate::colorpicker::PickerTarget::SetVariableValue { node: btn, interaction: 0, path: vec![0] };
     assert_eq!(u.app.ui.picker, Some(target));
-    crate::colorpicker::close(&mut u.app);
+    press(&mut u, Key::Escape, Modifiers::NONE);
     u.frames(2, Vec::new);
+    assert_eq!(u.app.ui.picker, None, "the first Escape closes the picker");
+    assert_eq!(crate::proto_panel::editor(&u.ctx), Some((btn, 0)), "and leaves the interaction editor open");
     // Six digits typed: the colour changes, the alpha stays.
     let hex = u.ctx.read_response(slot.id("proto_set_value").with("click")).expect("the hex field shows").rect;
     click(&mut u, hex.center());
@@ -212,9 +229,35 @@ fn a_set_variable_colour_opens_the_picker_and_keeps_its_alpha() {
     u.frame(vec![Event::Text("FF0000".into())]);
     u.frame(vec![key(Key::Enter, false)]);
     u.frames(2, Vec::new);
-    let doc = u.app.session.doc().unwrap();
-    let a = &doc.node(btn).unwrap().interactions[0].actions[0];
-    assert!(matches!(a, Action::SetVariable { value, .. } if *value == json!("#FF000044")), "{a:?}");
+    assert_eq!(set_value(&u, btn), json!("#FF000044"));
+    press(&mut u, Key::Escape, Modifiers::NONE);
+    u.frames(2, Vec::new);
+    assert_eq!(crate::proto_panel::editor(&u.ctx), None, "with the picker closed, Escape closes the editor");
+}
+
+/// The interaction editor closing in the middle of an opacity scrub (the field never sees the
+/// release): the scrub is still one undo step, apart from the edit after it.
+#[test]
+fn an_opacity_scrub_cut_short_is_its_own_undo_step() {
+    let (mut u, btn, slot) = color_action();
+    let lead = u.ctx.read_response(slot.id("proto_set_opacity").with("lead")).expect("the opacity field shows").rect;
+    let at = lead.center();
+    u.frame(vec![Event::PointerMoved(at)]);
+    u.button(at, true);
+    for k in 1..=4 {
+        u.frame(vec![Event::PointerMoved(at + egui::vec2(10.0 * k as f32, 0.0))]);
+    }
+    let scrubbed = set_value(&u, btn);
+    assert_ne!(scrubbed, json!("#11223344"), "the scrub changes the alpha as it goes");
+    assert!(crate::proto_panel::close_editor(&u.ctx));
+    u.frame(vec![Event::PointerMoved(at + egui::vec2(50.0, 0.0))]);
+    u.button(at + egui::vec2(50.0, 0.0), false);
+    u.frames(2, Vec::new);
+    u.run("proto.interaction.set", json!({"ids": [btn], "index": 0, "durationMs": 500}));
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(set_value(&u, btn), scrubbed, "the first undo takes back only the later edit");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(set_value(&u, btn), json!("#11223344"), "the next, the whole scrub");
 }
 
 #[test]

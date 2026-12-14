@@ -683,8 +683,34 @@ fn set_variable_color_field(app: &mut FigApp, ui: &mut Ui, slot: &Slot, c: Color
         None => {
             app.run("proto.action.set", params);
         }
-        Some(done) => crate::typography::live(app, "Set variable value", "proto.action.set", params, done),
+        Some(done) => {
+            if !done {
+                let frame = ui.ctx().cumulative_frame_nr();
+                ui.ctx().data_mut(|d| d.insert_temp(scrub_seen_id(), frame));
+            }
+            crate::typography::live(app, SCRUB_LABEL, "proto.action.set", params, done);
+        }
     }
+}
+
+/// The undo step an opacity scrub of a set variable colour holds open until the scrub ends.
+const SCRUB_LABEL: &str = "Set variable value";
+
+/// The frame an opacity scrub of a set variable colour last went on in.
+fn scrub_seen_id() -> Id {
+    Id::unique("proto_set_scrub_seen")
+}
+
+/// End an opacity scrub whose field is gone (Escape closed the interaction editor under it, the
+/// action or its layer went): its undo step closes, so later edits get their own. Runs after the
+/// panels each frame.
+pub fn end_orphan_scrub(app: &mut FigApp, ctx: &egui::Context) {
+    let open = app.session.ds().ok().and_then(|d| d.interaction.as_ref()).is_some_and(|i| i.label == SCRUB_LABEL);
+    if !open || ctx.data(|d| d.get_temp::<u64>(scrub_seen_id())) == Some(ctx.cumulative_frame_nr()) {
+        return;
+    }
+    let _ = app.session.commit_interaction();
+    ctx.data_mut(|d| d.remove_temp::<u64>(scrub_seen_id()));
 }
 
 /// The colour typed as `text` (read as `parsed`): it keeps alpha `a` unless it carries its own,

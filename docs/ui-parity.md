@@ -233,7 +233,8 @@ in the table. `crates/ui-egui/src/shortcut_keys_tests.rs` drives the keys a look
 ## Sidebar colour control audit (2026-11-09)
 
 The Page background, Fill, Stroke and Selection colors reuse `widgets::paint_field`.
-The remaining custom controls are:
+The table lists the other colour controls the audit found: those still custom, and those
+since moved onto the shared row (their row says so).
 
 | Control | Implementation | Remaining difference |
 |---|---|---|
@@ -246,7 +247,7 @@ The remaining custom controls are:
 
 Device-colour presets and Developer Mode inspection swatches are display controls, so they
 are not colour/opacity editors. Variable cells and style editing live in separate windows.
-This audit records candidates for subsequent fixes; their behaviour is unchanged here.
+The custom controls are candidates for subsequent fixes.
 
 ## Revision history
 

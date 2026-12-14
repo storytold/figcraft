@@ -534,6 +534,15 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     if crate::stamp_wheel::open(app) {
         return true;
     }
+    // The colour picker of a set variable action's value sits over its interaction editor: Escape
+    // closes the picker first, and the next press the editor.
+    if key == Key::Escape
+        && matches!(app.ui.picker, Some(crate::colorpicker::PickerTarget::SetVariableValue { .. }))
+        && !egui::Popup::is_any_open(ctx)
+        && crate::colorpicker::close_if_open(app)
+    {
+        return true;
+    }
     if key == Key::Escape && crate::proto_panel::close_editor(ctx) {
         return true;
     }
