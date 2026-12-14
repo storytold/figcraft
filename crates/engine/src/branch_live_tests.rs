@@ -1249,7 +1249,8 @@ fn a_shared_branch_isnt_updated_from_main_while_reconnecting() {
 }
 
 /// An update from main is lost in a disconnect while the branch tab is in a gesture: once the
-/// gesture ends, only what the tab did since goes to the server, never the dropped update's half.
+/// gesture ends, only what the tab did since goes to the server, never the dropped update's half,
+/// and undoing that edit takes back only the edit.
 #[test]
 fn a_busy_branch_tab_catches_up_after_a_reconnect_without_resending_a_dropped_update() {
     let mut room = Room::new(base(), 2, 61);
@@ -1276,13 +1277,19 @@ fn a_busy_branch_tab_catches_up_after_a_reconnect_without_resending_a_dropped_up
     room.settle();
     assert_eq!(has_leaf(room.s(1), &id), (false, false), "the dropped update's head half wasn't sent");
     assert_eq!(has_leaf(room.s(0), &id), (false, false));
-    ok(room.s(1), "branch.open", json!({"id": id}));
-    assert_eq!(room.s(1).doc().unwrap().node(r).unwrap().name, "Renamed", "the tab's own edit was");
+    let name = |s: &Session| s.docs.iter().flat_map(|d| d.branches.iter()).find(|b| b.id == id).unwrap().head.node(r).unwrap().name.clone();
+    assert_eq!(name(room.s(1)), "Renamed", "the tab's own edit was");
+    room.s(0).active = tab;
+    ok(room.s(0), "edit.undo", json!({}));
+    room.settle();
+    assert_ne!(name(room.s(1)), "Renamed");
+    assert_eq!(has_leaf(room.s(1), &id), (false, false), "undo didn't bring the dropped update back");
 }
 
 /// The server applies an update from main but its answer is lost in a disconnect: on reconnect the
-/// branch has main's brush, its history records the update, and the branch tab's undo history from
-/// before it stays cleared, so undoing can't take the brush back out.
+/// branch has main's brush and the branch tab's undo history from before it stays cleared, so
+/// undoing can't take the brush back out. Without the answer, the branch's history doesn't record
+/// the update as this person's.
 #[test]
 fn an_update_applied_before_a_disconnect_keeps_the_undo_history_cleared() {
     let mut room = Room::new(base(), 2, 67);
@@ -1303,8 +1310,8 @@ fn an_update_applied_before_a_disconnect_keeps_the_undo_history_cleared() {
     room.settle();
     assert_eq!(has_leaf(room.s(0), &id), (true, true));
     assert_eq!(branch_undo(room.s(0), &id), 0, "nothing to undo past the update");
-    assert_eq!(updates(room.s(0), &id), 1);
-    assert!(!room.s(0).message.as_deref().is_some_and(|m| m.contains("update it again")), "{:?}", room.s(0).message);
+    assert_eq!(updates(room.s(0), &id), 0);
+    assert!(room.s(0).message.as_deref().is_some_and(|m| m.contains("has main's changes")), "{:?}", room.s(0).message);
 }
 
 /// Two edits refused ahead of an update from main the server accepts: each refusal goes to the
@@ -1337,5 +1344,110 @@ fn refusals_of_edits_sent_before_an_update_are_the_edits() {
     assert_eq!(has_leaf(room.s(0), &id), (true, true));
     assert_eq!(has_leaf(room.s(1), &id), (true, true));
     assert_eq!(branch_undo(room.s(0), &id), 0, "the accepted update's history stays cleared");
+    assert_eq!(updates(room.s(0), &id), 1);
+}
+
+/// An update from main that gives a layer's Star brush a new outline is lost in a disconnect while
+/// the branch tab is in a gesture, and then the tab changes that stroke's weight: the weight goes
+/// to the server, the outline the server never got doesn't.
+#[test]
+fn a_busy_branch_tabs_stroke_edit_after_a_reconnect_keeps_the_servers_outline() {
+    let mut room = Room::new(base(), 2, 73);
+    room.settle();
+    let main0 = room.s(0).active;
+    let (_, r) = frame_and_rect(room.server.document());
+    let first = star(room.s(0));
+    ok(room.s(0), "stroke.saveBrush", json!({"ids": [first], "name": "Star", "scatter": true}));
+    ok(room.s(0), "node.set", json!({"id": r, "props": {"strokes": ["#000000"], "strokeWeight": 4}}));
+    ok(room.s(0), "stroke.brush", json!({"ids": [r], "preset": "Star"}));
+    room.settle();
+    let id = ok(room.s(0), "branch.create", json!({"name": "Brushes"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    // Main gives the Star a new outline and draws the rectangle with it.
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    let other = ok(room.s(0), "node.create", json!({"type": "ellipse", "x": 0, "y": 0, "width": 60, "height": 20}))["id"].as_u64().unwrap();
+    ok(room.s(0), "stroke.saveBrush", json!({"ids": [other], "name": "Star", "scatter": true, "replace": true}));
+    ok(room.s(0), "stroke.brush", json!({"ids": [r], "preset": "Star"}));
+    room.settle();
+    let outline = |d: &Document| d.node(r).and_then(|n| n.stroke.brush.as_ref()).and_then(|b| b.custom.clone());
+    let branch = |s: &Session| s.docs.iter().flat_map(|d| d.branches.iter()).find(|b| b.id == id).unwrap().clone();
+    let old = outline(&branch(room.s(1)).base);
+    assert!(old.is_some() && old != outline(room.server.document()), "main's outline is new");
+    ok(room.s(0), "branch.updateFromMain", json!({"id": id}));
+    room.pump();
+    room.disconnect(0);
+    ok(room.s(0), "branch.open", json!({"id": id}));
+    let tab = room.s(0).active;
+    let shown = room.s(0).docs[tab].doc.clone();
+    room.s(0).docs[tab].text_preview = Some(shown);
+    room.reconnect(0);
+    room.settle();
+    room.s(0).docs[tab].text_preview = None;
+    ok(room.s(0), "node.set", json!({"id": r, "props": {"strokeWeight": 9}}));
+    room.settle();
+    let b = branch(room.s(1));
+    assert_eq!(b.head.node(r).unwrap().stroke.weight, 9.0, "the weight went");
+    assert_eq!(outline(&b.head), old, "the outline the server never got didn't");
+    assert_eq!(outline(&b.base), old);
+}
+
+/// A refusal clears what was waiting; an edit made after it is answered by its own echo, not by
+/// the late echo of an edit sent before it, so it survives a disconnect and reaches everyone.
+#[test]
+fn a_late_echo_after_a_refusal_leaves_a_newer_edit_waiting() {
+    let limits = figcraft_collab::Limits { max_changes: 3, ..figcraft_collab::Limits::default() };
+    let mut room = Room::new_with_limits(base(), 2, 79, limits);
+    room.settle();
+    let (f, r) = frame_and_rect(room.server.document());
+    let (a, b) = (star(room.s(0)), star(room.s(0)));
+    room.settle();
+    let id = ok(room.s(0), "branch.create", json!({"name": "Late"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    // Too many changes at once, refused; then a rename the server takes.
+    ok(room.s(0), "fill.set", json!({"ids": [f, r, a, b], "color": "#FF0000"}));
+    room.pump();
+    ok(room.s(0), "node.set", json!({"id": f, "props": {"name": "Taken"}}));
+    room.send_up(0);
+    // The refusal arrives, then person 0 edits again before the rename's echo comes.
+    room.receive(0);
+    assert!(room.s(0).message.as_deref().is_some_and(|m| m.contains("refused")), "{:?}", room.s(0).message);
+    ok(room.s(0), "node.set", json!({"id": r, "props": {"name": "Newer"}}));
+    room.pump();
+    room.receive(0);
+    // The newer edit hasn't reached the server when the connection drops.
+    room.disconnect(0);
+    room.reconnect(0);
+    room.settle();
+    let names = |s: &Session| {
+        let h = s.docs.iter().flat_map(|d| d.branches.iter()).find(|b| b.id == id).unwrap().head.clone();
+        (h.node(f).unwrap().name.clone(), h.node(r).unwrap().name.clone())
+    };
+    assert_eq!(names(room.s(1)), ("Taken".to_string(), "Newer".to_string()));
+    assert_eq!(names(room.s(0)), names(room.s(1)));
+}
+
+/// Two people update a shared branch from main at once: the server takes the first and refuses
+/// the second (main's brush is in already), and the second person's answer is lost in a
+/// disconnect. The branch's history holds one update, not one each.
+#[test]
+fn a_refused_update_whose_answer_is_lost_isnt_recorded() {
+    let mut room = Room::new(base(), 2, 83);
+    room.settle();
+    let main0 = room.s(0).active;
+    let id = ok(room.s(0), "branch.create", json!({"name": "Brushes"}))["id"].as_str().unwrap().to_string();
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    let on_main = star(room.s(0));
+    ok(room.s(0), "stroke.saveBrush", json!({"ids": [on_main], "name": "Leaf"}));
+    room.settle();
+    ok(room.s(1), "branch.updateFromMain", json!({"id": id}));
+    room.send_up(1);
+    ok(room.s(0), "doc.switch", json!({"index": main0}));
+    ok(room.s(0), "branch.updateFromMain", json!({"id": id}));
+    room.send_up(0);
+    room.disconnect(0);
+    room.reconnect(0);
+    room.settle();
+    assert_eq!(has_leaf(room.s(0), &id), (true, true));
+    assert_eq!(updates(room.s(1), &id), 1);
     assert_eq!(updates(room.s(0), &id), 1);
 }

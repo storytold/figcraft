@@ -21,8 +21,11 @@ pub(super) struct SyncedBranch {
     pub(super) confirmed: Replica,
     /// Optimistic local view (`confirmed` with `pending` applied on top).
     pub(super) view: Replica,
-    /// Local edits awaiting server echo (or reconnect).
-    pub(super) pending: Vec<Vec<Change>>,
+    /// Local edits awaiting server echo (or reconnect), each under its own number: the reply to a
+    /// request takes out its own batch, whatever was added or dropped meanwhile.
+    pub(super) pending: Vec<(u64, Vec<Change>)>,
+    /// The number the next batch in `pending` takes.
+    pub(super) next_batch: u64,
     /// The tab document as last diffed or installed.
     pub(super) synced: Arc<Document>,
     /// The open tab missed `view` during a gesture or preview: its own edits since `synced` go
@@ -39,21 +42,19 @@ pub(super) struct SyncedBranch {
     pub(super) sent: VecDeque<Sent>,
 }
 
-/// A request on its way to the server.
+/// A request on its way to the server, with the number of its batch in `pending`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Sent {
-    Edit,
-    Update,
+    Edit(u64),
+    Update(u64),
 }
 
 /// An update from main on its way to the server.
 pub(super) struct UpdateInFlight {
-    /// Where its head changes are in `pending`, while they are there.
-    at: Option<usize>,
-    /// The branch's base before it, and the base it asks for: what the server's base on
-    /// reconnect says of whether it got there.
+    /// The number of its head changes' batch in `pending`.
+    batch: u64,
+    /// The branch's base before it: still the server's base on reconnect, it didn't get there.
     before: Arc<Document>,
-    after: Arc<Document>,
     /// The branch tab's undo and redo history from before it, back if the server refuses it.
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -62,11 +63,67 @@ pub(super) struct UpdateInFlight {
 impl SyncedBranch {
     fn rebuild_view(&mut self) {
         let mut next = self.confirmed.clone();
-        for batch in &self.pending {
+        for (_, batch) in &self.pending {
             let _ = next.apply(batch, Mode::Lenient);
         }
         self.view = next;
     }
+
+    /// Queue `changes` in `pending`, their batch's number.
+    fn queue(&mut self, changes: Vec<Change>) -> u64 {
+        let n = self.next_batch;
+        self.next_batch += 1;
+        self.pending.push((n, changes));
+        n
+    }
+
+    /// Take batch `n` out of `pending`, when it is still there.
+    fn answered(&mut self, n: u64) {
+        self.pending.retain(|(k, _)| *k != n);
+    }
+}
+
+/// What a tab did since it last synced (`synced` to `doc`), on top of `view`, the branch as it is
+/// now. A property it changed takes only the fields it changed (a stroke's weight, not the brush
+/// outline it was shown with), so nothing it missed goes back with its own edits.
+fn rebase(view: &Replica, synced: &Document, doc: &Document) -> Document {
+    let changes = |from: &Document, to: &Document| diff(&Replica::new(from.clone()), to).map(|d| d.changes).unwrap_or_default();
+    let values = |cs: Vec<Change>| -> std::collections::HashMap<(figcraft_doc::NodeId, figcraft_collab::Prop), serde_json::Value> {
+        cs.into_iter().filter_map(|c| if let Change::Set { id, prop, value } = c { Some(((id, prop), value.0)) } else { None }).collect()
+    };
+    let own = changes(synced, doc);
+    // What `synced` and `view` have where `doc` differs.
+    let (was, now) = (values(changes(doc, synced)), values(changes(doc, view.document())));
+    let own = own
+        .into_iter()
+        .map(|c| match c {
+            Change::Set { id, prop, value } => {
+                let merged = match (value.0, was.get(&(id, prop)), now.get(&(id, prop))) {
+                    (serde_json::Value::Object(mine), Some(serde_json::Value::Object(old)), Some(serde_json::Value::Object(theirs))) => {
+                        let mut out = theirs.clone();
+                        for k in mine.keys().chain(old.keys()) {
+                            match (mine.get(k), old.get(k)) {
+                                (a, b) if a == b => {}
+                                (Some(v), _) => {
+                                    out.insert(k.clone(), v.clone());
+                                }
+                                (None, _) => {
+                                    out.remove(k);
+                                }
+                            }
+                        }
+                        serde_json::Value::Object(out)
+                    }
+                    (v, ..) => v,
+                };
+                Change::Set { id, prop, value: figcraft_collab::Json(merged) }
+            }
+            c => c,
+        })
+        .collect::<Vec<_>>();
+    let mut next = view.clone();
+    let _ = next.apply(&own, Mode::Lenient);
+    next.document().clone()
 }
 
 fn to_status(s: BranchState) -> BranchStatus {
@@ -122,6 +179,7 @@ impl Session {
                     confirmed: head_rep.clone(),
                     view: head_rep,
                     pending: Vec::new(),
+                    next_batch: 0,
                     synced,
                     stale: false,
                     confirmed_on_server: false,
@@ -156,24 +214,23 @@ impl Session {
         }
         // A tab that missed the branch as the server sent it during a gesture or preview: only
         // what it did since it last synced goes on top of the branch, never a diff against what it
-        // missed (which would send back what the server dropped or others changed).
-        let target = if stale {
-            let own = diff(&Replica::new((*sb.synced).clone()), &doc).map(|d| d.changes).unwrap_or_default();
-            let mut next = sb.view.clone();
-            let _ = next.apply(&own, Mode::Lenient);
-            Arc::new(next.document().clone())
-        } else {
-            doc.clone()
-        };
+        // missed (which would send back what the server dropped or others changed). Its undo and
+        // redo steps are made the same way, so stepping back doesn't bring back what it missed.
+        let target = if stale { Arc::new(rebase(&sb.view, &sb.synced, &doc)) } else { doc.clone() };
+        if stale && let Some(tab) = self.docs.get_mut(tab_idx) {
+            for step in tab.history.undo.iter_mut().chain(tab.history.redo.iter_mut()) {
+                step.doc = Arc::new(rebase(&sb.view, &sb.synced, &step.doc));
+            }
+        }
         let Ok(d) = diff(&sb.view, &target) else { return };
         sb.view = d.replica;
         sb.synced = doc.clone();
         // What the tab shows from now on, when it isn't what it has.
         let reconciled = stale.then(|| Arc::new(sb.view.document().clone()));
         if !d.changes.is_empty() {
-            sb.pending.push(d.changes.clone());
+            let n = sb.queue(d.changes.clone());
             if send_now {
-                sb.sent.push_back(Sent::Edit);
+                sb.sent.push_back(Sent::Edit(n));
             }
             if let Some(m) = self.docs.iter_mut().find(|d| d.uid == main_uid)
                 && let Some(b) = m.branches.iter_mut().find(|b| b.id == branch_id)
@@ -243,9 +300,9 @@ impl Session {
         sb.synced = new_head.clone();
         let (undo, redo) = history;
         let before = Arc::new(sb.base.document().clone());
-        sb.update = Some(UpdateInFlight { at: Some(sb.pending.len()), before, after: new_base.clone(), undo, redo });
-        sb.pending.push(hd.changes.clone());
-        sb.sent.push_back(Sent::Update);
+        let batch = sb.queue(hd.changes.clone());
+        sb.update = Some(UpdateInFlight { batch, before, undo, redo });
+        sb.sent.push_back(Sent::Update(batch));
         let req = BranchReq::UpdateFromMain { id: branch_id.to_string(), base_changes: bd.changes, head_changes: hd.changes };
         self.live.send(session_id, [ClientMsg::Branch(Box::new(req))]);
         true
@@ -337,9 +394,7 @@ impl Session {
                     // An update from main made before the branch reached the server goes too (it
                     // can't have been applied), giving the branch tab back its history.
                     if let Some(u) = old.update.take() {
-                        if let Some(at) = u.at.filter(|k| *k < old.pending.len()) {
-                            old.pending.remove(at);
-                        }
+                        old.answered(u.batch);
                         if let BranchReq::Create { name, .. } = &create_req {
                             self.message = Some(format!(
                                 "The connection dropped before the server answered the update from main of branch “{name}”; update it again"
@@ -352,10 +407,10 @@ impl Session {
                     }
                     resend.push(ClientMsg::Branch(Box::new(create_req)));
                     old.sent.clear();
-                    for batch in &old.pending {
+                    for (n, batch) in &old.pending {
                         if !batch.is_empty() {
                             resend.push(ClientMsg::Branch(Box::new(BranchReq::Edit { id: id.clone(), changes: batch.clone() })));
-                            old.sent.push_back(Sent::Edit);
+                            old.sent.push_back(Sent::Edit(*n));
                         }
                     }
                     if let Some(live) = self.live.sessions.get_mut(&session_id) {
@@ -393,23 +448,20 @@ impl Session {
         // go as an edit): the server's branch has it if it got there. The branch's base tells:
         // still the one it was made against, the update didn't get there, and the branch tab gets
         // back the history it cleared; otherwise main's changes are in the branch (from this
-        // update or another), and that history, which would undo them, stays cleared.
-        let (mut dropped, mut applied) = (None, false);
+        // update or someone else's), and that history, which would undo them, stays cleared. Only
+        // the server's answer says the update was this one, so the branch's history doesn't record
+        // it here.
+        let mut dropped = None;
         let previous = previous.map(|mut old| {
             if let Some(u) = old.update.take() {
-                if let Some(at) = u.at.filter(|k| *k < old.pending.len()) {
-                    old.pending.remove(at);
-                }
-                let same = |doc: &Document| diff(&base_rep, doc).is_ok_and(|d| d.changes.is_empty());
-                if same(&u.before) {
+                old.answered(u.batch);
+                if diff(&base_rep, &u.before).is_ok_and(|d| d.changes.is_empty()) {
                     self.message =
                         Some(format!("The connection dropped before the server got the update from main of branch “{}”; update it again", wb.name));
                     dropped = Some((u.undo, u.redo));
-                } else if same(&u.after) {
-                    applied = true;
                 } else {
                     self.message = Some(format!(
-                        "Branch “{}” was updated from main by someone else meanwhile; update it again to be sure it has main's latest",
+                        "The connection dropped before the server answered the update from main of branch “{}”; it has main's changes now",
                         wb.name
                     ));
                 }
@@ -423,21 +475,19 @@ impl Session {
             && !old.pending.is_empty()
         {
             let mut replayed = head_rep.clone();
-            for batch in &old.pending {
+            for (_, batch) in &old.pending {
                 let _ = replayed.apply(batch, Mode::Lenient);
             }
             if let Ok(net) = diff(&head_rep, replayed.document())
                 && !net.changes.is_empty()
             {
                 view_rep = net.replica;
-                pending.push(net.changes.clone());
+                pending.push((0, net.changes.clone()));
                 to_send = Some(ClientMsg::Branch(Box::new(BranchReq::Edit { id: wb.id.clone(), changes: net.changes })));
             }
         }
         let base_doc = Arc::new(base_rep.document().clone());
         let head_doc = Arc::new(view_rep.document().clone());
-        // The update got there: the branch's history records it, as the server's branch has it.
-        let updated = applied.then(|| Arc::new(head_rep.document().clone()));
         let id = wb.id.clone();
         let state = from_status(wb.status);
         self.live_branch_history_base(session_id, &id, base_rep.clone());
@@ -452,13 +502,15 @@ impl Session {
                     base: base_rep,
                     confirmed: head_rep,
                     view: view_rep,
+                    // The replayed batch, if any, is number 0.
+                    next_batch: 1,
                     pending,
                     synced,
                     stale,
                     confirmed_on_server: true,
                     pending_create: None,
                     update: None,
-                    sent: to_send.iter().map(|_| Sent::Edit).collect(),
+                    sent: to_send.iter().map(|_| Sent::Edit(0)).collect(),
                 },
             );
         }
@@ -488,9 +540,6 @@ impl Session {
         {
             t.history.undo = undo;
             t.history.redo = redo;
-        }
-        if let Some(head) = updated {
-            branches::note_updated(self, main_uid, &id, head);
         }
         to_send
     }
@@ -574,16 +623,9 @@ impl Session {
             return;
         }
         // The server answers in order, so this is the refusal of the oldest request still waiting.
-        let refused_update = if sb.sent.pop_front() == Some(Sent::Update) {
-            sb.update.take()
-        } else {
-            // An edit: an update sent after it is still on its way, its changes gone from
-            // `pending` with the rest.
-            if let Some(u) = sb.update.as_mut() {
-                u.at = None;
-            }
-            None
-        };
+        // (An edit's refusal leaves an update sent after it on its way; the reply to each request
+        // still to come takes out only its own batch, gone from `pending` now with the rest.)
+        let refused_update = if matches!(sb.sent.pop_front(), Some(Sent::Update(_))) { sb.update.take() } else { None };
         sb.pending.clear();
         sb.view = sb.confirmed.clone();
         let rollback = Arc::new(sb.confirmed.document().clone());
@@ -652,6 +694,7 @@ impl Session {
                     confirmed: head_rep.clone(),
                     view: head_rep,
                     pending: Vec::new(),
+                    next_batch: 0,
                     synced: head_doc.clone(),
                     stale: false,
                     confirmed_on_server: true,
@@ -690,14 +733,8 @@ impl Session {
         if !changes.is_empty() && sb.confirmed.apply(changes, Mode::Lenient).is_err() {
             return;
         }
-        if own_echo {
-            sb.sent.pop_front();
-        }
-        if own_echo && !sb.pending.is_empty() {
-            sb.pending.remove(0);
-            if let Some(u) = sb.update.as_mut() {
-                u.at = u.at.and_then(|k| k.checked_sub(1));
-            }
+        if own_echo && let Some(Sent::Edit(n)) = sb.sent.pop_front() {
+            sb.answered(n);
         }
         sb.rebuild_view();
         let head_doc = Arc::new(sb.view.document().clone());
@@ -725,13 +762,12 @@ impl Session {
         }
         // Its own update answered: its head changes leave `pending` (when still there), and the
         // branch's history records it as the server made it.
-        let mine = own_echo.then(|| sb.update.take()).flatten();
-        if own_echo {
-            sb.sent.pop_front();
-        }
-        if mine.as_ref().is_some_and(|u| u.at == Some(0)) && !sb.pending.is_empty() {
-            sb.pending.remove(0);
-        }
+        let mine = if own_echo && let Some(Sent::Update(n)) = sb.sent.pop_front() {
+            sb.answered(n);
+            sb.update.take()
+        } else {
+            None
+        };
         let updated = mine.map(|_| Arc::new(sb.confirmed.document().clone()));
         sb.rebuild_view();
         let base_doc = Arc::new(sb.base.document().clone());

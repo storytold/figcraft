@@ -132,6 +132,15 @@ impl Room {
         true
     }
 
+    /// Person `i` gets the oldest thing the server sent them that is still on its way.
+    pub(crate) fn receive(&mut self, i: usize) {
+        let p = &mut self.people[i];
+        if let Some(e) = p.down.pop_front() {
+            p.script.lock().unwrap().events.push(e);
+            p.s.live_poll();
+        }
+    }
+
     pub(crate) fn settle(&mut self) {
         let mut n = 0;
         while self.step() {
