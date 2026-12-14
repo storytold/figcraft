@@ -1,22 +1,28 @@
 //! Images pasted into the page. eframe's paste event carries only text, so an image copied
 //! elsewhere (a screenshot, a picture from a web page) comes in here, and reaches the app as an
 //! image paste event, the way the desktop shell sends one. The app then reads it as any clipboard
-//! image ([`take_png`]), under the same limits.
+//! image ([`take_png`]), under the same limits. An image pasted into a comment's composer goes back
+//! to that composer by itself, never through the paste event.
 
 use std::cell::RefCell;
 use std::sync::Arc;
 
 use egui::{Event, Key, RawInput};
 use figcraft_ui_egui::FigApp;
+use figcraft_ui_egui::comments::CommentPaste;
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
+
+/// A pasted image's contents, or why they couldn't be read.
+type Read = Result<Vec<u8>, String>;
 
 #[derive(Default)]
 struct Pasted {
     /// The image in this paste, until the next frame says whether to read it.
     file: Option<web_sys::File>,
-    /// Its contents once the browser has handed them over, or why it couldn't.
-    read: Option<Result<Vec<u8>, String>>,
+    /// The reads that ended since the last frame: each image's contents once the browser has handed
+    /// them over, or why it couldn't, with the comment composer it was pasted in, if any.
+    read: Vec<(Option<CommentPaste>, Read)>,
     /// For the app to take during this frame only: a paste it ignores (a panel field has the
     /// keyboard) must not linger for a later one.
     png: Option<Vec<u8>>,
@@ -53,30 +59,39 @@ fn image_file(data: &web_sys::DataTransfer) -> Option<web_sys::File> {
 /// paste our own copied layers, so it gives way to the image, as it does to text; Shift or Alt mean
 /// a command of its own, that doesn't read the clipboard.
 pub fn begin_frame(fig: &mut FigApp, raw_input: &mut RawInput, ctx: &egui::Context) {
-    let (file, read) = PASTED.with_borrow_mut(|p| {
+    let (file, reads) = PASTED.with_borrow_mut(|p| {
         p.png = None;
-        (p.file.take(), p.read.take())
+        (p.file.take(), std::mem::take(&mut p.read))
     });
     let command = |e: &Event| matches!(e, Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.shift || modifiers.alt);
     if let Some(file) = file.filter(|_| !raw_input.events.iter().any(command)) {
         raw_input.events.retain(|e| !matches!(e, Event::Key { key: Key::V, pressed: true, .. }));
-        // Where it was pasted, for when it comes (a comment's image waits for its own composer).
-        fig.image_paste_started();
+        // Pasted into a comment's composer: the image is that composer's, and is read only if its
+        // message has room for it.
+        let comment = fig.image_paste_started();
         let ctx = ctx.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let read = crate::web::read_file(&file).await;
-            PASTED.with_borrow_mut(|p| p.read = Some(read));
+            let read = match comment.as_ref().map(|c| figcraft_ui_egui::browser_fits(&file.name(), file.size(), c.room())) {
+                Some(Err(why)) => Err(why),
+                _ => crate::web::read_file(&file).await,
+            };
+            PASTED.with_borrow_mut(|p| p.read.push((comment, read)));
             ctx.request_repaint();
         });
     }
-    match read {
-        Some(Ok(png)) => {
-            PASTED.with_borrow_mut(|p| p.png = Some(png));
-            // The app reads the image from `take_png`, on the desktop from the clipboard itself.
-            raw_input.events.push(Event::PasteImage(Arc::default()));
+    // Before the frame draws: an image that arrives with the key that sends its message goes with it.
+    for (comment, read) in reads {
+        match (comment, read) {
+            (Some(comment), read) => fig.comment_paste_arrived(comment, read),
+            (None, Ok(png)) => {
+                let first = PASTED.with_borrow_mut(|p| p.png.replace(png).is_none());
+                // The app reads the image from `take_png`, on the desktop from the clipboard itself.
+                if first {
+                    raw_input.events.push(Event::PasteImage(Arc::default()));
+                }
+            }
+            (None, Err(why)) => fig.toast(why),
         }
-        Some(Err(why)) => fig.toast(why),
-        None => {}
     }
 }
 

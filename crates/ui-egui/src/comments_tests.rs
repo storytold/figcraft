@@ -1126,21 +1126,14 @@ fn picking_an_image_adds_it_to_the_draft() {
 
 #[test]
 fn pasting_clipboard_pixels_attaches_them_to_a_reply() {
-    struct BrowserClipboard;
-    impl Services for BrowserClipboard {
-        fn clipboard_get_png(&mut self) -> Option<Vec<u8>> {
-            Some(png())
-        }
-    }
     struct BitmapClipboard;
     impl Services for BitmapClipboard {
         fn clipboard_get_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
             Some((1, 1, vec![40, 120, 200, 255]))
         }
     }
-    let pastes: [(Box<dyn Services>, Event); 3] = [
+    let pastes: [(Box<dyn Services>, Event); 2] = [
         (Box::new(BitmapClipboard), Event::Paste(String::new())),
-        (Box::new(BrowserClipboard), Event::PasteImage(Default::default())),
         (Box::new(crate::NoServices), Event::PasteImage(Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::RED)))),
     ];
     for (clipboard, event) in pastes {
@@ -1151,8 +1144,6 @@ fn pasting_clipboard_pixels_attaches_them_to_a_reply() {
         u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
         u.app.ui.comments.show(id);
         u.frames(2, Vec::new);
-        // The web app says when the browser starts reading a pasted image (its event comes after).
-        u.app.image_paste_started();
         u.frame(vec![event]);
         key(&mut u, Key::Enter, Modifiers::NONE);
         let c = u.app.session.doc().unwrap().comment(id).unwrap();
@@ -1161,33 +1152,70 @@ fn pasting_clipboard_pixels_attaches_them_to_a_reply() {
     }
 }
 
+/// A thread open with its reply field focused and `text` typed in it.
+fn writing_reply(u: &mut Ui, id: u64, text: &str) {
+    u.app.ui.comments.reply = text.into();
+    u.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("comment_reply", id))));
+    u.frame(vec![]);
+}
+
 #[test]
-fn a_browser_paste_that_arrives_after_the_reply_went_stays_out_of_the_next_one() {
-    struct BrowserClipboard;
-    impl Services for BrowserClipboard {
-        fn clipboard_get_png(&mut self) -> Option<Vec<u8>> {
-            Some(png())
-        }
-    }
+fn a_browser_paste_goes_only_to_the_composer_it_was_pasted_in() {
     let mut s = Session::new();
     let id = add(&mut s, 100.0, 100.0, "Review", "Sam");
     let mut u = Ui::new(s);
-    u.app.services = Box::new(BrowserClipboard);
     u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
     u.app.ui.comments.show(id);
     u.frames(2, Vec::new);
-    // The image is pasted, and the reply goes before the browser has read it.
-    u.app.ui.comments.reply = "Looks good".into();
-    u.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("comment_reply", id))));
-    u.frame(vec![]);
-    u.app.image_paste_started();
+    let replies = |u: &Ui| u.app.session.doc().unwrap().comment(id).unwrap().replies.clone();
+    // Read in time for the key that sends the reply (both before the same frame): it goes with it.
+    writing_reply(&mut u, id, "With it");
+    let paste = u.app.image_paste_started().expect("pasted into the reply field");
+    u.app.comment_paste_arrived(paste, Ok(png()));
     key(&mut u, Key::Enter, Modifiers::NONE);
-    u.frame(vec![Event::PasteImage(Default::default())]);
+    assert_eq!(replies(&u).last().map(|r| r.attachments.len()), Some(1), "posted with the image");
+    // Two reads at once: the first reply goes before its image comes, the second waits for its own.
+    writing_reply(&mut u, id, "Without");
+    let first = u.app.image_paste_started().expect("pasted into the reply field");
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    writing_reply(&mut u, id, "Next");
+    let second = u.app.image_paste_started().expect("pasted into the next reply");
+    u.app.comment_paste_arrived(first, Ok(png()));
     u.frame(vec![]);
-    assert_eq!(comments(&u)["pending"], json!([]), "the next reply starts empty");
-    let c = u.app.session.doc().unwrap().comment(id).unwrap();
-    assert_eq!(c.replies.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Looks good"]);
-    assert!(c.replies.iter().all(|r| r.attachments.is_empty()));
+    assert_eq!(comments(&u)["pending"], json!([]), "the first image isn't the next reply's");
+    u.app.comment_paste_arrived(second, Ok(png()));
+    u.frame(vec![]);
+    assert_eq!(comments(&u)["pending"], json!([""]), "the second is");
+    assert!(replies(&u).iter().find(|r| r.text == "Without").is_some_and(|r| r.attachments.is_empty()));
+    // A read that ends after the composer closed goes nowhere: not to the canvas either.
+    let late = u.app.image_paste_started().expect("pasted into the reply field");
+    u.app.ui.comments.close();
+    let nodes = u.app.session.doc().unwrap().nodes().count();
+    u.app.comment_paste_arrived(late, Ok(png()));
+    u.frames(2, Vec::new);
+    assert_eq!((comments(&u)["pending"].clone(), u.app.session.doc().unwrap().nodes().count()), (json!([]), nodes));
+}
+
+#[test]
+fn a_browser_paste_has_only_the_room_its_message_has_left() {
+    let mut s = Session::new();
+    let id = add(&mut s, 100.0, 100.0, "Review", "Sam");
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    u.app.ui.comments.show(id);
+    u.frames(2, Vec::new);
+    writing_reply(&mut u, id, "");
+    let first = u.app.image_paste_started().expect("pasted into the reply field");
+    u.app.comment_paste_arrived(first.clone(), Ok(png()));
+    u.frame(vec![]);
+    let second = u.app.image_paste_started().expect("pasted into the reply field");
+    assert!(first.room() <= figcraft_doc::Attachment::MAX_BYTES && second.room() < first.room(), "{} {}", first.room(), second.room());
+    // A file over it is refused before it is read.
+    assert!(crate::browser_fits("big.png", (second.room() + 1) as f64, second.room()).is_err());
+    // Not pasted in a composer: an ordinary paste.
+    u.app.ui.comments.close();
+    u.frame(vec![]);
+    assert!(u.app.image_paste_started().is_none());
 }
 
 #[test]

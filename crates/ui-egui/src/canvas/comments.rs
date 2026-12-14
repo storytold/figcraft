@@ -65,14 +65,27 @@ pub struct CommentUi {
     /// Counts the composers opened: an image read that finishes later goes only to the one it was
     /// started from, not to a thread elsewhere that has the same id.
     composer: u64,
-    /// The composer (with its file and page) a browser image paste was made in while the browser
-    /// reads the image ([`FigApp::image_paste_started`]): only it takes the image when it comes.
-    paste_for: Option<Composing>,
 }
 
 /// A composer as an image read that finishes later checks it: the active file and page, and
 /// [`CommentUi::composing`].
 type Composing = (Option<(u64, NodeId)>, (u64, Option<u64>, Option<(u64, u64)>));
+
+/// An image pasted into a comment composer's field that the browser is still reading
+/// ([`FigApp::image_paste_started`]): it goes back with its read to that composer only
+/// ([`FigApp::comment_paste_arrived`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommentPaste {
+    to: Composing,
+    room: u64,
+}
+
+impl CommentPaste {
+    /// The bytes the composer's message still has room for: a larger image is refused unread.
+    pub fn room(&self) -> u64 {
+        self.room
+    }
+}
 
 /// An image or GIF waiting to go with the message being written, checked as it was attached
 /// ([`cc::attachment_image`]).
@@ -103,7 +116,6 @@ impl Default for CommentUi {
             viewing: None,
             place: None,
             composer: 0,
-            paste_for: None,
         }
     }
 }
@@ -1003,18 +1015,15 @@ fn pick_image(app: &mut FigApp) {
 /// Images pasted into the composer field `field`, or dropped on its popover `area`, go with the
 /// message being written.
 fn take_images(app: &mut FigApp, ctx: &egui::Context, field: Id, area: Rect) {
-    // A browser reads a pasted image after the paste, and says when it has: the image goes to the
-    // composer it was pasted in if this is that one still, whatever has the keyboard by then.
+    // A browser's image read that ends (an image paste event without pixels) wasn't pasted here: one
+    // pasted into a composer goes back to it by itself (`FigApp::comment_paste_arrived`).
     let browser = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PasteImage(img) if img.pixels.is_empty())));
-    let pasted = if browser {
-        app.ui.comments.paste_for.take().is_some_and(|p| p == composing_here(app))
-    } else {
-        ctx.memory(|m| m.has_focus(field))
-            && ctx
-                .input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_)) || crate::menus::is_paste_key(e)))
-    };
     // A control-channel frame never reads the person's clipboard.
-    if pasted && !app.control_synthetic {
+    if !browser
+        && ctx.memory(|m| m.has_focus(field))
+        && !app.control_synthetic
+        && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_)) || crate::menus::is_paste_key(e)))
+    {
         if let Some(path) = app.services.clipboard_image_file() {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             match figcraft_engine::file_access::read_capped(&path, Attachment::MAX_BYTES) {
@@ -1025,7 +1034,7 @@ fn take_images(app: &mut FigApp, ctx: &egui::Context, field: Id, area: Rect) {
             .services
             .clipboard_get_png()
             .or_else(|| {
-                // The desktop event carries pixels. A browser event signals that clipboard_get_png is ready.
+                // The desktop event carries pixels.
                 let img = ctx.input(|i| {
                     i.events.iter().find_map(|e| match e {
                         egui::Event::PasteImage(img) if !img.pixels.is_empty() => Some(img.clone()),
@@ -1049,15 +1058,30 @@ fn composing_here(app: &FigApp) -> Composing {
 }
 
 impl FigApp {
-    /// The browser began reading an image pasted into the page (it says when the image is there
-    /// with an empty image paste event). Pasted into a comment composer's field, the image is that
-    /// composer's: it doesn't go to the next reply, or to another thread or file, if the message
-    /// goes or the composer changes meanwhile.
-    pub fn image_paste_started(&mut self) {
+    /// The browser is about to read an image pasted into the page. Pasted into a comment composer's
+    /// field, the image is that composer's: the read goes back with what this returns to
+    /// [`comment_paste_arrived`](Self::comment_paste_arrived), and is refused unread when it is
+    /// over [`CommentPaste::room`]. `None`: not a comment's, an ordinary image paste.
+    pub fn image_paste_started(&self) -> Option<CommentPaste> {
         let cu = &self.ui.comments;
         let field = if cu.draft.is_some() { Some(Id::unique("comment_draft_text")) } else { cu.open.map(reply_id) };
         let focused = field.is_some_and(|f| self.ui_context.as_ref().is_some_and(|ctx| ctx.memory(|m| m.has_focus(f))));
-        self.ui.comments.paste_for = focused.then(|| composing_here(self));
+        let room = Attachment::MAX_BYTES.saturating_sub(cu.pending.iter().map(|p| p.data.byte_len()).sum::<u64>());
+        focused.then(|| CommentPaste { to: composing_here(self), room })
+    }
+
+    /// The image pasted into a comment composer ([`image_paste_started`](Self::image_paste_started))
+    /// was read (or couldn't be, saying why): it goes with that composer's message, if the composer
+    /// is still the one it was pasted in. Otherwise (the message went, the composer closed or
+    /// changed) it is dropped, and never pasted anywhere else.
+    pub fn comment_paste_arrived(&mut self, paste: CommentPaste, read: Result<Vec<u8>, String>) {
+        if paste.to != composing_here(self) {
+            return;
+        }
+        match read {
+            Ok(bytes) => attach(self, String::new(), bytes),
+            Err(why) => self.toast(why),
+        }
     }
 }
 
