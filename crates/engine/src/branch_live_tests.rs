@@ -1869,14 +1869,48 @@ fn a_recovery_copy_keeps_the_undecided_merge_out() {
     let (doc, _, _) = crate::branches::recovery_copy(&s, s.ds().unwrap());
     assert_ne!(doc.node(rect).unwrap().name, "Proposal");
     assert_eq!(doc.node(frame).unwrap().name, "After merge");
-    // An edit to what the merge changed can't be told apart from it: the file comes back as it
-    // was before the merge, with everything as a version beside it.
+    // An edit to what the merge changed keeps its value; the rest of the merge stays out.
     ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Proposal, edited"}}));
     let (doc, versions, _) = crate::branches::recovery_copy(&s, s.ds().unwrap());
-    assert_ne!(doc.node(rect).unwrap().name, "Proposal, edited");
-    let kept = versions.last().unwrap();
-    assert!(kept.name.contains("undecided merge"), "{}", kept.name);
-    assert_eq!(kept.document().unwrap().node(rect).unwrap().name, "Proposal, edited");
+    assert_eq!(doc.node(rect).unwrap().name, "Proposal, edited");
+    assert_eq!(doc.node(frame).unwrap().name, "After merge");
+    assert!(page_names(&doc).iter().all(|n| n != "Proposed page"), "{:?}", page_names(&doc));
+    assert_eq!(versions.len(), s.ds().unwrap().versions.len(), "nothing goes into the history");
+}
+
+fn page_names(doc: &Document) -> Vec<String> {
+    doc.pages.iter().filter_map(|p| doc.node(*p)).map(|p| p.name.clone()).collect()
+}
+
+#[test]
+fn a_recovery_copy_keeps_a_layer_drawn_on_what_the_undecided_merge_added() {
+    let (mut s, ..) = merge_waiting();
+    let page = s.doc().unwrap().pages.iter().copied().find(|p| s.doc().unwrap().node(*p).unwrap().name == "Proposed page").unwrap();
+    ok(&mut s, "page.select", json!({"id":page}));
+    let drawn = crate::params::id_of(&ok(&mut s, "shape.rectangle", json!({"x":0,"y":0,"width":10,"height":10}))["id"]).unwrap();
+    let (doc, _, _) = crate::branches::recovery_copy(&s, s.ds().unwrap());
+    assert!(doc.contains(drawn) && doc.contains(page), "the layer comes back with the page it is on");
+}
+
+#[test]
+fn a_recovery_copy_keeps_an_edit_to_the_undecided_merge_when_the_history_is_full() {
+    let doc = base();
+    let (_, rect) = frame_and_rect(&doc);
+    let (mut s, script, mut server, peer) = reviewing_guest(&doc);
+    let main = s.active;
+    for i in 0..figcraft_format::MAX_VERSIONS {
+        ok(&mut s, "file.saveVersion", json!({"name": format!("v{i}")}));
+    }
+    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Proposal"}}));
+    exchange(&mut s, &script, &mut server, peer);
+    assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Proposal, edited"}}));
+    let (doc, versions, _) = crate::branches::recovery_copy(&s, s.ds().unwrap());
+    assert_eq!(doc.node(rect).unwrap().name, "Proposal, edited");
+    assert_eq!(versions.len(), figcraft_format::MAX_VERSIONS);
 }
 
 #[test]
@@ -1995,6 +2029,29 @@ fn a_peers_review_decision_is_unsaved_work_in_a_local_file() {
     let review = ok(&mut reopened, "branch.review", json!({"id":id}));
     let _ = std::fs::remove_file(&path);
     assert_eq!(review["reviewers"]["Pat"]["note"], "Looks right");
+}
+
+#[test]
+fn a_peers_review_decision_makes_an_earlier_recovery_copy_due_again() {
+    use figcraft_collab::{BranchEvent, ServerMsg};
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let (mut s, script, mut server, peer) = reviewing_guest(&base());
+    let main = s.active;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].as_str().unwrap().to_owned();
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "branch.requestReview", json!({"id":id,"reviewer":"Pat"}));
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    let copied = crate::branches::stamp(&s, s.ds().unwrap());
+    let review = BranchReview { decision: Decision::ChangesRequested, note: "Tighten the spacing".into() };
+    let event = BranchEvent::Reviewed { id: id.clone(), rev: 9, author: peer + 1, reviewer: "Pat".into(), review };
+    push(&script, vec![Event::Sync(ServerMsg::Branch(Box::new(event)))]);
+    s.live_poll();
+    assert!(crate::branches::needs_copy(&s, s.ds().unwrap()));
+    assert_ne!(crate::branches::stamp(&s, s.ds().unwrap()), copied, "the copy written before is out of date");
+    let (_, _, branches) = crate::branches::recovery_copy(&s, s.ds().unwrap());
+    let pat = &branches.iter().find(|b| b.id == id).unwrap().reviewers["Pat"];
+    assert_eq!((pat.decision, pat.note.as_str()), (Decision::ChangesRequested, "Tighten the spacing"));
 }
 
 #[test]

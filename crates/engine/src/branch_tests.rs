@@ -482,10 +482,21 @@ fn acknowledging_an_earlier_download_leaves_a_later_ones_edits_unsaved() {
     assert_eq!(ok(&mut s, "file.markSaved", json!({"download": first}))["saved"], true);
     assert!(s.docs[0].is_dirty(), "the edit was only in the second download");
     assert_eq!(ok(&mut s, "file.markSaved", json!({"download": first}))["saved"], false, "acknowledged already");
-    assert!(s.execute("file.markSaved", &json!({})).is_err(), "an acknowledgement names its download");
     assert!(s.docs[0].is_dirty());
     assert_eq!(ok(&mut s, "file.markSaved", json!({"download": second}))["saved"], true);
     assert!(!s.docs[0].is_dirty(), "the second download held the edit");
+}
+
+#[test]
+fn an_acknowledgement_without_an_id_saves_the_only_download_as_it_was_taken() {
+    let (mut s, _, r) = branched();
+    s.active = 0;
+    ok(&mut s, "fill.set", json!({"ids": [r[1]], "color": "#0000FF"}));
+    ok(&mut s, "file.saveAs", json!({"data": true}));
+    ok(&mut s, "fill.set", json!({"ids": [r[0]], "color": "#00FF00"}));
+    assert_eq!(ok(&mut s, "file.markSaved", json!({}))["saved"], true);
+    assert!(s.docs[0].is_dirty(), "the edit made after the download stays unsaved");
+    assert!(s.execute("file.markSaved", &json!({})).is_err(), "no download is left to acknowledge");
 }
 
 #[test]

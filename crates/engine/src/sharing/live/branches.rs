@@ -825,7 +825,10 @@ impl Session {
         let rows = update(&m.branches[i].reviewers)?;
         let branch = if unsaved { &mut m.branches_mut()[i] } else { &mut m.branches[i] };
         branch.reviewers = rows;
-        Some(branch.name.clone())
+        let name = branch.name.clone();
+        // A recovery copy taken before is of the reviews as they were.
+        m.revision += 1;
+        Some(name)
     }
 
     fn finish_branch_review(&mut self, main: u64, id: &str) -> Option<PendingReview> {

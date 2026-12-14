@@ -368,11 +368,21 @@ pub(super) fn mark_saved(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(json!({"saved": mark_tab_saved(s, i)?}));
         }
         (Some(_), true) => return Err(bad(cmd, "download or current, not both")),
+        // Named neither, as before downloads had ids: the active file's download, when it has just
+        // one still of the file as it is saved. With more, which one arrived is unclear.
         (None, false) => {
-            return Err(bad(
-                cmd,
-                "download: the id `file.saveAs {data: true}` returned (or current: true for the file as it is now, written another way)",
-            ));
+            let i = crate::branches::file_tab(s);
+            let eligible: Vec<u64> =
+                s.docs.get(i).map(|ds| ds.downloads.iter().filter(|(_, d)| d.is_of(ds)).map(|(id, _)| *id).collect()).unwrap_or_default();
+            match eligible.as_slice() {
+                [only] => *only,
+                _ => {
+                    return Err(bad(
+                        cmd,
+                        "download: the id `file.saveAs {data: true}` returned (or current: true for the file as it is now, written another way)",
+                    ));
+                }
+            }
         }
     };
     // The tab the download was taken of, whichever is active now. Unknown: acknowledged already,

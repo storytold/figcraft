@@ -306,6 +306,59 @@ fn a_copy_that_cant_be_merged_opens_beside_the_file() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// What the app sent reaches the server, and every answer and broadcast comes back to it.
+fn relay(s: &mut Session, script: &Shared, server: &mut Server, from: u32) {
+    s.live_sync();
+    let sent = std::mem::take(&mut script.lock().unwrap().sent);
+    for m in sent {
+        for o in server.receive(from, m) {
+            match o {
+                Outgoing::To(to, m) if to == from => script.lock().unwrap().events.push(Event::Sync(m)),
+                Outgoing::All(m) => script.lock().unwrap().events.push(Event::Sync(m)),
+                _ => {}
+            }
+        }
+    }
+    s.live_poll();
+}
+
+#[test]
+fn an_edit_to_a_merge_the_server_never_decided_comes_back_after_a_crash() {
+    let root = root("undecided-merge");
+    let (mut s, script, mut server, me) = shared();
+    let main = s.active;
+    let rect = {
+        let d = s.doc().unwrap();
+        d.node(d.pages[0]).unwrap().children[0]
+    };
+    // The server shares branches and decides their merges.
+    script.lock().unwrap().events.extend([
+        Event::Sync(ServerMsg::Branch(Box::new(figcraft_engine::figcraft_collab::BranchEvent::ReviewsReady))),
+        Event::Sync(ServerMsg::Branches(vec![])),
+    ]);
+    s.live_poll();
+    let id = s.execute("branch.create", &json!({})).unwrap()["id"].clone();
+    relay(&mut s, &script, &mut server, me);
+    s.execute("node.set", &json!({"id": rect, "props": {"name": "Proposal"}})).unwrap();
+    relay(&mut s, &script, &mut server, me);
+    let merged = s.execute("branch.merge", &json!({"id": id})).unwrap();
+    assert_eq!(merged["pending"], true, "{merged}");
+    s.execute("doc.switch", &json!({"index": main})).unwrap();
+    // An edit to what the merge changed; neither reaches the server before the app dies.
+    s.execute("node.set", &json!({"id": rect, "props": {"name": "Proposal, edited"}})).unwrap();
+    script.lock().unwrap().sent.clear();
+    crash(&s, &root);
+    let (mut next, script, r, _) = restart(&s, &root);
+    arrive(&mut next, &script, &mut server);
+    assert!(
+        next.docs.iter().any(|d| d.doc.node(rect).is_some_and(|n| n.name == "Proposal, edited")),
+        "the edit comes back: {:?}",
+        next.docs.iter().map(|d| d.doc.node(rect).map(|n| n.name.clone())).collect::<Vec<_>>()
+    );
+    drop(r);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_copy_whose_server_cant_be_reached_opens_as_any_other() {
     let root = root("offline");

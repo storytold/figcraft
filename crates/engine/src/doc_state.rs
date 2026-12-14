@@ -27,6 +27,17 @@ impl PendingMerge {
         doc.mark_dirty(touched);
         Ok(Arc::new(doc))
     }
+
+    /// `doc` without this merge, but with every change made since, also to what the merge
+    /// changed: such a change keeps its value, and a layer of the merge's it needs comes back with
+    /// it. An error when the result isn't a valid document.
+    pub(crate) fn edits_kept_of(&self, doc: &Arc<Document>) -> std::result::Result<Arc<Document>, String> {
+        use figcraft_collab::merge::{self, Side};
+        let plan = merge::plan(&self.merged, doc, &self.before).map_err(|e| e.to_string())?;
+        let (mut doc, touched) = plan.merge(&self.before, Side::Branch, &|_| Some(Side::Branch)).map_err(|e| e.to_string())?;
+        doc.mark_dirty(touched);
+        Ok(Arc::new(doc))
+    }
 }
 
 /// One undo step.
