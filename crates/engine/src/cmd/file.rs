@@ -51,7 +51,7 @@ pub use save::{CompletedNativeSave, PreparedNativeSave};
 pub use save::{FileSnapshot, file_bytes, file_bytes_at, thumbnail};
 use save::{cancel_saves, color_profile, mark_saved, save, save_as};
 pub use version::MAX_AUTOSAVES;
-pub(crate) use version::{add_version, keep_in_history, read_version, unique_id};
+pub(crate) use version::{add_version, add_version_of, keep_in_history, read_version, unique_id};
 use version::{autosave, compare_versions, restore_version, save_version, version_index, version_json, version_list};
 
 /// A new file of `kind` in a tab of its own.
@@ -114,14 +114,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.saveAs",
             "Save as",
-            "{path | data: true (no path: returns the file as base64 `data` with its `name`, for a download)} (no extension adds .figcraft); a .fig path writes an experimental export copy of the shown document with `warnings`, keeping the native path, unsaved changes and version preview",
+            "{path | data: true (no path: returns the file as base64 `data` with its `name` and a `download` id for file.markSaved, for a download)} (no extension adds .figcraft); a .fig path writes an experimental export copy of the shown document with `warnings`, keeping the native path, unsaved changes and version preview",
             false,
             save_as
         ),
         spec!(
             "file.markSaved",
             "Mark saved",
-            "{}  clears the unsaved changes of the active tab's file and its branch tabs: run it once the file from `file.saveAs {data: true}` was delivered (a refused download keeps them)",
+            "{download (the id `file.saveAs {data: true}` returned) | current: true (the active tab's file as it is now was written another way); neither: the active file's only download}  clears the unsaved changes of that download's file and its branch tabs as of the download: run it once its file was delivered (a refused download keeps them; edits since stay unsaved) → {saved}",
             false,
             mark_saved
         ),
@@ -570,6 +570,8 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     cancel_saves(s, uid);
     let active_uid = s.docs.get(s.active).map(|d| d.uid);
     s.remember_view(i);
+    // Review notes its session never sent stay with the file, for when it opens again.
+    s.review_drafts_tab_closed(uid);
     s.remove_tabs(|d| d.uid == uid);
     s.restore_closed(uid);
     if let Some(path) = reopenable {

@@ -488,6 +488,7 @@ fn legacy_active_document_keeps_version_and_branch_snapshots_legacy() {
         state: BranchState::Active,
         base: Arc::new(rich.clone()),
         head: Arc::new(rich),
+        reviewers: Default::default(),
         versions: Vec::new(),
     }];
     let archive_bytes = save_bytes_with_history(&active, None, &versions, &branches).unwrap();
@@ -538,6 +539,7 @@ fn stored_compact_version_normalizes_to_legacy_when_active_doc_is_legacy() {
         state: BranchState::Active,
         base: Arc::new(plain.clone()),
         head: Arc::new(plain.clone()),
+        reviewers: Default::default(),
         versions: loaded.versions.clone(),
     };
     let bytes = save_bytes_with_history(&plain, None, &loaded.versions, std::slice::from_ref(&branch)).unwrap();

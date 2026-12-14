@@ -1339,3 +1339,241 @@ fn branch_messages_leave_plugin_data_out_for_older_peers() {
     let new_list = list(join_as(&mut server, hello("New"), Access::Edit).1);
     assert!(!has(&old_list[0].head_diff) && has(&new_list[0].head_diff));
 }
+
+#[test]
+fn a_main_only_editor_still_resumes_after_a_restart() {
+    let (doc, _, _, _) = doc();
+    let mut server = Server::new(doc, "tok", Limits::default());
+    let owner = join_editor(&mut server, "Owner");
+    server.receive(owner, create_req("b", "Branch", server.seq(), vec![], vec![]));
+    let older = || {
+        let mut h = hello("Older editor");
+        h.client_version = h.client_version.split_whitespace().filter(|w| *w != crate::message::BRANCH_REVIEWS).collect::<Vec<_>>().join(" ");
+        h
+    };
+    let before = server.state().unwrap();
+    server.journaling(true);
+    let (old, _) = join_as(&mut server, older(), Access::Edit);
+    let (session, seq) = (before.session, server.seq());
+    let back = |client_id| Hello { resume: Some(crate::message::Resume { session, client_id, seq, secret: 7 }), ..older() };
+    // Restarted from a snapshot taken since, or from an older one and the journal.
+    let from_snapshot = Server::restore(server.state().unwrap(), "tok", Limits::default()).unwrap();
+    let mut from_journal = Server::restore(before, "tok", Limits::default()).unwrap();
+    for entry in server.take_journal() {
+        from_journal.replay(entry).unwrap();
+    }
+    for mut restarted in [from_snapshot, from_journal] {
+        assert!(restarted.join_as(back(old), Access::Edit).is_ok(), "admitted without branches, it may come back");
+        // Without that record, an older editor's queue could hold half of a branch merge.
+        assert!(restarted.join_as(back(owner), Access::Edit).is_err());
+    }
+}
+
+#[test]
+fn review_responses_belong_to_the_invited_editor() {
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let (doc, _, frame, _) = doc();
+    let mut server = Server::new(doc, "tok", Limits::default());
+    let owner = join_editor(&mut server, "Owner");
+    let lee = join_editor(&mut server, "Lee");
+    let (viewer, _) = join_as(&mut server, hello("Lee"), Access::View);
+    server.receive(owner, create_req("b", "Branch", server.seq(), vec![], vec![]));
+    let request = |decision| {
+        ClientMsg::Branch(Box::new(BranchReq::Review {
+            id: "b".into(),
+            reviewer: "Lee".into(),
+            review: BranchReview { decision, note: String::new() },
+        }))
+    };
+    server.receive(owner, request(Decision::Requested));
+    let mut old_hello = hello("Older editor");
+    old_hello.client_version =
+        old_hello.client_version.split_whitespace().filter(|w| *w != crate::message::BRANCH_REVIEWS).collect::<Vec<_>>().join(" ");
+    let (old, welcome) = join_as(&mut server, old_hello, Access::Edit);
+    assert!(!welcome.iter().any(|o| matches!(o, Outgoing::To(_, ServerMsg::Branches(_)))));
+    let split_merge = ClientMsg::Branch(Box::new(BranchReq::SetState { id: "b".into(), status: BranchStatus::Merged }));
+    let edit_main = |seq, batch, name: &str| ClientMsg::Changes {
+        base_seq: seq,
+        batch_id: batch,
+        changes: vec![Change::Set { id: frame, prop: Prop::Name, value: Json::of(name).unwrap() }],
+    };
+    server.receive(old, edit_main(server.seq(), 1, "Before decision"));
+    assert_eq!(server.document().node(frame).unwrap().name, "Before decision");
+    server.receive(lee, request(Decision::ChangesRequested));
+    assert!(server.receive(old, split_merge.clone()).is_empty());
+    let untagged = edit_main(server.seq(), 2, "After decision");
+    let before = server.seq();
+    server.receive(old, untagged.clone());
+    assert_eq!(server.seq(), before + 1);
+    assert_eq!(server.document().node(frame).unwrap().name, "After decision");
+    assert!(server.receive(old, split_merge).is_empty());
+    assert_eq!(server.state().unwrap().branches[0].status, BranchStatus::Active);
+    let seq = server.seq();
+    server.receive(owner, untagged);
+    assert_eq!(server.seq(), seq + 1, "current editors can still edit main");
+    let pending = server.state().unwrap();
+    for peer in [owner, viewer] {
+        let out = server.receive(peer, request(Decision::Approved));
+        assert!(matches!(&out[..], [Outgoing::To(to, ServerMsg::Branch(ev))] if *to == peer && matches!(**ev, BranchEvent::ReviewRejected { .. })));
+        assert_eq!(server.state().unwrap(), pending);
+    }
+    server.journaling(true);
+    server.receive(lee, request(Decision::Approved));
+    let mut restored = Server::restore(pending, "tok", Limits::default()).unwrap();
+    for entry in server.take_journal() {
+        restored.replay(entry).unwrap();
+    }
+    assert_eq!(restored.state().unwrap().reviews["b"]["Lee"].decision, Decision::Approved);
+
+    // Main and branch state also recover together when the server has only its journal.
+    server.receive(
+        owner,
+        ClientMsg::Merge {
+            id: "b".into(),
+            rev: server.state().unwrap().branches[0].rev,
+            confirmed: false,
+            base_seq: server.seq(),
+            batch_id: 3,
+            changes: vec![],
+        },
+    );
+    let entries = server.take_journal();
+    assert!(matches!(&entries[..], [Journal::BranchMerge { .. }]));
+    for entry in entries {
+        restored.replay(entry).unwrap();
+    }
+    assert_eq!(restored.state().unwrap(), server.state().unwrap());
+}
+
+#[test]
+fn legacy_resume_requires_a_known_main_only_connection() {
+    let (doc, ..) = doc();
+    let mut server = Server::new(doc, "tok", Limits::default());
+    let owner = join_editor(&mut server, "Owner");
+    server.receive(owner, create_req("b", "Draft", 0, vec![], vec![]));
+    let mut legacy = Hello { client_version: "0.19 branches".into(), ..hello("Guest") };
+    let (id, welcome) = server.join(legacy.clone()).unwrap();
+    let Some(Outgoing::To(_, w)) = welcome.into_iter().next() else { panic!("no welcome") };
+    legacy.resume = Some(Client::join(w).unwrap().resume());
+    server.leave(id);
+    assert_eq!(server.join(legacy.clone()).unwrap().0, id);
+    // A snapshot without the record (written before it was kept) cannot tell: a previously
+    // issued ID might have queued a split merge after an upgrade.
+    let mut state = server.state().unwrap();
+    assert!(state.main_only.contains(&id));
+    state.main_only.clear();
+    let mut restarted = Server::restore(state, "tok", Limits::default()).unwrap();
+    assert!(matches!(restarted.join(legacy.clone()), Err(ServerMsg::Refused { .. })));
+    legacy.resume = None;
+    assert!(restarted.join(legacy).is_ok());
+}
+
+#[test]
+fn capacity_refused_branch_merge_leaves_no_checkpoint_on_snapshot_resume() {
+    let (doc, _, frame, rect) = doc();
+    let mut server = Server::new(doc, "tok", Limits { max_log_batches: 0, ..Default::default() });
+    let (peer, out) = server.join(hello("Ada")).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!() };
+    let mut c = Client::join(welcome).unwrap();
+    server.receive(peer, create_req("b", "Draft", 0, vec![], vec![]));
+    let rev = server.state().unwrap().branches[0].rev;
+    let mut doc = c.document().clone();
+    doc.node_mut(rect).unwrap().name = "Branch edit".into();
+    let Some(ClientMsg::Merge { batch_id, .. }) = c.merge_branch(&doc, "b", rev, false).unwrap() else { panic!() };
+    // Capacity is checked by the hub before the merge is admitted. Its reply is lost.
+    server.journaling(true);
+    let out = server.refuse_batch(peer, batch_id, "File capacity reached".into(), vec![]);
+    assert!(matches!(out.as_slice(), [Outgoing::To(_, ServerMsg::Reject { .. })]));
+    assert!(matches!(server.take_journal().as_slice(), [Journal::Refused { .. }]));
+    doc.node_mut(frame).unwrap().name = "Smaller edit".into();
+    server.receive(peer, c.edit(&doc).unwrap().unwrap());
+    server.leave(peer);
+    let ClientMsg::Hello(h) = c.reconnect(hello("Ada")) else { panic!() };
+    let (_, out) = server.join(h).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!() };
+    c.receive(welcome, &crate::NoRecompute).unwrap();
+    assert!(c.take_merges().is_empty());
+    assert_eq!(c.document().node(frame).unwrap().name, "Smaller edit");
+    assert_ne!(c.document().node(rect).unwrap().name, "Branch edit");
+    assert_eq!(server.state().unwrap().branches[0].status, BranchStatus::Active);
+}
+
+#[test]
+fn a_merge_whose_refusal_the_server_no_longer_remembers_is_not_taken_as_accepted() {
+    let (doc, _, frame, rect) = doc();
+    let mut server = Server::new(doc, "tok", Limits { max_log_batches: 0, ..Default::default() });
+    let (peer, out) = server.join(hello("Ada")).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!() };
+    let mut c = Client::join(welcome).unwrap();
+    server.receive(peer, create_req("b", "Draft", 0, vec![], vec![]));
+    let rev = server.state().unwrap().branches[0].rev;
+    let mut doc = c.document().clone();
+    doc.node_mut(rect).unwrap().name = "Branch edit".into();
+    let Some(ClientMsg::Merge { batch_id, .. }) = c.merge_branch(&doc, "b", rev, false).unwrap() else { panic!() };
+    // Refused, its reply lost; an accepted edit moves the file past what the log keeps, and so
+    // many later refusals follow that the merge's is forgotten.
+    let _ = server.refuse_batch(peer, batch_id, "File capacity reached".into(), vec![]);
+    doc.node_mut(frame).unwrap().name = "Smaller edit".into();
+    let Some(edit @ ClientMsg::Changes { batch_id: edited, .. }) = c.edit(&doc).unwrap() else { panic!() };
+    server.receive(peer, edit);
+    for later in 1..=crate::message::MAX_REFUSED as u64 {
+        let _ = server.refuse_batch(peer, edited + later, "File capacity reached".into(), vec![]);
+    }
+    server.leave(peer);
+    let ClientMsg::Hello(h) = c.reconnect(hello("Ada")) else { panic!() };
+    let (_, out) = server.join(h).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!() };
+    c.receive(welcome, &crate::NoRecompute).unwrap();
+    assert!(c.take_merges().is_empty(), "no merged version of what may have been refused");
+    assert_eq!(c.document().node(frame).unwrap().name, "Smaller edit");
+    assert_ne!(c.document().node(rect).unwrap().name, "Branch edit");
+    assert_eq!(server.state().unwrap().branches[0].status, BranchStatus::Active);
+}
+
+#[test]
+fn a_review_whose_decision_would_outgrow_a_message_is_refused_before_it_is_kept() {
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let review = BranchReview { decision: Decision::Requested, note: "Check the spacing. ".repeat(100) };
+    let size = |m: ServerMsg| crate::message::encode(&m).unwrap().len();
+    // The list of the branch's reviews fits; the decision, which also names its author and the
+    // branch's revision, doesn't.
+    let list = size(ServerMsg::Branch(Box::new(BranchEvent::Reviews { id: "b".into(), reviewers: [("Lee".to_owned(), review.clone())].into() })));
+    let decision = size(ServerMsg::Branch(Box::new(BranchEvent::Reviewed {
+        id: "b".into(),
+        rev: 2,
+        author: 1,
+        reviewer: "Lee".into(),
+        review: review.clone(),
+    })));
+    assert!(decision > list);
+    let (doc, ..) = doc();
+    let mut server = Server::new(doc, "tok", Limits { max_message_bytes: list, ..Default::default() });
+    let owner = join_editor(&mut server, "Owner");
+    server.receive(owner, create_req("b", "Draft", 0, vec![], vec![]));
+    assert!(server.state().unwrap().branches[0].rev < 100 && owner < 100, "the sizes above hold");
+    let out = server.receive(owner, ClientMsg::Branch(Box::new(BranchReq::Review { id: "b".into(), reviewer: "Lee".into(), review })));
+    assert!(matches!(out.as_slice(), [Outgoing::To(_, ServerMsg::Branch(e))] if matches!(**e, BranchEvent::ReviewRejected { .. })), "{out:?}");
+    assert!(server.state().unwrap().reviews.get("b").is_none_or(|r| r.is_empty()), "nothing was kept");
+}
+
+#[test]
+fn a_merge_waits_until_earlier_main_edits_are_decided() {
+    let (doc, _, _, rect) = doc();
+    let mut server = Server::new(doc, "tok", Limits::default());
+    let (peer, out) = server.join(hello("Ada")).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!() };
+    let mut c = Client::join(welcome).unwrap();
+    server.receive(peer, create_req("b", "Draft", 0, vec![], vec![]));
+    let rev = server.state().unwrap().branches[0].rev;
+    // An older main edit already carries the branch's change, so a merge built on it would omit it.
+    let mut d = c.document().clone();
+    d.node_mut(rect).unwrap().name = "Branch edit".into();
+    let Some(ClientMsg::Changes { batch_id, .. }) = c.edit(&d).unwrap() else { panic!() };
+    assert!(c.merge_branch(&d, "b", rev, false).is_err());
+    for out in server.refuse_batch(peer, batch_id, "refused".into(), vec![]) {
+        let Outgoing::To(_, reject) = out else { panic!() };
+        c.receive(reject, &crate::NoRecompute).unwrap();
+    }
+    let Some(ClientMsg::Merge { changes, .. }) = c.merge_branch(&d, "b", rev, false).unwrap() else { panic!() };
+    assert!(!changes.is_empty(), "the refused edit's change goes with the merge");
+}

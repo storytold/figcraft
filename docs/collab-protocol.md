@@ -112,11 +112,25 @@ fit FigCraft's architecture:
   `BranchUpdateFromMain` / `BranchState`; `figcraft-server` falls back to decoding pre-branch
   snapshots without `branches`). Each editor allocates new branch ids in their own client space,
   2^24 above every id made there on the main file and its branches. When any editor merges a shared
-  branch, the merge goes out as one ordinary batch on main (the server accepts node and entry ids
+  branch, the merge goes out as one batch on main (the server accepts node and entry ids
   that already belong to a kept shared branch), and peers with that branch tab open have it closed.
   Merging an offline or earlier-session branch whose new layers, styles, variables or comments lie
   in another id space is still refused by the app before anything is sent (see
   `crates/engine/src/sharing/branches.rs` and `crates/engine/src/sharing/live/branches.rs`).
+- **Branch reviews** sync for peers that announce both `branches` and `branch-reviews-v2`. The server announces support with `ReviewsReady`.
+  After the branch list or a branch creation, `BranchEvent::Reviews` carries that branch's
+  reviewer names, decisions and notes. Editors send `BranchReq::Review` to invite a name or
+  respond under their own session display name. The server broadcasts accepted decisions as
+  `Reviewed` and sends `ReviewRejected` to the sender on refusal. Each branch keeps up to
+  64 reviewers. Confirmed decisions survive reconnects and server restarts. After reconnecting,
+  clients compare pending submissions with the server's snapshot before resending.
+  A shared merge carries the branch ID, confirmed branch revision, document batch and explicit
+  confirmation together. The server checks the revision and current decisions before applying
+  the batch and closing the branch.
+  Clients that cannot submit an atomic merge join the main document only. They can edit main
+  throughout a review. The server withholds shared branches and ignores their branch requests.
+  A legacy editor whose previous main-only connection cannot be verified must join fresh.
+  A merge based on main before another editor’s changes must be reviewed again.
 - **A shared branch's version history** (versions saved by hand or autosaved on its tab, and its
   own entries for its creation and updates from main) syncs too when the client also announces
   `branch-versions` (and its server answers): after `ServerMsg::Branches` the server sends
@@ -811,9 +825,11 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   sharing with the recorded token, exactly as in the session that published it. A file that is
   open already comes to the front instead.
 - **After a crash, nothing is lost** (`collab.recoverFile`, the desktop app's recovery). The
-  recovery copy of a recorded file has a note written after it: the server, the file, and the
-  app's `resume` there when the copy was made (session, client id, the last sequence number it
-  had); so the copy is that confirmed state plus the app's own unconfirmed changes. The next start
+  recovery copy of a recorded file has a note written after it: the copy's content hash, the
+  server, the file, and the app's `resume` there when the copy was made (session, client id, the
+  last sequence number it had); so the copy is that confirmed state plus the app's own unconfirmed
+  changes. A note whose hash isn't its copy's (a run that ended between the two) doesn't count:
+  the copy opens as any recovery copy. The next start
   joins the file as its owner with that `resume`, its `seq` set past any real one so the welcome
   carries the whole document, and keeps the copy until the file arrives. A server that still
   knows the client gives it its id back, and the new sync client numbers its batches after the
@@ -823,7 +839,8 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   sequence number is the one in the note (nothing else changed there, so the difference is exactly
   what never arrived): it is applied on top as one edit, "Recovered changes", sent to everyone and
   undoable; anything else (others changed the file meanwhile, the server no longer knows the
-  client and would refuse its layer ids, a view link): the copy opens beside the file as
+  client and would refuse its layer ids, a view link, or a copy that carries some of a branch merge
+  the server never decided, which its note marks on a last line): the copy opens beside the file as
   "<name> (recovered copy)", untouched, and a message says so. A file that can't be joined
   (offline, refused) opens its copy as an unsaved document, as any recovery copy; the record
   stays. The old copy is removed only after the outcome, once the new run has made its own copy

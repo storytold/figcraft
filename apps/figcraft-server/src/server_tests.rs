@@ -347,7 +347,7 @@ fn shared_branches_sync_and_survive_a_server_restart() {
         live(s[2]) && s[2].ds().is_ok_and(|d| d.branches.iter().any(|br| br.id == branch_id && br.head.contains(card)))
     });
     // Ada reviews and merges Bo's branch into main.
-    assert_eq!(a.execute("branch.merge", &json!({"id": branch_id})).unwrap()["merged"], true);
+    assert_eq!(a.execute("branch.merge", &json!({"id": branch_id})).unwrap()["pending"], true);
     pump(&mut [&mut a, &mut b, &mut c], "everyone converges after merge", |s| {
         s.iter().all(|x| x.doc().unwrap().contains(card))
             && s[1].ds().is_ok_and(|d| d.branches.iter().any(|br| br.id == branch_id && br.state == figcraft_engine::branches::BranchState::Merged))

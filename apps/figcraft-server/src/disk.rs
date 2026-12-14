@@ -181,6 +181,25 @@ struct SessionStateV2 {
     branches: Vec<figcraft_collab::SharedBranch>,
 }
 
+/// Snapshot state before branch reviews (the layout before `reviews` and `guest_numbers` joined
+/// `SessionState`): decodes with no reviews and no guest numbers.
+#[derive(serde::Deserialize)]
+struct SessionStateV6 {
+    session: u64,
+    snapshot: Vec<figcraft_collab::Change>,
+    seq: u64,
+    next_client: u32,
+    issued: std::collections::BTreeMap<u32, figcraft_collab::Processed>,
+    deleted: std::collections::BTreeSet<figcraft_collab::NodeId>,
+    removed: std::collections::BTreeSet<figcraft_collab::Entry>,
+    log: Vec<figcraft_collab::Accepted>,
+    branches: Vec<figcraft_collab::SharedBranch>,
+    branch_versions: Vec<figcraft_collab::BranchHistory>,
+    deleted_guids: std::collections::BTreeMap<figcraft_collab::NodeId, figcraft_collab::NodeGuid>,
+    branch_deleted_guids: std::collections::BTreeMap<String, std::collections::BTreeMap<figcraft_collab::NodeId, figcraft_collab::NodeGuid>>,
+    branch_base_deleted_guids: std::collections::BTreeMap<String, std::collections::BTreeMap<figcraft_collab::NodeId, figcraft_collab::NodeGuid>>,
+}
+
 /// Snapshot state before base/head branch tombstones were tracked apart (the layout before
 /// `branch_base_deleted_guids` joined `SessionState`): its single map reads as the head's,
 /// because head restorations are the ones a tokenless branch undo rejoins.
@@ -274,6 +293,24 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
     let state = match message::decode::<SessionState>(body, body.len()) {
         Ok(state) => state,
         Err(err) => {
+            let v6 = message::decode::<SessionStateV6>(body, body.len()).map(|v6| SessionState {
+                session: v6.session,
+                snapshot: v6.snapshot,
+                seq: v6.seq,
+                next_client: v6.next_client,
+                issued: v6.issued,
+                deleted: v6.deleted,
+                removed: v6.removed,
+                log: v6.log,
+                branches: v6.branches,
+                branch_versions: v6.branch_versions,
+                deleted_guids: v6.deleted_guids,
+                branch_deleted_guids: v6.branch_deleted_guids,
+                branch_base_deleted_guids: v6.branch_base_deleted_guids,
+                reviews: Default::default(),
+                guest_numbers: Default::default(),
+                main_only: Default::default(),
+            });
             let v5 = message::decode::<SessionStateV5>(body, body.len()).map(|v5| SessionState {
                 session: v5.session,
                 snapshot: v5.snapshot,
@@ -288,6 +325,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 deleted_guids: v5.deleted_guids,
                 branch_deleted_guids: v5.branch_deleted_guids,
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
+                reviews: Default::default(),
+                guest_numbers: Default::default(),
+                main_only: Default::default(),
             });
             let v4 = message::decode::<SessionStateV4>(body, body.len()).map(|v4| SessionState {
                 session: v4.session,
@@ -303,6 +343,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 deleted_guids: v4.deleted_guids,
                 branch_deleted_guids: std::collections::BTreeMap::new(),
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
+                reviews: Default::default(),
+                guest_numbers: Default::default(),
+                main_only: Default::default(),
             });
             let v3 = message::decode::<SessionStateV3>(body, body.len()).map(|v3| SessionState {
                 session: v3.session,
@@ -318,6 +361,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 deleted_guids: std::collections::BTreeMap::new(),
                 branch_deleted_guids: std::collections::BTreeMap::new(),
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
+                reviews: Default::default(),
+                guest_numbers: Default::default(),
+                main_only: Default::default(),
             });
             let v2 = message::decode::<SessionStateV2>(body, body.len()).map(|v2| SessionState {
                 session: v2.session,
@@ -333,6 +379,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 deleted_guids: std::collections::BTreeMap::new(),
                 branch_deleted_guids: std::collections::BTreeMap::new(),
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
+                reviews: Default::default(),
+                guest_numbers: Default::default(),
+                main_only: Default::default(),
             });
             let v1 = message::decode::<SessionStateV1>(body, body.len()).map(|v1| SessionState {
                 session: v1.session,
@@ -348,8 +397,11 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 deleted_guids: std::collections::BTreeMap::new(),
                 branch_deleted_guids: std::collections::BTreeMap::new(),
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
+                reviews: Default::default(),
+                guest_numbers: Default::default(),
+                main_only: Default::default(),
             });
-            v5.or(v4).or(v3).or(v2).or(v1).map_err(|_| format!("the snapshot can't be read: {err}"))?
+            v6.or(v5).or(v4).or(v3).or(v2).or(v1).map_err(|_| format!("the snapshot can't be read: {err}"))?
         }
     };
     Ok((generation, state))
@@ -558,6 +610,11 @@ mod tests {
         let (_, state) = decode_snapshot(&legacy_snapshot(&v2)).unwrap();
         assert_eq!(state.branches, [branch], "the shared branches are kept");
         assert!(state.branch_versions.is_empty());
+
+        let histories = vec![figcraft_collab::BranchHistory { branch: "b1".into(), versions: Vec::new() }];
+        let (_, state) = decode_snapshot(&legacy_snapshot(&(v2, &histories))).unwrap();
+        assert_eq!(state.branch_versions, histories, "pre-review snapshots keep their branch history");
+        assert!(state.reviews.is_empty());
     }
 
     /// The layout before deleted layers' tokens were tracked (branch histories present,
@@ -683,6 +740,33 @@ mod tests {
             "the single map survives as the head tombstones"
         );
         assert!(state.branch_base_deleted_guids.is_empty(), "base tombstones start empty");
+    }
+
+    /// The layout before branch reviews: every tombstone map kept, reviews start empty.
+    #[test]
+    fn decode_snapshot_reads_snapshots_from_before_branch_reviews() {
+        let tombstones = || BTreeMap::from([("b1".to_string(), BTreeMap::from([(figcraft_collab::NodeId(9), figcraft_doc::NodeGuid(7))]))]);
+        let v6 = (
+            LegacySessionStateV5 {
+                session: 42,
+                snapshot: Vec::new(),
+                seq: 7,
+                next_client: 3,
+                issued: BTreeMap::new(),
+                deleted: BTreeSet::new(),
+                removed: BTreeSet::new(),
+                log: Vec::new(),
+                branches: Vec::new(),
+                branch_versions: Vec::new(),
+                deleted_guids: BTreeMap::new(),
+                branch_deleted_guids: tombstones(),
+            },
+            tombstones(),
+        );
+        let (_, state) = decode_snapshot(&legacy_snapshot(&v6)).unwrap();
+        assert_eq!(state.branch_deleted_guids, tombstones());
+        assert_eq!(state.branch_base_deleted_guids, tombstones(), "the base tombstones are kept");
+        assert!(state.reviews.is_empty() && state.guest_numbers.is_empty());
     }
 
     /// Journal entries written before tombstone deltas joined the branch variants decode

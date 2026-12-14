@@ -172,7 +172,7 @@ fn save_as_data_hands_back_the_file_and_marks_it_saved_once_delivered() {
     let r = s.execute("file.saveAs", &json!({"data": true})).unwrap();
     assert_eq!(r["name"], "Untitled.figcraft");
     assert!(s.ds().unwrap().is_dirty(), "not delivered yet: a refused download must not lose the edits");
-    s.execute("file.markSaved", &json!({})).unwrap();
+    s.execute("file.markSaved", &json!({"download": r["download"]})).unwrap();
     assert!(!s.ds().unwrap().is_dirty());
     assert_eq!(s.ds().unwrap().path, None, "still no path to save over");
     assert_eq!(s.prefs.recent_files, recent, "nothing on disk to remember");

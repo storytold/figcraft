@@ -26,6 +26,11 @@ fn branch(base: &Document) -> Branch {
         client: 3,
         state: BranchState::Merged,
         base: Arc::new(base.clone()),
+        reviewers: [(
+            "Lee".into(),
+            figcraft_doc::branch_review::BranchReview { decision: figcraft_doc::branch_review::Decision::Approved, note: "Ready".into() },
+        )]
+        .into(),
         versions: vec![Version::new("v1", "On its own", "", 9, Arc::new(base.clone()))],
         head: Arc::new(head),
     }
@@ -40,6 +45,7 @@ fn branches_round_trip_with_their_images() {
     assert!(l.issues.is_empty(), "{:?}", l.issues);
     let got = l.branches.first().unwrap();
     assert_eq!((got.id.as_str(), got.name.as_str(), got.time, got.client, got.state), ("b1", "Explore", 7, 3, BranchState::Merged));
+    assert_eq!(got.reviewers, b.reviewers);
     assert_eq!(*got.base, *b.base);
     assert_eq!(*got.head, *b.head);
     // Its own version history comes back with it.

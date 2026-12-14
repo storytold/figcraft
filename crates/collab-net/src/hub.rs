@@ -111,15 +111,13 @@ struct Room {
     throttles: BTreeMap<u32, Throttle<Presence>>,
     /// Everyone's latest presence (for newcomers).
     latest: BTreeMap<u32, Presence>,
-    /// Default names handed out ("Guest 1", "Guest 2"…).
-    guests: u32,
     /// The person hosting (app sessions): their client id and inbox.
     local: Option<(u32, Inbox)>,
 }
 
 impl Room {
     fn new(server: Server) -> Self {
-        Self { server, ids: BTreeMap::new(), throttles: BTreeMap::new(), latest: BTreeMap::new(), guests: 0, local: None }
+        Self { server, ids: BTreeMap::new(), throttles: BTreeMap::new(), latest: BTreeMap::new(), local: None }
     }
 
     /// Nobody is in it.
@@ -358,18 +356,19 @@ impl<B: Backend> Hub<B> {
         }
         // A batch the file has no room for is refused before the session takes it (the client
         // rolls it back with the reason).
-        if let (ClientMsg::Changes { batch_id, .. }, Some(n)) = (&msg, bytes)
-            && let Some(room) = self.rooms.get(file)
+        if let (ClientMsg::Changes { batch_id, .. } | ClientMsg::Merge { batch_id, .. }, Some(n)) = (&msg, bytes)
+            && let Some(room) = self.rooms.get_mut(file)
             && let Err(reason) = self.backend.room(file, &room.server, n)
         {
-            let reject = ServerMsg::Reject { batch_id: *batch_id, reason, fixes: Vec::new() };
-            return self.queue(file, vec![Outgoing::To(id, reject)]);
+            let out = room.server.refuse_batch(id, *batch_id, reason, Vec::new());
+            self.backend.changed(file, &mut room.server);
+            return self.queue(file, out);
         }
         if let (ClientMsg::Branch(req), Some(n)) = (&msg, bytes)
             && let Some(room) = self.rooms.get(file)
             && let Err(reason) = self.backend.room(file, &room.server, n)
         {
-            let reject = ServerMsg::Branch(Box::new(figcraft_collab::BranchEvent::Rejected { id: req.id().to_string(), reason }));
+            let reject = ServerMsg::Branch(Box::new(req.rejected(reason)));
             return self.queue(file, vec![Outgoing::To(id, reject)]);
         }
         if let (ClientMsg::BranchVersion(req), Some(n)) = (&msg, bytes)
@@ -423,13 +422,7 @@ impl<B: Backend> Hub<B> {
         let taken: Vec<&str> = room.server.peers().map(|p| p.color.as_str()).collect();
         let color = PEOPLE.iter().find(|c| !taken.contains(c)).copied().unwrap_or(PEOPLE[taken.len() % PEOPLE.len()]);
         hello.color = color.to_string();
-        hello.name = match clean_name(&hello.name) {
-            n if n.is_empty() => {
-                room.guests += 1;
-                format!("Guest {}", room.guests)
-            }
-            n => n,
-        };
+        hello.name = clean_name(&hello.name);
         match room.server.join_as(hello, admission.access) {
             Ok((id, outs)) => {
                 // A guest back after a drop keeps its id: its old connection, if the hub hasn't

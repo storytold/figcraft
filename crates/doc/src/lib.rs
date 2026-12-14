@@ -15,6 +15,7 @@ mod board_mindmap;
 mod board_route;
 mod board_sticker;
 mod board_tape;
+pub mod branch_review;
 pub mod colors;
 pub mod comments;
 pub mod design_review;

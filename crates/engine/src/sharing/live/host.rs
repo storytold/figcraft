@@ -36,6 +36,15 @@ pub(super) fn unavailable(cmd: &str) -> EngineError {
     )
 }
 
+/// A shared branch merge the file's session hasn't heard back about would go into the new session
+/// as the file's own content: sharing waits until that server decides it.
+fn merge_settled(s: &Session, cmd: &str) -> Result<()> {
+    if s.ds()?.pending_merge.is_some() {
+        return Err(EngineError::Disabled(cmd.into(), "waiting for the server to decide a branch merge: share the file once it has".into()));
+    }
+    Ok(())
+}
+
 /// A file whose review settings are past this build's limits can't be shared or published:
 /// every joining client applies arriving values against the limits it was built with, so a file
 /// written by an older or looser build would break them (and no build silently trims what the
@@ -76,6 +85,7 @@ fn start_host(s: &mut Session, cmd: &str, p: &Value, bind: Bind, short: bool) ->
     };
     let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;
     check_sharable(cmd, &doc)?;
+    merge_settled(s, cmd)?;
     let opts = HostOptions { port, bind, name: display_name(&s.prefs), doc, short, view: short, comment: short };
     let (id, info) =
         s.live.start(cmd, None, |l, id| l.host(id, opts).map_err(|e| EngineError::Other(format!("couldn't start the live session: {e}"))))?;
@@ -96,6 +106,7 @@ fn start_publish(s: &mut Session, cmd: &str, server: &str, p: &Value, share: boo
     let key = string(p, "key").map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     let (doc, uid) = s.ds().map(|ds| (ds.doc.clone(), ds.uid))?;
     check_sharable(cmd, &doc)?;
+    merge_settled(s, cmd)?;
     let name = string(p, "name").map(|n| n.trim().chars().filter(|c| !c.is_control()).take(256).collect::<String>()).filter(|n| !n.is_empty());
     let me = display_name(&s.prefs);
     let opts = PublishOptions { server: server.trim().to_string(), key, name: name.unwrap_or_else(|| doc.name.clone()), me, doc, share, expires };

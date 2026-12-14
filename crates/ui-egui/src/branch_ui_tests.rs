@@ -250,3 +250,99 @@ fn detached_branch_window_focuses_main_window_and_omits_create_branch() {
     assert_eq!(u.app.windows.focused, 0, "clicking Main focuses the window that owns Main");
     assert_eq!(u.app.windows.active_doc(&u.app.session, 0), Some(main_uid), "Main becomes active in its owning window");
 }
+
+#[test]
+fn review_dialog_shows_decisions_and_updates_the_merge_warning() {
+    let mut s = Session::new();
+    s.prefs.user_name = "Lee".into();
+    s.execute("branch.create", &json!({"name":"Review"})).unwrap();
+    s.execute("branch.requestReview", &json!({"reviewer":"Lee"})).unwrap();
+    s.execute("branch.requestChanges", &json!({"note":"Check spacing"})).unwrap();
+    let mut u = Ui::new(s);
+    crate::branch_ui::open(&mut u.app, None);
+    u.frames(2, Vec::new);
+    let out = u.frame_output(vec![]);
+    assert!(find_text(&out, "Lee · Changes requested").is_some());
+    assert!(find_text(&out, "Check spacing").is_some());
+    assert!(find_text(&out, "Merge anyway").is_some());
+    let approve = find_text(&out, "Approve").unwrap();
+    click(&mut u, approve);
+    let out = u.frame_output(vec![]);
+    assert!(find_text(&out, "Lee · Approved").is_some());
+    assert!(find_text(&out, "Merge into main").is_some());
+}
+
+#[test]
+fn review_dialog_acts_on_its_own_file_with_another_in_front() {
+    let mut s = Session::new();
+    s.prefs.user_name = "Lee".into();
+    let b = s.execute("branch.create", &json!({"name":"Review"})).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("branch.requestReview", &json!({"reviewer":"Lee"})).unwrap();
+    let mut u = Ui::new(s);
+    crate::branch_ui::open(&mut u.app, None);
+    u.frames(2, Vec::new);
+    u.run("file.new", json!({}));
+    let front = u.app.session.active;
+    u.frames(2, Vec::new);
+    let approve = find_text(&u.frame_output(vec![]), "Approve").unwrap();
+    click(&mut u, approve);
+    assert_eq!(u.app.session.active, front, "the file in front stays there");
+    let main = u.app.session.docs.iter().find(|d| d.branches.iter().any(|x| x.id == b)).unwrap();
+    assert_eq!(main.branches[0].reviewers["Lee"].decision, figcraft_doc::branch_review::Decision::Approved);
+}
+
+#[test]
+fn branch_list_marks_the_current_reviewers_invitation() {
+    let mut s = Session::new();
+    s.prefs.user_name = "Lee".into();
+    s.execute("branch.create", &json!({"name":"Draft"})).unwrap();
+    s.execute("branch.requestReview", &json!({"reviewer":"Lee"})).unwrap();
+    let mut ui = Ui::new(s);
+    ui.app.ui.versions.open = true;
+    ui.frames(2, Vec::new);
+    assert!(find_text(&ui.frame_output(vec![]), "Awaiting your review").is_some());
+    ui.run("branch.approve", json!({}));
+    assert!(find_text(&ui.frame_output(vec![]), "Awaiting your review").is_none());
+}
+
+#[test]
+fn pending_branch_merge_keeps_conflict_choice_after_refusal() {
+    use crate::live_tests::{Harness, has_text, text_center};
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    use figcraft_engine::figcraft_collab::{BranchEvent, BranchStatus, Change, Json, Prop, ServerMsg, SharedBranch};
+    use figcraft_engine::live::Event::Sync;
+    let (mut h, rect) = Harness::new();
+    h.joined();
+    h.sync();
+    let rename = |name: &str| vec![Change::Set { id: rect, prop: Prop::Name, value: Json::of(name).unwrap() }];
+    let event = |e| Sync(ServerMsg::Branch(Box::new(e)));
+    h.send(vec![
+        event(BranchEvent::ReviewsReady),
+        Sync(ServerMsg::Branches(vec![SharedBranch {
+            id: "draft".into(),
+            name: "Draft".into(),
+            client: 1,
+            rev: 1,
+            time: 1,
+            status: BranchStatus::Active,
+            base_diff: rename("Base"),
+            head_diff: rename("Branch name"),
+        }])),
+    ]);
+    h.frames(2);
+    crate::branch_ui::open(&mut h.app, Some("draft"));
+    let key = format!("{rect}/name");
+    h.app.ui.branch_review.as_mut().unwrap().picks.insert(key.clone(), Side::Branch);
+    let shapes = h.frames(2);
+    h.click(text_center(&shapes, "Merge into main"));
+    assert!(has_text(&h.frames(2), "Waiting for merge confirmation"));
+    h.send(vec![
+        event(BranchEvent::Reviews {
+            id: "draft".into(),
+            reviewers: [("Hana".into(), BranchReview { decision: Decision::ChangesRequested, note: "Rework".into() })].into(),
+        }),
+        Sync(ServerMsg::Reject { batch_id: 1, reason: "changes have been requested".into(), fixes: vec![] }),
+    ]);
+    assert!(has_text(&h.frames(2), "Merge anyway"));
+    assert_eq!(h.app.ui.branch_review.as_ref().unwrap().picks.get(&key), Some(&Side::Branch));
+}

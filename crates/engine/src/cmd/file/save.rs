@@ -50,29 +50,39 @@ pub fn file_bytes_at(ds: &DocState, path: &str) -> Result<Vec<u8>> {
 /// A document's file as it is at one moment, so the slow part of saving it (the thumbnail and the
 /// encoding) can run on another thread while editing goes on: [`encode`](Self::encode) there, then
 /// [`save`](Self::save) the bytes back on the session's thread.
+#[derive(Clone, Debug)]
 pub struct FileSnapshot {
     uid: u64,
     path: Option<String>,
-    revision: u64,
     doc: Arc<Document>,
     /// The document as last saved when the snapshot was taken: another save since makes it stale.
     saved: Arc<Document>,
+    /// The tab's [`DocState::saves`] then: a save since, even one that changed only its branches,
+    /// makes the snapshot stale.
+    saves: u64,
     page: NodeId,
     versions: Vec<Version>,
     branches: Vec<figcraft_format::Branch>,
+    /// Why the file can't be written now ([`DocState::saved_design`]): encoding it fails.
+    refused: Option<String>,
 }
 
 impl FileSnapshot {
     pub fn of(ds: &DocState) -> Self {
+        let (doc, refused) = match ds.saved_design() {
+            Ok(doc) => (doc, None),
+            Err(why) => (ds.doc.clone(), Some(why)),
+        };
         Self {
             uid: ds.uid,
             path: ds.path.clone(),
-            revision: ds.revision,
-            doc: ds.doc.clone(),
+            doc,
             saved: ds.saved_doc.clone(),
+            saves: ds.saves,
             page: ds.page,
             versions: ds.versions.clone(),
             branches: ds.branches.clone(),
+            refused,
         }
     }
 
@@ -89,14 +99,17 @@ impl FileSnapshot {
     /// [`encode`](Self::encode) for the file at `path`: library links also say where their
     /// files are from its folder.
     fn encode_at(&self, path: Option<&str>) -> Result<Vec<u8>> {
-        let (doc, thumb) = self.prepared(path);
+        let (doc, thumb) = self.prepared(path)?;
         figcraft_format::save_bytes_with_history(&doc, thumb.as_deref(), &self.versions, &self.branches)
             .map_err(|e| EngineError::Other(e.to_string()))
     }
 
     /// The document as written to the file at `path` (it opens on its opening page, library links
     /// relative to its folder, the faces its text is set in recorded) and its thumbnail.
-    fn prepared(&self, path: Option<&str>) -> (Document, Option<Vec<u8>>) {
+    fn prepared(&self, path: Option<&str>) -> Result<(Document, Option<Vec<u8>>)> {
+        if let Some(why) = &self.refused {
+            return Err(EngineError::Other(format!("{} wasn't saved: {why}", self.doc.name)));
+        }
         let mut doc = (*self.doc).clone();
         // The same choice a join makes, also when two people chose at once.
         doc.current_page = Some(crate::cmd::page::opening_choice(&doc).unwrap_or(self.page));
@@ -105,7 +118,7 @@ impl FileSnapshot {
         }
         crate::fonts::record(&mut doc);
         let thumb = thumbnail(&doc);
-        (doc, thumb)
+        Ok((doc, thumb))
     }
 
     /// Write `bytes` (this snapshot's [`encode`](Self::encode)) to the document's file: it is saved
@@ -140,7 +153,22 @@ impl FileSnapshot {
     /// The tab this snapshot was taken of, unless it was closed, saved, reverted or given another
     /// path since.
     fn tab<'a>(&self, s: &'a mut Session) -> Option<&'a mut DocState> {
-        s.docs.iter_mut().find(|d| d.uid == self.uid && d.path == self.path && Arc::ptr_eq(&d.saved_doc, &self.saved))
+        s.docs.iter_mut().find(|d| self.is_of(d))
+    }
+
+    /// Another download of the same tab was delivered: taken of the tab as saved `before` (its
+    /// [`saves`](DocState::saves) and saved document) that, this one is still of the tab's own file,
+    /// now saved as `now`. Any other save leaves it stale.
+    fn saved_since(&mut self, before: (u64, &Arc<Document>), now: (u64, &Arc<Document>)) {
+        if self.saves == before.0 && Arc::ptr_eq(&self.saved, before.1) {
+            self.saves = now.0;
+            self.saved = now.1.clone();
+        }
+    }
+
+    /// Taken of tab `d` as it still is: not closed, saved, reverted or given another path since.
+    fn is_of(&self, d: &DocState) -> bool {
+        d.uid == self.uid && d.path == self.path && d.saves == self.saves && Arc::ptr_eq(&d.saved_doc, &self.saved)
     }
 
     /// Mark the tab (and its branch tabs) saved as of this snapshot; false when [`tab`](Self::tab)
@@ -150,12 +178,16 @@ impl FileSnapshot {
     /// in the snapshot: [`branch_tabs_saved`] would lose those edits. Its `versions_changed` stays,
     /// as [`crate::branches::sync`] clears it once its versions are in the branch.
     fn saved_as_of(self, s: &mut Session) -> bool {
+        // The history or branches (a branch tab's too) may have changed since: then they still
+        // count as unsaved. Compared as they are, not by revision: commands that change neither
+        // advance it, and a branch tab's review or edit changes the main file's without it.
+        let branches = crate::branches::current(s, self.uid);
         let Some(ds) = self.tab(s) else { return false };
-        // The history or branches may have changed since: then they still count as unsaved.
-        if ds.revision == self.revision {
+        if same_versions(&ds.versions, &self.versions) && same_branches(&branches, &self.branches) {
             ds.versions_changed = false;
         }
         ds.saved_doc = self.doc;
+        ds.saves += 1;
         ds.revision += 1;
         for tab in &mut s.docs {
             let Some((_, id)) = tab.branch_of.as_ref().filter(|(main, _)| *main == self.uid) else { continue };
@@ -166,6 +198,34 @@ impl FileSnapshot {
         true
     }
 }
+
+/// The two histories hold the same versions, named and described the same.
+fn same_versions(a: &[Version], b: &[Version]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| a.id == b.id && a.name == b.name && a.description == b.description && a.time == b.time && a.auto == b.auto)
+}
+
+/// The two lists hold the same branches, with the same documents, reviews and histories.
+fn same_branches(a: &[figcraft_format::Branch], b: &[figcraft_format::Branch]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.id == b.id
+                && a.name == b.name
+                && a.time == b.time
+                && a.client == b.client
+                && a.state == b.state
+                && a.reviewers == b.reviewers
+                && Arc::ptr_eq(&a.base, &b.base)
+                && Arc::ptr_eq(&a.head, &b.head)
+                && same_versions(&a.versions, &b.versions)
+        })
+}
+
+/// The downloads a tab keeps waiting for `file.markSaved`: older ones are dropped (and stay unsaved).
+const DOWNLOADS_KEPT: usize = 4;
+
+/// The id the next download (`file.saveAs {data: true}`) gets.
+static NEXT_DOWNLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn refuse_dropping_images(ds: &DocState, path: &str) -> Result<()> {
     match ds.images_lost_saving_to(path) {
@@ -232,11 +292,23 @@ fn save_to(s: &mut Session, path: Option<String>, overwrite: bool) -> Result<Val
     let i = crate::branches::file_tab(s);
     let Some(path) = path else {
         // A download writes over no file.
-        let ds = s.docs.get(i).ok_or(EngineError::NoDocument)?;
-        let bytes = FileSnapshot::of(ds).encode()?;
-        // The download can still be refused: the caller marks the file saved once it was delivered.
+        let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
+        let snapshot = FileSnapshot::of(ds);
+        let bytes = snapshot.encode()?;
+        // The download can still be refused: the caller marks the file saved once it was delivered,
+        // as it was then, not as the tab is by that time (`file.markSaved` with its id). Each
+        // download keeps its own snapshot, so acknowledging one never marks a later one's edits.
+        // Unique in the session: an acknowledgement finds its tab, whichever is active.
+        let id = NEXT_DOWNLOAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut downloads = std::mem::take(&mut ds.downloads);
+        downloads.retain(|(_, d)| d.is_of(ds));
+        if downloads.len() >= DOWNLOADS_KEPT {
+            downloads.drain(..=downloads.len() - DOWNLOADS_KEPT);
+        }
+        downloads.push((id, snapshot));
+        ds.downloads = downloads;
         let name = format!("{}.figcraft", ds.doc.name);
-        let out = json!({"name": name, "bytes": bytes.len(), "data": base64::engine::general_purpose::STANDARD.encode(&bytes)});
+        let out = json!({"name": name, "bytes": bytes.len(), "download": id, "data": base64::engine::general_purpose::STANDARD.encode(&bytes)});
         return Ok(with_font_warning(&ds.doc, out));
     };
     check_destination(s, i, &path, overwrite)?;
@@ -258,10 +330,15 @@ fn save_native(s: &mut Session, i: usize, path: String, _overwrite: bool) -> Res
     let bytes = snapshot.encode_at(Some(&path))?;
     write(&path, &bytes)?;
     let snapshot_doc = snapshot.doc.clone();
-    ds.doc = snapshot.doc;
+    if ds.pending_merge.is_some() {
+        // The tab keeps showing the undecided merge, which stays unsaved.
+        Arc::make_mut(&mut ds.doc).name.clone_from(&snapshot_doc.name);
+    } else {
+        ds.doc = snapshot.doc;
+    }
     ds.path = Some(path.clone());
     ds.note_on_disk();
-    mark_saved(s, &json!({}))?;
+    mark_tab_saved(s, i)?;
     remember(s, &path);
     Ok(with_font_warning(&snapshot_doc, json!({"path": path, "bytes": bytes.len()})))
 }
@@ -276,15 +353,74 @@ fn with_font_warning(doc: &Document, mut out: Value) -> Value {
     out
 }
 
-/// The file of the active tab (with its branch tabs) now matches what was written or delivered.
-pub(super) fn mark_saved(s: &mut Session, _: &Value) -> Result<Value> {
-    let i = crate::branches::file_tab(s);
+/// A download's file (`download`) was delivered, or the active tab's file as it is now
+/// (`current`) was written some other way: it is saved, with its branch tabs, as of then.
+pub(super) fn mark_saved(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "file.markSaved";
+    let id = match p.get("download") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad(cmd, "download: the id `file.saveAs {data: true}` returned"))?),
+    };
+    let id = match (id, boolean(p, "current") == Some(true)) {
+        (Some(id), false) => id,
+        (None, true) => {
+            let i = crate::branches::file_tab(s);
+            return Ok(json!({"saved": mark_tab_saved(s, i)?}));
+        }
+        (Some(_), true) => return Err(bad(cmd, "download or current, not both")),
+        // Named neither, as before downloads had ids: the active file's download, when it has just
+        // one still of the file as it is saved. With more, which one arrived is unclear.
+        (None, false) => {
+            let i = crate::branches::file_tab(s);
+            let eligible: Vec<u64> =
+                s.docs.get(i).map(|ds| ds.downloads.iter().filter(|(_, d)| d.is_of(ds)).map(|(id, _)| *id).collect()).unwrap_or_default();
+            match eligible.as_slice() {
+                [only] => *only,
+                _ => {
+                    return Err(bad(
+                        cmd,
+                        "download: the id `file.saveAs {data: true}` returned (or current: true for the file as it is now, written another way)",
+                    ));
+                }
+            }
+        }
+    };
+    // The tab the download was taken of, whichever is active now. Unknown: acknowledged already,
+    // or dropped for later ones; nothing is marked.
+    let Some(ds) = s.docs.iter_mut().find(|d| d.downloads.iter().any(|(d, _)| *d == id)) else {
+        return Ok(json!({"saved": false}));
+    };
+    let at = ds.downloads.iter().position(|(d, _)| *d == id).unwrap_or_default();
+    // A download is saved as it was taken: edits, server decisions and checkpoints since stay
+    // unsaved; nothing is when the tab was saved, reverted or given another path meanwhile. Older
+    // downloads go with it; later ones stay to be acknowledged.
+    let Some((_, download)) = ds.downloads.drain(..=at).next_back() else { return Ok(json!({"saved": false})) };
+    let (uid, was) = (ds.uid, (ds.saves, ds.saved_doc.clone()));
+    let saved = download.delivered(s);
+    if saved {
+        // Later downloads were taken of the file as saved before this one; it is still the tab's
+        // own file, so they stay good to acknowledge.
+        if let Some(ds) = s.docs.iter_mut().find(|d| d.uid == uid) {
+            let now = (ds.saves, ds.saved_doc.clone());
+            for (_, later) in &mut ds.downloads {
+                later.saved_since((was.0, &was.1), (now.0, &now.1));
+            }
+        }
+    }
+    Ok(json!({"saved": saved}))
+}
+
+/// Tab `i`'s file as it is now was written. While a merge waits for the server that is only the
+/// design without it ([`DocState::saved_design`]); none (false) while an edit needs the merge.
+fn mark_tab_saved(s: &mut Session, i: usize) -> Result<bool> {
     let ds = s.docs.get_mut(i).ok_or(EngineError::NoDocument)?;
+    let Ok(saved) = ds.saved_design() else { return Ok(false) };
     ds.mark_saved();
+    ds.saved_doc = saved;
     ds.revision += 1;
     let uid = ds.uid;
     branch_tabs_saved(s, uid);
-    Ok(json!({"saved": true}))
+    Ok(true)
 }
 
 /// A native save's checks and snapshot, taken on the session's thread so the slow part (the
@@ -335,8 +471,9 @@ impl PreparedNativeSave {
     /// The snapshot of `ds` saved to `path` (whose checks passed), with the images it needs from
     /// the file it replaces pinned.
     fn of(ds: &mut DocState, path: String, overwrite: bool) -> Result<Self> {
-        let before = ds.doc.clone();
         let snapshot = named_snapshot(ds, &path);
+        // Not the tab's own document while a merge is undecided: the tab keeps showing it.
+        let before = if ds.pending_merge.is_none() { ds.doc.clone() } else { snapshot.doc.clone() };
         let live = figcraft_format::collect_live_images(&snapshot.doc, &snapshot.versions, &snapshot.branches);
         let extra_stores = ds.pin_lazy_images_before_replace(&path, &live)?;
         let own_file = ds.path.as_deref().is_some_and(|p| crate::file_access::same_file(p, &path));
@@ -346,7 +483,7 @@ impl PreparedNativeSave {
 
     /// Render the thumbnail and write the file atomically (any thread).
     pub fn write(self) -> Result<CompletedNativeSave> {
-        let (doc_to_save, thumb) = self.snapshot.prepared(Some(&self.path));
+        let (doc_to_save, thumb) = self.snapshot.prepared(Some(&self.path))?;
         let written = crate::file_access::save_native_file(
             &self.path,
             &doc_to_save,

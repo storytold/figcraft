@@ -168,17 +168,14 @@ pub struct Live {
     branch_bases: BTreeSet<String>,
     /// The server supports shared branches (it sent [`ServerMsg::Branches`] after the welcome).
     pub shared_branches: bool,
+    pub(super) reviewed_merges: bool,
     /// Synced replicas of each shared branch on this client.
     branch_replicas: BTreeMap<String, branches::SyncedBranch>,
+    pending_reviews: BTreeMap<String, std::collections::VecDeque<branches::PendingReview>>,
     /// The server syncs shared branches' version histories (it said so after the welcome).
     pub shared_versions: bool,
     /// What this client knows of each shared branch's history on the server.
     branch_histories: BTreeMap<String, branch_versions::KnownHistory>,
-    /// Shared-branch merges waiting for their main `ClientMsg::Changes` batch (`batch_id`) to be
-    /// accepted by the server before marking the branch `Merged` (`batch_id` -> `branch_id`).
-    pending_merges: BTreeMap<u64, String>,
-    /// Batch id of the most recent main-document `ClientMsg::Changes` sent in this session.
-    last_batch: Option<u64>,
     /// You were in this session and aren't now: what joining it again takes (`collab.reconnect`).
     stranded: Option<Stranded>,
     /// Bytes the connection has sent of what it was handed ([`Event::Upload`]).
@@ -199,7 +196,8 @@ pub struct Live {
 struct Stranded {
     /// The invite link you joined with (it holds the token: never shown).
     link: String,
-    /// The server's state when it stopped: what's different from it in the tab is your own work.
+    /// The server's state when it stopped, with any merge still awaiting its decision: what's
+    /// different from it in the tab is your own work (an undecided merge isn't resent as an edit).
     confirmed: Box<figcraft_collab::Replica>,
     /// Who you were: the layers you made are in that client's id space.
     resume: Resume,
@@ -238,7 +236,7 @@ impl Live {
     fn hold(&mut self) {
         let joined = self.info.as_ref().filter(|i| i.role == Role::Guest && !i.link.is_empty());
         if let (None, Some(client), Some(info)) = (&self.stranded, &self.client, joined) {
-            self.stranded = Some(Stranded { link: info.link.clone(), confirmed: Box::new(client.confirmed().clone()), resume: client.resume() });
+            self.stranded = Some(Stranded { link: info.link.clone(), confirmed: Box::new(client.confirmed_with_merges()), resume: client.resume() });
         }
     }
 
@@ -261,6 +259,8 @@ impl Live {
             published: self.published.take(),
             share: self.share.take(),
             stranded: Some(held),
+            // Which branches are shared: merges and reviews of them wait for the rejoin.
+            branch_replicas: std::mem::take(&mut self.branch_replicas),
             confirmed_at: self.confirmed_at,
             ..Live::default()
         };
@@ -356,6 +356,13 @@ impl Live {
 pub struct Lives {
     link: Option<Box<dyn LiveLink>>,
     sessions: BTreeMap<SessionId, Live>,
+    /// Review notes the server never took, kept by the file they were written in.
+    review_drafts: Vec<branches::ReviewDrafts>,
+    /// The files of closed tabs whose session still has reviews on their way (their path): notes
+    /// it keeps once it ends belong to that file.
+    closed_files: BTreeMap<u64, String>,
+    /// The branches whose review requests for you this poll or sync brought: said in one message.
+    invites: Vec<String>,
     /// The last session id handed out.
     last: SessionId,
     /// A pass over the server's waiting batches ran out of time with some left
@@ -489,7 +496,11 @@ impl Lives {
     /// End session `id` (stop hosting or leave) and forget it.
     pub(crate) fn end(&mut self, id: SessionId) -> Option<Live> {
         self.leave(id);
-        self.sessions.remove(&id)
+        let mut live = self.sessions.remove(&id);
+        if let Some(l) = live.as_mut() {
+            self.keep_unacknowledged_reviews(l);
+        }
+        live
     }
 
     /// Tell the link session `id` is over.

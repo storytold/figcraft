@@ -35,6 +35,7 @@ fn seekable_reader_matches_byte_reader_for_history_and_branch_archives() {
         client: 4,
         state: BranchState::Active,
         base: Arc::new(document.clone()),
+        reviewers: Default::default(),
         versions: vec![Version::new("v2", "Branch base", "", 3, Arc::new(document.clone()))],
         head: Arc::new(head),
     };

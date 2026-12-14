@@ -1,3 +1,4 @@
+use figcraft_collab::message::BranchEvent;
 use figcraft_doc::NodeId;
 
 use super::host::hosting_json;
@@ -42,16 +43,10 @@ impl Session {
     /// called `label`, or not undoable (`None`: also what changed it outside a command). Nothing
     /// while a gesture or preview shows, or inside a group (it syncs when the group ends).
     pub(crate) fn live_edit(&mut self, uid: u64, label: Option<&str>) {
-        let _ = self.live_edit_batch(uid, label);
-    }
-
-    /// Like [`live_edit`](Self::live_edit), returning the sent `ClientMsg::Changes` batch id when
-    /// one was produced.
-    pub(crate) fn live_edit_batch(&mut self, uid: u64, label: Option<&str>) -> Option<u64> {
-        let ds = self.docs.iter().find(|d| d.uid == uid)?;
-        let live = self.live.doc(uid)?;
+        let Some(ds) = self.docs.iter().find(|d| d.uid == uid) else { return };
+        let Some(live) = self.live.doc(uid) else { return };
         if live.hold > 0 || busy(ds) || live.synced.as_ref().is_some_and(|s| Arc::ptr_eq(s, &ds.doc)) {
-            return None;
+            return;
         }
         let (id, doc, synced) = (live.id, ds.doc.clone(), live.synced.clone());
         if self.live_read_only(uid).is_some() && !self.live_comment_edit(uid, &doc) {
@@ -59,26 +54,17 @@ impl Session {
             if let Some(s) = synced {
                 self.apply_remote(uid, s);
             }
-            return None;
+            return;
         }
-        let live = self.live.sessions.get_mut(&id)?;
-        let client = live.client.as_mut()?;
+        let Some(live) = self.live.sessions.get_mut(&id) else { return };
+        let Some(client) = live.client.as_mut() else { return };
         match client.edit_with(&doc, label) {
             Ok(msg) => {
-                let batch_id = match &msg {
-                    Some(figcraft_collab::ClientMsg::Changes { batch_id, .. }) => {
-                        live.last_batch = Some(*batch_id);
-                        Some(*batch_id)
-                    }
-                    _ => None,
-                };
                 live.synced = Some(doc);
                 self.live.send(id, msg);
-                batch_id
             }
             Err(e) => {
                 self.live_fail(id, format!("Couldn't sync an edit: {e}"));
-                None
             }
         }
     }
@@ -191,6 +177,11 @@ impl Session {
     /// Apply the server's batches that waited in session `id` (none while a gesture or preview
     /// shows on its document).
     pub(super) fn live_deferred(&mut self, id: SessionId) {
+        // Nor inside a command group: a failed one puts its documents back as they were, which
+        // would undo what the server said there (a refused merge back in, without its marker).
+        if self.group_depth > 0 {
+            return;
+        }
         let Some(live) = self.live.sessions.get(&id).filter(|l| !l.deferred.is_empty() && l.syncing()) else { return };
         let Some(uid) = live.doc_uid else { return };
         if self.docs.iter().find(|d| d.uid == uid).is_none_or(busy) {
@@ -215,7 +206,7 @@ impl Session {
             // with nothing applied, and the headless drain (`while live_poll && live_backlog`)
             // would spin until that gesture ends, which only a later call can do.
             let branch = match &m {
-                ServerMsg::Branch(ev) => Some(ev.id()),
+                ServerMsg::Branch(ev) => ev.id(),
                 // After the branch's own events, in order: a version's diff is from its base then.
                 ServerMsg::BranchVersion(ev) => ev.branch(),
                 _ => None,
@@ -250,16 +241,6 @@ impl Session {
                 }
                 _ => {}
             }
-            let merge_outcome = match &m {
-                ServerMsg::Changes(acc) => self.live.sessions.get_mut(&id).and_then(|live| {
-                    let me = live.client.as_ref()?.id();
-                    (acc.author == me).then(|| live.pending_merges.remove(&acc.batch_id)).flatten().map(|bid| (bid, true))
-                }),
-                ServerMsg::Reject { batch_id, .. } => {
-                    self.live.sessions.get_mut(&id).and_then(|live| live.pending_merges.remove(batch_id)).map(|bid| (bid, false))
-                }
-                _ => None,
-            };
             let Some(live) = self.live.sessions.get_mut(&id) else { return };
             let Some(client) = live.client.as_mut() else { return };
             // The server no longer knows this client (it restarted without its saved state, say):
@@ -292,9 +273,8 @@ impl Session {
                     return;
                 }
             }
-            if let Some((branch_id, accepted)) = merge_outcome {
-                self.live_branch_merge_finished(uid, &branch_id, accepted);
-            }
+            let merges = client.take_merges();
+            self.record_merges(uid, merges);
         }
         if !still_waiting.is_empty()
             && let Some(live) = self.live.sessions.get_mut(&id)
@@ -315,6 +295,58 @@ impl Session {
             self.live.send(id, out);
             self.apply_remote(uid, doc);
         }
+    }
+
+    /// Branch merges the server accepted in document `uid`: each branch is merged, and main keeps a
+    /// version of the design the merge made.
+    fn record_merges(&mut self, uid: u64, merges: Vec<(String, figcraft_doc::Document)>) {
+        for (branch, doc) in merges {
+            let doc = super::events::with_own_library(&self.docs, uid, doc);
+            if let Some(m) = self.docs.iter_mut().find(|m| m.uid == uid)
+                && let Some(b) = m.branches_mut().iter_mut().find(|b| b.id == branch)
+            {
+                b.state = figcraft_format::BranchState::Merged;
+                let name = format!("Merged “{}”", b.name);
+                crate::cmd::file::add_version_of(m, doc, &name, "", false);
+            }
+        }
+    }
+
+    /// Session `id` is ending: what the server decided before it ended still stands, though it
+    /// waited here (behind a gesture or preview, or in this same poll). The file's tab stops what
+    /// it shows over its design (a gesture is cancelled, previews end, as when an undecided merge
+    /// is rolled back) so that all of it applies; behind a busy branch tab, the branch's review
+    /// answers and review lists still do. A review or merge the server accepted is then neither kept as a draft nor
+    /// rolled back as undecided.
+    pub(super) fn live_take_decisions(&mut self, id: SessionId) {
+        let Some(uid) = self.live.sessions.get(&id).filter(|l| !l.deferred.is_empty()).and_then(|l| l.doc_uid) else { return };
+        if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
+            if let Some(gesture) = ds.interaction.take() {
+                ds.doc = gesture.doc;
+                ds.selection = gesture.selection;
+            }
+            if let Some(base) = ds.text_preview.take() {
+                ds.doc = base;
+            }
+            ds.end_preview();
+        }
+        loop {
+            let left = self.live.sessions.get(&id).map_or(0, |l| l.deferred.len());
+            self.live_deferred(id);
+            if self.live.sessions.get(&id).is_none_or(|l| l.deferred.is_empty() || l.deferred.len() >= left) {
+                break;
+            }
+        }
+        let waiting = self.live.sessions.get_mut(&id).map(|l| std::mem::take(&mut l.deferred)).unwrap_or_default();
+        for m in waiting {
+            if let ServerMsg::Branch(ev) = m
+                && matches!(*ev, BranchEvent::Reviewed { .. } | BranchEvent::ReviewRejected { .. } | BranchEvent::Reviews { .. })
+            {
+                self.live_branch_event(id, *ev);
+            }
+        }
+        // Merges the client heard back about are decided while the session is still here.
+        self.live_merges_decided();
     }
 
     /// Show the peer followed in session `id`: their viewport (and their page, in the session's
@@ -425,6 +457,7 @@ impl Session {
             self.live_present(id);
             self.live_kept(id);
         }
+        self.live_invites_say();
     }
 
     /// Hand your presence in session `id` to the link when it changed.

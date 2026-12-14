@@ -26,6 +26,7 @@ struct Pending {
     base_seq: u64,
     changes: Vec<Change>,
     kind: BatchKind,
+    merge: Option<(String, u64, bool)>,
     /// The undo step this batch applies (its edit, undo or redo).
     step: Option<u64>,
     /// Someone else's batch was ordered before this one: its derived data may be stale.
@@ -66,6 +67,7 @@ pub struct Client {
     next_step: u64,
     history_limit: usize,
     notices: Vec<Notice>,
+    merged: Vec<(String, Document)>,
     /// What the server lets this client do (a viewer's edits are refused).
     access: Access,
     /// Whether the server said it reads layer tokens ([`Signal::NODE_GUID`]): until it does
@@ -182,6 +184,7 @@ impl Client {
             next_step: 1,
             history_limit: HISTORY_LIMIT,
             notices: Vec::new(),
+            merged: Vec::new(),
             access,
             // The welcome itself carries the capability: applied atomically at join, before
             // any flush on this connection can race a separate signal.
@@ -254,6 +257,25 @@ impl Client {
         std::mem::take(&mut self.notices)
     }
 
+    /// Merge checkpoints in server order, before later optimistic edits.
+    pub fn take_merges(&mut self) -> Vec<(String, Document)> {
+        std::mem::take(&mut self.merged)
+    }
+
+    /// The confirmed state with this client's undecided merges applied: what recovery takes as
+    /// already sent, so a merge the server never decided isn't replayed as an ordinary edit.
+    pub fn confirmed_with_merges(&self) -> Replica {
+        let mut out = self.confirmed.clone();
+        for p in self.pending.iter().filter(|p| p.merge.is_some()) {
+            let _ = out.apply(&p.changes, Mode::Lenient);
+        }
+        out
+    }
+
+    pub fn merging(&self, id: &str) -> bool {
+        self.pending.iter().any(|p| p.merge.as_ref().is_some_and(|(branch, ..)| branch == id))
+    }
+
     /// The most undo steps kept (at least one).
     pub fn set_history_limit(&mut self, limit: usize) {
         self.history_limit = limit.max(1);
@@ -280,11 +302,28 @@ impl Client {
     /// [`edit`](Self::edit) with the undo step's label (`None`: not undoable, e.g. a change no
     /// command made; the redo steps stay).
     pub fn edit_with(&mut self, doc: &Document, undo_label: Option<&str>) -> Result<Option<ClientMsg>, Error> {
+        self.edit_batch(doc, undo_label, None)
+    }
+
+    /// Queue a merge with the decision the user made about outstanding reviews.
+    pub fn merge_branch(&mut self, doc: &Document, id: &str, rev: u64, confirmed: bool) -> Result<Option<ClientMsg>, Error> {
+        if self.merging(id) {
+            return Err(Error::Invalid("waiting for the server to confirm the merge".into()));
+        }
+        // The merge's diff is taken against the optimistic view: an earlier batch the server could
+        // still refuse would leave what it carried out of main once the branch closes.
+        if !self.pending.is_empty() {
+            return Err(Error::Invalid("waiting for the server to confirm earlier edits. Merge again once they sync".into()));
+        }
+        self.edit_batch(doc, Some("Merge branch"), Some((id.to_owned(), rev, confirmed)))
+    }
+
+    fn edit_batch(&mut self, doc: &Document, undo_label: Option<&str>, merge: Option<(String, u64, bool)>) -> Result<Option<ClientMsg>, Error> {
         let d = diff(self.view(), doc)?;
-        if d.changes.is_empty() {
+        if d.changes.is_empty() && merge.is_none() {
             return Ok(None);
         }
-        let step = match undo_label {
+        let step = match undo_label.filter(|_| !d.changes.is_empty()) {
             Some(label) => {
                 let id = self.next_step;
                 self.next_step += 1;
@@ -301,6 +340,9 @@ impl Client {
             self.trim_history();
         }
         self.queue(d.changes, BatchKind::Edit, step_id);
+        if let Some(pending) = self.pending.back_mut() {
+            pending.merge = merge;
+        }
         // Everything queued before this batch is waiting (or it would have gone already), so at
         // most this edit goes now, and no undo becomes ready to go.
         Ok(self.flush(&NoRecompute).pop())
@@ -448,7 +490,7 @@ impl Client {
         let batch_id = self.next_batch;
         // `next_batch` starts from the welcome's `last_batch`, the host's word: saturate.
         self.next_batch = self.next_batch.saturating_add(1);
-        self.pending.push_back(Pending { batch_id, base_seq: self.seq, changes, kind, step, rebased: false, sent: false });
+        self.pending.push_back(Pending { batch_id, merge: None, base_seq: self.seq, changes, kind, step, rebased: false, sent: false });
     }
 
     /// The server said it reads layer tokens ([`Signal::NODE_GUID`]): batches may carry token
@@ -469,6 +511,9 @@ impl Client {
         }
         match msg {
             ClientMsg::Changes { base_seq, batch_id, changes } => ClientMsg::Changes { base_seq, batch_id, changes: strip_guid_changes(changes) },
+            ClientMsg::Merge { id, rev, confirmed, base_seq, batch_id, changes } => {
+                ClientMsg::Merge { id, rev, confirmed, base_seq, batch_id, changes: strip_guid_changes(changes) }
+            }
             ClientMsg::Branch(mut req) => {
                 match &mut *req {
                     BranchReq::Create { base_diff, head_diff, .. } => {
@@ -480,7 +525,7 @@ impl Client {
                         *base_changes = strip_guid_changes(std::mem::take(base_changes));
                         *head_changes = strip_guid_changes(std::mem::take(head_changes));
                     }
-                    BranchReq::SetState { .. } => {}
+                    BranchReq::SetState { .. } | BranchReq::Review { .. } => {}
                 }
                 ClientMsg::Branch(req)
             }
@@ -515,17 +560,27 @@ impl Client {
                     continue;
                 }
             }
-            let (base_seq, batch_id, changes) = {
+            let msg = {
                 let Some(p) = self.pending.get_mut(i) else { break };
-                if p.changes.is_empty() {
+                if p.changes.is_empty() && p.merge.is_none() {
                     // A follow-up with nothing to bring up to date.
                     self.pending.remove(i);
                     continue;
                 }
                 p.sent = true;
-                (p.base_seq, p.batch_id, p.changes.clone())
+                match &p.merge {
+                    Some((id, rev, confirmed)) => ClientMsg::Merge {
+                        rev: *rev,
+                        id: id.clone(),
+                        confirmed: *confirmed,
+                        base_seq: p.base_seq,
+                        batch_id: p.batch_id,
+                        changes: p.changes.clone(),
+                    },
+                    None => ClientMsg::Changes { base_seq: p.base_seq, batch_id: p.batch_id, changes: p.changes.clone() },
+                }
             };
-            out.push(self.outgoing(ClientMsg::Changes { base_seq, batch_id, changes }));
+            out.push(self.outgoing(msg));
             i += 1;
         }
         out
@@ -719,6 +774,9 @@ impl Client {
         let before = self.confirmed.clone();
         let applied = self.confirmed.apply(&acc.changes, Mode::Strict)?;
         self.seq = acc.seq;
+        if let Some((id, ..)) = mine.merge {
+            self.merged.push((id, self.confirmed.document().clone()));
+        }
         if mine.kind != BatchKind::FollowUp
             && let Some(s) = mine.step.and_then(|id| find_step(&mut self.undo, &mut self.redo, id))
         {
@@ -820,6 +878,26 @@ impl Client {
 
     fn rejoin_with_confirmed(&mut self, confirmed: Replica, seq: u64, last_batch: u64, processed: &Processed) -> Result<(), Error> {
         let offline = || "it no longer applied when the connection came back".to_string();
+        // An accepted merge was based on this confirmed state plus this client's accepted
+        // batches. The server refuses it if a foreign main edit intervened. Rebuild just that
+        // prefix when catch-up has compacted away the individual confirmations. The server keeps
+        // only its latest refusals: a merge older than all of them, with the list full, may have
+        // been refused, so it is not taken as accepted (the snapshot has whatever was).
+        let forgotten = |batch_id: u64| {
+            processed.refused.len() >= crate::message::MAX_REFUSED && processed.refused.first().is_some_and(|&oldest| batch_id < oldest)
+        };
+        let accepted = |batch_id: u64| batch_id <= last_batch && !processed.refused.contains(&batch_id) && !forgotten(batch_id);
+        if let Some(last_merge) = self.pending.iter().rev().find(|p| p.merge.is_some() && accepted(p.batch_id)) {
+            let mut checkpoint = self.confirmed.clone();
+            for p in self.pending.iter().take_while(|p| p.batch_id <= last_merge.batch_id).filter(|p| !processed.refused.contains(&p.batch_id)) {
+                checkpoint.apply(&p.changes, Mode::Lenient)?;
+                if let Some((id, ..)) = &p.merge
+                    && accepted(p.batch_id)
+                {
+                    self.merged.push((id.clone(), checkpoint.document().clone()));
+                }
+            }
+        }
         self.confirmed = confirmed;
         self.seq = seq;
         // What the server accepted meanwhile is in the snapshot. Which of the batches since

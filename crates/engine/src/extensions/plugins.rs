@@ -221,7 +221,19 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
     }
     // Branches live beside the document (not in its undo history or its `Arc`), so the write
     // checks below don't see them change.
-    if m.permissions.access == Access::Read && matches!(command, "branch.create" | "branch.updateFromMain" | "branch.merge" | "branch.archive") {
+    if m.permissions.access == Access::Read
+        && matches!(
+            command,
+            "branch.requestReview"
+                | "branch.dismissReviewDrafts"
+                | "branch.approve"
+                | "branch.requestChanges"
+                | "branch.create"
+                | "branch.updateFromMain"
+                | "branch.merge"
+                | "branch.archive"
+        )
+    {
         return Some(format!("`{command}` changes the file's branches, and {} may only read it", m.name));
     }
     None
@@ -1157,7 +1169,16 @@ mod refusal_tests {
     #[test]
     fn read_only_plugin_cannot_change_branches() {
         let m = Manifest::parse(r#"{"id":"x.y","name":"X","main":"plugin.wasm"}"#).unwrap();
-        for cmd in ["branch.archive", "branch.updateFromMain", "branch.merge", "branch.create"] {
+        for cmd in [
+            "branch.archive",
+            "branch.updateFromMain",
+            "branch.merge",
+            "branch.create",
+            "branch.requestReview",
+            "branch.dismissReviewDrafts",
+            "branch.approve",
+            "branch.requestChanges",
+        ] {
             assert!(refusal(&m, cmd, &json!({})).is_some(), "{cmd} changes persisted branch state");
         }
         assert!(refusal(&m, "branch.list", &json!({})).is_none());

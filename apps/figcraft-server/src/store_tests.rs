@@ -549,3 +549,100 @@ fn every_leftover_temporary_file_is_removed_at_startup() {
         assert!(!path.exists(), "leftover not cleaned at startup: {}", path.display());
     }
 }
+
+#[test]
+fn interrupted_compaction_keeps_the_latest_branch_review() {
+    use figcraft_collab::BranchReq;
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let dir = TempDir::new("branch-review-compaction");
+    let config = StoreConfig { compact_after: 1000, ..cfg(dir.path()) };
+    let id = {
+        let mut store = Store::open(dir.path(), config.clone()).unwrap();
+        let (id, _, _) = publish(&mut store, "Review");
+        let mut server = store.open(&id).unwrap();
+        let ada = join(&mut server, Access::Edit).id();
+        server.receive(
+            ada,
+            ClientMsg::Branch(Box::new(BranchReq::Create {
+                id: "b".into(),
+                name: "Draft".into(),
+                time: 1,
+                base_seq: 0,
+                base_diff: vec![],
+                head_diff: vec![],
+            })),
+        );
+        let decide = |decision, note: &str| {
+            ClientMsg::Branch(Box::new(BranchReq::Review {
+                id: "b".into(),
+                reviewer: "Ada".into(),
+                review: BranchReview { decision, note: note.into() },
+            }))
+        };
+        server.receive(ada, decide(Decision::Requested, ""));
+        server.receive(ada, decide(Decision::Approved, "Ready"));
+        store.changed(&id, &mut server);
+        store.flush();
+        let log = dir.path().join(FILES).join(&id).join(LOG);
+        let old = fs::read(&log).unwrap();
+        server.receive(ada, decide(Decision::ChangesRequested, "Check spacing"));
+        store.changed(&id, &mut server);
+        assert!(store.idle(&id, &mut server));
+        drop(store);
+        // The snapshot replacement landed, but the journal replacement did not.
+        fs::write(log, old).unwrap();
+        id
+    };
+    let mut store = Store::open(dir.path(), config).unwrap();
+    let recovered = store.open(&id).unwrap().state().unwrap();
+    assert_eq!(recovered.reviews["b"]["Ada"], BranchReview { decision: Decision::ChangesRequested, note: "Check spacing".into() });
+}
+
+#[test]
+fn interrupted_compaction_keeps_the_latest_main_only_admission() {
+    use figcraft_collab::BranchReq;
+    use figcraft_collab::message::{BRANCH_REVIEWS, Hello};
+    let dir = TempDir::new("main-only-compaction");
+    let config = StoreConfig { compact_after: 1000, ..cfg(dir.path()) };
+    let (id, older) = {
+        let mut store = Store::open(dir.path(), config.clone()).unwrap();
+        let (id, _, _) = publish(&mut store, "Admission");
+        let mut server = store.open(&id).unwrap();
+        let ada = join(&mut server, Access::Edit).id();
+        server.receive(
+            ada,
+            ClientMsg::Branch(Box::new(BranchReq::Create {
+                id: "b".into(),
+                name: "Draft".into(),
+                time: 1,
+                base_seq: 0,
+                base_diff: vec![],
+                head_diff: vec![],
+            })),
+        );
+        // An older build joins without branches, then comes back as one that reads them.
+        let ClientMsg::Hello(current) = Client::hello("f", "", "Lee", "#0088FF") else { panic!() };
+        let words = current.client_version.split_whitespace().filter(|w| *w != BRANCH_REVIEWS);
+        let old = Hello { client_version: words.collect::<Vec<_>>().join(" "), ..current.clone() };
+        let (older, out) = server.join_as(old, Access::Edit).unwrap();
+        let Some(Outgoing::To(_, w)) = out.into_iter().next() else { panic!() };
+        let resume = Client::join(w).unwrap().resume();
+        store.changed(&id, &mut server);
+        store.flush();
+        assert!(server.state().unwrap().main_only.contains(&older));
+        let log = dir.path().join(FILES).join(&id).join(LOG);
+        let old = fs::read(&log).unwrap();
+        server.leave(older);
+        assert_eq!(server.join_as(Hello { resume: Some(resume), ..current }, Access::Edit).unwrap().0, older);
+        assert!(!server.state().unwrap().main_only.contains(&older));
+        store.changed(&id, &mut server);
+        assert!(store.idle(&id, &mut server));
+        drop(store);
+        // The snapshot replacement landed, but the journal replacement did not.
+        fs::write(log, old).unwrap();
+        (id, older)
+    };
+    let mut store = Store::open(dir.path(), config).unwrap();
+    let recovered = store.open(&id).unwrap().state().unwrap();
+    assert!(!recovered.main_only.contains(&older), "the snapshot's admission stands");
+}

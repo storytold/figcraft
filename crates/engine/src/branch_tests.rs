@@ -431,3 +431,102 @@ fn random_edits_on_both_sides_merge() {
     }
     assert!(disjoint >= 10 && conflicted >= 5 && lists >= 3, "{disjoint} disjoint, {conflicted} with conflicts, {lists} lists merged item by item");
 }
+
+#[test]
+fn named_decisions_warn_before_merge_and_can_be_revised() {
+    let (mut s, _, _) = branched();
+    s.prefs.user_name = "Lee".into();
+    assert!(s.execute("branch.approve", &json!({})).is_err());
+    ok(&mut s, "branch.requestReview", json!({"reviewer":"Sam"}));
+    s.agent = Some("Assistant".into());
+    s.prefs.user_name = "Sam".into();
+    ok(&mut s, "branch.approve", json!({"note":"Looks good"}));
+    s.prefs.user_name = "Lee".into();
+    ok(&mut s, "branch.requestReview", json!({"reviewer":"Lee"}));
+    ok(&mut s, "branch.requestChanges", json!({"note":"Align the headings"}));
+    assert!(s.execute("branch.merge", &json!({})).is_err());
+    let review = ok(&mut s, "branch.review", json!({}));
+    assert_eq!(review["reviewers"]["Sam"]["decision"], "approved");
+    assert_eq!(review["reviewers"]["Lee"], json!({"decision":"changesRequested","note":"Align the headings"}));
+    ok(&mut s, "branch.approve", json!({"note":"Ready"}));
+    ok(&mut s, "branch.merge", json!({}));
+}
+
+#[test]
+fn a_delivered_download_saves_the_review_it_holds_and_not_one_made_since() {
+    let (mut s, id, _) = branched();
+    s.active = 0;
+    ok(&mut s, "branch.requestReview", json!({"id": id, "reviewer": "Sam"}));
+    let download = ok(&mut s, "file.saveAs", json!({"data": true}))["download"].clone();
+    assert_eq!(ok(&mut s, "file.markSaved", json!({"download": download}))["saved"], true);
+    assert!(!s.docs[0].is_dirty(), "the download held the review request");
+
+    let download = ok(&mut s, "file.saveAs", json!({"data": true}))["download"].clone();
+    s.active = 1;
+    s.prefs.user_name = "Lee".into();
+    ok(&mut s, "branch.requestReview", json!({"reviewer": "Lee"}));
+    ok(&mut s, "file.markSaved", json!({"download": download}));
+    assert!(s.docs[0].is_dirty(), "the request made on the branch tab wasn't downloaded");
+}
+
+#[test]
+fn acknowledging_an_earlier_download_leaves_a_later_ones_edits_unsaved() {
+    let (mut s, _, r) = branched();
+    s.active = 0;
+    ok(&mut s, "fill.set", json!({"ids": [r[1]], "color": "#0000FF"}));
+    let first = ok(&mut s, "file.saveAs", json!({"data": true}))["download"].clone();
+    ok(&mut s, "fill.set", json!({"ids": [r[0]], "color": "#00FF00"}));
+    let second = ok(&mut s, "file.saveAs", json!({"data": true}))["download"].clone();
+    assert_ne!(first, second);
+    assert!(s.execute("file.markSaved", &json!({})).is_err(), "which download arrived is unclear");
+    assert_eq!(ok(&mut s, "file.markSaved", json!({"download": first}))["saved"], true);
+    assert!(s.docs[0].is_dirty(), "the edit was only in the second download");
+    assert_eq!(ok(&mut s, "file.markSaved", json!({"download": first}))["saved"], false, "acknowledged already");
+    assert!(s.docs[0].is_dirty());
+    assert_eq!(ok(&mut s, "file.markSaved", json!({"download": second}))["saved"], true);
+    assert!(!s.docs[0].is_dirty(), "the second download held the edit");
+}
+
+#[test]
+fn an_acknowledgement_without_an_id_saves_the_only_download_as_it_was_taken() {
+    let (mut s, _, r) = branched();
+    s.active = 0;
+    ok(&mut s, "fill.set", json!({"ids": [r[1]], "color": "#0000FF"}));
+    ok(&mut s, "file.saveAs", json!({"data": true}));
+    ok(&mut s, "fill.set", json!({"ids": [r[0]], "color": "#00FF00"}));
+    assert_eq!(ok(&mut s, "file.markSaved", json!({}))["saved"], true);
+    assert!(s.docs[0].is_dirty(), "the edit made after the download stays unsaved");
+    assert!(s.execute("file.markSaved", &json!({})).is_err(), "no download is left to acknowledge");
+}
+
+#[test]
+fn a_save_of_branch_edits_makes_an_earlier_download_stale() {
+    let (mut s, _, r) = branched();
+    s.active = 0;
+    let path = std::env::temp_dir().join(format!("figcraft-branch-save-{}.figcraft", std::process::id()));
+    ok(&mut s, "file.saveAs", json!({"path": path}));
+    let download = ok(&mut s, "file.saveAs", json!({"data": true}))["download"].clone();
+    s.active = 1;
+    ok(&mut s, "fill.set", json!({"ids": [r[0]], "color": "#00FF00"}));
+    // Saved in place: the main document itself is saved as it was.
+    ok(&mut s, "file.save", json!({}));
+    let _ = std::fs::remove_file(&path);
+    assert!(!s.docs[1].is_dirty(), "the branch edit was saved");
+    assert_eq!(ok(&mut s, "file.markSaved", json!({"download": download}))["saved"], false, "a save came after it");
+    assert!(!s.docs[1].is_dirty(), "the branch tab keeps what was saved last");
+}
+
+#[test]
+fn a_download_is_acknowledged_for_its_own_file_whichever_tab_is_active() {
+    let (mut s, _, _) = branched();
+    s.active = 0;
+    let first = ok(&mut s, "file.saveAs", json!({"data": true}))["download"].clone();
+    ok(&mut s, "file.new", json!({}));
+    ok(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
+    let other = s.active;
+    assert_ne!(other, 0);
+    ok(&mut s, "file.saveAs", json!({"data": true}));
+    assert_eq!(ok(&mut s, "file.markSaved", json!({"download": first}))["saved"], true);
+    assert!(!s.docs[0].is_dirty(), "the first file's download arrived");
+    assert!(s.docs[other].is_dirty(), "the active file's download didn't");
+}

@@ -72,8 +72,9 @@ fn only_clients_that_read_branch_histories_get_them() {
             |o| matches!(o, Outgoing::To(to, ServerMsg::BranchVersion(ev)) if *to == a && matches!(ev.as_ref(), BranchVersionEvent::Saved { .. }))
         )
     );
-    // A client from before branch histories reads shared branches but hears nothing of them.
-    let (old, old_out) = server.join(Hello { client_version: "0.19.0 signals branches".into(), ..hello("Old") }).unwrap();
+    // A client negotiating shared branches without branch histories gets only the branches.
+    let (old, old_out) =
+        server.join(Hello { client_version: format!("signals branches {}", crate::message::BRANCH_REVIEWS), ..hello("Old") }).unwrap();
     assert!(old_out.iter().any(|o| matches!(o, Outgoing::To(to, ServerMsg::Branches(_)) if *to == old)));
     assert!(!old_out.iter().any(|o| matches!(o, Outgoing::To(_, ServerMsg::BranchVersion(_)))));
     let outs = server.receive(a, save("b1", version("v2", "Second", Vec::new())));

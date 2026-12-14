@@ -3,6 +3,52 @@ use super::{
     Arc, BTreeMap, BTreeSet, Deserialize, Document, NodeId, Serialize, cmd, components, file_access, guides, library, rotation_origin, vectoredit,
 };
 
+/// A shared branch merge shown in its main file while the server decides it.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingMerge {
+    pub(crate) branch: String,
+    /// The main file just before the merge.
+    pub(crate) before: Arc<Document>,
+    /// The main file as the merge showed it.
+    pub(crate) merged: Arc<Document>,
+}
+
+impl PendingMerge {
+    /// `doc`, a design over this merge, without it: what changed since the merge, made to the
+    /// main file as it was before it. An error when such a change is to what the merge changed.
+    pub(crate) fn taken_out_of(&self, doc: &Arc<Document>) -> std::result::Result<Arc<Document>, String> {
+        const WAIT: &str = "an edit changes what the merge waiting for the server changes: save once the server decides the merge";
+        self.without(doc, false).map(|(doc, _)| doc).map_err(|_| WAIT.to_owned())
+    }
+
+    /// `doc` without this merge, but with every change made since, also to what the merge
+    /// changed: such a change keeps its value, and a layer of the merge's it needs comes back with
+    /// it. With whether it does carry some of the merge so (a change to what the merge changed).
+    /// An error when the result isn't a valid document.
+    pub(crate) fn edits_kept_of(&self, doc: &Arc<Document>) -> std::result::Result<(Arc<Document>, bool), String> {
+        self.without(doc, true)
+    }
+
+    /// `doc`'s changes since the merge made to the file as it was before it (`keep`: a change to
+    /// what the merge changed too; else that is an error), and whether there was such a change.
+    /// The file keeps `doc`'s name (merges leave names alone), and what layout works out is worked
+    /// out again.
+    fn without(&self, doc: &Arc<Document>, keep: bool) -> std::result::Result<(Arc<Document>, bool), String> {
+        use figcraft_collab::merge::{self, Side};
+        let plan = merge::plan(&self.merged, doc, &self.before).map_err(|e| e.to_string())?;
+        let carries = !plan.conflicts.is_empty();
+        if !keep && carries {
+            return Err("an edit changes what the merge changed".to_owned());
+        }
+        let pick = |_: &merge::Key| keep.then_some(Side::Branch);
+        let (mut out, touched) = plan.merge(&self.before, Side::Branch, &pick).map_err(|e| e.to_string())?;
+        out.name.clone_from(&doc.name);
+        out.mark_dirty(touched);
+        crate::normalize(&mut out, &self.before);
+        Ok((Arc::new(out), carries))
+    }
+}
+
 /// One undo step.
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
@@ -238,6 +284,14 @@ pub struct DocState {
     pub branch_of: Option<(u64, String)>,
     /// The version history or the branches changed since the last save.
     pub(crate) versions_changed: bool,
+    /// A shared branch merge shown here that the session's server hasn't decided yet.
+    pub(crate) pending_merge: Option<PendingMerge>,
+    /// The files of the latest downloads (`file.saveAs {data: true}`), oldest first, by the id
+    /// each returned: what `file.markSaved {download}` marks once the caller delivered it.
+    pub(crate) downloads: Vec<(u64, cmd::file::FileSnapshot)>,
+    /// How many times the file was marked saved: a download taken before another save is stale,
+    /// even when that save changed only branch data and left `saved_doc` as it was.
+    pub(crate) saves: u64,
     /// A version shown in place of the document (read-only).
     pub preview: Option<VersionPreview>,
     /// The document under a live text preview (a hovered font family or style, text style or
@@ -337,6 +391,9 @@ impl DocState {
             branches: Vec::new(),
             branch_of: None,
             versions_changed: false,
+            pending_merge: None,
+            downloads: Vec::new(),
+            saves: 0,
             preview: None,
             text_preview: None,
             focus: None,
@@ -491,7 +548,11 @@ impl DocState {
 
     /// Note that a version of the current document was just saved (or restored).
     pub(crate) fn mark_checkpoint(&mut self) {
-        self.checkpoint = Some(self.doc.clone());
+        self.mark_checkpoint_of(self.doc.clone());
+    }
+
+    pub(crate) fn mark_checkpoint_of(&mut self, doc: Arc<Document>) {
+        self.checkpoint = Some(doc);
     }
 
     /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).
@@ -550,8 +611,17 @@ impl DocState {
         self
     }
 
+    /// The design a save writes: while a shared merge waits for the server, the file as it was
+    /// before it with only the edits made since on top (the merge isn't the file's until accepted).
+    /// An edit made since to what the merge changed has no design without the merge: refused.
+    pub(crate) fn saved_design(&self) -> std::result::Result<Arc<Document>, String> {
+        let Some(p) = &self.pending_merge else { return Ok(self.doc.clone()) };
+        p.taken_out_of(self.document_itself())
+    }
+
     pub fn mark_saved(&mut self) {
         self.saved_doc = self.doc.clone();
+        self.saves += 1;
         self.versions_changed = false;
     }
 

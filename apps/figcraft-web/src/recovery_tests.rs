@@ -53,7 +53,7 @@ fn the_latest_edit_is_kept_and_a_saved_file_is_not() {
     let mut next = Session::new();
     assert_eq!(restore(&mut next, stored(&u)), 1);
     assert_eq!(next.ds().unwrap().doc.name, "Later");
-    s.execute("file.markSaved", &json!({})).unwrap();
+    s.execute("file.markSaved", &json!({"current": true})).unwrap();
     u.follow(&s);
     assert_eq!(u.count(), 0);
     assert!(u.files().is_empty());

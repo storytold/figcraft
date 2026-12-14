@@ -35,7 +35,7 @@ fn a_confirmation_for_a_tab_saved_or_closed_since_changes_nothing() {
     let mut s = Session::new();
     rect(&mut s, 0.0);
     let snapshot = FileSnapshot::of(s.ds().unwrap());
-    s.execute("file.markSaved", &json!({})).unwrap();
+    s.execute("file.markSaved", &json!({"current": true})).unwrap();
     rect(&mut s, 20.0);
     assert!(!snapshot.delivered(&mut s), "another save happened since");
     assert!(s.ds().unwrap().is_dirty());

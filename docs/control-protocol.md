@@ -208,6 +208,31 @@ it and duplicate it:
 {"id":4,"method":"engine.execute","params":{"command":"command.batch","params":{"commands":[{"command":"node.create","as":"card","params":{"type":"frame","width":200,"height":100}},{"command":"node.create","params":{"type":"rectangle","parent":{"$ref":"card"},"width":20,"height":20}},{"command":"edit.duplicate","as":"copy","params":{"ids":[{"$ref":"card"}]}},{"command":"node.set","params":{"ids":[{"$ref":"copy","field":"ids/0"}],"props":{"name":"Card copy"}}}]}}}
 ```
 
+#### Branch review requests
+
+In **Review and merge**, enter a reviewer's display name and choose **Request review**.
+An invited reviewer can approve or request changes and leave a note. The list shows each
+person's latest decision. Requesting another review from the same person returns them to
+awaiting review. Decisions save with the branch and sync between editors on servers that
+support branch reviews. Invited collaborators see a notice in the live file. Commands use the
+editor's display name, including when an agent runs them.
+
+Use `branch.requestReview {"reviewer":"Lee"}` to invite Lee. As Lee, use
+`branch.requestChanges {"note":"Check spacing"}` or `branch.approve {"note":"Ready"}`.
+Each command accepts a branch `id` or uses the current branch tab. Read decisions with
+`branch.review`. While anyone requests changes, choose **Merge anyway** or pass
+`"confirmChangesRequested": true` to `branch.merge`. Merge conflicts still require resolutions. Shared merges return `pending: true, merged: false`
+until the server decides. Shared branches require a server that supports revision-checked merges.
+If branch or main edits are awaiting acknowledgement, retry the merge after they sync. Read the final
+state with `branch.list`. The review dialog keeps its
+conflict choices on refusal. Use `branch.reviewDrafts` to retrieve unsubmitted notes and
+`branch.dismissReviewDrafts` to clear them. Both commands accept the branch ID.
+After a live session is lost, merges and reviews of its shared branches are refused until
+`collab.reconnect` rejoins it. While the server decides a merge, saving the file writes it
+without the merge, keeping later edits; save again once the merge is accepted. A save is refused
+while a later edit changes what the merge changed, and versions wait for the decision. Leaving the
+session before the decision puts the file back without the merge.
+
 ### `engine.commands {}`
 
 Every command: `[{id, label, params, menu, shortcut, undoable}]`.

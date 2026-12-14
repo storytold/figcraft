@@ -33,6 +33,7 @@ fn reset_for_reconnect(live: &mut Live) {
     live.sent = None;
     live.signals = false;
     live.shared_branches = false;
+    live.reviewed_merges = false;
     live.shared_versions = false;
     live.chats.clear();
     live.chat.clear();
@@ -170,13 +171,21 @@ impl Session {
     /// Take in what happened in every session (the UI calls it every frame; the network wakes the
     /// UI when something arrives). Returns whether anything changed.
     pub fn live_poll(&mut self) -> bool {
+        // Inside a command group what arrived waits in the link: a failed group puts its documents
+        // back as they were, which would undo what the server decided meanwhile.
+        if self.group_depth > 0 {
+            return false;
+        }
         self.library_notices_due();
-        let Some(link) = self.live.link.as_mut() else { return false };
+        // Also with no events: leaving a session sends none. A merge rolled back is a change to show
+        // (and its message to say).
+        let decided = self.live_merges_decided();
+        let Some(link) = self.live.link.as_mut() else { return decided };
         let events = link.poll();
         // This pass decides afresh whether time runs out with batches left.
         let sliced = std::mem::take(&mut self.live.sliced);
         if events.is_empty() && !sliced {
-            return false;
+            return decided;
         }
         // A ready_for(nodeGuid) anywhere in this batch proves the server reads tokens on this
         // connection: apply it before anything flushes (a welcome below may merge offline work
@@ -201,7 +210,9 @@ impl Session {
             self.live_follow_apply(id);
             self.live_kept(id);
         }
+        self.live_merges_decided();
         self.online_recoveries();
+        self.live_invites_say();
         true
     }
 
@@ -219,8 +230,14 @@ impl Session {
         let open = self.docs.iter().find(|d| Some(d.uid) == live.doc_uid).map(|d| d.doc.name.as_str());
         let behind = open.or(live.file_name()).filter(|_| live.tab != front).map(|n| format!(" {n}")).unwrap_or_default();
         match e {
-            Event::Status(Status::Failed { reason }) => self.live_fail(id, reason),
+            // What the server sent before the connection ended for good (in this same poll too)
+            // was its last word.
+            Event::Status(Status::Failed { reason }) => {
+                self.live_take_decisions(id);
+                self.live_fail(id, reason);
+            }
             Event::Status(Status::Off) => {
+                self.live_take_decisions(id);
                 self.live.end(id);
             }
             Event::Status(st) => {
@@ -268,6 +285,8 @@ impl Session {
             Event::Ended { reason } => {
                 let joined = live.syncing() && live.role() == Some(Role::Guest);
                 let text = if behind.is_empty() { reason.clone() } else { format!("{}: {reason}", behind.trim_start()) };
+                // What came before the end (in this same poll too) was the server's last word.
+                self.live_take_decisions(id);
                 if joined {
                     // The tab says so and stays yours: it doesn't pass for a file of your own.
                     self.live_fail(id, reason);
@@ -673,9 +692,11 @@ impl Session {
     pub(super) fn live_fail(&mut self, id: SessionId, reason: String) {
         log::warn!("live session: {reason}");
         self.live.leave(id);
-        if let Some(live) = self.live.sessions.get_mut(&id) {
+        if let Some(mut live) = self.live.sessions.remove(&id) {
+            self.live.keep_unacknowledged_reviews(&mut live);
             live.strand();
             live.status = Status::Failed { reason: reason.clone() };
+            self.live.sessions.insert(id, live);
         }
         self.message = Some(reason);
     }

@@ -20,6 +20,7 @@ use std::sync::Arc;
 pub use figcraft_collab::merge::Side;
 use figcraft_collab::merge::{self, Conflict, Key, Plan};
 use figcraft_collab::{Change, Entry, Prop, Target};
+use figcraft_doc::branch_review::{BranchReview, Decision, Reviewers};
 use figcraft_doc::ids::space_of;
 use figcraft_doc::{Document, NodeId};
 use figcraft_format::Branch;
@@ -56,10 +57,48 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "branch.review",
             "Review branch",
-            "{id? (default: the branch tab shown)}  what changed on the branch and on the main file since the branch was made or last updated from main, and where they conflict (the same property changed on both sides, or a layer deleted on one side and edited on the other) → {id, name, state, branch: {layers, document, truncated}, main: {…}, conflicts: [{key, id?, name, property, branch, main, deletedBy?}]}",
+            "{id? (default: the branch tab shown)}  what changed on the branch and on the main file since the branch was made or last updated from main, and where they conflict (the same property changed on both sides, or a layer deleted on one side and edited on the other) → {id, name, state, reviewers, branch: {layers, document, truncated}, main: {…}, conflicts: [{key, id?, name, property, branch, main, deletedBy?}]}",
             false,
             |s, p| serde_json::to_value(review(s, string(p, "id").as_deref())?).map_err(|e| EngineError::Other(e.to_string()))
         ),
+        spec!(
+            "branch.reviewDrafts",
+            "Unsubmitted branch reviews",
+            "{id?}  read this editor's unsubmitted reviewer names, decisions and notes",
+            false,
+            |s, p| {
+                let (mi, bi) = locate(s, "branch.reviewDrafts", string(p, "id").as_deref())?;
+                let main = &s.docs[mi];
+                Ok(json!(s.branch_review_drafts(main.uid, &main.branches[bi].id)))
+            }
+        ),
+        spec!(
+            "branch.dismissReviewDrafts",
+            "Dismiss unsubmitted branch reviews",
+            "{id?}  dismiss this editor's unsubmitted reviews for the branch",
+            false,
+            |s, p| {
+                let (mi, bi) = locate(s, "branch.dismissReviewDrafts", string(p, "id").as_deref())?;
+                let main = &s.docs[mi];
+                s.dismiss_review_drafts(main.uid, main.branches[bi].id.clone());
+                Ok(json!({}))
+            }
+        ),
+        spec!("branch.requestReview", "Request branch review", "{id?, reviewer, note?}  ask a display name to review the branch", false, |s, p| {
+            set_review(s, p, "branch.requestReview", Decision::Requested)
+        }),
+        spec!("branch.approve", "Approve branch", "{id?, note?}  approve as the current reviewer", false, |s, p| set_review(
+            s,
+            p,
+            "branch.approve",
+            Decision::Approved
+        )),
+        spec!("branch.requestChanges", "Request branch changes", "{id?, note?}  request changes as the current reviewer", false, |s, p| set_review(
+            s,
+            p,
+            "branch.requestChanges",
+            Decision::ChangesRequested
+        )),
         spec!(
             "branch.updateFromMain",
             "Update from main",
@@ -70,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "branch.merge",
             "Merge branch",
-            "{id?, resolutions? ({<conflict key>: \"branch\" | \"main\"})}  merge the branch into the main file as one undo step (in a live session one edit everyone gets; refused on a view link), then archive it and show the main file; refused while a conflict has no resolution → {merged, changes, conflicts, index}",
+            "{id?, confirmChangesRequested?, resolutions? ({<conflict key>: \"branch\" | \"main\"})}  merge the branch into the main file as one undo step (in a live session one edit everyone gets; refused on a view link), then archive it and show the main file; refused while a conflict has no resolution → {merged, pending?, changes, conflicts, index}",
             false,
             |s, p| combine(s, p, Side::Branch)
         ),
@@ -91,6 +130,7 @@ pub struct Review {
     pub id: String,
     pub name: String,
     pub state: BranchState,
+    pub reviewers: Reviewers,
     /// What changed on the branch since its base.
     pub branch: SideChanges,
     /// What changed on the main file since the branch's base.
@@ -144,6 +184,12 @@ pub struct ConflictRow {
 /// Put each branch tab's document into its branch, so saving the main file (and its unsaved
 /// state) covers the branch. Runs before every command.
 pub(crate) fn sync(s: &mut Session) {
+    // A merge a session since left never decided goes before anything acts on the file (every
+    // command syncs first, outside its rollback). Not inside a batch or group: its own checkpoint
+    // could bring the merge back without its record.
+    if s.exec_depth <= 1 && s.group_depth == 0 {
+        s.live_merges_decided();
+    }
     if !s.docs.iter().any(|d| d.branch_of.is_some()) {
         return;
     }
@@ -196,9 +242,25 @@ pub fn needs_copy(s: &Session, d: &DocState) -> bool {
 
 /// What a recovery copy of `d` holds: the document itself (not a version or live text preview
 /// shown in its place: a crash during a preview must bring the file back, not the version),
-/// its version history and its branches as they are now ([`current`]).
+/// its version history and its branches as they are now ([`current`]). A shared merge the server
+/// hasn't decided isn't in it: the edits made since are, also those to what the merge changed (as
+/// they were made, with any layer of the merge's they need). Only when that leaves no valid file
+/// does the copy hold the design as shown, merge included, so no edit is lost.
 pub fn recovery_copy(s: &Session, d: &DocState) -> (Arc<Document>, Vec<figcraft_format::Version>, Vec<Branch>) {
-    (d.document_itself().clone(), d.versions.clone(), current(s, d.uid))
+    let (doc, versions, branches, _) = recovery_copy_marked(s, d);
+    (doc, versions, branches)
+}
+
+/// [`recovery_copy`], and whether the copy carries any of a shared merge the server hasn't decided
+/// (an edit to what it changed, a layer of its own, or the whole design): recovering it must not
+/// send that to the server as an ordinary edit (`collab.recoverFile` with `undecided`).
+pub fn recovery_copy_marked(s: &Session, d: &DocState) -> (Arc<Document>, Vec<figcraft_format::Version>, Vec<Branch>, bool) {
+    let shown = d.document_itself();
+    let (doc, carries) = match &d.pending_merge {
+        None => (shown.clone(), false),
+        Some(p) => p.edits_kept_of(shown).unwrap_or_else(|_| (shown.clone(), true)),
+    };
+    (doc, d.versions.clone(), current(s, d.uid), carries)
 }
 
 /// The file a recovery copy of `d` is of, as the note kept beside the copy: its path, then (when
@@ -312,11 +374,22 @@ fn live_window(s: &Session, main: u64, client: u32) -> Option<NodeId> {
     (space_of(start) == client).then_some(NodeId(start))
 }
 
+/// Main file `m` shows a shared merge the server hasn't decided: a branch made, merged or updated
+/// from it now would take that merge as part of main, and keep it if the server refuses it.
+fn merge_waits(m: &DocState, cmd: &str) -> Option<EngineError> {
+    let p = m.pending_merge.as_ref()?;
+    let name = m.branches.iter().find(|b| b.id == p.branch).map_or("a branch", |b| b.name.as_str());
+    Some(disabled(cmd, format!("waiting for the server to decide the merge of “{name}”: try again once it has")))
+}
+
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "branch.create";
     let ds = s.ds()?;
     if ds.branch_of.is_some() {
         return Err(disabled(CMD, "this tab is a branch: make branches from the main file"));
+    }
+    if let Some(why) = merge_waits(ds, CMD) {
+        return Err(why);
     }
     let live = s.live_client_id(CMD, ds.uid)?;
     if ds.branches.len() >= figcraft_format::MAX_BRANCHES {
@@ -345,8 +418,17 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let id = crate::cmd::file::unique_id(|id| ds.branches.iter().any(|b| b.id == id));
     let uid = ds.uid;
     let time = crate::cmd::comment::now_secs();
-    let branch =
-        Branch { id: id.clone(), name: name.clone(), time, client, state: BranchState::Active, base, head: Arc::new(head), versions: Vec::new() };
+    let branch = Branch {
+        reviewers: Default::default(),
+        id: id.clone(),
+        name: name.clone(),
+        time,
+        client,
+        state: BranchState::Active,
+        base,
+        head: Arc::new(head),
+        versions: Vec::new(),
+    };
     s.ds_mut()?.branches_mut().push(branch.clone());
     if live.is_some() {
         s.live_branch_base(uid, &id);
@@ -410,6 +492,33 @@ fn list(s: &Session) -> Result<Value> {
     ))
 }
 
+fn set_review(s: &mut Session, p: &Value, cmd: &str, decision: Decision) -> Result<Value> {
+    let (mi, bi) = locate(s, cmd, string(p, "id").as_deref())?;
+    let main = &s.docs[mi];
+    let uid = main.uid;
+    if let Some(reason) = s.live_read_only(uid) {
+        return Err(disabled(cmd, reason));
+    }
+    let branch = &main.branches[bi];
+    if branch.state != BranchState::Active {
+        return Err(disabled(cmd, "the branch was merged or archived"));
+    }
+    let reviewer = if decision == Decision::Requested {
+        p.get("reviewer").and_then(Value::as_str).unwrap_or_default().trim().to_owned()
+    } else {
+        s.branch_reviewer_name(uid)
+    };
+    let note = p.get("note").map(|v| v.as_str().ok_or_else(|| bad(cmd, "note must be text"))).transpose()?.unwrap_or_default().to_owned();
+    let review = BranchReview { decision, note };
+    review.validate(&reviewer, &branch.reviewers).map_err(|why| bad(cmd, why))?;
+    let id = branch.id.clone();
+    let pending = s.send_branch_review(uid, &id, &reviewer, &review).map_err(|why| disabled(cmd, why))?;
+    if !pending {
+        s.docs[mi].branches_mut()[bi].reviewers.insert(reviewer.clone(), review);
+    }
+    Ok(json!({"reviewer": reviewer, "decision": decision, "pending": pending}))
+}
+
 fn archive(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "branch.archive";
     let (mi, bi) = locate(s, CMD, string(p, "id").as_deref())?;
@@ -443,11 +552,22 @@ fn resolutions(cmd: &str, p: &Value) -> Result<BTreeMap<String, Side>> {
 fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     let cmd = if from == Side::Branch { "branch.merge" } else { "branch.updateFromMain" };
     let (mi, bi) = locate(s, cmd, string(p, "id").as_deref())?;
+    // A session left inside this batch or group: its undecided merge is undone once that ends.
+    if s.docs.get(mi).is_some_and(|m| s.live_merge_left_undecided(m.uid)) {
+        return Err(disabled(cmd, "the live session was left before the server decided a merge: run this again after the batch"));
+    }
+    if let Some(why) = s.docs.get(mi).and_then(|m| merge_waits(m, cmd)) {
+        return Err(why);
+    }
     let m = s.docs.get_mut(mi).ok_or(EngineError::NoDocument)?;
     let main_uid = m.uid;
     let (id, state) = m.branches.get(bi).map(|b| (b.id.clone(), b.state)).ok_or(EngineError::NoDocument)?;
     if state != BranchState::Active {
         return Err(disabled(cmd, "the branch was merged or archived"));
+    }
+    let confirmed = p.get("confirmChangesRequested").and_then(Value::as_bool) == Some(true);
+    if from == Side::Branch && m.branches[bi].reviewers.values().any(|r| r.decision == Decision::ChangesRequested) && !confirmed {
+        return Err(disabled(cmd, "changes have been requested. Set confirmChangesRequested to true to merge anyway"));
     }
     // The main file itself, not a version shown in its place.
     m.end_preview();
@@ -459,10 +579,19 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     }
     let live = s.live_client_id(cmd, main_uid)?;
     let picks = resolutions(cmd, p)?;
+    if from == Side::Branch && s.branch_reviews_pending(main_uid, &id) {
+        return Err(disabled(cmd, "waiting for the server to confirm the branch review"));
+    }
     // Flush any local edits on a shared branch before merging into main so the server already
     // holds every node/entry the merge brings in.
-    if from == Side::Branch {
-        s.live_branch_edit(main_uid, &id);
+    s.live_branch_edit(main_uid, &id);
+    // Both take the branch from its tab: one behind would merge an older design under the server's
+    // current revision, or send the branch back to it.
+    if s.live_branch_tab_behind(main_uid, &id) {
+        return Err(disabled(
+            cmd,
+            "the branch's tab is behind the session: close its version preview or finish what's under way there, then try again",
+        ));
     }
     let no_ids = |why: String| disabled(cmd, format!("can't give what the branch adds ids in this live session: {why}"));
     // The branch as Review and merge shows it ([`for_merge`]), merging or updating from main.
@@ -527,20 +656,22 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     let doc = Arc::new(doc);
     let mut out = json!({"changes": plan.changes(from).len(), "conflicts": plan.conflicts.len()});
     if from == Side::Branch {
+        let guarded = s.submit_reviewed_merge(main_uid, &id, &doc, confirmed).map_err(|why| disabled(cmd, why))?;
         let m = s.docs.get_mut(mi).ok_or(EngineError::NoDocument)?;
         let (selection, page) = (m.selection.clone(), m.page);
         // The main file's history keeps it as it was before the merge, then the merge itself; the
         // branch keeps its own history.
         crate::cmd::file::keep_in_history(m);
+        let before = m.doc.clone();
         show(m, doc);
-        let name = m.branches.get(bi).map(|b| b.name.clone()).unwrap_or_default();
-        crate::cmd::file::add_version(m, &format!("Merged “{name}”"), "", false);
-        if let Some(b) = m.branches_mut().get_mut(bi) {
-            b.state = BranchState::Merged;
+        if guarded {
+            m.pending_merge = Some(crate::doc_state::PendingMerge { branch: id.clone(), before, merged: m.doc.clone() });
+        } else {
+            let name = &m.branches[bi].name;
+            crate::cmd::file::add_version(m, &format!("Merged “{name}”"), "", false);
+            m.branches_mut()[bi].state = BranchState::Merged;
         }
-        let before_batch = s.live_last_batch(main_uid);
         s.record(main_uid, Some("Merge branch"), main, selection, page);
-        s.live_branch_merge(main_uid, &id, before_batch);
         close_tabs(s, main_uid, Some(&id));
         // The branch keeps what it added under the ids it merged with, and the highest id the
         // merge gave: later branches and merges in your space start above it ([`live_window`]),
@@ -554,7 +685,10 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
             b.head = Arc::new(kept);
         }
         s.active = s.docs.iter().position(|d| d.uid == main_uid).unwrap_or(s.active);
-        out["merged"] = json!(true);
+        out["merged"] = json!(!guarded);
+        if guarded {
+            out["pending"] = json!(true);
+        }
         out["index"] = json!(s.active);
     } else {
         if let Some(t) = tab_of(s, main_uid, &id).and_then(|t| s.docs.get_mut(t)) {
@@ -639,15 +773,24 @@ pub fn review_with_documents(s: &Session, mi: usize, bi: usize) -> Result<(Revie
     // What merging would go by; when your id space is full the merge says so, and the review shows
     // the branch as it is.
     let live = s.docs.get(mi).and_then(|m| s.live_client_id("branch.review", m.uid).ok().flatten());
-    let (base, head, main) = match for_merge(s, mi, bi, live) {
+    let (base, head, mut main) = match for_merge(s, mi, bi, live) {
         Ok(Some((base, head, main, _))) => (base, head, main),
         _ => documents(s, mi, bi).ok_or(EngineError::NoDocument)?,
     };
+    // Another branch's merge the server hasn't decided is not main's yet: compared without it, or
+    // not until it is decided when the edits since can't be told apart from it.
+    if let Some(p) = s.docs.get(mi).and_then(|m| m.pending_merge.as_ref()).filter(|p| p.branch != b.id) {
+        main = p.taken_out_of(&main).map_err(|_| {
+            let name = s.docs[mi].branches.iter().find(|x| x.id == p.branch).map_or("another branch", |x| x.name.as_str());
+            disabled("branch.review", format!("waiting for the server to decide the merge of “{name}”: try again once it has"))
+        })?;
+    }
     let plan = merge::plan(&base, &head, &main).map_err(|e| EngineError::Other(e.to_string()))?;
     let review = Review {
         id: b.id.clone(),
         name: b.name.clone(),
         state: b.state,
+        reviewers: b.reviewers.clone(),
         branch: side_changes(&plan, Side::Branch, &base, &head),
         main: side_changes(&plan, Side::Main, &base, &main),
         conflicts: plan.conflicts.iter().map(|c| conflict_row(&plan, c, &base, &head, &main)).collect(),

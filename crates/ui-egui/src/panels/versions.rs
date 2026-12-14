@@ -71,6 +71,7 @@ pub fn start_branch(app: &mut FigApp) {
 
 /// One branch as listed.
 struct BranchRow {
+    invited: bool,
     id: String,
     name: String,
     time: u64,
@@ -159,7 +160,19 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
         .session
         .docs
         .get(figcraft_engine::branches::file_tab(&app.session))
-        .map(|m| m.branches.iter().map(|b| BranchRow { id: b.id.clone(), name: b.name.clone(), time: b.time, state: b.state }).collect())
+        .map(|m| {
+            let me = app.session.branch_reviewer_name(m.uid);
+            m.branches
+                .iter()
+                .map(|b| BranchRow {
+                    invited: b.reviewers.get(&me).is_some_and(|r| r.decision == figcraft_doc::branch_review::Decision::Requested),
+                    id: b.id.clone(),
+                    name: b.name.clone(),
+                    time: b.time,
+                    state: b.state,
+                })
+                .collect()
+        })
         .unwrap_or_default();
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if widgets::section_header(ui, tr("Branches"), &[(Icon::Plus, tr("Create branch"))], false).is_some() {
@@ -497,13 +510,15 @@ fn branch_row(ui: &mut Ui, b: &BranchRow) -> Option<Action> {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
     let resp = resp.tip(tr("Open branch"));
-    crate::a11y::list_item(&resp, &trf("Branch {name}", &[("name", &b.name)]), false);
+    let label = if b.invited && b.state == BranchState::Active { "Branch {name}, awaiting your review" } else { "Branch {name}" };
+    crate::a11y::list_item(&resp, &trf(label, &[("name", &b.name)]), false);
     let hovered = ui.rect_contains_pointer(r);
     if hovered {
         ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
     }
     let active = b.state == BranchState::Active;
     let state = match b.state {
+        BranchState::Active if b.invited => tr("Awaiting your review"),
         BranchState::Active => tr("Active"),
         BranchState::Merged => tr("Merged"),
         BranchState::Archived => tr("Archived"),
@@ -665,7 +680,7 @@ mod icon_size_tests {
             version_row(ui, &row, None, true, false);
         });
         assert!(paints_icon_at_button_size(&version, Icon::Dots), "version row menu is not 16 pt");
-        let branch = BranchRow { id: "b".into(), name: "Try".into(), time: 0, state: BranchState::Active };
+        let branch = BranchRow { invited: false, id: "b".into(), name: "Try".into(), time: 0, state: BranchState::Active };
         let branches = painted_rects(over, |ui| {
             branch_row(ui, &branch);
         });
