@@ -280,8 +280,12 @@ fn lit_row(
     let w = ui.available_width().max(menu_row_width(lead + text.size().x, trail).ceil());
     let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
     a11y::menu_item(&resp, label, shortcut, None);
-    // The keyboard's item is highlighted like the hovered one.
+    // The keyboard's item is highlighted like the hovered one, and scrolled into view in a menu
+    // taller than its room.
     a11y::own_focus(&resp);
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
     let hovered = lit || resp.hovered() || resp.has_focus();
     if hovered {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);

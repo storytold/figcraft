@@ -341,6 +341,10 @@ pub(super) fn revert(s: &mut Session) -> Result<()> {
             .with_images_left_in_file(&path, loaded.images_past_budget);
         slot.on_disk = on_disk;
     }
+    // The file stays in its tab's group.
+    if let Some(new) = s.docs.get(i).map(|d| d.uid) {
+        s.tab_groups.replace(uid, new);
+    }
     // Edits on its branch tabs are reverted too.
     crate::branches::close_tabs(s, uid, None);
     Ok(())

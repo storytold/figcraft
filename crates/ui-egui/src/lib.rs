@@ -117,6 +117,8 @@ mod async_dialog_tests;
 #[cfg(test)]
 mod blend_preview_tests;
 #[cfg(test)]
+mod board_reading_order_tests;
+#[cfg(test)]
 mod bool_menu_icon_tests;
 #[cfg(test)]
 mod branch_ui_tests;
@@ -276,6 +278,8 @@ mod layout_settings_tests;
 mod library_beacon_tests;
 #[cfg(test)]
 mod link_paste_tests;
+#[cfg(test)]
+mod linked_style_row_tests;
 #[cfg(test)]
 mod live_chat_tests;
 #[cfg(test)]
@@ -454,6 +458,8 @@ mod style_folder_rename_tests;
 mod style_props_tests;
 #[cfg(test)]
 mod tab_copy_id_tests;
+#[cfg(test)]
+mod tab_groups_tests;
 #[cfg(test)]
 mod table_paste_tests;
 #[cfg(test)]
