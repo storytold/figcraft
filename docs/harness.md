@@ -123,10 +123,13 @@ offers a few example requests, or the connection choices when nothing is connect
   quick action picked in another file while a turn runs waits for that file's conversation and
   goes once it is on screen, the same way. The draft, its images, @-named layers and picked skills
   stay with their open file: another file's conversation shows an empty composer, and they come
-  back with their file. A file saved under a new name keeps its conversation (history, the model's
-  context, queue and composer), whether it was on screen or waiting: the new name's current chat
-  is the one it had, and the old name shows it too. Two new files never saved have a conversation
-  each, even with one name.
+  back with their file. While a turn keeps one file's conversation on screen and another tab comes
+  to the front, that tab's selection and layers aren't offered to it. A file saved under a new
+  name goes on with its conversation (history, the model's context, queue and composer) in chat
+  files of its own under the new name, written as soon as it is saved, whether its conversation
+  was on screen or waiting; the file under the old name keeps its own copy. A chat is kept by what
+  the next session reopens a tab by: a file's path, a branch of a saved file, or an online file's
+  server and id. Two new files never saved have a conversation each, even with one name.
 - **History.** The clock in the header lists this file's chats; *New chat* keeps the last one there.
   Each chat is `<slug>[-<time>].ui.json` / `.context.json`, and `<slug>.current` names the one
   shown. *Delete this chat* removes its files.
@@ -138,7 +141,8 @@ offers a few example requests, or the connection choices when nothing is connect
   it is pinned to that window and file (`chat.window`, `chat.document`), whichever window was last
   in front; *Ask agent…* or ⌘⇧M in another window brings it to the front and makes that window its
   own (while a turn runs, once that turn and the requests queued behind it are done: until then it
-  shows that turn's conversation, and what is typed there goes to it). Meanwhile the Agent tab says where the chat is, with *Show chat window* (which only brings
+  stays where it is, without the keyboard, showing that turn's conversation, and its composer
+  takes nothing). Meanwhile the Agent tab says where the chat is, with *Show chat window* (which only brings
   it to the front, keeping its file, as `agent.window {on: true}` does) and *Return chat to the
   side panel*. It stays open while that window shows Home or a presentation. Closing the window, or its *Return chat to the side panel* button, puts the
   conversation back in the side panel with its history. The window publishes its own screen-reader

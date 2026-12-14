@@ -490,11 +490,11 @@ fn saving_the_file_keeps_its_conversation_and_what_its_composer_holds() {
     assert_eq!(u.app.chat.entries.len(), 2, "its history");
     assert_eq!(u.app.chat.queue.iter().map(|q| q.draft.as_str()).collect::<Vec<_>>(), ["Then a footer"], "its queue");
     assert_eq!((u.app.chat.draft.as_str(), u.app.chat.images.len()), ("unsent", 1), "the draft and its image are still in the composer");
-    // The file under its new name goes on with that conversation, whose context the agent keeps.
-    let current = std::fs::read_to_string(chats.join(format!("{now}.current"))).unwrap_or_default();
-    assert_eq!(current.trim(), key, "the new name's current chat is the one it had");
-    let context = std::fs::read_to_string(chats.join(format!("{key}.context.json"))).unwrap_or_default();
-    assert!(context.contains("the model's context"), "the model's context goes on: {context:?}");
+    // Kept under the new name's own files, the model's context with it; the old name keeps its own.
+    let read = |key: &str, ext: &str| std::fs::read_to_string(chats.join(format!("{key}.{ext}"))).unwrap_or_default();
+    assert!(read(&now, "context.json").contains("the model's context"), "the model's context goes on under the new name");
+    assert!(read(&now, "ui.json").contains("Make a pricing card"), "and the history");
+    assert!(read(&key, "context.json").contains("the model's context") && read(&key, "ui.json").contains("Make a pricing card"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -547,26 +547,24 @@ fn a_quick_action_asked_in_another_file_during_a_turn_waits_for_that_file() {
         (key.clone(), "unsent"),
         "the running conversation and its draft as they were"
     );
-    // Enter in the chat's window meanwhile queues the draft in the conversation it shows.
+    // Typed in the chat's window meanwhile, a request meant for the other file goes nowhere: its
+    // composer takes nothing until the window works in that file.
     second.frame(&mut u, vec![]);
+    second.type_text(&mut u, "For the other file");
     second.key(&mut u, Key::Enter);
-    let queued: Vec<&str> = u.app.chat.queue.iter().map(|q| q.draft.as_str()).collect();
-    assert_eq!((u.app.chat.doc_key.clone(), queued), (key.clone(), vec!["unsent"]), "for the file it shows");
+    assert!(u.app.chat.queue.is_empty(), "nothing queued for the running turn's file");
+    assert_eq!((u.app.chat.doc_key.clone(), u.app.chat.draft.as_str()), (key.clone(), "unsent"), "its draft as it was");
     assert_eq!(popped(&u)["home"], json!(0));
 
-    // The turn ends: the request queued there goes in that file's conversation; then the chat's
-    // window moves on, drawn in the other window's frames, and sends the quick action in that
-    // file's conversation, acting on that file.
+    // The turn ends: the chat's window moves on, drawn in the other window's frames, and sends the
+    // quick action in that file's conversation, acting on that file.
     u.app.chat.running = false;
-    let mut sent_here = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while std::time::Instant::now() < deadline && !u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "Add a frame")) {
         second.frame(&mut u, vec![]);
-        sent_here |= u.app.chat.doc_key == key && u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "unsent"));
         draw_chat_in(&mut u, other);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(sent_here, "the request typed during the handoff went to the file it was typed for");
     assert_eq!(popped(&u)["home"], json!(other), "then the chat's window works in the file it was asked for in");
     assert!(u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "Add a frame")), "sent in that file's conversation");
     assert!(!u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "unsent")));
@@ -638,8 +636,10 @@ fn a_file_saved_while_another_files_conversation_shows_keeps_its_own() {
     u.run("agent.window", json!({"on": true}));
     second.frame(&mut u, vec![]);
     let key = u.app.chat.doc_key.clone();
-    // The main window's file: its history and a request held in its queue.
+    let chats = dir.join("agent-chats");
+    // The main window's file: its history, the model's context and a request held in its queue.
     u.app.chat.entries = vec![Entry::User("Make a pricing card".into()), Entry::Assistant("Done: one card.".into())];
+    let _ = std::fs::write(chats.join(format!("{}.context.json", key.clone().unwrap_or_default())), "[\"the model's context\"]");
     u.app.chat.queue.push("Then a footer".into());
     u.app.chat.turn_failed = true;
     // The chat's window works in the other file for a while...
@@ -647,11 +647,22 @@ fn a_file_saved_while_another_files_conversation_shows_keeps_its_own() {
     draw_chat_in(&mut u, other);
     assert!(u.app.chat.entries.is_empty() && u.app.chat.queue.is_empty(), "the other file's conversation");
     // ...while the main window's file is saved under a name.
-    u.run("file.saveAs", json!({"path": dir.join("saved.figcraft").to_string_lossy()}));
+    let path = dir.join("saved.figcraft");
+    u.run("file.saveAs", json!({"path": path.to_string_lossy()}));
+    u.frame(vec![]);
+    // Kept under the new name at once, before its conversation shows again: the next session, which
+    // opens the file by its new name, finds it there.
+    let saved = u.app.session.ds().ok().and_then(|d| d.path.clone()).expect("saved");
+    let new = crate::chat::slug(&saved);
+    let read = |ext: &str| std::fs::read_to_string(chats.join(format!("{new}.{ext}"))).unwrap_or_default();
+    assert!(read("ui.json").contains("Make a pricing card"), "its history under the new name");
+    assert!(read("context.json").contains("the model's context"), "the model's context under the new name");
+    assert_eq!(popped(&u)["home"], json!(other), "while the other file's conversation still shows");
     // Back to it: its conversation, under its new name.
     crate::chat::ask(&mut u.app, None);
     second.frame(&mut u, vec![]);
-    assert_ne!(u.app.chat.doc_key, key, "the file's new name");
+    assert_eq!(u.app.chat.doc_key.as_deref(), Some(new.as_str()), "the file's new name");
+    assert_ne!(u.app.chat.doc_key, key);
     assert_eq!(u.app.chat.entries.len(), 2, "its history");
     assert_eq!(u.app.chat.queue.iter().map(|q| q.draft.as_str()).collect::<Vec<_>>(), ["Then a footer"], "its queue");
     u.app.chat.list_conversations();
@@ -659,11 +670,41 @@ fn a_file_saved_while_another_files_conversation_shows_keeps_its_own() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A stand-in OpenAI-compatible model that hands each request's body over and answers "Done.",
+/// the first time only once `release` gets a message: its turn runs until the test lets it end.
+fn held_stand_in() -> Option<(String, std::sync::mpsc::Receiver<String>, std::sync::mpsc::Sender<()>)> {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let addr = listener.local_addr().ok()?;
+    let (bodies, received) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut first = true;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let (request, body) = crate::chat_tests::read_request(&stream);
+            let (kind, reply) = if request.starts_with("GET") {
+                ("application/json", json!({"data": []}).to_string())
+            } else {
+                let _ = bodies.send(String::from_utf8_lossy(&body).into_owned());
+                if std::mem::take(&mut first) {
+                    let _ = released.recv_timeout(std::time::Duration::from_secs(30));
+                }
+                let done = json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]});
+                ("text/event-stream", format!("data: {done}\n\ndata: [DONE]\n\n"))
+            };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+            let _ = stream.flush();
+        }
+    });
+    Some((format!("http://{addr}/v1"), received, release))
+}
+
 #[test]
 fn a_request_queued_during_a_turn_goes_with_its_own_image() {
     let mut u = agent_tab();
     let second = Second::install(&u);
-    let (base, bodies) = crate::chat_tests::stand_in(json!({"data": []})).expect("stand-in");
+    let (base, bodies, release) = held_stand_in().expect("stand-in");
     connect(&mut u, &base);
     u.run("agent.window", json!({"on": true}));
     second.frame(&mut u, vec![]);
@@ -677,9 +718,10 @@ fn a_request_queued_during_a_turn_goes_with_its_own_image() {
     second.key(&mut u, Key::Enter);
     assert_eq!(u.app.chat.queue.len(), 1, "queued");
     assert!(u.app.chat.images.is_empty(), "the image went with it");
-    // Then the person starts another request with an image of its own.
+    // Then the person starts another request with an image of its own, and the first turn ends.
     u.app.chat.attach_png(&ctx, "later.png".into(), &png());
     u.app.chat.draft = "mine".into();
+    let _ = release.send(());
     finish_turns(&mut u, &second);
     let refs: Vec<Vec<String>> = u
         .app
@@ -695,6 +737,92 @@ fn a_request_queued_during_a_turn_goes_with_its_own_image() {
     assert!(queued.contains("Rebuild this screenshot") && queued.contains("image"), "the model gets the image: {}", &queued[..queued.len().min(400)]);
     let later: Vec<&str> = u.app.chat.images.iter().map(|a| a.name.as_str()).collect();
     assert_eq!((u.app.chat.draft.as_str(), later), ("mine", vec!["later.png"]), "the person's own request is still in the composer");
+}
+
+#[test]
+fn a_tab_switched_to_during_a_turn_lends_none_of_its_layers_to_the_running_conversation() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    // A model is connected (no request reaches it here).
+    connect(&mut u, "http://127.0.0.1:9/v1");
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    let key = u.app.chat.doc_key.clone();
+    // A turn for this file runs while another tab comes to the front, a layer selected there.
+    u.app.chat.running = true;
+    u.run("file.new", json!({}));
+    let made = u.run("node.create", json!({"type": "frame", "name": "In the other tab", "x": 0, "y": 0, "width": 50, "height": 50}));
+    let id = crate::present_tests::id(&made);
+    u.run("select.set", json!({"ids": [id.0]}));
+    second.frame(&mut u, vec![]);
+    assert_eq!(u.app.chat.doc_key, key, "the running turn's conversation still shows");
+    // A follow-up typed there is queued for that conversation, without the other tab's layer.
+    second.type_text(&mut u, "And a footer");
+    second.key(&mut u, Key::Enter);
+    assert_eq!(u.app.chat.queue.len(), 1, "queued");
+    assert!(u.app.chat.queue[0].mentioned.iter().all(|(l, _)| l.id != id.0), "the other tab's layer doesn't go with it");
+}
+
+#[test]
+fn a_file_saved_as_another_keeps_its_own_chat_beside_the_new_ones() {
+    let mut u = agent_tab();
+    let dir = chats_in("chat-save-as");
+    u.app.chat.chats_dir = Some(dir.join("agent-chats"));
+    let (a, b) = (dir.join("a.figcraft"), dir.join("b.figcraft"));
+    u.run("file.saveAs", json!({"path": a.to_string_lossy()}));
+    u.frame(vec![]);
+    u.app.chat.entries = vec![Entry::User("Make a pricing card".into()), Entry::Assistant("Done: one card.".into())];
+    // Saved as another file, which goes on with the conversation, and holds a request for later.
+    u.run("file.saveAs", json!({"path": b.to_string_lossy()}));
+    u.frame(vec![]);
+    let b_key = u.app.chat.doc_key.clone();
+    assert_eq!(u.app.chat.entries.len(), 2);
+    u.app.chat.queue.push("Then a footer".into());
+    u.app.chat.turn_failed = true;
+
+    // The first file opened again beside it: its own conversation, as it was, and not the request.
+    u.run("file.open", json!({"path": a.to_string_lossy()}));
+    u.frame(vec![]);
+    assert_ne!(u.app.chat.doc_key, b_key, "the first file's own chat");
+    assert_eq!(u.app.chat.entries.len(), 2, "its history");
+    assert!(u.app.chat.queue.is_empty(), "the request held for the other file isn't there");
+
+    // Back to the other file: its request; after New chat, the conversation it went on with is in
+    // its history.
+    let index = u.app.session.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| p.ends_with("b.figcraft"))).expect("the other file");
+    u.run("doc.switch", json!({"index": index}));
+    u.frame(vec![]);
+    assert_eq!(u.app.chat.doc_key, b_key);
+    assert_eq!(u.app.chat.queue.len(), 1, "its request");
+    u.app.chat.queue.clear();
+    u.app.chat.new_conversation();
+    u.app.chat.list_conversations();
+    assert!(u.app.chat.past.iter().any(|p| !p.current && p.title == "Make a pricing card"), "in its history");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_branch_tab_opened_again_finds_its_chat() {
+    let mut u = agent_tab();
+    let dir = chats_in("chat-branch");
+    u.app.chat.chats_dir = Some(dir.join("agent-chats"));
+    u.run("file.saveAs", json!({"path": dir.join("main.figcraft").to_string_lossy()}));
+    u.frame(vec![]);
+    let made = u.run("branch.create", json!({"name": "Explore"}));
+    let branch = made["id"].as_str().expect("a branch").to_string();
+    u.frame(vec![]);
+    let key = u.app.chat.doc_key.clone();
+    u.app.chat.entries = vec![Entry::User("On the branch".into()), Entry::Assistant("Done.".into())];
+    // Closed, then opened again from its file, as the next session opens it: another open document.
+    let index = u.app.session.active;
+    u.run("file.close", json!({"index": index, "force": true}));
+    u.frame(vec![]);
+    assert_ne!(u.app.chat.doc_key, key, "the file's own chat");
+    u.run("branch.open", json!({"id": branch}));
+    u.frame(vec![]);
+    assert_eq!(u.app.chat.doc_key, key, "the branch's chat");
+    assert!(u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "On the branch")), "with its history");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

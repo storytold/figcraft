@@ -72,6 +72,9 @@ pub enum Command {
     /// Move the conversation to another file (the next document's chat): the current one is
     /// saved first, then the new one is read if it exists.
     SetHistory(Option<std::path::PathBuf>),
+    /// Keep the conversation in another file from now on (its document was saved under a new
+    /// name): it is written there as it stands, after any turn before it, and goes on from there.
+    MoveHistory(std::path::PathBuf),
     Clear,
     Shutdown,
 }
@@ -182,6 +185,12 @@ impl Worker {
                             log::warn!("{e}");
                         }
                     }
+                    Command::MoveHistory(path) => {
+                        if let Err(e) = agent.save_history(&path) {
+                            log::warn!("{e}");
+                        }
+                        history = Some(path);
+                    }
                     Command::Shutdown => break,
                 }
             }
@@ -227,6 +236,11 @@ impl Worker {
     /// Move the conversation to another file (the next document's chat).
     pub fn set_history(&self, path: Option<std::path::PathBuf>) -> Result<(), String> {
         self.commands.send(Command::SetHistory(path)).map_err(|_| "the agent thread stopped".to_string())
+    }
+
+    /// Keep the conversation in file `path` from now on, as it stands after the turns sent before.
+    pub fn move_history(&self, path: std::path::PathBuf) -> Result<(), String> {
+        self.commands.send(Command::MoveHistory(path)).map_err(|_| "the agent thread stopped".to_string())
     }
 }
 

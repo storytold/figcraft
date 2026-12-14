@@ -359,6 +359,9 @@ impl FigApp {
         let embed_canvas = view_only && crate::view_only::canvas(self);
         // A presentation in a window of its own plays on whatever this window shows.
         present::show_window(self, &ctx);
+        // A file saved under a new name keeps its Agent chat there, whether or not it shows.
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::chat::track_files(self);
         // The Agent chat in a window of its own stays open whatever this window shows (the
         // editor, Home, the presenter): a frame that didn't ask for it would close it.
         #[cfg(not(target_arch = "wasm32"))]

@@ -276,7 +276,7 @@ impl Popped {
 pub(crate) struct Composer {
     pub(crate) draft: String,
     images: Vec<Attachment>,
-    mentioned: Vec<(LayerRef, icons::Icon)>,
+    pub(crate) mentioned: Vec<(LayerRef, icons::Icon)>,
     skills: Vec<String>,
     hidden: Option<String>,
 }
@@ -503,6 +503,12 @@ impl Chat {
     /// Is there a provider with a model to send to?
     pub fn ready(&self) -> bool {
         self.agents.active().is_some_and(Provider::ready)
+    }
+
+    /// The chat's window waits for the running turn to move on to another window's file: its
+    /// composer takes nothing meanwhile, for one file or the other.
+    fn handing_over(&self) -> bool {
+        self.popped.as_ref().is_some_and(|p| p.next_home.is_some())
     }
 
     fn note(&mut self, text: impl Into<String>) {
@@ -803,50 +809,96 @@ impl Chat {
     /// that open document's. A running turn keeps the conversation it started with. The same
     /// document saved under a new name keeps its conversation.
     fn sync_document(&mut self, key: Option<String>, uid: Option<u64>) {
+        if let (Some(d), Some(k)) = (uid, key.as_deref()) {
+            self.track(d, k);
+        }
         if self.running {
             return;
         }
-        // A document saved under a new name since its conversation last showed (on screen, or
-        // waiting while another one's did) takes that conversation along.
-        let renamed = uid.and_then(|d| self.doc_keys.get(&d)).filter(|was| Some(*was) != key.as_ref()).cloned();
-        if let (Some(was), Some(doc)) = (renamed, key.as_deref()) {
-            self.adopt_conversation(&was, doc);
-        }
         if self.doc_key != key {
-            if uid.is_some() && self.live_doc == uid {
-                // Still on screen: it goes on as it is.
-                self.save_entries();
-                self.doc_key = key.clone();
-            } else {
-                self.show_document(key.clone(), uid);
-            }
+            self.show_document(key.clone(), uid);
         }
         self.live_doc = uid;
-        if let (Some(d), Some(k)) = (uid, key) {
-            self.doc_keys.insert(d, k);
-        }
         // Quick actions asked for in this document while another one's turn ran.
         if let Some(waiting) = uid.and_then(|d| self.waiting.remove(&d)) {
             self.queue.extend(waiting);
         }
     }
 
-    /// Document `was`, now saved as `doc`, keeps its conversation: `doc`'s current conversation is
-    /// the one `was` showed, under its own files, so its history, the model's context (which the
-    /// agent goes on writing to the same file) and its queue stay as they are. A chat `doc` had
+    /// Open document `uid` is the file keyed `key` now: one saved under a new name since its
+    /// conversation last showed takes that conversation along ([`Chat::renamed`]).
+    fn track(&mut self, uid: u64, key: &str) {
+        match self.doc_keys.get(&uid) {
+            Some(was) if was != key => {
+                let was = was.clone();
+                self.renamed(uid, &was, key);
+            }
+            Some(_) => {}
+            None => {
+                self.doc_keys.insert(uid, key.to_string());
+            }
+        }
+    }
+
+    /// Open document `uid` was saved under a new name: file `was` is `doc` now. Its conversation
+    /// goes on under storage of its own for `doc`, kept at once whether it is on screen or waiting:
+    /// its history, the model's context (handed over by the agent after the turns before it), its
+    /// queue and its composer. The file under the old name keeps its own copy, and a chat `doc` had
     /// before stays in its history list.
-    fn adopt_conversation(&mut self, was: &str, doc: &str) {
-        let conv = if self.doc_key.as_deref() == Some(was) {
-            self.conv().unwrap_or_else(|| was.to_string())
+    fn renamed(&mut self, uid: u64, was: &str, doc: &str) {
+        self.doc_keys.insert(uid, doc.to_string());
+        let on_screen = self.live_doc == Some(uid) && self.doc_key.as_deref() == Some(was);
+        let from =
+            if on_screen { self.conv().unwrap_or_else(|| was.to_string()) } else { self.newer_conversation(was).unwrap_or_else(|| was.to_string()) };
+        let to = self.fresh_conversation(doc);
+        let ext = |dir: &PathBuf, key: &str, ext: &str| dir.join(format!("{key}.{ext}"));
+        if on_screen {
+            // The file under the old name keeps the conversation as it stands, then it goes on here.
+            self.save_entries();
+            self.doc_key = Some(doc.to_string());
+            self.conv_key = (to != doc).then(|| to.clone());
+            self.save_entries();
         } else {
-            self.newer_conversation(was).unwrap_or_else(|| was.to_string())
-        };
-        if let Some(dir) = &self.chats_dir {
-            let _ = figcraft_agent::config::write_private(&dir.join(format!("{doc}.current")), conv.as_bytes());
+            if let Some(dir) = &self.chats_dir {
+                let _ = std::fs::copy(ext(dir, &from, "ui.json"), ext(dir, &to, "ui.json"));
+            }
+            if let Some(queued) = self.parked.remove(&from) {
+                self.parked.insert(to.clone(), queued);
+            }
         }
-        if self.doc_key.as_deref() == Some(was) {
-            self.conv_key = (conv != doc).then_some(conv);
+        if let Some(dir) = self.chats_dir.clone() {
+            let (old, new) = (ext(&dir, &from, "context.json"), ext(&dir, &to, "context.json"));
+            match &self.worker {
+                // The agent holds the conversation on screen, and writes it after each turn: it
+                // hands it over in order. One waiting is read in, written over and put back.
+                Some(w) if on_screen => {
+                    let _ = w.move_history(new);
+                }
+                Some(w) => {
+                    let _ = w.set_history(Some(old));
+                    let _ = w.move_history(new);
+                    let _ = w.set_history(self.context_path());
+                }
+                None => {
+                    let _ = std::fs::copy(old, new);
+                }
+            }
+            let _ = figcraft_agent::config::write_private(&dir.join(format!("{doc}.current")), to.as_bytes());
         }
+    }
+
+    /// A conversation key for file `doc` that holds nothing yet: its own key, or a newer one when
+    /// it has chats already.
+    fn fresh_conversation(&self, doc: &str) -> String {
+        let used = self
+            .chats_dir
+            .as_ref()
+            .is_some_and(|dir| ["ui.json", "context.json", "current"].iter().any(|ext| dir.join(format!("{doc}.{ext}")).exists()));
+        if !used {
+            return doc.to_string();
+        }
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        format!("{doc}-{stamp}")
     }
 
     /// Show the conversation of another document, `uid` being that open document's: the one on
@@ -1834,10 +1886,15 @@ impl Chat {
                         }
                         ui.add_space(4.0);
                     }
-                    let hint =
-                        if self.ready() { tr("Describe what to design… @ names a layer, / adds a skill") } else { tr("Connect a model to start") };
+                    let hint = if self.handing_over() {
+                        tr("This chat moves to the window you asked from when the agent finishes")
+                    } else if self.ready() {
+                        tr("Describe what to design… @ names a layer, / adds a skill")
+                    } else {
+                        tr("Connect a model to start")
+                    };
                     let response = ui.add_enabled(
-                        self.ready(),
+                        self.ready() && !self.handing_over(),
                         egui::TextEdit::multiline(&mut self.draft)
                             .id(id)
                             .frame(egui::Frame::NONE)
@@ -2907,15 +2964,37 @@ pub(crate) fn friendly_error(e: &str) -> String {
     }
 }
 
-/// The document the panel's conversation belongs to: its path, or while unsaved its name and the
-/// open document itself (two new files share a name, never a conversation).
+/// Each frame: an open document the chat knows that was saved under a new name keeps its
+/// conversation under that name at once, whichever conversation shows (or none), so the next
+/// session finds it there.
+pub fn track_files(app: &mut FigApp) {
+    if app.chat.doc_keys.is_empty() {
+        return;
+    }
+    let keys: Vec<(u64, String)> =
+        app.session.docs.iter().filter(|d| app.chat.doc_keys.contains_key(&d.uid)).map(|d| (d.uid, key_of(&app.session, d))).collect();
+    for (uid, key) in keys {
+        app.chat.track(uid, &key);
+    }
+}
+
+/// The document the panel's conversation belongs to.
 fn document_key(app: &FigApp) -> Option<String> {
-    let ds = app.session.ds().ok()?;
-    let raw = match &ds.path {
-        Some(path) => path.clone(),
-        None => format!("untitled:{}:{}:{}", ds.doc.name, run_stamp(), ds.uid),
+    Some(key_of(&app.session, app.session.ds().ok()?))
+}
+
+/// The conversation key of open document `ds`: what the next session reopens it by (its path, a
+/// branch of a saved file, or an online file's server and id), so its chat comes back with it. One
+/// never saved is keyed by its name and the open document itself, for this run: two new files
+/// share a name, never a conversation.
+fn key_of(session: &figcraft_engine::Session, ds: &figcraft_engine::DocState) -> String {
+    let raw = match session.saved_tab(ds) {
+        Some(figcraft_engine::restore::SavedTab { path: Some(path), branch: None, .. }) => path,
+        Some(figcraft_engine::restore::SavedTab { path: Some(path), branch: Some(branch), .. }) => format!("branch:{branch}:{path}"),
+        Some(figcraft_engine::restore::SavedTab { server: Some(server), file: Some(file), .. }) => format!("online:{server}:{file}"),
+        _ => format!("untitled:{}:{}:{}", ds.doc.name, run_stamp(), ds.uid),
     };
-    Some(slug(&raw))
+    slug(&raw)
 }
 
 /// When this run of the app started: open documents' uids start over in each run.
@@ -3047,7 +3126,7 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
         None => Vec::new(),
     };
     app.chat.mention_hits = match (&app.chat.mention, app.session.doc()) {
-        (Some((_, q)), Ok(doc)) => mention_candidates(doc, q),
+        (Some((_, q)), Ok(doc)) if shows_this_file(app) => mention_candidates(doc, q),
         _ => Vec::new(),
     };
     take_dropped_images(app, ctx, ui.max_rect());
@@ -3074,6 +3153,8 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
 /// What the person did in the panel.
 fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
     match action {
+        // Waiting to move on to another window's file, it takes no request.
+        Some(Action::Send | Action::SendText(_)) if app.chat.handing_over() => {}
         Some(Action::Send) => send(app, ctx),
         Some(Action::SendText(text)) => {
             app.chat.draft = text;
@@ -3389,6 +3470,17 @@ pub(crate) fn selection_context(app: &mut FigApp, layers: &[LayerRef]) -> Option
 /// The canvas selection as the composer's chips. A new selection brings back any layer the
 /// person took off the last one.
 fn refresh_selection(app: &mut FigApp) {
+    // The chips are the layers of the file whose conversation shows: while a turn keeps another
+    // file's on screen (a tab switched to meanwhile), that file's selection isn't offered, as an @
+    // isn't, so nothing queued there names its layers.
+    if !shows_this_file(app) {
+        if !app.chat.selection.is_empty() {
+            app.chat.selection.clear();
+            app.chat.excluded.clear();
+            app.chat.sel_kind = Default::default();
+        }
+        return;
+    }
     let ids = app.session.selection();
     let raw: Vec<u64> = ids.iter().map(|i| i.0).collect();
     if app.chat.selection.iter().map(|(l, _)| l.id).eq(raw.iter().copied()) {
@@ -3404,13 +3496,22 @@ fn refresh_selection(app: &mut FigApp) {
     }
     app.chat.excluded.clear();
     app.chat.sel_kind = app.session.doc().map(|doc| selection_kind(doc, &ids)).unwrap_or_default();
-    app.chat.selection = match app.session.doc() {
-        Ok(doc) => ids
-            .iter()
-            .filter_map(|id| doc.node(*id).map(|n| (LayerRef { id: id.0, name: n.name.clone() }, crate::panels::layers::node_icon(doc, *id))))
-            .collect(),
-        Err(_) => Vec::new(),
-    };
+    app.chat.selection = selected_layers(app);
+}
+
+/// The layers selected in the file in front, with their icons.
+fn selected_layers(app: &FigApp) -> Vec<(LayerRef, icons::Icon)> {
+    let Ok(doc) = app.session.doc() else { return Vec::new() };
+    app.session
+        .selection()
+        .iter()
+        .filter_map(|id| doc.node(*id).map(|n| (LayerRef { id: id.0, name: n.name.clone() }, crate::panels::layers::node_icon(doc, *id))))
+        .collect()
+}
+
+/// Whether the file in front is the one whose conversation shows (or none shows yet).
+fn shows_this_file(app: &FigApp) -> bool {
+    app.chat.live_doc.is_none() || app.session.ds().ok().map(|d| d.uid) == app.chat.live_doc
 }
 
 fn is_paste_key(e: &egui::Event) -> bool {
@@ -3962,10 +4063,14 @@ pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
     // for the person after a failure): it moves on to the window it was asked for in.
     let busy = app.chat.running || !app.chat.queue.is_empty() && !app.chat.turn_failed;
     let next = app.chat.popped.as_mut().and_then(|p| if busy { None } else { p.next_home.take() }).filter(|n| app.windows.exists(*n));
-    let Some(p) = app.chat.popped.as_mut() else { return };
     if let Some(next) = next {
-        p.home = next;
+        if let Some(p) = app.chat.popped.as_mut() {
+            p.home = next;
+        }
         ctx.request_repaint_of(crate::windows::viewport(next));
+        // Now the other file's, it comes to the front with its composer ready, as asked.
+        ctx.send_viewport_cmd_to(chat_viewport(), egui::ViewportCommand::Focus);
+        app.chat.focus_composer = true;
         // The saved session names the window it belongs to now.
         wake_main(app, ctx);
     }
@@ -4028,37 +4133,45 @@ pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
     app.chat.ensure_loaded(path);
     let popped = app.chat.popped.is_some() && ctx.as_ref().is_some_and(crate::present::pops_out);
     if let (true, Some(ctx)) = (popped, &ctx) {
-        // In its own window, which comes to the front and works in this window's file from now on,
-        // or, while a turn runs, once that turn is over: until then what is typed there goes to
-        // the conversation it shows.
+        // In its own window, which comes to the front and works in this window's file from now on;
+        // while another file's turn runs, once that turn is over. Until then it stays where it is,
+        // without the keyboard, and its composer takes nothing: what is typed for this file can't
+        // go to the other one.
         let (here, running) = (app.windows.current, app.chat.running);
+        let mut deferred = false;
         if let Some(p) = app.chat.popped.as_mut() {
-            p.next_home = (running && p.home != here).then_some(here);
+            deferred = running && p.home != here;
+            p.next_home = deferred.then_some(here);
             if !running && p.home != here {
                 p.home = here;
                 // The saved session names the window it belongs to now.
                 wake_main(app, ctx);
             }
         }
-        set_window(app, ctx, Some(true));
+        if !deferred {
+            set_window(app, ctx, Some(true));
+        }
     } else {
         app.ui.versions = Default::default();
         app.ui.left_tab = crate::LeftTab::Agent;
         app.ui.open_left_panel();
         app.chat.remember_tab(true);
     }
-    app.chat.settings_open = false;
-    app.chat.excluded.clear();
-    refresh_selection(app);
+    let (key, uid) = on_screen(app);
+    let elsewhere = app.chat.running && key != app.chat.doc_key;
+    if !elsewhere {
+        app.chat.settings_open = false;
+        app.chat.excluded.clear();
+        refresh_selection(app);
+    }
     let Some(prompt) = prompt else { return };
     // The request is this file's: its conversation is on screen before the prompt goes in.
-    let (key, uid) = on_screen(app);
     app.chat.sync_document(key.clone(), uid);
-    if app.chat.running && key != app.chat.doc_key {
-        // Another file's turn is running: the request waits for this file's conversation, and the
-        // composer keeps what was typed there.
+    if elsewhere {
+        // Another file's turn is running: the request waits for this file's conversation, with
+        // this file's selection, and the composer keeps what was typed there.
         if let Some(uid) = uid {
-            let request = app.chat.with_selection(Composer::from(prompt));
+            let request = Composer { mentioned: selected_layers(app), ..Composer::from(prompt) };
             app.chat.queue_for(uid, request);
         }
         return;
