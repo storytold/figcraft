@@ -427,6 +427,10 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
             app.canvas.dragging = false;
             let last = || hover_pos.or_else(|| app.canvas.last_pointer.map(|p| app.to_screen(p.x, p.y))).map(|at| (at, mods));
             if let Some((at, m)) = buttons.release.or_else(last) {
+                // In the view a pan under way had when it was let go, as over the canvas.
+                if app.canvas.middle_pan.is_some() {
+                    pan_to(app, at);
+                }
                 send(app, PointerKind::Up, at, &m);
             }
         }
@@ -652,16 +656,23 @@ fn crop_mode_multi_click(app: &mut FigApp, resp: &egui::Response, pos: Pos2, mod
 
 /// A press the canvas overlays held (a kept measurement's line over a layer, with the Measurement
 /// tool) that became a drag: the tool gets it after all, pressed where and with the modifiers it
-/// went down with (`from`) and moved to `to` with `m` held, then let go there with the modifiers
-/// `release` holds when it was, as if it had had it all along.
-pub(crate) fn hand_press_to_tool(app: &mut FigApp, from: (Pos2, egui::Modifiers), to: Pos2, m: &egui::Modifiers, release: Option<egui::Modifiers>) {
+/// went down with (`from`) and moved to `to` (its last point on the canvas) with `m` held, then
+/// let go where and with the modifiers `release` has when it was (off the canvas too), as if it
+/// had had it all along.
+pub(crate) fn hand_press_to_tool(
+    app: &mut FigApp,
+    from: (Pos2, egui::Modifiers),
+    to: Pos2,
+    m: &egui::Modifiers,
+    release: Option<(Pos2, egui::Modifiers)>,
+) {
     app.canvas.dragging = true;
     app.ui.context_menu = None;
     send(app, PointerKind::Down, from.0, &from.1);
-    send(app, PointerKind::Move, to, &release.unwrap_or(*m));
-    if let Some(r) = release {
+    send(app, PointerKind::Move, to, &release.map_or(*m, |r| r.1));
+    if let Some((at, r)) = release {
         app.canvas.dragging = false;
-        send(app, PointerKind::Up, to, &r);
+        send(app, PointerKind::Up, at, &r);
     }
 }
 

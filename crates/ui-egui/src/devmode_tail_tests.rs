@@ -1528,20 +1528,65 @@ fn a_press_on_a_kept_measurement_goes_to_no_tool_chosen_while_it_is_held() {
 }
 
 #[test]
-fn a_drag_from_a_kept_measurement_let_go_off_the_canvas_leaves_it_where_it_was() {
-    let (mut u, layers, line) = kept_line_behind_a_frame();
-    let kept = u.app.session.doc().unwrap().node(layers[1]).unwrap().measurements[0].clone();
-    u.button(line, true);
-    // Past the slop on the canvas, then let go off it, in one frame.
-    let off = egui::pos2(u.app.canvas.rect.right() + 40.0, line.y - 40.0);
-    u.frame(vec![
-        egui::Event::PointerMoved(line + egui::vec2(0.0, -40.0)),
-        egui::Event::PointerMoved(off),
-        egui::Event::PointerButton { pos: off, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
-    ]);
+fn a_press_on_a_kept_measurement_is_tested_with_the_modifiers_it_went_down_with() {
+    // An unfilled frame in a group, its width kept along its top edge: a plain press there starts
+    // from the frame, while with Cmd/Ctrl (into the group) nothing is under it.
+    let mut s = Session::new();
+    let r = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80})).unwrap());
+    let g = id(&s.execute("frame.create", &json!({"x": 200, "y": 200, "width": 160, "height": 160, "props": {"fill": "none"}})).unwrap());
+    s.execute("object.group", &json!({"ids": [r, g]})).unwrap();
+    let mut u = Ui::new(s);
+    u.run("devMode.addMeasurement", json!({"from": g, "side": "top"}));
+    u.run("select.none", json!({}));
+    u.run("tool.measure", json!({}));
     u.frames(2, Vec::new);
-    assert!(!crate::dev_mode::pressing(&u.app));
-    assert_eq!(u.app.session.doc().unwrap().node(layers[1]).unwrap().measurements[0], kept, "the kept one stays where it was");
+    let kept = u.app.session.doc().unwrap().node(g).unwrap().measurements[0].clone();
+    let line = kept_line(&u, |_| true);
+    // Cmd/Ctrl held as the frame ends, but not (as a key event before the press says) when the
+    // button went down; then a drag to r with Cmd/Ctrl held.
+    let (cmd, none) = (egui::Modifiers::COMMAND, egui::Modifiers::NONE);
+    u.frame(vec![egui::Event::ModifiersChanged(cmd)]);
+    u.frame(vec![
+        egui::Event::Key { key: egui::Key::F13, physical_key: None, pressed: false, repeat: false, modifiers: none },
+        egui::Event::PointerMoved(line),
+        egui::Event::PointerButton { pos: line, button: egui::PointerButton::Primary, pressed: true, modifiers: none },
+    ]);
+    let on_r = u.app.to_screen(100.0, 100.0);
+    for to in [line + egui::vec2(-30.0, -30.0), on_r] {
+        u.frame(vec![egui::Event::ModifiersChanged(cmd), egui::Event::PointerMoved(to)]);
+    }
+    u.frame(vec![egui::Event::PointerButton { pos: on_r, button: egui::PointerButton::Primary, pressed: false, modifiers: cmd }]);
+    u.frames(2, Vec::new);
+    let doc = u.app.session.doc().unwrap();
+    let all = &doc.node(g).unwrap().measurements;
+    assert_eq!(all[0], kept, "the kept one is not moved");
+    assert!(all.len() + doc.node(r).unwrap().measurements.len() > 1, "a new one is measured from the frame: {all:?}");
+}
+
+#[test]
+fn a_drag_from_a_kept_measurement_let_go_off_the_canvas_measures_as_it_was_let_go() {
+    // Past the slop on the canvas, over a, then let go off the canvas: in one frame, or the move a
+    // frame before.
+    let [batched, split] = [true, false].map(|batched| {
+        let (mut u, layers, line) = kept_line_behind_a_frame();
+        let kept = u.app.session.doc().unwrap().node(layers[1]).unwrap().measurements[0].clone();
+        u.button(line, true);
+        let on_a = u.app.to_screen(100.0, 100.0);
+        let off = egui::pos2(u.app.canvas.rect.left() - 40.0, on_a.y);
+        let up = egui::Event::PointerButton { pos: off, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() };
+        if batched {
+            u.frame(vec![egui::Event::PointerMoved(on_a), egui::Event::PointerMoved(off), up]);
+        } else {
+            u.frame(vec![egui::Event::PointerMoved(on_a)]);
+            u.frame(vec![egui::Event::PointerMoved(off), up]);
+        }
+        u.frames(2, Vec::new);
+        assert!(!crate::dev_mode::pressing(&u.app));
+        assert_eq!(u.app.session.doc().unwrap().node(layers[1]).unwrap().measurements[0], kept, "the kept one stays where it was");
+        let doc = u.app.session.doc().unwrap();
+        layers.map(|n| doc.node(n).unwrap().measurements.clone())
+    });
+    assert_eq!(batched, split, "the same measurements however the input came");
 }
 
 #[test]
@@ -1614,6 +1659,18 @@ fn a_new_measurement_let_go_while_panning_keeps_where_and_how_it_was_let_go() {
 
 #[test]
 fn a_new_measurement_let_go_while_panning_ends_where_it_was_let_go_however_the_pointer_moves_on() {
+    measure_let_go_while_panning(false);
+}
+
+#[test]
+fn a_new_measurement_let_go_while_panning_ends_where_it_was_let_go_though_the_pointer_leaves_the_canvas() {
+    measure_let_go_while_panning(true);
+}
+
+/// A Measurement tool drag from a to c, let go over c while the middle button pans, the pan having
+/// moved since the last frame and the pointer moving on before the frame ends (`leave`: off the
+/// canvas): kept between a and c.
+fn measure_let_go_while_panning(leave: bool) {
     let mut s = Session::new();
     let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 400, "height": 400})).unwrap());
     let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80, "parent": f})).unwrap());
@@ -1629,9 +1686,13 @@ fn a_new_measurement_let_go_while_panning_ends_where_it_was_let_go_however_the_p
     u.frame(vec![egui::Event::PointerMoved(on_c)]);
     u.frame(vec![button(on_c, egui::PointerButton::Middle, true)]);
     assert!(u.app.canvas.panning(), "panning");
-    // Let go over c, and the pointer (the pan with it) on far past it before the frame ends.
-    u.frame(vec![button(on_c, egui::PointerButton::Primary, false), egui::Event::PointerMoved(on_c - egui::vec2(150.0, 150.0))]);
-    u.frame(vec![button(on_c - egui::vec2(150.0, 150.0), egui::PointerButton::Middle, false)]);
+    // The pan moves on (c with the pointer)...
+    u.frame(vec![egui::Event::PointerMoved(on_c + egui::vec2(100.0, 0.0))]);
+    // ...back, let go over c there, and the pointer (the pan with it) on past it before the frame
+    // ends.
+    let then = if leave { egui::pos2(u.app.canvas.rect.right() + 40.0, on_c.y) } else { on_c - egui::vec2(150.0, 150.0) };
+    u.frame(vec![egui::Event::PointerMoved(on_c), button(on_c, egui::PointerButton::Primary, false), egui::Event::PointerMoved(then)]);
+    u.frame(vec![button(then, egui::PointerButton::Middle, false)]);
     u.frames(2, Vec::new);
     let doc = u.app.session.doc().unwrap();
     let kept: Vec<_> = [a, c, f].into_iter().flat_map(|n| doc.node(n).unwrap().measurements.iter().map(move |m| (n, m.to))).collect();

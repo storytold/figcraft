@@ -739,10 +739,13 @@ fn input_with(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, b: &Buttons) -> 
     // Move tool, so Delete then removes it and not the layers selected. Where it would also
     // measure a layer, a drag past the slop is the tool's new measurement instead, and hovering
     // there stays the tool's; elsewhere a drag moves the kept one.
+    // A press is tested with the modifiers held when it went down, as the tool would have it.
     let tool = app.session.tool.tool;
+    let now = ctx.input(|i| i.modifiers);
+    let mods = if pressed { app.canvas.press_modifiers().unwrap_or(now) } else { now };
     let (kept, to_tool) = if tool == figcraft_engine::ToolId::Measure {
         let at = if pressed { b.press_at.unwrap_or(pos) } else { pos };
-        let (zoom, deep) = (app.session.ds().map_or(1.0, |d| d.view.zoom), ctx.input(|i| i.modifiers.command));
+        let (zoom, deep) = (app.session.ds().map_or(1.0, |d| d.view.zoom), mods.command);
         let kept = hit(app, at).is_some_and(|(l, _)| matches!(l.what, Picked::Measurement(..)));
         (kept, kept && app.session.measure_layer_at(app.to_page(at), zoom, deep).is_some())
     } else {
@@ -783,7 +786,6 @@ fn input_with(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, b: &Buttons) -> 
         pick(app, what);
     }
     if pressed {
-        let mods = app.canvas.press_modifiers().unwrap_or_else(|| ctx.input(|i| i.modifiers));
         let p = Press { what, from: pos, at: pos, origin, line, across, moved: false, to_tool, mods };
         if down {
             app.ui.dev.press = Some(p);
@@ -814,7 +816,7 @@ fn follow_press(app: &mut FigApp, ctx: &egui::Context, mut p: Press, pos: Pos2, 
     p.moved |= (pos - p.from).length() > DRAG_SLOP;
     p.at = pos;
     let now = ctx.input(|i| i.modifiers);
-    if hand_over(app, p, now, (!down).then(|| app.canvas.release_modifiers().unwrap_or(now))) {
+    if hand_over(app, p, now, (!down).then(|| app.canvas.release().unwrap_or((pos, now)))) {
         return;
     }
     if down {
@@ -1015,7 +1017,7 @@ pub fn end_released(app: &mut FigApp, ctx: &egui::Context) {
         p.at = at;
     }
     let now = ctx.input(|i| i.modifiers);
-    if hand_over(app, p, now, Some(app.canvas.release_modifiers().unwrap_or(now))) {
+    if hand_over(app, p, now, Some(app.canvas.release().unwrap_or((p.at, now)))) {
         return;
     }
     if p.moved {
@@ -1023,12 +1025,13 @@ pub fn end_released(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
-/// Press `p` on a kept measurement the Measurement tool could also start from, at `p.at` with `m`
-/// held, let go (with the modifiers `release` holds) or not: once dragged past the slop it is the
-/// tool's after all, pressed where and as it went down, and the kept one is let go. With another
-/// tool chosen since, it is nobody's until let go (no other tool gets a press that went down on
-/// a measurement). False while it is still a press on the measurement (or not such a press).
-fn hand_over(app: &mut FigApp, p: Press, m: egui::Modifiers, release: Option<egui::Modifiers>) -> bool {
+/// Press `p` on a kept measurement the Measurement tool could also start from, last on the canvas
+/// at `p.at` with `m` held, let go (where and with the modifiers `release` has, off the canvas
+/// too) or not: once dragged past the slop it is the tool's after all, pressed where and as it
+/// went down, and the kept one is let go. With another tool chosen since, it is nobody's until
+/// let go (no other tool gets a press that went down on a measurement). False while it is still a
+/// press on the measurement (or not such a press).
+fn hand_over(app: &mut FigApp, p: Press, m: egui::Modifiers, release: Option<(Pos2, egui::Modifiers)>) -> bool {
     let measuring = app.session.tool.tool == figcraft_engine::ToolId::Measure;
     if !p.to_tool || (measuring && !p.moved) {
         return false;

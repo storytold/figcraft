@@ -162,9 +162,9 @@ impl CanvasState {
         self.buttons.press.map(|p| p.1)
     }
 
-    /// The modifiers held when the primary button went up this frame, if it did.
-    pub(crate) fn release_modifiers(&self) -> Option<egui::Modifiers> {
-        self.buttons.release.map(|r| r.1)
+    /// Where the primary button went up this frame, if it did, and the modifiers held then.
+    pub(crate) fn release(&self) -> Option<(Pos2, egui::Modifiers)> {
+        self.buttons.release
     }
 }
 
