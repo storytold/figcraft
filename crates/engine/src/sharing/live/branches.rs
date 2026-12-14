@@ -720,8 +720,13 @@ impl Session {
     }
 
     /// A poll or sync is done: the review requests it brought are said in one message, ahead of
-    /// any other notice it left (a peer joining after them doesn't hide them).
+    /// any other notice it left (a peer joining after them doesn't hide them). While batches are
+    /// left over for the next pass they wait, so a reconnect taken in over several frames still
+    /// says them together.
     pub(super) fn live_invites_say(&mut self) {
+        if self.live.sliced {
+            return;
+        }
         let names: Vec<String> = self.live.invites.drain(..).map(|n| format!("“{n}”")).collect();
         let Some((last, rest)) = names.split_last() else { return };
         let said = if rest.is_empty() {

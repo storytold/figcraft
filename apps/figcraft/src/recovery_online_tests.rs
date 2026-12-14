@@ -324,7 +324,7 @@ fn relay(s: &mut Session, script: &Shared, server: &mut Server, from: u32) {
             }
         }
     }
-    s.live_poll();
+    while s.live_poll() && s.live_backlog() {}
 }
 
 /// The server shares branches and decides their merges; branch `edit` is merged into the shared
@@ -335,7 +335,7 @@ fn merge_waiting(s: &mut Session, script: &Shared, server: &mut Server, me: u32,
         Event::Sync(ServerMsg::Branch(Box::new(figcraft_engine::figcraft_collab::BranchEvent::ReviewsReady))),
         Event::Sync(ServerMsg::Branches(vec![])),
     ]);
-    s.live_poll();
+    while s.live_poll() && s.live_backlog() {}
     let id = s.execute("branch.create", &json!({})).unwrap()["id"].clone();
     relay(s, script, server, me);
     edit(s);
@@ -452,7 +452,7 @@ fn a_note_left_from_an_earlier_copy_doesnt_send_a_later_ones_undecided_merge() {
     assert_eq!(opened, 1, "the copy opens as any other");
     assert!(script.lock().unwrap().joined.is_empty(), "the file isn't joined on that note's word");
     assert!(next.docs.iter().any(|d| d.doc.node(rect).is_some_and(|n| n.name == "Proposal, edited")), "the edit is in the copy");
-    next.live_poll();
+    while next.live_poll() && next.live_backlog() {}
     assert_ne!(server.document().node(rect).unwrap().name, "Proposal, edited", "main is as it was");
     assert!(script.lock().unwrap().sent.iter().all(|m| !matches!(m, ClientMsg::Changes { .. })), "nothing is sent");
     drop(r);

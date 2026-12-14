@@ -510,8 +510,12 @@ fn branch_row(ui: &mut Ui, b: &BranchRow) -> Option<Action> {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
     let resp = resp.tip(tr("Open branch"));
-    let label = if b.invited && b.state == BranchState::Active { "Branch {name}, awaiting your review" } else { "Branch {name}" };
-    crate::a11y::list_item(&resp, &trf(label, &[("name", &b.name)]), false);
+    let label = if b.invited && b.state == BranchState::Active {
+        trf("Branch {name}, awaiting your review", &[("name", &b.name)])
+    } else {
+        trf("Branch {name}", &[("name", &b.name)])
+    };
+    crate::a11y::list_item(&resp, &label, false);
     let hovered = ui.rect_contains_pointer(r);
     if hovered {
         ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);

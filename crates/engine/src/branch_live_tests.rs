@@ -1392,20 +1392,20 @@ fn shared_branch_on_an_older_server_cannot_queue_a_split_merge() {
     ok(&mut s, "collab.join", json!({"link":"figcraft://join?host=a:1&file=f&token=t"}));
     let (mut server, peer, welcome) = serve_as(&doc, Access::Edit);
     push(&script, vec![Event::Welcome { info: info(Role::Guest, peer), peers: vec![] }, welcome, Event::Sync(ServerMsg::Branches(vec![]))]);
-    s.live_poll();
+    poll(&mut s);
     let main = s.active;
     let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
     ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Branch only"}}));
     s.live_sync();
     push(&script, relay(&script, &mut server, peer));
-    s.live_poll();
+    poll(&mut s);
     ok(&mut s, "doc.switch", json!({"index":main}));
     ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"Ordinary main edit"}}));
     assert!(s.execute("branch.merge", &json!({"id":id})).is_err());
     // The transport loses everything sent since the last acknowledgement.
     script.lock().unwrap().msgs.clear();
     push(&script, vec![Event::Status(Status::Reconnecting { attempt: 1 })]);
-    s.live_poll();
+    poll(&mut s);
     server = figcraft_collab::Server::restore(server.state().unwrap(), "", Default::default()).unwrap();
     let ClientMsg::Hello(mut h) = Client::hello("f", "", "Me", "") else { panic!() };
     h.resume = s.live().client().map(Client::resume);
@@ -1417,9 +1417,9 @@ fn shared_branch_on_an_older_server_cannot_queue_a_split_merge() {
         _ => None,
     }));
     push(&script, incoming);
-    s.live_poll();
+    poll(&mut s);
     push(&script, relay(&script, &mut server, peer));
-    s.live_poll();
+    poll(&mut s);
     assert_eq!(server.document().node(frame).unwrap().name, "Ordinary main edit");
     assert_ne!(server.document().node(rect).unwrap().name, "Branch only");
     assert_eq!(server.state().unwrap().branches[0].status, figcraft_collab::BranchStatus::Active);
@@ -1440,15 +1440,15 @@ fn terminal_branch_session_failure_keeps_each_unacknowledged_review() {
             Event::Sync(ServerMsg::Branches(vec![])),
         ],
     );
-    s.live_poll();
+    poll(&mut s);
     let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
     push(&script, relay(&script, &mut server, peer));
-    s.live_poll();
+    poll(&mut s);
     for name in ["Pat", "Lee"] {
         ok(&mut s, "branch.requestReview", json!({"id":id,"reviewer":name,"note":format!("For {name}")}));
     }
     push(&script, vec![Event::Status(crate::live::Status::Failed { reason: "Connection ended".into() })]);
-    s.live_poll();
+    poll(&mut s);
     let drafts = ok(&mut s, "branch.reviewDrafts", json!({"id":id}));
     assert_eq!(drafts.as_array().unwrap().len(), 2);
     assert_eq!(drafts[0][1]["note"], "For Pat");
@@ -1470,15 +1470,25 @@ fn reviewing_guest(doc: &Document) -> (Session, Arc<Mutex<Script>>, figcraft_col
             Event::Sync(ServerMsg::Branches(vec![])),
         ],
     );
-    s.live_poll();
+    poll(&mut s);
     (s, script, server, peer)
+}
+
+/// Take in everything that arrived, as the headless server does: a pass that runs out of time
+/// (a slow build) leaves batches for the next one. Whether anything changed.
+fn poll(s: &mut Session) -> bool {
+    let mut changed = s.live_poll();
+    while s.live_backlog() {
+        changed |= s.live_poll();
+    }
+    changed
 }
 
 /// What the session sent reaches the server, and its answers come back.
 fn exchange(s: &mut Session, script: &Arc<Mutex<Script>>, server: &mut figcraft_collab::Server, peer: u32) {
     s.live_sync();
     push(script, relay(script, server, peer));
-    s.live_poll();
+    poll(s);
 }
 
 /// The session ended for good with whatever it still had to send lost.
@@ -1486,7 +1496,7 @@ fn lose_session(s: &mut Session, script: &Arc<Mutex<Script>>, server: &mut figcr
     s.live_sync();
     script.lock().unwrap().msgs.clear();
     push(script, vec![Event::Status(crate::live::Status::Failed { reason: "gone".into() })]);
-    s.live_poll();
+    poll(s);
     server.leave(peer);
 }
 
@@ -1503,7 +1513,7 @@ fn rejoin(s: &mut Session, script: &Arc<Mutex<Script>>, server: &mut figcraft_co
         _ => None,
     }));
     push(script, incoming);
-    s.live_poll();
+    poll(s);
     exchange(s, script, server, peer);
     peer
 }
@@ -1543,7 +1553,7 @@ fn decisions_that_arrive_with_the_end_of_the_session_still_count() {
             Event::Ended { reason: "The server stopped".into() }
         });
         push(&script, events);
-        s.live_poll();
+        poll(&mut s);
         if merge {
             let m = s.docs.iter().find(|d| d.uid == main).unwrap();
             assert_eq!(m.doc.node(rect).unwrap().name, "Proposal", "the accepted merge stays (busy {busy}, failed {failed})");
@@ -1576,7 +1586,7 @@ fn a_review_list_waiting_behind_a_branch_preview_confirms_a_note_at_the_end_of_t
     let review = BranchReview { decision: Decision::Requested, note: "Spacing".into() };
     let list = BranchEvent::Reviews { id: id.clone(), reviewers: [("Pat".to_owned(), review)].into() };
     push(&script, vec![Event::Sync(ServerMsg::Branch(Box::new(list))), Event::Ended { reason: "The server stopped".into() }]);
-    s.live_poll();
+    poll(&mut s);
     assert_eq!(ok(&mut s, "branch.reviewDrafts", json!({"id":id})), json!([]), "the server's list has the note");
     assert_eq!(ok(&mut s, "branch.review", json!({"id":id}))["reviewers"]["Pat"]["note"], "Spacing");
 }
@@ -1656,7 +1666,7 @@ fn leaving_during_a_version_preview_keeps_the_undecided_merge_out() {
     assert!(!s.ds().unwrap().versions.is_empty(), "the file before the merge is in its history");
     ok(&mut s, "version.preview", json!({"index":0}));
     ok(&mut s, "collab.leave", json!({}));
-    s.live_poll();
+    poll(&mut s);
     ok(&mut s, "version.exitPreview", json!({}));
     assert_ne!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal");
     let path = temp_file("left-in-preview");
@@ -1681,7 +1691,7 @@ fn leaving_on_a_page_the_undecided_merge_added_opens_a_page_still_there() {
     let last = s.ds().unwrap().doc.pages.len() - 1;
     ok(&mut s, "page.select", json!({"index":last}));
     ok(&mut s, "collab.leave", json!({}));
-    s.live_poll();
+    poll(&mut s);
     let ds = s.ds().unwrap();
     assert!(ds.doc.pages.len() <= last, "the merge's page is gone");
     assert!(ds.doc.pages.contains(&ds.page));
@@ -1743,7 +1753,7 @@ fn a_refused_merge_leaves_no_version_of_it_in_the_file() {
     let batch = msgs.iter().find_map(|m| if let ClientMsg::Merge { batch_id, .. } = m { Some(*batch_id) } else { None }).unwrap();
     let out = server.refuse_batch(peer, batch, "File capacity reached".into(), vec![]);
     push(&script, out.into_iter().filter_map(|o| if let Outgoing::To(_, m) = o { Some(Event::Sync(m)) } else { None }).collect());
-    s.live_poll();
+    poll(&mut s);
     assert_ne!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal");
     ok(&mut s, "file.saveVersion", json!({"name":"After"}));
     let path = temp_file("refused-merge-versions");
@@ -1761,7 +1771,7 @@ fn leaving_before_the_merge_is_decided_lets_the_branch_merge_locally() {
     let (mut s, _script, _server, _peer, id, frame, rect) = merge_waiting();
     ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"After merge"}}));
     ok(&mut s, "collab.leave", json!({}));
-    s.live_poll();
+    poll(&mut s);
     let shown = &s.ds().unwrap().doc;
     assert_ne!(shown.node(rect).unwrap().name, "Proposal", "back without the undecided merge");
     assert_eq!(shown.node(frame).unwrap().name, "After merge", "keeping the edits made since");
@@ -1808,7 +1818,7 @@ fn a_session_ending_during_a_gesture_leaves_no_way_back_to_the_merge() {
     let props = serde_json::Map::from_iter([("x".to_string(), json!(40.0))]);
     s.preview(|d, _| crate::cmd::props::apply("node.set", d, frame, &props)).unwrap();
     push(&script, vec![Event::Status(crate::live::Status::Off)]);
-    s.live_poll();
+    poll(&mut s);
     s.cancel_interaction().unwrap();
     assert_ne!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal");
     let path = temp_file("ended-in-gesture");
@@ -1843,7 +1853,7 @@ fn a_group_that_leaves_polls_and_fails_keeps_the_undecided_merge_out() {
     let (mut s, _script, _server, _peer, _, _, rect) = merge_waiting();
     let failed = s.grouped("Leave and fail", |s| {
         s.execute("collab.leave", &json!({}))?;
-        s.live_poll();
+        poll(s);
         Err::<(), _>(crate::EngineError::Other("failed".into()))
     });
     assert!(failed.is_err());
@@ -1957,7 +1967,7 @@ fn a_rollback_after_leaving_counts_as_a_change() {
     ok(&mut s, "collab.leave", json!({}));
     s.message = None;
     // No event arrives after leaving: the poll rolls the merge back all the same.
-    assert!(s.live_poll(), "the rollback is shown");
+    assert!(poll(&mut s), "the rollback is shown");
     assert!(s.message.as_deref().is_some_and(|m| m.contains("before the server decided")), "{:?}", s.message);
     assert_ne!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal");
 }
@@ -2018,11 +2028,11 @@ fn a_group_that_polls_a_refused_merge_and_fails_keeps_it_out() {
     let refusal = ServerMsg::Reject { batch_id: batch_id.expect("the merge went out"), reason: "changes have been requested".into(), fixes: vec![] };
     push(&script, vec![Event::Sync(refusal)]);
     let failed = s.grouped("Poll and fail", |s| {
-        s.live_poll();
+        poll(s);
         Err::<(), _>(crate::EngineError::Other("failed".into()))
     });
     assert!(failed.is_err());
-    s.live_poll();
+    poll(&mut s);
     assert_ne!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal", "the refused merge is undone");
     let path = temp_file("group-refused");
     ok(&mut s, "file.saveAs", json!({"path":path}));
@@ -2091,7 +2101,7 @@ fn review_notes_move_with_a_file_saved_somewhere_else() {
     // elsewhere since.
     let refused = figcraft_collab::BranchEvent::ReviewRejected { id: id.as_str().unwrap().into(), reason: "try again".into() };
     push(&script, vec![Event::Sync(figcraft_collab::ServerMsg::Branch(Box::new(refused)))]);
-    s.live_poll();
+    poll(&mut s);
     ok(&mut s, "file.saveAs", json!({"path":moved}));
     ok(&mut s, "file.close", json!({"force":true}));
     ok(&mut s, "file.open", json!({"path":moved}));
@@ -2117,7 +2127,7 @@ fn a_peers_review_decision_is_unsaved_work_in_a_local_file() {
     let review = BranchReview { decision: Decision::Approved, note: "Looks right".into() };
     let event = BranchEvent::Reviewed { id: id.clone(), rev: 9, author: peer + 1, reviewer: "Pat".into(), review };
     push(&script, vec![Event::Sync(ServerMsg::Branch(Box::new(event)))]);
-    s.live_poll();
+    poll(&mut s);
     assert!(s.ds().unwrap().is_dirty(), "closing asks to save the decision");
     ok(&mut s, "file.save", json!({}));
     let mut reopened = Session::new();
@@ -2141,11 +2151,11 @@ fn a_request_made_while_you_were_away_is_announced_once() {
         || Event::Sync(ServerMsg::Branch(Box::new(BranchEvent::Reviews { id: id.clone(), reviewers: [(you.clone(), request.clone())].into() })));
     s.message = None;
     push(&script, vec![list()]);
-    s.live_poll();
+    poll(&mut s);
     assert!(s.message.take().is_some_and(|m| m.contains("asked to review")));
     // The same list again (another reconnect): nothing new to say.
     push(&script, vec![list()]);
-    s.live_poll();
+    poll(&mut s);
     assert_eq!(s.message, None);
 }
 
@@ -2172,13 +2182,13 @@ fn requests_for_several_branches_in_one_reconnect_are_all_said() {
     let mut batch = lists();
     batch.push(Event::PeerJoined(crate::live_tests::peer(77, "Ada")));
     push(&script, batch);
-    s.live_poll();
+    poll(&mut s);
     let said = s.message.take().unwrap_or_default();
     assert!(said.contains("Header") && said.contains("Footer"), "both are said: {said}");
     assert!(said.contains("Ada joined"), "the join is still said: {said}");
     // The same lists again (another reconnect): nothing new to say.
     push(&script, lists());
-    s.live_poll();
+    poll(&mut s);
     assert_eq!(s.message, None);
 }
 
@@ -2197,7 +2207,7 @@ fn a_peers_review_decision_makes_an_earlier_recovery_copy_due_again() {
     let review = BranchReview { decision: Decision::ChangesRequested, note: "Tighten the spacing".into() };
     let event = BranchEvent::Reviewed { id: id.clone(), rev: 9, author: peer + 1, reviewer: "Pat".into(), review };
     push(&script, vec![Event::Sync(ServerMsg::Branch(Box::new(event)))]);
-    s.live_poll();
+    poll(&mut s);
     assert!(crate::branches::needs_copy(&s, s.ds().unwrap()));
     assert_ne!(crate::branches::stamp(&s, s.ds().unwrap()), copied, "the copy written before is out of date");
     let (_, _, branches) = crate::branches::recovery_copy(&s, s.ds().unwrap());
