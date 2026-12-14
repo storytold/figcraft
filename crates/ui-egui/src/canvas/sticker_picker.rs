@@ -298,13 +298,17 @@ fn act(app: &FigApp, ui: &Ui, resp: &Response, k: &StickerRef, art: &Art, flyout
     if !resp.drag_stopped_by(egui::PointerButton::Primary) {
         return None;
     }
-    // Where the primary button came up this frame (none when Escape cancelled the drag), not
-    // where the pointer went after.
+    // Where the primary button came up this frame, not where the pointer went after; none when
+    // Escape cancelled the drag first, in this frame too.
     let released = ui.input(|i| {
-        i.events.iter().find_map(|e| match e {
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
-            _ => None,
-        })
+        for e in &i.events {
+            match e {
+                egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => return None,
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => return Some(*pos),
+                _ => {}
+            }
+        }
+        None
     });
     let p = released.filter(|p| app.canvas.rect.contains(*p) && !flyout.contains(*p))?;
     let p = app.to_page(p);

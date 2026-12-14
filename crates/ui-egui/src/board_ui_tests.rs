@@ -277,9 +277,13 @@ fn a_library_sticker_dragged_from_the_flyout_onto_a_sticky_sticks_to_it() {
     // Escape cancels the drag: nothing, even released over the sticky after.
     let star = open(&mut u);
     let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
-    drag(&mut u, PointerButton::Primary, star, on_sticky, vec![escape]);
+    drag(&mut u, PointerButton::Primary, star, on_sticky, vec![escape.clone()]);
     u.frame(vec![release(PointerButton::Primary, on_sticky)]);
     assert!(library_stickers_placed(&u).is_empty(), "a cancelled drag places nothing");
+    // Escape and then the release in the same frame: nothing either.
+    let star = open(&mut u);
+    drag(&mut u, PointerButton::Primary, star, on_sticky, vec![escape, release(PointerButton::Primary, on_sticky)]);
+    assert!(library_stickers_placed(&u).is_empty(), "cancelled before the release in the same frame");
     // Released over the sticky, the pointer moving on in the same frame: placed where it came up.
     let star = open(&mut u);
     let away = u.app.to_screen(400.0, 400.0);
