@@ -1023,45 +1023,54 @@ fn dest_appeared_during_staging(parent: &cap_std::fs::Dir, file_name: &std::ffi:
 
 /// Probe whether this directory's volume supports hard links at all, by
 /// linking a fresh probe file in `parent` to a fresh name: `Some(true)` the
-/// volume supports them, `Some(false)` it answered "unsupported",
-/// `None` when the probe itself could not run (creation failed — the
-/// caller's copy attempt will surface any real denial).
+/// volume supports them, `Some(false)` the probe link itself failed with
+/// an "unsupported" answer — positive evidence of a hard-link-less volume,
+/// `None` when the probe is inconclusive (its file could not be created
+/// after retries, or the link failed ambiguously, e.g. bare `EPERM`, which
+/// a policy denying every link also produces). Callers must require
+/// `Some(false)` before treating a failure as unsupported.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 fn hardlink_probe(parent: &cap_std::fs::Dir) -> Option<bool> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
-    let stem = format!(".hlprobe-figcraft-{}-{}", std::process::id(), PROBE_SEQ.fetch_add(1, Relaxed));
-    let src_name = PathBuf::from(format!("{stem}.src"));
-    let dst_name = PathBuf::from(format!("{stem}.dst"));
-    let mut opts = cap_std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    let mut src = match parent.open_with(&src_name, &opts) {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
-    let _ = src.write_all(b"link-probe");
-    drop(src);
-    let linked = parent.hard_link(&src_name, parent, &dst_name);
-    let verdict = match &linked {
-        Ok(()) => Some(true),
-        Err(e) if hardlink_unsupported(e) => Some(false),
-        Err(_) => None,
-    };
-    if linked.is_ok() {
-        let _ = parent.remove_file(&dst_name);
+    for _ in 0..4 {
+        let stem = format!(".hlprobe-figcraft-{}-{}", std::process::id(), PROBE_SEQ.fetch_add(1, Relaxed));
+        let src_name = PathBuf::from(format!("{stem}.src"));
+        let dst_name = PathBuf::from(format!("{stem}.dst"));
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut src = match parent.open_with(&src_name, &opts) {
+            Ok(f) => f,
+            // Name taken (leftover/collision): retry with a fresh name; a
+            // real access failure also lands here and ends inconclusive.
+            Err(_) => continue,
+        };
+        let _ = src.write_all(b"link-probe");
+        drop(src);
+        let linked = parent.hard_link(&src_name, parent, &dst_name);
+        let verdict = match &linked {
+            Ok(()) => Some(true),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Some(false),
+            Err(_) => None,
+        };
+        if linked.is_ok() {
+            let _ = parent.remove_file(&dst_name);
+        }
+        let _ = parent.remove_file(&src_name);
+        return verdict;
     }
-    let _ = parent.remove_file(&src_name);
-    verdict
+    None
 }
 
 /// Whether a hard-link failure in `parent` means "no hard links here"
 /// (the copy/rename fallback is then the backed behaviour) as opposed to
 /// a permission denial for that file on a volume that does support links
-/// (refuse): Unix `EPERM` is both, so it is distinguished by
-/// [`hardlink_probe`] — VFAT/FAT32 answers the probe with EPERM too
-/// (genuinely unsupported), while a policy denial leaves the probe
-/// linking fine (a denial for the original file, not for the volume).
+/// (refuse): positive evidence is required — an `Unsupported`-kind error,
+/// or on Unix an `EPERM` whose [`hardlink_probe`] in this very directory
+/// returned `Some(false)`. Bare `EPERM` with an inconclusive probe (a
+/// policy may deny every link, the probe included) refuses rather than
+/// falling back.
 #[cfg(not(target_arch = "wasm32"))]
 fn link_unsupported(parent: &cap_std::fs::Dir, e: &std::io::Error) -> bool {
     if e.kind() == std::io::ErrorKind::Unsupported {
@@ -1077,11 +1086,13 @@ fn link_unsupported(parent: &cap_std::fs::Dir, e: &std::io::Error) -> bool {
         if e.raw_os_error() != Some(1) {
             return false;
         }
-        // EPERM: unsupported only if a probe link in this very directory
-        // also fails as unsupported; if the probe links fine, this EPERM
-        // was a denial for the original file. If the probe cannot run,
-        // let the copy attempt surface the real error.
-        !matches!(hardlink_probe(parent), Some(true))
+        // EPERM: unsupported only on positive evidence — a probe link in
+        // this very directory failing as unsupported. A probe that links
+        // fine means this EPERM was file-specific; an inconclusive probe
+        // (creation failed, or the probe link itself was denied — a
+        // policy may deny every link) is not evidence either way, and
+        // this classification refuses rather than guessing.
+        matches!(hardlink_probe(parent), Some(false))
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -1190,9 +1201,29 @@ fn hardlink_unsupported(e: &std::io::Error) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn copy_backup(parent: &cap_std::fs::Dir, src_name: &Path, bak_name: &Path) -> std::io::Result<()> {
     use std::io::Write as _;
+    // Refuse non-regular destinations BEFORE opening: a read-open of a
+    // FIFO blocks until a writer appears, and only regular files have
+    // bytes to preserve in a recovery copy. (The by-name stat can race a
+    // replacement; the opened handle is re-checked just below.)
+    match parent.metadata(src_name) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the existing destination is not a regular file — refusing to replace it without a recovery copy",
+            ));
+        }
+        Err(e) => return Err(e),
+    }
     let mut read_opts = cap_std::fs::OpenOptions::new();
     read_opts.read(true);
     let mut src = parent.open_with(src_name, &read_opts)?;
+    if !src.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the existing destination is not a regular file — refusing to replace it without a recovery copy",
+        ));
+    }
     let mut write_opts = cap_std::fs::OpenOptions::new();
     write_opts.write(true).create_new(true);
     let mut dst = parent.open_with(bak_name, &write_opts)?;
@@ -1862,17 +1893,30 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
     // behavior), while a missing parent — whose creation cannot be
     // anchored on a share yet — is refused up front.
     let mut parent_dir = root_dir.try_clone().map_err(|e| io_err(resolved, e))?;
+    let mut at = root.to_path_buf();
     for component in parent_rel.components() {
         let Component::Normal(name) = component else {
             return Err(unc_confined_refusal(root, resolved));
         };
+        at.push(name);
         match parent_dir.open_dir(name) {
-            Ok(next) if next.metadata(".").is_ok_and(|m| m.is_dir()) => parent_dir = next,
-            Ok(_) => return Err(refused("a folder on the way is not a folder")),
+            Ok(next) => match next.metadata(".") {
+                Ok(m) if m.is_dir() => parent_dir = next,
+                Ok(_) => return Err(refused("a folder on the way is not a folder")),
+                Err(e) => return Err(io_err(resolved, e)),
+            },
             // Only a genuinely missing folder gets the missing-folder
-            // refusal; permission/share/metadata failures keep their own
-            // error instead of advice that cannot help (the folder exists).
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(unc_confined_refusal(root, resolved)),
+            // refusal (naming the folder that is missing); permission/
+            // share/metadata failures keep their own error instead of
+            // advice that cannot help (the folder exists).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(EngineError::Other(format!(
+                    "automation path rejected: {} is under a network write root ({}); creating missing folders there is refused because folder creation cannot be anchored to a handle on a network share yet (cap-std#453) — the folder {} does not exist; use a local write root, or write into a folder that already exists",
+                    shown(resolved),
+                    shown(root),
+                    shown(&at)
+                )));
+            }
             Err(e) => return Err(io_err(resolved, e)),
         }
     }
@@ -2223,8 +2267,10 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(unc_confined_refusal(root, path)),
                 Err(e) => return Err(EngineError::Other(format!("{}: {e}", shown(path)))),
             };
-            if !opened.metadata(".").is_ok_and(|m| m.is_dir()) {
-                return Err(EngineError::Other(format!("automation path rejected: {} is not a folder", shown(path))));
+            match opened.metadata(".") {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return Err(EngineError::Other(format!("automation path rejected: {} is not a folder", shown(path)))),
+                Err(e) => return Err(EngineError::Other(format!("{}: {e}", shown(path)))),
             }
             if parent_still_at(&opened, &resolved) {
                 return Ok(());
@@ -2247,7 +2293,15 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
         }
         return Ok(());
     }
-    // Unconfined or in the browser.
+    // Unconfined or in the browser. In the browser there is no filesystem
+    // at all: return the same explicit error `write_atomic` uses, instead
+    // of std's generic unsupported-operation error for nested paths.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = &resolved;
+        return Err(io(path)(std::io::Error::new(std::io::ErrorKind::Unsupported, "no file system in the browser")));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     std::fs::create_dir_all(&resolved).map_err(io(path))
 }
 
