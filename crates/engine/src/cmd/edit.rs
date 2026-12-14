@@ -415,10 +415,14 @@ pub fn specs() -> Vec<CommandSpec> {
             ok()
         }),
         spec!("node.set", "Set properties", super::props::KEYS, true, set),
-        spec!("node.get", "Get layer", "{id, fields?: [node keys], outline?: bool (not with fields)}", false, |s, p| {
+        spec!("node.get", "Get layer", "{id, depth? (0-64; default 1), fields?: [node keys], outline?: bool (not with fields)}", false, |s, p| {
             let i = req_id("node.get", p, "id")?;
             let options = crate::inspect::InspectOptions::parse(p).map_err(|e| bad("node.get", e))?;
-            Ok(crate::inspect::node_json_with_options(s.doc()?, i, 1, &options))
+            let depth = match get(p, "depth") {
+                None => 1,
+                Some(v) => v.as_u64().filter(|n| *n <= 64).ok_or_else(|| bad("node.get", "`depth` must be an integer from 0 to 64"))? as usize,
+            };
+            Ok(crate::inspect::node_json_with_options(s.doc()?, i, depth, &options))
         }),
         spec!(
             "node.find",
