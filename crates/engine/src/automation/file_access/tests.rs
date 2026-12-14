@@ -257,11 +257,11 @@ fn writing_through_a_file_link_outside_the_root_to_a_target_inside_it() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn unc_roots_are_detected_for_the_path_fallback() {
+fn unc_roots_are_detected_for_the_confined_refusal() {
     use super::is_unc_root;
     // cap-std cannot operate under a UNC root (its final-path lookup always
-    // returns an extended path that cap-primitives then mishandles), so those
-    // roots keep the path-based operations; local roots use the handles.
+    // returns an extended path that cap-primitives then mishandles), so
+    // confined creation/writes there fail closed; local roots use the handles.
     assert!(is_unc_root(Path::new(r"\\?\UNC\server\share\out")));
     assert!(is_unc_root(Path::new(r"\\server\share\out")));
     assert!(!is_unc_root(Path::new(r"\\?\C:\work\out")));
@@ -335,9 +335,9 @@ fn a_regular_file_as_the_final_folder_component_is_refused() {
     let roots = f.rw();
     std::fs::write(f.p("root/afile"), b"x").unwrap();
     confined(Some(&Arc::new(roots)), || {
-        assert!(super::create_dir_all(&f.p("root/afile")).is_err(), "the file as final component is not a folder to create");
-        assert!(super::create_dir_all(&f.p("root/afile/sub")).is_err());
-        assert!(super::write(&f.p("root/afile/file.txt"), b"x").is_err());
+        assert!(super::create_dir_all(f.p("root/afile")).is_err(), "the file as final component is not a folder to create");
+        assert!(super::create_dir_all(f.p("root/afile/sub")).is_err());
+        assert!(super::write(f.p("root/afile/file.txt"), b"x").is_err());
         assert_eq!(std::fs::read(f.p("root/afile")).unwrap(), b"x", "the file is untouched");
         assert!(!Path::new(&f.p("root/afile")).is_dir());
         assert!(!Path::new(&f.p("root/afile/file.txt")).exists());
@@ -345,7 +345,7 @@ fn a_regular_file_as_the_final_folder_component_is_refused() {
         // through the anchored writer, with no staging left behind.
         let as_dir = f.p("root/x/y/z.txt");
         std::fs::create_dir_all(&as_dir).unwrap();
-        assert!(super::write(&as_dir, b"x").is_err());
+        assert!(super::write(as_dir.clone(), b"x").is_err());
         let leftovers: Vec<_> = std::fs::read_dir(f.p("root/x/y"))
             .unwrap()
             .flatten()
@@ -355,8 +355,8 @@ fn a_regular_file_as_the_final_folder_component_is_refused() {
         assert!(Path::new(&as_dir).is_dir());
         // And a normal confined nested write (with an existing destination
         // to back up and replace) still lands whole.
-        assert!(super::write(&f.p("root/a/b/c.txt"), b"data").is_ok());
-        assert!(super::write(&f.p("root/a/b/c.txt"), b"data2").is_ok());
+        assert!(super::write(f.p("root/a/b/c.txt"), b"data").is_ok());
+        assert!(super::write(f.p("root/a/b/c.txt"), b"data2").is_ok());
         assert_eq!(std::fs::read(f.p("root/a/b/c.txt")).unwrap(), b"data2");
         let leftovers: Vec<_> = std::fs::read_dir(f.p("root/a/b"))
             .unwrap()
