@@ -1152,9 +1152,11 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
     check refuses — no rename primitive changes this, because a retained handle follows the
     moved folder by design (the pathname check is a tripwire, not a lock); and, separately,
     publication races (a rejected commit displacing a newer file, rollback replacing a
-    concurrent export) whose final check-then-rename windows `renameat2`-style
-    no-replace/exchange operations would close — Linux-only, a direct `rustix` dependency,
-    with no Windows or UNC equivalent;
+    concurrent export): `renameat2`-style no-replace would make first publication atomic
+    (it checks existence, not identity), and exchange would preserve both entries on
+    rollback (it swaps whichever are present, again without checking identity) — narrowing,
+    not closing, those windows, and Linux-only with a direct `rustix` dependency and no
+    Windows or UNC equivalent;
   - UNC pathname operations (backup, publication, commit, restore resolve absolute paths
     independently of the verified parent handle): upstream cap-std#453;
   - copied recovery backups on Windows inherit the parent folder's ACL (std carries only the
