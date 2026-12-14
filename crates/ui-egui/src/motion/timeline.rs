@@ -2016,6 +2016,36 @@ mod tests {
         assert_eq!(written, expected);
     }
 
+    /// The file whose tab moves to a window of its own while the rate is asked is still the one
+    /// exported, though the save dialog opens in the window it left, with another file in front.
+    #[test]
+    fn the_rate_picked_after_its_tab_moved_away_exports_its_file() {
+        use serde_json::json;
+        let mut s = moving_rectangle();
+        let expected = gif_of(&mut s, json!({"fps": 30}));
+        let first = s.ds().unwrap().uid;
+        let path = std::env::temp_dir().join(format!("figcraft-gif-moved-tab-{}.gif", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.services = Box::new(SaveTo(path.clone()));
+        u.frame(vec![]);
+        crate::menus::invoke(&mut u.app, "motion.exportGif");
+        assert!(u.app.ui.menu_input.is_some(), "asks for a rate");
+        // Another animated file, then the first file's tab moves to a new window.
+        u.app.session.execute("file.new", &json!({})).unwrap();
+        animated_frame(&mut u.app.session, 0.0, 300.0, "Other");
+        let second = u.app.session.ds().unwrap().uid;
+        let w = crate::windows::push(&mut u.app, crate::UiState::default(), Default::default());
+        crate::windows::take_tabs(&mut u.app, w, &[first], Some(first));
+        assert!(!u.app.shows(first) && u.app.shows(second), "the first file left this window");
+        crate::missing_fonts_tests::click_button(&mut u, "Export at 30 fps");
+        finish_export(&mut u);
+        assert_eq!(u.app.session.ds().unwrap().uid, second, "the file in front stays in front");
+        let written = std::fs::read(&path).expect("the first file's GIF");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written, expected);
+    }
+
     /// Where files are saved as downloads (the browser), the GIF is made a step a frame, so the
     /// editor keeps drawing while it is made, and then downloaded.
     #[test]

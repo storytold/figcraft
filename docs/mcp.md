@@ -715,7 +715,8 @@ whatever FigCraft's settings say, as above.
 - **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?, fps?}`
   writes a page's Motion timeline as an animated GIF (`format` is `gif`, the default; `css` is
   below): the page's first visible top-level frame (not one in a hidden section) that holds
-  animation, or `node` (a page whose animation is in no such frame asks for `node`),
+  animation that plays (tracks and clips switched off, and animation on hidden layers, don't
+  count), or `node` (a page whose animation is in no such frame asks for `node`),
   rendered like a PNG export (fills hidden from exports left out) at every 1/fps up to the
   duration, looping forever when the timeline loops and playing once otherwise. It returns `path`
   and `bytes` (or base64 `data` without `path`), `frames`, `fps`, `width`, `height` and
@@ -724,7 +725,8 @@ whatever FigCraft's settings say, as above.
   frames last at least 1/50 s, so a timeline faster than 50 fps (such as the default 60 fps) is
   refused unless `fps` (1 to 50) picks the GIF's rate; a rate that isn't a multiple of the
   timeline's (lower, or 30 for 24) leaves frames of the timeline between the GIF's out, named in
-  `warnings`. GIF pixels are opaque or clear: semi-transparent
+  `warnings`, and an `fps` that isn't a number is refused. A last frame too short for GIF to play
+  joins the one before it, and when it is a frame of the timeline `warnings` says so too. GIF pixels are opaque or clear: semi-transparent
   ones (soft edges, a layer fading over nothing) lose their transparency, named in `warnings`. A
   page without animation, more than 1000 GIF frames, more than 256 megapixels over all frames, or
   more than 16,384 px per side is refused with the reason. In the window, an agent's GIF export,

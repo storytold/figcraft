@@ -100,7 +100,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
         spec!(
             "motion.export",
             "Export animation",
-            "{page?, node?, format? (gif when left out), path?, scale? (gif, mp4, webm: pixels per unit, default 1), fps? (gif: its frame rate, 1 to 50, default the timeline's), size? (webm, instead of scale: 2x, 512w or 512h, of the area the whole video covers), svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg; contentsOnly and includeBoundingBox also for webm)} (`format`: gif: an animated GIF of the page's first visible top-level frame that holds animation, or `node`, drawn as a PNG export draws it (fills hidden from exports left out), played over the page's timeline: one frame every 1/fps up to the duration, the last lasting until the timeline ends (to the hundredth of a second, GIF's unit), looping forever when the timeline loops and playing once otherwise; a timeline past 50 fps, the fastest GIF plays, is refused unless `fps` picks a lower rate; a rate that isn't a multiple of the timeline's leaves frames out, which `warnings` names; refused with the reason when the page has no animation or no visible frame holding it, past 1000 GIF frames, 256 megapixels over all frames or 16,384 px per side; written to `path`, else returned as base64 `data` → {format, frames, fps, width, height, warnings (semi-transparent pixels, which GIF can't keep; a lower frame rate)} | `format`: mp4: H.264 video of the page's top-level layers, or of `node`, one frame per frame of the timeline at its fps for its duration, drawn as a PNG export draws them at `scale` (default 1) over an area that holds every frame, on white; refused with the reason when nothing there is animated, past 3600 frames or 2 billion pixels in all, a side past 8192 pixels, or in the browser version; written to `path`, else returned as base64 `data` → {format, frames, fps, duration (ms), width, height} | `format`: webm: the same frames as mp4, as file.export draws a PNG with `contentsOnly` and `includeBoundingBox`, as a VP9 video in a WebM file (BT.709, each frame 1/fps long), pictures only: the page's audio tracks are left out and listed in `warnings`; refused for the same reasons as mp4; written to `path`, else returned as base64 `data` → {format, frames, fps, width, height, warnings} | `format`: css, one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written) | `format`: json: the page's timeline (or `node`'s) as a versioned JSON file for developers, every animated layer by id and name with its keyframe tracks (time, value, each segment's easing as bezier control points or a spring's mass, stiffness and damping) and its clips (from, to, delay, duration, repeat, yoyo, easing), each track and clip with `visible` (hidden ones are kept); a page with no track or clip is refused; written to `path`, else returned as `text` → {format, layers} | `format`: svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)}",
+            "{page?, node?, format? (gif when left out), path?, scale? (gif, mp4, webm: pixels per unit, default 1), fps? (gif: its frame rate, 1 to 50, default the timeline's), size? (webm, instead of scale: 2x, 512w or 512h, of the area the whole video covers), svgOutlineText?, svgSimplifyStroke?, svgIdAttribute?, contentsOnly?, includeBoundingBox? (file.export's SVG options, for svg; contentsOnly and includeBoundingBox also for webm)} (`format`: gif: an animated GIF of the page's first visible top-level frame that holds animation, or `node`, drawn as a PNG export draws it (fills hidden from exports left out), played over the page's timeline: one frame every 1/fps up to the duration, the last lasting until the timeline ends (to the hundredth of a second, GIF's unit), looping forever when the timeline loops and playing once otherwise; a timeline past 50 fps, the fastest GIF plays, is refused unless `fps` picks a lower rate; a rate that isn't a multiple of the timeline's leaves frames out, as does a last frame too short for GIF to play, which `warnings` names; refused with the reason when `fps` isn't a whole number from 1 to 50, the page has no animation or no visible frame holding animation that plays (tracks and clips switched off, and hidden layers, don't count), past 1000 GIF frames, 256 megapixels over all frames or 16,384 px per side; written to `path`, else returned as base64 `data` → {format, frames, fps, width, height, warnings (semi-transparent pixels, which GIF can't keep; a lower frame rate)} | `format`: mp4: H.264 video of the page's top-level layers, or of `node`, one frame per frame of the timeline at its fps for its duration, drawn as a PNG export draws them at `scale` (default 1) over an area that holds every frame, on white; refused with the reason when nothing there is animated, past 3600 frames or 2 billion pixels in all, a side past 8192 pixels, or in the browser version; written to `path`, else returned as base64 `data` → {format, frames, fps, duration (ms), width, height} | `format`: webm: the same frames as mp4, as file.export draws a PNG with `contentsOnly` and `includeBoundingBox`, as a VP9 video in a WebM file (BT.709, each frame 1/fps long), pictures only: the page's audio tracks are left out and listed in `warnings`; refused for the same reasons as mp4; written to `path`, else returned as base64 `data` → {format, frames, fps, width, height, warnings} | `format`: css, one @keyframes rule and one class rule per animated layer of the page, or of `node` alone; written to `path`, else returned as `text`; what CSS can't animate is listed in `warnings`, and when that is all there is, `layers` is 0 and nothing is written) | `format`: json: the page's timeline (or `node`'s) as a versioned JSON file for developers, every animated layer by id and name with its keyframe tracks (time, value, each segment's easing as bezier control points or a spring's mass, stiffness and damping) and its clips (from, to, delay, duration, repeat, yoyo, easing), each track and clip with `visible` (hidden ones are kept); a page with no track or clip is refused; written to `path`, else returned as `text` → {format, layers} | `format`: svg: the node's SVG export as the timeline starts (the whole page without `node`), with the page's timeline added as SMIL animation a viewer without it ignores: each animated layer's position, scale, rotation (about its centre) and opacity, and its outline (width, height, corner radius) and first solid fill's colour on its own paths; keyframe times as keyTimes, bezier eases as keySplines, springs, back eases and clips sampled at the timeline's frame rate; looping repeats, otherwise it holds the last frame; written to `path`, else returned as base64 `data` → {format, animated (layers that move), warnings (what is left out: text, gradient, stroke, shadow and blur tracks; the size and fill of layers drawn as images)}",
             false,
             motion_export
         ),
@@ -813,7 +813,15 @@ impl GifJob {
         let timeline = doc.timelines.get(&page).copied().unwrap_or_default().sanitized();
         // The GIF's rate: the timeline's, or one chosen for it; a lower one leaves frames out, so
         // a timeline faster than GIF plays needs one chosen.
-        let fps = match num(p, "fps") {
+        // A rate given that isn't a number is refused, not taken for none.
+        let rate = match get(p, "fps") {
+            None | Some(Value::Null) => None,
+            Some(v) => match num(p, "fps").filter(|_| !v.is_boolean()) {
+                Some(f) => Some(f),
+                None => return Err(bad(cmd, format!("`fps` must be a whole number from 1 to {MAX_GIF_FPS}, not {v}"))),
+            },
+        };
+        let fps = match rate {
             Some(f) if f.is_finite() && f.fract() == 0.0 && (1.0..=f64::from(MAX_GIF_FPS)).contains(&f) => f as u32,
             Some(f) => return Err(bad(cmd, format!("`fps` must be a whole number from 1 to {MAX_GIF_FPS}, not {f}"))),
             None if timeline.fps <= MAX_GIF_FPS => timeline.fps,
@@ -826,15 +834,6 @@ impl GifJob {
                 )));
             }
         };
-        let mut warnings = Vec::new();
-        // The GIF keeps every frame of the timeline only when its rate is a multiple of the
-        // timeline's (24 fps at 48 does; at 30, or 60 fps at 30, frames fall between its own).
-        if !fps.is_multiple_of(timeline.fps) {
-            warnings.push(format!(
-                "exported at {fps} fps, which doesn't fall on every frame of the timeline's {} fps: frames of the timeline between the GIF's are left out",
-                timeline.fps
-            ));
-        }
         // Counted before it is built; the last frame may still join the one before it.
         let count = motion::TimelineSettings { fps, ..timeline }.frame_count();
         let too_many = |n: u32| {
@@ -846,6 +845,23 @@ impl GifJob {
         let schedule = gif_schedule(timeline.duration_ms, fps);
         if schedule.len() as u32 > MAX_EXPORT_FRAMES {
             return Err(too_many(schedule.len() as u32));
+        }
+        let mut warnings = Vec::new();
+        // The GIF keeps every frame of the timeline only when its rate is a multiple of the
+        // timeline's (24 fps at 48 does; at 30, or 60 fps at 30, frames fall between its own), and
+        // its last frame isn't one too short to play, joined to the one before it.
+        if !fps.is_multiple_of(timeline.fps) {
+            warnings.push(format!(
+                "exported at {fps} fps, which doesn't fall on every frame of the timeline's {} fps: frames of the timeline between the GIF's are left out",
+                timeline.fps
+            ));
+        } else if let Some(last) = timeline.frame_count().checked_sub(1)
+            && u64::from(last) * u64::from(fps / timeline.fps) >= schedule.len() as u64
+        {
+            warnings.push(format!(
+                "the timeline's last frame, at {} ms, plays for less than a GIF frame can, so it is left out",
+                (f64::from(last) * 1000.0 / f64::from(timeline.fps)).round()
+            ));
         }
         Ok(GifJob {
             doc: std::sync::Arc::clone(&s.ds()?.doc),
@@ -897,17 +913,21 @@ impl GifJob {
     }
 }
 
-/// The visible top-level frames of `page` (not in a hidden section) that hold animation, in reading
-/// order: the frames a GIF export of the page shows, the first of them unless one is named.
+/// The visible top-level frames of `page` (not in a hidden section) that hold animation that plays
+/// and shows, in reading order: the frames a GIF export of the page shows, the first of them unless
+/// one is named. Tracks and clips switched off, and animation on hidden layers, don't count.
 pub fn gif_frames(doc: &figcraft_doc::Document, page: figcraft_doc::NodeId) -> Vec<figcraft_doc::NodeId> {
-    let animated: std::collections::HashSet<figcraft_doc::NodeId> = motion::animated_nodes(doc, page).into_iter().collect();
+    // A layer shows when it and every layer and section it sits in do.
+    let shows = |n: figcraft_doc::NodeId| {
+        std::iter::once(n).chain(doc.ancestors(n).into_iter().take_while(|&a| a != page)).all(|n| doc.node(n).is_some_and(|n| n.visible))
+    };
+    let plays = |n: figcraft_doc::NodeId| {
+        doc.node(n).is_some_and(|n| n.motion.tracks.iter().any(|t| t.visible && !t.is_empty()) || n.motion.clips.iter().any(|c| c.visible))
+    };
     doc.top_frames(page)
         .into_iter()
-        // A frame shows when it and every section it sits in do.
-        .filter(|&f| {
-            std::iter::once(f).chain(doc.ancestors(f).into_iter().take_while(|&a| a != page)).all(|n| doc.node(n).is_some_and(|n| n.visible))
-        })
-        .filter(|&f| std::iter::once(f).chain(doc.subtree(f)).any(|n| animated.contains(&n)))
+        .filter(|&f| shows(f))
+        .filter(|&f| std::iter::once(f).chain(doc.subtree(f)).any(|n| plays(n) && shows(n)))
         .collect()
 }
 
@@ -2125,6 +2145,14 @@ mod tests {
         for fps in [json!(0), json!(51), json!(60), json!(2.5), json!(-1)] {
             assert!(s.execute("motion.export", &json!({"fps": fps})).is_err(), "{fps}");
         }
+        // A rate that isn't a number is refused, not taken for none, even where none would do.
+        s.execute("motion.timeline", &json!({"fps": 30})).expect("30 fps");
+        assert!(s.execute("motion.export", &json!({})).is_ok());
+        for fps in [json!("fast"), json!([30]), json!({"fps": 30}), json!(true)] {
+            let err = s.execute("motion.export", &json!({"fps": fps})).expect_err("not a rate");
+            assert!(err.to_string().contains("`fps`"), "{fps}: {err}");
+        }
+        s.execute("motion.timeline", &json!({"fps": 60})).expect("60 fps");
         let r = s.execute("motion.export", &json!({"fps": 30})).expect("at 30 fps");
         let frames = gif_frames(&data(&r));
         assert_eq!((frames.len(), played_ms(&frames), r["fps"].as_u64()), (30, 1000, Some(30)), "every other frame, one second");
@@ -2139,6 +2167,12 @@ mod tests {
         assert!(r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("left out")))), "{r}");
         let r = s.execute("motion.export", &json!({"fps": 48})).expect("at 48 fps");
         assert_eq!(r["warnings"], json!([]), "every frame of 24 falls on one of 48");
+        // Past the last whole tick by 10 ms, the frame at 1000 ms plays too short for GIF and joins
+        // the one before: a frame of the timeline left out, even at a multiple of its rate.
+        s.execute("motion.timeline", &json!({"duration": 1010})).expect("1010 ms");
+        let r = s.execute("motion.export", &json!({"fps": 48})).expect("at 48 fps");
+        assert_eq!(played_ms(&gif_frames(&data(&r))), 1010);
+        assert!(r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("1000 ms")))), "{r}");
         assert_eq!((super::gif_fps_for(60), super::gif_fps_for(120), super::gif_fps_for(24)), (30, 40, 24));
     }
 
@@ -2206,6 +2240,35 @@ mod tests {
         assert_eq!(data(&r), data(&named), "the animated frame");
         let frames = gif_frames(&data(&r));
         assert_ne!(frames[0].buffer(), frames[15].buffer(), "it moves");
+
+        // Motion that doesn't play or show doesn't make the still frame an animated one: a track
+        // switched off, a clip switched off, and a track on a hidden layer.
+        let fade = |s: &mut Session, id: &serde_json::Value| {
+            for (t, v) in [(0, 1.0), (500, 0.0)] {
+                s.execute("motion.keyframe", &json!({"ids": [id], "property": "Opacity", "time": t, "value": {"Scalar": v}})).expect("key");
+            }
+        };
+        let rect = |s: &mut Session| {
+            s.execute("shape.rectangle", &json!({"parent": still, "x": 0, "y": 0, "width": 10, "height": 10})).expect("rect")["id"].clone()
+        };
+        let muted = rect(&mut s);
+        fade(&mut s, &muted);
+        s.execute("motion.track", &json!({"node": muted, "property": "Opacity", "visible": false})).expect("mute");
+        let hidden = rect(&mut s);
+        fade(&mut s, &hidden);
+        s.execute("node.set", &json!({"ids": [hidden], "props": {"visible": false}})).expect("hide");
+        let clipped = rect(&mut s);
+        let cid = s.execute("motion.clip", &json!({"ids": [clipped], "kind": "Scale"})).expect("clip")["clips"][0]["id"].clone();
+        let node = figcraft_doc::NodeId(clipped.as_u64().expect("id"));
+        let mut c = s.doc().expect("doc").node(node).expect("layer").motion.clips[0].clone();
+        c.visible = false;
+        s.execute("motion.clipUpdate", &json!({"node": clipped, "id": cid, "clip": c})).expect("switch the clip off");
+        let ids: Vec<serde_json::Value> = super::gif_frames(s.doc().expect("doc"), page).iter().map(|f| json!(f.0)).collect();
+        assert_eq!(ids, vec![animated.clone()], "only the frame whose motion plays");
+        assert_eq!(data(&s.execute("motion.export", &json!({})).expect("export")), data(&named));
+        // Shown again, the faded layer's frame comes first.
+        s.execute("node.set", &json!({"ids": [hidden], "props": {"visible": true}})).expect("show");
+        assert_eq!(super::gif_frames(s.doc().expect("doc"), page).first().map(|f| json!(f.0)), Some(still.clone()));
 
         // An animated layer outside any frame: no frame to show, so it asks for the layer.
         let mut s = Session::new();

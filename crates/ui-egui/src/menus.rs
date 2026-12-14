@@ -358,7 +358,14 @@ pub(crate) fn export_motion_gif_at(app: &mut FigApp, doc: u64, page: figcraft_do
     #[cfg(not(target_arch = "wasm32"))]
     if !app.services.downloads() {
         app.pick_save(tr("Export"), &file, &["gif"], move |app, path| {
+            // The dialog brings the file back in front only in a window that shows it: its tab
+            // may have moved to another window meanwhile, so it is found again here.
+            let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
+                app.toast(tr("The file to export was closed"));
+                return;
+            };
             crate::control_async::spawn_motion_export(app, path, params);
+            app.session.put_back(forward);
         });
         app.session.put_back(forward);
         return;
