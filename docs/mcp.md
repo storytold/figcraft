@@ -1185,7 +1185,7 @@ one undo step and returns the ids it made:
 - `board.mindMapFold {id?, folded?}` → `{id, folded, count}`: folds the branches of the given (or
   selected, or edited) node, which must have nodes under it, or unfolds them with `folded: false`
   (no `folded`: the other way). Folded, the branches leaving the node and every node and branch
-  under them are hidden, and the map lays itself out without them; `count` is how many nodes hang
+  under them, with the branches' labels, are hidden, and the map lays itself out without them; `count` is how many nodes hang
   under it. Unfolded, they show again where the layout puts them, and a fold made further down
   stays. The flag is the node's own (`mindNode` with `folded: true`), so it is saved with the board
   and synced in live sessions. A layer already hidden by hand when a fold reaches it is recorded on
