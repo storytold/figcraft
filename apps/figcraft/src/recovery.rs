@@ -22,7 +22,8 @@
 //! app says so.
 //!
 //! A document that is one of your online files has a note beside its copy (`<uid>.online`, written
-//! after the copy it describes): the server, the file's id, and who the app was in the file with
+//! after the copy it describes and headed by its content hash, so it counts only beside that very
+//! copy; a copy without one of its own opens as any other): the server, the file's id, and who the app was in the file with
 //! the last change of the server's it had, and whether the copy holds a branch merge the server
 //! never decided (then it always opens beside the file); never a token. The next start joins that file again
 //! as its owner (`collab.recoverFile`) and **keeps the copy until the outcome is known**: the
@@ -40,7 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-use figcraft_engine::branches::{needs_copy, recovery_copy, recovery_file, recovery_holds_merge, stamp};
+use figcraft_engine::branches::{needs_copy, recovery_copy_marked, recovery_file, stamp};
 use figcraft_engine::{DocState, Session};
 use figcraft_format::{Branch, Version};
 use serde_json::json;
@@ -390,14 +391,15 @@ impl Recovery {
             if entry.done.as_ref() == Some(&stamp) || entry.flight.is_some() {
                 continue;
             }
-            let (doc, versions, branches) = recovery_copy(s, d);
+            let (doc, versions, branches, holds_merge) = recovery_copy_marked(s, d);
             // Which online file it is and what of the server's this very copy has (a line each:
             // the server, the file's id, then the session, client id, last change and the secret the
             // client id resumes with), while it
             // is one. Written after the copy, never before: a note must not promise more of the
-            // server's changes than its copy holds.
-            // A fourth line marks a copy that holds a branch merge the server never decided.
-            let merge = if recovery_holds_merge(d) { "\nundecided merge" } else { "" };
+            // server's changes than its copy holds; headed by the copy's content hash, it counts
+            // only beside that copy ([`online_note`]).
+            // A last line marks a copy that holds some of a branch merge the server never decided.
+            let merge = if holds_merge { "\nundecided merge" } else { "" };
             let online = s
                 .online_of(d.uid)
                 .map(|(server, file, at)| format!("{server}\n{file}\n{} {} {} {}{merge}", at.session, at.client_id, at.seq, at.secret));
@@ -411,13 +413,13 @@ impl Recovery {
                     remove_copy(&path);
                     return false;
                 }
-                if !write_atomic(&path, uid, &doc, &versions, &branches, &images, file.as_deref()) {
+                let Some(hash) = write_atomic(&path, uid, &doc, &versions, &branches, &images, file.as_deref()) else {
                     // The copy before it may be of the file as it was before a save: without a
                     // note it comes back with no path rather than with this one's.
                     let note = path.with_extension(FILE);
                     settle(std::fs::remove_file(&note), &note);
                     return false;
-                }
+                };
                 if cancel_bg.load(Ordering::Acquire) {
                     remove_copy(&path);
                     return false;
@@ -425,7 +427,7 @@ impl Recovery {
                 let note = path.with_extension(ONLINE);
                 let _ = match online {
                     // The note holds the secret the client resumes with: owner-only, as the copy.
-                    Some(text) => write_private(&note, text.as_bytes()),
+                    Some(text) => write_bound_note(&note, &hash, &text),
                     None => std::fs::remove_file(&note),
                 };
                 if cancel_bg.load(Ordering::Acquire) {
@@ -588,11 +590,12 @@ fn lock_folder(dir: &Path) -> Result<File, std::fs::TryLockError> {
     Ok(lock)
 }
 
-/// The copy at `file` is of one of your online files: join that file again as its owner, keeping
-/// the copy to compare with what arrives. The session, or `None` when the copy isn't one (or its
-/// file isn't recorded any more, or is open already): then it opens as any other copy.
-fn rejoin_online(file: &Path, s: &mut Session) -> Option<u64> {
-    let note_path = file.with_extension(ONLINE);
+/// The online note of the copy at `copy` ([`ONLINE`]), when it was written for this very copy
+/// (headed by its content hash, as the file note): a note beside another copy (a run that ended
+/// between a copy and its note) could take an undecided merge for changes the server never got.
+/// Read before the copy's images are put back, which rewrites it.
+fn online_note(copy: &Path) -> Option<String> {
+    let note_path = copy.with_extension(ONLINE);
     let note = match std::fs::read_to_string(&note_path) {
         Ok(note) => note,
         Err(error) => {
@@ -602,6 +605,15 @@ fn rejoin_online(file: &Path, s: &mut Session) -> Option<u64> {
             return None;
         }
     };
+    let (hash, text) = note.split_once('\n')?;
+    read_copy(copy).is_ok_and(|bytes| figcraft_format::image_hash(&bytes) == hash.trim()).then(|| text.to_string())
+}
+
+/// The copy at `file` is of one of your online files (its verified [`online_note`]): join that
+/// file again as its owner, keeping the copy to compare with what arrives. The session, or `None`
+/// when the copy isn't one (or its file isn't recorded any more, or is open already): then it
+/// opens as any other copy.
+fn rejoin_online(file: &Path, note: &str, s: &mut Session) -> Option<u64> {
     let mut lines = note.lines().map(str::trim);
     let (server, id, at) = (lines.next()?, lines.next()?, lines.next()?);
     let mut at = at.split(' ').map(|n| n.parse::<u64>().ok());
@@ -625,8 +637,15 @@ fn write_file_note(note: &Path, archive: &[u8], text: Option<&str>) -> std::io::
             _ => Ok(()),
         };
     };
-    let tmp = note.with_extension(format!("{FILE}.tmp"));
-    let body = format!("{}\n{text}", figcraft_format::image_hash(archive));
+    write_bound_note(note, &figcraft_format::image_hash(archive), text)
+}
+
+/// Write `text` at `note`, headed by `hash` (the content hash of the copy it is of), through a
+/// temporary file and a rename, so it is whole or the one before it. Owner-only, as the copy.
+fn write_bound_note(note: &Path, hash: &str, text: &str) -> std::io::Result<()> {
+    let ext = note.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = note.with_extension(format!("{ext}.tmp"));
+    let body = format!("{hash}\n{text}");
     let written = write_private(&tmp, body.as_bytes()).and_then(|()| std::fs::rename(&tmp, note));
     if written.is_err() {
         settle(std::fs::remove_file(&tmp), &tmp);
@@ -663,8 +682,9 @@ fn file_of(copy: &Path) -> (Option<String>, Option<String>) {
 
 /// Write document `uid`'s `doc` with its version history and branches to `path` through a
 /// temporary file, its images keyed by content hash in `images` beside it (each written once);
-/// false when it couldn't be written (the copy before it is still there). `file`: the note of the
-/// file it is of ([`write_file_note`]), written whole just before the copy takes its place.
+/// `None` when it couldn't be written (the copy before it is still there), else the copy's content
+/// hash, which heads the notes written for it. `file`: the note of the file it is of
+/// ([`write_file_note`]), written whole just before the copy takes its place.
 fn write_atomic(
     path: &Path,
     uid: u64,
@@ -673,33 +693,31 @@ fn write_atomic(
     branches: &[Branch],
     images: &Images,
     file: Option<&str>,
-) -> bool {
-    let Ok(copy) = figcraft_format::save_bytes_images_beside(doc, versions, branches) else { return false };
+) -> Option<String> {
+    let copy = figcraft_format::save_bytes_images_beside(doc, versions, branches).ok()?;
     // Claimed before they are looked for, so they aren't removed meanwhile.
     images.claim(uid, copy.images.keys().cloned());
     // The images first: a copy never lists an image that isn't on disk yet.
     for (hash, image) in &copy.images {
         if let Err(error) = images.ensure(hash, image, path) {
             log::warn!("recovery: can't write image {hash} in {}: {error}", images.dir.display());
-            return false;
+            return None;
         }
     }
     let tmp = path.with_extension("tmp");
     if write_private(&tmp, &copy.archive).is_err() {
         settle(std::fs::remove_file(&tmp), &tmp);
-        return false;
+        return None;
     }
     // A copy whose note can't be written isn't counted (a quit that keeps unsaved files asks).
     if let Err(error) = write_file_note(&path.with_extension(FILE), &copy.archive, file) {
         log::warn!("recovery: can't write the file note of {}: {error}", path.display());
         settle(std::fs::remove_file(&tmp), &tmp);
-        return false;
+        return None;
     }
-    let renamed = std::fs::rename(&tmp, path).is_ok();
-    if renamed {
-        images.settle_copy(uid, copy.images.into_keys().collect());
-    }
-    renamed
+    std::fs::rename(&tmp, path).ok()?;
+    images.settle_copy(uid, copy.images.into_keys().collect());
+    Some(figcraft_format::image_hash(&copy.archive))
 }
 
 /// Write `image` as `<hash>` in the folder `images` through a temporary file named after the copy
@@ -834,13 +852,14 @@ pub fn wait_for_ended_runs(root: &Path) {
 pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
     let mut out = Recovered::default();
     let Ok(entries) = std::fs::read_dir(root) else { return out };
-    // `of`: its file and stamp ([`file_of`]), read before its images are put back.
-    let mut open = |file: &Path, lock: Option<&Arc<File>>, s: &mut Session, (of, stamp): (Option<String>, Option<String>)| {
+    // `of`: its file and stamp ([`file_of`]), and `online` its online note ([`online_note`]), read
+    // before its images are put back.
+    let mut open = |file: &Path, lock: Option<&Arc<File>>, s: &mut Session, (of, stamp): (Option<String>, Option<String>), online: Option<String>| {
         if file.extension().is_none_or(|e| e != "figcraft") {
             return;
         }
         // One of your online files comes back from its server, its copy kept until then.
-        if let Some((session, lock)) = lock.and_then(|l| Some((rejoin_online(file, s)?, l))) {
+        if let Some((session, lock)) = lock.and_then(|l| Some((rejoin_online(file, online.as_deref()?, s)?, l))) {
             out.waiting.push(Waiting { until: Until::Session(session), copy: file.to_path_buf(), _lock: Some(lock.clone()) });
             return;
         }
@@ -858,7 +877,7 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
         let path = e.path();
         if !path.is_dir() {
             let of = file_of(&path);
-            open(&path, None, s, of);
+            open(&path, None, s, of, None);
             continue;
         }
         // Still running (another window of the app), or not ours to take.
@@ -895,6 +914,7 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
                 settle(std::fs::remove_file(f), f);
             } else if f.extension().is_some_and(|e| e == "figcraft") {
                 let of = file_of(f);
+                let online = online_note(f);
                 // A copy whose images can't be put back stays as it is, for the next start.
                 if let Some(left_out) = join_images(f, &path.join(IMAGES)) {
                     lost += left_out;
@@ -910,7 +930,15 @@ pub fn recover_all(root: &Path, s: &mut Session) -> Recovered {
                             settle(std::fs::remove_file(&note), &note);
                         }
                     }
-                    open(f, Some(&lock), s, of);
+                    // So does its online note; one written for another copy goes.
+                    let note = f.with_extension(ONLINE);
+                    let kept = online.as_deref().is_some_and(|text| {
+                        read_copy(f).and_then(|bytes| write_bound_note(&note, &figcraft_format::image_hash(&bytes), text)).is_ok()
+                    });
+                    if !kept {
+                        settle(std::fs::remove_file(&note), &note);
+                    }
+                    open(f, Some(&lock), s, of, online);
                 }
             }
         }

@@ -247,15 +247,20 @@ pub fn needs_copy(s: &Session, d: &DocState) -> bool {
 /// they were made, with any layer of the merge's they need). Only when that leaves no valid file
 /// does the copy hold the design as shown, merge included, so no edit is lost.
 pub fn recovery_copy(s: &Session, d: &DocState) -> (Arc<Document>, Vec<figcraft_format::Version>, Vec<Branch>) {
-    let shown = d.document_itself();
-    let doc = d.pending_merge.as_ref().and_then(|p| p.edits_kept_of(shown).ok()).unwrap_or_else(|| shown.clone());
-    (doc, d.versions.clone(), current(s, d.uid))
+    let (doc, versions, branches, _) = recovery_copy_marked(s, d);
+    (doc, versions, branches)
 }
 
-/// [`recovery_copy`] of `d` holds a shared merge the server hasn't decided: recovering it must not
+/// [`recovery_copy`], and whether the copy carries any of a shared merge the server hasn't decided
+/// (an edit to what it changed, a layer of its own, or the whole design): recovering it must not
 /// send that to the server as an ordinary edit (`collab.recoverFile` with `undecided`).
-pub fn recovery_holds_merge(d: &DocState) -> bool {
-    d.pending_merge.as_ref().is_some_and(|p| p.edits_kept_of(d.document_itself()).is_err())
+pub fn recovery_copy_marked(s: &Session, d: &DocState) -> (Arc<Document>, Vec<figcraft_format::Version>, Vec<Branch>, bool) {
+    let shown = d.document_itself();
+    let (doc, carries) = match &d.pending_merge {
+        None => (shown.clone(), false),
+        Some(p) => p.edits_kept_of(shown).unwrap_or_else(|_| (shown.clone(), true)),
+    };
+    (doc, d.versions.clone(), current(s, d.uid), carries)
 }
 
 /// The file a recovery copy of `d` is of, as the note kept beside the copy: its path, then (when

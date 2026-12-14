@@ -825,9 +825,11 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   sharing with the recorded token, exactly as in the session that published it. A file that is
   open already comes to the front instead.
 - **After a crash, nothing is lost** (`collab.recoverFile`, the desktop app's recovery). The
-  recovery copy of a recorded file has a note written after it: the server, the file, and the
-  app's `resume` there when the copy was made (session, client id, the last sequence number it
-  had); so the copy is that confirmed state plus the app's own unconfirmed changes. The next start
+  recovery copy of a recorded file has a note written after it: the copy's content hash, the
+  server, the file, and the app's `resume` there when the copy was made (session, client id, the
+  last sequence number it had); so the copy is that confirmed state plus the app's own unconfirmed
+  changes. A note whose hash isn't its copy's (a run that ended between the two) doesn't count:
+  the copy opens as any recovery copy. The next start
   joins the file as its owner with that `resume`, its `seq` set past any real one so the welcome
   carries the whole document, and keeps the copy until the file arrives. A server that still
   knows the client gives it its id back, and the new sync client numbers its batches after the
@@ -837,8 +839,8 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   sequence number is the one in the note (nothing else changed there, so the difference is exactly
   what never arrived): it is applied on top as one edit, "Recovered changes", sent to everyone and
   undoable; anything else (others changed the file meanwhile, the server no longer knows the
-  client and would refuse its layer ids, a view link, or a copy whose edits need a branch merge the
-  server never decided, which its note marks on a fourth line): the copy opens beside the file as
+  client and would refuse its layer ids, a view link, or a copy that carries some of a branch merge
+  the server never decided, which its note marks on a last line): the copy opens beside the file as
   "<name> (recovered copy)", untouched, and a message says so. A file that can't be joined
   (offline, refused) opens its copy as an unsaved document, as any recovery copy; the record
   stays. The old copy is removed only after the outcome, once the new run has made its own copy

@@ -2708,7 +2708,7 @@ only: a host stops hosting it, a guest leaves it.
   copy): it joins the file as its owner and keeps the copy until the file arrives, then discards
   it (the server has everything), applies its unconfirmed changes on top as one synced edit, or
   opens it beside the file as "<name> (recovered copy)" (always with `undecided: true`, a copy
-  whose edits need a branch merge the server never decided); a file that can't be joined opens the
+  that carries some of a branch merge the server never decided); a file that can't be joined opens the
   copy as an unsaved document. Returns `{session, status: "connecting"}`.
 - `collab.manageFile {file, action, server?, owner?, …}` manages a file published without the key,
   with its owner token. `server` and `owner` default to what is recorded for one of your online

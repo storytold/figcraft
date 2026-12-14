@@ -1866,12 +1866,15 @@ fn a_recovery_copy_keeps_the_undecided_merge_out() {
     let (mut s, _script, _server, _peer, _, frame, rect) = merge_waiting();
     // Edits made since stay; the merge doesn't.
     ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"After merge"}}));
-    let (doc, _, _) = crate::branches::recovery_copy(&s, s.ds().unwrap());
+    let (doc, _, _, holds) = crate::branches::recovery_copy_marked(&s, s.ds().unwrap());
     assert_ne!(doc.node(rect).unwrap().name, "Proposal");
     assert_eq!(doc.node(frame).unwrap().name, "After merge");
-    // An edit to what the merge changed keeps its value; the rest of the merge stays out.
+    assert!(!holds, "none of the merge is in it");
+    // An edit to what the merge changed keeps its value; the rest of the merge stays out. The
+    // copy says it carries some of the merge.
     ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Proposal, edited"}}));
-    let (doc, versions, _) = crate::branches::recovery_copy(&s, s.ds().unwrap());
+    let (doc, versions, _, holds) = crate::branches::recovery_copy_marked(&s, s.ds().unwrap());
+    assert!(holds);
     assert_eq!(doc.node(rect).unwrap().name, "Proposal, edited");
     assert_eq!(doc.node(frame).unwrap().name, "After merge");
     assert!(page_names(&doc).iter().all(|n| n != "Proposed page"), "{:?}", page_names(&doc));
@@ -1942,9 +1945,8 @@ fn nested_move_waiting() -> (Session, NodeId, NodeId, NodeId) {
 #[test]
 fn a_recovery_copy_that_needs_the_undecided_merge_says_so() {
     let (s, page, outer, inner) = nested_move_waiting();
-    let ds = s.ds().unwrap();
-    assert!(crate::branches::recovery_holds_merge(ds));
-    let (doc, _, _) = crate::branches::recovery_copy(&s, ds);
+    let (doc, _, _, holds) = crate::branches::recovery_copy_marked(&s, s.ds().unwrap());
+    assert!(holds);
     let parent = |n: NodeId| doc.node(n).unwrap().parent;
     assert_eq!((parent(inner), parent(outer)), (Some(page), Some(inner)), "both moves are kept");
 }
@@ -1970,8 +1972,20 @@ fn a_recovery_copy_keeps_a_layer_drawn_on_what_the_undecided_merge_added() {
     let page = s.doc().unwrap().pages.iter().copied().find(|p| s.doc().unwrap().node(*p).unwrap().name == "Proposed page").unwrap();
     ok(&mut s, "page.select", json!({"id":page}));
     let drawn = crate::params::id_of(&ok(&mut s, "shape.rectangle", json!({"x":0,"y":0,"width":10,"height":10}))["id"]).unwrap();
-    let (doc, _, _) = crate::branches::recovery_copy(&s, s.ds().unwrap());
+    let (doc, _, _, holds) = crate::branches::recovery_copy_marked(&s, s.ds().unwrap());
     assert!(doc.contains(drawn) && doc.contains(page), "the layer comes back with the page it is on");
+    assert!(holds, "the page is the merge's");
+}
+
+#[test]
+fn a_recovery_copy_with_an_edited_layer_of_the_undecided_merge_says_so() {
+    let (mut s, ..) = merge_waiting();
+    let page = s.doc().unwrap().pages.iter().copied().find(|p| s.doc().unwrap().node(*p).unwrap().name == "Proposed page").unwrap();
+    // The branch's own page, renamed while the merge waits: the copy has it back, edited.
+    ok(&mut s, "node.set", json!({"id":page,"props":{"name":"Proposed page, renamed"}}));
+    let (doc, _, _, holds) = crate::branches::recovery_copy_marked(&s, s.ds().unwrap());
+    assert_eq!(doc.node(page).map(|p| p.name.as_str()), Some("Proposed page, renamed"));
+    assert!(holds, "the page is the merge's");
 }
 
 #[test]
@@ -2131,6 +2145,35 @@ fn a_request_made_while_you_were_away_is_announced_once() {
     assert!(s.message.take().is_some_and(|m| m.contains("asked to review")));
     // The same list again (another reconnect): nothing new to say.
     push(&script, vec![list()]);
+    s.live_poll();
+    assert_eq!(s.message, None);
+}
+
+#[test]
+fn requests_for_several_branches_in_one_reconnect_are_all_said() {
+    use figcraft_collab::{BranchEvent, ServerMsg};
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let (mut s, script, mut server, peer) = reviewing_guest(&base());
+    let main = s.active;
+    let mut branches = Vec::new();
+    for name in ["Header", "Footer"] {
+        ok(&mut s, "doc.switch", json!({"index":main}));
+        branches.push(ok(&mut s, "branch.create", json!({"name":name}))["id"].as_str().unwrap().to_owned());
+        exchange(&mut s, &script, &mut server, peer);
+    }
+    let you = s.branch_reviewer_name(s.docs[main].uid);
+    let request = BranchReview { decision: Decision::Requested, note: "Please look".into() };
+    let lists = || -> Vec<Event> {
+        let list = |id: &String| BranchEvent::Reviews { id: id.clone(), reviewers: [(you.clone(), request.clone())].into() };
+        branches.iter().map(|id| Event::Sync(ServerMsg::Branch(Box::new(list(id))))).collect()
+    };
+    s.message = None;
+    push(&script, lists());
+    s.live_poll();
+    let said = s.message.take().unwrap_or_default();
+    assert!(said.contains("Header") && said.contains("Footer"), "both are said: {said}");
+    // The same lists again (another reconnect): nothing new to say.
+    push(&script, lists());
     s.live_poll();
     assert_eq!(s.message, None);
 }

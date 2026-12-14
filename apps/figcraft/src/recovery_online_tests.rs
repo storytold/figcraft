@@ -196,7 +196,12 @@ fn a_copy_ahead_of_the_server_has_its_edits_applied_and_sent() {
     let left = crash(&s, &root);
     let note = std::fs::read_to_string(left.join(format!("{}.online", s.docs[0].uid))).unwrap();
     let at = s.online_of(s.docs[0].uid).unwrap().2;
-    assert_eq!(note, format!("{SERVER}\nf1\n{} {} {} {}", at.session, at.client_id, at.seq, at.secret), "which file, who the app was, what it had");
+    let copy = figcraft_format::image_hash(&std::fs::read(left.join(format!("{}.figcraft", s.docs[0].uid))).unwrap());
+    assert_eq!(
+        note,
+        format!("{copy}\n{SERVER}\nf1\n{} {} {} {}", at.session, at.client_id, at.seq, at.secret),
+        "which copy it is of, which file, who the app was, what it had"
+    );
     assert!(!note.contains(OWNER) && !note.contains("token="), "never a secret");
     let (mut next, script, mut r, opened) = restart(&s, &root);
     assert_eq!(opened, 0, "nothing comes back as a plain copy");
@@ -388,6 +393,68 @@ fn a_copy_that_needs_an_undecided_merge_opens_beside_the_file_and_sends_nothing(
     assert_eq!(parent(server.document(), inner), Some(outer), "main is as it was");
     assert!(script.lock().unwrap().sent.iter().all(|m| !matches!(m, ClientMsg::Changes { .. })), "nothing is sent");
     assert!(next.message.take().is_some_and(|m| m.contains("never decided")));
+    drop(r);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_edited_layer_of_your_own_undecided_merge_opens_beside_the_file_and_sends_nothing() {
+    let root = root("own-merge-layer");
+    let (mut s, script, mut server, me) = shared();
+    let mut added = None;
+    merge_waiting(&mut s, &script, &mut server, me, |s| {
+        let r = s.execute("shape.rectangle", &json!({"x": 60, "y": 0, "width": 10, "height": 10})).unwrap();
+        added = figcraft_engine::params::id_of(&r["id"]);
+    });
+    let added = added.unwrap();
+    // The branch's own layer, edited while the merge waits; nothing reaches the server.
+    s.execute("node.set", &json!({"id": added, "props": {"name": "Branch layer, edited"}})).unwrap();
+    script.lock().unwrap().sent.clear();
+    crash(&s, &root);
+    let (mut next, script, r, _) = restart(&s, &root);
+    arrive(&mut next, &script, &mut server);
+    let copy = next.docs.last().unwrap();
+    assert_eq!(copy.doc.name, "Homepage (recovered copy)");
+    assert_eq!(copy.doc.node(added).map(|n| n.name.as_str()), Some("Branch layer, edited"), "the edit is in the copy");
+    assert!(!server.document().contains(added), "main is as it was");
+    assert!(script.lock().unwrap().sent.iter().all(|m| !matches!(m, ClientMsg::Changes { .. })), "nothing is sent");
+    drop(r);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_note_left_from_an_earlier_copy_doesnt_send_a_later_ones_undecided_merge() {
+    let root = root("stale-note");
+    let (mut s, script, mut server, me) = shared();
+    let rect = {
+        let d = s.doc().unwrap();
+        d.node(d.pages[0]).unwrap().children[0]
+    };
+    merge_waiting(&mut s, &script, &mut server, me, |s| {
+        s.execute("node.set", &json!({"id": rect, "props": {"name": "Proposal"}})).unwrap();
+    });
+    script.lock().unwrap().sent.clear();
+    // A copy with the merge left out, and its note (unmarked, at the server's same change).
+    let mut r = Recovery::start(&root).unwrap();
+    r.write(&s, true);
+    let dir = root.join(std::process::id().to_string());
+    let note = dir.join(format!("{}.online", s.docs[0].uid));
+    let earlier = std::fs::read_to_string(&note).unwrap();
+    assert!(!earlier.ends_with("undecided merge"));
+    // Then an edit to what the merge changed: the run ends after the copy, before its note.
+    s.execute("node.set", &json!({"id": rect, "props": {"name": "Proposal, edited"}})).unwrap();
+    script.lock().unwrap().sent.clear();
+    r.write(&s, true);
+    std::fs::write(&note, earlier).unwrap();
+    drop(r);
+    std::fs::rename(&dir, root.join("crashed")).unwrap();
+    let (mut next, script, r, opened) = restart(&s, &root);
+    assert_eq!(opened, 1, "the copy opens as any other");
+    assert!(script.lock().unwrap().joined.is_empty(), "the file isn't joined on that note's word");
+    assert!(next.docs.iter().any(|d| d.doc.node(rect).is_some_and(|n| n.name == "Proposal, edited")), "the edit is in the copy");
+    next.live_poll();
+    assert_ne!(server.document().node(rect).unwrap().name, "Proposal, edited", "main is as it was");
+    assert!(script.lock().unwrap().sent.iter().all(|m| !matches!(m, ClientMsg::Changes { .. })), "nothing is sent");
     drop(r);
     let _ = std::fs::remove_dir_all(&root);
 }

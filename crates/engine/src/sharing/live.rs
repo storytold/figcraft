@@ -358,6 +358,8 @@ pub struct Lives {
     /// The files of closed tabs whose session still has reviews on their way (their path): notes
     /// it keeps once it ends belong to that file.
     closed_files: BTreeMap<u64, String>,
+    /// The branches whose review requests for you this poll or sync brought: said in one message.
+    invites: Vec<String>,
     /// The last session id handed out.
     last: SessionId,
     /// A pass over the server's waiting batches ran out of time with some left

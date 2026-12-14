@@ -18,23 +18,26 @@ impl PendingMerge {
     /// main file as it was before it. An error when such a change is to what the merge changed.
     pub(crate) fn taken_out_of(&self, doc: &Arc<Document>) -> std::result::Result<Arc<Document>, String> {
         const WAIT: &str = "an edit changes what the merge waiting for the server changes: save once the server decides the merge";
-        self.without(doc, false).map_err(|_| WAIT.to_owned())
+        self.without(doc, false).map(|(doc, _)| doc).map_err(|_| WAIT.to_owned())
     }
 
     /// `doc` without this merge, but with every change made since, also to what the merge
     /// changed: such a change keeps its value, and a layer of the merge's it needs comes back with
-    /// it. An error when the result isn't a valid document.
-    pub(crate) fn edits_kept_of(&self, doc: &Arc<Document>) -> std::result::Result<Arc<Document>, String> {
+    /// it. With whether it does carry some of the merge so (a change to what the merge changed).
+    /// An error when the result isn't a valid document.
+    pub(crate) fn edits_kept_of(&self, doc: &Arc<Document>) -> std::result::Result<(Arc<Document>, bool), String> {
         self.without(doc, true)
     }
 
     /// `doc`'s changes since the merge made to the file as it was before it (`keep`: a change to
-    /// what the merge changed too; else that is an error). The file keeps `doc`'s name (merges
-    /// leave names alone), and what layout works out is worked out again.
-    fn without(&self, doc: &Arc<Document>, keep: bool) -> std::result::Result<Arc<Document>, String> {
+    /// what the merge changed too; else that is an error), and whether there was such a change.
+    /// The file keeps `doc`'s name (merges leave names alone), and what layout works out is worked
+    /// out again.
+    fn without(&self, doc: &Arc<Document>, keep: bool) -> std::result::Result<(Arc<Document>, bool), String> {
         use figcraft_collab::merge::{self, Side};
         let plan = merge::plan(&self.merged, doc, &self.before).map_err(|e| e.to_string())?;
-        if !keep && !plan.conflicts.is_empty() {
+        let carries = !plan.conflicts.is_empty();
+        if !keep && carries {
             return Err("an edit changes what the merge changed".to_owned());
         }
         let pick = |_: &merge::Key| keep.then_some(Side::Branch);
@@ -42,7 +45,7 @@ impl PendingMerge {
         out.name.clone_from(&doc.name);
         out.mark_dirty(touched);
         crate::normalize(&mut out, &self.before);
-        Ok(Arc::new(out))
+        Ok((Arc::new(out), carries))
     }
 }
 

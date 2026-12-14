@@ -709,8 +709,27 @@ impl Session {
         }
         let name = self.store_reviews(main_uid, id, false, |rows| (*rows != reviewers).then_some(reviewers));
         if let Some(name) = name.filter(|_| invited) {
-            self.message = Some(format!("You were asked to review branch “{name}”"));
+            self.announce_invite(name);
         }
+    }
+
+    /// Branch `name` asks for your review: said in one message with the other requests this poll
+    /// or sync brought (a reconnect brings each branch's list).
+    fn announce_invite(&mut self, name: String) {
+        self.live.invites.push(name);
+        let names: Vec<String> = self.live.invites.iter().map(|n| format!("“{n}”")).collect();
+        if let [rest @ .., last] = names.as_slice() {
+            self.message = Some(if rest.is_empty() {
+                format!("You were asked to review branch {last}")
+            } else {
+                format!("You were asked to review branches {} and {last}", rest.join(", "))
+            });
+        }
+    }
+
+    /// A poll or sync starts: the review requests it brings are said afresh.
+    pub(super) fn live_invites_said(&mut self) {
+        self.live.invites.clear();
     }
 
     /// A live shared-branch update from the server.
@@ -775,7 +794,7 @@ impl Session {
                     })
                 });
                 if let Some(name) = name.filter(|_| invited) {
-                    self.message = Some(format!("You were asked to review branch “{name}”"));
+                    self.announce_invite(name);
                 }
             }
             BranchEvent::Reviews { id, reviewers } => self.live_branch_reviews(session_id, main_uid, &id, reviewers),

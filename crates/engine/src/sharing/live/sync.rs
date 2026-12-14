@@ -441,6 +441,7 @@ impl Session {
             return;
         }
         self.live_closed();
+        self.live_invites_said();
         let ids: Vec<SessionId> = self.live.sessions.values().filter(|l| l.status == Status::Live && mine(l.doc_uid)).map(|l| l.id).collect();
         for id in ids {
             self.live_deferred(id);
