@@ -513,6 +513,26 @@ fn nested_repeats_whose_copies_together_would_reach_past_the_number_range_are_re
     let doc = s.doc().unwrap().clone();
     assert!(s.execute("node.set", &json!({"ids": [g], "props": far})).is_err(), "the second copy is past the range on the page");
     assert_eq!(s.doc().unwrap().node(g), doc.node(g), "nothing changed");
+    // A plain frame moved far off moves the copies inside it with it: refused, the frame stays.
+    let mut s = Session::new();
+    let page = s.doc().unwrap().first_page().unwrap();
+    let holder = s.doc_mut().unwrap().create(page, figcraft_doc::NodeKind::Frame, "Holder", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let inside = s.doc_mut().unwrap().create(holder, figcraft_doc::NodeKind::Rectangle, "Inside", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let g = group(&mut s, &[inside], json!(null));
+    run(&mut s, "node.set", json!({"ids": [g], "props": far}));
+    let doc = s.doc().unwrap().clone();
+    assert!(s.execute("node.set", &json!({"ids": [holder], "props": {"x": 1e308}})).is_err(), "the copy inside goes past the range");
+    assert_eq!(s.doc().unwrap().node(holder), doc.node(holder), "the frame keeps its place");
+    // Far apart the other way: on the page the group's place and a layer's cancel out, but in the
+    // group's own space, where its copies' bounds are measured, the copy is past the range.
+    let mut s = Session::new();
+    let page = s.doc().unwrap().first_page().unwrap();
+    let frame = s.doc_mut().unwrap().create(page, figcraft_doc::NodeKind::Frame, "Frame", -1e308, 0.0, 40.0, 40.0).unwrap();
+    s.doc_mut().unwrap().create(frame, figcraft_doc::NodeKind::Rectangle, "Far", 1e308, 0.0, 10.0, 10.0).unwrap();
+    let g = group(&mut s, &[frame], json!(null));
+    let doc = s.doc().unwrap().clone();
+    assert!(s.execute("node.set", &json!({"ids": [g], "props": far})).is_err(), "past the range in the group's space");
+    assert_eq!(s.doc().unwrap().node(g), doc.node(g), "nothing changed");
     // The same repeat with no repeat around it is fine.
     let lone = shape(&mut s, "shape.rectangle", (300, 300, 40, 40), json!({"fill": "#3030E0"}));
     let lone = group(&mut s, &[lone], json!(null));
@@ -793,4 +813,53 @@ fn apply_in_auto_layout_moves_nothing_that_is_drawn() {
     run(&mut s, "object.applyRepeat", json!({"ids": [g]}));
     assert_eq!(s.doc().unwrap().world_bounds(petal), world, "the first copy stays");
     assert!(changed(&png(s.doc().unwrap(), g).2, &before.2) * 1000 < before.2.len());
+}
+
+/// A repeated group that is both an operand of a union and the source of a pattern beside it, with
+/// a layer that a clear mask hides: the SVG, read back and drawn, has the PNG's pixels. That layer
+/// still shapes the union's outline in every copy, and the pattern's tile doesn't paint it.
+#[test]
+fn an_svg_draws_both_uses_of_a_repeated_operand_tiled_as_a_pattern() {
+    use figcraft_color::{Color, Paint};
+    use figcraft_doc::{BoolOp, NodeKind, Repeat, RepeatKind};
+    let mut d = Document::new("operand and source");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 240.0, 240.0).unwrap();
+    d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::from_hex("FFFFFF").unwrap())];
+    let bo = d.create(f, NodeKind::BooleanOp { op: BoolOp::Union }, "Union", 10.0, 20.0, 60.0, 60.0).unwrap();
+    d.get_mut(bo).unwrap().fills = vec![Paint::solid(Color::from_hex("E03030").unwrap())];
+    let g = d.create(bo, NodeKind::Group, "G", 0.0, 0.0, 60.0, 60.0).unwrap();
+    // Under the mask, so painted in the tiles.
+    let dot = d.create(g, NodeKind::Rectangle, "Dot", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(dot).unwrap().fills = vec![Paint::solid(Color::from_hex("30A030").unwrap())];
+    let mask = d.create(g, NodeKind::Rectangle, "Clear mask", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let m = d.get_mut(mask).unwrap();
+    (m.fills, m.is_mask, m.opacity) = (vec![Paint::solid(Color::BLACK)], true, 0.0);
+    let hidden = d.create(g, NodeKind::Rectangle, "Hidden", 30.0, 30.0, 20.0, 20.0).unwrap();
+    d.get_mut(hidden).unwrap().fills = vec![Paint::solid(Color::from_hex("3030E0").unwrap())];
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 10.0 }));
+    let filled = d.create(f, NodeKind::Rectangle, "Filled", 0.0, 120.0, 240.0, 120.0).unwrap();
+    d.get_mut(filled).unwrap().fills = vec![Paint::pattern(g.0)];
+
+    // Written, read back and drawn: the PNG's pixels.
+    let back = |d: &Document| {
+        let mut b = Document::new("back");
+        let bp = b.first_page().unwrap();
+        let at = figcraft_svg::import_svg(&mut b, svg(d, f).as_bytes(), bp, 0.0, 0.0, "Back").unwrap();
+        png(&b, at)
+    };
+    let (w, h, drawn) = png(&d, f);
+    let (bw, bh, read) = back(&d);
+    assert_eq!((bw, bh), (w, h));
+    assert!(changed(&read, &drawn) * 200 < drawn.len(), "the SVG draws as the PNG does");
+    let pixel = |px: &[u8], x: u32, y: u32| px[((y * w + x) * 4) as usize..][..4].to_vec();
+    let white = pixel(&drawn, 235, 100);
+    // The hidden layer's place in the last copy is part of the union.
+    assert_ne!(pixel(&read, 10 + 140 + 40, 60), white, "the union keeps the hidden layer's outline");
+    // Without the hidden layer the tiles draw the same: it isn't painted there.
+    let mut without = d.clone();
+    without.remove(hidden).unwrap();
+    let tiles = |px: &[u8]| px[(120 * w * 4) as usize..].to_vec();
+    assert_eq!(tiles(&read), tiles(&back(&without).2), "the tile doesn't paint what the clear mask hides");
+    assert_ne!(pixel(&read, 5, 125), white, "the tile paints the layer under the mask");
 }

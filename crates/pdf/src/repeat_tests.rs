@@ -293,3 +293,41 @@ fn a_hidden_layer_asked_for_beside_its_page_still_exports() {
     d.get_mut(hidden).unwrap().visible = false;
     assert!(crate::export_nodes_pdf(&d, &[p, hidden]).is_ok());
 }
+
+/// A repeated group that is both an operand of a union and the source of a pattern beside it, with
+/// a layer that a clear mask hides: in the PDF as in the PNG, that layer still shapes the union's
+/// outline in every copy, and the pattern's tile doesn't paint it.
+#[test]
+fn a_repeated_operand_tiled_as_a_pattern_draws_both_uses_as_the_png_does() {
+    let mut d = Document::new("pdf repeat operand and source");
+    let p = d.first_page().unwrap();
+    let f = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 240.0, 240.0).unwrap();
+    d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::from_hex("FFFFFF").unwrap())];
+    let bo = d.create(f, NodeKind::BooleanOp { op: figcraft_doc::BoolOp::Union }, "Union", 10.0, 20.0, 60.0, 60.0).unwrap();
+    d.get_mut(bo).unwrap().fills = vec![Paint::solid(Color::from_hex("E03030").unwrap())];
+    let g = d.create(bo, NodeKind::Group, "G", 0.0, 0.0, 60.0, 60.0).unwrap();
+    // Under the mask, so painted in the tiles.
+    let dot = d.create(g, NodeKind::Rectangle, "Dot", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(dot).unwrap().fills = vec![Paint::solid(Color::from_hex("30A030").unwrap())];
+    let mask = d.create(g, NodeKind::Rectangle, "Clear mask", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let m = d.get_mut(mask).unwrap();
+    (m.fills, m.is_mask, m.opacity) = (vec![Paint::solid(Color::BLACK)], true, 0.0);
+    let hidden = d.create(g, NodeKind::Rectangle, "Hidden", 30.0, 30.0, 20.0, 20.0).unwrap();
+    d.get_mut(hidden).unwrap().fills = vec![Paint::solid(Color::from_hex("3030E0").unwrap())];
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 10.0 }));
+    let filled = d.create(f, NodeKind::Rectangle, "Filled", 0.0, 120.0, 240.0, 120.0).unwrap();
+    d.get_mut(filled).unwrap().fills = vec![Paint::pattern(g.0)];
+    let (diff, png) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff}");
+    let k = crate::PdfOptions::default().raster_scale;
+    let at = |x: f64, y: f64| png.at((x * k) as u32, (y * k) as u32);
+    let white = at(235.0, 100.0);
+    // The hidden layer's place in the last copy is part of the union.
+    assert_ne!(at(10.0 + 140.0 + 40.0, 60.0), white, "the union keeps the hidden layer's outline");
+    // Without the hidden layer the tiles draw the same: it isn't painted there.
+    let mut without = d.clone();
+    without.remove(hidden).unwrap();
+    let tiles = |d: &Document| figcraft_render::render_node(d, filled, k).unwrap().data().to_vec();
+    assert_eq!(tiles(&d), tiles(&without), "the tile doesn't paint what the clear mask hides");
+    assert_ne!(at(5.0, 125.0), white, "the tile paints the layer under the mask");
+}

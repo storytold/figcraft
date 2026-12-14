@@ -78,7 +78,8 @@ pub(crate) fn repeat_refusal(doc: &Document, before: &Document) -> Option<String
     // A finite gap or size can still put a later copy beyond the number range (its place is the
     // gap times its index, and a copy inside a copy multiplies both): refuse a repeat, or a box,
     // that would, as for a layer's own place. Checked on the boxes as normalising left them, from
-    // the outermost repeat around the edit down through every layer inside it. Each outermost
+    // the outermost repeat around the edit down through every layer inside it, and from the
+    // repeats inside a layer the edit moved (its layers move on the page with it). Each outermost
     // repeat is checked once per version, however many of its layers the edit changed.
     let mut checked: std::collections::HashMap<(bool, NodeId), bool> = std::collections::HashMap::new();
     let mut overflows = |after: bool, g: NodeId| {
@@ -86,7 +87,20 @@ pub(crate) fn repeat_refusal(doc: &Document, before: &Document) -> Option<String
         let outermost = std::iter::successors(d.node(g), |n| n.parent.and_then(|p| d.node(p))).filter(|n| n.repeat_shown().is_some()).last();
         outermost.is_some_and(|n| *checked.entry((after, n.id)).or_insert_with(|| copies_overflow(d, n.id)))
     };
-    let groups = candidates.iter().flat_map(|i| [Some(*i), doc.node(*i).and_then(|n| n.parent)]).flatten();
+    let moved = candidates.iter().filter(|i| match (doc.node(**i), before.node(**i)) {
+        (Some(n), Some(b)) => n.transform != b.transform || n.parent != b.parent,
+        _ => false,
+    });
+    let mut seen = std::collections::HashSet::new();
+    let mut below = Vec::new();
+    for m in moved {
+        // A layer inside another moved one was walked with it.
+        if doc.ancestors(*m).iter().any(|a| seen.contains(a)) || !seen.insert(*m) {
+            continue;
+        }
+        below.extend(doc.subtree(*m).into_iter().filter(|i| doc.node(*i).is_some_and(|n| n.repeat_shown().is_some())));
+    }
+    let groups = candidates.iter().flat_map(|i| [Some(*i), doc.node(*i).and_then(|n| n.parent)]).flatten().chain(below);
     for g in groups.filter_map(|g| doc.node(g)) {
         if overflows(true, g.id) && !overflows(false, g.id) {
             return Some(format!("repeat: the copies of \"{}\" would reach beyond the number range", g.name));
@@ -95,32 +109,54 @@ pub(crate) fn repeat_refusal(doc: &Document, before: &Document) -> Option<String
     None
 }
 
-/// Whether a copy of a layer in `top` lands beyond the number range on the page: each layer placed
-/// as the renderer draws it, from `top`'s place on the page, through each drawn repeat (copies of
-/// copies multiplying) and the layers further in. The copies drawn together stay under
-/// `MAX_REPEAT_LOAD`. Walked with a stack of its own, however deep the layers go.
+/// Whether a copy of a layer in `top` lands beyond the number range: in `top`'s own space, where
+/// the renderer measures the copies' bounds, or on the page, where it draws them.
 fn copies_overflow(d: &Document, top: NodeId) -> bool {
+    copies_overflow_from(d, top, figcraft_geom::Affine::IDENTITY) || copies_overflow_from(d, top, d.world_transform(top))
+}
+
+/// [`copies_overflow`] from `top` placed by `start`: each layer placed through each drawn repeat
+/// (copies of copies multiplying) and the layers further in. The copies drawn together stay under
+/// `MAX_REPEAT_LOAD`. Walked with a stack of its own, one layer and copy at a time, so neither the
+/// depth nor the number of layers side by side times their copies piles up.
+fn copies_overflow_from(d: &Document, top: NodeId, start: figcraft_geom::Affine) -> bool {
     let finite = |t: &figcraft_geom::Affine| t.as_coeffs().iter().all(|c| c.is_finite());
-    let mut stack = vec![(top, d.world_transform(top))];
-    while let Some((id, at)) = stack.pop() {
-        let Some(n) = d.node(id) else { continue };
+    // Where a layer's copies are, or `None` past the range.
+    let placed = |n: &figcraft_doc::Node, at: figcraft_geom::Affine| -> Option<Vec<figcraft_geom::Affine>> {
         let placed: Vec<figcraft_geom::Affine> = match d.shown_repeat(n) {
             Some(r) => r.copies(n.width, n.height).map(|t| at * t).collect(),
             None => vec![at],
         };
-        if !placed.iter().all(finite) {
+        placed.iter().all(finite).then_some(placed)
+    };
+    let Some(top) = d.node(top) else { return false };
+    let Some(first) = placed(top, start) else { return true };
+    // Each layer on the way down: its copies' places and the next of its layers and copies to visit.
+    let mut stack = vec![(top, first, 0, 0)];
+    while let Some((n, copies, child, copy)) = stack.last_mut() {
+        let Some(c) = n.children.get(*child).and_then(|c| d.node(*c)) else {
+            if *child >= n.children.len() {
+                stack.pop();
+            } else {
+                *child += 1;
+            }
+            continue;
+        };
+        let Some(p) = copies.get(*copy) else {
+            stack.pop();
+            continue;
+        };
+        let inner = *p * c.transform;
+        *copy += 1;
+        if *copy == copies.len() {
+            (*child, *copy) = (*child + 1, 0);
+        }
+        if !finite(&inner) {
             return true;
         }
-        for c in n.children.iter().filter_map(|c| d.node(*c)) {
-            for p in &placed {
-                let inner = *p * c.transform;
-                if !finite(&inner) {
-                    return true;
-                }
-                if !c.children.is_empty() {
-                    stack.push((c.id, inner));
-                }
-            }
+        if !c.children.is_empty() {
+            let Some(next) = placed(c, inner) else { return true };
+            stack.push((c, next, 0, 0));
         }
     }
     false
