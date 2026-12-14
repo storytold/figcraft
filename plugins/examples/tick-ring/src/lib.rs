@@ -174,22 +174,22 @@ fn placement(node: &Value) -> Option<(f64, f64, Option<u64>)> {
     let h = node["height"].as_f64().filter(|v| v.is_finite() && *v > 0.0);
     // `node.get` reports the engine's uppercase type names (`NodeKind::type_name`).
     let ty = node["type"].as_str().unwrap_or_default();
-    // A Markdown document also reports as FRAME, but its children are
-    // generated from its source: creating rectangles inside it is rejected
-    // and the run rolls back. Treat it like any other layer (ring centred
-    // on the page at its absolute centre) instead of as a hosting frame.
-    let is_markdown_document = node.get("markdown").is_some();
-    if !is_markdown_document && matches!(ty, "FRAME" | "SECTION" | "COMPONENT") {
+    if matches!(ty, "FRAME" | "SECTION" | "COMPONENT") {
         Some((w? / 2.0, h? / 2.0, node["id"].as_u64()))
-    } else if let Some(b) = node.get("absoluteBounds") {
-        let bx = b["x"].as_f64().filter(|v| v.is_finite())?;
-        let by = b["y"].as_f64().filter(|v| v.is_finite())?;
-        let bw = b["width"].as_f64().filter(|v| v.is_finite()).unwrap_or_else(|| w.unwrap_or(0.0));
-        let bh = b["height"].as_f64().filter(|v| v.is_finite()).unwrap_or_else(|| h.unwrap_or(0.0));
-        Some((bx + bw / 2.0, by + bh / 2.0, None))
     } else {
-        None
+        page_centre(node, w, h).map(|(cx, cy)| (cx, cy, None))
     }
+}
+
+/// The node's centre in page coordinates from its `absoluteBounds` — the
+/// fallback placement for selections that cannot host the ticks.
+fn page_centre(node: &Value, w: Option<f64>, h: Option<f64>) -> Option<(f64, f64)> {
+    let b = node.get("absoluteBounds")?;
+    let bx = b["x"].as_f64().filter(|v| v.is_finite())?;
+    let by = b["y"].as_f64().filter(|v| v.is_finite())?;
+    let bw = b["width"].as_f64().filter(|v| v.is_finite()).unwrap_or_else(|| w.unwrap_or(0.0));
+    let bh = b["height"].as_f64().filter(|v| v.is_finite()).unwrap_or_else(|| h.unwrap_or(0.0));
+    Some((bx + bw / 2.0, by + bh / 2.0))
 }
 
 /// The whole run against any host callable (the SDK `call` in production, a recording
@@ -202,8 +202,37 @@ fn execute<F: FnMut(&str, &Value) -> Result<Value>>(host: &mut F, node: &Value, 
     };
     let made = specs(cx, cy, o);
     let n = made.len();
+    let mut first = true;
     for s in &made {
-        host("shape.rectangle", &create_params(s, parent))?;
+        match host("shape.rectangle", &create_params(s, parent)) {
+            Ok(_) => first = false,
+            Err(e) => {
+                // A parent that turns out not to host children — a Markdown
+                // document reports as FRAME but its children are generated
+                // from its source, so creation rejects it — fails its FIRST
+                // creation, before anything was made. Fall back to page
+                // placement centred on the node's bounds instead of failing
+                // the whole run. (Detecting this up front would mean asking
+                // `node.get` for the `markdown` field, which also pulls every
+                // immediate child's full Markdown source into the reply.)
+                if first
+                    && parent.is_some()
+                    && let Some((px, py)) = page_centre(
+                        node,
+                        node["width"].as_f64().filter(|v| v.is_finite() && *v > 0.0),
+                        node["height"].as_f64().filter(|v| v.is_finite() && *v > 0.0),
+                    )
+                {
+                    let made = specs(px, py, o);
+                    let n = made.len();
+                    for s in &made {
+                        host("shape.rectangle", &create_params(s, None))?;
+                    }
+                    return Ok(json!({"created": n}));
+                }
+                return Err(e);
+            }
+        }
     }
     Ok(json!({"created": n}))
 }
@@ -215,7 +244,7 @@ fn run(input: Input) -> Result<Value> {
     // Placement needs only the type, the local size and the page bounds: ask
     // for just those fields instead of the full inspection payload (the host
     // still lists immediate children, but each carries only these fields).
-    let node = call("node.get", &json!({"id": id, "fields": ["id", "type", "width", "height", "absoluteBounds", "markdown"]}))?;
+    let node = call("node.get", &json!({"id": id, "fields": ["id", "type", "width", "height", "absoluteBounds"]}))?;
     let opts = Opts::from_input(&input);
     let out = execute(&mut |c, p| call(c, p), &node, &opts)?;
     notify(&format!("Made {} tick-ring layers", out["created"].as_u64().unwrap_or(0)));
@@ -282,21 +311,66 @@ mod tests {
     fn a_markdown_document_gets_the_ring_on_the_page_not_inside_it() {
         // A Markdown document reports as FRAME, but creating rectangles
         // inside it is rejected (its children are generated from the source)
-        // and the run would roll back. It must take the plain-layer path:
-        // ring centred on its absolute bounds, no parent.
+        // and the run would roll back. Placement must not special-case the
+        // `markdown` field (asking for it would pull every child's full
+        // Markdown source into the reply); the rejection fallback in
+        // `execute` puts the ring on the page instead.
         let node = json!({
             "id": 9, "type": "FRAME", "width": 466, "height": 466, "markdown": "# Notes",
             "absoluteBounds": {"x": 40, "y": 30, "width": 466, "height": 466}
         });
-        let (calls, out) = fake_execute(&node, &Opts::default());
+        let mut calls: Vec<Value> = Vec::new();
+        let out = execute(
+            &mut |cmd: &str, params: &Value| {
+                assert_eq!(cmd, "shape.rectangle");
+                if params["parent"].as_u64() == Some(9) {
+                    return Err("the parent generates its children from Markdown".into());
+                }
+                calls.push(params.clone());
+                Ok(json!({"id": 1}))
+            },
+            &node,
+            &Opts::default(),
+        )
+        .expect("the fallback placement succeeds");
         assert_eq!(out["created"].as_u64(), Some(73), "the ring is still created");
-        let steps = created_params(&calls);
-        assert!(steps.iter().all(|s| s.get("parent").is_none()), "no tick is parented to the Markdown document");
+        assert!(calls.iter().all(|s| s.get("parent").is_none()), "no tick is parented to the Markdown document");
         // mtick_0 (a major tick, default 3x18) at page centre (273, 263)
         // minus tickMajorRadius (204) up:
         // TL = (273 - 3/2, 263 - 204 - 18/2).
-        assert_eq!(steps[0]["x"].as_f64(), Some(271.5));
-        assert_eq!(steps[0]["y"].as_f64(), Some(50.0));
+        assert_eq!(calls[0]["x"].as_f64(), Some(271.5));
+        assert_eq!(calls[0]["y"].as_f64(), Some(50.0));
+    }
+
+    #[test]
+    fn a_parent_that_rejects_creation_falls_back_to_the_page() {
+        // A Markdown document reports as FRAME: placement picks it as parent,
+        // the host rejects the first creation, and the run must fall back to
+        // page placement centred on the node's bounds instead of failing.
+        let node = json!({
+            "id": 9, "type": "FRAME", "width": 466, "height": 466,
+            "absoluteBounds": {"x": 40, "y": 30, "width": 466, "height": 466}
+        });
+        let mut calls: Vec<Value> = Vec::new();
+        let out = execute(
+            &mut |cmd: &str, params: &Value| {
+                assert_eq!(cmd, "shape.rectangle");
+                if params["parent"].as_u64() == Some(9) {
+                    return Err("the parent generates its children from Markdown".into());
+                }
+                calls.push(params.clone());
+                Ok(json!({"id": 1}))
+            },
+            &node,
+            &Opts::default(),
+        )
+        .expect("the fallback placement succeeds");
+        assert_eq!(out["created"].as_u64(), Some(73));
+        assert_eq!(calls.len(), 73, "every tick was created on the fallback attempt");
+        assert!(calls.iter().all(|s| s.get("parent").is_none()), "no tick is parented to the rejecting node");
+        // mtick_0 (major 3x18) at page centre (273, 263) minus radius 204 up.
+        assert_eq!(calls[0]["x"].as_f64(), Some(271.5));
+        assert_eq!(calls[0]["y"].as_f64(), Some(50.0));
     }
 
     #[test]
