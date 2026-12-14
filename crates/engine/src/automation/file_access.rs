@@ -1035,6 +1035,34 @@ fn hardlink_unsupported(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::Unsupported || e.raw_os_error() == Some(1)
 }
 
+/// Copy the destination `src_name` in `parent` to the fresh name `bak_name`
+/// in the same handle — the backup fallback for filesystems without hard
+/// links (FAT32/exFAT): contents and permissions preserved, the name claimed
+/// exclusively (`create_new`), and a partial copy removed again on failure
+/// so no half backup is ever mistaken for the previous file.
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_backup(parent: &cap_std::fs::Dir, src_name: &Path, bak_name: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut read_opts = cap_std::fs::OpenOptions::new();
+    read_opts.read(true);
+    let mut src = parent.open_with(src_name, &read_opts)?;
+    let mut write_opts = cap_std::fs::OpenOptions::new();
+    write_opts.write(true).create_new(true);
+    let mut dst = parent.open_with(bak_name, &write_opts)?;
+    if let Ok(m) = parent.metadata(src_name) {
+        let _ = dst.set_permissions(m.permissions());
+    }
+    match std::io::copy(&mut src, &mut dst).and_then(|_| dst.flush()) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            drop(dst);
+            drop(src);
+            let _ = parent.remove_file(bak_name);
+            Err(e)
+        }
+    }
+}
+
 /// Walk (creating as needed) `rel` under the anchored `root_dir`, returning
 /// the deepest folder's handle plus every folder this call created. Each
 /// component is opened relative to the current anchored handle and created
@@ -1226,15 +1254,15 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 // atomic rename readers expect; the backup is removed only
                 // after the verified commit, and restored by one atomic
                 // rename if verification fails. If hard links are unsupported
-                // here (FAT32/exFAT), proceed unbacked exactly as the
-                // previous writer did — refusing would break every overwrite
-                // there; only backup-name exhaustion refuses, since that is
-                // transient. A destination that is a folder is never backed
-                // up — the rename onto it fails by itself.
+                // here (FAT32/exFAT), a copy backup under the same claimed
+                // name takes over — overwrites keep working there *with* a
+                // recovery copy; only if the copy also fails (or every name
+                // is taken) does the write refuse. A destination that is a
+                // folder is never backed up — the rename onto it fails by
+                // itself.
                 let backed_up: Option<PathBuf> = match parent_dir.metadata(file_name) {
                     Ok(old) if !old.is_dir() => {
                         let mut bak = None;
-                        let mut unsupported = false;
                         let mut backup_error: Option<std::io::Error> = None;
                         for _ in 0..16 {
                             let mut name = file_name.to_os_string();
@@ -1246,16 +1274,17 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                                     break;
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                                Err(e) if hardlink_unsupported(&e) => {
-                                    // No hard links on this filesystem
-                                    // (FAT32/exFAT): proceed unbacked exactly
-                                    // as the previous writer did — refusing
-                                    // would break every overwrite there. Any
-                                    // other failure (denied, transient) does
-                                    // NOT fall back: it refuses below.
-                                    unsupported = true;
-                                    break;
-                                }
+                                Err(e) if hardlink_unsupported(&e) => match copy_backup(&parent_dir, Path::new(file_name), &candidate) {
+                                    Ok(()) => {
+                                        bak = Some(candidate);
+                                        break;
+                                    }
+                                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                                    Err(ce) => {
+                                        backup_error = Some(ce);
+                                        break;
+                                    }
+                                },
                                 Err(e) => {
                                     backup_error = Some(e);
                                     break;
@@ -1264,7 +1293,6 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                         }
                         match bak {
                             Some(bak) => Some(bak),
-                            None if unsupported => None,
                             None => {
                                 let _ = parent_dir.remove_file(&tmp);
                                 drop(parent_dir);
@@ -1636,11 +1664,15 @@ fn write_anchored_unc(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path,
                 // under an exclusively claimed backup name, so readers keep
                 // seeing the destination until the single commit rename, and
                 // a leftover backup can never be clobbered. If hard links are
-                // unsupported here, proceed unbacked as the previous writer
-                // did; only backup-name exhaustion refuses below.
+                // unsupported here, a copy backup under the same claimed name
+                // takes over; only if that also fails does the write refuse.
+                if !parent_still_at(&parent_dir, &parent_path) {
+                    drop(file);
+                    let _ = remove_anchored(&parent_dir, &tmp);
+                    return Err(refused("the destination folder changed while it was being written"));
+                }
                 let dest_exists = parent_dir.metadata(file_name).is_ok_and(|m| !m.is_dir());
                 let mut backup_error: Option<std::io::Error> = None;
-                let mut unsupported = false;
                 let backed_up: Option<(PathBuf, PathBuf)> = match parent_dir.metadata(file_name) {
                     Ok(old) if !old.is_dir() => {
                         let mut bak = None;
@@ -1655,13 +1687,17 @@ fn write_anchored_unc(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path,
                                     break;
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                                Err(e) if hardlink_unsupported(&e) => {
-                                    // No hard links here (e.g. SMB CA shares):
-                                    // proceed unbacked as the previous writer
-                                    // did. Other failures refuse below.
-                                    unsupported = true;
-                                    break;
-                                }
+                                Err(e) if hardlink_unsupported(&e) => match copy_backup(&parent_dir, Path::new(file_name), &bak_name) {
+                                    Ok(()) => {
+                                        bak = Some((bak_name, bak_path));
+                                        break;
+                                    }
+                                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                                    Err(ce) => {
+                                        backup_error = Some(ce);
+                                        break;
+                                    }
+                                },
                                 Err(e) => {
                                     backup_error = Some(e);
                                     break;
@@ -1672,7 +1708,7 @@ fn write_anchored_unc(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path,
                     }
                     _ => None,
                 };
-                if dest_exists && backed_up.is_none() && !unsupported {
+                if dest_exists && backed_up.is_none() {
                     // No backup could be made (name exhaustion or a
                     // non-unsupported link failure): replacing would lose
                     // the previous file on any rejected commit, so refuse
