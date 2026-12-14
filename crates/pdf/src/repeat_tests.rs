@@ -235,6 +235,29 @@ fn a_transparent_layer_of_a_repeated_vector_mask_still_masks() {
     assert_ne!(png.at((55.0 * k) as u32, (50.0 * k) as u32), png.at((230.0 * k) as u32, (230.0 * k) as u32));
 }
 
+/// An unfilled frame in a repeated vector mask holding only a hidden layer adds nothing to the
+/// outline: what is masked stays hidden there, in the PDF as in the PNG.
+#[test]
+fn an_unfilled_frame_of_hidden_layers_in_a_repeated_vector_mask_masks_nothing() {
+    let (mut d, f, g) = frame_with_a_repeated_group();
+    let mask = d.create(g, NodeKind::Group, "Mask", 0.0, 0.0, 60.0, 60.0).unwrap();
+    let solid = d.create(mask, NodeKind::Rectangle, "Solid", 0.0, 0.0, 30.0, 60.0).unwrap();
+    d.get_mut(solid).unwrap().fills = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+    let empty = d.create(mask, NodeKind::Frame, "Unfilled", 30.0, 0.0, 30.0, 60.0).unwrap();
+    d.get_mut(empty).unwrap().fills.clear();
+    let hidden = d.create(empty, NodeKind::Rectangle, "Hidden", 0.0, 0.0, 30.0, 60.0).unwrap();
+    d.get_mut(hidden).unwrap().visible = false;
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.mask_type) = (true, figcraft_doc::MaskType::Vector);
+    let masked = d.create(g, NodeKind::Rectangle, "Masked", 0.0, 0.0, 60.0, 60.0).unwrap();
+    d.get_mut(masked).unwrap().fills = vec![Paint::solid(Color::from_hex("E03030").unwrap())];
+    let (diff, png) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff}");
+    // Nothing shows in the frame's place in the first copy.
+    let k = crate::PdfOptions::default().raster_scale;
+    assert_eq!(png.at((55.0 * k) as u32, (50.0 * k) as u32), png.at((230.0 * k) as u32, (230.0 * k) as u32));
+}
+
 /// A fully transparent alpha mask inside a repeated vector mask still shapes its outline: what
 /// is masked shows there, in the PDF as in the PNG.
 #[test]

@@ -181,6 +181,9 @@ pub type ImageCoverage<'a> = Option<&'a dyn Fn(&ImagePaint, &Node, Point) -> Opt
 /// A boolean group's computed result outline in its local space (filled even-odd), or `None` to
 /// hit-test its operands instead. Boolean operations live above this crate: callers that can
 /// compute results pass them in; `None` for the whole argument hit-tests operands everywhere.
+/// Asked for a vector mask layer (`is_mask`, [`MaskType::Vector`](crate::MaskType::Vector)), it
+/// gives the outline the mask masks with, its repeats' copies included (filled non-zero), or
+/// `None` to work that outline out here.
 pub type BoolResult<'a> = Option<&'a dyn Fn(NodeId, &Node) -> Option<BezPath>>;
 
 /// With a result for boolean group `id`, whether `pt` hits it (`None`: no result, test operands).
@@ -227,6 +230,10 @@ fn masked_out_by(doc: &Document, parent: &Node, c: NodeId, pt: Point, result: Bo
 /// transparent (a vector mask masks with its outline, whatever its opacity).
 fn lets_through(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize, result: BoolResult) -> bool {
     if n.mask_type == crate::MaskType::Vector {
+        // The renderer's own outline where the caller gives it, else this crate's account of it.
+        if let Some(path) = result.and_then(|f| f(id, n)) {
+            return path.winding(doc.world_transform(id).inverse() * pt) != 0;
+        }
         return outline_covers(doc, id, n, pt, depth, result);
     }
     n.opacity > 0.0 && covers(doc, id, n, pt, depth, result)
@@ -482,6 +489,8 @@ pub fn layers_at_opts(
         // A repeated group's copies are hit as its layers, top copy first: each layer listed once,
         // in the topmost copy that hits it.
         let copies = n.repeat_shown().map(|_| doc.repeat_points(n, pt));
+        // Only copies can list a layer again: those already listed by an earlier copy.
+        let mut listed = std::collections::HashSet::new();
         for &p in copies.as_deref().unwrap_or(std::slice::from_ref(&pt)) {
             for c in n.paint_order().rev() {
                 let before = out.len();
@@ -489,13 +498,9 @@ pub fn layers_at_opts(
                 if out.len() > before && masked_out_by(doc, n, c, p, result) {
                     out.truncate(before);
                 }
-                let mut k = before;
-                while k < out.len() {
-                    if out[at..before].iter().any(|(i, _)| *i == out[k].0) {
-                        out.remove(k);
-                    } else {
-                        k += 1;
-                    }
+                if copies.is_some() && out.len() > before {
+                    let hits = out.split_off(before);
+                    out.extend(hits.into_iter().filter(|(i, _)| listed.insert(*i)));
                 }
             }
         }

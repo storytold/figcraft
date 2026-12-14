@@ -275,7 +275,9 @@ impl Document {
             let gone: Vec<NodeId> = if keep.contains(&h) {
                 hidden.extend(n.children.iter().map(|c| (*c, false)));
                 Vec::new()
-            } else if n.is_mask && among_drawn {
+            } else if n.is_mask && among_drawn || n.parent.is_some_and(|p| left_empty(&d, p)) {
+                // The last layer of a group or frame stays (without its own layers): an empty
+                // one is outlined by its own box, one holding only undrawn layers isn't.
                 n.children.clone()
             } else {
                 vec![h]
@@ -310,6 +312,14 @@ impl Document {
         }
         Ok(Cow::Owned(d))
     }
+}
+
+/// Whether removing a layer from `parent` in `doc` would leave a group, frame, component or
+/// instance without layers, which changes its outline (see `figcraft_render::subtree_outline`).
+fn left_empty(doc: &Document, parent: NodeId) -> bool {
+    doc.node(parent).is_some_and(|p| {
+        p.children.len() == 1 && matches!(p.kind, NodeKind::Group | NodeKind::Frame | NodeKind::Component { .. } | NodeKind::Instance { .. })
+    })
 }
 
 /// How a layer in an export is drawn, by the layers around it: `outline` in an outline (a

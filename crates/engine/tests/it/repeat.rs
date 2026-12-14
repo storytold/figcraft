@@ -473,3 +473,38 @@ fn clearing_a_repeat_that_would_cap_another_inside_is_refused() {
     assert!(s.doc().unwrap().node(outer).unwrap().repeat.is_some());
     assert!(capped(&s, middle) && !capped(&s, inner));
 }
+
+/// A repeated vector mask of two coincident squares, one turned over: their outlines cancel, so
+/// in a later copy nothing masked is drawn, clicked or listed; with the turned one hidden, the
+/// masked bar is drawn, clicked and listed at that same point.
+#[test]
+fn picking_through_a_repeated_vector_mask_follows_its_drawn_outline() {
+    use figcraft_color::{Color, Paint};
+    use figcraft_doc::geometry::{hit_leaf, layers_at};
+    use figcraft_doc::{MaskType, NodeKind, Repeat, RepeatKind};
+    let mut d = Document::new("cancelling mask");
+    let page = d.first_page().unwrap();
+    let frame = d.create(page, NodeKind::Frame, "Frame", 0.0, 0.0, 80.0, 20.0).unwrap();
+    d.get_mut(frame).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    // Mask copies at 0..20, 30..50 and 60..80.
+    let mask = d.create(frame, NodeKind::Group, "Mask", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.create(mask, NodeKind::Rectangle, "Square", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let turned = d.create(mask, NodeKind::Rectangle, "Turned", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(turned).unwrap().transform = figcraft_geom::Affine::new([-1.0, 0.0, 0.0, 1.0, 20.0, 0.0]);
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.mask_type) = (true, MaskType::Vector);
+    m.repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 10.0 }));
+    let bar = d.create(frame, NodeKind::Rectangle, "Bar", 0.0, 0.0, 80.0, 20.0).unwrap();
+    d.get_mut(bar).unwrap().fills = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
+    let at = figcraft_geom::Point::new(45.0, 10.0);
+    let seen = |d: &Document| {
+        let red = render_node(d, frame, 1.0).unwrap().pixel(45, 10).unwrap().green() < 128;
+        let f = figcraft_engine::booleans::result_outline(d, &[]);
+        let clicked = hit_leaf(d, page, at, 0.0, Some(&f)) == Some(bar);
+        let listed = layers_at(d, page, at, 0.0, Some(&f)).iter().any(|(i, _)| *i == bar);
+        (red, clicked, listed)
+    };
+    assert_eq!(seen(&d), (false, false, false), "the outlines cancel");
+    d.get_mut(turned).unwrap().visible = false;
+    assert_eq!(seen(&d), (true, true, true), "the square alone lets the bar show");
+}
