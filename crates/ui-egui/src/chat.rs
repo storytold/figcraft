@@ -3249,8 +3249,9 @@ pub fn background(app: &mut FigApp, ctx: &egui::Context) {
     take_events_unseen(app);
 }
 
-/// The app is closing: what the agent sent that no frame took in yet goes into the conversation,
-/// and a turn it ended is saved, however recently the chat was drawn.
+/// The app is closing (the main window's close, or the desktop shutdown, which an exit can reach
+/// without it): what the agent sent that no frame took in yet goes into the conversation, and a
+/// turn it ended is saved, however recently the chat was drawn.
 pub fn settle(app: &mut FigApp) {
     if app.chat.worker.is_some() {
         take_events_unseen(app);

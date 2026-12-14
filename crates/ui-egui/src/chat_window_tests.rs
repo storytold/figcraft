@@ -880,16 +880,35 @@ fn saving_the_chat_on_screen_during_a_turn_keeps_its_context_at_once_and_its_rep
 
 #[test]
 fn quitting_just_after_a_turn_ended_unseen_keeps_its_answer() {
+    quit_after_an_unseen_turn("chat-quit-unseen", |u| {
+        u.app.ui.quit = true;
+        let ctx = u.ctx.clone();
+        let decision = crate::windows::close_decision(&mut u.app, &ctx);
+        assert!(matches!(decision, craft_ui::shell::embed::CloseDecision::Close));
+    })
+    .expect("a turn and a saved file");
+}
+
+#[test]
+fn an_exit_that_skips_the_windows_close_keeps_an_unseen_turns_answer() {
+    // The system's own Quit goes straight to the app's shutdown, which settles the chat first.
+    quit_after_an_unseen_turn("chat-exit-unseen", |u| crate::chat::settle(&mut u.app)).expect("a turn and a saved file");
+}
+
+/// A turn whose answer comes while no frame draws its chat, ended by `exit` at once, before any
+/// background pass took the answer in: the file's chat keeps it. `None` when the test's turn or
+/// file couldn't be set up.
+fn quit_after_an_unseen_turn(name: &str, exit: impl FnOnce(&mut Ui)) -> Option<()> {
     let mut u = agent_tab();
     let second = Second::install(&u);
-    let dir = chats_in("chat-quit-unseen");
+    let dir = chats_in(name);
     let chats = dir.join("agent-chats");
     u.app.chat.chats_dir = Some(chats.clone());
     u.frame(vec![]);
     // The model's context of the turns before, with a command-line agent's conversation.
-    let before = u.app.chat.doc_key.clone().expect("the file's conversation");
+    let before = u.app.chat.doc_key.clone()?;
     let _ = std::fs::write(chats.join(format!("{before}.context.json")), model_context().to_string());
-    let (base, _bodies, release) = held_stand_in().expect("stand-in");
+    let (base, _bodies, release) = held_stand_in()?;
     connect(&mut u, &base);
     u.run("agent.window", json!({"on": true}));
     second.frame(&mut u, vec![]);
@@ -898,7 +917,7 @@ fn quitting_just_after_a_turn_ended_unseen_keeps_its_answer() {
     assert!(u.app.chat.running, "the turn runs, its reply held");
     u.run("file.saveAs", json!({"path": dir.join("saved.figcraft").to_string_lossy()}));
     second.frame(&mut u, vec![]);
-    let saved = u.app.session.ds().ok().and_then(|d| d.path.clone()).expect("saved");
+    let saved = u.app.session.ds().ok().and_then(|d| d.path.clone())?;
     let key = crate::chat::slug(&saved);
     // Docked, then the layers shown: the chat was drawn a moment ago, and no frame draws it now.
     u.run("agent.window", json!({"on": false}));
@@ -916,14 +935,11 @@ fn quitting_just_after_a_turn_ended_unseen_keeps_its_answer() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(told(), "the turn ended");
-    // Quit at once, before any background pass took the answer in.
-    u.app.ui.quit = true;
-    let ctx = u.ctx.clone();
-    let decision = crate::windows::close_decision(&mut u.app, &ctx);
-    assert!(matches!(decision, craft_ui::shell::embed::CloseDecision::Close));
+    exit(&mut u);
     let transcript = std::fs::read_to_string(chats.join(format!("{key}.ui.json"))).unwrap_or_default();
     assert!(transcript.contains("Make a pricing card") && transcript.contains("Done."), "the file's chat keeps the answer: {transcript}");
     let _ = std::fs::remove_dir_all(&dir);
+    Some(())
 }
 
 #[test]
@@ -1234,6 +1250,44 @@ fn a_file_opened_and_saved_under_a_new_name_with_no_frame_between_takes_its_chat
     u.frame(vec![]);
     assert_eq!(u.app.chat.doc_key.as_deref(), Some(new.as_str()));
     assert!(u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "Make a pricing card")), "{:?}", u.app.chat.entries);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_saved_to_a_new_path_in_the_background_takes_its_chat_along_before_the_answer() {
+    let (mut u, ..) = setup();
+    u.app.ui.left_tab = LeftTab::File;
+    let dir = chats_in("chat-background-save");
+    let chats = dir.join("agent-chats");
+    u.app.chat.ensure_loaded(None);
+    u.app.chat.chats_dir = Some(chats.clone());
+    u.run("file.saveAs", json!({"path": dir.join("first.figcraft").to_string_lossy()}));
+    let first = u.app.session.ds().ok().and_then(|d| d.path.clone()).expect("saved");
+    write_chat(&chats.join(format!("{}.ui.json", crate::chat::slug(&first))), &[Entry::User("Make a pricing card".into())]);
+    // Automation saves it under a new path: written on a worker, committed when it is done, and
+    // answered then, with no frame in between.
+    let target = dir.join("second.figcraft");
+    let (reply, answers) = std::sync::mpsc::channel();
+    let request = crate::control::ControlRequest {
+        roots: None,
+        id: json!(1),
+        method: "engine.execute".into(),
+        params: json!({"command": "file.save", "params": {"path": target.to_string_lossy()}}),
+        reply,
+        state: Default::default(),
+    };
+    let ctx = u.ctx.clone();
+    assert!(crate::control_async::try_dispatch(&mut u.app, &ctx, request).is_none(), "saved on a worker");
+    crate::control_async::finish_saves(&mut u.app);
+    let answer = answers.try_recv().expect("answered");
+    assert!(answer.result.is_ok(), "{:?}", answer.result);
+    let second = u.app.session.ds().ok().and_then(|d| d.path.clone()).expect("saved again");
+    assert_ne!(second, first, "under the new path");
+    let new = crate::chat::slug(&second);
+    assert!(
+        std::fs::read_to_string(chats.join(format!("{new}.ui.json"))).unwrap_or_default().contains("Make a pricing card"),
+        "kept under the new path when the save is answered"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -87,11 +87,12 @@ fn finish(app: &mut FigApp, done: DoneSave) {
     app.async_control.in_flight = app.async_control.in_flight.saturating_sub(1);
     match done {
         DoneSave::Control { id, reply, result } => {
-            let res = result.map(|saved| saved.commit(&mut app.session));
+            // A file saved under a new path takes its Agent chat along before the save is answered.
+            let res = app.track_chat_files(|app| result.map(|saved| saved.commit(&mut app.session)));
             let _ = reply.send(ControlReply { id, result: res });
         }
         DoneSave::Ui(Ok(saved)) => {
-            let r = saved.commit(&mut app.session);
+            let r = app.track_chat_files(|app| saved.commit(&mut app.session));
             app.toast_saved(&r);
         }
         DoneSave::Ui(Err(err)) => app.show_error(err),

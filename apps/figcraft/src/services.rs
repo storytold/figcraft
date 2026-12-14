@@ -542,6 +542,9 @@ pub fn start_session(dir: Option<&Path>, session: &mut Session, fresh: bool) -> 
 /// left, this run's recovery copies ([`Recovery::quit`](crate::recovery::Recovery::quit))
 /// and the live sessions' ends (one this app hosts tells everyone and stops; a joined one leaves).
 pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::recovery::Recovery>) {
+    // An Agent turn that ended while nothing drew its chat keeps its answer, whichever way the app
+    // is quitting (the system's Quit reaches here without the window's close).
+    figcraft_ui_egui::chat::settle(app);
     app.session.remember_open_files();
     app.session.remember_views();
     if let Some(dir) = dir {
