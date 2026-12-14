@@ -1826,25 +1826,21 @@ impl Chat {
             }
             ui.data_mut(|d| d.insert_temp(query_id, query.clone()));
             let query = query.trim().to_lowercase();
-            let matches = matching_models(&models, &current, &query);
             let default_label = tr("Default model");
-            let show_default = cli && default_label.to_lowercase().contains(&query);
+            let matches = matching_models(&models, &current, &query, cli.then_some(default_label));
             let mut scroll = egui::ScrollArea::vertical().max_height(320.0);
             if just_opened || search.changed() {
                 scroll = scroll.vertical_scroll_offset(0.0);
             }
             scroll.show(ui, |ui| {
-                if show_default && crate::right::menu_item(ui, &check_mark(current.is_empty(), default_label), "") {
-                    *action = Some(Action::UseModel(String::new()));
-                    ui.close();
-                }
-                for m in &matches {
-                    if crate::right::menu_item(ui, &check_mark(m.as_str() == current, m), "") {
-                        *action = Some(Action::UseModel((*m).clone()));
+                for &model in &matches {
+                    let label = if model.is_empty() { default_label } else { model };
+                    if crate::right::menu_item(ui, &check_mark(model == current, label), "") {
+                        *action = Some(Action::UseModel(model.to_owned()));
                         ui.close();
                     }
                 }
-                if matches.is_empty() && !show_default {
+                if matches.is_empty() {
                     widgets::label(ui, tr("No models match"), t.text_tertiary);
                 }
                 if !others.is_empty() {
@@ -2264,10 +2260,15 @@ fn send_button(ui: &mut Ui, t: &Tokens, running: bool, enabled: bool) -> bool {
     resp.on_hover_text(name).clicked()
 }
 
-/// Filter full model ids, keeping the current model first when it matches.
-fn matching_models<'a>(models: &'a [String], current: &str, query: &str) -> Vec<&'a String> {
-    let mut matches: Vec<_> = models.iter().filter(|model| model.to_lowercase().contains(query)).collect();
-    matches.sort_by_key(|model| model.as_str() != current);
+/// Filter model ids and the CLI's optional default row (an empty model id), keeping the
+/// selected option first when it matches. The default stays before the other unselected models.
+fn matching_models<'a>(models: &'a [String], current: &str, query: &str, default_label: Option<&str>) -> Vec<&'a str> {
+    let mut matches = Vec::new();
+    if default_label.is_some_and(|label| label.to_lowercase().contains(query)) {
+        matches.push("");
+    }
+    matches.extend(models.iter().map(String::as_str).filter(|model| !model.is_empty() && model.to_lowercase().contains(query)));
+    matches.sort_by_key(|model| *model != current);
     matches
 }
 
@@ -2278,13 +2279,20 @@ mod model_search_tests {
     #[test]
     fn model_search_filters_provider_prefixes_and_keeps_the_selected_match_first() {
         let models = ["openai/gpt-small", "other/model", "openai/gpt-large", "OPENAI/another"].map(String::from);
-        let names = |query: &str| {
-            matching_models(&models, "openai/gpt-large", query).into_iter().map(String::as_str).collect::<Vec<_>>()
-        };
+        let names = |query: &str| matching_models(&models, "openai/gpt-large", query, None);
         assert_eq!(names("openai/"), ["openai/gpt-large", "openai/gpt-small", "OPENAI/another"]);
         assert_eq!(names("small"), ["openai/gpt-small"]);
         assert!(names("missing").is_empty());
         assert_eq!(names(""), ["openai/gpt-large", "openai/gpt-small", "other/model", "OPENAI/another"]);
+    }
+
+    #[test]
+    fn selected_cli_model_precedes_the_default_row() {
+        let models = ["sonnet", "opus"].map(String::from);
+        assert_eq!(matching_models(&models, "opus", "", Some("Default model")), ["opus", "", "sonnet"]);
+        assert_eq!(matching_models(&models, "", "", Some("Default model")), ["", "sonnet", "opus"]);
+        assert_eq!(matching_models(&models, "opus", "default", Some("Default model")), [""]);
+        assert_eq!(matching_models(&models, "opus", "opus", Some("Default model")), ["opus"]);
     }
 }
 
