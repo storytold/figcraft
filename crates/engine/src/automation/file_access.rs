@@ -931,6 +931,31 @@ fn file_identity(file: &cap_std::fs::File) -> Option<same_file::Handle> {
     file.try_clone().ok().and_then(|f| same_file::Handle::from_file(f.into_std()).ok())
 }
 
+/// The identity of the entry `name` in `parent`, opened through the parent
+/// handle (attributes-only on Windows, read elsewhere): captured for the
+/// destination at backup time so the commit can re-verify that the file
+/// about to be replaced is still the one the backup was taken from.
+/// `None` (a write-only destination that cannot be opened even for
+/// attributes) simply skips the handle check; the metadata identity path
+/// in [`dest_is_staged`] still applies on Unix.
+#[cfg(not(target_arch = "wasm32"))]
+fn identity_at(parent: &cap_std::fs::Dir, name: &Path) -> Option<same_file::Handle> {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        let mut attr_opts = cap_std::fs::OpenOptions::new();
+        attr_opts.access_mode(0x0080).custom_flags(0x0200_0000);
+        if let Ok(f) = parent.open_with(name, &attr_opts)
+            && let Some(id) = file_identity(&f)
+        {
+            return Some(id);
+        }
+    }
+    let mut read_opts = cap_std::fs::OpenOptions::new();
+    read_opts.read(true);
+    parent.open_with(name, &read_opts).ok().and_then(|f| file_identity(&f))
+}
+
 /// Whether the anchored parent `parent_dir` still sits at its authorized
 /// pathname `parent_path` — the same folder, reached without following any
 /// link: identity alone (which follows symlinks) would still match when the
@@ -978,7 +1003,7 @@ fn dest_is_staged(
     parent: &cap_std::fs::Dir,
     name: &Path,
     staged_meta: &Option<cap_std::fs::Metadata>,
-    staged_id: &same_file::Handle,
+    staged_id: Option<&same_file::Handle>,
 ) -> Option<bool> {
     #[cfg(unix)]
     {
@@ -989,6 +1014,7 @@ fn dest_is_staged(
     }
     #[cfg(not(unix))]
     let _ = staged_meta;
+    let staged_id = staged_id?;
     // Windows: an attributes-only handle (`FILE_READ_ATTRIBUTES`) identifies
     // the file without read access to its data — a destination replaced
     // under a write-only ACL still verifies instead of looking concurrent.
@@ -1004,6 +1030,49 @@ fn dest_is_staged(
     let mut read_opts = cap_std::fs::OpenOptions::new();
     read_opts.read(true);
     parent.open_with(name, &read_opts).ok().and_then(|f| file_identity(&f)).map(|now| &now == staged_id)
+}
+
+/// Whether the destination was confirmed replaced after its backup was
+/// taken (see [`write_anchored`]): only a confirmed identity change counts,
+/// an unknown (`None`) proceeds as before.
+#[cfg(not(target_arch = "wasm32"))]
+fn backed_dest_replaced(
+    parent: &cap_std::fs::Dir,
+    name: &Path,
+    backed_dest: &Option<(Option<cap_std::fs::Metadata>, Option<same_file::Handle>)>,
+) -> bool {
+    backed_dest.as_ref().is_some_and(|(meta, id)| dest_is_staged(parent, name, meta, id.as_ref()) == Some(false))
+}
+
+/// The refusal to commit at all, checked immediately before the replacing
+/// rename in [`write_anchored`]: an unbacked commit whose destination
+/// appeared during staging refuses with the "appeared" message (a probe
+/// error propagates as itself), and a backed commit whose destination was
+/// confirmed replaced after its backup was taken refuses instead of
+/// overwriting the newer file and losing it when verification rejects.
+/// The two are mutually exclusive (backed vs unbacked), unknown identity
+/// (`None`) proceeds either way.
+#[cfg(not(target_arch = "wasm32"))]
+fn pre_commit_refusal(
+    parent: &cap_std::fs::Dir,
+    file_name: &std::ffi::OsStr,
+    linked: bool,
+    backed_up: &Option<PathBuf>,
+    backed_dest: &Option<(Option<cap_std::fs::Metadata>, Option<same_file::Handle>)>,
+) -> Option<std::io::Error> {
+    if !linked && backed_up.is_none() {
+        match dest_appeared_during_staging(parent, file_name) {
+            Ok(true) => {
+                return Some(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the destination appeared while it was being written"));
+            }
+            Ok(false) => return None,
+            Err(e) => return Some(e),
+        }
+    }
+    if backed_dest_replaced(parent, Path::new(file_name), backed_dest) {
+        return Some(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the destination changed while it was being written"));
+    }
+    None
 }
 
 /// Whether a destination file appeared during staging (after the backup
@@ -1494,6 +1563,14 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 // unbacked replacement could lose the previous file on a
                 // rejected commit. A destination that is a folder is never
                 // backed up — the rename onto it fails by itself.
+                // Identity of the destination the backup is taken from,
+                // captured with it: re-verified immediately before the
+                // replacing commit below, so a destination a concurrent
+                // writer replaced after the backup was taken is refused
+                // (and preserved) instead of being overwritten by the
+                // rename and then lost when verification rejects the
+                // commit. The remaining window is the rename itself.
+                let mut backed_dest: Option<(Option<cap_std::fs::Metadata>, Option<same_file::Handle>)> = None;
                 let backed_up: Option<PathBuf> = match parent_dir.metadata(file_name) {
                     Ok(old) if !old.is_dir() => {
                         let mut bak = None;
@@ -1526,7 +1603,10 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                             }
                         }
                         match bak {
-                            Some(bak) => Some(bak),
+                            Some(bak) => {
+                                backed_dest = Some((Some(old.clone()), identity_at(&parent_dir, Path::new(file_name))));
+                                Some(bak)
+                            }
                             None => {
                                 let _ = parent_dir.remove_file(&tmp);
                                 drop(parent_dir);
@@ -1582,22 +1662,20 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 } else {
                     false
                 };
-                if !linked && backed_up.is_none() {
-                    match dest_appeared_during_staging(&parent_dir, file_name) {
-                        Ok(true) => {
-                            let _ = parent_dir.remove_file(&tmp);
-                            drop(parent_dir);
-                            remove_created(created);
-                            return Err(refused("the destination appeared while it was being written"));
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            let _ = parent_dir.remove_file(&tmp);
-                            drop(parent_dir);
-                            remove_created(created);
-                            return Err(e);
-                        }
-                    }
+                // Immediately before the replacing rename: refuse a
+                // destination that appeared during staging (unbacked) or
+                // was confirmed replaced after its backup was taken
+                // (backed) — the newer file stays in both cases, and the
+                // staging file (plus the now-stale backup link, if any)
+                // is removed. The remaining window is the rename itself.
+                if let Some(e) = pre_commit_refusal(&parent_dir, file_name, linked, &backed_up, &backed_dest) {
+                    let _ = parent_dir.remove_file(&tmp);
+                    backed_up.iter().for_each(|bak| {
+                        let _ = parent_dir.remove_file(bak);
+                    });
+                    drop(parent_dir);
+                    remove_created(created);
+                    return Err(e);
                 }
                 let commit_result = if linked { Ok(()) } else { parent_dir.rename(&tmp, &parent_dir, file_name) };
                 return match commit_result {
@@ -1609,7 +1687,7 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                         // on whatever the original pathname resolves to. The
                         // check itself needs no read access to the file
                         // (metadata identity where available).
-                        let dest_match = dest_is_staged(&parent_dir, Path::new(file_name), &staged_meta, &staged_id);
+                        let dest_match = dest_is_staged(&parent_dir, Path::new(file_name), &staged_meta, Some(&staged_id));
                         if parent_still_at(&parent_dir, &parent_path) && dest_match == Some(true) {
                             if let Some(bak) = &backed_up {
                                 let _ = parent_dir.remove_file(bak);
@@ -1620,7 +1698,7 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                             // that published between the first lookup and now
                             // must not be overwritten. The remaining gap is the
                             // single restoring rename itself.
-                            let dest_now = dest_is_staged(&parent_dir, Path::new(file_name), &staged_meta, &staged_id);
+                            let dest_now = dest_is_staged(&parent_dir, Path::new(file_name), &staged_meta, Some(&staged_id));
                             match dest_now {
                                 Some(true) => {
                                     if let Some(bak) = &backed_up {
@@ -2036,7 +2114,7 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
                         // the parent moved, our committed file is still
                         // reachable by name there, and rollback must act on
                         // it — never on the original pathname's new target.
-                        let dest_match = dest_is_staged(&parent_dir, Path::new(file_name), &staged_meta, &staged_id);
+                        let dest_match = dest_is_staged(&parent_dir, Path::new(file_name), &staged_meta, Some(&staged_id));
                         if parent_still_at(&parent_dir, &parent_path) && dest_match == Some(true) {
                             if let Some((bak_name, _)) = &backed_up {
                                 let _ = remove_anchored(&parent_dir, bak_name);
@@ -2061,7 +2139,7 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
                                     bak_name.display()
                                 )));
                             }
-                            let dest_now = dest_is_staged(&parent_dir, Path::new(file_name), &staged_meta, &staged_id);
+                            let dest_now = dest_is_staged(&parent_dir, Path::new(file_name), &staged_meta, Some(&staged_id));
                             match dest_now {
                                 Some(true) => {
                                     if let Some((bak_name, bak_path)) = &backed_up {
