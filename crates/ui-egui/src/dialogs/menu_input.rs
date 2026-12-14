@@ -215,7 +215,9 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
     });
     if let Some((doc, page, node, rate)) = gif_at {
         crate::menus::export_motion_gif_at(app, doc, page, node, rate);
-    } else if let Some((id, params)) = action {
+    } else if let Some((id, params)) = action
+        && !crate::menus::dev_mode_refuses(app, id)
+    {
         let from_states = id == "motion.fromStates";
         if let Some(out) = app.run(id, params)
             && from_states
