@@ -384,6 +384,7 @@ fn time_field(ui: &mut Ui, rect: Rect, key: &str, text: &str, t: &Tokens) -> Opt
         rect.size() - vec2(8.0, 2.0),
         egui::TextEdit::singleline(&mut buf).font(egui::FontId::proportional(10.0)).align(egui::Align2::CENTER_TOP).frame(egui::Frame::NONE),
     );
+    widgets::paint_field_edge(ui, rect, t, resp.has_focus(), resp.hovered());
     let lost = resp.lost_focus();
     if !resp.has_focus() && !lost {
         buf = text.to_string();
@@ -696,6 +697,10 @@ fn draw_layer_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
         let r = Rect::from_min_max(pos2(x0, cy - 11.0), pos2(x1, cy + 11.0));
         let fill = t.accent.gamma_multiply(0.45);
         ui.painter().rect_filled(r, CornerRadius::same(4), fill);
+        // Its translucent fill is faint on the row: enhanced contrast outlines it, as a clip is.
+        if t.contrast {
+            ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, t.indicator()), egui::StrokeKind::Inside);
+        }
         // The grips: 4 pt in from each end, 2 wide, 14 tall, rounded.
         if x1 - x0 >= 20.0 {
             let grip = bar_inks(t, g.bg, fill).1;
@@ -791,7 +796,7 @@ fn draw_property_keys(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: 
     // the playhead is parked on one.
     let has_keys = !keys.is_empty();
     let dcol = if has_keys {
-        t.accent
+        t.indicator()
     } else if dresp.hovered() {
         t.icon
     } else {
@@ -799,7 +804,7 @@ fn draw_property_keys(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: 
     };
     ui.painter().add(Shape::convex_polygon(
         vec![dr.center() + vec2(0.0, -3.5), dr.center() + vec2(3.5, 0.0), dr.center() + vec2(0.0, 3.5), dr.center() + vec2(-3.5, 0.0)],
-        if on_key { t.accent } else { egui::Color32::TRANSPARENT },
+        if on_key { t.indicator() } else { egui::Color32::TRANSPARENT },
         Stroke::new(1.0, dcol),
     ));
     if dresp.clicked() {
@@ -906,8 +911,8 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
         let selected = lit.contains(&time);
         // Two states: selected is a solid accent diamond; every other key is a hollow one with the same
         // accent outline — green either way, never a dim grey.
-        let fill = if selected { t.accent.gamma_multiply(alpha) } else { egui::Color32::TRANSPARENT };
-        let edge = Stroke::new(1.0, t.accent.gamma_multiply(alpha));
+        let fill = if selected { t.indicator().gamma_multiply(alpha) } else { egui::Color32::TRANSPARENT };
+        let edge = Stroke::new(1.0, t.indicator().gamma_multiply(alpha));
         ui.painter().add(Shape::convex_polygon(
             vec![c + vec2(0.0, -KF_R), c + vec2(KF_R, 0.0), c + vec2(0.0, KF_R), c + vec2(-KF_R, 0.0)],
             fill,
@@ -961,7 +966,7 @@ fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowF
     let r = Rect::from_min_max(pos2(a, cy - 11.0), pos2(b, cy + 11.0));
     ui.painter().rect_filled(r, CornerRadius::same(4), clip_fill(t));
     let (ink, grip) = bar_inks(t, bg, clip_fill(t));
-    ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, t.indicator()), egui::StrokeKind::Inside);
     // The grips: 4 pt in from each end, 2 wide, the 22 pt bar less 8 (14) tall, rounded.
     if b - a >= 20.0 {
         for gx in [a + 4.0, b - 6.0] {
@@ -1098,7 +1103,13 @@ fn draw_audio_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
     ui.painter().rect_stroke(
         r,
         CornerRadius::same(4),
-        Stroke::new(1.0, if selected { t.accent } else { t.accent.gamma_multiply(0.5) }),
+        // With enhanced contrast every bar is outlined at 3:1, the selected one twice as wide.
+        match (t.contrast, selected) {
+            (true, true) => Stroke::new(2.0, t.indicator()),
+            (true, false) => Stroke::new(1.0, t.indicator()),
+            (false, true) => Stroke::new(1.0, t.accent),
+            (false, false) => Stroke::new(1.0, t.accent.gamma_multiply(0.5)),
+        },
         egui::StrokeKind::Inside,
     );
     let resp = ui.interact(r, ui.scope_id().with(("motion_audio", i)), Sense::click_and_drag());

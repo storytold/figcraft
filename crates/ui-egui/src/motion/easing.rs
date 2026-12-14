@@ -140,6 +140,10 @@ pub(crate) fn editor(ui: &mut Ui, rect: Rect, salt: &str, label_x: f32, ease: Ea
         let sel = (i == 1) == spring;
         if sel {
             ui.painter().rect_filled(tab, CornerRadius::same(5), t.panel);
+            // The panel-coloured tab is a shade off the strip: enhanced contrast outlines it too.
+            if t.contrast {
+                ui.painter().rect_stroke(tab, CornerRadius::same(5), Stroke::new(1.5, t.indicator()), egui::StrokeKind::Inside);
+            }
         } else if resp.hovered() {
             ui.painter().rect_filled(tab, CornerRadius::same(5), t.hover);
         }
@@ -383,6 +387,44 @@ pub type Target = (NodeId, u32);
 mod tests {
     use super::*;
     use egui::Color32;
+
+    /// With enhanced contrast in either theme, the chosen tab (Curve or Spring) is outlined 3:1 apart
+    /// from the strip and from its own fill, not only filled a shade off the strip.
+    #[test]
+    fn the_chosen_easing_tab_is_outlined_with_enhanced_contrast() {
+        let c = |x: Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+        for t in [Tokens::light_contrast(), Tokens::dark_contrast()] {
+            for ease in [Ease::bezier(0.3, 0.1, 0.7, 0.9), Ease::spring(0.5)] {
+                let ctx = crate::framework::headless_context();
+                crate::theme::apply_with(&ctx, t, true);
+                let screen = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 500.0)));
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: screen, ..Default::default() }, |ui| {
+                    editor(ui, Rect::from_min_size(pos2(20.0, 20.0), vec2(240.0, 400.0)), "tabs", 60.0, ease, &t);
+                });
+                out.textures_delta.clear();
+                let shapes = crate::live_tests::flat(&out.shapes);
+                let chosen: Vec<Rect> = shapes
+                    .iter()
+                    .filter_map(|s| match s {
+                        Shape::Rect(x) if x.fill == t.panel && x.rect.height() < 21.0 && x.rect.min.y < 46.0 => Some(x.rect),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(chosen.len(), 1, "dark {}: one tab is chosen", t.dark);
+                let edge = shapes
+                    .iter()
+                    .find_map(|s| match s {
+                        Shape::Rect(x) if x.rect == chosen[0] && x.fill == Color32::TRANSPARENT && x.stroke.width > 0.0 => Some(x.stroke.color),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("dark {}: the chosen tab is outlined", t.dark));
+                for bg in [t.field, t.panel] {
+                    let ratio = c(edge).contrast(c(bg));
+                    assert!(ratio >= 3.0, "dark {}: the chosen tab's outline {edge:?} on {bg:?} is {ratio:.2}:1", t.dark);
+                }
+            }
+        }
+    }
 
     /// The handles of a Bézier curve and the peak of a spring, painted at rest and under the pointer:
     /// with enhanced contrast in either theme their rings and the dot that shows the one under the

@@ -282,3 +282,76 @@ fn the_motion_preview_plays_shaders_reading_time_and_the_canvas_holds_them_still
     crate::motion::set_open(&mut u.app, false);
     assert_eq!(u.app.motion_live(&ctx), figcraft_render::Live::default(), "the editing canvas draws it still");
 }
+
+/// With enhanced contrast in either theme, the timeline's draggable parts (the layer's span, a
+/// clip's bar, the keyframe diamonds) are outlined 3:1 apart from every row they sit on, resting or
+/// selected, and its editable time fields are edged 3:1 apart from the panel.
+#[test]
+fn timeline_bars_keys_and_fields_stand_out_with_enhanced_contrast() {
+    let c = |x: egui::Color32| figcraft_color::Color::new(f32::from(x.r()) / 255.0, f32::from(x.g()) / 255.0, f32::from(x.b()) / 255.0, 1.0);
+    for theme in ["view.themeLight", "view.themeDark"] {
+        let (mut u, layer) = setup();
+        u.app.session.execute(theme, &json!({})).unwrap();
+        u.app.session.prefs.enhanced_contrast = true;
+        u.app.ui.motion.playhead_ms = 0.0;
+        crate::motion::inspector::commit_anim_value(&mut u.app, layer, AnimProperty::Opacity, AnimValue::Scalar(1.0));
+        u.app.ui.motion.playhead_ms = 1000.0;
+        crate::motion::inspector::commit_anim_value(&mut u.app, layer, AnimProperty::Opacity, AnimValue::Scalar(0.0));
+        crate::motion::inspector::add_clip(&mut u.app, layer, ClipKind::Scale);
+        u.app.ui.motion.clip_popover = None;
+        u.frame(vec![]);
+        let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+        let t = crate::theme::Tokens::get(&u.ctx);
+        assert!(t.contrast);
+        let bars: Vec<egui::Color32> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(x) if (x.rect.height() - 22.0).abs() < 0.5 && x.stroke.width > 0.0 => Some(x.stroke.color),
+                _ => None,
+            })
+            .collect();
+        assert!(bars.len() >= 2, "{theme}: the layer's span and the clip are outlined: {bars:?}");
+        let keys: Vec<egui::Color32> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                // Diamonds only: small four-point shapes (the canvas's selection outline has four
+                // points too).
+                egui::Shape::Path(p) if p.points.len() == 4 && p.stroke.width > 0.0 && egui::Rect::from_points(&p.points).width() < 14.0 => {
+                    match p.stroke.color {
+                        egui::epaint::ColorMode::Solid(col) => Some(col),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(keys.len() >= 2, "{theme}: the keyframes are painted");
+        for (what, col) in bars.iter().map(|b| ("a bar's outline", *b)).chain(keys.iter().map(|k| ("a keyframe's outline", *k))) {
+            for bg in [t.panel, t.selected_row, t.selected_row_child] {
+                let ratio = c(col).contrast(c(bg));
+                assert!(ratio >= 3.0, "{theme}: {what} {col:?} on the row {bg:?} is {ratio:.2}:1");
+            }
+        }
+        let fields: Vec<egui::Rect> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(x) if x.fill == t.field && x.rect.height() < 24.0 => Some(x.rect),
+                _ => None,
+            })
+            .collect();
+        let edged: Vec<egui::Color32> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(x) if fields.contains(&x.rect) && x.fill == egui::Color32::TRANSPARENT && x.stroke.width > 0.0 => {
+                    Some(x.stroke.color)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(edged.len() >= 2, "{theme}: the current time and the duration are edged");
+        for col in edged {
+            let ratio = c(col).contrast(c(t.panel));
+            assert!(ratio >= 3.0, "{theme}: a time field's edge {col:?} on the panel is {ratio:.2}:1");
+        }
+    }
+}
