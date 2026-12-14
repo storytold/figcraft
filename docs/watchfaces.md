@@ -179,9 +179,15 @@ visible shadow/blur reach the way the exporter frames the crop, and
 `offsetFromCenter` is computed from that estimate. A tight-cropped PNG does
 not start at (0,0) — `tightBoundsEstimate` is its canvas position inside the
 frame. For rotating hands, record the Rotate Point inside the tight crop:
-on the upright crop it lies on the hand's axis (horizontally centred for a
-symmetric hand) one hand-length from the tip edge — half the crop width
-across, and the hand's length down. Measure it from the crop itself, not
+on the upright crop it lies on the hand's axis one hand-length from the tip
+edge — the hand's length down, and horizontally the axle's distance from
+the crop's left edge as exported at 1×. Measure that horizontal distance
+from the export origin, not by halving the PNG width: at 1× FigCraft
+rounds the starter's 2.5 px-wide second-hand crop up to a 3 px PNG while
+keeping the crop origin fixed, so the axle is 1.25 px from the left edge —
+halving the PNG width would give 1.5 px. An asymmetric shadow or blur can
+also shift the crop origin away from the tip, so read the offset from the
+actual export bounds. Measure it from the crop itself, not
 from the dial centre: zeroing a preview hand's rotation preserves its box
 centre, so with the starter's hour hand the dial centre minus that crop's
 top-left comes to about (50.5, 109.2) — outside the 11 px-wide PNG — while
@@ -192,7 +198,7 @@ which coincides with the pivot only for a hand symmetric about the centre
 upright crops the pivot sits, from the top edge, 133 of 157 px down for the
 hour hand (box-centre candidate 78.5), 195 of 223 px for the minute hand
 (candidate 111.5), and 200 of 248 px for the second hand (candidate 124),
-horizontally centred in each case; entering the candidate instead would
+on the hand's axis horizontally; entering the candidate instead would
 rotate each hand about the wrong point even with Position set to (233, 233).
 The estimate is always an
 estimate, even where `placementReliable` is `true` — a sharp-mitered star, for
