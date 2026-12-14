@@ -252,6 +252,12 @@ pub fn recovery_copy(s: &Session, d: &DocState) -> (Arc<Document>, Vec<figcraft_
     (doc, d.versions.clone(), current(s, d.uid))
 }
 
+/// [`recovery_copy`] of `d` holds a shared merge the server hasn't decided: recovering it must not
+/// send that to the server as an ordinary edit (`collab.recoverFile` with `undecided`).
+pub fn recovery_holds_merge(d: &DocState) -> bool {
+    d.pending_merge.as_ref().is_some_and(|p| p.edits_kept_of(d.document_itself()).is_err())
+}
+
 /// The file a recovery copy of `d` is of, as the note kept beside the copy: its path, then (when
 /// known) the file as `d` last read or wrote it, which `file.recover` takes back as `file` and
 /// `stamp`, so a save refuses to replace what was written to the file since (#3470).

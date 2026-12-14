@@ -1878,6 +1878,88 @@ fn a_recovery_copy_keeps_the_undecided_merge_out() {
     assert_eq!(versions.len(), s.ds().unwrap().versions.len(), "nothing goes into the history");
 }
 
+#[test]
+fn a_file_renamed_while_a_merge_waits_keeps_its_name_in_saves_and_recovery_copies() {
+    let (mut s, ..) = merge_waiting();
+    ok(&mut s, "file.rename", json!({"name":"Renamed while waiting"}));
+    let (doc, _, _) = crate::branches::recovery_copy(&s, s.ds().unwrap());
+    assert_eq!(doc.name, "Renamed while waiting");
+    assert_eq!(s.ds().unwrap().saved_design().unwrap().name, "Renamed while waiting", "what a save writes");
+}
+
+#[test]
+fn a_hugging_frame_fits_its_children_once_the_undecided_merge_is_taken_out() {
+    let (mut s, script, mut server, peer) = reviewing_guest(&base());
+    let main = s.active;
+    let rect =
+        |s: &mut Session, x: i32| crate::params::id_of(&ok(s, "shape.rectangle", json!({"x":x,"y":400,"width":40,"height":40}))["id"]).unwrap();
+    let (a, b) = (rect(&mut s, 0), rect(&mut s, 50));
+    let f = crate::params::id_of(&ok(&mut s, "layout.add", json!({"ids":[a, b]}))["ids"][0]).unwrap();
+    ok(&mut s, "node.set", json!({"id":f,"props":{"sizingH":"hug"}}));
+    exchange(&mut s, &script, &mut server, peer);
+    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "node.set", json!({"id":a,"props":{"width":100}}));
+    exchange(&mut s, &script, &mut server, peer);
+    assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    ok(&mut s, "node.set", json!({"id":b,"props":{"width":70}}));
+    // What isn't the children's (spacing, padding) stays as it was before either change.
+    let rest = |doc: &Document| doc.node(f).unwrap().width - doc.node(a).unwrap().width - doc.node(b).unwrap().width;
+    let before = rest(&s.ds().unwrap().doc);
+    let (doc, _, _) = crate::branches::recovery_copy(&s, s.ds().unwrap());
+    assert_eq!((doc.node(a).unwrap().width, doc.node(b).unwrap().width), (40.0, 70.0));
+    assert!((rest(&doc) - before).abs() < 0.01, "the copy's frame hugs its children");
+    let path = temp_file("hug-while-waiting");
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    let reopened = reopen(&path);
+    let doc = reopened.doc().unwrap();
+    assert_eq!(doc.node(b).unwrap().width, 70.0);
+    assert!((rest(doc) - before).abs() < 0.01, "the saved frame hugs its children");
+}
+
+/// A frame holding another, and the session: the inner frame moves out on a branch whose merge
+/// waits for the server; then the outer one moves into it on main, which can't stand without
+/// the merge.
+fn nested_move_waiting() -> (Session, NodeId, NodeId, NodeId) {
+    let (mut s, script, mut server, peer) = reviewing_guest(&base());
+    let main = s.active;
+    let page = s.ds().unwrap().page;
+    let frame = |s: &mut Session, p: Value| crate::params::id_of(&ok(s, "node.create", p)["id"]).unwrap();
+    let outer = frame(&mut s, json!({"type":"frame","x":0,"y":400,"width":200,"height":200}));
+    let inner = frame(&mut s, json!({"type":"frame","parent":outer,"x":10,"y":10,"width":50,"height":50}));
+    exchange(&mut s, &script, &mut server, peer);
+    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "node.reparent", json!({"ids":[inner],"parent":page}));
+    exchange(&mut s, &script, &mut server, peer);
+    assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    ok(&mut s, "node.reparent", json!({"ids":[outer],"parent":inner}));
+    (s, page, outer, inner)
+}
+
+#[test]
+fn a_recovery_copy_that_needs_the_undecided_merge_says_so() {
+    let (s, page, outer, inner) = nested_move_waiting();
+    let ds = s.ds().unwrap();
+    assert!(crate::branches::recovery_holds_merge(ds));
+    let (doc, _, _) = crate::branches::recovery_copy(&s, ds);
+    let parent = |n: NodeId| doc.node(n).unwrap().parent;
+    assert_eq!((parent(inner), parent(outer)), (Some(page), Some(inner)), "both moves are kept");
+}
+
+#[test]
+fn a_rollback_after_leaving_counts_as_a_change() {
+    let (mut s, _script, _server, _peer, _, _, rect) = merge_waiting();
+    ok(&mut s, "collab.leave", json!({}));
+    s.message = None;
+    // No event arrives after leaving: the poll rolls the merge back all the same.
+    assert!(s.live_poll(), "the rollback is shown");
+    assert!(s.message.as_deref().is_some_and(|m| m.contains("before the server decided")), "{:?}", s.message);
+    assert_ne!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal");
+}
+
 fn page_names(doc: &Document) -> Vec<String> {
     doc.pages.iter().filter_map(|p| doc.node(*p)).map(|p| p.name.clone()).collect()
 }
@@ -2029,6 +2111,28 @@ fn a_peers_review_decision_is_unsaved_work_in_a_local_file() {
     let review = ok(&mut reopened, "branch.review", json!({"id":id}));
     let _ = std::fs::remove_file(&path);
     assert_eq!(review["reviewers"]["Pat"]["note"], "Looks right");
+}
+
+#[test]
+fn a_request_made_while_you_were_away_is_announced_once() {
+    use figcraft_collab::{BranchEvent, ServerMsg};
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let (mut s, script, mut server, peer) = reviewing_guest(&base());
+    let main = s.active;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].as_str().unwrap().to_owned();
+    exchange(&mut s, &script, &mut server, peer);
+    let you = s.branch_reviewer_name(s.docs[main].uid);
+    let request = BranchReview { decision: Decision::Requested, note: "Please look".into() };
+    let list =
+        || Event::Sync(ServerMsg::Branch(Box::new(BranchEvent::Reviews { id: id.clone(), reviewers: [(you.clone(), request.clone())].into() })));
+    s.message = None;
+    push(&script, vec![list()]);
+    s.live_poll();
+    assert!(s.message.take().is_some_and(|m| m.contains("asked to review")));
+    // The same list again (another reconnect): nothing new to say.
+    push(&script, vec![list()]);
+    s.live_poll();
+    assert_eq!(s.message, None);
 }
 
 #[test]

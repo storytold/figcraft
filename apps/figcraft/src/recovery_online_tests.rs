@@ -322,28 +322,87 @@ fn relay(s: &mut Session, script: &Shared, server: &mut Server, from: u32) {
     s.live_poll();
 }
 
-#[test]
-fn an_edit_to_a_merge_the_server_never_decided_comes_back_after_a_crash() {
-    let root = root("undecided-merge");
-    let (mut s, script, mut server, me) = shared();
+/// The server shares branches and decides their merges; branch `edit` is merged into the shared
+/// file, and the server hasn't decided the merge yet. The branch's id.
+fn merge_waiting(s: &mut Session, script: &Shared, server: &mut Server, me: u32, edit: impl FnOnce(&mut Session)) -> serde_json::Value {
     let main = s.active;
-    let rect = {
-        let d = s.doc().unwrap();
-        d.node(d.pages[0]).unwrap().children[0]
-    };
-    // The server shares branches and decides their merges.
     script.lock().unwrap().events.extend([
         Event::Sync(ServerMsg::Branch(Box::new(figcraft_engine::figcraft_collab::BranchEvent::ReviewsReady))),
         Event::Sync(ServerMsg::Branches(vec![])),
     ]);
     s.live_poll();
     let id = s.execute("branch.create", &json!({})).unwrap()["id"].clone();
-    relay(&mut s, &script, &mut server, me);
-    s.execute("node.set", &json!({"id": rect, "props": {"name": "Proposal"}})).unwrap();
-    relay(&mut s, &script, &mut server, me);
+    relay(s, script, server, me);
+    edit(s);
+    relay(s, script, server, me);
     let merged = s.execute("branch.merge", &json!({"id": id})).unwrap();
     assert_eq!(merged["pending"], true, "{merged}");
     s.execute("doc.switch", &json!({"index": main})).unwrap();
+    id
+}
+
+#[test]
+fn a_rename_while_a_merge_waits_comes_back_after_a_crash() {
+    let root = root("renamed-while-merging");
+    let (mut s, script, mut server, me) = shared();
+    let rect = {
+        let d = s.doc().unwrap();
+        d.node(d.pages[0]).unwrap().children[0]
+    };
+    merge_waiting(&mut s, &script, &mut server, me, |s| {
+        s.execute("node.set", &json!({"id": rect, "props": {"name": "Proposal"}})).unwrap();
+    });
+    s.execute("file.rename", &json!({"name": "Renamed"})).unwrap();
+    script.lock().unwrap().sent.clear();
+    crash(&s, &root);
+    let (mut next, script, r, _) = restart(&s, &root);
+    arrive(&mut next, &script, &mut server);
+    assert!(next.docs.iter().any(|d| d.doc.name.starts_with("Renamed")), "{:?}", next.docs.iter().map(|d| d.doc.name.clone()).collect::<Vec<_>>());
+    drop(r);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_copy_that_needs_an_undecided_merge_opens_beside_the_file_and_sends_nothing() {
+    let root = root("needs-merge");
+    let (mut s, script, mut server, me) = shared();
+    let page = s.ds().unwrap().page;
+    let frame = |s: &mut Session, p: serde_json::Value| figcraft_engine::params::id_of(&s.execute("node.create", &p).unwrap()["id"]).unwrap();
+    let outer = frame(&mut s, json!({"type": "frame", "x": 0, "y": 400, "width": 200, "height": 200}));
+    let inner = frame(&mut s, json!({"type": "frame", "parent": outer, "x": 10, "y": 10, "width": 50, "height": 50}));
+    relay(&mut s, &script, &mut server, me);
+    // The branch moves the inner frame out; main then moves the outer frame into it.
+    merge_waiting(&mut s, &script, &mut server, me, |s| {
+        s.execute("node.reparent", &json!({"ids": [inner], "parent": page})).unwrap();
+    });
+    s.execute("node.reparent", &json!({"ids": [outer], "parent": inner})).unwrap();
+    script.lock().unwrap().sent.clear();
+    let left = crash(&s, &root);
+    assert!(std::fs::read_to_string(left.join(format!("{}.online", s.docs[0].uid))).unwrap().ends_with("undecided merge"));
+    let (mut next, script, r, _) = restart(&s, &root);
+    arrive(&mut next, &script, &mut server);
+    let copy = next.docs.last().unwrap();
+    assert_eq!(copy.doc.name, "Homepage (recovered copy)");
+    let parent = |doc: &figcraft_engine::doc::Document, n| doc.node(n).unwrap().parent;
+    assert_eq!((parent(&copy.doc, inner), parent(&copy.doc, outer)), (Some(page), Some(inner)), "both moves are in the copy");
+    assert_eq!(parent(server.document(), inner), Some(outer), "main is as it was");
+    assert!(script.lock().unwrap().sent.iter().all(|m| !matches!(m, ClientMsg::Changes { .. })), "nothing is sent");
+    assert!(next.message.take().is_some_and(|m| m.contains("never decided")));
+    drop(r);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_edit_to_a_merge_the_server_never_decided_comes_back_after_a_crash() {
+    let root = root("undecided-merge");
+    let (mut s, script, mut server, me) = shared();
+    let rect = {
+        let d = s.doc().unwrap();
+        d.node(d.pages[0]).unwrap().children[0]
+    };
+    merge_waiting(&mut s, &script, &mut server, me, |s| {
+        s.execute("node.set", &json!({"id": rect, "props": {"name": "Proposal"}})).unwrap();
+    });
     // An edit to what the merge changed; neither reaches the server before the app dies.
     s.execute("node.set", &json!({"id": rect, "props": {"name": "Proposal, edited"}})).unwrap();
     script.lock().unwrap().sent.clear();

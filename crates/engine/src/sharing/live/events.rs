@@ -177,14 +177,15 @@ impl Session {
             return false;
         }
         self.library_notices_due();
-        // Also with no events: leaving a session sends none.
-        self.live_merges_decided();
-        let Some(link) = self.live.link.as_mut() else { return false };
+        // Also with no events: leaving a session sends none. A merge rolled back is a change to show
+        // (and its message to say).
+        let decided = self.live_merges_decided();
+        let Some(link) = self.live.link.as_mut() else { return decided };
         let events = link.poll();
         // This pass decides afresh whether time runs out with batches left.
         let sliced = std::mem::take(&mut self.live.sliced);
         if events.is_empty() && !sliced {
-            return false;
+            return decided;
         }
         // A ready_for(nodeGuid) anywhere in this batch proves the server reads tokens on this
         // connection: apply it before anything flushes (a welcome below may merge offline work

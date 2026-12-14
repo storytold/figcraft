@@ -837,7 +837,8 @@ resuming with its offline edits, and leaving the session going back to snapshot 
   sequence number is the one in the note (nothing else changed there, so the difference is exactly
   what never arrived): it is applied on top as one edit, "Recovered changes", sent to everyone and
   undoable; anything else (others changed the file meanwhile, the server no longer knows the
-  client and would refuse its layer ids, a view link): the copy opens beside the file as
+  client and would refuse its layer ids, a view link, or a copy whose edits need a branch merge the
+  server never decided, which its note marks on a fourth line): the copy opens beside the file as
   "<name> (recovered copy)", untouched, and a message says so. A file that can't be joined
   (offline, refused) opens its copy as an unsaved document, as any recovery copy; the record
   stays. The old copy is removed only after the outcome, once the new run has made its own copy

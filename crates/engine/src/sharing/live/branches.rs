@@ -392,8 +392,9 @@ impl Session {
     /// A shown merge is the file's to save once its session's client no longer waits on it:
     /// accepted, refused (and rolled back), or dropped by a rejoin that replaced the design. A tab
     /// whose session is gone (left, or over for good with nothing to rejoin) never hears: it goes
-    /// back to its design without the merge, keeping the edits made since.
-    pub(crate) fn live_merges_decided(&mut self) {
+    /// back to its design without the merge, keeping the edits made since. Whether any tab changed.
+    pub(crate) fn live_merges_decided(&mut self) -> bool {
+        let mut changed = false;
         for i in 0..self.docs.len() {
             let ds = &self.docs[i];
             let Some(p) = &ds.pending_merge else { continue };
@@ -410,7 +411,9 @@ impl Session {
                 self.merge_left_undecided(i);
             }
             self.docs[i].pending_merge = None;
+            changed = true;
         }
+        changed
     }
 
     /// Document `uid` shows a merge whose session is gone and that wasn't undone yet.
@@ -657,6 +660,59 @@ impl Session {
         to_send
     }
 
+    /// The server's list of branch `id`'s reviews (on joining, or once a review of yours was
+    /// decided): it settles the reviews of yours still waiting, sending again those it doesn't
+    /// have, and replaces the branch's reviews.
+    fn live_branch_reviews(&mut self, session_id: SessionId, main_uid: u64, id: &str, reviewers: Reviewers) {
+        if !figcraft_doc::branch_review::valid_reviewers(&reviewers) {
+            return;
+        }
+        // A request for you this file hasn't seen yet (made while you were away), unless it is
+        // your own one the list confirms.
+        let you = self.branch_reviewer_name(main_uid);
+        let seen = self
+            .docs
+            .iter()
+            .find(|d| d.uid == main_uid)
+            .and_then(|m| m.branches.iter().find(|b| b.id == id))
+            .and_then(|b| b.reviewers.get(&you))
+            .cloned();
+        let mut invited = reviewers.get(&you).is_some_and(|r| r.decision == Decision::Requested && seen.as_ref() != Some(r));
+        if let Some(live) = self.live.doc_mut(main_uid) {
+            if live.pending_reviews.get(id).is_some_and(|q| q.iter().any(|p| p.reviewer == you && reviewers.get(&you) == Some(&p.review))) {
+                invited = false;
+            }
+            let branch = live.branch_replicas.get_mut(id);
+            let can_retry = branch.is_some() && live.client.as_ref().is_some_and(|c| c.access() == Access::Edit);
+            if let Some(b) = branch {
+                b.reviews_ready = true;
+            }
+            let mut resend = Vec::new();
+            let mut failed = Vec::new();
+            for p in live.pending_reviews.remove(id).unwrap_or_default() {
+                let current = reviewers.get(&p.reviewer);
+                if current == Some(&p.review) {
+                    continue;
+                }
+                if !can_retry || current != p.previous.as_ref() {
+                    self.message = Some(format!("Unsubmitted review for {}. Your note: {}", p.reviewer, p.review.note));
+                    failed.push(p);
+                    continue;
+                }
+                resend.push(p.message(id));
+                live.pending_reviews.entry(id.to_owned()).or_default().push_back(p);
+            }
+            // Saying a review of yours wasn't submitted comes first.
+            invited &= failed.is_empty();
+            self.keep_review_drafts(main_uid, id, failed);
+            self.live.send(session_id, resend);
+        }
+        let name = self.store_reviews(main_uid, id, false, |rows| (*rows != reviewers).then_some(reviewers));
+        if let Some(name) = name.filter(|_| invited) {
+            self.message = Some(format!("You were asked to review branch “{name}”"));
+        }
+    }
+
     /// A live shared-branch update from the server.
     pub(super) fn live_branch_event(&mut self, session_id: SessionId, ev: BranchEvent) {
         let Some((main_uid, me, confirmed)) =
@@ -722,36 +778,7 @@ impl Session {
                     self.message = Some(format!("You were asked to review branch “{name}”"));
                 }
             }
-            BranchEvent::Reviews { id, reviewers } => {
-                if !figcraft_doc::branch_review::valid_reviewers(&reviewers) {
-                    return;
-                }
-                if let Some(live) = self.live.doc_mut(main_uid) {
-                    let branch = live.branch_replicas.get_mut(&id);
-                    let can_retry = branch.is_some() && live.client.as_ref().is_some_and(|c| c.access() == Access::Edit);
-                    if let Some(b) = branch {
-                        b.reviews_ready = true;
-                    }
-                    let mut resend = Vec::new();
-                    let mut failed = Vec::new();
-                    for p in live.pending_reviews.remove(&id).unwrap_or_default() {
-                        let current = reviewers.get(&p.reviewer);
-                        if current == Some(&p.review) {
-                            continue;
-                        }
-                        if !can_retry || current != p.previous.as_ref() {
-                            self.message = Some(format!("Unsubmitted review for {}. Your note: {}", p.reviewer, p.review.note));
-                            failed.push(p);
-                            continue;
-                        }
-                        resend.push(p.message(&id));
-                        live.pending_reviews.entry(id.clone()).or_default().push_back(p);
-                    }
-                    self.keep_review_drafts(main_uid, &id, failed);
-                    self.live.send(session_id, resend);
-                }
-                self.store_reviews(main_uid, &id, false, |rows| (*rows != reviewers).then_some(reviewers));
-            }
+            BranchEvent::Reviews { id, reviewers } => self.live_branch_reviews(session_id, main_uid, &id, reviewers),
             BranchEvent::Created { author, branch } => {
                 let (id, name) = (branch.id.clone(), branch.name.clone());
                 // The base as the server made it: the history's versions are diffs from it.

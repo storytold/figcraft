@@ -23,7 +23,8 @@
 //!
 //! A document that is one of your online files has a note beside its copy (`<uid>.online`, written
 //! after the copy it describes): the server, the file's id, and who the app was in the file with
-//! the last change of the server's it had; never a token. The next start joins that file again
+//! the last change of the server's it had, and whether the copy holds a branch merge the server
+//! never decided (then it always opens beside the file); never a token. The next start joins that file again
 //! as its owner (`collab.recoverFile`) and **keeps the copy until the outcome is known**: the
 //! server has everything in it (the copy goes), the copy's own unconfirmed changes were put on
 //! top of the server's file and sent, the copy was opened beside the file because both had
@@ -39,7 +40,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-use figcraft_engine::branches::{needs_copy, recovery_copy, recovery_file, stamp};
+use figcraft_engine::branches::{needs_copy, recovery_copy, recovery_file, recovery_holds_merge, stamp};
 use figcraft_engine::{DocState, Session};
 use figcraft_format::{Branch, Version};
 use serde_json::json;
@@ -395,8 +396,11 @@ impl Recovery {
             // client id resumes with), while it
             // is one. Written after the copy, never before: a note must not promise more of the
             // server's changes than its copy holds.
-            let online =
-                s.online_of(d.uid).map(|(server, file, at)| format!("{server}\n{file}\n{} {} {} {}", at.session, at.client_id, at.seq, at.secret));
+            // A fourth line marks a copy that holds a branch merge the server never decided.
+            let merge = if recovery_holds_merge(d) { "\nundecided merge" } else { "" };
+            let online = s
+                .online_of(d.uid)
+                .map(|(server, file, at)| format!("{server}\n{file}\n{} {} {} {}{merge}", at.session, at.client_id, at.seq, at.secret));
             // The file it is of, so the next start saves it back there (#3470).
             let file = recovery_file(d);
             let cancel = Arc::new(AtomicBool::new(false));
@@ -604,8 +608,8 @@ fn rejoin_online(file: &Path, s: &mut Session) -> Option<u64> {
     let (session, client, seq) = (at.next()??, at.next()??, at.next()??);
     // Absent in notes written before ids had secrets.
     let secret = at.next().flatten().unwrap_or(0);
-    let params =
-        json!({"path": file.to_string_lossy(), "server": server, "file": id, "session": session, "client": client, "seq": seq, "secret": secret});
+    let undecided = lines.next() == Some("undecided merge");
+    let params = json!({"path": file.to_string_lossy(), "server": server, "file": id, "session": session, "client": client, "seq": seq, "secret": secret, "undecided": undecided});
     s.execute("collab.recoverFile", &params).ok()?.get("session")?.as_u64()
 }
 
