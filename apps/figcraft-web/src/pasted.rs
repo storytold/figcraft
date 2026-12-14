@@ -60,6 +60,8 @@ pub fn begin_frame(fig: &mut FigApp, raw_input: &mut RawInput, ctx: &egui::Conte
     let command = |e: &Event| matches!(e, Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.shift || modifiers.alt);
     if let Some(file) = file.filter(|_| !raw_input.events.iter().any(command)) {
         raw_input.events.retain(|e| !matches!(e, Event::Key { key: Key::V, pressed: true, .. }));
+        // Where it was pasted, for when it comes (a comment's image waits for its own composer).
+        fig.image_paste_started();
         let ctx = ctx.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let read = crate::web::read_file(&file).await;

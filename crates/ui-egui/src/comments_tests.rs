@@ -1151,12 +1151,71 @@ fn pasting_clipboard_pixels_attaches_them_to_a_reply() {
         u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
         u.app.ui.comments.show(id);
         u.frames(2, Vec::new);
+        // The web app says when the browser starts reading a pasted image (its event comes after).
+        u.app.image_paste_started();
         u.frame(vec![event]);
         key(&mut u, Key::Enter, Modifiers::NONE);
         let c = u.app.session.doc().unwrap().comment(id).unwrap();
         assert_eq!(c.replies.len(), 1);
         assert_eq!(c.replies[0].attachments.len(), 1);
     }
+}
+
+#[test]
+fn a_browser_paste_that_arrives_after_the_reply_went_stays_out_of_the_next_one() {
+    struct BrowserClipboard;
+    impl Services for BrowserClipboard {
+        fn clipboard_get_png(&mut self) -> Option<Vec<u8>> {
+            Some(png())
+        }
+    }
+    let mut s = Session::new();
+    let id = add(&mut s, 100.0, 100.0, "Review", "Sam");
+    let mut u = Ui::new(s);
+    u.app.services = Box::new(BrowserClipboard);
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    u.app.ui.comments.show(id);
+    u.frames(2, Vec::new);
+    // The image is pasted, and the reply goes before the browser has read it.
+    u.app.ui.comments.reply = "Looks good".into();
+    u.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("comment_reply", id))));
+    u.frame(vec![]);
+    u.app.image_paste_started();
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    u.frame(vec![Event::PasteImage(Default::default())]);
+    u.frame(vec![]);
+    assert_eq!(comments(&u)["pending"], json!([]), "the next reply starts empty");
+    let c = u.app.session.doc().unwrap().comment(id).unwrap();
+    assert_eq!(c.replies.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Looks good"]);
+    assert!(c.replies.iter().all(|r| r.attachments.is_empty()));
+}
+
+#[test]
+fn the_attachment_picker_asks_for_no_more_than_the_message_has_room_for() {
+    struct Budget(Arc<Mutex<Vec<u64>>>);
+    impl Services for Budget {
+        fn pick_open_contents_at_most(&mut self, _: &str, _: &[&str], max: u64) -> Option<crate::services::ContentsFuture> {
+            self.0.lock().unwrap().push(max);
+            Some(Box::pin(std::future::ready(Some(Ok(("picked.png".into(), png()))))))
+        }
+    }
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let mut u = Ui::new(Session::new());
+    u.app.services = Box::new(Budget(asked.clone()));
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    u.app.run("tool.set", json!({"tool": "comment"}));
+    start_draft(&mut u.app, 100.0, 80.0);
+    for _ in 0..2 {
+        let button = control(&mut u, egui::accesskit::Role::Button, "Attach image or GIF").expect("composer attachment button");
+        click(&mut u, button.center());
+        u.frame(vec![]);
+    }
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    assert!(asked[0] <= figcraft_doc::Attachment::MAX_BYTES && asked[1] < asked[0], "less room once an image is attached: {asked:?}");
+    // A browser refuses a file over that before reading it.
+    assert!(crate::browser_fits("big.png", (asked[1] + 1) as f64, asked[1]).is_err());
+    assert!(crate::browser_fits("small.png", asked[1] as f64, asked[1]).is_ok());
 }
 
 #[test]

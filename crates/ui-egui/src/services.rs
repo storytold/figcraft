@@ -28,6 +28,13 @@ pub trait Services {
     fn pick_open_contents(&mut self, _title: &str, _exts: &[&str]) -> Option<ContentsFuture> {
         None
     }
+    /// [`Services::pick_open_contents`] for a file of at most `max` bytes: a larger one is refused
+    /// (`Err`, see [`browser_fits`]) before it is read. By default the same pick as
+    /// `pick_open_contents`.
+    fn pick_open_contents_at_most(&mut self, title: &str, exts: &[&str], max: u64) -> Option<ContentsFuture> {
+        let _ = max;
+        self.pick_open_contents(title, exts)
+    }
     /// [`Services::pick_open_contents`] for one or more files at once (Place image); never an
     /// empty list. By default one file, through `pick_open_contents`.
     fn pick_open_contents_many(&mut self, title: &str, exts: &[&str]) -> Option<ManyContentsFuture> {
@@ -339,6 +346,16 @@ pub fn browser_can_read(name: &str, size: f64) -> Result<(), String> {
         return Err(i18n::trf("{name} is too large to open in the browser (over 512 MB).", &[("name", &name)]));
     }
     Ok(())
+}
+
+/// Whether a browser file of `size` bytes named `name` may be read for a use that takes at most
+/// `max` bytes ([`Services::pick_open_contents_at_most`]), before reading it; why not when it may not.
+pub fn browser_fits(name: &str, size: f64, max: u64) -> Result<(), String> {
+    if size.is_nan() || size > max as f64 {
+        let mb = format!("{:.1}", max as f64 / f64::from(1u32 << 20));
+        return Err(i18n::trf("{name} is too large here (at most {size} MB).", &[("name", &name), ("size", &mb)]));
+    }
+    browser_can_read(name, size)
 }
 
 /// Wakes the main window, which hands the result on to the window it belongs to.

@@ -218,9 +218,26 @@ impl FigApp {
     /// path, or the name and contents where the platform has no paths). `pin`: as
     /// [`FigApp::pick_open`]'s file in front.
     pub(crate) fn pick_file(&mut self, title: &str, exts: &[&str], pin: bool, done: impl FnOnce(&mut FigApp, Value) + 'static) {
+        self.pick_file_at_most(title, exts, pin, None, done);
+    }
+
+    /// [`FigApp::pick_file`] for a file of at most `max` bytes, where the platform reads it: a larger
+    /// one is refused before it is read ([`crate::Services::pick_open_contents_at_most`]).
+    pub(crate) fn pick_file_at_most(
+        &mut self,
+        title: &str,
+        exts: &[&str],
+        pin: bool,
+        max: Option<u64>,
+        done: impl FnOnce(&mut FigApp, Value) + 'static,
+    ) {
         self.start_pick(
             |services| -> PickFuture {
-                match services.pick_open_contents(title, exts) {
+                let read = match max {
+                    Some(max) => services.pick_open_contents_at_most(title, exts, max),
+                    None => services.pick_open_contents(title, exts),
+                };
+                match read {
                     Some(read) => picked_contents(read),
                     None => {
                         let pick = services.pick_open(title, exts);

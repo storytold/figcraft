@@ -397,11 +397,24 @@ impl Services for WebServices {
             })
         }))
     }
+    /// [`Self::pick_open_contents`] refusing a file over `max` bytes before reading it.
+    fn pick_open_contents_at_most(&mut self, _title: &str, exts: &[&str], max: u64) -> Option<ContentsFuture> {
+        let accept = exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(",");
+        Some(Box::pin(async move {
+            match pick_files(&accept, false, Some(max)).await {
+                Ok(files) => files.and_then(|files| files.into_iter().next()),
+                Err(e) => {
+                    log::error!("couldn't open a file: {e:?}");
+                    None
+                }
+            }
+        }))
+    }
     /// [`Self::pick_open_contents`] with the input taking several files.
     fn pick_open_contents_many(&mut self, _title: &str, exts: &[&str]) -> Option<ManyContentsFuture> {
         let accept = exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(",");
         Some(Box::pin(async move {
-            pick_files(&accept, true).await.unwrap_or_else(|e| {
+            pick_files(&accept, true, None).await.unwrap_or_else(|e| {
                 log::error!("couldn't open files: {e:?}");
                 None
             })
@@ -556,12 +569,13 @@ impl Services for WebServices {
 /// name; `None` when the picker is cancelled, `Some(Err)` with what to tell the user when the file
 /// can't be read.
 async fn pick_file(accept: &str) -> Result<Option<Result<(String, Vec<u8>), String>>, wasm_bindgen::JsValue> {
-    Ok(pick_files(accept, false).await?.and_then(|files| files.into_iter().next()))
+    Ok(pick_files(accept, false, None).await?.and_then(|files| files.into_iter().next()))
 }
 
 /// [`pick_file`] for one or, when `multiple`, several files: each read in turn, in the order the
-/// picker lists them; `None` when the picker is cancelled or picked nothing.
-async fn pick_files(accept: &str, multiple: bool) -> Result<Option<Vec<Result<(String, Vec<u8>), String>>>, wasm_bindgen::JsValue> {
+/// picker lists them; `None` when the picker is cancelled or picked nothing. A file over `max` bytes
+/// isn't read: it is refused with why.
+async fn pick_files(accept: &str, multiple: bool, max: Option<u64>) -> Result<Option<Vec<Result<(String, Vec<u8>), String>>>, wasm_bindgen::JsValue> {
     let window = web_sys::window().ok_or("no window")?;
     let document = window.document().ok_or("no document")?;
     let body = document.body().ok_or("no body")?;
@@ -583,6 +597,10 @@ async fn pick_files(accept: &str, multiple: bool) -> Result<Option<Vec<Result<(S
     }
     let mut read = Vec::with_capacity(files.len());
     for file in &files {
+        if let Some(Err(why)) = max.map(|max| figcraft_ui_egui::browser_fits(&file.name(), file.size(), max)) {
+            read.push(Err(why));
+            continue;
+        }
         read.push(read_file(file).await.map(|bytes| (file.name(), bytes)));
     }
     Ok(Some(read))
