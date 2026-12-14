@@ -1034,7 +1034,7 @@ fn bar_edge(a: f32, b: f32, x: f32) -> ClipEdge {
 /// trimmed by its ends.
 fn draw_audio_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowFrame, track: &motion::AudioTrack, acts: &mut Vec<Act>) {
     let RowFrame { body, shift, scale, scroll, t, .. } = *f;
-    let RowGeom { i, y, cy, name_x, track_x, track_right, .. } = *g;
+    let RowGeom { i, y, cy, name_x, track_x, track_right, ground, .. } = *g;
     let page = row.node;
     let item = SelItem::Audio(page, track.id);
     let left = Rect::from_min_max(pos2(body.min.x, y), pos2(body.min.x + LEFT_W, y + ROW_H));
@@ -1076,7 +1076,11 @@ fn draw_audio_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
     let b = x_of(f64::from(track.end_ms())).max(a + 6.0);
     let r = Rect::from_min_max(pos2(a, cy - 11.0), pos2(b, cy + 11.0));
     let selected = app.ui.motion.selection.contains(&item);
-    ui.painter().rect_filled(r, CornerRadius::same(4), t.accent.gamma_multiply(0.18));
+    // Shades of the accent that show on the row as painted, as a clip's bar does: an accent in the
+    // timeline's own colour still leaves the bar, its waveform and its edge in sight.
+    let tint = crate::theme::accent_tint(t, ground, 0.18);
+    ui.painter().rect_filled(r, CornerRadius::same(4), tint);
+    let wave = crate::theme::accent_mark(t, crate::theme::over(tint, ground));
     if let Ok(Some(c)) = &clip {
         // One line every 2 pt across the part of the bar in view, as loud as the file is there.
         let (x0, x1) = (r.left().max(track_x), r.right().min(track_right));
@@ -1086,17 +1090,14 @@ fn draw_audio_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
             let at = f64::from((x - track_x - TIME_PAD + scroll) / scale);
             if let Some(ms) = track.source_ms(at) {
                 let h = (c.peak_at(ms) * half).max(0.5);
-                ui.painter().line_segment([pos2(x, cy - h), pos2(x, cy + h)], Stroke::new(1.0, t.accent.gamma_multiply(0.8)));
+                ui.painter().line_segment([pos2(x, cy - h), pos2(x, cy + h)], Stroke::new(1.0, wave));
             }
             x += 2.0;
         }
     }
-    ui.painter().rect_stroke(
-        r,
-        CornerRadius::same(4),
-        Stroke::new(1.0, if selected { t.accent } else { t.accent.gamma_multiply(0.5) }),
-        egui::StrokeKind::Inside,
-    );
+    // A selected track's edge is the heavier one (its row takes the selection tint too).
+    let edge = Stroke::new(if selected { 1.5 } else { 1.0 }, crate::theme::accent_mark(t, ground));
+    ui.painter().rect_stroke(r, CornerRadius::same(4), edge, egui::StrokeKind::Inside);
     let resp = ui.interact(r, ui.scope_id().with(("motion_audio", i)), Sense::click_and_drag());
     a11y::button(&resp, &row.label);
     let hit = |x: f32| bar_edge(a, b, x);
