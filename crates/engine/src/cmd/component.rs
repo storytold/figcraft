@@ -385,6 +385,11 @@ impl Session {
         self.return_point.as_ref().map(|r| r.main_tab)
     }
 
+    /// The tab (its uid) "Return to instance" goes back to, while there is a way back.
+    pub(crate) fn return_to_instance_target(&self) -> Option<u64> {
+        self.return_point.as_ref().map(|r| r.tab)
+    }
+
     /// After a command that ran with the tab with uid `tab_before` in front: the way back ends
     /// when the main's tab no longer has the main alone selected on its page, the instance is
     /// gone, or the command itself brought another tab to the front. A command routed to a

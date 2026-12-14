@@ -129,6 +129,12 @@ impl Session {
         }
         ds.clean_selection();
         ds.revision += 1;
+        crate::plugins::remote_panel_events(&mut self.plugins.panels, ds, &old);
+        // A panel whose widget a collaborator deleted closes before it is called back; inside a
+        // command or group (a live undo) it closes once that settles, which a failure rolls back.
+        if self.at_outermost() {
+            self.plugins.prune_panels(&self.docs);
+        }
     }
 
     /// Your presence in the active document's session now: its page, selection, viewport and

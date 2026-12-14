@@ -229,10 +229,39 @@ impl Session {
     /// as it was.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let mark = crate::fonts::stand_ins_mark(self);
+        let file = self.docs.get(self.active).map(|d| d.uid);
+        if self.at_outermost() {
+            self.plugins.pruned.clear();
+        }
+        // Set by the command if its result reports plugin panels.
+        self.plugins.reported = None;
         self.exec_depth += 1;
-        let result = self.execute_one(id, params);
+        let mut result = self.execute_one(id, params);
         self.exec_depth -= 1;
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
+        if self.at_outermost() {
+            self.plugins.prune_panels(&self.docs);
+            // A callback whose widget is gone (it deleted it) reports its panel closed. Inside a
+            // caller's own group, the caller settles the results ([`Session::batch_results`]).
+            if let (Ok(out), Some(reported)) = (result.as_mut(), self.plugins.reported.take()) {
+                crate::plugins::settle_reported(out, &reported, &self.plugins.pruned);
+            }
+            // Leaving a tab yourself (a panel's button too) ends what a change callback's own
+            // switch to it hid.
+            let now = self.docs.get(self.active).map(|d| d.uid);
+            let automatic = id == "plugin.event" && params["changes"] == true;
+            if let Some(left) = file.filter(|_| !automatic && now != file) {
+                self.plugins.expire_switches(left);
+            }
+        }
+        if id == "plugin.event"
+            && params["changes"] == true
+            && let Some(plugin) = params["id"].as_str()
+        {
+            crate::plugins::settle_panel_event(self, plugin);
+        } else if matches!(id, "edit.undo" | "edit.redo") && result.as_ref().is_ok_and(|v| v["undone"] == true || v["redone"] == true) {
+            crate::plugins::settle_panel_history(self);
+        }
         result
     }
 
@@ -245,6 +274,10 @@ impl Session {
     fn execute_one(&mut self, id: &str, params: &Value) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         crate::cmd::refuse_unknown_params(id, params)?;
+        // Polling for panel changes must not commit a gesture or dismiss a temporary preview.
+        if id == "plugin.event" && params["changes"] == true && self.ds().is_ok_and(crate::plugins::defer_panel_events) {
+            return Ok(Value::Null);
+        }
         // A disk refresh manages its own saved baselines and skips busy/live documents. Running
         // edit bookkeeping here would end previews, normalise replacements and mark them dirty.
         if id == "file.refresh" {

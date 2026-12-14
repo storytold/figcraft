@@ -121,6 +121,17 @@ impl Windows {
         self.presented.insert(id, (document, self.presentation_generation));
         (document, self.presentation_generation)
     }
+
+    /// What window `id` last presented: its file and generation (see [`Self::presentation`]).
+    pub(crate) fn last_presented(&self, id: u64) -> Option<(u64, u64)> {
+        self.presented.get(&id).copied()
+    }
+
+    /// Put back what window `id` presented before a command that only passed through another
+    /// file (a callback whose file opened in another window): it never stopped showing it.
+    pub(crate) fn restore_presented(&mut self, id: u64, before: (u64, u64)) {
+        self.presented.insert(id, before);
+    }
 }
 
 /// Window `id`'s egui viewport.
@@ -419,6 +430,18 @@ pub fn focus_doc(app: &mut FigApp, ctx: &Context, uid: u64) {
         }
         return;
     }
+    // Leaving that window's tab is your navigation there, as `doc.switch` is in this one.
+    let left = if win == 0 { app.windows.main_active } else { app.windows.list.iter().find(|w| w.id == win).and_then(|w| w.active) };
+    if let Some(left) = left.filter(|left| *left != uid) {
+        app.session.plugins.expire_switches(left);
+    }
+    reveal_doc(app, ctx, uid);
+}
+
+/// Show open document `uid` in the other window that owns it and bring that window to the front
+/// ([`focus_doc`] without its navigation bookkeeping: a plugin's change callback opened it).
+pub(crate) fn reveal_doc(app: &mut FigApp, ctx: &Context, uid: u64) {
+    let win = app.windows.of(uid);
     if win == 0 {
         app.windows.main_active = Some(uid);
     } else if let Some(w) = app.windows.list.iter_mut().find(|w| w.id == win) {
