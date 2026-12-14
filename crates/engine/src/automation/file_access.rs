@@ -1027,6 +1027,49 @@ fn hardlink_unsupported(e: &std::io::Error) -> bool {
     }
 }
 
+/// Copy the destination `src_name` in `parent` to the fresh name `bak_name`
+/// in the same handle — the backup fallback for filesystems without hard
+/// links (FAT32/exFAT): contents and permissions preserved, the name claimed
+/// exclusively (`create_new`), and a partial copy removed again on failure
+/// so no half backup is ever mistaken for the previous file.
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_backup(parent: &cap_std::fs::Dir, src_name: &Path, bak_name: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut read_opts = cap_std::fs::OpenOptions::new();
+    read_opts.read(true);
+    let mut src = parent.open_with(src_name, &read_opts)?;
+    let mut write_opts = cap_std::fs::OpenOptions::new();
+    write_opts.write(true).create_new(true);
+    let mut dst = parent.open_with(bak_name, &write_opts)?;
+    if let Ok(m) = parent.metadata(src_name) {
+        let _ = dst.set_permissions(m.permissions());
+    }
+    // The copy must not silently widen access: replicate the source's
+    // readonly state and verify the backup carries it; on Windows the
+    // inherited ACL may differ from the source's (no ACL-carrying API is
+    // available without unsafe FFI — a backup whose readonly state cannot
+    // be matched is removed and the write refuses instead).
+    let copied = std::io::copy(&mut src, &mut dst).and_then(|_| dst.flush());
+    let verified = copied.and_then(|_| {
+        let src_meta = parent.metadata(src_name)?;
+        let dst_meta = parent.metadata(bak_name)?;
+        if src_meta.permissions().readonly() != dst_meta.permissions().readonly() {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "backup permissions do not match the destination"))
+        } else {
+            Ok(())
+        }
+    });
+    match verified {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            drop(dst);
+            drop(src);
+            let _ = parent.remove_file(bak_name);
+            Err(e)
+        }
+    }
+}
+
 /// Walk (creating as needed) `rel` under the anchored `root_dir`, returning
 /// the deepest folder's handle plus every folder this call created. Each
 /// component is opened relative to the current anchored handle and created
@@ -1218,15 +1261,16 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 // atomic rename readers expect; the backup is removed only
                 // after the verified commit, and restored by one atomic
                 // rename if verification fails. If hard links are unsupported
-                // here (FAT32/exFAT), proceed unbacked exactly as the
-                // previous writer did — refusing would break every overwrite
-                // there; only backup-name exhaustion refuses, since that is
-                // transient. A destination that is a folder is never backed
-                // up — the rename onto it fails by itself.
+                // here (FAT32/exFAT), fall back to a copy backup under the
+                // same exclusively claimed name — overwrites keep working
+                // there *with* a recovery copy; only if the copy also fails
+                // (or every name is taken) does the write refuse, since an
+                // unbacked replacement could lose the previous file on a
+                // rejected commit. A destination that is a folder is never
+                // backed up — the rename onto it fails by itself.
                 let backed_up: Option<PathBuf> = match parent_dir.metadata(file_name) {
                     Ok(old) if !old.is_dir() => {
                         let mut bak = None;
-                        let mut unsupported = false;
                         let mut backup_error: Option<std::io::Error> = None;
                         for _ in 0..16 {
                             let mut name = file_name.to_os_string();
@@ -1238,16 +1282,17 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                                     break;
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                                Err(e) if hardlink_unsupported(&e) => {
-                                    // No hard links on this filesystem
-                                    // (FAT32/exFAT): proceed unbacked exactly
-                                    // as the previous writer did — refusing
-                                    // would break every overwrite there. Any
-                                    // other failure (denied, transient) does
-                                    // NOT fall back: it refuses below.
-                                    unsupported = true;
-                                    break;
-                                }
+                                Err(e) if hardlink_unsupported(&e) => match copy_backup(&parent_dir, Path::new(file_name), &candidate) {
+                                    Ok(()) => {
+                                        bak = Some(candidate);
+                                        break;
+                                    }
+                                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                                    Err(ce) => {
+                                        backup_error = Some(ce);
+                                        break;
+                                    }
+                                },
                                 Err(e) => {
                                     backup_error = Some(e);
                                     break;
@@ -1256,7 +1301,6 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                         }
                         match bak {
                             Some(bak) => Some(bak),
-                            None if unsupported => None,
                             None => {
                                 let _ = parent_dir.remove_file(&tmp);
                                 drop(parent_dir);
@@ -1272,7 +1316,17 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                             }
                         }
                     }
-                    _ => None,
+                    Ok(_) => None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    // Destination state uncertain (metadata failed): refuse
+                    // rather than replacing without knowing whether a
+                    // previous file needs a recovery copy.
+                    Err(e) => {
+                        let _ = parent_dir.remove_file(&tmp);
+                        drop(parent_dir);
+                        remove_created(created);
+                        return Err(e);
+                    }
                 };
                 return match parent_dir.rename(&tmp, &parent_dir, file_name) {
                     Ok(()) => {
@@ -1468,6 +1522,72 @@ fn remove_anchored(parent: &cap_std::fs::Dir, name: &Path) -> std::io::Result<()
     }
 }
 
+/// Back up the existing destination for the UNC writer: one metadata
+/// lookup decides whether a backup is required and which destination
+/// state we are in (an error other than NotFound is *uncertain* state and
+/// refuses rather than replacing unbacked); the backup is a hard link by
+/// pathname under an exclusively claimed name — readers keep seeing the
+/// destination until the single commit rename, and a leftover backup can
+/// never be clobbered — falling back to a copy under the same claimed name
+/// where hard links are unsupported. Only if no backup can be made does
+/// this refuse, since an unbacked replacement could lose the previous
+/// file on a rejected commit.
+#[cfg(not(target_arch = "wasm32"))]
+fn unc_backup(parent_dir: &cap_std::fs::Dir, resolved: &Path, parent_path: &Path, file_name: &std::ffi::OsStr) -> Result<Option<(PathBuf, PathBuf)>> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let dest_meta = parent_dir.metadata(file_name);
+    let dest_exists = dest_meta.as_ref().is_ok_and(|m| !m.is_dir());
+    let mut backup_error: Option<std::io::Error> = None;
+    let backed_up: Option<(PathBuf, PathBuf)> = match dest_meta {
+        Ok(old) if !old.is_dir() => {
+            let mut bak = None;
+            for _ in 0..16 {
+                let mut name = file_name.to_os_string();
+                name.push(format!(".bak-figcraft-{}-{}", std::process::id(), BACKUP_SEQ.fetch_add(1, Relaxed)));
+                let bak_name = PathBuf::from(name);
+                let bak_path = parent_path.join(&bak_name);
+                match std::fs::hard_link(resolved, &bak_path) {
+                    Ok(()) => {
+                        bak = Some((bak_name, bak_path));
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) if hardlink_unsupported(&e) => match copy_backup(parent_dir, Path::new(file_name), &bak_name) {
+                        Ok(()) => {
+                            bak = Some((bak_name, bak_path));
+                            break;
+                        }
+                        Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(ce) => {
+                            backup_error = Some(ce);
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        backup_error = Some(e);
+                        break;
+                    }
+                }
+            }
+            bak
+        }
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(EngineError::Other(format!("{}: {e}", resolved.display()))),
+    };
+    if dest_exists && backed_up.is_none() {
+        return Err(EngineError::Other(format!(
+            "automation path rejected: {}",
+            match backup_error {
+                Some(e) => format!("could not back up the existing destination ({e}) — refusing to replace it unbacked"),
+                None => "every generated backup name was taken — refusing to replace the existing destination unbacked".to_string(),
+            }
+        )));
+    }
+    Ok(backed_up)
+}
+
 /// The [`write_anchored`] counterpart for a root on another computer, where
 /// cap-primitives' path-building operations (create-dir, rename, remove) are
 /// broken (see [`is_unc_root`]) but handle-relative opens work. Parents are
@@ -1558,64 +1678,23 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
                     let _ = remove_anchored(&parent_dir, &tmp);
                     return Err(refused("the staged file could not be verified before replacing the destination"));
                 };
-                // Preserve an existing destination without moving it: a hard
-                // link (by pathname — cap-std's rename is unavailable here)
-                // under an exclusively claimed backup name, so readers keep
-                // seeing the destination until the single commit rename, and
-                // a leftover backup can never be clobbered. If hard links are
-                // unsupported here, proceed unbacked as the previous writer
-                // did; only backup-name exhaustion refuses below.
-                let dest_exists = parent_dir.metadata(file_name).is_ok_and(|m| !m.is_dir());
-                let mut backup_error: Option<std::io::Error> = None;
-                let mut unsupported = false;
-                let backed_up: Option<(PathBuf, PathBuf)> = match parent_dir.metadata(file_name) {
-                    Ok(old) if !old.is_dir() => {
-                        let mut bak = None;
-                        for _ in 0..16 {
-                            let mut name = file_name.to_os_string();
-                            name.push(format!(".bak-figcraft-{}-{}", std::process::id(), STAGING.fetch_add(1, Relaxed)));
-                            let bak_name = PathBuf::from(name);
-                            let bak_path = parent_path.join(&bak_name);
-                            match std::fs::hard_link(resolved, &bak_path) {
-                                Ok(()) => {
-                                    bak = Some((bak_name, bak_path));
-                                    break;
-                                }
-                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                                Err(e) if hardlink_unsupported(&e) => {
-                                    // No hard links here (e.g. SMB CA shares):
-                                    // proceed unbacked as the previous writer
-                                    // did. Other failures refuse below.
-                                    unsupported = true;
-                                    break;
-                                }
-                                Err(e) => {
-                                    backup_error = Some(e);
-                                    break;
-                                }
-                            }
-                        }
-                        bak
-                    }
-                    _ => None,
-                };
-                if dest_exists && backed_up.is_none() && !unsupported {
-                    // No backup could be made (name exhaustion or a
-                    // non-unsupported link failure): replacing would lose
-                    // the previous file on any rejected commit, so refuse
-                    // here (the destination has not been touched yet).
+                if !parent_still_at(&parent_dir, &parent_path) {
                     drop(file);
                     let _ = remove_anchored(&parent_dir, &tmp);
-                    return Err(refused(&match backup_error {
-                        Some(e) => format!("could not back up the existing destination ({e}) — refusing to replace it unbacked"),
-                        None => "every generated backup name was taken — refusing to replace the existing destination unbacked".to_string(),
-                    }));
+                    return Err(refused("the destination folder changed while it was being written"));
                 }
                 // Metadata identity of the staged file, captured while its
                 // handle is open: post-commit verification compares against
                 // this without re-opening the destination for reading.
                 let staged_meta = file.metadata().ok();
                 drop(file);
+                let backed_up = match unc_backup(&parent_dir, resolved, &parent_path, file_name) {
+                    Ok(bak) => bak,
+                    Err(e) => {
+                        let _ = remove_anchored(&parent_dir, &tmp);
+                        return Err(e);
+                    }
+                };
                 return match std::fs::rename(&staging_path, resolved) {
                     Ok(()) => {
                         // Destination identity through the parent handle: if
@@ -1629,27 +1708,50 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
                             }
                             Ok(())
                         } else if dest_match == Some(true) {
-                            // The destination still is our staged file (the
-                            // folder check failed, not a concurrent writer):
-                            // roll back, restoring any backup atomically.
-                            if let Some((_, bak_path)) = &backed_up {
-                                match std::fs::rename(bak_path, resolved) {
-                                    Ok(()) => Err(refused("the destination folder changed while it was being written")),
-                                    Err(restore) => {
-                                        let restore = std::io::Error::new(
-                                            std::io::ErrorKind::PermissionDenied,
-                                            format!(
-                                                "the destination folder changed while it was being written and restoring the previous file failed ({restore}); the previous file is kept at {}",
-                                                bak_path.display()
-                                            ),
-                                        );
-                                        Err(EngineError::Other(format!("{}: {restore}", resolved.display())))
+                            // Re-verify immediately before restoring: a writer
+                            // that published between the first lookup and now
+                            // must not be overwritten, and the pathname restore
+                            // only runs while the parent still verifies at its
+                            // pathname (otherwise it could act in a different
+                            // directory than the one checked — the backup is
+                            // kept and named instead).
+                            let dest_now = dest_is_staged(&parent_dir, Path::new(file_name), &staged_meta, &staged_id);
+                            match dest_now {
+                                Some(true) if parent_still_at(&parent_dir, &parent_path) => {
+                                    if let Some((_, bak_path)) = &backed_up {
+                                        match std::fs::rename(bak_path, resolved) {
+                                            Ok(()) => Err(refused("the destination folder changed while it was being written")),
+                                            Err(restore) => {
+                                                let restore = std::io::Error::new(
+                                                    std::io::ErrorKind::PermissionDenied,
+                                                    format!(
+                                                        "the destination folder changed while it was being written and restoring the previous file failed ({restore}); the previous file is kept at {}",
+                                                        bak_path.display()
+                                                    ),
+                                                );
+                                                Err(EngineError::Other(format!("{}: {restore}", resolved.display())))
+                                            }
+                                        }
+                                    } else {
+                                        // Unbacked: leave the new file in place
+                                        // and report, rather than deleting the
+                                        // only remaining version.
+                                        Err(refused("the destination folder changed while it was being written; the replacement was left in place (no backup was possible)"))
                                     }
                                 }
-                            } else {
-                                let _ = std::fs::rename(resolved, &staging_path);
-                                let _ = remove_anchored(&parent_dir, &tmp);
-                                Err(refused("the destination folder changed while it was being written"))
+                                Some(false) => {
+                                    if let Some((bak_name, _)) = &backed_up {
+                                        let _ = remove_anchored(&parent_dir, bak_name);
+                                    }
+                                    Err(refused("the destination was replaced by a concurrent write while it was being written"))
+                                }
+                                _ => Err(EngineError::Other(match &backed_up {
+                                    Some((_, bak_path)) => format!(
+                                        "automation path rejected: the destination folder changed while it was being written; the previous file is kept at {}",
+                                        bak_path.display()
+                                    ),
+                                    None => "automation path rejected: the destination folder changed while it was being written; the replacement was left in place (no backup was possible)".to_string(),
+                                })),
                             }
                         } else if dest_match == Some(false) {
                             // Another writer's completed replacement sits at
