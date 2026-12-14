@@ -1,5 +1,5 @@
 //! Shift with the Pencil draws one straight segment from where the stroke started, at the nearest
-//! 45° step, as the Line tool and the Pen keep theirs (#2447).
+//! 45° step, as the Line tool keeps its (#2447); the Pen's steps are 15°.
 
 use serde_json::json;
 

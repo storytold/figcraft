@@ -172,7 +172,8 @@ fn many_tabs_do_not_cover_the_window_buttons() {
     }
     u.frame(vec![]);
     let before = u.app.session.docs.len();
-    u.click(pos2(SIZE.x - 222.0, 20.0));
+    // Left of the bell and the theme toggle.
+    u.click(pos2(SIZE.x - 256.0, 20.0));
     assert_eq!(u.app.session.docs.len(), before + 1, "the new-tab button must stay reachable");
     assert!(u.click(window_button(0)).contains(&ViewportCommand::Minimized(true)));
     assert!(u.click(window_button(1)).contains(&ViewportCommand::Maximized(true)));
@@ -349,4 +350,29 @@ fn save_in_the_tab_question_saves_then_closes() {
     assert!(open(&u, uid), "nothing saved it: the tab stays");
     assert!(u.app.ui.close_tab.is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A GNOME bar takes the desktop's `button-layout` (#2277): `close,minimize:` puts both buttons at the left end, where
+/// they act, and none is left at the right end.
+#[test]
+fn gnome_layout_puts_the_buttons_where_the_desktop_does() {
+    use craft_ui::shell::{Caption, CaptionFamily, CaptionPlan, Captions};
+    let mut u = Ui::new(TitleBar::Custom);
+    let captions = Captions { family: CaptionFamily::Adwaita, layout: craft_window::Layout::parse("close,minimize:") };
+    u.app.ui.captions = captions.clone();
+    u.frame(vec![]);
+    let bar = Rect::from_min_size(Pos2::ZERO, vec2(SIZE.x, crate::tabs::HEIGHT));
+    let slots = CaptionPlan::new(&captions, false).place(bar, bar.min.x, bar.max.x);
+    let at = |caption| slots.iter().find(|s| s.caption == caption).map(|s| s.rect.center()).unwrap();
+    assert!(slots.iter().all(|s| s.rect.max.x < SIZE.x / 2.0), "{slots:?}");
+    assert!(u.click(at(Caption::Minimize)).contains(&ViewportCommand::Minimized(true)));
+    for k in 0..3 {
+        let cmds = u.click(window_button(k));
+        assert!(
+            !cmds.iter().any(|c| matches!(c, ViewportCommand::Minimized(_) | ViewportCommand::Maximized(_) | ViewportCommand::Close)),
+            "{cmds:?}"
+        );
+    }
+    u.click(at(Caption::Close));
+    assert!(u.frame(vec![]).contains(&ViewportCommand::Close));
 }

@@ -4,6 +4,8 @@ impl Session {
     /// Keys the current mode handles before menu shortcuts (vector edit mode's tools and point
     /// keys, Enter to finish the shape builder). Returns whether the key was used.
     pub fn tool_key(&mut self, name: &str, shift: bool, alt: bool, cmd: bool) -> Result<bool> {
+        // A waiting click's point (vector edit mode) is kept before a key acts on it.
+        self.settle_click()?;
         // Dev Mode edits nothing: keys go to the commands (which it refuses in the app).
         if self.tool.dev_mode {
             return Ok(false);
@@ -65,7 +67,12 @@ impl Session {
     /// `deep`: it reaches through a nested frame, component or instance where that has no
     /// visible fill (see [`figcraft_doc::geometry::HitOpts::deep`]).
     pub fn hit_pick(&self, doc: &Document, page: NodeId, p: Point, tol: f64, deep: bool) -> Option<NodeId> {
-        let opts = figcraft_doc::geometry::HitOpts { deep, ..Default::default() };
+        self.hit_pick_opts(doc, page, p, tol, figcraft_doc::geometry::HitOpts { deep, ..Default::default() })
+    }
+
+    /// [`Session::hit_pick`] with `opts`: a right-click reaches locked layers too, so its menu can
+    /// unlock the one under the pointer.
+    pub fn hit_pick_opts(&self, doc: &Document, page: NodeId, p: Point, tol: f64, opts: figcraft_doc::geometry::HitOpts) -> Option<NodeId> {
         let sel = self.selection();
         let result = crate::booleans::result_outline(doc, &sel);
         let image = |paint: &figcraft_color::ImagePaint, n: &figcraft_doc::Node, lp: Point| crate::canvas::image_hit::coverage(doc, paint, n, lp);
@@ -105,7 +112,9 @@ impl Session {
         let r = self.pointer(&ev(PointerKind::Down)).and_then(|()| self.pointer(&ev(PointerKind::Up)));
         if r.is_err() {
             self.tool.gesture = Gesture::None;
-            let _ = self.cancel_interaction();
+            if let Err(e) = self.cancel_interaction() {
+                log::warn!("cancelling the failed key interaction: {e}");
+            }
         }
         r
     }
@@ -113,15 +122,24 @@ impl Session {
     /// Keyboard Escape: cancel gestures, finish pens, leave text editing, then deselect (in the
     /// focus view, once the focused frame or nothing is selected, it ends the focus view).
     pub fn escape(&mut self) -> Result<()> {
-        // Following someone in a live session: Escape stops that first.
-        if self.live_unfollow() {
+        self.settle_click()?;
+        // Following someone in a live session, or an AI agent: Escape stops that (both) first.
+        let (person, agent) = (self.live_unfollow(), self.agent_unfollow());
+        if person || agent {
             return Ok(());
         }
         if self.tool.pen.is_some() {
             return self.pen_end();
         }
         if self.tool.busy() {
+            if matches!(self.tool.gesture, Gesture::Tape { .. }) {
+                // Only the strip shown goes: an edit made during the drag stays.
+                self.tool.overlay = Overlay::default();
+                return self.tape_abandon();
+            }
             self.tool.gesture = Gesture::None;
+            self.tool.highlighter_preview = None;
+            self.tool.ink_hold = Default::default();
             self.tool.overlay = Overlay::default();
             return self.cancel_interaction();
         }

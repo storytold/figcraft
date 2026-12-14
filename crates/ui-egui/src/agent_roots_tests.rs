@@ -117,6 +117,8 @@ fn save_shortcut(ctx: &egui::Context, app: &mut FigApp, roots: Option<Arc<Roots>
     assert!(!events.is_empty(), "the injected shortcut");
     *time += 1.0 / 60.0;
     guarded_frame(ctx, app, events, *time);
+    // Save writes on another thread: wait for it as the frames that follow would.
+    crate::control_async::finish_saves(app);
 }
 
 // An agent's queued Save shortcut runs in the frame that applies it, confined to the agent's roots:
@@ -180,12 +182,14 @@ fn a_deferred_field_save_keeps_the_roots_of_the_input_that_pressed_it() {
     app.ui.after_field = Some(crate::shortcuts::AfterFieldSave::deferred("file.save", document, 0, Some(roots)));
     time += 1.0 / 60.0;
     guarded_frame(&ctx, &mut app, vec![], time);
+    crate::control_async::finish_saves(&mut app);
     assert!(app.ui.after_field.is_none(), "the deferred save ran");
     assert_eq!(std::fs::read(&file).unwrap(), saved, "it didn't write outside the agent's roots");
 
     app.ui.after_field = Some(crate::shortcuts::AfterFieldSave::deferred("file.save", document, 0, None));
     time += 1.0 / 60.0;
     guarded_frame(&ctx, &mut app, vec![], time);
+    crate::control_async::finish_saves(&mut app);
     assert_ne!(std::fs::read(&file).unwrap(), saved, "without roots the deferred save writes");
 
     let _ = std::fs::remove_dir_all(&inside);
@@ -238,4 +242,129 @@ fn a_windows_queued_input_keeps_its_own_roots() {
     assert!(!theirs.is_empty());
     assert!(app.applied_roots.is_some(), "the other window's agent batch keeps its roots");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// An agent never grants or keeps its own permission: a request over the agent link (with the agent
+// folders) or the `--control`/`--attach` channel (no roots) that tries to let agents in or move the
+// port is refused, and the person's settings stay as they were.
+#[test]
+fn no_control_request_can_let_agents_in() {
+    let agent = Arc::new(Roots::none());
+    let ctx = crate::framework::headless_context();
+    let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+    let before = (app.session.prefs.connect_agents, app.session.prefs.agents.clone());
+    let grant = json!({"command": "pref.agents", "params": {"connectAgents": true, "controlPort": 7979}});
+    for roots in [Some(agent), None] {
+        let (reply, rx) = channel();
+        app.control_queue.push(ControlRequest {
+            roots: roots.clone(),
+            id: json!(1),
+            method: "engine.execute".into(),
+            params: grant.clone(),
+            reply,
+            state: Default::default(),
+        });
+        let refused = answer(&ctx, &mut app, &rx).unwrap_err();
+        assert!(refused.contains("the person sets them"), "{refused}");
+        assert_eq!((app.session.prefs.connect_agents, app.session.prefs.agents.clone()), before, "unchanged (roots: {})", roots.is_some());
+    }
+    // The person's own change, outside any request, is kept.
+    assert!(app.session.execute("pref.agents", &json!({"connectAgents": true})).is_ok());
+    assert_eq!(app.session.prefs.connect_agents, Some(true));
+}
+
+// Simulated input is no way in either: a click sent with `ui.input` over the agent link (with the
+// agent folders) or `--control`/`--attach` (no roots) on *Let AI agents use this window* leaves it
+// unticked. The same click from the person's own pointer ticks it.
+#[test]
+fn a_simulated_click_cannot_tick_the_consent() {
+    use egui::accesskit::Role;
+    let ctx = crate::framework::headless_context();
+    let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+    let switch = craft_automation::agents::AgentSwitch::fixed(false, false);
+    app.agents = Some(crate::agents::Agents::new(None, "FigCraft test".into(), switch, Box::new(|_, _| None)));
+    app.ui.preferences = true;
+    app.ui.agent_settings = true;
+    ctx.enable_accesskit();
+    let mut time = 0.0;
+    let mut frame = |app: &mut FigApp, events: Vec<egui::Event>| {
+        time += 1.0 / 60.0;
+        app.clock.set_test_now(Some(time));
+        let input = RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        app.before_input(&ctx);
+        let mut out = ctx.run_ui(input, |ui| crate::windows::guard(app, &ui.ctx().clone(), |app| app.ui(ui)));
+        out.textures_delta.clear();
+        out
+    };
+    for _ in 0..3 {
+        frame(&mut app, vec![]);
+    }
+    let nodes = frame(&mut app, vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let b = nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::CheckBox && n.label().is_some_and(|l| l.starts_with("Let AI agents use this window")))
+        .and_then(|(_, n)| n.bounds())
+        .expect("the consent checkbox");
+    let (x, y) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
+    let agent = Arc::new(Roots::none());
+    for roots in [Some(agent), None] {
+        let (reply, _rx) = channel();
+        let events = json!({"events": [{"down": [x, y]}, {"up": [x, y]}]});
+        app.control_queue.push(ControlRequest {
+            roots: roots.clone(),
+            id: json!(1),
+            method: "ui.input".into(),
+            params: events,
+            reply,
+            state: Default::default(),
+        });
+        frame(&mut app, vec![]);
+        let events = crate::windows::take_input(&mut app, ViewportId::ROOT);
+        assert!(!events.is_empty(), "the simulated click");
+        frame(&mut app, events);
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        assert_eq!(app.session.prefs.connect_agents, None, "a simulated click lets no agent in (roots: {})", roots.is_some());
+    }
+    let p = egui::pos2(x as f32, y as f32);
+    let button = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(&mut app, vec![egui::Event::PointerMoved(p), button(true), button(false)]);
+    frame(&mut app, vec![]);
+    assert_eq!(app.session.prefs.connect_agents, Some(true), "the person's own click ticks it");
+    // A window started with automation roots confines the person's own frames too, but they stay
+    // the person's: the same click unticks it there.
+    app.automation_roots = Some(Arc::new(Roots::none()));
+    frame(&mut app, vec![egui::Event::PointerMoved(p), button(true), button(false)]);
+    frame(&mut app, vec![]);
+    assert_eq!(app.session.prefs.connect_agents, Some(false), "the person's click in a window started with roots");
+}
+
+// The frames that may still finish a simulated click are the frames of the window it was sent
+// to: another window's frames don't end them early, and a simulated click in another window
+// doesn't replace them.
+#[test]
+fn another_windows_frames_leave_a_simulated_clicks_frames() {
+    let ctx = crate::framework::headless_context();
+    let mut app = FigApp::new(Session::new(), Box::new(NoServices));
+    let other = crate::windows::viewport(7);
+    app.synthetic_tails = vec![(other, 2)];
+    for i in 1..=4 {
+        guarded_frame(&ctx, &mut app, vec![], f64::from(i) / 60.0);
+    }
+    assert!(app.synthetic_tails.iter().any(|(viewport, _)| *viewport == other), "still counted for the other window");
+
+    // A simulated click in this window starts its own frames, next to the other window's.
+    let p = egui::pos2(5.0, 5.0);
+    let button = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    app.applied_frame = Some(ctx.viewport_id());
+    app.applied_input = Some(vec![button(true), button(false)]);
+    app.end_input_frame(&ctx);
+    let tails: Vec<_> = app.synthetic_tails.iter().map(|(viewport, _)| *viewport).collect();
+    assert!(tails.contains(&other) && tails.contains(&ctx.viewport_id()), "both windows' clicks still count: {tails:?}");
 }

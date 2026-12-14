@@ -437,6 +437,17 @@ fn going_to_a_library_main_opens_the_library_file() {
     assert_eq!((ds.view.vw, ds.view.vh), (900.0, 500.0), "the canvas it opens on is the one shown, so the fit stands");
     let shown = ds.doc.world_bounds(k.card).unwrap().center();
     assert_eq!((ds.view.cx, ds.view.cy), (shown.x, shown.y));
+    // Return to instance brings the file the instance is in back to the front, on the instance,
+    // fitted to the canvas as it is now (the window was resized while the library was shown).
+    s.ds_mut().unwrap().view.vw = 1300.0;
+    s.ds_mut().unwrap().view.vh = 760.0;
+    let r = ex(&mut s, "component.returnToInstance", json!({}));
+    assert_eq!((id_of(&r["id"]), r["index"].as_u64(), s.active), (Some(card), Some(0), 0), "{r}");
+    let ds = s.ds().unwrap();
+    assert_eq!(ds.selection, vec![card]);
+    assert_eq!((ds.view.vw, ds.view.vh), (1300.0, 760.0), "the canvas it returns on is the one shown");
+    let shown = ds.doc.world_bounds(card).unwrap().center();
+    assert_eq!((ds.view.cx, ds.view.cy), (shown.x, shown.y));
 
     for (layer, main) in [(nested_button, k.button), (chip, chips[1])] {
         let r = go_to_main(&mut s, layer);
@@ -629,17 +640,17 @@ fn a_file_stamp_from_the_moment_it_was_read_does_not_prove_it_unchanged() {
     use std::time::{Duration, SystemTime};
     let read_at = SystemTime::now();
     let entry = |modified: SystemTime| Entry {
-        stamp: Some(Stamp { len: 10, modified: Some(modified) }),
+        stamp: Some(Stamp { len: 10, modified: Some(modified), identity: None }),
         read_at: Some(read_at),
         result: Err("unused".into()),
     };
     // Written in the same coarse tick as the read: a same-length rewrite would keep this stamp.
     let fresh = entry(read_at);
-    assert!(!fresh.still_valid(&Stamp { len: 10, modified: Some(read_at) }));
+    assert!(!fresh.still_valid(&Stamp { len: 10, modified: Some(read_at), identity: None }));
     // Written well before the read: an unchanged stamp means an unchanged file.
     let old = read_at - Duration::from_secs(10);
-    assert!(entry(old).still_valid(&Stamp { len: 10, modified: Some(old) }));
-    assert!(!entry(old).still_valid(&Stamp { len: 11, modified: Some(old) }));
+    assert!(entry(old).still_valid(&Stamp { len: 10, modified: Some(old), identity: None }));
+    assert!(!entry(old).still_valid(&Stamp { len: 11, modified: Some(old), identity: None }));
 }
 
 /// Library `lid` is listed without an error, and `library.updates` reports no errors.
@@ -694,6 +705,50 @@ fn library_links_follow_a_moved_folder() {
     ex(&mut s, "file.open", json!({"path": path_str(&b.join("pages").join("Hand.figcraft"))}));
     link_found(&mut s, &lid);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A component with a layer, both carrying the identity a paste from a design app records.
+fn identified(d: &mut Document, name: &str, file: &str, main: &str, layer: &str, key: Option<&str>) -> (NodeId, NodeId) {
+    let page = d.pages[0];
+    let kind = || NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() };
+    let c = d.create(page, kind(), name, 0.0, 0.0, 40.0, 20.0).unwrap();
+    let l = d.create(c, NodeKind::Frame, "Face", 0.0, 0.0, 40.0, 20.0).unwrap();
+    for (id, guid) in [(c, main), (l, layer)] {
+        let n = d.get_mut(id).unwrap();
+        n.plugin_data.insert("fig.guid".into(), guid.into());
+        n.plugin_data.insert("fig.file".into(), file.into());
+    }
+    if let Some(k) = key {
+        d.get_mut(c).unwrap().plugin_data.insert("fig.key".into(), k.into());
+    }
+    (c, l)
+}
+
+#[test]
+fn a_main_matched_by_library_key_maps_layers_by_guid_only_within_one_file() {
+    let relink = |their_file: &str, their_main: &str, extra: bool| {
+        let mut doc = Document::new("mine");
+        let (mine, my_face) = identified(&mut doc, "Button", "F1", "1:20", "1:21", Some("btn"));
+        let mut src = Document::new("theirs");
+        // Their layer carries the guid of `mine`'s main: unrelated layers in another file.
+        let (theirs, their_face) = identified(&mut src, "Button", their_file, their_main, "1:20", Some("btn"));
+        if extra {
+            src.create(theirs, NodeKind::Frame, "Badge", 0.0, 0.0, 4.0, 4.0).unwrap();
+        }
+        let mut remote = BTreeMap::new();
+        relink_by_identity(&doc, &src, &BTreeSet::from([theirs]), &BTreeMap::new(), &mut remote);
+        (remote, mine, my_face, theirs, their_face)
+    };
+    let (remote, mine, my_face, theirs, their_face) = relink("F2", "1:19", false);
+    assert_eq!(remote.get(&theirs), Some(&mine), "the library key still links the main");
+    assert_eq!(remote.get(&their_face), Some(&my_face), "another file: the layer in the same place, not the guid's");
+    let (remote, mine, my_face, theirs, their_face) = relink("F2", "1:19", true);
+    assert_eq!(remote.get(&theirs), Some(&mine), "a main of another shape still links");
+    assert_eq!(remote.get(&their_face), Some(&my_face), "and so does the layer both have");
+    assert_eq!(remote.len(), 2, "the layer only theirs has pairs with nothing");
+    let (remote, mine, _, theirs, their_face) = relink("F1", "1:19", false);
+    assert_eq!(remote.get(&theirs), Some(&mine));
+    assert_eq!(remote.get(&their_face), Some(&mine), "the same file: the guid is the layer");
 }
 
 /// A main component copied from a library file and pasted into another file is an instance of it
@@ -763,4 +818,149 @@ fn a_main_pasted_from_its_library_file_is_an_instance_of_it() {
     assert!(!s.doc().unwrap().is_remote(icon_copy));
     healthy(&s);
     let _ = std::fs::remove_dir_all(d);
+}
+
+/// A publish whose `include` leaves out a component, style or collection the last version offered
+/// is refused, naming them, unless `exclude` names them: listing the one changed component no
+/// longer takes every other asset out of the library.
+#[test]
+fn an_include_that_leaves_out_offered_assets_is_refused() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "variable.createCollection", json!({"name": "Theme"}));
+    ex(&mut s, "variable.create", json!({"collection": "Theme", "name": "ink", "type": "color", "value": "#000000"}));
+    let r = ex(&mut s, "library.publish", json!({}));
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["collections"].as_u64()), (Some(2), Some(1), Some(1)), "{r}");
+    ex(&mut s, "node.set", json!({"id": k.card, "props": {"fill": "#eeeeee"}}));
+    let e = s.execute("library.publish", &json!({"include": [k.card]})).unwrap_err().to_string();
+    for name in ["\"Button\"", "\"Brand\"", "\"Theme\""] {
+        assert!(e.contains(name), "the refusal names {name}: {e}");
+    }
+    assert_eq!(s.doc().unwrap().published.as_ref().map(|p| p.manifest.version), Some(1), "nothing was published");
+    // Listing them keeps them offered; naming them in `exclude` withdraws them.
+    let r = ex(&mut s, "library.publish", json!({"include": [k.card, "Button", "Brand", "Theme"]}));
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["collections"].as_u64()), (Some(2), Some(1), Some(1)), "{r}");
+    ex(&mut s, "node.set", json!({"id": k.card, "props": {"fill": "#dddddd"}}));
+    let r = ex(&mut s, "library.publish", json!({"include": [k.card], "exclude": ["Button", "Brand", "Theme"]}));
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64(), r["collections"].as_u64()), (Some(1), Some(0), Some(0)), "{r}");
+    // What the last version didn't offer can stay out without naming it.
+    ex(&mut s, "node.set", json!({"id": k.card, "props": {"fill": "#cccccc"}}));
+    ex(&mut s, "library.publish", json!({"include": [k.card]}));
+}
+
+/// The refusal names a left-out asset as it is called now, not by its name in the last version,
+/// and gives the id that selects only it: a name can be shared, or read as a style's id.
+#[test]
+fn a_refusal_names_a_renamed_asset_by_its_current_name() {
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    ex(&mut s, "library.publish", json!({}));
+    ex(&mut s, "node.set", json!({"id": k.button, "props": {"name": "Primary button"}}));
+    let e = s.execute("library.publish", &json!({"include": [k.card, "Brand"]})).unwrap_err().to_string();
+    assert!(e.contains(&format!("\"Primary button\" ({})", k.button.0)), "{e}");
+    assert!(!e.contains("\"Button\""), "{e}");
+    // Renamed to the style's id, the component's name would select the style; its id selects it.
+    let style = s.doc().unwrap().styles[0].id.clone();
+    ex(&mut s, "node.set", json!({"id": k.button, "props": {"name": style}}));
+    let e = s.execute("library.publish", &json!({"include": [k.card, style]})).unwrap_err().to_string();
+    assert!(e.contains(&format!("\"{style}\" ({})", k.button.0)), "{e}");
+    let r = ex(&mut s, "library.publish", json!({"include": [k.card, style], "exclude": [k.button.0]}));
+    assert_eq!((r["components"].as_u64(), r["styles"].as_u64()), (Some(1), Some(1)), "{r}");
+}
+
+/// A component's interaction timing bound to a library variable stays bound once placed, to the
+/// copy of that variable the file takes along.
+#[test]
+fn interaction_timing_bindings_follow_a_placed_component() {
+    let d = dir("interaction-vars");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    ex(&mut lib, "variable.createCollection", json!({"name": "Motion"}));
+    ex(&mut lib, "variable.create", json!({"collection": "Motion", "name": "speed", "type": "number", "value": 640}));
+    let f = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 50, "height": 50, "name": "Fade"})));
+    ex(&mut lib, "proto.interaction.add", json!({"id": f, "action": {"type": "back"}}));
+    ex(&mut lib, "proto.interaction.bind", json!({"id": f, "index": 0, "field": "duration", "variable": "speed"}));
+    ex(&mut lib, "component.create", json!({"ids": [f]}));
+    let lid = publish_to(&mut lib, &lib_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    let inst = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Fade", "x": 0, "y": 0})));
+    let doc = s.doc().unwrap();
+    let NodeKind::Instance { component, .. } = node(&s, inst).kind else { panic!("not an instance") };
+    let it = &doc.node(component).unwrap().interactions[0];
+    let var = it.bound.get("duration").and_then(|v| doc.variables.get_by_id(v));
+    assert_eq!(var.map(|v| v.name.as_str()), Some("speed"), "bound to the file's copy: {:?}", it.bound);
+    assert_eq!(it.duration_ms, 640);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn a_code_shader_in_an_effect_style_carries_through_a_library() {
+    let d = dir("shader-style");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    let r = idv(&ex(&mut lib, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
+    let shader = json!({"type": "shader", "pattern": "code", "source": "fract(x + speed * time)", "params": [{"name": "speed", "value": 2}]});
+    ex(&mut lib, "effect.add", json!({"ids": [r], "effect": shader}));
+    ex(&mut lib, "style.create", json!({"type": "effect", "name": "Moving", "from": r.0}));
+    let lid = publish_to(&mut lib, &lib_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    let r = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
+    ex(&mut s, "library.applyStyle", json!({"library": lid, "style": "Moving", "ids": [r]}));
+    let applied = node(&s, r).effects;
+    let Some(figcraft_doc::EffectKind::Shader(sh)) = applied.first().map(|e| &e.kind) else { panic!("no shader: {applied:?}") };
+    assert_eq!((sh.source.as_str(), sh.params.len()), ("fract(x + speed * time)", 1));
+    assert!(matches!(sh.code(), Some(Ok(p)) if p.reads(figcraft_doc::ShaderInput::Time)), "it still plays");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A library carries its file's guideline documents (but those named to stay private); a file
+/// using it reads them, and a guideline edit alone is a change worth a new version.
+#[test]
+fn guideline_documents_go_with_the_library() {
+    let d = dir("guidelines");
+    let path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    kit(&mut lib);
+    let voice = idv(&ex(&mut lib, "node.create", json!({"type": "document", "name": "Voice", "markdown": "Short sentences."})));
+    ex(&mut lib, "node.create", json!({"type": "document", "name": "_Notes", "markdown": "Not ready."}));
+    publish_to(&mut lib, &path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    assert!(ex(&mut s, "library.list", json!({}))["libraries"][0].get("documents").is_none(), "only when asked");
+    let docs = ex(&mut s, "library.list", json!({"documents": true}))["libraries"][0]["documents"].clone();
+    assert_eq!(docs, json!([{"name": "Voice", "markdown": "Short sentences."}]));
+
+    ex(&mut lib, "node.set", json!({"id": voice, "props": {"markdown": "Short sentences. No jargon."}}));
+    assert_eq!(ex(&mut lib, "library.publish", json!({}))["version"], 2, "a guideline edit alone publishes");
+    ex(&mut lib, "file.save", json!({}));
+    let docs = ex(&mut s, "library.list", json!({"documents": true}))["libraries"][0]["documents"].clone();
+    assert_eq!(docs[0]["markdown"], "Short sentences. No jargon.");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Confined to automation roots, a team library's server isn't asked for a newer version, but the
+/// guidelines of the version this file already has are still read.
+#[test]
+fn a_cached_team_library_gives_its_guidelines_when_confined() {
+    let mut lib = Session::new();
+    kit(&mut lib);
+    ex(&mut lib, "node.create", json!({"type": "document", "name": "Voice", "markdown": "Short sentences."}));
+    ex(&mut lib, "library.publish", json!({}));
+    let published = lib.doc().unwrap().published.clone().unwrap();
+    let link = "figcraft://library.test/guidelines";
+    let mut s = Session::new();
+    s.libraries.insert(link, Ok(published));
+    ex(&mut s, "library.add", json!({"path": link}));
+    let d = dir("guidelines-confined");
+    let roots = Arc::new(crate::file_access::Roots::new(&[], &[path_str(&d)]).unwrap());
+    let l = crate::file_access::confined(Some(&roots), || ex(&mut s, "library.list", json!({"documents": true})));
+    let entry = &l["libraries"][0];
+    assert!(entry["error"].as_str().is_some_and(|e| e.contains(crate::file_access::NETWORK_REFUSED)), "{l}");
+    assert_eq!(entry["documents"], json!([{"name": "Voice", "markdown": "Short sentences."}]), "{l}");
+    let _ = std::fs::remove_dir_all(&d);
 }

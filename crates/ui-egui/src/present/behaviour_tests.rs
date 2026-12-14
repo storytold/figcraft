@@ -320,6 +320,25 @@ fn an_overlays_after_delay_counts_from_when_it_opens() {
 }
 
 #[test]
+fn frame_steps_and_history_share_the_prototypes_start() {
+    let (doc, [a, b, c, _, last]) = screens();
+    let mut p = player(doc, b);
+    assert!(p.step_frame(true, 1.0));
+    assert_eq!(p.current, c);
+    // A hotspot skips back to A. Back should return to C, not the adjacent frame.
+    assert!(act(&mut p, Action::Navigate { dest: a, preserve_scroll: false }, 2.0));
+    p.back(3.0);
+    assert_eq!(p.current, c);
+    p.restart(p.start(), 4.0);
+    p.back(5.0);
+    assert_eq!(p.current, b);
+    assert!(act(&mut p, Action::Navigate { dest: last, preserve_scroll: false }, 6.0));
+    assert!(!p.step_frame(true, 7.0));
+    p.back(8.0);
+    assert_eq!(p.current, b);
+}
+
+#[test]
 fn back_plays_the_way_in_backwards_and_restart_starts_over() {
     let (doc, [a, b, c, ..]) = screens();
     let mut p = player(doc, a);
@@ -587,4 +606,59 @@ fn a_drag_started_transition_follows_the_pointer() {
     u.frame(vec![button(at - vec2(150.0, 0.0), false, Modifiers::NONE)]);
     u.frames(30, Vec::new);
     assert_eq!(progress(&u), None, "finished");
+}
+
+/// A Button set (Default ↔ a wider Focus on mouse enter/leave) inside an auto layout Wrapper main,
+/// placed on Screen; `delete_main` deletes the Wrapper main first. Fires enter then leave on the
+/// nested copy: it shows each variant and the placed Wrapper follows its width.
+fn nested_change_to_and_back(delete_main: bool) {
+    let mut s = Session::new();
+    let variants: Vec<NodeId> = [("Default", "#000000", 100), ("Focus", "#FF0000", 160)]
+        .iter()
+        .enumerate()
+        .map(|(k, (state, stroke, width))| {
+            let f = id(&ex(
+                &mut s,
+                "frame.create",
+                json!({"x": k as f64 * 200.0, "y": 600, "width": width, "height": 40, "name": format!("State={state}")}),
+            ));
+            ex(&mut s, "node.set", json!({"id": f, "props": {"stroke": stroke, "strokeWeight": 3}}));
+            id(&ex(&mut s, "component.create", json!({"ids": [f]})))
+        })
+        .collect();
+    let set = id(&ex(&mut s, "component.combineVariants", json!({"ids": variants.clone()})));
+    let instant = json!({"type": "instant"});
+    on(&mut s, variants[0], json!({"type": "mouseEnter"}), json!({"type": "changeTo", "dest": variants[1]}), instant.clone(), 0);
+    on(&mut s, variants[1], json!({"type": "mouseLeave"}), json!({"type": "changeTo", "dest": variants[0]}), instant, 0);
+    // Inside another main, so the placed copy's source is a layer, not a variant.
+    let wrapper = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 800, "width": 200, "height": 100, "name": "Wrapper"})));
+    ex(&mut s, "instance.create", json!({"component": set, "x": 20, "y": 20, "parent": wrapper}));
+    ex(&mut s, "layout.add", json!({"ids": [wrapper]}));
+    let wrapper = id(&ex(&mut s, "component.create", json!({"ids": [wrapper]})));
+    let screen = frame(&mut s, "Screen", 0.0, 400.0, 300.0);
+    let placed = id(&ex(&mut s, "instance.create", json!({"component": wrapper, "x": 20, "y": 20, "parent": screen})));
+    let copy = s.doc().unwrap().node(placed).unwrap().children[0];
+    if delete_main {
+        ex(&mut s, "edit.delete", json!({"ids": [wrapper]}));
+    }
+    let mut p = player(s.doc().unwrap().clone(), screen);
+    let strokes = |p: &Presenter, n: NodeId| p.doc.as_ref().and_then(|d| d.node(n)).map(|n| n.strokes.clone());
+    let width = |p: &Presenter| p.doc.as_ref().and_then(|d| d.node(placed)).map_or(0.0, |n| n.width);
+    let narrow = width(&p);
+    assert!(p.fire(copy, 0, None, 1.0), "enter");
+    assert_eq!(strokes(&p, copy), strokes(&p, variants[1]), "entered: Focus");
+    assert!(width(&p) > narrow, "the wrapper hugs the wider Focus");
+    assert!(p.fire(copy, 0, None, 2.0), "leave");
+    assert_eq!(strokes(&p, copy), strokes(&p, variants[0]), "left: Default again");
+    assert!((width(&p) - narrow).abs() < 1e-6, "the wrapper hugs Default again");
+}
+
+#[test]
+fn a_nested_instance_changed_back_shows_its_variant() {
+    nested_change_to_and_back(false);
+}
+
+#[test]
+fn a_nested_instance_whose_outer_main_is_deleted_still_changes_and_back() {
+    nested_change_to_and_back(true);
 }

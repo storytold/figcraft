@@ -230,6 +230,10 @@ pub(crate) fn take_character_fills(n: &mut Node) {
         t.style.fills = None;
         for r in &mut t.runs {
             r.style.fills = None;
+            // A mention's chars show the layer's fills too once it is plain text again.
+            if let Some(m) = r.style.mention.as_deref_mut() {
+                m.fills = None;
+            }
         }
         t.normalize();
     }
@@ -298,14 +302,16 @@ fn move_item(s: &mut Session, p: &Value, cmd: &str, list: BoundList) -> Result<V
     let ids = req_targets(cmd, s, p)?;
     // Fills of the regions selected (or named) in a vector: their own stacks move (#1875).
     if matches!(list, BoundList::Fills)
-        && let Some((id, regions)) = crate::cmd::edit::fill_regions(s, cmd, p, &ids)?
+        && let Some(sets) = crate::cmd::edit::fill_regions(s, cmd, p, &ids)?
     {
-        crate::cmd::edit::edit_region_fills(s.doc_mut()?, id, &regions, |fills| {
-            if from < fills.len() && to < fills.len() {
-                reorder(fills, from, to);
-            }
-            Ok(())
-        })?;
+        for (id, regions) in sets {
+            crate::cmd::edit::edit_region_fills(s.doc_mut()?, id, &regions, |fills| {
+                if from < fills.len() && to < fills.len() {
+                    reorder(fills, from, to);
+                }
+                Ok(())
+            })?;
+        }
         return ok();
     }
     for id in ids {

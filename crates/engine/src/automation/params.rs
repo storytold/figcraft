@@ -157,7 +157,7 @@ pub fn req_targets(cmd: &str, s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     }
     let t = targets(s, p);
     if t.is_empty() {
-        return Err(EngineError::Disabled(cmd.to_string(), "nothing is selected (pass `ids`)".into()));
+        return Err(EngineError::nothing_selected(cmd));
     }
     if let Ok(doc) = s.doc() {
         for i in &t {

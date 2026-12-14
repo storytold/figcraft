@@ -231,6 +231,21 @@ fn variables_export_and_import_round_trip() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Easing variables have no form outside FigCraft files: every export that leaves one out says so.
+#[test]
+fn exports_name_the_easing_variables_they_leave_out() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Motion"}));
+    ex(&mut s, "variable.create", json!({"collection": "Motion", "name": "curve", "type": "easing", "value": "linear"}));
+    ex(&mut s, "variable.create", json!({"collection": "Motion", "name": "speed", "type": "number", "value": 300}));
+    for format in ["json", "css", "tailwind", "dart", "uno", "dtcg"] {
+        let r = ex(&mut s, "variable.export", json!({"format": format}));
+        assert!(r["text"].as_str().unwrap().to_lowercase().contains("speed"), "{format}: the rest is written");
+        let warnings = r["warnings"].as_array().map(|w| w.iter().filter(|w| w.as_str().unwrap_or_default().contains("`curve`")).count());
+        assert_eq!(warnings, Some(1), "{format}: {r}");
+    }
+}
+
 #[test]
 fn stored_variable_ids_keep_remapped_import_aliases() {
     let mut s = Session::new();
@@ -621,6 +636,78 @@ fn variables_export_as_dart_constants_for_flutter() {
 }
 
 #[test]
+fn variables_export_as_uno_theme_resources() {
+    let mut s = Session::new();
+    theme(&mut s);
+    // Dark listed first and a third mode: the modes go by name, the third is left out.
+    ex(&mut s, "variable.createCollection", json!({"name": "Brand", "modes": ["Dark", "Light", "Contrast"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Brand", "name": "ink", "type": "color", "value": {"alias": "color/primary"}}));
+    ex(&mut s, "variable.createCollection", json!({"name": "Spacing"}));
+    ex(&mut s, "variable.create", json!({"collection": "Spacing", "name": "gap", "type": "number", "value": 8}));
+    ex(&mut s, "variable.create", json!({"collection": "Spacing", "name": "tint", "type": "color", "value": {"alias": "color/primary"}}));
+    ex(&mut s, "variable.create", json!({"collection": "Spacing", "name": "long", "type": "string", "value": "x".repeat(10_001)}));
+    let r = ex(&mut s, "variable.export", json!({"format": "uno"}));
+    let cs = r["text"].as_str().unwrap();
+    let (base, themes) = cs.split_once("var light").unwrap();
+    let (light, dark) = themes.split_once("var dark").unwrap();
+    // A collection of one mode is in the dictionary itself, the others in each theme.
+    assert!(base.contains("this[\"Gap\"] = 8d;"), "{cs}");
+    // A one-mode variable that reads a themed one differs by theme, so it is in each theme.
+    assert!(!base.contains("[\"Tint\"]") && dark.contains("dark[\"Tint\"] = new SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));"), "{cs}");
+    assert!(light.contains("light[\"Tint\"] = new SolidColorBrush(Color.FromArgb(0x80, 0x00, 0x00, 0xFF));"), "{cs}");
+    for want in [
+        "[\"ColorPrimary\"] = new SolidColorBrush(Color.FromArgb(0x80, 0x00, 0x00, 0xFF));",
+        "[\"Radius\"] = new CornerRadius(4d);",
+        "[\"Label\"] = \"Say \\\"hi\\\"\";",
+        "[\"On\"] = false;",
+        "[\"Accent\"] = new SolidColorBrush(Color.FromArgb(0xFF, 0x00, 0x00, 0x00));",
+        // An alias into another collection reads it in the same theme.
+        "[\"Ink\"] = new SolidColorBrush(Color.FromArgb(0x80, 0x00, 0x00, 0xFF));",
+        "ThemeDictionaries[\"Light\"] = light;",
+    ] {
+        assert!(light.contains(want), "{want:?} in\n{light}");
+    }
+    for want in [
+        "dark[\"Radius\"] = new CornerRadius(6.5d);",
+        "dark[\"Accent\"] = new SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));",
+        "dark[\"Ink\"] = new SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));",
+    ] {
+        assert!(dark.contains(want), "{want:?} in\n{dark}");
+    }
+    let warned = |what: &str| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(what));
+    // A third mode and a string longer than C# literals are written are both reported.
+    assert!(warned("Contrast") && warned("`long`: cut"), "{r}");
+    // Keys stay the same when only some collections are exported; an alias still reads its theme.
+    let only = ex(&mut s, "variable.export", json!({"format": "uno", "collections": ["Spacing"]}))["text"].as_str().unwrap().to_string();
+    assert!(only.contains("this[\"Gap\"] = 8d;") && only.contains("dark[\"Tint\"]") && !only.contains("Radius"), "{only}");
+    // A Display P3 file's colours are written as the sRGB that `Color.FromArgb` reads.
+    ex(&mut s, "variable.create", json!({"collection": "Spacing", "name": "tone", "type": "color", "value": "#cc6633"}));
+    let spacing =
+        |s: &mut Session| ex(s, "variable.export", json!({"format": "uno", "collections": ["Spacing"]}))["text"].as_str().unwrap().to_string();
+    let tone = |cs: &str| cs.lines().find(|l| l.contains("\"Tone\"")).unwrap_or_default().to_string();
+    let srgb = spacing(&mut s);
+    ex(&mut s, "file.colorProfile", json!({"profile": "displayP3", "convert": false}));
+    let p3 = spacing(&mut s);
+    assert!(!tone(&srgb).is_empty() && tone(&srgb) != tone(&p3), "{srgb}\n{p3}");
+}
+
+#[test]
+fn uno_keys_of_names_that_collide_survive_a_reorder() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Size"}));
+    ex(&mut s, "variable.create", json!({"collection": "Size", "name": "a b", "type": "number", "value": 1}));
+    ex(&mut s, "variable.create", json!({"collection": "Size", "name": "a-b", "type": "number", "value": 2}));
+    let export = |s: &mut Session| ex(s, "variable.export", json!({"format": "uno"}))["text"].as_str().unwrap().to_string();
+    let before = export(&mut s);
+    ex(&mut s, "variable.move", json!({"variables": ["a-b"], "before": "a b"}));
+    let after = export(&mut s);
+    // Each value keeps its key; only the line order may change.
+    for line in before.lines().filter(|l| l.contains("this[")) {
+        assert!(after.contains(line), "{line:?} in\n{after}");
+    }
+}
+
+#[test]
 fn dart_export_names_are_valid_dart() {
     let mut s = Session::new();
     ex(&mut s, "variable.createCollection", json!({"name": "2 brand-tokens", "modes": ["Default", "high contrast"]}));
@@ -881,4 +968,19 @@ fn plain_design_tokens_update_the_default_mode() {
     let radius = s.doc().unwrap().variables.get("radius").unwrap().clone();
     assert_eq!(radius.values.get(&coll.modes[0].id), Some(&VariableValue::Number(10.0)));
     assert_eq!(radius.values.get(&coll.modes[1].id), Some(&VariableValue::Number(6.5)), "the other mode keeps its value");
+}
+
+// A tokens file of only an empty collection (#3499) reads back: it has no `$value` anywhere, only
+// the modes our extension lists.
+#[test]
+fn design_tokens_of_an_empty_collection_round_trip() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Empty", "modes": ["Light", "Dark"]}));
+    let text = ex(&mut s, "variable.export", json!({"format": "dtcg"}))["text"].as_str().unwrap().to_string();
+
+    let mut t = Session::new();
+    ex(&mut t, "variable.import", json!({"variables": text}));
+    let coll = t.doc().unwrap().variables.collection("Empty").expect("the empty collection reads back").clone();
+    let modes: Vec<&str> = coll.modes.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(modes, ["Light", "Dark"]);
 }

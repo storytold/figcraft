@@ -29,3 +29,16 @@ fn create_node_reports_a_font_style_drawn_in_another_face() {
     let w = out["warnings"][0].as_str().unwrap();
     assert!(w.contains(&family) && w.contains("`Black`") && w.contains("nearest"), "{w}");
 }
+
+#[test]
+fn create_node_and_set_properties_report_a_font_family_that_isnt_installed() {
+    let mut c = Client::new();
+    // Until the installed fonts are indexed no family counts as missing (the CLI indexes them on demand).
+    let _ = c.run("text.rescanFonts", json!({}));
+    let out = c.ok("create_node", json!({"type": "text", "text": "Hi", "props": {"fontFamily": "Robotoo 7f3a"}}));
+    let w = out["warnings"][0].as_str().unwrap();
+    assert!(w.contains("Robotoo 7f3a") && w.contains("isn't installed"), "{w}");
+    let out = c.ok("set_properties", json!({"ids": [out["id"].clone()], "props": {"fontFamily": "Robotoo 7f3b"}}));
+    let w = out["warnings"][0].as_str().unwrap();
+    assert!(w.contains("Robotoo 7f3b") && w.contains("isn't installed"), "{w}");
+}

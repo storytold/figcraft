@@ -5,8 +5,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use figcraft_color::{BlendMode, Paint, PaintKind};
-use figcraft_doc::{Document, EffectKind, Node, NodeId, NodeKind, StrokeAlign, StrokeJoin};
+use figcraft_doc::{Document, Effect, EffectKind, Node, NodeId, NodeKind, StrokeAlign, StrokeJoin};
 use figcraft_geom::{Affine, BezPath, Rect, Shape};
+use figcraft_pathops::PathOpsError;
 use tiny_skia::{FillRule, FilterQuality, IntRect, Mask, MaskType, Pixmap, PixmapPaint, Transform};
 
 use crate::backdrop::{self, Under};
@@ -38,12 +39,19 @@ pub struct Ctx<'a, 'd> {
     pub under: Option<&'a Under<'a>>,
     /// Seconds into animated GIFs (0: their first frame; only the presenter plays them).
     pub time: f64,
+    /// What code shaders read ([`crate::Live`]).
+    pub live: crate::Live,
     /// Paint bounds already worked out in this render.
     pub bounds: &'a Bounds<'d>,
     /// Drawing only what a pass-through layer casts its shadows from, before it draws again onto
     /// the canvas: layers inside don't draw twice themselves (nested, the draws would double at
     /// each level).
     pub casting: bool,
+    /// Drawing a mask's pixels: a shown mask in it masks without drawing itself too (nested shown
+    /// masks would otherwise draw twice at each level).
+    pub masking: bool,
+    /// [`crate::Options::dark_sections`].
+    pub dark_sections: bool,
 }
 
 /// What one render works out about layers with children, which a walk down their subtree finds:
@@ -58,6 +66,8 @@ pub struct Bounds<'a> {
     paint: std::cell::RefCell<IdMap<BoundsKey, (Rect, usize)>>,
     pub(crate) splat: std::cell::RefCell<IdMap<NodeId, (bool, usize)>>,
     nodes: std::cell::RefCell<IdMap<NodeId, Option<&'a Node>>>,
+    /// Each parent's children's box sides ([`snapped_box`]).
+    edges: std::cell::RefCell<IdMap<NodeId, Edges>>,
 }
 
 impl<'a> Bounds<'a> {
@@ -223,7 +233,7 @@ fn paint_each(
     let stretch = crate::paint::max_stretch(a, b, c, d);
     for p in paints {
         let k = if matches!(p.kind, PaintKind::Image(_)) { stretch } else { scale };
-        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, ctx.time, ctx.preview) else { continue };
+        let Some(prep) = prepare_at(p, w, h, k, ctx.doc, (ctx.time, ctx.live.time), ctx.preview) else { continue };
         let prep = if ctx.magnified_image_pixels && matches!(p.kind, PaintKind::Image(_)) { pixels_when_magnified(prep, scale) } else { prep };
         let prep = if matches!(p.kind, PaintKind::Image(_)) { averaged_when_shrunk(prep, path, xf, (pix.width(), pix.height())) } else { prep };
         let paint = tiny_skia::Paint { shader: prep.shader(), anti_alias: true, blend_mode: ts_blend(p.blend), ..Default::default() };
@@ -275,7 +285,10 @@ fn side_strokes(n: &Node) -> Option<Arc<BezPath>> {
         return None;
     }
     let c = &n.corners;
-    Some(Arc::new(if c.uniform() == Some(0.0) {
+    // A dynamic stroke wobbles each side's band along the shape's own path.
+    Some(Arc::new(if props.dynamic.is_some() {
+        cut_side_strokes(n, &figcraft_doc::geometry::shape_path(n)?, sides)
+    } else if c.uniform() == Some(0.0) {
         figcraft_pathops::rect_side_strokes(n.width, n.height, sides, props.align)
     } else if c.style.is_round() {
         figcraft_pathops::rounded_side_strokes(n.width, n.height, c.radii, c.smoothing, sides, props.align)
@@ -284,10 +297,10 @@ fn side_strokes(n: &Node) -> Option<Arc<BezPath>> {
     }))
 }
 
-/// A plain stroke: no dashes, width profile or brush.
+/// A plain stroke: no dashes, width profile, brush or wobble.
 fn plain_stroke(n: &Node) -> bool {
     let props = &n.stroke;
-    props.dashes.is_empty() && props.profile().is_none() && props.brush.is_none()
+    props.dashes.is_empty() && props.profile().is_none() && props.brush.is_none() && props.dynamic.is_none()
 }
 
 /// Whether a closed node's inside/outside stroke is an even-odd ring of two outlines ([`ring`]).
@@ -296,11 +309,27 @@ fn ring_stroke(n: &Node, closed: bool) -> bool {
     plain_stroke(n) && closed && props.align != StrokeAlign::Center
         // An outside ring grows square corners as miters; other joins take the generic outline.
         && !(props.align == StrokeAlign::Outside && props.join != StrokeJoin::Miter && n.corners.radii.contains(&0.0))
+        // Inside, the corners moved in by the weight must still fit the box moved in, or the ring
+        // would refit them and its band would narrow round the corner. (Outside they always fit,
+        // and a weight that fits also fits at half.)
+        && (props.align != StrokeAlign::Inside || offset_corners_fit(n, props.weight))
+}
+
+/// Whether `n`'s drawn corner radii, moved `inset` inwards, still fit its box moved in as much, so
+/// [`ring`] offsets them as they are. True for a shape [`ring`] doesn't draw as a rounded box, or
+/// one inset to nothing.
+fn offset_corners_fit(n: &Node, inset: f64) -> bool {
+    let (ww, hh) = (n.width - 2.0 * inset, n.height - 2.0 * inset);
+    if !(ww > 0.0 && hh > 0.0 && n.corners.style.is_round() && n.corners.smoothing == 0.0) {
+        return true;
+    }
+    let moved = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii).map(|r| if r > 0.0 { (r - inset).max(0.0) } else { 0.0 });
+    figcraft_geom::fit_radii(ww, hh, moved).iter().zip(moved).all(|(a, b)| (a - b).abs() <= 1e-9 * b.max(1.0))
 }
 
 /// A rect's or full ellipse's outline moved `inset` inwards (outwards when negative), `None` for
 /// other shapes or one inset to nothing.
-fn ring(n: &Node, inset: f64) -> Option<BezPath> {
+pub(crate) fn ring(n: &Node, inset: f64) -> Option<BezPath> {
     let (x0, y0, ww, hh) = (inset, inset, n.width - 2.0 * inset, n.height - 2.0 * inset);
     if ww <= 0.0 || hh <= 0.0 {
         return None;
@@ -314,7 +343,8 @@ fn ring(n: &Node, inset: f64) -> Option<BezPath> {
         | NodeKind::Section { .. }
             if n.corners.style.is_round() && n.corners.smoothing == 0.0 =>
         {
-            let radii = n.corners.radii.map(|r| if r > 0.0 { (r - inset).max(0.0) } else { 0.0 });
+            // The drawn (fitted) radii, offset: a constant-width band round the corner as drawn.
+            let radii = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii).map(|r| if r > 0.0 { (r - inset).max(0.0) } else { 0.0 });
             let mut p = figcraft_geom::rounded_rect(ww, hh, radii, 0.0);
             p.apply_affine(Affine::translate((x0, y0)));
             Some(p)
@@ -330,7 +360,10 @@ fn ring(n: &Node, inset: f64) -> Option<BezPath> {
 fn cut_side_strokes(n: &Node, path: &BezPath, sides: [f64; 4]) -> BezPath {
     let band = |weight| figcraft_pathops::stroke_outline(path, &figcraft_doc::StrokeProps { weight, sides: None, ..n.stroke.clone() }, true);
     if sides.iter().all(|w| *w == sides[0]) {
-        return band(sides[0]);
+        // Side strokes fill even-odd: a centred band (non-zero, where a wobble or brush overlaps
+        // itself) is simplified first, as the cut sides below are by their boolean.
+        let b = band(sides[0]);
+        return if n.stroke.align == StrokeAlign::Center { figcraft_pathops::simplify(&b).unwrap_or(b) } else { b };
     }
     let (w, h) = (n.width, n.height);
     let mid = w.min(h) / 2.0;
@@ -353,6 +386,27 @@ fn cut_side_strokes(n: &Node, path: &BezPath, sides: [f64; 4]) -> BezPath {
         }
     }
     out
+}
+
+/// A text layout's glyph outlines grouped by style, in style order: each style's glyphs, then its
+/// decorations, in the layout's own space (as the canvas and PDF group them).
+pub fn text_style_paths(layout: &figcraft_text::TextLayout) -> std::collections::BTreeMap<usize, BezPath> {
+    let mut by_style: std::collections::BTreeMap<usize, BezPath> = std::collections::BTreeMap::new();
+    for g in &layout.glyphs {
+        by_style.entry(g.style).or_default().extend(g.path().elements().iter().copied());
+    }
+    for d in &layout.decorations {
+        by_style.entry(d.style).or_default().extend(d.path().elements().iter().copied());
+    }
+    by_style
+}
+
+/// The areas text layer `n`'s strokes paint, a style at a time in its layout's own space, with how
+/// far down the layer that space sits. Stroked there and moved after, a wobble or brush seeded
+/// along the glyphs draws as the canvas draws it.
+pub fn text_stroke_areas(n: &Node) -> Option<(Vec<Arc<BezPath>>, f64)> {
+    let (layout, dy) = figcraft_text::layout_node(n)?;
+    Some((text_style_paths(&layout).values().map(|g| stroke_area(n, g, true)).collect(), dy))
 }
 
 /// The stroke area of a node in local coordinates.
@@ -464,7 +518,10 @@ fn cached_stroke_outline(n: &Node, path: &BezPath, closed: bool) -> Arc<BezPath>
         (p.t.to_bits(), p.scale.to_bits(), p.bias.to_bits()).hash(&mut h);
     }
     if let Some(b) = &props.brush {
-        (&b.preset, b.spacing.to_bits(), b.size_jitter.to_bits(), b.rotation_jitter.to_bits(), b.scatter.to_bits(), b.seed).hash(&mut h);
+        (&b.preset, b.spacing.to_bits(), b.size_jitter.to_bits(), b.rotation_jitter.to_bits(), b.scatter.to_bits(), b.seed, b.reversed).hash(&mut h);
+    }
+    if let Some(d) = &props.dynamic {
+        ("dynamic", d.frequency.to_bits(), d.wiggle.to_bits(), d.smoothing.to_bits()).hash(&mut h);
     }
     let key = h.finish();
     if let Some(p) = locked(stroke_cache()).get(key) {
@@ -507,25 +564,38 @@ pub fn node_outline(doc: &Document, n: &Node) -> Option<(BezPath, FillRule)> {
     node_outline_at(doc, n, 0)
 }
 
+/// A boolean group's result, `depth` levels into a nesting. The error: an operand that can't be
+/// read as drawn, or a fold (its own or a nested boolean's) past the path operations' caps, which
+/// refuses the whole group rather than leave that operand out.
+fn boolean_outline(doc: &Document, n: &Node, op: figcraft_doc::BoolOp, depth: usize) -> Result<BezPath, PathOpsError> {
+    let mut operands: Vec<(BezPath, figcraft_doc::BoolOp)> = Vec::new();
+    for c in n.children.iter().filter_map(|c| doc.node(*c)).filter(|c| c.visible) {
+        let Some((mut p, rule)) = subtree_outline_at(doc, c, depth + 1, true)? else { continue };
+        p.apply_affine(c.transform);
+        // The fold reads operands non-zero. An even-odd one (a vector with holes) is
+        // normalized first; a nested boolean's result already is.
+        if rule == FillRule::EvenOdd && !matches!(c.kind, NodeKind::BooleanOp { .. }) {
+            p = crate::boolean::solid_operand(p, true)?;
+        }
+        operands.push((p, c.bool_op.unwrap_or(op)));
+    }
+    // The group's corner radius rounds what is still sharp in the fold.
+    crate::boolean::result_try(&operands, n.corners.radii[0], n.corners.smoothing)
+}
+
+/// [`node_outline_at`] for a boolean operand: a nested boolean's refusal is the error.
+fn operand_outline_at(doc: &Document, n: &Node, depth: usize) -> Result<Option<(BezPath, FillRule)>, PathOpsError> {
+    match &n.kind {
+        NodeKind::BooleanOp { op } => boolean_outline(doc, n, *op, depth).map(|p| Some((p, FillRule::EvenOdd))),
+        _ => Ok(node_outline_at(doc, n, depth)),
+    }
+}
+
 /// [`node_outline`] `depth` levels into a boolean or group nesting (one budget for both).
 fn node_outline_at(doc: &Document, n: &Node, depth: usize) -> Option<(BezPath, FillRule)> {
     match &n.kind {
-        NodeKind::BooleanOp { op } => {
-            let operands: Vec<(BezPath, figcraft_doc::BoolOp)> = n
-                .children
-                .iter()
-                .filter_map(|c| doc.node(*c))
-                .filter(|c| c.visible)
-                .filter_map(|c| {
-                    let (mut p, _) = subtree_outline_at(doc, c, depth + 1, true)?;
-                    p.apply_affine(c.transform);
-                    Some((p, c.bool_op.unwrap_or(*op)))
-                })
-                .collect();
-            // Past the path operations' caps the group has no outline: it draws without its result. The
-            // group's corner radius rounds what is still sharp in the fold.
-            crate::boolean::result_cached(&operands, n.corners.radii[0], n.corners.smoothing).map(|p| (p, FillRule::EvenOdd))
-        }
+        // Past the path operations' caps the group has no outline: it draws without its result.
+        NodeKind::BooleanOp { op } => boolean_outline(doc, n, *op, depth).map_or_else(crate::boolean::refusal, Some).map(|p| (p, FillRule::EvenOdd)),
         NodeKind::Text(_) => {
             let (l, dy) = figcraft_text::layout_node(n)?;
             let mut p = l.to_path();
@@ -564,45 +634,51 @@ fn node_outline_at(doc: &Document, n: &Node, depth: usize) -> Option<(BezPath, F
 
 /// The union outline of a node and its descendants (for booleans of groups/frames).
 pub fn subtree_outline(doc: &Document, n: &Node, depth: usize) -> Option<(BezPath, FillRule)> {
-    subtree_outline_at(doc, n, depth, false)
+    // Only boolean operands are cleaned up, so this never fails.
+    subtree_outline_at(doc, n, depth, false).ok().flatten()
 }
 
 /// Boolean operands with only a stroke contribute the painted band, not their interior.
-fn subtree_outline_at(doc: &Document, n: &Node, depth: usize, stroke_only: bool) -> Option<(BezPath, FillRule)> {
+/// As an operand (`stroke_only`), a group's pieces are each normalized before they are laid side
+/// by side, so they add up to their union under the non-zero rule (holes and mirrored layers too);
+/// a piece that can't be normalized is the error.
+fn subtree_outline_at(doc: &Document, n: &Node, depth: usize, stroke_only: bool) -> Result<Option<(BezPath, FillRule)>, PathOpsError> {
     if depth > 64 {
-        return None;
+        return Ok(None);
     }
-    match &n.kind {
+    let piece = |p: BezPath, rule: FillRule| if stroke_only { crate::boolean::solid_operand(p, rule == FillRule::EvenOdd) } else { Ok(p) };
+    Ok(match &n.kind {
         NodeKind::Group | NodeKind::Frame | NodeKind::Component { .. } | NodeKind::Instance { .. } if !n.children.is_empty() => {
             let mut out = BezPath::new();
             if n.kind.is_frame_like()
                 && let Some(p) = figcraft_doc::geometry::shape_path(n)
             {
                 if n.fills.iter().any(|f| f.visible) {
-                    out.extend(p.elements().iter().copied());
+                    out.extend(piece(p, FillRule::Winding)?.elements().iter().copied());
                 } else if stroke_only && n.has_visible_stroke() {
-                    out.extend(operand_stroke(n, &p, true).elements().iter().copied());
+                    out.extend(piece((*operand_stroke(n, &p, true)).clone(), FillRule::Winding)?.elements().iter().copied());
                 }
             }
             for c in n.children.iter().filter_map(|c| doc.node(*c)) {
                 if !c.visible {
                     continue;
                 }
-                if let Some((mut p, _)) = subtree_outline_at(doc, c, depth + 1, stroke_only) {
+                if let Some((mut p, rule)) = subtree_outline_at(doc, c, depth + 1, stroke_only)? {
                     p.apply_affine(c.transform);
-                    out.extend(p.elements().iter().copied());
+                    out.extend(piece(p, rule)?.elements().iter().copied());
                 }
             }
             Some((out, FillRule::Winding))
         }
         _ if stroke_only && !n.fills.iter().any(|p| p.visible) && n.has_visible_stroke() => {
-            let (path, _) = node_outline_at(doc, n, depth)?;
+            let Some((path, _)) = operand_outline_at(doc, n, depth)? else { return Ok(None) };
             let path = if matches!(n.kind, NodeKind::Text(_)) { path } else { figcraft_doc::geometry::stroke_geometry(n).unwrap_or(path) };
             let closed = figcraft_doc::geometry::is_closed(n) || matches!(n.kind, NodeKind::BooleanOp { .. });
             Some(((*operand_stroke(n, &path, closed)).clone(), FillRule::Winding))
         }
+        _ if stroke_only => operand_outline_at(doc, n, depth)?,
         _ => node_outline_at(doc, n, depth),
-    }
+    })
 }
 
 fn device_rect(xf: Affine, r: Rect) -> Rect {
@@ -787,7 +863,7 @@ fn shadows_only(n: &Node) -> bool {
         && !n.isolates_children()
         && n.effects
             .iter()
-            .filter(|e| e.visible)
+            .filter(|e| e.shows())
             .all(|e| matches!(&e.kind, EffectKind::DropShadow(s) if s.blend == BlendMode::Normal || s.color.a <= 0.0))
 }
 
@@ -813,7 +889,7 @@ pub(crate) fn outline_cast(doc: &Document, n: &Node, lod: bool) -> Option<Vec<sh
 fn needs_layer(n: &Node) -> bool {
     n.opacity < 0.999
         || !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough)
-        || n.effects.iter().any(|e| e.visible)
+        || n.effects.iter().any(Effect::shows)
         || n.isolates_children()
 }
 
@@ -875,6 +951,11 @@ impl Drop for LayerDepth {
     }
 }
 
+/// `n` as this render draws it, when that differs: a section in dark tones on a dark interface.
+pub(crate) fn toned(ctx: &Ctx, n: &Node) -> Option<Box<Node>> {
+    if ctx.dark_sections { n.section_in_dark() } else { None }
+}
+
 /// Draw node `id` onto `pix`, where `parent_xf` maps the parent's space to `pix` pixels.
 pub fn draw_node(ctx: &Ctx, pix: &mut Pixmap, id: NodeId, parent_xf: Affine, depth: usize) {
     if let Some(n) = ctx.doc.node(id) {
@@ -884,13 +965,18 @@ pub fn draw_node(ctx: &Ctx, pix: &mut Pixmap, id: NodeId, parent_xf: Affine, dep
 
 /// [`draw_node`] for a node already looked up.
 fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: usize) {
+    let toned = toned(ctx, n);
+    let n = toned.as_deref().unwrap_or(n);
+    // Its drop shadows as drawn: an unclipped frame's without their spread.
+    let cast = n.without_ignored_spread();
+    let n = cast.as_deref().unwrap_or(n);
     let id = n.id;
     if depth > crate::MAX_EXPORT_DEPTH || ctx.skip.contains(&id) {
         return;
     }
     let _depth = LayerDepth::enter(depth);
     let outline = ctx.outline_mode || ctx.outlined.contains(&id);
-    if n.is_mask || n.opacity <= 0.0 && n.visible {
+    if n.is_mask && !n.show_mask || n.opacity <= 0.0 && n.visible {
         return;
     }
     if !n.visible {
@@ -1075,8 +1161,10 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     } else {
         // Kept apart, the backdrop isn't in the layer yet: the shadows are cast from the content
         // with the layer effects it will get (a copy only when it gets some).
-        let layer_fx =
-            n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::LayerBlur(_) | EffectKind::Noise(_) | EffectKind::Texture(_)));
+        let layer_fx = n
+            .effects
+            .iter()
+            .any(|e| e.shows() && matches!(e.kind, EffectKind::LayerBlur(_) | EffectKind::Noise(_) | EffectKind::Texture(_) | EffectKind::Shader(_)));
         let content = (casts && layer_fx).then(|| {
             let mut c = layer.clone();
             layer_effects(ctx, &mut c, n, id, lxf);
@@ -1135,7 +1223,7 @@ fn blends_through(doc: &Document, n: &Node, backdrop: bool) -> bool {
     if n.blend != BlendMode::PassThrough || n.opacity < 0.999 || backdrop {
         return false;
     }
-    if !n.effects.iter().filter(|e| e.visible).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))) {
+    if !n.effects.iter().filter(|e| e.shows()).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_))) {
         return false;
     }
     if shadow::inner_from_pixels(doc, n) && n.effects.iter().any(|e| e.visible && matches!(e.kind, EffectKind::InnerShadow(_))) {
@@ -1168,13 +1256,18 @@ fn backdrop_layer(ctx: &Ctx, pix: &Pixmap, n: &Node, sh: &shadow::Outline, at: (
     backdrop::effects(n, backdrop::EffectFrame { shape: sh, back: &back, pad, size: (lw, lh), xf: lxf, scale: ctx.scale })
 }
 
-/// Node `n`'s layer blur, noise and texture on its `layer`, in list order.
+/// Node `n`'s layer blur, noise, texture and shader on its `layer`, in list order.
 fn layer_effects(ctx: &Ctx, layer: &mut Pixmap, n: &Node, id: NodeId, lxf: Affine) {
     for e in n.effects.iter().filter(|e| e.visible) {
         match &e.kind {
             EffectKind::LayerBlur(b) => blur::apply(layer, b, (n.width, n.height), lxf, ctx.scale),
             EffectKind::Noise(nz) => grain::noise(layer, nz, lxf, id.0 as u32),
             EffectKind::Texture(t) => grain::texture(layer, t, lxf, ctx.scale, id.0 as u32),
+            EffectKind::Shader(s) => {
+                // The pointer in the layer's own coordinates.
+                let pointer = ctx.live.pointer.map(|p| ctx.doc.world_transform(id).inverse() * p);
+                crate::shader::shader(layer, s, lxf, (n.width, n.height), ctx.live.time, pointer);
+            }
             _ => {}
         }
     }
@@ -1237,6 +1330,162 @@ fn fill_vector_regions(ctx: &Ctx, pix: &mut Pixmap, n: &Node, network: &figcraft
             fill_with(pix, &tp, paints, pw, ph, xf * frame, rule, ctx, isolates_paints(n));
         }
     }
+}
+
+/// `n`'s box in its parent's space, when its fill can meet a sibling's along an edge with nothing
+/// else drawn against it: a visible, unrotated, square-cornered rectangle or frame with a fill and
+/// no stroke, effect or children.
+fn snapping_box(n: &Node) -> Option<Rect> {
+    let boxed = matches!(n.kind, NodeKind::Rectangle | NodeKind::Frame) && n.corners.uniform() == Some(0.0);
+    let filled = n.fills.iter().any(|p| p.visible && p.opacity > 0.0);
+    let bare = !n.has_visible_stroke() && n.children.is_empty() && !n.effects.iter().any(Effect::shows);
+    if !(boxed && filled && bare && n.visible && !n.is_mask && n.opacity > 0.0 && lod::axis_aligned(n.transform)) {
+        return None;
+    }
+    let b = figcraft_geom::transform_rect_bbox(n.transform, n.local_rect());
+    (b.width() > 1e-3 && b.height() > 1e-3).then_some(b)
+}
+
+/// What `n` lends a sibling's edge when the sibling snaps to it: its box and whether it is opaque
+/// (see [`snapped_box`]); None when it has no box to meet along an edge.
+pub(crate) fn snap_edge(n: &Node) -> Option<(Rect, bool)> {
+    snapping_box(n).map(|b| (b, opaque_box(n)))
+}
+
+/// Whether `n` covers its box at full alpha, normally blended: drawn twice over a strip, it looks
+/// the same.
+fn opaque_box(n: &Node) -> bool {
+    use figcraft_color::BlendMode as B;
+    let fills = || n.fills.iter().filter(|p| p.visible);
+    n.opacity >= 1.0 && matches!(n.blend, B::Normal | B::PassThrough) && fills().all(|p| p.blend == B::Normal) && fills().any(crate::shadow::opaque)
+}
+
+/// A box's sides (left, top, right, bottom): where each lies and the stretch along it.
+fn sides(b: Rect) -> [(f64, (f64, f64)); 4] {
+    [(b.x0, (b.y0, b.y1)), (b.y0, (b.x0, b.x1)), (b.x1, (b.y0, b.y1)), (b.y1, (b.x0, b.x1))]
+}
+
+/// How near, in units, sides lie to count as on one line, and stretches along it to count as
+/// meeting: float noise in stored positions, not a gap anyone drew.
+const EDGE_EPS: f64 = 1.0 / 4096.0;
+
+/// A stretch of a line covered by box sides, merged, where across the line they lie, and whether
+/// all their boxes are [`opaque_box`]es.
+#[derive(Clone, Copy)]
+struct Span {
+    lo: f64,
+    hi: f64,
+    at_lo: f64,
+    at_hi: f64,
+    opaque: bool,
+}
+
+/// Sides of boxes by which side they are and where they lie (to [`EDGE_EPS`]): the stretches
+/// along that line they cover, merged and in order.
+type Edges = HashMap<(usize, i64), Vec<Span>>;
+
+fn edge_key(side: usize, at: f64) -> (usize, i64) {
+    (side, (at / EDGE_EPS).round() as i64)
+}
+
+/// The sides of `parent`'s children's [`snapping_box`]es, but for those in `skip` (not drawn here).
+fn box_edges<'a>(doc: &'a Document, bounds: &Bounds<'a>, parent: &Node, skip: &[NodeId]) -> Edges {
+    let mut edges = Edges::new();
+    for n in parent.children.iter().filter(|c| !skip.contains(c)).filter_map(|&c| bounds.node(doc, c)) {
+        let Some(b) = snapping_box(n) else { continue };
+        let opaque = opaque_box(n);
+        for (side, (at, (lo, hi))) in sides(b).into_iter().enumerate() {
+            edges.entry(edge_key(side, at)).or_default().push(Span { lo, hi, at_lo: at, at_hi: at, opaque });
+        }
+    }
+    for spans in edges.values_mut() {
+        spans.sort_by(|a, b| a.lo.total_cmp(&b.lo));
+        let mut merged: Vec<Span> = Vec::with_capacity(spans.len());
+        for &s in spans.iter() {
+            match merged.last_mut() {
+                Some(last) if s.lo <= last.hi + EDGE_EPS => {
+                    last.hi = last.hi.max(s.hi);
+                    last.at_lo = last.at_lo.min(s.at_lo);
+                    last.at_hi = last.at_hi.max(s.at_hi);
+                    last.opaque &= s.opaque;
+                }
+                _ => merged.push(s),
+            }
+        }
+        *spans = merged;
+    }
+    edges
+}
+
+/// The merged stretch of `side` sides, all within `tol` (at most [`EDGE_EPS`]) of the line at
+/// `at`, that covers the whole of `lo..hi`.
+fn covering(edges: &Edges, side: usize, at: f64, (lo, hi): (f64, f64), tol: f64) -> Option<Span> {
+    let (_, k) = edge_key(side, at);
+    (k.saturating_sub(1)..=k.saturating_add(1)).find_map(|k| {
+        let spans = edges.get(&(side, k))?;
+        let s = spans[..spans.partition_point(|s| s.lo <= lo + EDGE_EPS)].last()?;
+        (s.hi >= hi - EDGE_EPS && (s.at_lo - at).abs() <= tol && (s.at_hi - at).abs() <= tol).then_some(*s)
+    })
+}
+
+/// `n`'s box drawn at `xf`, in device pixels, its sides that meet sibling boxes (all
+/// [`snapping_box`]es) along their whole length moved to a whole pixel; None when no side does.
+/// Each covering part of the pixels along their shared edge, two layers would let a hairline of
+/// what lies under them show through (#544). Sides whose stretches match round to the nearest
+/// pixel alike; a side meeting part of a longer one, which keeps its place, rounds outward over
+/// it when both are [`opaque_box`]es (translucent, the strip drawn twice would show darker) and
+/// stays put otherwise. A side, or part of one, meeting nothing keeps its exact coverage.
+pub(crate) fn snapped_box(ctx: &Ctx, n: &Node, xf: Affine) -> Option<Rect> {
+    let b = snapping_box(n)?;
+    let parent = n.parent?;
+    if !lod::axis_aligned(xf) {
+        return None;
+    }
+    // Parent space to device: unrotated, perhaps flipped.
+    let to_dev = xf * n.transform.inverse();
+    let c = to_dev.as_coeffs();
+    let sides = sides(b);
+    let opaque = opaque_box(n);
+    // For a side that meets others: Some(the line, in parent space, that it and the sides it
+    // matches all round to the nearest pixel), or None to round outward. None for one that doesn't.
+    let rounding: [Option<Option<f64>>; 4] = {
+        let mut cache = ctx.bounds.edges.borrow_mut();
+        let edges = cache
+            .entry(parent)
+            .or_insert_with(|| ctx.bounds.node(ctx.doc, parent).map(|p| box_edges(ctx.doc, ctx.bounds, p, ctx.skip)).unwrap_or_default());
+        std::array::from_fn(|side| {
+            let (at, along) = sides[side];
+            // A real gap or overlap a sixteenth of a device pixel wide or more is not a shared edge.
+            let tol = EDGE_EPS.min(1.0 / 16.0 / c[if side % 2 == 0 { 0 } else { 3 }].abs());
+            let theirs = covering(edges, (side + 2) % 4, at, along, tol)?;
+            let ours = covering(edges, side, at, along, tol);
+            let matched = ours.is_some_and(|o| (o.lo - theirs.lo).abs() <= EDGE_EPS && (o.hi - theirs.hi).abs() <= EDGE_EPS);
+            // Both sides of the line pick the same one, so a hair apart they still round alike.
+            let line = matched.then(|| ours.map_or(at, |o| o.at_lo).min(theirs.at_lo));
+            (matched || opaque && theirs.opaque).then_some(line)
+        })
+    };
+    if rounding.iter().all(Option::is_none) {
+        return None;
+    }
+    let dev = [
+        (to_dev * figcraft_geom::Point::new(b.x0, 0.0)).x,
+        (to_dev * figcraft_geom::Point::new(0.0, b.y0)).y,
+        (to_dev * figcraft_geom::Point::new(b.x1, 0.0)).x,
+        (to_dev * figcraft_geom::Point::new(0.0, b.y1)).y,
+    ];
+    let [x0, y0, x1, y1] = std::array::from_fn(|side| {
+        let v = dev[side];
+        match rounding[side] {
+            None => v,
+            Some(Some(line)) if side % 2 == 0 => (to_dev * figcraft_geom::Point::new(line, 0.0)).x.round(),
+            Some(Some(line)) => (to_dev * figcraft_geom::Point::new(0.0, line)).y.round(),
+            Some(None) if v < dev[(side + 2) % 4] => v.floor(),
+            Some(None) => v.ceil(),
+        }
+    });
+    let s = Rect::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+    (s.is_finite() && s.width() > 0.0 && s.height() > 0.0).then_some(s)
 }
 
 /// Fills `n`'s closed outline `path` (by `rule`, drawn at `xf`) with `paints`, out to the middle of
@@ -1328,7 +1577,7 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
         }
         _ => {
             let closed = figcraft_doc::geometry::is_closed(n) || matches!(n.kind, NodeKind::BooleanOp { .. });
-            let splatted = ctx.lod && closed && lod::splat_fills(pix, n, xf);
+            let splatted = ctx.lod && closed && lod::splat_fills(ctx, pix, n, xf);
             let clips = n.clip && n.kind.is_frame_like() && !n.children.is_empty();
             let styled_network = region_painted(n);
             // The outline fills, clips children to rounded corners and strokes booleans.
@@ -1338,20 +1587,17 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                 if let Some(network) = styled_network {
                     fill_vector_regions(ctx, pix, n, network, xf);
                 } else if let Some((path, rule)) = &outline {
-                    fill_outline(ctx, pix, n, &n.fills, path, *rule, xf);
+                    let snapped = snapped_box(ctx, n, xf).map(|s| figcraft_geom::transform_rect_bbox(xf.inverse(), s).to_path(0.1));
+                    fill_outline(ctx, pix, n, &n.fills, snapped.as_ref().unwrap_or(path), *rule, xf);
                 }
             }
             if let Some(f) = over_fills {
                 f(pix);
             }
-            if !matches!(n.kind, NodeKind::BooleanOp { .. }) && !n.children.is_empty() && !n.hides_contents() {
-                if clips {
-                    draw_children_clipped(ctx, pix, n, xf, depth, outline.as_ref().map(|(p, _)| p));
-                } else {
-                    draw_children(ctx, pix, n, xf, depth);
+            let stroke = |pix: &mut Pixmap| {
+                if !n.has_visible_stroke() {
+                    return;
                 }
-            }
-            if n.has_visible_stroke() {
                 let geom = match &n.kind {
                     NodeKind::BooleanOp { .. } => outline.as_ref().map(|(p, _)| p.clone()),
                     _ => figcraft_doc::geometry::stroke_geometry(n),
@@ -1362,6 +1608,20 @@ fn draw_content(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize,
                         fill_with(pix, &tp, &n.strokes, w, h, xf, stroke_rule(n, closed), ctx, isolates_paints(n));
                     }
                 }
+            };
+            let strokes_under = n.strokes_under_children();
+            if strokes_under {
+                stroke(pix);
+            }
+            if !matches!(n.kind, NodeKind::BooleanOp { .. }) && !n.children.is_empty() && !n.hides_contents() {
+                if clips {
+                    draw_children_clipped(ctx, pix, n, xf, depth, outline.as_ref().map(|(p, _)| p));
+                } else {
+                    draw_children(ctx, pix, n, xf, depth);
+                }
+            }
+            if !strokes_under {
+                stroke(pix);
             }
         }
     }
@@ -1374,8 +1634,14 @@ fn draw_children(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, depth: usize
     for run in Document::paint_runs_of(&nodes, n.layout.as_ref().is_some_and(|l| l.reverse_z)) {
         let (Some(&c), Some(Some(cn))) = (kids.get(run.start), nodes.get(run.start)) else { continue };
         if cn.is_mask && cn.visible {
+            // Inside a mask's own pixels, a shown alpha or luminance mask draws once and masks
+            // through those same pixels: drawn twice, nested ones would double at every level.
+            let once = cn.show_mask && ctx.masking && cn.mask_type != figcraft_doc::MaskType::Vector;
+            if cn.show_mask && !once {
+                draw_layer(ctx, pix, cn, xf, depth + 1);
+            }
             // Everything above the mask (until the next mask) is clipped by its alpha.
-            draw_masked(ctx, pix, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth);
+            draw_masked(ctx, pix, c, kids.get(run.start + 1..run.end).unwrap_or(&[]), xf, depth, once);
         } else {
             draw_layer(ctx, pix, cn, xf, depth + 1);
         }
@@ -1421,6 +1687,7 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
         return None;
     }
     let mut mask_px = Pixmap::new(w, h)?;
+    let ctx = &Ctx { masking: true, ..*ctx };
     let mut m2 = m.clone();
     m2.is_mask = false;
     let mxf = xf * m2.transform;
@@ -1445,7 +1712,8 @@ fn mask_pixels(ctx: &Ctx, m: &Node, (w, h): (u32, u32), xf: Affine, depth: usize
     Some(mask_px)
 }
 
-fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize) {
+/// With `shown`, the mask also draws under `content`, from the pixels it masks with.
+fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId], xf: Affine, depth: usize, shown: bool) {
     // Only over the pixels the group can paint, not the whole pixmap.
     let Some(area) = masked_area(ctx, pix, mask_id, content, xf) else { return };
     let (ax, ay, w, h) = (area.x(), area.y(), area.width(), area.height());
@@ -1454,6 +1722,10 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId],
     let axf = Affine::translate((-f64::from(ax), -f64::from(ay))) * xf;
     let m = ctx.doc.node(mask_id);
     let mask_px = match m {
+        Some(m) if shown => Pixmap::new(w, h).map(|mut px| {
+            draw_layer(ctx, &mut px, m, axf, depth + 1);
+            px
+        }),
         Some(m) => mask_pixels(ctx, m, (w, h), axf, depth),
         None => Pixmap::new(w, h),
     };
@@ -1470,6 +1742,9 @@ fn draw_masked(ctx: &Ctx, pix: &mut Pixmap, mask_id: NodeId, content: &[NodeId],
     }
     // A mask applies to a pixmap of its own size: through it onto a copy of the area, put back.
     let Some(mut onto) = pix.clone_rect(area) else { return };
+    if shown {
+        onto.draw_pixmap(0, 0, mask_px.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    }
     onto.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), Some(&mask));
     backdrop::replace(pix, (ax, ay), &onto, None);
 }
@@ -1571,11 +1846,11 @@ pub(crate) fn clip_covers(n: &Node, xf: Affine, size: (u32, u32)) -> bool {
     if !(det.is_finite() && det.abs() > 1e-12 && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
         return false;
     }
-    let max_r = w.min(h) / 2.0;
     // Only a plain round corner is tested as its arc: every other kind cuts off more.
     let smooth = if n.corners.smoothing > 0.0 || !n.corners.smoothing.is_finite() || !n.corners.style.is_round() { 1.0 } else { 0.0 };
-    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius.
-    let r = n.corners.radii.map(|r| if r.is_finite() { r.clamp(0.0, max_r) } else { max_r });
+    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius, fitted as the
+    // shape fits them (a non-finite one counts as large, erring towards cutting off more).
+    let r = figcraft_geom::fit_radii(w, h, n.corners.radii.map(|r| if r.is_finite() { r } else { w.max(h) }));
     let corners = [(0.0, 0.0, r[0]), (w, 0.0, r[1]), (w, h, r[2]), (0.0, h, r[3])];
     let inside = |p: figcraft_geom::Point| {
         if !(p.x >= 0.0 && p.y >= 0.0 && p.x <= w && p.y <= h) {
@@ -1600,11 +1875,11 @@ pub(crate) fn in_box(n: &Node, p: figcraft_geom::Point) -> bool {
     if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && p.x >= 0.0 && p.y >= 0.0 && p.x <= w && p.y <= h) {
         return false;
     }
-    let max_r = w.min(h) / 2.0;
     // Only a plain round corner is tested as its arc: every other kind cuts off more.
     let smooth = if n.corners.smoothing > 0.0 || !n.corners.smoothing.is_finite() || !n.corners.style.is_round() { 1.0 } else { 0.0 };
-    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius.
-    let r = n.corners.radii.map(|r| if r.is_finite() { r.clamp(0.0, max_r) } else { max_r });
+    // Top-left, top-right, bottom-right, bottom-left: the corner and its radius, fitted as the
+    // shape fits them (a non-finite one counts as large, erring towards cutting off more).
+    let r = figcraft_geom::fit_radii(w, h, n.corners.radii.map(|r| if r.is_finite() { r } else { w.max(h) }));
     [(0.0, 0.0, r[0]), (w, 0.0, r[1]), (w, h, r[2]), (0.0, h, r[3])].iter().all(|(cx, cy, r)| {
         let (dx, dy) = ((p.x - cx).abs(), (p.y - cy).abs());
         let zone = r * (1.0 + smooth);

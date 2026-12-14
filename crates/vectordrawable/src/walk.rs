@@ -107,7 +107,7 @@ impl<'a> Walker<'a> {
     pub fn node(&mut self, id: NodeId, xf: Affine, depth: usize) -> Vec<Item> {
         let doc = self.doc;
         let Some(n) = doc.node(id) else { return Vec::new() };
-        if depth > MAX_EXPORT_DEPTH || !n.visible || n.is_mask {
+        if depth > MAX_EXPORT_DEPTH || !n.visible || (n.is_mask && !n.show_mask) {
             return Vec::new();
         }
         let op = n.opacity;
@@ -172,6 +172,7 @@ impl<'a> Walker<'a> {
                 EffectKind::Noise(_) => Warn::Noise,
                 EffectKind::Texture(_) => Warn::Texture,
                 EffectKind::Glass(_) => Warn::Glass,
+                EffectKind::Shader(_) => Warn::Shader,
             };
             self.note(w, n);
         }
@@ -209,6 +210,10 @@ impl<'a> Walker<'a> {
                 self.fill(n, p, path, *rule == FillRule::EvenOdd, xf, items);
             }
         }
+        let strokes_under = n.strokes_under_children();
+        if strokes_under && n.has_visible_stroke() {
+            self.strokes(n, outline.as_ref().map(|(p, _)| p), closed, xf, items);
+        }
         if !boolean && !n.children.is_empty() && !n.hides_contents() {
             let kids = self.children(n, xf, depth);
             let clips = n.clip && n.kind.is_frame_like();
@@ -221,7 +226,7 @@ impl<'a> Walker<'a> {
                 _ => items.extend(kids),
             }
         }
-        if n.has_visible_stroke() {
+        if !strokes_under && n.has_visible_stroke() {
             self.strokes(n, outline.as_ref().map(|(p, _)| p), closed, xf, items);
         }
     }
@@ -237,6 +242,10 @@ impl<'a> Walker<'a> {
                 out.extend(self.node(first, xf, depth + 1));
                 continue;
             };
+            // A shown mask also draws as a layer, under what it masks.
+            if m.show_mask {
+                out.extend(self.node(first, xf, depth + 1));
+            }
             if m.mask_type != MaskType::Vector {
                 match self.opts.compat {
                     Compat::BestEffort => self.note(Warn::MaskApprox, m),

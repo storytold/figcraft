@@ -83,6 +83,59 @@ fn use_as_mask_groups_the_layers_over_the_bottom_one() {
 }
 
 #[test]
+fn the_mask_button_offers_release_mask_when_the_selection_is_masks() {
+    // Parity: with a mask selected the mask button shows as on and reads Release mask; with
+    // anything else selected (or a mask and a plain layer) it is Use as mask again.
+    use crate::cmd::structure::releases_mask;
+    let mut s = Session::new();
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0, "#000000", None);
+    let b = rect(&mut s, 10.0, 10.0, 50.0, 50.0, "#FF0000", None);
+    let c = rect(&mut s, 100.0, 0.0, 50.0, 50.0, "#00FF00", None);
+    let doc = s.doc().unwrap();
+    assert!(!releases_mask(doc, &[]) && !releases_mask(doc, &[a]));
+    let g = id(ex(&mut s, "object.mask", json!({"ids": [a, b]})));
+    let doc = s.doc().unwrap();
+    assert!(releases_mask(doc, &[a]));
+    // The group and the masked layer aren't masks; a mask with a plain layer isn't either.
+    assert!(!releases_mask(doc, &[g]) && !releases_mask(doc, &[b]) && !releases_mask(doc, &[a, b]));
+    // Several masks: all of them released at once.
+    ex(&mut s, "object.mask", json!({"ids": [c]}));
+    assert!(releases_mask(s.doc().unwrap(), &[a, c]));
+    ex(&mut s, "object.releaseMask", json!({"ids": [a, c]}));
+    assert!(!releases_mask(s.doc().unwrap(), &[a]) && !releases_mask(s.doc().unwrap(), &[c]));
+    // A layer that is gone doesn't count.
+    assert!(!releases_mask(s.doc().unwrap(), &[NodeId(u64::MAX)]));
+}
+
+#[test]
+fn use_as_mask_on_several_masks_releases_them_all() {
+    // Parity: Use as mask (its key too) is a toggle, as the button's Release mask tooltip names
+    // it: with only masks selected it takes them all off, in place and in one undo step, rather
+    // than grouping them into a new mask group.
+    let mut s = Session::new();
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0, "#000000", None);
+    let b = rect(&mut s, 10.0, 10.0, 50.0, 50.0, "#FF0000", None);
+    let c = rect(&mut s, 100.0, 0.0, 50.0, 50.0, "#00FF00", None);
+    let g = id(ex(&mut s, "object.mask", json!({"ids": [a, b]})));
+    ex(&mut s, "object.mask", json!({"ids": [c]}));
+    let page = s.page().unwrap();
+    let before = s.doc().unwrap().node(page).unwrap().children.clone();
+    let r = ex(&mut s, "object.mask", json!({"ids": [a, c]}));
+    assert!(r.get("id").is_none_or(Value::is_null), "no new group: {r}");
+    let doc = s.doc().unwrap();
+    assert!(!doc.node(a).unwrap().is_mask && !doc.node(c).unwrap().is_mask);
+    assert_eq!(doc.node(page).unwrap().children, before);
+    assert_eq!(doc.node(a).unwrap().parent, Some(g));
+    s.undo().unwrap();
+    let doc = s.doc().unwrap();
+    assert!(doc.node(a).unwrap().is_mask && doc.node(c).unwrap().is_mask);
+    // A mask with a plain layer still groups them over the bottom one.
+    let d = rect(&mut s, 110.0, 10.0, 50.0, 50.0, "#0000FF", None);
+    let g2 = id(ex(&mut s, "object.mask", json!({"ids": [c, d]})));
+    assert_eq!(s.doc().unwrap().node(g2).unwrap().name, "Mask group");
+}
+
+#[test]
 fn a_mask_covers_every_layer_above_it_in_its_parent() {
     // Documented: a mask shows the layers above it (in its group or frame) only where it is, and
     // isn't drawn itself; layers below it aren't affected. A 200×100 white board: a blue band

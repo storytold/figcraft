@@ -3,6 +3,9 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
+    '.github/workflows/cache-prune.yml':
+        - 'step-security/harden-runner@v2.23.0'
+        - 'storytold/craft-common-actions@main'
     '.github/workflows/ci.yml': []
     '.github/workflows/freebsd.yml': []
     '.github/workflows/house-rules.yml': []

@@ -80,6 +80,21 @@ fn an_automation_server_allowlist_matches_the_parsed_origin_and_path_prefix() {
     ));
     assert!(!net.automation_join_allowed("figcraft://join?host=192.168.1.20:47900&file=0123456789abcdef&token=AbCdEfGhIjKlMnOpQrStUv", &allowed));
     assert!(!net.automation_join_allowed(&invite("wss://figcraft.example.com/team/"), &["wss://figcraft.example.com/team/?key=secret".to_string()]));
+
+    // Publishing: the same match on the server's address, whose own key doesn't change it.
+    assert!(net.automation_server_allowed("wss://FIGCRAFT.example.com/team/live/?key=secret", &allowed));
+    assert!(net.automation_server_allowed("wss://figcraft.example.com/team/", &allowed));
+    for server in [
+        "wss://figcraft.example.com/teams/",
+        "wss://figcraft.example.com/team/../outside/",
+        "ws://figcraft.example.com/team/",
+        "wss://figcraft.example.com:444/team/",
+        "wss://other.example.com/team/?x=wss://figcraft.example.com/team/",
+        "figcraft://join?server=wss://figcraft.example.com/team/",
+    ] {
+        assert!(!net.automation_server_allowed(server, &allowed), "{server}");
+    }
+    assert!(!net.automation_server_allowed("wss://figcraft.example.com/team/", &["wss://figcraft.example.com/team/?key=secret".to_string()]));
 }
 
 #[test]

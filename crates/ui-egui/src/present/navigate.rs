@@ -1,7 +1,30 @@
 use super::scroll::{apply_scroll, clamp_scroll, fit_viewport, page_settings, raise_fixed, viewport};
-use super::{Anim, Arc, Document, Easing, NodeId, Presenter, Scroller, Snapshot, Transition, Trigger, Value, Visit, json};
+use super::{
+    Action, Anim, Arc, Document, Easing, HashMap, HashSet, NodeId, Presenter, Scroller, Snapshot, Transition, Trigger, Value, VecDeque, Visit, json,
+};
 
 impl Presenter {
+    /// The last frame the renderer showed, which can precede the navigation destination.
+    pub fn shown_frame(&self) -> Option<NodeId> {
+        self.visible_frame
+    }
+
+    /// Move to the adjacent top-level frame on this page, remembering the frame being left.
+    pub fn step_frame(&mut self, forward: bool, now: f64) -> bool {
+        let Some(doc) = &self.doc else { return false };
+        let frames = doc.top_frames(doc.page_of(self.current).unwrap_or(self.current));
+        let Some(index) = frames.iter().position(|id| *id == self.current) else { return false };
+        let next = if forward { frames.get(index + 1) } else { index.checked_sub(1).and_then(|i| frames.get(i)) };
+        let Some(&frame) = next else { return false };
+        self.go(frame, Transition::Instant, 0.0, Easing::Linear, now, true, false);
+        true
+    }
+
+    /// Follow the prototype's Back action, including its overlay and history handling.
+    pub fn back(&mut self, now: f64) {
+        self.perform(&Action::Back, self.current, Transition::Instant, 0.0, Easing::Linear, None, now);
+    }
+
     /// Close the top overlay; it animates out with its opening transition reversed.
     pub(super) fn close_overlay(&mut self, now: f64) -> bool {
         let Some(o) = self.overlays.pop() else { return false };
@@ -47,6 +70,8 @@ impl Presenter {
         self.anim = None;
         self.scroll_anim = None;
         self.stop_scrolling();
+        // The edit's playback options replace what video actions set.
+        self.reset_media(now);
         self.scroll.retain(|f, _| doc.contains(*f));
         if let Some(laid) = self.doc.as_ref() {
             let clamped: Vec<(NodeId, (f64, f64))> = self.scroll.iter().map(|(f, s)| (*f, clamp_scroll(*s, self.range(laid, *f)))).collect();
@@ -104,6 +129,7 @@ impl Presenter {
         if let Some(vp) = self.screen(doc) {
             fit_viewport(&mut d, self.current, vp);
         }
+        self.apply_media(&mut d);
         self.display = Some((self.rev, d.clone()));
         Some(d)
     }
@@ -130,6 +156,8 @@ impl Presenter {
             "hotspots": self.hot.iter().map(|(id, r)| json!({"id": id, "rect": [r.min.x, r.min.y, r.max.x, r.max.y]})).collect::<Vec<_>>(),
             "hotspotFlash": self.flash_until > self.clock,
             "waiting": self.waiting.len(),
+            "held": self.held.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
+            "videos": self.media_json(),
             "inspect": self.view.inspect,
             "inspected": self.inspected,
             "hideUi": self.view.hide_ui,
@@ -164,7 +192,7 @@ impl Presenter {
         self.anim = if matches!(transition, Transition::Instant) || dur <= 0.0 {
             None
         } else {
-            Some(Anim { from_doc, from_frame: self.current, from_tex, transition, start: now, dur, easing, follow: None })
+            Some(Anim { from_doc, from_frame: self.current, from_tex, transition, start: now, dur, easing, follow: None, shown: false })
         };
     }
 
@@ -174,6 +202,8 @@ impl Presenter {
         }
         self.arrived = now;
         self.delays_fired.clear();
+        self.media.clear();
+        self.media_seen.clear();
         self.swapped.clear();
         self.waiting.clear();
         self.hovered.clear();
@@ -218,7 +248,15 @@ impl Presenter {
         self.pan = None;
         self.anim = None;
         self.temp = None;
+        self.held.clear();
+        self.key_queue.clear();
+        // The prototype starts over: typing in a widget's field, and widget events waiting for
+        // the copy it is about to drop, go with it.
+        self.field_edit = None;
+        self.widget_events.clear();
         self.design = self.original.clone();
+        // Widget timers asked for before the restart belong to the run it ends.
+        self.widget_timers = figcraft_engine::widgets::CopyTimers::default();
         self.relayout();
         self.arrive(now);
     }
@@ -248,6 +286,58 @@ impl Presenter {
         self.hovered.clear();
         self.rev += 1;
     }
+}
+
+impl Presenter {
+    /// The frames of the flow playing: [`flow_frames`] from where it started, with the frame on
+    /// screen (wherever it came from).
+    pub fn flow_frames(&self) -> Vec<NodeId> {
+        let mut out = self.doc.as_ref().map(|d| flow_frames(d, self.start)).unwrap_or_default();
+        if !out.contains(&self.current) {
+            out.push(self.current);
+        }
+        out
+    }
+}
+
+/// The screens a flow from `start` can reach: `start`, then every frame a "Navigate to" leads to
+/// from a screen already reached or from an overlay one opens (overlays themselves aren't screens),
+/// in the order they are reached. A destination counts as the player shows it: a section as its
+/// first frame, a layer inside a frame as that frame.
+pub fn flow_frames(doc: &Document, start: NodeId) -> Vec<NodeId> {
+    let no_visits = HashMap::new();
+    let mut screens = vec![start];
+    // What has been walked for its interactions (screens and overlays alike); a frame first opened
+    // as an overlay still becomes a screen when a "Navigate to" leads there.
+    let mut walked: HashSet<NodeId> = HashSet::from([start]);
+    let mut queue: VecDeque<NodeId> = VecDeque::from([start]);
+    while let Some(root) = queue.pop_front() {
+        for id in doc.subtree(root) {
+            let Some(n) = doc.node(id) else { continue };
+            for it in &n.interactions {
+                for a in figcraft_doc::proto::walk(&it.actions) {
+                    let (dest, screen) = match a {
+                        Action::Navigate { dest, .. } => {
+                            let Some(top) = figcraft_engine::proto_run::navigate_target(doc, *dest, &no_visits) else { continue };
+                            (top, true)
+                        }
+                        Action::OpenOverlay { dest, .. } | Action::SwapOverlay { dest } => (*dest, false),
+                        _ => continue,
+                    };
+                    if !doc.contains(dest) {
+                        continue;
+                    }
+                    if screen && !screens.contains(&dest) {
+                        screens.push(dest);
+                    }
+                    if walked.insert(dest) {
+                        queue.push_back(dest);
+                    }
+                }
+            }
+        }
+    }
+    screens
 }
 
 /// The soonest "after delay" interaction in `root`'s subtree that hasn't fired yet, and the seconds

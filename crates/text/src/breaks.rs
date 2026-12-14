@@ -62,6 +62,12 @@ fn class(c: char) -> Class {
     }
 }
 
+/// Whether `c` is Hangul: a syllable, or jamo (the pieces syllables are made of, also written
+/// on their own in the compatibility and old blocks).
+fn hangul(c: char) -> bool {
+    matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' | '\u{AC00}'..='\u{D7FF}')
+}
+
 /// Whether a line may break between `a` and the `b` after it (the break goes before `b`).
 pub(crate) fn break_between(a: char, b: char) -> bool {
     use Class::*;
@@ -86,6 +92,48 @@ pub(crate) fn is_space(c: char) -> bool {
 pub(crate) fn justify_between(a: char, b: char) -> bool {
     let (ca, cb) = (class(a), class(b));
     (ca == Class::Ideo || cb == Class::Ideo) && ca != Class::Space && break_between(a, b)
+}
+
+/// For each char of `chars`, whether keep-all holds it to the char before it (#1233): both are in
+/// one Korean word, a run of ideographs (and jamo) with a Hangul letter in it (its syllables, and the Hanja
+/// written inside it: all of 漢字 in 한漢字), so lines break at the spaces between words (CSS
+/// `word-break: keep-all`) and justification leaves the word's letters together. Chinese and
+/// Japanese runs, with no Hangul, keep their breaks. A word wider than the box still breaks: the
+/// line breaker falls back to an emergency break inside it. Empty when the text has no Hangul.
+pub(crate) fn keep_all_holds(chars: &[char]) -> Vec<bool> {
+    if !chars.iter().copied().any(hangul) {
+        return Vec::new();
+    }
+    let mut held = vec![false; chars.len()];
+    let mut at = 0;
+    for run in korean_runs(chars) {
+        if run.iter().copied().any(hangul) {
+            held.iter_mut().skip(at + 1).take(run.len().saturating_sub(1)).for_each(|h| *h = true);
+        }
+        at += run.len();
+    }
+    held
+}
+
+/// Whether `c` is Japanese kana (hiragana, katakana, their extensions and half-width katakana).
+fn kana(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF65}'..='\u{FF9F}')
+}
+
+/// The runs of `chars` a Korean word can span: ideographs other than kana (Japanese, which keeps
+/// its breaks even beside Hangul) and Hangul jamo (written decomposed, the jamo are not
+/// ideographs), each other char a run of its own.
+fn korean_runs(chars: &[char]) -> impl Iterator<Item = &[char]> {
+    let joins = |c: char| (class(c) == Class::Ideo && !kana(c)) || hangul(c);
+    chars.chunk_by(move |a, b| joins(*a) && joins(*b))
+}
+
+/// Whether CSS `word-break: keep-all` wraps `text` as keep-all does here: every run of ideographs
+/// is part of a Korean word. CSS also holds Chinese and Japanese runs whole, which this layout
+/// keeps breaking between their characters.
+pub fn keep_all_matches_css(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    korean_runs(&chars).all(|run| run.iter().copied().any(hangul) || !run.iter().any(|c| class(*c) == Class::Ideo))
 }
 
 /// Whether `c` is in a script written without spaces between words that the line segmenter has

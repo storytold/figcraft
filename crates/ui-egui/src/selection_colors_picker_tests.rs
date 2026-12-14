@@ -112,6 +112,12 @@ fn the_rows_styles_button_opens_the_style_picker_with_search_and_library_names()
     assert_eq!(doc.node(b).unwrap().fills[0].solid_color().unwrap().to_hex(), "008080");
     assert!(doc.node(a).unwrap().bound.is_empty());
     assert!(u.app.ui.last_error.is_none());
+    // Opened again, the picker marks the library variable the row uses (by its copy here).
+    open_picker(&mut u, "Sea");
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let sea = nodes.iter().map(|(_, n)| n).find(|n| n.role() == Role::RadioButton && n.label() == Some("Sea")).expect("the picker's Sea row");
+    assert_eq!(sea.toggled(), Some(egui::accesskit::Toggled::True), "the variable in use is marked");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -158,4 +164,36 @@ fn a_linked_rows_picker_switches_its_style() {
     let doc = u.app.session.doc().unwrap();
     assert_eq!(doc.node(a).unwrap().styles.fill.as_deref(), doc.style("Accent").map(|s| s.id.as_str()));
     assert!(u.app.ui.last_error.is_none());
+}
+
+#[test]
+fn create_variable_in_the_picker_binds_the_row_to_a_new_variable() {
+    let (mut u, a, b) = two_colors();
+    open_picker(&mut u, "FF0000");
+    let create = controls(&mut u, Role::Button, "Create variable");
+    click(&mut u, *create.first().expect("the picker's create variable button"));
+    let doc = u.app.session.doc().unwrap();
+    let bound = doc.node(a).unwrap().bound.get("fills/0/color").cloned().expect("the red row is bound");
+    assert_eq!(doc.variables.get_by_id(&bound).map(|v| v.name.as_str()), Some("Color 1"));
+    assert!(doc.node(b).unwrap().bound.is_empty(), "the other row is left alone");
+    assert!(u.app.ui.last_error.is_none());
+    assert!(shows(&mut u, "Color 1"), "the picker lists the new variable");
+    u.app.run("edit.undo", json!({}));
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.variables.variables.is_empty() && doc.node(a).unwrap().bound.is_empty(), "one undo step");
+}
+
+#[test]
+fn a_gradient_row_offers_no_create_variable() {
+    let (mut u, a, _) = two_colors();
+    let ramp =
+        figcraft_color::Paint::gradient(figcraft_color::Gradient::default_for(figcraft_color::GradientKind::Linear, figcraft_color::Color::BLACK));
+    u.app.run("fill.set", json!({"id": a, "paint": ramp}));
+    open_picker(&mut u, "0000FF");
+    assert!(!controls(&mut u, Role::Button, "Create variable").is_empty(), "a solid row offers it");
+    u.app.ui.style_picker = None;
+    u.frame(vec![]);
+    let name = crate::widgets::paint_name(&u.app.session.doc().unwrap().node(a).unwrap().fills[0]);
+    open_picker(&mut u, &name);
+    assert!(controls(&mut u, Role::Button, "Create variable").is_empty());
 }

@@ -8,29 +8,29 @@
 
 use std::sync::{Arc, Mutex};
 
-use figcraft_collab::message::{Admin, AdminReply, ClientMsg, HostInfo, OwnedFile, Peer};
+use figcraft_collab::message::{Admin, AdminReply, ClientMsg, FileInfo, HostInfo, OwnedFile, Peer};
 use serde_json::{Value, json};
 
 use crate::live::{Access, Event, HostOptions, LiveLink, Presence, PublishOptions, Published, Role, SessionInfo, Shared, SharedLink, Status};
 use crate::online::{FileState, MAX_ONLINE_FILES, OnlineFile, ServerProblem};
 use crate::{Prefs, Session};
 
-const SERVER: &str = "wss://share.example/";
+pub(crate) const SERVER: &str = "wss://share.example/";
 const OTHER: &str = "ws://127.0.0.1:47900/";
 const OWNER: &str = "OwnerSecretOwnerSecret";
 const EDIT_TOKEN: &str = "EditSecretEditSecret00";
 
 /// What the scripted server keeps, what it was asked, and the events the link hands out next.
 #[derive(Default)]
-struct Script {
+pub(crate) struct Script {
     joined: Vec<String>,
     published: Vec<PublishOptions>,
     /// (server, file, owner, request) of every hosting request.
-    hosting: Vec<(String, String, String, Option<Admin>)>,
+    pub(crate) hosting: Vec<(String, String, String, Option<Admin>)>,
     /// (server, file, owner, revoke, create) of every share request.
     shares: Vec<(String, String, String, Vec<String>, bool)>,
-    /// The files there, by id: `Admin::Owned` answers from it.
-    files: Vec<(String, OwnedFile)>,
+    /// The files there, by id: `Admin::Owned` and `Admin::Files` answer from it.
+    pub(crate) files: Vec<(String, OwnedFile)>,
     /// Servers (by a part of their address) that can't be reached, or that can't read `Owned`.
     offline: Vec<&'static str>,
     old: Vec<&'static str>,
@@ -76,18 +76,33 @@ impl LiveLink for Link {
                 AdminReply::Done
             }
             Some(Admin::Rename { .. }) => AdminReply::Done,
+            Some(Admin::Files) => AdminReply::Files(
+                s.files
+                    .iter()
+                    .map(|(id, f)| FileInfo { id: id.clone(), name: f.name.clone(), created: 1, updated: 2, seq: 0, bytes: 3, people: 1 })
+                    .collect(),
+            ),
             _ => AdminReply::Failed { reason: "not in this test".into() },
         };
         Ok((HostInfo::default(), Some(reply)))
     }
-    fn share(&mut self, server: &str, file: &str, owner: &str, revoke: &[String], create: bool) -> Result<Option<Shared>, String> {
+    fn share(
+        &mut self,
+        server: &str,
+        file: &str,
+        owner: &str,
+        revoke: &[String],
+        create: bool,
+        expires: Option<u64>,
+    ) -> Result<Option<Shared>, String> {
         let mut s = self.0.lock().unwrap();
         if s.offline.iter().any(|o| server.contains(o)) {
             return Err("no answer from the server (timed out)".into());
         }
         s.shares.push((server.into(), file.into(), owner.into(), revoke.to_vec(), create));
         let n = s.shares.iter().filter(|a| a.4).count();
-        Ok(create.then(|| links(file, n)))
+        // The server's links carry the expiry they were made with.
+        Ok(create.then(|| Shared { expires, ..links(file, n) }))
     }
     fn leave(&mut self, session: u64) {
         self.0.lock().unwrap().left.push(session);
@@ -108,10 +123,10 @@ fn links(file: &str, n: usize) -> Shared {
         link: format!("figcraft://join?server={SERVER}&file={file}&token=Shared{what}Shared{what}0{n}"),
         code: Some(code),
     };
-    Shared { edit: link("edit", format!("NEWED1T0{n}")), view: Some(link("view", format!("NEWV1EW0{n}"))), comment: None }
+    Shared { edit: link("edit", format!("NEWED1T0{n}")), view: Some(link("view", format!("NEWV1EW0{n}"))), comment: None, expires: None }
 }
 
-fn session() -> (Session, Arc<Mutex<Script>>) {
+pub(crate) fn session() -> (Session, Arc<Mutex<Script>>) {
     with_prefs(Prefs::default())
 }
 
@@ -151,6 +166,7 @@ fn info(role: Role, name: &str, link: &str) -> SessionInfo {
         network: true,
         access: Access::Edit,
         view: None,
+        comment: None,
     }
 }
 

@@ -65,9 +65,12 @@ fn corner_style_menu_changes_the_outline_without_losing_individual_radii() {
     let (mut u, r) = scene();
     let toggle = named_button(&mut u, "Individual corners");
     click(&mut u, toggle);
-    for (current, choice, expected) in
-        [("Round", "Chamfered", CornerStyle::Chamfer), ("Chamfered", "Concave", CornerStyle::Concave), ("Concave", "Round", CornerStyle::Round)]
-    {
+    for (current, choice, expected) in [
+        ("Round", "Chamfered", CornerStyle::Chamfer),
+        ("Chamfered", "Concave", CornerStyle::Concave),
+        ("Concave", "Notched", CornerStyle::Notch),
+        ("Notched", "Round", CornerStyle::Round),
+    ] {
         let dropdown = named_control(&mut u, Role::ComboBox, current);
         click(&mut u, dropdown);
         let action = named_control(&mut u, Role::MenuItemCheckBox, choice);

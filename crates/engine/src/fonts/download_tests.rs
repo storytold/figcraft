@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::{Download, downloads, downloads_allowed, jobs, set, source};
+use super::{Download, downloadable, downloads, downloads_allowed, jobs, set, source};
 use crate::{EngineError, Session};
 
 #[test]
@@ -58,4 +58,21 @@ fn a_download_reports_its_progress_then_fits_the_text_once_installed() {
     let r = s.execute("font.download", &json!({"family": family})).unwrap();
     assert_eq!(r, json!({"family": family, "state": "installed", "refitted": []}));
     assert!(!downloads().iter().any(|(f, _)| f == family));
+}
+
+#[test]
+fn the_font_store_offers_its_families_that_are_not_installed() {
+    let found = downloadable(" merri ");
+    assert!(found.iter().all(|f| f.to_lowercase().contains("merri") && !figcraft_text::has_family(f)), "{found:?}");
+    if !figcraft_text::has_family("Merriweather") {
+        assert!(found.iter().any(|f| f == "Merriweather"), "{found:?}");
+    }
+    assert!(downloadable("FigCraft Not A Store Font").is_empty());
+    // Installed families never show, whatever the search.
+    let installed = figcraft_text::family_names();
+    assert!(!downloadable("").iter().any(|f| installed.iter().any(|i| i.eq_ignore_ascii_case(f))));
+
+    let mut s = Session::new();
+    let listed = s.execute("text.fonts", &json!({"downloadable": true, "query": "merri"})).unwrap();
+    assert_eq!(listed, json!(found), "agents get the same list");
 }

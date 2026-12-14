@@ -2,16 +2,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{DocState, Document, EngineError, LineHeight, NodeId, NodeKind, Result, StyleKind, TextStyle, Value, bad, get, json};
 
-/// The recovery copy at `path` as a document with unsaved changes and no path.
-pub(crate) fn recovered(path: &str) -> Result<DocState> {
+/// The recovery copy at `path` as a document with unsaved changes and no path, and how many of
+/// its images weren't loaded (past what is read from one file).
+pub(crate) fn recovered(path: &str) -> Result<(DocState, usize)> {
     recovered_from(&read(path)?)
 }
 
 /// A recovery copy's bytes as a document with unsaved changes and no path (the browser keeps its
-/// copies in the page's storage, not in files).
-pub(crate) fn recovered_from(bytes: &[u8]) -> Result<DocState> {
+/// copies in the page's storage, not in files), and how many of its images weren't loaded.
+pub(crate) fn recovered_from(bytes: &[u8]) -> Result<(DocState, usize)> {
     let loaded = figcraft_format::load_bytes_with_versions(bytes).map_err(|e| EngineError::Other(e.to_string()))?;
-    Ok(DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches).unsaved())
+    let left_out = loaded.images_past_budget;
+    Ok((DocState::new(loaded.doc, None).with_versions(loaded.versions).with_branches(loaded.branches).unsaved(), left_out))
 }
 
 /// The largest file opened or imported as a document. A `.figcraft` file keeps its images as
@@ -77,6 +79,18 @@ pub fn load_path(path: &str, variables: Option<&Value>) -> Result<(figcraft_form
 }
 
 pub(super) fn load_path_with_budget(path: &str, variables: Option<&Value>, higher: bool) -> Result<(figcraft_format::Loaded, bool, bool)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if ext(path) == "figcraft"
+        && let Some(mut loaded) = crate::file_access::load_native_file(path, MAX_DOCUMENT_FILE)?
+    {
+        if loaded.doc.name.is_empty() || loaded.doc.name == "Untitled" {
+            loaded.doc.name = file_stem(path);
+        }
+        let notes = crate::components::break_component_cycles(&mut loaded.doc);
+        loaded.issues.extend(notes);
+        crate::library::resolve_links(&mut loaded.doc, path);
+        return Ok((loaded, false, false));
+    }
     let bytes = read(path)?;
     let sibling = if variables.is_none() { sibling_variables(path) } else { None };
     let (mut loaded, rest, retryable) = load_with(&bytes, path, variables.or(sibling.as_ref()), &rest_images(path), higher)?;
@@ -130,7 +144,17 @@ fn load_any(
             font_notes.append(&mut notes); // Show missing-font details first in the UI toast.
             Ok((figcraft_format::Loaded { issues: font_notes, ..doc.into() }, true, false))
         }
-        e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff") || figcraft_format::raw::is_extension(e) => {
+        "xd" => {
+            let (mut doc, notes) = figcraft_format::xd::import(bytes, &file_stem(name_hint)).map_err(|e| EngineError::Other(e.to_string()))?;
+            // Measuring the text needs the installed fonts known first.
+            figcraft_text::fontdb::scan_system_fonts();
+            match_font_families(&mut doc);
+            xd_point_text(&mut doc);
+            Ok((figcraft_format::Loaded { issues: notes, ..doc.into() }, true, false))
+        }
+        e if matches!(e, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif")
+            || figcraft_format::raw::is_extension(e) =>
+        {
             let mut doc = Document::new(file_stem(name_hint));
             let page = doc.first_page().ok_or(EngineError::NoDocument)?;
             let (hash, w, h) = crate::cmd::create::add_readable_image(&mut doc, bytes.to_vec()).map_err(EngineError::Other)?;
@@ -148,7 +172,7 @@ fn load_any(
             }
             if let Some(r) = figcraft_format::rest::try_import_with(bytes, variables, images) {
                 let (mut doc, warnings) = r.map_err(|e| EngineError::Other(e.to_string()))?;
-                link_instances(&mut doc);
+                link_instances(&mut doc, false);
                 installed_fonts_first();
                 optical_size_follows_text_size(&mut doc);
                 return Ok((figcraft_format::Loaded { issues: warnings, ..doc.into() }, true, false));
@@ -177,7 +201,7 @@ fn load_sketch(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loade
         match_font_families(&mut doc);
         platform_tracking(&mut doc);
         sketch_line_heights(&mut doc);
-        link_instances(&mut doc);
+        link_instances(&mut doc, false);
         reflow_overridden_text(&mut doc);
         figcraft_format::Loaded { issues: warnings, ..doc.into() }
     }))
@@ -215,16 +239,7 @@ fn reflow_overridden_text(doc: &mut Document) {
     }
     for id in changed {
         if let Some((w, h)) = doc.node(id).and_then(figcraft_text::auto_size) {
-            // Sketch grows auto-width text from its aligned edge: a centred one stays centred, a
-            // right-aligned one keeps its right edge.
-            let shift = doc.node(id).map_or(0.0, |n| match &n.kind {
-                NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight => match t.align_h {
-                    figcraft_doc::TextAlignH::Center => (n.width - w) / 2.0,
-                    figcraft_doc::TextAlignH::Right => n.width - w,
-                    _ => 0.0,
-                },
-                _ => 0.0,
-            });
+            let shift = doc.node(id).map_or(0.0, |n| aligned_edge_shift(n, w));
             figcraft_layout::set_size(doc, id, w, h);
             if shift.is_finite()
                 && shift != 0.0
@@ -234,6 +249,46 @@ fn reflow_overridden_text(doc: &mut Document) {
             }
         }
         figcraft_layout::layout_up(doc, id, &m);
+    }
+}
+
+/// How far auto-width text `n` moves right when it takes width `w`, growing from its aligned edge
+/// as Sketch and XD grow it: a centred one stays centred, a right-aligned one keeps its right edge.
+fn aligned_edge_shift(n: &figcraft_doc::Node, w: f64) -> f64 {
+    match &n.kind {
+        NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight => match t.align_h {
+            figcraft_doc::TextAlignH::Center => (n.width - w) / 2.0,
+            figcraft_doc::TextAlignH::Right => n.width - w,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+/// XD anchors point text at its first baseline and aligned edge, and the import guessed the
+/// width and ascent: each auto-width text takes its measured size, growing from its aligned edge,
+/// and moves so its first baseline sits where XD put it.
+fn xd_point_text(doc: &mut Document) {
+    let ids: Vec<NodeId> = doc
+        .nodes()
+        .filter(|n| matches!(&n.kind, NodeKind::Text(t) if t.auto_resize == figcraft_doc::TextAutoResize::WidthAndHeight))
+        .map(|n| n.id)
+        .collect();
+    for id in ids {
+        let Some(n) = doc.node(id) else { continue };
+        let (Some((w, h)), NodeKind::Text(t)) = (figcraft_text::auto_size(n), &n.kind) else { continue };
+        let baseline = figcraft_text::layout_cached(t, None, None).lines.first().map(|l| l.baseline);
+        let down = baseline.map_or(0.0, |b| figcraft_format::xd::POINT_ASCENT * t.style.font_size - b);
+        let shift = aligned_edge_shift(n, w);
+        figcraft_layout::set_size(doc, id, w, h);
+        if let Some(n) = doc.node_mut(id)
+            && shift.is_finite()
+            && down.is_finite()
+        {
+            n.transform *= figcraft_doc::geom::Affine::translate((shift, down));
+        }
+        // The groups around it were fitted to the guess.
+        doc.fit_ancestors(id);
     }
 }
 
@@ -423,8 +478,26 @@ fn installed_fonts_first() {
 }
 
 /// Gives `None` when `bytes` are not a `.fig` file. Then other readers can try.
+#[cfg(test)]
 pub(crate) fn load_fig(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loaded>> {
     load_fig_with_budget(bytes, name, false).map(|r| r.map(|(loaded, _)| loaded))
+}
+
+/// A `.fig` read (`None` when `bytes` are not one) for layers pasted from the clipboard, whose mains keep their Figma identity so
+/// instances pasted later can link to them.
+pub(crate) fn load_fig_pasted(
+    bytes: &[u8],
+    name: &str,
+    image: &dyn Fn(&str) -> Option<Vec<u8>>,
+    renditions: &figcraft_format::rest::SourceRenditions,
+) -> Option<Result<figcraft_format::Loaded>> {
+    let r = figcraft_format::fig::try_import_pasted_with_renditions(bytes, name, image, renditions)?;
+    Some(r.map_err(|e| EngineError::Other(e.to_string())).map(|(mut doc, warnings)| {
+        link_instances(&mut doc, true);
+        installed_fonts_first();
+        optical_size_follows_text_size(&mut doc);
+        figcraft_format::Loaded { issues: warnings, ..doc.into() }
+    }))
 }
 
 fn load_fig_with_budget(bytes: &[u8], name: &str, higher: bool) -> Option<Result<(figcraft_format::Loaded, bool)>> {
@@ -434,7 +507,8 @@ fn load_fig_with_budget(bytes: &[u8], name: &str, higher: bool) -> Option<Result
     let r = figcraft_format::fig::import_with_budget(bytes, name, higher);
     Some(r.map_err(|e| if e.retryable { EngineError::FigImportBudget(e.error.to_string()) } else { EngineError::Other(e.error.to_string()) }).map(
         |mut imported| {
-            link_instances(&mut imported.doc);
+            link_instances(&mut imported.doc, true);
+            crate::board::settle_imported(&mut imported.doc);
             installed_fonts_first();
             optical_size_follows_text_size(&mut imported.doc);
             (figcraft_format::Loaded { issues: imported.warnings, ..imported.doc.into() }, imported.retryable)
@@ -733,8 +807,10 @@ fn missing_penpot_font_warnings(doc: &Document, families: &[String]) -> Vec<Stri
 }
 
 /// Link imported instances to their mains (layer sources, overrides found by comparing values),
-/// innermost first so outer instances settle last.
-fn link_instances(doc: &mut Document) {
+/// innermost first so outer instances settle last. `fig`: the document is a `.fig` file's, whose
+/// instance layers carry their mains' property bindings unless the file removed them (see
+/// [`keep_unbound_edits`]).
+fn link_instances(doc: &mut Document, fig: bool) {
     crate::cmd::styles::unfold_imported_bound_alpha(doc);
     crate::style_vars::after_load(doc);
     crate::cmd::styles::apply_paint_bindings_on_load(doc);
@@ -743,10 +819,31 @@ fn link_instances(doc: &mut Document) {
     insts.sort_by_key(|a| std::cmp::Reverse(a.0));
     // Rebasing leaves the mains alone, so each main's layer paths are worked out once.
     let mut mains = crate::components::MainPaths::new();
-    for (_, i) in insts {
+    for &(_, i) in &insts {
         crate::components::rebase_instance_with(doc, i, &mut mains);
     }
+    if fig {
+        keep_unbound_edits(doc, insts.iter().map(|(_, i)| *i));
+    }
     crate::cmd::styles::apply_prop_bindings_on_load(doc);
+}
+
+/// A `.fig` instance's layer the file doesn't bind to the property its main layer's text or
+/// visibility follows shows a value of its own (an edit kept over the property's, #2045): that
+/// field is an override, so the property doesn't replace it when the instance is rebuilt. Only a
+/// `.fig` file says so by leaving the binding out: its instance layers inherit their mains'
+/// bindings unless an override removes them, while other formats may simply not list them.
+fn keep_unbound_edits(doc: &mut Document, insts: impl Iterator<Item = NodeId>) {
+    let layers: BTreeSet<NodeId> = insts.flat_map(|i| doc.subtree(i).into_iter().skip(1)).collect();
+    for id in layers {
+        let Some(n) = doc.node(id) else { continue };
+        let Some(m) = n.source.and_then(|s| doc.node(s)) else { continue };
+        let unbound: Vec<String> =
+            m.prop_refs.keys().filter(|f| matches!(f.as_str(), "characters" | "visible") && !n.prop_refs.contains_key(*f)).cloned().collect();
+        if let Some(n) = doc.node_mut(id).filter(|_| !unbound.is_empty()) {
+            n.overrides.extend(unbound);
+        }
+    }
 }
 
 /// Largest image file read for a REST API file JSON import.

@@ -1,4 +1,6 @@
-# Build with: trunk build --release   (from apps/figcraft-web)
+# Build with: trunk build --release   (from apps/figcraft-web) for local testing only.
+# Deployable builds go through packaging/web/package.sh: it adds -Zlocation-detail=none, without
+# which the wasm is over the 25 MiB size gate (#2720).
 [build]
 target = "index.html"
 dist = "../../dist/web"

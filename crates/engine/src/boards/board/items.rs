@@ -1,10 +1,10 @@
 use super::connectors::{CAPS, make};
 use super::{
     AUTHOR_INK, Affine, AutoLayout, BlendMode, BoardItem, BoardShape, Color, Connector, Constraints, CrossAlign, Document, Effect, EffectKind, End,
-    EngineError, HConstraint, HIGHLIGHTER, INK, LayoutMode, MARKER, MainAlign, Node, NodeId, NodeKind, Paint, Result, SHAPE, STAMP_SIZE, STICKY,
-    STICKY_GAP, STICKY_PAD, Session, Shadow, Side, Sizing, StrokeAlign, StrokeCap, StrokeJoin, TextAlignH, TextAutoResize, TextData, VConstraint,
-    Value, VectorNetwork, author, bad, boolean, color_param, get, id, id_of, json, line_shade, num, num_or, parent_of, req_num, require, shape_of,
-    stamp_of, string, textedit,
+    EngineError, HConstraint, INK, LayoutMode, MainAlign, Node, NodeId, NodeKind, Paint, Result, SHAPE, STAMP_SIZE, STICKY, STICKY_GAP, STICKY_PAD,
+    Session, Shadow, Side, Sizing, StrokeAlign, StrokeCap, StrokeJoin, TextAlignH, TextAutoResize, TextData, VConstraint, Value, VectorNetwork,
+    author, bad, boolean, color_param, get, id, id_of, json, line_shade, num, num_or, parent_of, req_num, require, routing_of, shape_of, stamp_of,
+    string, textedit,
 };
 
 /// A new layer at the top of `parent`, at `at` in it, made by `f`.
@@ -26,7 +26,7 @@ pub(super) fn add(
 }
 
 /// A soft shadow under stickies and stamps.
-pub(super) fn soft_shadow() -> Effect {
+pub(crate) fn soft_shadow() -> Effect {
     Effect {
         kind: EffectKind::DropShadow(Shadow { color: Color::new(0.0, 0.0, 0.0, 0.16), offset: (0.0, 2.0), radius: 6.0, ..Shadow::default() }),
         visible: true,
@@ -147,7 +147,7 @@ pub(super) fn next_sticky(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(BoardItem::CodeBlock { language }) = n.board {
         return super::code::next_block(s, from, language, p);
     }
-    if n.board == Some(BoardItem::MindNode) {
+    if matches!(n.board, Some(BoardItem::MindNode { .. })) {
         // A mind map node gets its next sibling (#2226), as a shape gets the next shape joined to it.
         return super::mindmap::mind_map_add(s, &json!({"id": from, "relation": "sibling", "edit": boolean(p, "edit").unwrap_or(false)}));
     }
@@ -199,8 +199,9 @@ pub fn connected_place(at: (f64, f64), size: (f64, f64), next: (f64, f64), side:
     })
 }
 
-/// `board.addConnected`: the next sticky or shape on a side of one, of the same kind, size and
-/// colour, joined to it by a connector the way the connector tool makes one; one undo step.
+/// `board.addConnected`: the next sticky or shape on a side of one, of the same kind (or the one
+/// asked for), size and colour, joined to it by a connector the way the connector tool makes one;
+/// one undo step.
 pub(super) fn add_connected(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "board.addConnected";
     require(s, cmd)?;
@@ -211,18 +212,36 @@ pub(super) fn add_connected(s: &mut Session, p: &Value) -> Result<Value> {
         .or_else(|| s.selection().first().copied().map(|i| owner_of_text(doc, i).unwrap_or(i)))
         .ok_or_else(|| EngineError::Disabled(cmd.into(), "select a sticky or a shape first".into()))?;
     let n = doc.get(from)?;
-    let shape = match &n.board {
+    let source = match &n.board {
         Some(BoardItem::Sticky { .. }) => None,
-        Some(BoardItem::Shape { shape }) => Some(*shape),
+        Some(BoardItem::Shape { shape, .. }) => Some(*shape),
         _ => return Err(bad(cmd, "that isn't a sticky or a shape")),
+    };
+    // The next one is of the same kind unless another is asked for (the picker on a drop, #1919).
+    let shape = match string(p, "shape").as_deref() {
+        None => source,
+        Some("sticky") => None,
+        Some(v) => Some(shape_of(cmd, v)?),
+    };
+    // The connector's style, as `board.setStyle {style}` sets it; default the Connector tool's.
+    let routing = match get(p, "style") {
+        None => s.tool.board.routing,
+        Some(Value::String(v)) => routing_of(cmd, v)?,
+        Some(other) => return Err(bad(cmd, format!("`style` is straight, elbow or curved, not `{other}`"))),
     };
     let side = string(p, "side").unwrap_or_else(|| "right".into());
     let parent = n.parent.ok_or_else(|| bad(cmd, "that object has no parent"))?;
     let at = n.transform.translation();
     let colour_of = |n: &Node| n.fills.iter().find_map(Paint::solid_color);
-    let (next, color) = match shape {
-        None => ((STICKY, STICKY), colour_of(n)),
-        Some(_) => ((n.width, n.height), n.children.first().and_then(|c| doc.node(*c)).and_then(colour_of)),
+    let color = match source {
+        None => colour_of(n),
+        Some(_) => n.children.first().and_then(|c| doc.node(*c)).and_then(colour_of),
+    };
+    // A shape after a shape takes its size; a shape after a sticky, a new shape's.
+    let next = match (shape, source) {
+        (None, _) => (STICKY, STICKY),
+        (Some(_), Some(_)) => (n.width, n.height),
+        (Some(_), None) => (SHAPE, SHAPE),
     };
     let color = color.unwrap_or(s.tool.board.sticky);
     let (to_at, from_side, to_side) = connected_place((at.x, at.y), (n.width, n.height), next, &side)
@@ -240,7 +259,7 @@ pub(super) fn add_connected(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => (to_at, from_side, to_side),
     };
-    let (routing, author, page, size) = (s.tool.board.routing, author(s), s.page()?, s.tool.board.sticky_size);
+    let (author, page, size) = (author(s), s.page()?, s.tool.board.sticky_size);
     if editing.is_some() {
         textedit::end(s)?;
     }
@@ -295,7 +314,7 @@ fn make_shape(
             cross_align: CrossAlign::Center,
             ..AutoLayout::default()
         });
-        n.board = Some(BoardItem::Shape { shape });
+        n.board = Some(BoardItem::Shape { shape, fit: Default::default() });
     })?;
     add(doc, id, NodeKind::Vector { network: VectorNetwork::from_path(&shape.path(w, h)).into() }, "Outline", (0.0, 0.0), size, |n| {
         n.fills = vec![Paint::solid(color)];
@@ -349,7 +368,7 @@ pub(super) fn stamp_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let half = STAMP_SIZE / 2.0;
     let doc = s.doc_mut()?;
     // It sticks to the object it lands on (it moves with it).
-    let on = super::derived::stamp_target(doc, page, figcraft_geom::Point::new(x, y), None);
+    let on = figcraft_doc::stamp_target(doc, page, figcraft_geom::Point::new(x, y), None);
     let id = add(doc, page, NodeKind::Frame, stamp.label(), (x - half, y - half), (STAMP_SIZE, STAMP_SIZE), |n| {
         n.fills = vec![Paint::solid(stamp.color())];
         n.corners.radii = [half; 4];
@@ -380,18 +399,15 @@ pub(super) fn ink_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "board.ink";
     require(s, cmd)?;
     let high = boolean(p, "highlighter").unwrap_or(false);
-    let color = color_param(cmd, p)?.unwrap_or(if high { s.tool.board.highlighter } else { s.tool.board.marker });
-    let opacity = if high { HIGHLIGHTER.1 } else { MARKER.1 };
-    let b = &s.tool.board;
-    let weight = super::weight_param(cmd, p)?.unwrap_or(if high { b.highlighter_weight } else { b.marker_weight });
+    let (default_color, default_weight, opacity) = s.tool.board.ink_style(high);
+    let color = color_param(cmd, p)?.unwrap_or(default_color);
+    let weight = super::weight_param(cmd, p)?.unwrap_or(default_weight);
     if get(p, "path").is_none() && get(p, "points").is_none() {
         return Err(bad(cmd, "`path` or `points` is required"));
     }
     let page = s.page()?;
     let select = boolean(p, "select").unwrap_or(true);
-    let mut q = json!({"type": "vector", "parent": page, "closed": false, "select": select, "name": if high { "Highlight" } else { "Ink" }, "props": {
-        "fills": [], "strokes": [color.to_css_hex()], "strokeWeight": weight, "strokeCap": "round", "strokeJoin": "round", "strokeAlign": "center",
-    }});
+    let mut q = json!({"type": "vector", "parent": page, "closed": false, "select": select, "name": if high { "Highlight" } else { "Ink" }});
     for k in ["path", "points"] {
         if let (Some(v), Some(o)) = (get(p, k), q.as_object_mut()) {
             o.insert(k.into(), v.clone());
@@ -399,11 +415,34 @@ pub(super) fn ink_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let made = crate::cmd::create::create(s, &q)?;
     let id = made.get("id").and_then(id_of).ok_or_else(|| EngineError::Other("no stroke made".into()))?;
-    let n = s.doc_mut()?.get_mut(id)?;
+    style_ink(s.doc_mut()?.get_mut(id)?, (color, weight, opacity), high);
+    Ok(json!({"id": id}))
+}
+
+fn style_ink(n: &mut Node, (color, weight, opacity): (Color, f64, f32), high: bool) {
+    // Use the same eight-bit colour the ink command used to pass as a CSS hex string.
+    let [r, g, b, a] = color.to_rgba8();
+    n.fills.clear();
+    n.strokes = vec![Paint::solid(Color::from_rgba8(r, g, b, a))];
+    n.stroke.weight = weight;
+    n.stroke.cap_start = StrokeCap::Round;
+    n.stroke.cap_end = StrokeCap::Round;
+    n.stroke.join = StrokeJoin::Round;
+    n.stroke.align = StrokeAlign::Center;
     n.opacity = opacity;
     if high {
         n.blend = BlendMode::Multiply;
     }
     n.board = Some(BoardItem::Ink);
-    Ok(json!({"id": id}))
+}
+
+/// Insert the live highlighter into the preview document so it blends with the actual backdrop.
+pub(super) fn preview_highlighter(doc: &mut Document, page: NodeId, path: &str, style: (Color, f64, f32)) -> Result<()> {
+    let shape = crate::cmd::create::path_network("board.ink", path, None, None)?;
+    let mut network = shape.network;
+    network.regions.clear();
+    add(doc, page, NodeKind::Vector { network: network.into() }, "Highlight", shape.offset, (shape.width, shape.height), |n| {
+        style_ink(n, style, true)
+    })?;
+    Ok(())
 }

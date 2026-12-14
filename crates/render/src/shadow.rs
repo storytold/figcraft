@@ -3,8 +3,9 @@
 //! Spread moves a shadow's outline out (or in) by the spread: the shape is filled and its outline
 //! stroked twice the spread wide with mitred joins, drawn over it to grow and cut away to shrink.
 //! Ellipses stay ellipses, stars keep their points, text keeps its letterforms, and a rectangle's
-//! corner radii grow with the spread. Layers whose pixels aren't one outline (groups, frames that
-//! don't clip, ...) spread their pixels instead (a square neighbourhood).
+//! corner radii grow with the spread. Layers whose pixels aren't one outline (groups, layers with
+//! image fills, ...) spread their pixels instead (a square neighbourhood). A frame that doesn't
+//! clip its content ignores the spread ([`figcraft_doc::Node::shadows_spread`]).
 //!
 //! The canvas, PNG/JPG/WebP exports and the PDF export's shadow images all come from here.
 
@@ -301,7 +302,7 @@ fn inner_from(mut big: Pixmap, pad: u32, cover: &Pixmap, scale: f64, s: &Shadow)
 
 /// Whether `p` paints every pixel it covers at full alpha: a visible, opaque solid colour or a
 /// gradient of opaque colours.
-fn opaque(p: &Paint) -> bool {
+pub(crate) fn opaque(p: &Paint) -> bool {
     p.visible
         && p.opacity >= 1.0
         && p.blend == figcraft_color::BlendMode::Normal
@@ -319,9 +320,22 @@ fn spans(g: &figcraft_color::Gradient) -> bool {
     (a.0 * b.1 - a.1 * b.0).abs() > 1e-9
 }
 
+/// Whether fill `p` paints node `n`'s whole box at full alpha: [`opaque`], or a still image without
+/// transparent pixels that covers the box ([`crate::paint::fills_box_opaque`]). GIFs and videos
+/// don't count: only their first frame is looked at, and a later one can be transparent.
+fn fills_opaque(doc: &Document, n: &Node, p: &Paint) -> bool {
+    opaque(p)
+        || (p.visible
+            && p.opacity >= 1.0
+            && p.blend == figcraft_color::BlendMode::Normal
+            && matches!(&p.kind, PaintKind::Image(img)
+                if !crate::images::may_move(&img.image, doc.images.get(&img.image))
+                    && crate::paint::fills_box_opaque(doc, img, n.width, n.height)))
+}
+
 /// The outlines node `n`'s drop shadows are cast from when its pixels are those outlines, filled:
-/// a shape or a clipping frame whose paints are opaque colours or gradients of them and that has no
-/// effect that moves
+/// a shape or a clipping frame with a fill that is an opaque colour, a gradient of them or an
+/// opaque image covering its box, and that has no effect that moves
 /// its pixels. Such a shadow needs none of the layer's pixels, so it is drawn only where it
 /// shows and blurred at the resolution its radius needs ([`outline_drop_shadow`]), not from a
 /// copy of the layer reaching past the view. `None`: the shadows come from the layer's pixels.
@@ -332,15 +346,17 @@ pub fn outline_caster(doc: &Document, n: &Node) -> Option<Vec<Outline>> {
     }
     let shape =
         n.kind.is_frame_like() || matches!(n.kind, NodeKind::Rectangle | NodeKind::Ellipse { .. } | NodeKind::Polygon { .. } | NodeKind::Star { .. });
-    let plain = n.effects.iter().filter(|e| e.visible).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_)));
-    let fills = n.fills.iter().any(opaque);
+    let plain = n.effects.iter().filter(|e| e.shows()).all(|e| matches!(e.kind, EffectKind::DropShadow(_) | EffectKind::InnerShadow(_)));
+    // Colours first: an image is only looked at (in full, once) when nothing else fills the box
+    // and a drop shadow is there to cast.
+    let fills = || n.fills.iter().any(opaque) || (drop_shadows(n).next().is_some() && n.fills.iter().any(|f| fills_opaque(doc, n, f)));
     let strokes = !n.has_visible_stroke() || n.strokes.iter().filter(|s| s.visible).all(opaque);
-    if !(shape && plain && fills && strokes && figcraft_doc::geometry::is_closed(n)) {
+    if !(shape && plain && strokes && figcraft_doc::geometry::is_closed(n) && fills()) {
         return None;
     }
-    // A frame that doesn't clip is its outline too while its children stay inside it. Its
-    // shadows spread as its pixels do (see the module docs), not as an outline: those stay.
-    let within = n.kind.is_frame_like() && !n.clip && drop_shadows(n).all(|s| s.spread == 0.0) && children_within(doc, n);
+    // A frame that doesn't clip is its outline too while its children stay inside it (its
+    // shadows ignore their spread).
+    let within = n.kind.is_frame_like() && !n.clip && children_within(doc, n);
     outlines_with(doc, n, |f| f.visible && f.opacity > 0.0, within)
 }
 

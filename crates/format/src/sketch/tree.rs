@@ -176,15 +176,6 @@ pub(crate) fn layer(cx: &mut Cx, l: &Value, parent: Affine, depth: usize, root: 
         cx.too_old = true;
         return None;
     }
-    // A rectangle with angled or inside corners is a path of that outline.
-    let outlined;
-    let l = match super::path::cut_corners(l) {
-        Some(p) => {
-            outlined = p;
-            &outlined
-        }
-        None => l,
-    };
     let class = str_field(l, "_class")?;
     if class == "shapeGroup" {
         return count(cx).then(|| super::path::shape_group(cx, l, parent, depth, root)).flatten();
@@ -350,7 +341,8 @@ pub(crate) fn is_frame(l: &Value) -> bool {
 }
 
 /// Corners kept in the style (Sketch 2025+: one radius for all, or one per corner from the top
-/// left, clockwise) on shapes and frames that have corners; smooth corners keep their smoothing.
+/// left, clockwise) on shapes and frames that have corners; smooth corners keep their smoothing,
+/// and angled, inside-square and inside-arc corners stay live as that corner style.
 pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
     let Some(c) = l.get("style").and_then(|s| s.get("corners")) else { return };
     if !matches!(node.get("type").and_then(Value::as_str), Some("RECTANGLE" | "FRAME" | "COMPONENT" | "INSTANCE")) {
@@ -379,11 +371,17 @@ pub(crate) fn style_corners(l: &Value, node: &mut JsonMap<String, Value>) {
             node.insert("rectangleCornerRadii".into(), json!(all));
         }
     }
-    // Style 1 is smooth: its smoothing applies.
-    if c.get("style").and_then(Value::as_i64) == Some(1)
-        && let Some(sm) = c.get("smoothing").and_then(Value::as_f64).filter(|v| v.is_finite())
-    {
-        node.insert("cornerSmoothing".into(), json!(sm.clamp(0.0, 1.0)));
+    match c.get("style").and_then(Value::as_i64) {
+        // Smooth: its smoothing applies.
+        Some(1) => {
+            if let Some(sm) = c.get("smoothing").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+                node.insert("cornerSmoothing".into(), json!(sm.clamp(0.0, 1.0)));
+            }
+        }
+        Some(2) => _ = node.insert("cornerStyle".into(), json!("chamfer")),
+        Some(3) => _ = node.insert("cornerStyle".into(), json!("notch")),
+        Some(4) => _ = node.insert("cornerStyle".into(), json!("concave")),
+        _ => {}
     }
 }
 

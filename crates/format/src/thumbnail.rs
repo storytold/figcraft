@@ -44,7 +44,7 @@ pub fn sketch_preview_png<R: Read + Seek>(archive: R) -> Option<Vec<u8>> {
     archive.read("previews/preview.png", MAX_THUMBNAIL_BYTES).ok().flatten()
 }
 
-/// Decode a picture (PNG, JPEG, WebP, GIF, BMP or TIFF) no larger than [`MAX_THUMBNAIL_SIDE`] on
+/// Decode a picture (PNG, JPEG, WebP, GIF, BMP, TIFF, HEIF or AVIF) no larger than [`MAX_THUMBNAIL_SIDE`] on
 /// either side, scaled down to at most `fit` pixels on its longer side (never up).
 pub fn decode_thumbnail(bytes: &[u8], fit: u32) -> Option<Thumbnail> {
     if crate::jpeg::finer_than_first(bytes) {
@@ -52,7 +52,7 @@ pub fn decode_thumbnail(bytes: &[u8], fit: u32) -> Option<Thumbnail> {
     }
     let opts = craft_image_codecs::DecodeOptions {
         limits: craft_image_codecs::Limits::new(MAX_THUMBNAIL_SIDE, MAX_THUMBNAIL_SIDE, u64::MAX, MAX_DECODE_ALLOC),
-        keep_orientation: true,
+        keep_orientation: crate::keeps_stored_orientation(bytes),
     };
     let img = craft_image_codecs::decode_with(bytes, &opts).ok()?;
     let (w, h) = img.dimensions();
@@ -161,7 +161,7 @@ impl FileKind {
             "fig" | "jam" => FileKind::Fig,
             "sketch" => FileKind::Sketch,
             "svg" => FileKind::Svg,
-            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" => FileKind::Image,
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif" => FileKind::Image,
             _ => FileKind::Other,
         }
     }

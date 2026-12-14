@@ -27,7 +27,6 @@ pub(crate) use props::{apply_prop_bindings, check_prop_binding, describe_props};
 pub(crate) use variants::fit_set;
 use variants::{add_variant, combine, create_set};
 pub use variants::{can_add_variant, can_combine_variants, can_create_set};
-
 /// `component.hideWhenPublishing`: the leading `.` of the names of this file's components and
 /// sets (those `ids` are or are in), put on or taken off.
 fn hide_when_publishing(s: &mut Session, p: &Value) -> Result<Value> {
@@ -59,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "component.create",
             "Create component",
-            "{ids?}  (one frame/group becomes a component; several layers are wrapped in one)",
+            "{ids?}  (one frame/group becomes a component; several layers are wrapped in one; one component or component set is refused (Disabled))",
             true,
             create
         ),
@@ -90,7 +89,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "component.addVariant",
             "Add variant",
-            "{id? (component set, variant, or a main component not in a set yet: it becomes a set of itself and the new variant), property?, value?}  (duplicates the variant; `property`=`value` names the new one)",
+            "{id? (component set, variant, or a main component not in a set yet: it becomes a set of itself and the new variant), property?, value?, beside?}  (duplicates the variant; `property`=`value` names the new one; `beside`: true puts the copy next to the variant, named after its first value with \" copy\")",
             true,
             add_variant
         ),
@@ -185,6 +184,13 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             hide_when_publishing
         ),
+        spec!(
+            "component.multiEditVariants",
+            "Edit matching layers in all variants",
+            "{on? (default: toggle)}  while on, an edit to a layer inside a variant also goes to the layers with the same name path in every other variant of its set (only the fields it changed, where the matching layer has them; variants without one are left alone), in the same undo step; what changes the tree (adding, removing, reordering, detaching, swapping, changing a layer's type) stays in its variant. A mode of this file's window, not saved → {on}",
+            false,
+            |s, p| super::view::toggle(s, p, "component.multiEditVariants")
+        ),
         spec!("component.detach", "Detach instance", "{ids?}", true, detach),
         spec!("component.resetInstance", "Reset all changes", "{ids?}", true, reset_instance),
         spec!(
@@ -213,7 +219,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some((library, key)) = crate::library::library_source(doc, component) {
                     let name = crate::library::library_name(doc, library).to_string();
                     let library = library.to_string();
-                    return go_to_library_main(s, &library, &name, key);
+                    return go_to_library_main(s, inst, &library, &name, key);
                 }
                 if doc.is_remote(component) {
                     return Err(EngineError::Disabled(
@@ -222,13 +228,22 @@ pub fn specs() -> Vec<CommandSpec> {
                             .into(),
                     ));
                 }
+                let from = s.ds()?.uid;
                 super::edit::select_and_page(s, vec![component])?;
                 let ds = s.ds_mut()?;
                 if let Some(b) = ds.doc.world_bounds(component) {
                     ds.view.fit(b, 2.0);
                 }
+                s.set_return_point(from, inst);
                 Ok(json!({"id": component}))
             }
+        ),
+        spec!(
+            "component.returnToInstance",
+            "Return to instance",
+            "{}  goes back to the instance the last Go to main component came from: its tab and page, the instance selected and zoomed to. Offered while the main it went to is still the only selection, on that page of that tab; refused once anything else is selected or shown → {id, index}",
+            false,
+            return_to_instance
         ),
         spec!("component.pushChanges", "Push changes to main component", "{id?}", true, push_changes),
         spec!(
@@ -263,7 +278,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "component.editProperty",
             "Edit component property",
-            "{id? (component or set), name, newName?, default? (variant properties: that variant takes the top-left place; boolean: the main's bound layers show or hide to match), value? + newValue? (rename a variant value), index? (variant properties: move to this place; the variants' names follow), preferred? (instance swap and slot properties: component or set ids offered first)}",
+            "{id? (component or set), name, newName?, default? (variant properties: that variant takes the top-left place; boolean: the main's bound layers show or hide to match), value? + newValue? (rename a variant value), index? (variant properties: move to this place; the variants' names follow), preferred? (instance swap and slot properties: component or set ids offered first), minItems? + maxItems? (slot properties: the fewest and most layers an instance's slot takes; 0 or null = no limit), preferredOnly? (slot properties: only instances of the preferred components go in), showEmpty? (slot properties: instances outline the slot while it is empty), fillItems? (slot properties: layers put in fill it across its auto layout direction)}",
             true,
             edit_prop
         ),
@@ -302,10 +317,137 @@ pub fn specs() -> Vec<CommandSpec> {
             ))
             }
         ),
+        spec!(
+            "component.map",
+            "List component dependencies",
+            "{} → {components: [{id, name, type, library?, uses: [ids of the components and sets its layers place instances of, nested instances swapped there included], usedBy: [ids], missing: [\"description\" | \"docsUrl\": the documentation it lacks; none for library copies]}]}  (components not in a set and component sets, by name; a variant counts as its set, so a variant nesting another of its set makes the set use itself; designSystem.open shows it)",
+            false,
+            |s, _| {
+                let doc = s.doc()?;
+                let rows: Vec<Value> = crate::components::dependency_map(doc)
+                    .into_iter()
+                    .filter_map(|e| {
+                        let n = doc.node(e.id)?;
+                        let mut v = json!({"id": e.id, "name": n.name, "type": n.kind.type_name(), "uses": e.uses, "usedBy": e.used_by, "missing": e.missing});
+                        if doc.is_remote(e.id) {
+                            v["library"] = json!(true);
+                        }
+                        Some(v)
+                    })
+                    .collect();
+                Ok(json!({"components": rows}))
+            }
+        ),
     ]
 }
 
-fn go_to_library_main(s: &mut Session, library: &str, name: &str, key: NodeId) -> Result<Value> {
+/// Where "Return to instance" goes: the instance Go to main component came from (in the tab with
+/// uid `tab`), and the main it went to (selected on `page` of the tab with uid `main_tab`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ReturnPoint {
+    tab: u64,
+    instance: NodeId,
+    main_tab: u64,
+    page: NodeId,
+    main: NodeId,
+}
+
+impl Session {
+    /// After Go to main component from `instance` in the tab with uid `from`: the main now
+    /// selected in the active tab is the way back's starting point.
+    fn set_return_point(&mut self, from: u64, instance: NodeId) {
+        self.return_point = self.ds().ok().and_then(|ds| match ds.selection.as_slice() {
+            [main] => Some(ReturnPoint { tab: from, instance, main_tab: ds.uid, page: ds.page, main: *main }),
+            _ => None,
+        });
+    }
+
+    /// Whether "Return to instance" is on offer: the main Go to main component went to is still
+    /// the only selection, on its page of its tab, and the instance is still in its own tab.
+    /// Once the user selects something else or goes elsewhere the way back is gone for good.
+    /// With another tab in front it is only not on offer there: that is a window showing one of
+    /// its own files while it draws ([`Session::active`] is swapped per window), not navigation,
+    /// which the command that switched tabs already ended it for.
+    pub fn can_return_to_instance(&mut self) -> bool {
+        let Some(r) = &self.return_point else { return false };
+        if self.ds().ok().map(|d| d.uid) != Some(r.main_tab) {
+            return false;
+        }
+        let stands = self.return_point_holds(r);
+        if !stands {
+            self.return_point = None;
+        }
+        stands
+    }
+
+    /// The tab (its uid) whose main "Return to instance" is offered on, while there is a way back.
+    pub fn return_to_instance_tab(&self) -> Option<u64> {
+        self.return_point.as_ref().map(|r| r.main_tab)
+    }
+
+    /// After a command that ran with the tab with uid `tab_before` in front: the way back ends
+    /// when the main's tab no longer has the main alone selected on its page, the instance is
+    /// gone, or the command itself brought another tab to the front. A command routed to a
+    /// file in the background ([`Session::bring_forward`]) changes none of these.
+    pub(crate) fn drop_stale_return_point(&mut self, tab_before: Option<u64>) {
+        let shown = self.ds().ok().map(|d| d.uid);
+        let Some(r) = &self.return_point else { return };
+        let went_elsewhere = shown != tab_before && shown != Some(r.main_tab);
+        if went_elsewhere || !self.return_point_holds(r) {
+            self.return_point = None;
+        }
+    }
+
+    /// The active tab's selection just changed ([`Session::set_selection`], as a canvas click
+    /// does without a command): when that tab is the main's and the main is no longer its only
+    /// selection, the way back is gone for good, whether or not the button is drawn now. A failed
+    /// group brings it back with the selection it undoes.
+    pub(crate) fn drop_return_point_on_reselect(&mut self) {
+        let Some(r) = &self.return_point else { return };
+        if self.ds().is_ok_and(|ds| ds.uid == r.main_tab && ds.selection != [r.main]) {
+            self.return_point = None;
+        }
+    }
+
+    /// The main's tab (in front or not) still has the main alone selected on the page Go to main
+    /// component went to, and the instance is still in its own tab.
+    fn return_point_holds(&self, r: &ReturnPoint) -> bool {
+        self.docs.iter().any(|d| d.uid == r.main_tab && d.page == r.page && d.selection == [r.main])
+            && self.docs.iter().any(|d| d.uid == r.tab && d.doc.contains(r.instance))
+    }
+
+    /// The user left the editor (for Home, or to present): the way back is gone for good, even
+    /// though the main is still the selection when they come back.
+    pub fn forget_return_to_instance(&mut self) {
+        self.return_point = None;
+    }
+}
+
+/// `component.returnToInstance`: back to the tab and page of the instance Go to main component
+/// came from, the instance selected and zoomed to.
+fn return_to_instance(s: &mut Session, _: &Value) -> Result<Value> {
+    let cmd = "component.returnToInstance";
+    let r = s.can_return_to_instance().then(|| s.return_point.take()).flatten().ok_or_else(|| {
+        EngineError::Disabled(
+            cmd.into(),
+            "there is no instance to return to: it is offered after Go to main component, while the main is selected".into(),
+        )
+    })?;
+    let index =
+        s.docs.iter().position(|d| d.uid == r.tab).ok_or_else(|| EngineError::Disabled(cmd.into(), "the instance's tab was closed".into()))?;
+    // The canvas shown now is the one the instance's tab opens on, so the fit is for its size.
+    let viewport = s.ds().map(|d| (d.view.vw, d.view.vh))?;
+    s.active = index;
+    super::edit::select_and_page(s, vec![r.instance])?;
+    let ds = s.ds_mut()?;
+    (ds.view.vw, ds.view.vh) = viewport;
+    if let Some(b) = ds.doc.world_bounds(r.instance) {
+        ds.view.fit(b, 2.0);
+    }
+    Ok(json!({"id": r.instance, "index": index}))
+}
+
+fn go_to_library_main(s: &mut Session, instance: NodeId, library: &str, name: &str, key: NodeId) -> Result<Value> {
     let cmd = "component.goToMain";
     let refuse = |why: String| EngineError::Disabled(cmd.into(), why);
     let path = s
@@ -317,13 +459,18 @@ fn go_to_library_main(s: &mut Session, library: &str, name: &str, key: NodeId) -
     if crate::library_server::is_server_link(&path) {
         return Err(refuse(format!("the main component is in the team library \"{name}\": open its file from the server to edit it")));
     }
+    if crate::library_builtin::is_builtin_link(&path) {
+        return Err(refuse(format!(
+            "the main component is in the built-in library \"{name}\", which can't be edited: detach the instance to change it"
+        )));
+    }
     if !craft_docpath::is_local(&path) {
         return Err(refuse(format!("{path}: a library is opened only from this computer")));
     }
     if !crate::file_access::exists(&path) {
         return Err(refuse(format!("the library file of \"{name}\" isn't at {path} any more")));
     }
-    let viewport = s.ds().map(|d| (d.view.vw, d.view.vh))?;
+    let (from, viewport) = s.ds().map(|d| (d.uid, (d.view.vw, d.view.vh)))?;
     let opened = super::file::open(s, &json!({"path": path}))?;
     let ds = s.ds_mut()?;
     (ds.view.vw, ds.view.vh) = viewport;
@@ -339,6 +486,7 @@ fn go_to_library_main(s: &mut Session, library: &str, name: &str, key: NodeId) -
     if let Some(b) = ds.doc.world_bounds(key) {
         ds.view.fit(b, 2.0);
     }
+    s.set_return_point(from, instance);
     Ok(json!({"id": key, "index": opened["index"]}))
 }
 
@@ -373,12 +521,39 @@ pub(crate) fn main_of(doc: &Document, id: NodeId) -> Option<NodeId> {
     }
 }
 
+/// Why `component.create` can't make a component of `ids`, if it can't: layers inside an instance,
+/// or one layer that already is a component or component set (it would only be wrapped in a second
+/// main, #892).
+fn create_refusal(doc: &Document, ids: &[NodeId]) -> Option<&'static str> {
+    let distinct: Vec<NodeId> = ids.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
+    if distinct.iter().any(|i| inside_instance(doc, *i)) {
+        Some("layers inside an instance can't become components")
+    } else if let [only] = roots(doc, &distinct).as_slice()
+        && doc.node(*only).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. }))
+    {
+        Some("the layer already is a component")
+    } else {
+        None
+    }
+}
+
+/// Whether "Create component" is on offer for `ids`: layers that [`create_refusal`] lets through.
+pub fn can_create(doc: &Document, ids: &[NodeId]) -> bool {
+    !ids.is_empty() && ids.iter().all(|i| doc.contains(*i)) && create_refusal(doc, ids).is_none()
+}
+
+/// Whether "Create multiple components" is on offer for `ids`: it makes one component of each
+/// layer, so every layer on its own must be one "Create component" takes.
+pub fn can_create_multiple(doc: &Document, ids: &[NodeId]) -> bool {
+    !ids.is_empty() && ids.iter().all(|i| can_create(doc, &[*i]))
+}
+
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.create";
     let ids = req_targets(cmd, s, p)?;
     let doc = s.doc_mut()?;
-    if ids.iter().any(|i| inside_instance(doc, *i)) {
-        return Err(EngineError::Disabled(cmd.into(), "layers inside an instance can't become components".into()));
+    if let Some(why) = create_refusal(doc, &ids) {
+        return Err(EngineError::Disabled(cmd.into(), why.into()));
     }
     let ids = z_sorted(doc, &roots(doc, &ids));
     let target = if ids.len() == 1 && ids.first().and_then(|i| doc.node(*i)).is_some_and(|n| matches!(n.kind, NodeKind::Frame | NodeKind::Group)) {
@@ -404,6 +579,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let n = doc.get_mut(target)?;
     let was_group = matches!(n.kind, NodeKind::Group);
     n.kind = NodeKind::Component { description: String::new(), props: Default::default(), prop_order: Vec::new() };
+    // A new component is not the main it was made from.
+    n.drop_figma_identity();
     if was_group {
         n.fills.clear();
         n.clip = false;

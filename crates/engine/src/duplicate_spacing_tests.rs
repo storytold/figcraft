@@ -278,13 +278,40 @@ fn duplicate_repeats_the_copys_move_and_rotation() {
     ex(&mut s, "node.set", json!({"ids": [c1], "props": {"x": 150}}));
     ex(&mut s, "node.set", json!({"ids": [c1], "props": {"rotation": -15}}));
     assert!(near(centre(&s, c1).0, 200.0) && near(centre(&s, c1).1, 50.0));
+    let (mut prev, mut step) = (centre(&s, c1), (150.0, 0.0));
     for k in 1..=3 {
         let c = cmd_d(&mut s);
         let (x, y) = centre(&s, c);
-        let want = 200.0 + 150.0 * f64::from(k);
-        assert!(near(x, want) && near(y, 50.0), "repeat {k}: centre ({x}, {y})");
+        // The move turns with the copies: each step is the last one turned -15.
+        step = turned(step, -15.0);
+        assert!(near(x, prev.0 + step.0) && near(y, prev.1 + step.1), "repeat {k}: centre ({x}, {y})");
         assert!(near(turn(&s, c), -15.0 - 15.0 * f64::from(k)), "repeat {k}: rotation {}", turn(&s, c));
+        prev = (x, y);
     }
+}
+
+/// `v` turned by `deg` the way a layer's rotation turns it.
+fn turned(v: (f64, f64), deg: f64) -> (f64, f64) {
+    let p = figcraft_geom::rotate_about(figcraft_geom::Affine::IDENTITY, figcraft_geom::Point::ORIGIN, deg) * figcraft_geom::Point::new(v.0, v.1);
+    (p.x, p.y)
+}
+
+#[test]
+fn a_moved_and_turned_copy_repeats_round_a_closed_ring() {
+    let mut s = Session::new();
+    let a = rect(&mut s, 0.0, 0.0);
+    ex(&mut s, "select.set", json!({"ids": [a]}));
+    let c1 = cmd_d(&mut s);
+    ex(&mut s, "node.set", json!({"ids": [c1], "props": {"x": 100}}));
+    ex(&mut s, "node.set", json!({"ids": [c1], "props": {"rotation": -30}}));
+    // Twelve steps of -30 make a full turn: the eleventh repeat lands back on the original.
+    let mut last = c1;
+    for _ in 0..11 {
+        last = cmd_d(&mut s);
+    }
+    let (back, start) = (centre(&s, last), centre(&s, a));
+    assert!((back.0 - start.0).hypot(back.1 - start.1) < 1e-6, "ring closes: {back:?} vs {start:?}");
+    assert!(near(turn(&s, last), 0.0), "rotation {}", turn(&s, last));
 }
 
 #[test]
@@ -336,11 +363,13 @@ fn duplicate_turns_several_layers_about_their_selection_centre() {
     let next: Vec<NodeId> = again["ids"].as_array().unwrap().iter().map(|v| id_of(v).unwrap()).collect();
     assert_eq!(next.len(), 2);
     let after = s.doc().unwrap().bounds_of(&next).unwrap().center();
-    assert!(near(after.x, pair_before.x + 150.0) && near(after.y, pair_before.y), "pair centre {after:?}");
+    // The +150 move, turned -15 with the pair.
+    let step = turned((150.0, 0.0), -15.0);
+    assert!(near(after.x, pair_before.x + step.0) && near(after.y, pair_before.y + step.1), "pair centre {after:?}");
     for (i, c) in next.iter().enumerate() {
         assert!(near(turn(&s, *c), -30.0), "layer {i}: rotation {}", turn(&s, *c));
-        // Expected: the layer's centre moved +150, then turned -15 about the moved pair's centre.
-        let moved = figcraft_geom::Affine::translate((before[i].0 + 150.0, before[i].1));
+        // Expected: the layer's centre moved by the step, then turned -15 about the moved pair's centre.
+        let moved = figcraft_geom::Affine::translate((before[i].0 + step.0, before[i].1 + step.1));
         let want = figcraft_geom::translation(figcraft_geom::rotate_about(moved, after, -15.0));
         let got = centre(&s, *c);
         assert!(near(got.0, want.x) && near(got.1, want.y), "layer {i}: {got:?} vs {want:?}");
@@ -423,10 +452,11 @@ fn several_uneven_layers_moved_and_turned_together_repeat_both() {
     let again = ex(&mut s, "edit.duplicate", json!({}));
     let next: Vec<NodeId> = again["ids"].as_array().unwrap().iter().map(|v| id_of(v).unwrap()).collect();
     assert_eq!(next.len(), 2);
-    let moved_pivot = figcraft_geom::Point::new(pivot.x + 150.0, pivot.y);
+    let step = turned((150.0, 0.0), -15.0);
+    let moved_pivot = figcraft_geom::Point::new(pivot.x + step.0, pivot.y + step.1);
     for (i, c) in next.iter().enumerate() {
         assert!(near(turn(&s, *c), -30.0), "layer {i}: rotation {}", turn(&s, *c));
-        let moved = figcraft_geom::Affine::translate((before[i].0 + 150.0, before[i].1));
+        let moved = figcraft_geom::Affine::translate((before[i].0 + step.0, before[i].1 + step.1));
         let want = figcraft_geom::translation(figcraft_geom::rotate_about(moved, moved_pivot, -15.0));
         let got = centre(&s, *c);
         assert!(near(got.0, want.x) && near(got.1, want.y), "layer {i}: {got:?} vs {want:?}");

@@ -158,9 +158,7 @@ fn apply_contrast(doc: &mut Document, id: NodeId) -> Option<bool> {
     }
     let fg = text_color(n, t)?;
     let bg = backdrop(doc, n)?;
-    let size = t.style.font_size;
-    let large = size >= 24.0 || (size >= 18.0 && t.style.weight() >= 700);
-    let need = if large { 3.0 } else { 4.5 };
+    let need = super::contrast::needed(Some(super::contrast::large_text(t.style.font_size, t.style.weight())), false);
     if fg.contrast(bg) >= need {
         return Some(false);
     }

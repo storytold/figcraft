@@ -31,12 +31,19 @@ rustls-native-certs = "0.8"
 getrandom = "0.4"
 # A hosting app's own Ed25519 certificate (`cert.rs`): the provider rustls already uses.
 ring = "0.17"
+# Link card previews (`fetch.rs`): the HTTP client the app's updater already ships, with ring and
+# the operating system's certificate checks.
+ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "_ring", "gzip", "platform-verifier"] }
 
 # The browser client: the page's WebSocket API.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Window", "Location", "WebSocket", "BinaryType", "MessageEvent", "CloseEvent"] }
+web-sys = { version = "0.3", features = [
+    "Window", "Location", "WebSocket", "BinaryType", "MessageEvent", "CloseEvent",
+    # The cache of images seen in live sessions (`web_images.rs`).
+    "IdbFactory", "IdbOpenDbRequest", "IdbRequest", "IdbDatabase", "IdbObjectStore", "IdbTransaction", "IdbTransactionMode", "DomStringList",
+] }
 
 # Opening invite links: the per-user URL handler registration on Windows.
 [target.'cfg(windows)'.dependencies]

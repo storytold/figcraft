@@ -112,6 +112,11 @@ pub const CODE_MAX_CHARS: usize = 100_000;
 pub const CODE_PANEL: Color = Color::from_rgb8_const(0x1E, 0x1E, 0x1E);
 /// Plain code: the board's gray.
 pub const CODE_TEXT: Color = Color::from_rgb8_const(0xE3, 0xE1, 0xDD);
+/// The line numbers in the gutter left of the code: dimmer than the code, 4.9:1 on the panel.
+pub const CODE_GUTTER: Color = Color::from_rgb8_const(0x8C, 0x8C, 0x8C);
+/// The gutter's width: the numbers end this far right of the panel's left edge, 16 short of the
+/// code.
+pub const CODE_GUTTER_W: f64 = 48.0;
 
 /// A block's height holding `lines` visual lines (four at least): 32 + 24 a line.
 pub fn code_height(lines: usize) -> f64 {

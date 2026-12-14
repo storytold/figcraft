@@ -16,7 +16,7 @@
 //!   for the frames that follow (all false: released); `gamepad` presses a controller button in the
 //!   prototype playing (presenter or preview pane)
 //! - `ui.menu.invoke {id}` — a menu item exactly like clicking it (may open a dialog)
-//! - `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, focusRegion?, preview?, presentScroll?, …}`
+//! - `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeFolder?, homeProjectsKind?, homeProjectsFilter?, homeProjectsView?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, focusRegion?, preview?, presentScroll?, …}`
 //! - `ui.screenshot {path?}` — PNG of the window, written to `path` or returned as base64 `data`;
 //!   a hidden window is asked to paint (`RequestPaintWhileHidden`) and the request expires once at
 //!   its deadline (native; the shared web runner does not implement hidden paint yet)
@@ -532,11 +532,24 @@ fn request_paint(app: &FigApp, ctx: &Context) {
     if let Some(d) = app.capture.shots.iter().map(|r| r.deadline).reduce(f64::min) {
         crate::repaint_in(ctx, (d - app.clock.now()).clamp(0.0, SHOT_TIMEOUT));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.async_control.has_in_flight() {
+        crate::repaint_in(ctx, 0.05);
+    }
 }
 
 /// Work a logic-only callback can do safely: expire deadlines, admit or park screenshot requests,
 /// and answer state-only control requests for hidden windows. Input/geometry are never read here.
 pub fn background(app: &mut FigApp, ctx: &Context) {
+    // The in-app agent's tool calls join the control queue, so routing, screenshots and the
+    // automation roots apply exactly as they do for an attached MCP client.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::control_async::poll(app, ctx);
+        let roots = app.automation_roots.clone();
+        let calls = app.chat.take_bridge_calls(roots);
+        app.control_queue.extend(calls);
+    }
     let now = app.clock.now();
     expire(app, ctx, now);
     for r in std::mem::take(&mut app.control_queue) {
@@ -590,7 +603,9 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
             let before = app.control_synthetic;
             app.control_synthetic = true;
             crate::windows::guard(app, ctx, |app| {
-                res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
+                res = figcraft_engine::file_access::from_automation(|| {
+                    figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params))
+                });
             });
             app.control_synthetic = before;
             res
@@ -612,12 +627,16 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
     if !waiting.is_empty() {
         crate::repaint_in(ctx, NOT_DRAWING_AFTER);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    app.chat.pump();
     request_paint(app, ctx);
 }
 
 /// The UI phase's control work: drain completed captures, admit and settle queued screenshots
 /// against this pass's geometry, and run state-only requests for the window drawing now.
 pub fn drain(app: &mut FigApp, ctx: &Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::control_async::poll(app, ctx);
     let now = app.clock.now();
     let viewport = ctx.viewport_id();
     // This pass's geometry defines the epoch: a resize, DPI change or zoom change (back or not)
@@ -645,6 +664,9 @@ pub fn drain(app: &mut FigApp, ctx: &Context) {
     // not when its discarded sizing pass runs. Passes after the first (`current_pass_index > 0`)
     // belong to such a frame and never add another count.
     settle_and_issue(app, ctx, viewport, now, epoch, spec);
+    // Answers for the agent's tool calls arrived in this pass: hand them to its thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    app.chat.pump();
     request_paint(app, ctx);
 }
 
@@ -807,14 +829,26 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
         app.control_queue.push(r);
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::control_async::waits_for_save(app, &r) {
+        app.control_queue.push(r);
+        return;
+    }
     if !r.begin() {
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let Some(r) = crate::control_async::try_dispatch(app, ctx, r) else {
+        ctx.request_repaint();
+        return;
+    };
     // Every control-channel gesture is fenced from the user's system clipboard (the flag is
     // restored so a batch already in a frame's raw input keeps its own provenance).
     let before = app.control_synthetic;
     app.control_synthetic = true;
-    let res = figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params));
+    let res = figcraft_engine::file_access::from_automation(|| {
+        figcraft_engine::file_access::confined(r.roots.as_ref(), || handle(app, ctx, &r.method, &r.params))
+    });
     app.control_synthetic = before;
     if r.method == "ui.input" && std::mem::take(&mut app.control_input_queued) {
         // The frame that applies the batch runs confined to its roots: a queued shortcut (Save)
@@ -1032,10 +1066,11 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
     let key = p.get("key").and_then(Value::as_str).ok_or("`key` required")?;
     let m = figcraft_engine::keymap::Mods { shift: b(p, "shift"), alt: b(p, "alt"), cmd: b(p, "cmd"), ctrl: b(p, "ctrl") };
     let platform = crate::shortcuts::platform();
-    use figcraft_engine::keymap::{Context, lookup, normalize};
+    use figcraft_engine::keymap::{Context, lookup_where, normalize};
     // Text editing keys go to the editor (after the shortcuts live while editing).
     if app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false) {
-        if let Some(bd) = lookup(platform, Context::Text, key, m).filter(|bd| (m.cmd || m.alt || m.ctrl) && crate::shortcuts::applies(app, bd)) {
+        if let Some(bd) = lookup_where(platform, Context::Text, key, m, |bd| crate::shortcuts::applies(app, bd)).filter(|_| m.cmd || m.alt || m.ctrl)
+        {
             crate::menus::invoke(app, bd.id);
             return Ok(json!({"command": bd.id}));
         }
@@ -1059,7 +1094,7 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
         let r = crate::comments::step(app, ctx, if matches!(key, "ArrowUp" | "Up") { -1 } else { 1 });
         return Ok(json!({"comment": r.and_then(|v| v.get("id").cloned())}));
     }
-    if let Some(bd) = lookup(platform, Context::Canvas, key, m).filter(|bd| crate::shortcuts::applies(app, bd)) {
+    if let Some(bd) = lookup_where(platform, Context::Canvas, key, m, |bd| crate::shortcuts::applies(app, bd)) {
         crate::shortcuts::run_binding(app, bd.id);
         return Ok(json!({"command": bd.id}));
     }
@@ -1113,11 +1148,60 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
     }
 }
 
+/// A finger on a touch screen, as one sends it: the touch, and for the first finger (`finger` 0)
+/// the pointer following it, which goes away when it lifts.
+fn touch(events: &mut Vec<egui::Event>, e: &Value, at: egui::Pos2) -> Result<(), String> {
+    let phase = match e.get("phase").and_then(Value::as_str) {
+        Some("start") => egui::TouchPhase::Start,
+        Some("move") => egui::TouchPhase::Move,
+        Some("end") => egui::TouchPhase::End,
+        _ => return Err(format!("a touch needs `phase`: \"start\", \"move\" or \"end\" ({e})")),
+    };
+    let finger = e.get("finger").and_then(Value::as_u64).unwrap_or(0);
+    events.push(egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(finger), phase, pos: at, force: None });
+    if finger == 0 {
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        match phase {
+            egui::TouchPhase::Start => events.extend([egui::Event::PointerMoved(at), button(true)]),
+            egui::TouchPhase::Move => events.push(egui::Event::PointerMoved(at)),
+            _ => events.extend([button(false), egui::Event::PointerGone]),
+        }
+    }
+    Ok(())
+}
+
+/// The egui modifiers a synthesized event carries on `platform` for its `cmd`/`ctrl`: the ones a
+/// real keyboard event holds there (Cmd is `mac_cmd` and `command` on macOS, Ctrl is `ctrl` and
+/// `command` elsewhere), so `keymap::same_mods`, which compares exactly on Mac, meets a Cmd
+/// binding's keys as the user's own press gives them (#2361).
+pub(crate) fn synthetic_mods(platform: figcraft_engine::keymap::Platform, e: &Value) -> egui::Modifiers {
+    let (cmd, ctrl, alt, shift) = (b(e, "cmd"), b(e, "ctrl"), b(e, "alt"), b(e, "shift"));
+    match platform {
+        figcraft_engine::keymap::Platform::Mac => egui::Modifiers { alt, ctrl, shift, mac_cmd: cmd, command: cmd },
+        // Cmd and Ctrl are one key here (`keymap::same_mods`), as egui reports Ctrl.
+        figcraft_engine::keymap::Platform::Other => {
+            let primary = cmd || ctrl;
+            egui::Modifiers { alt, ctrl: primary, shift, mac_cmd: false, command: primary }
+        }
+    }
+}
+
+/// What a `{key}` or `{gamepad}` input event does: without `pressed` a tap (down, then up),
+/// `pressed: true` only puts it down and `pressed: false` only lets it go (to hold it a while).
+fn phases(e: &Value) -> Result<&'static [bool], String> {
+    match e.get("pressed") {
+        None | Some(Value::Null) => Ok(&[true, false]),
+        Some(Value::Bool(true)) => Ok(&[true]),
+        Some(Value::Bool(false)) => Ok(&[false]),
+        Some(v) => Err(format!("`pressed` is true or false, not {v}")),
+    }
+}
+
 fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
-    let list = p
-        .get("events")
-        .and_then(Value::as_array)
-        .ok_or("`events` required: [{move|down|up: [x, y]} | {key, shift?, alt?, cmd?} | {text} | {leave: true}]")?;
+    let list = p.get("events").and_then(Value::as_array).ok_or(
+        "`events` required: [{move|down|up: [x, y]} | {touch: [x, y], phase, finger?} | {key, shift?, alt?, cmd?} | {text} | {leave: true}]",
+    )?;
     let pos = |v: &Value| -> Option<egui::Pos2> {
         let a = v.as_array()?;
         let p = egui::pos2(a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32);
@@ -1125,11 +1209,11 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
     };
     let mut events = Vec::new();
     let mut pads = Vec::new();
+    let platform = crate::shortcuts::platform();
     for e in list.iter().take(256) {
         let button =
             if e.get("button").and_then(Value::as_str) == Some("secondary") { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
-        let command = b(e, "cmd") || b(e, "ctrl");
-        let mods = egui::Modifiers { alt: b(e, "alt"), ctrl: command, shift: b(e, "shift"), mac_cmd: false, command };
+        let mods = synthetic_mods(platform, e);
         if let Some(p) = e.get("move").and_then(pos) {
             events.push(egui::Event::PointerMoved(p));
         } else if let Some((p, pressed)) = e.get("down").and_then(pos).map(|p| (p, true)).or_else(|| e.get("up").and_then(pos).map(|p| (p, false))) {
@@ -1137,9 +1221,11 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
             events.push(egui::Event::PointerButton { pos: p, button, pressed, modifiers: mods });
         } else if let Some(k) = e.get("key").and_then(Value::as_str) {
             let key = egui::Key::from_name(k).ok_or_else(|| format!("unknown key `{k}`"))?;
-            for pressed in [true, false] {
+            for &pressed in phases(e)? {
                 events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods });
             }
+        } else if let Some(at) = e.get("touch").and_then(pos) {
+            touch(&mut events, e, at)?;
         } else if let Some(t) = e.get("text").and_then(Value::as_str) {
             events.push(egui::Event::Text(t.to_string()));
         } else if let Some(d) = e.get("scroll").and_then(pos) {
@@ -1153,28 +1239,23 @@ fn ui_input(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String>
             });
         } else if let Some(g) = e.get("gamepad") {
             let names = figcraft_doc::proto::GAMEPAD_BUTTONS.join(", ");
-            pads.push(pad_name(g).ok_or_else(|| format!("unknown controller button {g} (an index 0-16 or one of {names})"))?.to_string());
+            let name = pad_name(g).ok_or_else(|| format!("unknown controller button {g} (an index 0-16 or one of {names})"))?;
+            pads.extend(phases(e)?.iter().map(|&pressed| (name.to_string(), pressed)));
         } else if b(e, "leave") {
             events.push(egui::Event::PointerGone);
         } else if let Some(h) = e.get("hold") {
-            let held = egui::Modifiers {
-                alt: b(h, "alt"),
-                ctrl: b(h, "cmd") || b(h, "ctrl"),
-                shift: b(h, "shift"),
-                mac_cmd: false,
-                command: b(h, "cmd") || b(h, "ctrl"),
-            };
-            events.push(egui::Event::ModifiersChanged(held));
+            events.push(egui::Event::ModifiersChanged(synthetic_mods(platform, h)));
         } else {
             return Err(format!("unknown input event {e}"));
         }
     }
     // Controller buttons go straight to the prototype playing (its next frame takes them).
     if !pads.is_empty() {
-        match (app.ui.present.as_mut(), app.ui.preview.as_mut()) {
-            (Some(p), _) => p.pads.extend(pads),
-            (None, Some(pane)) => pane.player.pads.extend(pads),
-            (None, None) => return Err("controller buttons go to a prototype that is playing: run proto.present or proto.preview".into()),
+        match (app.ui.present.as_mut(), app.ui.preview.as_mut(), app.ui.present_window.as_mut()) {
+            (Some(p), _, _) => p.pads.extend(pads),
+            (None, Some(pane), _) => pane.player.pads.extend(pads),
+            (None, None, Some(w)) => w.pres.pads.extend(pads),
+            (None, None, None) => return Err("controller buttons go to a prototype that is playing: run proto.present or proto.preview".into()),
         }
     }
     app.control_input_queued = app.push_control_input(events);
@@ -1191,7 +1272,15 @@ fn ui_set_view(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String>
         };
     }
     if let Some(t) = p.get("leftTab").and_then(Value::as_str) {
-        app.ui.left_tab = if t == "assets" { crate::LeftTab::Assets } else { crate::LeftTab::File };
+        app.ui.left_tab = match t {
+            "assets" => crate::LeftTab::Assets,
+            "plugins" => crate::LeftTab::Plugins,
+            #[cfg(not(target_arch = "wasm32"))]
+            "agent" => crate::LeftTab::Agent,
+            #[cfg(not(target_arch = "wasm32"))]
+            "icons" => crate::LeftTab::Icons,
+            _ => crate::LeftTab::File,
+        };
     }
     if let Some(t) = p.get("theme").and_then(Value::as_str) {
         app.session.prefs.theme = t.to_string();
@@ -1204,6 +1293,19 @@ fn ui_set_view(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String>
     }
     if let Some(query) = p.get("homeSearch").and_then(Value::as_str) {
         app.ui.home_view.file_query = query.chars().take(256).collect();
+    }
+    // A folder of the project library: its page shows.
+    if let Some(id) = p.get("homeFolder").and_then(Value::as_str).filter(|id| app.session.projects.folder(id).is_some()) {
+        crate::home_projects::open_folder(app, id);
+    }
+    if let Some(kind) = p.get("homeProjectsKind").and_then(Value::as_str).and_then(crate::home_projects::KindFilter::parse) {
+        app.ui.home_view.projects.kind = kind;
+    }
+    if let Some(filter) = p.get("homeProjectsFilter").and_then(Value::as_str) {
+        app.ui.home_view.projects.filter = filter.chars().take(256).collect();
+    }
+    if let Some(view) = p.get("homeProjectsView").and_then(Value::as_str).and_then(crate::home_recents::View::parse) {
+        view.store_section(&mut app.session.prefs, "projects");
     }
     if let Some(view) = p.get("homeRecentsView").and_then(Value::as_str).and_then(crate::home_recents::View::parse) {
         view.store(&mut app.session.prefs);
@@ -1294,7 +1396,10 @@ fn ui_set_comments(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Str
     }
     if let Some(v) = p.get("commentDraft") {
         match (v.get("x").and_then(Value::as_f64), v.get("y").and_then(Value::as_f64)) {
-            (Some(x), Some(y)) => crate::comments::start_draft(app, x, y),
+            (Some(x), Some(y)) => {
+                let area = v.get("width").and_then(Value::as_f64).zip(v.get("height").and_then(Value::as_f64)).map(|(w, h)| [w, h]);
+                crate::comments::start_draft_on(app, x, y, area);
+            }
             _ => app.ui.comments.draft = None,
         }
     }
@@ -1359,6 +1464,14 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
         }
         _ => {}
     }
+    // The notifications list: true opens it, false closes it (marking them read), "clear" empties it.
+    match p.get("notices") {
+        Some(Value::Bool(true)) if app.ui.view_only.is_some() => return Err("a view-only window has no notifications list".into()),
+        Some(Value::Bool(open)) => app.ui.notices.set_open(*open),
+        Some(Value::String(s)) if s == "clear" => app.ui.notices.clear(),
+        Some(v) => return Err(format!("`notices` takes true, false or \"clear\", not {v}")),
+        None => {}
+    }
     // Layers panel search: a string opens it with that filter, null closes it.
     if let Some(v) = p.get("layerFilter") {
         app.ui.layer_search = v.is_string();
@@ -1386,6 +1499,14 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
             app.handle_ui_requests();
         }
         _ => {}
+    }
+    // The preview pane in an OS window of its own (true) or over the canvas (false).
+    if let Some(on) = p.get("previewWindow").and_then(Value::as_bool) {
+        app.ui.preview.as_mut().ok_or("no preview is open")?.window = on;
+    }
+    // The presentation in a window of its own: false or null closes the window, ending it.
+    if matches!(p.get("presentWindow"), Some(Value::Bool(false) | Value::Null)) {
+        app.ui.present_window = None;
     }
     // Scroll the presented screen (the full-window player, else the preview pane) to [x, y].
     if let Some(s) = p.get("presentScroll").and_then(Value::as_array) {
@@ -1440,6 +1561,19 @@ fn ui_set_styles(app: &mut FigApp, p: &Value) -> Result<(), String> {
             c.split = x.clamp(0.0, 1.0) as f32;
         }
     }
+    // The window comparing two versions: {from, to} (version ids; null or left out: the current
+    // file) opens it, null closes it; `versionCompareMode` is sideBySide or overlay.
+    if let Some(v) = p.get("versionCompare") {
+        app.ui.version_compare = (!v.is_null()).then(|| crate::version_compare::CompareView::requested(v));
+    }
+    if let Some(c) = app.ui.version_compare.as_mut() {
+        match p.get("versionCompareMode").and_then(Value::as_str) {
+            Some("overlay") => c.mode = crate::dev_compare::Mode::Overlay,
+            Some("sideBySide") => c.mode = crate::dev_compare::Mode::SideBySide,
+            Some(_) => return Err("versionCompareMode: sideBySide|overlay".into()),
+            None => {}
+        }
+    }
     // The branch review dialog: a branch id opens it, null closes it; `branchReviewPicks`
     // chooses sides ({<conflict key>: "branch" | "main"}).
     if let Some(v) = p.get("branchReview") {
@@ -1475,7 +1609,32 @@ fn document_of(p: &Value) -> Option<&Value> {
 
 /// Run `f` with the request's `document` in front and the user's tab back afterwards, else on the
 /// tab in front (the same swap a command run in the background makes).
-fn in_document<T>(app: &mut FigApp, p: &Value, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
+/// What `ui.render` asks for: its scale, the file to write, and the layers to draw as
+/// `file.export` picks them (the ids given, else the selection, else the page).
+pub(crate) fn render_request(p: &Value) -> (f64, Option<String>, Value) {
+    let scale = p.get("scale").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.01, figcraft_doc::ExportSize::MAX_SCALE);
+    let path = p.get("path").and_then(Value::as_str).map(str::to_owned);
+    let ids: Vec<figcraft_doc::NodeId> =
+        p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(figcraft_engine::params::id_of).collect()).unwrap_or_default();
+    let targets = if ids.is_empty() { json!({}) } else { json!({"ids": ids}) };
+    (scale, path, targets)
+}
+
+/// `ids` as a PNG drawn as the canvas draws them (a render shows the design: fills hidden from
+/// exports included), written to `path` or answered as base64 `data`.
+pub(crate) fn render_png(doc: &figcraft_doc::Document, ids: &[figcraft_doc::NodeId], scale: f64, path: Option<String>) -> Result<Value, String> {
+    use base64::Engine as _;
+    let bytes = figcraft_engine::cmd::file::design_bytes(doc, ids, figcraft_doc::ExportFormat::Png, scale).map_err(|e| e.to_string())?;
+    match path {
+        Some(path) => {
+            figcraft_engine::file_access::write(&path, &bytes).map_err(|e| e.to_string())?;
+            Ok(json!({"path": path, "bytes": bytes.len(), "format": "png"}))
+        }
+        None => Ok(json!({"format": "png", "data": base64::engine::general_purpose::STANDARD.encode(&bytes)})),
+    }
+}
+
+pub(crate) fn in_document<T>(app: &mut FigApp, p: &Value, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
     let Some(target) = document_of(p) else { return f(&mut app.session) };
     let forward = app.session.bring_forward(target).map_err(|e| e.to_string())?;
     let r = f(&mut app.session);
@@ -1493,8 +1652,46 @@ fn front_only(session: &Session, front: Option<u64>, method: &str, p: &Value) ->
     Err(format!("`{method}` acts on the tab in front: `document` can name another open file only for {}", DOCUMENT_METHODS.join(", ")))
 }
 
+/// The host file name a `file.save` with no `path` hands the file in front to, as the user's Save
+/// does ([`FigApp::host_save_name`]): in a page host a document the host opened has no path, and
+/// the Save as dialog the engine asks for is never opened for a programmatic call. Parameters
+/// `file.save` doesn't take are left to the engine, which refuses them.
+fn host_save(app: &FigApp, cmd: &str, params: &Value, p: &Value) -> Option<String> {
+    if cmd != "file.save" || params.get("path").is_some_and(|path| !path.is_null()) {
+        return None;
+    }
+    if !params.is_object() || figcraft_engine::cmd::refuse_unknown_params(cmd, params).is_err() {
+        return None;
+    }
+    // The user's Save acts on the file in front: a `document` naming another file is left to the engine.
+    if let Some(target) = document_of(p) {
+        let front = app.session.ds().ok().map(|d| d.uid);
+        if front.is_none() || app.session.document_uid(target).ok() != front {
+            return None;
+        }
+    }
+    app.host_save_name()
+}
+
 /// Handle one control method (also used by tests and the headless snapshot tool).
 pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
+    // The in-app agent's calls on the file its turn works in count their undo steps, so the
+    // panel can tell its steps from the person's (Undo answer takes back only the agent's).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ours = app.chat.running && p.get("agent").and_then(Value::as_str) == Some(figcraft_agent::AGENT_NAME);
+        let before = if ours { app.chat.before_agent_call(&app.session) } else { None };
+        let r = handle_method(app, ctx, method, p);
+        if let Some(before) = before {
+            app.chat.after_agent_call(&app.session, before);
+        }
+        r
+    }
+    #[cfg(target_arch = "wasm32")]
+    handle_method(app, ctx, method, p)
+}
+
+fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
     if !DOCUMENT_METHODS.contains(&method) {
         front_only(&app.session, app.session.ds().ok().map(|d| d.uid), method, p)?;
     }
@@ -1502,6 +1699,9 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
         "engine.execute" => {
             let cmd = p.get("command").and_then(Value::as_str).ok_or("`command` required")?;
             let params = p.get("params").cloned().unwrap_or(json!({}));
+            if let Some(name) = host_save(app, cmd, &params, p) {
+                return app.save_download(Some(&name));
+            }
             let layers_generation = app.session.clipboard.layers_generation;
             let agent = p.get("agent").and_then(Value::as_str);
             let selection_before = app.session.document_selection_revision();
@@ -1546,11 +1746,19 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
         }
         "window.list" => Ok(crate::windows::list(app)),
         "window.focus" => crate::windows::focus(app, ctx, p.get("id").and_then(Value::as_u64).ok_or("`id` required")?),
+        // The folders this request may open from and save to (`figcraft-cli mcp`'s `agent_folders`).
+        #[cfg(not(target_arch = "wasm32"))]
+        "agent.folders" => Ok(figcraft_engine::file_access::folders_answer(figcraft_engine::file_access::current().as_deref())),
         "ui.inspect" => {
             let mut v = app.inspect();
             // The name of the control with the keyboard (what a screen reader announces).
             if let Some(f) = v.get_mut("focus") {
                 f["control"] = json!(crate::a11y::focused_name(ctx));
+            }
+            // Where the agents link stands: the port agents connect on, or why they can't.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(agents) = &app.agents {
+                v["agentLink"] = json!(agents.status());
             }
             Ok(v)
         }
@@ -1573,22 +1781,29 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
             ui_set_comments(app, ctx, p)?;
             ui_set_panels(app, ctx, p)?;
             ui_set_styles(app, p)?;
+            if let Some(on) = p.get("motion").and_then(Value::as_bool) {
+                crate::motion::set_open(app, on);
+            }
+            if let Some(t) = p.get("playhead").and_then(Value::as_f64) {
+                app.ui.motion.playhead_ms = t.max(0.0);
+            }
             Ok(app.inspect())
         }
         "ui.render" => {
-            let scale = p.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
-            let ids: Vec<figcraft_doc::NodeId> =
-                p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(figcraft_engine::params::id_of).collect()).unwrap_or_default();
-            let mut params = json!({"format": "png", "scale": scale});
-            if let Some(path) = p.get("path").and_then(Value::as_str) {
-                params["path"] = json!(path);
-            }
-            if !ids.is_empty() {
-                params["ids"] = json!(ids);
-            }
-            in_document(app, p, |s| s.execute("file.export", &params).map_err(|e| e.to_string()))
+            let (scale, path, targets) = render_request(p);
+            in_document(app, p, |s| {
+                let ids = figcraft_engine::cmd::file::export_ids(s, &targets).map_err(|e| e.to_string())?;
+                render_png(s.doc().map_err(|e| e.to_string())?, &ids, scale, path)
+            })
         }
         "app.quit" => {
+            // With Keep unsaved files when quitting on, unsaved files are kept for the next start
+            // only when their copies were written: when one can't be, the quit is refused and the
+            // files stay open, rather than going without them.
+            let unsaved = app.session.docs.iter().any(|d| figcraft_engine::branches::needs_copy(&app.session, d));
+            if unsaved && app.session.prefs.keep_unsaved && !app.quit_keeps_unsaved() {
+                return Err("app.quit: unsaved files couldn't be kept for the next start (a recovery copy couldn't be written): save them or close them, or turn off pref.keepUnsaved to quit without them".into());
+            }
             app.ui.quit = true;
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
             Ok(json!({"ok": true}))
@@ -1622,6 +1837,7 @@ fn pointer(app: &mut FigApp, p: &Value) -> Result<Value, String> {
         alt: b(p, "alt"),
         cmd: b(p, "cmd"),
         ctrl: b(p, "ctrl"),
+        space: b(p, "space"),
         zoom,
         pressure: pressure("pressure"),
     };

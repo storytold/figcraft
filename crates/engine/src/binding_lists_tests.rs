@@ -240,3 +240,17 @@ fn paints_set_with_their_binding_in_the_same_call_keep_it() {
     assert_eq!(bound(&s, r), [("fill".to_string(), brand)]);
     assert_eq!(fill_hex(&s, r), ["FF0000"], "the binding given with the paints applies");
 }
+
+/// `fill.add` with `replace` (the panel's + on mixed fills, #2973): the old fills go with their
+/// bindings, and a frame and a shape get the same one default, so the selection shares it.
+#[test]
+fn a_replacing_fill_takes_the_old_fills_and_their_bindings() {
+    let (mut s, r) = setup();
+    let f = id(s.execute("node.create", &json!({"type": "frame", "x": 20, "y": 0, "width": 10, "height": 10})).unwrap());
+    ex(&mut s, "variable.bind", json!({"ids": [r], "field": "fill", "variable": "brand"}));
+    ex(&mut s, "fill.add", json!({"ids": [r, f], "replace": true}));
+    assert!(bound(&s, r).is_empty(), "the binding goes with its fill");
+    let fills = |n| s.doc().unwrap().node(n).unwrap().fills.clone();
+    assert_eq!(fills(r).len(), 1);
+    assert_eq!(fills(r), fills(f), "the frame and the shape share one paint");
+}

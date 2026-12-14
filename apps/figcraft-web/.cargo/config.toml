@@ -2,5 +2,7 @@
 # glyph rasterizer's SIMD code compiles for wasm SIMD instead of its much larger scalar fallback:
 # about 1.6 MB less wasm. Every current browser has wasm SIMD (Safari since 16.4). The plugin
 # workspace is built from the repository root, so its modules stay without SIMD for the plugin runtime.
+# packaging/web/package.sh builds with its own rustflags for this target (adding -Zlocation-detail=none),
+# which replace these: keep +simd128 in both.
 [target.wasm32-unknown-unknown]
 rustflags = ["-Ctarget-feature=+simd128"]

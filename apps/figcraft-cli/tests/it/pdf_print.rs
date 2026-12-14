@@ -1,4 +1,5 @@
-//! `figcraft-cli export` with PDF print options: bleed, marks, CMYK; bad lengths are usage errors.
+//! `figcraft-cli export` with PDF print options: bleed, marks, CMYK and its output intent; bad
+//! lengths are usage errors.
 
 use std::process::Command;
 
@@ -22,6 +23,12 @@ fn pdf_export_with_bleed_marks_and_cmyk() {
     let s = String::from_utf8_lossy(&std::fs::read(&pdf).unwrap()).into_owned();
     // 9 pt of bleed, then 3 + 18 + 3 pt for the marks.
     assert!(s.contains("/MediaBox[0 0 166 116]") && s.contains("/BleedBox[24 24 142 92]") && s.contains("/TrimBox[33 33 133 83]"), "{s}");
+    assert!(!s.contains("/OutputIntents"), "CMYK alone names no profile");
+    // --output-intent: CMYK with the profile of its conversion as the output intent.
+    let out = bin().arg("export").arg(&file).arg("-o").arg(&pdf).arg("--output-intent").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let s = String::from_utf8_lossy(&std::fs::read(&pdf).unwrap()).into_owned();
+    assert!(s.contains("/GTS_PDFX") && s.contains("/DestOutputProfile"), "{s}");
     // Without options: the frame's size, no boxes.
     let plain = d.join("plain.pdf");
     assert!(bin().arg("export").arg(&file).arg("-o").arg(&plain).status().unwrap().success());

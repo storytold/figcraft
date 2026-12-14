@@ -88,6 +88,23 @@ fn text_of(s: &Session, id: NodeId) -> Result<TextData> {
     }
 }
 
+/// The settings of the widget field being edited, when it has any (API 14; as strict as those of
+/// every layer showing the same field), and how many more characters it takes in place of the
+/// selection.
+fn field_settings(s: &Session) -> Option<(crate::widgets::FieldOptions, usize)> {
+    let te = s.ds().ok()?.text_edit.as_ref()?;
+    let doc = s.doc().ok()?;
+    crate::widgets::field_of(doc, te.id)?;
+    let o = crate::widgets::field_limits(doc, te.id);
+    if !o.is_set() {
+        return None;
+    }
+    let (a, b) = range(te);
+    let len = doc.node(te.id)?.kind.text()?.char_count();
+    let room = o.max_chars().saturating_sub(len.saturating_sub(b.saturating_sub(a)));
+    Some((o, room))
+}
+
 /// Whether the text being edited is a code block's.
 fn in_code(s: &Session) -> bool {
     let Some(te) = s.ds().ok().and_then(|d| d.text_edit.as_ref()) else { return false };
@@ -96,9 +113,20 @@ fn in_code(s: &Session) -> bool {
 
 /// Start editing text node `id` with the caret at `caret` (None = select all).
 pub fn begin(s: &mut Session, id: NodeId, caret: Option<usize>, created: bool) -> Result<()> {
-    let t = text_of(s, id)?;
-    let n = t.char_count();
+    text_of(s, id)?;
     s.begin_interaction("Edit text")?;
+    // A widget's empty field showing its placeholder is edited empty, in the field's own colours.
+    {
+        let ds = s.ds_mut()?;
+        if crate::widgets::field_of(&ds.doc, id).is_some() && crate::widgets::field_value(&ds.doc, id).is_some_and(|v| v.is_empty()) {
+            let before = ds.doc.clone();
+            let doc = ds.doc_mut();
+            if crate::widgets::clear_placeholder(doc, id) {
+                crate::normalize(doc, &before);
+            }
+        }
+    }
+    let n = text_of(s, id)?.char_count();
     let ds = s.ds_mut()?;
     // Editing the same layer again (a double-click into a text just made) keeps it new.
     let created = created || ds.text_edit.as_ref().is_some_and(|te| te.id == id && te.created);
@@ -125,7 +153,8 @@ pub fn end(s: &mut Session) -> Result<()> {
         let ds = s.ds_mut()?;
         ds.selection = vec![w];
         ds.revision += 1;
-        if text_of(s, te.id).is_ok_and(|t| t.characters != value)
+        // A field showing its placeholder holds no value.
+        if crate::widgets::field_value(s.doc()?, te.id).is_some_and(|v| v != value)
             && let Err(e) = s.execute("widget.setText", &serde_json::json!({"id": w, "field": field, "value": value}))
         {
             s.message = Some(e.to_string());
@@ -134,11 +163,22 @@ pub fn end(s: &mut Session) -> Result<()> {
     }
     // A board object's text (a sticky's note) stays when emptied; the object is selected again.
     let owner = s.doc().ok().and_then(|d| crate::board::owner_of_text(d, te.id));
-    let empty = owner.is_none() && text_of(s, te.id).map(|t| t.characters.trim().is_empty()).unwrap_or(false);
+    let mut empty = owner.is_none() && text_of(s, te.id).map(|t| t.characters.trim().is_empty()).unwrap_or(false);
     if empty {
-        let doc = s.doc_mut()?;
-        let _ = doc.remove(te.id);
-        s.ds_mut()?.selection.clear();
+        let ds = s.ds_mut()?;
+        let kept = ds.doc.clone();
+        let base = ds.interaction.as_ref().map_or_else(|| kept.clone(), |it| it.doc.clone());
+        let parent = kept.node(te.id).and_then(|n| n.parent);
+        let _ = ds.doc_mut().remove(te.id);
+        // An instance's slot keeps the layers its minimum asks for: the emptied text stays.
+        match parent.and_then(|p| crate::components::slot_refusal(&base, &ds.doc, p)) {
+            Some(why) => {
+                ds.doc = kept;
+                s.message = Some(why);
+                empty = false;
+            }
+            None => ds.selection.clear(),
+        }
     }
     if empty && te.created {
         // Nothing to undo for a text box that was never filled. The gesture snapshot was taken
@@ -153,6 +193,17 @@ pub fn end(s: &mut Session) -> Result<()> {
         } else if let Some(it) = ds.interaction.as_mut() {
             it.doc = doc;
         }
+    }
+    // Editing variants together: the text goes to the matching layers of the other variants, in
+    // the same undo step (cancelling the edit puts the start back, theirs included).
+    let ds = s.ds_mut()?;
+    if ds.view.variant_multi_edit
+        && let Some(start) = ds.interaction.as_ref().map(|it| it.doc.clone())
+    {
+        let typed = ds.doc.clone();
+        let doc = ds.doc_mut();
+        crate::components::mirror_variant_edits(doc, &start, crate::components::VariantEdit { text: Some(te.id), ..Default::default() });
+        crate::normalize(doc, &typed);
     }
     s.commit_interaction()?;
     let ds = s.ds_mut()?;
@@ -286,11 +337,30 @@ fn insert_model(s: &mut Session, text: &str, ime_commit: bool) -> Result<ImeInse
         }
         return Ok(ImeInsertion::Nothing);
     }
+    // A widget's field with a single line or a length (API 14) takes line breaks as spaces and
+    // stops at its limit.
+    let settings = field_settings(s);
+    // It takes text as typed, as `widget.setText` and the prototype's box do.
+    let field = settings.is_some();
+    let normalized = match settings {
+        Some((o, room)) => {
+            let fitted = o.fit(&normalized, room);
+            if fitted.is_empty() {
+                if ime_commit {
+                    clear_composition(s)?;
+                }
+                return Ok(ImeInsertion::Nothing);
+            }
+            fitted
+        }
+        None => normalized,
+    };
     // A commit the editor had to transform is an application edit, not a plain insertion.
     let mut outcome = if normalized == text { ImeInsertion::Plain } else { ImeInsertion::Transformed };
     let text = normalized;
-    // Code is typed as it is: no list from "- " (and no smart punctuation or link to come).
-    let code = in_code(s);
+    // Code (and a field with settings) is typed as it is: no list from "- " (and no smart
+    // punctuation or link to come).
+    let code = field || in_code(s);
     edit(s, |t, te| {
         let (a, b) = range(te);
         // "- ", "* ", "<number>. " or "1) " typed at the start of a plain paragraph starts a list
@@ -339,6 +409,28 @@ fn insert_model(s: &mut Session, text: &str, ime_commit: bool) -> Result<ImeInse
         te.anchor = te.caret;
     })?;
     Ok(outcome)
+}
+
+/// Type an @mention of `name` in place of the selection, or of the `@query` typed just before the
+/// caret: `@name` as one mention run styled by `look`, then a space (the caret goes after it).
+pub fn insert_mention(s: &mut Session, name: &str, look: impl Fn(&mut figcraft_doc::TextStyle)) -> Result<()> {
+    edit(s, |t, te| {
+        let (mut a, b) = range(te);
+        if a == b
+            && let Some((at, _)) = t.mention_trigger(a)
+        {
+            a = at;
+        }
+        let typed = format!("@{name}");
+        let end = a + typed.chars().count();
+        t.replace_range(a, b, &typed);
+        t.mark_mention(a, end, name, &look);
+        if t.characters.chars().nth(end) != Some(' ') {
+            t.replace_range(end, end, " ");
+        }
+        te.caret = end + 1;
+        te.anchor = te.caret;
+    })
 }
 
 /// The largest number a typed `N. ` can start a numbered list at.
@@ -574,6 +666,10 @@ pub fn key(s: &mut Session, key: &str, shift: bool, word: bool, line: bool) -> R
     let t = text_of(s, te.id)?;
     let chars: Vec<char> = t.characters.chars().collect();
     let n = chars.len();
+    // In a single-line widget field, Enter ends the edit and hands the value to the widget.
+    if key == "Enter" && field_settings(s).is_some_and(|(o, _)| o.single_line) {
+        return end(s);
+    }
     if matches!(key, "Tab" | "Backspace" | "Delete" | "Enter") && !word && !line && list_key(s, key, shift)? {
         return Ok(());
     }
@@ -883,6 +979,26 @@ pub fn preedit(s: &mut Session, text: &str, cursor: Option<usize>) -> Result<()>
 /// Longest composition shown (IMEs compose a phrase at a time).
 const MAX_PREEDIT: usize = 1000;
 
+/// The document as the canvas shows it while a widget's field is edited empty: its placeholder in
+/// place, dimmer, as when the field isn't being edited. Only drawn: the text being edited stays
+/// empty, so the caret, the selection and the value the edit ends with know nothing of it. `None`
+/// when the field has text or no placeholder, while composing, and for any other text.
+pub fn placeholder_doc(s: &Session) -> Option<Document> {
+    let ds = s.ds().ok()?;
+    let te = ds.text_edit.as_ref()?;
+    if te.preedit.is_some() || !ds.doc.node(te.id)?.kind.text()?.characters.is_empty() {
+        return None;
+    }
+    crate::widgets::field_of(&ds.doc, te.id)?;
+    if crate::widgets::field_options(&ds.doc, te.id).placeholder.is_empty() {
+        return None;
+    }
+    let mut doc = (*ds.doc).clone();
+    crate::widgets::show_value(&mut doc, te.id, "", "text.edit").ok()?;
+    crate::normalize(&mut doc, &ds.doc);
+    Some(doc)
+}
+
 /// The document as it looks while composing: the composition inserted at the caret, with text
 /// auto-size and layout applied. Also returns the composition's char range and the IME cursor's
 /// index in that document. `None` when nothing is being composed.
@@ -1030,6 +1146,10 @@ fn rich_text_of(doc: &Document, id: NodeId, a: usize, b: usize) -> Option<RichTe
 /// this file doesn't have is dropped, a fill equal to the layer's is left to the layer, and the
 /// copied image data is added where this file lacks the key, as a pasted layer's is.
 pub fn insert_rich(s: &mut Session, rich: &RichText) -> Result<()> {
+    // A widget field with settings takes plain text, within its limits.
+    if field_settings(s).is_some() {
+        return insert(s, &rich.text);
+    }
     if s.ds()?.text_edit.is_some() {
         let doc = s.doc_mut()?;
         for (k, v) in &rich.images {
@@ -1052,15 +1172,62 @@ pub fn insert_rich(s: &mut Session, rich: &RichText) -> Result<()> {
             (*from, *to, style)
         })
         .collect();
+    let spans = whole_mentions(&rich.text, spans);
     edit(s, |t, te| {
         let (a, b) = range(te);
         t.replace_range(a, b, &rich.text);
-        for (from, to, style) in &spans {
+        // Mentions go on as runs of their own, after the rest (which may take the whole text as its
+        // base style), each with a key no mention of this text has.
+        let first = t.next_mention_key();
+        let (mentions, rest): (Vec<_>, Vec<_>) = spans.iter().partition(|(_, _, st)| st.mention.is_some());
+        for (from, to, style) in rest {
             t.restyle(a + from, a + to, |x| *x = style.clone());
+        }
+        for (from, to, style) in mentions {
+            let mut style = style.clone();
+            if let Some(m) = style.mention.as_mut() {
+                m.key = first.saturating_add(m.key);
+            }
+            t.restyle_runs(a + from, a + to, |x| *x = style.clone());
         }
         te.caret = a + rich.text.chars().count();
         te.anchor = te.caret;
     })
+}
+
+/// Copied `spans` of `text` with only whole mentions kept: one copied in part (its chars don't read
+/// `@` and its name) is plain text again. The kept ones are numbered 0, 1, … in order as their keys.
+fn whole_mentions(text: &str, mut spans: Vec<(usize, usize, figcraft_doc::TextStyle)>) -> Vec<(usize, usize, figcraft_doc::TextStyle)> {
+    let chars: Vec<char> = text.chars().collect();
+    let same = |a: &figcraft_doc::TextStyle, b: &figcraft_doc::TextStyle| match (&a.mention, &b.mention) {
+        (Some(x), Some(y)) => x.name == y.name && x.key == y.key,
+        _ => false,
+    };
+    let mut i = 0;
+    let mut kept = 0;
+    while i < spans.len() {
+        let Some((from, _, style)) = spans.get(i).filter(|sp| sp.2.mention.is_some()).cloned() else {
+            i += 1;
+            continue;
+        };
+        // The spans of one mention (split where it was formatted in part).
+        let mut j = i + 1;
+        while spans.get(j).is_some_and(|sp| spans.get(j - 1).is_some_and(|p| p.1 == sp.0) && same(&sp.2, &style)) {
+            j += 1;
+        }
+        let to = spans.get(j - 1).map_or(from, |sp| sp.1);
+        let name = style.mention.as_ref().map(|m| m.name.as_str()).unwrap_or_default();
+        let whole = chars.get(from..to).is_some_and(|c| c.first() == Some(&'@') && c.iter().skip(1).copied().eq(name.chars()));
+        for sp in spans.iter_mut().take(j).skip(i) {
+            match sp.2.mention.as_mut() {
+                Some(m) if whole => m.key = kept,
+                _ => sp.2.unmention(),
+            }
+        }
+        kept += u32::from(whole);
+        i = j;
+    }
+    spans
 }
 
 /// The selected range while editing (for styling commands), or None.

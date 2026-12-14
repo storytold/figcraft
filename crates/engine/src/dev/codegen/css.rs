@@ -4,7 +4,7 @@ use figcraft_doc::VariableId;
 
 use super::{
     ContentAlign, CrossAlign, Document, EffectKind, LayoutMode, LetterSpacing, LineHeight, MainAlign, Node, NodeId, NodeKind, PADDING, PaintKind,
-    TextAlignH, TextCase, TextDecoration, Variable, css_borders, num,
+    TextAlignH, TextCase, TextDecoration, Variable, WordBreak, css_borders, num,
 };
 
 // ------------------------------------------------------------------ CSS
@@ -120,7 +120,18 @@ pub(super) fn css(doc: &Document, id: NodeId) -> String {
     let Some(n) = doc.node(id) else { return String::new() };
     let mut t = Tokens::default();
     let decls = css_decls(doc, n, &mut t, (false, false));
-    format!("/* {} */\n{decls}", n.name.replace("*/", "* /"))
+    format!("/* {} */\n{decls}{}", n.name.replace("*/", "* /"), left_out(n))
+}
+
+/// A comment for each visible effect CSS can't draw and the declarations leave out, so the code
+/// doesn't pass for the whole look (empty when there is none).
+pub(super) fn left_out(n: &Node) -> String {
+    let shaders = n.effects.iter().filter(|e| e.visible && matches!(e.kind, EffectKind::Shader(_))).count();
+    match shaders {
+        0 => String::new(),
+        1 => "/* Shader effect left out: CSS has no generated pattern effect */\n".into(),
+        k => format!("/* {k} shader effects left out: CSS has no generated pattern effect */\n"),
+    }
 }
 
 /// The CSS declarations for `n`'s own look and size, one per line; `hug` leaves out the width
@@ -154,7 +165,17 @@ fn css_decls_impl(doc: &Document, n: &Node, t: &mut Tokens, hug: (bool, bool), v
         put("border-radius", tok(doc, n, &["cornerRadius"], px(r), t));
     } else if n.corners.radii.iter().any(|r| *r > 0.0) {
         let fields = ["topLeftRadius", "topRightRadius", "bottomRightRadius", "bottomLeftRadius"];
-        let corners: Vec<String> = n.corners.radii.iter().zip(fields).map(|(r, f)| tok(doc, n, &[f, "cornerRadius"], px(*r), t)).collect();
+        // The radii as drawn: a side too short for its two corners shrinks only those two, where
+        // CSS would shrink all four. Fitted, every side holds its corners and CSS keeps them.
+        let fitted = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii);
+        let corners: Vec<String> = n
+            .corners
+            .radii
+            .iter()
+            .zip(fitted)
+            .zip(fields)
+            .map(|((r, drawn), f)| if (r - drawn).abs() > 1e-9 { px(drawn) } else { tok(doc, n, &[f, "cornerRadius"], px(*r), t) })
+            .collect();
         put("border-radius", corners.join(" "));
     }
     if n.opacity < 1.0 {
@@ -359,6 +380,13 @@ fn text_decls(doc: &Document, n: &Node, tx: &figcraft_doc::TextData, t: &mut Tok
         TextAlignH::Center => put("text-align", "center".into()),
         TextAlignH::Right => put("text-align", "right".into()),
         TextAlignH::Justified => put("text-align", "justify".into()),
+    }
+    // What the layer's own wrapping does: words whole, a word wider than the box still breaks.
+    // shortcut: with Chinese or Japanese in the layer there's no rule (CSS would hold those runs
+    // whole too, so the Korean breaks between syllables in a browser); per-run spans would fix it.
+    if tx.word_break == WordBreak::KeepAll && figcraft_text::keep_all_matches_css(&tx.characters) {
+        put("word-break", "keep-all".into());
+        put("overflow-wrap", "break-word".into());
     }
     // CSS has one `text-wrap` per element: written when every paragraph has the same one.
     let wrap = (0..tx.paragraph_count()).map(|p| tx.para_wrap_style(p)).collect::<Vec<_>>();

@@ -91,6 +91,7 @@ pub(super) fn feature_row(ui: &mut Ui, tag: &str, label: &str, on: Option<bool>,
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
     let resp = if supported { resp } else { resp.on_hover_text(tr("Not in this font")) };
+    crate::a11y::checkbox_tri(&resp, label, on);
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(4), t.hover);
     }
@@ -202,7 +203,7 @@ mod tests {
             let mut out = FontPick::default();
             let mut shown = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 let resp = ui.interact(field, egui::Id::unique("font_field"), egui::Sense::click());
-                out = font_picker(ui, &resp, Some(current), 240.0, |_| false).unwrap_or_default();
+                out = font_picker(ui, &resp, Some(current), 240.0, None, |_| false).unwrap_or_default();
             });
             shown.textures_delta.clear();
             out
@@ -249,6 +250,25 @@ mod tests {
         pick(&ctx, current, false, vec![key(egui::Key::ArrowDown)]);
         let enter = pick(&ctx, current, false, vec![key(egui::Key::Enter)]);
         assert_eq!(enter.picked.as_deref(), Some(all[1].as_str()));
+    }
+
+    #[test]
+    fn searching_lists_the_font_store_families_that_are_not_installed() {
+        figcraft_text::scan_system_fonts();
+        let Some(family) = ["Merriweather", "Bungee Shade", "Lato"].into_iter().find(|f| !figcraft_text::has_family(f)) else {
+            eprintln!("these fonts are installed; skipping");
+            return;
+        };
+        let ctx = egui::Context::default();
+        let current = "FigCraft Current";
+        pick(&ctx, current, true, vec![]);
+        let typed = pick(&ctx, current, false, vec![egui::Event::Text(family.to_lowercase())]);
+        assert!(typed.highlighted.is_none());
+        // Nothing installed matches, so Enter picks the first family the store has.
+        let enter = pick(&ctx, current, false, vec![key(egui::Key::Enter)]);
+        assert_eq!(enter.picked.as_deref(), Some(family));
+        // A family that isn't installed has nothing to preview on the canvas.
+        assert!(enter.hovered.is_none() && enter.highlighted.is_none());
     }
 
     #[test]

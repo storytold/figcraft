@@ -15,12 +15,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use figcraft_collab::message::{
-    self, Admin, AdminReply, ClientMsg, HostInfo, LibraryReply, LibraryReq, Manage, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL, PluginReply,
-    PluginReq, ServerMsg,
+    self, Admin, AdminReply, ClientMsg, HostInfo, LibraryReply, LibraryReq, Manage, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL, PluginReads,
+    PluginReply, PluginReq, ServerMsg,
 };
 use figcraft_engine::live::{Event, NetReply, NetRequest, Shared, Status};
 
-use crate::invite::{Endpoint, Invite};
+use crate::invite::{Endpoint, Invite, Lookup};
 use crate::requests::{self, Publish, REFUSED};
 
 /// One managing connection to a server: what opens it, then requests answered in order.
@@ -31,8 +31,17 @@ pub(crate) struct Exchange {
     answers: Answers,
     /// The server let the connection in (its first answer came).
     ready: bool,
+    /// The server's ready answer said it reads layer tokens (`ReadyGuid`): a deferred publish
+    /// upload may then carry token properties instead of stripping them.
+    guid_capable: bool,
+    /// A publish upload to build once the server let this connection in (and said whether it
+    /// reads tokens): the document snapshot is only built then, with the answer known.
+    upload: Option<(String, Arc<figcraft_doc::Document>)>,
     /// A request is out.
     asked: bool,
+    /// What the server's plugin directory lists of an entry (the hosts plugins read from the web,
+    /// the team libraries they enable).
+    plugin_lists: PluginReads,
 }
 
 /// What an exchange got: the server's hosting (opened without the key) and the answers to the
@@ -44,6 +53,8 @@ pub(crate) struct Answers {
     /// The answer on a library or plugin directory connection.
     pub(crate) library: Option<LibraryReply>,
     pub(crate) plugins: Option<PluginReply>,
+    /// The server's answer about a file of its team list: the file and its link's token.
+    pub(crate) team: Option<(String, String)>,
 }
 
 /// What follows an exchange's answers (or why it failed).
@@ -81,6 +92,11 @@ impl Exchange {
         Self::opened(invite.server, ClientMsg::OpenLibrary(open), VecDeque::from([ClientMsg::Library(req)]))
     }
 
+    /// Ask the server of `invite` for the link of its file on the server's team list.
+    pub(crate) fn team(invite: &Invite) -> Self {
+        Self::opened(invite.server.clone(), crate::join::ask(invite, &Lookup::Team), VecDeque::new())
+    }
+
     /// Ask the plugin directory of `server` one thing, with its `key` (empty: only browsing).
     pub(crate) fn plugins(server: Endpoint, key: String, req: PluginReq) -> Self {
         let open = OpenPlugins { protocol: PROTOCOL, key, client_version: message::client_version() };
@@ -88,7 +104,17 @@ impl Exchange {
     }
 
     fn opened(server: Endpoint, open: ClientMsg, requests: VecDeque<ClientMsg>) -> Self {
-        Self { server, open, requests, answers: Answers::default(), ready: false, asked: false }
+        Self {
+            server,
+            open,
+            requests,
+            answers: Answers::default(),
+            ready: false,
+            guid_capable: false,
+            upload: None,
+            asked: false,
+            plugin_lists: PluginReads::Plain,
+        }
     }
 
     /// The connection's first message.
@@ -121,13 +147,22 @@ impl Exchange {
         match m {
             ServerMsg::Refused { reason } => return Err(self.failed(format!("{REFUSED}{reason}"))),
             ServerMsg::Pong => return Ok(None),
-            ServerMsg::Admin(r) if self.asked => self.answers.replies.push(*r),
+            ServerMsg::Admin(r) if self.asked => self.answers.replies.push(r.read()),
             ServerMsg::Admin(r) if !self.ready && matches!(self.open, ClientMsg::Manage(_)) => match *r {
                 AdminReply::Ready => self.ready = true,
+                AdminReply::ReadyGuid => {
+                    self.ready = true;
+                    self.guid_capable = true;
+                }
                 other => return Err(format!("the server answered {other:?} instead of letting this connection manage files")),
             },
             ServerMsg::Hosting(info) if !self.ready && matches!(self.open, ClientMsg::OpenHosting(_)) => {
                 self.ready = true;
+                self.answers.hosting = Some(*info);
+            }
+            ServerMsg::HostingGuid(info) if !self.ready && matches!(self.open, ClientMsg::OpenHosting(_)) => {
+                self.ready = true;
+                self.guid_capable = true;
                 self.answers.hosting = Some(*info);
             }
             ServerMsg::Library(r) if self.asked => self.answers.library = Some(*r),
@@ -135,15 +170,35 @@ impl Exchange {
                 LibraryReply::Ready { .. } => self.ready = true,
                 other => return Err(format!("the server answered {other:?} instead of opening the library")),
             },
-            ServerMsg::Plugins(r) if self.asked => self.answers.plugins = Some(*r),
-            ServerMsg::Plugins(r) if !self.ready => match *r {
-                PluginReply::Ready { .. } => self.ready = true,
-                other => return Err(format!("the server answered {other:?} instead of opening its plugin directory")),
+            ServerMsg::Resolved { file, token } if !self.ready && matches!(self.open, ClientMsg::ResolveTeam(_)) => {
+                self.ready = true;
+                self.answers.team = Some((file, token));
+            }
+            ServerMsg::Plugins(r) if self.asked => self.answers.plugins = Some(r.plain()),
+            ServerMsg::Plugins(r) if !self.ready => match r.lists() {
+                Some(lists) => (self.ready, self.plugin_lists) = (true, lists),
+                None => return Err(format!("the server answered {:?} instead of opening its plugin directory", *r)),
             },
             _ => return Err("the server sent something other than an answer".into()),
         }
         self.asked = false;
-        let next = self.requests.pop_front();
+        // A deferred publish upload is built now that the ready answer is known: token
+        // properties ride along only when the server proved it reads them (ReadyGuid).
+        if self.ready
+            && let Some((name, doc)) = self.upload.take()
+        {
+            let upload = requests::upload(&name, &doc, self.guid_capable)?;
+            self.requests.push_front(ClientMsg::Admin(upload));
+        }
+        let mut next = self.requests.pop_front();
+        // A plugin that reads from the web or enables team libraries isn't published where those
+        // couldn't be shown, and an older server can't read a rating.
+        if let Some(ClientMsg::Plugins(req)) = &next
+            && let Some(why) = req.unshown_by(self.plugin_lists)
+        {
+            self.answers.plugins = Some(PluginReply::Failed { reason: why.into() });
+            next = None;
+        }
         self.asked = next.is_some();
         Ok(next)
     }
@@ -157,12 +212,11 @@ fn not_published(e: &str) -> Next {
 /// Publish `job` (see the module docs): [`Event::Hosting`] (published without the key),
 /// [`Event::Published`] and, to share, [`Event::Shared`], then the join.
 pub(crate) fn publish(job: Publish) -> Next {
-    let Publish { server, key, name, doc, share } = job;
-    let upload = match requests::upload(&name, &doc) {
-        Ok(r) => r,
-        Err(e) => return not_published(&e),
-    };
-    let ex = Exchange::new(server.clone(), key.as_deref(), "", "", vec![upload]);
+    let Publish { server, key, name, doc, share, expires } = job;
+    // The upload is built only once the server let this connection in (and said whether it
+    // reads layer tokens), so an older server never receives a token property it can't decode.
+    let mut ex = Exchange::new(server.clone(), key.as_deref(), "", "", Vec::new());
+    ex.upload = Some((name, doc));
     Next::Ask(
         Box::new(ex),
         Box::new(move |answers| {
@@ -186,7 +240,7 @@ pub(crate) fn publish(job: Publish) -> Next {
                 events.push(Event::Shared(made.and_then(|s| s.ok_or_else(|| "the server didn't make the links".to_string()))));
                 Next::Done(events, Some(edit))
             });
-            share_links(Sharing { server, key, file: published.file, owner, revoke: Vec::new(), create: true }, then)
+            share_links(Sharing { server, key, file: published.file, owner, revoke: Vec::new(), create: true, expires }, then)
         }),
     )
 }
@@ -199,6 +253,8 @@ struct Sharing {
     owner: String,
     revoke: Vec<String>,
     create: bool,
+    /// When the new links stop opening (seconds since 1970; `None`: never).
+    expires: Option<u64>,
 }
 
 /// What [`share_links`] hands the links to.
@@ -207,19 +263,21 @@ type LinksThen = Box<dyn FnOnce(Result<Option<Shared>, String>) -> Next>;
 /// Revoke the links `s.revoke` names, then (to create) make new ones, then a comment link and their
 /// codes, each on a connection of its own; `then` gets the links.
 fn share_links(s: Sharing, then: LinksThen) -> Next {
-    let ex = Exchange::new(s.server.clone(), s.key.as_deref(), &s.file, &s.owner, requests::link_requests(&s.file, &s.revoke, s.create));
+    let ex = Exchange::new(s.server.clone(), s.key.as_deref(), &s.file, &s.owner, requests::link_requests(&s.file, &s.revoke, s.create, s.expires));
     Next::Ask(
         Box::new(ex),
-        Box::new(move |answers| match answers.and_then(|a| requests::made_links(a.replies, s.create)) {
-            Ok(Some(links)) => comment_link(s, links, then),
-            other => then(other.map(|_| None)),
+        Box::new(move |answers| {
+            match answers.map_err(|e| requests::expiry_error(s.expires, e)).and_then(|a| requests::made_links(a.replies, s.create)) {
+                Ok(Some(links)) => comment_link(s, links, then),
+                other => then(other.map(|_| None)),
+            }
         }),
     )
 }
 
 /// Ask for a comment link beside `links`, then for their codes.
 fn comment_link(s: Sharing, mut links: requests::Links, then: LinksThen) -> Next {
-    let ex = Exchange::new(s.server.clone(), s.key.as_deref(), &s.file, &s.owner, requests::comment_request(&s.file));
+    let ex = Exchange::new(s.server.clone(), s.key.as_deref(), &s.file, &s.owner, requests::comment_request(&s.file, s.expires));
     Next::Ask(
         Box::new(ex),
         Box::new(move |made| {
@@ -249,6 +307,29 @@ fn library_reply(answers: Result<Answers, String>) -> Result<LibraryReply, Strin
     answers.and_then(|a| a.library.ok_or_else(|| "the server didn't answer".to_string()))
 }
 
+/// What [`ask_library`] hands the answer to.
+type LibraryThen = Box<dyn FnOnce(Result<LibraryReply, String>) -> Next>;
+
+/// Ask the library of the file behind `link` one thing (a file of a server's team list: its link
+/// first, on a connection of its own, as `manage::library` does); `then` gets the answer.
+fn ask_library(link: &str, req: LibraryReq, then: LibraryThen) -> Next {
+    let ask = |invite, req, then: LibraryThen| Next::Ask(Box::new(Exchange::library(invite, req)), Box::new(move |a| then(library_reply(a))));
+    match Invite::parse_library(link) {
+        Err(e) => then(Err(e)),
+        Ok((invite, false)) => ask(invite, req, then),
+        Ok((invite, true)) => Next::Ask(
+            Box::new(Exchange::team(&invite)),
+            Box::new(move |a| {
+                let team = a.and_then(|a| a.team.ok_or_else(|| "the server didn't answer".to_string()));
+                match team.and_then(|(file, token)| invite.with_team_token(&file, token)) {
+                    Ok(invite) => ask(invite, req, then),
+                    Err(e) => then(Err(e)),
+                }
+            }),
+        ),
+    }
+}
+
 /// Ask about the team libraries `jobs` `(link, request)`, in order, each on a connection of its
 /// own. A fetch's answer goes to the UI as it comes, before the next connection, as the desktop's
 /// does, so a slow or silent server further on holds no library back; the others' answers are left
@@ -259,15 +340,14 @@ pub(crate) fn libraries(mut jobs: VecDeque<(String, LibraryReq)>, fetching: Arc<
         return Next::Done(Vec::new(), None);
     };
     let fetch = matches!(req, LibraryReq::Fetch { .. });
-    let invite = Invite::parse(&link);
-    let then = move |reply: Result<LibraryReply, String>| {
-        let rest = libraries(jobs, fetching);
-        if fetch { Next::Tell(vec![Event::Library { link, reply }], Box::new(rest)) } else { rest }
-    };
-    match invite {
-        Err(e) => then(Err(e)),
-        Ok(invite) => Next::Ask(Box::new(Exchange::library(invite, req)), Box::new(move |answers| then(library_reply(answers)))),
-    }
+    ask_library(
+        &link.clone(),
+        req,
+        Box::new(move |reply| {
+            let rest = libraries(jobs, fetching);
+            if fetch { Next::Tell(vec![Event::Library { link, reply }], Box::new(rest)) } else { rest }
+        }),
+    )
 }
 
 /// Background request `req` (answered as [`Event::Net`] with `job`), for the requests the
@@ -278,29 +358,39 @@ pub(crate) fn background(job: u64, req: NetRequest) -> Option<Next> {
     Some(match req {
         NetRequest::Hosting { server, file, owner, req } => match Endpoint::parse(&server) {
             Err(e) => answer(NetReply::Hosting(Err(e))),
-            Ok((server, _)) => Next::Ask(
-                Box::new(Exchange::new(server.clone(), None, &file, &owner, req.into_iter().collect())),
-                Box::new(move |answers| {
-                    let r = answers.and_then(|a| {
-                        let info = a.hosting.ok_or("the server didn't say about its hosting")?;
-                        Ok((info, requests::hosted(&server, a.replies.into_iter().next())))
-                    });
-                    answer(NetReply::Hosting(r))
-                }),
-            ),
+            Ok((server, query)) => {
+                // As the server's operator (see `link::hosting`): that connection says nothing
+                // about the hosting.
+                let key = requests::operator_key(&owner, req.as_ref(), query);
+                if let Err(e) = requests::key_over_tls(&server, key.as_deref()) {
+                    return Some(answer(NetReply::Hosting(Err(e))));
+                }
+                let keyed = key.is_some();
+                Next::Ask(
+                    Box::new(Exchange::new(server.clone(), key.as_deref(), &file, &owner, req.into_iter().collect())),
+                    Box::new(move |answers| {
+                        let r = answers.and_then(|a| {
+                            let info = match a.hosting {
+                                Some(info) => info,
+                                None if keyed => HostInfo::default(),
+                                None => return Err("the server didn't say about its hosting".into()),
+                            };
+                            Ok((info, requests::hosted(&server, a.replies.into_iter().next())))
+                        });
+                        answer(NetReply::Hosting(r))
+                    }),
+                )
+            }
         },
-        NetRequest::Share { server, file, owner, revoke, create } => match Endpoint::parse(&server) {
+        NetRequest::Share { server, file, owner, revoke, create, expires } => match Endpoint::parse(&server) {
             Err(e) => answer(NetReply::Share(Err(e))),
             // As the server's operator when the address carries its key, else as the file's owner.
             Ok((server, query)) => {
                 let key = requests::server_key(None, query);
-                share_links(Sharing { server, key, file, owner, revoke, create }, Box::new(move |r| answer(NetReply::Share(r))))
+                share_links(Sharing { server, key, file, owner, revoke, create, expires }, Box::new(move |r| answer(NetReply::Share(r))))
             }
         },
-        NetRequest::Library { link, req } => match Invite::parse(&link) {
-            Err(e) => answer(NetReply::Library(Err(e))),
-            Ok(invite) => Next::Ask(Box::new(Exchange::library(invite, req)), Box::new(move |a| answer(NetReply::Library(library_reply(a))))),
-        },
+        NetRequest::Library { link, req } => ask_library(&link, req, Box::new(move |r| answer(NetReply::Library(r)))),
         NetRequest::Plugins { server, req } => match Endpoint::parse(&server) {
             Err(e) => answer(NetReply::Plugins(Err(e))),
             Ok((server, query)) => {
@@ -312,6 +402,6 @@ pub(crate) fn background(job: u64, req: NetRequest) -> Option<Next> {
                 )
             }
         },
-        NetRequest::Upload(_) => return None,
+        NetRequest::Upload(_) | NetRequest::Web { .. } | NetRequest::Http { .. } => return None,
     })
 }

@@ -77,6 +77,8 @@
     <binary>figcraft</binary>
     <mediatype>application/x-figcraft</mediatype>
     <mediatype>application/x-sketch</mediatype>
+    <mediatype>application/x-fig-design</mediatype>
+    <mediatype>application/x-jam-board</mediatype>
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>

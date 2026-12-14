@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use figcraft_doc::{
     DecorationLength, DecorationStyle, LetterSpacing, LineHeight, ListStyle, ParaList, StyleRun, TextAlignH, TextAlignV, TextAutoResize, TextCase,
-    TextData, TextDecoration, TextDirection, TextPath, TextStyle,
+    TextData, TextDecoration, TextDirection, TextPath, TextPosition, TextStyle,
 };
 use serde_json::Value;
 
@@ -46,16 +46,24 @@ pub(super) fn text_data(cx: &mut Ctx, v: &Value) -> TextData {
             _ => cx.warn("invalid internal .fig text path data was ignored"),
         }
     }
-    // The line breaks the .fig file saved, for the box width the layer imports with.
-    let width = v.get("size").and_then(super::props::vec2).map(|(w, _)| w.clamp(0.0, super::props::MAX_SIZE));
+    let size = v.get("size").and_then(super::props::vec2).map(|(w, h)| (w.clamp(0.0, super::props::MAX_SIZE), h.clamp(0.0, super::props::MAX_SIZE)));
+    // The size the .fig file measured auto-size text at, with its fonts.
+    if cx.fig_sources.is_some()
+        && td.path.is_none()
+        && matches!(td.auto_resize, TextAutoResize::WidthAndHeight | TextAutoResize::Height)
+        && let Some((w, h)) = size
+    {
+        td.save_size(w, h);
+    }
+    // The line breaks the .fig file saved, for the box the layer imports with.
     if cx.fig_sources.is_some()
         && td.path.is_none()
         && td.auto_resize != TextAutoResize::WidthAndHeight
-        && let (Some(starts), Some(width)) = (v.get("_figLineStarts").and_then(Value::as_array), width)
+        && let (Some(starts), Some((width, height))) = (v.get("_figLineStarts").and_then(Value::as_array), size)
     {
         let n = td.char_count();
         let starts = starts.iter().filter_map(Value::as_u64).filter_map(|s| usize::try_from(s).ok()).filter(|s| *s < n).collect();
-        td.save_breaks(starts, width);
+        td.save_breaks_in(starts, width, height);
     }
     td
 }
@@ -83,8 +91,10 @@ fn paragraph(s: &Value, td: &mut TextData) {
     // A line limit applies only while truncation is on; a leftover `maxLines` is ignored.
     let ending = text(s, "textTruncation") == Some("ENDING");
     td.max_lines = num(s, "maxLines").filter(|n| ending && *n >= 1.0).map_or(0, |n| n.min(10_000.0) as u32);
-    // Auto height with a line limit keeps hugging its lines up to the limit.
-    if ending && !td.truncates() {
+    // A fixed box with truncation on cuts what runs past it. Auto height and auto width keep
+    // hugging their lines (up to the line limit, if any): with no limit there is nothing to cut,
+    // so a font that sets the text a little wider grows the box instead of ending it in an ellipsis.
+    if ending && td.auto_resize == TextAutoResize::None {
         td.auto_resize = TextAutoResize::Truncate;
     }
     td.paragraph_spacing = len(s, "paragraphSpacing").unwrap_or(0.0);
@@ -95,13 +105,44 @@ fn paragraph(s: &Value, td: &mut TextData) {
     if text(s, "leadingTrim") == Some("CAP_HEIGHT") {
         td.leading_trim = figcraft_doc::LeadingTrim::CapHeight;
     }
-    // `opentypeFlags` as the reference tool's API writes it; `openTypeFlags` as earlier files had it.
-    if let Some(flags) = s.get("opentypeFlags").or_else(|| s.get("openTypeFlags")).and_then(Value::as_object) {
-        for (tag, on) in flags.iter().take(64) {
-            if figcraft_doc::valid_feature_tag(&tag.to_ascii_lowercase()) {
-                td.features.insert(tag.to_ascii_lowercase(), on.as_f64().is_some_and(|x| x != 0.0) || on.as_bool() == Some(true));
-            }
+    // Superscript and subscript are the style's position (`type_style`), so a range can differ.
+    for (tag, on) in feature_flags(s) {
+        if !POSITION_TAGS.contains(&tag.as_str()) && figcraft_doc::valid_feature_tag(&tag) {
+            td.features.insert(tag, on);
         }
+    }
+}
+
+/// The OpenType features that set where characters sit on the line.
+const POSITION_TAGS: [&str; 2] = ["sups", "subs"];
+
+/// The OpenType feature toggles a TypeStyle carries, lower-cased: `opentypeFlags` as the reference
+/// tool's API writes it, `openTypeFlags` as earlier files had it; `1` (or `true`) turns one on.
+fn feature_flags(s: &Value) -> impl Iterator<Item = (String, bool)> + '_ {
+    let flags = s.get("opentypeFlags").or_else(|| s.get("openTypeFlags")).and_then(Value::as_object);
+    flags
+        .into_iter()
+        .flat_map(|m| m.iter().take(64))
+        .map(|(tag, on)| (tag.to_ascii_lowercase(), on.as_f64().is_some_and(|x| x != 0.0) || on.as_bool() == Some(true)))
+}
+
+/// Where characters styled `s` sit, from its `SUPS` / `SUBS` toggles (`SUPS` first, as drawn).
+/// A style that toggles neither, as an override that changes something else, keeps `base`'s.
+fn position(s: &Value, base: TextPosition) -> TextPosition {
+    let (mut sups, mut subs) = (None, None);
+    for (tag, on) in feature_flags(s) {
+        match tag.as_str() {
+            "sups" => sups = Some(on),
+            "subs" => subs = Some(on),
+            _ => {}
+        }
+    }
+    match (sups, subs) {
+        (Some(true), _) => TextPosition::Superscript,
+        (_, Some(true)) => TextPosition::Subscript,
+        (Some(false), _) if base == TextPosition::Superscript => TextPosition::None,
+        (_, Some(false)) if base == TextPosition::Subscript => TextPosition::None,
+        _ => base,
     }
 }
 
@@ -168,6 +209,7 @@ fn type_style(cx: &mut Ctx, s: &Value, base: &TextStyle) -> TextStyle {
         _ => {}
     }
     decoration_look(s, &mut t);
+    t.position = position(s, t.position);
     if let Some(f) = paints(cx, s, "fills") {
         t.fills = Some(f);
     }

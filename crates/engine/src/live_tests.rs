@@ -45,6 +45,10 @@ impl LiveLink for Mock {
         self.0.lock().unwrap().automation_join_allowed && allowed_servers.iter().any(|server| link.contains(server))
     }
 
+    fn automation_server_allowed(&self, server: &str, allowed_servers: &[String]) -> bool {
+        self.0.lock().unwrap().automation_join_allowed && allowed_servers.iter().any(|allowed| server.starts_with(allowed.as_str()))
+    }
+
     fn host(&mut self, session: u64, opts: HostOptions) -> Result<SessionInfo, String> {
         let mut s = self.0.lock().unwrap();
         s.session = session;
@@ -111,7 +115,7 @@ impl LiveLink for Mock {
 }
 
 #[test]
-fn confined_headless_session_may_join_only_an_explicitly_allowed_server() {
+fn confined_headless_session_may_reach_only_an_explicitly_allowed_server() {
     let dir = std::env::temp_dir().join(format!("figcraft-join-allow-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let roots = Arc::new(
@@ -138,12 +142,20 @@ fn confined_headless_session_may_join_only_an_explicitly_allowed_server() {
             )
             .is_err()
         );
-        assert!(s.execute("collab.publish", &json!({"server": "wss://figcraft.example.com/"})).is_err());
+        // Publishing and sharing online reach the allowed server (its key stays in the address),
+        // and no other.
+        assert!(s.execute("collab.publish", &json!({"server": "wss://elsewhere.example.com/?key=k"})).is_err());
+        assert!(s.execute("collab.share", &json!({"via": "online", "server": "wss://elsewhere.example.com/"})).is_err());
+        assert!(s.execute("collab.publish", &json!({"server": "wss://figcraft.example.com/?key=k"})).is_ok());
+        assert!(s.execute("collab.share", &json!({"via": "online", "server": "wss://figcraft.example.com/"})).is_ok());
         assert!(s.execute("collab.host", &json!({})).is_err());
+        assert!(s.execute("collab.share", &json!({"via": "local"})).is_err());
         assert!(s.execute("plugin.directory.list", &json!({"server": "wss://figcraft.example.com/"})).is_err());
     });
     assert_eq!(script.lock().unwrap().joined.len(), 1);
-    assert!(script.lock().unwrap().published.is_empty());
+    let published: Vec<String> = script.lock().unwrap().published.iter().map(|o| o.server.clone()).collect();
+    assert_eq!(published, ["wss://figcraft.example.com/?key=k", "wss://figcraft.example.com/"]);
+    assert!(script.lock().unwrap().hosted.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -162,6 +174,7 @@ pub(crate) fn info(role: Role, me: u32) -> SessionInfo {
         network: false,
         access: crate::live::Access::Edit,
         view: None,
+        comment: None,
     }
 }
 
@@ -210,8 +223,19 @@ pub(crate) fn relay(script: &Arc<Mutex<Script>>, server: &mut Server, from: u32)
     out
 }
 
-fn viewport(page: NodeId, x: f64, y: f64, w: f64, h: f64) -> Presence {
+pub(crate) fn viewport(page: NodeId, x: f64, y: f64, w: f64, h: f64) -> Presence {
     Presence { viewport: Some((page, x, y, w, h)), ..Presence::default() }
+}
+
+/// A pass that ran out of time with batches left asks for one more; the next pass clears that
+/// even when network events arrive with it (the headless drain would otherwise poll on).
+#[test]
+fn a_backlog_from_a_cut_short_pass_ends_with_the_next_poll() {
+    let (mut s, script) = session();
+    s.live.sliced = true;
+    push(&script, vec![Event::Status(Status::Connecting)]);
+    assert!(s.live_poll());
+    assert!(!s.live_backlog());
 }
 
 #[test]
@@ -363,6 +387,28 @@ fn following_shows_their_viewport_and_page() {
     // And `collab.follow {}`.
     s.execute("collab.follow", &json!({"client": 5})).unwrap();
     assert_eq!(s.execute("collab.follow", &json!({})).unwrap()["follow"], serde_json::Value::Null);
+}
+
+/// #3148: one view follows a person or an AI agent, never both.
+#[test]
+fn following_a_person_and_following_an_agent_take_over_from_each_other() {
+    let (mut s, script) = session();
+    s.execute("collab.host", &json!({})).unwrap();
+    let page = s.ds().unwrap().page;
+    push(&script, vec![Event::PeerJoined(peer(5, "Ada")), Event::Presence(5, viewport(page, 100.0, 200.0, 600.0, 400.0))]);
+    s.live_poll();
+    s.execute_as(Some("Claude"), "shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap();
+    s.execute("collab.follow", &json!({"client": 5})).unwrap();
+    assert_eq!(s.execute("agent.follow", &json!({"on": true})).unwrap()["following"], true);
+    assert_eq!(s.live().follow, None, "following the agent stops following Ada");
+    s.execute("collab.follow", &json!({"client": 5})).unwrap();
+    assert!(!s.agent_following(), "following Ada stops following the agent");
+    // Should both be on, Escape stops both.
+    s.execute("agent.follow", &json!({"on": true})).unwrap();
+    s.live_mut().unwrap().follow = Some(5);
+    s.escape().unwrap();
+    assert_eq!(s.live().follow, None);
+    assert!(!s.agent_following());
 }
 
 #[test]

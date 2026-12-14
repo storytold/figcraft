@@ -45,9 +45,9 @@ fn print_settings_save_only_when_set() {
     let plain = ExportSetting { format: ExportFormat::Pdf, ..Default::default() };
     let json = serde_json::to_value(&plain).unwrap();
     assert!(json.get("print").is_none(), "{json}");
-    let print = ExportSetting { print: PrintSettings { bleed: 9.0, crop_marks: true, bleed_marks: true, cmyk: true }, ..plain };
+    let print = ExportSetting { print: PrintSettings { bleed: 9.0, crop_marks: true, bleed_marks: true, cmyk: true, output_intent: true }, ..plain };
     let json = serde_json::to_value(&print).unwrap();
-    assert_eq!(json["print"], serde_json::json!({"bleed": 9.0, "cropMarks": true, "bleedMarks": true, "cmyk": true}));
+    assert_eq!(json["print"], serde_json::json!({"bleed": 9.0, "cropMarks": true, "bleedMarks": true, "cmyk": true, "outputIntent": true}));
     assert_eq!(serde_json::from_value::<ExportSetting>(json).unwrap(), print);
     // Files from before have none.
     let old: ExportSetting = serde_json::from_value(serde_json::json!({"format": "pdf", "suffix": ""})).unwrap();

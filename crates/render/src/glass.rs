@@ -778,7 +778,9 @@ pub struct RoundedRect {
 
 impl RoundedRect {
     /// The rounded rectangle `n`'s glass is the shape of, when its outline is one: rectangles,
-    /// frames, components, instances and sections whose corners aren't smoothed.
+    /// frames, components, instances and sections whose corners aren't smoothed, and each of whose
+    /// corners stays within its quarter (a radius past half the shorter side, next to small ones,
+    /// is not one the closed form draws).
     pub fn of(n: &Node) -> Option<RoundedRect> {
         let rect_like = matches!(
             n.kind,
@@ -790,12 +792,14 @@ impl RoundedRect {
                 | NodeKind::Section { .. }
         );
         let sized = n.width.is_finite() && n.height.is_finite() && n.width > 0.0 && n.height > 0.0;
-        (rect_like && sized && n.corners.style.is_round() && n.corners.smoothing == 0.0).then(|| {
-            // Clamped as `rounded_rect` clamps them: each radius to half the shorter side.
-            let most = n.width.min(n.height) / 2.0;
-            let radii = n.corners.radii.map(|r| if r.is_finite() { r.clamp(0.0, most) } else { 0.0 });
-            RoundedRect { width: n.width, height: n.height, radii }
-        })
+        if !(rect_like && sized && n.corners.style.is_round() && n.corners.smoothing == 0.0) {
+            return None;
+        }
+        // Fitted as `rounded_rect` fits them.
+        let radii = figcraft_geom::fit_radii(n.width, n.height, n.corners.radii);
+        let most = n.width.min(n.height) / 2.0;
+        // (A capsule's fitted radii may land a rounding error past the half side.)
+        radii.iter().all(|r| *r <= most * (1.0 + 1e-9)).then(|| RoundedRect { width: n.width, height: n.height, radii: radii.map(|r| r.min(most)) })
     }
 }
 
@@ -946,47 +950,48 @@ pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Op
     let (refraction, dispersion, bevel) = (g.refraction as f32, (g.dispersion * Glass::DISPERSION_SPREAD) as f32, bevel as f32);
     let (splay, intensity, depth) = (g.splay as f32, g.light_intensity as f32, depth as f32);
     let mut out = Pixmap::new(w, h)?;
-    let dst = out.data_mut();
-    for y in 0..h as usize {
-        for x in 0..w as usize {
-            let Some((c, d, inward, toward)) = geometry.at(x as i64, y as i64) else { continue };
-            if c <= 0.0 {
-                continue;
-            }
-            let (bx, by) = (x as f32 + pad as f32 + 0.5, y as f32 + pad as f32 + 0.5);
-            let (base, add) = if d >= depth + bevel {
-                // Past the curve nothing bends and no light falls (the rim light and the gradient
-                // are 0 there): the channels' samples are at the same point, so one sample.
-                (dispersed(&frosted, bx, by, 0.0, 0.0, 0.0), 0.0)
-            } else {
-                // The curve's outward direction: away from its core, turned by `splay` towards the
-                // way away from the centre (not renormalised: where the two part, the bend is less).
-                let away = if splay > 0.0 {
-                    let px = ((x as i64 - sx) as f64 + 0.5 - centre.x) as f32;
-                    let py = ((y as i64 - sy) as f64 + 0.5 - centre.y) as f32;
-                    let len = (px * px + py * py).sqrt();
-                    if len > 1e-6 { (px / len, py / len) } else { (0.0, 0.0) }
+    // Each pixel on its own: runs of rows in parallel outside a parallel render (an export, a
+    // dragged pane's sprite); a band of one is already one of several.
+    fx::rows_mut(out.data_mut(), w as usize, |y0, dst| {
+        for (dy, row) in dst.chunks_exact_mut(w as usize * 4).enumerate() {
+            let y = y0 + dy;
+            for (x, dst_px) in row.chunks_exact_mut(4).enumerate() {
+                let Some((c, d, inward, toward)) = geometry.at(x as i64, y as i64) else { continue };
+                if c <= 0.0 {
+                    continue;
+                }
+                let (bx, by) = (x as f32 + pad as f32 + 0.5, y as f32 + pad as f32 + 0.5);
+                let (base, add) = if d >= depth + bevel {
+                    // Past the curve nothing bends and no light falls (the rim light and the gradient
+                    // are 0 there): the channels' samples are at the same point, so one sample.
+                    (dispersed(&frosted, bx, by, 0.0, 0.0, 0.0), 0.0)
                 } else {
-                    (0.0, 0.0)
+                    // The curve's outward direction: away from its core, turned by `splay` towards the
+                    // way away from the centre (not renormalised: where the two part, the bend is less).
+                    let away = if splay > 0.0 {
+                        let px = ((x as i64 - sx) as f64 + 0.5 - centre.x) as f32;
+                        let py = ((y as i64 - sy) as f64 + 0.5 - centre.y) as f32;
+                        let len = (px * px + py * py).sqrt();
+                        if len > 1e-6 { (px / len, py / len) } else { (0.0, 0.0) }
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let out_dir = (-toward.0 * (1.0 - splay) + away.0 * splay, -toward.1 * (1.0 - splay) + away.1 * splay);
+                    // No refraction: nothing bends, so one sample (`dispersed` with no move).
+                    let bend = bend_at(d, depth, bevel, refraction);
+                    let k = if bend == 0.0 { 0.0 } else { dispersion };
+                    let base = dispersed(&frosted, bx, by, -out_dir.0 * bend, -out_dir.1 * bend, k);
+                    // The bevel catches the light as a line added to the backdrop, by how much the edge
+                    // faces it; across the curve a faint gradient, darker on the side facing it.
+                    let facing = -(inward.0 * light.0 + inward.1 * light.1);
+                    let rim = rim_light_at(d, bevel) * catches(facing);
+                    let sheen = -(out_dir.0 * light.0 + out_dir.1 * light.1) * sheen_at(d, depth, bevel) * BROAD;
+                    (base, 255.0 * intensity * (rim + sheen))
                 };
-                let out_dir = (-toward.0 * (1.0 - splay) + away.0 * splay, -toward.1 * (1.0 - splay) + away.1 * splay);
-                // No refraction: nothing bends, so one sample (`dispersed` with no move).
-                let bend = bend_at(d, depth, bevel, refraction);
-                let k = if bend == 0.0 { 0.0 } else { dispersion };
-                let base = dispersed(&frosted, bx, by, -out_dir.0 * bend, -out_dir.1 * bend, k);
-                // The bevel catches the light as a line added to the backdrop, by how much the edge
-                // faces it; across the curve a faint gradient, darker on the side facing it.
-                let facing = -(inward.0 * light.0 + inward.1 * light.1);
-                let rim = rim_light_at(d, bevel) * catches(facing);
-                let sheen = -(out_dir.0 * light.0 + out_dir.1 * light.1) * sheen_at(d, depth, bevel) * BROAD;
-                (base, 255.0 * intensity * (rim + sheen))
-            };
-            let i = (y * w as usize + x) * 4;
-            if let Some(p) = dst.get_mut(i..i + 4) {
-                p.copy_from_slice(&lit(base, add, c));
+                dst_px.copy_from_slice(&lit(base, add, c));
             }
         }
-    }
+    });
     Some(out)
 }
 

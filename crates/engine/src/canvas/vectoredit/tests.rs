@@ -400,6 +400,83 @@ fn cut_tool_and_keys() {
     assert!(!key(&mut s, "V", false, false, false).unwrap(), "keys pass through outside edit mode");
 }
 
+/// A rectangle cut in half: each half keeps its fill, closed across the cut, and the edit overlay
+/// draws that edge so the half's outline is closed (#3104). A closed shape has no such edge.
+#[test]
+fn cut_pieces_show_the_edge_their_fill_closes_along() {
+    let mut s = Session::new();
+    rect(&mut s);
+    assert!(overlay(s.doc().unwrap(), &ve(&s)).unwrap().fill_edges.is_empty(), "a closed rectangle");
+    let layers = cut_across(&mut s, Point::new(-10.0, 50.0), Point::new(110.0, 50.0)).unwrap();
+    assert_eq!(layers.len(), 2, "the halves come apart");
+    for layer in layers {
+        ex(&mut s, "vector.edit.begin", json!({"id": layer}));
+        let edges = overlay(s.doc().unwrap(), &ve(&s)).unwrap().fill_edges;
+        let [[[x0, y0], [x1, y1]]] = edges.as_slice() else { panic!("one edge across the cut: {edges:?}") };
+        assert!((y0 - 50.0).abs() < 1e-6 && (y1 - 50.0).abs() < 1e-6, "along the cut: {edges:?}");
+        assert!((x0 - x1).abs() > 99.0, "the whole width: {edges:?}");
+    }
+}
+
+/// An open loop whose ends a segment in no loop joins (#1951): rounded, the fill follows that
+/// segment, so no straight edge is drawn across it; with sharp points the fill closes straight.
+#[test]
+fn a_rounded_open_loop_shows_no_edge_where_a_segment_joins_its_ends() {
+    let mut s = Session::new();
+    let r = ex(&mut s, "vector.create", json!({"points": [[0, 0], [5, 0]], "closed": false}));
+    let id = crate::params::id_of(&r["id"]).unwrap();
+    let edges = |s: &mut Session, radius: f64| {
+        let corners = [pt(0.0, 0.0), pt(525.0, 525.0), pt(0.0, 525.0), pt(333.0, 0.0), pt(525.0, 183.0)];
+        let mut n = VectorNetwork::from_points(&corners, false);
+        n.segments = [(0, 3), (1, 2), (2, 0), (4, 1), (3, 4)].iter().map(|&(a, b)| figcraft_doc::Segment::line(a, b)).collect();
+        n.regions.push(figcraft_doc::Region { loops: vec![vec![3, 1, 2, 0]], ..Default::default() });
+        for v in &mut n.vertices {
+            v.radius = radius;
+        }
+        s.doc_mut().unwrap().get_mut(id).unwrap().kind = figcraft_doc::NodeKind::Vector { network: n.into() };
+        ex(s, "vector.edit.begin", json!({"id": id}));
+        overlay(s.doc().unwrap(), &ve(s)).unwrap().fill_edges
+    };
+    assert_eq!(edges(&mut s, 0.0).len(), 1, "sharp, the fill closes straight across the open ends");
+    assert!(edges(&mut s, 125.0).is_empty(), "rounded, the fill follows the joining segment");
+}
+
+/// An open loop that ends at rounded points (each end turns into a spur another region runs
+/// along): with corner smoothing the corners leave the loop further along, and the fill edge
+/// joins the fill's own ends there.
+#[test]
+fn a_smoothed_open_loops_fill_edge_meets_the_fill() {
+    use figcraft_geom::kurbo::PathEl;
+    let mut s = Session::new();
+    let r = ex(&mut s, "vector.create", json!({"points": [[0, 0], [5, 0]], "closed": false}));
+    let id = crate::params::id_of(&r["id"]).unwrap();
+    let corners = [pt(0.0, 0.0), pt(200.0, 0.0), pt(200.0, 200.0), pt(0.0, 200.0), pt(0.0, -100.0), pt(0.0, 300.0)];
+    let mut n = VectorNetwork::from_points(&corners, false);
+    n.segments = [(0, 1), (1, 2), (2, 3), (0, 4), (3, 5)].iter().map(|&(a, b)| figcraft_doc::Segment::line(a, b)).collect();
+    n.regions.push(figcraft_doc::Region { loops: vec![vec![0, 1, 2]], ..Default::default() });
+    // The spurs bound a region too, so the loop's end points take smoothing.
+    n.regions.push(figcraft_doc::Region { loops: vec![vec![3], vec![4]], ..Default::default() });
+    for v in &mut n.vertices {
+        v.radius = 40.0;
+    }
+    let node = s.doc_mut().unwrap().get_mut(id).unwrap();
+    node.kind = figcraft_doc::NodeKind::Vector { network: n.into() };
+    node.corners.smoothing = 0.6;
+    ex(&mut s, "vector.edit.begin", json!({"id": id}));
+    let doc = s.doc().unwrap();
+    let edges = overlay(doc, &ve(&s)).unwrap().fill_edges;
+    // The first region's loop comes first (the spurs' own loops follow).
+    let [from, to] = edges.first().unwrap_or_else(|| panic!("an edge across the open ends: {edges:?}"));
+    let (path, _) = figcraft_render::node_outline(doc, doc.node(id).unwrap()).unwrap();
+    // The open loop's subpath: the first region's, up to its close.
+    let els: Vec<PathEl> = path.elements().iter().copied().take_while(|e| !matches!(e, PathEl::ClosePath)).collect();
+    let w = doc.world_transform(id);
+    let point = |el: Option<&PathEl>| el.and_then(PathEl::end_point).map(|q| w * q).unwrap();
+    let (start, end) = (point(els.first()), point(els.last()));
+    let near = |a: [f64; 2], b: Point| (a[0] - b.x).hypot(a[1] - b.y) < 1e-6;
+    assert!(near(*from, end) && near(*to, start), "the edge {from:?} → {to:?} joins the fill's ends {end:?} → {start:?}");
+}
+
 #[test]
 fn delete_vs_delete_and_heal() {
     let mut s = Session::new();
@@ -590,6 +667,52 @@ fn eraser_strokes_cut_paths_in_one_step() {
     assert_eq!(r["changed"], json!(true));
     assert!(key(&mut s, "E", true, false, false).unwrap());
     assert_eq!(ve(&s).tool, VTool::Eraser);
+}
+
+#[test]
+fn a_long_eraser_stroke_over_a_detailed_path_cuts_only_where_it_crossed() {
+    // A closed path of many short segments (a circle at (200, 200), radius 150), and strokes of
+    // many moves straight across it (#3107: a long stroke over a detailed path stalled).
+    let ring: Vec<[f64; 2]> = (0..200)
+        .map(|k| {
+            let a = f64::from(k) / 200.0 * std::f64::consts::TAU;
+            [200.0 + 150.0 * a.cos(), 200.0 + 150.0 * a.sin()]
+        })
+        .collect();
+    // A stroke of `moves` 2-pixel moves from (30, 200) to the right: the session, the layer, its
+    // network before, and the eraser's work (segments checked, segments sampled).
+    let stroke = |moves: u32| {
+        let mut s = Session::new();
+        let r = ex(&mut s, "vector.create", json!({"points": ring, "closed": true}));
+        let id = crate::params::id_of(&r["id"]).unwrap();
+        ex(&mut s, "vector.edit.begin", json!({"id": id}));
+        ex(&mut s, "vector.edit.tool", json!({"tool": "eraser"}));
+        let before = net(&s, id);
+        ops::ERASE_WORK.with(|w| w.set((0, 0)));
+        s.pointer(&ev(PointerKind::Down, 30.0, 200.0)).unwrap();
+        for k in 1..=moves {
+            s.pointer(&ev(PointerKind::Move, 30.0 + 2.0 * f64::from(k), 200.0)).unwrap();
+        }
+        s.pointer(&ev(PointerKind::Up, 30.0 + 2.0 * f64::from(moves), 200.0)).unwrap();
+        (s, id, before, ops::ERASE_WORK.with(std::cell::Cell::get))
+    };
+    // Half the stroke (across the left side only), then all of it (across both sides).
+    let (_, _, _, half) = stroke(85);
+    let (mut s, id, before, full) = stroke(170);
+    assert!(full.0 < 3 * half.0, "a stroke twice as long checks about twice the segments, not four times: {half:?} {full:?}");
+    assert!(full.1 * 10 < full.0, "only segments within the brush's reach are sampled: {full:?}");
+    let page_points = |s: &Session| -> Vec<Point> {
+        let w = s.doc().unwrap().world_transform(id);
+        net(s, id).vertices.iter().map(|v| w * v.point()).collect()
+    };
+    let far = |pts: &[Point]| pts.iter().filter(|p| (p.y - 200.0).abs() > 20.0).count();
+    let far_before = ring.iter().filter(|p| (p[1] - 200.0).abs() > 20.0).count();
+    let after = page_points(&s);
+    assert!(after.iter().all(|p| (p.y - 200.0).abs() >= 7.9), "nothing left under the stroke at either crossing");
+    assert_eq!(far(&after), far_before, "the rest of the path is untouched");
+    assert!(net(&s, id).segments.len() < before.segments.len(), "the stroke cut through both sides");
+    s.undo().unwrap();
+    assert_eq!(net(&s, id), before, "the whole stroke is one undo step");
 }
 
 #[test]

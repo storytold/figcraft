@@ -233,3 +233,71 @@ fn a_search_offers_only_what_runs_and_one_row_per_label() {
         }
     }
 }
+
+/// A layer's id, or its link as Copy link to selection copies it, typed in the palette offers that
+/// layer first; Enter selects it, opening its page, and brings it into view. A page's id opens the
+/// page; an id no layer has, or a word, offers no layer (#3628).
+#[test]
+fn a_layer_id_or_link_selects_that_layer() {
+    let mut u = Ui::new(Session::new());
+    let s = &mut u.app.session;
+    let first = s.page().unwrap();
+    let second = figcraft_doc::NodeId(s.execute("page.add", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let v = s.execute("shape.rectangle", &json!({"x": 5000, "y": 4000, "width": 30, "height": 30})).unwrap();
+    let layer = figcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    s.execute("page.select", &json!({"id": first.0})).unwrap();
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    // An empty page named with a hyphen is a divider: no page to open.
+    let divider = figcraft_doc::NodeId(s.execute("page.add", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("page.rename", &json!({"id": divider.0, "name": "-"})).unwrap();
+    s.execute("page.select", &json!({"id": first.0})).unwrap();
+    // Where the first page was left, which coming back to it restores.
+    s.execute("view.set", &json!({"zoom": 0.5, "cx": -321, "cy": 123})).unwrap();
+    let left = |u: &Ui| {
+        let v = &u.app.session.ds().unwrap().view;
+        (v.cx, v.cy, v.zoom)
+    };
+    let first_view = left(&u);
+    let off_view = |u: &Ui| {
+        let ds = u.app.session.ds().unwrap();
+        let v = &ds.view;
+        // The layer's centre lies outside the part of the page the canvas shows.
+        (v.cx - 5015.0).abs() > v.vw / (2.0 * v.zoom) || (v.cy - 4015.0).abs() > v.vh / (2.0 * v.zoom)
+    };
+    assert!(off_view(&u), "the layer starts out of view");
+
+    for q in [layer.0.to_string(), format!("0:{}", layer.0), format!(" {} ", layer.link())] {
+        let first_row = rows(&crate::menus::palette_sections(&u.app, &q, crate::menus::PaletteTab::All)).first().map(|r| r.key.clone());
+        assert_eq!(first_row, Some(format!("layer:{}", layer.0)), "{q:?} offers the layer first");
+    }
+    let words = [format!("ratio 16:{}", layer.0), format!("x{}", layer.0), format!("figcraft://node/0:{}", layer.0), divider.0.to_string()];
+    for q in ["999999", "figcraft://node/999999", "zoom"].into_iter().map(String::from).chain(words) {
+        let keys: Vec<String> =
+            rows(&crate::menus::palette_sections(&u.app, &q, crate::menus::PaletteTab::All)).iter().map(|r| r.key.clone()).collect();
+        assert!(keys.iter().all(|k| !k.starts_with("layer:")), "{q:?} offers no layer: {keys:?}");
+    }
+
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.frame(vec![]);
+    u.frame(vec![Event::Text(layer.link())]);
+    // A screen reader reads the row as drawn: the layer's name and its id, highlighted.
+    u.ctx.enable_accesskit();
+    let row = crate::component_swap_default_tests::tree(&mut u)
+        .into_iter()
+        .find(|n| {
+            n.role() == egui::accesskit::Role::ListBoxOption
+                && n.label().is_some_and(|l| l.starts_with("Rectangle") && l.ends_with(&format!("Layer {}", layer.0)))
+        })
+        .expect("the layer's row is named");
+    assert_eq!(row.is_selected(), Some(true), "and highlighted");
+    key(&mut u, Key::Enter);
+    assert!(u.app.ui.palette.is_none(), "Enter runs the row and closes the palette");
+    assert_eq!(u.app.session.selection(), [layer], "the layer is selected");
+    assert_eq!(u.app.session.page().unwrap(), second, "on its page");
+    assert!(!off_view(&u), "and in view");
+    assert!(u.app.session.prefs.recent_actions.is_empty(), "a layer of one file is no recent action");
+
+    crate::menus::run_action(&mut u.app, &format!("layer:{}", first.0));
+    assert_eq!(u.app.session.page().unwrap(), first, "a page's id opens the page");
+    assert_eq!(left(&u), first_view, "where it was left");
+}

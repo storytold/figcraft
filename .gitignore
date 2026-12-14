@@ -20,3 +20,5 @@ __pycache__/
 /.nightly-input
 /craft-i18n
 /craft-fonts
+# The Compose settings of a server run from this checkout
+packaging/server/.env

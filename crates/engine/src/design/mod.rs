@@ -9,9 +9,12 @@
 //! only the ideas, no text or assets from it.
 
 mod audit;
+pub mod contrast;
 mod fix;
 mod rules;
 
+#[cfg(test)]
+mod contrast_tests;
 #[cfg(test)]
 mod tests;
 
@@ -56,6 +59,13 @@ pub fn specs() -> Vec<CommandSpec> {
             configure_cmd
         ),
         spec!(
+            "inspect.contrast",
+            "Check color contrast",
+            "{id, at?: character index (a text range's colour), category?: large|normal|graphics (default: the layer's own: its text by size, else graphics), fill?: index of the fill `nearest` is for (default: one fill replacing them all)} → {ratio, color, backdrop, text: normal|large|null (null: not a text layer), category, needed: {AA, AAA}, passes: {AA, AAA}, nearest: {AA, AAA} (hex or null)}  the WCAG 2 contrast of a layer's fill, composited by its alpha and opacity, against the nearest solid colour behind it (a layer or the page); normal text needs 4.5 (AA) / 7 (AAA), large text 3 / 4.5, graphics 3:1; nearest: the hex colour, of the same hue and alpha (the paint's opacity folded in), nearest on the saturation by brightness square, that fill `fill` (the others kept) or one fill in place of the layer's would need to pass, null when none does or that fill isn't a visible solid colour; fails when that can't be told without guessing (a gradient, image or blend mode in the fills or behind the layer); changes nothing",
+            false,
+            contrast_cmd
+        ),
+        spec!(
             "design.rules",
             "List design rules",
             "{} → {rules: [{id, severity, fixable, description, presets}], presets: [{id, description}]}",
@@ -85,6 +95,44 @@ fn audit_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let modes = modes_arg("design.audit", p, s.doc()?)?;
     let limit = limit_arg("design.audit", p)?;
     Ok(audit::run(s.doc()?, &roots, &label, anchor, &path, min, filter.as_ref(), preset, modes, limit))
+}
+
+fn contrast_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "inspect.contrast";
+    let id = params::req_id(CMD, p, "id")?;
+    let at = match params::get(p, "at") {
+        None => None,
+        Some(v) => Some(v.as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(CMD, "`at` must be a character index"))?),
+    };
+    let category = params::parse::<contrast::Category>(CMD, p, "category")?;
+    let fill = params::opt_index(CMD, p, "fill")?;
+    let doc = s.doc()?;
+    if doc.node(id).is_none() {
+        return Err(EngineError::NoNode(id));
+    }
+    let c = contrast::of_layer(doc, id, at).ok_or_else(|| {
+        bad(CMD, "no single solid colour to compare: the fill, or what is behind the layer, is a gradient, image, blend mode or mixed")
+    })?;
+    let category = category.unwrap_or(c.category());
+    // The colour fill `fill` (the others kept), or one fill replacing the layer's (the characters'
+    // at `at`), would need at its alpha: what the colour picker's fix writes. The alpha is searched
+    // at 8 bits, as the hex carrying it keeps it.
+    let probe = contrast::probe(doc, id, at, fill);
+    let nearest = |aaa: bool| {
+        let p = probe.as_ref()?;
+        let alpha = (p.fill.a * 255.0).round() / 255.0;
+        p.nearest_passing(figcraft_color::Hsb::from_color(p.fill), alpha, category.needed(aaa)).map(|c| c.with_alpha(alpha).to_css_hex())
+    };
+    Ok(json!({
+        "ratio": contrast::floor_to(c.ratio, 2),
+        "color": c.color.to_css_hex(),
+        "backdrop": c.backdrop.to_css_hex(),
+        "text": c.large_text.map(|l| if l { "large" } else { "normal" }),
+        "category": category,
+        "needed": {"AA": category.needed(false), "AAA": category.needed(true)},
+        "passes": {"AA": c.ratio >= category.needed(false), "AAA": c.ratio >= category.needed(true)},
+        "nearest": {"AA": nearest(false), "AAA": nearest(true)},
+    }))
 }
 
 fn fix_cmd(s: &mut Session, p: &Value) -> Result<Value> {
@@ -350,7 +398,7 @@ fn ids_arg(cmd: &str, p: &Value) -> Result<Option<Vec<NodeId>>> {
     Ok(Some(ids))
 }
 
-fn scope_of(s: &Session, cmd: &str, p: &Value) -> Result<(String, Vec<NodeId>, Option<NodeId>, String)> {
+pub(crate) fn scope_of(s: &Session, cmd: &str, p: &Value) -> Result<(String, Vec<NodeId>, Option<NodeId>, String)> {
     let doc = s.doc()?;
     // `ids` names the layers directly (the review window fixes only the findings the user kept).
     // An empty or unknown id checks nothing, which a CI gate must not mistake for a pass.
@@ -404,6 +452,10 @@ fn scope_arg(cmd: &str, p: &Value) -> Result<Option<String>> {
     let s = s.trim().to_ascii_lowercase();
     if s.is_empty() {
         return Ok(None);
+    }
+    // The whole file, as the other commands name it.
+    if s == "file" {
+        return Ok(Some("document".into()));
     }
     if matches!(s.as_str(), "selection" | "page" | "document") {
         Ok(Some(s))

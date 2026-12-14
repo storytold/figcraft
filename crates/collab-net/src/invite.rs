@@ -26,6 +26,7 @@
 //! secret: whoever can reach the server may join with it.
 
 use base64::Engine as _;
+use figcraft_collab::address::{Address, MAX_LINK, clean, safe_path, valid_host};
 
 /// Where a session or a server listens: `ws://host:port/path` or `wss://…` (TLS).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,13 +43,19 @@ pub struct Endpoint {
 }
 
 /// What an invite link names.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Invite {
     pub server: Endpoint,
     /// The shared file's id.
     pub file: String,
     /// The link's secret.
     pub token: String,
+}
+
+impl std::fmt::Debug for Invite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invite").field("server", &self.server).field("file", &self.file).field("token", &"***").finish()
+    }
 }
 
 /// What to ask an invite's server before joining: its answer gives the file and token.
@@ -59,9 +66,6 @@ pub enum Lookup {
     /// The team link of the invite's file (on the server's team list).
     Team,
 }
-
-/// Longest link accepted (anything longer isn't one of ours).
-const MAX_LINK: usize = 2048;
 
 /// The query key of a certificate pin.
 const CERT: &str = "cert";
@@ -139,34 +143,25 @@ impl Endpoint {
             && (allowed.path == "/" || self.path.starts_with(&allowed.path))
     }
 
+    /// A server confined automation may reach (`--automation-allow-server`), as the allowlist
+    /// keeps it: its URL with the scheme's port. `url` is a ws:// or wss:// server address without
+    /// a query, so no key or secret ends up in the list. The error follows the flag's name.
+    pub fn allowlisted(url: &str) -> Result<String, &'static str> {
+        const QUERY: &str = "must not contain a query or key";
+        if url.contains('?') {
+            return Err(QUERY);
+        }
+        match Endpoint::parse(url) {
+            Ok((endpoint, query)) if query.is_empty() => Ok(endpoint.url()),
+            Ok(_) => Err(QUERY),
+            Err(_) => Err("must be a ws:// or wss:// server URL"),
+        }
+    }
+
     /// Read `ws(s)://host[:port][/path][?query]` (a missing port is the scheme's: 80 or 443): the
     /// endpoint and the query's decoded pairs. Errors say what's wrong without echoing `url`.
     pub fn parse(url: &str) -> Result<(Endpoint, Vec<(String, String)>), String> {
-        const BAD: &str = "that's not a server address: expected ws://host:port/ or wss://host/";
-        let url = clean(url);
-        if url.len() > MAX_LINK {
-            return Err(BAD.into());
-        }
-        let (scheme, rest) = url.split_once("://").ok_or(BAD)?;
-        let secure = if scheme.eq_ignore_ascii_case("ws") {
-            false
-        } else if scheme.eq_ignore_ascii_case("wss") {
-            true
-        } else {
-            return Err(BAD.into());
-        };
-        let (before_query, query) = rest.split_once('?').unwrap_or((rest, ""));
-        let (authority, path) = match before_query.find('/') {
-            Some(i) => before_query.split_at(i),
-            None => (before_query, "/"),
-        };
-        let host = with_port(authority, if secure { 443 } else { 80 });
-        if !valid_host(&host) {
-            return Err("the address's host isn't a host name or IP address with a port (like 192.168.1.20:47900)".into());
-        }
-        if !valid_path(path) {
-            return Err("the address's path has characters a server path can't have".into());
-        }
+        let Address { secure, host, path, query } = Address::split(url)?;
         let mut path = path.to_string();
         if !path.ends_with('/') {
             path.push('/');
@@ -177,6 +172,9 @@ impl Endpoint {
         Ok((endpoint, query))
     }
 }
+
+/// Why a join code isn't a link to a file.
+const CODE_LINK: &str = "that names a join code, not a file: join with it first";
 
 impl Invite {
     /// An invite for a plain `ws://host/` endpoint.
@@ -222,9 +220,27 @@ impl Invite {
     pub fn parse(link: &str) -> Result<Invite, String> {
         match Self::parse_join(link)? {
             (invite, None) => Ok(invite),
-            (_, Some(Lookup::Code(_))) => Err("that names a join code, not a file: join with it first".into()),
+            (_, Some(Lookup::Code(_))) => Err(CODE_LINK.into()),
             (_, Some(Lookup::Team)) => Err("that names a file of a server's team list, not its link: join with it first".into()),
         }
+    }
+
+    /// Read a team library's link: a share link, or a file of a server's team list (then `true`:
+    /// the server gives its token each time it is asked, so a document keeps no token).
+    pub fn parse_library(link: &str) -> Result<(Invite, bool), String> {
+        match Self::parse_join(link)? {
+            (_, Some(Lookup::Code(_))) => Err(CODE_LINK.into()),
+            (invite, team) => Ok((invite, team.is_some())),
+        }
+    }
+
+    /// This invite to a file of a server's team list, with the token the server answered for it
+    /// (`file` must be the one asked about).
+    pub fn with_team_token(self, file: &str, token: String) -> Result<Invite, String> {
+        if file != self.file || !valid_id(&token, 16, 128) {
+            return Err("the server answered about its team list with something that isn't the file's link".into());
+        }
+        Ok(Invite { token, ..self })
     }
 
     /// Read what a join starts from: an invite link, a server with a join code to ask it about
@@ -285,11 +301,6 @@ fn read_cert(v: &str) -> Result<[u8; 32], String> {
     <[u8; 32]>::try_from(bytes).map_err(|_| BAD.into())
 }
 
-/// Without surrounding spaces, quotes or angle brackets.
-fn clean(s: &str) -> &str {
-    s.trim().trim_matches(|c| matches!(c, '<' | '>' | '"' | '\''))
-}
-
 /// A query's `key=value` pairs, decoded.
 fn pairs(query: &str) -> Result<Vec<(String, String)>, String> {
     query
@@ -302,41 +313,9 @@ fn pairs(query: &str) -> Result<Vec<(String, String)>, String> {
         .collect()
 }
 
-/// `authority` with `default` as its port when it has none.
-fn with_port(authority: &str, default: u16) -> String {
-    let has_port = match authority.rsplit_once(':') {
-        // `[v6]` alone has colons inside the brackets only.
-        Some((h, p)) => (!h.starts_with('[') || h.ends_with(']')) && !p.contains(']'),
-        None => false,
-    };
-    if has_port { authority.to_string() } else { format!("{authority}:{default}") }
-}
-
 /// Ids and tokens are URL-safe base64 / hex characters.
 pub(crate) fn valid_id(s: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-/// `ip:port`, `[v6]:port` or `name:port` with a non-zero port.
-fn valid_host(s: &str) -> bool {
-    if s.parse::<std::net::SocketAddr>().is_ok_and(|a| a.port() != 0) {
-        return true;
-    }
-    let Some((name, port)) = s.rsplit_once(':') else { return false };
-    port.bytes().all(|b| b.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|p| p != 0)
-        && (1..=253).contains(&name.len())
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-        && !name.starts_with(['-', '.'])
-}
-
-/// A path of unreserved characters and slashes, starting with `/`.
-fn valid_path(p: &str) -> bool {
-    p.starts_with('/') && p.len() <= 256 && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~'))
-}
-
-fn safe_path(p: &str) -> bool {
-    !p.split('/').any(|part| matches!(part, "." | ".."))
 }
 
 /// `%XX` escapes decoded (UTF-8); `None` for broken escapes.

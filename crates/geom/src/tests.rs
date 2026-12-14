@@ -25,12 +25,15 @@ fn corner_styles_cut_each_corner_at_its_own_radius() {
     let rect = |style| styled_rect(100.0, 50.0, radii, 0.6, style);
     let chamfer = rect(CornerStyle::Chamfer);
     let concave = rect(CornerStyle::Concave);
+    let notch = rect(CornerStyle::Notch);
     assert!((area(&chamfer) - (5000.0 - cut / 2.0)).abs() < 1e-6);
     assert!((area(&concave) - (5000.0 - PI * cut / 4.0)).abs() < 0.2);
+    assert!((area(&notch) - (5000.0 - cut)).abs() < 1e-6);
+    assert!(!notch.contains(Point::new(19.0, 19.0)) && notch.contains(Point::new(21.0, 21.0)));
     assert!(chamfer.contains(Point::new(11.0, 11.0)));
     assert!(!concave.contains(Point::new(11.0, 11.0)));
     assert!(concave.contains(Point::new(99.0, 49.0)));
-    for style in [CornerStyle::Round, CornerStyle::Chamfer, CornerStyle::Concave] {
+    for style in [CornerStyle::Round, CornerStyle::Chamfer, CornerStyle::Concave, CornerStyle::Notch] {
         assert_eq!(styled_rect(100.0, 50.0, [0.0; 4], 0.6, style), rounded_rect(100.0, 50.0, [0.0; 4], 0.0));
         assert_eq!(styled_rect(100.0, 50.0, [900.0; 4], 0.0, style), styled_rect(100.0, 50.0, [25.0; 4], 0.0, style));
     }
@@ -41,6 +44,78 @@ fn full_radius_is_capsule_and_bounds_hold() {
     let p = rounded_rect(100.0, 40.0, [1000.0; 4], 0.0);
     let b = p.bounding_box();
     assert!((b.width() - 100.0).abs() < 1e-6 && (b.height() - 40.0).abs() < 1e-6);
+}
+
+#[test]
+fn radii_shrink_only_where_a_side_cannot_hold_both_its_corners() {
+    let near = |a: Radii, b: Radii| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+    // The pill of #3144: the left side holds 32 + 4 = 36 < 37.16, so top-left keeps 32; the right
+    // side's 32 + 32 is scaled to fill its 37.16, half each.
+    let pill = fit_radii(253.0, 37.16, [32.0, 32.0, 32.0, 4.0]);
+    assert!(near(pill, [32.0, 18.58, 18.58, 4.0]), "{pill:?}");
+    // Radii that fit are kept, even past half the shorter side.
+    assert!(near(fit_radii(100.0, 40.0, [36.0, 0.0, 0.0, 4.0]), [36.0, 0.0, 0.0, 4.0]));
+    assert!(near(fit_radii(100.0, 100.0, [100.0, 0.0, 0.0, 0.0]), [100.0, 0.0, 0.0, 0.0]));
+    // Equal radii still stop at half the shorter side, and a corner takes its tighter side.
+    assert!(near(fit_radii(100.0, 40.0, [1000.0; 4]), [20.0; 4]));
+    assert!(near(fit_radii(100.0, 40.0, [30.0, 0.0, 0.0, 30.0]), [20.0, 0.0, 0.0, 20.0]));
+    // Degenerate input: no radius, NaN, negative, infinite, an empty side.
+    assert_eq!(fit_radii(100.0, 40.0, [f64::NAN, -5.0, f64::INFINITY, 0.0]), [0.0; 4]);
+    assert_eq!(fit_radii(0.0, 40.0, [10.0; 4]), [0.0; 4]);
+    assert_eq!(fit_radii(f64::NAN, f64::NAN, [10.0; 4]), [0.0; 4]);
+    assert!(fit_radii(1e300, 1e300, [1e300; 4]).iter().all(|r| r.is_finite()));
+}
+
+#[test]
+fn a_large_radius_beside_a_small_one_is_drawn_whole() {
+    // 253 × 37.16 with top-left 32 and bottom-left 4: the top edge starts 32 in, the left edge 32
+    // down, and the top-left arc passes the point a 32 circle does.
+    let (w, h) = (253.0, 37.16);
+    let p = rounded_rect(w, h, [32.0, 32.0, 32.0, 4.0], 0.0);
+    let b = p.bounding_box();
+    assert!(b.x0 >= -1e-6 && b.y0 >= -1e-6 && b.x1 <= w + 1e-6 && b.y1 <= h + 1e-6, "{b:?}");
+    let kurbo::PathEl::MoveTo(start) = p.elements()[0] else { panic!("starts with a move") };
+    assert!((start - Point::new(32.0, 0.0)).hypot() < 1e-9, "{start:?}");
+    let on_arc = 32.0 - 32.0 * std::f64::consts::FRAC_1_SQRT_2;
+    assert!(p.contains(Point::new(on_arc + 0.05, on_arc + 0.05)) && !p.contains(Point::new(on_arc - 0.05, on_arc - 0.05)));
+    // Under half the height (18.58) the corner would already be filled here.
+    assert!(!p.contains(Point::new(4.0, 4.0)));
+    // Its area is the box less each corner's square-minus-quarter-circle.
+    let fitted = [32.0, 18.58, 18.58, 4.0];
+    let cut: f64 = fitted.iter().map(|r| r * r * (1.0 - PI / 4.0)).sum();
+    assert!((area(&p) - (w * h - cut)).abs() < 0.5, "{} vs {}", area(&p), w * h - cut);
+    // Every corner style and smoothing stays inside the box.
+    for style in [CornerStyle::Round, CornerStyle::Chamfer, CornerStyle::Concave, CornerStyle::Notch] {
+        for s in [0.0, 0.6, 1.0] {
+            let b = styled_rect(w, h, [32.0, 32.0, 32.0, 4.0], s, style).bounding_box();
+            assert!(b.x0 >= -1e-6 && b.y0 >= -1e-6 && b.x1 <= w + 1e-6 && b.y1 <= h + 1e-6, "{style:?} s={s} {b:?}");
+        }
+    }
+}
+
+#[test]
+fn large_opposite_notches_and_concave_corners_do_not_cross() {
+    // Each pair fits its sides (no neighbours), but reaches past the corner across: the outline
+    // would cross itself, its area the box less more than all of it. Scaled down to touch, the
+    // area is the box less each cut, the cuts apart.
+    let concave_area = |w: f64, h: f64, r: Radii| w * h - PI / 4.0 * r.iter().map(|r| r * r).sum::<f64>();
+    let notch_area = |w: f64, h: f64, r: Radii| w * h - r.iter().map(|r| r * r).sum::<f64>();
+    for (w, h, radii) in [(100.0, 100.0, [80.0, 0.0, 80.0, 0.0]), (100.0, 100.0, [0.0, 90.0, 0.0, 95.0]), (160.0, 60.0, [60.0, 0.0, 60.0, 0.0])] {
+        let notch = styled_rect(w, h, radii, 0.0, CornerStyle::Notch);
+        let concave = styled_rect(w, h, radii, 0.0, CornerStyle::Concave);
+        let (sum, n) = (radii.iter().sum::<f64>(), w.max(h));
+        let notched = radii.map(|r| if sum > n { r * n / sum } else { r });
+        let d = w.hypot(h);
+        let hollowed = radii.map(|r| if sum > d { r * d / sum } else { r });
+        assert!((area(&notch) - notch_area(w, h, notched)).abs() < 1e-6, "notch {w}×{h} {radii:?}: {}", area(&notch));
+        // (A concave corner is one cubic, a little off a quarter circle's area.)
+        assert!((area(&concave) - concave_area(w, h, hollowed)).abs() < 1e-3 * w * h, "concave {w}×{h} {radii:?}: {}", area(&concave));
+    }
+    // Round corners and chamfers that size keep it: they can't cross.
+    let round = rounded_rect(100.0, 100.0, [80.0, 0.0, 80.0, 0.0], 0.0);
+    assert!((area(&round) - (10_000.0 - 2.0 * 6400.0 * (1.0 - PI / 4.0))).abs() < 0.5, "{}", area(&round));
+    let chamfer = styled_rect(100.0, 100.0, [80.0, 0.0, 80.0, 0.0], 0.0, CornerStyle::Chamfer);
+    assert!((area(&chamfer) - (10_000.0 - 6400.0)).abs() < 1e-6, "{}", area(&chamfer));
 }
 
 #[test]
@@ -703,4 +778,129 @@ fn simplifying_keeps_where_each_subpath_starts() {
     assert_eq!(starts(&out), [Point::new(0.0, 0.0), Point::new(0.0, 0.0)], "{}", out.to_svg());
     assert_eq!(out.segments().last().map(|s| kurbo::ParamCurve::end(&s)), Some(Point::new(20.0, 20.0)));
     assert!(deviation(&out, &on) <= 1.5, "{}", out.to_svg());
+}
+
+/// A polyline through `pts`.
+fn polyline_through(pts: &[Point]) -> BezPath {
+    polyline(&pts.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>())
+}
+
+/// A freehand stroke comes out as a curve that turns without a kink (#3224): a line drawn along a
+/// slight slope, its samples a pixel apart and rounded to the pixel grid, is a staircase as
+/// sampled; smoothed, every join of its cubics is tangent-continuous, it has far fewer segments
+/// than samples, it keeps to the samples within the grid's rounding, and its ends are the
+/// samples' ends.
+#[test]
+fn a_freehand_stroke_is_smoothed_without_kinks() {
+    use kurbo::ParamCurve;
+    let samples: Vec<Point> = (0..=200).map(|i| Point::new(f64::from(i), (f64::from(i) * 0.13).round())).collect();
+    let out = smooth_stroke(&samples, 2.0, 1.5, 0.75);
+    let segs: Vec<kurbo::PathSeg> = out.segments().collect();
+    assert!(!segs.is_empty() && segs.len() * 10 <= samples.len(), "{} segments: {}", segs.len(), out.to_svg());
+    for w in segs.windows(2) {
+        let (a, b) = (w[0].to_cubic(), w[1].to_cubic());
+        let (into, out_of) = (a.p3 - a.p2, b.p1 - b.p0);
+        let turn = into.cross(out_of).atan2(into.dot(out_of)).abs();
+        assert!(turn < 1e-9, "a kink of {} rad at {:?}", turn, a.p3);
+    }
+    assert!(deviation(&out, &polyline_through(&samples)) <= 1.0, "{}", out.to_svg());
+    assert_eq!(segs.first().map(|s| s.start()), samples.first().copied());
+    assert_eq!(segs.last().map(|s| s.end()), samples.last().copied());
+}
+
+/// Where a stroke turns back on itself it keeps a sharp corner at the turn, and a stroke drawn
+/// fast, its samples far apart, keeps to them.
+#[test]
+fn a_freehand_stroke_keeps_its_turns_and_sparse_samples() {
+    use kurbo::ParamCurve;
+    let zigzag = [Point::new(0.0, 0.0), Point::new(40.0, 4.0), Point::new(2.0, 8.0), Point::new(42.0, 12.0)];
+    let out = smooth_stroke(&zigzag, 2.0, 1.5, 0.75);
+    let ends: Vec<Point> = out.segments().map(|s| s.end()).collect();
+    assert_eq!(ends, zigzag[1..], "{}", out.to_svg());
+    assert!(deviation(&out, &polyline_through(&zigzag)) <= 1e-9, "{}", out.to_svg());
+    let sparse = [Point::new(0.0, 0.0), Point::new(30.0, 10.0), Point::new(60.0, 0.0), Point::new(90.0, 10.0)];
+    let out = smooth_stroke(&sparse, 2.0, 1.5, 0.75);
+    let ends: Vec<Point> = out.segments().map(|s| s.end()).collect();
+    assert_eq!(ends, sparse[1..], "{}", out.to_svg());
+    assert!(deviation(&out, &polyline_through(&sparse)) <= 1.5, "{}", out.to_svg());
+}
+
+/// A sharp bend between samples far apart stays a bend: no cubic bows more than the accuracy off
+/// the legs, here a right angle drawn with three samples, which bowed about 8.8 units off its first
+/// leg with the handles a third of the leg long. Bends from gentle to a hairpin short of turning
+/// back keep within twice the accuracy too, the curve still turning without a kink.
+#[test]
+fn a_freehand_stroke_keeps_sparse_bends_close() {
+    use kurbo::ParamCurve;
+    let right = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0)];
+    let out = smooth_stroke(&right, 2.0, 1.5, 0.75);
+    assert!(deviation(&out, &polyline_through(&right)) <= 0.75 + 1e-9, "{}", out.to_svg());
+    assert_eq!(out.segments().map(|s| s.end()).collect::<Vec<_>>(), right[1..], "{}", out.to_svg());
+    for degrees in [10.0_f64, 45.0, 80.0, 89.0] {
+        let turn = degrees.to_radians();
+        let bend = [Point::new(0.0, 0.0), Point::new(80.0, 0.0), Point::new(80.0 + 120.0 * turn.cos(), 120.0 * turn.sin())];
+        let out = smooth_stroke(&bend, 2.0, 1.5, 0.75);
+        let d = deviation(&out, &polyline_through(&bend));
+        assert!(d <= 1.5, "a {degrees}° bend strays {d}: {}", out.to_svg());
+        let segs: Vec<kurbo::PathSeg> = out.segments().collect();
+        let (a, b) = (segs[0].to_cubic(), segs[1].to_cubic());
+        let (into, out_of) = (a.p3 - a.p2, b.p1 - b.p0);
+        assert!(into.cross(out_of).abs() <= 1e-9 * into.hypot() * out_of.hypot() && into.dot(out_of) > 0.0, "a kink at the {degrees}° bend");
+    }
+}
+
+/// A long stroke without a corner is smoothed with each sample's window found by how far along it
+/// is, not by walking the whole stroke: fifty thousand samples a unit apart, which took billions
+/// of steps when every window ran from one corner to the next, are done at once.
+#[test]
+fn a_long_freehand_stroke_is_smoothed_in_linear_time() {
+    let samples: Vec<Point> = (0..50_000).map(f64::from).map(|x| Point::new(x, (x / 500.0).sin() * 40.0)).collect();
+    let started = std::time::Instant::now();
+    let out = smooth_stroke(&samples, 0.0, 1.5, 0.75);
+    assert!(out.segments().count() > 1);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+/// A stroke too short to keep two samples `spacing` apart still makes a stroke: a pixel out and
+/// back keeps its turn instead of shrinking to the point it started at.
+#[test]
+fn a_short_freehand_stroke_is_kept() {
+    use kurbo::ParamCurve;
+    let back = [Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(0.0, 0.0)];
+    let out = smooth_stroke(&back, 2.0, 1.5, 0.75);
+    assert_eq!(out.segments().map(|s| s.end()).collect::<Vec<_>>(), back[1..], "{}", out.to_svg());
+    // Far enough out to keep its turn, then back to near the start: the end, too close to the
+    // turn to be kept beside it, used to take the turn's place and left a 0.1-unit line.
+    let back = [Point::new(0.0, 0.0), Point::new(2.0, 0.0), Point::new(0.1, 0.0)];
+    let out = smooth_stroke(&back, 2.0, 1.5, 0.75);
+    assert_eq!(out.segments().map(|s| s.end()).collect::<Vec<_>>(), back[1..], "{}", out.to_svg());
+    let back = [Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(2.0, 0.0), Point::new(2.5, 0.0), Point::new(1.0, 0.0), Point::new(0.5, 0.0)];
+    let out = smooth_stroke(&back, 2.0, 1.5, 0.75);
+    let ends: Vec<Point> = out.segments().map(|s| s.end()).collect();
+    assert_eq!(ends, [Point::new(2.0, 0.0), Point::new(0.5, 0.0)], "{}", out.to_svg());
+    // A stroke that carries on the same way still ends at its last sample in place of the one
+    // kept just before it.
+    let on = [Point::new(0.0, 0.0), Point::new(2.0, 0.0), Point::new(3.0, 0.0)];
+    let out = smooth_stroke(&on, 2.0, 1.5, 0.75);
+    assert_eq!(out.segments().map(|s| s.end()).collect::<Vec<_>>(), [Point::new(3.0, 0.0)], "{}", out.to_svg());
+    let short = [Point::new(0.0, 0.0), Point::new(0.6, 0.2), Point::new(1.2, 0.1)];
+    let out = smooth_stroke(&short, 2.0, 1.5, 0.75);
+    assert_eq!(out.segments().last().map(|s| s.end()), Some(Point::new(1.2, 0.1)), "{}", out.to_svg());
+}
+
+/// Input with no stroke in it makes an empty path, and samples that aren't finite are skipped.
+#[test]
+fn a_freehand_stroke_of_nothing_is_empty() {
+    assert!(smooth_stroke(&[], 2.0, 1.5, 0.75).elements().is_empty());
+    assert!(smooth_stroke(&[Point::new(5.0, 5.0)], 2.0, 1.5, 0.75).elements().is_empty());
+    assert!(smooth_stroke(&[Point::new(5.0, 5.0); 3], 2.0, 1.5, 0.75).elements().is_empty());
+    let nan = Point::new(f64::NAN, 1.0);
+    let out = smooth_stroke(&[Point::new(0.0, 0.0), nan, Point::new(10.0, 0.0), Point::new(f64::INFINITY, 0.0)], 2.0, 1.5, 0.75);
+    assert_eq!(out.segments().count(), 1, "{}", out.to_svg());
+    assert!(out.elements().iter().all(|e| e.end_point().is_none_or(|p| p.is_finite())));
+    // Settings that aren't positive or finite leave that step out instead of failing.
+    for (spacing, sigma, accuracy) in [(0.0, 0.0, 0.0), (-1.0, f64::NAN, f64::INFINITY), (f64::NAN, -1.0, -1.0)] {
+        let out = smooth_stroke(&[Point::new(0.0, 0.0), Point::new(5.0, 1.0), Point::new(10.0, 0.0)], spacing, sigma, accuracy);
+        assert!(out.segments().count() >= 1 && out.elements().iter().all(|e| e.end_point().is_none_or(|p| p.is_finite())));
+    }
 }

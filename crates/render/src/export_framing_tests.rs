@@ -39,6 +39,11 @@ fn a_layer_that_draws_nothing_stays_out_of_the_export() {
     d.get_mut(ph).unwrap().fills.clear();
     let r = export_bounds(&d, f).unwrap();
     assert_eq!((r.x0, r.y0, r.x1, r.y1), (0.0, 0.0, 300.0, 225.0));
+    // A shader whose code can't be drawn draws nothing either.
+    let broken = figcraft_doc::Shader { pattern: figcraft_doc::ShaderPattern::Code, source: "0.5 + ".into(), ..Default::default() };
+    d.get_mut(ph).unwrap().effects = vec![Effect { kind: EffectKind::Shader(broken), visible: true }];
+    let r = export_bounds(&d, f).unwrap();
+    assert_eq!((r.x0, r.y0, r.x1, r.y1), (0.0, 0.0, 300.0, 225.0));
     // Given a fill, it counts.
     d.get_mut(ph).unwrap().fills = vec![Paint::solid(Color::BLACK)];
     assert!(export_bounds(&d, f).unwrap().width() > 1000.0);
@@ -53,7 +58,7 @@ fn line_at(x: f64) -> (Document, figcraft_doc::NodeId) {
         c.copy_from_slice(&[v, v, v, 255]);
     }
     let (mut d, p) = page();
-    d.images.insert("line".into(), ImageData { bytes: Arc::new(encode_png(&img).unwrap()), width: 160, height: 160 });
+    d.images.insert("line".into(), ImageData::new(Arc::new(encode_png(&img).unwrap()), 160, 160));
     let f = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 120.0, 100.0).unwrap();
     d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::WHITE)];
     let r = d.create(f, NodeKind::Rectangle, "Image", x, 0.0, 100.0, 100.0).unwrap();
@@ -87,7 +92,7 @@ fn a_fitted_image_shown_smaller_fades_the_shapes_edge_once() {
     let mut img = Pixmap::new(8, 8).unwrap();
     img.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
     let (mut d, p) = page();
-    d.images.insert("black".into(), ImageData { bytes: Arc::new(encode_png(&img).unwrap()), width: 8, height: 8 });
+    d.images.insert("black".into(), ImageData::new(Arc::new(encode_png(&img).unwrap()), 8, 8));
     let f = d.create(p, NodeKind::Frame, "Frame", 0.0, 0.0, 8.0, 8.0).unwrap();
     d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::WHITE)];
     // 4 wide, so the image shows at half its size, fitted edge to edge across.

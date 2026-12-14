@@ -1,7 +1,7 @@
 use super::handles::{handle_at, label_at, locked_in, on_corner_square, resize_cursor, selected_end_at};
 use super::{
-    Cursor, Document, Gesture, NodeId, NodeKind, Overlay, PenCursor, Point, PointerEvent, PointerKind, Rect, Result, Session, ToolId, at_45_degrees,
-    frame_at, json, select_target,
+    Cursor, Document, Gesture, NodeId, NodeKind, Overlay, PEN_STEP, PenCursor, Point, PointerEvent, PointerKind, Rect, Result, Session, ToolId,
+    at_angle_step, frame_at, json, select_target,
 };
 
 impl Session {
@@ -67,12 +67,17 @@ impl Session {
     }
 
     /// The selection a marquee over page rect `r` makes from `base` (what was selected before):
-    /// the layers it touches (`deep`: nested ones too); `additive` (Shift) toggles them.
+    /// the layers it touches (`deep`: the layers wholly inside it, nested ones too); `additive`
+    /// (Shift) toggles them.
     pub(crate) fn marquee_selection(&self, r: Rect, within: Option<NodeId>, deep: bool, base: &[NodeId], additive: bool) -> Result<Vec<NodeId>> {
         let (doc, page) = (self.doc()?, self.page()?);
         let focused = self.ds()?.focused();
+        // A focused frame that is hidden or locked, or inside such a layer, offers nothing, as it
+        // does to a plain marquee, which walks from the page.
+        let open = |f: NodeId| std::iter::once(f).chain(doc.ancestors(f)).filter_map(|a| doc.node(a)).all(|n| n.visible && !n.locked);
         let mut hits = match (deep, focused) {
-            (true, _) => figcraft_doc::geometry::marquee_deep(doc, page, r),
+            (true, Some(f)) if !open(f) => Vec::new(),
+            (true, _) => figcraft_doc::geometry::marquee_deep(doc, focused.unwrap_or(page), r),
             (false, Some(f)) => figcraft_doc::geometry::marquee(doc, page, r, Some(f)),
             (false, None) => {
                 let (root, start_inside) = self.marquee_root(within)?;
@@ -103,11 +108,28 @@ impl Session {
     }
 
     pub fn set_tool(&mut self, t: ToolId) {
-        if self.tool.tool == ToolId::Pen && t != ToolId::Pen {
-            let _ = self.pen_finish();
+        // A held stroke's shape (#2641) goes with the stroke it belonged to.
+        self.tool.ink_hold = Default::default();
+        // A path refused where it was drawn (an instance's slot) says why.
+        if self.tool.tool == ToolId::Pen
+            && t != ToolId::Pen
+            && let Err(e) = self.pen_finish()
+        {
+            self.message = Some(e.to_string());
         }
         if !matches!(t, ToolId::Move | ToolId::Scale | ToolId::Hand) && self.ds().is_ok_and(|d| d.vector_edit.is_some()) {
             let _ = crate::vectoredit::end(self);
+        }
+        // A strip of tape still being dragged out: the tape tool chosen again leaves the drag as it
+        // is; another tool ends it, taking away only the strip shown, so its interaction doesn't
+        // stay open with no gesture left to finish it and edits made meanwhile stay.
+        if matches!(self.tool.gesture, Gesture::Tape { .. }) {
+            if t == ToolId::Tape {
+                return;
+            }
+            if let Err(e) = self.tape_abandon() {
+                log::warn!("dropping the tape preview on tool switch: {e}");
+            }
         }
         // The placement crosshair goes with a change of tool, not with the same tool chosen again.
         if self.tool.tool != t {
@@ -115,6 +137,7 @@ impl Session {
         }
         self.tool.tool = t;
         self.tool.gesture = Gesture::None;
+        self.tool.highlighter_preview = None;
         self.tool.pick_only = false;
         // The tool's cursor shows before the pointer moves.
         self.tool.overlay =
@@ -123,7 +146,9 @@ impl Session {
         if t == ToolId::ShapeBuilder {
             // Regions show straight away, before the pointer moves.
             let sel = self.selection();
-            let _ = crate::shapebuilder::arrangement(self, &sel);
+            if let Err(e) = crate::shapebuilder::arrangement(self, &sel) {
+                log::warn!("shape builder regions: {e}");
+            }
         }
         if let Ok(ds) = self.ds_mut() {
             if !matches!(t, ToolId::Text | ToolId::TextOnPath | ToolId::Move) {
@@ -144,18 +169,31 @@ impl Session {
     /// Drop the gesture under way (a drag, a resize, a shape being drawn), restoring the document
     /// as Escape does; the UI calls it when Dev Mode starts, where nothing may move.
     pub fn drop_gesture(&mut self) -> Result<()> {
+        if matches!(self.tool.gesture, Gesture::Tape { .. }) {
+            // Only the strip shown goes: an edit made during the drag stays.
+            return self.tape_abandon();
+        }
         self.tool.gesture = Gesture::None;
+        self.tool.highlighter_preview = None;
+        self.tool.ink_hold = Default::default();
+        self.tool.overlay.comment_area = None;
         self.cancel_interaction()
     }
 
     /// Feed one pointer event to the current tool.
     pub fn pointer(&mut self, ev: &PointerEvent) -> Result<()> {
+        // A click that added a point at a midpoint is kept now, unless this goes on its
+        // double-click.
+        if !self.continues_click(ev) {
+            self.settle_click()?;
+        }
         // A held button sends the same move every frame: running the gesture again would only
         // rebuild the same preview (a new document, and a canvas render, every frame).
         if ev.kind != PointerKind::Move {
             self.tool.last_move = None;
         } else if self.tool.busy() {
-            if self.tool.last_move.as_ref() == Some(ev) {
+            // A marker or highlighter stroke that rested long enough goes on: the rest makes a shape.
+            if self.tool.last_move.as_ref() == Some(ev) && !self.ink_hold_due() {
                 return Ok(());
             }
             self.tool.last_move = Some(ev.clone());
@@ -199,15 +237,19 @@ impl Session {
                 }
                 ToolId::Text => self.text_down(ev),
                 ToolId::TextOnPath => self.text_on_path_down(ev),
+                ToolId::Document => self.document_down(ev),
                 ToolId::Pen => self.pen_down(ev),
                 ToolId::Pencil => {
                     // The preview draws in the colour the stroke will have (#1741).
                     self.tool.overlay.pen_color = self.pencil_color_at(ev.p()).ok();
                     self.tool.gesture = Gesture::Pencil { points: vec![ev.p()], pressure: vec![ev.pressure] };
+                    self.tool.ink_hold = Default::default();
                     Ok(())
                 }
                 ToolId::Comment => {
-                    self.request_ui("comment.new", json!({"x": ev.x, "y": ev.y}));
+                    // The release says whether it was a click (a point) or a drag (an area).
+                    self.tool.gesture = Gesture::CommentArea { start: ev.p() };
+                    self.tool.overlay.comment_area = None;
                     Ok(())
                 }
                 ToolId::Annotation => self.annotation_down(ev),
@@ -239,6 +281,16 @@ impl Session {
         }
         self.tool.overlay.cursor = Cursor::Move;
         Ok(true)
+    }
+
+    /// The Comment tool's release: a click asks the UI for a comment on the point pressed, a drag
+    /// for one on the region it marked out (from its top-left corner).
+    pub(super) fn comment_area_up(&mut self, ev: &PointerEvent, start: figcraft_geom::Point) {
+        self.tool.overlay.comment_area = None;
+        match super::comment_area(ev, start) {
+            Some([x0, y0, x1, y1]) => self.request_ui("comment.new", json!({"x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0})),
+            None => self.request_ui("comment.new", json!({"x": start.x, "y": start.y})),
+        }
     }
 
     /// The Annotation tool's press: the layer under the pointer is selected and the UI is asked
@@ -285,6 +337,9 @@ impl Session {
             None
         };
         self.tool.overlay.shape_hover = shape_hover;
+        if shape_hover == Some(crate::shape_handles::ShapeHandle::FontSize) {
+            cursor = Cursor::Resize(90.0);
+        }
         if matches!(tool, ToolId::Move | ToolId::Scale) && on_edited {
             cursor = Cursor::Text;
         } else if matches!(tool, ToolId::Move | ToolId::Scale) && arc_hover.is_none() && shape_hover.is_none() {
@@ -292,7 +347,9 @@ impl Session {
                 cursor = resize_cursor(&doc, &sel, h);
             } else {
                 let leaf = self.hit_pick(&doc, page, ev.p(), ev.tol() * 2.0, ev.cmd);
-                if leaf.and_then(|l| crate::widgets::target_at(&doc, l, ev.p())).is_some() {
+                if leaf.and_then(|l| crate::widgets::target_at(&doc, l, ev.p())).is_some()
+                    || leaf.and_then(|l| crate::markdown_doc::link_at(&doc, l, ev.p())).is_some()
+                {
                     cursor = Cursor::Pointer;
                 }
                 widget_hover = leaf.map(|l| crate::widgets::hovered_at(&doc, l, ev.p())).unwrap_or_default();
@@ -326,6 +383,9 @@ impl Session {
         if tool == ToolId::Move && !self.tool.dev_mode && on_handle {
             cursor = Cursor::Grab;
         }
+        if let Some(b) = crate::board_table::border_at(&doc, &sel, ev.p(), ev.zoom).filter(|_| tool == ToolId::Move && !self.tool.dev_mode) {
+            cursor = Cursor::Resize(if b.column { 0.0 } else { 90.0 });
+        }
         self.tool.overlay.measure_box = measure_box;
         self.tool.overlay.cursor = cursor;
         if tool == ToolId::Pen {
@@ -335,7 +395,7 @@ impl Session {
             self.tool.overlay.cursor = Cursor::Pen(self.pen_cursor(&doc, &sel, to, ev.zoom));
             if let Some((last, _, out)) = self.tool.pen.as_ref().and_then(|pen| pen.points.last()) {
                 // With Shift the band ends where a click puts the point (#970).
-                let to = if ev.shift { at_45_degrees(*last, to) } else { to };
+                let to = if ev.shift { at_angle_step(*last, to, PEN_STEP) } else { to };
                 self.tool.overlay.rubber = Some([last.x, last.y, to.x, to.y]);
                 self.tool.overlay.rubber_handle = (out.hypot() > 0.0).then_some([last.x + out.x, last.y + out.y]);
             }
@@ -381,6 +441,15 @@ impl Session {
                 (moved && !crate::components::move_allowed(&it.doc, &ds.doc, *m))
                     || crate::components::refused_override(&it.doc, &ds.doc, *m).is_some()
             })
-        })
+        }) || (moved && self.slot_refused(ids).is_some())
+    }
+
+    /// Why moving layers `ids` so far puts into, or takes out of, an instance's slot what its
+    /// settings don't allow ([`crate::components::slot_refusal`] of their new and old parents).
+    pub(super) fn slot_refused(&self, ids: &[NodeId]) -> Option<String> {
+        let ds = self.ds().ok()?;
+        let it = ds.interaction.as_ref()?;
+        let parent = |d: &Document, m: &NodeId| d.node(*m).and_then(|n| n.parent);
+        ids.iter().flat_map(|m| [parent(&ds.doc, m), parent(&it.doc, m)]).flatten().find_map(|p| crate::components::slot_refusal(&it.doc, &ds.doc, p))
     }
 }

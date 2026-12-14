@@ -27,8 +27,14 @@ pub(crate) fn panel_module() -> Vec<u8> {
         {"type": "image", "label": "Too wide", "data": png(5000, 1)},
         {"type": "slider", "name": "opacity", "label": "Opacity", "min": 0, "max": 100, "value": 0},
         {"type": "button", "name": "go", "label": "Go"}
-    ]})
-    .to_string();
+    ]});
+    module_showing(&spec)
+}
+
+/// A plugin whose first call shows panel `spec` and whose later calls (the panel's events) make a
+/// rectangle.
+pub(crate) fn module_showing(spec: &Value) -> Vec<u8> {
+    let spec = spec.to_string();
     let rect = r#"{"x":0,"y":0,"width":10,"height":10}"#;
     let wat = format!(
         r#"(module
@@ -142,7 +148,8 @@ fn a_colour_field_opens_the_colour_picker_and_two_panels_show_side_by_side() {
 }
 
 /// A panel shows its pictures at their size, named for screen readers; one that can't be decoded,
-/// or is too large, shows its label instead; an image isn't a control `plugin.event` can use.
+/// or is too large, shows its label instead; in a plugin written before API 10 an image isn't a
+/// control `plugin.event` can use, even with a name.
 #[test]
 fn panel_images_show_named_or_fall_back_to_their_label() {
     let mut u = Ui::new(session());
@@ -222,4 +229,119 @@ fn a_tap_on_a_button_keeps_what_was_typed_in_a_field() {
     let event: Value = serde_json::from_str(message.strip_prefix("event ").expect("recorded event")).unwrap();
     assert_eq!(event["event"]["control"], "go");
     assert_eq!(event["values"]["size"], 33.0);
+}
+
+/// A session with an API 10 plugin's panel open: a text field, a picture without a name, a named
+/// one (pressed like a button), a named one that can't be shown, and a button, at `placement`.
+fn pressable_images(placement: &str) -> Session {
+    let spec = json!({"title": "Pictures", "placement": placement, "controls": [
+        {"type": "text", "name": "caption", "label": "Caption"},
+        {"type": "image", "label": "Plain picture", "data": png(30, 30)},
+        {"type": "image", "name": "logo", "label": "Brand mark", "data": png(40, 20)},
+        {"type": "image", "name": "chart", "label": "Broken chart", "data": "bm90IGFuIGltYWdl"},
+        {"type": "button", "name": "go", "label": "Go"}
+    ]});
+    let manifest = json!({"id": "org.test.pictures", "name": "Pictures", "main": "p.wasm", "api": 10, "permissions": {"access": "write"}});
+    let mut s = Session::new();
+    let wasm = base64::engine::general_purpose::STANDARD.encode(module_showing(&spec));
+    s.execute("plugin.import", &json!({"manifest": manifest, "wasm": wasm})).unwrap();
+    s.execute("plugin.run", &json!({"id": "org.test.pictures"})).unwrap();
+    s
+}
+
+/// The event the plugin was last called back with (its callback shows its input as a toast).
+fn last_event(u: &Ui) -> Value {
+    let (message, _) = u.app.ui.toast.as_ref().expect("plugin callback output");
+    let input: Value = serde_json::from_str(message.strip_prefix("event ").expect("recorded event")).unwrap();
+    input["event"].clone()
+}
+
+/// The middle of the control named `label` with `role`.
+fn centre(u: &mut Ui, label: &str, role: egui::accesskit::Role) -> Pos2 {
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    let b = nodes.into_iter().map(|(_, n)| n).find(|n| n.role() == role && n.label() == Some(label)).and_then(|n| n.bounds()).unwrap();
+    Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+}
+
+/// With API 10 a named picture is a button, named for screen readers by its label: a click calls
+/// the plugin back with its name as the event, as a panel button does; so does one that can't be
+/// shown (a click on its label). A picture without a name stays a picture and does nothing.
+#[test]
+fn a_named_image_calls_the_plugin_back_when_clicked_and_an_unnamed_one_does_nothing() {
+    use egui::accesskit::Role;
+    let mut u = Ui::new(pressable_images("floating"));
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let logo = centre(&mut u, "Brand mark", Role::Button);
+    let before = layers(&u);
+    u.button(logo, true);
+    u.button(logo, false);
+    assert_eq!(layers(&u), before + 1, "the click called the plugin back");
+    assert_eq!(last_event(&u), json!({"control": "logo", "value": null}));
+    assert_eq!(u.app.session.ds().unwrap().history.undo.len(), 1, "one undo step");
+    let chart = centre(&mut u, "Broken chart", Role::Button);
+    u.button(chart, true);
+    u.button(chart, false);
+    assert_eq!(layers(&u), before + 2);
+    assert_eq!(last_event(&u)["control"], "chart");
+    // The unnamed picture is still a picture, and a click on it calls nothing.
+    let plain = centre(&mut u, "Plain picture", Role::Image);
+    u.button(plain, true);
+    u.button(plain, false);
+    u.frame(vec![]);
+    assert_eq!(layers(&u), before + 2, "an unnamed picture is inert");
+    assert_eq!(u.app.session.plugins.panels.len(), 1, "the panel stays open");
+}
+
+/// In a docked panel, which the keyboard reaches with the sidebar (Shift+F6 from the canvas), Tab
+/// reaches a named picture and never stops on an unnamed one; Enter and Space press it.
+#[test]
+fn tab_reaches_a_named_image_and_enter_or_space_presses_it() {
+    let press = |u: &mut Ui, key: egui::Key| {
+        let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        u.frame(vec![event(true), event(false)]);
+        u.frame(vec![]);
+    };
+    let mut u = Ui::new(pressable_images("sidebar"));
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let shift_f6 = |pressed| egui::Event::Key { key: egui::Key::F6, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::SHIFT };
+    u.frame(vec![shift_f6(true), shift_f6(false)]);
+    u.frame(vec![]);
+    let mut seen = vec![crate::a11y::focused_name(&u.ctx)];
+    for _ in 0..200 {
+        press(&mut u, egui::Key::Tab);
+        let name = crate::a11y::focused_name(&u.ctx);
+        if name == "Brand mark" {
+            break;
+        }
+        seen.push(name);
+    }
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Brand mark", "Tab didn't reach the picture: {seen:?}");
+    assert!(!seen.iter().any(|n| n == "Plain picture"), "an unnamed picture takes no keyboard: {seen:?}");
+    let before = layers(&u);
+    press(&mut u, egui::Key::Enter);
+    assert_eq!(layers(&u), before + 1, "Enter pressed it");
+    assert_eq!(last_event(&u)["control"], "logo");
+    press(&mut u, egui::Key::Space);
+    assert_eq!(layers(&u), before + 2, "Space pressed it");
+    assert_eq!(last_event(&u)["control"], "logo");
+}
+
+/// `plugin.event` presses a named picture headless with API 10; a picture without a name can't be
+/// addressed, and an image is no field (a value sent with it is ignored).
+#[test]
+fn plugin_event_presses_a_named_image() {
+    let mut s = pressable_images("floating");
+    let count = |s: &Session| {
+        let ds = s.ds().unwrap();
+        ds.doc.node(ds.page).unwrap().children.len()
+    };
+    let before = count(&s);
+    s.execute("plugin.event", &json!({"id": "org.test.pictures", "control": "logo", "value": 5})).unwrap();
+    assert!(!s.plugins.panel("org.test.pictures").unwrap().values.contains_key("logo"), "an image holds no value");
+    assert_eq!(count(&s), before + 1);
+    let err = s.execute("plugin.event", &json!({"id": "org.test.pictures", "control": ""})).unwrap_err();
+    assert!(err.to_string().contains("control"), "{err}");
 }

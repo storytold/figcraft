@@ -4,7 +4,7 @@
 
 use figcraft_doc::{HandleMirroring, Region, Segment, VectorNetwork, Vertex, WindingRule};
 use figcraft_geom::kurbo::{CubicBez, ParamCurve, ParamCurveNearest};
-use figcraft_geom::{Affine, Point, Vec2};
+use figcraft_geom::{Affine, Point, Rect, Vec2};
 
 fn tvec(t: (f64, f64)) -> Vec2 {
     Vec2::new(t.0, t.1)
@@ -111,6 +111,14 @@ pub fn set_handle(net: &mut VectorNetwork, seg: usize, start: bool, rel: (f64, f
         }
     };
     net.set_handle(*oi, *ostart, (mirrored.x, mirrored.y));
+}
+
+/// Whether a drag of the handle at `seg`'s `a` end (`start`) or `b` end moves it alone, as
+/// [`set_handle`] does when its point's mirroring is `None` or it has no handle across the point.
+pub fn moves_alone(net: &VectorNetwork, seg: usize, start: bool) -> bool {
+    let Some(s) = net.segments.get(seg) else { return true };
+    let vi = if start { s.a } else { s.b };
+    net.mirroring(vi) == HandleMirroring::None || net.incident(vi).len() != 2
 }
 
 /// Move handles `hs` (segment, the handle at its `a` end) by `d` from where they are now, each as
@@ -867,9 +875,27 @@ pub fn in_polygon(points: &[Point], poly: &[Point]) -> Vec<usize> {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The Eraser's work on this thread: segments checked against a brush, and those of them
+    /// sampled (tests measure it instead of timing it).
+    pub(super) static ERASE_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// The parameter ranges of segment `seg` inside a circle (sampled, edges refined).
 fn inside_ranges(net: &VectorNetwork, seg: usize, c: Point, r: f64) -> Vec<(f64, f64)> {
     let Some(cb) = net.cubic(seg) else { return vec![] };
+    #[cfg(test)]
+    ERASE_WORK.with(|w| w.set((w.get().0 + 1, w.get().1)));
+    // The curve stays within its control points' box: a box out of reach has nothing inside, and
+    // skipping it before sampling keeps a long stroke over a large path from stalling (#3107).
+    let bb = Rect::from_points(cb.p0, cb.p3).union_pt(cb.p1).union_pt(cb.p2);
+    let gap = Vec2::new((bb.x0 - c.x).max(c.x - bb.x1).max(0.0), (bb.y0 - c.y).max(c.y - bb.y1).max(0.0));
+    if gap.hypot() >= r {
+        return vec![];
+    }
+    #[cfg(test)]
+    ERASE_WORK.with(|w| w.set((w.get().0, w.get().1 + 1)));
     // Strictly inside, so points exactly on the circle (earlier cuts) count as outside.
     let inside = |t: f64| (cb.eval(t) - c).hypot() < r * (1.0 - 1e-9) - 1e-9;
     // Bisect the boundary between an inside and an outside parameter; return the outside end.

@@ -1506,6 +1506,42 @@ fn create_set_refuses_every_ineligible_selection_and_leaves_the_document_alone()
     }
 }
 
+/// Create component on a layer that already is a component or a component set is refused instead
+/// of wrapping it in a second main (#892), and isn't offered; other selections still are.
+#[test]
+fn create_component_refuses_a_component_or_set_already_made() {
+    use crate::cmd::component::can_create;
+    let mut s = Session::new();
+    let frames = named_frames(&mut s, &["A", "B", "C"], false);
+    let comp = id_of(&s.execute("component.create", &json!({"ids": [frames[0]]})).unwrap()["id"]).unwrap();
+    let set_frames = named_frames(&mut s, &["V1", "V2"], false);
+    let set = id_of(&s.execute("component.createSet", &json!({"ids": set_frames})).unwrap()["id"]).unwrap();
+    let variant = s.doc().unwrap().node(set).unwrap().children[0];
+    assert!(can_create(s.doc().unwrap(), &[frames[1]]));
+    assert!(can_create(s.doc().unwrap(), &[comp, frames[1]]), "several layers are still wrapped in one");
+    assert!(!can_create(s.doc().unwrap(), &[]));
+    for (what, ids) in [("component", vec![comp]), ("same component twice", vec![comp, comp]), ("set", vec![set]), ("variant", vec![variant])] {
+        assert!(!can_create(s.doc().unwrap(), &ids), "{what}: not offered");
+        let before = s.doc().unwrap().node_count();
+        let err = s.execute("component.create", &json!({"ids": ids})).unwrap_err();
+        assert!(matches!(err, crate::EngineError::Disabled(..)), "{what}: {err:?}");
+        assert_eq!(s.doc().unwrap().node_count(), before, "{what}: nothing wrapped");
+    }
+    // Create multiple components makes one of each layer: not offered, and refused, once one is a component.
+    use crate::cmd::component::can_create_multiple;
+    assert!(can_create_multiple(s.doc().unwrap(), &[frames[1], frames[2]]));
+    assert!(!can_create_multiple(s.doc().unwrap(), &[]));
+    assert!(!can_create_multiple(s.doc().unwrap(), &[comp, frames[1]]));
+    let before = s.doc().unwrap().node_count();
+    assert!(s.execute("component.createMultiple", &json!({"ids": [frames[1], comp]})).is_err());
+    assert_eq!(s.doc().unwrap().node_count(), before, "nothing made");
+    assert!(matches!(s.doc().unwrap().node(frames[1]).unwrap().kind, NodeKind::Frame), "the layer before it is left as it was");
+    // Made from the selection it leaves, a second Create component changes nothing either.
+    s.set_selection(vec![comp]);
+    assert!(s.execute("component.create", &json!({})).is_err());
+    assert!(s.doc().unwrap().node(comp).unwrap().parent.is_some_and(|p| s.doc().unwrap().node(p).is_some_and(|n| n.is_page())));
+}
+
 /// A command that fails leaves no trace: the checks before the creation loop catch every
 /// refusal the loop's own commands could hit, and `Session::execute` restores the document, the
 /// selection and the undo stack on any error, so no half-made components can survive.

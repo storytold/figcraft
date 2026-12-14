@@ -5,7 +5,7 @@ use figcraft_engine::Session;
 use figcraft_ui_egui::browser_stopped;
 use serde_json::json;
 
-use crate::recovery::{Unsaved, restore, store};
+use crate::recovery::{Unsaved, reopen, restore, store};
 
 fn edited(name: &str) -> Session {
     let mut s = Session::new();
@@ -91,10 +91,13 @@ fn the_stopped_page_says_what_was_kept() {
         let text = browser_stopped(unsaved, kept);
         assert!(text.starts_with("FigCraft stopped because of an internal error. ") && text.contains(what), "{text}");
     };
-    says(0, 0, "start again");
-    says(2, 2, "get your unsaved files back");
-    says(2, 0, "too large for the browser to keep");
-    says(3, 1, "the browser had room for");
+    says(0, Some(0), "start again");
+    says(2, Some(2), "get your unsaved files back");
+    says(2, Some(0), "too large for the browser to keep");
+    says(3, Some(1), "the browser had room for");
+    // A host page keeps no copies: it must not blame their size.
+    says(2, None, "not kept");
+    says(0, None, "start again");
 }
 
 #[test]
@@ -112,4 +115,23 @@ fn a_copy_taken_while_a_version_is_previewed_is_of_the_file() {
     let d = next.ds().unwrap();
     assert_eq!(d.doc.name, "Later", "the file comes back, not the version shown");
     assert_eq!(d.versions.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["v1"]);
+}
+
+#[test]
+fn a_host_page_leaves_the_editors_copies_for_the_editor() {
+    let mut u = Unsaved::default();
+    u.follow(&edited("Poster"));
+    let storage = std::cell::RefCell::new(stored(&u));
+    let take = || storage.borrow_mut().take();
+    // The editor page stopped; a host page on the same origin starts before the editor comes back.
+    let mut host = Session::new();
+    let before = host.docs.len();
+    assert_eq!(reopen(&mut host, false, take), 0);
+    assert_eq!(host.docs.len(), before, "the host page opens none of them");
+    assert!(storage.borrow().is_some(), "and leaves them stored");
+    // The editor page then gets its file back.
+    let mut editor = Session::new();
+    assert_eq!(reopen(&mut editor, true, take), 1);
+    assert!(editor.docs.iter().any(|d| d.doc.name == "Poster" && d.is_dirty()));
+    assert!(storage.borrow().is_none(), "taken once");
 }

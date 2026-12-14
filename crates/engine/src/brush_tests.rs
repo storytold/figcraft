@@ -8,7 +8,7 @@ use crate::params::id_of;
 use crate::tools::{PointerEvent, PointerKind, pressure_profile};
 use figcraft_doc::{NodeId, NodeKind};
 use figcraft_geom::Point;
-use figcraft_geom::kurbo::PathEl;
+use figcraft_geom::kurbo::{BezPath, PathEl, Shape as _, Vec2};
 
 fn id(v: Value) -> NodeId {
     id_of(&v["id"]).unwrap()
@@ -66,6 +66,31 @@ fn brushes_draw_along_the_stroke_and_outline_to_vectors() {
 }
 
 #[test]
+fn a_reversed_brush_draws_from_the_end_and_survives_a_reopen() {
+    let mut s = Session::new();
+    let v = line(&mut s);
+    // The ink brush starts blunt and ends in a long thin tail.
+    s.execute("node.set", &json!({"id": v, "props": {"brush": "ink"}})).unwrap();
+    let svg = |s: &Session| figcraft_svg::export_svg(s.doc().unwrap(), &[v], &figcraft_svg::SvgOptions::default()).unwrap();
+    let forward = svg(&s);
+    assert!(alpha(&s, 4.0, 1.0) > 200 && alpha(&s, 196.0, 1.0) == 0, "forward: blunt at the start");
+    s.execute("node.set", &json!({"id": v, "props": {"brush": {"preset": "ink", "reversed": true}}})).unwrap();
+    assert!(alpha(&s, 196.0, 1.0) > 200 && alpha(&s, 4.0, 1.0) == 0, "reversed: blunt at the end");
+    assert_eq!(s.execute("node.get", &json!({"id": v})).unwrap()["brush"]["reversed"], json!(true));
+    assert_ne!(svg(&s), forward, "SVG draws it reversed too");
+    assert!(figcraft_pdf::export_nodes_pdf(s.doc().unwrap(), &[v]).is_ok());
+    // Saved and opened again: still reversed.
+    let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+    let (doc, _) = figcraft_format::load_bytes(&bytes).unwrap();
+    assert!(doc.node(v).and_then(|n| n.stroke.brush.as_ref()).is_some_and(|b| b.reversed));
+    // `stroke.brush` takes it as well.
+    s.execute("stroke.brush", &json!({"ids": [v], "preset": "ink"})).unwrap();
+    assert!(alpha(&s, 4.0, 1.0) > 200, "a fresh brush runs forward");
+    s.execute("stroke.brush", &json!({"ids": [v], "preset": "ink", "reversed": true})).unwrap();
+    assert!(alpha(&s, 196.0, 1.0) > 200);
+}
+
+#[test]
 fn pressure_becomes_a_width_profile() {
     let pts: Vec<Point> = (0..=10).map(|i| Point::new(f64::from(i) * 10.0, 0.0)).collect();
     assert!(pressure_profile(&pts, &[None; 11]).is_none(), "a mouse: a plain stroke");
@@ -97,7 +122,6 @@ fn the_pencil_records_pressure_and_its_brush() {
     assert_eq!(n.stroke.brush.as_ref().map(|b| b.preset.as_str()), Some("taper"));
     // A mouse (no pressure) draws a plain uniform stroke.
     s.execute("tool.pencilBrush", &json!({"preset": null})).unwrap();
-    s.execute("edit.selectAll", &json!({})).ok();
     let before = s.doc().unwrap().nodes().count();
     s.pointer(&PointerEvent::at(PointerKind::Down, 0.0, 200.0, 1.0)).unwrap();
     s.pointer(&PointerEvent::at(PointerKind::Move, 50.0, 220.0, 1.0)).unwrap();
@@ -212,6 +236,94 @@ fn the_pencil_keeps_its_stroke_where_it_was_drawn() {
                     "{what}: no point at the turn"
                 );
             }
+        }
+    }
+}
+
+/// A path bending at (300, 400), a third of the way along, drawn with a 60 px ribbon brush (a full
+/// weight wide there and at its ends); with `styled`, its start point has a round cap of its own
+/// and the bend a round join of its own.
+fn bent_ribbon(styled: bool) -> (Session, NodeId) {
+    let mut s = Session::new();
+    let v = id(s.execute("vector.create", &json!({"points": [[0, 0], [300, 400], [1300, 400]], "closed": false})).unwrap());
+    s.execute("node.set", &json!({"ids": [v], "props": {"strokes": ["#000000"], "strokeWeight": 60, "strokeAlign": "center"}})).unwrap();
+    s.execute("stroke.brush", &json!({"ids": [v], "preset": "ribbon"})).unwrap();
+    if styled {
+        s.execute("vector.edit.begin", &json!({"id": v})).unwrap();
+        s.execute("vector.edit.strokeCap", &json!({"cap": "round", "vertices": [0]})).unwrap();
+        s.execute("vector.edit.strokeJoin", &json!({"join": "round", "vertices": [1]})).unwrap();
+        s.execute("vector.edit.end", &json!({})).unwrap();
+    }
+    (s, v)
+}
+
+/// Every path drawn in a PDF's compressed streams, in the coordinates it is drawn in.
+fn pdf_paths(pdf: &[u8]) -> BezPath {
+    use std::io::Read;
+    let mut content = String::new();
+    let find = |h: &[u8], n: &[u8]| h.windows(n.len()).position(|w| w == n);
+    let mut i = 0;
+    while let Some(off) = pdf.get(i..).and_then(|rest| find(rest, b"stream")) {
+        let mut start = i + off + 6;
+        while matches!(pdf.get(start), Some(b'\r' | b'\n')) {
+            start += 1;
+        }
+        let Some(end) = pdf.get(start..).and_then(|rest| find(rest, b"endstream")) else { break };
+        let mut buf = Vec::new();
+        if flate2::read::ZlibDecoder::new(&pdf[start..start + end]).read_to_end(&mut buf).is_ok() {
+            content.push_str(&String::from_utf8_lossy(&buf));
+            content.push('\n');
+        }
+        i = start + end + 9;
+    }
+    let mut path = BezPath::new();
+    let mut nums: Vec<f64> = Vec::new();
+    for tok in content.split_whitespace() {
+        if let Ok(v) = tok.parse::<f64>() {
+            nums.push(v);
+            continue;
+        }
+        let n = nums.len();
+        match (tok, n) {
+            ("m", 2..) => path.move_to((nums[n - 2], nums[n - 1])),
+            ("l", 2..) => path.line_to((nums[n - 2], nums[n - 1])),
+            ("c", 6..) => path.curve_to((nums[n - 6], nums[n - 5]), (nums[n - 4], nums[n - 3]), (nums[n - 2], nums[n - 1])),
+            ("h", _) => path.close_path(),
+            _ => {}
+        }
+        nums.clear();
+    }
+    path
+}
+
+/// A point's own cap and join on a stretch brush show on the canvas, in SVG and PDF (whose paths
+/// keep the layer's own coordinates), and after Outline stroke; without them none of it is drawn.
+#[test]
+fn a_brush_draws_its_points_caps_and_joins_everywhere() {
+    // Out of the bend, past where its two halves meet without a join but within the round join;
+    // and behind the start, within the round cap.
+    let out = Vec2::new(-0.8, 1.6).normalize();
+    let join = Point::new(300.0, 400.0) + out * 28.4;
+    let cap = Point::new(0.0, 0.0) + Vec2::new(-0.6, -0.8) * 15.0;
+    for styled in [false, true] {
+        let (mut s, v) = bent_ribbon(styled);
+        let want = |w: i32| (w != 0) == styled;
+        for (q, what) in [(join, "join"), (cap, "cap")] {
+            assert_eq!(alpha(&s, q.x, q.y) == 255, styled, "canvas {what}, styled {styled}");
+            assert_eq!(alpha(&s, q.x, q.y) == 0, !styled, "canvas {what}, styled {styled}");
+        }
+        let doc = s.doc().unwrap();
+        let svg = figcraft_svg::export_svg(doc, &[v], &figcraft_svg::SvgOptions::default()).unwrap();
+        let d = svg.split(" d=\"").nth(1).and_then(|x| x.split('"').next()).unwrap();
+        let svg_path = BezPath::from_svg(d).unwrap();
+        let pdf = pdf_paths(&figcraft_pdf::export_nodes_pdf(doc, &[v]).unwrap());
+        for (q, what) in [(join, "join"), (cap, "cap")] {
+            assert!(want(svg_path.winding(q)), "SVG {what}, styled {styled}");
+            assert!(want(pdf.winding(q)), "PDF {what}, styled {styled}");
+        }
+        s.execute("vector.outlineStroke", &json!({"ids": [v]})).unwrap();
+        for (q, what) in [(join, "join"), (cap, "cap")] {
+            assert_eq!(alpha(&s, q.x, q.y) == 255, styled, "outlined {what}, styled {styled}");
         }
     }
 }

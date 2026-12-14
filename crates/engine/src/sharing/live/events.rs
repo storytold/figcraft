@@ -14,6 +14,16 @@ fn loop_notice(names: &str) -> String {
     format!("Components contain each other's instances ({names}): those instances stop where they would show themselves")
 }
 
+/// The page a file joined from a session opens on: the one set with `page.setOpening` (the page
+/// flagged `opening`, which syncs with the page; see [`opening_choice`] for two chosen at once),
+/// else the first page that isn't a divider. The page the file was saved or published on (its
+/// `current_page`) doesn't decide; files and servers from before the flag open on the first page.
+///
+/// [`opening_choice`]: crate::cmd::page::opening_choice
+fn joined_opening_page(doc: &Document) -> Option<NodeId> {
+    crate::cmd::page::opening_choice(doc).or_else(|| doc.first_open_page())
+}
+
 /// A session that starts reconnecting forgets who's here (that comes again with the next welcome;
 /// edits wait for it), and the host's signal support until it says it reads them again (a
 /// spotlight of yours goes out again then).
@@ -23,9 +33,15 @@ fn reset_for_reconnect(live: &mut Live) {
     live.sent = None;
     live.signals = false;
     live.shared_branches = false;
+    live.shared_versions = false;
     live.chats.clear();
     live.chat.clear();
+    live.high_fives = false;
+    live.server_reads_guid = false;
+    live.hands.clear();
     live.spotlight = None;
+    // What the dropped connection had waiting goes again once it is back.
+    live.upload_bytes = (0, 0);
     if let Some(c) = live.client.as_mut() {
         c.disconnect();
     }
@@ -47,6 +63,17 @@ fn welcome_in(live: &mut Live, mut info: SessionInfo, peers: Vec<Peer>) {
     }
     // Others need your presence again.
     live.sent = None;
+}
+
+/// A session's copy `doc` of the shared file, for tab `uid`: with the published library the tab
+/// had. The shared file leaves a published library out (it is the file's own, kept on disk or put
+/// on a server separately), so without this the tab would lose it and saving the tab to its file
+/// would remove it from the file.
+pub(super) fn with_own_library(docs: &[DocState], uid: u64, mut doc: Document) -> Arc<Document> {
+    if doc.published.is_none() {
+        doc.published = docs.iter().find(|d| d.uid == uid).and_then(|d| d.doc.published.clone());
+    }
+    Arc::new(doc)
 }
 
 impl Session {
@@ -89,8 +116,9 @@ impl Session {
         }
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         ds.doc = doc;
-        if !ds.doc.pages.contains(&ds.page) {
-            ds.page = ds.doc.first_page().unwrap_or(ds.page);
+        // The page shown stays while it opens: it may be gone, or a divider now (#3421).
+        if !ds.doc.pages.contains(&ds.page) || ds.doc.is_divider(ds.page) {
+            ds.page = ds.doc.first_open_page().or_else(|| ds.doc.first_page()).unwrap_or(ds.page);
         }
         if ds.text_edit.as_ref().is_some_and(|t| !ds.doc.contains(t.id)) {
             ds.text_edit = None;
@@ -142,10 +170,27 @@ impl Session {
     /// Take in what happened in every session (the UI calls it every frame; the network wakes the
     /// UI when something arrives). Returns whether anything changed.
     pub fn live_poll(&mut self) -> bool {
+        self.library_notices_due();
         let Some(link) = self.live.link.as_mut() else { return false };
         let events = link.poll();
-        if events.is_empty() {
+        // This pass decides afresh whether time runs out with batches left.
+        let sliced = std::mem::take(&mut self.live.sliced);
+        if events.is_empty() && !sliced {
             return false;
+        }
+        // A ready_for(nodeGuid) anywhere in this batch proves the server reads tokens on this
+        // connection: apply it before anything flushes (a welcome below may merge offline work
+        // and send it straight out), whatever order the batch lists the messages in. The signal
+        // itself is still handled in order below (it flags the current client too).
+        for (id, e) in &events {
+            if let Event::Signal(peer, sig) = e
+                && sig.kind == Signal::READY
+                && sig.text == Signal::NODE_GUID
+                && let Some(live) = self.live.sessions.get_mut(id)
+                && live.info.as_ref().is_none_or(|i| i.me == *peer)
+            {
+                live.server_reads_guid = true;
+            }
         }
         for (id, e) in events {
             self.live_event(id, e);
@@ -163,6 +208,7 @@ impl Session {
     fn live_event(&mut self, id: SessionId, e: Event) {
         let e = match e {
             Event::Library { link, reply } => return self.library_answer(&link, reply),
+            Event::LibraryPublished { library, version } => return self.library_published(id, &library, version),
             Event::Net { job, reply } => return self.background_answer(job, *reply),
             e => e,
         };
@@ -198,6 +244,7 @@ impl Session {
             Event::PeerLeft(peer) => {
                 live.presence.remove(&peer);
                 live.chats.remove(&peer);
+                live.hands.forget(peer);
                 if live.spotlight == Some(peer) {
                     live.spotlight = None;
                 }
@@ -236,6 +283,9 @@ impl Session {
                 }
                 let server = live.server.clone();
                 live.published = Some(p.clone());
+                // The server has the file: its answer is the confirmation.
+                live.confirmed_at = Some(crate::cmd::comment::now_secs());
+                live.unconfirmed_since = None;
                 self.online_published(&server, &p);
             }
             Event::Shared(Ok(links)) => {
@@ -251,23 +301,37 @@ impl Session {
             }
             Event::Shared(Err(why)) => self.message = Some(format!("The file is on the server, but couldn't be shared: {why}")),
             Event::Hosting(info) => live.hosting = Some(clean_hosting(info)),
+            Event::Upload { sent, total } => live.upload_bytes = (sent, total),
             Event::Reported(error) => {
                 self.message =
                     Some(error.map_or_else(|| "Your report was sent to the server's operator".into(), |e| format!("The report wasn't sent: {e}")));
             }
             // Answered above.
-            Event::Library { .. } | Event::Net { .. } => {}
+            Event::Library { .. } | Event::LibraryPublished { .. } | Event::Net { .. } => {}
         }
     }
 
-    /// Someone's cursor chat or spotlight in session `id` (checked again: the host is untrusted
+    /// Someone's cursor chat, spotlight, emote or high-five in session `id` (checked again: the host is untrusted
     /// too), or the host saying it reads them.
     fn live_signal_in(&mut self, id: SessionId, peer: u32, sig: Signal) {
         let Some(sig) = sig.clean() else { return };
         let Some(live) = self.live.sessions.get_mut(&id) else { return };
         let name = live.peers.get(&peer).map(|p| p.name.clone());
         match (sig.kind.as_str(), name) {
-            (Signal::READY, _) if live.info.as_ref().is_some_and(|i| i.me == peer) => {
+            // The host takes high-fives too.
+            (Signal::READY, _) if sig.text == Signal::HIGH_FIVE && live.info.as_ref().is_some_and(|i| i.me == peer) => {
+                live.high_fives = true;
+            }
+            // The host reads layer tokens: this session's client may send them from now on (it
+            // strips them until told, so an older host never chokes on the property), and a
+            // client created by a welcome later in this same poll inherits the session flag.
+            (Signal::READY, _) if sig.text == Signal::NODE_GUID && live.info.as_ref().is_some_and(|i| i.me == peer) => {
+                live.server_reads_guid = true;
+                if let Some(c) = live.client.as_mut() {
+                    c.note_server_reads_guid();
+                }
+            }
+            (Signal::READY, _) if sig.text.is_empty() && live.info.as_ref().is_some_and(|i| i.me == peer) => {
                 live.signals = true;
                 if live.spotlighting {
                     self.live.send(id, [ClientMsg::Signal(Signal::spotlight(true))]);
@@ -282,17 +346,51 @@ impl Session {
             (Signal::CHAT, Some(_)) => {
                 live.chats.insert(peer, sig.text);
             }
+            // Someone's hand, or yours passed back with the host's verdict (`live_hand_in` checks
+            // who).
+            (Signal::HIGH_FIVE, _) => {
+                if let Some((to, met)) = sig.high_five_of() {
+                    Session::live_hand_in(live, peer, to, met);
+                }
+            }
+            (Signal::EMOTE, Some(name)) => {
+                let (Some((kind, page, x, y)), Some(uid)) = (sig.emote_of(), live.doc_uid) else { return };
+                let Some(emote) = crate::board::Emote::from_id(kind) else { return };
+                if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
+                    crate::board::record_emote(ds, crate::board::EmoteBurst { emote, page, x, y, at: web_time::Instant::now(), by: Some(name) });
+                }
+            }
             (Signal::SPOTLIGHT, Some(name)) if sig.on() => {
                 // Theirs takes over from yours or anyone else's.
+                let outgoing = live.spotlight.filter(|p| *p != peer);
+                let new = live.spotlight != Some(peer);
                 live.spotlight = Some(peer);
                 live.spotlighting = false;
+                // `pref.followSpotlight` off: your view stays; the banner offers to follow. A follow
+                // of them you already had is yours, so it outlasts their spotlight; one taken up from
+                // the spotlight they take over from ends with it.
+                if !self.prefs.follow_spotlight {
+                    if outgoing.is_some() && live.follow == outgoing && !live.follow_kept {
+                        live.unfollow();
+                    }
+                    if new {
+                        live.follow_kept = live.follow == Some(peer);
+                    }
+                    self.message = Some(format!("{name}{}", super::SPOTLIGHTING_SUFFIX));
+                    return;
+                }
                 live.follow = Some(peer);
                 live.followed = None;
+                live.follow_kept = false;
+                // Their view takes over from an AI agent's in the same file.
+                if live.tab.is_some_and(|t| crate::agent::follows_in(self.agent_follow.as_ref(), t)) {
+                    self.agent_follow = None;
+                }
                 self.message = Some(format!("{name} is spotlighting: you follow their view (move it to stop)"));
             }
             (Signal::SPOTLIGHT, Some(name)) if live.spotlight == Some(peer) => {
                 live.spotlight = None;
-                if live.follow == Some(peer) {
+                if live.follow == Some(peer) && !std::mem::take(&mut live.follow_kept) {
                     live.unfollow();
                 }
                 self.message = Some(format!("{name} stopped spotlighting"));
@@ -354,6 +452,32 @@ impl Session {
         Ok(sig.text)
     }
 
+    /// Why an emote can't go to the others in the active document's session now, if it can't.
+    pub fn emote_blocker(&self) -> Option<&'static str> {
+        let live = self.live();
+        if live.status != Status::Live {
+            Some("emotes need a live session")
+        } else if !live.signals {
+            Some("the session's host runs an older version without emotes")
+        } else if !self.live_shared() {
+            Some("the file in front isn't the live session's file")
+        } else {
+            None
+        }
+    }
+
+    /// Pass a `kind` emote at `(x, y)` on `page` on to the others in the active document's session.
+    /// False when nobody else gets it: no live session, a host without signals, or a tab that isn't
+    /// the session's document.
+    pub(crate) fn live_emote(&mut self, kind: &str, page: NodeId, x: f64, y: f64) -> bool {
+        if self.emote_blocker().is_some() {
+            return false;
+        }
+        let Some(id) = self.live_mut().map(|l| l.id) else { return false };
+        self.live.send(id, [ClientMsg::Signal(Signal::emote(kind, page, x, y))]);
+        true
+    }
+
     /// Start (`on`) or stop asking everyone to follow your view.
     pub fn live_spotlight(&mut self, on: bool) -> Result<()> {
         if on == self.live().spotlighting {
@@ -381,6 +505,13 @@ impl Session {
             Ok(c) => c,
             Err(e) => return self.live_fail(id, format!("Couldn't open the shared file: {e}")),
         };
+        // This connection already proved it reads layer tokens (a signal from this poll or an
+        // earlier one): hand that to the fresh client now, before anything it sends — including
+        // offline work merged below, whose first flush would otherwise strip the tokens and let
+        // the server derive different ones than the ones shown here.
+        if self.live.sessions.get(&id).is_some_and(|l| l.server_reads_guid) {
+            client.note_server_reads_guid();
+        }
         let mut merged = None;
         let Some(live) = self.live.sessions.get(&id) else { return };
         let existing = live.doc_uid.filter(|u| self.docs.iter().any(|d| d.uid == *u));
@@ -403,7 +534,7 @@ impl Session {
             (Some(Role::Guest), Some(uid)) => {
                 // Joining again in this tab, or the file you published arriving from the server.
                 merged = self.live_merge_offline_work(id, uid, &mut client);
-                let doc = Arc::new(client.document().clone());
+                let doc = with_own_library(&self.docs, uid, client.document().clone());
                 let was_dirty = self.docs.iter().find(|d| d.uid == uid).is_some_and(DocState::is_dirty);
                 self.apply_remote(uid, doc.clone());
                 if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
@@ -418,8 +549,12 @@ impl Session {
                 (uid, Some(doc))
             }
             (Some(Role::Guest), None) => {
-                // The session's file gets a tab of its own, in front.
-                let ds = DocState::new(client.document().clone(), None);
+                // The session's file gets a tab of its own, in front, on its opening page.
+                let mut ds = DocState::new(client.document().clone(), None);
+                if let Some(page) = joined_opening_page(&ds.doc).filter(|p| *p != ds.page) {
+                    ds.page = page;
+                    ds.zoom_to_fit();
+                }
                 self.message = Some(match crate::components::cycle_text(&ds.doc) {
                     Some(names) => format!("Joined {}. {}", ds.doc.name, loop_notice(&names)),
                     None => format!("Joined {}", ds.doc.name),
@@ -450,7 +585,33 @@ impl Session {
         live.client = Some(client);
         live.deferred.clear();
         live.stranded = None;
+        let open_on = live.open_on.take();
         self.live.send(id, merged);
+        if let Some(layer) = open_on.filter(|_| self.tab() == Some(uid)) {
+            self.live_open_on(layer);
+        }
+    }
+
+    /// The file a join link named a layer of (`&node=`) opens on it: its page, selected and zoomed
+    /// to as Zoom to selection does; a page's id opens that page as `page.select` does. A layer that
+    /// is gone, or isn't on a page, and a divider leave the file as it opened (no error: the join
+    /// still worked).
+    fn live_open_on(&mut self, layer: NodeId) {
+        let Ok(ds) = self.ds_mut() else { return };
+        if ds.doc.pages.contains(&layer) {
+            if !ds.doc.is_divider(layer) {
+                ds.open_page(layer);
+                ds.selection.clear();
+                ds.text_edit = None;
+            }
+            return;
+        }
+        if crate::cmd::edit::select_and_page(self, vec![layer]).is_err() {
+            return;
+        }
+        if let Ok(ds) = self.ds_mut() {
+            ds.fit_selection_when_sized = ds.zoom_to_selection();
+        }
     }
 
     /// Session `id` is back on document `uid` after it couldn't go on, and the server's version is
@@ -497,10 +658,7 @@ impl Session {
             return Err(crate::bad(cmd, "this file has no live session to join again"));
         };
         self.live.leave(id);
-        if let Some(why) = crate::file_access::network_refused() {
-            return Err(EngineError::Disabled(cmd.to_string(), why));
-        }
-        let Some(net) = self.live.link() else { return Err(super::unavailable(cmd)) };
+        let net = self.live.reach(cmd, Some(&link))?;
         // As the client you were when the server still knows it, so the layers you made are yours to
         // send; the whole document is asked for (no change is "after" this number).
         net.join_resuming(id, &link, &name, Some(Resume { seq: u64::MAX, ..resume })).map_err(|e| crate::bad(cmd, e))?;
@@ -524,8 +682,12 @@ impl Session {
 
     /// Why document `uid` can't be edited now, if it can't: you may only view it (or view and
     /// comment on it: see [`live_comment_edit`](Self::live_comment_edit)) in its session, or it is
-    /// on its way to a server.
+    /// on its way to a server, or it is the empty tab of an online file whose server couldn't be
+    /// reached when the session was restored.
     pub fn live_read_only(&self, uid: u64) -> Option<&'static str> {
+        if self.restore.unreachable(uid).is_some() {
+            return Some(crate::restore::UNREACHABLE);
+        }
         let live = self.live.doc(uid)?;
         match &live.client {
             Some(c) => limited_by(c.access()),

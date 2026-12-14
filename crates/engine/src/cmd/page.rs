@@ -8,13 +8,27 @@ use super::{CommandSpec, ok};
 use crate::params::{boolean, color, id, req_id, req_index, req_num, req_string, string};
 use crate::{Session, bad, spec};
 
-/// After a page edit: the file keeps a page that isn't a divider, and the canvas shows one (the
-/// first) when its page was deleted or became a divider.
-fn settle(s: &mut Session, cmd: &str) -> crate::Result<()> {
+/// The page chosen to open the file on (`page.setOpening`), when one is: the page flagged
+/// `opening`, and when two people chose at once and both pages kept the flag, the one that is also
+/// the synced `current_page` (the choice the session took last). A divider never is.
+pub(crate) fn opening_choice(doc: &Document) -> Option<NodeId> {
+    let chosen = |p: &NodeId| {
+        doc.pages.contains(p) && !doc.is_divider(*p) && matches!(doc.node(*p).map(|n| &n.kind), Some(NodeKind::Page { opening: true, .. }))
+    };
+    doc.current_page.filter(chosen).or_else(|| doc.pages.iter().copied().find(chosen))
+}
+
+/// After a page edit: the file keeps a page that isn't a divider, and the canvas shows one when its
+/// page was deleted or became a divider: the first at or after index `near` (where that page was),
+/// else the last before it, so the pages list stays where it was (#3022).
+fn settle(s: &mut Session, cmd: &str, near: usize) -> crate::Result<()> {
     let doc = s.doc()?;
-    let Some(open) = doc.first_open_page() else { return Err(bad(cmd, "a file needs a page that isn't a divider")) };
     let page = s.page()?;
+    // With no page left that isn't a divider, the canvas's page is always one of these.
     if !doc.pages.contains(&page) || doc.is_divider(page) {
+        let (before, after) = doc.pages.split_at(near.min(doc.pages.len()));
+        let mut open = after.iter().chain(before.iter().rev()).copied().filter(|p| !doc.is_divider(*p));
+        let Some(open) = open.next() else { return Err(bad(cmd, "a file needs a page that isn't a divider")) };
         let ds = s.ds_mut()?;
         ds.page = open;
         ds.selection.clear();
@@ -115,14 +129,18 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("page.rename", "Rename page", "{id?, name} (an empty page named with a leading hyphen becomes a divider)", true, |s, p| {
             let name = req_string("page.rename", p, "name")?;
             let id = page_target(s, "page.rename", p)?;
-            s.doc_mut()?.get_mut(id)?.name = name;
-            settle(s, "page.rename")?;
+            let doc = s.doc_mut()?;
+            doc.get_mut(id)?.name = name;
+            let at = doc.pages.iter().position(|p| *p == id).unwrap_or(0);
+            settle(s, "page.rename", at)?;
             ok()
         }),
         spec!("page.delete", "Delete page", "{id?}", true, |s, p| {
             let id = page_target(s, "page.delete", p)?;
-            s.doc_mut()?.remove(id)?;
-            settle(s, "page.delete")?;
+            let doc = s.doc_mut()?;
+            let at = doc.pages.iter().position(|p| *p == id).unwrap_or(0);
+            doc.remove(id)?;
+            settle(s, "page.delete", at)?;
             ok()
         }),
         spec!("page.duplicate", "Duplicate page", "{id?}", true, |s, p| {
@@ -130,6 +148,11 @@ pub fn specs() -> Vec<CommandSpec> {
             let doc = s.doc_mut()?;
             let name = format!("Copy of {}", doc.get(src)?.name);
             let np = doc.add_page(&name);
+            // The copy plays like the page it came from: its timeline settings come along with the
+            // layers and their motion.
+            if let Some(settings) = doc.timelines.get(&src).copied() {
+                doc.timelines.insert(np, settings);
+            }
             // One copy with one id map, so navigation between the copied frames points at the copies;
             // then each layer and its copy (also those in sections), so flows can follow their start frames.
             let children = doc.get(src)?.children.clone();
@@ -138,12 +161,14 @@ pub fn specs() -> Vec<CommandSpec> {
             for (c, copy) in children.iter().zip(&copied) {
                 copies.extend(doc.subtree(*c).into_iter().zip(doc.subtree(*copy)));
             }
-            // The copy keeps the page's colour, flows (pointing at the copied frames), prototype settings and guides.
+            // The copy keeps the page's colour, flows (pointing at the copied frames), prototype settings,
+            // audio tracks (sharing their files) and guides.
             let guides = doc.get(src)?.guides.clone();
             doc.get_mut(np)?.guides = guides;
-            if let NodeKind::Page { background, flows, prototype, .. } = doc.get(src)?.kind.clone()
-                && let NodeKind::Page { background: b, flows: f, prototype: pr, .. } = &mut doc.get_mut(np)?.kind
+            if let NodeKind::Page { background, flows, prototype, audio, .. } = doc.get(src)?.kind.clone()
+                && let NodeKind::Page { background: b, flows: f, prototype: pr, audio: a, .. } = &mut doc.get_mut(np)?.kind
             {
+                *a = audio;
                 *b = background;
                 *f = flows
                     .into_iter()
@@ -192,6 +217,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     // Already the opening page: nothing changes, so no undo step.
                     return ok();
                 }
+                // In a live session the newly flagged page carries the current page with it, also
+                // when unchanged, so the last of two choices made at once wins (collab's docprops).
                 let doc = s.doc_mut()?;
                 doc.current_page = Some(id);
                 // The flag lives on the page node (so it syncs with the node's kind): one page has it.
@@ -203,7 +230,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         *opening = want;
                     }
                 }
-                settle(s, "page.setOpening")?;
+                settle(s, "page.setOpening", 0)?;
                 ok()
             }
         ),

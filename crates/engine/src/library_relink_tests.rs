@@ -1,0 +1,250 @@
+//! Linking REST-imported frames to library components by key (#2442): a kit's REST JSON is
+//! published as a library, and a screen's REST JSON, whose instances of the kit's components come
+//! in as frames, links them once the library is added.
+
+use base64::Engine as _;
+use figcraft_doc::*;
+use serde_json::{Value, json};
+
+use crate::Session;
+use crate::components::tests::{ex, healthy};
+
+fn at(x: f64, y: f64) -> Value {
+    json!([[1, 0, x], [0, 1, y]])
+}
+
+fn label(id: &str, s: &str, prop: &str) -> Value {
+    json!({"id": id, "name": "Label", "type": "TEXT", "characters": s, "style": {"fontSize": 14}, "relativeTransform": at(10.0, 10.0),
+           "size": {"x": 60, "y": 20}, "componentPropertyReferences": {"characters": prop}})
+}
+
+fn rest(name: &str, layers: Value, components: Value) -> Value {
+    json!({"name": name, "document": {"id": "0:0", "type": "DOCUMENT", "children": [
+        {"id": "0:1", "name": "Page", "type": "CANVAS", "children": layers}
+    ]}, "components": components})
+}
+
+/// The kit: a Button (its Label's text set by a text property, whether it shows by a boolean one)
+/// and a Card holding a Button.
+fn kit() -> Value {
+    let mut main_label = label("1:2", "Button", "Label#1:3");
+    main_label["componentPropertyReferences"]["visible"] = json!("Shown#1:4");
+    rest(
+        "Kit",
+        json!([
+            {"id": "1:1", "name": "Button", "type": "COMPONENT", "relativeTransform": at(0.0, 0.0), "size": {"x": 80, "y": 40},
+             "componentPropertyDefinitions": {"Label#1:3": {"type": "TEXT", "defaultValue": "Button"},
+                                              "Shown#1:4": {"type": "BOOLEAN", "defaultValue": true}},
+             "children": [main_label]},
+            {"id": "2:1", "name": "Card", "type": "COMPONENT", "relativeTransform": at(0.0, 100.0), "size": {"x": 200, "y": 100},
+             "children": [{"id": "2:2", "name": "Button", "type": "INSTANCE", "componentId": "1:1", "relativeTransform": at(20.0, 20.0),
+                           "size": {"x": 80, "y": 40}, "children": [label("I2:2;1:2", "Button", "Label#1:3")]}]}
+        ]),
+        json!({"1:1": {"key": "key-button", "name": "Button"}, "2:1": {"key": "key-card", "name": "Card"}}),
+    )
+}
+
+/// The screen: a Button set to "Go", a Card, a Header main holding a Button and an instance of
+/// it, and an instance of a component no library has.
+fn screen() -> Value {
+    let button = |id: &str, name: &str, text: &str, x: f64| {
+        json!({"id": id, "name": name, "type": "INSTANCE", "componentId": "40:1", "relativeTransform": at(x, 0.0), "size": {"x": 80, "y": 40},
+               "componentProperties": {"Label#1:3": {"type": "TEXT", "value": text}},
+               "children": [label(&format!("I{id};1:2"), text, "Label#1:3")]})
+    };
+    rest(
+        "Screen",
+        json!([
+            button("5:1", "Go", "Go", 0.0),
+            {"id": "6:1", "name": "Promo", "type": "INSTANCE", "componentId": "40:2", "relativeTransform": at(0.0, 100.0), "size": {"x": 200, "y": 100},
+             "children": [{"id": "I6:1;2:2", "name": "Button", "type": "INSTANCE", "componentId": "40:1", "relativeTransform": at(20.0, 20.0),
+                           "size": {"x": 80, "y": 40}, "children": [label("I6:1;2:2;1:2", "Button", "Label#1:3")]}]},
+            {"id": "7:1", "name": "Header", "type": "COMPONENT", "relativeTransform": at(0.0, 300.0), "size": {"x": 300, "y": 60},
+             "children": [button("7:2", "Back", "Back", 10.0)]},
+            {"id": "8:1", "name": "Header copy", "type": "INSTANCE", "componentId": "7:1", "relativeTransform": at(0.0, 400.0), "size": {"x": 300, "y": 60},
+             "children": [button("I8:1;7:2", "Back", "Back", 10.0)]},
+            {"id": "9:1", "name": "Lost", "type": "INSTANCE", "componentId": "40:9", "relativeTransform": at(400.0, 0.0), "size": {"x": 10, "y": 10}}
+        ]),
+        json!({"40:1": {"key": "key-button", "remote": true}, "40:2": {"key": "key-card", "remote": true},
+               "40:9": {"key": "key-elsewhere", "remote": true}}),
+    )
+}
+
+fn open(s: &mut Session, v: &Value, name: &str) -> Value {
+    let data = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(v).unwrap());
+    ex(s, "file.open", json!({"data": data, "name": name}))
+}
+
+fn layer<'a>(doc: &'a Document, name: &str, pick: impl Fn(&Node) -> bool) -> &'a Node {
+    doc.nodes().find(|n| n.name == name && !doc.is_remote(n.id) && pick(n)).unwrap_or_else(|| panic!("no {name}"))
+}
+
+/// The main `n` is an instance of, when it is one.
+fn main_of(n: &Node) -> Option<NodeId> {
+    match n.kind {
+        NodeKind::Instance { component, .. } => Some(component),
+        _ => None,
+    }
+}
+
+/// The characters of the text under `id`.
+fn shown_text(doc: &Document, id: NodeId) -> String {
+    doc.subtree(id)
+        .into_iter()
+        .find_map(|i| match &doc.node(i)?.kind {
+            NodeKind::Text(t) => Some(t.characters.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Publish the kit (with `publish`'s params) and save it in a folder of its own; its path.
+fn published_kit(folder: &str, publish: Value) -> String {
+    let dir = std::env::temp_dir().join(format!("figcraft-relink-{folder}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut lib = Session::new();
+    open(&mut lib, &kit(), "kit.json");
+    ex(&mut lib, "library.publish", publish);
+    let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    path
+}
+
+#[test]
+fn frames_link_to_the_library_components_of_their_key() {
+    let kit = published_kit("all", json!({}));
+    let mut s = Session::new();
+    open(&mut s, &screen(), "screen.json");
+    let err = s.execute("library.relink", &json!({})).unwrap_err().to_string();
+    assert!(err.contains("library.add"), "{err}");
+    ex(&mut s, "library.add", json!({"path": kit}));
+    let out = ex(&mut s, "library.relink", json!({}));
+    assert_eq!(out["unlinked"], json!(1), "{out}");
+    healthy(&s);
+
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    let button = main_of(go).expect("Go is an instance");
+    assert!(doc.is_remote(button) && doc.node(button).unwrap().name == "Button", "of the library's Button");
+    assert!(!go.plugin_data.contains_key(FIGMA_MAIN_KEY) && !go.plugin_data.contains_key(FIGMA_MAIN_PROPS));
+    let NodeKind::Instance { props, .. } = &go.kind else { panic!("{:?}", go.kind) };
+    assert_eq!(props.get("Label"), Some(&json!("Go")), "its text property is set as the import had it");
+    assert_eq!(shown_text(doc, go.id), "Go");
+
+    // A Card's Button is an instance of the same Button, inside the Card instance.
+    let promo = layer(doc, "Promo", |_| true);
+    assert!(main_of(promo).is_some_and(|c| doc.is_remote(c)));
+    let inner = doc.subtree(promo.id).into_iter().skip(1).find_map(|i| doc.node(i).and_then(main_of));
+    assert_eq!(inner, Some(button));
+
+    // The Header main's Button, and with it the one in the Header instance.
+    let header = layer(doc, "Header", |n| matches!(n.kind, NodeKind::Component { .. }));
+    let copy = layer(doc, "Header copy", |_| true);
+    for holder in [header.id, copy.id] {
+        let back = doc.node(holder).unwrap().children[0];
+        assert_eq!(doc.node(back).and_then(main_of), Some(button), "{}", doc.node(holder).unwrap().name);
+        assert_eq!(shown_text(doc, back), "Back");
+    }
+
+    let lost = layer(doc, "Lost", |_| true);
+    assert!(matches!(lost.kind, NodeKind::Frame) && lost.plugin_data.contains_key(FIGMA_MAIN_KEY), "no library has it");
+
+    // Running it again links nothing and adds no undo step: one undo puts the frames back.
+    assert_eq!(ex(&mut s, "library.relink", json!({}))["linked"], json!(0));
+    ex(&mut s, "edit.undo", json!({}));
+    let go = layer(s.doc().unwrap(), "Go", |_| true);
+    assert!(matches!(go.kind, NodeKind::Frame) && go.plugin_data.contains_key(FIGMA_MAIN_KEY));
+}
+
+#[test]
+fn a_component_the_library_holds_only_as_a_dependency_is_not_linked() {
+    // The Button is left out of the publish, so it is in the snapshot only because the Card uses it.
+    let kit = published_kit("card-only", json!({"exclude": ["Button"]}));
+    let mut s = Session::new();
+    open(&mut s, &screen(), "screen.json");
+    ex(&mut s, "library.add", json!({"path": kit}));
+    ex(&mut s, "library.relink", json!({}));
+    healthy(&s);
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    assert!(matches!(go.kind, NodeKind::Frame) && go.plugin_data.contains_key(FIGMA_MAIN_KEY), "the library doesn't offer the Button");
+    assert!(main_of(layer(doc, "Promo", |_| true)).is_some_and(|c| doc.is_remote(c)), "it offers the Card");
+}
+
+#[test]
+fn a_label_edited_after_the_import_keeps_the_edit() {
+    let kit = published_kit("edited", json!({}));
+    let mut s = Session::new();
+    open(&mut s, &screen(), "screen.json");
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true).id;
+    let label = doc.subtree(go).into_iter().find(|i| matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Text(_)))).unwrap();
+    ex(&mut s, "text.set", json!({"id": label, "characters": "Submit"}));
+    ex(&mut s, "library.add", json!({"path": kit}));
+    ex(&mut s, "library.relink", json!({}));
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    let NodeKind::Instance { props, .. } = &go.kind else { panic!("{:?}", go.kind) };
+    assert_eq!(props.get("Label"), Some(&json!("Submit")), "the edit wins over the value kept at import");
+    assert_eq!(shown_text(doc, go.id), "Submit");
+}
+
+#[test]
+fn a_label_edited_after_an_import_that_kept_no_values_keeps_the_edit() {
+    let kit = published_kit("edited-bare", json!({}));
+    let mut bare = screen();
+    bare["document"]["children"][0]["children"][0].as_object_mut().unwrap().remove("componentProperties");
+    let mut s = Session::new();
+    open(&mut s, &bare, "screen.json");
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    assert!(!go.plugin_data.contains_key(FIGMA_MAIN_PROPS), "the import kept no values");
+    let label = doc.subtree(go.id).into_iter().find(|i| matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Text(_)))).unwrap();
+    ex(&mut s, "text.set", json!({"id": label, "characters": "Submit"}));
+    ex(&mut s, "library.add", json!({"path": kit}));
+    ex(&mut s, "library.relink", json!({}));
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    let NodeKind::Instance { props, .. } = &go.kind else { panic!("{:?}", go.kind) };
+    assert_eq!(props.get("Label"), Some(&json!("Submit")), "the edit wins over the main's default");
+    assert_eq!(shown_text(doc, go.id), "Submit");
+}
+
+#[test]
+fn a_label_renamed_and_edited_after_the_import_keeps_the_edit() {
+    let kit = published_kit("renamed", json!({}));
+    let mut s = Session::new();
+    open(&mut s, &screen(), "screen.json");
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true).id;
+    let label = doc.subtree(go).into_iter().find(|i| matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Text(_)))).unwrap();
+    ex(&mut s, "object.rename", json!({"ids": [label], "name": "Caption"}));
+    ex(&mut s, "text.set", json!({"id": label, "characters": "Submit"}));
+    ex(&mut s, "library.add", json!({"path": kit}));
+    ex(&mut s, "library.relink", json!({}));
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    let NodeKind::Instance { props, .. } = &go.kind else { panic!("{:?}", go.kind) };
+    assert_eq!(props.get("Label"), Some(&json!("Submit")), "the renamed layer's edit wins over the value kept at import");
+    assert_eq!(shown_text(doc, go.id), "Submit");
+}
+
+#[test]
+fn a_label_hidden_after_the_import_stays_hidden() {
+    let kit = published_kit("hidden", json!({}));
+    let mut s = Session::new();
+    open(&mut s, &screen(), "screen.json");
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true).id;
+    let label = doc.subtree(go).into_iter().find(|i| matches!(doc.node(*i).map(|n| &n.kind), Some(NodeKind::Text(_)))).unwrap();
+    assert!(!doc.node(label).unwrap().prop_refs.contains_key("visible"), "the screen's label is found by its place, not a binding");
+    ex(&mut s, "object.toggleVisible", json!({"ids": [label], "visible": false}));
+    ex(&mut s, "library.add", json!({"path": kit}));
+    ex(&mut s, "library.relink", json!({}));
+    let doc = s.doc().unwrap();
+    let go = layer(doc, "Go", |_| true);
+    let NodeKind::Instance { props, .. } = &go.kind else { panic!("{:?}", go.kind) };
+    assert_eq!(props.get("Shown"), Some(&json!(false)), "the hidden label wins over the main's default");
+    let text = doc.subtree(go.id).into_iter().filter_map(|i| doc.node(i)).find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap();
+    assert!(!text.visible);
+}

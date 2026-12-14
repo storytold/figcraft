@@ -48,6 +48,19 @@ fn row_jobs(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, job: impl Fn(&[[u8; 
     src.chunks(n).zip(dst.chunks_mut(n)).for_each(|(s, d)| job(s, d));
 }
 
+/// Run `job(first row, its pixels)` on each run of ROWS_PER_JOB rows of `dst` (`w` pixels a row,
+/// 4 bytes a pixel), in parallel for large pixmaps on desktop (see [`parallel`]).
+pub(crate) fn rows_mut(dst: &mut [u8], w: usize, job: impl Fn(usize, &mut [u8]) + Sync + Send) {
+    let n = w.saturating_mul(4 * ROWS_PER_JOB).max(1);
+    #[cfg(not(target_arch = "wasm32"))]
+    if parallel(dst.len() / 4) {
+        use rayon::prelude::*;
+        dst.par_chunks_mut(n).enumerate().for_each(|(i, d)| job(i * ROWS_PER_JOB, d));
+        return;
+    }
+    dst.chunks_mut(n).enumerate().for_each(|(i, d)| job(i * ROWS_PER_JOB, d));
+}
+
 /// Division by a box's width `d` as a multiply and a shift, exact for every sum of `d` bytes (at
 /// most 255 × `d`, under `2^n` for `n` = 8 + ⌈log₂ d⌉): with `m` = ⌈2^(n + ⌈log₂ d⌉) / d⌉, the
 /// product overshoots the quotient by less than 1/d, which never reaches the next whole number.

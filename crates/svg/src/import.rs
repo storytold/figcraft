@@ -20,6 +20,7 @@ use craft_svg::tree::{self, usvg};
 
 mod css_color;
 mod fx;
+mod images;
 mod paint;
 mod shape;
 mod text;
@@ -33,6 +34,8 @@ mod fx_tests;
 #[cfg(test)]
 mod hostile_tests;
 #[cfg(test)]
+mod images_tests;
+#[cfg(test)]
 mod paint_tests;
 #[cfg(test)]
 mod shape_tests;
@@ -44,7 +47,10 @@ mod tile_tests;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use figcraft_color::{BlendMode, ImageScaleMode, Paint};
-use figcraft_doc::{Document, Effect, MaskType, Node, NodeId, NodeKind, StrokeAlign, StrokeCap, StrokeJoin, VectorNetwork, WindingRule};
+use figcraft_doc::{
+    Constraints, Document, Effect, HConstraint, MaskType, Node, NodeId, NodeKind, StrokeAlign, StrokeCap, StrokeJoin, VConstraint, VectorNetwork,
+    WindingRule,
+};
 use figcraft_geom::{Affine, BezPath, Point, Rect, Shape};
 
 use paint::Target;
@@ -685,7 +691,7 @@ fn image(cx: &mut Ctx, img: &usvg::Image, id: &str, parent: NodeId, base: Affine
 /// Store image `bytes` (`w × h` pixels) in `doc`; returns its key.
 pub(crate) fn add_image(doc: &mut Document, bytes: std::sync::Arc<Vec<u8>>, w: f64, h: f64) -> String {
     let hash = simple_hash(&bytes);
-    doc.images.insert(hash.clone(), figcraft_doc::ImageData { bytes, width: w.round().max(1.0) as u32, height: h.round().max(1.0) as u32 });
+    doc.images.insert(hash.clone(), figcraft_doc::ImageData::new(bytes, w.round().max(1.0) as u32, h.round().max(1.0) as u32));
     hash
 }
 
@@ -702,10 +708,10 @@ fn simple_hash(b: &[u8]) -> String {
     format!("{h1:016x}{h2:016x}")
 }
 
-fn options(data: &[u8], limits: tree::Limits) -> usvg::Options<'static> {
+fn options(data: &[u8], images: &images::Embedded) -> usvg::Options<'static> {
     // Only data URIs, within budgets: an opened or pasted SVG never pulls other files off the disk
     // and never expands without limit.
-    let mut o = usvg::Options { image_href_resolver: tree::image_resolver(limits), ..Default::default() };
+    let mut o = usvg::Options { image_href_resolver: images.resolver(), ..Default::default() };
     if data.windows(4).any(|w| w == b"text") {
         text::prepare(&mut o);
     }
@@ -776,6 +782,11 @@ pub fn looks_like_svg(text: &str) -> bool {
     false
 }
 
+/// The input byte budget shared by SVG file imports and clipboard documents.
+pub fn svg_input_byte_limit() -> usize {
+    tree::Limits::default().bytes
+}
+
 /// Import SVG bytes as a new frame under `parent` at `(x, y)`. Returns the frame id.
 pub fn import_svg(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64, name: &str) -> Result<NodeId, ImportError> {
     import_svg_with_notes(doc, data, parent, x, y, name).map(|i| i.frame)
@@ -783,7 +794,10 @@ pub fn import_svg(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f6
 
 /// [`import_svg`], with notes on what couldn't be represented.
 pub fn import_svg_with_notes(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64, name: &str) -> Result<Imported, ImportError> {
-    import_within(doc, data, parent, x, y, name, tree::Limits::default())
+    // A design can reference many different sprite sheets. Their decodes are sequential and
+    // the document retains the encoded originals. Each individual decode still has its own cap.
+    let limits = tree::Limits { embedded_raster_pixels: 64_000_000, ..tree::Limits::default() };
+    import_within(doc, data, parent, x, y, name, limits)
 }
 
 fn import_within(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64, name: &str, limits: tree::Limits) -> Result<Imported, ImportError> {
@@ -794,7 +808,8 @@ fn import_within(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64
         Some((resolved, notes)) => (resolved, notes),
         None => (text.into_owned().into_bytes(), Vec::new()),
     };
-    let tree = tree::parse(&data, &limits, &options(&data, limits)).map_err(|e| ImportError(e.to_string()))?;
+    let images = images::Embedded::new(limits);
+    let tree = tree::parse(&data, &limits, &options(&data, &images)).map_err(|e| ImportError(e.to_string()))?;
     let size = tree.size();
     let frame =
         doc.create(parent, NodeKind::Frame, name, x, y, f64::from(size.width()), f64::from(size.height())).map_err(|e| ImportError(e.to_string()))?;
@@ -803,6 +818,14 @@ fn import_within(doc: &mut Document, data: &[u8], parent: NodeId, x: f64, y: f64
     }
     let mut cx = Ctx::new(doc);
     color_notes.into_iter().for_each(|n| cx.note(n));
+    images.report(&mut cx);
     children(&mut cx, tree.root(), frame, Affine::IDENTITY, 0);
+    // The drawing stretches with its frame, as the SVG does with its viewport.
+    let scale = Constraints { horizontal: HConstraint::Scale, vertical: VConstraint::Scale };
+    for c in cx.doc.node(frame).map(|f| f.children.clone()).unwrap_or_default() {
+        if let Some(n) = cx.doc.node_mut(c) {
+            n.constraints = scale;
+        }
+    }
     Ok(Imported { frame, notes: cx.notes.into_iter().collect() })
 }

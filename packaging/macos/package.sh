@@ -68,8 +68,13 @@ mkdir -p "$WORK/bin"
 for bin in "${BINS[@]}"; do
   inputs=()
   for t in "${TARGETS[@]}"; do inputs+=("$CARGO_TARGET_DIR/$t/release/$bin"); done
-  lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
+  if [[ "${#inputs[@]}" -eq 1 ]]; then
+    cp "${inputs[0]}" "$WORK/bin/$bin"
+  else
+    lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
+  fi
   lipo -info "$WORK/bin/$bin"
+  assert_macho_archs "$WORK/bin/$bin" "$ARCH"
 done
 
 # ---- signing helpers ---------------------------------------------------------------------------
@@ -116,8 +121,15 @@ echo "==> assembling $APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # Executable and icon carry the display name (CFBundleExecutable / CFBundleIconFile).
 cp "$WORK/bin/figcraft" "$APP/Contents/MacOS/FigCraft"
+# The CLI too, beside the app: the ArtCraft Launcher finds `figcraft-cli` next to the app's
+# executable and registers `figcraft-cli mcp` for agents.
+if [[ "$HAS_CLI" = 1 ]]; then
+  cp "$WORK/bin/figcraft-cli" "$APP/Contents/MacOS/figcraft-cli"
+fi
 cp "$WORK/FigCraft.icns" "$APP/Contents/Resources/FigCraft.icns"
-cp "$ROOT/NOTICE" "$APP/Contents/Resources/"
+# The licences, the notice and the asset credits, as the nightly app has them (nightly_copy_notices).
+cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$ROOT/NOTICE" "$ROOT/ATTRIBUTION.md" \
+  "$APP/Contents/Resources/"
 # Licences of the embedded craft-fonts fonts (only when built with CRAFT_FONTS_DIR).
 if [[ -n "${CRAFT_FONTS_DIR:-}" ]]; then
   mkdir -p "$APP/Contents/Resources/Licenses"
@@ -130,7 +142,10 @@ plutil -lint "$APP/Contents/Info.plist"
 printf 'APPL????' >"$APP/Contents/PkgInfo"
 
 # Sign inside-out: nested code first, then the bundle itself (no --deep on the final signature).
-# Today the only nested code is the main executable; frameworks/helpers would be signed here too.
+# The bundled CLI is nested executable code, signed like the CLI zip's copy before the bundle is sealed.
+if [[ "$HAS_CLI" = 1 ]]; then
+  sign --options runtime --identifier ai.storyteller.figcraft-cli "$APP/Contents/MacOS/figcraft-cli"
+fi
 sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP/Contents/MacOS/FigCraft"
 sign --options runtime --entitlements "$HERE/entitlements.plist" "$APP"
 codesign --verify --strict --deep --verbose=2 "$APP"
@@ -159,7 +174,7 @@ if [[ "$NOTARIZE" = 1 ]]; then
   spctl --assess --type open --context context:primary-signature -vvv "$DMG"
 fi
 
-verify_dmg_app "$DMG" "$NOTARIZE"
+verify_dmg_app "$DMG" "$NOTARIZE" "$ARCH"
 
 # ---- CLI ---------------------------------------------------------------------------------------
 if [[ "$HAS_CLI" = 1 ]]; then
@@ -177,12 +192,12 @@ if [[ "$HAS_CLI" = 1 ]]; then
   # notarytool accepts a zip of the bare binary. A bare Mach-O can't carry a stapled ticket, so
   # Gatekeeper looks the notarization up online when a quarantined copy first runs.
   if [[ "$NOTARIZE" = 1 ]]; then notarize "$CLI_ZIP"; fi
-  "$WORK/bin/figcraft-cli" --version
+  smoke_version "$WORK/bin/figcraft-cli" "$ARCH"
 else
   warn "apps/figcraft-cli is not in this workspace: no CLI zip"
   rm -f "$CLI_ZIP"
 fi
 
-"$WORK/bin/figcraft" --version
+smoke_version "$WORK/bin/figcraft" "$ARCH"
 echo "==> done (check the artifacts as shipped with packaging/macos/verify.sh --arch $ARCH)"
 ls -lh "$DIST"/figcraft*-"$VERSION"-macos-"$ARCH".*

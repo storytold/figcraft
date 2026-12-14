@@ -15,6 +15,11 @@ pub enum Glyph {
     /// centre to the corner.
     Rotate(f32),
     Pen(PenCursor),
+    /// An arrow over a Bezier handle: filled for the handle and the one across its point, outlined
+    /// (`one`, Alt) for this handle alone.
+    Handle {
+        one: bool,
+    },
     Eyedropper,
     Comment,
     /// A plus open at the centre, for the shape and Text tools (the system's follows the
@@ -71,6 +76,7 @@ pub fn of(cursor: Cursor) -> Shown {
         // The canvas gives it the tool's colour and width (`ink_tip`).
         Cursor::Ink => ink((Some(figcraft_color::Color::BLACK), 0.0)),
         Cursor::NotAllowed => System(CursorIcon::NotAllowed),
+        Cursor::Handle { one } => Drawn(Glyph::Handle { one }),
     }
 }
 
@@ -96,7 +102,8 @@ impl Shown {
 
     /// A name for it (`ui.inspect`): the CSS cursor names where there is one ("default",
     /// "nwse-resize", "copy"), and "rotate" (with its angle), "pen", "pen-close", "pen-add",
-    /// "pen-bend", "eyedropper", "comment", "crosshair" and "ink" for the drawn ones.
+    /// "pen-bend", "pen-delete", "handle", "handle-one", "eyedropper", "comment", "crosshair" and
+    /// "ink" for the drawn ones.
     pub fn name(self) -> String {
         match self {
             Shown::System(i) => match i {
@@ -123,6 +130,9 @@ impl Shown {
             Shown::Drawn(Glyph::Pen(PenCursor::Close)) => "pen-close".into(),
             Shown::Drawn(Glyph::Pen(PenCursor::Add)) => "pen-add".into(),
             Shown::Drawn(Glyph::Pen(PenCursor::Bend)) => "pen-bend".into(),
+            Shown::Drawn(Glyph::Pen(PenCursor::Delete)) => "pen-delete".into(),
+            Shown::Drawn(Glyph::Handle { one: false }) => "handle".into(),
+            Shown::Drawn(Glyph::Handle { one: true }) => "handle-one".into(),
             Shown::Drawn(Glyph::Eyedropper) => "eyedropper".into(),
             Shown::Drawn(Glyph::Comment) => "comment".into(),
             Shown::Drawn(Glyph::Crosshair) => "crosshair".into(),
@@ -131,8 +141,10 @@ impl Shown {
     }
 
     /// Ask for the system cursor and draw the glyph, if it is one, at `at` over everything else.
-    pub fn show(self, ctx: &egui::Context, at: Pos2) {
-        ctx.set_cursor_icon(self.icon());
+    /// Without `hide_pointer` the system's arrow stays under the glyph.
+    pub fn show(self, ctx: &egui::Context, at: Pos2, hide_pointer: bool) {
+        let icon = self.icon();
+        ctx.set_cursor_icon(if icon == CursorIcon::None && !hide_pointer { CursorIcon::Default } else { icon });
         if let Shown::Drawn(g) = self {
             paint(&ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("canvas_cursor"))), at, g);
         }
@@ -160,6 +172,11 @@ pub fn sampled_swatch(ctx: &egui::Context, at: Pos2, color: Color32) {
 
 pub(crate) const SWATCH_OFFSET: f32 = 16.0;
 pub(crate) const SWATCH_RADIUS: f32 = 8.0;
+
+/// How far the crosshair's arms reach from the pointer, and the clear gap they leave around it
+/// (points).
+pub(crate) const CROSSHAIR_REACH: f32 = 11.0;
+pub(crate) const CROSSHAIR_GAP: f32 = 3.0;
 
 /// Dark lines over a light edge: readable on any page and artwork.
 pub(crate) const INK: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x1E);
@@ -204,18 +221,21 @@ pub fn paint(painter: &Painter, at: Pos2, glyph: Glyph) {
         }
         Glyph::Crosshair => {
             // A plus centred on the pointer, open at the centre so its pixel stays visible; the
-            // light edge goes under both arms of each line first, then the dark line on top.
+            // light edge goes under both arms of each line first, then the dark line on top. It
+            // stands in for the system's pointer, so it is about as large, and its dark line is
+            // wide enough to read beside the edge on the dark canvas, where it matches the page.
+            let (gap, reach) = (CROSSHAIR_GAP, CROSSHAIR_REACH);
             let arms = [
-                (vec2(-8.0, 0.0), vec2(-2.0, 0.0)),
-                (vec2(2.0, 0.0), vec2(8.0, 0.0)),
-                (vec2(0.0, -8.0), vec2(0.0, -2.0)),
-                (vec2(0.0, 2.0), vec2(0.0, 8.0)),
+                (vec2(-reach, 0.0), vec2(-gap, 0.0)),
+                (vec2(gap, 0.0), vec2(reach, 0.0)),
+                (vec2(0.0, -reach), vec2(0.0, -gap)),
+                (vec2(0.0, gap), vec2(0.0, reach)),
             ];
             for (a, b) in arms {
-                painter.add(Shape::line_segment([at + a, at + b], Stroke::new(3.0, EDGE)));
+                painter.add(Shape::line_segment([at + a, at + b], Stroke::new(4.0, EDGE)));
             }
             for (a, b) in arms {
-                painter.add(Shape::line_segment([at + a, at + b], Stroke::new(1.0, INK)));
+                painter.add(Shape::line_segment([at + a, at + b], Stroke::new(1.5, INK)));
             }
         }
         Glyph::Pen(state) => {
@@ -242,7 +262,17 @@ pub fn paint(painter: &Painter, at: Pos2, glyph: Glyph) {
                     line(painter, &[b - vec2(0.0, 3.5), b + vec2(0.0, 3.5)]);
                 }
                 PenCursor::Bend => line(painter, &arc(b + vec2(-3.5, 3.5), 7.0, -std::f32::consts::FRAC_PI_2, 0.0)),
+                PenCursor::Delete => line(painter, &[b - vec2(3.5, 0.0), b + vec2(3.5, 0.0)]),
             }
+        }
+        Glyph::Handle { one } => {
+            // A triangle with its tip on the pointer, leaning left; filled dark, or outlined.
+            let arrow: Vec<Pos2> = [vec2(0.0, 0.0), vec2(0.0, 13.5), vec2(9.5, 9.5)].iter().map(|d| at + *d).collect();
+            let fill = if one { EDGE } else { INK };
+            painter.add(Shape::convex_polygon(arrow.clone(), fill, Stroke::new(2.5, EDGE)));
+            let mut outline = arrow;
+            outline.push(at);
+            painter.add(Shape::line(outline, Stroke::new(1.0, INK)));
         }
         // The dropper's tip and the pin's tail, at the bottom left of their icons, are the hot spots.
         Glyph::Dot { color: Some(c), radius } => {

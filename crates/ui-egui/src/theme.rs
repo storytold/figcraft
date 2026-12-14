@@ -2,7 +2,8 @@
 
 use std::sync::{Arc, OnceLock};
 
-use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Visuals};
+use egui::epaint::text::VariationCoords;
+use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Stroke, TextStyle, Visuals};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
@@ -56,6 +57,9 @@ pub struct Tokens {
     /// The ring around the control with the keyboard (keyboard navigation): at least 3:1 against
     /// the panels and the canvas.
     pub focus: Color32,
+    /// Tab group colours, in the order of `figcraft_engine::tab_groups::COLORS`: at least 3:1
+    /// against the tab bar and the tab in front.
+    pub tab_groups: [Color32; 8],
 }
 
 /// FigCraft's brand green for solid surfaces.
@@ -147,6 +151,16 @@ impl Tokens {
             menu_hover: ACCENT,
             menu_dim: Color32::from_rgb(0x9A, 0x9A, 0x9A),
             focus: Color32::from_rgb(0x00, 0x7A, 0x56),
+            tab_groups: [
+                Color32::from_rgb(0x6E, 0x6E, 0x6E),
+                Color32::from_rgb(0x1F, 0x63, 0xD6),
+                Color32::from_rgb(0x7A, 0x3F, 0xD8),
+                Color32::from_rgb(0xC2, 0x28, 0x7A),
+                Color32::from_rgb(0xC9, 0x30, 0x2C),
+                Color32::from_rgb(0xB3, 0x54, 0x00),
+                Color32::from_rgb(0x8A, 0x6D, 0x00),
+                Color32::from_rgb(0x00, 0x87, 0x5F),
+            ],
         }
     }
 
@@ -159,10 +173,13 @@ impl Tokens {
             border: Color32::from_rgb(0x44, 0x44, 0x44),
             border_strong: Color32::from_rgb(0x55, 0x55, 0x55),
             text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            text_secondary: Color32::from_rgb(0xB3, 0xB3, 0xB3),
+            // Labels and secondary icons: 7:1 or more (WCAG AAA) on panels, fields, hovered and
+            // selected rows (#B3B3B3 was 5.4:1 on a selected row, #3071), still greyer than text.
+            text_secondary: Color32::from_rgb(0xD0, 0xD0, 0xD0),
             text_tertiary: Color32::from_rgb(0x88, 0x88, 0x88),
-            icon: Color32::from_rgb(0xF5, 0xF5, 0xF5),
-            icon_secondary: Color32::from_rgb(0xB3, 0xB3, 0xB3),
+            // White, as the text beside them.
+            icon: Color32::WHITE,
+            icon_secondary: Color32::from_rgb(0xD0, 0xD0, 0xD0),
             hover: Color32::from_rgb(0x38, 0x38, 0x38),
             pressed: Color32::from_rgb(0x44, 0x44, 0x44),
             field: Color32::from_rgb(0x38, 0x38, 0x38),
@@ -192,6 +209,16 @@ impl Tokens {
             menu_hover: ACCENT,
             menu_dim: Color32::from_rgb(0x9A, 0x9A, 0x9A),
             focus: BRAND,
+            tab_groups: [
+                Color32::from_rgb(0xA0, 0xA0, 0xA0),
+                Color32::from_rgb(0x6E, 0xA8, 0xFF),
+                Color32::from_rgb(0xB8, 0x8C, 0xFF),
+                Color32::from_rgb(0xFF, 0x7A, 0xB8),
+                Color32::from_rgb(0xFF, 0x7A, 0x70),
+                Color32::from_rgb(0xFF, 0xA2, 0x4D),
+                Color32::from_rgb(0xF5, 0xD0, 0x4A),
+                Color32::from_rgb(0x3D, 0xDC, 0x97),
+            ],
         }
     }
 
@@ -235,8 +262,25 @@ pub fn apply_with(ctx: &Context, t: Tokens, reduce_motion: bool) {
         s.interaction.tooltip_delay = 0.4;
         s.animation_time = if reduce_motion { 0.0 } else { ANIMATION_TIME };
         s.scroll_animation = if reduce_motion { egui::style::ScrollAnimation::none() } else { egui::style::ScrollAnimation::default() };
+        // Scroll bars: a handle in a tone of the text colour over the panel, never a bright
+        // full-strength bar across the panels' controls. (egui's width: the window's resize edge
+        // covers the outer 5 points of the bar.)
+        s.spacing.scroll.active_handle_opacity = SCROLL_HANDLE_OPACITY;
+        s.spacing.scroll.interact_handle_opacity = SCROLL_HANDLE_HOVER_OPACITY;
     });
 }
+
+/// How strongly a scroll bar's handle shows over its panel, and while hovered or dragged.
+pub(crate) const SCROLL_HANDLE_OPACITY: f32 = 0.5;
+pub(crate) const SCROLL_HANDLE_HOVER_OPACITY: f32 = 0.7;
+
+/// Corner radius of windows, dialogs and the floating bars over the canvas: a subtle rounding,
+/// not a capsule.
+pub(crate) const PANEL_RADIUS: u8 = 8;
+/// Corner radius of menus, popups and flyouts.
+pub(crate) const MENU_RADIUS: u8 = 6;
+/// Corner radius of buttons, fields and the rows inside menus.
+pub(crate) const CONTROL_RADIUS: u8 = 5;
 
 /// egui visuals for tokens `t`.
 fn visuals(t: Tokens) -> Visuals {
@@ -247,15 +291,15 @@ fn visuals(t: Tokens) -> Visuals {
     v.faint_bg_color = t.hover;
     v.override_text_color = Some(t.text);
     v.window_stroke = Stroke::new(1.0, t.border);
-    v.window_corner_radius = egui::CornerRadius::same(13);
-    v.menu_corner_radius = egui::CornerRadius::same(13);
+    v.window_corner_radius = egui::CornerRadius::same(PANEL_RADIUS);
+    v.menu_corner_radius = egui::CornerRadius::same(MENU_RADIUS);
     v.selection.bg_fill = t.accent.gamma_multiply(0.3);
     // Also the colour of selected text on that highlight (and a focused text box's outline): the
     // theme's readable green, not the darker one that sinks into the dark theme's highlight.
     v.selection.stroke = Stroke::new(1.0, t.accent_text);
     v.hyperlink_color = t.accent_text;
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open, &mut v.widgets.noninteractive] {
-        w.corner_radius = egui::CornerRadius::same(5);
+        w.corner_radius = egui::CornerRadius::same(CONTROL_RADIUS);
         w.fg_stroke = Stroke::new(1.0, t.text);
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.border);
@@ -272,6 +316,11 @@ fn visuals(t: Tokens) -> Visuals {
     v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: t.shadow };
     v.window_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: t.shadow };
     v.text_cursor.stroke = Stroke::new(1.0, ACCENT);
+    // Every glyph starts on a whole pixel. egui otherwise draws each letter at one of four
+    // quarter-pixel offsets, so a letter's stems land on one pixel column in one place and smear
+    // over two in the next: a line of 11 px text reads ragged, worst as light text on the dark
+    // theme at 100% scale.
+    v.text_options.subpixel_binning = false;
     v
 }
 
@@ -292,34 +341,47 @@ pub fn on_dark<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
     r
 }
 
-/// UI fonts: Inter and the Archivo wordmark (from the craft-fonts build input) when present;
+/// The weight of the semibold family (headings, titles, layer names) on a variable face: Figtree's
+/// SemiBold (600) reads heavy at the panels' 11–13 px.
+const HEADING_WEIGHT: f32 = 550.0;
+
+/// UI fonts: Figtree (Inter for the letters it lacks, or in its place) and the Archivo wordmark
+/// (from the craft-fonts build input) when present;
 /// otherwise egui's defaults. With
 /// `system`, also system faces for scripts those lack (Hebrew, joined Arabic, Ethiopic, the Indic
 /// scripts and the others [`crate::bidi::script_fallbacks`] names) so names in them show,
-/// and faces for the CJK scripts in `cjk` ([`crate::cjk`]).
+/// and faces for the CJK scripts in `cjk` ([`crate::cjk`]), and the colour emoji face with its
+/// [`crate::cjk::EMOJI`] bit, ahead of egui's monochrome emoji.
 ///
 /// The craft-fonts set embeds Noto Sans Arabic and Noto Sans Hebrew; with `system` off those
 /// built-in faces are the whole RTL fallback, so tests and releases do not depend on installed fonts.
 pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
     let mut fonts = FontDefinitions::default();
     let find = |family: &str, style: &str| figcraft_text::CRAFT_FONTS.iter().find(|f| f.family == family && f.style == style).map(|f| f.bytes);
-    let regular = find("Inter", "Regular");
-    let semibold = find("Inter", "SemiBold").or_else(|| find("Inter", "Bold"));
-    if let Some(r) = regular {
-        fonts.font_data.insert("inter".into(), Arc::new(FontData::from_static(r)));
-        if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
-            list.insert(0, "inter".into());
-        }
+    // Figtree first; Inter after it draws the letters Figtree lacks (Cyrillic, Greek, Vietnamese)
+    // and the whole UI with a craft-fonts checkout that has no Figtree.
+    let (mut regular, mut semi) = (Vec::new(), Vec::new());
+    for family in ["Figtree", "Inter"] {
+        let Some(r) = find(family, "Regular") else { continue };
+        let key = family.to_lowercase();
+        fonts.font_data.insert(key.clone(), Arc::new(FontData::from_static(r)));
+        // A variable face draws the semibold family at HEADING_WEIGHT; else its static SemiBold (or Bold).
+        let variable = find(family, "Variable").map(|bytes| {
+            let coords = VariationCoords::new([(b"wght", HEADING_WEIGHT)]);
+            FontData::from_static(bytes).tweak(FontTweak { coords, ..FontTweak::default() })
+        });
+        semi.push(match variable.or_else(|| find(family, "SemiBold").or_else(|| find(family, "Bold")).map(FontData::from_static)) {
+            Some(data) => {
+                let sb_key = format!("{key}-semibold");
+                fonts.font_data.insert(sb_key.clone(), Arc::new(data));
+                sb_key
+            }
+            None => key.clone(),
+        });
+        regular.push(key);
     }
-    let sb_name = if let Some(sb) = semibold {
-        fonts.font_data.insert("inter-semibold".into(), Arc::new(FontData::from_static(sb)));
-        "inter-semibold"
-    } else {
-        "inter"
-    };
-    let mut semi: Vec<String> = Vec::new();
-    if fonts.font_data.contains_key(sb_name) {
-        semi.push(sb_name.into());
+    if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+        list.splice(0..0, regular);
     }
     semi.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
     fonts.families.insert(FontFamily::Name("semibold".into()), semi);
@@ -335,9 +397,27 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
     }
     brand.extend(fonts.families.get(&FontFamily::Name("semibold".into())).cloned().unwrap_or_default());
     fonts.families.insert(FontFamily::Name("brand".into()), brand);
-    // CJK and other scripts from craft-fonts as fallbacks (Noto Sans CJK only with FIGCRAFT_EMBED_CJK).
-    const BUILT_IN: [&str; 7] =
-        ["Inter", "BIZ UDPGothic", "Noto Sans CJK SC", "Noto Sans Arabic", "Noto Sans Hebrew", "Noto Sans Georgian", "Noto Sans Thai"];
+    // CJK and other scripts from craft-fonts as fallbacks after Figtree and Inter, which lack them
+    // (Noto Sans CJK only with FIGCRAFT_EMBED_CJK; web builds keep the other scripts by request).
+    const BUILT_IN: [&str; 17] = [
+        "Inter",
+        "BIZ UDPGothic",
+        "Noto Sans CJK SC",
+        "Noto Sans Arabic",
+        "Noto Sans Hebrew",
+        "Noto Sans Georgian",
+        "Noto Sans Thai",
+        "Noto Sans Lao",
+        "Noto Sans Devanagari",
+        "Noto Sans Bengali",
+        "Noto Sans Gurmukhi",
+        "Noto Sans Gujarati",
+        "Noto Sans Oriya",
+        "Noto Sans Tamil",
+        "Noto Sans Telugu",
+        "Noto Sans Kannada",
+        "Noto Sans Malayalam",
+    ];
     let lang = crate::i18n::current().map_or("en", |l| l.code);
     // A Chinese UI draws Han in a Chinese face: the built-in Japanese one goes after the system faces.
     let late = |family: &str| family == "BIZ UDPGothic" && crate::cjk::language(lang) == crate::cjk::HAN;
@@ -345,7 +425,7 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
         figcraft_text::CRAFT_FONTS
             .iter()
             .filter(move |f| f.family != "Inter" && f.style == "Regular" && BUILT_IN.contains(&f.family) && late(f.family) == last)
-            .map(|f| (format!("craft-{}", f.family), FontData::from_static(f.bytes)))
+            .map(|f| (format!("craft-{}", f.family), crate::cjk::ui_font(f.family, FontData::from_static(f.bytes))))
     };
     let mut extra: Vec<(String, FontData)> = craft(false).collect();
     if system {
@@ -360,20 +440,41 @@ pub fn install_fonts(ctx: &Context, system: bool, cjk: u8) {
         let mut taken = Vec::new();
         extra.extend(crate::bidi::script_fallbacks(&embedded, &mut taken));
         extra.extend(key_symbol_fallbacks(&embedded, &mut taken));
-        extra.extend(crate::cjk::faces(cjk, lang, &embedded).iter().map(|f| (format!("system-{}-{}", f.family, f.style), font_data(f))));
+        extra.extend(crate::cjk::faces(cjk, lang, &embedded).iter().map(|f| {
+            let (key, data) = system_font(f);
+            (key, crate::cjk::ui_font(&f.family, data))
+        }));
     }
     extra.extend(craft(true));
-    for (key, data) in extra {
+    let emoji = (system && cjk & crate::cjk::EMOJI != 0).then(color_emoji).flatten();
+    let emoji_key = emoji.as_ref().map(|(key, _)| key.clone());
+    for (key, data) in emoji.into_iter().chain(extra) {
         fonts.font_data.insert(key.clone(), Arc::new(data));
         for fam in [FontFamily::Proportional, FontFamily::Name("semibold".into())] {
             if let Some(list) = fonts.families.get_mut(&fam) {
-                list.push(key.clone());
+                // Colour emoji ahead of egui's monochrome ones; the other faces after everything.
+                let at = emoji_key.as_ref().filter(|k| **k == key).and_then(|_| list.iter().position(|n| n == "NotoEmoji-Regular"));
+                list.insert(at.unwrap_or(list.len()), key.clone());
             }
         }
     }
     // Through the runtime's font loader: it records what framework text reads of the definitions
     // (the semibold family FigCraft defines above), and a pass that installs them is laid out again.
     craft_ui::fonts::load(ctx, fonts);
+}
+
+/// The system's colour emoji face. Desktop only: the web build draws no colour glyphs, and Noto
+/// Color Emoji has no outlines to fall back on.
+fn color_emoji() -> Option<(String, FontData)> {
+    if cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    figcraft_text::face_with_char('\u{1F600}', &figcraft_text::EMOJI_FAMILIES).map(|f| system_font(&f))
+}
+
+/// A system face's egui font name and data.
+fn system_font(face: &figcraft_text::Face) -> (String, FontData) {
+    (format!("system-{}-{}", face.family, face.style), font_data(face))
 }
 
 /// The glyphs macOS shortcuts are written with ([`figcraft_engine::keymap::display`]).
@@ -402,7 +503,7 @@ pub(crate) fn system_fallbacks(
             continue;
         }
         let Some(face) = figcraft_text::face_with_char(c, families) else { continue };
-        out.push((format!("system-{}-{}", face.family, face.style), font_data(&face)));
+        out.push(system_font(&face));
         taken.push(face);
     }
     out
@@ -535,6 +636,22 @@ mod tests {
     }
 
     #[test]
+    fn dark_theme_labels_and_icons_stand_out() {
+        let t = Tokens::dark();
+        // Secondary labels and icons reach AAA on every surface they sit on, and stay a step
+        // below primary text so the hierarchy still reads.
+        for bg in [t.panel, t.field, t.hover, t.selected_row, t.selected_row_child, t.component_row, t.component_row_child] {
+            for (name, fg) in [("secondary text", t.text_secondary), ("secondary icon", t.icon_secondary)] {
+                let ratio = c(fg).contrast(c(bg));
+                assert!(ratio >= 7.0, "{name} {fg:?} on {bg:?} is {ratio:.2}:1");
+                assert!(ratio < c(t.text).contrast(c(bg)), "{name} reads dimmer than text");
+            }
+            // Primary icons are as bright as primary text.
+            assert!(c(t.icon).contrast(c(bg)) >= c(t.text).contrast(c(bg)), "icons on {bg:?} match the text");
+        }
+    }
+
+    #[test]
     fn ui_font_draws_every_mac_shortcut_glyph() {
         figcraft_text::scan_system_fonts();
         let lacking: String = KEY_SYMBOLS.chars().filter(|c| figcraft_text::face_with_char(*c, &KEY_FAMILIES).is_none()).collect();
@@ -556,6 +673,39 @@ mod tests {
         });
     }
 
+    /// A letter is drawn from the same pixels wherever it falls on a line, in both themes: its stems
+    /// are as sharp at the end of a label as at the start, not smeared over two pixel columns there.
+    #[test]
+    fn a_letter_looks_the_same_wherever_it_falls_on_a_line() {
+        for t in [Tokens::light(), Tokens::dark()] {
+            let ctx = Context::default();
+            install_fonts(&ctx, false, 0);
+            apply(&ctx, t);
+            let input =
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 100.0))), ..Default::default() };
+            ctx.run_ui(input.clone(), |_| {}).textures_delta.clear();
+            // Forty letters at a size whose advance is not a whole pixel, so they fall at many
+            // fractions of a pixel along the line.
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.painter().text(egui::pos2(0.0, 0.0), egui::Align2::LEFT_TOP, "l".repeat(40), regular(11.0), Color32::WHITE);
+            });
+            out.textures_delta.clear();
+            let text: Vec<_> = out.shapes.into_iter().filter(|s| matches!(s.shape, egui::Shape::Text(_))).collect();
+            let mut glyphs = 0;
+            let mut drawn = std::collections::HashSet::new();
+            for p in ctx.tessellate(text, 1.0) {
+                let egui::epaint::Primitive::Mesh(mesh) = p.primitive else { continue };
+                for quad in mesh.vertices.chunks_exact(4) {
+                    glyphs += 1;
+                    drawn.insert((quad[0].uv.x.to_bits(), quad[0].uv.y.to_bits()));
+                }
+            }
+            let theme = if t.dark { "dark" } else { "light" };
+            assert_eq!(glyphs, 40, "{theme}: every letter is drawn");
+            assert_eq!(drawn.len(), 1, "{theme}: the same letter comes from one image in the font atlas");
+        }
+    }
+
     #[test]
     fn ui_font_draws_thai_with_the_built_in_thai_face() {
         // The web build has no system fonts: Thai layer names, frame labels and field text are drawn
@@ -574,6 +724,57 @@ mod tests {
         ctx.fonts_mut(|f| {
             for font in [regular(11.0), semibold(11.0)] {
                 assert!(f.has_glyphs(&font, thai), "UI font draws {thai:?}");
+            }
+        });
+    }
+
+    /// Lao and the Indic scripts other than Devanagari draw in craft-fonts' Noto faces, not system
+    /// ones, like Thai and Hindi: each embedded face is a built-in UI fallback.
+    #[test]
+    fn ui_font_draws_lao_and_indic_scripts_with_their_built_in_noto_faces() {
+        let samples = [
+            ("Noto Sans Lao", "ພາສາລາວ"),
+            ("Noto Sans Bengali", "বাংলা"),
+            ("Noto Sans Gurmukhi", "ਪੰਜਾਬੀ"),
+            ("Noto Sans Gujarati", "ગુજરાતી"),
+            ("Noto Sans Oriya", "ଓଡ଼ିଆ"),
+            ("Noto Sans Tamil", "தமிழ்"),
+            ("Noto Sans Telugu", "తెలుగు"),
+            ("Noto Sans Kannada", "ಕನ್ನಡ"),
+            ("Noto Sans Malayalam", "മലയാളം"),
+        ];
+        let ctx = Context::default();
+        install_fonts(&ctx, false, 0);
+        let input =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0))), ..Default::default() };
+        ctx.run_ui(input, |_| {}).textures_delta.clear();
+        ctx.fonts_mut(|f| {
+            for (family, text) in samples.iter().filter(|(family, _)| figcraft_text::CRAFT_FONTS.iter().any(|c| c.family == *family)) {
+                for font in [regular(11.0), semibold(11.0)] {
+                    assert!(f.has_glyphs(&font, text), "UI font draws {text:?} with {family}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn ui_font_draws_hindi_with_the_built_in_devanagari_face() {
+        // The web offers Hindi only when the build embeds Noto Sans Devanagari
+        // (FIGCRAFT_EMBED_SCRIPTS=Deva, see cjk::shows); without system fonts that face draws the UI.
+        if !figcraft_text::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans Devanagari") {
+            eprintln!("built without craft-fonts' Noto Sans Devanagari; skipping");
+            return;
+        }
+        let ctx = Context::default();
+        install_fonts(&ctx, false, 0);
+        let input =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0))), ..Default::default() };
+        ctx.run_ui(input, |_| {}).textures_delta.clear();
+        // "हिन्दी" (Hindi: a conjunct and vowel signs) and "स्थिति" (position: a reordered i-sign).
+        let hindi = "\u{0939}\u{093F}\u{0928}\u{094D}\u{0926}\u{0940} \u{0938}\u{094D}\u{0925}\u{093F}\u{0924}\u{093F}";
+        ctx.fonts_mut(|f| {
+            for font in [regular(11.0), semibold(11.0)] {
+                assert!(f.has_glyphs(&font, hindi), "UI font draws {hindi:?}");
             }
         });
     }

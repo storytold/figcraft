@@ -136,3 +136,19 @@ pub fn mind_layout(nodes: &[MindBox]) -> Vec<(NodeId, Point)> {
     }
     out
 }
+
+/// [`mind_layout`] grown downward, an org chart: each level is a row under its parent, its nodes
+/// side by side and the parent centred over them. Siblings go in the order of their left edges, so
+/// a sibling put just right of a node stays next to it however wide its text grows. `left` is not
+/// read.
+pub fn mind_layout_down(nodes: &[MindBox]) -> Vec<(NodeId, Point)> {
+    // The map turned a quarter (x for y) and laid out to the right. A node but the root goes in with
+    // its middle on its left edge, which orders it; only its size counts besides.
+    let turn = |(i, b): (usize, &MindBox)| {
+        let (r, half) = (b.rect, b.rect.width() / 2.0);
+        let rect = if i == 0 { Rect::new(r.y0, r.x0, r.y1, r.x1) } else { Rect::new(r.y0, r.x0 - half, r.y1, r.x0 + half) };
+        MindBox { rect, left: false, ..*b }
+    };
+    let turned: Vec<MindBox> = nodes.iter().enumerate().map(turn).collect();
+    mind_layout(&turned).into_iter().map(|(id, p)| (id, Point::new(p.y, p.x))).collect()
+}

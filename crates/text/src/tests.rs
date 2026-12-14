@@ -137,6 +137,63 @@ fn opentype_features_change_shaping() {
     let _ = layout(&t, None, None);
 }
 
+/// `text` laid out in the synthetic font `family` with OpenType `features` set.
+fn shaped(family: &str, text: &str, features: &[(&str, bool)]) -> TextLayout {
+    let mut t = TextData::new(text);
+    t.style.font_family = family.into();
+    t.features.extend(features.iter().map(|(tag, on)| ((*tag).to_owned(), *on)));
+    layout(&t, None, None)
+}
+
+fn gids(l: &TextLayout) -> Vec<u32> {
+    l.glyphs.iter().map(|g| g.gid).collect()
+}
+
+/// Whether the synthetic font `family` is the face found for it and has `tag`.
+fn has(family: &str, tag: &[u8; 4]) -> Option<bool> {
+    find_face(family, "Regular").filter(|f| f.family == family).map(|f| f.has_feature(tag))
+}
+
+#[test]
+fn kerning_is_detected_in_gpos_and_switches_off() {
+    use crate::fontdb::fallback_tests::{kern_pair, synthetic_font_with};
+    let (kerned, plain) = ("Features Kerned", "Features Unkerned");
+    load_font_bytes(synthetic_font_with(kerned, 500, &[], &[(b"kern", kern_pair('A', 'V', -200))]));
+    load_font_bytes(synthetic_font_with(plain, 500, &[], &[]));
+    // Type settings lists Kerning only where it is detected.
+    assert_eq!(has(kerned, b"kern"), Some(true));
+    assert_eq!(has(plain, b"kern"), Some(false));
+    let on = shaped(kerned, "AVAV", &[]).width;
+    assert!(shaped(kerned, "AVAV", &[("kern", false)]).width > on, "switching kerning off spreads AV apart");
+    assert_eq!(shaped(plain, "AVAV", &[]).width, shaped(plain, "AVAV", &[("kern", false)]).width);
+}
+
+#[test]
+fn old_style_figures_are_found_and_drawn_only_in_a_font_that_has_them() {
+    use crate::fontdb::fallback_tests::{single_subst, synthetic_font_with};
+    let (with, without) = ("Figures Old Style", "Figures Lining Only");
+    load_font_bytes(synthetic_font_with(with, 500, &[(b"onum", single_subst('0'..='9', 49))], &[]));
+    load_font_bytes(synthetic_font_with(without, 500, &[], &[]));
+    assert_eq!(has(with, b"onum"), Some(true));
+    assert_eq!(has(without, b"onum"), Some(false));
+    let digits = |family: &str, onum: bool| gids(&shaped(family, "2026", &[("onum", onum)]));
+    assert_ne!(digits(with, true), digits(with, false), "old-style figures change the digits");
+    assert_eq!(digits(without, true), digits(without, false), "a font without them draws the same digits");
+}
+
+#[test]
+fn all_small_caps_turns_both_cases_and_switches_back() {
+    use crate::fontdb::fallback_tests::{single_subst, synthetic_font_with};
+    let family = "Features Small Caps";
+    let gsub = [(b"smcp", single_subst('a'..='z', -64)), (b"c2sc", single_subst('A'..='Z', 32))];
+    load_font_bytes(synthetic_font_with(family, 500, &gsub, &[]));
+    let plain = gids(&shaped(family, "Ab", &[]));
+    // The two tags Type settings' All small caps sets together.
+    let all = gids(&shaped(family, "Ab", &[("smcp", true), ("c2sc", true)]));
+    assert!(plain.iter().zip(&all).all(|(p, a)| p != a), "both letters change: {plain:?} {all:?}");
+    assert_eq!(gids(&shaped(family, "Ab", &[("smcp", false), ("c2sc", false)])), plain, "off draws the letters as before");
+}
+
 #[test]
 fn small_caps_native_or_synthesised() {
     let Some(face) = inter() else { return };
@@ -202,34 +259,38 @@ fn superscript_native_or_synthesised_and_never_mixed() {
 
 #[test]
 fn title_case_across_runs() {
-    let Some(face) = inter() else { return };
+    if inter().is_none() {
+        return;
+    }
     let mut t = TextData::new("hello world");
     t.style.case = figcraft_doc::TextCase::Title;
     // "hel" bold, "lo world" regular: the word continues across the run boundary.
     t.restyle(0, 3, |s| s.font_style = "Bold".into());
     let l = layout(&t, None, None);
-    let gid_at = |i: usize| l.glyphs.iter().find(|g| g.char_start == i).map(|g| g.gid);
-    assert_eq!(gid_at(3), Some(face.glyph_for('l')), "mid-word char after a run boundary stays lower-case");
-    assert_eq!(gid_at(6), Some(face.glyph_for('W')));
+    assert!(drawn_as(&l, 3, 'l'), "mid-word char after a run boundary stays lower-case");
+    assert!(drawn_as(&l, 6, 'W'));
+}
+
+/// The glyph laid out for char `i` is `c` in its own face (an installed Inter of another version
+/// than the built-in one numbers its glyphs differently, and may draw only some styles).
+fn drawn_as(l: &TextLayout, i: usize, c: char) -> bool {
+    l.glyphs.iter().find(|g| g.char_start == i).is_some_and(|g| g.gid == g.face.glyph_for(c))
 }
 
 #[test]
 fn title_case_after_opening_apostrophe_on_canvas() {
-    let Some(face) = inter() else { return };
-    let glyph_chars = |s: &str, split: Option<usize>| {
-        let mut t = TextData::new(s);
-        t.style.case = figcraft_doc::TextCase::Title;
-        if let Some(n) = split {
-            t.restyle(0, n, |st| st.font_style = "Bold".into());
-        }
-        let l = layout(&t, None, None);
-        let chars: Vec<char> = s.chars().collect();
-        (0..chars.len()).map(|i| l.glyphs.iter().find(|g| g.char_start == i).map(|g| g.gid)).collect::<Vec<_>>()
-    };
+    if inter().is_none() {
+        return;
+    }
     let expect = |s: &str, want: &str| {
-        let got: Vec<Option<u32>> = want.chars().map(|c| Some(face.glyph_for(c))).collect();
         for split in [None, Some(1), Some(2)] {
-            assert_eq!(glyph_chars(s, split), got, "{s:?} split {split:?}");
+            let mut t = TextData::new(s);
+            t.style.case = figcraft_doc::TextCase::Title;
+            if let Some(n) = split {
+                t.restyle(0, n, |st| st.font_style = "Bold".into());
+            }
+            let l = layout(&t, None, None);
+            assert!(want.chars().enumerate().all(|(i, c)| drawn_as(&l, i, c)), "{s:?} split {split:?}");
         }
     };
     expect("'hello world'", "'Hello World'");

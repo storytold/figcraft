@@ -1,7 +1,7 @@
 //! Node geometry: local outline paths, and hit testing with Figma's click-target rules.
 
 use crate::color::{ImagePaint, Paint, PaintKind};
-use crate::{Document, Node, NodeId, NodeKind};
+use crate::{Document, Node, NodeId, NodeKind, StrokeAlign};
 use figcraft_geom::{BezPath, Point, Rect, Shape};
 
 /// The node's outline in its local space (`None` for groups, booleans, text and pages, whose
@@ -80,7 +80,8 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
         NodeKind::Group | NodeKind::BooleanOp { .. } | NodeKind::Page { .. } => false,
         NodeKind::Text(_) | NodeKind::Slice => n.local_rect().inflate(tol_l, tol_l).contains(lp),
         NodeKind::Line => {
-            let half = (n.stroke.weight / 2.0).max(tol_l * STROKE_REACH);
+            // As far as the stroke reaches: a wobble, brush or width profile reaches past its weight.
+            let half = (n.stroke.max_weight() / 2.0).max(tol_l * STROKE_REACH);
             lp.x >= -half && lp.x <= n.width + half && lp.y.abs() <= half
         }
         NodeKind::Frame | NodeKind::Component { .. } | NodeKind::ComponentSet { .. } | NodeKind::Instance { .. } | NodeKind::Section { .. } => {
@@ -104,7 +105,11 @@ fn hits_node_itself(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, o
             let reach = (n.stroke.max_weight() / 2.0).max(if stroke_only { tol_l * STROKE_REACH } else { tol_l });
             path.bounding_box().inflate(reach, reach).contains(lp) && near_path(&path, lp, reach)
         }
-        _ => shape_path(n).is_some_and(|path| hits_path(n, &path, lp, tol_l, !outline && is_closed(n) && fills_point(n, &path, lp), image)),
+        // Outline mode shows no border widths, so there only the outline counts.
+        _ => shape_path(n).is_some_and(|path| {
+            (!outline && hits_side_strokes(n, &path, lp, tol_l))
+                || hits_path(n, &path, lp, tol_l, !outline && is_closed(n) && fills_point(n, &path, lp), image)
+        }),
     }
 }
 
@@ -132,6 +137,29 @@ fn hits_path(n: &Node, path: &BezPath, lp: Point, tol: f64, inside: bool, image:
         return false;
     }
     near_path(path, lp, reach)
+}
+
+/// Whether `lp` is on one of `n`'s per-side borders, across its whole width. Where corners are
+/// rounded, `lp` must also be on the shape `path`, or as near it as the borders reach outside.
+fn hits_side_strokes(n: &Node, path: &BezPath, lp: Point, tol: f64) -> bool {
+    let Some(sides) = n.stroke.sides.filter(|_| n.kind.has_independent_corners() && n.has_visible_stroke()) else { return false };
+    let [t, r, b, l] = sides.map(|w| w.max(0.0));
+    // How much of each width lies outside the box.
+    let out = match n.stroke.align {
+        StrokeAlign::Inside => 0.0,
+        StrokeAlign::Center => 0.5,
+        StrokeAlign::Outside => 1.0,
+    };
+    let (x0, y0, x1, y1) = (-l * out, -t * out, n.width + r * out, n.height + b * out);
+    lp.x >= x0 - tol
+        && lp.x <= x1 + tol
+        && lp.y >= y0 - tol
+        && lp.y <= y1 + tol
+        && ((t > 0.0 && lp.y <= y0 + t + tol)
+            || (b > 0.0 && lp.y >= y1 - b - tol)
+            || (l > 0.0 && lp.x <= x0 + l + tol)
+            || (r > 0.0 && lp.x >= x1 - r - tol))
+        && (n.corners.uniform() == Some(0.0) || path.winding(lp) != 0 || near_path(path, lp, tol + out * t.max(r).max(b).max(l)))
 }
 
 /// Whether a visible fill of `n` covers local point `lp`: an image fill only where its pixels show.
@@ -188,14 +216,39 @@ pub fn masked_out(doc: &Document, parent: &Node, c: NodeId, pt: Point) -> bool {
     }
     let below = parent.children.iter().position(|k| *k == c).and_then(|i| parent.children.get(..i)).unwrap_or(&[]);
     let mask = below.iter().rev().filter_map(|k| doc.node(*k).map(|n| (*k, n))).find(|(_, n)| n.is_mask);
-    mask.is_some_and(|(m, n)| n.visible && !covers(doc, m, n, pt, 0))
+    mask.is_some_and(|(m, n)| n.visible && !lets_through(doc, m, n, pt, 0))
 }
 
-/// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw).
+/// Whether mask `id` lets what it masks show at `pt`: where it covers, unless it is fully
+/// transparent (a vector mask masks with its outline, whatever its opacity).
+fn lets_through(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
+    (n.mask_type == crate::MaskType::Vector || n.opacity > 0.0) && covers(doc, id, n, pt, depth)
+}
+
+/// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw:
+/// shown masks among them, and what lies over a mask only where that mask covers the point).
 fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize) -> bool {
-    depth < 512
-        && (hits_node_itself(doc, id, n, pt, 0.0, false, None)
-            || n.children.iter().any(|c| doc.node(*c).is_some_and(|k| k.visible && !k.is_mask && covers(doc, *c, k, pt, depth + 1))))
+    if depth >= 512 {
+        return false;
+    }
+    if hits_node_itself(doc, id, n, pt, 0.0, false, None) {
+        return true;
+    }
+    // Whether the nearest mask so far lets the point through (as in `masked_out`, a hidden one masks
+    // nothing); each child's coverage is worked out once.
+    let mut through = true;
+    for c in &n.children {
+        let Some(k) = doc.node(*c) else { continue };
+        if k.is_mask {
+            through = !k.visible || lets_through(doc, *c, k, pt, depth + 1);
+            if k.visible && k.show_mask && k.opacity > 0.0 && through {
+                return true;
+            }
+        } else if through && k.visible && k.opacity > 0.0 && covers(doc, *c, k, pt, depth + 1) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Like [`hit_leaf`], but only within layer `root` (it included).
@@ -463,26 +516,35 @@ pub fn marquee(doc: &Document, page: NodeId, rect: Rect, within: Option<NodeId>)
     doc.node(parent).map(|p| marquee_children(doc, p, rect)).unwrap_or_default()
 }
 
-/// Nodes on `page` a Cmd/Ctrl marquee selects: the innermost layers the marquee touches
-/// (frames, groups and instances are looked into; a container none of whose children are touched
-/// counts itself; boolean groups count as one shape).
-pub fn marquee_deep(doc: &Document, page: NodeId, rect: Rect) -> Vec<NodeId> {
+/// Nodes under `root` (a page, or a focus view's frame) a Cmd/Ctrl marquee selects: the layers
+/// wholly inside the marquee, each at the highest level it can be. A frame, group or instance the
+/// marquee only partly covers is looked into; a layer it only partly covers is left out; boolean
+/// groups count as one shape.
+pub fn marquee_deep(doc: &Document, root: NodeId, rect: Rect) -> Vec<NodeId> {
     fn walk(doc: &Document, parent: NodeId, rect: Rect, depth: usize, out: &mut Vec<NodeId>) {
         let Some(p) = doc.node(parent) else { return };
         for c in marquee_children(doc, p, rect) {
-            let before = out.len();
+            if marquee_encloses(doc, c, rect) {
+                out.push(c);
+                continue;
+            }
             let opens = doc.node(c).is_some_and(|n| !n.children.is_empty() && !matches!(n.kind, NodeKind::BooleanOp { .. }));
             if opens && depth < 256 {
                 walk(doc, c, rect, depth + 1, out);
-            }
-            if out.len() == before {
+            } else if opens {
+                // Past the depth limit the container stands for the layers it holds.
                 out.push(c);
             }
         }
     }
     let mut out = Vec::new();
-    walk(doc, page, rect, 0, &mut out);
+    walk(doc, root, rect, 0, &mut out);
     out
+}
+
+/// Whether layer `id`'s box lies wholly inside the marquee `rect` (edges included).
+fn marquee_encloses(doc: &Document, id: NodeId, rect: Rect) -> bool {
+    doc.world_bounds(id).is_some_and(|b| rect.contains_rect(b))
 }
 
 /// The visible, unlocked children of `p` the marquee touches (see [`marquee_touches`]).
