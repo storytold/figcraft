@@ -2040,6 +2040,8 @@ pub fn text_field_inline_named(ui: &mut Ui, id: Id, value: &str, rect: Rect, fon
             let edit = Rect::from_center_size(rect.center(), vec2(rect.width(), rect.height().max(FIELD_H)));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit));
             let r = crate::bidi::single_line(&mut child, te_id, &mut text, font, rect.width());
+            // The editor that takes the keyboard goes by the field's name too.
+            a11y::text(&r, name, &text);
             a11y::own_focus(&r);
             keep_focus(&r, started);
             crate::shortcuts::release_field_for_save(&r);

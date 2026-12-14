@@ -287,7 +287,8 @@ fn close_picker(app: &mut FigApp) {
     clear_picker_ui(app);
 }
 
-/// Keep an open image-adjustment picker attached to the selected image layer.
+/// Keep an open image-adjustment picker attached to the selected image layer, and close it (or a
+/// prototype background's) when another document or page shows.
 /// Other picker targets retain their existing selection ownership.
 fn sync_picker_target(app: &mut FigApp) -> bool {
     let Some(target) = app.ui.picker.clone() else {
@@ -315,8 +316,10 @@ fn sync_picker_target(app: &mut FigApp) -> bool {
         close_picker(app);
         return false;
     }
-    let image_owner =
-        matches!(target, PickerTarget::Paint { .. }) && current_paint(app, &target).is_some_and(|paint| matches!(paint.kind, PaintKind::Image(_)));
+    // An image paint and a page's prototype background belong to the document and page they were
+    // opened on: another tab or page closes the picker rather than edit what that one shows.
+    let image_owner = matches!(target, PickerTarget::PrototypeBackground)
+        || matches!(target, PickerTarget::Paint { .. }) && current_paint(app, &target).is_some_and(|paint| matches!(paint.kind, PaintKind::Image(_)));
     app.ui.picker_context = Some((target.clone(), uid, page, image_owner));
 
     let (fills, index, ids) = match &target {
