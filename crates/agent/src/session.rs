@@ -454,10 +454,19 @@ impl Agent {
         };
         let mut on_text = |t: &str| out(ChatEvent::Text(t.to_string()));
         let outcome = crate::cli::run(&turn, &mut on_text, cancel);
+        self.took_cli_outcome(kind, read_only, outcome, out)
+    }
+
+    /// Take in what a command-line turn in mode `read_only` came to; `true` when the person
+    /// stopped it. Its mode counts as the conversation's only once the turn ran to its end: one
+    /// stopped or failed (perhaps before the program started) leaves the note for the next try.
+    fn took_cli_outcome(&mut self, kind: ApiKind, read_only: bool, outcome: crate::cli::Outcome, out: &dyn Fn(ChatEvent)) -> Result<bool, String> {
         if let Some(s) = outcome.session {
             self.cli_session = Some((kind, s));
         }
-        self.cli_read_only = Some(read_only);
+        if !outcome.stopped && outcome.error.is_none() {
+            self.cli_read_only = Some(read_only);
+        }
         self.usage.input = self.usage.input.saturating_add(outcome.usage.input);
         self.usage.output = self.usage.output.saturating_add(outcome.usage.output);
         out(ChatEvent::Usage(self.usage));
@@ -1820,20 +1829,37 @@ mod tests {
     fn a_resumed_command_line_conversation_is_told_when_developer_mode_changes() {
         let mut agent = agent_for("https://api.example.com/v1", "m");
         agent.cli_session = Some((ApiKind::Codex, "s-1".into()));
+        // How the launcher ended a turn: it ran to its end, the person stopped it before the
+        // program started (the conversation's id comes back unchanged), or it couldn't start.
+        #[derive(Clone, Copy)]
+        enum End {
+            Ran,
+            Stopped,
+            Failed,
+        }
         // One conversation, as `cli_pass` runs its turns: the mode each turn reads in, and
         // whether its request starts with Developer Mode's note, with the note that it is off,
         // or with neither.
-        let mut turn = |read_only: bool| {
+        let mut turn = |read_only: bool, end: End| {
             agent.turn_read_only.store(read_only, Ordering::Relaxed);
             let sent = agent.cli_request("next", agent.cli_session.is_some());
-            agent.cli_read_only = Some(read_only);
+            let outcome = crate::cli::Outcome {
+                session: Some("s-1".into()),
+                usage: Usage::default(),
+                stopped: matches!(end, End::Stopped),
+                error: matches!(end, End::Failed).then(|| "can't start Codex".to_string()),
+            };
+            let _ = agent.took_cli_outcome(ApiKind::Codex, read_only, outcome, &|_| {});
             (sent.starts_with(crate::readonly::NOTE), sent.starts_with(crate::readonly::LEFT_NOTE), sent.ends_with("next"))
         };
-        assert_eq!(turn(false), (false, false, true), "Design, as it started: the prompt alone");
-        assert_eq!(turn(true), (true, false, true), "into Developer Mode: its note comes first");
-        assert_eq!(turn(true), (false, false, true), "still in it: not again");
-        assert_eq!(turn(false), (false, true, true), "back to Design: the note no longer holds");
-        assert_eq!(turn(false), (false, false, true), "and once is enough");
+        assert_eq!(turn(false, End::Ran), (false, false, true), "Design, as it started: the prompt alone");
+        assert_eq!(turn(true, End::Stopped), (true, false, true), "into Developer Mode: its note comes first");
+        assert_eq!(turn(true, End::Failed), (true, false, true), "stopped before it reached the program: sent again");
+        assert_eq!(turn(true, End::Ran), (true, false, true), "and again, until a turn ran");
+        assert_eq!(turn(true, End::Ran), (false, false, true), "still in it: not again");
+        assert_eq!(turn(false, End::Stopped), (false, true, true), "back to Design: the note no longer holds");
+        assert_eq!(turn(false, End::Ran), (false, true, true), "said again after the stopped try");
+        assert_eq!(turn(false, End::Ran), (false, false, true), "and once a turn ran, that is enough");
 
         // A new conversation gets the mode in its instructions instead.
         agent.turn_read_only.store(true, Ordering::Relaxed);
