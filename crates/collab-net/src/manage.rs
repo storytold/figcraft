@@ -113,8 +113,13 @@ pub(crate) fn hosting_capable(
     let requests = make_requests(guid_capable)?;
     let mut replies = Vec::with_capacity(requests.len());
     for r in requests {
-        send(&mut ws, &ClientMsg::Admin(r))?;
-        replies.push(reply(&mut ws, limits, admin)?);
+        if matches!(&r, Admin::Publish { .. }) {
+            let size = send_publish(&mut ws, r, info.max_file_mb)?;
+            replies.push(reply(&mut ws, limits, admin).map_err(|e| publish_error(&e, size, info.max_file_mb))?);
+        } else {
+            send(&mut ws, &ClientMsg::Admin(r))?;
+            replies.push(reply(&mut ws, limits, admin)?);
+        }
     }
     close(ws);
     Ok((info, replies, guid_capable))
@@ -263,6 +268,50 @@ fn send(ws: &mut Ws, msg: &ClientMsg) -> Result<(), String> {
     ws.send(Message::Binary(Bytes::from(bytes))).map_err(|e| format!("the connection to the server dropped ({e})"))
 }
 
+/// A public server can close the connection while an oversized publish is still being written
+/// (#3654). Try to recover its reason; the advertised file limit is also useful if the close
+/// cannot be read. Count the encoded message once, as in `send`.
+fn send_publish(ws: &mut Ws, request: Admin, max_file_mb: u64) -> Result<usize, String> {
+    let bytes = message::encode(&ClientMsg::Admin(request)).map_err(|e| e.to_string())?;
+    let size = bytes.len();
+    crate::net::queued(size);
+    if let Err(e) = ws.send(Message::Binary(Bytes::from(bytes))) {
+        let reason = publish_close_reason(ws).unwrap_or_else(|| format!("the connection to the server dropped ({e})"));
+        return Err(publish_error(&reason, size, max_file_mb));
+    }
+    Ok(size)
+}
+
+/// Best effort: a failed write may leave no readable close frame. Reuse the close-drain read
+/// deadline, rather than waiting the full request-reply timeout.
+fn publish_close_reason(ws: &mut Ws) -> Option<String> {
+    let until = std::time::Instant::now() + CLOSE_DRAIN;
+    ws.get_mut().read_until(Some(until));
+    while std::time::Instant::now() < until {
+        match ws.read() {
+            Ok(Message::Close(frame)) => return frame.map(|f| f.reason.to_string()).filter(|r| !r.is_empty()),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    None
+}
+
+/// The wire message and the stored snapshot differ in size, and the server may allow a larger
+/// message than its file limit. Only give size as context for a failure, never refuse an upload
+/// on this comparison alone.
+fn publish_error(reason: &str, size: usize, max_file_mb: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    if max_file_mb != 0 && size as u64 > max_file_mb.saturating_mul(MIB) {
+        format!(
+            "{reason}; the upload is {:.2} MiB and this server keeps files up to {max_file_mb} MiB. Try removing content or using another server",
+            size as f64 / MIB as f64
+        )
+    } else {
+        reason.to_string()
+    }
+}
+
 /// The next answer `pick` takes, or why there is none.
 fn reply<T>(ws: &mut Ws, limits: &NetLimits, pick: impl Fn(ServerMsg) -> Option<T>) -> Result<T, String> {
     // One deadline for the whole answer: pings, pongs and a message trickling in each renew the
@@ -297,6 +346,100 @@ fn reply<T>(ws: &mut Ws, limits: &NetLimits, pick: impl Fn(ServerMsg) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_large_publish_reports_the_advertised_file_limit() {
+        let reason = "the connection to the server dropped (broken pipe)";
+        let error = publish_error(reason, 9_801_656, 8);
+        assert!(error.contains(reason));
+        assert!(error.contains("9.35 MiB"));
+        assert!(error.contains("up to 8 MiB"));
+        assert_eq!(publish_error(reason, 8 << 20, 8), reason);
+        assert_eq!(publish_error(reason, 9 << 20, 0), reason);
+    }
+
+    /// Exercise the actual WebSocket send failure, not just its error formatter. Shutting down
+    /// the client's write half after the handshake forces the next socket write to fail without
+    /// depending on the kernel's send-buffer size or on a racing server close.
+    #[test]
+    fn failed_publish_socket_write_reports_the_advertised_file_limit() {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            // The half-closed client cannot send a complete publish or a Close frame.
+            assert!(ws.read().is_err());
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (transport, _, socket) = Duplex::split(stream, None).unwrap();
+        let (mut ws, _) = tungstenite::client(format!("ws://{addr}/"), transport).unwrap();
+        socket.shutdown(Shutdown::Write).unwrap();
+
+        let request = Admin::Publish { name: "x".repeat(1 << 20), snapshot: Vec::new() };
+        let result = send_publish(&mut ws, request, 1);
+        drop(ws);
+        server.join().unwrap();
+
+        let error = result.unwrap_err();
+        assert!(error.contains("the connection to the server dropped"), "{error}");
+        assert!(error.contains("up to 1 MiB"), "{error}");
+    }
+
+    /// A loopback server advertising 1 MiB receives a publish larger than that and answers
+    /// however the test asks. The client must not reject it on the wire size alone.
+    fn large_publish(serve: impl FnOnce(WebSocket<std::net::TcpStream>) + Send + 'static) -> Result<(HostInfo, Vec<AdminReply>), String> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws = tungstenite::accept(s).unwrap();
+            assert!(matches!(ws.read().unwrap(), Message::Binary(_)));
+            let info = HostInfo { open: true, max_file_mb: 1, ..HostInfo::default() };
+            let bytes = message::encode(&ServerMsg::Hosting(Box::new(info))).unwrap();
+            ws.send(Message::Binary(Bytes::from(bytes))).unwrap();
+            let Message::Binary(bytes) = ws.read().unwrap() else { panic!("expected a publish") };
+            assert!(bytes.len() > 1 << 20);
+            assert!(matches!(message::decode::<ClientMsg>(&bytes, 4 << 20).unwrap(), ClientMsg::Admin(Admin::Publish { .. })));
+            serve(ws);
+        });
+        let server = Endpoint { host: addr.to_string(), path: "/".into(), secure: false, cert: None };
+        let limits = NetLimits { request_reply_timeout: Duration::from_secs(5), ..NetLimits::default() };
+        let request = Admin::Publish { name: "x".repeat(1 << 20), snapshot: Vec::new() };
+        let result = hosting(&server, "", "", vec![request], &limits, Duration::from_secs(2));
+        thread.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn large_publish_that_loses_its_reply_includes_the_file_limit() {
+        let error = large_publish(|mut ws| {
+            use tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+            ws.close(Some(CloseFrame { code: CloseCode::Size, reason: "message too large".into() })).unwrap();
+        })
+        .unwrap_err();
+        assert!(error.contains("message too large"), "{error}");
+        assert!(error.contains("up to 1 MiB"), "{error}");
+    }
+
+    #[test]
+    fn a_large_publish_still_gets_the_servers_admin_reply() {
+        let (_, replies) = large_publish(|mut ws| {
+            let bytes = message::encode(&ServerMsg::Admin(Box::new(AdminReply::Done))).unwrap();
+            ws.send(Message::Binary(Bytes::from(bytes))).unwrap();
+            let _ = ws.read();
+        })
+        .unwrap();
+        assert_eq!(replies, vec![AdminReply::Done]);
+    }
 
     /// Whether `close` returns within 3 s against a server that never answers the close and does
     /// `serve` instead, with reads waiting up to `idle`.
