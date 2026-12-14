@@ -94,6 +94,27 @@ fn unix_eperm_is_a_denial_when_the_volume_supports_hard_links() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Opening a FIFO for reading must not block: `copy_backup`'s source open
+/// carries `O_NONBLOCK` on Unix, so a destination swapped for a named pipe
+/// after the metadata check opens immediately (and the caller's handle
+/// check then refuses it) instead of hanging the export until a writer
+/// appears. Without the flag this test hangs rather than fails.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn opening_a_fifo_for_read_does_not_block() {
+    let d = std::env::temp_dir().join(format!("figcraft-fifo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let fifo = d.join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success());
+    assert!(made, "mkfifo failed");
+    let dir = cap_std::fs::Dir::open_ambient_dir(&d, cap_std::ambient_authority()).unwrap();
+    let opened = super::open_read_no_block(&dir, Path::new("pipe")).expect("a FIFO opens without blocking");
+    assert!(!opened.metadata().unwrap().is_file(), "the handle names the FIFO, so the caller's check refuses it");
+    drop(opened);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A fresh folder for one test: `<tmp>/figcraft-roots-<name>-<pid>`, holding `root/`, `root2/`
 /// (a sibling whose name starts like the root's) and `outside/`.
 struct Fixture(PathBuf);

@@ -1221,6 +1221,30 @@ fn unc_parent_gate(parent_dir: &cap_std::fs::Dir, parent_path: &Path, backed_up:
     Err(EngineError::Other("automation path rejected: the destination folder changed while it was being written".to_string()))
 }
 
+/// Open `name` in `parent` for reading without ever blocking on a FIFO:
+/// on Unix the open carries `O_NONBLOCK`, so a source swapped for a named
+/// pipe after the caller's metadata check opens immediately and the
+/// caller's handle check rejects it — a plain read-open of a FIFO would
+/// block until a writer appears, hanging the export. (`O_NONBLOCK` is a
+/// no-op for the regular files this is used for.) Windows has no blocking
+/// FIFO open here, so the plain read-open stands there.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_read_no_block(parent: &cap_std::fs::Dir, name: &Path) -> std::io::Result<cap_std::fs::File> {
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        opts.custom_flags(0o4000); // O_NONBLOCK
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        opts.custom_flags(0x0004); // O_NONBLOCK
+    }
+    parent.open_with(name, &opts)
+}
+
 /// Copy the destination `src_name` in `parent` to the fresh name `bak_name`
 /// in the same handle — the backup fallback for filesystems without hard
 /// links (FAT32/exFAT): contents and permissions preserved, the name claimed
@@ -1232,7 +1256,8 @@ fn copy_backup(parent: &cap_std::fs::Dir, src_name: &Path, bak_name: &Path) -> s
     // Refuse non-regular destinations BEFORE opening: a read-open of a
     // FIFO blocks until a writer appears, and only regular files have
     // bytes to preserve in a recovery copy. (The by-name stat can race a
-    // replacement; the opened handle is re-checked just below.)
+    // replacement; the opened handle is re-checked just below, and the
+    // non-blocking open on Unix means even that race cannot hang here.)
     match parent.metadata(src_name) {
         Ok(m) if m.is_file() => {}
         Ok(_) => {
@@ -1243,9 +1268,7 @@ fn copy_backup(parent: &cap_std::fs::Dir, src_name: &Path, bak_name: &Path) -> s
         }
         Err(e) => return Err(e),
     }
-    let mut read_opts = cap_std::fs::OpenOptions::new();
-    read_opts.read(true);
-    let mut src = parent.open_with(src_name, &read_opts)?;
+    let mut src = open_read_no_block(parent, src_name)?;
     if !src.metadata().is_ok_and(|m| m.is_file()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
