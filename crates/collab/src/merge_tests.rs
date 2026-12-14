@@ -163,6 +163,36 @@ fn tree_moves_merge_and_conflict_per_layer() {
     assert_eq!(merged(&f, &p, Side::Main).node(k[3]).unwrap().parent, Some(g));
 }
 
+/// A brush saved under the same name on both sides: the same outline merges as one brush, both
+/// ways, without a conflict; different outlines conflict, and the side picked wins, both ways.
+#[test]
+fn brushes_saved_on_both_sides_under_one_name_merge() {
+    let shape = |path: &str| figcraft_doc::BrushShape { name: "Star".into(), scatter: false, path: path.into() };
+    let (one, other) = (shape("M0 -0.5L1 0L0 0.5Z"), shape("M0 0.5L1 0L0 -0.5Z"));
+    let mut f = files();
+    f.branch.brushes.push(one.clone());
+    f.main.brushes.push(one.clone());
+    let p = plan_of(&f);
+    assert!(p.conflicts.is_empty(), "{:?}", p.conflicts);
+    for (into, from) in [(&f.main, Side::Branch), (&f.branch, Side::Main)] {
+        let (doc, _) = p.merge(into, from, &|_| None).unwrap();
+        assert_eq!(doc.brushes, vec![one.clone()], "into {:?}", from.other());
+    }
+
+    let mut f = files();
+    f.branch.brushes.push(one.clone());
+    f.main.brushes.push(other.clone());
+    let p = plan_of(&f);
+    let keys: Vec<String> = p.conflicts.iter().map(|c| c.key.to_string()).collect();
+    assert_eq!(keys, ["brush/Star"]);
+    for (into, from) in [(&f.main, Side::Branch), (&f.branch, Side::Main)] {
+        for (pick, want) in [(Side::Branch, &one), (Side::Main, &other)] {
+            let (doc, _) = p.merge(into, from, &all(pick)).unwrap();
+            assert_eq!(doc.brushes, vec![want.clone()], "into {:?}, picking {pick:?}", from.other());
+        }
+    }
+}
+
 #[test]
 fn styles_merge_per_entry() {
     let mut f = files();

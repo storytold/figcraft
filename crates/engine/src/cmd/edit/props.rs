@@ -426,8 +426,10 @@ pub(super) fn save_brush(s: &mut Session, p: &Value) -> Result<Value> {
     let name = match given {
         Some(name) => name.trim().to_string(),
         None => {
+            // Trimmed again once cut, so the name returned is the one a `name` given finds.
             let base: String = n.name.trim().chars().take(MAX_BRUSH_NAME - 6).collect();
-            let base = if base.is_empty() { "Brush".to_string() } else { base };
+            let base = base.trim_end();
+            let base = if base.is_empty() { "Brush".to_string() } else { base.to_string() };
             // A new brush every time: "Star", then "Star 2", "Star 3"…
             std::iter::once(base.clone()).chain((2..).map(|k| format!("{base} {k}"))).find(|x| !taken(x)).unwrap_or(base)
         }

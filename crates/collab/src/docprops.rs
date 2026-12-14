@@ -445,9 +445,23 @@ fn diff_brushes(a: &[BrushShape], b: &[BrushShape], out: &mut Vec<Change>) -> Re
     Ok(())
 }
 
+/// The refusal for a live edit (`changes`, to `doc`) that adds a brush under a name `doc` has
+/// saved already: someone saved one of that name meanwhile, and saving never replaces a brush
+/// unasked. Checked where a peer's edit is admitted (to the document or a shared branch), not when
+/// changes apply, so merges, replays and catch-ups that bring the same name in still apply.
+pub(crate) fn brush_saved_meanwhile(doc: &Document, changes: &[Change]) -> Option<String> {
+    changes.iter().find_map(|c| match c {
+        Change::Put { entry: Entry::Brush(name), value }
+            if value.0.get(NEW_BRUSH) == Some(&serde_json::Value::Bool(true)) && doc.brushes.iter().any(|x| x.name == *name) =>
+        {
+            Some(format!("brush: a brush named {name:?} was saved meanwhile; save this one under another name"))
+        }
+        _ => None,
+    })
+}
+
 /// Put saved brush `name` (a peer's claim): replaced where it is, or added at the end within the
-/// limits `stroke.saveBrush` keeps. A put that adds a brush is refused where one of that name is
-/// saved already (someone saved it meanwhile): saving never replaces a brush unasked.
+/// limits `stroke.saveBrush` keeps.
 fn put_brush(doc: &mut Document, name: &str, value: &Json) -> Result<(), Error> {
     let shape: BrushShape = value.read("brush")?;
     if shape.name != name {
@@ -455,10 +469,6 @@ fn put_brush(doc: &mut Document, name: &str, value: &Json) -> Result<(), Error> 
     }
     if name.trim().is_empty() || name.chars().count() > MAX_BRUSH_NAME {
         return Err(Error::Invalid(format!("brush: a name has 1–{MAX_BRUSH_NAME} characters")));
-    }
-    let adds = value.0.get(NEW_BRUSH) == Some(&serde_json::Value::Bool(true));
-    if adds && doc.brushes.iter().any(|x| x.name == name) {
-        return Err(Error::Invalid(format!("brush: a brush named {name:?} was saved meanwhile; save this one under another name")));
     }
     if let Some(x) = doc.brushes.iter_mut().find(|x| x.name == name) {
         *x = shape;

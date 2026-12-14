@@ -90,7 +90,14 @@ pub fn normalized(path: &BezPath, kind: BrushKind) -> Option<BezPath> {
     let closed = els.windows(2).all(|w| !matches!(w[1], PathEl::MoveTo(_)) || matches!(w[0], PathEl::ClosePath))
         && matches!(els.last(), Some(PathEl::ClosePath));
     let b = path.bounding_box();
-    if !closed || !b.is_finite() || b.width() <= 1e-9 || b.height() <= 1e-9 || path.area().abs() < 1e-9 * b.area() {
+    if !closed || !b.is_finite() || b.width() <= 1e-9 || b.height() <= 1e-9 {
+        return None;
+    }
+    // Filled by the non-zero rule: contours wound opposite ways can cancel in the signed area while
+    // both are filled, so a path whose signed area comes to nothing is measured by its silhouette.
+    let least = 1e-9 * b.area();
+    let filled = || crate::normalize_with_rule(path, false).is_ok_and(|s| figcraft_geom::split_subpaths(&s).iter().any(|c| c.area().abs() >= least));
+    if path.area().abs() < least && !filled() {
         return None;
     }
     let xf = match kind {
@@ -608,39 +615,63 @@ const SILHOUETTE_COLUMNS: usize = 256;
 
 /// `flat` ([`flattened`] `unit`) within `room` (at least 8) elements once stretched a single step
 /// along x (a point each and a close per subpath): as it is when it fits, else the shape's
-/// silhouette, its whole extent across in each of a few columns along it (a full-width band where
-/// it has none), so what it covers stays covered.
+/// silhouette (a full-width band where it has none), so what it covers stays covered. The
+/// silhouette is measured over each of a few columns' whole width, not at one place in it, and
+/// drawn through the columns' edges at the wider extent of the two columns there: between two
+/// edges the band then covers all its column holds, a narrow spike included.
 fn coarse(unit: &BezPath, flat: &[(bool, Point)], room: usize) -> Vec<(bool, Point)> {
     let cost = flat.len() + flat.iter().filter(|p| p.0).count();
     if cost <= room {
         return flat.to_vec();
     }
-    // Two points per column, the band's two ends on each side, closing back to the start.
+    // A point per column edge on each side (at most one more than the columns), closing back to the
+    // start.
     let columns = (room.saturating_sub(6) / 2).clamp(1, SILHOUETTE_COLUMNS);
-    let (mut tops, mut winding) = (Vec::new(), 1);
-    for i in 0..columns {
-        let x = (i as f64 + 0.5) / columns as f64;
-        let pieces = section(unit, x);
-        let top = pieces.iter().map(|p| p.0.min(p.1)).reduce(f64::min);
-        let bottom = pieces.iter().map(|p| p.0.max(p.1)).reduce(f64::max);
-        if let (Some(t), Some(b)) = (top, bottom) {
-            if tops.is_empty() {
-                winding = pieces[0].2;
-            }
-            tops.push((x, t, b));
+    let n = columns as f64;
+    // Each column's extent across: every edge's part within the column, at its two ends.
+    let mut span = vec![(f64::INFINITY, f64::NEG_INFINITY); columns];
+    for w in flat.windows(2) {
+        let ((_, a), (starts, b)) = (w[0], w[1]);
+        let (lo, hi) = (a.x.min(b.x), a.x.max(b.x));
+        if starts || hi < 0.0 || lo > 1.0 {
+            continue;
+        }
+        let first = (lo * n).floor().clamp(0.0, n - 1.0) as usize;
+        let last = (hi * n).floor().clamp(0.0, n - 1.0) as usize;
+        for (c, s) in span.iter_mut().enumerate().take(last + 1).skip(first) {
+            let (x0, x1) = ((c as f64 / n).max(lo), ((c + 1) as f64 / n).min(hi));
+            let y = |x: f64| a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x);
+            let (ya, yb) = if (b.x - a.x).abs() < 1e-12 { (a.y, b.y) } else { (y(x0), y(x1)) };
+            *s = (s.0.min(ya).min(yb), s.1.max(ya).max(yb));
         }
     }
+    let covered = |c: usize| span.get(c).copied().filter(|s| s.0 <= s.1);
+    let mut tops = Vec::new();
+    for k in 0..=columns {
+        let sides = [k.checked_sub(1).and_then(covered), covered(k)];
+        let (t, b) = sides.iter().flatten().fold((f64::INFINITY, f64::NEG_INFINITY), |acc, s| (acc.0.min(s.0), acc.1.max(s.1)));
+        if t <= b {
+            tops.push((k as f64 / n, t, b));
+        }
+    }
+    // Wound as the shape is where it is first found across.
+    let winding = (0..columns).find_map(|c| section(unit, (c as f64 + 0.5) / n).first().map(|p| p.2)).unwrap_or(1);
     if tops.is_empty() {
         tops.push((0.5, -0.5, 0.5));
     }
     let (first, last) = (tops[0], tops[tops.len() - 1]);
-    let ends: Vec<(f64, f64, f64)> = [(0.0, first.1, first.2)].into_iter().chain(tops).chain([(1.0, last.1, last.2)]).collect();
+    let head = (first.0 > 0.0).then_some((0.0, first.1, first.2));
+    let tail = (last.0 < 1.0).then_some((1.0, last.1, last.2));
+    let ends: Vec<(f64, f64, f64)> = head.into_iter().chain(tops).chain(tail).collect();
     let mut pts: Vec<Point> = ends.iter().map(|&(x, t, _)| Point::new(x, t)).collect();
     pts.extend(ends.iter().rev().map(|&(x, _, b)| Point::new(x, b)));
     // Wound as the shape is, so it unites with the caps and joins drawn on its sections.
     let mut c = BezPath::new();
     crate::width::push_contour(&mut c, pts.iter().copied());
-    if c.winding(Point::new(first.0, (first.1 + first.2) / 2.0)).signum() != winding.signum() {
+    // Tested between its first two points (at least two: the band always spans some width).
+    let (e0, e1) = (ends[0], ends.get(1).copied().unwrap_or(ends[0]));
+    let inside = Point::new((e0.0 + e1.0) / 2.0, (e0.1 + e0.2 + e1.1 + e1.2) / 4.0);
+    if c.winding(inside).signum() != winding.signum() {
         pts.reverse();
     }
     let start = pts[0];

@@ -502,6 +502,20 @@ fn transparent_areas_are_left_out_of_a_brush() {
     }
 }
 
+/// A name made from a long layer name, cut where a space falls, comes back without the space, so
+/// passing it back with `replace` replaces that brush rather than saving another.
+#[test]
+fn a_name_cut_from_a_long_layer_name_round_trips() {
+    let mut s = Session::new();
+    let name = format!("{} {}", "a".repeat(figcraft_doc::MAX_BRUSH_NAME - 7), "b".repeat(20));
+    let star = id(s.execute("node.create", &json!({"type": "star", "x": 0, "y": 0, "width": 40, "height": 40, "name": name})).unwrap());
+    let saved = s.execute("stroke.saveBrush", &json!({"ids": [star]})).unwrap()["name"].as_str().unwrap().to_string();
+    assert_eq!(saved, saved.trim(), "{saved:?}");
+    s.execute("stroke.saveBrush", &json!({"ids": [star], "name": saved, "scatter": true, "replace": true})).unwrap();
+    let brushes = &s.doc().unwrap().brushes;
+    assert_eq!(brushes.iter().map(|b| (b.name.as_str(), b.scatter)).collect::<Vec<_>>(), [(saved.as_str(), true)]);
+}
+
 /// Options that can't be read are refused rather than read as their defaults: nothing is saved or
 /// replaced.
 #[test]

@@ -402,6 +402,29 @@ fn a_detailed_stretch_brush_stays_within_its_budget() {
     assert!(!out.elements().is_empty() && out.elements().len() <= MAX_STRETCH_POINTS, "{} elements", out.elements().len());
 }
 
+/// On a path with so many lines that each draws the brush as its silhouette, a narrow spike away
+/// from the middle of the silhouette's columns still shows: the band reaches as far across as the
+/// spike does.
+#[test]
+fn a_coarse_stretch_brush_keeps_its_narrow_spikes() {
+    use crate::brush::{MAX_STRETCH_POINTS, MIN_STRETCH_SHARE};
+    use figcraft_doc::BrushShape;
+    // A bar 10 deep with a spike 0.4 wide reaching 30 past it, a fifth of the way along.
+    let spiked = "M0 0 L19.8 0 L20 -30 L20.2 0 L100 0 L100 10 L0 10 Z";
+    let b = Brush { custom: Some(Box::new(BrushShape { name: "Spike".into(), scatter: false, path: spiked.into() })), ..brush("Spike") };
+    let rows = MAX_STRETCH_POINTS / MIN_STRETCH_SHARE;
+    let mut path = BezPath::new();
+    for k in 0..rows {
+        path.move_to((0.0, k as f64 * 20.0));
+        path.line_to((200.0, k as f64 * 20.0));
+    }
+    let out = outline(&path, 10.0, &props(10.0, &b), &b).unwrap();
+    let first: Vec<BezPath> = figcraft_geom::split_subpaths(&out).into_iter().filter(|s| s.bounding_box().center().y.abs() < 10.0).collect();
+    let across = first.iter().map(Shape::bounding_box).reduce(|a, c| a.union(c)).unwrap();
+    // The whole shape spans one weight (10) across; the bar alone a quarter of it.
+    assert!(across.height() > 9.0, "the spike is drawn: {across:?}");
+}
+
 /// A closed outline becomes a brush shape fitted to brush units; an open, flat or overly detailed
 /// one doesn't, and a stroke carrying a shape that isn't one draws no brush.
 #[test]
@@ -417,6 +440,11 @@ fn a_closed_outline_becomes_a_brush_shape() {
     open.truncate(open.elements().len() - 1);
     assert!(normalized(&open, BrushKind::Stretch).is_none(), "open");
     assert!(normalized(&BezPath::from_svg("M0 0 L10 0 L20 0 Z").unwrap(), BrushKind::Scatter).is_none(), "no area");
+    // Two squares apart, wound opposite ways: their signed areas cancel, yet both are filled.
+    let pair = BezPath::from_svg("M0 0 L10 0 L10 10 L0 10 Z M20 0 L20 10 L30 10 L30 0 Z").unwrap();
+    assert!(pair.area().abs() < 1e-9, "the signed areas cancel");
+    let pair = normalized(&pair, BrushKind::Stretch).expect("filled by the non-zero rule");
+    assert!(pair.winding(Point::new(0.1, 0.0)) != 0 && pair.winding(Point::new(0.9, 0.0)) != 0, "both squares");
     let mut busy = BezPath::new();
     for i in 0..MAX_CUSTOM_ELEMENTS {
         let x = i as f64 * 3.0;

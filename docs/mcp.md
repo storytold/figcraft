@@ -3227,7 +3227,11 @@ through the outlines of its layers.
   `stroke.deleteBrush {name}`. `stroke.brushes` lists the built-in brushes, then the saved ones. In
   the Design panel, Stroke settings ▸ Brush lists the saved brushes after the built-in ones, and
   *Save as stretch brush* and *Save as scatter brush* save the one selected layer as a new brush, under its name (numbered when taken);
-  the canvas and layer right-click menu offers the same two for one such layer, stroked or not.
+  Stroke settings opens once the selection has a stroke, so a new shape without one is saved from
+  the canvas and layer right-click menu, which offers the same two for one such layer, stroked or
+  not. Neither saves in Developer Mode, which only inspects. In a live session, a brush saved under
+  a name someone else saved meanwhile is refused with a message naming it, rather than replacing
+  theirs.
 - **Dynamic strokes**: `node.set {dynamicStroke: {frequency?, wiggle?, smoothing?}}` draws a
   layer's stroke along its path wobbled from side to side like a hand-drawn line (`true` takes the
   defaults, `null` or `false` follows the path again; `get_node` shows `dynamicStroke`). Keys left

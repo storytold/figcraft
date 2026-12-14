@@ -412,6 +412,68 @@ fn an_older_peer_editing_a_branch_stroke_keeps_its_brush_outline() {
     assert_eq!(head_stroke(&mut server).brush, None, "taking the brush off still does");
 }
 
+/// A brush saved as new, as a peer's edit carries it.
+fn new_brush(name: &str, path: &str) -> Change {
+    let mut value = Json::of(&figcraft_doc::BrushShape { name: name.into(), scatter: false, path: path.into() }).unwrap();
+    if let serde_json::Value::Object(o) = &mut value.0 {
+        o.insert("new".into(), serde_json::Value::Bool(true));
+    }
+    Change::Put { entry: Entry::Brush(name.into()), value }
+}
+
+/// Two people saving different outlines under one name on a shared branch: the first is kept and
+/// the second is refused, naming the brush, rather than dropped without a word.
+#[test]
+fn a_brush_saved_meanwhile_on_a_shared_branch_is_refused_by_name() {
+    let (d, _, _, _) = doc();
+    let mut server = Server::new(d, "tok", Limits::default());
+    let a = join_editor(&mut server, "Ada");
+    let b = join_editor(&mut server, "Bo");
+    server.receive(a, create_req("b1", "Brushes", server.seq(), Vec::new(), Vec::new()));
+    let edit = |server: &mut Server, who: u32, c: Change| {
+        server.receive(who, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![c] })))
+    };
+    assert!(!is_rejected(&edit(&mut server, a, new_brush("Star", "M0 -0.5L1 0L0 0.5Z")), a));
+    let outs = edit(&mut server, b, new_brush("Star", "M0 0.5L1 0L0 -0.5Z"));
+    assert!(
+        matches!(outs.as_slice(), [Outgoing::To(to, ServerMsg::Branch(ev))]
+            if *to == b && matches!(ev.as_ref(), BranchEvent::Rejected { reason, .. } if reason.contains("Star"))),
+        "{outs:?}"
+    );
+}
+
+/// A layer drawn with a saved brush that reaches a shared branch from main through an older peer's
+/// update (which carries the stroke without the outline it couldn't read) keeps its outline.
+#[test]
+fn an_older_peers_update_from_main_keeps_brush_outlines() {
+    let (d, _, _, rect) = doc();
+    let mut server = Server::new(d, "tok", Limits::default());
+    let older = crate::message::client_version().replace(" brushes", "");
+    let (old_id, _) = join_as(&mut server, Hello { client_version: older, ..hello("Old") }, Access::Edit);
+    let a_id = join_editor(&mut server, "Ada");
+    server.receive(a_id, create_req("b1", "Brushes", server.seq(), Vec::new(), Vec::new()));
+    // Main draws the rectangle with a saved brush after the branch was made.
+    let shape = figcraft_doc::BrushShape { name: "Star".into(), scatter: true, path: "M0 -0.5L0.3 0.4L-0.3 0.4Z".into() };
+    let brush = figcraft_doc::Brush { custom: Some(Box::new(shape)), ..figcraft_doc::Brush::new("Star") };
+    let mut stroke = server.document().node(rect).unwrap().stroke.clone();
+    stroke.brush = Some(brush.clone());
+    let set = |s: &figcraft_doc::StrokeProps| Change::Set { id: rect, prop: Prop::Stroke, value: Json::of(s).unwrap() };
+    let out = server.receive(a_id, ClientMsg::Changes { base_seq: server.seq(), batch_id: 1, changes: vec![set(&stroke)] });
+    assert!(out.iter().any(|o| matches!(o, Outgoing::All(ServerMsg::Changes(_)) | Outgoing::To(_, ServerMsg::Changes(_)))), "{out:?}");
+    // The older peer brings it into the branch as it read it.
+    let mut read = stroke.clone();
+    read.brush.as_mut().unwrap().custom = None;
+    let update = BranchReq::UpdateFromMain { id: "b1".into(), base_changes: vec![set(&read)], head_changes: vec![set(&read)] };
+    assert!(!is_rejected(&server.receive(old_id, ClientMsg::Branch(Box::new(update))), old_id));
+    let (_, out) = join_as(&mut server, hello("Cy"), Access::Edit);
+    let list = out.into_iter().find_map(|o| if let Outgoing::To(_, ServerMsg::Branches(l)) = o { Some(l) } else { None }).unwrap();
+    let mut rep = server.replica().clone();
+    rep.apply(&list[0].base_diff, crate::Mode::Lenient).unwrap();
+    assert_eq!(rep.document().node(rect).unwrap().stroke.brush, Some(brush.clone()), "the branch's base");
+    rep.apply(&list[0].head_diff, crate::Mode::Lenient).unwrap();
+    assert_eq!(rep.document().node(rect).unwrap().stroke.brush, Some(brush), "the branch's head");
+}
+
 /// A branch-capable peer built before document plugin data gets shared branches without it: in the
 /// branch list it joins with, and in creations and edits.
 #[test]

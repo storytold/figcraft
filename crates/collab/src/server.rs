@@ -645,7 +645,7 @@ impl Server {
     fn as_meant(&self, from: u32, doc: &Document, changes: &[Change]) -> Vec<Change> {
         let mut changes = changes.to_vec();
         if !self.reads(from).brushes {
-            keep_brush_shapes(doc, &mut changes);
+            keep_brush_shapes(&[doc, self.state.document()], &mut changes);
         }
         changes
     }
@@ -719,7 +719,7 @@ impl Server {
                     _ => {
                         denied = false;
                         if !self.reads(from).brushes {
-                            keep_brush_shapes(self.state.document(), &mut changes);
+                            keep_brush_shapes(&[self.state.document()], &mut changes);
                         }
                         self.accept(from, base_seq, &changes)
                     }
@@ -868,6 +868,9 @@ impl Server {
             {
                 return Err(Error::Invalid(format!("new node {id} isn't in client {from}'s id space")));
             }
+        }
+        if let Some(why) = docprops::brush_saved_meanwhile(self.state.document(), changes) {
+            return Err(Error::Invalid(why));
         }
         let mut next = self.state.clone();
         let applied = next.apply(changes, Mode::Strict)?;
@@ -1261,6 +1264,9 @@ impl Server {
             return self.branch_reject(from, &id, "branch base couldn't be applied");
         };
         let head_diff = self.as_meant(from, base.document(), &head_diff);
+        if let Some(why) = docprops::brush_saved_meanwhile(base.document(), &head_diff) {
+            return self.branch_reject(from, &id, why);
+        }
         if self.branch_entries_ok(from, self.state.document(), &base_diff, base.document(), &[], None).is_none()
             || !self.branch_node_ids_ok(from, &head_diff, &[base.document()], None)
         {
@@ -1306,6 +1312,9 @@ impl Server {
         };
         let branch = &self.branches[bi];
         let changes = &self.as_meant(from, branch.head.document(), changes)[..];
+        if let Some(why) = docprops::brush_saved_meanwhile(branch.head.document(), changes) {
+            return self.branch_reject(from, id, why);
+        }
         // A version in the branch's history may bring back what was deleted since (a restore).
         let versions = branch.versions.iter().map(|v| v.doc.document());
         let existing: Vec<&Document> = [branch.head.document(), branch.base.document()].into_iter().chain(versions.clone()).collect();
@@ -1641,17 +1650,35 @@ impl Server {
 /// `changes` from a peer that can't read saved brushes, made to mean what it meant: such a peer
 /// drops the outline a stroke's brush carries when it reads the stroke, so a stroke it sends back
 /// still naming the layer's brush keeps the outline the layer has (changing the weight doesn't
-/// erase the brush). A stroke naming another brush, or none, goes as sent.
-fn keep_brush_shapes(doc: &Document, changes: &mut [Change]) {
+/// erase the brush). The outline comes from the first of `sources` whose layer of that id draws
+/// with a brush of that name: the document or branch the changes apply to, then the main document
+/// (where a layer brought into a branch from main has it). Strokes set and strokes of layers
+/// created whole (as an update from main brings them) both count. A stroke naming another brush,
+/// or none, goes as sent.
+fn keep_brush_shapes(sources: &[&Document], changes: &mut [Change]) {
     for c in changes {
-        let Change::Set { id, prop: Prop::Stroke, value } = c else { continue };
-        let Some(had) = doc.node(*id).and_then(|n| n.stroke.brush.as_ref()).filter(|b| b.custom.is_some()) else { continue };
-        let Ok(mut stroke) = value.read::<figcraft_doc::StrokeProps>("stroke") else { continue };
-        let Some(brush) = stroke.brush.as_mut().filter(|b| b.custom.is_none() && b.preset == had.preset) else { continue };
-        brush.custom.clone_from(&had.custom);
-        if let Ok(v) = Json::of(&stroke) {
-            *value = v;
+        match c {
+            Change::Set { id, prop: Prop::Stroke, value } => keep_brush_shape(sources, *id, value),
+            Change::Create { id, props, .. } => {
+                for (_, value) in props.iter_mut().filter(|(p, _)| *p == Prop::Stroke) {
+                    keep_brush_shape(sources, *id, value);
+                }
+            }
+            _ => {}
         }
+    }
+}
+
+/// [`keep_brush_shapes`] for layer `id`'s stroke `value`.
+fn keep_brush_shape(sources: &[&Document], id: NodeId, value: &mut Json) {
+    let Ok(mut stroke) = value.read::<figcraft_doc::StrokeProps>("stroke") else { return };
+    let Some(brush) = stroke.brush.as_mut().filter(|b| b.custom.is_none()) else { return };
+    let had =
+        sources.iter().find_map(|d| d.node(id).and_then(|n| n.stroke.brush.as_ref()).filter(|b| b.custom.is_some() && b.preset == brush.preset));
+    let Some(had) = had else { return };
+    brush.custom.clone_from(&had.custom);
+    if let Ok(v) = Json::of(&stroke) {
+        *value = v;
     }
 }
 

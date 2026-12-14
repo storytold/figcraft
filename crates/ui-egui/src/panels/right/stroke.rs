@@ -346,7 +346,10 @@ fn brush_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], brush: Option<Option
                 ui.separator();
                 for (text, scatter) in [(tr("Save as stretch brush"), false), (tr("Save as scatter brush"), true)] {
                     if menu_item(ui, text, "") {
-                        app.run("stroke.saveBrush", json!({"ids": [id], "scatter": scatter}));
+                        // Developer Mode (the Motion inspector still shows these) only inspects.
+                        if !crate::menus::dev_mode_refuses(app, "stroke.saveBrush") {
+                            app.run("stroke.saveBrush", json!({"ids": [id], "scatter": scatter}));
+                        }
                         ui.close();
                     }
                 }
