@@ -1967,10 +1967,9 @@ fn unc_backup(parent_dir: &cap_std::fs::Dir, resolved: &Path, parent_path: &Path
 
 /// The [`write_anchored`] counterpart for a root on another computer, where
 /// cap-primitives' path-building operations (create-dir, rename, remove) are
-/// broken (see [`is_unc_root`]) but handle-relative opens work. Parents are
-/// ensured by anchored traversal ([`the anchored existing-folder walk`]: each missing
-/// component's unavoidable pathname `mkdir` is bracketed by anchored opens
-/// and identity checks, with cleanup only through verified pathnames), the
+/// broken (see [`is_unc_root`]) but handle-relative opens work. The parent
+/// is walked anchored, creating nothing (a missing component refuses,
+/// naming the first missing folder — see [`unc_confined_refusal`]), the
 /// parent pathname is verified before anything is staged, the staging file
 /// is created exclusively in the anchored parent handle, an existing
 /// destination is hard-linked aside by pathname under an exclusively
@@ -1997,11 +1996,6 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
     let rel = resolved.strip_prefix(root).map_err(|_| refused("resolved path is outside its write root"))?;
     let file_name = rel.file_name().ok_or_else(|| refused("the destination has no file name"))?;
     let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
-    // Ensure the parent by anchored traversal: existing components are
-    // opened through handles; a missing component's single pathname `mkdir`
-    // is bracketed by anchored re-open and identity verification (see
-    // `the anchored existing-folder walk`), so creation on an authorized share keeps
-    // working without ever descending through an unverified folder.
     // Walk the parent anchored, creating nothing: exports into folders
     // that already exist on the share keep working (the previous writer's
     // behavior), while a missing parent — whose creation cannot be
