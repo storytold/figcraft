@@ -51,6 +51,47 @@ pub(crate) fn editor_rect(ctx: &egui::Context) -> Option<Rect> {
     ctx.memory(|m| m.area_rect(editor_area()))
 }
 
+/// The undo label of an overlay background's opacity scrub.
+const OVBG_SCRUB: &str = "Overlay background";
+
+/// The overlay background opacity scrub in progress: (document uid, its action, the pass its row
+/// was last drawn in).
+fn ovbg_scrub_id() -> Id {
+    Id::unique("proto_ovbg_scrub")
+}
+
+/// The row of the scrub in progress was drawn this pass (the pointer may rest without an edit).
+fn keep_scrub(ctx: &egui::Context, document: u64, slot: &Slot) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        if let Some(entry) = d.get_temp::<(u64, Slot, u64)>(ovbg_scrub_id())
+            && entry.0 == document
+            && entry.1 == *slot
+        {
+            d.insert_temp(ovbg_scrub_id(), (document, slot.clone(), pass));
+        }
+    });
+}
+
+/// Finish an overlay background opacity scrub whose row went away before the drag ended (the
+/// interaction editor closed under it, the layer was deselected): it is committed as its own
+/// undo step in the file it was made in, so later edits get theirs. Called every frame.
+pub(crate) fn finish_lost_scrub(app: &mut FigApp, ctx: &egui::Context) {
+    let Some((document, _, at)) = ctx.data(|d| d.get_temp::<(u64, Slot, u64)>(ovbg_scrub_id())) else { return };
+    if at + 1 >= ctx.cumulative_pass_nr() {
+        return;
+    }
+    ctx.data_mut(|d| d.remove::<(u64, Slot, u64)>(ovbg_scrub_id()));
+    let Some(index) = app.session.docs.iter().position(|d| d.uid == document) else { return };
+    if app.session.docs[index].interaction.as_ref().is_none_or(|it| it.label != OVBG_SCRUB) {
+        return;
+    }
+    let active = app.session.active;
+    app.session.active = index;
+    let _ = app.session.commit_interaction();
+    app.session.active = active;
+}
+
 /// Delete the selected interaction (when one is active in the Prototype tab).
 /// Returns true if an interaction was deleted.
 pub fn delete_selected_interaction(app: &mut FigApp, ctx: &egui::Context) -> bool {
@@ -1128,7 +1169,10 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
             if let Some(bg) = background {
                 row(ui, 32.0, |ui| {
                     let sw = widgets::swatch(ui, &Paint::solid(bg), 16.0);
-                    app.picker_control(crate::colorpicker::PickerTarget::OverlayBackground { slot: slot.clone() }, &sw);
+                    if let Ok(ds) = app.session.ds() {
+                        let target = crate::colorpicker::PickerTarget::OverlayBackground { slot: slot.clone(), document: ds.uid };
+                        app.picker_control(target, &sw);
+                    }
                     if let Some(h) = widgets::text_field(ui, slot.id("proto_ovbg"), &bg.to_hex(), 96.0, "")
                         && let Some(c) = figcraft_color::Color::from_hex_or_name(&h)
                     {
@@ -1136,14 +1180,26 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
                     }
                     let alpha = (bg.a * 100.0).round();
                     let edit = widgets::number_field(ui, slot.id("proto_ovbg_a"), Lead::None, Some(f64::from(alpha)), "%", 64.0, 1.0);
+                    let document = app.session.ds().map_or(0, |d| d.uid);
                     let (v, scrub) = match edit {
                         Some(FieldEdit::Set(v)) => (v, None),
                         Some(FieldEdit::Scrub(v, done)) => (v, Some(done)),
-                        None => return,
+                        None => {
+                            keep_scrub(ui.ctx(), document, slot);
+                            return;
+                        }
                     };
                     // A scrub shows on the overlay's backdrop as it moves and undoes as one step.
                     if scrub.is_some() {
-                        let _ = app.session.begin_interaction("Overlay background");
+                        let _ = app.session.begin_interaction(OVBG_SCRUB);
+                    }
+                    match scrub {
+                        Some(false) => {
+                            let pass = ui.ctx().cumulative_pass_nr();
+                            ui.ctx().data_mut(|d| d.insert_temp(ovbg_scrub_id(), (document, slot.clone(), pass)));
+                        }
+                        Some(true) => ui.ctx().data_mut(|d| d.remove::<(u64, Slot, u64)>(ovbg_scrub_id())),
+                        None => {}
                     }
                     if v.is_finite() {
                         let a = v.clamp(0.0, 100.0) as f32 / 100.0;

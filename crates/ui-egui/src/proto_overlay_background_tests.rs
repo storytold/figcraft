@@ -27,6 +27,24 @@ fn dim() -> Color {
 /// selected and its interaction open in the Prototype panel's editor.
 fn setup() -> (Ui, NodeId, NodeId, NodeId) {
     let mut s = Session::new();
+    let (a, o, btn) = build(&mut s);
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    u.app.ui.right_tab = crate::RightTab::Prototype;
+    open_editor(&mut u, btn);
+    (u, a, o, btn)
+}
+
+/// Open the interaction editor on the button's interaction, with its action expanded.
+fn open_editor(u: &mut Ui, btn: NodeId) {
+    crate::proto_panel::open_editor(&u.ctx, Some((btn, 0)));
+    u.ctx.data_mut(|d| d.insert_temp(Id::unique(("proto_open_action", btn, 0usize)), vec![0usize]));
+    settle(u);
+}
+
+/// In the session's open file: frames A and O and the button in A, selected, that opens O as an
+/// overlay over a dimmed backdrop.
+fn build(s: &mut Session) -> (NodeId, NodeId, NodeId) {
     let a = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 400, "height": 300, "name": "A"})).unwrap());
     let o = id(s.execute("frame.create", &json!({"x": 500, "y": 0, "width": 200, "height": 100, "name": "O"})).unwrap());
     let btn = id(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 120, "height": 40, "parent": a})).unwrap());
@@ -40,13 +58,12 @@ fn setup() -> (Ui, NodeId, NodeId, NodeId) {
     };
     s.execute("proto.interaction.add", &json!({"id": btn, "trigger": {"type": "onClick"}, "action": action})).unwrap();
     s.execute("select.set", &json!({"ids": [btn]})).unwrap();
-    let mut u = Ui::new(s);
-    u.ctx.enable_accesskit();
-    u.app.ui.right_tab = crate::RightTab::Prototype;
-    crate::proto_panel::open_editor(&u.ctx, Some((btn, 0)));
-    u.ctx.data_mut(|d| d.insert_temp(Id::unique(("proto_open_action", btn, 0usize)), vec![0usize]));
-    settle(&mut u);
-    (u, a, o, btn)
+    (a, o, btn)
+}
+
+/// The picker on the button's overlay background in the open file.
+fn target(u: &Ui, btn: NodeId) -> PickerTarget {
+    PickerTarget::OverlayBackground { slot: slot(btn), document: u.app.session.ds().unwrap().uid }
 }
 
 fn settle(u: &mut Ui) {
@@ -103,7 +120,7 @@ fn the_swatch_opens_the_picker_and_a_picked_colour_shows_behind_the_overlay() {
     let steps = undo_steps(&u);
     let at = swatch(&mut u, btn);
     click(&mut u, at);
-    let target = PickerTarget::OverlayBackground { slot: slot(btn) };
+    let target = target(&u, btn);
     assert_eq!(u.app.ui.picker, Some(target.clone()), "the swatch opens the picker on this background");
     settle(&mut u);
     assert_eq!(u.app.ui.picker, Some(target), "it stays open while the layer is selected");
@@ -154,6 +171,72 @@ fn a_scrub_of_the_opacity_applies_while_dragging_and_undoes_in_one_step() {
     assert_eq!(undo_steps(&u), steps + 1, "the whole drag is one undo step");
     assert!(u.app.session.undo().unwrap());
     assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "one undo restores it");
+}
+
+/// An opacity scrub cut short by its editor closing with the button still down — by Escape, or
+/// from elsewhere (the control channel's `protoEditor: null`, a press on the canvas) — stays as
+/// its own undo step, and the next edit gets another.
+#[test]
+fn an_opacity_scrub_cut_short_by_the_editor_closing_keeps_its_own_undo_step() {
+    let esc = |pressed| Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    for by_escape in [true, false] {
+        let (mut u, _, _, btn) = setup();
+        let steps = undo_steps(&u);
+        let from = rect_of(&u, slot(btn).id("proto_ovbg_a").with("lead")).center();
+        let press = Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        u.frame(vec![Event::PointerMoved(from), press]);
+        for k in 1..=5 {
+            u.frame(vec![Event::PointerMoved(pos2(from.x + 8.0 * k as f32, from.y))]);
+        }
+        let scrubbed = background(&u, btn).expect("a background").a;
+        assert!(scrubbed > dim().a, "the scrub applied: {scrubbed}");
+        if by_escape {
+            u.frame(vec![esc(true), esc(false)]);
+        } else {
+            crate::proto_panel::open_editor(&u.ctx, None);
+        }
+        settle(&mut u);
+        assert_eq!(crate::proto_panel::editor(&u.ctx), None, "the editor closed (Escape: {by_escape})");
+        assert!(u.app.session.ds().unwrap().interaction.is_none(), "the scrub was finished (Escape: {by_escape})");
+        assert_eq!(undo_steps(&u), steps + 1, "the scrub is one undo step (Escape: {by_escape})");
+        let to = pos2(from.x + 40.0, from.y);
+        u.frame(vec![Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        // The next edit gets its own step: undoing it leaves the scrubbed opacity.
+        u.app.run("node.set", json!({"ids": [btn], "props": {"name": "Open menu"}}));
+        assert_eq!(undo_steps(&u), steps + 2);
+        assert!(u.app.session.undo().unwrap());
+        assert_eq!(background(&u, btn).map(|c| c.a), Some(scrubbed));
+        assert!(u.app.session.undo().unwrap());
+        assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()));
+    }
+}
+
+#[test]
+fn the_picker_closes_with_its_editor() {
+    let (mut u, _, _, btn) = setup();
+    let at = swatch(&mut u, btn);
+    click(&mut u, at);
+    assert_eq!(u.app.ui.picker, Some(target(&u, btn)));
+    crate::proto_panel::open_editor(&u.ctx, None);
+    settle(&mut u);
+    assert_eq!(u.app.ui.picker, None, "no picker for an editor that is gone");
+}
+
+#[test]
+fn the_picker_stays_with_its_file() {
+    let (mut u, _, _, btn) = setup();
+    let at = swatch(&mut u, btn);
+    click(&mut u, at);
+    let first = target(&u, btn);
+    assert_eq!(u.app.ui.picker, Some(first.clone()));
+    // Another file with the same layers, the same one selected and its editor open on the same
+    // interaction.
+    u.app.run("file.new", json!({"name": "Other"}));
+    let (_, _, other) = build(&mut u.app.session);
+    assert_eq!(other, btn, "the same layer id in the other file");
+    open_editor(&mut u, btn);
+    assert_eq!(u.app.ui.picker, None, "the picker of the first file closed");
+    assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "this file's background is untouched");
 }
 
 /// Press at `from`, move `dx` points right in steps (calling `during` after each), and let go.

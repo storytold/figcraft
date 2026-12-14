@@ -918,6 +918,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
     } else {
         app.ui.context_menu_shown = false;
     }
+    crate::proto_panel::finish_lost_scrub(app, ctx);
     crate::colorpicker::show(app, ctx);
     palette(app, ctx);
     if app.ui.match_preview != previewed {
