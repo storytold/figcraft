@@ -739,6 +739,8 @@ pub struct UiState {
     pub agent_settings: bool,
     /// A menu command that needs a value before the engine can run it.
     pub menu_input: Option<dialogs::MenuInput>,
+    /// The GIF being made a step a frame for a browser download (`menus::poll_gif_export`).
+    pub gif_export: Option<menus::GifDownload>,
     /// File ▸ Rename: the file name in the left panel starts its inline rename on the next frame.
     pub rename_file: bool,
     /// What the interface size drew last frame and whether the window held it back. Set by
@@ -1020,6 +1022,7 @@ impl Default for UiState {
             preferences: false,
             agent_settings: false,
             menu_input: None,
+            gif_export: None,
             rename_file: false,
             ui_scale: ui_scale::plan(1.0, None, None),
             shortcuts_panel: false,

@@ -1864,16 +1864,24 @@ mod tests {
         }
     }
 
-    /// A frame whose rectangle crosses it over the first second of the page's timeline.
-    fn moving_rectangle() -> figcraft_engine::Session {
+    /// A frame named `name`, `width` wide at `x`, whose rectangle moves over the first second of
+    /// the page's timeline; its id.
+    fn animated_frame(s: &mut figcraft_engine::Session, x: f64, width: f64, name: &str) -> serde_json::Value {
         use serde_json::json;
-        let mut s = figcraft_engine::Session::new();
-        let frame = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 40})).unwrap()["id"].clone();
-        let rect = s.execute("shape.rectangle", &json!({"parent": frame, "x": 0, "y": 15, "width": 10, "height": 10})).unwrap()["id"].clone();
-        for (t, x) in [(0, 0.0), (1000, 90.0)] {
-            let key = json!({"ids": [rect], "property": "Position", "time": t, "value": {"Vec2": {"x": x, "y": 15.0}}});
+        let frame = s.execute("frame.create", &json!({"x": x, "y": 0, "width": width, "height": 40})).unwrap()["id"].clone();
+        s.execute("node.set", &json!({"ids": [frame], "props": {"name": name}})).unwrap();
+        let rect = s.execute("shape.rectangle", &json!({"parent": frame, "x": x, "y": 15, "width": 10, "height": 10})).unwrap()["id"].clone();
+        for (t, to) in [(0, x), (1000, x + width - 10.0)] {
+            let key = json!({"ids": [rect], "property": "Position", "time": t, "value": {"Vec2": {"x": to, "y": 15.0}}});
             s.execute("motion.keyframe", &key).unwrap();
         }
+        frame
+    }
+
+    /// A page with one [`animated_frame`].
+    fn moving_rectangle() -> figcraft_engine::Session {
+        let mut s = figcraft_engine::Session::new();
+        animated_frame(&mut s, 0.0, 100.0, "Slide");
         s
     }
 
@@ -1915,7 +1923,7 @@ mod tests {
         u.frame(vec![Event::PointerMoved(at)]);
         u.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
         u.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
-        assert!(matches!(u.app.ui.menu_input, Some(crate::dialogs::MenuInput::GifRate { fps: 60, .. })), "asks for a rate first");
+        assert!(matches!(u.app.ui.menu_input, Some(crate::dialogs::MenuInput::GifExport { fps: 60, .. })), "asks for a rate first");
         assert!(!path.exists(), "nothing written before the choice");
         crate::missing_fonts_tests::click_button(&mut u, "Export at 30 fps");
         finish_export(&mut u);
@@ -1948,5 +1956,104 @@ mod tests {
         let written = std::fs::read(&path).expect("the export writes the GIF where the dialog said");
         let _ = std::fs::remove_file(&path);
         assert_eq!(written, expected);
+    }
+
+    /// A page with two animated frames: the export asks which one, and writes that one's GIF.
+    #[test]
+    fn the_export_asks_which_animated_frame() {
+        use serde_json::json;
+        let mut s = figcraft_engine::Session::new();
+        animated_frame(&mut s, 0.0, 100.0, "Intro");
+        let outro = animated_frame(&mut s, 200.0, 140.0, "Outro");
+        s.execute("motion.timeline", &json!({"duration": 1000, "fps": 30})).unwrap();
+        let expected = gif_of(&mut s, json!({"node": outro}));
+        assert_ne!(expected, gif_of(&mut s, json!({})), "the frames' GIFs differ");
+
+        let path = std::env::temp_dir().join(format!("figcraft-gif-pick-frame-{}.gif", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.services = Box::new(SaveTo(path.clone()));
+        u.frame(vec![]);
+        crate::menus::invoke(&mut u.app, "motion.exportGif");
+        assert!(matches!(&u.app.ui.menu_input, Some(crate::dialogs::MenuInput::GifExport { frames, .. }) if frames.len() == 2), "asks which frame");
+        // Nothing to export until a frame is picked.
+        crate::missing_fonts_tests::click_button(&mut u, "Export GIF");
+        assert!(u.app.ui.menu_input.is_some() && !path.exists(), "no frame picked yet");
+        crate::missing_fonts_tests::click_button(&mut u, "Outro");
+        crate::missing_fonts_tests::click_button(&mut u, "Export GIF");
+        finish_export(&mut u);
+        let written = std::fs::read(&path).expect("the picked frame's GIF");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written, expected);
+    }
+
+    /// The rate is asked of the file the export began in: picked after another file came to the
+    /// front, it still exports the first file's timeline, and the file in front stays in front.
+    #[test]
+    fn the_rate_picked_after_switching_files_exports_the_first_file() {
+        use serde_json::json;
+        let mut s = moving_rectangle();
+        let expected = gif_of(&mut s, json!({"fps": 30}));
+        let first = s.ds().unwrap().uid;
+        let path = std::env::temp_dir().join(format!("figcraft-gif-other-tab-{}.gif", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.services = Box::new(SaveTo(path.clone()));
+        u.frame(vec![]);
+        crate::menus::invoke(&mut u.app, "motion.exportGif");
+        assert!(u.app.ui.menu_input.is_some(), "asks for a rate");
+        // Another file, with an animation of its own, in front before the rate is picked.
+        u.app.session.execute("file.new", &json!({})).unwrap();
+        let other = animated_frame(&mut u.app.session, 0.0, 300.0, "Other");
+        let second = u.app.session.ds().unwrap().uid;
+        assert_ne!(first, second);
+        assert!(other.is_number());
+        crate::missing_fonts_tests::click_button(&mut u, "Export at 30 fps");
+        finish_export(&mut u);
+        assert_eq!(u.app.session.ds().unwrap().uid, second, "the file in front stays in front");
+        let written = std::fs::read(&path).expect("the first file's GIF");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written, expected);
+    }
+
+    /// Where files are saved as downloads (the browser), the GIF is made a step a frame, so the
+    /// editor keeps drawing while it is made, and then downloaded.
+    #[test]
+    fn a_downloaded_gif_is_made_a_step_a_frame() {
+        use serde_json::json;
+        type Handed = std::rc::Rc<std::cell::RefCell<Vec<(String, Vec<u8>)>>>;
+        struct Downloads(Handed);
+        impl crate::Services for Downloads {
+            fn downloads(&self) -> bool {
+                true
+            }
+            fn download(&mut self, name: &str, bytes: &[u8]) -> bool {
+                self.0.borrow_mut().push((name.to_string(), bytes.to_vec()));
+                true
+            }
+        }
+        let mut s = moving_rectangle();
+        s.execute("motion.timeline", &json!({"duration": 500, "fps": 10})).unwrap();
+        let expected = gif_of(&mut s, json!({}));
+        let handed = Handed::default();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.services = Box::new(Downloads(handed.clone()));
+        u.frame(vec![]);
+        crate::menus::invoke(&mut u.app, "motion.exportGif");
+        assert!(u.app.ui.gif_export.is_some(), "under way");
+        u.frame(vec![]);
+        assert!(u.app.ui.gif_export.is_some() && handed.borrow().is_empty(), "one step a frame: not done after one");
+        let mut frames = 1;
+        while u.app.ui.gif_export.is_some() {
+            u.frame(vec![]);
+            frames += 1;
+            assert!(frames < 100, "it ends");
+        }
+        assert!(frames >= 10, "a step a frame: {frames}");
+        assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+        let handed = handed.borrow();
+        assert_eq!(handed.len(), 1);
+        assert!(handed[0].0.ends_with(".gif"), "{}", handed[0].0);
+        assert_eq!(handed[0].1, expected);
     }
 }
