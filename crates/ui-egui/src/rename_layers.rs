@@ -1,8 +1,9 @@
 //! Rename layers from their content, in the window (`object.renameFromContent` with a model
 //! connected). The command hands over the layers it found; the window keeps which of them may
-//! change, asks the connected model for names on a thread of its own (a request per
-//! [`CHUNK`] layers, after asking, per part of that size, for a short phrase for each layer to
-//! rename about what it holds there that its own request misses; with no tools and outside the Agent tab's conversation, so the composer's
+//! change, asks the connected model for names on a thread of its own (requests of at most
+//! [`CHUNK`] layers, each sized for the model's [`Budget`], after asking, per part, for a short
+//! phrase for each layer to rename about what it holds there that its own request misses; with no
+//! tools and outside the Agent tab's conversation, so the composer's
 //! draft, attachments, mentions and versions setting are left alone), keeps only names for those
 //! layers, and applies them all with one `object.renameFromContent {names}`: one undo step.
 //!
@@ -56,65 +57,215 @@ pub(crate) fn eligible(layers: &[Value]) -> BTreeSet<u64> {
     layers.iter().filter(|l| l["rename"] == json!(true)).filter_map(|l| l["id"].as_u64()).collect()
 }
 
-/// The requests the layers take: [`CHUNK`] layers each, in layer order, leaving out a part with
-/// nothing to rename. Every layer to rename is in one of them.
-pub(crate) fn chunks(layers: &[Value]) -> Vec<&[Value]> {
-    layers.chunks(CHUNK).filter(|c| c.iter().any(|l| l["rename"] == json!(true))).collect()
+/// What one request to the connected model may hold, in tokens as [`tokens`] estimates them: what
+/// it reads (`input`: its context window, less the room its answer and the system prompt take) and
+/// what it writes (`output`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Budget {
+    pub(crate) input: usize,
+    pub(crate) output: usize,
 }
 
-/// What the model is asked for one part of the layers.
-pub(crate) fn prompt(layers: &[Value]) -> String {
+impl Budget {
+    /// The limits of a connection: its context window and the longest answer it is asked for.
+    pub(crate) fn of(provider: &figcraft_agent::Provider) -> Self {
+        let output = provider.output_limit.map_or(provider.max_tokens, |o| o.min(provider.max_tokens)) as usize;
+        let input = (provider.context_window as usize).saturating_sub(output).saturating_sub(tokens(SYSTEM));
+        Budget { input, output }
+    }
+}
+
+impl Default for Budget {
+    /// The limits a connection has until it is told others.
+    fn default() -> Self {
+        Self::of(&figcraft_agent::Provider::new("", figcraft_agent::ApiKind::OpenAiCompletions, ""))
+    }
+}
+
+/// An estimate, on the safe side, of the tokens text takes: one for every three ASCII characters
+/// (tokenizers fit about four) and one for every other character.
+pub(crate) fn tokens(s: &str) -> usize {
+    let (ascii, other) = s.chars().fold((0usize, 0usize), |(a, o), c| if c.is_ascii() { (a + 1, o) } else { (a, o + 1) });
+    ascii.div_ceil(3) + other
+}
+
+/// What the model is expected to write for one layer's name, in tokens.
+const NAME_TOKENS: usize = 50;
+/// What it is expected to write for one phrase about what a layer holds.
+const PHRASE_TOKENS: usize = 100;
+/// The room a naming request keeps for a layer that may be given phrases: one phrase of
+/// [`SUMMARY_CHARS`], quoted, in any script, and its number.
+const PHRASE_ROOM: usize = SUMMARY_CHARS + 40;
+/// A summary of a part of the selection is cut to this many characters.
+const SUMMARY_CHARS: usize = 200;
+/// Most layers to rename one context request asks phrases for.
+pub(crate) const SUMMARY_KEYS: usize = 20;
+/// Most layer ids one context request lists under them.
+pub(crate) const SUMMARY_IDS: usize = 600;
+
+/// The layers by their links: each one's parent and children.
+struct Tree<'a> {
+    parent: BTreeMap<u64, u64>,
+    children: BTreeMap<u64, Vec<&'a Value>>,
+}
+
+impl<'a> Tree<'a> {
+    fn new(layers: &'a [Value]) -> Self {
+        let mut tree = Tree { parent: BTreeMap::new(), children: BTreeMap::new() };
+        for l in layers {
+            if let Some(up) = l["parent"].as_u64() {
+                tree.children.entry(up).or_default().push(l);
+                if let Some(id) = l["id"].as_u64() {
+                    tree.parent.insert(id, up);
+                }
+            }
+        }
+        tree
+    }
+
+    /// The layers holding `id`, nearest first, each once.
+    fn ancestors(&self, id: u64) -> Vec<u64> {
+        let (mut at, mut seen, mut out) = (id, BTreeSet::from([id]), Vec::new());
+        while let Some(&up) = self.parent.get(&at) {
+            if !seen.insert(up) {
+                break;
+            }
+            out.push(up);
+            at = up;
+        }
+        out
+    }
+
+    /// What the summary of `id` ([`contents`]) quotes in full: an entry cut short leaves the rest
+    /// of its text unsaid, so the layer it came from isn't covered by it.
+    fn covered(&self, id: u64) -> BTreeSet<String> {
+        summary(&self.children, id).into_iter().filter(|(cut, full)| cut == full).map(|(_, full)| full).collect()
+    }
+}
+
+/// How the layers are cut into requests to a model with a [`Budget`].
+pub(crate) struct Plan {
+    budget: Budget,
+    /// Runs of the layers in order, each listed by one naming request (when it has layers to
+    /// rename): at most [`CHUNK`] layers, and no more than the budget takes in or asks back.
+    parts: Vec<std::ops::Range<usize>>,
+    /// The layers to rename that hold something their own summary doesn't quote in full: they
+    /// may be given phrases about it, and their request keeps room for one ([`PHRASE_ROOM`]).
+    roomy: BTreeSet<u64>,
+}
+
+/// The [`Plan`] for the layers; an error when the model's window can't take even one of them.
+pub(crate) fn plan(layers: &[Value], budget: Budget) -> Result<Plan, String> {
+    let tree = Tree::new(layers);
+    let renamed = eligible(layers);
+    let mut covered: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    let mut roomy = BTreeSet::new();
+    for l in layers {
+        let (Some(id), Some((_, e))) = (l["id"].as_u64(), entry(l)) else { continue };
+        for up in tree.ancestors(id) {
+            if renamed.contains(&up) && !roomy.contains(&up) && !covered.entry(up).or_insert_with(|| tree.covered(up)).contains(&e) {
+                roomy.insert(up);
+            }
+        }
+    }
+    let too_small = || tr("the connected model's context window is too small to rename these layers").to_string();
+    let fixed = tokens(&prompt(&[], &[]));
+    let (mut parts, mut start, mut used, mut naming) = (Vec::new(), 0, fixed, 0);
+    for (i, l) in layers.iter().enumerate() {
+        let renames = l["rename"] == json!(true);
+        let mut cost = tokens(&l.to_string()) + 1;
+        if let Some(id) = l["id"].as_u64().filter(|_| renames) {
+            cost += tokens(&json!(contents(&tree.children, id)).to_string()) + 8;
+            if roomy.contains(&id) {
+                cost += PHRASE_ROOM;
+            }
+        }
+        let names = usize::from(renames);
+        if fixed + cost > budget.input || names * NAME_TOKENS > budget.output {
+            return Err(too_small());
+        }
+        let fits = i - start < CHUNK && used + cost <= budget.input && (naming + names) * NAME_TOKENS <= budget.output;
+        if !fits {
+            parts.push(start..i);
+            (start, used, naming) = (i, fixed, 0);
+        }
+        used += cost;
+        naming += names;
+    }
+    if start < layers.len() {
+        parts.push(start..layers.len());
+    }
+    // Phrases are asked for and joined in requests of their own.
+    if budget.input < tokens(&condense_prompt(&[])) + 2 * PHRASE_ROOM || budget.output < PHRASE_TOKENS {
+        return Err(too_small());
+    }
+    Ok(Plan { budget, parts, roomy })
+}
+
+/// The parts of the layers a naming request lists ([`Plan`]), leaving out those with nothing to
+/// rename. Every layer to rename is in one of them.
+pub(crate) fn chunks<'a>(layers: &'a [Value], plan: &Plan) -> Vec<&'a [Value]> {
+    plan.parts.iter().filter_map(|r| layers.get(r.clone())).filter(|c| c.iter().any(|l| l["rename"] == json!(true))).collect()
+}
+
+/// What the model is asked for one part of the layers; `phrases` are what `alsoContains` numbers.
+pub(crate) fn prompt(layers: &[Value], phrases: &[String]) -> String {
     let listed = Value::Array(layers.to_vec());
     format!(
         "Give each layer below with \"rename\": true a short descriptive name for what it is or does, read from its kind, its \
 text, its children (the layers whose \"parent\" is its id), what it \"contains\" (text and components inside it, \
-nearest first) and \"alsoContains\" (summaries of more of what is inside it, from layers not listed here), its parent and the \
-component an instance comes from: for \
+nearest first) and \"alsoContains\" (the numbers, from 0, of phrases in \"Summaries\" about more of what is inside it, \
+from layers not listed here), its parent and the component an instance comes from: for \
 example \"Sign-in card\", \"Price\", \"Primary button\", \"Avatar\". Write the names in the language of the layers' text. \
 Layers with \"rename\": false keep their names and are here only as context. Answer with one JSON object and nothing \
-else: each key the id of a layer with \"rename\": true, as a string, each value its new name.\nLayers: {listed}"
+else: each key the id of a layer with \"rename\": true, as a string, each value its new name.\nSummaries: {}\nLayers: {listed}",
+        json!(phrases)
     )
 }
 
-/// The requests the layers take ([`chunks`]): for each, what the model is asked and the layers it
-/// must name. Each layer to rename carries a summary of what is inside it ([`contents`]), so a
-/// container is named from its contents even where they fall in another request, and the
-/// summaries of the parts of the selection inside it that no request lists (`summaries`, by
-/// layer: [`summarize`]), so nothing it holds is left out of every request.
-pub(crate) fn requests(layers: &[Value], summaries: &BTreeMap<u64, Vec<String>>) -> Vec<(String, BTreeSet<u64>)> {
-    let mut children: BTreeMap<u64, Vec<&Value>> = BTreeMap::new();
-    for l in layers {
-        if let Some(parent) = l["parent"].as_u64() {
-            children.entry(parent).or_default().push(l);
-        }
-    }
-    chunks(layers)
+/// The naming requests ([`chunks`]): for each, what the model is asked and the layers it must name.
+/// Each layer to rename carries a summary of what is inside it ([`contents`]), so a container is
+/// named from its contents even where they fall in another request, and the phrases about what
+/// else it holds (`summaries`, by layer: [`summarize`], [`fit`]); a phrase several layers of a
+/// request carry is written into it once.
+pub(crate) fn requests(layers: &[Value], plan: &Plan, summaries: &BTreeMap<u64, Vec<String>>) -> Vec<(String, BTreeSet<u64>)> {
+    let tree = Tree::new(layers);
+    chunks(layers, plan)
         .into_iter()
         .map(|c| {
+            let mut phrases: Vec<String> = Vec::new();
             let listed: Vec<Value> = c
                 .iter()
                 .map(|l| {
                     let mut l = l.clone();
                     let Some(id) = l["id"].as_u64().filter(|_| l["rename"] == json!(true)) else { return l };
-                    let inside = contents(&children, id);
+                    let inside = contents(&tree.children, id);
+                    let further: Vec<usize> = summaries
+                        .get(&id)
+                        .into_iter()
+                        .flatten()
+                        .map(|p| {
+                            phrases.iter().position(|q| q == p).unwrap_or_else(|| {
+                                phrases.push(p.clone());
+                                phrases.len() - 1
+                            })
+                        })
+                        .collect();
                     if let Some(o) = l.as_object_mut() {
                         if !inside.is_empty() {
                             o.insert("contains".into(), json!(inside));
                         }
-                        if let Some(further) = summaries.get(&id).filter(|s| !s.is_empty()) {
+                        if !further.is_empty() {
                             o.insert("alsoContains".into(), json!(further));
                         }
                     }
                     l
                 })
                 .collect();
-            (prompt(&listed), eligible(c))
+            (prompt(&listed, &phrases), eligible(c))
         })
         .collect()
 }
-
-/// A summary of a part of the selection is cut to this many characters.
-const SUMMARY_CHARS: usize = 200;
 
 /// What the model is asked about one part of the layers: for each layer to rename in `wanted`
 /// (keyed by its id), a phrase about the layers of the part it holds that its own request misses.
@@ -144,50 +295,40 @@ fn entry(l: &Value) -> Option<(usize, String)> {
     }
 }
 
-/// Most layers to rename one context request asks phrases for.
-pub(crate) const SUMMARY_KEYS: usize = 20;
-/// Most layer ids one context request lists under them.
-pub(crate) const SUMMARY_IDS: usize = 600;
-
 /// What the model is asked to sum up the layers each layer to rename holds that the request
-/// naming it ([`requests`]) neither lists nor carries in its summary ([`contents`]): one request
-/// per [`CHUNK`] layers, whether or not that part renames layers too, with nothing to ask for a
-/// part every layer to rename already sees in full. Each layer to rename gets a phrase about what
-/// it holds only; layers to rename that hold the very same layers of a part (frames nested in one
-/// another) share one, asked once. A part's phrases are split over requests of at most
-/// [`SUMMARY_KEYS`] phrases and [`SUMMARY_IDS`] listed ids, each listing only the layers its
-/// phrases are about. A request's second half maps each key the answer must have to the layers to
-/// rename its phrase is for.
-pub(crate) fn context_requests(layers: &[Value]) -> Vec<(String, BTreeMap<u64, Vec<u64>>)> {
-    let parent: BTreeMap<u64, u64> = layers.iter().filter_map(|l| Some((l["id"].as_u64()?, l["parent"].as_u64()?))).collect();
-    let part: BTreeMap<u64, usize> = layers.iter().enumerate().filter_map(|(i, l)| Some((l["id"].as_u64()?, i / CHUNK))).collect();
+/// naming it ([`requests`]) neither lists nor quotes in full in its summary ([`contents`]): for each
+/// part of the [`Plan`], whether or not it renames layers too, with nothing to ask for a part every
+/// layer to rename already sees in full. Each layer to rename gets a phrase about what it holds
+/// only; layers that hold the very same layers of a part (frames nested in one another) share one,
+/// asked once. A part's phrases are split over requests that fit the budget, both what they list
+/// and the phrases they ask back, and ask for at most [`SUMMARY_KEYS`] phrases about at most
+/// [`SUMMARY_IDS`] ids, each listing only the layers its phrases are about; a layer holding more
+/// than one request can list gets a phrase per request. A request's second half maps each key the
+/// answer must have to the layers to rename its phrase is for.
+pub(crate) fn context_requests(layers: &[Value], plan: &Plan) -> Vec<(String, BTreeMap<u64, Vec<u64>>)> {
+    let tree = Tree::new(layers);
     let renamed = eligible(layers);
-    let mut children: BTreeMap<u64, Vec<&Value>> = BTreeMap::new();
-    for l in layers {
-        if let Some(up) = l["parent"].as_u64() {
-            children.entry(up).or_default().push(l);
-        }
-    }
-    // What each layer to rename's own summary quotes, whole.
-    let mut summed: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    let part: BTreeMap<u64, usize> = plan
+        .parts
+        .iter()
+        .enumerate()
+        .flat_map(|(k, r)| layers.get(r.clone()).into_iter().flatten().filter_map(move |l| Some((l["id"].as_u64()?, k))))
+        .collect();
+    let cost: BTreeMap<u64, usize> = layers.iter().filter_map(|l| Some((l["id"].as_u64()?, tokens(&l.to_string()) + 3))).collect();
+    let fixed = tokens(&context_prompt(&[], &BTreeMap::new()));
+    let budget = plan.budget;
+    let mut covered: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
     let mut out = Vec::new();
-    for (k, c) in layers.chunks(CHUNK).enumerate() {
+    for (k, r) in plan.parts.iter().enumerate() {
+        let c = layers.get(r.clone()).unwrap_or_default();
         // Layer to rename -> the layers of this part it holds that its request misses.
         let mut wanted: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         for l in c {
             let (Some(id), Some((_, e))) = (l["id"].as_u64(), entry(l)) else { continue };
-            let (mut at, mut seen) = (id, BTreeSet::from([id]));
-            while let Some(&up) = parent.get(&at) {
-                if !seen.insert(up) {
-                    break;
+            for up in tree.ancestors(id) {
+                if renamed.contains(&up) && part.get(&up) != Some(&k) && !covered.entry(up).or_insert_with(|| tree.covered(up)).contains(&e) {
+                    wanted.entry(up).or_default().push(id);
                 }
-                if renamed.contains(&up) && part.get(&up) != Some(&k) {
-                    let known = summed.entry(up).or_insert_with(|| summary(&children, up).into_iter().map(|(_, full)| full).collect());
-                    if !known.contains(&e) {
-                        wanted.entry(up).or_default().push(id);
-                    }
-                }
-                at = up;
             }
         }
         // The same layers held -> the layers to rename holding them, which share a phrase.
@@ -195,6 +336,25 @@ pub(crate) fn context_requests(layers: &[Value]) -> Vec<(String, BTreeMap<u64, V
         for (up, held) in wanted {
             shared.entry(held).or_default().push(up);
         }
+        // What a phrase's entry costs in a request: its layers and its line in "Summarize".
+        let weigh = |held: &[u64]| held.iter().map(|id| cost.get(id).copied().unwrap_or(1) + 3).sum::<usize>() + 10;
+        // Split a phrase whose layers one request can't take into ones it can.
+        let units: Vec<(Vec<u64>, Vec<u64>)> = shared
+            .into_iter()
+            .flat_map(|(held, ups)| {
+                let mut pieces: Vec<Vec<u64>> = vec![Vec::new()];
+                for id in held {
+                    let last = pieces.last().map(|p| weigh(p)).unwrap_or_default();
+                    if pieces.last().is_some_and(|p| !p.is_empty() && (p.len() >= SUMMARY_IDS || fixed + last + weigh(&[id]) > budget.input)) {
+                        pieces.push(Vec::new());
+                    }
+                    if let Some(p) = pieces.last_mut() {
+                        p.push(id);
+                    }
+                }
+                pieces.into_iter().map(move |p| (p, ups.clone()))
+            })
+            .collect();
         let mut batch: Vec<(Vec<u64>, Vec<u64>)> = Vec::new();
         let flush = |batch: &mut Vec<(Vec<u64>, Vec<u64>)>, out: &mut Vec<(String, BTreeMap<u64, Vec<u64>>)>| {
             if batch.is_empty() {
@@ -206,11 +366,20 @@ pub(crate) fn context_requests(layers: &[Value]) -> Vec<(String, BTreeMap<u64, V
             let phrases_for: BTreeMap<u64, Vec<u64>> = batch.drain(..).map(|(_, ups)| (ups[0], ups)).collect();
             out.push((context_prompt(&listed, &keys), phrases_for));
         };
-        for (held, ups) in shared {
-            let ids = batch.iter().map(|(h, _)| h.len()).sum::<usize>();
-            if batch.len() >= SUMMARY_KEYS || (!batch.is_empty() && ids + held.len() > SUMMARY_IDS) {
+        let (mut ids, mut used) = (0, fixed);
+        for (held, ups) in units {
+            // A layer split over requests: its key can only be asked once in each.
+            let again = batch.iter().any(|(_, u)| u[0] == ups[0]);
+            let full = batch.len() >= SUMMARY_KEYS
+                || ids + held.len() > SUMMARY_IDS
+                || used + weigh(&held) > budget.input
+                || (batch.len() + 1) * PHRASE_TOKENS > budget.output;
+            if !batch.is_empty() && (again || full) {
                 flush(&mut batch, &mut out);
+                (ids, used) = (0, fixed);
             }
+            ids += held.len();
+            used += weigh(&held);
             batch.push((held, ups));
         }
         flush(&mut batch, &mut out);
@@ -252,6 +421,113 @@ pub(crate) fn summarize(
         }
     }
     Ok(summaries)
+}
+
+/// What the model is asked to join phrases about one layer into one.
+fn condense_prompt(phrases: &[String]) -> String {
+    format!(
+        "Each phrase below sums up part of what one layer of a design holds. Join them into one short phrase, at most twenty \
+words, that keeps the text telling the most about the layer (a call to action, a heading, a label that stands out), in \
+the language of the phrases. Answer with one JSON object and nothing else: {{\"summary\": \"the phrase\"}}.\nPhrases: {}",
+        json!(phrases)
+    )
+}
+
+/// The phrase in an answer to a [`condense_prompt`], cut to [`SUMMARY_CHARS`].
+fn parse_condensed(answer: &str) -> Option<String> {
+    let (start, end) = (answer.find('{')?, answer.rfind('}')?);
+    let object = serde_json::from_str::<Map<String, Value>>(answer.get(start..=end)?).ok()?;
+    let phrase: String = object.get("summary")?.as_str()?.trim().chars().take(SUMMARY_CHARS).collect();
+    (!phrase.is_empty()).then_some(phrase)
+}
+
+/// `phrases` joined into one by the model, in as many rounds as the budget takes: each request
+/// joins as many as fit in it. An answer without a phrase is asked for once more; when that one
+/// has none too, or a request fails, the whole rename fails.
+fn condense(phrases: &[String], budget: Budget, ask: &mut impl FnMut(&str) -> Result<String, String>) -> Result<String, String> {
+    let mut list = phrases.to_vec();
+    while list.len() > 1 {
+        let mut next = Vec::new();
+        let mut batch: Vec<String> = Vec::new();
+        for p in list {
+            let mut with = batch.clone();
+            with.push(p.clone());
+            if !batch.is_empty() && tokens(&condense_prompt(&with)) > budget.input {
+                next.push(join(&batch, ask)?);
+                batch.clear();
+            }
+            batch.push(p);
+        }
+        next.push(join(&batch, ask)?);
+        list = next;
+    }
+    Ok(list.pop().unwrap_or_default())
+}
+
+/// One request of [`condense`]: one phrase is kept as it is.
+fn join(batch: &[String], ask: &mut impl FnMut(&str) -> Result<String, String>) -> Result<String, String> {
+    if let [one] = batch {
+        return Ok(one.clone());
+    }
+    let request = condense_prompt(batch);
+    for _ in 0..2 {
+        if let Some(p) = parse_condensed(&ask(&request)?) {
+            return Ok(p);
+        }
+    }
+    Err(tr("the model's answer left out some of the layers; nothing was renamed").to_string())
+}
+
+/// The phrases, made to fit the room each naming request keeps for them ([`PHRASE_ROOM`] per layer
+/// that may get some): while a request's phrases, each written once, take more, the layer of it
+/// with the most has them joined into one ([`condense`]).
+pub(crate) fn fit(
+    layers: &[Value],
+    plan: &Plan,
+    mut summaries: BTreeMap<u64, Vec<String>>,
+    ask: &mut impl FnMut(&str) -> Result<String, String>,
+) -> Result<BTreeMap<u64, Vec<String>>, String> {
+    let mut joined: BTreeMap<Vec<String>, String> = BTreeMap::new();
+    for c in chunks(layers, plan) {
+        let ids: Vec<u64> = eligible(c).into_iter().filter(|id| summaries.contains_key(id)).collect();
+        let room = ids.iter().filter(|id| plan.roomy.contains(id)).count() * PHRASE_ROOM;
+        loop {
+            let written: BTreeSet<&String> = ids.iter().flat_map(|id| summaries.get(id).into_iter().flatten()).collect();
+            let refs: usize = ids.iter().map(|id| summaries.get(id).map_or(0, Vec::len)).sum();
+            if written.iter().map(|p| tokens(&json!(p).to_string()) + 1).sum::<usize>() + refs <= room {
+                break;
+            }
+            let Some(most) = ids.iter().copied().filter(|id| summaries.get(id).is_some_and(|s| s.len() > 1)).max_by_key(|id| summaries[id].len())
+            else {
+                break;
+            };
+            let phrases = summaries[&most].clone();
+            let one = match joined.get(&phrases) {
+                Some(p) => p.clone(),
+                None => {
+                    let p = condense(&phrases, plan.budget, ask)?;
+                    joined.insert(phrases, p.clone());
+                    p
+                }
+            };
+            summaries.insert(most, vec![one]);
+        }
+    }
+    Ok(summaries)
+}
+
+/// The names for the layers to rename, from a model with `budget` asked with `ask`: the phrases
+/// about what no naming request shows ([`context_requests`], [`summarize`], [`fit`]), then the
+/// names ([`requests`], [`ask_all`]).
+pub(crate) fn name_layers(
+    layers: &[Value],
+    budget: Budget,
+    mut ask: impl FnMut(&str) -> Result<String, String>,
+) -> Result<BTreeMap<u64, String>, String> {
+    let plan = plan(layers, budget)?;
+    let summaries = summarize(&context_requests(layers, &plan), &mut ask)?;
+    let summaries = fit(layers, &plan, summaries, &mut ask)?;
+    ask_all(&requests(layers, &plan, &summaries), &current_names(layers), &mut ask)
 }
 
 /// Most entries in a layer's summary of its contents.
@@ -377,14 +653,12 @@ pub(crate) fn start(app: &mut FigApp, data: &Value) {
         eligible(&layers).into_iter().filter_map(|id| Some((id, data["guids"][id.to_string()].as_str()?.to_string()))).collect();
     let (Some(doc), false) = (data["doc"].as_u64(), eligible.is_empty()) else { return };
     let roots: Vec<u64> = data["ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
-    let (context, current) = (context_requests(&layers), current_names(&layers));
+    let budget = Budget::of(&provider);
     let (tx, result) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let (thread_cancel, wake) = (cancel.clone(), app.ui_context.clone());
     let spawned = std::thread::Builder::new().name("rename-layers".into()).spawn(move || {
-        let mut ask = |request: &str| figcraft_agent::complete(&provider, SYSTEM, request, &thread_cancel);
-        // First what the parts no request lists hold, then the names, with those summaries.
-        let outcome = summarize(&context, &mut ask).and_then(|summaries| ask_all(&requests(&layers, &summaries), &current, &mut ask));
+        let outcome = name_layers(&layers, budget, |request| figcraft_agent::complete(&provider, SYSTEM, request, &thread_cancel));
         let _ = tx.send(outcome);
         if let Some(ctx) = wake {
             ctx.request_repaint();

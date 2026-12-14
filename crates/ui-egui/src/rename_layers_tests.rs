@@ -7,8 +7,29 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::rename_layers::{
-    CHUNK, SUMMARY_IDS, SUMMARY_KEYS, ask_all, chunks, context_requests, current_names, eligible, parse_names, requests, summarize,
+    self as rl, Budget, CHUNK, Plan, SUMMARY_IDS, SUMMARY_KEYS, ask_all, current_names, eligible, name_layers, parse_names, summarize, tokens,
 };
+
+/// How the layers are cut for a model with the limits a connection starts with.
+/// (None for a window too small: every helper below then gives nothing, which the tests catch.)
+fn plan_of(layers: &[Value]) -> Option<Plan> {
+    rl::plan(layers, Budget::default()).ok()
+}
+
+/// The parts of the layers the naming requests list ([`rl::chunks`]), for that model.
+fn chunks(layers: &[Value]) -> Vec<&[Value]> {
+    plan_of(layers).map(|p| rl::chunks(layers, &p)).unwrap_or_default()
+}
+
+/// The naming requests ([`rl::requests`]) for that model.
+fn requests(layers: &[Value], summaries: &BTreeMap<u64, Vec<String>>) -> Vec<(String, BTreeSet<u64>)> {
+    plan_of(layers).map(|p| rl::requests(layers, &p, summaries)).unwrap_or_default()
+}
+
+/// The context requests ([`rl::context_requests`]) for that model.
+fn context_requests(layers: &[Value]) -> Vec<(String, BTreeMap<u64, Vec<u64>>)> {
+    plan_of(layers).map(|p| rl::context_requests(layers, &p)).unwrap_or_default()
+}
 
 #[test]
 fn only_names_for_the_requested_layers_are_read_from_an_answer() {
@@ -206,16 +227,104 @@ fn model_summaries(request: &str, layers: &[Value], phrase: impl Fn(&[String]) -
     Value::Object(answer).to_string()
 }
 
+/// A naming request's shared phrases and the layers it lists.
+fn naming_parts(request: &str) -> (Vec<String>, Vec<Value>) {
+    let Some((head, listed)) = request.split_once("\nLayers: ") else { return Default::default() };
+    let phrases = head.split_once("\nSummaries: ").and_then(|(_, p)| serde_json::from_str(p).ok()).unwrap_or_default();
+    (phrases, serde_json::from_str(listed).unwrap_or_default())
+}
+
 /// The summaries the request naming layer `id` carries for it.
 fn also_contains(layers: &[Value], summaries: &BTreeMap<u64, Vec<String>>, id: u64) -> Vec<String> {
-    requests(layers, summaries)
-        .iter()
-        .filter_map(|(r, _)| r.split_once("Layers: ").and_then(|(_, l)| serde_json::from_str::<Value>(l).ok()))
-        .flat_map(|l| l.as_array().cloned().unwrap_or_default())
-        .filter(|l| l["id"] == json!(id))
-        .flat_map(|l| l["alsoContains"].as_array().cloned().unwrap_or_default())
-        .filter_map(|e| e.as_str().map(str::to_string))
-        .collect()
+    let mut out = Vec::new();
+    for (request, _) in requests(layers, summaries) {
+        let (phrases, listed) = naming_parts(&request);
+        for l in listed.iter().filter(|l| l["id"] == json!(id)) {
+            let numbers = l["alsoContains"].as_array().cloned().unwrap_or_default();
+            out.extend(numbers.iter().filter_map(|n| phrases.get(usize::try_from(n.as_u64()?).ok()?).cloned()));
+        }
+    }
+    out
+}
+
+#[test]
+fn a_long_label_cut_short_in_its_frames_summary_is_still_summed_up_whole() {
+    // The frame's request is filled by rectangles; its one label comes after them, in a part with
+    // nothing to rename, and is longer than a summary entry keeps.
+    let mut layers = vec![json!({"id": 1, "kind": "frame", "name": "Frame 1", "rename": true})];
+    layers.extend((0..CHUNK as u64 - 1).map(|i| json!({"id": 10 + i, "kind": "rectangle", "name": "Rectangle", "parent": 1, "rename": true})));
+    let label = "Choose how you would like to receive your order before you go on: Place order";
+    layers.push(json!({"id": 900, "kind": "text", "name": "Label", "text": label, "parent": 1, "rename": false}));
+    assert_eq!(chunks(&layers).len(), 1, "the label's part renames nothing");
+    let (first, _) = &requests(&layers, &BTreeMap::new())[0];
+    assert!(!first.contains("Place order"), "the frame's own request has only the start of it");
+
+    let context = context_requests(&layers);
+    assert!(context.iter().any(|(r, _)| summarize_map(r).get(&1).is_some_and(|held| held.contains(&900))), "the label is summed up");
+    let summaries = summarize(&context, |request| Ok(model_summaries(request, &layers, |texts| texts.join(", ")))).expect("summed up");
+    let outer = also_contains(&layers, &summaries, 1);
+    assert!(outer.iter().any(|e| e.contains("Place order")), "{outer:?}");
+}
+
+#[test]
+fn a_large_nested_selection_is_named_within_a_small_models_limits() {
+    // 150 default-named frames, each inside the one before, around 32 labels each (4,950 layers),
+    // named by a model that reads 2,000 tokens and writes 400 at most.
+    let depth = 150u64;
+    let mut layers: Vec<Value> = (0..depth)
+        .map(|i| {
+            let mut f = json!({"id": 1 + i, "kind": "frame", "name": format!("Frame {i}"), "rename": true});
+            if i > 0 {
+                f["parent"] = json!(i);
+            }
+            f
+        })
+        .collect();
+    for i in 0..depth {
+        layers.extend((0..32u64).map(|j| {
+            json!({"id": 10_000 + 100 * i + j, "kind": "text", "name": "Label", "text": format!("Label {i}.{j}"), "parent": 1 + i, "rename": false})
+        }));
+    }
+    let budget = Budget { input: 2_000, output: 400 };
+
+    // The stand-in model refuses a request longer than it reads and cuts an answer longer than it
+    // writes; it counts four characters to a token, as many models' tokenizers do.
+    let (mut asked, mut joined, mut widest) = (0, 0, 0);
+    let names = name_layers(&layers, budget, |request| {
+        asked += 1;
+        widest = widest.max(tokens(request));
+        if request.chars().count().div_ceil(4) > budget.input {
+            return Err("the request is longer than the model's context window".into());
+        }
+        let answer = if request.contains("\nPhrases: ") {
+            joined += 1;
+            json!({"summary": format!("Rows of labels with a long description of them, number {joined}, {}", "and more ".repeat(10))}).to_string()
+        } else if request.contains("\nSummarize: ") {
+            model_summaries(request, &layers, |texts| format!("{} labels from {} on, {}", texts.len(), texts[0], "and more ".repeat(12)))
+        } else {
+            let (_, listed) = naming_parts(request);
+            let named: serde_json::Map<String, Value> = listed
+                .iter()
+                .filter(|l| l["rename"] == json!(true))
+                .filter_map(|l| Some((l["id"].as_u64()?.to_string(), json!(format!("Section {}", l["id"])))))
+                .collect();
+            Value::Object(named).to_string()
+        };
+        Ok(answer.chars().take(budget.output * 4).collect())
+    })
+    .expect("named within the limits");
+    assert_eq!(names.len(), depth as usize, "every frame named");
+    assert!(widest <= budget.input, "every request fits: {widest}");
+    assert!(joined > 0, "phrases too many for a naming request were joined");
+    assert!(asked > depth as usize / 10, "spread over many requests: {asked}");
+
+    // A window too small for even one layer says so before anything is asked.
+    let mut tried = false;
+    let small = name_layers(&layers, Budget { input: 50, output: 400 }, |_| {
+        tried = true;
+        Err("asked".into())
+    });
+    assert!(small.is_err_and(|e| e.contains("too small")) && !tried);
 }
 
 #[test]
