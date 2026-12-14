@@ -375,6 +375,10 @@ pub struct Chat {
     pub(crate) document: Option<u64>,
     /// The conversation on screen belongs to this file (a slug of its path or name).
     pub(crate) doc_key: Option<String>,
+    /// Where earlier versions kept the chats of the branch or online file on screen (by its name,
+    /// shared with any file of that name): listed in its history for the person to pick, never
+    /// attached by itself.
+    legacy_key: Option<String>,
     /// Where the per-document chats are kept (`agent-chats/` beside `agents.json`).
     pub(crate) chats_dir: Option<PathBuf>,
     worker: Option<Worker>,
@@ -427,6 +431,8 @@ pub struct Chat {
     pending_new_chat: bool,
     /// The last request sent in each conversation (by key), for Try again there.
     last_sent: std::collections::HashMap<String, SentRequest>,
+    /// When a panel or window last drew the conversation ([`background`] takes over without one).
+    drawn: Option<std::time::Instant>,
     /// Try again: the request `send` repeats instead of reading the composer.
     retry: Option<SentRequest>,
     /// Undo steps the agent's own calls added this turn (minus the ones they undid); anything
@@ -776,10 +782,12 @@ impl Chat {
         for e in read.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let Some(key) = name.strip_suffix(".ui.json") else { continue };
-            // The current one may be the chat it had under the name it was saved from.
-            let ours = key == doc
-                || current.as_deref() == Some(key)
-                || key.strip_prefix(&doc).and_then(|r| r.strip_prefix('-')).is_some_and(|r| r.chars().all(|c| c.is_ascii_digit()));
+            // The current one may be the chat it had under the name it was saved from, and a branch
+            // or online file's may be one an earlier version kept by its name.
+            let of = |doc: &str| {
+                key == doc || key.strip_prefix(doc).and_then(|r| r.strip_prefix('-')).is_some_and(|r| r.chars().all(|c| c.is_ascii_digit()))
+            };
+            let ours = of(&doc) || current.as_deref() == Some(key) || self.legacy_key.as_deref().is_some_and(of);
             if !ours {
                 continue;
             }
@@ -864,6 +872,12 @@ impl Chat {
         let on_screen = self.live_doc == Some(uid) && self.doc_key.as_deref() == Some(was);
         let from =
             if on_screen { self.conv().unwrap_or_else(|| was.to_string()) } else { self.newer_conversation(was).unwrap_or_else(|| was.to_string()) };
+        // A file with no chat yet has nothing to take along.
+        let kept =
+            self.chats_dir.as_ref().is_some_and(|dir| ["ui.json", "context.json"].iter().any(|ext| dir.join(format!("{from}.{ext}")).exists()));
+        if !on_screen && !kept && !self.parked.contains_key(&from) {
+            return;
+        }
         let to = self.fresh_conversation(doc);
         if let Some(request) = self.last_sent.get(&from).cloned() {
             self.last_sent.insert(to.clone(), request);
@@ -3029,15 +3043,18 @@ pub(crate) fn friendly_error(e: &str) -> String {
     }
 }
 
-/// Each frame: an open document the chat knows that was saved under a new name keeps its
+/// Each frame: an open document that was saved under a new name keeps its
 /// conversation under that name at once, whichever conversation shows (or none), so the next
 /// session finds it there.
 pub fn track_files(app: &mut FigApp) {
-    if app.chat.doc_keys.is_empty() {
-        return;
+    // Every open file, the Agent tab opened or not: one reopened with a chat and saved under a new
+    // name before the chat shows still takes it along.
+    let keys: Vec<(u64, String)> = app.session.docs.iter().map(|d| (d.uid, key_of(&app.session, d))).collect();
+    if keys.iter().any(|(uid, key)| app.chat.doc_keys.get(uid).is_some_and(|was| was != key)) {
+        // Where the chats are kept.
+        let path = app.services.agent_config_path();
+        app.chat.ensure_loaded(path);
     }
-    let keys: Vec<(u64, String)> =
-        app.session.docs.iter().filter(|d| app.chat.doc_keys.contains_key(&d.uid)).map(|d| (d.uid, key_of(&app.session, d))).collect();
     for (uid, key) in keys {
         app.chat.track(uid, &key);
     }
@@ -3071,6 +3088,18 @@ fn run_stamp() -> u128 {
 /// The conversation's file and open document on screen, for [`Chat::sync_document`].
 fn on_screen(app: &FigApp) -> (Option<String>, Option<u64>) {
     (document_key(app), app.session.ds().ok().map(|d| d.uid))
+}
+
+/// Where earlier versions kept the chat of open document `ds` when it is a branch or an online
+/// file: under its name, as a file never saved is kept, so any file of that name may have written
+/// there ([`Chat::list_conversations`] offers it, nothing attaches it).
+fn legacy_key(session: &figcraft_engine::Session, ds: &figcraft_engine::DocState) -> Option<String> {
+    match session.saved_tab(ds)? {
+        figcraft_engine::restore::SavedTab { branch: Some(_), .. } | figcraft_engine::restore::SavedTab { server: Some(_), file: Some(_), .. } => {
+            Some(slug(&format!("untitled:{}", ds.doc.name)))
+        }
+        _ => None,
+    }
 }
 
 /// A file-name-safe slug of `raw` with a hash of the whole string, so two files never share a
@@ -3146,11 +3175,8 @@ fn conversation(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     dispatch(app, &ctx, action);
 }
 
-/// Each frame before the panel draws: the agent's events, the queue, the selection, what an @ or
-/// a / matches, dropped and pasted images, and a worker that ended.
-fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
-    let path = app.services.agent_config_path();
-    app.chat.ensure_loaded(path);
+/// The agent's events into the conversation, and a turn they ended finished and saved.
+fn take_events(app: &mut FigApp) {
     app.chat.pump();
     let was_running = app.chat.running;
     let events: Vec<ChatEvent> = app.chat.worker.as_ref().map(|w| w.events.try_iter().collect()).unwrap_or_default();
@@ -3165,6 +3191,41 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     if was_running && !app.chat.running {
         app.chat.save_entries();
     }
+}
+
+/// How long the conversation goes undrawn before the app's background pass takes the agent's
+/// events in its place.
+const UNDRAWN_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The app's background pass (call once per pass of the main window): while no panel or window
+/// draws the conversation (the Agent tab closed, its window on another tab), its turn still goes
+/// on: the agent's events go into it and a finished turn's answer is saved, as a drawn one would,
+/// so the file keeps it even if the app closes before the chat shows again.
+pub fn background(app: &mut FigApp, ctx: &egui::Context) {
+    if app.chat.worker.is_none() {
+        return;
+    }
+    if app.chat.drawn.is_some_and(|t| t.elapsed() < UNDRAWN_AFTER) {
+        // Drawn just now: its frames take the events. Looked at again if it stops drawing.
+        if app.chat.running {
+            crate::repaint_in(ctx, UNDRAWN_AFTER.as_secs_f64());
+        }
+        return;
+    }
+    // In the window the turn works in, as its frames would.
+    let window = app.chat.window.filter(|w| app.windows.exists(*w)).unwrap_or(0);
+    if crate::windows::as_window(app, window, take_events).is_none() {
+        take_events(app);
+    }
+}
+
+/// Each frame before the panel draws: the agent's events, the queue, the selection, what an @ or
+/// a / matches, dropped and pasted images, and a worker that ended.
+fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
+    let path = app.services.agent_config_path();
+    app.chat.ensure_loaded(path);
+    app.chat.drawn = Some(std::time::Instant::now());
+    take_events(app);
     // New chat asked for during the turn opens now that the turn's last events are in.
     if app.chat.pending_new_chat && !app.chat.running {
         app.chat.pending_new_chat = false;
@@ -3176,6 +3237,7 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     // draws or takes a key.
     let (key, uid) = on_screen(app);
     app.chat.sync_document(key, uid);
+    app.chat.legacy_key = if shows_this_file(app) { app.session.ds().ok().and_then(|ds| legacy_key(&app.session, ds)) } else { None };
     arrive(app, ctx);
     // The next queued request goes once the turn is over (not after a failure: the person may want
     // to fix the connection first), and only into the file and conversation it was typed in.

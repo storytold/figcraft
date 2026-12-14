@@ -135,7 +135,10 @@ offers a few example requests, or the connection choices when nothing is connect
   server and id. Two new files never saved have a conversation each, even with one name.
 - **History.** The clock in the header lists this file's chats; *New chat* keeps the last one there.
   Each chat is `<slug>[-<time>].ui.json` / `.context.json`, and `<slug>.current` names the one
-  shown. *Delete this chat* removes its files.
+  shown. *Delete this chat* removes its files. A branch or online file's chat that earlier versions
+  kept under the file's name (which another file may share) is listed there to pick, never
+  attached by itself. A turn goes on while no panel or window shows its chat: its answer is
+  saved to the chat's files when it ends.
 - **A window of its own.** The header's last button, *Open chat in a new window* (or the
   `agent.window {on?}` command), moves the conversation into an OS window of its own that can go on
   another screen: the same conversation, composer and queue. It moves, resizes, minimizes and

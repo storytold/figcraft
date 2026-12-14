@@ -91,6 +91,8 @@ pub struct Agent {
     /// command-line conversation, which goes on without it, but starts a new one, told what was
     /// said in the chat up to the save (empty: nothing).
     cli_seed: Option<(ApiKind, String)>,
+    /// The command-line agent's program; the one installed on this computer when unset.
+    pub cli_program: Option<PathBuf>,
     /// FigCraft's tools served to a command-line agent, started on its first turn.
     endpoint: Option<crate::mcp_http::Endpoint>,
     /// Set by the endpoint when the command-line agent changed the document this turn.
@@ -154,6 +156,7 @@ impl Agent {
             workdir: None,
             cli_session: None,
             cli_seed: None,
+            cli_program: None,
             endpoint: None,
             cli_edited: Arc::new(AtomicBool::new(false)),
             skills: Arc::new(std::sync::RwLock::new(crate::skills::builtins())),
@@ -389,7 +392,10 @@ impl Agent {
         cancel: &Arc<AtomicBool>,
     ) -> Result<bool, String> {
         let kind = self.provider.kind;
-        let program = crate::cli::locate(kind)
+        let program = self
+            .cli_program
+            .clone()
+            .or_else(|| crate::cli::locate(kind))
             .ok_or_else(|| format!("{} is not installed on this computer; install it or pick another connection", kind.label()))?;
         if self.endpoint.is_none() {
             let sink = self.sink.clone().ok_or_else(|| "the agent has no panel to report to".to_string())?;
@@ -1283,43 +1289,103 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A stand-in OpenCode in `dir`: it notes each turn's arguments and request in `calls.txt`
+    /// (`====` after each), waits for a `release` file, then answers "Done." in session `ses_new`.
+    fn held_opencode(dir: &Path) -> PathBuf {
+        let answer = [
+            r#"{"type":"step_start","sessionID":"ses_new","part":{"type":"step-start"}}"#,
+            r#"{"type":"text","sessionID":"ses_new","part":{"type":"text","text":"Done."}}"#,
+        ];
+        #[cfg(windows)]
+        let program = {
+            // The request comes on standard input to a launcher.
+            let p = dir.join("opencode.cmd");
+            let body = format!(
+                "@echo off\nif \"%2\"==\"--help\" exit /b 0\necho %* >> \"%~dp0calls.txt\"\nfindstr \"^\" >> \"%~dp0calls.txt\"\necho ==== >> \"%~dp0calls.txt\"\n:wait\nif exist \"%~dp0release\" goto answer\nping -n 2 127.0.0.1 > nul\ngoto wait\n:answer\necho {}\necho {}\n",
+                answer[0], answer[1]
+            );
+            std::fs::write(&p, body.replace('\n', "\r\n")).expect("write");
+            p
+        };
+        #[cfg(not(windows))]
+        let program = {
+            use std::os::unix::fs::PermissionsExt as _;
+            // The request comes as the last argument.
+            let p = dir.join("opencode");
+            let body = format!(
+                "#!/bin/sh\n[ \"$2\" = \"--help\" ] && exit 0\nd=$(dirname \"$0\")\nprintf '%s\\n====\\n' \"$*\" >> \"$d/calls.txt\"\nwhile [ ! -e \"$d/release\" ]; do sleep 0.1; done\nprintf '%s\\n%s\\n' '{}' '{}'\n",
+                answer[0], answer[1]
+            );
+            std::fs::write(&p, body).expect("write");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            p
+        };
+        program
+    }
+
     #[test]
-    fn a_conversation_moved_during_a_turn_tells_its_copy_the_answer_with_no_panel_drawn() {
+    fn a_conversation_moved_during_a_command_line_turn_tells_its_copy_the_answer_with_no_panel_drawn() {
         let dir = std::env::temp_dir().join(format!("figcraft-conv-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let (original, copy) = (dir.join("a.context.json"), dir.join("b.context.json"));
-        // A file whose command-line conversation goes on in the original.
-        let mut saved = stand_in_agent("http://127.0.0.1:9/v1", "m");
-        saved.cli_session = Some((ApiKind::ClaudeCode, "s-1".into()));
-        saved.save_history(&original).expect("saved");
-        let (base, _bodies) = stand_in(json!({"data": []}), |_| json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
-        let mut p = Provider::new("Stand-in", ApiKind::OpenAiCompletions, &base);
-        p.model = "m".into();
-        p.api_key = "k".into();
+        let program = held_opencode(&dir);
+        let calls = || std::fs::read_to_string(dir.join("calls.txt")).unwrap_or_default();
+        let wait_for = |what: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !what() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let opencode = Provider::new("OpenCode", ApiKind::OpenCode, "");
+        let worker_for = |history: &Path| {
+            let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+            drop(bridge);
+            let worker = crate::Worker::spawn_with_program(opencode.clone(), remote, Arc::new(|| {}), Some(program.clone()));
+            worker.set_history(Some(history.to_path_buf())).expect("sent");
+            worker
+        };
+        // A file whose OpenCode conversation goes on in the original.
         let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
         drop(bridge);
-        let worker = crate::Worker::spawn(p, remote, Arc::new(|| {}));
-        worker.set_history(Some(original.clone())).expect("sent");
-        // Saved under another name while the turn runs: the panel knows the request, not the answer,
-        // and nothing reads the agent's events after that.
+        let mut saved = Agent::new(opencode.clone(), remote);
+        saved.cli_session = Some((ApiKind::OpenCode, "ses_orig".into()));
+        saved.save_history(&original).expect("saved");
+
+        // Saved under another name while its turn runs, its answer held: the panel knows the
+        // request, not the answer, and nothing reads the agent's events after that.
+        let worker = worker_for(&original);
         worker.send_turn("Make a card".into(), None).expect("sent");
         worker.move_history(copy.clone(), Some("What was said:\n\nPerson: Make a card".into()), true).expect("sent");
-        let told =
-            |path: &Path| ContextFile::read(path).ok().and_then(|f| f.cli_seed).is_some_and(|s| s.ends_with("Person: Make a card\n\nAgent: Done."));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while !told(&copy) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        wait_for(&|| calls().contains("===="));
+        assert!(calls().contains("--session ses_orig"), "the original's turn resumes its own: {}", calls());
+        std::fs::write(dir.join("release"), "").expect("release");
+        let told = || ContextFile::read(&copy).ok().and_then(|f| f.cli_seed).is_some_and(|s| s.ends_with("Person: Make a card\n\nAgent: Done."));
+        wait_for(&told);
+        assert!(told(), "the copy is told the answer: {:?}", ContextFile::read(&copy).ok().and_then(|f| f.cli_seed));
         drop(worker);
-        // Reopened, the copy's first command-line turn is a new conversation told the answer too.
-        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
-        drop(bridge);
-        let mut b = Agent::new(Provider::new("CLI", ApiKind::ClaudeCode, ""), remote);
-        b.load_history(&copy).expect("the copy");
-        let first = b.cli_start(ApiKind::ClaudeCode, "go");
-        assert_eq!(first.session, None);
-        assert!(first.prompt.contains("Person: Make a card\n\nAgent: Done.\n\ngo"), "{}", first.prompt);
-        assert_eq!(ContextFile::read(&original).expect("the original").cli_session.as_deref(), Some("s-1"), "the original keeps its own");
+
+        // Reopened, the copy's first turn starts a conversation of its own, told the answer too.
+        let worker = worker_for(&copy);
+        worker.send_turn("go".into(), None).expect("sent");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            match worker.events.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(ChatEvent::Done { .. }) => break,
+                Ok(ChatEvent::Error(e)) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        let all = calls();
+        let turns: Vec<&str> = all.split("====").collect();
+        let first = turns.get(1).copied().unwrap_or_default();
+        assert!(!first.contains("--session"), "a new conversation, not the original's: {first}");
+        assert!(first.contains("Person: Make a card") && first.contains("Agent: Done.") && first.contains("go"), "told what was said: {first}");
+        assert!(ContextFile::read(&original).expect("the original").cli_session.is_some(), "the original keeps its own");
+        let own = || ContextFile::read(&copy).is_ok_and(|f| f.cli_session.is_some() && f.cli_seed.is_none());
+        wait_for(&own);
+        assert!(own(), "the copy goes on in the one it started");
+        drop(worker);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

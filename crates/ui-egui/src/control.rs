@@ -549,6 +549,8 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
         let roots = app.automation_roots.clone();
         let calls = app.chat.take_bridge_calls(roots);
         app.control_queue.extend(calls);
+        // An Agent chat no window draws still takes in its turn and saves it.
+        crate::chat::background(app, ctx);
     }
     let now = app.clock.now();
     expire(app, ctx, now);

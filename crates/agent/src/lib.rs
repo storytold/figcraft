@@ -119,6 +119,17 @@ impl Drop for Alive {
 impl Worker {
     /// Start an agent thread for `provider`, whose tool calls go through `backend`.
     pub fn spawn(provider: Provider, backend: bridge::Remote, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self::spawn_with_program(provider, backend, wake, None)
+    }
+
+    /// [`spawn`](Self::spawn), a command-line agent running `program` instead of the one installed
+    /// on this computer ([`Agent::cli_program`]).
+    pub fn spawn_with_program(
+        provider: Provider,
+        backend: bridge::Remote,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        program: Option<std::path::PathBuf>,
+    ) -> Self {
         let (commands, inbox) = channel::<Command>();
         let (out, events) = channel::<ChatEvent>();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -137,6 +148,7 @@ impl Worker {
             agent.permission = thread_permission;
             agent.review = thread_review;
             agent.skills = thread_skills;
+            agent.cli_program = program;
             let mut history: Option<std::path::PathBuf> = None;
             // Every event wakes the window: it is idle between frames and would otherwise show
             // the answer only on the next mouse move.
