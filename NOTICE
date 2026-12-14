@@ -21,6 +21,14 @@ Rust crate dependencies keep their own licenses (MIT, Apache-2.0, BSD, ISC, Zlib
 default fonts, CDLA-Permissive-2.0 for the root certificate list webpki-roots compiles in, and
 similar permissive licenses); see each crate's metadata.
 
+cap-std confined filesystem access
+----------------------------------
+cap-std 4.0.3 (https://github.com/bytecodealliance/cap-std), used with its
+cap-primitives companion crate, provides the handle-anchored directory
+access the confined writer uses. It is licensed under the Apache License,
+Version 2.0 with LLVM Exception, or Apache-2.0, or MIT, at your option;
+see each crate's own licence texts for the full terms.
+
 Linux Wayland window decorations
 -------------------------------
 sctk-adwaita 0.10.1 (https://github.com/PolyMeilex/sctk-adwaita,

@@ -30,6 +30,26 @@ fn generated_export_paths_escape_device_components_and_preserve_other_names() {
     }
 }
 
+/// Hard-link failure classification: the copy-backup fallback triggers only
+/// on "no hard links here" answers (Unsupported, Windows
+/// ERROR_INVALID_FUNCTION, Unix EPERM from VFAT), never on ordinary
+/// permission/not-found errors — those must refuse, not fall back.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hardlink_fallback_classification() {
+    use std::io::ErrorKind;
+    assert!(super::hardlink_unsupported(&std::io::Error::new(ErrorKind::Unsupported, "x")));
+    assert!(!super::hardlink_unsupported(&std::io::Error::new(ErrorKind::PermissionDenied, "x")));
+    assert!(!super::hardlink_unsupported(&std::io::Error::new(ErrorKind::NotFound, "x")));
+    assert!(!super::hardlink_unsupported(&std::io::Error::new(ErrorKind::AlreadyExists, "x")));
+    // Raw OS error 1: ERROR_INVALID_FUNCTION (Windows) / EPERM (Unix) — the
+    // "filesystem has no hard links" answer on both platforms.
+    #[cfg(any(windows, unix))]
+    assert!(super::hardlink_unsupported(&std::io::Error::from_raw_os_error(1)));
+    #[cfg(any(windows, unix))]
+    assert!(!super::hardlink_unsupported(&std::io::Error::from_raw_os_error(13)));
+}
+
 /// A fresh folder for one test: `<tmp>/figcraft-roots-<name>-<pid>`, holding `root/`, `root2/`
 /// (a sibling whose name starts like the root's) and `outside/`.
 struct Fixture(PathBuf);
