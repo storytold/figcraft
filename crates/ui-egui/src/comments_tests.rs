@@ -1033,6 +1033,46 @@ fn images_waiting_in_a_composer_stay_with_their_file_when_the_tab_changes() {
 }
 
 #[test]
+fn an_image_read_that_finishes_after_a_tab_change_stays_out_of_a_thread_with_the_same_id() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// A file pick that comes back only once `.0` is set.
+    struct Slow(Arc<AtomicBool>);
+    impl Services for Slow {
+        fn pick_open_contents(&mut self, _: &str, _: &[&str]) -> Option<crate::services::ContentsFuture> {
+            let done = self.0.clone();
+            Some(Box::pin(std::future::poll_fn(move |_| {
+                if done.load(Ordering::SeqCst) { std::task::Poll::Ready(Some(Ok(("late.png".into(), png())))) } else { std::task::Poll::Pending }
+            })))
+        }
+    }
+    let mut s = Session::new();
+    let id = add(&mut s, 100.0, 100.0, "This file", "Sam");
+    // The other file has a thread with the same id.
+    let mut twin = s.doc().unwrap().comment(id).unwrap().clone();
+    s.execute("file.new", &json!({"name": "Other"})).unwrap();
+    (twin.page, twin.anchor, twin.x, twin.y) = (s.page().unwrap(), None, 100.0, 100.0);
+    s.ds_mut().unwrap().doc_mut().comments.push(twin);
+    s.execute("doc.switch", &json!({"index": 0})).unwrap();
+    let released = Arc::new(AtomicBool::new(false));
+    let mut u = Ui::new(s);
+    u.app.services = Box::new(Slow(released.clone()));
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    u.app.ui.comments.show(id);
+    u.frames(2, Vec::new);
+    let button = control(&mut u, egui::accesskit::Role::Button, "Attach image or GIF").expect("reply attachment button");
+    click(&mut u, button.center());
+    // The other file's thread with the same id is open when the read finishes.
+    u.run("doc.switch", json!({"index": 1}));
+    u.frame(vec![]);
+    u.app.ui.comments.show(id);
+    u.frames(2, Vec::new);
+    released.store(true, std::sync::atomic::Ordering::SeqCst);
+    u.frames(3, Vec::new);
+    assert_eq!(u.app.session.ds().unwrap().doc.name, "Other");
+    assert_eq!((comments(&u)["open"].as_u64(), comments(&u)["pending"].clone()), (Some(id), json!([])));
+}
+
+#[test]
 fn picking_an_image_adds_it_to_the_draft() {
     struct Files;
     impl Services for Files {

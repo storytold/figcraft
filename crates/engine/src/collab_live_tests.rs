@@ -517,6 +517,35 @@ fn offline_work_a_comment_link_refuses_opens_beside_the_file() {
 }
 
 #[test]
+fn offline_work_the_server_refuses_after_it_is_sent_opens_beside_the_file() {
+    let mut room = Room::new(base(), 1, 7);
+    let tabs = room.s(0).docs.len();
+    room.disconnect(0);
+    room.event(0, Event::Status(Status::Failed { reason: "gone".into() }));
+    let post = json!({"x": 0, "y": 0, "text": "See this", "attachments": [crate::live_upload_tests::gif_attachment(1 << 10)]});
+    room.s(0).execute("comment.add", &post).unwrap();
+    room.s(0).execute("collab.reconnect", &json!({})).unwrap();
+    let resumed = room.people[0].script.lock().unwrap().resumed;
+    room.welcome_as(0, resumed);
+    // The replay passes the checks made here and goes; nothing says it went in yet.
+    room.pump();
+    let sent = std::mem::take(&mut room.people[0].up);
+    let batch_id =
+        sent.iter().find_map(|m| if let ClientMsg::Changes { batch_id, .. } = m { Some(*batch_id) } else { None }).expect("the replay was sent");
+    assert_eq!(room.s(0).docs.len(), tabs);
+    assert!(room.s(0).message.as_deref().is_some_and(|m| !m.contains("is in the file")), "{:?}", room.s(0).message);
+    // The server refuses it (its storage is full, say).
+    room.event(0, Event::Sync(ServerMsg::Reject { batch_id, reason: "the file is out of room".into(), fixes: vec![] }));
+    let s = room.s(0);
+    s.live_sync();
+    assert!(s.doc().unwrap().comments.is_empty(), "the tab is the server's");
+    assert_eq!(s.docs.len(), tabs + 1, "your version opens beside it");
+    let copy = s.docs.last().unwrap();
+    assert!(copy.doc.comments.iter().any(|t| !t.first.attachments.is_empty()), "with the post and its image");
+    assert!(s.message.as_deref().is_some_and(|m| m.contains("out of room") && m.contains("(offline copy)")), "{:?}", s.message);
+}
+
+#[test]
 fn the_same_thing_changed_both_ways_keeps_the_others_and_opens_your_version_beside_it() {
     let mut room = Room::new(base(), 2, 7);
     let (f, r) = frame_and_rect(room.server.document());

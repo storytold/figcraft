@@ -62,6 +62,9 @@ pub struct CommentUi {
     /// The file (tab) and page the draft or the open thread belongs to ([`follow`](Self::follow));
     /// a thread opened by id is bound on the first frame that shows it.
     place: Option<(u64, NodeId)>,
+    /// Counts the composers opened: an image read that finishes later goes only to the one it was
+    /// started from, not to a thread elsewhere that has the same id.
+    composer: u64,
 }
 
 /// An image or GIF waiting to go with the message being written, checked as it was attached
@@ -92,6 +95,7 @@ impl Default for CommentUi {
             pending: Vec::new(),
             viewing: None,
             place: None,
+            composer: 0,
         }
     }
 }
@@ -109,6 +113,7 @@ impl CommentUi {
             self.pending.clear();
             self.viewing = None;
             self.place = None;
+            self.composer += 1;
         }
         self.open = Some(id);
         self.draft = None;
@@ -125,6 +130,7 @@ impl CommentUi {
         self.pending.clear();
         self.viewing = None;
         self.place = None;
+        self.composer += 1;
     }
 
     /// Keep the draft and the open thread, with the reply and images going with them, on the file
@@ -149,8 +155,8 @@ impl CommentUi {
     }
 
     /// Which composer the attached images go with: the open thread's reply, or the draft at its point.
-    fn composing(&self) -> (Option<u64>, Option<(u64, u64)>) {
-        (self.open, self.draft.as_ref().map(|(x, y, _)| (x.to_bits(), y.to_bits())))
+    fn composing(&self) -> (u64, Option<u64>, Option<(u64, u64)>) {
+        (self.composer, self.open, self.draft.as_ref().map(|(x, y, _)| (x.to_bits(), y.to_bits())))
     }
 }
 

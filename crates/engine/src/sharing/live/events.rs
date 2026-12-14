@@ -602,13 +602,20 @@ impl Session {
             (!too_large && !not_allowed).then(|| client.edit_with(&doc, Some("Changes made while disconnected")).ok()).flatten()
         });
         if sent.is_some() && plan.is_some_and(|p| p.conflicts.is_empty()) {
-            self.message = Some(format!("Reconnected to {name}. What you changed while disconnected is in the file"));
-            return sent.flatten();
+            let sent = sent.flatten();
+            // The server can still refuse it (a storage quota, say): your version is kept until it answers.
+            match &sent {
+                Some(ClientMsg::Changes { batch_id, .. }) => {
+                    if let Some(live) = self.live.sessions.get_mut(&id) {
+                        live.replay = Some((*batch_id, local));
+                    }
+                    self.message = Some(format!("Reconnected to {name}. Sending what you changed while disconnected…"));
+                }
+                _ => self.message = Some(format!("Reconnected to {name}. What you changed while disconnected is in the file")),
+            }
+            return sent;
         }
-        let mut copy = DocState::new((*local).clone(), None);
-        let copy_name = format!("{name} (offline copy)");
-        Arc::make_mut(&mut copy.doc).name.clone_from(&copy_name);
-        self.docs.push(copy);
+        let copy_name = self.open_offline_copy(&local);
         self.message = Some(if not_allowed {
             format!(
                 "Reconnected to {name}. The link you joined with doesn't allow what you changed while disconnected, so none of it went in: your whole version is open beside it as “{copy_name}”"
@@ -624,6 +631,33 @@ impl Session {
             )
         });
         sent.flatten()
+    }
+
+    /// Open `local`, your version of a session's file, beside it as an unsaved copy; returns its name.
+    fn open_offline_copy(&mut self, local: &Document) -> String {
+        let mut copy = DocState::new(local.clone(), None);
+        let copy_name = format!("{} (offline copy)", local.name);
+        Arc::make_mut(&mut copy.doc).name.clone_from(&copy_name);
+        self.docs.push(copy);
+        copy_name
+    }
+
+    /// The server answered batch `batch` of session `id`: the replay of what you changed while
+    /// disconnected went in (`Ok`), or was refused with a reason, and your version opens beside the
+    /// file. Any other batch is not the replay's.
+    pub(super) fn live_replay_answered(&mut self, id: SessionId, batch: u64, outcome: std::result::Result<(), String>) {
+        let Some(live) = self.live.sessions.get_mut(&id) else { return };
+        let Some((_, local)) = live.replay.take_if(|(b, _)| *b == batch) else { return };
+        let name = local.name.clone();
+        self.message = Some(match outcome {
+            Ok(()) => format!("Reconnected to {name}. What you changed while disconnected is in the file"),
+            Err(reason) => {
+                let copy_name = self.open_offline_copy(&local);
+                format!(
+                    "Reconnected to {name}. The server refused what you changed while disconnected ({reason}): your whole version is open beside it as “{copy_name}”"
+                )
+            }
+        });
     }
 
     /// Join session `id` again in its tab (see [`Live::strand`]): nothing is needed from the

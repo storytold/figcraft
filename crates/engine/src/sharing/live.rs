@@ -168,6 +168,9 @@ pub struct Live {
     /// Shared-branch merges waiting for their main `ClientMsg::Changes` batch (`batch_id`) to be
     /// accepted by the server before marking the branch `Merged` (`batch_id` -> `branch_id`).
     pending_merges: BTreeMap<u64, String>,
+    /// What you changed while disconnected, sent on joining again as batch `.0` and not yet
+    /// confirmed: your whole version then (`.1`), opened beside the file if the server refuses it.
+    replay: Option<(u64, Arc<Document>)>,
     /// Batch id of the most recent main-document `ClientMsg::Changes` sent in this session.
     last_batch: Option<u64>,
     /// You were in this session and aren't now: what joining it again takes (`collab.reconnect`).

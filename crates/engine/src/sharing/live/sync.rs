@@ -238,6 +238,7 @@ impl Session {
         let mut still_waiting = Vec::new();
         let mut out = Vec::new();
         let mut changed_main = false;
+        let mut replay_answers = Vec::new();
         let started = web_time::Instant::now();
         let mut processed = 0usize;
         while let Some(m) = waiting.next() {
@@ -293,6 +294,11 @@ impl Session {
             };
             let Some(live) = self.live.sessions.get_mut(&id) else { return };
             let Some(client) = live.client.as_mut() else { return };
+            match &m {
+                ServerMsg::Changes(acc) if acc.author == client.id() => replay_answers.push((acc.batch_id, Ok(()))),
+                ServerMsg::Reject { batch_id, reason, .. } => replay_answers.push((*batch_id, Err(reason.clone()))),
+                _ => {}
+            }
             // The server no longer knows this client (it restarted without its saved state, say):
             // it welcomed you as someone new. What you did goes on top like after any rejoin.
             if let ServerMsg::Welcome { session, client_id, .. } = &m {
@@ -345,6 +351,9 @@ impl Session {
             }
             self.live.send(id, out);
             self.apply_remote(uid, doc);
+        }
+        for (batch, outcome) in replay_answers {
+            self.live_replay_answered(id, batch, outcome);
         }
     }
 
