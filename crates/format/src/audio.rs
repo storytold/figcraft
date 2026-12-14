@@ -35,7 +35,21 @@ impl Sound {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Decoders opened on this thread, for tests that check when files are opened.
+    static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Decoders opened on this thread so far.
+#[cfg(test)]
+pub(crate) fn opens() -> usize {
+    OPENS.with(std::cell::Cell::get)
+}
+
 fn opened(bytes: &[u8]) -> Result<Decoder<'_>, String> {
+    #[cfg(test)]
+    OPENS.with(|n| n.set(n.get() + 1));
     Decoder::from_bytes(bytes, None, &DecodeOptions::default()).map_err(|e| format!("this sound file can't be read: {e}"))
 }
 
@@ -313,16 +327,16 @@ impl<'a> Mixer<'a> {
         out
     }
 
+    /// Whether any track reached so far has a file that opened and either played or hasn't failed
+    /// yet: until then, everything mixed is silence and no track will be named as heard.
+    pub fn sounding(&self) -> bool {
+        self.streams.iter().any(|s| s.started && (s.heard || s.failed.is_none()))
+    }
+
     /// Frames of the files held, across the voices.
     #[cfg(test)]
     fn held(&self) -> usize {
         self.streams.iter().map(|s| s.held.len()).sum()
-    }
-
-    /// Voices whose file has been opened at all.
-    #[cfg(test)]
-    fn started(&self) -> usize {
-        self.streams.iter().filter(|s| s.started).count()
     }
 
     /// Files open for decoding, across the voices.
@@ -370,7 +384,7 @@ pub fn test_wav_after(silent_ms: u32, ms: u32, rate: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DecodeError, Lost, MAX_MS, MIX_RATE, Mixer, Voice, decode, length_ms, stereo, test_wav, test_wav_after};
+    use super::{DecodeError, Lost, MAX_MS, MIX_RATE, Mixer, Voice, decode, length_ms, opens, stereo, test_wav, test_wav_after};
     use figcraft_doc::anim::motion::AudioTrack;
     use std::sync::atomic::AtomicBool;
 
@@ -523,15 +537,18 @@ mod tests {
                 )
             })
             .collect();
+        // Counted where decoders are opened, so a file opened and let go of shows too.
+        let before = opens();
         let mut mixer = Mixer::new(&voices);
-        assert_eq!(mixer.started(), 0, "none opened before the timeline reaches them");
+        assert_eq!(opens() - before, 0, "none opened before the timeline reaches them");
         let block = MIX_RATE as usize / 20;
         let mut most = 0;
         for n in 0..20 {
             mixer.mix(n * block as u64, block);
             most = most.max(mixer.open());
-            // Each 50 ms block reaches at most one more track, starting every 100 ms; none later.
-            assert_eq!(mixer.started(), n as usize / 2 + 1, "opened only once reached, after block {n}");
+            // Each 50 ms block reaches at most one more track, starting every 100 ms; none later,
+            // and each file is opened once.
+            assert_eq!(opens() - before, n as usize / 2 + 1, "opened only once reached, after block {n}");
         }
         assert_eq!(most, 1, "one open at a time");
         assert_eq!((mixer.open(), mixer.held()), (0, 0), "all let go once played");
