@@ -607,6 +607,29 @@ fn outlined_dashed_strokes_follow_the_files_dashing() {
     assert_eq!(inked_at(&gapped, &[(12.5, 100.5), (25.5, 100.5), (38.5, 100.5)]), vec![false; 3], "nothing painted");
 }
 
+/// A negative offset that lands on a zero-length dash starts each run with a dot of its cap, as
+/// the file does, with round and with square caps.
+#[test]
+fn a_dot_the_offset_lands_on_starts_the_runs() {
+    for cap in ["round", "square"] {
+        // Runs of 30 and 45: 10 back into dash, gap, dot, gap is the dot, then a gap to 10.
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><path d="M10 100 L40 100 M10 100 L55 100" fill="none" stroke="#000" stroke-width="4" stroke-linecap="{cap}" stroke-dasharray="10 10 0 10" stroke-dashoffset="-10"/></svg>"##
+        );
+        assert_eq!(inked_at(&svg, &[(9.5, 100.5), (15.5, 100.5), (25.5, 100.5)]), vec![true, false, true], "{cap}: the dot, a gap, a dash");
+    }
+}
+
+/// A dashed stroke whose lines all fall in a gap paints nothing, whether it is one line, runs that
+/// take the same offset or the outline of a filled shape (whose fill stays).
+#[test]
+fn a_stroke_wholly_in_a_gap_paints_nothing() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><path d="M10 20 L30 20" fill="none" stroke="#000" stroke-width="4" stroke-dasharray="10 100" stroke-dashoffset="20"/><path d="M10 50 L30 50 M10 60 L30 60" fill="none" stroke="#000" stroke-width="4" stroke-dasharray="10 100" stroke-dashoffset="20"/><path d="M10 150 L30 150 L30 170 L10 170 Z" fill="#000" stroke="#00F" stroke-width="4" stroke-dasharray="1 1000" stroke-dashoffset="500"/></svg>"##;
+    let red = red_at(svg, &[(12.5, 20.5), (28.5, 20.5), (12.5, 50.5), (28.5, 60.5), (8.5, 160.5), (20.5, 160.5)]);
+    assert!(red[..5].iter().all(|r| *r > 200), "no stroke drawn: {red:?}");
+    assert!(red[5] < 100, "the fill stays: {red:?}");
+}
+
 /// The `stroke-linecap` a dashed or solid line with a round start cap and `dash_cap` writes.
 fn linecap(dashes: Vec<f64>, dash_cap: Option<figcraft_doc::StrokeCap>) -> Option<String> {
     let mut d = Document::new("dash cap");

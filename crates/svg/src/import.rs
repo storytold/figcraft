@@ -426,7 +426,12 @@ fn path(cx: &mut Ctx, p: &usvg::Path, parent: NodeId, base: Affine) {
         return;
     }
     let local = to_bez(p.data());
-    let (fill, stroke) = (p.fill(), p.stroke());
+    // A dashed stroke whose every line falls in a gap paints nothing in the file: none here
+    // either (a pattern fitted to its lines would show dashes).
+    let (fill, stroke) = (p.fill(), p.stroke().filter(|s| paints_any(&local, s)));
+    if fill.is_none() && stroke.is_none() && p.stroke().is_some() {
+        return;
+    }
     let dashed = stroke.is_some_and(|s| s.dasharray().is_some_and(|d| !d.is_empty()));
     // A dashed stroke's pattern runs from where its path starts: a primitive that starts elsewhere
     // (or runs the other way) would move the dashes, so that path stays a vector.
@@ -513,7 +518,7 @@ fn path(cx: &mut Ctx, p: &usvg::Path, parent: NodeId, base: Affine) {
     };
     let mut n = Node::new(cx.doc.alloc_id(), kind, layer_name(p.id(), fallback), w, h);
     n.corners.radii = [radius; 4];
-    let n = paint_path(cx, p, n, transform, world, Paints { fill: true, stroke: true, lines: &lines });
+    let n = paint_path(cx, p, n, transform, world, Paints { fill: true, stroke: stroke.is_some(), lines: &lines });
     cx.add(n, parent);
 }
 
@@ -538,16 +543,10 @@ fn outlined_stroke(cx: &mut Ctx, p: &usvg::Path, s: &usvg::Stroke, path: &BezPat
     let mut stroked = as_stroked(path);
     stroked.apply_affine(to_layer.inverse());
     let props = stroke_props(s, 1.0, &[]);
-    let dots = matches!(props.cap_start, StrokeCap::Round | StrokeCap::Square);
-    // A zero-length dash is a dot of its cap: a hair long, so the stroke draws the cap.
-    let listed: Vec<f64> = s.dasharray().unwrap_or(&[]).iter().map(|v| f64::from(*v)).map(|d| if dots && d == 0.0 { 1e-3 } else { d }).collect();
-    // Odd patterns draw repeated: one pattern is the list twice over.
-    let pattern = if listed.len() % 2 == 1 { [&listed[..], &listed[..]].concat() } else { listed };
+    let pattern = file_pattern(s)?;
     let total: f64 = pattern.iter().sum();
     let len = stroked.perimeter(0.05);
-    if !(total > 0.0 && total.is_finite() && len.is_finite() && pattern.iter().all(|d| d.is_finite() && *d >= 0.0))
-        || len / total * pattern.len() as f64 > MAX_OUTLINED_DASHES
-    {
+    if !len.is_finite() || len / total * pattern.len() as f64 > MAX_OUTLINED_DASHES {
         return None;
     }
     let cap = match props.cap_start {
@@ -564,15 +563,20 @@ fn outlined_stroke(cx: &mut Ctx, p: &usvg::Path, s: &usvg::Stroke, path: &BezPat
         .with_caps(cap)
         .with_join(join)
         .with_miter_limit(props.miter_limit)
-        .with_dashes(f64::from(s.dashoffset()), pattern);
-    let outlines: Vec<BezPath> = figcraft_geom::split_subpaths(&stroked)
-        .iter()
-        .map(|sub| {
-            let mut o = kurbo::stroke(sub.iter(), &style, &kurbo::StrokeOpts::default(), 0.01);
-            o.apply_affine(to_layer);
-            o
-        })
-        .collect();
+        .with_dashes(f64::from(s.dashoffset()), pattern.clone());
+    let mut outlines: Vec<BezPath> = Vec::new();
+    for sub in figcraft_geom::split_subpaths(&stroked) {
+        outlines.push(kurbo::stroke(sub.iter(), &style, &kurbo::StrokeOpts::default(), 0.01));
+        // A zero-length dash draws only its cap, a dot the outliner leaves out: drawn here where
+        // the file's own pattern puts it.
+        if matches!(props.cap_start, StrokeCap::Round | StrokeCap::Square) {
+            let spans = dash_spans(&pattern, f64::from(s.dashoffset()), sub.perimeter(0.05)).unwrap_or_default();
+            outlines.extend(spans.iter().filter(|d| d.dot).filter_map(|d| cap_dot(&sub, d.from, props.weight, props.cap_start)));
+        }
+    }
+    for o in &mut outlines {
+        o.apply_affine(to_layer);
+    }
     let (mut outline, rule) = match figcraft_pathops::boolean(&outlines, figcraft_doc::BoolOp::Union) {
         Ok(u) => (u, WindingRule::EvenOdd),
         Err(_) => (outlines.iter().flat_map(|o| o.elements().iter().copied()).collect(), WindingRule::NonZero),
@@ -596,6 +600,89 @@ fn outlined_stroke(cx: &mut Ctx, p: &usvg::Path, s: &usvg::Stroke, path: &BezPat
     let target = Target { to_node: n.transform.inverse() * world, size: (n.width, n.height) };
     n.fills = paint::paint(cx, s.paint(), s.opacity().get(), target).into_iter().collect();
     Some(Some(n))
+}
+
+/// The dash pattern of stroke `s` as the file gives it, an odd list written out twice (as it
+/// repeats). `None` for no pattern or one that can't be drawn.
+fn file_pattern(s: &usvg::Stroke) -> Option<Vec<f64>> {
+    let listed: Vec<f64> = s.dasharray()?.iter().map(|v| f64::from(*v)).collect();
+    let pattern = if listed.len() % 2 == 1 { [&listed[..], &listed[..]].concat() } else { listed };
+    let total: f64 = pattern.iter().sum();
+    (total > 0.0 && total.is_finite() && pattern.iter().all(|d| d.is_finite() && *d >= 0.0)).then_some(pattern)
+}
+
+/// One dash of a pattern along a line, in arc length (cut to the line); `dot` for a zero-length
+/// one, which draws only its caps.
+struct DashSpan {
+    from: f64,
+    to: f64,
+    dot: bool,
+}
+
+/// The dashes `pattern` started `offset` into it puts along a line `len` long, as SVG lays them
+/// out: from the line's start, with no fitting. `None` past [`MAX_OUTLINED_DASHES`].
+fn dash_spans(pattern: &[f64], offset: f64, len: f64) -> Option<Vec<DashSpan>> {
+    let total: f64 = pattern.iter().sum();
+    if !(total > 0.0 && len.is_finite() && len >= 0.0) || len / total * pattern.len() as f64 > MAX_OUTLINED_DASHES {
+        return None;
+    }
+    let mut pos = -(if offset.is_finite() { offset.rem_euclid(total) } else { 0.0 });
+    let mut out = Vec::new();
+    let mut i = 0;
+    while pos <= len {
+        let d = pattern.get(i % pattern.len()).copied().unwrap_or(0.0);
+        if i % 2 == 0 && pos + d >= 0.0 {
+            out.push(DashSpan { from: pos.max(0.0), to: (pos + d).min(len), dot: d == 0.0 });
+        }
+        pos += d;
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Whether stroke `s` paints anything along `path` (in the file's own coordinates) by its own dash
+/// pattern: a dash with some length on a line, or a dot where its caps draw one. A stroke without
+/// a pattern always does; so does one too finely dashed to lay out.
+fn paints_any(path: &BezPath, s: &usvg::Stroke) -> bool {
+    let Some(pattern) = file_pattern(s) else { return true };
+    let dots = matches!(s.linecap(), usvg::LineCap::Round | usvg::LineCap::Square);
+    figcraft_geom::split_subpaths(&as_stroked(path)).iter().any(|sub| match dash_spans(&pattern, f64::from(s.dashoffset()), sub.perimeter(0.05)) {
+        Some(spans) => spans.iter().any(|d| if d.dot { dots } else { d.to - d.from > 1e-9 }),
+        None => true,
+    })
+}
+
+/// The cap a zero-length dash draws at arc length `at` along `sub`, for a stroke `width` wide:
+/// a disc for round caps, a square along the line for square ones.
+fn cap_dot(sub: &BezPath, at: f64, width: f64, cap: StrokeCap) -> Option<BezPath> {
+    use figcraft_geom::kurbo::{Circle, ParamCurve as _, ParamCurveArclen as _};
+    let r = width / 2.0;
+    let mut acc = 0.0;
+    let segs: Vec<_> = sub.segments().collect();
+    let count = segs.len();
+    for (k, seg) in segs.into_iter().enumerate() {
+        let l = seg.arclen(1e-3);
+        if at > acc + l && k + 1 < count {
+            acc += l;
+            continue;
+        }
+        let t = if l > 0.0 { seg.inv_arclen((at - acc).clamp(0.0, l), 1e-3) } else { 0.0 };
+        let p = seg.eval(t);
+        if cap == StrokeCap::Round {
+            return Some(Circle::new(p, r).to_path(0.01));
+        }
+        let d = seg.eval((t + 1e-4).min(1.0)) - seg.eval((t - 1e-4).max(0.0));
+        let u = if d.hypot() > 0.0 { d / d.hypot() } else { figcraft_geom::Vec2::new(1.0, 0.0) };
+        let (a, n) = (u * r, u.turn_90() * r);
+        let mut sq = BezPath::new();
+        sq.move_to(p - a - n);
+        sq.line_to(p + a - n);
+        sq.line_to(p + a + n);
+        sq.line_to(p - a + n);
+        sq.close_path();
+        return Some(sq);
+    }
+    None
 }
 
 /// Which of a path's paints a layer takes, and the lines its stroke follows (see
