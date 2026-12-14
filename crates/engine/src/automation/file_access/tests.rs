@@ -61,6 +61,23 @@ fn hardlink_fallback_classification() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The probe links a file the same call just created in the same directory,
+/// so its own failure is directory-general evidence: `Unsupported` and
+/// `EPERM` (FAT32's `link(2)` answer, and a deny-all-links policy's) both
+/// prove links unavailable here and route to the copy/rename fallbacks,
+/// instead of failing every confined export on a hard-link-less volume.
+/// Ambiguous failures stay inconclusive.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn probe_link_verdict_classifies_directory_wide_link_refusals_as_unsupported() {
+    use std::io::ErrorKind;
+    assert_eq!(super::probe_link_verdict(&Ok(())), Some(true));
+    assert_eq!(super::probe_link_verdict(&Err(std::io::Error::new(ErrorKind::Unsupported, "x"))), Some(false));
+    assert_eq!(super::probe_link_verdict(&Err(std::io::Error::from_raw_os_error(1))), Some(false), "EPERM from linking our own probe file");
+    assert_eq!(super::probe_link_verdict(&Err(std::io::Error::from_raw_os_error(13))), None, "EACCES stays inconclusive");
+    assert_eq!(super::probe_link_verdict(&Err(std::io::Error::new(ErrorKind::NotFound, "x"))), None);
+}
+
 /// On a volume that supports hard links (any local temp dir), a Unix
 /// `EPERM` from `link(2)` is a policy denial for that file, not
 /// "unsupported": the probe distinguishes it from VFAT's answer, so the

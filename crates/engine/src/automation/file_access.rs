@@ -1021,14 +1021,34 @@ fn dest_appeared_during_staging(parent: &cap_std::fs::Dir, file_name: &std::ffi:
     }
 }
 
+/// Verdict for one probe-link attempt by [`hardlink_probe`]: `Some(true)`
+/// linked, `Some(false)` the attempt itself proved links unavailable in this
+/// directory, `None` inconclusive. The probe links a file this call just
+/// created in this directory, so an `EPERM` here is not a file-specific
+/// denial (a protected destination the caller does not own — the probe file
+/// is ours, and on a volume that supports links it links fine): on FAT32
+/// `link(2)` answers `EPERM`, and a policy denying every link answers the
+/// same — either way the rename/copy fallbacks, which create no hard link,
+/// are the publication route in this anchored parent, while a probe on a
+/// linking volume still succeeds and the original file-specific `EPERM`
+/// keeps refusing.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn probe_link_verdict(linked: &std::io::Result<()>) -> Option<bool> {
+    match linked {
+        Ok(()) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported || e.raw_os_error() == Some(1) => Some(false),
+        Err(_) => None,
+    }
+}
+
 /// Probe whether this directory's volume supports hard links at all, by
 /// linking a fresh probe file in `parent` to a fresh name: `Some(true)` the
-/// volume supports them, `Some(false)` the probe link itself failed with
-/// an "unsupported" answer — positive evidence of a hard-link-less volume,
-/// `None` when the probe is inconclusive (its file could not be created
-/// after retries, or the link failed ambiguously, e.g. bare `EPERM`, which
-/// a policy denying every link also produces). Callers must require
-/// `Some(false)` before treating a failure as unsupported.
+/// volume supports them, `Some(false)` the probe link itself failed as
+/// unsupported (see [`probe_link_verdict`]) — positive evidence of a
+/// hard-link-less volume, `None` when the probe is inconclusive (its file
+/// could not be created after retries, or the link failed with an ambiguous
+/// error). Callers must require `Some(false)` before treating a failure as
+/// unsupported.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 fn hardlink_probe(parent: &cap_std::fs::Dir) -> Option<bool> {
     use std::io::Write as _;
@@ -1049,11 +1069,7 @@ fn hardlink_probe(parent: &cap_std::fs::Dir) -> Option<bool> {
         let _ = src.write_all(b"link-probe");
         drop(src);
         let linked = parent.hard_link(&src_name, parent, &dst_name);
-        let verdict = match &linked {
-            Ok(()) => Some(true),
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Some(false),
-            Err(_) => None,
-        };
+        let verdict = probe_link_verdict(&linked);
         if linked.is_ok() {
             let _ = parent.remove_file(&dst_name);
         }
