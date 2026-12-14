@@ -1086,8 +1086,8 @@ installing: [`plugins.md`](plugins.md#plugin-directories)):
 
 - The desktop app takes an invite link on its command line (`figcraft "figcraft://join?…"`): once
   the window is up the Join dialog opens with the link filled in, and the app joins
-  (`collab.join`) only when the person presses Join, since a page or a message can also open such
-  a link. Other arguments are files, as paths or `file://` URLs.
+  (`collab.join`) only when the person confirms with Join or Enter, since a page or a message can
+  also open such a link. Other arguments are files, as paths or `file://` URLs.
 - **Windows**: the app registers itself per user as the opener of `figcraft://` under
   `HKEY_CURRENT_USER\Software\Classes\figcraft` (no administrator rights): the scheme, its icon
   and `"<figcraft.exe>" "%1"`. Preferences ▸ **Open invite links in FigCraft** (and
