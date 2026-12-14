@@ -44,9 +44,15 @@ the same correct ring will not match them either.
 
 - A **frame/section/component** selection gets the ticks as its children around
   its centre (the intended watchface flow; a component main receives the ring
-  as its own children too). Any other selection centres the ring on that layer
-  but creates the ticks on the **page** at absolute coordinates: `node.get` exposes
-  no parent id, so the ticks can't be placed inside the layer's parent frame yet.
+  as its own children too). A **Markdown document** selection reports as a
+  frame but generates its children from its source, so it cannot host ticks:
+  the ring is created on the page centred on the document's bounds instead.
+  The same page fallback applies to any parent whose first tick creation the
+  host rejects (for example a frame inside a component instance, outside its
+  slots, where structural edits are refused).
+  Any other selection centres the ring on that layer but creates the ticks on
+  the **page** at absolute coordinates: `node.get` exposes no parent id, so
+  the ticks can't be placed inside the layer's parent frame yet.
 - Re-running the command adds a second ring (it does not clear or replace an
   existing one); delete the old `mtick_*`/`idx_*` layers first if regenerating.
 - Colours/fills are left at the rectangle defaults; name prefixes are fixed
