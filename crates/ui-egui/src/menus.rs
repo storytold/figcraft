@@ -771,6 +771,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                 });
                 let crop = images && sel.len() == 1;
                 let copy_link = i18n::command("edit.copyLink", "Copy link to selection");
+                let move_to_page = i18n::command("object.moveToPage", "Move to page");
                 let mut entries: Vec<(&str, &str)> = if has_sel {
                     vec![
                         (tr("Copy"), "edit.copy"),
@@ -782,6 +783,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         (tr("Bring forward"), "arrange.forward"),
                         (tr("Send backward"), "arrange.backward"),
                         (tr("Send to back"), "arrange.back"),
+                        (&*move_to_page, "object.moveToPage"),
                         ("-", ""),
                         (tr("Group selection"), "object.group"),
                         (tr("Frame selection"), "object.frameSelection"),
