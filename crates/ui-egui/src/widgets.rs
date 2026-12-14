@@ -2012,6 +2012,11 @@ pub fn label(ui: &mut Ui, text: &str, color: Color32) {
 /// Text shown in `rect` that turns into an editor on click (or when its editor has focus, e.g.
 /// after a double-click rename). Returns the new text on Enter / focus loss.
 pub fn text_field_inline(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui::FontId) -> Option<String> {
+    text_field_inline_named(ui, id, value, rect, font, tr("Name"))
+}
+
+/// [`text_field_inline`] with the name assistive technology reads for it (translated).
+pub fn text_field_inline_named(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui::FontId, name: &str) -> Option<String> {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
     let te_id = id.with("te");
@@ -2019,7 +2024,7 @@ pub fn text_field_inline(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egu
     let focused = ui.memory(|m| m.has_focus(te_id));
     let mut buf: Option<String> = ui.data(|d| d.get_temp(buf_id));
     let resp = ui.interact(rect, id.with("click"), field_sense(buf.is_some() || focused));
-    a11y::text(&resp, tr("Name"), value);
+    a11y::text(&resp, name, value);
     let started = buf.is_none() && (focused || resp.clicked());
     if started {
         buf = Some(value.to_string());

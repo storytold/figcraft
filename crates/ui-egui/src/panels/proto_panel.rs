@@ -510,12 +510,16 @@ fn settings(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
     widgets::sublabels(ui, tr("Background"), None);
     // The new colour and, from a scrub, whether the scrub is over (live edits stay one undo step).
     let mut new_color: Option<(figcraft_color::Color, Option<bool>)> = None;
+    let ctx = ui.ctx().clone();
+    let (drawn_id, frame) = (background_drawn_id(&ctx), ctx.cumulative_frame_nr());
+    ctx.data_mut(|d| d.insert_temp(drawn_id, frame));
     row(ui, 32.0, |ui| {
         let p = Paint::solid(bg);
         let (sw, opacity) =
             widgets::paint_field(ui, Id::unique("proto_bg_swatch"), Id::unique("proto_bg_a"), &p, ui.available_width(), |child, text_r| {
+                let r = text_r.shrink2(vec2(0.0, 4.0));
                 if let Some(h) =
-                    widgets::text_field_inline(child, Id::unique("proto_bg"), &bg.to_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0))
+                    widgets::text_field_inline_named(child, Id::unique("proto_bg"), &bg.to_hex(), r, regular(11.0), tr("Background color (hex)"))
                     && let Some(c) = widgets::typed_color(&h, bg)
                 {
                     new_color = Some((c, None));
@@ -536,13 +540,33 @@ fn settings(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
                 app.run("proto.settings", p);
             }
             Some(done) => {
-                let _ = app.session.begin_interaction("Prototype background");
+                let _ = app.session.begin_interaction(BACKGROUND_SCRUB);
                 let _ = app.session.execute("proto.settings", &p);
                 if done {
                     let _ = app.session.commit_interaction();
                 }
             }
         }
+    }
+}
+
+/// The undo step a scrub of the prototype background's opacity is held open as.
+const BACKGROUND_SCRUB: &str = "Prototype background";
+
+/// Where the Background row notes the last frame this window drew it.
+fn background_drawn_id(ctx: &egui::Context) -> Id {
+    Id::unique("proto_bg_drawn").with(ctx.viewport_id())
+}
+
+/// Once a frame, after the panels: a background opacity scrub whose row is gone (another tab,
+/// a selection, the panel hidden) can't be let go there, so it ends as one undo step now.
+/// Otherwise the edits after it would join its undo step.
+pub(crate) fn end_background_scrub(app: &mut FigApp, ctx: &egui::Context) {
+    let open = app.session.ds().is_ok_and(|d| d.interaction.as_ref().is_some_and(|it| it.label == BACKGROUND_SCRUB));
+    let (drawn_id, frame) = (background_drawn_id(ctx), ctx.cumulative_frame_nr());
+    let drawn = ctx.data(|d| d.get_temp::<u64>(drawn_id)) == Some(frame);
+    if open && (!drawn || app.ui.right_tab != crate::RightTab::Prototype) {
+        let _ = app.session.commit_interaction();
     }
 }
 
