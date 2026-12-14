@@ -247,9 +247,10 @@ fn run(input: Input) -> Result<Value> {
         return Err("Select the dial frame first".into());
     };
     // Placement needs only the type, the local size and the page bounds: ask
-    // for just those fields instead of the full inspection payload (the host
-    // still lists immediate children, but each carries only these fields).
-    let node = call("node.get", &json!({"id": id, "fields": ["id", "type", "width", "height", "absoluteBounds"]}))?;
+    // for just those fields at depth 0 instead of the full inspection
+    // payload, so the host does not compute bounds for every immediate
+    // child of the selected layer.
+    let node = call("node.get", &json!({"id": id, "depth": 0, "fields": ["id", "type", "width", "height", "absoluteBounds"]}))?;
     let opts = Opts::from_input(&input);
     let out = execute(&mut |c, p| call(c, p), &node, &opts)?;
     notify(&format!("Made {} tick-ring layers", out["created"].as_u64().unwrap_or(0)));
@@ -396,6 +397,32 @@ mod tests {
         // Centre (40, 263): mtick_0 (major 3x18) TL = (40 - 3/2, 263 - 204 - 18/2).
         assert_eq!(steps[0]["x"].as_f64(), Some(38.5));
         assert_eq!(steps[0]["y"].as_f64(), Some(50.0));
+    }
+
+    #[test]
+    fn a_rejection_after_a_successful_tick_fails_instead_of_falling_back() {
+        // The page fallback is only for a parent that rejects its FIRST
+        // creation, before anything was made. A rejection after a tick
+        // already landed must fail the run (the host rolls the whole undo
+        // step back) rather than also creating a page ring on top of the
+        // partial one.
+        let node = frame_node();
+        let mut calls: Vec<Value> = Vec::new();
+        let out = execute(
+            &mut |cmd: &str, params: &Value| {
+                assert_eq!(cmd, "shape.rectangle");
+                calls.push(params.clone());
+                if calls.len() == 2 {
+                    return Err("rejected".into());
+                }
+                Ok(json!({"id": 1}))
+            },
+            &node,
+            &Opts::default(),
+        );
+        assert!(out.is_err(), "a late rejection propagates");
+        assert_eq!(calls.len(), 2, "no fallback attempt after a successful tick");
+        assert!(calls.iter().all(|s| s.get("parent").is_some()), "nothing was created on the page");
     }
 
     #[test]

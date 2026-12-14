@@ -47,6 +47,9 @@ the same correct ring will not match them either.
   as its own children too). A **Markdown document** selection reports as a
   frame but generates its children from its source, so it cannot host ticks:
   the ring is created on the page centred on the document's bounds instead.
+  The same page fallback applies to any parent whose first tick creation the
+  host rejects (for example a frame inside a component instance, outside its
+  slots, where structural edits are refused).
   Any other selection centres the ring on that layer but creates the ticks on
   the **page** at absolute coordinates: `node.get` exposes no parent id, so
   the ticks can't be placed inside the layer's parent frame yet.
