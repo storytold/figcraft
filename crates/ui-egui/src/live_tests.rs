@@ -380,6 +380,12 @@ fn toggling_the_panels_keeps_following_a_person() {
         assert_ne!(h.app.canvas.rect, rect, "the canvas changed");
         assert_eq!(h.app.session.live().follow, Some(1), "hidden: {on}");
         assert_eq!(shown(&h), before, "the page stays in place at its zoom (hidden: {on})");
+        // Their pointer moving, with their view where it was, leaves it in place too.
+        let still = Presence { viewport: Some((page, 1000.0, 1000.0, 600.0, 400.0)), cursor: Some((page, 1100.0, 1100.0)), ..Presence::default() };
+        h.send(vec![LiveEvent::Presence(1, still)]);
+        h.frames(2);
+        assert_eq!(h.app.session.live().follow, Some(1), "after their pointer moved (hidden: {on})");
+        assert_eq!(shown(&h), before, "their pointer moving doesn't fit their view again (hidden: {on})");
     }
     // When they move, their view shows again.
     h.send(vec![LiveEvent::Presence(1, Presence { viewport: Some((page, 2000.0, 2000.0, 600.0, 400.0)), ..Presence::default() })]);

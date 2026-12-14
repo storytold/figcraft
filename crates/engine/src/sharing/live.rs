@@ -85,8 +85,11 @@ pub use types::{
 
 /// The view a follow last applied, and the canvas size it was fitted to: any other view means the
 /// user moved; another size (the canvas got its first size, or the window was resized) fits it again.
+/// `from` is the peer's viewport it showed: until that changes, news from the session (a cursor,
+/// a selection) leaves the view as it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FollowedView {
+    from: (NodeId, f64, f64, f64, f64),
     page: NodeId,
     cx: f64,
     cy: f64,

@@ -318,7 +318,8 @@ impl Session {
     }
 
     /// Show the peer followed in session `id`: their viewport (and their page, in the session's
-    /// document) on the session's tab.
+    /// document) on the session's tab. A view already showing that viewport at the canvas's
+    /// current size stays as it is (panels kept the page in place around it).
     pub(super) fn live_follow_apply(&mut self, id: SessionId) {
         let Some(live) = self.live.sessions.get_mut(&id) else { return };
         let Some(peer) = live.follow else { return };
@@ -326,9 +327,13 @@ impl Session {
             live.unfollow();
             return;
         }
-        let Some((page, x, y, w, h)) = live.presence.get(&peer).and_then(|p| p.viewport) else { return };
+        let Some(viewport @ (page, x, y, w, h)) = live.presence.get(&peer).and_then(|p| p.viewport) else { return };
         let Some(ds) = self.docs.iter_mut().find(|d| Some(d.uid) == live.tab) else { return };
-        if live.syncing() && page != ds.page && ds.doc.pages.contains(&page) {
+        let to_page = live.syncing() && page != ds.page && ds.doc.pages.contains(&page);
+        if !to_page && live.followed.is_some_and(|f| f.from == viewport && close(ds.view.vw, f.vw) && close(ds.view.vh, f.vh)) {
+            return;
+        }
+        if to_page {
             ds.page = page;
             ds.selection.clear();
             ds.text_edit = None;
@@ -345,7 +350,8 @@ impl Session {
         ds.revision += 1;
         // The canvas keeps the followed view when it first gets its size (no page or `&node=` fit).
         ds.fit_when_sized = false;
-        live.followed = Some(FollowedView { page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom, vw: ds.view.vw, vh: ds.view.vh });
+        live.followed =
+            Some(FollowedView { from: viewport, page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom, vw: ds.view.vw, vh: ds.view.vh });
     }
 
     /// Session `id`'s file is kept by a server that never expires it, and the server confirmed all
