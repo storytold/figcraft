@@ -119,7 +119,8 @@ offers a few example requests, or the connection choices when nothing is connect
 - **Messages.** *Copy* under an answer, *Edit* under the last request (it goes back in the box),
   *Try again* on the failure that ended the latest request, which repeats that request as it went
   (its images, skills and layers, whatever is selected now or was sent in another file's
-  conversation since). A request typed while the agent works is queued above the composer
+  conversation since), leaving what the composer holds as it is. A chat reopened in a later run
+  keeps no images, so its failed request offers *Edit* instead. A request typed while the agent works is queued above the composer
   (removable) with its images, @-named and selected layers, skills and instructions, and sent with
   them when the turn ends, whatever the composer holds by then; a failed turn holds the queue. A
   quick action picked in another file while a turn runs waits for that file's conversation and

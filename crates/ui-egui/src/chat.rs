@@ -427,9 +427,6 @@ pub struct Chat {
     pending_new_chat: bool,
     /// The last request sent in each conversation (by key), for Try again there.
     last_sent: std::collections::HashMap<String, SentRequest>,
-    /// The conversation on screen was saved under a new name while its turn ran: once that turn is
-    /// over, the copy's new command-line agent conversation is told the finished exchange too.
-    reseed_copy: bool,
     /// Try again: the request `send` repeats instead of reading the composer.
     retry: Option<SentRequest>,
     /// Undo steps the agent's own calls added this turn (minus the ones they undid); anything
@@ -518,6 +515,13 @@ impl Chat {
     /// composer takes nothing meanwhile, for one file or the other.
     fn handing_over(&self) -> bool {
         self.popped.as_ref().is_some_and(|p| p.next_home.is_some())
+    }
+
+    /// The latest request of the conversation on screen as it was sent (its images, skills and
+    /// layers), for Try again: known only in the run that sent it.
+    fn replayable(&self) -> Option<&SentRequest> {
+        let last = self.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t) } else { None })?;
+        self.last_sent.get(&self.conv().unwrap_or_default()).filter(|r| &r.text == last)
     }
 
     fn note(&mut self, text: impl Into<String>) {
@@ -881,9 +885,18 @@ impl Chat {
         }
         if let Some(dir) = self.chats_dir.clone() {
             let (old, new) = (ext(&dir, &from, "context.json"), ext(&dir, &to, "context.json"));
-            // The copy's command-line agent conversation branches from the original's, or starts
-            // anew told what was said: the two files never resume the same one.
-            let said = if on_screen { conversation_so_far(&self.entries) } else { conversation_so_far(&self.load_entries_of(&from)) };
+            // The copy's command-line agent conversation is a new one told what was said: the two
+            // files never resume the same one. A running turn's answer is not in yet: the agent
+            // adds it after the request.
+            let said = if on_screen {
+                let upto = match self.entries.iter().rposition(|e| matches!(e, Entry::User(_))) {
+                    Some(last) if self.running => last + 1,
+                    _ => self.entries.len(),
+                };
+                conversation_so_far(&self.entries[..upto])
+            } else {
+                conversation_so_far(&self.load_entries_of(&from))
+            };
             // What the agent wrote after the last finished turn is copied at once, so the new name
             // has it even if the app closes before a turn running now ends. One waiting was
             // written when it was put aside, before any turn sent since.
@@ -891,10 +904,9 @@ impl Chat {
                 log::debug!("no model context to copy for {to}: {e}");
             }
             // The agent holds the conversation on screen: it hands it over as it stands after the
-            // turn running now, and is told what was said once that turn is over.
+            // turn running now, adding that turn's answer to what the copy is told.
             if let Some(w) = self.worker.as_ref().filter(|_| on_screen) {
-                let _ = w.move_history(new, said);
-                self.reseed_copy |= self.running;
+                let _ = w.move_history(new, said, self.running);
             }
             let _ = figcraft_agent::config::write_private(&dir.join(format!("{doc}.current")), to.as_bytes());
         }
@@ -1752,8 +1764,11 @@ impl Chat {
                         *action = Some(a);
                     }
                 }
-                // Try again repeats the latest request: only the failure that ended it offers it.
-                Entry::Error(text) => match error_card(ui, t, text, last_user.is_some_and(|u| u < i) && !self.running) {
+                // Try again repeats the latest request as it went: only the failure that ended it
+                // offers it, and only while that request is still known whole (not after a restart,
+                // which keeps no images).
+                Entry::Error(text) => match error_card(ui, t, text, last_user.is_some_and(|u| u < i) && !self.running && self.replayable().is_some())
+                {
                     Some(true) => *action = Some(Action::Retry),
                     Some(false) => *action = Some(Action::OpenSettings),
                     None => {}
@@ -3149,11 +3164,6 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     app.chat.finish_turn(&app.session);
     if was_running && !app.chat.running {
         app.chat.save_entries();
-        if std::mem::take(&mut app.chat.reseed_copy)
-            && let (Some(w), Some(said)) = (&app.chat.worker, conversation_so_far(&app.chat.entries))
-        {
-            let _ = w.reseed(said);
-        }
     }
     // New chat asked for during the turn opens now that the turn's last events are in.
     if app.chat.pending_new_chat && !app.chat.running {
@@ -3265,22 +3275,15 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             }
         }
         Some(Action::Retry) => {
-            // The request this conversation's failed turn sent, as it went; without it (sent in an
-            // earlier run), its words and the layers it named.
-            let last = app.chat.entries.iter().rposition(|e| matches!(e, Entry::User(_)));
-            let failed = last.and_then(|i| if let Some(Entry::User(t)) = app.chat.entries.get(i) { Some(t.clone()) } else { None });
-            let sent = app.chat.last_sent.get(&app.chat.conv().unwrap_or_default()).filter(|r| Some(&r.text) == failed.as_ref()).cloned();
-            let request = sent.or_else(|| {
-                let layers = match last.and_then(|i| app.chat.entries.get(i.checked_sub(1)?)) {
-                    Some(Entry::Refs { layers, .. }) => layers.clone(),
-                    _ => Vec::new(),
-                };
-                Some(SentRequest { text: failed?, hidden: String::new(), skills: Vec::new(), image_names: Vec::new(), images: Vec::new(), layers })
-            });
-            if let Some(request) = request {
+            // The request this conversation's failed turn sent, as it went, beside whatever the
+            // composer holds: that stays for the person.
+            if let Some(request) = app.chat.replayable().cloned() {
+                let kept = app.chat.take_composer();
                 app.chat.draft = request.text.clone();
                 app.chat.retry = Some(request);
                 send(app, ctx);
+                let _ = app.chat.take_composer();
+                app.chat.put_composer(kept);
             }
         }
         Some(Action::Unqueue(i)) if i < app.chat.queue.len() => {

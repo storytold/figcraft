@@ -203,9 +203,9 @@ impl Agent {
         }
     }
 
-    /// What a copy not yet started tells its new command-line conversation, now that the exchange
-    /// running when it was saved has finished ([`fork`](Self::fork)).
-    pub fn reseed(&mut self, seed: Option<String>) {
+    /// What a copy not yet started tells its new command-line conversation (a copy saved again
+    /// under another name before its first turn: [`fork`](Self::fork)).
+    fn reseed(&mut self, seed: Option<String>) {
         if let (Some((_, s)), Some(seed)) = (self.cli_seed.as_mut(), seed) {
             *s = seed;
         }
@@ -1254,11 +1254,9 @@ mod tests {
             let mut agent = Agent::new(Provider::new("CLI", kind, ""), remote);
             agent.cli_session = Some((kind, "s-1".into()));
             agent.save_history(&original).expect("saved");
-            // Saved under another name while open (the worker's copy, whose running exchange ends
-            // after the save) and while closed (the file's).
+            // Saved under another name while open (the worker's copy) and while closed (the file's).
             fork_history(&original, &copied, Some("Earlier: a blue card".into())).expect("copied");
-            agent.fork(Some("Earlier: a blue".into()));
-            agent.reseed(Some("Earlier: a blue card".into()));
+            agent.fork(Some("Earlier: a blue card".into()));
             agent.save_history(&moved).expect("moved");
 
             // The original goes on first, in its own conversation, which moves on.
@@ -1282,6 +1280,46 @@ mod tests {
                 assert_eq!(reopen(kind, &original).cli_start(kind, "go").session.as_deref(), Some("s-1"));
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_conversation_moved_during_a_turn_tells_its_copy_the_answer_with_no_panel_drawn() {
+        let dir = std::env::temp_dir().join(format!("figcraft-conv-move-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let (original, copy) = (dir.join("a.context.json"), dir.join("b.context.json"));
+        // A file whose command-line conversation goes on in the original.
+        let mut saved = stand_in_agent("http://127.0.0.1:9/v1", "m");
+        saved.cli_session = Some((ApiKind::ClaudeCode, "s-1".into()));
+        saved.save_history(&original).expect("saved");
+        let (base, _bodies) = stand_in(json!({"data": []}), |_| json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
+        let mut p = Provider::new("Stand-in", ApiKind::OpenAiCompletions, &base);
+        p.model = "m".into();
+        p.api_key = "k".into();
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        drop(bridge);
+        let worker = crate::Worker::spawn(p, remote, Arc::new(|| {}));
+        worker.set_history(Some(original.clone())).expect("sent");
+        // Saved under another name while the turn runs: the panel knows the request, not the answer,
+        // and nothing reads the agent's events after that.
+        worker.send_turn("Make a card".into(), None).expect("sent");
+        worker.move_history(copy.clone(), Some("What was said:\n\nPerson: Make a card".into()), true).expect("sent");
+        let told =
+            |path: &Path| ContextFile::read(path).ok().and_then(|f| f.cli_seed).is_some_and(|s| s.ends_with("Person: Make a card\n\nAgent: Done."));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !told(&copy) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(worker);
+        // Reopened, the copy's first command-line turn is a new conversation told the answer too.
+        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+        drop(bridge);
+        let mut b = Agent::new(Provider::new("CLI", ApiKind::ClaudeCode, ""), remote);
+        b.load_history(&copy).expect("the copy");
+        let first = b.cli_start(ApiKind::ClaudeCode, "go");
+        assert_eq!(first.session, None);
+        assert!(first.prompt.contains("Person: Make a card\n\nAgent: Done.\n\ngo"), "{}", first.prompt);
+        assert_eq!(ContextFile::read(&original).expect("the original").cli_session.as_deref(), Some("s-1"), "the original keeps its own");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -77,13 +77,13 @@ pub enum Command {
     /// A command-line agent's conversation is not resumed there: the next turn starts a new one,
     /// told `seed`, what was said so far ([`Agent::fork`]), so the original file's own
     /// conversation stays its own.
+    /// `answered`: `seed` ends with the request of the turn sent just before, whose answer is
+    /// added to it here, once it is in, whether the panel is drawn by then or not.
     MoveHistory {
         path: std::path::PathBuf,
         seed: Option<String>,
+        answered: bool,
     },
-    /// What a conversation moved by [`Command::MoveHistory`] tells its new command-line agent
-    /// conversation, once the exchange running at the move has finished ([`Agent::reseed`]).
-    Reseed(String),
     Clear,
     Shutdown,
 }
@@ -145,11 +145,19 @@ impl Worker {
                 wake();
             });
             agent.sink = Some(shared.clone());
-            let sink = |event: ChatEvent| shared(event);
+            // The last turn's answer, for a conversation moved while it ran.
+            let reply = std::cell::RefCell::new(String::new());
+            let sink = |event: ChatEvent| {
+                if let ChatEvent::Text(t) = &event {
+                    reply.borrow_mut().push_str(t);
+                }
+                shared(event)
+            };
             while let Ok(command) = inbox.recv() {
                 match command {
                     Command::Turn { text, context, images } => {
                         thread_cancel.store(false, Ordering::Relaxed);
+                        reply.borrow_mut().clear();
                         match agent.run_turn_with(&text, context, images, &sink, &thread_cancel) {
                             Ok(()) => {}
                             Err(e) => {
@@ -194,27 +202,10 @@ impl Worker {
                             log::warn!("{e}");
                         }
                     }
-                    Command::MoveHistory { path, seed } => {
-                        // The original file keeps its conversation, command-line session included;
-                        // the copy goes on in one of its own.
-                        if let Some(old) = history.as_ref()
-                            && let Err(e) = agent.save_history(old)
-                        {
-                            log::warn!("{e}");
-                        }
-                        agent.fork(seed);
-                        if let Err(e) = agent.save_history(&path) {
-                            log::warn!("{e}");
-                        }
+                    Command::MoveHistory { path, seed, answered } => {
+                        let seed = if answered { answered_seed(seed, &reply.borrow()) } else { seed };
+                        move_history(&mut agent, history.as_deref(), &path, seed);
                         history = Some(path);
-                    }
-                    Command::Reseed(seed) => {
-                        agent.reseed(Some(seed));
-                        if let Some(path) = &history
-                            && let Err(e) = agent.save_history(path)
-                        {
-                            log::warn!("{e}");
-                        }
                     }
                     Command::Shutdown => break,
                 }
@@ -265,14 +256,34 @@ impl Worker {
 
     /// Keep the conversation in file `path` from now on, as it stands after the turns sent before,
     /// as a copy of its own ([`Command::MoveHistory`]).
-    pub fn move_history(&self, path: std::path::PathBuf, seed: Option<String>) -> Result<(), String> {
-        self.commands.send(Command::MoveHistory { path, seed }).map_err(|_| "the agent thread stopped".to_string())
+    pub fn move_history(&self, path: std::path::PathBuf, seed: Option<String>, answered: bool) -> Result<(), String> {
+        self.commands.send(Command::MoveHistory { path, seed, answered }).map_err(|_| "the agent thread stopped".to_string())
     }
+}
 
-    /// Tell a moved conversation's copy what was said, now that the exchange running at the move
-    /// has finished ([`Command::Reseed`]).
-    pub fn reseed(&self, seed: String) -> Result<(), String> {
-        self.commands.send(Command::Reseed(seed)).map_err(|_| "the agent thread stopped".to_string())
+/// The most of a turn's answer added to a moved conversation's seed.
+const ANSWER_CHARS: usize = 4_000;
+
+/// `seed`, which ends with the request of the turn that just ran, with that turn's answer.
+fn answered_seed(seed: Option<String>, answer: &str) -> Option<String> {
+    let answer = answer.trim();
+    match seed {
+        Some(seed) if !answer.is_empty() => Some(format!("{seed}\n\nAgent: {}", neutral::clip(answer, ANSWER_CHARS))),
+        seed => seed,
+    }
+}
+
+/// [`Command::MoveHistory`]: the original file keeps its conversation, command-line session
+/// included, as it stands; the copy at `path` goes on in one of its own, told `seed`.
+fn move_history(agent: &mut Agent, old: Option<&std::path::Path>, path: &std::path::Path, seed: Option<String>) {
+    if let Some(old) = old
+        && let Err(e) = agent.save_history(old)
+    {
+        log::warn!("{e}");
+    }
+    agent.fork(seed);
+    if let Err(e) = agent.save_history(path) {
+        log::warn!("{e}");
     }
 }
 

@@ -817,7 +817,7 @@ fn asking_in_another_tab_during_a_turn_waits_to_take_the_keyboard() {
 }
 
 #[test]
-fn saving_the_chat_on_screen_during_a_turn_keeps_its_context_at_once_and_its_reply_for_the_copy() {
+fn saving_the_chat_on_screen_during_a_turn_keeps_its_context_at_once_and_its_reply_for_the_copy_unseen() {
     let mut u = agent_tab();
     let second = Second::install(&u);
     let dir = chats_in("chat-held-on-screen-save");
@@ -846,13 +846,16 @@ fn saving_the_chat_on_screen_during_a_turn_keeps_its_context_at_once_and_its_rep
     let early = read(&copy);
     assert!(early.to_string().contains("the model's context"), "{early}");
     assert_eq!(early.get("cli_session"), None, "the copy never resumes the original's conversation: {early}");
-    // The reply comes: the copy's new command-line conversation is told it too.
+    // The chat goes back into the panel, which then shows the layers: nothing draws it when the
+    // reply comes, and the app could close then. The copy's new command-line conversation is told
+    // the reply all the same.
+    u.run("agent.window", json!({"on": false}));
+    u.app.ui.left_tab = LeftTab::File;
+    u.frame(vec![]);
     let _ = release.send(());
-    finish_turns(&mut u, &second);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let told = |v: &Value| v["cli_seed"].as_str().is_some_and(|s| s.contains("Make a pricing card") && s.contains("Agent: Done."));
+    let told = |v: &Value| v["cli_seed"].as_str().is_some_and(|s| s.ends_with("Person: Make a pricing card\n\nAgent: Done."));
     while !told(&read(&copy)) && std::time::Instant::now() < deadline {
-        second.frame(&mut u, vec![]);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let late = read(&copy);
@@ -1015,10 +1018,15 @@ fn try_again_repeats_the_request_of_the_conversation_on_screen() {
     u.run("select.set", json!({"ids": []}));
     second.frame(&mut u, vec![]);
     second.frame(&mut u, vec![]);
+    // A follow-up is half written, with an image of its own, when Try again is clicked.
+    u.app.chat.draft = "My follow-up".into();
+    u.app.chat.attach_png(&ctx, "mine.png".into(), &png());
     let tree: Vec<Node> = second.tree().nodes.into_iter().map(|(_, n)| n).collect();
     let at = middle(&tree, "Try again").unwrap_or_else(|| panic!("the failed turn's Try again: {:?}", u.app.chat.entries));
     second.click(&mut u, at);
     finish_turns(&mut u, &second);
+    let kept: Vec<&str> = u.app.chat.images.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!((u.app.chat.draft.as_str(), kept), ("My follow-up", vec!["mine.png"]), "the follow-up stays in the composer");
     let again = bodies.recv_timeout(wait).expect("the request again");
     assert!(again.contains("Rebuild this screenshot") && !again.contains("For the new tab"), "{}", &again[..again.len().min(400)]);
     let refs: Vec<(Vec<u64>, Vec<String>)> = u
@@ -1039,23 +1047,23 @@ fn try_again_repeats_the_request_of_the_conversation_on_screen() {
 }
 
 #[test]
-fn only_the_latest_failure_offers_try_again() {
+fn a_chat_reopened_after_its_request_failed_offers_no_try_again_without_its_screenshot() {
     let mut u = agent_tab();
     let second = Second::install(&u);
     connect(&mut u, "http://127.0.0.1:9/v1");
     u.run("agent.window", json!({"on": true}));
     second.frame(&mut u, vec![]);
+    // As a later run reads it back: the request and its screenshot's name, not the screenshot.
     u.app.chat.entries = vec![
-        Entry::User("Make a pricing card".into()),
+        Entry::Refs { layers: Vec::new(), images: vec!["shot.png".into()], skills: Vec::new() },
+        Entry::User("Rebuild this screenshot".into()),
         Entry::Error("not this time".into()),
-        Entry::User("Make a footer".into()),
-        Entry::Error("not this time either".into()),
     ];
     second.frame(&mut u, vec![]);
     second.frame(&mut u, vec![]);
     let tree: Vec<Node> = second.tree().nodes.into_iter().map(|(_, n)| n).collect();
-    let offered = tree.iter().filter(|n| n.role() == Role::Button && n.label() == Some("Try again")).count();
-    assert_eq!(offered, 1, "one Try again, for the request it repeats");
+    assert!(button(&tree, "Try again").is_none(), "it can't be sent as it went");
+    assert!(button(&tree, "Edit").is_some(), "its words can still go back in the box");
 }
 
 #[test]
