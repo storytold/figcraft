@@ -125,3 +125,16 @@ fn unknown_devices_are_refused_and_settings_read_back() {
     assert_eq!((&none["device"], &none["screen"], &none["color"]), (&json!("None"), &json!(null), &json!(null)));
     assert_eq!(none["customSize"], json!({"width": 800.0, "height": 600.0}));
 }
+
+/// A translucent background reads back with its opacity: written again as read, it stays
+/// translucent.
+#[test]
+fn a_translucent_background_round_trips_through_proto_settings() {
+    let mut s = Session::new();
+    s.execute("proto.settings", &json!({"background": "#33669980"})).unwrap();
+    let read = s.execute("proto.settings", &json!({})).unwrap();
+    let stored = settings(&s).background;
+    assert!(stored.a < 1.0);
+    s.execute("proto.settings", &json!({"background": read["background"]})).unwrap();
+    assert_eq!(settings(&s).background.to_rgba8(), stored.to_rgba8(), "{read}");
+}

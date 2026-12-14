@@ -508,14 +508,93 @@ fn settings(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
         }
     });
     widgets::sublabels(ui, tr("Background"), None);
+    // The new colour and, from a scrub, whether the scrub is over (live edits stay one undo step).
+    let mut new_color: Option<(figcraft_color::Color, Option<bool>)> = None;
+    let ctx = ui.ctx().clone();
+    let (drawn_id, frame) = (background_drawn_id(&ctx), ctx.cumulative_frame_nr());
+    ctx.data_mut(|d| d.insert_temp(drawn_id, frame));
     row(ui, 32.0, |ui| {
-        widgets::swatch(ui, &Paint::solid(bg), 16.0);
-        if let Some(h) = widgets::text_field(ui, Id::unique("proto_bg"), &bg.to_hex(), 96.0, "")
-            && let Some(c) = figcraft_color::Color::from_hex_or_name(&h)
-        {
-            app.run("proto.settings", json!({"background": c.to_css_hex()}));
+        let p = Paint::solid(bg);
+        let (sw, opacity) =
+            widgets::paint_field(ui, Id::unique("proto_bg_swatch"), Id::unique("proto_bg_a"), &p, ui.available_width(), |child, text_r| {
+                let r = text_r.shrink2(vec2(0.0, 4.0));
+                if let Some(h) =
+                    widgets::text_field_inline_named(child, Id::unique("proto_bg"), &bg.to_hex(), r, regular(11.0), tr("Background color (hex)"))
+                    && let Some(c) = widgets::typed_color(&h, bg)
+                {
+                    new_color = Some((c, None));
+                }
+            });
+        app.picker_control(crate::colorpicker::PickerTarget::PrototypeBackground, &sw);
+        let alpha = |v: f64| bg.with_alpha((v / 100.0).clamp(0.0, 1.0) as f32);
+        match opacity {
+            Some(FieldEdit::Set(v)) => new_color = Some((alpha(v), None)),
+            Some(FieldEdit::Scrub(v, done)) => new_color = Some((alpha(v), Some(done))),
+            None => {}
         }
     });
+    if let Some((c, scrub)) = new_color {
+        let p = json!({"background": c.to_css_hex()});
+        match scrub {
+            None => {
+                app.run("proto.settings", p);
+            }
+            Some(done) => {
+                // A scrub belongs to the document and page it began on. One that was ended for it
+                // (its tab, page or row went away) or began elsewhere changes nothing here until
+                // let go.
+                let owner_id = background_scrub_doc_id(&ctx);
+                let owner = ctx.data(|d| d.get_temp::<(u64, NodeId)>(owner_id));
+                let here = app.session.ds().map(|d| (d.uid, d.page)).ok();
+                let open = app.session.ds().is_ok_and(|d| d.interaction.as_ref().is_some_and(|it| it.label == BACKGROUND_SCRUB));
+                let ours = owner.is_none() || (owner == here && open);
+                if ours && let Some(here) = here {
+                    ctx.data_mut(|d| d.insert_temp(owner_id, here));
+                    let _ = app.session.begin_interaction(BACKGROUND_SCRUB);
+                    let _ = app.session.execute("proto.settings", &p);
+                    if done {
+                        let _ = app.session.commit_interaction();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The undo step a scrub of the prototype background's opacity is held open as.
+const BACKGROUND_SCRUB: &str = "Prototype background";
+
+/// Where the Background row notes the last frame this window drew it.
+fn background_drawn_id(ctx: &egui::Context) -> Id {
+    Id::unique("proto_bg_drawn").with(ctx.viewport_id())
+}
+
+/// Where this window notes the document and page its background scrub began on, until the
+/// pointer is let go.
+fn background_scrub_doc_id(ctx: &egui::Context) -> Id {
+    Id::unique("proto_bg_scrub_doc").with(ctx.viewport_id())
+}
+
+/// Once a frame, after the panels: a background opacity scrub whose row is gone (another tab or
+/// page, a selection, the panel hidden) can't be let go there, so it ends as one undo step now,
+/// in the document and on the page it began on. Otherwise the edits after it would join its
+/// undo step.
+pub(crate) fn end_background_scrub(app: &mut FigApp, ctx: &egui::Context) {
+    let (owner_id, drawn_id, frame) = (background_scrub_doc_id(ctx), background_drawn_id(ctx), ctx.cumulative_frame_nr());
+    let Some((uid, page)) = ctx.data(|d| d.get_temp::<(u64, NodeId)>(owner_id)) else { return };
+    let open = app.session.docs.iter().any(|d| d.uid == uid && d.interaction.as_ref().is_some_and(|it| it.label == BACKGROUND_SCRUB));
+    if open {
+        let drawn = ctx.data(|d| d.get_temp::<u64>(drawn_id)) == Some(frame);
+        let shown = app.session.ds().is_ok_and(|d| d.uid == uid && d.page == page);
+        if shown && drawn && app.ui.right_tab == crate::RightTab::Prototype {
+            return;
+        }
+        let _ = app.session.commit_interaction_on(uid, page);
+    }
+    // The rest of a drag that was ended for it changes nothing; the next one starts afresh.
+    if !ctx.input(|i| i.pointer.primary_down()) {
+        ctx.data_mut(|d| d.remove::<(u64, NodeId)>(owner_id));
+    }
 }
 
 /// What "Responsive" does, on hover.

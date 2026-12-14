@@ -1734,6 +1734,15 @@ pub fn checker(painter: &egui::Painter, rect: Rect, cell: f32) {
     }
 }
 
+/// The colour typed into a background's hex field. It keeps `current`'s opacity unless it carries
+/// one: 4 or 8 hex digits (`FF000080`; `FF0000FF` asks for opaque).
+pub fn typed_color(text: &str, current: figcraft_color::Color) -> Option<figcraft_color::Color> {
+    let c = figcraft_color::Color::from_hex_or_name(text)?;
+    let digits = text.trim().trim_start_matches('#');
+    let carries_alpha = matches!(digits.len(), 4 | 8) && digits.chars().all(|ch| ch.is_ascii_hexdigit());
+    Some(if carries_alpha { c } else { c.with_alpha(current.a) })
+}
+
 /// Shared sidebar paint control: one background, a 16 pt swatch,
 /// caller-provided colour content, and a separated, scrubbable opacity field.
 /// The caller owns picker routing and commands; this widget only draws and reports edits.
@@ -2003,6 +2012,11 @@ pub fn label(ui: &mut Ui, text: &str, color: Color32) {
 /// Text shown in `rect` that turns into an editor on click (or when its editor has focus, e.g.
 /// after a double-click rename). Returns the new text on Enter / focus loss.
 pub fn text_field_inline(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui::FontId) -> Option<String> {
+    text_field_inline_named(ui, id, value, rect, font, tr("Name"))
+}
+
+/// [`text_field_inline`] with the name assistive technology reads for it (translated).
+pub fn text_field_inline_named(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui::FontId, name: &str) -> Option<String> {
     cancel_retargeted_field_save(ui, id);
     let t = Tokens::get(ui.ctx());
     let te_id = id.with("te");
@@ -2010,7 +2024,7 @@ pub fn text_field_inline(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egu
     let focused = ui.memory(|m| m.has_focus(te_id));
     let mut buf: Option<String> = ui.data(|d| d.get_temp(buf_id));
     let resp = ui.interact(rect, id.with("click"), field_sense(buf.is_some() || focused));
-    a11y::text(&resp, tr("Name"), value);
+    a11y::text(&resp, name, value);
     let started = buf.is_none() && (focused || resp.clicked());
     if started {
         buf = Some(value.to_string());
@@ -2026,6 +2040,8 @@ pub fn text_field_inline(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egu
             let edit = Rect::from_center_size(rect.center(), vec2(rect.width(), rect.height().max(FIELD_H)));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(edit));
             let r = crate::bidi::single_line(&mut child, te_id, &mut text, font, rect.width());
+            // The editor that takes the keyboard goes by the field's name too.
+            a11y::text(&r, name, &text);
             a11y::own_focus(&r);
             keep_focus(&r, started);
             crate::shortcuts::release_field_for_save(&r);

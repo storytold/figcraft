@@ -232,7 +232,9 @@ in the table. `crates/ui-egui/src/shortcut_keys_tests.rs` drives the keys a look
 
 ## Sidebar colour control audit (2026-11-09)
 
-The Page background, Fill, Stroke and Selection colors reuse `widgets::paint_field`.
+The Page background, Prototype device background, Fill, Stroke and Selection colors reuse `widgets::paint_field`.
+The Prototype device background's swatch opens the colour picker (`PickerTarget::PrototypeBackground`), which writes
+`proto.settings {background}` with the colour's alpha; a drag is one undo step.
 The remaining custom controls are:
 
 | Control | Implementation | Remaining difference |
@@ -240,7 +242,6 @@ The remaining custom controls are:
 | Effects: drop/inner shadow, noise and shader colours | `panels/right/effects.rs`, `fx_color` | Separate swatch, HEX and rounded opacity; shadow colour also supports variable binding. |
 | Layout-grid colour | `panels/right/effects.rs`, `grid_settings` | Separate painted swatch, HEX and rounded opacity; the swatch is not interactive. |
 | Prototype overlay background | `panels/proto_panel.rs`, `action_fields` | Separate swatch, HEX and rounded opacity; opacity scrubs apply only on release. |
-| Prototype device background | `panels/proto_panel.rs`, `settings` | Swatch and HEX only; no opacity field or picker routing. |
 | Prototype Set variable colour value | `panels/proto_editor.rs`, `literal_field` | Swatch and HEX only; no opacity field or picker routing. |
 | Selected-text Fill | `panels/right/paints.rs`, `range_fill` | Custom combined swatch/HEX row, with picker routing but no sidebar opacity field. |
 

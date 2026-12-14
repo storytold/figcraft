@@ -2204,6 +2204,184 @@ fn page_background_shows_fractional_opacity_like_fill_and_keeps_it_when_opening_
     assert_eq!(undo_steps(&u), steps, "neither toggle creates an edit");
 }
 
+/// The Prototype settings' Background row is the shared paint control: its swatch toggles the
+/// colour picker on the prototype background, and its opacity field keeps the colour's alpha.
+#[test]
+fn prototype_background_swatch_opens_the_picker_and_shows_its_opacity() {
+    let mut u = Ui::new(Session::new());
+    u.ctx.enable_accesskit();
+    u.app.run("proto.settings", json!({"background": "#00FF0080"}));
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.frame(vec![]);
+    assert_eq!(field(&mut u, "Opacity").1, "50.2%");
+    let page = u.app.session.page().unwrap();
+    let background = |u: &Ui| match &u.app.session.doc().unwrap().node(page).unwrap().kind {
+        figcraft_doc::NodeKind::Page { prototype, .. } => prototype.background,
+        _ => panic!("the page"),
+    };
+    let original = background(&u);
+    let steps = undo_steps(&u);
+    let swatch = u.ctx.read_response(Id::unique("proto_bg_swatch")).expect("shared prototype background swatch").rect.center();
+    click(&mut u, swatch);
+    assert!(matches!(u.app.ui.picker, Some(crate::colorpicker::PickerTarget::PrototypeBackground)));
+    assert_eq!(background(&u), original, "opening the picker does not edit the colour");
+    click(&mut u, swatch);
+    assert!(u.app.ui.picker.is_none(), "the swatch toggles the picker closed");
+    assert_eq!(undo_steps(&u), steps, "neither toggle creates an edit");
+    // The hex field is named for what it edits.
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let named = nodes.iter().find(|(_, n)| n.label() == Some("Background color (hex)")).expect("the hex field's name");
+    assert_eq!(named.1.value(), Some("00FF00"), "it reads the colour");
+    // A typed colour without alpha keeps the opacity.
+    let hex = u.ctx.read_response(Id::unique("proto_bg").with("click")).expect("the hex field").rect.center();
+    click(&mut u, hex);
+    // The editor that takes the keyboard has the same name.
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let focused = update.nodes.iter().find(|(id, _)| *id == update.focus).expect("the focused node");
+    assert_eq!(focused.1.label(), Some("Background color (hex)"));
+    u.frame(vec![Event::Text("336699".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(background(&u).to_css_hex(), "#33669980");
+    assert_eq!(undo_steps(&u), steps + 1, "a typed colour is one undo step");
+    // The opacity field changes only the alpha.
+    type_into(&mut u, "Opacity", "25", Key::Enter);
+    let c = background(&u);
+    assert!(c.a < original.a, "{c:?}");
+    assert_eq!(c.to_hex(), "336699");
+    assert_eq!(undo_steps(&u), steps + 2);
+}
+
+/// A background opacity scrub cut off by Shift+E (the row gone before it is let go) is one undo
+/// step of its own: the edit after it doesn't join it.
+#[test]
+fn a_prototype_background_scrub_ends_when_its_panel_goes_away() {
+    let mut u = Ui::new(Session::new());
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.frame(vec![]);
+    let page = u.app.session.page().unwrap();
+    let settings = |u: &Ui| match &u.app.session.doc().unwrap().node(page).unwrap().kind {
+        figcraft_doc::NodeKind::Page { prototype, .. } => prototype.clone(),
+        _ => panic!("the page"),
+    };
+    let before = settings(&u);
+    let steps = undo_steps(&u);
+    let from = lead(&u, Id::unique("proto_bg_a"));
+    let m = Modifiers::NONE;
+    u.frame_with(
+        vec![Event::PointerMoved(from), Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: m }],
+        m,
+    );
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 5.0 * k as f32, from.y))], m);
+    }
+    assert!(settings(&u).background.a < before.background.a, "the scrub is live");
+    assert!(u.app.session.ds().unwrap().interaction.is_some(), "held open while scrubbing");
+    key(&mut u, Key::E, Modifiers::SHIFT);
+    assert_eq!(u.app.ui.right_tab, crate::state::RightTab::Design);
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the scrub ended with its row");
+    let to = pos2(from.x - 50.0, from.y);
+    u.frame_with(vec![Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: m }], m);
+    u.frame(vec![]);
+    let scrubbed = settings(&u).background;
+    u.app.run("proto.settings", json!({"responsive": !before.responsive}));
+    assert_eq!(undo_steps(&u), steps + 2, "the scrub and the next edit are separate steps");
+    u.app.run("edit.undo", json!({}));
+    assert_eq!((settings(&u).responsive, settings(&u).background), (before.responsive, scrubbed), "undo takes back the later edit alone");
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(settings(&u).background, before.background);
+}
+
+/// A background opacity scrub cut off by switching to another open file ends in the file it began
+/// in, as one undo step of its own; the rest of the drag doesn't change the other file.
+#[test]
+fn a_prototype_background_scrub_ends_in_its_own_file_on_a_tab_switch() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"name": "Other"})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.frame(vec![]);
+    let settings = |u: &Ui, index: usize| {
+        let ds = &u.app.session.docs[index];
+        let page = ds.page;
+        match &ds.doc.node(page).unwrap().kind {
+            figcraft_doc::NodeKind::Page { prototype, .. } => prototype.clone(),
+            _ => panic!("the page"),
+        }
+    };
+    let (owner, other) = (u.app.session.active, 1 - u.app.session.active);
+    let (before, other_before) = (settings(&u, owner), settings(&u, other));
+    let steps = |u: &Ui, index: usize| u.app.session.docs[index].history.undo.len();
+    let (owner_steps, other_steps) = (steps(&u, owner), steps(&u, other));
+    let from = lead(&u, Id::unique("proto_bg_a"));
+    let m = Modifiers::NONE;
+    let press = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
+    u.frame_with(vec![Event::PointerMoved(from), press(from, true)], m);
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 5.0 * k as f32, from.y))], m);
+    }
+    assert!(settings(&u, owner).background.a < before.background.a, "the scrub is live");
+    u.app.run("doc.nextTab", json!({}));
+    assert_eq!(u.app.session.active, other);
+    u.frame_with(vec![Event::PointerMoved(pos2(from.x - 60.0, from.y))], m);
+    assert!(u.app.session.docs[owner].interaction.is_none(), "the scrub ended in its own file");
+    for k in 1..=5 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 60.0 - 5.0 * k as f32, from.y))], m);
+    }
+    u.frame_with(vec![press(pos2(from.x - 85.0, from.y), false)], m);
+    u.frame(vec![]);
+    assert_eq!(settings(&u, other), other_before, "the rest of the drag leaves the other file alone");
+    assert_eq!(steps(&u, other), other_steps);
+    u.app.run("doc.nextTab", json!({}));
+    assert_eq!(u.app.session.active, owner);
+    u.frame(vec![]);
+    let scrubbed = settings(&u, owner).background;
+    u.app.run("proto.settings", json!({"responsive": !before.responsive}));
+    assert_eq!(steps(&u, owner), owner_steps + 2, "the scrub and the next edit are separate steps");
+    u.app.run("edit.undo", json!({}));
+    assert_eq!((settings(&u, owner).responsive, settings(&u, owner).background), (before.responsive, scrubbed));
+}
+
+/// A background opacity scrub cut off by going to the next page ends on its own page, as an undo
+/// step of that page; the rest of the drag doesn't change the next page's background.
+#[test]
+fn a_prototype_background_scrub_ends_on_its_own_page_on_a_page_switch() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    let second = NodeId(s.execute("page.add", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("page.select", &json!({"id": first})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.frame(vec![]);
+    let background = |u: &Ui, page: NodeId| match &u.app.session.doc().unwrap().node(page).unwrap().kind {
+        figcraft_doc::NodeKind::Page { prototype, .. } => prototype.background,
+        _ => panic!("the page"),
+    };
+    let (before, second_before) = (background(&u, first), background(&u, second));
+    let steps = undo_steps(&u);
+    let from = lead(&u, Id::unique("proto_bg_a"));
+    let m = Modifiers::NONE;
+    let press = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
+    u.frame_with(vec![Event::PointerMoved(from), press(from, true)], m);
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 5.0 * k as f32, from.y))], m);
+    }
+    let scrubbed = background(&u, first);
+    assert!(scrubbed.a < before.a, "the scrub is live");
+    key(&mut u, Key::PageDown, m);
+    assert_eq!(u.app.session.page().unwrap(), second);
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the scrub ended with its page");
+    for k in 1..=5 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 50.0 - 5.0 * k as f32, from.y))], m);
+    }
+    u.frame_with(vec![press(pos2(from.x - 75.0, from.y), false)], m);
+    u.frame(vec![]);
+    assert_eq!(background(&u, second), second_before, "the rest of the drag leaves the next page alone");
+    assert_eq!(background(&u, first), scrubbed);
+    let history = &u.app.session.ds().unwrap().history.undo;
+    assert_eq!(history.len(), steps + 1, "one step for the scrub");
+    assert_eq!(history.last().map(|entry| entry.page), Some(first), "filed under the page it was made on");
+}
+
 /// The shared page colour row uses the sidebar's width without hiding either field.
 #[test]
 fn page_background_colour_and_opacity_fit_a_resized_sidebar() {

@@ -136,9 +136,19 @@ impl Session {
 
     /// Finish the gesture of document `uid` (open or not, shown or not) as one undo step.
     pub(crate) fn commit_interaction_in(&mut self, uid: u64) -> Result<()> {
+        self.commit_gesture(uid, None)
+    }
+
+    /// Finish the gesture of document `uid` that was made on `page` as one undo step of that
+    /// page, even when the document has gone to another page since.
+    pub fn commit_interaction_on(&mut self, uid: u64, page: NodeId) -> Result<()> {
+        self.commit_gesture(uid, Some(page))
+    }
+
+    fn commit_gesture(&mut self, uid: u64, page: Option<NodeId>) -> Result<()> {
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return Ok(()) };
         let Some(it) = ds.interaction.take() else { return Ok(()) };
-        let (uid, page) = (ds.uid, ds.page);
+        let (uid, page) = (ds.uid, page.unwrap_or(ds.page));
         ds.revision += 1;
         if !Arc::ptr_eq(&it.doc, &ds.doc) && *it.doc != *ds.doc {
             self.record(uid, Some(&it.label), it.doc, it.selection, page);
