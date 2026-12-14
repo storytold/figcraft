@@ -161,19 +161,27 @@ impl Document {
     /// place and size (and with them a pattern cell they are the source of), the copies reaching
     /// past them. Returns how many layers it made (0: no shown repeat).
     fn expand_repeat(&mut self, g: NodeId, budget: usize) -> DocResult<usize> {
+        self.expand_repeat_except(g, budget, &HashSet::new())
+    }
+
+    /// [`Document::expand_repeat`], but the copies leave out the layers in `skip` (with theirs):
+    /// for an export, layers no copy shows (in a fully transparent mask's run) that stay only to
+    /// be drawn by themselves, as a pattern's source. The group's own layers all stay.
+    fn expand_repeat_except(&mut self, g: NodeId, budget: usize, skip: &HashSet<NodeId>) -> DocResult<usize> {
         let n = self.get(g)?;
         let Some(rep) = self.shown_repeat(n) else { return Ok(0) };
-        let (kids, (w, h), name) = (n.children.clone(), (n.width, n.height), n.name.clone());
-        let wrap = kids.len() > 1;
+        let (all_kids, (w, h), name) = (n.children.clone(), (n.width, n.height), n.name.clone());
+        let wrap = all_kids.len() > 1;
         let count = rep.count() as usize;
-        let layers: usize = kids.iter().map(|c| self.subtree(*c).len()).sum();
+        let kids: Vec<NodeId> = all_kids.iter().copied().filter(|c| !skip.contains(c)).collect();
+        let layers: usize = kids.iter().map(|c| self.subtree_except(*c, skip).len()).sum();
         let made = layers.saturating_mul(count - 1).saturating_add(if wrap { count } else { 0 });
         if made > budget {
             return Err(DocError::Invalid(format!("the repeat would make {made} layers, more than {budget}")));
         }
         // Repeats inside it past the cap draw once: cleared, so they stay that way once this one
         // no longer multiplies them.
-        let inside: Vec<NodeId> = kids.iter().flat_map(|c| self.subtree(*c)).collect();
+        let inside: Vec<NodeId> = kids.iter().flat_map(|c| self.subtree_except(*c, skip)).collect();
         let capped: Vec<NodeId> = inside
             .iter()
             .filter_map(|i| self.node(*i))
@@ -185,7 +193,7 @@ impl Document {
         }
         let at: Vec<Affine> = kids.iter().map(|c| self.get(*c).map(|c| c.transform)).collect::<DocResult<_>>()?;
         for (i, t) in rep.copies(w, h).enumerate() {
-            let copy = if i == 0 { kids.clone() } else { self.duplicate_all_into(&kids, g)? };
+            let copy = if i == 0 { all_kids.clone() } else { self.duplicate_all_except(&kids, g, skip)? };
             if i > 0 {
                 for (c, a) in copy.iter().zip(&at) {
                     self.get_mut(*c)?.transform = t * *a;
@@ -196,7 +204,7 @@ impl Document {
                     keep_grain(self, *from, to)?;
                 }
             }
-            if wrap {
+            if wrap && !copy.is_empty() {
                 let sub = self.alloc_id();
                 self.insert(Node::new(sub, NodeKind::Group, format!("{name} {}", i + 1), w, h), g, None)?;
                 for c in &copy {
@@ -207,6 +215,44 @@ impl Document {
         }
         self.get_mut(g)?.repeat = None;
         Ok(made)
+    }
+
+    /// `id` and its layers, pre-order as [`Document::subtree`], but none in `skip` (nor theirs).
+    fn subtree_except(&self, id: NodeId, skip: &HashSet<NodeId>) -> Vec<NodeId> {
+        if skip.is_empty() {
+            return self.subtree(id);
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![id];
+        while let Some(c) = stack.pop() {
+            let Some(n) = self.node(c).filter(|_| !skip.contains(&c)) else { continue };
+            out.push(c);
+            stack.extend(n.children.iter().rev());
+        }
+        out
+    }
+
+    /// [`Document::duplicate_all_into`], the layers in `skip` left out of the copies.
+    fn duplicate_all_except(&mut self, ids: &[NodeId], parent: NodeId, skip: &HashSet<NodeId>) -> DocResult<Vec<NodeId>> {
+        if skip.is_empty() {
+            return self.duplicate_all_into(ids, parent);
+        }
+        let mut map = std::collections::BTreeMap::new();
+        let mut trees = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let src: Vec<Node> = self.subtree_except(id, skip).into_iter().filter_map(|i| self.node(i).cloned()).collect();
+            for n in &src {
+                let nid = self.alloc_id();
+                map.insert(n.id, nid);
+            }
+            trees.push((id, src));
+        }
+        // A copy's layer list keeps only the layers copied with it (see `paste_nodes`).
+        let roots: Vec<NodeId> = trees.into_iter().map(|(id, src)| self.paste_nodes(&src, &map, id, parent, None)).collect::<DocResult<_>>()?;
+        for r in &roots {
+            self.drop_figma_identity_in(*r);
+        }
+        Ok(roots)
     }
 
     /// This document with the repeats an export of `roots` draws expanded as drawn, for writers
@@ -270,6 +316,10 @@ impl Document {
         if !drawn.iter().filter_map(|i| self.node(*i)).any(|n| n.repeat_shown().is_some()) {
             return Ok(Cow::Borrowed(self));
         }
+        // A layer left out where it sits (in a fully transparent mask's run) but drawn by itself
+        // as a pattern's source stays for that, but no copy of what it is in shows it: the copies
+        // leave it out.
+        let alone: HashSet<NodeId> = hidden.iter().filter(|(h, _)| drawn.contains(h)).map(|(h, _)| *h).collect();
         let mut d = self.clone();
         // Layers left out aren't copied (nor counted) either: removed, but for the way down to a
         // source drawn from inside one, and a mask left out among drawn layers, which still ends
@@ -308,7 +358,7 @@ impl Document {
                     continue;
                 }
                 done.insert((id, at), depth);
-                made += d.expand_repeat(id, MAX_APPLIED_LAYERS - made)?;
+                made += d.expand_repeat_except(id, MAX_APPLIED_LAYERS - made, &alone)?;
                 let Some(n) = d.node(id) else { continue };
                 walk.extend(
                     layers_drawn(&d, n, at.inside(n)).into_iter().filter(|(c, inner)| shown(&d, c, *inner)).map(|(c, inner)| (c, depth, inner)),

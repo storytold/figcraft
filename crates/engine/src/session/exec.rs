@@ -76,13 +76,12 @@ pub(crate) fn repeat_refusal(doc: &Document, before: &Document) -> Option<String
         return Some(format!("repeat: repeats inside repeats draw at most {} copies together", figcraft_doc::MAX_REPEAT_LOAD));
     }
     // A finite gap or size can still put a later copy beyond the number range (its place is the
-    // gap times its index): refuse a repeat, or a box, that would, as for a layer's own place.
-    // Checked on the boxes as normalising left them.
-    let finite = |t: figcraft_geom::Affine| t.as_coeffs().iter().all(|c| c.is_finite());
+    // gap times its index, and a copy inside a copy multiplies both): refuse a repeat, or a box,
+    // that would, as for a layer's own place. Checked on the boxes as normalising left them, from
+    // the outermost repeat around the edit down through the repeats inside it.
     let overflows = |d: &Document, g: NodeId| {
-        d.node(g).and_then(|n| Some((n, n.repeat_shown()?))).is_some_and(|(n, r)| {
-            r.copies(n.width, n.height).any(|t| !finite(t) || n.children.iter().filter_map(|c| d.node(*c)).any(|c| !finite(t * c.transform)))
-        })
+        let outermost = std::iter::successors(d.node(g), |n| n.parent.and_then(|p| d.node(p))).filter(|n| n.repeat_shown().is_some()).last();
+        outermost.is_some_and(|n| copies_overflow(d, n, &[figcraft_geom::Affine::IDENTITY]))
     };
     let groups = candidates.iter().flat_map(|i| [Some(*i), doc.node(*i).and_then(|n| n.parent)]).flatten();
     groups
@@ -91,12 +90,33 @@ pub(crate) fn repeat_refusal(doc: &Document, before: &Document) -> Option<String
         .map(|g| format!("repeat: the copies of \"{}\" would reach beyond the number range", g.name))
 }
 
-/// Commands that put back a document the file had (or run steps checked on their own), which the
-/// repeat checks don't refuse: a refusal would roll the document back, but not the history or
-/// version state they moved.
+/// Whether a copy of `n`'s layers, placed by one of `outer` (the copies of the repeats around it,
+/// in `n`'s parent's space) and then by `n`'s own drawn repeat, lands beyond the number range;
+/// repeats further in multiply in turn. The copies drawn together stay under `MAX_REPEAT_LOAD`,
+/// as the renderer draws them.
+fn copies_overflow(d: &Document, n: &figcraft_doc::Node, outer: &[figcraft_geom::Affine]) -> bool {
+    let finite = |t: &figcraft_geom::Affine| t.as_coeffs().iter().all(|c| c.is_finite());
+    let own: Vec<figcraft_geom::Affine> = match d.shown_repeat(n) {
+        Some(r) => r.copies(n.width, n.height).collect(),
+        None => vec![figcraft_geom::Affine::IDENTITY],
+    };
+    let placed: Vec<figcraft_geom::Affine> = outer.iter().flat_map(|o| own.iter().map(move |t| *o * *t)).collect();
+    if !placed.iter().all(finite) {
+        return true;
+    }
+    n.children.iter().filter_map(|c| d.node(*c)).any(|c| {
+        let inner: Vec<figcraft_geom::Affine> = placed.iter().map(|t| *t * c.transform).collect();
+        let repeats_inside = || d.subtree(c.id).iter().filter_map(|i| d.node(*i)).any(|x| d.shown_repeat(x).is_some());
+        !inner.iter().all(finite) || (repeats_inside() && copies_overflow(d, c, &inner))
+    })
+}
+
 /// Why a repeat edit is refused in a live session whose server is older than repeats.
 const LIVE_NO_REPEATS: &str = "this file's server is older than repeats and couldn't keep them: update the server to repeat groups in this file";
 
+/// Commands that put back a document the file had (or run steps checked on their own), which the
+/// repeat checks don't refuse: a refusal would roll the document back, but not the history or
+/// version state they moved.
 const REINSTATES: &[&str] = &["edit.undo", "edit.redo", "command.batch", "version.preview", "version.exitPreview", "version.restore"];
 
 /// Whether command `id` (`history`: it edits the document) keeps a waiting vector edit click's
@@ -341,7 +361,10 @@ impl Session {
         }
         // A server older than repeats couldn't decode one, so the edit would never reach the
         // others (or the server's copy of the file): refuse it rather than show what isn't shared.
-        if self.live_drops_repeats(*uid) && ds.doc.nodes().any(|n| n.repeat.is_some() && bdoc.get(n.id).map_or(true, |b| b.repeat != n.repeat)) {
+        // A branch tab syncs through its main document's session.
+        let session_uid = ds.branch_of.as_ref().map_or(*uid, |(main, _)| *main);
+        if self.live_drops_repeats(session_uid) && ds.doc.nodes().any(|n| n.repeat.is_some() && bdoc.get(n.id).map_or(true, |b| b.repeat != n.repeat))
+        {
             return Err(EngineError::Disabled(id.to_string(), LIVE_NO_REPEATS.into()));
         }
         if effective == "object.applyRepeat" {

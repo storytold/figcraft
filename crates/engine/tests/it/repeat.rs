@@ -483,6 +483,25 @@ fn a_repeat_whose_copies_would_reach_past_the_number_range_is_refused() {
     assert!(s.execute("node.set", &json!({"ids": [petal], "props": {"y": 1.7e308}})).is_err(), "nor a layer moved where its copies would");
 }
 
+/// Each repeat alone stays in the number range, but a copy inside a copy adds both gaps: refused
+/// when the inner repeat would carry the copies of the outer one beyond it.
+#[test]
+fn nested_repeats_whose_copies_together_would_reach_past_the_number_range_are_refused() {
+    let mut s = Session::new();
+    let square = shape(&mut s, "shape.rectangle", (300, 0, 40, 40), json!({"fill": "#E03030"}));
+    let inner = group(&mut s, &[square], json!(null));
+    let outer = id(&run(&mut s, "object.group", json!({"ids": [inner]}))["id"]);
+    let far = json!({"repeat": {"kind": "horizontal", "count": 2, "offset": 1e308}});
+    run(&mut s, "node.set", json!({"ids": [outer], "props": far}));
+    let doc = s.doc().unwrap().clone();
+    assert!(s.execute("node.set", &json!({"ids": [inner], "props": far})).is_err(), "the copies of both together overflow");
+    assert_eq!(s.doc().unwrap().node(inner), doc.node(inner), "nothing changed");
+    // The same repeat with no repeat around it is fine.
+    let lone = shape(&mut s, "shape.rectangle", (300, 300, 40, 40), json!({"fill": "#3030E0"}));
+    let lone = group(&mut s, &[lone], json!(null));
+    run(&mut s, "node.set", json!({"ids": [lone], "props": far}));
+}
+
 /// A fixed-size auto layout frame as the source: Apply keeps its box, but the wider group would
 /// push the layer after it along the row, in every tile. Refused, nothing changed.
 #[test]
@@ -703,6 +722,24 @@ fn a_drop_that_would_cap_a_repeat_is_undone() {
 /// box, moving every copy; and a wider group would shrink a sibling that fills the row, the source
 /// of a pattern elsewhere, changing its tiles. Both Applies are refused, nothing changed; out of the
 /// auto layout, Apply leaves every copy where it was drawn.
+/// A frame that clips its contents and hugs them shows the copies inside its box: Apply would
+/// widen the group and the frame with it, showing copies clipped before. Refused, nothing changed.
+#[test]
+fn apply_in_a_clipping_frame_that_hugs_shows_no_other_copies() {
+    let mut s = Session::new();
+    let square = shape(&mut s, "shape.rectangle", (0, 0, 40, 40), json!({"fill": "#E03030"}));
+    let g = group(&mut s, &[square], json!({"kind": "horizontal", "count": 3, "offset": 4}));
+    let mark = shape(&mut s, "shape.rectangle", (0, 50, 10, 10), json!({"fill": "#3030E0"}));
+    run(&mut s, "layout.add", json!({"ids": [g, mark]}));
+    let frame = s.doc().unwrap().node(g).unwrap().parent.unwrap();
+    run(&mut s, "node.set", json!({"ids": [frame], "props": {"sizingH": "hug", "clip": true}}));
+    let doc = s.doc().unwrap().clone();
+    let refused = s.execute("object.applyRepeat", &json!({"ids": [g]}));
+    assert!(refused.is_err_and(|e| e.to_string().contains("clipping")));
+    assert_eq!(s.doc().unwrap().node(frame), doc.node(frame), "the frame keeps its box");
+    assert_eq!(s.doc().unwrap().node(g), doc.node(g));
+}
+
 #[test]
 fn apply_in_auto_layout_moves_nothing_that_is_drawn() {
     let mut s = Session::new();

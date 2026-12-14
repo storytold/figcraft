@@ -635,6 +635,35 @@ fn a_client_strips_tokens_until_the_server_says_it_reads_them() {
     );
 }
 
+/// A repeat edit the server missed before a disconnect goes out whole on the reconnect: the
+/// welcome itself says the server reads repeats, so the replay right after it (before the
+/// separate `ready_for(repeat)` signal arrives) doesn't strip the repeat.
+#[test]
+fn a_repeat_edit_queued_over_a_reconnect_is_replayed_whole() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut c = join(&mut s);
+    assert!(c.server_reads_repeat());
+    let mut group = None;
+    let _lost = edit(&mut c, |d| {
+        let g = d.create(frame, NodeKind::Group, "Ring", 0.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(g).unwrap().repeat = Some(Box::new(figcraft_doc::Repeat { kind: figcraft_doc::RepeatKind::Radial, count: 8, offset: 20.0 }));
+        group = Some(g);
+    });
+    let group = group.unwrap();
+    c.disconnect();
+    s.leave(c.id());
+    let ClientMsg::Hello(h) = c.reconnect(hello("tok")) else { panic!("not a hello") };
+    let (id, out) = s.join(h).unwrap();
+    // Only the welcome, as a poll that ends before the signals after it.
+    let Some(Outgoing::To(to, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    assert_eq!(to, id);
+    for m in c.receive(welcome, &NoRecompute).unwrap() {
+        let _ = s.receive(id, m);
+    }
+    assert!(s.document().node(group).is_some_and(|n| n.repeat.as_ref().is_some_and(|r| r.count == 8)), "the server got the repeat");
+}
+
 /// Repeats are negotiated the same way: a client doesn't send a group's repeat (nor lets the app
 /// edit one, see `server_reads_repeat`) until the server says it reads them, and a server of this
 /// build says so to a client that announces repeats.
@@ -1068,4 +1097,64 @@ fn an_older_peers_undo_brings_a_repeated_group_back_repeated() {
     assert_eq!(s.document().node(group).map(|n| n.repeat.clone()), Some(rep.clone()), "back with its repeat");
     deliver(&mut capable, &out);
     assert_eq!(capable.document().node(group).map(|n| n.repeat.clone()), Some(rep), "for the peers that read it too");
+}
+
+/// The shared-branch counterpart: an older peer deletes a repeated group on a branch and undoes
+/// it with a restoration that can't carry the repeat; the branch's tombstone gives it back, after
+/// a save and restore too.
+#[test]
+fn an_older_peers_branch_undo_brings_a_repeated_group_back_repeated() {
+    use crate::message::{BranchEvent, BranchReq};
+    use figcraft_doc::{Repeat, RepeatKind};
+    let (d, page, _) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let capable = join(&mut s);
+    let branch = |changes: Vec<Change>| ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes }));
+    let create_branch = ClientMsg::Branch(Box::new(BranchReq::Create {
+        id: "b1".into(),
+        name: "B".into(),
+        time: 1_700_000_000,
+        base_seq: s.seq(),
+        base_diff: Vec::new(),
+        head_diff: Vec::new(),
+    }));
+    s.receive(capable.id(), create_branch);
+    let rep = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 8, offset: 30.0 }));
+    let group = NodeId((u64::from(capable.id()) << 32) | 500);
+    let create = |repeat: bool| {
+        let mut props =
+            vec![(Prop::Name, Json::of("Ring").unwrap()), (Prop::Width, Json::of(&10.0f64).unwrap()), (Prop::Height, Json::of(&10.0f64).unwrap())];
+        if repeat {
+            props.push((Prop::Repeat, Json::of(&rep).unwrap()));
+        }
+        Change::Create { id: group, kind: Json::of(&NodeKind::Group).unwrap(), parent: Some(page), position: "a0".into(), props }
+    };
+    s.receive(capable.id(), branch(vec![create(true)]));
+    let older = client_version().replace(" repeat", "");
+    let (old, _) = s.join(hello_of(&older)).unwrap();
+    s.receive(old, branch(vec![Change::Delete { id: group }]));
+
+    // Saved and restored meanwhile: the branch's repeat tombstone is kept with the session.
+    let mut s = Server::restore(s.state().unwrap(), "tok", Limits::default()).unwrap();
+    let capable = join(&mut s);
+    let (old, _) = s.join(hello_of(&older)).unwrap();
+
+    let out = s.receive(old, branch(vec![create(false)]));
+    let has_repeat = |changes: &[Change]| {
+        changes.iter().any(|c| matches!(c, Change::Create { id, props, .. } if *id == group && props.iter().any(|(p, v)| *p == Prop::Repeat && *v == Json::of(&rep).unwrap())))
+    };
+    let for_capable: Vec<Change> = for_client(&out, capable.id())
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMsg::Branch(ev) => match *ev {
+                BranchEvent::Edited { changes, .. } => Some(changes),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(has_repeat(&for_capable), "the branch's peers get the group back repeated: {out:?}");
+    let saved = s.state().unwrap();
+    assert!(has_repeat(&saved.branches[0].head_diff), "and so does the branch's head: {:?}", saved.branches[0].head_diff);
 }

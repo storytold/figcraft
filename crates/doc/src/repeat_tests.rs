@@ -571,3 +571,27 @@ fn what_a_clear_mask_masks_is_not_expanded() {
     filled(&mut d, page, big);
     assert!(d.with_repeats_applied(&[page]).is_err(), "tiled elsewhere, it is drawn");
 }
+
+/// A pattern's source in a clear mask's run, inside a repeated group: it stays to be drawn by
+/// itself for the pattern, but no copy of the group shows it, so the copies leave it out and its
+/// layers don't count against the export's budget a thousand times over.
+#[test]
+fn a_source_a_clear_mask_hides_is_not_copied_with_its_group() {
+    let mut d = Document::new("clear mask source");
+    let page = d.first_page().unwrap();
+    let g = d.create(page, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.create(g, NodeKind::Rectangle, "Dot", 0.0, 0.0, 2.0, 2.0).unwrap();
+    let mask = d.create(g, NodeKind::Rectangle, "Mask", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.opacity) = (true, 0.0);
+    let source = d.create(g, NodeKind::Frame, "Source", 0.0, 0.0, 10.0, 10.0).unwrap();
+    for i in 0..100 {
+        d.create(source, NodeKind::Rectangle, "r", f64::from(i % 10), 0.0, 1.0, 1.0).unwrap();
+    }
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 1000, offset: 2.0 }));
+    filled(&mut d, page, source);
+    let out = d.with_repeats_applied(&[page]).unwrap();
+    assert!(out.contains(source), "the source stays for its pattern");
+    assert_eq!(out.nodes().filter(|n| n.name == "Dot").count(), 1000, "every copy shows the dot");
+    assert_eq!(out.nodes().filter(|n| n.name == "Source").count(), 1, "the source isn't copied");
+}
