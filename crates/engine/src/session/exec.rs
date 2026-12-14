@@ -435,9 +435,9 @@ impl Session {
         let edit = components::VariantEdit { text, paths, props, bind, styles: &links, applied, targets: &targets, ranged };
         let mirror = |s: &mut Session| {
             if let Some(ds) = s.docs.iter_mut().find(|d| d.uid == *uid) {
-                // The layers typed into with the first one keep their own typing.
+                // The other layers this editing session typed into keep their own typing.
                 let others: Vec<NodeId> = match (text, ds.text_edit.as_ref()) {
-                    (Some(_), Some(te)) => te.others.iter().map(|o| o.id).collect(),
+                    (Some(_), Some(te)) => te.edited_with.clone(),
                     _ => Vec::new(),
                 };
                 let typed = ds.doc.clone();

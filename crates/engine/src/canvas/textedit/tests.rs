@@ -1433,3 +1433,31 @@ fn variant_labels_edited_together_keep_their_own_text() {
     end(&mut s).unwrap();
     assert_eq!((data(&s, small).characters, data(&s, large).characters), ("Small?".into(), "Large?".into()));
 }
+
+/// A click that narrows the edit to one variant's label leaves the other label as it was typed
+/// when the edit ends, and one undo puts both back.
+#[test]
+fn variant_labels_keep_their_own_text_after_a_click_narrows_the_edit() {
+    let mut s = Session::new();
+    let [small, large] = two_variant_labels(&mut s);
+    let steps = s.ds().unwrap().history.undo.len();
+    s.execute("text.edit.begin", &json!({"ids": [small, large]})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "!"})).unwrap();
+    let Some(b) = s.doc().unwrap().world_bounds(large) else { return };
+    let (x, y) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
+    s.pointer(&ev(PointerKind::Down, x, y, false)).unwrap();
+    s.pointer(&ev(PointerKind::Up, x, y, false)).unwrap();
+    let te = s.ds().unwrap().text_edit.clone().expect("still editing");
+    assert!(te.id == large && te.others.is_empty(), "the click narrows the edit to the large label");
+    s.execute("text.edit.insert", &json!({"text": "?"})).unwrap();
+    assert_eq!(data(&s, small).characters, "Small!", "typing in the large label leaves the small one as typed");
+    s.execute("text.edit.end", &json!({})).unwrap();
+    assert_eq!(data(&s, small).characters, "Small!");
+    // "?" goes where the click put the caret.
+    let typed = data(&s, large).characters;
+    assert!(typed.contains('?') && typed.replace('?', "") == "Large!", "{typed}");
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps + 1, "one undo step");
+    s.undo().unwrap();
+    assert_eq!((data(&s, small).characters, data(&s, large).characters), ("Small".into(), "Large".into()));
+}

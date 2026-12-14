@@ -206,6 +206,10 @@ pub struct TextEdit {
     /// and caret keys apply to every one of them as they do to `id` (see `textedit::begin_many`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub others: Vec<TextCaret>,
+    /// Every other layer this session has edited, kept when a click narrows the edit to one of
+    /// them: carrying `id`'s typing to the other variants' matching layers leaves these as typed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edited_with: Vec<NodeId>,
 }
 
 /// A text layer edited alongside [`TextEdit::id`], and its caret and selection anchor (char indices).

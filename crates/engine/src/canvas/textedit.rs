@@ -134,7 +134,16 @@ pub fn begin(s: &mut Session, id: NodeId, caret: Option<usize>, created: bool) -
         Some(c) => (c.min(n), c.min(n)),
         None => (n, 0),
     };
-    ds.text_edit = Some(TextEdit { id, caret, anchor, created, editing_session: next_editing_session(), preedit: None, others: Vec::new() });
+    ds.text_edit = Some(TextEdit {
+        id,
+        caret,
+        anchor,
+        created,
+        editing_session: next_editing_session(),
+        preedit: None,
+        others: Vec::new(),
+        edited_with: Vec::new(),
+    });
     ds.selection = vec![id];
     ds.revision += 1;
     s.live_text_notice(id);
@@ -176,6 +185,7 @@ pub fn begin_many(s: &mut Session, ids: &[NodeId]) -> Result<()> {
     let ds = s.ds_mut()?;
     if let Some(te) = ds.text_edit.as_mut() {
         te.others = others;
+        te.edited_with = rest.to_vec();
     }
     ds.selection = texts;
     Ok(())
@@ -235,6 +245,11 @@ pub(crate) fn edit_only(s: &mut Session, id: NodeId) -> Result<bool> {
     }
     let ds = s.ds_mut()?;
     let Some(te) = ds.text_edit.as_mut() else { return Ok(true) };
+    // The layer left keeps its typing from the other variants' mirroring, as when its caret was on.
+    if te.id != id && !te.edited_with.contains(&te.id) {
+        te.edited_with.push(te.id);
+    }
+    te.edited_with.retain(|e| *e != id);
     if let Some(o) = te.others.iter().find(|o| o.id == id).cloned() {
         (te.id, te.caret, te.anchor) = (o.id, o.caret, o.anchor);
         te.preedit = None;
@@ -369,7 +384,7 @@ pub fn end(s: &mut Session) -> Result<()> {
         let typed = ds.doc.clone();
         let doc = ds.doc_mut();
         crate::components::mirror_variant_edits(doc, &start, crate::components::VariantEdit { text: Some(te.id), ..Default::default() });
-        keep_typed(doc, &typed, te.others.iter().map(|o| o.id));
+        keep_typed(doc, &typed, te.edited_with.iter().copied());
         crate::normalize(doc, &typed);
     }
     s.commit_interaction()?;
