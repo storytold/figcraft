@@ -534,14 +534,20 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     if crate::stamp_wheel::open(app) {
         return true;
     }
+    // A key pressed during an opacity scrub of a set variable colour: what it runs (Delete removing
+    // the interaction) is an undo step of its own, not folded into the scrub's.
+    crate::proto_editor::end_scrub_step(app);
     // The colour picker of a set variable action's value sits over its interaction editor: Escape
-    // closes the picker first, and the next press the editor.
-    if key == Key::Escape
-        && matches!(app.ui.picker, Some(crate::colorpicker::PickerTarget::SetVariableValue { .. }))
-        && !egui::Popup::is_any_open(ctx)
-        && crate::colorpicker::close_if_open(app)
-    {
-        return true;
+    // closes one of its dropdowns (egui does; the picker stays), else the picker, and only the
+    // next press the editor.
+    if key == Key::Escape && matches!(app.ui.picker, Some(crate::colorpicker::PickerTarget::SetVariableValue { .. })) {
+        if egui::Popup::is_any_open(ctx) {
+            crate::a11y::spend_escape_in(ctx);
+            return true;
+        }
+        if crate::colorpicker::close_if_open(app) {
+            return true;
+        }
     }
     if key == Key::Escape && crate::proto_panel::close_editor(ctx) {
         return true;

@@ -210,10 +210,20 @@ fn a_set_variable_colour_opens_the_picker_and_keeps_its_alpha() {
     click(&mut u, swatch.center());
     u.frames(2, Vec::new);
     let target = crate::colorpicker::PickerTarget::SetVariableValue { node: btn, interaction: 0, path: vec![0] };
-    assert_eq!(u.app.ui.picker, Some(target));
+    assert_eq!(u.app.ui.picker, Some(target.clone()));
+    // The picker's colour model dropdown open: Escape closes only the dropdown.
+    let shapes: Vec<egui::Shape> = u.frame_output(vec![]).shapes.into_iter().map(|c| c.shape).collect();
+    click(&mut u, crate::live_tests::text_center(&shapes, "Hex"));
+    u.frames(2, Vec::new);
+    assert!(egui::Popup::is_any_open(&u.ctx), "the colour model dropdown opened");
     press(&mut u, Key::Escape, Modifiers::NONE);
     u.frames(2, Vec::new);
-    assert_eq!(u.app.ui.picker, None, "the first Escape closes the picker");
+    assert!(!egui::Popup::is_any_open(&u.ctx), "Escape closes the dropdown");
+    assert_eq!(u.app.ui.picker, Some(target), "and leaves the picker open");
+    assert_eq!(crate::proto_panel::editor(&u.ctx), Some((btn, 0)), "and the interaction editor");
+    press(&mut u, Key::Escape, Modifiers::NONE);
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.ui.picker, None, "the next Escape closes the picker");
     assert_eq!(crate::proto_panel::editor(&u.ctx), Some((btn, 0)), "and leaves the interaction editor open");
     // Six digits typed: the colour changes, the alpha stays.
     let hex = u.ctx.read_response(slot.id("proto_set_value").with("click")).expect("the hex field shows").rect;
@@ -235,11 +245,9 @@ fn a_set_variable_colour_opens_the_picker_and_keeps_its_alpha() {
     assert_eq!(crate::proto_panel::editor(&u.ctx), None, "with the picker closed, Escape closes the editor");
 }
 
-/// The interaction editor closing in the middle of an opacity scrub (the field never sees the
-/// release): the scrub is still one undo step, apart from the edit after it.
-#[test]
-fn an_opacity_scrub_cut_short_is_its_own_undo_step() {
-    let (mut u, btn, slot) = color_action();
+/// Press the opacity field's label and drag right: a scrub that goes on (the button stays down).
+/// The value it has reached, and where the pointer is.
+fn start_opacity_scrub(u: &mut Ui, btn: NodeId, slot: &Slot) -> (Value, Pos2) {
     let lead = u.ctx.read_response(slot.id("proto_set_opacity").with("lead")).expect("the opacity field shows").rect;
     let at = lead.center();
     u.frame(vec![Event::PointerMoved(at)]);
@@ -247,17 +255,42 @@ fn an_opacity_scrub_cut_short_is_its_own_undo_step() {
     for k in 1..=4 {
         u.frame(vec![Event::PointerMoved(at + egui::vec2(10.0 * k as f32, 0.0))]);
     }
-    let scrubbed = set_value(&u, btn);
+    let scrubbed = set_value(u, btn);
     assert_ne!(scrubbed, json!("#11223344"), "the scrub changes the alpha as it goes");
+    (scrubbed, at + egui::vec2(40.0, 0.0))
+}
+
+/// The interaction editor closing in the middle of an opacity scrub (the field never sees the
+/// release): the scrub is still one undo step, apart from the edit after it.
+#[test]
+fn an_opacity_scrub_cut_short_is_its_own_undo_step() {
+    let (mut u, btn, slot) = color_action();
+    let (scrubbed, at) = start_opacity_scrub(&mut u, btn, &slot);
     assert!(crate::proto_panel::close_editor(&u.ctx));
-    u.frame(vec![Event::PointerMoved(at + egui::vec2(50.0, 0.0))]);
-    u.button(at + egui::vec2(50.0, 0.0), false);
+    u.frame(vec![Event::PointerMoved(at + egui::vec2(10.0, 0.0))]);
+    u.button(at + egui::vec2(10.0, 0.0), false);
     u.frames(2, Vec::new);
     u.run("proto.interaction.set", json!({"ids": [btn], "index": 0, "durationMs": 500}));
     assert!(u.app.session.undo().unwrap());
     assert_eq!(set_value(&u, btn), scrubbed, "the first undo takes back only the later edit");
     assert!(u.app.session.undo().unwrap());
     assert_eq!(set_value(&u, btn), json!("#11223344"), "the next, the whole scrub");
+}
+
+/// Delete pressed in the middle of an opacity scrub removes the interaction as a step of its own:
+/// the first undo brings the interaction back with the scrubbed alpha, the next the alpha before.
+#[test]
+fn delete_during_an_opacity_scrub_is_its_own_undo_step() {
+    let (mut u, btn, slot) = color_action();
+    let (scrubbed, at) = start_opacity_scrub(&mut u, btn, &slot);
+    press(&mut u, Key::Delete, Modifiers::NONE);
+    assert!(u.app.session.doc().unwrap().node(btn).unwrap().interactions.is_empty(), "Delete removes the interaction");
+    u.button(at, false);
+    u.frames(2, Vec::new);
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(set_value(&u, btn), scrubbed, "the first undo brings the interaction back as the scrub left it");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(set_value(&u, btn), json!("#11223344"), "the next takes back the scrub");
 }
 
 #[test]

@@ -705,12 +705,23 @@ fn scrub_seen_id() -> Id {
 /// action or its layer went): its undo step closes, so later edits get their own. Runs after the
 /// panels each frame.
 pub fn end_orphan_scrub(app: &mut FigApp, ctx: &egui::Context) {
-    let open = app.session.ds().ok().and_then(|d| d.interaction.as_ref()).is_some_and(|i| i.label == SCRUB_LABEL);
-    if !open || ctx.data(|d| d.get_temp::<u64>(scrub_seen_id())) == Some(ctx.cumulative_frame_nr()) {
+    if ctx.data(|d| d.get_temp::<u64>(scrub_seen_id())) == Some(ctx.cumulative_frame_nr()) {
         return;
     }
-    let _ = app.session.commit_interaction();
-    ctx.data_mut(|d| d.remove_temp::<u64>(scrub_seen_id()));
+    if end_scrub_step(app) {
+        ctx.data_mut(|d| d.remove_temp::<u64>(scrub_seen_id()));
+    }
+}
+
+/// Close the undo step an opacity scrub of a set variable colour holds open, if one is: a key
+/// pressed during the scrub then runs its command (Delete removing the interaction) as a step of
+/// its own, and a scrub that goes on starts another. True when one was open.
+pub fn end_scrub_step(app: &mut FigApp) -> bool {
+    let open = app.session.ds().ok().and_then(|d| d.interaction.as_ref()).is_some_and(|i| i.label == SCRUB_LABEL);
+    if open {
+        let _ = app.session.commit_interaction();
+    }
+    open
 }
 
 /// The colour typed as `text` (read as `parsed`): it keeps alpha `a` unless it carries its own,

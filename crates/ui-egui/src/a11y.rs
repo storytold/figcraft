@@ -304,8 +304,14 @@ fn escape_spent_id() -> Id {
 /// Marks this frame's Escape as spent by a field ending its edit: the popover the field sits in
 /// leaves it alone, so Escape steps out of the field first and out of the popover next.
 pub fn spend_escape(ui: &Ui) {
-    let frame = ui.ctx().cumulative_frame_nr();
-    ui.ctx().data_mut(|d| d.insert_temp(escape_spent_id(), frame));
+    spend_escape_in(ui.ctx());
+}
+
+/// [`spend_escape`] from a key handler: a popover's own dropdown takes this Escape, so the
+/// popover stays open once the dropdown closes.
+pub fn spend_escape_in(ctx: &Context) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(escape_spent_id(), frame));
 }
 
 /// Whether a field spent this frame's Escape (its edit ended, not the popover around it).
