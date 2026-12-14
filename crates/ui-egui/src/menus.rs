@@ -246,9 +246,11 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "edit.copy" if crate::property_rows::current(app).is_some() => {
             crate::property_rows::copy_highlighted(app);
         }
-        // While text is edited, Cut takes the selected characters, as the keyboard's Cut does: a
-        // layer with only a caret keeps its text, and no layer is removed.
-        "edit.cut" if app.session.ds().is_ok_and(|d| d.text_edit.is_some()) => crate::shortcuts::text_copy_or_cut(app, true),
+        // While text is edited, Copy and Cut take the selected characters, as the keyboard's do: a
+        // layer with only a caret keeps its text, and no layer is copied or removed.
+        "edit.copy" | "edit.cut" if app.session.ds().is_ok_and(|d| d.text_edit.is_some()) => {
+            crate::shortcuts::text_copy_or_cut(app, id == "edit.cut");
+        }
         "edit.copy" | "edit.cut" => {
             let ids = app.session.selection();
             // For other apps: text layers' text, other layers as SVG; taken before a cut removes them.

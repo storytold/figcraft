@@ -721,3 +721,28 @@ fn an_empty_preedit_then_a_paired_delete_and_commit_over_a_selection_is_input_me
     assert_eq!(available(&out).text, "にd");
     assert_eq!(out.change_cause, ImeChangeCause::InputMethod);
 }
+
+/// Asserts a deletion that removes nothing, between an empty preedit and the commit over a
+/// composed selection, leaves the commit its `InputMethod` cause.
+#[test]
+fn an_empty_preedit_then_a_zero_delete_and_commit_over_a_selection_is_input_method() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let t = text_layer(&mut s, "abcd");
+    let mut u = Ui::new(s);
+    figcraft_engine::textedit::begin(&mut u.app.session, t, Some(1), false).unwrap();
+    figcraft_engine::textedit::set_caret(&mut u.app.session, 3, true).unwrap(); // "bc"
+    ime(&mut u, vec![]);
+    ime(&mut u, vec![preedit("に")]);
+
+    let out = ime_descriptor(
+        &mut u,
+        vec![
+            preedit(""),
+            Event::Ime(ImeEvent::DeleteSurroundingBytes { before_bytes: 0, after_bytes: 0 }),
+            Event::Ime(ImeEvent::Commit("に".into())),
+        ],
+    );
+    assert_eq!(text(&u, t), "aにd");
+    assert_eq!(out.change_cause, ImeChangeCause::InputMethod);
+}

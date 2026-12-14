@@ -182,6 +182,38 @@ fn menu_cut_in_several_text_layers_cuts_characters_not_layers() {
     assert_eq!([text(&u, ids[0]), text(&u, ids[1])], ["Aa", "Beta"]);
 }
 
+/// Edit ▸ Copy while several text layers are edited copies the selected characters, as the
+/// keyboard's Copy does, not the layers' whole text.
+#[test]
+fn menu_copy_in_several_text_layers_copies_the_selected_characters() {
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Clipboard(Rc<RefCell<Vec<String>>>);
+    impl crate::Services for Clipboard {
+        fn clipboard_set_text(&mut self, text: &str) {
+            self.0.borrow_mut().push(text.to_string());
+        }
+    }
+
+    let mut s = Session::new();
+    let ids: Vec<NodeId> = ["Alpha", "Beta"]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| NodeId(s.execute("text.create", &json!({"text": t, "x": 20, "y": 20 + 60 * i})).unwrap()["id"].as_u64().unwrap()))
+        .collect();
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    // "lph" selected in Alpha, "et" in Beta.
+    let te = s.ds_mut().unwrap().text_edit.as_mut().expect("editing both");
+    (te.anchor, te.caret) = (1, 4);
+    (te.others[0].anchor, te.others[0].caret) = (1, 3);
+    let mut u = Ui::new(s);
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    u.app.services = Box::new(Clipboard(copied.clone()));
+    crate::menus::invoke(&mut u.app, "edit.copy");
+    assert_eq!(&*copied.borrow(), &["lph\net"]);
+    assert_eq!([text(&u, ids[0]), text(&u, ids[1])], ["Alpha", "Beta"]);
+}
+
 /// Edit ▸ Delete while several text layers are edited deletes characters as the Delete key does,
 /// never the layers.
 #[test]

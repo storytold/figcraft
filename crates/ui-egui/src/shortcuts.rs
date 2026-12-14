@@ -992,17 +992,25 @@ fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent, seen: &mut Op
         // An IME replacing text around the caret (0.37's incoming byte-counted deletion)
         // deletes it before the paired Commit inserts the replacement.
         egui::ImeEvent::DeleteSurroundingBytes { before_bytes, after_bytes } => {
-            let before = seen.take().unwrap_or_else(|| ime_stamp(app));
+            // A deletion that removes nothing leaves the held text for the commit that follows.
+            let before = seen.clone().unwrap_or_else(|| ime_stamp(app));
             match figcraft_engine::textedit::delete_surrounding_bytes(&mut app.session, *before_bytes, *after_bytes) {
-                Ok(true) => ime_receipt(app, ctx, before),
+                Ok(true) => {
+                    *seen = None;
+                    ime_receipt(app, ctx, before);
+                }
                 Ok(false) => {}
                 Err(e) => app.toast(e.to_string()),
             }
         }
         egui::ImeEvent::DeleteSurrounding { before_chars, after_chars } => {
-            let before = seen.take().unwrap_or_else(|| ime_stamp(app));
+            // A deletion that removes nothing leaves the held text for the commit that follows.
+            let before = seen.clone().unwrap_or_else(|| ime_stamp(app));
             match figcraft_engine::textedit::delete_surrounding_chars(&mut app.session, *before_chars, *after_chars) {
-                Ok(true) => ime_receipt(app, ctx, before),
+                Ok(true) => {
+                    *seen = None;
+                    ime_receipt(app, ctx, before);
+                }
                 Ok(false) => {}
                 Err(e) => app.toast(e.to_string()),
             }
