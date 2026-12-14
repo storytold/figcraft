@@ -292,10 +292,11 @@ mod tests {
         assert_eq!(out["created"].as_u64(), Some(73), "the ring is still created");
         let steps = created_params(&calls);
         assert!(steps.iter().all(|s| s.get("parent").is_none()), "no tick is parented to the Markdown document");
-        // mtick_0 at page centre (273, 263) minus tickMajorRadius (204) up:
-        // TL = (273 - w/2, 263 - 204 - h/2) with default tick size 2x14.
-        assert_eq!(steps[0]["x"].as_f64(), Some(272.0));
-        assert_eq!(steps[0]["y"].as_f64(), Some(52.0));
+        // mtick_0 (a major tick, default 3x18) at page centre (273, 263)
+        // minus tickMajorRadius (204) up:
+        // TL = (273 - 3/2, 263 - 204 - 18/2).
+        assert_eq!(steps[0]["x"].as_f64(), Some(271.5));
+        assert_eq!(steps[0]["y"].as_f64(), Some(50.0));
     }
 
     #[test]
