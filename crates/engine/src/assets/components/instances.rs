@@ -218,7 +218,14 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
         }
         "visible" => to.visible = from.visible,
         "locked" => to.locked = from.locked,
-        "name" => to.name = from.name.clone(),
+        "name" => {
+            to.name = from.name.clone();
+            // Whether the name was given by hand goes with it.
+            match from.plugin_data.get(figcraft_doc::NAMED_BY_HAND_KEY) {
+                Some(v) => to.plugin_data.insert(figcraft_doc::NAMED_BY_HAND_KEY.into(), v.clone()),
+                None => to.plugin_data.remove(figcraft_doc::NAMED_BY_HAND_KEY),
+            };
+        }
         "corners" => to.corners = from.corners,
         "characters" => {
             if let (NodeKind::Text(a), NodeKind::Text(b)) = (&from.kind, &mut to.kind) {

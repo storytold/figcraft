@@ -179,6 +179,8 @@ pub enum Action {
     Mention(usize),
     /// Rebuild the attached screenshot as editable layers.
     Rebuild,
+    /// Rename the layers going with the request from their content (`object.renameFromContent`).
+    RenameLayers,
     /// Attach the skill offered at this index for the `/` being typed.
     PickSkill(usize),
     /// Take an attached skill off the next request.
@@ -357,6 +359,8 @@ pub struct Chat {
     excluded: Vec<u64>,
     /// Images going with the next request.
     pub images: Vec<Attachment>,
+    /// A rename from content waiting for the model's names ([`crate::rename_layers`]).
+    pub(crate) rename_job: Option<crate::rename_layers::Job>,
     /// Requests typed while the agent was working, sent in turn when it finishes.
     pub queue: Vec<String>,
     /// Queued requests of other conversations (by conversation key), kept until that conversation
@@ -1619,6 +1623,10 @@ impl Chat {
                                 if ask_row(ui, t, tr(ask)) {
                                     *action = Some(Action::SendText(tr(ask).to_string()));
                                 }
+                            }
+                            // Any selection: name its default-named layers after their content.
+                            if !asks.is_empty() && ask_row(ui, t, tr(RENAME_ASK)) {
+                                *action = Some(Action::RenameLayers);
                             }
                             ui.add_space(4.0);
                         }
@@ -2926,6 +2934,12 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             app.chat.hidden = Some(REBUILD_PROMPT.to_string());
             send(app, ctx);
         }
+        Some(Action::RenameLayers) => {
+            if !crate::menus::dev_mode_refuses(app, RENAME_COMMAND) {
+                let ids: Vec<u64> = app.chat.selection.iter().map(|(l, _)| l.id).filter(|id| !app.chat.excluded.contains(id)).collect();
+                app.run(RENAME_COMMAND, json!({"ids": ids}));
+            }
+        }
         Some(Action::RemoveImage(i)) if i < app.chat.images.len() => {
             app.chat.images.remove(i);
         }
@@ -3752,8 +3766,9 @@ const QUICK_ASKS: &[&str] = &[
     crate::i18n::tr_noop("Check contrast and accessibility, then fix what fails"),
 ];
 
-/// The context menu's Agent entries for a selection; `true` when one was picked.
-pub(crate) fn context_menu(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> bool {
+/// The context menu's Agent entries for a selection; `true` when one was picked. `ids` are the
+/// layers the menu was opened on (a row of the layers panel opens it on that row alone).
+pub(crate) fn context_menu(app: &mut FigApp, ui: &mut Ui, t: &Tokens, ids: &[figcraft_doc::NodeId]) -> bool {
     let mut picked: Option<Option<&str>> = None;
     let key = if cfg!(target_os = "macos") { "⌘⇧M" } else { "Ctrl+Shift+M" };
     if crate::menus::item(ui, tr("Ask agent…"), key, true, false, t) {
@@ -3771,7 +3786,15 @@ pub(crate) fn context_menu(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> bool {
     if let Some(q) = quick {
         picked = Some(Some(q));
     }
+    let rename = crate::menus::item(ui, &crate::i18n::command(RENAME_COMMAND, "Rename layers"), "", true, false, t);
     crate::menus::separator(ui);
+    if rename {
+        if !crate::menus::dev_mode_refuses(app, RENAME_COMMAND) {
+            let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
+            app.run(RENAME_COMMAND, json!({"ids": ids}));
+        }
+        return true;
+    }
     match picked {
         Some(prompt) => {
             let prompt = prompt.map(str::to_string);
@@ -3780,6 +3803,28 @@ pub(crate) fn context_menu(app: &mut FigApp, ui: &mut Ui, t: &Tokens) -> bool {
         }
         None => false,
     }
+}
+
+/// The command that renames layers from their content.
+const RENAME_COMMAND: &str = "object.renameFromContent";
+/// The Agent tab's ask for it.
+const RENAME_ASK: &str = crate::i18n::tr_noop("Rename the layers from their content");
+
+/// Each frame: finish a rename the model has answered, then tell the engine whether a model can
+/// take a rename (`object.renameFromContent`): none connected, one that can't be asked without its
+/// own tools, free, or busy with one already.
+pub fn publish_model(app: &mut FigApp) {
+    use figcraft_engine::agent::AgentModel;
+    crate::rename_layers::poll(app);
+    app.session.agent_model = if !app.chat.ready() {
+        AgentModel::None
+    } else if app.chat.agents.active().is_some_and(|p| !figcraft_agent::answers_without_tools(p.kind)) {
+        AgentModel::ToolsOnly
+    } else if app.chat.rename_job.is_some() {
+        AgentModel::Busy
+    } else {
+        AgentModel::Ready
+    };
 }
 
 /// ⌘⇧M (Ctrl+Shift+M): open the Agent tab with the selection attached.

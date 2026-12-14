@@ -648,7 +648,12 @@ fn apply_geometry(
 /// The `look` properties of `apply`; `false` when `k` is not one of them.
 fn apply_look(cmd: &str, doc: &mut Document, id: NodeId, k: &str, v: &Value) -> Result<bool> {
     match k {
-        "name" => doc.get_mut(id)?.name = string_val(v).ok_or_else(|| bad(cmd, "`name` must be a string"))?,
+        "name" => {
+            let name = string_val(v).ok_or_else(|| bad(cmd, "`name` must be a string"))?;
+            let n = doc.get_mut(id)?;
+            n.name = name;
+            crate::cmd::edit::rename_content::mark_named(n);
+        }
         "visible" => {
             let visible = v.as_bool().ok_or_else(|| bad(cmd, "`visible` must be a boolean"))?;
             doc.get(id)?;

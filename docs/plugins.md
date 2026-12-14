@@ -479,6 +479,14 @@ does, but there is no folder to keep a plugin in, so it lasts as long as the pag
 | `commands` | The menu commands, each `{id, label, params?}`. Without any, the plugin has one, `run`, unless it declares a widget or a code generator. |
 | `params[]` | `{name, label?, type, default?, options?, min?, max?}`; `type` is `text`, `number` (clamped to `min`/`max`), `boolean`, `select` (one of `options`, a menu), `list` (one of `options`, shown as a list), `slider` (a number between `min` and `max`, both required, shown as a slider with its value beside it) or `color` (hex, `#RRGGBB` or `#RRGGBBAA`). A default that doesn't fit is dropped. |
 
+## Reading a layer without its children
+
+`node.get {id}` lists the layer's children one level down, each with the same `fields`, so a frame
+with many long-named children can answer with more than the largest reply (16 MB). To read only the
+layer itself, pass `depth: 0`: the reply has the layer's own fields and `childCount` in place of
+`children`. Fetch the child ids on their own (`node.get {id, fields: ["children"]}`) only when you
+go on into them. `depth` goes up to 64.
+
 ## Reading images
 
 A plugin can't read files, but it can read the images the document holds: `image.data {image}` (the
@@ -813,7 +821,7 @@ again from each call back.
 
 `plugins/` in the repository is a workspace of its own: `plugins/sdk` (the crate
 `figcraft-plugin-sdk`, `no_std` with `alloc`) wraps the ABI with serde_json, and
-`plugins/examples` has five plugins:
+`plugins/examples` has seven plugins:
 
 - **Tidy names** (`tidy-names`): cleans up the selected layers' names (extra spaces, the "copy" left
   by duplicating) and optionally their letter case, inside the selection too. Two commands: one
@@ -837,7 +845,37 @@ again from each call back.
   watch-dial frame(s) — or every `S*_ACTIVE`/`S*_AOD` frame on the page when nothing is selected —
   listing each layer's intended slice file, its Theme Studio role by naming prefix, frame-relative
   bounds, centre offset and a pivot candidate for hands. Read-only: it exports no PNGs and renames
-  nothing; the manifest is the handoff document the slice PNGs are exported by hand from.
+  nothing; the manifest is the handoff document the slice PNGs are exported by hand from. See
+  [Watch faces](watchfaces.md) for the full dial flow (starter, naming, checks, AOD twin).
+- **Tick ring** (`tick-ring`, API 2): makes a radial tick ring around the selected frame (or
+  centred on the selected layer): 60 minute ticks (`mtick_0..59`, majors every fifth) and 12 hour
+  batons (`idx_1..12`, the 12 o'clock baton as an offset pair), created rotated in place in one
+  undo step, with radii and sizes in the parameters form.
+- **Watchface layer names** (`theme-names`, API 2): checks the selected layers' names (or the
+  whole page's) against our team's naming convention for a Theme Studio handoff — the
+  `bg_`/`time_`/`date_`/`comp_`/`hand_`/`aod_`/`label_` prefixes. Check logs the findings and
+  remembers the checked scope with each layer's name for this panel/session only; the panel's
+  Fix button (there is no standalone Fix command) applies to the last Check in this
+  panel/session and renames only the suggested layers in that scope still carrying that name,
+  in one undo step. Where a layer's guid token was recorded at the Check, Fix renames it only
+  if today's token is the same one — a missing or different token counts as changed, so a
+  recreated layer reusing the id cannot rename. A layer recorded *without* a token on a
+  token-capable engine (a layer from a file saved before tokens existed) is skipped and
+  reported separately as tokenless — nothing about it changed, but its identity was never
+  established, so Fix cannot verify it; rename those manually (Check and Fix say how many).
+  Only on an engine without the `guid` field at all is the token gate off, with the
+  name/type/geometry/membership checks deciding exactly as before. If the file is refreshed
+  from another path after the Check (the document name and the checked roots both changed),
+  the remembered scope is invalidated and Fix asks for a fresh Check. The `guid` field is a
+  string hex value; a reply of any other type is
+  treated as no token, which fails closed (a recorded token then counts as changed). The
+  legacy retry is tied to the engine's exact `unknown field \`guid\`` error format: if that
+  format ever changes, the plugin does not silently degrade — Check fails and Fix counts the
+  affected layers unreadable, so nothing is wrongly renamed. At most 200 findings are logged and returned in
+  detail (the rest are counted as omitted, in the log and the result); Fix can still rename
+  omitted ones — narrow the scope and Check again to see the rest. A single finding whose own details exceed the
+  256 KiB byte budget stays omitted even then — narrowing the scope cannot display it, only
+  the counts still show it.
 
 `cargo xtask plugins` (part of `cargo xtask wasm` and `cargo xtask ci`; it needs the
 `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`) checks, tests and

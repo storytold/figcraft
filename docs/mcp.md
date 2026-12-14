@@ -712,6 +712,29 @@ whatever FigCraft's settings say, as above.
   animation styles: saving to one leaves them out and says so. In the app, the clip window's
   Style menu lists this file's and the enabled libraries' animation styles, each playing on a
   small sample, and picks one through the same commands.
+- **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?, fps?}`
+  writes a page's Motion timeline as an animated GIF (`format` is `gif`, the default; `css` is
+  below): the page's first visible top-level frame (not one in a hidden section) that holds
+  animation that plays (tracks and clips switched off, and animation on hidden layers, don't
+  count), or `node` (a page whose animation is in no such frame asks for `node`),
+  rendered like a PNG export (fills hidden from exports left out) at every 1/fps up to the
+  duration, looping forever when the timeline loops and playing once otherwise. It returns `path`
+  and `bytes` (or base64 `data` without `path`), `frames`, `fps`, `width`, `height` and
+  `warnings`. GIF times frames in hundredths of a second: each frame starts where its time rounds
+  to and the last lasts until the timeline ends, so the GIF lasts as long as the timeline. GIF
+  frames last at least 1/50 s, so a timeline faster than 50 fps (such as the default 60 fps) is
+  refused unless `fps` (1 to 50) picks the GIF's rate; a rate that isn't a multiple of the
+  timeline's (lower, or 30 for 24) leaves frames of the timeline between the GIF's out, named in
+  `warnings`, and an `fps` that isn't a number is refused. A last frame too short for GIF to play
+  joins the one before it, and when it is a frame of the timeline `warnings` says so too. GIF pixels are opaque or clear: semi-transparent
+  ones (soft edges, a layer fading over nothing) lose their transparency, named in `warnings`. A
+  page without animation, more than 1000 GIF frames, more than 256 megapixels over all frames, or
+  more than 16,384 px per side is refused with the reason. In the window, an agent's GIF export,
+  like a video's, is drawn on a worker, so the window stays responsive. File ▸ Export animation as
+  GIF… and the timeline's Export button ask which frame when more than one visible frame is
+  animated, and for the lower rate when the timeline is faster than 50 fps, then where to save;
+  they draw the GIF on a worker too, and in the browser make it a frame at a time before
+  downloading it, so the editor keeps answering.
 - **Motion as CSS**: `motion.export {format: "css", page?, node?, path?}` writes the page's
   timeline (or one layer's) as one `@keyframes` rule and one class rule per animated layer, named
   as the layer's class in the HTML code of its page (`inspect.code {language: "html"}` on the
@@ -1162,7 +1185,7 @@ one undo step and returns the ids it made:
 - `board.mindMapFold {id?, folded?}` → `{id, folded, count}`: folds the branches of the given (or
   selected, or edited) node, which must have nodes under it, or unfolds them with `folded: false`
   (no `folded`: the other way). Folded, the branches leaving the node and every node and branch
-  under them are hidden, and the map lays itself out without them; `count` is how many nodes hang
+  under them, with the branches' labels, are hidden, and the map lays itself out without them; `count` is how many nodes hang
   under it. Unfolded, they show again where the layout puts them, and a fold made further down
   stays. The flag is the node's own (`mindNode` with `folded: true`), so it is saved with the board
   and synced in live sessions. A layer already hidden by hand when a fold reaches it is recorded on
@@ -1234,6 +1257,18 @@ one undo step and returns the ids it made:
   one leaves and arrives along the sides. The connector re-routes itself whenever what it joins
   moves or resizes, also when someone else in a live session moves it; a deleted end stays where it
   was as a point. `board.label {id, text}` sets its label (empty removes it).
+- `board.mention {name, id?}` → `{id, text, name}`: an @mention of `name` (a leading `@` is fine; 1
+  to 80 characters on one line), bold and blue, kept in the text as a run that names the person, so
+  it saves, undoes and syncs in a live session with the text. While typing in board text it goes in
+  place of the selection or the `@` typed before the caret, then a space, as picking a name from the
+  `@` picker does in the app; otherwise at the end of the text of `id` (a sticky, shape, text, mind
+  map node or connector; default the selection), and a connector without a label gets one. Typing
+  beside a mention leaves it as it is; a mention edited to read anything else is plain text again.
+  Code blocks take none. `board.mentions {page?}` (a page id, or `"all"`; default the current page)
+  → `{mentions: [{id, text, page, name, start, end}]}` lists them: the object holding each (a
+  label's connector), its text layer and its chars. `board.people` → `{people, you}` gives the names
+  the `@` picker offers: the people of the live session, everyone in the comments and every name
+  already @mentioned in comments or board text, once each in any case.
 - `board.reattach {id?, end: from|to, target, side?, at?}` → `{id}`: moves one end of a connector
   (default the selected one; its label stands for it) onto `target`, a layer id or an `{x, y}`
   page point where the end stays free. Refused when both ends would be on one layer or the target
@@ -3516,7 +3551,16 @@ turned off 0°.
   layers in it (the frame not selected) starts a marquee, as on the canvas; an empty frame
   is picked and dragged. Locked layers (selectable with `select.set`) get no handles and stay put
   when the rest of the selection is dragged. `select.all` / `select.inverse` skip hidden and locked
-  layers.
+  layers. `select.matching` (Alt+Cmd/Ctrl+A) selects every layer on the page with the name and
+  type of the first selected layer. `select.matchingVariants` (Q in design files; a board's Q is
+  the sticky tool) selects each selected layer inside a variant (a main component made inside a
+  variant included) and its match in every other variant of its set, so one edit reaches them all:
+  the layer of the same type at the same name path, or for a text layer still named by its
+  characters, the such text of the same text style (link, font, size, spacing, case, axes) in the
+  parent at the same name path that it pairs with by x and y (each text in one pair at most, the
+  pairing that moves the texts least in all, so rows a variant shifts together keep their
+  order), whatever it reads; a variant with no such text left for it adds none. It
+  is refused unless the first selected layer is inside a variant.
 - **Transform gestures**: with `pointer`, `shift` keeps proportions, `alt` resizes from the centre
   (both together too), dragging past the opposite edge flips (several layers mirror and flip);
   groups and several layers scale each layer along its own axes, keeping its rotation and flip;
@@ -3592,8 +3636,19 @@ Smart-selection spacing (movable siblings in rows, columns or aligned grids):
 `horizontal` and `vertical` are optional page-unit gaps (at least one is required, magnitude at
 most 1,000,000). The first column/row stays fixed; subsequent tracks move without changing sizes,
 parents or offsets inside each track. Nonuniform gaps become uniform. Normal auto-layout flow
-children, locked/hidden layers and instance internals are excluded. Interactive callers may pass
-`fromGesture: true` inside an interaction to keep using its original tracks during a scrub.
+children, locked/hidden layers and instance internals are excluded. An axis whose tracks don't
+follow one another (a track that ends at or past where the next one ends, such as a wide layer
+lined up with the first or last layer of a row) has no uniform spacing and is refused.
+`between: [before, after]` with one of `horizontal` or `vertical` sets only the gap between two
+neighbouring layers (`after` is the next layer past `before` in its row, or column): `after` and
+the layers that follow it in that row move by the change, so the row's other gaps keep their size
+and other rows stay where they are. This also works on such an axis. A layer beside several
+smaller ones (a wide layer above a row) has a gap to each. The edit is refused when it would also
+change a gap in another row, as with a tall layer that is the neighbour of a layer in each of two
+rows, or move layers through a gap that lies wholly in another row; and when a moving layer would
+run further into a layer that stays, in this row or reaching into it. Only `after` may move onto
+`before` (a negative gap); the layers that follow it may not. `between` takes exactly two layer ids. Interactive callers may pass `fromGesture: true` inside an interaction to
+keep using its original tracks during a scrub.
 
 Align and distribute as one undo step:
 

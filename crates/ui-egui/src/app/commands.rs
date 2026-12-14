@@ -245,6 +245,8 @@ impl FigApp {
                     }
                 }
                 "document.editSource" => self.edit_document_source(),
+                #[cfg(not(target_arch = "wasm32"))]
+                "agent.renameLayers" => crate::rename_layers::start(self, &r.data),
                 // A document's variable link (`document.followLink`): the engine found the variable.
                 "variable.open" => {
                     if let (Some(c), Some(id)) = (r.data["collection"].as_str(), r.data["id"].as_str()) {

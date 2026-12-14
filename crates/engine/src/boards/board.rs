@@ -30,6 +30,7 @@ mod ink;
 mod ink_shape;
 mod items;
 mod link;
+mod mention;
 mod mindmap;
 mod pens;
 mod reshape;
@@ -50,6 +51,7 @@ pub(crate) use emote::{record as record_emote, session_emote_cmd};
 pub(crate) use figcraft_doc::stamp_target;
 pub(crate) use ink_shape::{InkHold, preview_points};
 pub use link::web_address;
+pub use mention::{board_reads, count_board_read, mention_people, mention_people_with, takes_mentions};
 pub(crate) use pens::read as read_pens;
 pub use pens::{InkPen, MAX_PENS, active_pen};
 pub use sticker::specs as sticker_specs;
@@ -430,6 +432,27 @@ pub fn specs() -> Vec<CommandSpec> {
             stack::spread_cmd
         ),
         spec!("board.label", "Connector label", "{id (a connector; default the selection), text (empty removes it)} → {id, label}", true, label_cmd),
+        spec!(
+            "board.mention",
+            "Mention someone",
+            "{name (who: a name from board.people, or any name; a leading @ is fine), id? (a sticky, shape, text, mind map node or connector; default the text being typed in, else the selection)} → {id (the object), text (its text layer), name}  `@name` as a mention, bold and blue: while typing, in place of the selection or the @ typed before the caret, then a space; otherwise at the end of the object's text (a connector without a label gets one). Not in code blocks. Edited to read anything else, it is plain text again",
+            true,
+            mention::mention_cmd
+        ),
+        spec!(
+            "board.mentions",
+            "List mentions",
+            "{page? (a page id, or \"all\"; default the current page)} → {mentions: [{id (the sticky, shape, text, mind map node or connector), text (its text layer), page, name, start, end (chars of the text)}]}",
+            false,
+            mention::mentions_cmd
+        ),
+        spec!(
+            "board.people",
+            "People to mention",
+            "{} → {people (the people of the live session, everyone in the comments and every name already @mentioned in comments or board text, once each in any case), you}  the names typing @ in board text offers",
+            false,
+            mention::people_cmd
+        ),
         spec!(
             "board.stamp",
             "Stamp",

@@ -154,6 +154,27 @@ mod tests {
         assert!(!u.app.session.agent_following());
     }
 
+    /// Hiding or showing the interface keeps the page in place by moving the view's centre: no move
+    /// of the user's, so following goes on; a pan afterwards still ends it.
+    #[test]
+    fn toggling_the_panels_keeps_following_the_agent() {
+        let mut u = Ui::new(Session::new());
+        rect(&mut u, Some("Claude"));
+        u.run("agent.follow", json!({"on": true}));
+        u.frames(2, Vec::new);
+        for on in [true, false] {
+            let (cx, rect) = (u.app.session.ds().unwrap().view.cx, u.app.canvas.rect);
+            u.run("view.toggleUi", json!({"on": on}));
+            u.frames(2, Vec::new);
+            assert!(u.app.canvas.rect != rect && u.app.session.ds().unwrap().view.cx != cx, "the view moved with the panels");
+            assert!(u.app.session.agent_following(), "hidden: {on}");
+        }
+        let cx = u.app.session.ds().unwrap().view.cx;
+        u.run("view.set", json!({"cx": cx + 200.0}));
+        u.frames(2, Vec::new);
+        assert!(!u.app.session.agent_following(), "a pan ends it");
+    }
+
     #[test]
     fn an_attached_agent_shows_in_the_file_it_works_in() {
         let mut u = Ui::new(Session::new());

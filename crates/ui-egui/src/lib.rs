@@ -41,6 +41,8 @@ mod packed;
 pub mod pending_open;
 pub mod popover;
 pub mod present;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod rename_layers;
 pub mod restore;
 pub mod shortcuts;
 pub mod tabs;
@@ -65,6 +67,8 @@ mod board_connect_tests;
 mod board_fit_tests;
 #[cfg(test)]
 mod board_line_tests;
+#[cfg(test)]
+mod board_mention_ui_tests;
 #[cfg(test)]
 mod board_mind_layout_ui_tests;
 #[cfg(test)]
@@ -101,6 +105,8 @@ mod image_double_click_tests;
 mod ink_bar_pens_tests;
 #[cfg(test)]
 mod publish_withdraw_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod rename_layers_tests;
 #[cfg(test)]
 mod scrollbar_tests;
 #[cfg(test)]
@@ -278,6 +284,8 @@ mod layout_settings_tests;
 mod library_beacon_tests;
 #[cfg(test)]
 mod link_paste_tests;
+#[cfg(test)]
+mod linked_style_row_tests;
 #[cfg(test)]
 mod live_chat_tests;
 #[cfg(test)]
@@ -546,6 +554,7 @@ pub use canvas::board_bar;
 pub use canvas::board_connect;
 pub use canvas::board_facilitate;
 pub use canvas::board_fit;
+pub use canvas::board_mention;
 pub use canvas::comments;
 pub use canvas::cursors;
 pub use canvas::frame_add;
@@ -737,6 +746,8 @@ pub struct UiState {
     pub agent_settings: bool,
     /// A menu command that needs a value before the engine can run it.
     pub menu_input: Option<dialogs::MenuInput>,
+    /// The GIF being made a step a frame for a browser download (`menus::poll_gif_export`).
+    pub gif_export: Option<menus::GifDownload>,
     /// File ▸ Rename: the file name in the left panel starts its inline rename on the next frame.
     pub rename_file: bool,
     /// What the interface size drew last frame and whether the window held it back. Set by
@@ -909,6 +920,8 @@ pub struct UiState {
     /// on the right, the Design panel on the left, popovers beside it on its right.
     pub mirrored: bool,
     pub comments: comments::CommentUi,
+    /// The @mention picker while typing in board text.
+    pub board_mention: board_mention::BoardMentionPick,
     pub versions: versions::VersionUi,
     /// The branch review dialog, while open.
     pub branch_review: Option<branch_ui::ReviewView>,
@@ -1018,6 +1031,7 @@ impl Default for UiState {
             preferences: false,
             agent_settings: false,
             menu_input: None,
+            gif_export: None,
             rename_file: false,
             ui_scale: ui_scale::plan(1.0, None, None),
             shortcuts_panel: false,
@@ -1109,6 +1123,7 @@ impl Default for UiState {
             narrow: false,
             mirrored: false,
             comments: comments::CommentUi::default(),
+            board_mention: board_mention::BoardMentionPick::default(),
             versions: versions::VersionUi::default(),
             branch_review: None,
             version_compare: None,
