@@ -439,9 +439,6 @@ impl Soundtrack {
     /// it, and why.
     pub fn encode(voices: &[Voice], duration_ms: u32, codec: craft_audio::CodecId) -> Result<Encoded, String> {
         let mut mixer = Mixer::new(voices);
-        if mixer.is_empty() {
-            return Ok((None, mixer.finish()));
-        }
         let options = craft_audio::EncodeOptions::default();
         let mut enc = craft_audio::PacketEncoder::new(codec, &options, MIX_RATE, 2).map_err(|e| e.to_string())?;
         let frames = u64::from(duration_ms) * u64::from(MIX_RATE) / 1000;
@@ -472,7 +469,13 @@ impl Soundtrack {
             let skip = u16::try_from(priming).map_err(|e| e.to_string())?;
             extradata.get_mut(10..12).ok_or("the Opus stream header is too short")?.copy_from_slice(&skip.to_le_bytes());
         }
-        Ok((Some(Soundtrack { packets, extradata, priming, frames }), mixer.finish()))
+        // Files are only opened as the timeline reaches their tracks: when none could be, the
+        // mixed silence is no sound at all.
+        let lost = mixer.finish();
+        if lost.iter().filter(|(_, why)| matches!(why, Lost::Unreadable(_))).count() == voices.len() {
+            return Ok((None, lost));
+        }
+        Ok((Some(Soundtrack { packets, extradata, priming, frames }), lost))
     }
 
     /// Samples of the encoded stream after the timeline's last one (none for Opus, whose stream
