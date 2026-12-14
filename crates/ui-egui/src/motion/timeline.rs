@@ -1864,11 +1864,8 @@ mod tests {
         }
     }
 
-    /// The header's Export button asks where to save and writes the GIF `motion.export` makes.
-    #[test]
-    fn the_export_button_saves_the_timelines_gif() {
-        use base64::Engine as _;
-        use egui::{Event, Modifiers, PointerButton, pos2};
+    /// A frame whose rectangle crosses it over the first second of the page's timeline.
+    fn moving_rectangle() -> figcraft_engine::Session {
         use serde_json::json;
         let mut s = figcraft_engine::Session::new();
         let frame = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 40})).unwrap()["id"].clone();
@@ -1877,9 +1874,35 @@ mod tests {
             let key = json!({"ids": [rect], "property": "Position", "time": t, "value": {"Vec2": {"x": x, "y": 15.0}}});
             s.execute("motion.keyframe", &key).unwrap();
         }
-        // The timeline as the editor makes it (its default frame rate and length).
-        let expected = s.execute("motion.export", &json!({})).unwrap();
-        let expected = base64::engine::general_purpose::STANDARD.decode(expected["data"].as_str().unwrap()).unwrap();
+        s
+    }
+
+    /// The GIF `motion.export` makes with `params`.
+    fn gif_of(s: &mut figcraft_engine::Session, params: serde_json::Value) -> Vec<u8> {
+        use base64::Engine as _;
+        let r = s.execute("motion.export", &params).unwrap();
+        base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap()).unwrap()
+    }
+
+    /// The dialog answers asynchronously and the GIF is drawn on a worker: later frames take the
+    /// answer, then the export ends.
+    fn finish_export(u: &mut crate::layers_drag_tests::Ui) {
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        crate::control_async::finish_video(&mut u.app);
+        assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+    }
+
+    /// The header's Export button on the timeline as the editor makes it (60 fps, faster than a
+    /// GIF plays) asks for a lower rate, then where to save, and writes the GIF `motion.export`
+    /// makes at that rate, drawn off the UI thread.
+    #[test]
+    fn the_export_button_saves_the_timelines_gif() {
+        use egui::{Event, Modifiers, PointerButton, pos2};
+        use serde_json::json;
+        let mut s = moving_rectangle();
+        let expected = gif_of(&mut s, json!({"fps": 30}));
 
         let path = std::env::temp_dir().join(format!("figcraft-timeline-export-{}.gif", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -1892,45 +1915,36 @@ mod tests {
         u.frame(vec![Event::PointerMoved(at)]);
         u.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
         u.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
-        // The dialog answers asynchronously; a later frame takes the answer.
-        for _ in 0..3 {
-            u.frame(vec![]);
-        }
-        assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+        assert!(matches!(u.app.ui.menu_input, Some(crate::dialogs::MenuInput::GifRate { fps: 60, .. })), "asks for a rate first");
+        assert!(!path.exists(), "nothing written before the choice");
+        crate::missing_fonts_tests::click_button(&mut u, "Export at 30 fps");
+        finish_export(&mut u);
         let written = std::fs::read(&path).expect("the button writes the GIF where the dialog said");
         let _ = std::fs::remove_file(&path);
         assert_eq!(written, expected);
     }
 
-    /// A GIF export (the timeline's button, or the browser's "Export animation") saves the page it
-    /// started on even when another page (with no animation) is open by the time the dialog answers.
+    /// File ▸ Export animation as GIF… exports the page it started on even when another page (with
+    /// no animation) is open by the time the save dialog answers; a timeline a GIF plays at its
+    /// own rate asks for no rate.
     #[test]
-    fn a_gif_export_saves_the_starting_pages_gif() {
-        use base64::Engine as _;
+    fn the_gif_menu_item_saves_the_starting_pages_gif() {
         use serde_json::json;
-        let mut s = figcraft_engine::Session::new();
-        let frame = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 40})).unwrap()["id"].clone();
-        let rect = s.execute("shape.rectangle", &json!({"parent": frame, "x": 0, "y": 15, "width": 10, "height": 10})).unwrap()["id"].clone();
-        for (t, x) in [(0, 0.0), (1000, 90.0)] {
-            let key = json!({"ids": [rect], "property": "Position", "time": t, "value": {"Vec2": {"x": x, "y": 15.0}}});
-            s.execute("motion.keyframe", &key).unwrap();
-        }
-        let expected = s.execute("motion.export", &json!({})).unwrap();
-        let expected = base64::engine::general_purpose::STANDARD.decode(expected["data"].as_str().unwrap()).unwrap();
+        let mut s = moving_rectangle();
+        s.execute("motion.timeline", &json!({"duration": 1000, "fps": 30})).unwrap();
+        let expected = gif_of(&mut s, json!({}));
 
-        let path = std::env::temp_dir().join(format!("figcraft-palette-export-{}.gif", std::process::id()));
+        let path = std::env::temp_dir().join(format!("figcraft-menu-gif-export-{}.gif", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut u = crate::layers_drag_tests::Ui::new(s);
         u.app.services = Box::new(SaveTo(path.clone()));
         u.frame(vec![]);
-        let page = u.app.session.page().ok();
-        crate::menus::export_motion_gif(&mut u.app, page);
+        assert!(crate::menus::available("motion.exportGif"));
+        crate::menus::invoke(&mut u.app, "motion.exportGif");
+        assert!(u.app.ui.menu_input.is_none(), "30 fps needs no other rate");
         let other = u.app.session.execute("page.add", &json!({"name": "Still"})).unwrap()["id"].clone();
         u.app.session.execute("page.select", &json!({"id": other})).unwrap();
-        for _ in 0..3 {
-            u.frame(vec![]);
-        }
-        assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+        finish_export(&mut u);
         let written = std::fs::read(&path).expect("the export writes the GIF where the dialog said");
         let _ = std::fs::remove_file(&path);
         assert_eq!(written, expected);

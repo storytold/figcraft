@@ -712,18 +712,23 @@ whatever FigCraft's settings say, as above.
   animation styles: saving to one leaves them out and says so. In the app, the clip window's
   Style menu lists this file's and the enabled libraries' animation styles, each playing on a
   small sample, and picks one through the same commands.
-- **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?}` writes
-  a page's Motion timeline as an animated GIF (`format` is `gif`, the default; `css` is below): the page's first
-  visible top-level frame, or `node`, rendered like a PNG export at every 1/fps up to the duration,
-  looping forever when the timeline loops and playing once otherwise. It returns `path` and
-  `bytes` (or base64 `data` without `path`), `frames`, `width`, `height` and `warnings`. GIF times
-  frames in hundredths of a second: each frame starts where its time rounds to, so the GIF lasts as
-  long as the timeline. GIF frames last at least 1/50 s, so a timeline faster than 50 fps (such as
-  the default 60 fps) shows one frame in two, three or more (60 fps as 30) at the same speed, named
-  in `warnings`. GIF pixels are opaque or clear: semi-transparent ones (soft edges, a layer
-  fading over nothing) lose their transparency, named in `warnings`. A page without animation,
-  more than 1000 GIF frames, more than 256 megapixels over all frames, or more than 16,384 px per
-  side is refused with the reason.
+- **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?, fps?}`
+  writes a page's Motion timeline as an animated GIF (`format` is `gif`, the default; `css` is
+  below): the page's first visible top-level frame (not one in a hidden section), or `node`,
+  rendered like a PNG export (fills hidden from exports left out) at every 1/fps up to the
+  duration, looping forever when the timeline loops and playing once otherwise. It returns `path`
+  and `bytes` (or base64 `data` without `path`), `frames`, `fps`, `width`, `height` and
+  `warnings`. GIF times frames in hundredths of a second: each frame starts where its time rounds
+  to and the last lasts until the timeline ends, so the GIF lasts as long as the timeline. GIF
+  frames last at least 1/50 s, so a timeline faster than 50 fps (such as the default 60 fps) is
+  refused unless `fps` (1 to 50) picks the GIF's rate; a rate lower than the timeline's leaves
+  the frames in between out, named in `warnings`. GIF pixels are opaque or clear: semi-transparent
+  ones (soft edges, a layer fading over nothing) lose their transparency, named in `warnings`. A
+  page without animation, more than 1000 GIF frames, more than 256 megapixels over all frames, or
+  more than 16,384 px per side is refused with the reason. In the window, an agent's GIF export,
+  like a video's, is drawn on a worker, so the window stays responsive. File ▸ Export animation as
+  GIF… and the timeline's Export button ask for the lower rate when the timeline is faster than
+  50 fps, then where to save.
 - **Motion as CSS**: `motion.export {format: "css", page?, node?, path?}` writes the page's
   timeline (or one layer's) as one `@keyframes` rule and one class rule per animated layer, named
   as the layer's class in the HTML code of its page (`inspect.code {language: "html"}` on the

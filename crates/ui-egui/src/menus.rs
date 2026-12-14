@@ -51,6 +51,8 @@ pub const UI_COMMANDS: &[&str] = &[
     "edit.copyAsPng",
     "edit.copyLink",
     "file.copyId",
+    // `motion.export {format: "gif"}` through a save dialog (and a frame rate, when asked).
+    "motion.exportGif",
 ];
 
 /// Engine commands that need parameters whose values [`invoke`] asks for in a dialog, so the
@@ -146,10 +148,8 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "file.exportPrototypeHtml" => export_page_file(app, id, "html", json!({})),
         #[cfg(not(target_arch = "wasm32"))]
         "motion.export" => export_motion(app, "mp4"),
-        // The browser has no video encoder: the open page's animation as a GIF, like the
-        // timeline's Export button.
-        #[cfg(target_arch = "wasm32")]
-        "motion.export" => {
+        // The open page's animation as a GIF, like the timeline's Export button.
+        "motion.exportGif" => {
             let page = app.session.page().ok();
             export_motion_gif(app, page);
         }
@@ -317,14 +317,36 @@ pub fn invoke(app: &mut FigApp, id: &str) {
     }
 }
 
-/// The Motion timeline of `page` (else the open page) as an animated GIF, through a save dialog or
-/// a browser download. The page is fixed when the export starts, so it is the one exported
-/// whichever page is open when the dialog answers.
+/// The Motion timeline of `page` (else the open page) as an animated GIF. A timeline faster than a
+/// GIF plays can't keep every frame, so a dialog first asks for the lower rate to export it at
+/// ([`crate::dialogs::MenuInput::GifRate`]); otherwise [`export_motion_gif_at`] at its own rate.
 pub(crate) fn export_motion_gif(app: &mut FigApp, page: Option<figcraft_doc::NodeId>) {
-    let params = match page {
-        Some(page) => json!({"format": "gif", "page": page.0}),
-        None => json!({"format": "gif"}),
-    };
+    let Some(page) = page.or_else(|| app.session.page().ok()) else { return };
+    let fps = app.session.doc().ok().and_then(|d| d.timelines.get(&page).copied()).unwrap_or_default().sanitized().fps;
+    if fps > figcraft_engine::cmd::animation::MAX_GIF_FPS {
+        app.ui.menu_input = Some(crate::dialogs::MenuInput::GifRate { page, fps });
+        return;
+    }
+    export_motion_gif_at(app, page, None);
+}
+
+/// `page`'s Motion timeline as an animated GIF at `fps` (else the timeline's rate), through a save
+/// dialog, drawn and encoded off the UI thread as a video is, or a browser download. The page is
+/// fixed when the export starts, so it is the one exported whichever page is open when the dialog
+/// answers.
+pub(crate) fn export_motion_gif_at(app: &mut FigApp, page: figcraft_doc::NodeId, fps: Option<u32>) {
+    let mut params = json!({"format": "gif", "page": page.0});
+    if let Some(fps) = fps {
+        params["fps"] = json!(fps);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
+        app.pick_save(tr("Export"), &format!("{name}.gif"), &["gif"], move |app, path| {
+            crate::control_async::spawn_motion_export(app, path, params);
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
     export_page_file(app, "motion.export", "gif", params);
 }
 

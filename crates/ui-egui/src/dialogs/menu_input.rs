@@ -10,6 +10,20 @@ pub enum MenuInput {
     MoveToPage,
     /// The frame Motion keys the selected frame's layers towards (`motion.fromStates`).
     MotionFromStates,
+    /// The lower frame rate to export `page`'s timeline (at `fps`, faster than a GIF plays) as a
+    /// GIF at (`motion.export {format: "gif", fps}`).
+    GifRate {
+        page: figcraft_doc::NodeId,
+        fps: u32,
+    },
+}
+
+/// The rates [`MenuInput::GifRate`] offers for a timeline at `fps`: the fastest that keeps whole
+/// frames of it, then the fastest a GIF plays, when that is another.
+pub fn gif_rates(fps: u32) -> Vec<u32> {
+    use figcraft_engine::cmd::animation::{MAX_GIF_FPS, gif_fps_for};
+    let whole = gif_fps_for(fps);
+    if whole == MAX_GIF_FPS { vec![whole] } else { vec![whole, MAX_GIF_FPS] }
 }
 
 /// The selected frame `motion.fromStates` keys from: the one selected layer, when it is a top-level
@@ -61,9 +75,11 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
         MenuInput::Simplify(_) => i18n::command("vector.simplify", "Simplify vector"),
         MenuInput::MoveToPage => i18n::command("object.moveToPage", "Move to page"),
         MenuInput::MotionFromStates => i18n::command("motion.fromStates", "Keyframes from two states"),
+        MenuInput::GifRate { .. } => tr("Export as GIF").into(),
     };
     let mut open = true;
     let mut action: Option<(&str, serde_json::Value)> = None;
+    let mut gif_at: Option<(figcraft_doc::NodeId, u32)> = None;
     window(&title, ctx).open(&mut open).show(ctx, |ui| {
         ui.set_width(320.0);
         match &mut input {
@@ -146,9 +162,26 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                 }
                 _ => crate::widgets::label(ui, tr("Select the frame to animate from"), t.text_secondary),
             },
+            MenuInput::GifRate { page, fps } => {
+                let max = figcraft_engine::cmd::animation::MAX_GIF_FPS;
+                let why = i18n::trf(
+                    "A GIF plays at most {max} frames a second, so it can't keep every frame of this {fps} fps timeline. Export it at a lower rate; the frames in between are left out.",
+                    &[("max", &max), ("fps", &*fps)],
+                );
+                ui.label(egui::RichText::new(why).color(t.text_secondary));
+                ui.horizontal(|ui| {
+                    for rate in gif_rates(*fps) {
+                        if crate::widgets::button(ui, &i18n::trf("Export at {fps} fps", &[("fps", &rate)]), false, true).clicked() {
+                            gif_at = Some((*page, rate));
+                        }
+                    }
+                });
+            }
         }
     });
-    if let Some((id, params)) = action {
+    if let Some((page, rate)) = gif_at {
+        crate::menus::export_motion_gif_at(app, page, Some(rate));
+    } else if let Some((id, params)) = action {
         let from_states = id == "motion.fromStates";
         if let Some(out) = app.run(id, params)
             && from_states
