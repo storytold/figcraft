@@ -282,34 +282,82 @@ fn an_answer_on_a_full_undo_history_is_still_undone_as_a_whole() {
 #[test]
 fn an_answer_made_while_its_file_was_in_the_back_is_undone_as_a_whole_back_in_front() {
     use figcraft_doc::{NodeId, NodeKind};
-    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
-    let [home, details, _] = three_screens(&mut app.session).expect("screens");
-    let file = app.session.ds().expect("a document").uid;
-    let next = app.session.doc().ok().and_then(|d| d.node(NodeId(home))).and_then(|n| n.children.first()).map(|c| c.0).expect("a button");
-    app.chat.begin_turn(&app.session);
-    // The person opens another file while the agent works: its calls still name the turn's file.
-    app.session.execute("file.new", &json!({"name": "Other"})).expect("a new file");
-    let ctx = egui::Context::default();
-    for (command, params) in [("proto.interaction.add", json!({"id": next, "dest": details})), ("proto.flow.add", json!({"start": home}))] {
-        let call = json!({"command": command, "params": params, "document": file, "agent": figcraft_agent::AGENT_NAME});
-        crate::control::handle(&mut app, &ctx, "engine.execute", &call).expect("ran on the turn's file");
-    }
-    app.chat.apply(ChatEvent::Done { stopped: false });
-    app.chat.finish_turn(&app.session);
-
-    // Back in the turn's file.
-    app.session.active = app.session.docs.iter().position(|d| d.uid == file).expect("still open");
-    app.chat.finish_turn(&app.session);
-    let linked = |app: &crate::FigApp| {
-        let Ok(d) = app.session.doc() else { return (false, false) };
+    let mut s = figcraft_engine::Session::new();
+    let [home, details, cart] = three_screens(&mut s).expect("screens");
+    let next = s.doc().ok().and_then(|d| d.node(NodeId(home))).and_then(|n| n.children.first()).map(|c| c.0).expect("a button");
+    s.execute("select.set", &json!({"ids": [home, details, cart]})).expect("selected");
+    let calls = tool_calls(&[("proto.interaction.add", json!({"id": next, "dest": details})), ("proto.flow.add", json!({"start": home}))]);
+    let (mut u, _received) = agent_tab(s, vec![calls]).expect("stand-in");
+    // Conversations are kept in files, and read back when they are on screen again.
+    let dir = std::env::temp_dir().join(format!("figcraft-chat-back-{}", std::process::id()));
+    u.app.chat.chats_dir = Some(dir.clone());
+    let file = u.app.session.ds().expect("a document").uid;
+    crate::chat::add_interactions(&mut u.app);
+    assert!(u.app.chat.running, "sent");
+    // The person opens another file while the agent works: the answer goes on in the turn's
+    // file and ends there, while the Agent tab shows the other file's conversation.
+    u.app.run("file.new", json!({"name": "Other"}));
+    settle(&mut u);
+    u.frames(3, Vec::new);
+    let linked = |u: &crate::present_tests::Ui| {
+        let Some(d) = u.app.session.docs.iter().find(|d| d.uid == file).map(|d| d.doc.clone()) else { return (false, false) };
         let flows = d.pages.first().and_then(|p| d.node(*p)).is_some_and(|n| matches!(&n.kind, NodeKind::Page { flows, .. } if !flows.is_empty()));
         (d.node(NodeId(next)).is_some_and(|n| !n.interactions.is_empty()), flows)
     };
-    assert_eq!(linked(&app), (true, true), "the link and the flow are in the turn's file");
-    let at = app.chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("a changes line after the answer");
+    assert_eq!(linked(&u), (true, true), "the link and the flow are in the turn's file");
+    assert!(!u.app.chat.entries.iter().any(|e| matches!(e, Entry::Changes { .. })), "the Agent tab shows the other file's conversation");
+
+    // Back in the turn's file, its conversation is on screen again, from its file.
+    let back = u.app.session.docs.iter().position(|d| d.uid == file).expect("still open");
+    u.app.run("doc.switch", json!({"index": back}));
+    u.frames(3, Vec::new);
+    let at = u.app.chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("a changes line after the answer");
+    assert!(u.app.chat.can_undo(at), "Undo answer is offered");
+    crate::chat::undo_changes(&mut u.app, at, true);
+    assert_eq!(linked(&u), (false, false), "one Undo takes the link and the flow back");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_answer_takes_back_the_agents_steps_and_not_an_earlier_edit_on_another_page() {
+    use figcraft_doc::NodeId;
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let s = &mut app.session;
+    let first = node(s, json!({"type": "rectangle", "x": 0, "y": 0, "width": 20, "height": 20})).expect("created");
+    s.execute("page.add", &json!({"name": "Second"})).expect("a page");
+    s.execute("page.select", &json!({"index": 1})).expect("on it");
+    let second = node(s, json!({"type": "rectangle", "x": 0, "y": 0, "width": 20, "height": 20})).expect("created");
+    s.execute("page.select", &json!({"index": 0})).expect("back");
+    // The person's edits: one on each page, the second page's last.
+    s.execute("node.set", &json!({"ids": [first], "width": 40})).expect("resized");
+    s.execute("page.select", &json!({"index": 1})).expect("on it");
+    s.execute("node.set", &json!({"ids": [second], "width": 40})).expect("resized");
+    s.execute("page.select", &json!({"index": 0})).expect("back");
+    let width = |app: &crate::FigApp, id: u64| app.session.doc().ok().and_then(|d| d.node(NodeId(id))).map(|n| n.local_rect().width());
+
+    // An answer that only adds a layer on the first page: its Undo takes back that layer alone.
+    let (ours, at) = answer(&mut app.chat, &mut app.session, 1).expect("a changes line after the answer");
     assert!(app.chat.can_undo(at), "Undo answer is offered");
     crate::chat::undo_changes(&mut app, at, true);
-    assert_eq!(linked(&app), (false, false), "one Undo takes the link and the flow back");
+    let doc = app.session.doc().expect("a document");
+    assert!(ours.iter().all(|id| !doc.contains(NodeId(*id))), "the answer's layer is gone");
+    assert_eq!((width(&app, first), width(&app, second)), (Some(40.0), Some(40.0)), "both of the person's edits stay");
+
+    // An answer whose agent undoes the first page's edit (below the second page's) and then adds
+    // a layer: undoing that layer alone would not take the answer back, and its Undo must never
+    // reach the second page's edit.
+    app.chat.begin_turn(&app.session);
+    let before = app.chat.before_agent_call(&app.session).expect("a history");
+    app.session.execute("edit.undo", &json!({"scope": "page"})).expect("undone");
+    app.chat.after_agent_call(&app.session, before);
+    assert_eq!(width(&app, first), Some(20.0), "the first page's edit was undone");
+    agent_node(&mut app.chat, &mut app.session, json!({"type": "ellipse", "x": 60, "y": 0, "width": 20, "height": 20})).expect("created");
+    app.chat.apply(ChatEvent::Done { stopped: false });
+    app.chat.finish_turn(&app.session);
+    let at = app.chat.entries.iter().rposition(|e| matches!(e, Entry::Changes { .. })).expect("a changes line after the answer");
+    crate::chat::undo_changes(&mut app, at, true);
+    assert_eq!(width(&app, second), Some(40.0), "the second page's edit stays");
+    assert!(!app.chat.can_undo(at), "Undo answer is not offered for part of an answer");
 }
 
 #[test]

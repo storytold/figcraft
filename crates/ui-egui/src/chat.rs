@@ -239,6 +239,18 @@ pub(crate) struct SentRequest {
     prepared_layers: Option<Vec<LayerRef>>,
 }
 
+/// What Undo answer needs of a conversation while another one is on screen. Lines are counted
+/// from the end, as its file keeps only the last ones.
+struct KeptAnswers {
+    /// The file its answers worked in.
+    document: Option<u64>,
+    /// The changes lines made in this run.
+    live: Vec<usize>,
+    /// The changes line of the last answer (or its last Undo or Redo), and the document as it
+    /// left it.
+    answer: Option<(usize, Arc<figcraft_doc::Document>)>,
+}
+
 /// A request the app wrote rather than the composer: what the bubble shows, the instructions the
 /// model also gets, and the layers it is about.
 struct Prepared {
@@ -374,6 +386,9 @@ pub struct Chat {
     /// Queued requests of other conversations (by conversation key), kept until that conversation
     /// is on screen again, with whether its last turn failed.
     parked: std::collections::HashMap<String, (Vec<String>, bool)>,
+    /// What Undo answer needs of other conversations (by conversation key), which the file on disk
+    /// does not keep: kept until that conversation is on screen again.
+    kept: std::collections::HashMap<String, KeptAnswers>,
     /// The last turn ended in an error: queued requests wait for the person.
     pub(crate) turn_failed: bool,
     /// New chat was asked for while a turn was running: it opens once that turn is over.
@@ -385,9 +400,11 @@ pub struct Chat {
     /// The running turn is a prepared request (Add interactions) that changes only what it
     /// names: the self-review, which may restyle the canvas, does not run after it.
     no_review: bool,
-    /// Undo steps the agent's own calls added this turn (minus the ones they undid); anything
-    /// else that changed the undo history was the person's.
-    agent_steps: i64,
+    /// The undo steps the agent's own calls added this turn, by key ([`step_keys`]); a step
+    /// added by anything else was the person's.
+    agent_added: std::collections::HashSet<u64>,
+    /// The agent's own calls undid a step from before the turn.
+    agent_undid_earlier: bool,
     /// The document as the agent's last call left it. Another one in its place means the person
     /// changed it in between, even where the undo depth came out the same (undo, then a new edit).
     agent_doc: Option<Arc<figcraft_doc::Document>>,
@@ -691,11 +708,13 @@ impl Chat {
     pub(crate) fn switch_conversation(&mut self, key: String) {
         self.save_entries();
         self.park_queue();
+        self.park_answers();
         self.conv_key = (Some(&key) != self.doc_key.as_ref()).then_some(key.clone());
         if let Some(path) = self.current_path() {
             let _ = figcraft_agent::config::write_private(&path, key.as_bytes());
         }
         self.entries = self.load_entries();
+        self.unpark_answers();
         self.approvals.clear();
         self.unpark_queue();
         self.reset_turn();
@@ -762,6 +781,7 @@ impl Chat {
             }
         }
         self.parked.remove(key);
+        self.kept.remove(key);
         self.past.retain(|p| p.key != key);
     }
 
@@ -779,6 +799,7 @@ impl Chat {
         }
         self.save_entries();
         self.park_queue();
+        self.park_answers();
         self.doc_key = key;
         // The document may have moved on to a newer conversation.
         self.conv_key = self
@@ -787,6 +808,7 @@ impl Chat {
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty() && Some(k) != self.doc_key.as_ref() && !k.contains(['/', '\\', '.']));
         self.entries = self.load_entries();
+        self.unpark_answers();
         self.unpark_queue();
         self.approvals.clear();
         self.reset_turn();
@@ -797,6 +819,37 @@ impl Chat {
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
         }
+    }
+
+    /// Before another conversation is shown: keep what Undo answer needs of this one, which its
+    /// file leaves out (which changes were made in this run, the document the last answer left,
+    /// the file the answers worked in).
+    fn park_answers(&mut self) {
+        let Some(conv) = self.conv() else { return };
+        let n = self.entries.len();
+        let live: Vec<usize> =
+            self.entries.iter().enumerate().filter(|(_, e)| matches!(e, Entry::Changes { live: true, .. })).map(|(i, _)| n - i).collect();
+        let answer = self.answer_doc.take().filter(|(i, _)| *i < n).map(|(i, d)| (n - i, d));
+        if live.is_empty() {
+            self.kept.remove(&conv);
+        } else {
+            self.kept.insert(conv, KeptAnswers { document: self.document, live, answer });
+        }
+    }
+
+    /// The conversation now on screen was loaded from its file: bring back what
+    /// [`park_answers`](Self::park_answers) kept of it.
+    fn unpark_answers(&mut self) {
+        self.answer_doc = None;
+        let Some(kept) = self.conv().and_then(|c| self.kept.remove(&c)) else { return };
+        let n = self.entries.len();
+        for back in &kept.live {
+            if let Some(Entry::Changes { live, .. }) = n.checked_sub(*back).and_then(|i| self.entries.get_mut(i)) {
+                *live = true;
+            }
+        }
+        self.answer_doc = kept.answer.and_then(|(back, d)| n.checked_sub(back).map(|i| (i, d)));
+        self.document = kept.document;
     }
 
     /// Requests queued in the conversation on screen wait for it, not for the next one shown.
@@ -853,21 +906,28 @@ impl Chat {
         let Some(now) = doc_of(session, self.document) else { return };
         let layers = changed_layers(&before, &now);
         // Undo steps count on the document the turn worked in, in front or not (the person may
-        // have switched files meanwhile). They are counted by the steps themselves, not by the
+        // have switched files meanwhile). They are told apart by the steps themselves, not by the
         // history's length: a full history drops its oldest step for each new one.
-        let (moved, depth) = mark.as_ref().map_or((0, 0), |m| (m.moved(session), m.depth(session)));
-        let mut steps = usize::try_from(moved).unwrap_or(0);
-        // Undo answer takes back only the agent's steps: when the person also changed the
-        // history during the turn, the steps are mixed, and it is not offered.
+        let change = mark.as_ref().map(|m| m.change(session));
+        let (added, undone, depth) = change.map_or((Vec::new(), Vec::new(), 0), |c| (c.added, c.undone, c.depth));
+        let mut steps = added.len();
+        // Undo answer takes back the agent's own steps and nothing else: the steps new to the
+        // history are all the agent's, and all the agent's are still there.
         self.check_agent_doc(session);
-        if steps > 0 && !self.mixed && steps == depth && moved < self.agent_steps {
-            // The history holds only the answer's steps, and fewer than it made: the oldest ones
-            // went past the history's size, and the rest would take it back only in part.
-            steps = 0;
-            self.note(tr("The answer made more changes than the undo history keeps, so Undo answer is off for this turn."));
-        } else if steps > 0 && (moved != self.agent_steps || self.mixed) {
+        let theirs = added.iter().any(|k| !self.agent_added.contains(k));
+        let dropped = self.agent_added.iter().any(|k| !added.contains(k));
+        if (steps > 0 || !self.agent_added.is_empty()) && (self.mixed || theirs) {
             steps = 0;
             self.note(tr("You edited the file while the agent worked, so Undo answer is off for this turn; use Edit › Undo."));
+        } else if dropped {
+            // The oldest of them went past the history's size: the rest would take the answer
+            // back only in part.
+            steps = 0;
+            self.note(tr("The answer made more changes than the undo history keeps, so Undo answer is off for this turn."));
+        } else if !undone.is_empty() || self.agent_undid_earlier {
+            // The agent undid steps from before the answer: undoing the answer would not bring
+            // them back.
+            steps = 0;
         }
         if steps > 0 || !layers.is_empty() {
             self.answer_doc = Some((self.entries.len(), now));
@@ -1087,7 +1147,8 @@ impl Chat {
         self.document = session.ds().ok().map(|d| d.uid);
         self.turn_doc = session.ds().ok().map(|d| d.doc.clone());
         self.turn_mark = self.document.and_then(|uid| HistoryMark::of(session, uid));
-        self.agent_steps = 0;
+        self.agent_added.clear();
+        self.agent_undid_earlier = false;
         self.agent_doc = self.turn_doc.clone();
         self.mixed = false;
         self.turn_failed = false;
@@ -1112,9 +1173,16 @@ impl Chat {
         self.document.and_then(|uid| HistoryMark::of(session, uid))
     }
 
-    /// The agent's call ran: count its undo steps and keep the document as it left it.
+    /// The agent's call ran: note the undo steps it added and undid, and keep the document as it
+    /// left it.
     pub(crate) fn after_agent_call(&mut self, session: &figcraft_engine::Session, before: HistoryMark) {
-        self.agent_steps += before.moved(session);
+        let change = before.change(session);
+        for k in &change.undone {
+            if !self.agent_added.remove(k) {
+                self.agent_undid_earlier = true;
+            }
+        }
+        self.agent_added.extend(change.added);
         self.agent_doc = doc_of(session, self.document);
     }
 
@@ -2520,28 +2588,40 @@ fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo:
 }
 
 /// The undo steps (oldest first) and redo steps of open document `uid`, whether or not it is in
-/// front, each by a key that stays the step's own as it moves between the two: a shared file's
-/// step id, or the address of a local step's snapshot (kept alive by the third list, so no other
-/// step takes it while the keys are held).
-type StepKeys = (Vec<u64>, Vec<u64>, Vec<Arc<figcraft_doc::Document>>);
+/// front, each by a key that stays the step's own as it moves between the two, whatever else
+/// changes: a shared file's step id, or the address of what a local step changed (its footprint,
+/// made once with the step and carried along as it is undone and redone, while the snapshot it
+/// keeps may be rewritten). The third list keeps those footprints alive, so no other step takes
+/// one's address while the keys are held.
+type StepKeys = (Vec<u64>, Vec<u64>, Vec<Arc<figcraft_engine::Footprint>>);
 
 fn step_keys(session: &figcraft_engine::Session, uid: u64) -> Option<StepKeys> {
     if let Some((undo, redo)) = session.live_step_ids(uid) {
         return Some((undo, redo, Vec::new()));
     }
     let ds = session.docs.iter().find(|d| d.uid == uid)?;
-    let key = |doc: &Arc<figcraft_doc::Document>| Arc::as_ptr(doc) as usize as u64;
-    let held: Vec<_> = ds.history.undo.iter().chain(&ds.history.redo).map(|h| h.doc.clone()).collect();
-    Some((ds.history.undo.iter().map(|h| key(&h.doc)).collect(), ds.history.redo.iter().map(|h| key(&h.doc)).collect(), held))
+    let key = |h: &figcraft_engine::HistoryEntry| Arc::as_ptr(&h.footprint) as usize as u64;
+    let held: Vec<_> = ds.history.undo.iter().chain(&ds.history.redo).map(|h| h.footprint.clone()).collect();
+    Some((ds.history.undo.iter().map(key).collect(), ds.history.redo.iter().map(key).collect(), held))
 }
 
-/// Where the undo history of document `uid` stood: its steps, each by its own key. The steps added
-/// since count by those keys, not by the history's length, which stays the same once the history
-/// is full and drops its oldest step for each new one.
+/// Where the undo history of document `uid` stood: its steps, each by its own key. What changed
+/// since is told by those keys, not by the history's length, which stays the same once the
+/// history is full and drops its oldest step for each new one.
 pub(crate) struct HistoryMark {
     uid: u64,
     undo: Vec<u64>,
-    _held: Vec<Arc<figcraft_doc::Document>>,
+    _held: Vec<Arc<figcraft_engine::Footprint>>,
+}
+
+/// How an undo history changed since a [`HistoryMark`].
+struct HistoryChange {
+    /// The steps that are new to the undo history (made, or redone).
+    added: Vec<u64>,
+    /// The marked undo steps undone since (dropped ones aside).
+    undone: Vec<u64>,
+    /// The undo history's depth now.
+    depth: usize,
 }
 
 impl HistoryMark {
@@ -2550,24 +2630,26 @@ impl HistoryMark {
         Some(Self { uid, undo, _held: held })
     }
 
-    /// The undo steps added since the mark, less the marked ones undone since.
-    fn moved(&self, session: &figcraft_engine::Session) -> i64 {
-        let Some((undo, redo, _held)) = step_keys(session, self.uid) else { return 0 };
-        let marked: std::collections::HashMap<u64, usize> = self.undo.iter().enumerate().map(|(i, k)| (*k, i)).collect();
-        let added = undo.iter().rev().take_while(|k| !marked.contains_key(k)).count();
-        let undone = match undo.iter().rev().find_map(|k| marked.get(k)) {
-            Some(at) => self.undo.len() - 1 - at,
-            // None of the marked steps is left: all undone (the last one waits to be redone), or
-            // dropped as the oldest.
-            None if self.undo.last().is_some_and(|top| redo.contains(top)) => self.undo.len(),
-            None => 0,
+    fn change(&self, session: &figcraft_engine::Session) -> HistoryChange {
+        use std::collections::HashSet;
+        let Some((undo, redo, _held)) = step_keys(session, self.uid) else {
+            return HistoryChange { added: Vec::new(), undone: Vec::new(), depth: 0 };
         };
-        added as i64 - undone as i64
-    }
-
-    /// The document's undo depth now.
-    fn depth(&self, session: &figcraft_engine::Session) -> usize {
-        step_keys(session, self.uid).map_or(0, |(undo, _, _)| undo.len())
+        let marked: HashSet<u64> = self.undo.iter().copied().collect();
+        let added = undo.iter().copied().filter(|k| !marked.contains(k)).collect();
+        // A marked step that is in neither list now was dropped as the oldest (a full history
+        // drops from the bottom), or undone and its redo cleared by a newer step (one above a
+        // marked step that is still there).
+        let (now_undo, now_redo): (HashSet<u64>, HashSet<u64>) = (undo.iter().copied().collect(), redo.iter().copied().collect());
+        let oldest_left = self.undo.iter().position(|k| now_undo.contains(k) || now_redo.contains(k));
+        let undone = self
+            .undo
+            .iter()
+            .enumerate()
+            .filter(|(i, k)| now_redo.contains(k) || (!now_undo.contains(k) && oldest_left.is_some_and(|o| *i > o)))
+            .map(|(_, k)| *k)
+            .collect();
+        HistoryChange { added, undone, depth: undo.len() }
     }
 }
 
