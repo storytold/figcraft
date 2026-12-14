@@ -106,7 +106,7 @@ fn themed() -> Document {
         g.stops = vec![ColorStop { position: 0.0, color: Color::BLACK }, ColorStop { position: 1.0, color: Color::WHITE }];
         n.fills = vec![
             solid(0.5, 0.5, 0.5),
-            Paint { kind: PaintKind::Gradient(g), opacity: 1.0, visible: true, blend: BlendMode::Normal, color_alpha: 1.0 },
+            Paint { kind: PaintKind::Gradient(g), opacity: 1.0, visible: true, blend: BlendMode::Normal, color_alpha: 1.0, show_in_export: true },
         ];
         n.strokes = vec![solid(0.0, 0.0, 0.0), solid(1.0, 0.0, 0.0)];
         n.effects = vec![Effect {
@@ -1583,6 +1583,7 @@ fn checkbox_variable_and_conditional_actions_round_trip() {
         duration_ms: 300,
         easing: Easing::EaseOut,
         delay_ms: 0,
+        bound: Default::default(),
     });
 
     let (bytes, warnings) = export(&doc, None).unwrap();
@@ -1637,6 +1638,7 @@ fn overdeep_conditional_is_omitted_without_losing_the_export() {
         duration_ms: 300,
         easing: Easing::EaseOut,
         delay_ms: 0,
+        bound: Default::default(),
     });
 
     let (bytes, warnings) = export(&doc, None).unwrap();
@@ -1677,6 +1679,7 @@ fn conditional_expression_depth_boundary_round_trips() {
             duration_ms: 300,
             easing: Easing::EaseOut,
             delay_ms: 0,
+            bound: Default::default(),
         });
 
         let (bytes, warnings) = export(&doc, None).unwrap();
@@ -1721,6 +1724,7 @@ fn instance_override_conditions_respect_the_kiwi_depth_limit() {
             duration_ms: 300,
             easing: Easing::EaseOut,
             delay_ms: 0,
+            bound: Default::default(),
         });
     }
 

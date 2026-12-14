@@ -3,7 +3,7 @@
 //! backdrops, styles, colour variables and the document colours. Image pixels are not values and
 //! are left alone.
 
-use figcraft_color::{Color, ColorProfile, ImageFilters};
+use figcraft_color::{Color, ColorProfile, ImageFilters, Paint};
 use serde::{Deserialize, Serialize};
 
 use crate::proto::Action;
@@ -79,6 +79,32 @@ impl Node {
     }
 }
 
+impl Node {
+    /// Visit every fill list of this node: its own, a vector's regions', a text's and its runs'.
+    fn fill_lists_mut(&mut self, f: &mut dyn FnMut(&mut Vec<Paint>)) {
+        f(&mut self.fills);
+        match &mut self.kind {
+            NodeKind::Vector { network } => network.regions.iter_mut().filter_map(|r| r.fills.as_mut()).for_each(&mut *f),
+            NodeKind::Text(t) => {
+                t.style.fills.iter_mut().for_each(&mut *f);
+                t.runs.iter_mut().filter_map(|r| r.style.fills.as_mut()).for_each(f);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether any of this node's fill lists holds a paint hidden from exports.
+    fn hides_fills_from_export(&self) -> bool {
+        let hidden = |ps: &[Paint]| ps.iter().any(|p| !p.show_in_export);
+        hidden(&self.fills)
+            || match &self.kind {
+                NodeKind::Vector { network } => network.regions.iter().filter_map(|r| r.fills.as_deref()).any(hidden),
+                NodeKind::Text(t) => std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)).filter_map(|s| s.fills.as_deref()).any(hidden),
+                _ => false,
+            }
+    }
+}
+
 impl Style {
     pub fn for_each_color_mut(&mut self, f: &mut ColorVisitor) {
         match &mut self.kind {
@@ -151,6 +177,24 @@ impl Document {
         }
         let mut d = self.clone();
         d.set_color_profile(ColorProfile::Srgb, true);
+        std::borrow::Cow::Owned(d)
+    }
+
+    /// This document as the exporters draw it: fills hidden from exports
+    /// ([`figcraft_color::Paint::show_in_export`] off) turned off, a layer's own, a vector region's
+    /// and a text's or its runs' alike. A copy only when there are any, with only those layers
+    /// changed.
+    pub fn for_export(&self) -> std::borrow::Cow<'_, Document> {
+        let ids: Vec<_> = self.ids().filter(|i| self.node(*i).is_some_and(Node::hides_fills_from_export)).collect();
+        if ids.is_empty() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut d = self.clone();
+        for i in ids {
+            if let Some(n) = d.node_mut(i) {
+                n.fill_lists_mut(&mut |ps| ps.iter_mut().filter(|p| !p.show_in_export).for_each(|p| p.visible = false));
+            }
+        }
         std::borrow::Cow::Owned(d)
     }
 }

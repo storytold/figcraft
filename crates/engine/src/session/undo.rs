@@ -1,6 +1,6 @@
 use super::{
     Arc, BatchScope, BatchStep, DocState, Document, EngineError, HistoryEntry, Interaction, NodeId, PREVIEW_READ_ONLY, Result, Session, UiRequest,
-    Value, cmd, figcraft_collab, json, normalize, textpreview,
+    Value, cmd, components, figcraft_collab, json, normalize, textpreview,
 };
 
 struct GroupDocCheckpoint {
@@ -40,6 +40,10 @@ struct GroupCheckpoint {
     closed_tabs: Vec<String>,
     /// The way back to an instance: a failed group, its selection and page undone, keeps it.
     return_point: Option<cmd::component::ReturnPoint>,
+    /// Tab groups go back with the tab order.
+    tab_groups: crate::tab_groups::TabGroups,
+    /// And the groups online files still reconnecting go in (an ungroup clears theirs).
+    pending_groups: Vec<(u64, Option<crate::tab_groups::TabGroup>)>,
 }
 
 impl Session {
@@ -83,6 +87,20 @@ impl Session {
 
     /// Replace the document with `f(snapshot)` for a live preview during a gesture.
     pub fn preview(&mut self, f: impl FnOnce(&mut Document, &mut Vec<NodeId>) -> Result<()>) -> Result<()> {
+        self.preview_with(f, None)
+    }
+
+    /// A [`preview`](Self::preview) that sets `node.set` properties `props` on layer `id` (a
+    /// handle drag): what they are tells the other variants which edit it is.
+    pub fn preview_props(&mut self, id: NodeId, props: &serde_json::Map<String, Value>) -> Result<()> {
+        self.preview_with(|doc, _| cmd::props::apply("node.set", doc, id, props), Some(props))
+    }
+
+    fn preview_with(
+        &mut self,
+        f: impl FnOnce(&mut Document, &mut Vec<NodeId>) -> Result<()>,
+        props: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<()> {
         let ds = self.ds_mut()?;
         let Some(it) = ds.interaction.clone() else { return Err(EngineError::NoGesture) };
         let mut doc = (*it.doc).clone();
@@ -92,6 +110,10 @@ impl Session {
         let res = f(&mut doc, &mut sel);
         if res.is_ok() {
             cmd::styles::detach_edited(&mut doc, &before);
+            if ds.view.variant_multi_edit {
+                let edit = components::VariantEdit { paths: ds.vector_edit.is_some(), props, ..Default::default() };
+                components::mirror_variant_edits(&mut doc, &it.doc, edit);
+            }
             normalize(&mut doc, &it.doc);
             // The same preview again (a handle held still) keeps the document: a new one would
             // re-render the canvas for nothing.
@@ -461,6 +483,8 @@ impl Session {
             widget_timers: self.plugins.timers.clone(),
             closed_tabs: self.closed_tabs.clone(),
             return_point: self.return_point.clone(),
+            tab_groups: self.tab_groups.clone(),
+            pending_groups: self.restore.pending_groups(),
         };
         // The steps inside are dropped again below, so they mustn't push the oldest ones out.
         for ds in &mut self.docs {
@@ -510,6 +534,8 @@ impl Session {
         self.document_selection_revision = before.document_selection_revision;
         self.closed_tabs = before.closed_tabs;
         self.return_point = before.return_point;
+        self.tab_groups = before.tab_groups;
+        self.restore.put_back_groups(before.pending_groups);
         if restore_last_command {
             self.last_command = before.last_command;
         }

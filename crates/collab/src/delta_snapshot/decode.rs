@@ -84,6 +84,7 @@ fn est_kind_bytes(kind: &NodeKind) -> usize {
         NodeKind::Component { description, props, prop_order } => {
             description.len().saturating_add(props.len().saturating_mul(96)).saturating_add(prop_order.len().saturating_mul(32))
         }
+        NodeKind::ComponentSet { description } => description.len(),
         NodeKind::Instance { props, .. } => props.len().saturating_mul(96),
         _ => 0,
     }
@@ -94,6 +95,7 @@ pub(super) fn est_node_bytes(n: &Node) -> usize {
     size_of::<Node>()
         .saturating_add(n.name.len())
         .saturating_add(n.dev_note.len())
+        .saturating_add(n.docs_url().len())
         .saturating_add(n.fills.len().saturating_mul(size_of::<Paint>()))
         .saturating_add(n.strokes.len().saturating_mul(size_of::<Paint>()))
         .saturating_add(n.effects.len().saturating_mul(size_of::<Effect>()))
@@ -122,6 +124,7 @@ pub(super) fn est_deltas_extra_bytes(deltas: &[FieldDelta], vector_sizes: &[usiz
     deltas.iter().fold(0usize, |acc, d| {
         let extra = match d {
             FieldDelta::Name(s) | FieldDelta::DevNote(s) => s.len(),
+            FieldDelta::DocsUrl(s) => s.as_deref().map_or(0, String::len),
             FieldDelta::Kind(k) => est_kind_bytes(k),
             FieldDelta::VectorRef(idx) => usize::try_from(*idx).ok().and_then(|i| vector_sizes.get(i).copied()).unwrap_or(0),
             FieldDelta::Fills(v) | FieldDelta::Strokes(v) => v.len().saturating_mul(size_of::<Paint>()),

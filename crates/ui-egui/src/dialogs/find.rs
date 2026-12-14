@@ -1,10 +1,27 @@
-use super::{Align2, Context, FigApp, NodeId, RichText, Tokens, json, regular, tr, trn, vec2};
+use super::{Align2, Context, FigApp, NodeId, RichText, Tokens, Value, json, regular, tr, tr_noop, trn, vec2};
+
+/// Find and replace's layer types: the `edit.findReplace` `type` and its label.
+const FIND_TYPES: [(&str, &str); 10] = [
+    ("", tr_noop("All types")),
+    ("text", tr_noop("Text")),
+    ("frame", tr_noop("Frame")),
+    ("group", tr_noop("Group")),
+    ("section", tr_noop("Section")),
+    ("component", tr_noop("Component")),
+    ("instance", tr_noop("Instance")),
+    ("image", tr_noop("Image")),
+    ("shape", tr_noop("Shape")),
+    ("vector", tr_noop("Vector")),
+];
 
 /// One match of the last search, as `edit.findReplace` lists it.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FindResult {
     pub id: NodeId,
+    /// The page the layer is on.
+    #[serde(default)]
+    pub page: Option<NodeId>,
     pub name: String,
     pub page_name: String,
     /// `text` (the layer's text matched) or `name` (only its name did).
@@ -49,9 +66,27 @@ pub struct FindUi {
     pub picked: Vec<NodeId>,
     /// The result stepped to last.
     pub current: Option<usize>,
+    /// Search every page of the file, not only the one in front.
+    pub all_pages: bool,
+    /// Match text only: layer names neither match nor get renamed (the Layer names box unticked).
+    pub text_only: bool,
+    /// The layer type searched (an `edit.findReplace` `type`); empty for all types.
+    pub kind: &'static str,
 }
 
 impl FindUi {
+    /// The `edit.findReplace` search this window runs: its query, pages, layer type and whether
+    /// names match. Find and Replace all both run it, so Replace all changes what Find lists.
+    fn query(&self) -> Value {
+        json!({"find": self.find, "layerNames": !self.text_only, "scope": if self.all_pages { "all" } else { "page" }, "type": self.kind})
+    }
+
+    fn forget(&mut self) {
+        self.results.clear();
+        self.picked.clear();
+        self.current = None;
+    }
+
     /// The picked results whose text matched: the ones Replace (text only, like Replace all) changes.
     pub fn picked_text(&self) -> Vec<NodeId> {
         if self.find != self.searched {
@@ -61,12 +96,15 @@ impl FindUi {
     }
 
     /// Drop the results, picks and current result when Find no longer says what they were found
-    /// for, or the file or page in front (`scope`) is not the one they were found in.
+    /// for, or the file or page in front (`scope`) is not the one they were found in (any page of
+    /// that file, for a search of every page).
     fn forget_stale(&mut self, scope: Option<(u64, NodeId)>) {
-        if self.find != self.searched || scope != self.scope {
-            self.results.clear();
-            self.picked.clear();
-            self.current = None;
+        let moved = match (scope, self.scope) {
+            (Some((file, _)), Some((was, _))) if self.all_pages => file != was,
+            (now, was) => now != was,
+        };
+        if self.find != self.searched || moved {
+            self.forget();
         }
     }
 }
@@ -85,9 +123,11 @@ fn toggle(picked: &mut Vec<NodeId>, id: NodeId) {
     }
 }
 
-/// Search again (layers and their names), keeping the picks that are still results.
+/// Search again, keeping the picks that are still results.
 pub(crate) fn search(app: &mut FigApp, f: &mut FindUi, select: bool) {
-    let Some(v) = app.run("edit.findReplace", json!({"find": f.find, "layerNames": true, "select": select})) else { return };
+    let mut p = f.query();
+    p["select"] = json!(select);
+    let Some(v) = app.run("edit.findReplace", p) else { return };
     f.results = serde_json::from_value(v["results"].clone()).unwrap_or_default();
     f.searched = f.find.clone();
     f.scope = scope(app);
@@ -95,10 +135,13 @@ pub(crate) fn search(app: &mut FigApp, f: &mut FindUi, select: bool) {
     f.current = None;
 }
 
-/// Select result `k` and frame it.
+/// Select result `k` and frame it, going to its page first.
 pub(crate) fn step_to(app: &mut FigApp, f: &mut FindUi, k: usize) {
     f.forget_stale(scope(app));
     let Some(r) = f.results.get(k) else { return };
+    if let Some(page) = r.page.filter(|p| scope(app).is_some_and(|(_, shown)| shown != *p)) {
+        app.run("page.select", json!({"id": page}));
+    }
     app.run("select.set", json!({"ids": [r.id]}));
     app.run("view.zoomSelection", json!({}));
     f.current = Some(k);
@@ -111,13 +154,18 @@ pub(crate) fn replace_picked(app: &mut FigApp, f: &mut FindUi) {
     if picked.is_empty() {
         return;
     }
-    app.run("edit.findReplace", json!({"find": f.find, "replace": f.replace, "layerNames": false, "picked": picked}));
+    // Picked results are text matches: their text changes, their names stay.
+    let mut p = f.query();
+    p["layerNames"] = json!(false);
+    p["replace"] = json!(f.replace);
+    p["picked"] = json!(picked);
+    app.run("edit.findReplace", p);
     search(app, f, false);
 }
 
 /// Find and replace: Find lists the matches (layer, page, matched text); Previous and Next step
 /// through them, selecting and framing each; Replace changes the picked results, Replace all every
-/// text match.
+/// match Find lists. All pages, Layer names and the layer type say what is searched.
 pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
     let Some(mut f) = app.ui.find.clone() else { return };
     f.forget_stale(scope(app));
@@ -137,6 +185,33 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
             find = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let r = ui.add(egui::TextEdit::singleline(&mut f.replace).hint_text(tr("Replace with")).desired_width(260.0));
             crate::widgets::select_all_on_focus(ui, &r, &f.replace);
+            // Another page scope, layer type or name setting is another search: its results go.
+            ui.horizontal(|ui| {
+                if crate::widgets::checkbox(ui, f.all_pages, tr("All pages")) {
+                    f.all_pages = !f.all_pages;
+                    f.forget();
+                }
+                if crate::widgets::checkbox(ui, !f.text_only, tr("Layer names")) {
+                    f.text_only = !f.text_only;
+                    f.forget();
+                }
+            });
+            ui.horizontal(|ui| {
+                let shown = tr(FIND_TYPES.iter().find(|(id, _)| *id == f.kind).map_or("All types", |(_, label)| label));
+                let resp = crate::widgets::dropdown(ui, shown, 120.0, None);
+                crate::a11y::combo(&resp, tr("Layer type"), shown, crate::a11y::menu_open(&resp));
+                crate::right::menu_popup(&resp).show(|ui| {
+                    for (id, label) in FIND_TYPES {
+                        if crate::right::menu_check(ui, f.kind == id, tr(label), "") {
+                            if f.kind != id {
+                                f.kind = id;
+                                f.forget();
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+            });
             ui.horizontal(|ui| {
                 find |= ui.button(tr("Find")).clicked();
                 replace_all = ui.button(tr("Replace all")).clicked();
@@ -190,7 +265,9 @@ pub(super) fn find_dialog(app: &mut FigApp, ctx: &Context) {
         search(app, &mut f, true);
         app.toast(trn("{n} matches", f.results.len(), &[]));
     } else if replace_all && !f.find.is_empty() {
-        if let Some(v) = app.run("edit.findReplace", json!({"find": f.find, "replace": f.replace, "layerNames": false})) {
+        let mut p = f.query();
+        p["replace"] = json!(f.replace);
+        if let Some(v) = app.run("edit.findReplace", p) {
             app.toast(trn("{n} matches", v["matches"].as_array().map_or(0, Vec::len), &[]));
         }
         search(app, &mut f, false);

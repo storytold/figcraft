@@ -466,7 +466,8 @@ pub(super) fn indented_item(
     if let Some(k) = keys {
         ui.painter().galley(pos2(r.max.x - 10.0 - k.size().x, r.center().y - k.size().y / 2.0), k, col);
     }
-    (resp.clicked(), hov)
+    // A disabled row never activates.
+    (resp.clicked() && enabled, hov)
 }
 
 fn paint_submenu_row(ui: &mut Ui, r: Rect, label: &str, highlight: bool, t: &Tokens, themed: bool) {

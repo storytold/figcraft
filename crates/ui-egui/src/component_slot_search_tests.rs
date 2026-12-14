@@ -176,7 +176,7 @@ fn enter_on_reset_slot_resets_the_slot_instead_of_inserting_a_match() {
 fn preferred(u: &Ui, card: NodeId) -> Vec<NodeId> {
     match u.app.session.doc().unwrap().node(card).map(|n| &n.kind) {
         Some(NodeKind::Component { props, .. }) => match props.get("Content") {
-            Some(PropDef::Slot { preferred }) => preferred.clone(),
+            Some(PropDef::Slot { preferred, .. }) => preferred.clone(),
             other => panic!("not a slot: {other:?}"),
         },
         _ => panic!("not a component"),

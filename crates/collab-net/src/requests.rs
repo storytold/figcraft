@@ -65,9 +65,14 @@ pub(crate) fn hosting_error(server: &Endpoint, e: String) -> String {
     }
 }
 
-/// The request that keeps `doc` on a server as a new file named `name`.
-pub(crate) fn upload(name: &str, doc: &Document) -> Result<Admin, String> {
+/// The request that keeps `doc` on a server as a new file named `name`. The upload goes out
+/// before any session exists to negotiate on: unless the admin handshake proved the server reads
+/// layer tokens (`preserve_guids`, from its `ReadyGuid` answer), token properties are stripped —
+/// a server from before tokens couldn't decode the property at all, and a current one derives
+/// tokens for the tokenless creations on apply.
+pub(crate) fn upload(name: &str, doc: &Document, preserve_guids: bool) -> Result<Admin, String> {
     let snapshot = Replica::new(doc.clone()).snapshot().map_err(|e| e.to_string())?;
+    let snapshot = if preserve_guids { snapshot } else { figcraft_collab::change::strip_guid_changes(snapshot) };
     Ok(Admin::Publish { name: name.to_string(), snapshot })
 }
 
@@ -197,5 +202,42 @@ mod key_tests {
         // Browsing or publishing as anyone sends no key, so plain is fine.
         assert!(key_over_tls(&at("ws://share.example:9000/"), None).is_ok());
         assert!(key_over_tls(&at("ws://share.example:9000/"), Some(" ")).is_ok());
+    }
+
+    /// Publishing goes out before any session (and its negotiation) exists: unless the server
+    /// proved it reads layer tokens (its `ReadyGuid` answer), the upload snapshot carries no
+    /// token properties — a server from before tokens couldn't decode the property, and a
+    /// current one derives tokens for the tokenless creations. Proven capable, they ride along.
+    #[test]
+    fn an_upload_carries_no_token_properties() {
+        use figcraft_collab::change::Prop;
+        use figcraft_doc::NodeKind;
+        let mut doc = Document::new("Up");
+        let page = doc.first_page().unwrap();
+        doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc, false).unwrap() else { panic!("publish") };
+        assert!(
+            snapshot.iter().all(|c| match c {
+                figcraft_collab::Change::Create { props, .. } => props.iter().all(|(p, _)| *p != Prop::Guid),
+                figcraft_collab::Change::Set { prop, .. } => *prop != Prop::Guid,
+                _ => true,
+            }),
+            "no token property in the upload: {snapshot:?}"
+        );
+        assert!(snapshot.iter().any(|c| matches!(c, figcraft_collab::Change::Create { .. })), "the layers still upload: {snapshot:?}");
+        // Proven capable (the ReadyGuid answer): the exact tokens ride along untouched — the
+        // page's minted token, and an explicit zero stays zero (never reminted or derived).
+        let page_guid = doc.node(page).unwrap().guid;
+        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc, true).unwrap() else { panic!("publish") };
+        assert!(
+            snapshot.iter().any(|c| matches!(c, figcraft_collab::Change::Create { id, props, .. } if *id == page && props.iter().any(|(p, v)| *p == Prop::Guid && *v == figcraft_collab::Json::of(&page_guid).unwrap()))),
+            "the exact minted token for a capable server: {snapshot:?}"
+        );
+        doc.node_mut(page).unwrap().guid = figcraft_doc::NodeGuid::ZERO;
+        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc, true).unwrap() else { panic!("publish") };
+        assert!(
+            snapshot.iter().any(|c| matches!(c, figcraft_collab::Change::Create { id, props, .. } if *id == page && props.iter().any(|(p, v)| *p == Prop::Guid && *v == figcraft_collab::Json::of(&figcraft_doc::NodeGuid::ZERO).unwrap()))),
+            "an explicit zero stays zero: {snapshot:?}"
+        );
     }
 }

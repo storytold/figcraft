@@ -465,6 +465,7 @@ impl Session {
         };
         live.follow = Some(peer);
         live.followed = None;
+        live.follow_kept = false;
         let id = live.id;
         // One view follows one at a time: following a person stops following an AI agent.
         self.agent_unfollow();

@@ -331,11 +331,17 @@ pub fn end(s: &mut Session) -> Result<()> {
     }
     // A board object's text (a sticky's note) stays when emptied; the object is selected again.
     let owner = s.doc().ok().and_then(|d| crate::board::owner_of_text(d, te.id));
-    let empty = owner.is_none() && s.doc().is_ok_and(|d| emptied(d, te.id));
+    let mut empty = owner.is_none() && s.doc().is_ok_and(|d| emptied(d, te.id));
     let before = s.ds()?.doc.clone();
     if empty {
-        let doc = s.doc_mut()?;
-        let _ = doc.remove(te.id);
+        let ds = s.ds_mut()?;
+        let base = ds.interaction.as_ref().map_or_else(|| before.clone(), |it| it.doc.clone());
+        let (removed, why) = remove_empty_layers(ds.doc_mut(), &base, [te.id]);
+        // An instance's slot keeps the layers its minimum asks for: the emptied text stays.
+        if let Some(why) = why {
+            s.message = Some(why);
+        }
+        empty = removed;
     }
     // The layers edited with it go the same way when emptied; what that changes around them is
     // normalised before the step is committed.
@@ -353,6 +359,17 @@ pub fn end(s: &mut Session) -> Result<()> {
         } else if let Some(it) = ds.interaction.as_mut() {
             it.doc = doc;
         }
+    }
+    // Editing variants together: the text goes to the matching layers of the other variants, in
+    // the same undo step (cancelling the edit puts the start back, theirs included).
+    let ds = s.ds_mut()?;
+    if ds.view.variant_multi_edit
+        && let Some(start) = ds.interaction.as_ref().map(|it| it.doc.clone())
+    {
+        let typed = ds.doc.clone();
+        let doc = ds.doc_mut();
+        crate::components::mirror_variant_edits(doc, &start, crate::components::VariantEdit { text: Some(te.id), ..Default::default() });
+        crate::normalize(doc, &typed);
     }
     s.commit_interaction()?;
     let ds = s.ds_mut()?;
@@ -380,18 +397,43 @@ fn removed_on_end(doc: &Document, te: &TextEdit) -> Vec<NodeId> {
 /// The document as [`end`] leaves it, for the layers it removes: those and what normalising takes
 /// with them gone. `None` when ending the running edit (or no edit) removes nothing.
 fn after_end(s: &Session) -> Result<Option<Document>> {
-    let doc = s.doc()?;
-    let Some(te) = s.ds()?.text_edit.as_ref() else { return Ok(None) };
+    let ds = s.ds()?;
+    let doc = &*ds.doc;
+    let Some(te) = ds.text_edit.as_ref() else { return Ok(None) };
     let gone = removed_on_end(doc, te);
     if gone.is_empty() {
         return Ok(None);
     }
     let mut after = doc.clone();
-    for id in gone {
-        let _ = after.remove(id);
+    let base = ds.interaction.as_ref().map_or(doc, |it| &*it.doc);
+    if !remove_empty_layers(&mut after, base, gone).0 {
+        return Ok(None);
     }
     crate::normalize(&mut after, doc);
     Ok(Some(after))
+}
+
+/// Remove from `doc` each of `ids` left empty ([`emptied`]), except one an instance's slot needs
+/// to stay within its minimum (counted from `base`, the document the edit started from). Returns
+/// whether any layer went, and why the first kept one stayed.
+fn remove_empty_layers(doc: &mut Document, base: &Document, ids: impl IntoIterator<Item = NodeId>) -> (bool, Option<String>) {
+    let (mut removed, mut why) = (false, None);
+    for id in ids {
+        if !emptied(doc, id) {
+            continue;
+        }
+        let parent = doc.node(id).and_then(|n| n.parent);
+        let kept = doc.clone();
+        let _ = doc.remove(id);
+        match parent.and_then(|p| crate::components::slot_refusal(base, doc, p)) {
+            Some(w) => {
+                *doc = kept;
+                why.get_or_insert(w);
+            }
+            None => removed = true,
+        }
+    }
+    (removed, why)
 }
 
 /// Remove the layers of `ids` left empty ([`emptied`]) and drop the removed ones from the selection.
@@ -404,11 +446,13 @@ fn remove_emptied(s: &mut Session, ids: impl IntoIterator<Item = NodeId>, before
     };
     let ds = s.ds_mut()?;
     if !gone.is_empty() {
-        let doc = ds.doc_mut();
-        for id in &gone {
-            let _ = doc.remove(*id);
+        let base = ds.interaction.as_ref().map_or_else(|| before.clone(), |it| it.doc.clone());
+        // A layer an instance's slot needs stays, as the first edited layer does.
+        if let (_, Some(why)) = remove_empty_layers(ds.doc_mut(), &base, gone) {
+            s.message = Some(why);
         }
     }
+    let ds = s.ds_mut()?;
     if !std::sync::Arc::ptr_eq(&ds.doc, before) {
         crate::normalize(ds.doc_mut(), before);
     }

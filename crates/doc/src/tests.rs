@@ -85,6 +85,52 @@ fn group_fits_children() {
 }
 
 #[test]
+fn group_fit_with_rotated_ellipse_keeps_its_tight_box() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let g = d.create(p, NodeKind::Group, "Group 1", 0.0, 0.0, 0.0, 0.0).unwrap();
+    let c = d.create(g, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "Circle", 0.0, 0.0, 200.0, 200.0).unwrap();
+    d.fit_to_children(g).unwrap();
+    let before = d.node(g).unwrap();
+    let (w0, h0) = (before.width, before.height);
+    assert!(w0 > 0.0 && h0 > 0.0);
+    // Turn the circle about its own centre: the ellipse's tight box does not change, the box of
+    // its rotated rect would be much wider.
+    let cn = d.get_mut(c).unwrap();
+    cn.transform = figcraft_geom::set_rotation_about_center(cn.transform, cn.width, cn.height, 45.0);
+    d.fit_to_children(g).unwrap();
+    let after = d.node(g).unwrap();
+    assert!((after.width - w0).abs() < 1e-6, "width {} -> {}", w0, after.width);
+    assert!((after.height - h0).abs() < 1e-6, "height {} -> {}", h0, after.height);
+}
+
+#[test]
+fn group_fit_places_a_turned_oval_and_keeps_the_rect_box_of_an_arc() {
+    use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let mut fitted = |sweep: f64| {
+        let g = d.create(p, NodeKind::Group, "Group", 0.0, 0.0, 0.0, 0.0).unwrap();
+        let e = d.create(g, NodeKind::Ellipse { start: 0.0, sweep, inner: 0.0 }, "Oval", 10.0, 20.0, 200.0, 100.0).unwrap();
+        let en = d.get_mut(e).unwrap();
+        en.transform = figcraft_geom::set_rotation_about_center(en.transform, en.width, en.height, 45.0);
+        d.fit_to_children(g).unwrap();
+        d.world_bounds(g).unwrap()
+    };
+    // Radii 100 and 50 about (110, 70): turned 45 degrees it reaches hypot(100, 50) * sin 45
+    // both across and down.
+    let r = 100.0_f64.hypot(50.0) * FRAC_1_SQRT_2;
+    let oval = fitted(TAU);
+    for (got, want) in [(oval.x0, 110.0 - r), (oval.y0, 70.0 - r), (oval.x1, 110.0 + r), (oval.y1, 70.0 + r)] {
+        assert!((got - want).abs() < 1e-9, "{oval:?}");
+    }
+    // Half of it is no whole ellipse: the box of its turned rect.
+    let half = (200.0 + 100.0) * FRAC_1_SQRT_2;
+    let arc = fitted(PI);
+    assert!((arc.width() - half).abs() < 1e-9 && (arc.height() - half).abs() < 1e-9, "{arc:?}");
+}
+
+#[test]
 fn duplicate_remaps_ids_and_interactions() {
     let mut d = Document::new("x");
     let p = page(&d);
@@ -98,6 +144,7 @@ fn duplicate_remaps_ids_and_interactions() {
         duration_ms: 300,
         easing: proto::Easing::EaseOut,
         delay_ms: 0,
+        bound: Default::default(),
     });
     let f2 = d.duplicate_into(f, p, None).unwrap();
     let kids = d.node(f2).unwrap().children.clone();
@@ -1162,4 +1209,74 @@ fn remove_children_removes_every_subtree_and_keeps_the_parent() {
     assert!(doc.contains(frame) && doc.contains(other));
     assert!(!doc.contains(inner) && !doc.contains(leaf));
     assert!(doc.get(frame).unwrap().children.is_empty());
+}
+/// #3572: a per-side stroke weight makes the stroke show at a zero overall weight on the kinds that
+/// paint per-side strokes; on the other kinds a weight of 0 stays invisible.
+#[test]
+fn zero_weight_stroke_is_visible_only_with_side_weights() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let frame = d.create(p, NodeKind::Frame, "F", 0.0, 0.0, 100.0, 60.0).unwrap();
+    let line = d.create(p, NodeKind::Line, "L", 0.0, 0.0, 100.0, 0.0).unwrap();
+    let ellipse = d.create(p, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "E", 0.0, 0.0, 40.0, 40.0).unwrap();
+    let paint = |d: &mut Document, id: NodeId| {
+        let n = d.get_mut(id).unwrap();
+        n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::from_hex("FF0000").unwrap())];
+        n.stroke.weight = 0.0;
+    };
+    for id in [frame, line, ellipse] {
+        paint(&mut d, id);
+        assert!(!d.get(id).unwrap().has_visible_stroke(), "{id:?}: weight 0 with no sides");
+    }
+    // A side weight shows on a box-like kind at a zero overall weight.
+    d.get_mut(frame).unwrap().stroke.sides = Some([0.0, 0.0, 1.0, 0.0]);
+    assert!(d.get(frame).unwrap().has_visible_stroke());
+    // The other kinds draw no per-side strokes: weight 0 stays invisible however the sides read.
+    for id in [line, ellipse] {
+        d.get_mut(id).unwrap().stroke.sides = Some([0.0, 0.0, 1.0, 0.0]);
+        assert!(!d.get(id).unwrap().has_visible_stroke(), "{id:?}: sides are not drawn");
+    }
+    // All sides zero: nothing paints, even on a box-like kind.
+    d.get_mut(frame).unwrap().stroke.sides = Some([0.0; 4]);
+    assert!(!d.get(frame).unwrap().has_visible_stroke());
+    // An overall weight still shows on every kind.
+    d.get_mut(line).unwrap().stroke.weight = 2.0;
+    assert!(d.get(line).unwrap().has_visible_stroke());
+}
+
+/// A click inside a wide one-sided border of an unfilled rectangle hits it, whatever the overall
+/// stroke weight; the unpainted middle stays hollow (#3572).
+#[test]
+fn a_one_sided_border_is_hit_across_its_width() {
+    let mut d = Document::new("x");
+    let p = page(&d);
+    let r = d.create(p, NodeKind::Rectangle, "R", 0.0, 0.0, 100.0, 60.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    n.fills.clear();
+    n.strokes = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    n.stroke.weight = 0.0;
+    n.stroke.sides = Some([0.0, 0.0, 20.0, 0.0]);
+    for (align, inside, outside) in [
+        (StrokeAlign::Inside, [41.0, 50.0, 59.0], 30.0),
+        (StrokeAlign::Center, [51.0, 60.0, 69.0], 40.0),
+        (StrokeAlign::Outside, [61.0, 70.0, 79.0], 40.0),
+    ] {
+        d.get_mut(r).unwrap().stroke.align = align;
+        let hit = |y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(50.0, y), 2.0, None);
+        for y in inside {
+            assert_eq!(hit(y), Some(r), "{align:?} y {y}");
+        }
+        assert_eq!(hit(outside), None, "{align:?} y {outside}");
+        // Outline mode draws no border widths: only the box's own outline is hit.
+        let outlined = |y: f64| crate::geometry::hit_outlines(&d, p, figcraft_geom::Point::new(50.0, y), 2.0, None, Default::default());
+        assert_eq!(outlined(60.0), Some(r), "{align:?}");
+        assert_eq!(outlined(50.0), None, "{align:?}");
+    }
+    // A rounded corner paints nothing in the square corner of the box.
+    let n = d.get_mut(r).unwrap();
+    n.stroke.align = StrokeAlign::Inside;
+    n.corners.radii = [30.0; 4];
+    let hit = |x: f64, y: f64| crate::geometry::hit_leaf(&d, p, figcraft_geom::Point::new(x, y), 2.0, None);
+    assert_eq!(hit(50.0, 50.0), Some(r));
+    assert_eq!(hit(1.0, 59.0), None);
 }

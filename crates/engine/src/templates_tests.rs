@@ -21,20 +21,40 @@ fn json_of(doc: &Document) -> String {
     figcraft_format::to_json(doc).unwrap().to_string()
 }
 
+/// `json` with every layer's `guid` removed: two builds mint different tokens, so build-to-build
+/// determinism is about the design, not the tokens.
+fn tokenless_json(json: &str) -> String {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                o.remove("guid");
+                for c in o.values_mut() {
+                    strip(c);
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut v: Value = serde_json::from_str(json).unwrap();
+    strip(&mut v);
+    v.to_string()
+}
+
 fn count(doc: &Document, f: impl Fn(&NodeKind) -> bool) -> usize {
     doc.ids().filter(|id| doc.node(*id).is_some_and(|n| f(&n.kind))).count()
 }
 
 #[test]
 fn every_template_builds_a_valid_document_the_same_every_time() {
-    assert_eq!(TEMPLATES.len(), 8);
+    assert_eq!(TEMPLATES.len(), 9);
     for t in TEMPLATES {
         let doc = built(t.id);
         assert_eq!(doc.validate(), Vec::<String>::new(), "{}", t.id);
         assert_eq!(doc.name, t.name);
         assert_eq!(doc.current_page, doc.first_page(), "{}: opens on its first page", t.id);
         assert!(doc.ids().count() > 40, "{}: has content", t.id);
-        assert_eq!(json_of(&doc), json_of(&built(t.id)), "{}: two builds differ", t.id);
+        assert_eq!(tokenless_json(&json_of(&doc)), tokenless_json(&json_of(&built(t.id))), "{}: two builds differ", t.id);
         // Real content: shared styles on its layers, and auto layout.
         assert!(doc.styles.len() >= 6, "{}", t.id);
         assert!(doc.ids().any(|id| doc.node(id).is_some_and(|n| n.styles.fill.is_some() || n.styles.text.is_some())), "{}", t.id);

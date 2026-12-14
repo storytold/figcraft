@@ -146,7 +146,7 @@ fn paint(cx: &mut Ctx, p: &Value) -> Option<Paint> {
             return None;
         }
     };
-    Some(Paint { kind, opacity, visible: flag(p, "visible").unwrap_or(true), blend: paint_blend(p), color_alpha })
+    Some(Paint { kind, opacity, visible: flag(p, "visible").unwrap_or(true), blend: paint_blend(p), color_alpha, show_in_export: true })
 }
 
 /// Gradient handles are already in the node's unit box (start, end, width), like ours.
@@ -187,41 +187,75 @@ fn image(cx: &mut Ctx, p: &Value) -> ImagePaint {
     let filter = |k: &str| f.and_then(|f| num(f, k)).unwrap_or(0.0).clamp(-1.0, 1.0) as f32;
     let filter_fields = ["exposure", "contrast", "saturation", "temperature", "tint", "highlights", "shadows"];
     let mut has_filters = false;
+    let mut supported = true;
     if let Some(filters) = f.and_then(Value::as_object) {
         for (key, value) in filters {
             match value.as_f64().filter(|value| value.is_finite()) {
-                Some(value) if filter_fields.contains(&key.as_str()) => has_filters |= value != 0.0,
+                Some(value) if filter_fields.contains(&key.as_str()) => {
+                    has_filters |= value != 0.0;
+                    supported &= (-1.0..=1.0).contains(&value);
+                }
                 Some(0.0) => {}
-                Some(_) => cx.warn(format!("nonzero unsupported image filter `{}` was skipped", clip_str(key))),
-                None => cx.warn(format!("malformed image filter `{}` was skipped", clip_str(key))),
+                Some(_) => {
+                    supported = false;
+                    cx.warn(format!("nonzero unsupported image filter `{}` was skipped", clip_str(key)));
+                }
+                None => {
+                    supported = false;
+                    cx.warn(format!("malformed image filter `{}` was skipped", clip_str(key)));
+                }
             }
         }
     } else if f.is_some_and(|filters| !filters.is_null()) {
         cx.warn("malformed image filters container was skipped");
     }
-    let fig = cx.fig_sources.is_some();
-    if has_filters && fig {
+    let image_ref = text(p, "imageRef").unwrap_or("");
+    let image = cx.image_key(image_ref);
+    // The seven calibrated controls use their archive or public API units. Keep the original
+    // numeric values for editing, cache lookup and re-export.
+    if cx.filter_model == super::ImageFilterModel::DesignArchive && filter("contrast").abs() > 0.300001 {
+        supported = false;
+        cx.warn("archive image contrast exceeds its supported slider range");
+    }
+    let filters = ImageFilters {
+        // A neutral paint has no imported adjustment math to preserve. Retain the default
+        // representation so unadjusted native paints survive a design-file round trip.
+        model: if supported && has_filters { cx.filter_model } else { super::ImageFilterModel::Native },
+        exposure: filter("exposure"),
+        contrast: filter("contrast"),
+        saturation: filter("saturation"),
+        temperature: filter("temperature"),
+        // The files' tint runs from green (negative) to magenta (positive), in REST file JSON and
+        // .fig alike; a positive native tint adds green. (`0 - x`: no negative zero.)
+        tint: filter("tint"),
+        highlights: filter("highlights"),
+        shadows: filter("shadows"),
+    }
+    .with_inverted_tint();
+    let rendition = if has_filters && supported && cx.verified_rendition_sources.contains(image_ref) {
+        cx.doc.images.get(&image).and_then(|data| cx.renditions?.matching(image_ref, &image, (data.width, data.height), filters)).map(
+            |(rendition, data)| {
+                cx.doc.images.entry(rendition.image.clone()).or_insert(data);
+                rendition
+            },
+        )
+    } else {
+        None
+    };
+    if has_filters && !supported && cx.fig_sources.is_some() && rendition.is_none() {
         cx.warn("image filters use FigCraft's approximate renderer");
     }
     ImagePaint {
-        image: cx.image_key(text(p, "imageRef").unwrap_or("")),
+        image,
         scale_mode,
         scale: num(p, "scalingFactor").filter(|s| *s > 0.0).map_or(1.0, |s| s.min(1e3)),
         rotation: (num(p, "rotation").unwrap_or(0.0).clamp(-1e6, 1e6) / 90.0).round().rem_euclid(4.0) as i32,
         crop,
         tile_transform: figcraft_doc::color::IDENTITY6,
-        filters: ImageFilters {
-            exposure: filter("exposure"),
-            contrast: filter("contrast"),
-            saturation: filter("saturation"),
-            temperature: filter("temperature"),
-            // The files' tint runs from green (negative) to magenta (positive), in REST file JSON and
-            // .fig alike; a positive native tint adds green. (`0 - x`: no negative zero.)
-            tint: 0.0 - filter("tint"),
-            highlights: filter("highlights"),
-            shadows: filter("shadows"),
-        },
+        filters,
+        rendition,
         video: Default::default(),
+        alt: String::new(),
     }
 }
 

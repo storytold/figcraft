@@ -353,6 +353,9 @@ whatever FigCraft's settings say, as above.
   (Cmd/Ctrl+L, also in the layer's right-click menu under Copy as) copies it: `figcraft://node/12`.
   A user can paste that link into a prompt and it works as any tool's `id`/`ids`, and as the
   layer's resource (#2295). It names the layer in the file in front (or the `document` given).
+  It works the other way too: an id or link a tool returned, typed or pasted into the Actions
+  palette (Cmd/Ctrl+K), offers that layer first, and Enter selects it (opening its page) and
+  zooms to it; a page's id opens the page (#3628).
 - `create_node` and `set_properties` take `x`/`y` **relative to the parent frame** (the page when
   there is none, so they are page coordinates then). Groups and boolean groups have no coordinate
   space of their own: a layer in a group is placed in the frame (or on the page) the group is in.
@@ -460,6 +463,18 @@ whatever FigCraft's settings say, as above.
   `isolation:isolate`, a PDF isolated group). Plus darker is exact in renders and pixel exports;
   PDF has no such mode (multiply) and SVG writes the CSS `plus-darker` keyword. Inspecting a layer
   reports a paint's `blend` when it isn't normal.
+- **Fills hidden from exports**: a fill with `showInExport: false` (`fill.set {index,
+  showInExport}`, also on a vector's `regions`, or in a paint passed to `node.set {fills}` or a
+  text's `textFills`) still draws on the canvas, but the PNG, JPG, WebP, SVG, PDF and Vector
+  Drawable exports, the Export panel's preview and Copy as PNG leave it out, so an export of a
+  frame is transparent where that fill was (white in a JPG). Screenshots (`screenshot`), the
+  component playground's preview and an offline prototype (`file.exportPrototypeHtml`) show it,
+  as the canvas does. Each fill row, and the Fill row of a selected text range, has a "Hide from
+  exports" toggle button for it. Inspecting a layer reports the flag on such a fill, so a fill read
+  and written back keeps it. A Penpot export keeps it for a frame whose fills are all hidden from
+  exports, through Penpot's frame setting, and a Penpot import reads that setting back. `.fig` files
+  have no such setting, and Penpot has none for other layers or for some of a frame's fills: those
+  exports write the fill as an ordinary one and say so in their `warnings`.
 - **Drop shadows** hide behind what their layer covers, its fills (translucent and 0% ones too)
   and strokes, unless the effect has `showBehind: true`; groups, and layers whose pixels a layer
   blur or texture moves, hide them behind their pixels instead. SVG exports cut them out the same
@@ -492,9 +507,27 @@ whatever FigCraft's settings say, as above.
   the original file, never re-encoded. Plugins with read access may call it.
   `image.savePreset {name, filters?}` saves the current (or given) adjustments in the file,
   `image.deletePreset {name}` removes one and `image.presets` lists both kinds.
+  `image.altText {ids?, index?, alt?}` sets the alt text of the layers' image fills (every one, or
+  fill `index`; GIFs and videos included), trimmed, at most 1000 characters; `""` removes it. Without
+  `alt` it reads the first one's, as `{alt}`. A text's fills are the ones its characters show, as the
+  Fill section lists them. A presented prototype names each image fill that shows (not hidden, not
+  fully transparent, not a mask that only masks, not cut away by a clipping frame or the edge of
+  the player; on a text, the fills its characters show) by its alt text for screen readers, one node
+  per fill; an image without any is decoration and isn't read. A board, which isn't presented, is
+  read the same way on its canvas, for the images in view. The Design panel
+  shows it as the Alt text field under an image fill's row.
   `image.crop {ids?, index?}` (one layer) switches its top visible image fill (or fill `index`) to
   Crop, keeping the picture where it was, and returns `{id, index}`; the app also enters crop mode
-  on the canvas. The crop itself is the paint's `crop` transform (`fill.set`).
+  on the canvas. The crop itself is the paint's `crop` transform (`fill.set`). Crop mode's bar runs
+  three more, each one undo step that keeps the picture where it is on the page:
+  `image.cropRatio {ids?, index?, ratio}` (`original`, `"w:h"` such as `"16:9"`, or a number) gives
+  the layer's box that aspect ratio at about its area, centred and kept on the image;
+  `image.cropZoom {ids?, index?, zoom}` (1–5, 1 is the image just covering the box) scales the image
+  about the middle of the box; `image.resizeToFit {ids?, index?}` sizes the layer to the image's
+  whole rectangle. The ratio and Resize to fit return `{width, height}`, the size the layer took;
+  like a resize they set a fixed size and let go of a size bound to a variable. They refuse a text
+  layer (its box follows its text), a box its auto layout won't let it take (a minimum or maximum
+  size) and a ratio too far out to draw, and then change nothing.
   `image.vectorize {ids?, colors? (1–32, default 8), detail? (0–1, default 0.5), keepOriginal?}`
   traces each layer's visible image fills, as they draw in its box, into a group of filled vector
   layers in its place, one per colour, the largest area at the bottom and each reaching under the
@@ -679,6 +712,29 @@ whatever FigCraft's settings say, as above.
   animation styles: saving to one leaves them out and says so. In the app, the clip window's
   Style menu lists this file's and the enabled libraries' animation styles, each playing on a
   small sample, and picks one through the same commands.
+- **Animation export**: `run_command` `motion.export {page?, node?, format?, path?, scale?, fps?}`
+  writes a page's Motion timeline as an animated GIF (`format` is `gif`, the default; `css` is
+  below): the page's first visible top-level frame (not one in a hidden section) that holds
+  animation that plays (tracks and clips switched off, and animation on hidden layers, don't
+  count), or `node` (a page whose animation is in no such frame asks for `node`),
+  rendered like a PNG export (fills hidden from exports left out) at every 1/fps up to the
+  duration, looping forever when the timeline loops and playing once otherwise. It returns `path`
+  and `bytes` (or base64 `data` without `path`), `frames`, `fps`, `width`, `height` and
+  `warnings`. GIF times frames in hundredths of a second: each frame starts where its time rounds
+  to and the last lasts until the timeline ends, so the GIF lasts as long as the timeline. GIF
+  frames last at least 1/50 s, so a timeline faster than 50 fps (such as the default 60 fps) is
+  refused unless `fps` (1 to 50) picks the GIF's rate; a rate that isn't a multiple of the
+  timeline's (lower, or 30 for 24) leaves frames of the timeline between the GIF's out, named in
+  `warnings`, and an `fps` that isn't a number is refused. A last frame too short for GIF to play
+  joins the one before it, and when it is a frame of the timeline `warnings` says so too. GIF pixels are opaque or clear: semi-transparent
+  ones (soft edges, a layer fading over nothing) lose their transparency, named in `warnings`. A
+  page without animation, more than 1000 GIF frames, more than 256 megapixels over all frames, or
+  more than 16,384 px per side is refused with the reason. In the window, an agent's GIF export,
+  like a video's, is drawn on a worker, so the window stays responsive. File ▸ Export animation as
+  GIF… and the timeline's Export button ask which frame when more than one visible frame is
+  animated, and for the lower rate when the timeline is faster than 50 fps, then where to save;
+  they draw the GIF on a worker too, and in the browser make it a frame at a time before
+  downloading it, so the editor keeps answering.
 - **Motion as CSS**: `motion.export {format: "css", page?, node?, path?}` writes the page's
   timeline (or one layer's) as one `@keyframes` rule and one class rule per animated layer, named
   as the layer's class in the HTML code of its page (`inspect.code {language: "html"}` on the
@@ -694,6 +750,19 @@ whatever FigCraft's settings say, as above.
   and a segment whose properties ease differently is sampled into linear stops. Gradient and
   stroke tracks are left out, each named in `warnings`; when nothing else is animated, `layers` is
   0 and nothing is written. Without `path` the CSS comes back as `text`.
+- **Motion as WebM video**: `motion.export {format: "webm", page?, node?, scale? | size?,
+  contentsOnly?, includeBoundingBox?, path?}` (or the `export` tool with `format: "webm"` or a
+  `path` ending in `.webm`, or Motion timeline as WebM video in File ▸ Export…) draws the same
+  frames as the MP4 (see Motion as video below), refused for the same reasons, and writes them as
+  a VP9 video in a WebM file, BT.709, each frame lasting 1/fps so the file's duration counts the
+  last one. It holds pictures only: the page's audio tracks are left out, and `warnings` says so.
+  A frame is drawn as a PNG export with `contentsOnly` and `includeBoundingBox` draws it, at
+  `scale` (default 1), or at `size` (`2x`, `512w`, `512h`, taken over `scale` as `file.export`
+  takes it, the width or height being the whole video's). Returns
+  `{format, frames, fps, width, height, warnings}` (the size encoded: an odd side is one pixel
+  larger than the render, its edge repeated), with `path` and `bytes`, or the file as base64
+  `data` without `path`. As the MP4 does, in the desktop window it runs on a background thread
+  (the dialog's export with its toast counting the frames drawn, then what was left out).
 - **Motion as JSON**: `motion.export {format: "json", page?, node?, path?}` writes the page's
   timeline (or one layer's) as a JSON file for developers to rebuild the animation in code. In the
   app, File ▸ Export… lists it as Motion timeline as JSON when the page has an animation. It
@@ -751,6 +820,19 @@ whatever FigCraft's settings say, as above.
     in px, Scale and Size multiply (a factor per axis), Rotation adds degrees and Opacity
     multiplies the opacity (`from` and `to` are numbers for those two). `mode` (`in`, `out`,
     `custom`) says how the clip was set up: in ends at the layer as it is, out starts there.
+- **Motion as video**: `motion.export {format: "mp4", page?, node?, path?, scale?}` renders the
+  page's timeline as an H.264 MP4: one frame per frame of the timeline at its frame rate, for its
+  duration (a looping timeline plays once), every track and clip evaluated at that frame's time.
+  Each frame is drawn as a PNG export at `scale` (default 1, up to 64) draws the page's top-level
+  layers, or `node`, in sRGB over white (a video has no transparency), over one area that holds
+  every frame, so a layer that moves stays in the picture. It answers
+  `{format, frames, fps, duration (ms), width, height}` with `path` and `bytes`, or base64 `data`
+  without `path`. Refused with the reason, before anything is drawn: when nothing there is
+  animated, past 3600 frames, past 2 billion pixels over all frames, with a side past 8192 pixels,
+  and in the browser version, which has no video encoder. In the desktop window the export runs
+  on a background thread, so the window stays responsive and the call answers when the file is
+  done. File ▸ Export animation as MP4… exports
+  the current page the same way on a background thread, its toast counting the frames drawn, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An
@@ -815,19 +897,20 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `run_command {command, params}` | Run any command (e.g. `align.left`, `layout.add`, `component.create`, `instance.place` (drop an instance at a page point into the frame or auto layout slot under it), `component.exposeInstance` / `instance.exposed` (nested instance properties on instances), `component.makeSlot` / `instance.slotInsert` / `instance.resetSlot` (slots, below), `inspect.code` (CSS, HTML + CSS for a whole frame, React, Leptos, Vue, SwiftUI, Jetpack Compose, Android layout XML (`android`), ArkUI or Flutter for a layer; components take their properties as parameters and instances are calls, see Developer Mode below), `inspect.properties` (layout, auto layout, typography, fills, strokes and effects with their style and variable names; `colorFormat`: hex, rgb, css, hsl or hsb), `inspect.assets` (layers under the selection with export settings, icons and images, each with its `kind`), `inspect.code` takes `unit: rem` and `rootFontSize` for CSS, HTML, React, Leptos and Vue, `style.create`, `variable.bind`, `variable.update` (rename, describe, scope), `variable.set` with `{alias}` or a colour calculation (`{alpha}`, `{mix}`), `variable.renameMode` / `variable.removeMode`, `variable.deleteCollection`, `proto.interaction.add`, `codeConnect.set` (components linked to real code, see Developer Mode below)). |
 | `batch {commands: [{command, params}], label?}` | Several commands as one undo step (`command.batch`), which keeps one copy of the document however many steps there are (an `edit.undo` step undoes the batch's edits so far together); all-or-nothing for open documents and their document state. Failed inner commands are removed from the journal; preferences, clipboard, tool state and UI requests are not rolled back. A step can use what an earlier step returned: name it with `"as": "card"` and `{"$ref": "card"}` anywhere in a later step's params becomes the `id` in its result (`{"$step": n}` does the same by zero-based position); `"field"` takes another key or a slash path such as `ids/0` (see Step references below). |
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, fields?, outline?}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `fields` / `outline` shrink `node` as they do for `get_node`; a bad option is an error and creates nothing. |
+| `mermaid_to_board {source, x?, y?}` | A Mermaid flowchart as editable board objects on the open board: shapes with text joined by connectors that follow them, laid out along the diagram's direction, in one undo step (`board.mermaid`, below under Boards). Returns `{direction, ids, nodes, connectors}`; what a board can't draw is refused with the reason. |
 | `set_properties {ids, props, fields?, outline?}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers (up to 20) and `warnings` (a fontFamily that isn't installed, with where to get it; a fontStyle that draws in another face), which `fields` / `outline` shrink as they do for `get_node`; a bad option is an error and sets nothing. |
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, children}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `children` makes the layers inside it in the same call and undo step: each takes the same keys but `parent`, its own `children` included, and the result's `children` mirrors the tree (`[{id, children?}, …]`), so a batch step names any of them with a `field` path such as `children/1/id`. A refused child is named by its place (`children[1].children[0]: …`) and nothing is made (#2185). |
 | `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
 | `inspect_document {depth, allPages, fields?, outline?}` | The document as JSON (its `id`, layer tree, styles, selection, history); `fields` selects layer properties, `outline: true` gives a compact tree (below). The tools that act on a document also take `document` (see Naming the document below). |
 | `get_node {id, depth, fields?, outline?}` | One layer as JSON; takes the same `fields` and `outline` options; `pluginData` (`{key: value}`, values as strings) when the layer or page has layer data written with `set_properties {props: {pluginData}}`. |
-| `design_documents {id?}` | The file's design-language documents: every Markdown document layer on every page, nested ones included, as `{documents: [{id, name, page, markdown}]}` with each source whole, however deeply nested; `id` reads that one as `{documents: [{id, name, markdown}]}` (an error when it is no document). See [Markdown documents](#markdown-documents). |
+| `design_documents {id?}` | The file's design-language documents: every Markdown document layer on every page, nested ones included, as `{documents: [{id, name, page, markdown}]}` with each source whole, however deeply nested; the guideline documents of enabled libraries follow as `{library, name, markdown}`; `id` reads one of the file's as `{documents: [{id, name, markdown}]}` (an error when it is no document). See [Markdown documents](#markdown-documents). |
 | `design_context {ids?, scope?, depth?, maxNodes?, maxBytes?}` | Everything needed to build a design in one read: see [Design context](#design-context). |
 | `export_assets {ids?, dir?, dryRun?}` | Write the selection's images and vectors into `dir` as files named by their content: see [Asset handoff](#asset-handoff). |
 | `compare_design {image, id?, density?, tolerance?}` | Compare a capture of the built page with a frame, on this computer: see [Visual verification](#visual-verification). |
 | `component_mappings {ids?, unmapped?, root?}` | Which code component each design component is: `import`, `name`, `source` (and `sourceFound` under `root`, default the server's folder), a ready `snippet`, `properties` with variants, and `values` that need translating. |
 | `sync_mappings {direction, path?}` | Apply a code repository's `figcraft.connect.json` to the open design (`import`) or write the design's mappings to it (`export`); `path` defaults to that file in the server's folder. |
 | `select {ids}` | Replace the selection (`[]` deselects). |
-| `export {ids, format, scale \| size, path?, bleed?, cropMarks?, bleedMarks?, cmyk?, contentsOnly?, includeBoundingBox?, svgOutlineText?, svgIdAttribute?, svgSimplifyStroke?, vdCompat?, colorProfile?, quality?}` | png, jpg, svg, webp, pdf, xml (an Android Vector Drawable: `svgIdAttribute` writes `android:name`, `vdCompat` is `bestEffort` (default: approximated with a warning), `exact` (left out with a warning) or `ignore` (no warnings: overlapping layer opacity dropped, even-odd fills kept as `fillType="evenOdd"`, diamond gradients left out), and the result lists `warnings` for what was changed or left out), or `fig`: the whole file as `.fig`, experimental (see Exporting `.fig` files below); `size` is `2x`, `512w` or `512h`; `quality` is the JPG quality, 1 to 100 (default 90). The image covers what the layers paint (shadows towards their offset, strokes, unclipped children, a mask group's mask; hidden layers take no room; a slice is its area with everything under it, or only the frame or group it sits in while `contentsOnly` is on); `contentsOnly: false` also draws every other layer showing in that area, `includeBoundingBox` exports the layers' own boxes; SVG: `svgOutlineText: false` keeps `<text>`, `svgIdAttribute` writes unique ids from layer names, `svgSimplifyStroke: false` writes every stroke as an outline; png, jpg and webp: `colorProfile` is `sameAsFile` (default: the document's profile), `srgb` or `displayP3`, the pixels converted (out-of-gamut colors clip) and the file tagged for it (PNG: `sRGB` chunk, or ICC and `cICP` for Display P3; JPG: ICC profile; WebP: ICC profile for Display P3, none for sRGB) (SVG, XML and RGB PDF output are always sRGB; PDF with `cmyk` is DeviceCMYK). The same options go in export settings (`export.add` / `export.update`). PDF: frames one page each (sized in points), anything else together on one page; print options: `bleed` (points or a length like `"3mm"`, `"0.125in"`), crop and bleed marks, CMYK colour and `outputIntent` (see Exports below), also taken by `file.export`, `file.exportLayers`, `file.exportFramesPdf` and stored per export setting by `export.add` / `export.update`; `run_command` `file.exportFramesPdf {page?, path?}` writes every top-level frame of a page. Without `path`, images come back as MCP image content, SVG as text, XML as text followed by `{format, bytes, warnings}`. Layers' own export settings: `run_command` with `export.add` / `export.update {index, size?, suffix?, format?}` / `export.remove` and `file.exportLayers {ids?, dir?, assets?}` (every layer once per setting, named `<layer><suffix>.<format>`, a slash in a layer name making a folder; `assets: true` exports the Inspect tab's assets instead: icons as SVG, images as PNG; `layout: "flutter" | "ios" | "android"` exports the layers as PNGs in that app project's folders instead: `2.0x/` and `3.0x/` folders, an `.imageset` with `@2x`, `@3x` and `Contents.json`, or `drawable-mdpi` … `drawable-xxxhdpi`, names in lower snake case). |
+| `export {ids, format, scale \| size, path?, bleed?, cropMarks?, bleedMarks?, cmyk?, contentsOnly?, includeBoundingBox?, svgOutlineText?, svgIdAttribute?, svgSimplifyStroke?, vdCompat?, colorProfile?, quality?}` | png, jpg, svg, webp, pdf, xml (an Android Vector Drawable: `svgIdAttribute` writes `android:name`, `vdCompat` is `bestEffort` (default: approximated with a warning), `exact` (left out with a warning) or `ignore` (no warnings: overlapping layer opacity dropped, even-odd fills kept as `fillType="evenOdd"`, diamond gradients left out), and the result lists `warnings` for what was changed or left out), or `fig`: the whole file as `.fig`, experimental (see Exporting `.fig` files below), or `webm`: the page's Motion timeline as a video (`motion.export`, see Motion as WebM video; one layer in `ids`, else the whole current page); `size` is `2x`, `512w` or `512h`; `quality` is the JPG quality, 1 to 100 (default 90). The image covers what the layers paint (shadows towards their offset, strokes, unclipped children, a mask group's mask; hidden layers take no room; a slice is its area with everything under it, or only the frame or group it sits in while `contentsOnly` is on); `contentsOnly: false` also draws every other layer showing in that area, `includeBoundingBox` exports the layers' own boxes; SVG: `svgOutlineText: false` keeps `<text>`, `svgIdAttribute` writes unique ids from layer names, `svgSimplifyStroke: false` writes every stroke as an outline; png, jpg and webp: `colorProfile` is `sameAsFile` (default: the document's profile), `srgb` or `displayP3`, the pixels converted (out-of-gamut colors clip) and the file tagged for it (PNG: `sRGB` chunk, or ICC and `cICP` for Display P3; JPG: ICC profile; WebP: ICC profile for Display P3, none for sRGB) (SVG, XML and RGB PDF output are always sRGB; PDF with `cmyk` is DeviceCMYK). The same options go in export settings (`export.add` / `export.update`). PDF: frames one page each (sized in points), anything else together on one page; print options: `bleed` (points or a length like `"3mm"`, `"0.125in"`), crop and bleed marks, CMYK colour and `outputIntent` (see Exports below), also taken by `file.export`, `file.exportLayers`, `file.exportFramesPdf` and stored per export setting by `export.add` / `export.update`; `run_command` `file.exportFramesPdf {page?, path?}` writes every top-level frame of a page. Without `path`, images come back as MCP image content, SVG as text, XML as text followed by `{format, bytes, warnings}`. Layers' own export settings: `run_command` with `export.add` / `export.update {index, size?, suffix?, format?}` / `export.remove` and `file.exportLayers {ids?, dir?, assets?}` (every layer once per setting, named `<layer><suffix>.<format>`, a slash in a layer name making a folder; `assets: true` exports the Inspect tab's assets instead: icons as SVG, images as PNG; `layout: "flutter" | "ios" | "android"` exports the layers as PNGs in that app project's folders instead: `2.0x/` and `3.0x/` folders, an `.imageset` with `@2x`, `@3x` and `Contents.json`, or `drawable-mdpi` … `drawable-xxxhdpi`, names in lower snake case). |
 | `screenshot {ids?, scale?, maxSize?, window?}` | PNG of the page (with background) or of layers, scaled to fit `maxSize` (default 1600). `window: true` captures the app window in front when attached, a window id (see Windows below) that window. |
 | `open_file {path, variables?, reload?}` / `save_file {path?}` | Open `.figcraft`, `.json` (FigCraft JSON or REST API file JSON with its variables, see below), `.fig` or FigJam `.jam` (best effort, see below), `.sketch` (Sketch 48 and newer, best effort), `.xd` (Adobe XD, best effort, with `warnings`), `.svg` (see Importing SVG below) or an image; save as `.figcraft`. `open_file` returns `opened` (for a file opened anew, a `summary` of `name`, `pages`, `layers` and `images`, and `warnings` or `repairs`; a file that was already open gives its `index`, with `stale: true` when the file changed on disk since that tab read or saved it; `reload: true` reads it again into the tab, refused while the tab has unsaved changes) and the document's `document` outline. `save_file` refuses to write over the open file when it changed on disk since the tab read or saved it (another session or app wrote to it), with or without `path`: a `path` naming the open file, or another spelling of it, gets the same check as a save without one. Through `run_command`, `file.revert` loads those changes (dropping the tab's unsaved edits) and `file.save {overwrite: true}` replaces them. |
 | `undo` / `redo` | Step through history. |
@@ -969,7 +1052,7 @@ without these options the output stays sparse. `outline: true` cannot be combine
 An agent can start from a template instead of an empty page. `run_command {command: "template.list"}`
 returns the starter templates, each `{id, name, description, kind, size}` (`kind`: `app`, `website`,
 `kit` or `media`): `mobile-app`, `landing-page`, `dashboard`, `design-system`, `wireframe-kit`,
-`social-posts`, `slides` and `icon-set`. `run_command {command: "file.newFromTemplate", params:
+`social-posts`, `slides`, `icon-set` and `watch-face`. `run_command {command: "file.newFromTemplate", params:
 {template, name?}}` builds one as a new, unsaved document, makes it the active one and returns
 `{index, template}`; open documents are left alone. The templates are built in code from the same
 commands an agent uses (frames with auto layout, components and instances, colour and text styles,
@@ -1102,7 +1185,7 @@ one undo step and returns the ids it made:
 - `board.mindMapFold {id?, folded?}` → `{id, folded, count}`: folds the branches of the given (or
   selected, or edited) node, which must have nodes under it, or unfolds them with `folded: false`
   (no `folded`: the other way). Folded, the branches leaving the node and every node and branch
-  under them are hidden, and the map lays itself out without them; `count` is how many nodes hang
+  under them, with the branches' labels, are hidden, and the map lays itself out without them; `count` is how many nodes hang
   under it. Unfolded, they show again where the layout puts them, and a fold made further down
   stays. The flag is the node's own (`mindNode` with `folded: true`), so it is saved with the board
   and synced in live sessions. A layer already hidden by hand when a fold reaches it is recorded on
@@ -1212,10 +1295,12 @@ one undo step and returns the ids it made:
   placed strips (the selection by default), keeping their colour and length; anything else
   selected is left, and a selection without tape is refused. `tool.tape {pattern?, color?}` (`W`)
   lays strips along drags, a short piece on a click, and stays until Escape.
-- `board.emote {kind: heart|thumbsUp|laugh|fire|clap, x, y}` → `{kind, x, y, shared}`: a reaction
-  that floats up and fades at that point of the page for about 1.5 s. It is not an edit (nothing in
-  the file, no undo step); in a live session it goes to the others as a signal (`shared: true` says
-  it was sent; a host older than this version drops it).
+- `board.emote {kind: heart|thumbsUp|laugh|fire|clap, x, y}` → `{kind, x, y, shared, played}`: a
+  reaction that floats up and fades at that point of the page for about 1.5 s. It is not an edit
+  (nothing in the file, no undo step); in a live session it goes to the others as a signal
+  (`shared: true` says it was sent; a host older than this version drops it). Within 0.15 s of your
+  last emote nothing plays, `played` is false and `retryIn` gives the seconds until one would, so
+  a stream can't flood a live session.
 - `board.ink {path | points, highlighter?, color?, select? (default true)}` → `{id}`: a marker (or
   wide, see-through highlighter) stroke.
 - `board.setColor {ids?, color}`: stickies and shapes take it as their fill, connectors and ink as
@@ -1226,6 +1311,35 @@ one undo step and returns the ids it made:
   `retrospective brainstorm weeklyPlanner flowChart kanban`. `board.template {name, x?, y?}` →
   `{name, ids}` places one (its top-left at `x`, `y`; centred in the view without them) as ordinary
   sections, stickies, shapes, connectors and text, selected, in one undo step.
+- `board.mermaid {source, x?, y?}` → `{direction, ids, nodes: {diagram id: layer id}, connectors}`
+  (the `mermaid_to_board` tool): a Mermaid flowchart (`flowchart` or `graph`, then `TD`, `TB`, `BT`,
+  `LR` or `RL`) placed as shapes with text joined by connectors, ranked along its direction (top-left
+  at `x`, `y`; centred in the view without them), selected, in one undo step. A node's brackets give
+  its shape: `[ ]` rectangle, `( )` and `([ ])` rounded rectangle, `(( ))` ellipse, `{ }` diamond,
+  `{{ }}` hexagon, `[( )]` database, `[[ ]]` predefined process, `[/ /]` and `[\ \]`
+  parallelograms, `[/ \]` trapezoid (wider at the bottom); a node without them is a rectangle
+  showing its id. Links: `-->`, `---`, `<-->`, `--o` (filled circle end), dotted `-.->` (dashed
+  connector), thick `==>` (heavier line), with text as `-->|text|`, `-- text -->`, `-. text .->` or
+  `== text ==>`; `A & B --> C` and chains such as `A --> B --> C` work. An `o` or `x` straight after
+  a link's dashes is its end (`A---oB` links to `B`); a node whose id starts with one is set apart by
+  a space (`A --- oB`). A link's text ends within its statement: one left open before a `;` is
+  refused, not closed by the next statement's link; open text links close with three or more
+  (`-- text ---`, `== text ===`), so `-- text --` is refused. The space between two ranks fits the
+  labels of the links crossing it; a labelled link that skips ranks gets that room spread over the
+  spaces it crosses; when its two ends share a line it runs straight along it, through a channel
+  kept clear in each rank it skips (other skipping links route around shapes as any elbow does).
+  Links joining the same two shapes leave and arrive by their own sides: with two, one on each
+  side; with three, the middle one between the facing sides. The two shapes are made wide enough
+  for those links' labels side by side. They route around objects like any elbow connector, and a
+  label that a shape or another of those links' labels covers slides along its route to a clear
+  place (and back when that place is free again), so their labels stay apart and off other shapes
+  when the shapes move, even when a detour puts two of them on one run; more than
+  three links between two shapes are refused. `<br>` breaks a line, `%%` comments and front
+  matter are skipped. Other diagram kinds, subgraphs, `classDef`/`class`/`style`/`:::`,
+  `linkStyle`, `click`, outlines a board has no shape for (double circle `((( )))`, upside-down
+  trapezoid `[\ /]`, flag `>…]`), shapes given as data (`@{…}`), crossed ends (`--x`) and a node
+  linked to itself are refused with the line and the reason, and nothing is placed; so are more
+  than 500 nodes or 1000 links. A loop's link back doesn't push its target down a rank.
 - `board.table {rows?, columns?, cells?, x?, y?}` → `{id, rows, columns, cells}`: a table (default
   3 × 3, at most 50 × 20; `cells` is `[["Name", "Role"], …]` row by row and sets the size when
   `rows`/`columns` are left out). It is an auto layout frame of row frames holding cell frames, each
@@ -1341,6 +1455,15 @@ when), so agents read them whole: the `design_documents` tool, and a `figcraft:/
 resource per document in `resources/list`. The in-app agent is sent them with every conversation
 ([harness](harness.md)).
 
+A library carries its file's documents as guidelines: `library.publish` takes every document with
+text along (but those whose name starts with `.` or `_`), and an edit of one alone is a change to
+publish. In a file that enables the library, `design_documents` lists them after the file's own,
+each as `{library, name, markdown}` with the library's name, and `unavailable: [{library, error}]`
+names a library whose guidelines couldn't be read. `library.list {documents: true}` gives each
+enabled library's `documents: [{name, markdown}]`; when a team library's server can't be asked
+(confined to automation roots, offline) they come from the version the file already has. The
+Assets panel's publish form lists the documents that go along under Guidelines.
+
 ### Sections, handoff and arrow keys
 
 `run_command` with `object.wrapInSection {ids?, name?}` (Wrap in new section: layers on the page or
@@ -1381,7 +1504,8 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   makes the node's next sibling) and `board.mindMapAdd` (`Cmd/Ctrl+Enter` on a mind map node, also
   while typing in one). Keys no design-file shortcut uses; on a design file they refuse. Holding `Y`
   over a board opens the stamp wheel in the app (`board.stamp` and `board.emote` do the same
-  headless).
+  headless). Pressing an emote on the wheel and keeping the button down plays it again and again at
+  the pointer, following it, until you let go.
 - `view.pan {dx, dy, big?}`: the arrow keys with nothing selected (`key ArrowRight` does the same)
   pan the view by 64 screen pixels a step, 320 with `big` (Shift).
 - `view.multiplayerCursors {on?}` (`Alt+Cmd+\`): show or hide others' cursors in a live session.
@@ -1398,6 +1522,51 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   given, are or are in; default the selection) out of the library the file publishes, or let them
   back in (`on: false`; without `on` it toggles). The sign of it is the name: hiding puts a `.`
   before it, showing takes the leading `.` and `_` away. Returns `{ids, hidden}`; one undo step.
+- `component.multiEditVariants {on?}` → `{on}` (Alt+Shift+Cmd/Ctrl+M): edit matching layers in
+  all variants. While on, an edit to a layer inside a variant also goes to the layer at the same
+  name path in every other variant of its set: the same names from the variant down, and the same
+  place among layers of the same name beside it. Variants without one are left alone. Only the
+  fields the edit changed go over (a stroke weight leaves the stroke's alignment and dashes alone, a
+  font size the letter spacing, a variable bound to one field the other bindings), and only those
+  the matching layer has, whatever its type (auto layout only to frames, corner radii only where
+  corners round, a corner style and one corner's radius only to rectangular layers; a radius rounds
+  a vector's points; the radius field sets every corner, one corner's field or canvas handle leaves the others). A
+  colour goes over whole, and so does a fill or stroke changed into another kind (a colour into a
+  gradient); a fill or stroke list unlike the edited layer's (another length, a gradient where a
+  colour was edited) takes the edited layer's list. A fill set this way takes the matching layer's
+  fill off its variable and reaches every one of its characters. A variable bound or unbound goes
+  to the same field, whichever name the matching layer binds it by, and each paint keeps its own
+  opacity (a text's own character fills included). A variable bound again goes over too, though
+  the edited layer had it already, and so does an unbinding where it had none; a binding goes only
+  from the layers the command named, not from layers a new layer's `props` or a resize touched. A
+  style applied to whole layers (`style.apply`, `library.applyStyle`, or a style property such as
+  `fillStyle` set with `node.set`, `null` unlinking) is applied to each matching layer, its paints
+  and what it unbinds included; a text style goes only from the text layers that took it whole, not
+  from other layers in the selection. Styling characters or paragraphs stays in its variant: a
+  `start`/`end` range (`text.style`, `style.apply`, `style.detach`, `node.set`), the selected
+  characters of the text being edited (even all of them), or the paragraphs a list, direction or
+  wrap command edits while editing; a text style applied so stays whole, paragraph spacing
+  included, as do the variables such styling lets go of, and other commands' layer-wide fields
+  still go over. Of text edited on the canvas or through `text.edit.*` only the typing goes over,
+  into each matching text's own styled text: each changed span is replaced on its own, the new
+  characters styled as where they land, and the characters both keep keep their styling and
+  variables (only a variable bound to the text itself lets go). A library's style or variable
+  counts once per layer that takes it, and a library variable unbound counts once per layer it
+  leaves. A move or turn goes to each
+  layer from where it is, along the parent's axes; a new size resizes each layer as the W and H
+  fields do (an auto-width text or a hugging frame becomes fixed, a vector's path scales, children
+  move by their constraints). Size and place that follow from something else stay each layer's
+  own: new text, a vector's points edited (vector edit mode, path commands, a new `path`), a
+  parent's resize,
+  hugging or filling. It is
+  the same undo step as the edit, for commands, canvas drags and resizes, and text typed on the
+  canvas (the other variants take the text when the edit ends). A layer inside an instance takes
+  only what an instance overrides (its fill, not its place). What changes the tree stays in its
+  variant: adding, removing or reordering layers, detaching or swapping an instance, changing a
+  layer's type, a vector's path, and file, version, branch, live-session and library commands
+  (applying a library's style or variable to a layer, `library.applyStyle` and
+  `library.bindVariable`, is an edit like any other and goes over). A
+  mode of the file's window, never saved; without `on` it toggles.
 - New files and pages: `file.new` gives its page the colour `#F5F5F5`. Only the app with its dark
   theme showing makes it `#1E1E1E`; headless sessions (the CLI, this server) have no theme.
   `page.add` gives the new page the current page's colour, wherever it runs. Text made with `text.create` or `node.create` is black whatever the page here; in the
@@ -1438,6 +1607,13 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   with the file and opens it for everyone, whichever page the saver was on).
 - `component.list`: each component's `folder` (the Assets panel's folders: its page, the frames
   holding it, then its name's slash parts) and `label` (the name on its tile).
+- `component.map`: the design-system map. Each component not in a set and each component set (a
+  variant counts as its set, so a variant nesting another of its set makes the set use itself),
+  library copies included, sorted by name, with `uses` (the components and sets whose instances
+  its layers hold, not counting layers of those nested instances unless swapped there),
+  `usedBy`, and `missing` (`"description"`, `"docsUrl"`: the documentation it lacks; empty for
+  library copies, which the file can't document). `designSystem.open` shows the same map in the
+  Assets panel.
 - `view.contextMenu` (`Shift+F10`): the selection's context menu, at its layer row when the layers
   panel has the keyboard (after F6 or a click on a row), else on the canvas below the selection; the
   menu takes the keyboard and gives it back when it closes (no-op headless).
@@ -1512,6 +1688,13 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   isn't the last still asks, and so does a quit when the app can't keep recovery copies
   (Preferences then says so). The message at the next start says the files are from the app's
   last run, whether it quit or stopped unexpectedly.
+- `pref.followSpotlight {on?}`: someone starting a spotlight in a live session takes your view and
+  page along (on by default). Off, your view and page stay where they are; the spotlight still
+  shows (`spotlight` in `collab.peers`, the canvas banner) and `collab.follow {client}` or the
+  banner's Follow follows it by hand (that follow ends with the spotlight, or when someone else's
+  spotlight takes over); a follow of the presenter you had before their spotlight started outlasts
+  it. A value of `on` that isn't on or off is refused and changes nothing. The
+  browser keeps the setting across reloads.
 - `session.restore {session?}`: opens the windows and tabs the desktop app was left with again. Without
   `session` it restores the last run's session when this run started without it (else the one kept
   with the preferences); with one, `{windows: [{tabs: [{path, branch?} | {server, file}, page?,
@@ -1681,6 +1864,19 @@ a variable) or `{op: {op, args}}` with `add` (text joins when a string is involv
 of its collection whichever mode is chosen, and `{mode: {collection}}` gives the name of the mode a
 collection is in where the interaction runs (as text; it follows set variable mode actions).
 Variables, collections and modes may be given by name; they are stored by id.
+An interaction's timing can come from variables: `proto.interaction.bind {id?, index, field, variable}`
+binds `duration` or `delay` (the delay or hold time) to a number variable, in milliseconds, or
+`easing` to an easing variable (`variable.create {type: "easing"}`, values written as an
+interaction's `easing`); `variable: null` unbinds. The interaction takes the variable's value in the
+modes of the layer that holds it, an instance's inherited interactions in the instance's, so a mode
+chosen on a frame or switched by a set variable mode action re-times the animation the player plays.
+A duration, delay or easing given to `proto.interaction.set` replaces its variable, and deleting or
+unbinding a variable keeps the value it gave. In the app, the interaction editor's easing menu,
+duration and delay fields take a variable from the variable button that shows on hover; the bound
+variable's chip stands in for the field (click it to pick another or detach it). `.fig`, Penpot and
+HTML prototype exports write the values of the current modes and say so (Penpot names, per field,
+whether it was written, approximated or left out); `variable.export` leaves easing variables out in
+every format and names each in `warnings`.
 `proto.evaluate {expression | expr, id?}` computes an expression without changing anything, with
 variables in the modes where layer `id`'s interaction would run (default: the default modes) →
 `{value, type, text}`; it fails with what's wrong, like the interaction commands. Expressions can also
@@ -1745,6 +1941,32 @@ in `inspect_ui` (`presenter`, `preview`: screen, scroll, `scale`, `zoom`, `pan`,
 The presenter's Options menu offers Responsive next to the size options (without a device) or
 Responsive / Fixed size (on one), the same `proto.settings {responsive}`; its flow picker lists each
 flow with its description.
+
+### Motion audio
+
+Each page's Motion timeline can carry sound. Drop a sound file (WAV, AIFF, MP3, AAC or ALAC in
+M4A, Opus, Ogg Vorbis; at most 10 minutes) on the open timeline and it becomes an audio track
+starting where it was let go. Its row, below the layers, shows the file's name, its volume (a
+percentage field) and its waveform: drag the middle of the bar to move the track in time, drag an
+end to trim the part of the file that plays, and press Delete with the track picked to remove it.
+Each edit is one undo step, and a duplicated page keeps its tracks. The file is kept in the document
+exactly as it was given and goes with the last track that uses it.
+
+The tracks play with the preview in the desktop app on Windows and macOS, and the sound keeps the
+playhead with it. Elsewhere they keep their place and timing but are silent, and the row says so:
+"Silent in this build" (Linux and FreeBSD), "Silent in the browser" (the web build, which can't
+add sound files either) or "Silent: no sound output" (no output device, or it stopped). A file
+that can't be decoded says "Can't be played", as does one that doesn't fit in the memory the preview
+keeps for decoded sound (256 MiB, about 11 minutes of 48 kHz sound across a page's tracks); it
+plays once deleting other tracks makes room. Sound isn't part of any export yet.
+
+`motion.audio {path | data, name?, page?, start?}` adds a track (`data` is base64; `page` is the
+current page when left out; `start` in ms), `motion.audioUpdate {id, page?, start?, trimIn?,
+trimOut?, volume?}` edits one (times in ms of the timeline and of the file, `volume` 0–1; values
+are kept inside the file), and `motion.audioDelete {id, page?}` removes one. Each returns the track
+as it now is (or `removed`). A track that ends past the timeline lengthens it to the track's end,
+up to the longest timeline (10 minutes), and one moved further starts early enough to end there.
+`id` is a whole number; anything else is refused.
 
 ### Local libraries
 
@@ -1945,6 +2167,16 @@ remove and reorder layers there, unlike the rest of an instance). It is a compon
   detach, and instances placed there stand alone (their own overrides, properties and detach).
 - **Reset**: `instance.resetSlot {id}` (or `component.resetOverride {id, group: "slot"}`, or
   `component.resetInstance`) brings back the main's default content.
+- **Settings** (on the main): `component.editProperty {name, minItems?, maxItems?, preferredOnly?,
+  showEmpty?, fillItems?}`; `component.properties` reports the same keys. In an instance's slot, an
+  edit that adds a layer past `maxItems`, removes one below `minItems`, or (with `preferredOnly`)
+  puts in or swaps in anything but an instance of a preferred component or of a variant of a
+  preferred set (with none picked, anything) is refused and rolled back, with the reason (insert,
+  paste, drag, drawing, reparent and swap alike). A limit of 0 or `null` is none, and the minimum can't exceed the maximum. The
+  main's own slot (its default content) isn't limited, and an instance still showing that content
+  follows it. `showEmpty` outlines the empty slots of instances on the canvas without a selection;
+  `fillItems` gives layers put into a slot with auto layout Fill across its direction (the width in a
+  column, the height in a row; nothing in a grid).
 
 `get_node` shows `"slot": "<property>"` on slot layers.
 
@@ -2037,6 +2269,34 @@ click or drag across regions with `pointer` to merge, add `alt` to remove; `shap
   two deep draws nothing). Copies made together with their source tile the copied source. Exports:
   SVG `<pattern>` and PDF tiling patterns of the source's vectors (a source with effects as an image
   of the tile); the canvas draws one tile at the zoom it shows (at most 2048 px a side) and repeats it.
+
+### Importing a CSV onto a board
+
+Drop a UTF-8 `.csv` file onto a board, choose Import, or run `file.import {"path":"table.csv"}`.
+The command also accepts `data` (base64) with a CSV file name. The editable table starts at the
+drop point or the supplied `x`, `y`, and defaults to the centre of the view. Quoted fields keep
+commas and line breaks, using the editor's usual LF for each line break. Two quotes inside a quoted
+field become one literal quote. If the file exceeds 50 rows or 20 columns, the import report and
+the command's `warnings` list say that the remaining cells were omitted. A CSV file larger than
+4 MiB, or with a cell longer than 10,000 characters, is refused with an error before any table
+is made.
+
+### Exporting stickies or a table as CSV
+
+On a board, File ▸ Export ▸ Stickies or table as CSV, or `file.export {"format":"csv",
+"path":"out.csv"}` (`ids` defaults to the selection; without `path` the file comes back as base64
+`data`), writes a UTF-8 CSV file. When the selection is a table, or a layer inside one, each of
+its rows becomes a line of its cells. When the selection holds stickies (also inside selected
+sections, stacks, groups and frames), the file has a `Text,Color,Author,Stamps` header line and
+then one line per sticky, in layer order: its text, its colour (a board colour's name such as
+`blue`, otherwise `#RRGGBB`), its author and how many stamps sit on it. Fields holding a comma, a
+quote or a line break are quoted, with quotes doubled, and lines end in CRLF (RFC 4180), so the
+file imports back as the same table. A selection with both a table and stickies, more than one
+table, or neither is refused, as is an `ids` that isn't a list of layer ids; a sticky named more
+than once (or with a group it is in) gives one line. The result gives the file's `rows`, and
+`warnings` lists each CSV import limit the file passes (more than 50 lines, the header line
+included, or 20 columns; a cell over 10,000 characters; a file over 4 MiB). The file itself keeps
+everything; File ▸ Export says so in a toast and lists the limits in the export report.
 
 ### Importing SVG
 
@@ -2591,7 +2851,8 @@ only: a host stops hosting it, a guest leaves it.
   `collab.peers`.
 - `collab.spotlight {on?}` (no `on`: switch) asks everyone in the session to follow your view and
   page; people who join later follow too, and anyone who pans or zooms stops following (the
-  spotlight goes on; they can follow again). Someone else's spotlight takes over yours. Returns
+  spotlight goes on; they can follow again). People with `pref.followSpotlight` off stay where they
+  are and can follow by hand. Someone else's spotlight takes over yours. Returns
   `{spotlighting}`. Both commands need a live session whose host is this version or newer (`signals`
   in `collab.peers`); otherwise they say why.
 - `collab.highFive {peer}` → `{peer, name, answers}` raises your hand at your cursor to `peer`
@@ -2606,15 +2867,17 @@ only: a host stops hosting it, a guest leaves it.
   `collab.peers`); a host that reads signals but is older than high-fives is refused with the
   reason, and nothing is sent. In the app, waving the pointer itself quickly side to side next
   to someone's cursor does the same (not the view panning under it, and not while dragging).
-- `collab.emote {kind: heart|thumbsUp|laugh|fire|clap, x?, y?}` → `{kind, x, y, shared}` plays a
+- `collab.emote {kind: heart|thumbsUp|laugh|fire|clap, x?, y?}` → `{kind, x, y, shared, played}` plays a
   reaction in the open file's live session, a design file or a board: a few copies float up and
   fade over about 1.5 s at that page point, for you and everyone in the session, shown with your
   name. Without `x` and `y` it plays at your cursor in the session (`collab.cursor`). It is not an
   edit: nothing goes into the file or the undo history. It needs a live session whose host reads
   signals, and the file in front must be the session's file; otherwise it says why. The host passes
   emotes on within its signal rate limit, dropping the excess, and a host older than emotes drops
-  them (`shared: true` says it was sent, not that it arrived). In the app, holding Y over the canvas
-  of a design file in a live session opens a wheel of the five emotes at the pointer.
+  them (`shared: true` says it was sent, not that it arrived). Within 0.15 s of your last emote
+  nothing plays, `played` is false and `retryIn` gives the seconds until one would. In the app, holding Y over the canvas of a design file in a
+  live session opens a wheel of the five emotes at the pointer; an emote clicked there goes on
+  playing at the pointer while the button stays down.
 - Styles, variables, collections, modes and comments you create on the session's document take
   ids from your own id space (`S:<n>`, `VariableID:<n>`, … with large numbers), so two people
   creating them at once never overwrite each other's; outside a session ids look as before (`S:1`,
@@ -3048,21 +3311,38 @@ through the outlines of its layers.
 
 ### Brushes and pen pressure
 
-- `stroke.brush {ids?, preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?}` draws a
+- `stroke.brush {ids?, preset, spacing?, sizeJitter?, rotationJitter?, scatter?, seed?, reversed?}` draws a
   layer's stroke with a brush (`preset: null` back to a plain stroke; a layer without a stroke gets
   a black one); `node.set {brush}` takes the same (a preset id, an object or `null`) and `get_node`
   shows `brush`. Stretch brushes bend one shape along each subpath: `taper`, `ink`, `ribbon`,
   `bristle`. Scatter brushes drop copies along it every `spacing` stroke weights (default 1.5; at
   most 5,000 copies a path): `dots`, `stars`, `confetti`, `leaves`, varied by `sizeJitter` (0–1),
   `rotationJitter` (0–1, up to half a turn) and `scatter` (0–4 weights off the path), repeatably
-  from `seed`. The stroke weight sets the brush's size and a width profile scales it along the
-  path. Brushes draw on the canvas, in PNG, SVG and PDF (as filled outlines) and `vector.outlineStroke`
+  from `seed`. `reversed: true` draws the brush from the path's end to its start: a stretch shape
+  turned end for end, scatter copies laid from the end and pointing back (the stroke panel's
+  direction button next to the brush). The stroke weight sets the brush's size and a width profile
+  scales it along the path, staying with the path when the brush is reversed. Brushes draw on the canvas, in PNG, SVG and PDF (as filled outlines) and `vector.outlineStroke`
   flattens them; dashes don't apply to brushes. The layer's caps and joins don't change a brush,
   but a point's own (`vector.edit.strokeCap`, `vector.edit.strokeJoin`) do: a stretch brush draws a
   point's join on the outside of a bend there, on each strand of the brush and as far out as the
   brush is wide there, and a point's cap where an open path starts or ends on it, as wide as the
   brush is at that end (a pointed end, as the taper's, stays pointed). A scatter brush draws no joins,
   and a point's cap as a whole disc or square a weight wide, centred on the path's end. A point's own arrow cap puts an arrowhead there.
+- **Dynamic strokes**: `node.set {dynamicStroke: {frequency?, wiggle?, smoothing?}}` draws a
+  layer's stroke along its path wobbled from side to side like a hand-drawn line (`true` takes the
+  defaults, `null` or `false` follows the path again; `get_node` shows `dynamicStroke`). Keys left
+  out keep the layer's own values (the defaults on a layer without one), so one setting can be
+  changed on several layers at once. `frequency` is how often it turns, per 100 px of path (0.1–100,
+  default 10; at most 5,000 turns a subpath, fewer on paths too long to measure otherwise), `wiggle`
+  how far it strays at most, in px (0–100, default 2; 0 turns it off), and `smoothing` how round
+  its turns are (0 sharp zigzags, 1 round curves; default 0.5). Each subpath wobbles by itself, so
+  every redraw and export draws the same: the canvas, PNG, SVG and PDF (as filled outlines; text a
+  style at a time or whole alike), `vector.outlineStroke`, and a saved file reopened. It works with
+  dashes, width profiles, brushes and individual side weights, which follow the wobbled line.
+  Inside and outside strokes stay clipped to the unwobbled shape; a vector's lines across or
+  outside its fill wobble on their centre, as they are stroked without the wobble. A point's own
+  cap or join is not drawn on a wobbled stroke. The Design panel's advanced stroke settings have it
+  on their Dynamic tab.
 - **Pen pressure**: the Pencil records pressure into the stroke's width profile (up to 32 points by
   length; medium pressure, 0.5, draws the stroke weight, from a tenth of it to twice it); without
   pressure (a mouse) the stroke stays uniform. `pointer` takes `pressure` and, for drags,
@@ -3111,16 +3391,25 @@ characters still inherit. Each mutating command is one undo step (an interaction
 
 ### Colour contrast
 
-`inspect.contrast {id, at?}` reads what the colour picker's contrast row shows: the WCAG 2 ratio of
-a layer's fills against the nearest solid colour behind it (a layer painted below it, its frame or
-the page). The fills are composited by their alpha, paint opacity and layer opacity first; `at` (a
-character index) reads a text range's fill and size. It returns `{ratio, color, backdrop, text,
-needed: {AA, AAA}, passes: {AA, AAA}}`: `ratio` rounded down to two decimals, `color` the fill as it
-shows, `text` `normal`, `large` (24 px, or 18.66 px at weight 700 or more) or null for a layer that
-isn't text. Text needs 4.5:1 at AA and 7:1 at AAA (large text 3:1 and 4.5:1); other layers 3:1 at
-both levels. When there is no single colour to compare (a gradient, image or blend mode in the fills
-or behind the layer, or characters in different colours) it fails instead of guessing. It changes
-nothing.
+`inspect.contrast {id, at?, category?, fill?}` reads what the colour picker's contrast row shows: the WCAG 2
+ratio of a layer's fills against the nearest solid colour behind it (a layer painted below it, its
+frame or the page). The fills are composited by their alpha, paint opacity and layer opacity first;
+`at` (a character index) reads a text range's fill and size. It returns `{ratio, color, backdrop,
+text, category, needed: {AA, AAA}, passes: {AA, AAA}, nearest: {AA, AAA}}`: `ratio` rounded down to
+two decimals, `color` the fill as it shows, `text` `normal`, `large` (24 px, or 18.66 px at weight
+700 or more) or null for a layer that isn't text. `category` is what the ratio is judged as:
+`large`, `normal` or `graphics`, by default the layer's own (its text by size, anything else
+graphics), or the one passed, as the picker's category menu picks it by hand. Normal text needs
+4.5:1 at AA and 7:1 at AAA, large text 3:1 and 4.5:1, graphics 3:1 at both levels. `nearest` gives,
+for each level, the hex colour a fill would need to pass: with `fill` (an index), that fill of the
+layer with the others kept, as the picker edits it; without, one fill in place of the layer's (or
+the range's). The hex carries the fill's alpha with its paint opacity folded in, so set it with
+the paint's opacity at 1. Of the same hue and alpha, it is the step nearest the current colour on
+the colour area's saturation by brightness square (1% steps), what a click on a failing result in
+the picker applies; the current colour when it already passes as hex, null when no colour of that
+hue does or that fill isn't a visible solid colour. When there is no
+single colour to compare (a gradient, image or blend mode in the fills or behind the layer, or
+characters in different colours) it fails instead of guessing. It changes nothing.
 
 ### Paint, effect and layout grid lists
 
@@ -3193,6 +3482,15 @@ turned off 0°.
   selection), measured when it runs: Alt-drag or duplicate and move a copy, then each
   `edit.duplicate` steps out the next one as far again. Copies placed by an auto layout set no
   step; explicit `dx`/`dy` always win.
+- **Adding a frame beside a frame**: `frame.addBeside {id?, empty?}` → `{id}` puts a copy of a frame
+  placed on the page (`edit.duplicate`) to its right, at the gap to its nearest neighbour in its row
+  (the one on its right, else on its left, else 100), and selects it; the layers to its right that
+  share its row move right by its width plus that gap, all one undo step. Hidden layers neither set
+  the gap nor move; a locked layer in the way, or a layer that stays (it starts left of the
+  frame's right edge) but reaches into the new frame's place, refuses it (Disabled). `empty: true`
+  makes an empty frame there instead, with the frame's size and turn. In the app, a
+  "+" right of a hovered, visible, unlocked frame on the page does it with a click, and with Alt
+  held the empty frame; Dev Mode shows no "+".
 - **Scale tool** (`tool.scale`, K): dragging a selection handle with `pointer` scales everything by
   one factor (sizes and positions whatever the constraints, strokes, effects, corner radii, auto
   layout spacing, min/max sizes, layout grids, guides, tiled images, text), one undo step per drag,
@@ -3241,7 +3539,16 @@ turned off 0°.
   layers in it (the frame not selected) starts a marquee, as on the canvas; an empty frame
   is picked and dragged. Locked layers (selectable with `select.set`) get no handles and stay put
   when the rest of the selection is dragged. `select.all` / `select.inverse` skip hidden and locked
-  layers.
+  layers. `select.matching` (Alt+Cmd/Ctrl+A) selects every layer on the page with the name and
+  type of the first selected layer. `select.matchingVariants` (Q in design files; a board's Q is
+  the sticky tool) selects each selected layer inside a variant (a main component made inside a
+  variant included) and its match in every other variant of its set, so one edit reaches them all:
+  the layer of the same type at the same name path, or for a text layer still named by its
+  characters, the such text of the same text style (link, font, size, spacing, case, axes) in the
+  parent at the same name path that it pairs with by x and y (each text in one pair at most, the
+  pairing that moves the texts least in all, so rows a variant shifts together keep their
+  order), whatever it reads; a variant with no such text left for it adds none. It
+  is refused unless the first selected layer is inside a variant.
 - **Transform gestures**: with `pointer`, `shift` keeps proportions, `alt` resizes from the centre
   (both together too), dragging past the opposite edge flips (several layers mirror and flip);
   groups and several layers scale each layer along its own axes, keeping its rotation and flip;
@@ -3317,8 +3624,19 @@ Smart-selection spacing (movable siblings in rows, columns or aligned grids):
 `horizontal` and `vertical` are optional page-unit gaps (at least one is required, magnitude at
 most 1,000,000). The first column/row stays fixed; subsequent tracks move without changing sizes,
 parents or offsets inside each track. Nonuniform gaps become uniform. Normal auto-layout flow
-children, locked/hidden layers and instance internals are excluded. Interactive callers may pass
-`fromGesture: true` inside an interaction to keep using its original tracks during a scrub.
+children, locked/hidden layers and instance internals are excluded. An axis whose tracks don't
+follow one another (a track that ends at or past where the next one ends, such as a wide layer
+lined up with the first or last layer of a row) has no uniform spacing and is refused.
+`between: [before, after]` with one of `horizontal` or `vertical` sets only the gap between two
+neighbouring layers (`after` is the next layer past `before` in its row, or column): `after` and
+the layers that follow it in that row move by the change, so the row's other gaps keep their size
+and other rows stay where they are. This also works on such an axis. A layer beside several
+smaller ones (a wide layer above a row) has a gap to each. The edit is refused when it would also
+change a gap in another row, as with a tall layer that is the neighbour of a layer in each of two
+rows, or move layers through a gap that lies wholly in another row; and when a moving layer would
+run further into a layer that stays, in this row or reaching into it. Only `after` may move onto
+`before` (a negative gap); the layers that follow it may not. `between` takes exactly two layer ids. Interactive callers may pass `fromGesture: true` inside an interaction to
+keep using its original tracks during a scrub.
 
 Align and distribute as one undo step:
 

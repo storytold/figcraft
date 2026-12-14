@@ -11,6 +11,9 @@ impl<'d> Exporter<'d> {
     }
 
     fn paint(&mut self, p: &Paint, at: (bool, usize), bound: &Bound) -> Option<Kv<'static>> {
+        if !p.show_in_export {
+            self.warn("fills hidden from exports were written as ordinary fills: the format has no such setting");
+        }
         let mut f: Fields = vec![("visible", b(p.visible)), ("blendMode", e(blend_name(p.blend)))];
         let mut opacity = f64::from(p.opacity);
         match &p.kind {
@@ -87,7 +90,7 @@ impl<'d> Exporter<'d> {
                         "paintFilter",
                         o(vec![
                             ("exposure", fl(f64::from(x.exposure))),
-                            ("contrast", fl(f64::from(x.contrast))),
+                            ("contrast", fl(f64::from(x.archive_contrast()))),
                             ("vibrance", fl(f64::from(x.saturation))),
                             ("temperature", fl(f64::from(x.temperature))),
                             ("tint", fl(0.0 - f64::from(x.tint))),
@@ -185,6 +188,9 @@ impl<'d> Exporter<'d> {
         }
         if sp.brush.is_some() {
             self.warn("brush strokes were written as plain strokes");
+        }
+        if sp.dynamic.is_some() {
+            self.warn("dynamic strokes were written as plain strokes");
         }
         if [sp.cap_start, sp.cap_end].contains(&StrokeCap::ReversedTriangle) {
             self.warn("reversed triangle stroke ends were written as triangle arrows");

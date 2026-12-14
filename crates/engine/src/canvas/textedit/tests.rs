@@ -1359,3 +1359,37 @@ fn a_click_inside_an_adjacent_edited_layer_edits_that_layer_not_its_neighbour() 
     assert_eq!(data(&s, a).characters, "Alpha");
     assert!(data(&s, b).characters.contains('!'));
 }
+
+/// Emptied together, an edited layer an instance's slot needs for its minimum stays, and says
+/// why, while another emptied layer goes; one undo puts both texts back.
+#[test]
+fn an_emptied_layer_a_slot_needs_stays_while_the_others_go() {
+    use crate::components::tests::{copy_of, ex, idv, kids};
+    use crate::tools::ToolId;
+    let mut s = Session::new();
+    let (c, _, content, _) = crate::slot_tests::slot_card(&mut s);
+    ex(&mut s, "component.editProperty", json!({"id": c, "name": "Content", "minItems": 1}));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 400, "y": 0})));
+    let islot = copy_of(&s, i, content);
+    let Some(b) = s.doc().unwrap().world_bounds(islot) else { return };
+    let (x, y) = (b.x1 - 30.0, b.center().y);
+    s.set_tool(ToolId::Text);
+    s.pointer(&PointerEvent::at(PointerKind::Down, x, y, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, x, y, 1.0)).unwrap();
+    insert(&mut s, "Hi").unwrap();
+    end(&mut s).unwrap();
+    let held = kids(&s, islot);
+    ex(&mut s, "edit.delete", json!({"ids": [held[0]]}));
+    let needed = kids(&s, islot)[0];
+    let other = texts(&mut s, &["Alpha"])[0];
+    s.execute("text.edit.begin", &json!({"ids": [other, needed]})).unwrap();
+    key(&mut s, "Backspace", false, false, false).unwrap();
+    s.message = None;
+    end(&mut s).unwrap();
+    assert!(s.doc().unwrap().node(other).is_none(), "the other emptied layer goes");
+    assert_eq!(kids(&s, islot), vec![needed], "the slot keeps the text it needs");
+    assert!(s.message.as_deref().is_some_and(|m| m.contains("at least 1 layer")), "{:?}", s.message);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(data(&s, other).characters, "Alpha");
+    assert!(!data(&s, needed).characters.is_empty());
+}

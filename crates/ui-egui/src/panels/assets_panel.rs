@@ -2,10 +2,12 @@
 //! them, then the slashes in their names; a folder folds away), searched, clicked to place or
 //! dragged onto the canvas to drop an instance into the frame or auto layout slot under the pointer
 //! (with Alt held, onto an instance to swap it), and styles (click to apply to the selection), for
-//! this file and for every enabled library, with a "Library updates available" banner. The
+//! this file, for every enabled library and for the built-in ones (under a heading of their own),
+//! with a "Library updates available" banner. The
 //! libraries view publishes this file as a library (to the file, or to its server for the team,
 //! with how other files use it), enables library files and team libraries (by a share link), and
-//! swaps one library for another.
+//! swaps one library for another. The design-system map view ([`super::design_map`]) shows which
+//! components use which, and which lack documentation.
 //!
 //! Thousands of assets stay smooth: only the tiles in view are laid out, and thumbnails render
 //! when their tile first shows (a few per frame), are cached, and re-render only when their
@@ -18,6 +20,7 @@ use std::sync::Arc;
 use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use figcraft_doc::{Document, NodeId, NodeKind, Style, StyleKind};
 use figcraft_engine::library;
+use figcraft_engine::library_builtin::is_builtin_link;
 use figcraft_engine::library_server::{is_server_link, shown_path};
 use serde_json::{Value, json};
 
@@ -46,7 +49,7 @@ const LIBRARY_REFRESH: f64 = 2.0;
 const SERVER_REFRESH: f64 = 30.0;
 /// Components listed in a team library's usage.
 const USAGE_ROWS: usize = 8;
-const PAD: f32 = 16.0;
+pub(super) const PAD: f32 = 16.0;
 /// The team library commands the panel runs without waiting for the server.
 const TO_SERVER: &str = "library.publishToServer";
 const USAGE: &str = "library.usage";
@@ -77,6 +80,9 @@ struct Tile {
     set: bool,
     /// Kept out of the library this file publishes (its name starts with `.` or `_`).
     hidden: bool,
+    /// Its description and documentation link (empty when none).
+    description: String,
+    docs_url: String,
 }
 
 impl Tile {
@@ -84,7 +90,8 @@ impl Tile {
     fn new(doc: &Document, id: NodeId, name: &str, set: bool) -> (String, Self) {
         let (folders, label) = library::asset_folder(doc, id);
         let label = if label.is_empty() { name.to_string() } else { label };
-        (folders.join(" / "), Self { id, name: name.to_string(), label, set, hidden: library::hidden_name(name) })
+        let (description, docs_url) = figcraft_engine::components::component_docs(doc, id);
+        (folders.join(" / "), Self { id, name: name.to_string(), label, set, hidden: library::hidden_name(name), description, docs_url })
     }
 }
 
@@ -125,11 +132,12 @@ impl StyleRow {
     }
 }
 
-/// An enabled library as listed: its snapshot (when it could be read) and matching assets.
+/// An enabled or built-in library as listed: its snapshot (when it could be read) and matching assets.
 #[derive(Clone)]
 struct Section {
     id: String,
     name: String,
+    builtin: bool,
     doc: Option<Arc<Document>>,
     error: Option<String>,
     tiles: Vec<Folder>,
@@ -171,6 +179,8 @@ enum Act {
     Toggle(String),
     /// Hide the local component when publishing, or show it again.
     Hide(NodeId, bool),
+    /// Open a component's documentation link.
+    OpenDocs(String),
 }
 
 /// Stable egui id for the assets drag payload.
@@ -254,10 +264,10 @@ fn matches(name: &str, q: &str) -> bool {
     q.is_empty() || name.to_lowercase().contains(q)
 }
 
-/// A fingerprint of what the session read for the enabled libraries.
+/// A fingerprint of what the session read for the listed libraries.
 fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for l in &doc.libraries.enabled {
+    for l in library::listed_links(doc) {
         l.id.hash(&mut h);
         match app.session.libraries.cached(&l.path) {
             Some(Ok(lib)) => (Arc::as_ptr(lib) as usize).hash(&mut h),
@@ -278,8 +288,9 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64))
     let local_styles = library::local_styles(doc).filter(|s| matches(&s.name, q)).map(StyleRow::of).collect();
     let mut updates = 0;
     let mut libraries = Vec::new();
-    for l in &doc.libraries.enabled {
-        let mut sec = Section { id: l.id.clone(), name: l.name.clone(), doc: None, error: None, tiles: Vec::new(), styles: Vec::new() };
+    for l in library::listed_links(doc) {
+        let builtin = is_builtin_link(&l.path);
+        let mut sec = Section { id: l.id.clone(), name: l.name.clone(), builtin, doc: None, error: None, tiles: Vec::new(), styles: Vec::new() };
         match app.session.libraries.cached(&l.path) {
             Some(Ok(lib)) if lib.manifest.id == l.id => {
                 updates += library::pending(doc, lib).count();
@@ -343,7 +354,7 @@ pub(crate) fn refresh_libraries(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
-/// The search field with the libraries button; returns the lowercase query.
+/// The search field with the design-system map and libraries buttons; returns the lowercase query.
 fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     let t = Tokens::get(ui.ctx());
     let filter_id = Id::unique("asset_filter");
@@ -351,7 +362,7 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     let (fr, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
     // Mirrored, the field starts at the row's right end and the Libraries button ends it on the left.
     let rtl = rtl(ui);
-    let field = flip_rect(rtl, fr, Rect::from_min_max(pos2(fr.min.x + 12.0, fr.min.y + 8.0), pos2(fr.max.x - 44.0, fr.max.y - 4.0)));
+    let field = flip_rect(rtl, fr, Rect::from_min_max(pos2(fr.min.x + 12.0, fr.min.y + 8.0), pos2(fr.max.x - 72.0, fr.max.y - 4.0)));
     let r = crate::widgets::search_box(ui, field, Id::unique("asset_filter_field"), &mut filter, tr("Search assets"));
     if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         filter.clear();
@@ -365,6 +376,10 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     icons::paint(ui.painter(), br.shrink(4.0), Icon::Library, t.icon);
     if bresp.clicked() {
         app.ui.libraries = true;
+    }
+    let mr = br.translate(vec2(if rtl { 28.0 } else { -28.0 }, 0.0));
+    if crate::widgets::icon_button_at(ui, Id::unique("asset_map_btn"), mr, Icon::Branch, tr("Design system map")) {
+        app.ui.design_map = true;
     }
     filter.trim().to_lowercase()
 }
@@ -397,7 +412,7 @@ fn updates_banner(app: &mut FigApp, ui: &mut Ui, w: f32, count: usize) {
 }
 
 /// A section title row.
-fn title(ui: &mut Ui, w: f32, text: &str) {
+pub(super) fn title(ui: &mut Ui, w: f32, text: &str) {
     let t = Tokens::get(ui.ctx());
     let (hr, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
     let rtl = rtl(ui);
@@ -470,7 +485,7 @@ fn folders(
 }
 
 /// Secondary text, wrapped to the panel.
-fn hint(ui: &mut Ui, text: &str) {
+pub(super) fn hint(ui: &mut Ui, text: &str) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
     let galley = ui.painter().layout(text.to_string(), regular(11.0), t.text_secondary, (w - PAD * 2.0).max(40.0));
@@ -536,17 +551,29 @@ fn tiles(ui: &mut Ui, w: f32, src: &Source, list: &[Tile], thumbs: &Thumbs, want
             let name_colour = if own_hidden { t.text_secondary } else { t.text };
             let name_at = pos2(if rtl { r.max.x } else { x }, label.center().y);
             crate::bidi::paint_name_from(ui.painter(), name_at, rtl, &item.label, regular(11.0), name_colour, tile);
-            if *src == Source::Local {
+            let local = *src == Source::Local;
+            if local || !item.docs_url.is_empty() {
                 crate::right::context_popup(&resp).show(|ui| {
-                    if crate::right::menu_check(ui, item.hidden, tr("Hide when publishing"), "") {
+                    if local && crate::right::menu_check(ui, item.hidden, tr("Hide when publishing"), "") {
                         *act = Some(Act::Hide(item.id, !item.hidden));
+                        ui.close();
+                    }
+                    // Lined up with Hide when publishing when that shows.
+                    let view = |ui: &mut Ui| {
+                        let label = tr("View documentation");
+                        if local { crate::right::menu_item_beside_checks(ui, label, "") } else { crate::right::menu_item(ui, label, "") }
+                    };
+                    if !item.docs_url.is_empty() && view(ui) {
+                        *act = Some(Act::OpenDocs(item.docs_url.clone()));
                         ui.close();
                     }
                 });
             }
+            // The name heads the tooltip, with the description under it.
+            let heading = if item.description.is_empty() { item.name.clone() } else { format!("{}\n{}", item.name, item.description) };
             let resp = resp.on_hover_text(trf(
                 "{name}\nDrag onto the canvas, or click to place in the middle of the view.\nHold Alt (Option) while dropping onto an instance to swap it.",
-                &[("name", &item.name)],
+                &[("name", &heading)],
             ));
             if resp.drag_started() {
                 *act = Some(Act::Drag(AssetDrag { src: src.clone(), component: item.id, set: item.set }));
@@ -663,6 +690,10 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         libraries_view(app, ui);
         return;
     }
+    if app.ui.design_map {
+        super::design_map::show(app, ui);
+        return;
+    }
     let w = ui.available_width();
     let Ok(ds) = app.session.ds() else { return };
     let doc = ds.doc.clone();
@@ -707,9 +738,14 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             hint(ui, if q.is_empty() { tr("No styles yet.") } else { tr("No matching styles") });
         }
         style_rows(ui, w, &Source::Local, &listing.local_styles, &mut act);
+        let mut builtin_titled = false;
         for sec in &listing.libraries {
             crate::widgets::separator(ui);
             ui.add_space(4.0);
+            if sec.builtin && !builtin_titled {
+                builtin_titled = true;
+                title(ui, w, tr("Built-in libraries"));
+            }
             let open = !q.is_empty() || !collapsed.contains(&sec.id);
             if fold_title(ui, w, &sec.name, open, false) {
                 act = Some(Act::Toggle(sec.id.clone()));
@@ -748,6 +784,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
                 app.run("component.hideWhenPublishing", json!({"ids": [id], "on": on}));
             }
         }
+        Some(Act::OpenDocs(url)) => crate::component_panel::open_docs(app, &url),
         Some(Act::Toggle(id)) => {
             let mut c = collapsed;
             if !c.remove(&id) {
@@ -884,26 +921,31 @@ struct PublishForm {
     description: Option<String>,
 }
 
-/// The libraries view: publish this file, and the library files this file uses.
-fn libraries_view(app: &mut FigApp, ui: &mut Ui) {
+/// A view's header: Back to assets (true when clicked) and the view's `name`, then a separator.
+pub(super) fn back_header(ui: &mut Ui, w: f32, id: &str, name: &str) -> bool {
     let t = Tokens::get(ui.ctx());
-    let w = ui.available_width();
     let (hr, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
     // Mirrored, Back is at the header's right end and points right.
     let rtl = rtl(ui);
     let back = Rect::from_center_size(pos2(flip_x(rtl, hr, hr.min.x + 24.0), hr.center().y), vec2(24.0, 24.0));
-    let bresp = ui.interact(back, Id::unique("asset_libraries_back"), Sense::click()).tip(tr("Back to assets"));
+    let bresp = ui.interact(back, Id::unique(id), Sense::click()).tip(tr("Back to assets"));
     if bresp.hovered() {
         ui.painter().rect_filled(back, CornerRadius::same(5), t.hover);
     }
     icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(back), if rtl { Icon::ChevronRight } else { Icon::ChevronLeft }, t.icon);
     let title_x = if rtl { back.min.x - 6.0 } else { back.max.x + 6.0 };
-    ui.painter().text(pos2(title_x, hr.center().y), start_align(rtl), tr("Libraries"), semibold(12.0), t.text);
-    if bresp.clicked() {
+    ui.painter().text(pos2(title_x, hr.center().y), start_align(rtl), name, semibold(12.0), t.text);
+    crate::widgets::separator(ui);
+    bresp.clicked()
+}
+
+/// The libraries view: publish this file, and the library files this file uses.
+fn libraries_view(app: &mut FigApp, ui: &mut Ui) {
+    let w = ui.available_width();
+    if back_header(ui, w, "asset_libraries_back", tr("Libraries")) {
         app.ui.libraries = false;
         return;
     }
-    crate::widgets::separator(ui);
     let Ok(doc) = app.session.doc().cloned() else { return };
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         publish_form(app, ui, w, &doc);
@@ -989,6 +1031,17 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
                 exclude.push(json!(c));
             }
         }
+    }
+    let guidelines: Vec<&str> = library::guideline_documents(doc).map(|(n, _)| n.name.as_str()).collect();
+    if !guidelines.is_empty() {
+        crate::widgets::sublabels(ui, tr("Guidelines"), None);
+        hint(
+            ui,
+            &trf(
+                "Published with the library, for agents in files that use it: {names}. A document whose name starts with . or _ stays out.",
+                &[("names", &guidelines.join(", "))],
+            ),
+        );
     }
     ui.add_space(8.0);
     let description = form.description.clone().unwrap_or_else(|| m.map(|m| m.description.clone()).unwrap_or_default());

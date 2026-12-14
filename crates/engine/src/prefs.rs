@@ -89,6 +89,10 @@ pub struct Prefs {
     /// kept as recovery copies and open again, still unsaved, at the next start (off: quitting
     /// asks to save them).
     pub keep_unsaved: bool,
+    /// Someone starting a spotlight in a live session takes your view and page along
+    /// (`pref.followSpotlight`, on by default). Off: your view stays and the spotlight's banner
+    /// offers to follow.
+    pub follow_spotlight: bool,
     /// `figcraft://` invite links open this app (`collab.registerLinks`); `None`: on for installed
     /// builds, off for development builds.
     pub invite_links: Option<bool>,
@@ -157,6 +161,10 @@ pub struct Prefs {
     /// The colour picker's contrast section is open: its level choice shows, and lines on the
     /// colour area part the colours that pass from those that fail.
     pub contrast_open: bool,
+    /// What the colour picker's contrast row judges every layer as, picked by hand. Missing:
+    /// each layer's own (its text by size, else graphics).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_contrast_category")]
+    pub contrast_category: Option<crate::contrast::Category>,
     /// The View menu's toggles turned on or off (rulers, pixel grid, snapping…), by command id:
     /// files opened or made later start with them. Missing: the toggle's default.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -225,6 +233,11 @@ fn read_connect_agents<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::R
     Ok(Value::deserialize(d)?.as_bool())
 }
 
+/// Reads `contrast_category`; anything but a known category reads as each layer's own.
+fn read_contrast_category<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<crate::contrast::Category>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
 /// The agent settings every Craft app saves (camelCase: `allowAgentControl`, `controlPort`,
 /// `readRoot`, `writeRoot`, `whenAppClosed`).
 pub use craft_control::agents::{AgentSettings, WhenAppClosed};
@@ -277,6 +290,7 @@ impl Default for Prefs {
             auto_save: false,
             start_on_home: false,
             keep_unsaved: false,
+            follow_spotlight: true,
             invite_links: None,
             plugins: Vec::new(),
             plugin_settings: BTreeMap::new(),
@@ -297,6 +311,7 @@ impl Default for Prefs {
             home_order: "desc".into(),
             contrast_aaa: false,
             contrast_open: false,
+            contrast_category: None,
             view: BTreeMap::new(),
             design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),

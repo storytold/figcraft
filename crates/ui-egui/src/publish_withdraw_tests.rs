@@ -31,3 +31,20 @@ fn unchecking_an_offered_style_publishes_without_it() {
     let offered = |name: &str| m.styles.iter().any(|st| st.name == name && st.published);
     assert!(offered("Alpha") && !offered("Beta"), "{:?}", m.styles);
 }
+
+#[test]
+fn the_form_names_the_guidelines_that_go_along() {
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "paint", "name": "Alpha", "value": [{"type": "solid", "color": "#0D99FF"}]})).unwrap();
+    s.execute("node.create", &json!({"type": "document", "name": "Voice", "markdown": "Short sentences."})).unwrap();
+    s.execute("node.create", &json!({"type": "document", "name": "_Notes", "markdown": "Not ready."})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.app.ui.left_tab = crate::LeftTab::Assets;
+    u.app.ui.libraries = true;
+    u.frame(vec![]);
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    let texts = crate::live_tests::texts(&shapes);
+    assert!(texts.iter().any(|(t, _, _)| t == "Guidelines"), "a Guidelines section");
+    let hint = texts.iter().map(|(t, _, _)| t).find(|t| t.starts_with("Published with the library")).expect("the documents that go along");
+    assert!(hint.contains("Voice") && !hint.contains("_Notes"), "{hint}");
+}

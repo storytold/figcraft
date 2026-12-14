@@ -161,12 +161,14 @@ pub fn specs() -> Vec<CommandSpec> {
             for (c, copy) in children.iter().zip(&copied) {
                 copies.extend(doc.subtree(*c).into_iter().zip(doc.subtree(*copy)));
             }
-            // The copy keeps the page's colour, flows (pointing at the copied frames), prototype settings and guides.
+            // The copy keeps the page's colour, flows (pointing at the copied frames), prototype settings,
+            // audio tracks (sharing their files) and guides.
             let guides = doc.get(src)?.guides.clone();
             doc.get_mut(np)?.guides = guides;
-            if let NodeKind::Page { background, flows, prototype, .. } = doc.get(src)?.kind.clone()
-                && let NodeKind::Page { background: b, flows: f, prototype: pr, .. } = &mut doc.get_mut(np)?.kind
+            if let NodeKind::Page { background, flows, prototype, audio, .. } = doc.get(src)?.kind.clone()
+                && let NodeKind::Page { background: b, flows: f, prototype: pr, audio: a, .. } = &mut doc.get_mut(np)?.kind
             {
+                *a = audio;
                 *b = background;
                 *f = flows
                     .into_iter()

@@ -101,6 +101,44 @@ pub struct StrokeProps {
     /// A brush the stroke is drawn with instead of a plain band (`None`: plain).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brush: Option<Brush>,
+    /// A hand-drawn wobble the stroke follows instead of its path (`None`: the path itself).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic: Option<Box<DynamicStroke>>,
+}
+
+/// A dynamic stroke: the stroke drawn along its path moved from side to side like a hand-drawn
+/// line, by a repeatable (seeded) sequence, so every redraw and export draws the same wobble.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DynamicStroke {
+    /// How often the line changes direction: turns per 100 units of path length, 0.1..100.
+    pub frequency: f64,
+    /// How far the line strays from its path at most, in local units, 0..100.
+    pub wiggle: f64,
+    /// How smoothly it turns, 0..1 (0: sharp zigzags, 1: round curves).
+    pub smoothing: f64,
+}
+
+impl Default for DynamicStroke {
+    fn default() -> Self {
+        Self { frequency: 10.0, wiggle: 2.0, smoothing: 0.5 }
+    }
+}
+
+impl DynamicStroke {
+    pub const MAX_FREQUENCY: f64 = 100.0;
+    pub const MAX_WIGGLE: f64 = 100.0;
+
+    /// Every value in range (NaN: the default).
+    pub fn sanitized(&self) -> Self {
+        let d = Self::default();
+        let c = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        Self {
+            frequency: c(self.frequency, 0.1, Self::MAX_FREQUENCY, d.frequency),
+            wiggle: c(self.wiggle, 0.0, Self::MAX_WIGGLE, d.wiggle),
+            smoothing: c(self.smoothing, 0.0, 1.0, d.smoothing),
+        }
+    }
 }
 
 /// A brush stroke: the stroke drawn with a built-in brush shape (`preset`, an id of
@@ -119,11 +157,15 @@ pub struct Brush {
     /// Scatter: how far copies stray from the path, in stroke weights, 0..4.
     pub scatter: f64,
     pub seed: u32,
+    /// Drawn from the path's end to its start: a stretch shape turned end for end, scatter copies
+    /// laid from the end and pointing back along the path.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reversed: bool,
 }
 
 impl Default for Brush {
     fn default() -> Self {
-        Self { preset: String::new(), spacing: 1.5, size_jitter: 0.0, rotation_jitter: 0.0, scatter: 0.0, seed: 0 }
+        Self { preset: String::new(), spacing: 1.5, size_jitter: 0.0, rotation_jitter: 0.0, scatter: 0.0, seed: 0, reversed: false }
     }
 }
 
@@ -143,6 +185,7 @@ impl Brush {
             rotation_jitter: c(self.rotation_jitter, 0.0, 1.0, 0.0),
             scatter: c(self.scatter, 0.0, 4.0, 0.0),
             seed: self.seed,
+            reversed: self.reversed,
         }
     }
 
@@ -173,6 +216,7 @@ impl Default for StrokeProps {
             dash_cap: None,
             width_profile: None,
             brush: None,
+            dynamic: None,
         }
     }
 }
@@ -192,10 +236,16 @@ impl StrokeProps {
     }
 
     /// The widest the stroke gets anywhere along the path (the weight, scaled by a width profile
-    /// and widened by a brush's reach).
+    /// and widened by a brush's reach and, on both sides, a dynamic stroke's wiggle).
     pub fn max_weight(&self) -> f64 {
+        self.max_weight_at(self.weight)
+    }
+
+    /// [`Self::max_weight`] of a band `weight` wide (one of a rectangle's individual side weights).
+    pub fn max_weight_at(&self, weight: f64) -> f64 {
         let scale = self.profile().map_or(1.0, WidthProfile::max_scale);
-        self.weight * self.brush.as_ref().map_or(scale, |b| b.reach_factor(scale))
+        let wiggle = self.dynamic.as_ref().map_or(0.0, |d| d.sanitized().wiggle);
+        weight * self.brush.as_ref().map_or(scale, |b| b.reach_factor(scale)) + 2.0 * wiggle
     }
 
     /// The miter limit as the angle (degrees) below which joins bevel: limit = 1 / sin(angle / 2),

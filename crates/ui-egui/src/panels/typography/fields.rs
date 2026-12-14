@@ -5,8 +5,8 @@ use super::spacing::{SpacingField, commit_spacing, parse_letter_spacing, parse_l
 use super::{
     Arc, DecorationLength, Document, FEATURES, FIELD_H, FieldEdit, FigApp, Icon, Id, Lead, LeadingTrim, ListStyle, MIXED, NodeId, SIZES, Sense, TABS,
     TextAlignH, TextAlignV, TextAutoResize, TextCase, TextData, TextDecoration, TextDirection, TextStyle, Tokens, Ui, Value, VariableType, WordBreak,
-    common, field_row, icons, json, live, menu_item, menu_popup, regular, row, semibold, text_style_params, tr, tr_noop, trf, trim_num, uniform,
-    vec2, widgets,
+    common, field_row, icons, json, layer_fonts, live, menu_item, menu_popup, more_features, regular, row, semibold, text_style_params, tr, tr_noop,
+    trf, trim_num, uniform, vec2, widgets,
 };
 
 /// The font rows: family, style and size, line height and letter spacing.
@@ -234,7 +234,9 @@ fn family_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], family: Option<&str
         ask = offer && local_fonts_item(ui);
         ask
     };
-    let pick = font_picker(ui, &resp, family, w.max(240.0), before_search);
+    // Without a live preview's fonts (In this file lists what the file itself uses).
+    let doc = app.session.ds().ok().map(|ds| ds.document_itself().as_ref());
+    let pick = font_picker(ui, &resp, family, w.max(240.0), doc, before_search);
     if ask {
         app.services.ask_for_local_fonts();
     }
@@ -476,15 +478,23 @@ fn type_settings(
         widgets::label(ui, &face_name, t.text_secondary);
         position_row(app, ui, doc, ids, apply_style, w);
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-            for (tag, label, default_on) in FEATURES {
-                let state = common(doc, ids, |n| n.kind.text().map(|t| t.features.get(tag).copied())).flatten();
-                let on = state.map(|s| s.unwrap_or(default_on));
-                let supported = face.as_ref().is_none_or(|f| f.has_feature(tag.as_bytes().try_into().unwrap_or(b"    ")));
-                if feature_row(ui, tag, tr(label), on, supported) {
+            let state_of = |tag: &str| common(doc, ids, |n| n.kind.text().map(|t| t.features.get(tag).copied())).flatten();
+            // Every font of the layers the features change; None when one isn't available.
+            let fonts: Option<Vec<_>> = layer_fonts(doc, ids).iter().map(|(f, s)| figcraft_text::find_face(f, s)).collect();
+            let has = |tag: &str| fonts.as_ref().map(|fs| <[u8; 4]>::try_from(tag.as_bytes()).is_ok_and(|t| fs.iter().all(|f| f.has_feature(&t))));
+            let core = FEATURES.iter().map(|&(tag, label, on)| (vec![tag.to_owned()], tr(label).to_owned(), on));
+            // The rest only where every selected font has them.
+            let more = more_features(|tag| has(tag) == Some(true));
+            for (tags, label, default_on) in core.chain(more) {
+                let mut states = tags.iter().map(|tag| state_of(tag).map(|s| s.unwrap_or(default_on)));
+                let first = states.next().flatten();
+                let on = if states.all(|s| s == first) { first } else { None };
+                if feature_row(ui, &tags.join(" "), &label, on, tags.iter().all(|t| has(t).unwrap_or(true))) {
                     let want = !on.unwrap_or(false);
                     // Back to the font's default clears the override.
                     let v = if want == default_on { Value::Null } else { json!(want) };
-                    app.run("text.setFeatures", json!({"ids": ids, "features": {tag: v}}));
+                    let features: serde_json::Map<String, Value> = tags.into_iter().map(|t| (t, v.clone())).collect();
+                    app.run("text.setFeatures", json!({"ids": ids, "features": features}));
                 }
             }
         });

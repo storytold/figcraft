@@ -438,7 +438,8 @@ fn preview(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, settings: 
         }
         _ => {
             let px = ui.available_width() * ui.ctx().pixels_per_point();
-            let tex = crate::assets_panel::thumbnail_for_setting(ui.ctx(), doc, id, &setting, px);
+            // The preview leaves out what the export does (fills hidden from exports).
+            let tex = crate::assets_panel::thumbnail_for_setting(ui.ctx(), &doc.for_export(), id, &setting, px);
             ui.data_mut(|d| {
                 d.insert_temp(
                     cache_id,

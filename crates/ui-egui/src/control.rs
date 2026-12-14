@@ -1066,10 +1066,11 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
     let key = p.get("key").and_then(Value::as_str).ok_or("`key` required")?;
     let m = figcraft_engine::keymap::Mods { shift: b(p, "shift"), alt: b(p, "alt"), cmd: b(p, "cmd"), ctrl: b(p, "ctrl") };
     let platform = crate::shortcuts::platform();
-    use figcraft_engine::keymap::{Context, lookup, normalize};
+    use figcraft_engine::keymap::{Context, lookup_where, normalize};
     // Text editing keys go to the editor (after the shortcuts live while editing).
     if app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false) {
-        if let Some(bd) = lookup(platform, Context::Text, key, m).filter(|bd| (m.cmd || m.alt || m.ctrl) && crate::shortcuts::applies(app, bd)) {
+        if let Some(bd) = lookup_where(platform, Context::Text, key, m, |bd| crate::shortcuts::applies(app, bd)).filter(|_| m.cmd || m.alt || m.ctrl)
+        {
             crate::menus::invoke(app, bd.id);
             return Ok(json!({"command": bd.id}));
         }
@@ -1093,7 +1094,7 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
         let r = crate::comments::step(app, ctx, if matches!(key, "ArrowUp" | "Up") { -1 } else { 1 });
         return Ok(json!({"comment": r.and_then(|v| v.get("id").cloned())}));
     }
-    if let Some(bd) = lookup(platform, Context::Canvas, key, m).filter(|bd| crate::shortcuts::applies(app, bd)) {
+    if let Some(bd) = lookup_where(platform, Context::Canvas, key, m, |bd| crate::shortcuts::applies(app, bd)) {
         crate::shortcuts::run_binding(app, bd.id);
         return Ok(json!({"command": bd.id}));
     }
@@ -1608,6 +1609,31 @@ fn document_of(p: &Value) -> Option<&Value> {
 
 /// Run `f` with the request's `document` in front and the user's tab back afterwards, else on the
 /// tab in front (the same swap a command run in the background makes).
+/// What `ui.render` asks for: its scale, the file to write, and the layers to draw as
+/// `file.export` picks them (the ids given, else the selection, else the page).
+pub(crate) fn render_request(p: &Value) -> (f64, Option<String>, Value) {
+    let scale = p.get("scale").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.01, figcraft_doc::ExportSize::MAX_SCALE);
+    let path = p.get("path").and_then(Value::as_str).map(str::to_owned);
+    let ids: Vec<figcraft_doc::NodeId> =
+        p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(figcraft_engine::params::id_of).collect()).unwrap_or_default();
+    let targets = if ids.is_empty() { json!({}) } else { json!({"ids": ids}) };
+    (scale, path, targets)
+}
+
+/// `ids` as a PNG drawn as the canvas draws them (a render shows the design: fills hidden from
+/// exports included), written to `path` or answered as base64 `data`.
+pub(crate) fn render_png(doc: &figcraft_doc::Document, ids: &[figcraft_doc::NodeId], scale: f64, path: Option<String>) -> Result<Value, String> {
+    use base64::Engine as _;
+    let bytes = figcraft_engine::cmd::file::design_bytes(doc, ids, figcraft_doc::ExportFormat::Png, scale).map_err(|e| e.to_string())?;
+    match path {
+        Some(path) => {
+            figcraft_engine::file_access::write(&path, &bytes).map_err(|e| e.to_string())?;
+            Ok(json!({"path": path, "bytes": bytes.len(), "format": "png"}))
+        }
+        None => Ok(json!({"format": "png", "data": base64::engine::general_purpose::STANDARD.encode(&bytes)})),
+    }
+}
+
 pub(crate) fn in_document<T>(app: &mut FigApp, p: &Value, f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
     let Some(target) = document_of(p) else { return f(&mut app.session) };
     let forward = app.session.bring_forward(target).map_err(|e| e.to_string())?;
@@ -1764,17 +1790,11 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             Ok(app.inspect())
         }
         "ui.render" => {
-            let scale = p.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
-            let ids: Vec<figcraft_doc::NodeId> =
-                p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(figcraft_engine::params::id_of).collect()).unwrap_or_default();
-            let mut params = json!({"format": "png", "scale": scale});
-            if let Some(path) = p.get("path").and_then(Value::as_str) {
-                params["path"] = json!(path);
-            }
-            if !ids.is_empty() {
-                params["ids"] = json!(ids);
-            }
-            in_document(app, p, |s| s.execute("file.export", &params).map_err(|e| e.to_string()))
+            let (scale, path, targets) = render_request(p);
+            in_document(app, p, |s| {
+                let ids = figcraft_engine::cmd::file::export_ids(s, &targets).map_err(|e| e.to_string())?;
+                render_png(s.doc().map_err(|e| e.to_string())?, &ids, scale, path)
+            })
         }
         "app.quit" => {
             // With Keep unsaved files when quitting on, unsaved files are kept for the next start

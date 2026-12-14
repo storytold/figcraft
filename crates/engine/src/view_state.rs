@@ -45,6 +45,10 @@ pub struct ViewState {
     /// Minimized interface (Shift+Cmd/Ctrl+\): the navigation bar and both sidebars are collapsed
     /// and the toolbar stays; the right sidebar shows while something is selected.
     pub ui_minimized: bool,
+    /// Edit variants together: an edit to a layer inside a variant also goes to the layers with the
+    /// same name path in its set's other variants. A working mode, never saved.
+    #[serde(skip)]
+    pub variant_multi_edit: bool,
 }
 
 impl Default for ViewState {
@@ -76,6 +80,7 @@ impl Default for ViewState {
             snap_pixel: true,
             ui_hidden: false,
             ui_minimized: false,
+            variant_multi_edit: false,
         }
     }
 }
@@ -141,6 +146,11 @@ impl ViewState {
     /// Whether the pixel grid draws: it's on and the canvas is zoomed in to 400% or more.
     pub fn pixel_grid_shown(&self) -> bool {
         self.pixel_grid && self.zoom >= Self::PIXEL_GRID_ZOOM - 1e-9
+    }
+    /// Whether the rulers draw: they're on and the interface isn't hidden (Cmd/Ctrl+\ hides them
+    /// with the rest of the UI; showing the UI again brings them back).
+    pub fn rulers_shown(&self) -> bool {
+        self.rulers && !self.ui_hidden
     }
     /// Pixel preview's resolution (rendered pixels per page pixel) when it's on and zoomed in past
     /// it; below that the canvas is already coarser than the preview.

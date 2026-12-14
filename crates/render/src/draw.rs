@@ -285,7 +285,10 @@ fn side_strokes(n: &Node) -> Option<Arc<BezPath>> {
         return None;
     }
     let c = &n.corners;
-    Some(Arc::new(if c.uniform() == Some(0.0) {
+    // A dynamic stroke wobbles each side's band along the shape's own path.
+    Some(Arc::new(if props.dynamic.is_some() {
+        cut_side_strokes(n, &figcraft_doc::geometry::shape_path(n)?, sides)
+    } else if c.uniform() == Some(0.0) {
         figcraft_pathops::rect_side_strokes(n.width, n.height, sides, props.align)
     } else if c.style.is_round() {
         figcraft_pathops::rounded_side_strokes(n.width, n.height, c.radii, c.smoothing, sides, props.align)
@@ -294,10 +297,10 @@ fn side_strokes(n: &Node) -> Option<Arc<BezPath>> {
     }))
 }
 
-/// A plain stroke: no dashes, width profile or brush.
+/// A plain stroke: no dashes, width profile, brush or wobble.
 fn plain_stroke(n: &Node) -> bool {
     let props = &n.stroke;
-    props.dashes.is_empty() && props.profile().is_none() && props.brush.is_none()
+    props.dashes.is_empty() && props.profile().is_none() && props.brush.is_none() && props.dynamic.is_none()
 }
 
 /// Whether a closed node's inside/outside stroke is an even-odd ring of two outlines ([`ring`]).
@@ -357,7 +360,10 @@ pub(crate) fn ring(n: &Node, inset: f64) -> Option<BezPath> {
 fn cut_side_strokes(n: &Node, path: &BezPath, sides: [f64; 4]) -> BezPath {
     let band = |weight| figcraft_pathops::stroke_outline(path, &figcraft_doc::StrokeProps { weight, sides: None, ..n.stroke.clone() }, true);
     if sides.iter().all(|w| *w == sides[0]) {
-        return band(sides[0]);
+        // Side strokes fill even-odd: a centred band (non-zero, where a wobble or brush overlaps
+        // itself) is simplified first, as the cut sides below are by their boolean.
+        let b = band(sides[0]);
+        return if n.stroke.align == StrokeAlign::Center { figcraft_pathops::simplify(&b).unwrap_or(b) } else { b };
     }
     let (w, h) = (n.width, n.height);
     let mid = w.min(h) / 2.0;
@@ -380,6 +386,27 @@ fn cut_side_strokes(n: &Node, path: &BezPath, sides: [f64; 4]) -> BezPath {
         }
     }
     out
+}
+
+/// A text layout's glyph outlines grouped by style, in style order: each style's glyphs, then its
+/// decorations, in the layout's own space (as the canvas and PDF group them).
+pub fn text_style_paths(layout: &figcraft_text::TextLayout) -> std::collections::BTreeMap<usize, BezPath> {
+    let mut by_style: std::collections::BTreeMap<usize, BezPath> = std::collections::BTreeMap::new();
+    for g in &layout.glyphs {
+        by_style.entry(g.style).or_default().extend(g.path().elements().iter().copied());
+    }
+    for d in &layout.decorations {
+        by_style.entry(d.style).or_default().extend(d.path().elements().iter().copied());
+    }
+    by_style
+}
+
+/// The areas text layer `n`'s strokes paint, a style at a time in its layout's own space, with how
+/// far down the layer that space sits. Stroked there and moved after, a wobble or brush seeded
+/// along the glyphs draws as the canvas draws it.
+pub fn text_stroke_areas(n: &Node) -> Option<(Vec<Arc<BezPath>>, f64)> {
+    let (layout, dy) = figcraft_text::layout_node(n)?;
+    Some((text_style_paths(&layout).values().map(|g| stroke_area(n, g, true)).collect(), dy))
 }
 
 /// The stroke area of a node in local coordinates.
@@ -491,7 +518,10 @@ fn cached_stroke_outline(n: &Node, path: &BezPath, closed: bool) -> Arc<BezPath>
         (p.t.to_bits(), p.scale.to_bits(), p.bias.to_bits()).hash(&mut h);
     }
     if let Some(b) = &props.brush {
-        (&b.preset, b.spacing.to_bits(), b.size_jitter.to_bits(), b.rotation_jitter.to_bits(), b.scatter.to_bits(), b.seed).hash(&mut h);
+        (&b.preset, b.spacing.to_bits(), b.size_jitter.to_bits(), b.rotation_jitter.to_bits(), b.scatter.to_bits(), b.seed, b.reversed).hash(&mut h);
+    }
+    if let Some(d) = &props.dynamic {
+        ("dynamic", d.frequency.to_bits(), d.wiggle.to_bits(), d.smoothing.to_bits()).hash(&mut h);
     }
     let key = h.finish();
     if let Some(p) = locked(stroke_cache()).get(key) {
