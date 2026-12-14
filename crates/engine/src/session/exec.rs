@@ -348,7 +348,12 @@ impl Session {
         after: Option<Arc<Document>>,
     ) {
         if self.live_doc(uid) {
-            self.live_edit(uid, label);
+            match after {
+                // The step ended where a gesture still open began: what it changed up to there syncs
+                // as the step now, the gesture staying open, so its own edits are a step of their own.
+                Some(after) if self.live_read_only(uid).is_none() => self.live_edit_until(uid, label, after),
+                _ => self.live_edit(uid, label),
+            }
             if label.is_some() {
                 self.live_note_step_page(uid, page);
             }
@@ -367,6 +372,23 @@ impl Session {
             if grouped {
                 ds.history.group_step = Some(ds.history.undo.len());
             }
+        }
+    }
+
+    /// Sync live document `uid` as it was at `after` as one step called `label`, while a gesture
+    /// opened since stays open: the document, the gesture and the text shown are put back after.
+    fn live_edit_until(&mut self, uid: u64, label: Option<&str>, after: Arc<Document>) {
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        if ds.preview.is_some() {
+            return self.live_edit(uid, label);
+        }
+        let now = std::mem::replace(&mut ds.doc, after);
+        let (interaction, text_preview) = (ds.interaction.take(), ds.text_preview.take());
+        self.live_edit(uid, label);
+        if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
+            ds.doc = now;
+            ds.interaction = interaction;
+            ds.text_preview = text_preview;
         }
     }
 }

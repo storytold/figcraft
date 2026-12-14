@@ -382,7 +382,9 @@ Returns `{"command": id}` for shortcuts.
 
 Type into the text being edited (start editing with a double-click, `text.edit.begin {id}`, or the
 text tool). `text.edit.begin {ids}` (or Enter with several text layers selected) edits them all at
-once: each keystroke applies to every one from its own caret.
+once: each keystroke applies to every one from its own caret. `text.edit.cut` removes the selected
+characters of every edited layer, as Cut does (a layer with only a caret keeps its text), and
+returns them as `text`.
 
 ### `ui.input {events}`
 

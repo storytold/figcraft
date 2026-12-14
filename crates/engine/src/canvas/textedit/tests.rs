@@ -927,6 +927,124 @@ fn a_batch_ending_the_edit_in_a_live_session_is_one_step() {
     assert_eq!(data(room.s(0), ids[1]).characters, "Two");
 }
 
+/// In a live session a batch that ends one session and types in the next keeps them apart: two
+/// undos take back the second session, then the first.
+#[test]
+fn a_batch_starting_another_session_in_a_live_session_keeps_two_steps() {
+    let mut room = crate::collab_live_tests::Room::new(crate::collab_tests::base(), 1, 8);
+    let ids = texts(room.s(0), &["One", "Two"]);
+    room.settle();
+    let s = room.s(0);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "End"})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "!"})).unwrap();
+    let commands = json!({"commands": [
+        {"command": "text.edit.begin", "params": {"ids": ids}},
+        {"command": "text.edit.key", "params": {"key": "End"}},
+        {"command": "text.edit.insert", "params": {"text": "?"}},
+    ]});
+    s.execute("command.batch", &commands).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Escape"})).unwrap();
+    room.settle();
+    room.check();
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    assert_eq!(data(room.s(0), ids[0]).characters, "One!");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    room.check();
+    assert_eq!(data(room.s(0), ids[0]).characters, "One");
+    assert_eq!(data(room.s(0), ids[1]).characters, "Two");
+}
+
+/// Narrowing to an instance's copy of an emptied main component text, which goes with the main
+/// component's text, ends the edit instead of editing a removed layer.
+#[test]
+fn narrowing_to_a_copy_removed_with_its_main_ends_the_edit() {
+    let mut s = Session::new();
+    let id = |v: serde_json::Value| crate::params::id_of(&v["id"]).unwrap();
+    let frame = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap());
+    let text = id(s.execute("text.create", &json!({"text": "Card", "parent": frame, "x": 0, "y": 0})).unwrap());
+    let comp = id(s.execute("component.create", &json!({"ids": [frame]})).unwrap());
+    let inst = id(s.execute("instance.create", &json!({"component": comp, "x": 300, "y": 0})).unwrap());
+    let doc = s.doc().unwrap();
+    let copy = doc.subtree(inst).into_iter().find(|d| doc.node(*d).is_some_and(|n| n.kind.text().is_some())).unwrap();
+    s.execute("text.edit.begin", &json!({"ids": [text, copy]})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Delete"})).unwrap();
+    assert!(!edit_only(&mut s, copy).unwrap());
+    assert!(s.doc().unwrap().node(copy).is_none(), "the copy went with its main component's text");
+    assert!(s.ds().unwrap().text_edit.is_none(), "the edit ended");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(data(&s, text).characters, "Card");
+}
+
+/// A click into one of the edited layers puts the caret at the character clicked, even when the
+/// layers left empty above it go and the auto layout moves it up.
+#[test]
+fn a_click_narrowing_the_edit_places_the_caret_where_it_was_clicked() {
+    let mut s = Session::new();
+    let id = |v: serde_json::Value| crate::params::id_of(&v["id"]).unwrap();
+    let frame = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 300})).unwrap());
+    let ids: Vec<NodeId> = ["One", "Two words"]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| id(s.execute("text.create", &json!({"text": t, "parent": frame, "x": 0, "y": 60 * i, "props": {"fontSize": 24}})).unwrap()))
+        .collect();
+    s.execute("layout.add", &json!({"ids": [frame]})).unwrap();
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    // Only the first layer's text stays selected; Delete empties it and leaves the second.
+    if let Some(o) = s.ds_mut().unwrap().text_edit.as_mut().and_then(|te| te.others.first_mut()) {
+        o.anchor = o.caret;
+    }
+    s.execute("text.edit.key", &json!({"key": "Delete"})).unwrap();
+    assert_eq!(data(&s, ids[1]).characters, "Two words");
+    let doc = s.doc().unwrap();
+    let Some((l, _)) = figcraft_text::layout_node(doc.node(ids[1]).unwrap()) else { return };
+    if l.glyphs.is_empty() {
+        return; // no fonts
+    }
+    let Some(b) = doc.world_bounds(ids[1]) else { return };
+    let (x, y) = (b.x0 + 0.5, (b.y0 + b.y1) / 2.0);
+    s.pointer(&ev(PointerKind::Down, x, y, false)).unwrap();
+    s.pointer(&ev(PointerKind::Up, x, y, false)).unwrap();
+    assert!(s.doc().unwrap().node(ids[0]).is_none(), "the emptied layer went");
+    let moved = s.doc().unwrap().world_bounds(ids[1]).is_some_and(|nb| (nb.x0, nb.y0) != (b.x0, b.y0));
+    assert!(moved, "the auto layout moved the clicked layer");
+    let te = s.ds().unwrap().text_edit.clone().expect("still editing");
+    assert_eq!((te.id, te.caret), (ids[1], 0), "the caret is where the click was");
+}
+
+/// `text.edit.begin {id}` while several layers are edited ends that edit first: the layers left
+/// empty go, and the new layer is edited alone.
+#[test]
+fn beginning_one_layer_ends_a_several_layers_edit_with_its_cleanup() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["One", "Two", "Three"]);
+    s.execute("text.edit.begin", &json!({"ids": [ids[0], ids[1]]})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Delete"})).unwrap();
+    s.execute("text.edit.begin", &json!({"id": ids[2]})).unwrap();
+    assert!(s.doc().unwrap().node(ids[0]).is_none() && s.doc().unwrap().node(ids[1]).is_none(), "the emptied layers went");
+    let te = s.ds().unwrap().text_edit.clone().expect("editing");
+    assert_eq!(te.id, ids[2]);
+    assert!(te.others.is_empty());
+}
+
+/// `text.edit.cut` removes only selected characters: a layer with only a caret keeps its text.
+#[test]
+fn cut_command_removes_only_selected_characters() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["One", "Two"]);
+    assert!(s.execute("text.edit.cut", &json!({})).is_err(), "nothing is being edited");
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    if let Some(o) = s.ds_mut().unwrap().text_edit.as_mut().and_then(|te| te.others.first_mut()) {
+        o.anchor = o.caret;
+    }
+    let r = s.execute("text.edit.cut", &json!({})).unwrap();
+    assert_eq!((r["text"].as_str(), r["cut"].as_bool()), (Some("One"), Some(true)));
+    assert_eq!(data(&s, ids[0]).characters, "");
+    assert_eq!(data(&s, ids[1]).characters, "Two");
+}
+
 /// An IME's byte-counted delete takes the same number of characters from every layer: one
 /// two-byte character in the first is one character in the others.
 #[test]

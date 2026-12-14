@@ -383,18 +383,27 @@ fn caret_fallback(doc: &Document, id: NodeId) -> Color32 {
 
 /// The edited text's overlay, and one for each layer edited with it, at its own caret and selection.
 fn text_edit_overlays(app: &FigApp, painter: &egui::Painter, t: &Tokens, doc: &Document, te: &figcraft_engine::TextEdit, zoom: f64) {
-    text_edit_overlay(app, painter, t, doc, te, zoom);
+    text_edit_overlay(app, painter, t, doc, Caret { id: te.id, caret: te.caret, anchor: te.anchor, composing: te.preedit.is_some() }, zoom);
     for o in &te.others {
-        let other = figcraft_engine::TextEdit { id: o.id, caret: o.caret, anchor: o.anchor, preedit: None, others: Vec::new(), ..te.clone() };
-        text_edit_overlay(app, painter, t, doc, &other, zoom);
+        text_edit_overlay(app, painter, t, doc, Caret { id: o.id, caret: o.caret, anchor: o.anchor, composing: false }, zoom);
     }
 }
 
-fn text_edit_overlay(app: &FigApp, painter: &egui::Painter, t: &Tokens, doc: &Document, te: &figcraft_engine::TextEdit, zoom: f64) {
+/// One edited layer's caret and selection anchor (char indices), and whether it holds the
+/// composition in progress.
+#[derive(Clone, Copy)]
+struct Caret {
+    id: NodeId,
+    caret: usize,
+    anchor: usize,
+    composing: bool,
+}
+
+fn text_edit_overlay(app: &FigApp, painter: &egui::Painter, t: &Tokens, doc: &Document, te: Caret, zoom: f64) {
     let view = app.preedit_view();
     let edoc: &Document = view.map(|p| &*p.doc).unwrap_or(doc);
     // The composition shows in the layer that holds it, not in the others edited with it.
-    let preedit = view.filter(|_| te.preedit.is_some());
+    let preedit = view.filter(|_| te.composing);
     let Some(text) = TextOnScreen::of(edoc, te.id) else { return };
     // While a field is scrubbed or the colour picker is used on this text, its frame and coloured
     // selection hide too: the selection colour tinted the very characters being changed. The caret

@@ -178,10 +178,13 @@ impl Session {
             // Entering a text selects all of it; in the text being edited, the word. A
             // double-click inside the running edit is an ordinary edit: starting a new session
             // here would replace the IME owner's epoch and drop a composition on a plain gesture.
-            // In one of several layers being edited, editing goes on in that one alone.
-            textedit::edit_only(self, target)?;
-            let editing = self.ds()?.text_edit.as_ref().is_some_and(|te| te.id == target);
+            // In one of several layers being edited, editing goes on in that one alone. The
+            // character is the one clicked, before removing the others left empty moves it.
             let idx = self.text_index_at(target, ev.p())?;
+            if !textedit::edit_only(self, target)? {
+                return Ok(());
+            }
+            let editing = self.ds()?.text_edit.as_ref().is_some_and(|te| te.id == target);
             if editing {
                 textedit::select_word(self, idx)?;
             } else {
@@ -262,8 +265,11 @@ impl Session {
     }
 
     pub(super) fn text_click(&mut self, id: NodeId, ev: &PointerEvent, extend: bool) -> Result<()> {
-        textedit::edit_only(self, id)?;
+        // The character clicked, before removing the layers left empty moves the layer.
         let idx = self.text_index_at(id, ev.p())?;
+        if !textedit::edit_only(self, id)? {
+            return Ok(());
+        }
         textedit::set_caret(self, idx, extend)?;
         self.tool.gesture = Gesture::TextSelect { id };
         Ok(())

@@ -181,6 +181,25 @@ pub fn begin_many(s: &mut Session, ids: &[NodeId]) -> Result<()> {
     Ok(())
 }
 
+/// Start editing text layer `id` alone (`caret`: as for [`begin`]). While several layers are edited
+/// the running edit ends first, a step of its own that removes the layers left empty; `id` is
+/// checked in the document as that leaves it, and a request for a layer it removes is refused with
+/// the running edit kept.
+pub fn begin_one(s: &mut Session, id: NodeId, caret: Option<usize>) -> Result<()> {
+    if s.ds()?.text_edit.as_ref().is_some_and(|te| !te.others.is_empty()) {
+        let after_end = after_end(s)?;
+        let doc: &Document = match &after_end {
+            Some(d) => d,
+            None => s.doc()?,
+        };
+        if !doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) {
+            return Err(EngineError::Other(format!("{id} is not a text layer")));
+        }
+        end(s)?;
+    }
+    begin(s, id, caret, false)
+}
+
 /// The selected layers Enter edits as text: all of them when every one is a text layer.
 pub fn enter_targets(doc: &Document, sel: &[NodeId]) -> Option<Vec<NodeId>> {
     let text = |id: &NodeId| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
@@ -201,26 +220,31 @@ pub(crate) fn edited_at(s: &Session, p: figcraft_geom::Point, pad: f64) -> Optio
 
 /// A click in layer `id`, one of those being edited, puts a caret in that layer alone: editing
 /// goes on there, in the same session and undo step, and the other layers stop taking keys; those
-/// left empty go, as when the edit ends.
-pub(crate) fn edit_only(s: &mut Session, id: NodeId) -> Result<()> {
-    let Some(te) = s.ds()?.text_edit.as_ref().filter(|te| !te.others.is_empty() && edited(te).any(|e| e == id)) else { return Ok(()) };
+/// left empty go, as when the edit ends. When `id` went with them (an emptied main component's
+/// text takes its instances' copies), the edit ends instead and this returns false.
+pub(crate) fn edit_only(s: &mut Session, id: NodeId) -> Result<bool> {
+    let Some(te) = s.ds()?.text_edit.as_ref().filter(|te| !te.others.is_empty() && edited(te).any(|e| e == id)) else { return Ok(true) };
     let left: Vec<NodeId> = edited(te).filter(|e| *e != id).collect();
     let before = s.ds()?.doc.clone();
     remove_emptied(s, left, &before)?;
+    if s.doc()?.node(id).is_none() {
+        end(s)?;
+        return Ok(false);
+    }
     let ds = s.ds_mut()?;
-    let Some(te) = ds.text_edit.as_mut() else { return Ok(()) };
+    let Some(te) = ds.text_edit.as_mut() else { return Ok(true) };
     if let Some(o) = te.others.iter().find(|o| o.id == id).cloned() {
         (te.id, te.caret, te.anchor) = (o.id, o.caret, o.anchor);
         te.preedit = None;
         te.created = false;
         te.editing_session = next_editing_session();
     } else if te.id != id {
-        return Ok(());
+        return Ok(true);
     }
     te.others.clear();
     ds.selection = vec![id];
     ds.revision += 1;
-    Ok(())
+    Ok(true)
 }
 
 thread_local! {

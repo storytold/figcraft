@@ -1016,7 +1016,8 @@ fn copy_or_cut(app: &mut FigApp, ctx: &Context, cut: bool) {
         app.ui.text_copy = figcraft_engine::textedit::selected_rich_text(&app.session);
     }
     if cut && selected.is_some() {
-        let _ = figcraft_engine::textedit::delete_selection(&mut app.session);
+        // The same selection-only Cut automation runs: layers with only a caret keep their text.
+        app.run("text.edit.cut", json!({}));
     }
     if ime_stamp(app) != before {
         note_ime_application_change(app, ctx);

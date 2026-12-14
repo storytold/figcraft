@@ -740,8 +740,22 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let id = req_id("text.edit.begin", p, "id")?;
                 let caret = num(p, "caret").map(|c| c.max(0.0) as usize);
-                textedit::begin(s, id, caret, false)?;
+                textedit::begin_one(s, id, caret)?;
                 ok()
+            }
+        ),
+        spec!(
+            "text.edit.cut",
+            "Cut selected text",
+            "{}  while editing: removes the selected characters of every edited layer (a layer with only a caret keeps its text) → {text (what was cut, each layer's selection on a line of its own; the caller puts it on its clipboard), cut (whether anything was removed)}",
+            true,
+            |s, _| {
+                if s.ds()?.text_edit.is_none() {
+                    return Err(crate::EngineError::Disabled("text.edit.cut".into(), "no text is being edited".into()));
+                }
+                let text = textedit::selected_text(s).filter(|t| !t.is_empty());
+                let cut = text.is_some() && textedit::delete_selection(s)?;
+                Ok(json!({"text": text.unwrap_or_default(), "cut": cut}))
             }
         ),
         spec!("text.edit.insert", "Type text", "{text}", true, |s, p| {
