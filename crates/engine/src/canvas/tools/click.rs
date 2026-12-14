@@ -486,8 +486,9 @@ impl Session {
         let scale = ev.zoom.max(0.01);
         let view = figcraft_render::View { origin: (ev.x - 0.5 / scale, ev.y - 0.5 / scale), scale, width: 1, height: 1 };
         // As the canvas draws it: an image magnified past 2x shows its pixels, so the colour picked
-        // is the pixel under the pointer, not a blend with its neighbours (#2189).
-        let opts = figcraft_render::Options { magnified_image_pixels: true, ..Default::default() };
+        // is the pixel under the pointer, not a blend with its neighbours (#2189), and a section
+        // draws in the interface's tones, so the picked colour must be the one on screen.
+        let opts = figcraft_render::Options { magnified_image_pixels: true, dark_sections: self.ui_dark.unwrap_or(false), ..Default::default() };
         let Some(pix) = figcraft_render::render_view(&doc, ds.page, &view, &opts) else { return Ok(()) };
         let rgba = figcraft_render::to_rgba8(&pix);
         let c = figcraft_color::Color::from_rgba8(

@@ -972,7 +972,13 @@ impl Builder<'_> {
         if w == 0 || h == 0 {
             return Ok(());
         }
-        let xf = view.transform();
+        // The layer is rasterized through `parent_xf` (built from `view.transform()`, then every
+        // ancestor's and the mask's own transform): the mask's placement and the parent's must be
+        // in the key — moving a group whose masked content extends beyond the viewport leaves the
+        // clipped crop and `view.transform()` unchanged, so without `parent_xf` the cached composite
+        // would be reused at its old position. `node_hash` strips the mask's own transform, hence
+        // this.
+        let xf = parent_xf;
         // What the composite shows: each masked sibling's *drawn* content, its own placement
         // included (`node_hash(.., true)`): a sibling moved within `content`'s bounds changes where
         // its pixels land, so it must change the key even though the crop and mask don't. Their
@@ -1402,7 +1408,7 @@ impl Builder<'_> {
             // origin): moving the node moves the layer's place, not what it holds, so the key is
             // the layer's own transform — a drag reuses the blurred layer instead of blurring it
             // again.
-            let key = self.shadow_key(n, u64::MAX, layer_xf);
+            let key = self.shadow_key(n, u64::MAX, layer_xf, Some((w, h)));
             content = self.layers.kept_shadow(key);
             if content.is_none() {
                 let scene = self.content_scene(n, (bx0, by0, w, h), depth)?;
@@ -1448,7 +1454,7 @@ impl Builder<'_> {
             let sigma = s.radius / 2.0 * scale;
             // The shadow's pixels are built in the layer's own space too: the node's place on the
             // page is its separate placement, so a drag keeps the cast shadow.
-            let key = self.shadow_key(n, index as u64, layer_xf);
+            let key = self.shadow_key(n, index as u64, layer_xf, None);
             let (image, at) = match self.layers.kept_shadow(key) {
                 Some(image) => (Some(image), shadow_place(self.doc, n, &silhouette, spread, (x0, y0), (dx, dy))),
                 None => {
@@ -1620,7 +1626,7 @@ impl Builder<'_> {
             if !(s.offset.0.is_finite() && s.offset.1.is_finite() && s.radius.is_finite() && s.spread.is_finite()) {
                 return Err(Unsupported::Effect);
             }
-            let key = self.shadow_key(n, 1u64 << 32 | index as u64, layer_xf);
+            let key = self.shadow_key(n, 1u64 << 32 | index as u64, layer_xf, None);
             let (image, at) = match self.layers.kept_shadow(key) {
                 Some(image) => {
                     let (dx, dy) = (s.offset.0 * scale, s.offset.1 * scale);
@@ -1690,9 +1696,12 @@ impl Builder<'_> {
     /// own placement left out, so a drag keeps its pixels), `xf` (the layer's own placement in its
     /// layer: whole-pixel moves leave it, fractional ones change it), the shadow's place in the
     /// list — plus the document's shape (ids, node count), so another file's nodes at the same
-    /// addresses can't match.
-    fn shadow_key(&self, n: &Node, index: u64, xf: Affine) -> (u64, u64) {
-        layer_key(self.doc, n, index, xf, self.dark_sections)
+    /// addresses can't match. `crop` is the layer's viewport-clipped size, for a layer the frame
+    /// makes (a blur, noise, texture): a wider canvas can expose more of it with the transform and
+    /// corner unchanged, so without the size the cached (narrower) texture would be reused and the
+    /// newly exposed part left missing.
+    fn shadow_key(&self, n: &Node, index: u64, xf: Affine, crop: Option<(u32, u32)>) -> (u64, u64) {
+        layer_key(self.doc, n, index, xf, crop, self.dark_sections)
     }
 
     /// [`shadow_key`] for a masked layer: the contents the mask clips (their hashes) are part of
@@ -2235,7 +2244,7 @@ fn node_hash(doc: &Document, n: &Node, depth: usize, own_transform: bool) -> u64
 /// [`Builder::shadow_key`]: what `n` draws, its layer's placement, and the document's shape.
 #[cfg(test)]
 pub(crate) fn layer_key_for(doc: &Document, n: &Node, index: u64, xf: Affine, dark_sections: bool) -> (u64, u64) {
-    layer_key(doc, n, index, xf, dark_sections)
+    layer_key(doc, n, index, xf, None, dark_sections)
 }
 
 /// `id`'s layer rectangle at its exact device corner (tests: the layer's own placement).
@@ -2244,8 +2253,8 @@ pub(crate) fn layer_rect_for(doc: &Document, id: NodeId, view: &View) -> Option<
     layer_rect_exact_impl(doc, doc.node(id)?, view).ok().flatten()
 }
 
-fn layer_key(doc: &Document, n: &Node, index: u64, xf: Affine, dark_sections: bool) -> (u64, u64) {
-    layer_key_with(doc, n, index, xf, &[], false, None, dark_sections)
+fn layer_key(doc: &Document, n: &Node, index: u64, xf: Affine, crop: Option<(u32, u32)>, dark_sections: bool) -> (u64, u64) {
+    layer_key_with(doc, n, index, xf, &[], false, crop, dark_sections)
 }
 
 /// [`layer_key`], with `masked` — the contents a mask clips — hashed in as well. The mask's own

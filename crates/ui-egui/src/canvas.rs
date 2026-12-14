@@ -86,6 +86,13 @@ pub struct CanvasState {
     /// preview fills the canvas's top-left part).
     #[cfg(not(target_arch = "wasm32"))]
     gpu_uv: [f32; 4],
+    /// Whether this canvas put the process-wide displayed slot on a GPU texture it shows
+    /// ([`figcraft_gpu::canvas::note_displayed`]). Only the window that noted it may clear it: the
+    /// slot is shared by every window, and a detached window (whose own canvas shows nothing on the
+    /// GPU) must not clear the main window's, or the main worker would overwrite pixels still on
+    /// screen.
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_displayed: bool,
     /// The textures registered with egui, by canvas buffer.
     #[cfg(not(target_arch = "wasm32"))]
     gpu_ids: [Option<GpuTexture>; 2],
@@ -248,6 +255,8 @@ impl Default for CanvasState {
             #[cfg(not(target_arch = "wasm32"))]
             gpu_uv: [0.0, 0.0, 1.0, 1.0],
             #[cfg(not(target_arch = "wasm32"))]
+            gpu_displayed: false,
+            #[cfg(not(target_arch = "wasm32"))]
             gpu_ids: [None, None],
             tex_view: None,
             tex_of: None,
@@ -391,7 +400,10 @@ impl CanvasState {
             {
                 self.gpu_tex = None;
                 self.gpu_uv = [0.0, 0.0, 1.0, 1.0];
-                figcraft_gpu::canvas::clear_displayed();
+                if self.gpu_displayed {
+                    figcraft_gpu::canvas::clear_displayed();
+                    self.gpu_displayed = false;
+                }
             }
             if let Some(k) = back {
                 (self.texture, self.tex_view, self.tex_of, self.tex_seq) = (Some(k.texture), Some(k.view), Some(k.of), k.seq);
@@ -422,8 +434,12 @@ impl CanvasState {
         {
             self.gpu_tex = None;
             self.gpu_uv = [0.0, 0.0, 1.0, 1.0];
-            // The GPU buffers are not on screen any more: free them to be drawn into again.
-            figcraft_gpu::canvas::clear_displayed();
+            // The GPU buffers are not on screen any more: free them to be drawn into again — but
+            // only if this window put the shared slot on a GPU texture (another window may still).
+            if self.gpu_displayed {
+                figcraft_gpu::canvas::clear_displayed();
+                self.gpu_displayed = false;
+            }
         }
         self.take_pixels(ctx, done.image, filter);
         self.tex_frame = (done.frame != 0 && !done.coarse).then_some(done.frame);
@@ -983,10 +999,12 @@ fn accept_render(app: &mut FigApp, ctx: &egui::Context, done: Done, shown: Optio
         // sample the old frame's pixels through the new view.
         app.canvas.clear_cpu_texture();
         // egui now samples this GPU buffer: the render thread must not draw into it until a newer
-        // frame replaces it (see `CanvasGpu::write_slot`).
+        // frame replaces it (see `CanvasGpu::write_slot`). Record that this window owns the shared
+        // displayed slot, so only it clears it.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(frame) = done.gpu.as_ref() {
             figcraft_gpu::canvas::note_displayed(frame.slot);
+            app.canvas.gpu_displayed = true;
         }
     } else {
         app.canvas.take_render(ctx, done, filter);

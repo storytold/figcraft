@@ -24,11 +24,13 @@
 //! #1438), both on wgpu's indirect-call validation shaders, which wgpu compiles with every device:
 //! Direct3D 12 took the first `dxcompiler.dll` on the search path, another program's, and failed
 //! on the missing `dxil.dll` beside it; Metal's Intel compiler aborts on them on older Macs. So
-//! the validation shaders are left out: FigCraft draws nothing indirectly, so they would check
-//! nothing. Direct3D 12 compiles with the DXC shipped beside this program, loaded by its absolute
-//! path so no other copy on the search path can be taken ([`shader_compiler`]). Without it (a
-//! build from source, an install made without it) FXC, which is part of Windows, takes over; its
-//! optimizer could spend minutes over the canvas effects' box blur, which is why DXC ships.
+//! Direct3D 12 compiles with FXC, which is part of Windows, unless `WGPU_DX12_COMPILER` names
+//! another or a `dxcompiler.dll` sits beside the executable ([`shader_compiler`], loaded by its
+//! absolute path so no other copy on the search path can be taken). Release packages ship without
+//! DXC: its `dxil.dll` is under Microsoft's proprietary terms, a licence off the repository's
+//! allowlist, and `dxcompiler.dll` without the signed `dxil.dll` produces unsigned DXIL that D3D12
+//! rejects on an end-user machine. Builds from source may drop DXC beside the exe for speed: FXC's
+//! optimizer can spend a while over the canvas effects' box blur.
 //!
 //! Direct3D 12 presents through a composition visual rather than a swap chain on the window
 //! itself (#1915, #2339). The window draws its own frame, and while it is not maximized the system
@@ -182,9 +184,10 @@ pub(crate) fn compiler(chosen: Option<Dx12Compiler>, bundled: Option<PathBuf>) -
     })
 }
 
-/// The DXC shipped next to the executable: its `dxcompiler.dll`, with the `dxil.dll` it validates
-/// with beside it. Only Direct3D 12 has shaders to compile (macOS, Linux and the web don't). The
-/// path is absolute, so no other program's `dxcompiler.dll` on the search path is taken instead.
+/// A DXC placed next to the executable (a source build may drop one there; release packages ship
+/// none): its `dxcompiler.dll`, with the `dxil.dll` it validates with beside it. Only Direct3D 12
+/// has shaders to compile (macOS, Linux and the web don't). The path is absolute, so no other
+/// program's `dxcompiler.dll` on the search path is taken instead.
 #[cfg(windows)]
 fn bundled_dxc() -> Option<PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();

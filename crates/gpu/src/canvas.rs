@@ -132,6 +132,19 @@ impl CanvasGpu {
         if max_side(device) < 8_192 {
             return None;
         }
+        // vello's pipelines are compute: a device without compute (a WebGL2-level `required_limits`
+        // on the recovery path, whose compute/storage limits are zero and whose texture limits can
+        // still be large) would fail pipeline initialization with a validation error that stops the
+        // worker before it can fall back — so decline here and let the CPU draw instead.
+        let limits = device.limits();
+        if limits.max_compute_workgroup_size_x == 0
+            || limits.max_compute_invocations_per_workgroup == 0
+            || limits.max_compute_workgroup_storage_size == 0
+            || limits.max_storage_buffers_per_shader_stage == 0
+            || limits.max_storage_textures_per_shader_stage == 0
+        {
+            return None;
+        }
         let width = width.clamp(1, max_side(device));
         let height = height.clamp(1, max_side(device));
         let renderer = Renderer::new(

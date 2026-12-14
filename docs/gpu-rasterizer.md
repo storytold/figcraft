@@ -1001,11 +1001,14 @@ stays on the fallback list.
   with FXC, whose optimizer took 225 s over the fused box shader on one machine (232 s to the
   first frame, measured). `install` now gives the canvas the device at once and builds the
   effects on a `figcraft-gpu-effects` thread, repainting the window when they are ready; effects
-  stay on the CPU until then, and on platforms where the build fails. Windows packages ship the
-  DXC release v1.8.2502 beside the executable, loaded by its absolute path
-  (`graphics::shader_compiler`; FXC remains the fallback for source builds and `-SkipDxc`), which
-  compiles the same shaders in 1.7 s and 0.4 s and brought the first frame to 3.8 s. Tests:
-  `the_bundled_dxc_is_the_compiler_unless_the_environment_says_otherwise`,
+  stay on the CPU until then, and on platforms where the build fails. Windows packages then
+  shipped the DXC release v1.8.2502 beside the executable, loaded by its absolute path
+  (`graphics::shader_compiler`), which compiles the same shaders in 1.7 s and 0.4 s and brought
+  the first frame to 3.8 s. (Packages no longer ship DXC: `dxil.dll` is under Microsoft's
+  proprietary terms, a licence off the repository's allowlist, and `dxcompiler.dll` without it
+  produces unsigned DXIL that D3D12 rejects. Release builds compile with FXC, part of Windows;
+  FXC remains the compiler unless `WGPU_DX12_COMPILER` or a DXC beside the exe names another.)
+  Tests: `the_bundled_dxc_is_the_compiler_unless_the_environment_says_otherwise`,
   `every_attempt_sets_the_shader_compiler_and_leaves_the_indirect_validation_out`.
 
 
