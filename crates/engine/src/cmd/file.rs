@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.export",
             "Export",
-            "{ids? (default selection, else the page), format? (png|jpg|svg|pdf|webp|xml (an Android Vector Drawable, with `warnings` for what it changed or left out), or fig: the whole file as .fig, experimental, with `warnings` for what was left out; other apps may not open every file; or jam: a board as a FigJam .jam, experimental, its stickies and shapes with text as FigJam's own, other board objects as plain layers, with `warnings` for what was left out or written plainly (a design file is refused); or penpot: the whole file as a Penpot 2.x archive, with warnings for unsupported content), scale? (default 1) | size? (2x|512w|512h or {by: scale|width|height, value}: a scale, or a width or height in pixels), path? (else returns base64 `data`), bleed? (PDF: points, or with a unit: \"3mm\", \"0.125in\", \"9pt\"), cropMarks?, bleedMarks?, cmyk?, outputIntent? (PDF print options; outputIntent: CMYK colour with the profile of its conversion as the output intent), contentsOnly? (default true; false also draws the layers that show in their area), includeBoundingBox? (true: only the layers' own boxes, cutting off shadows and outside strokes), svgOutlineText? (default true), svgSimplifyStroke? (default true), svgIdAttribute? (SVG ids, XML android:name), vdCompat? (XML: bestEffort (default: approximate with a warning)|exact (leave out what can't be exact, with a warning)|ignore (no warnings)), colorProfile? (PNG, JPG and WebP: sameAsFile (default: the document's profile)|srgb|displayP3; colors convert, out-of-gamut ones clip; SVG, XML and RGB PDF output are always sRGB; PDF with cmyk is DeviceCMYK, with outputIntent tagged by its CMYK profile), quality? (JPG: 1-100, default 90)}",
+            "{ids? (default selection, else the page), format? (png|jpg|svg|pdf|webp|xml (an Android Vector Drawable, with `warnings` for what it changed or left out), or fig: the whole file as .fig, experimental, with `warnings` for what was left out; other apps may not open every file; or jam: a board as a FigJam .jam, experimental, its stickies and shapes with text as FigJam's own, other board objects as plain layers, with `warnings` for what was left out or written plainly (a design file is refused); or penpot: the whole file as a Penpot 2.x archive, with warnings for unsupported content; or csv: on a board, the selected table's cells, or a row per selected sticky (Text, Color, Author, Stamps under a header row), quoted per RFC 4180, with `rows`), scale? (default 1) | size? (2x|512w|512h or {by: scale|width|height, value}: a scale, or a width or height in pixels), path? (else returns base64 `data`), bleed? (PDF: points, or with a unit: \"3mm\", \"0.125in\", \"9pt\"), cropMarks?, bleedMarks?, cmyk?, outputIntent? (PDF print options; outputIntent: CMYK colour with the profile of its conversion as the output intent), contentsOnly? (default true; false also draws the layers that show in their area), includeBoundingBox? (true: only the layers' own boxes, cutting off shadows and outside strokes), svgOutlineText? (default true), svgSimplifyStroke? (default true), svgIdAttribute? (SVG ids, XML android:name), vdCompat? (XML: bestEffort (default: approximate with a warning)|exact (leave out what can't be exact, with a warning)|ignore (no warnings)), colorProfile? (PNG, JPG and WebP: sameAsFile (default: the document's profile)|srgb|displayP3; colors convert, out-of-gamut ones clip; SVG, XML and RGB PDF output are always sRGB; PDF with cmyk is DeviceCMYK, with outputIntent tagged by its CMYK profile), quality? (JPG: 1-100, default 90)}",
             false,
             export
         ),
@@ -176,7 +176,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "file.import",
             "Import",
-            "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path), target? (an image: becomes this layer's fill instead of a layer of its own), width? (an image: placed this wide, its height keeping the image's proportions), drag? ([x, y], an image: where a drag from x, y ended; the image takes the box the drag spans at its proportions), files? ([{path | data + name}] in place of one file: placed side by side from x, y in one undo step; returns {ids})}  SVG becomes an editable frame (shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
+            "{path | data (base64) + name, higherFigLimits? (.fig: allow more memory for this import), x?, y?, center? (SVG: centre it on x, y), variables? (REST: the local variables JSON as an object, JSON text or a path), target? (an image: becomes this layer's fill instead of a layer of its own), width? (an image: placed this wide, its height keeping the image's proportions), drag? ([x, y], an image: where a drag from x, y ended; the image takes the box the drag spans at its proportions), files? ([{path | data + name}] in place of one file: placed side by side from x, y in one undo step; returns {ids})}  CSV becomes a board table (warnings when truncated to 50 rows or 20 columns), SVG becomes an editable frame (shapes, text, gradients, masks, effects; with `warnings` for what it left out), images become image layers, .figcraft, .penpot, REST API file JSON, .fig, .sketch and .xd pages are appended with their variables and flows (REST, .fig, .penpot, .sketch and .xd: with `warnings`; those return `summary` {name, pages, layers, images} of the file read)",
             true,
             import
         ),
@@ -202,20 +202,33 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             refresh
         ),
-        spec!("file.moveTab", "Move tab", "{from, to} (indices among open documents)", false, |s, p| {
-            let from = req_index("file.moveTab", p, "from")?;
-            let to = req_index("file.moveTab", p, "to")?;
-            if from >= s.docs.len() || to >= s.docs.len() {
-                return Err(bad("file.moveTab", "no such document"));
+        spec!(
+            "file.moveTab",
+            "Move tab",
+            "{from, to (indices among open documents), group? (a tab group's id: the tab joins it; null: it leaves its group; default: it joins the group of the tabs either side, or stays in its own beside one of its tabs)}  a group's tabs stay side by side → {index (where the tab is now)}",
+            false,
+            |s, p| {
+                let from = req_index("file.moveTab", p, "from")?;
+                let to = req_index("file.moveTab", p, "to")?;
+                if from >= s.docs.len() || to >= s.docs.len() {
+                    return Err(bad("file.moveTab", "no such document"));
+                }
+                let uid = s.docs[from].uid;
+                let group = s.move_tab_group(p.get("group"))?;
+                if from != to {
+                    let active_uid = s.docs.get(s.active).map(|d| d.uid);
+                    let doc = s.docs.remove(from);
+                    s.docs.insert(to, doc);
+                    s.active = active_uid.and_then(|uid| s.docs.iter().position(|d| d.uid == uid)).unwrap_or(0);
+                }
+                // `null` is meant: it takes the tab out of its group. A tab that stays where it is
+                // keeps its group unless one is named.
+                if from != to || group.is_some() {
+                    s.moved_tab(uid, group);
+                }
+                Ok(json!({"index": s.docs.iter().position(|d| d.uid == uid).unwrap_or(to)}))
             }
-            if from != to {
-                let active_uid = s.docs.get(s.active).map(|d| d.uid);
-                let doc = s.docs.remove(from);
-                s.docs.insert(to, doc);
-                s.active = active_uid.and_then(|uid| s.docs.iter().position(|d| d.uid == uid)).unwrap_or(0);
-            }
-            Ok(json!({"index": to}))
-        }),
+        ),
         spec!(
             "file.recover",
             "Recover file",

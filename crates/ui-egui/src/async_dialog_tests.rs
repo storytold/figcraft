@@ -122,6 +122,15 @@ fn the_browser_reads_files_up_to_512_mib() {
 }
 
 #[test]
+fn the_browser_refuses_a_csv_over_the_table_import_limit_before_reading_it() {
+    let max = figcraft_engine::board_table::MAX_CSV_BYTES as f64;
+    assert!(crate::browser_can_read("people.CSV", max).is_ok());
+    let why = crate::browser_can_read("people.CSV", max + 1.0).unwrap_err();
+    assert!(why.contains("people.CSV"), "{why}");
+    assert!(crate::browser_can_read("people.png", max + 1.0).is_ok());
+}
+
+#[test]
 fn open_dialog_opens_picked_contents_as_a_new_unsaved_document() {
     let bytes = figcraft_format::save_bytes(&figcraft_doc::Document::new("Picked"), None).unwrap();
     let mut app = FigApp::new(Session::empty(), Box::new(Contents("Picked.figcraft", bytes)));

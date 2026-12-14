@@ -813,7 +813,7 @@ again from each call back.
 
 `plugins/` in the repository is a workspace of its own: `plugins/sdk` (the crate
 `figcraft-plugin-sdk`, `no_std` with `alloc`) wraps the ABI with serde_json, and
-`plugins/examples` has four plugins:
+`plugins/examples` has seven plugins:
 
 - **Tidy names** (`tidy-names`): cleans up the selected layers' names (extra spaces, the "copy" left
   by duplicating) and optionally their letter case, inside the selection too. Two commands: one
@@ -833,6 +833,41 @@ again from each call back.
 - **Export names** (`export-names`, API 15) offers **Rust** in Developer Mode and saves the names of the selected layers (optionally the
   layers inside them too) as `layer-names.txt`. It reads the document and offers the file with
   `save_file`; FigCraft asks where it goes.
+- **Dial slices** (`dial-slices`, API 4): writes a slice manifest (`MANIFEST.json`) for the selected
+  watch-dial frame(s) — or every `S*_ACTIVE`/`S*_AOD` frame on the page when nothing is selected —
+  listing each layer's intended slice file, its Theme Studio role by naming prefix, frame-relative
+  bounds, centre offset and a pivot candidate for hands. Read-only: it exports no PNGs and renames
+  nothing; the manifest is the handoff document the slice PNGs are exported by hand from. See
+  [Watch faces](watchfaces.md) for the full dial flow (starter, naming, checks, AOD twin).
+- **Tick ring** (`tick-ring`, API 2): makes a radial tick ring around the selected frame (or
+  centred on the selected layer): 60 minute ticks (`mtick_0..59`, majors every fifth) and 12 hour
+  batons (`idx_1..12`, the 12 o'clock baton as an offset pair), created rotated in place in one
+  undo step, with radii and sizes in the parameters form.
+- **Watchface layer names** (`theme-names`, API 2): checks the selected layers' names (or the
+  whole page's) against our team's naming convention for a Theme Studio handoff — the
+  `bg_`/`time_`/`date_`/`comp_`/`hand_`/`aod_`/`label_` prefixes. Check logs the findings and
+  remembers the checked scope with each layer's name for this panel/session only; the panel's
+  Fix button (there is no standalone Fix command) applies to the last Check in this
+  panel/session and renames only the suggested layers in that scope still carrying that name,
+  in one undo step. Where a layer's guid token was recorded at the Check, Fix renames it only
+  if today's token is the same one — a missing or different token counts as changed, so a
+  recreated layer reusing the id cannot rename. A layer recorded *without* a token on a
+  token-capable engine (a layer from a file saved before tokens existed) is skipped and
+  reported separately as tokenless — nothing about it changed, but its identity was never
+  established, so Fix cannot verify it; rename those manually (Check and Fix say how many).
+  Only on an engine without the `guid` field at all is the token gate off, with the
+  name/type/geometry/membership checks deciding exactly as before. If the file is refreshed
+  from another path after the Check (the document name and the checked roots both changed),
+  the remembered scope is invalidated and Fix asks for a fresh Check. The `guid` field is a
+  string hex value; a reply of any other type is
+  treated as no token, which fails closed (a recorded token then counts as changed). The
+  legacy retry is tied to the engine's exact `unknown field \`guid\`` error format: if that
+  format ever changes, the plugin does not silently degrade — Check fails and Fix counts the
+  affected layers unreadable, so nothing is wrongly renamed. At most 200 findings are logged and returned in
+  detail (the rest are counted as omitted, in the log and the result); Fix can still rename
+  omitted ones — narrow the scope and Check again to see the rest. A single finding whose own details exceed the
+  256 KiB byte budget stays omitted even then — narrowing the scope cannot display it, only
+  the counts still show it.
 
 `cargo xtask plugins` (part of `cargo xtask wasm` and `cargo xtask ci`; it needs the
 `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`) checks, tests and

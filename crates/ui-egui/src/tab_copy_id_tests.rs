@@ -88,8 +88,8 @@ fn the_keyboard_opens_a_focused_tabs_menu_and_copies_its_file_id() {
     let item = find(&mut u, "Copy file ID").expect("Shift+F10 on the tab opens its menu");
     assert!(item.y > below, "below the tab, not at the pointer");
     assert!(u.app.ui.context_menu.is_none(), "not the canvas menu");
-    // Down to the row and Enter, as in every menu.
-    key(&mut u, Key::ArrowDown, Modifiers::NONE);
+    // The menu's first row has the keyboard (the tab group rows follow it): Enter picks it.
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Copy file ID");
     key(&mut u, Key::Enter, Modifiers::NONE);
     u.frame(vec![]);
     let id = copied.lock().unwrap().clone().expect("the id on the clipboard");

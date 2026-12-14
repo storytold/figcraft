@@ -105,6 +105,214 @@ fn with_the_mode_off_edits_stay_in_their_variant() {
     assert_ne!(fill(&s, label_l), fill(&s, label_s));
 }
 
+/// Select `ids`, then what Q selects in a design file (`select.matchingVariants`).
+fn select_in_variants(s: &mut Session, ids: &[NodeId]) -> Vec<NodeId> {
+    ex(s, "select.set", json!({"ids": ids}));
+    ex(s, "select.matchingVariants", json!({}));
+    s.selection()
+}
+
+/// Select `ids`, then what Select matching layers selects (`select.matching`).
+fn select_matching(s: &mut Session, ids: &[NodeId]) -> Vec<NodeId> {
+    ex(s, "select.set", json!({"ids": ids}));
+    ex(s, "select.matching", json!({}));
+    s.selection()
+}
+
+#[test]
+fn select_matching_in_a_variant_selects_its_counterparts_in_the_set_only() {
+    let mut s = Session::new();
+    let [small, large, xl] = set(&mut s);
+    // An instance's copy of the Label and a loose layer of the same name and type aren't in the set.
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": large, "x": 0, "y": 200})));
+    let loose = idv(&ex(&mut s, "text.create", json!({"text": "x", "x": 0, "y": 400, "props": {"name": "Label"}})));
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    let sel = select_in_variants(&mut s, &[label_l]);
+    assert!(sel.contains(&label_l) && sel.contains(&label_s), "the Label of every variant that has one");
+    let copy = kids(&s, i).into_iter().find(|c| node(&s, *c).name == "Label").unwrap();
+    assert!(!sel.contains(&copy) && !sel.contains(&loose), "nothing outside the set");
+    assert!(sel.iter().all(|id| !s.doc().unwrap().subtree(xl).contains(id)), "a variant without a Label adds nothing");
+
+    // Several layers: each one's counterparts.
+    let (bg_s, bg_l, bg_xl) = (layer(&s, small, "Bg"), layer(&s, large, "Bg"), layer(&s, xl, "Bg"));
+    let sel = select_in_variants(&mut s, &[bg_s, label_s]);
+    for id in [bg_s, bg_l, bg_xl, label_s, label_l] {
+        assert!(sel.contains(&id), "{id:?} is selected");
+    }
+    assert_eq!(sel.len(), 5);
+
+    // One edit then reaches them all, with the mode off.
+    ex(&mut s, "node.set", json!({"ids": sel, "props": {"fill": "#ff0000"}}));
+    assert!([bg_l, bg_xl, label_l].iter().all(|id| fill(&s, *id) == fill(&s, bg_s)));
+}
+
+/// A set of variants built by `fill`, which puts layers in each variant frame (named by its size).
+fn sized_set(s: &mut Session, sizes: &[&str], fill: impl Fn(&mut Session, NodeId, &str)) -> Vec<NodeId> {
+    let mut variants = Vec::new();
+    for (k, size) in sizes.iter().enumerate() {
+        let f = idv(&ex(s, "frame.create", json!({"x": k as f64 * 200.0, "y": 0, "width": 120, "height": 40, "name": format!("Size={size}")})));
+        fill(s, f, size);
+        variants.push(idv(&ex(s, "component.create", json!({"ids": [f]}))));
+    }
+    ex(s, "component.combineVariants", json!({"ids": variants.clone()}));
+    variants
+}
+
+#[test]
+fn select_matching_pairs_unnamed_texts_by_style_whatever_they_read() {
+    let mut s = Session::new();
+    let variants = sized_set(&mut s, &["Idle", "Busy"], |s, f, size| {
+        let text = if size == "Idle" { "Save" } else { "Saving…" };
+        ex(s, "text.create", json!({"text": text, "x": 10, "y": 10, "parent": f}));
+        // A bigger unnamed text beside it is another layer.
+        ex(s, "text.create", json!({"text": size, "x": 60, "y": 10, "parent": f, "props": {"fontSize": 30}}));
+    });
+    let small = |s: &Session, v: NodeId| kids(s, v).into_iter().find(|c| node(s, *c).kind.text().is_some_and(|t| t.style.font_size < 30.0)).unwrap();
+    let (save, saving) = (small(&s, variants[0]), small(&s, variants[1]));
+    assert_ne!(node(&s, save).name, node(&s, saving).name, "each is named by what it reads");
+    let sel = select_in_variants(&mut s, &[save]);
+    assert_eq!(sel, [save, saving], "the other variant's text of the same style, not the bigger one");
+}
+
+#[test]
+fn select_matching_ranks_same_style_unnamed_texts_by_where_they_sit_not_their_stacking() {
+    let mut s = Session::new();
+    // A heading above a subtitle in both variants, made in the opposite order in the second.
+    let variants = sized_set(&mut s, &["A", "B"], |s, f, size| {
+        let lines = if size == "A" { [("Title", 5), ("Sub", 25)] } else { [("More text", 25), ("Heading", 5)] };
+        for (text, y) in lines {
+            ex(s, "text.create", json!({"text": text, "x": 10, "y": y, "parent": f}));
+        }
+    });
+    let top = |s: &Session, v: NodeId| kids(s, v).into_iter().min_by(|a, b| y_of(s, *a).total_cmp(&y_of(s, *b))).unwrap();
+    let (title, heading) = (top(&s, variants[0]), top(&s, variants[1]));
+    assert_ne!(kids(&s, variants[0]).iter().position(|c| *c == title), kids(&s, variants[1]).iter().position(|c| *c == heading));
+    assert_eq!(select_in_variants(&mut s, &[title]), [title, heading], "the text on top matches the text on top");
+}
+
+#[test]
+fn select_matching_pairs_an_unnamed_text_with_the_one_where_it_sits_when_a_variant_leaves_one_out() {
+    let mut s = Session::new();
+    // A heading above a body text; the second variant has the body text only, where it was.
+    let variants = sized_set(&mut s, &["A", "B"], |s, f, size| {
+        if size == "A" {
+            ex(s, "text.create", json!({"text": "Heading", "x": 10, "y": 5, "parent": f}));
+        }
+        ex(s, "text.create", json!({"text": format!("Body {size}"), "x": 10, "y": 25, "parent": f}));
+    });
+    let lowest = |s: &Session, v: NodeId| kids(s, v).into_iter().max_by(|a, b| y_of(s, *a).total_cmp(&y_of(s, *b))).unwrap();
+    let (body_a, body_b) = (lowest(&s, variants[0]), lowest(&s, variants[1]));
+    assert_eq!(select_in_variants(&mut s, &[body_b]), [body_b, body_a], "the body text, not the heading above it");
+    let heading = kids(&s, variants[0]).into_iter().find(|c| *c != body_a).unwrap();
+    assert_eq!(select_in_variants(&mut s, &[heading]), [heading], "the heading has no match: the body text it would take is the body's");
+}
+
+#[test]
+fn select_matching_keeps_unnamed_texts_in_order_when_a_variant_shifts_them_together() {
+    let mut s = Session::new();
+    // A heading above a body text; the second variant moves both down by one row, so its heading
+    // sits exactly where the first variant's body does.
+    let variants = sized_set(&mut s, &["A", "B"], |s, f, size| {
+        let shift = if size == "A" { 0 } else { 20 };
+        ex(s, "text.create", json!({"text": format!("Heading {size}"), "x": 10, "y": shift, "parent": f}));
+        ex(s, "text.create", json!({"text": format!("Body {size}"), "x": 10, "y": 20 + shift, "parent": f}));
+    });
+    let by_y = |s: &Session, v: NodeId| {
+        let mut k = kids(s, v);
+        k.sort_by(|a, b| y_of(s, *a).total_cmp(&y_of(s, *b)));
+        k
+    };
+    let (a, b) = (by_y(&s, variants[0]), by_y(&s, variants[1]));
+    assert!(y_of(&s, b[0]) > y_of(&s, a[0]) + 10.0, "the second variant's rows moved down");
+    assert_eq!(select_in_variants(&mut s, &[a[0]]), [a[0], b[0]], "heading to heading, not to the body now in its place");
+    assert_eq!(select_in_variants(&mut s, &[a[1]]), [a[1], b[1]], "body to body");
+    assert_eq!(select_in_variants(&mut s, &[b[0]]), [b[0], a[0]], "and back");
+}
+
+#[test]
+fn select_matching_pairs_unnamed_texts_by_their_x_and_y_whatever_their_width() {
+    let mut s = Session::new();
+    // The first variant's short label is a long one in the second, from the same x and y; another
+    // label of the same style sits just below it there.
+    let variants = sized_set(&mut s, &["A", "B"], |s, f, size| {
+        let text = if size == "A" { "Go" } else { "Go on to the very next step of this" };
+        let t = idv(&ex(s, "text.create", json!({"text": text, "x": 0, "y": 0, "parent": f})));
+        ex(s, "node.set", json!({"id": t, "props": {"width": if size == "A" { 20 } else { 100 }}}));
+        if size == "B" {
+            ex(s, "text.create", json!({"text": "x", "x": 0, "y": 18, "parent": f}));
+        }
+    });
+    let at_top = |s: &Session, v: NodeId| kids(s, v).into_iter().find(|c| y_of(s, *c) < 1.0).unwrap();
+    let (go, long) = (at_top(&s, variants[0]), at_top(&s, variants[1]));
+    assert!(node(&s, long).width > node(&s, go).width + 60.0, "the label is far wider");
+    assert_eq!(select_in_variants(&mut s, &[go]), [go, long], "the label at the same x and y, however wide it grew");
+}
+
+#[test]
+fn select_matching_reaches_through_a_main_component_made_inside_a_variant() {
+    let mut s = Session::new();
+    let variants = sized_set(&mut s, &["A", "B"], |s, f, _| {
+        let badge = idv(&ex(s, "frame.create", json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": f, "name": "Badge"})));
+        ex(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 8, "height": 8, "parent": badge, "props": {"name": "Dot"}}));
+        ex(s, "component.create", json!({"ids": [badge]}));
+    });
+    let [badge_a, badge_b] = [0, 1].map(|k| layer(&s, variants[k], "Badge"));
+    let [dot_a, dot_b] = [badge_a, badge_b].map(|b| layer(&s, b, "Dot"));
+    assert_eq!(select_in_variants(&mut s, &[dot_a]), [dot_a, dot_b], "a layer in the nested main");
+    assert_eq!(select_in_variants(&mut s, &[badge_a]), [badge_a, badge_b], "the nested main itself");
+}
+
+fn y_of(s: &Session, id: NodeId) -> f64 {
+    node(s, id).transform.translation().y
+}
+
+#[test]
+fn select_matching_leaves_out_an_unnamed_text_with_other_letter_spacing() {
+    let mut s = Session::new();
+    let variants = sized_set(&mut s, &["A", "B"], |s, f, size| {
+        let t = idv(&ex(s, "text.create", json!({"text": size, "x": 10, "y": 10, "parent": f})));
+        if size == "B" {
+            ex(s, "node.set", json!({"id": t, "props": {"letterSpacing": 3}}));
+        }
+    });
+    let a = kids(&s, variants[0])[0];
+    assert_eq!(select_in_variants(&mut s, &[a]), [a], "same font and size, other letter spacing: another style");
+}
+
+#[test]
+fn select_matching_leaves_out_a_layer_of_another_kind_under_the_same_name() {
+    let mut s = Session::new();
+    let variants = sized_set(&mut s, &["S", "M", "L"], |s, f, size| {
+        let shape = if size == "M" { "shape.ellipse" } else { "shape.rectangle" };
+        ex(s, shape, json!({"x": 0, "y": 0, "width": 20, "height": 20, "parent": f, "props": {"name": "Icon"}}));
+    });
+    let [s_icon, m_icon, l_icon] = [0, 1, 2].map(|k| layer(&s, variants[k], "Icon"));
+    let sel = select_in_variants(&mut s, &[s_icon]);
+    assert!(sel.contains(&l_icon) && !sel.contains(&m_icon), "the rectangles only: {sel:?}");
+    // So every selected layer takes a corner radius.
+    ex(&mut s, "node.set", json!({"ids": sel, "props": {"cornerRadius": 6}}));
+    assert_eq!(node(&s, l_icon).corners, node(&s, s_icon).corners);
+}
+
+#[test]
+fn select_matching_stays_page_wide_and_q_wants_a_layer_inside_a_variant() {
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let loose = idv(&ex(&mut s, "text.create", json!({"text": "x", "x": 0, "y": 400, "props": {"name": "Label"}})));
+    let label_l = layer(&s, large, "Label");
+    // Select matching layers, from inside a variant or not: every layer of the name and type on the page.
+    for from in [label_l, loose] {
+        let sel = select_matching(&mut s, &[from]);
+        assert!(sel.contains(&loose) && sel.contains(&label_l) && sel.contains(&layer(&s, small, "Label")), "{sel:?}");
+    }
+    // Q: a variant itself, or a layer outside variants, is no layer inside a variant.
+    for from in [small, loose] {
+        ex(&mut s, "select.set", json!({"ids": [from]}));
+        assert!(s.execute("select.matchingVariants", &json!({})).is_err());
+        assert_eq!(s.selection(), [from], "the selection stays");
+    }
+}
+
 fn text(s: &Session, id: NodeId) -> figcraft_doc::TextData {
     node(s, id).kind.text().unwrap().clone()
 }
