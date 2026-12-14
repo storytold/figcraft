@@ -1051,9 +1051,9 @@ fn dest_is_staged(
             return file_identity(&f).map(|now| &now == staged_id);
         }
     }
-    let mut read_opts = cap_std::fs::OpenOptions::new();
-    read_opts.read(true);
-    parent.open_with(name, &read_opts).ok().and_then(|f| file_identity(&f)).map(|now| &now == staged_id)
+    // Non-blocking open: the entry may have been swapped for a FIFO after
+    // the metadata check above, and a plain read-open would hang here.
+    open_read_no_block(parent, name).ok().and_then(|f| file_identity(&f)).map(|now| &now == staged_id)
 }
 
 /// Whether the destination was confirmed replaced after its backup was
@@ -1283,7 +1283,20 @@ fn unc_parent_gate(parent_dir: &cap_std::fs::Dir, parent_path: &Path, backed_up:
 fn open_read_no_block(parent: &cap_std::fs::Dir, name: &Path) -> std::io::Result<cap_std::fs::File> {
     let mut opts = cap_std::fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(target_os = "linux")]
+    // The 0o4000 literal is the generic-ABI value (x86/x86_64/aarch64/arm/
+    // riscv64/s390x — this app's Linux targets); other Linux architectures
+    // (MIPS/SPARC/PowerPC) use different values and keep the plain open.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "s390x"
+        )
+    ))]
     {
         use cap_std::fs::OpenOptionsExt as _;
         opts.custom_flags(0o4000); // O_NONBLOCK
