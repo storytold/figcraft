@@ -269,9 +269,10 @@ struct Press {
     to_tool: bool,
     /// The modifiers held when it went down.
     mods: egui::Modifiers,
-    /// Where it went down on the page: a press handed to the tool starts there, however the view
-    /// moved since.
+    /// Where it went down on the page, and the zoom then: a press handed to the tool starts there,
+    /// on what it would have hit then, however the view moved or zoomed since.
     start: figcraft_geom::Point,
+    zoom: f64,
 }
 
 /// Keep what the canvas holds (the picked callout or measurement, a press, its menu, the label
@@ -819,7 +820,19 @@ fn input_with(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, b: &Buttons) -> 
         pick(app, what);
     }
     if pressed {
-        let p = Press { what, from: pos, at: pos, origin, line, across, moved: false, to_tool, mods, start: app.to_page(pos) };
+        let p = Press {
+            what,
+            from: pos,
+            at: pos,
+            origin,
+            line,
+            across,
+            moved: false,
+            to_tool,
+            mods,
+            start: app.to_page(pos),
+            zoom: app.session.ds().map_or(1.0, |d| d.view.zoom),
+        };
         if down {
             app.ui.dev.press = Some(p);
         } else {
@@ -1083,7 +1096,7 @@ fn hand_over(app: &mut FigApp, p: Press, m: egui::Modifiers, release: Option<(Po
     app.ui.dev.preview.clear();
     if measuring {
         (app.ui.dev.picked, app.ui.dev.gone) = (None, None);
-        crate::canvas::input::hand_press_to_tool(app, (p.start, p.mods), p.at, &m, release);
+        crate::canvas::input::hand_press_to_tool(app, (p.start, p.zoom, p.mods), p.at, &m, release);
     } else if release.is_none() {
         app.ui.dev.press = Some(p);
     }

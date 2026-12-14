@@ -187,6 +187,28 @@ fn a_side_of_no_length_is_kept_as_a_marker_and_still_measured_to() {
 }
 
 #[test]
+fn a_moved_side_of_no_length_stays_moved_the_same_way_once_it_has_length() {
+    let (mut s, _, _, _) = setup();
+    let l = id_of(&ok(&mut s, "shape.line", json!({"x": 20, "y": 80, "width": 100}))["id"]).unwrap();
+    ok(&mut s, "devMode.addMeasurement", json!({"from": l, "side": "left"}));
+    ok(&mut s, "devMode.editMeasurement", json!({"from": l, "index": 0, "offset": 30}));
+    let at = |s: &mut Session| {
+        let (g, _) = first_line(s, l);
+        let b = s.doc().unwrap().world_bounds(l).unwrap();
+        (g["x0"].as_f64().unwrap() - b.x0, g["y0"].as_f64().unwrap() - b.y0, g["x1"].as_f64().unwrap() - b.x0)
+    };
+    // The marker is moved right of the side, not below it.
+    let (dx, dy, _) = at(&mut s);
+    assert!(dx > 1.0 && dy.abs() <= 1e-6, "{dx}, {dy}");
+    // Turned upright, the side has length: its line is still that far right of it.
+    ok(&mut s, "node.set", json!({"id": l, "props": {"rotation": 90}}));
+    let b = s.doc().unwrap().world_bounds(l).unwrap();
+    assert!(b.y1 - b.y0 > 1.0, "the side has length now: {b:?}");
+    let (x0, _, x1) = at(&mut s);
+    assert!((x0 - dx).abs() <= 1e-6 && (x1 - dx).abs() <= 1e-6, "{x0}, {x1} against {dx}");
+}
+
+#[test]
 fn a_measurement_between_two_layers_that_come_to_touch_stays_as_a_marker() {
     let (mut s, _, a, b) = setup();
     ok(&mut s, "devMode.addMeasurement", json!({"from": a, "to": b, "label": "Gap"}));

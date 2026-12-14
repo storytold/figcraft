@@ -48,7 +48,7 @@ impl Placed {
 }
 
 /// The line along side `side` of box `b`, labelled with that side's length; a side of no length
-/// (a level line's top, say) is a marker labelled 0, so it stays on the canvas to pick.
+/// (a level line's left side, say) is a marker labelled 0, so it stays on the canvas to pick.
 fn side_line(b: Rect, side: Side) -> Vec<Guide> {
     let (p, q) = match side {
         Side::Top => (Point::new(b.x0, b.y0), Point::new(b.x1, b.y0)),
@@ -146,12 +146,18 @@ pub fn across(g: &Guide) -> Vec2 {
     if n.y < -1e-9 || (n.y.abs() <= 1e-9 && n.x < 0.0) { -n } else { n }
 }
 
-/// The way line `g` of measurement `m` moves across itself: as [`across`], except that the marker
-/// of an edge measurement whose top or bottom sides line up moves right, as its upright distance
-/// line does once they part.
+/// The way line `g` of measurement `m` moves across itself: as [`across`], except for markers,
+/// which move the way their line does once it has length: an edge measurement's whose top or
+/// bottom sides line up moves right (its distance line is upright), and a left or right side of
+/// no length moves right too (the side is upright once its layer has height).
 pub fn across_in(m: &Measurement, g: &Guide) -> Vec2 {
     let marker = g.x0 == g.x1 && g.y0 == g.y1;
-    if marker && m.to_side.is_some() && m.side.is_some_and(|s| matches!(s, Side::Top | Side::Bottom)) {
+    let right = match (m.side, m.to_side) {
+        (Some(s), Some(_)) => matches!(s, Side::Top | Side::Bottom),
+        (Some(s), None) => m.to.is_none() && matches!(s, Side::Left | Side::Right),
+        (None, _) => false,
+    };
+    if marker && right {
         return Vec2::new(1.0, 0.0);
     }
     across(g)

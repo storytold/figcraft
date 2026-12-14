@@ -1515,6 +1515,40 @@ fn a_measurement_dragged_from_a_kept_one_starts_where_it_was_pressed_though_the_
 }
 
 #[test]
+fn a_measurement_dragged_from_a_kept_one_starts_on_what_it_was_pressed_on_though_the_view_zoomed() {
+    let mut s = Session::new();
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 240, "y": 220, "width": 80, "height": 80})).unwrap());
+    let mut u = Ui::new(s);
+    u.run("view.zoom100", json!({}));
+    // A's width, kept just above its top: within reach of a at 100%, out of it at 200%.
+    u.run("devMode.addMeasurement", json!({"from": a, "side": "top"}));
+    u.run("devMode.editMeasurement", json!({"from": a, "index": 0, "offset": -1.5}));
+    u.run("select.none", json!({}));
+    u.run("tool.measure", json!({}));
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.session.ds().unwrap().view.zoom, 1.0);
+    let line = kept_line(&u, |_| true);
+    let page = u.app.to_page(line);
+    assert!(page.y < 60.0 && page.y > 58.0, "{page:?}");
+    u.button(line, true);
+    // The view zooms in on that spot before the drag passes the slop.
+    if let Ok(ds) = u.app.session.ds_mut() {
+        ds.view.zoom = 2.0;
+        ds.revision += 1;
+    }
+    u.frame(vec![]);
+    let to = u.app.to_screen(280.0, 260.0);
+    u.frame(vec![egui::Event::PointerMoved(u.app.to_screen(page.x, page.y) + (to - u.app.to_screen(page.x, page.y)) * 0.5)]);
+    u.frame(vec![egui::Event::PointerMoved(to)]);
+    u.button(to, false);
+    u.frames(2, Vec::new);
+    let doc = u.app.session.doc().unwrap();
+    let kept: Vec<_> = [a, b].into_iter().flat_map(|n| doc.node(n).unwrap().measurements.iter().map(move |m| (n, m.to))).collect();
+    assert!(kept.contains(&(a, Some(b))), "from a to b: {kept:?}");
+}
+
+#[test]
 fn a_click_on_a_measurement_along_a_layer_edge_picks_it_for_delete() {
     let mut s = Session::new();
     let keep = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 300, "width": 80, "height": 80})).unwrap());

@@ -109,9 +109,10 @@ fn clip_segment(a: (f64, f64), b: (f64, f64), r: Rect) -> Option<(Pos2, Pos2)> {
 
 /// Label boxes for lines `(a, b, label size)` in screen space: centred on the line when it is long
 /// enough to show around the label, else (or when that spot is taken) slid along it, then beside it
-/// (below a horizontal line, right of a vertical one, then the other side, further out each time)
-/// until it clears `avoid` and every label placed before it; each moved the least way into
-/// `within` (the canvas), so none is cut at its edge.
+/// (below a horizontal line, right of a vertical one, then the other side, further out each time),
+/// then wherever on `within` is free nearest it, until it clears `avoid` and every label
+/// placed before it; each moved the least way into `within` (the canvas) before that is checked,
+/// so none is cut at its edge or moved back onto another.
 pub fn place_labels(lines: &[(Pos2, Pos2, Vec2)], avoid: &[Rect], within: Rect) -> Vec<Rect> {
     let mut placed: Vec<Rect> = avoid.to_vec();
     for (a, b, size) in lines {
@@ -137,14 +138,38 @@ pub fn place_labels(lines: &[(Pos2, Pos2, Vec2)], avoid: &[Rect], within: Rect) 
             centres.extend([mid + out * off, mid - out * off]);
         }
         let free = |r: &Rect| !placed.iter().any(|p| p.expand(GAP / 2.0).intersects(*r));
-        // Past every candidate (dozens of labels on one spot): stack below everything placed.
-        let r = centres.into_iter().map(|c| inside(Rect::from_center_size(c, *size), within)).find(free).unwrap_or_else(|| {
-            let bottom = placed.iter().map(|p| p.max.y).fold(mid.y, f32::max);
-            inside(Rect::from_min_size(pos2(mid.x - size.x / 2.0, bottom + GAP), *size), within)
-        });
+        // Past every candidate (beside it all moved back onto one spot by the canvas edge, say):
+        // the free spot on the canvas nearest the line, and past those
+        // (dozens of labels on one spot, the canvas full) stacked below everything placed.
+        let r = centres
+            .into_iter()
+            .map(|c| inside(Rect::from_center_size(c, *size), within))
+            .find(free)
+            .or_else(|| spots(*size, within, mid).into_iter().find(free))
+            .unwrap_or_else(|| {
+                let bottom = placed.iter().map(|p| p.max.y).fold(mid.y, f32::max);
+                inside(Rect::from_min_size(pos2(mid.x - size.x / 2.0, bottom + GAP), *size), within)
+            });
         placed.push(r);
     }
     placed.split_off(avoid.len())
+}
+
+/// Boxes of `size` tiling `within` (at most 64 by 64 of them, the last of a row or column moved
+/// back inside it), nearest `near` first; none when `within` is unbounded.
+fn spots(size: Vec2, within: Rect, near: Pos2) -> Vec<Rect> {
+    if !within.is_finite() {
+        return Vec::new();
+    }
+    let step = size + vec2(GAP, GAP);
+    let count = |room: f32, step: f32| ((room / step.max(1.0)).ceil() as usize).clamp(1, 64);
+    let (nx, ny) = (count(within.width(), step.x), count(within.height(), step.y));
+    let mut out: Vec<Rect> = (0..ny)
+        .flat_map(|j| (0..nx).map(move |i| within.min + vec2(i as f32 * step.x, j as f32 * step.y)))
+        .map(|at| inside(Rect::from_min_size(at, size), within))
+        .collect();
+    out.sort_by(|a, b| a.center().distance_sq(near).total_cmp(&b.center().distance_sq(near)));
+    out
 }
 
 /// Box `r` moved the least way into `within` (one wider or taller than it: to its left or top).
@@ -252,6 +277,21 @@ mod tests {
         // Wider than the canvas: from its left edge.
         let r = place_labels(&[(pos2(200.0, 100.0), pos2(210.0, 100.0), vec2(500.0, 14.0))], &[], canvas);
         assert_eq!(r[0].min.x, canvas.min.x);
+    }
+
+    #[test]
+    fn labels_moved_back_onto_the_canvas_do_not_land_on_one_another() {
+        let canvas = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 300.0));
+        let long = vec2(300.0, 14.0);
+        // Two short upright lines by the bottom-right corner: beside them is off the canvas.
+        let lines = [(pos2(360.0, 289.0), pos2(360.0, 297.0), long), (pos2(390.0, 290.0), pos2(390.0, 298.0), long)];
+        let r = place_labels(&lines, &[], canvas);
+        assert!(r.iter().all(|r| canvas.contains_rect(*r)), "{r:?}");
+        assert!(no_overlaps(&r), "{r:?}");
+        // Beside it and past its ends all taken: wherever on the canvas is free.
+        let taken = [Rect::from_min_max(pos2(300.0, 0.0), pos2(400.0, 300.0)), Rect::from_min_max(pos2(0.0, 260.0), pos2(400.0, 300.0))];
+        let r = place_labels(&[(pos2(390.0, 290.0), pos2(390.0, 298.0), vec2(60.0, 14.0))], &taken, canvas);
+        assert!(canvas.contains_rect(r[0]) && !taken.iter().any(|t| r[0].intersects(*t)), "{r:?}");
     }
 
     #[test]

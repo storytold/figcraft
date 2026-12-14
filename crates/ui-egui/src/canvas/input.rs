@@ -655,13 +655,14 @@ fn crop_mode_multi_click(app: &mut FigApp, resp: &egui::Response, pos: Pos2, mod
 }
 
 /// A press the canvas overlays held (a kept measurement's line over a layer, with the Measurement
-/// tool) that became a drag: the tool gets it after all, pressed where on the page and with the
-/// modifiers it went down with (`from`, however the view moved since) and moved to `to` (its last
-/// point on the canvas, in the view now) with `m` held, then let go where and with the modifiers
-/// `release` has when it was (off the canvas too), as if it had had it all along.
+/// tool) that became a drag: the tool gets it after all, pressed where on the page, at the zoom
+/// and with the modifiers it went down with (`from`, however the view moved or zoomed since, so
+/// it hits what it would have then) and moved to `to` (its last point on the canvas, in the view
+/// now) with `m` held, then let go where and with the modifiers `release` has when it was (off the
+/// canvas too), as if it had had it all along.
 pub(crate) fn hand_press_to_tool(
     app: &mut FigApp,
-    from: (Point, egui::Modifiers),
+    from: (Point, f64, egui::Modifiers),
     to: Pos2,
     m: &egui::Modifiers,
     release: Option<(Pos2, egui::Modifiers)>,
@@ -669,7 +670,9 @@ pub(crate) fn hand_press_to_tool(
     app.canvas.dragging = true;
     app.ui.context_menu = None;
     let start = app.to_screen(from.0.x, from.0.y);
-    send(app, PointerKind::Down, start, &from.1);
+    let mut down = pointer_event(app, PointerKind::Down, start, &from.2);
+    (down.x, down.y, down.zoom) = (from.0.x, from.0.y, from.1);
+    send_event(app, down);
     send(app, PointerKind::Move, to, &release.map_or(*m, |r| r.1));
     if let Some((at, r)) = release {
         app.canvas.dragging = false;
@@ -678,7 +681,11 @@ pub(crate) fn hand_press_to_tool(
 }
 
 fn send(app: &mut FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) {
-    let ev = pointer_event(app, kind, pos, m);
+    send_event(app, pointer_event(app, kind, pos, m));
+}
+
+fn send_event(app: &mut FigApp, ev: figcraft_engine::tools::PointerEvent) {
+    let kind = ev.kind;
     // A hover where nothing changed since the last one finds what that one found (the state is
     // taken after it ran: what it set, such as the hovered layer, is part of it).
     let hover = kind == PointerKind::Hover;
