@@ -244,6 +244,15 @@ fn an_agent_step_the_person_undid_and_replaced_is_not_offered_for_undo() {
     assert!(!offered, "Undo answer would undo the person's edit");
 }
 
+/// One answer whose agent adds `n` layers, one undo step each: the layers, and its changes line.
+fn answer(chat: &mut Chat, s: &mut figcraft_engine::Session, n: usize) -> Option<(Vec<u64>, usize)> {
+    chat.begin_turn(s);
+    let made = (0..n).filter_map(|i| agent_node(chat, s, json!({"type": "rectangle", "x": i * 30, "y": 100, "width": 20, "height": 20}))).collect();
+    chat.apply(ChatEvent::Done { stopped: false });
+    chat.finish_turn(s);
+    Some((made, chat.entries.iter().rposition(|e| matches!(e, Entry::Changes { .. }))?))
+}
+
 #[test]
 fn an_answer_on_a_full_undo_history_is_still_undone_as_a_whole() {
     use figcraft_doc::NodeId;
@@ -254,21 +263,72 @@ fn an_answer_on_a_full_undo_history_is_still_undone_as_a_whole() {
         earlier.push(node(&mut app.session, json!({"type": "rectangle", "x": i * 30, "y": 0, "width": 20, "height": 20})).expect("created"));
     }
     let full = app.session.undo_depth().0;
-    app.chat.begin_turn(&app.session);
-    let ours = [
-        agent_node(&mut app.chat, &mut app.session, json!({"type": "rectangle", "x": 0, "y": 100, "width": 20, "height": 20})).expect("created"),
-        agent_node(&mut app.chat, &mut app.session, json!({"type": "ellipse", "x": 40, "y": 100, "width": 20, "height": 20})).expect("created"),
-    ];
+    // As many steps as the history keeps: every step from before the answer is dropped.
+    let (ours, at) = answer(&mut app.chat, &mut app.session, full).expect("a changes line after the answer");
     assert_eq!(app.session.undo_depth().0, full, "a full history drops its oldest step for each new one");
-    app.chat.apply(ChatEvent::Done { stopped: false });
-    app.chat.finish_turn(&app.session);
-    let at = app.chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("a changes line after the answer");
     assert!(app.chat.can_undo(at), "Undo answer is offered");
-
     crate::chat::undo_changes(&mut app, at, true);
     let doc = app.session.doc().expect("a document");
-    assert!(ours.iter().all(|id| !doc.contains(NodeId(*id))), "both of the answer's layers are gone");
+    assert!(ours.iter().all(|id| !doc.contains(NodeId(*id))), "the answer's layers are gone");
     assert!(earlier.iter().all(|id| doc.contains(NodeId(*id))), "and nothing from before it");
+
+    // More steps than the history keeps: the first ones can no longer be undone, so neither can
+    // the answer as a whole.
+    let (_, at) = answer(&mut app.chat, &mut app.session, full + 1).expect("a changes line after the answer");
+    assert!(!app.chat.can_undo(at), "Undo answer would take back only part of it");
+    assert!(app.chat.entries.iter().any(|e| matches!(e, Entry::Note(n) if n.contains("undo history keeps"))), "and the conversation says why");
+}
+
+#[test]
+fn an_answer_made_while_its_file_was_in_the_back_is_undone_as_a_whole_back_in_front() {
+    use figcraft_doc::{NodeId, NodeKind};
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let [home, details, _] = three_screens(&mut app.session).expect("screens");
+    let file = app.session.ds().expect("a document").uid;
+    let next = app.session.doc().ok().and_then(|d| d.node(NodeId(home))).and_then(|n| n.children.first()).map(|c| c.0).expect("a button");
+    app.chat.begin_turn(&app.session);
+    // The person opens another file while the agent works: its calls still name the turn's file.
+    app.session.execute("file.new", &json!({"name": "Other"})).expect("a new file");
+    let ctx = egui::Context::default();
+    for (command, params) in [("proto.interaction.add", json!({"id": next, "dest": details})), ("proto.flow.add", json!({"start": home}))] {
+        let call = json!({"command": command, "params": params, "document": file, "agent": figcraft_agent::AGENT_NAME});
+        crate::control::handle(&mut app, &ctx, "engine.execute", &call).expect("ran on the turn's file");
+    }
+    app.chat.apply(ChatEvent::Done { stopped: false });
+    app.chat.finish_turn(&app.session);
+
+    // Back in the turn's file.
+    app.session.active = app.session.docs.iter().position(|d| d.uid == file).expect("still open");
+    app.chat.finish_turn(&app.session);
+    let linked = |app: &crate::FigApp| {
+        let Ok(d) = app.session.doc() else { return (false, false) };
+        let flows = d.pages.first().and_then(|p| d.node(*p)).is_some_and(|n| matches!(&n.kind, NodeKind::Page { flows, .. } if !flows.is_empty()));
+        (d.node(NodeId(next)).is_some_and(|n| !n.interactions.is_empty()), flows)
+    };
+    assert_eq!(linked(&app), (true, true), "the link and the flow are in the turn's file");
+    let at = app.chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("a changes line after the answer");
+    assert!(app.chat.can_undo(at), "Undo answer is offered");
+    crate::chat::undo_changes(&mut app, at, true);
+    assert_eq!(linked(&app), (false, false), "one Undo takes the link and the flow back");
+}
+
+#[test]
+fn an_answer_in_a_shared_file_with_a_full_history_can_be_undone() {
+    let (mut h, rect) = crate::live_tests::Harness::new();
+    h.frames(3);
+    h.joined();
+    h.sync();
+    let uid = h.app.session.ds().expect("the shared file").uid;
+    assert!(h.app.session.live_doc(uid), "the shared file is in front");
+    for i in 0..figcraft_engine::figcraft_collab::HISTORY_LIMIT {
+        h.app.session.execute("node.set", &json!({"ids": [rect.0], "x": i})).expect("moved");
+    }
+    let full = h.app.session.undo_depth().0;
+    let (_, at) = answer(&mut h.app.chat, &mut h.app.session, 2).expect("a changes line after the answer");
+    assert_eq!(h.app.session.undo_depth().0, full, "a full shared history drops its oldest step for each new one");
+    let Entry::Changes { steps, .. } = &h.app.chat.entries[at] else { panic!("a changes line") };
+    assert_eq!(*steps, 2, "both of the answer's steps count");
+    assert!(h.app.chat.can_undo(at), "Undo answer is offered");
 }
 
 #[test]

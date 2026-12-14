@@ -270,6 +270,13 @@ impl Client {
         self.redo.iter().map(|s| s.label.as_str())
     }
 
+    /// The undo steps (oldest first) and redo steps (the next one last) by id. A step keeps its id
+    /// as it moves between the two, so a caller can tell which steps came since it last looked,
+    /// even when a full history dropped as many of its oldest ones.
+    pub fn step_ids(&self) -> (Vec<u64>, Vec<u64>) {
+        (self.undo.iter().map(|s| s.id).collect(), self.redo.iter().map(|s| s.id).collect())
+    }
+
     /// The user edited the document (`doc` is [`document`](Self::document) after a command): show
     /// it at once and return the batch to send, if anything synced changed and it can go now
     /// (otherwise it is queued: see [`Pending::sent`]). The edit is one undo step.

@@ -852,18 +852,20 @@ impl Chat {
         self.step_doc = None;
         let Some(now) = doc_of(session, self.document) else { return };
         let layers = changed_layers(&before, &now);
-        // Undo steps count only on the document the turn worked in, while it is in front. They are
-        // counted from the step that was on top when the turn began, not from the history's
-        // length: a full history drops its oldest step for each new one and stays as long.
-        let (moved, depth) = match (&mark, self.history_now) {
-            (Some(mark), Some((uid, (depth, _)))) if Some(uid) == self.document => (mark.moved(session), depth),
-            _ => (0, 0),
-        };
+        // Undo steps count on the document the turn worked in, in front or not (the person may
+        // have switched files meanwhile). They are counted by the steps themselves, not by the
+        // history's length: a full history drops its oldest step for each new one.
+        let (moved, depth) = mark.as_ref().map_or((0, 0), |m| (m.moved(session), m.depth(session)));
         let mut steps = usize::try_from(moved).unwrap_or(0);
         // Undo answer takes back only the agent's steps: when the person also changed the
         // history during the turn, the steps are mixed, and it is not offered.
         self.check_agent_doc(session);
-        if steps > 0 && (moved != self.agent_steps || self.mixed) {
+        if steps > 0 && !self.mixed && steps == depth && moved < self.agent_steps {
+            // The history holds only the answer's steps, and fewer than it made: the oldest ones
+            // went past the history's size, and the rest would take it back only in part.
+            steps = 0;
+            self.note(tr("The answer made more changes than the undo history keeps, so Undo answer is off for this turn."));
+        } else if steps > 0 && (moved != self.agent_steps || self.mixed) {
             steps = 0;
             self.note(tr("You edited the file while the agent worked, so Undo answer is off for this turn; use Edit › Undo."));
         }
@@ -1084,7 +1086,7 @@ impl Chat {
         self.running = true;
         self.document = session.ds().ok().map(|d| d.uid);
         self.turn_doc = session.ds().ok().map(|d| d.doc.clone());
-        self.turn_mark = HistoryMark::of(session);
+        self.turn_mark = self.document.and_then(|uid| HistoryMark::of(session, uid));
         self.agent_steps = 0;
         self.agent_doc = self.turn_doc.clone();
         self.mixed = false;
@@ -1103,18 +1105,16 @@ impl Chat {
     }
 
     /// One of the agent's calls is about to run: where the undo history of the turn's document
-    /// stands, while that
-    /// is in front, for [`after_agent_call`](Self::after_agent_call).
+    /// stands, in front or not (the agent's calls name it), for
+    /// [`after_agent_call`](Self::after_agent_call).
     pub(crate) fn before_agent_call(&mut self, session: &figcraft_engine::Session) -> Option<HistoryMark> {
         self.check_agent_doc(session);
-        session.ds().ok().filter(|d| Some(d.uid) == self.document).and_then(|_| HistoryMark::of(session))
+        self.document.and_then(|uid| HistoryMark::of(session, uid))
     }
 
     /// The agent's call ran: count its undo steps and keep the document as it left it.
     pub(crate) fn after_agent_call(&mut self, session: &figcraft_engine::Session, before: HistoryMark) {
-        if session.ds().ok().is_some_and(|d| Some(d.uid) == self.document) {
-            self.agent_steps += before.moved(session);
-        }
+        self.agent_steps += before.moved(session);
         self.agent_doc = doc_of(session, self.document);
     }
 
@@ -2519,38 +2519,55 @@ fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo:
     picked
 }
 
-/// Where the active document's undo history stood: its depth and the step on top. Steps added
-/// since count from that step, so they still count at the history's limit, where each new step
-/// drops the oldest one and the depth stays the same.
+/// The undo steps (oldest first) and redo steps of open document `uid`, whether or not it is in
+/// front, each by a key that stays the step's own as it moves between the two: a shared file's
+/// step id, or the address of a local step's snapshot (kept alive by the third list, so no other
+/// step takes it while the keys are held).
+type StepKeys = (Vec<u64>, Vec<u64>, Vec<Arc<figcraft_doc::Document>>);
+
+fn step_keys(session: &figcraft_engine::Session, uid: u64) -> Option<StepKeys> {
+    if let Some((undo, redo)) = session.live_step_ids(uid) {
+        return Some((undo, redo, Vec::new()));
+    }
+    let ds = session.docs.iter().find(|d| d.uid == uid)?;
+    let key = |doc: &Arc<figcraft_doc::Document>| Arc::as_ptr(doc) as usize as u64;
+    let held: Vec<_> = ds.history.undo.iter().chain(&ds.history.redo).map(|h| h.doc.clone()).collect();
+    Some((ds.history.undo.iter().map(|h| key(&h.doc)).collect(), ds.history.redo.iter().map(|h| key(&h.doc)).collect(), held))
+}
+
+/// Where the undo history of document `uid` stood: its steps, each by its own key. The steps added
+/// since count by those keys, not by the history's length, which stays the same once the history
+/// is full and drops its oldest step for each new one.
 pub(crate) struct HistoryMark {
-    depth: usize,
-    top: Option<Arc<figcraft_doc::Document>>,
-    live: bool,
+    uid: u64,
+    undo: Vec<u64>,
+    _held: Vec<Arc<figcraft_doc::Document>>,
 }
 
 impl HistoryMark {
-    fn of(session: &figcraft_engine::Session) -> Option<Self> {
-        let ds = session.ds().ok()?;
-        let live = session.live_doc(ds.uid);
-        Some(Self { depth: session.undo_depth().0, top: ds.history.undo.last().map(|h| h.doc.clone()), live })
+    fn of(session: &figcraft_engine::Session, uid: u64) -> Option<Self> {
+        let (undo, _, held) = step_keys(session, uid)?;
+        Some(Self { uid, undo, _held: held })
     }
 
-    /// The undo steps added since the mark (negative when steps were undone).
+    /// The undo steps added since the mark, less the marked ones undone since.
     fn moved(&self, session: &figcraft_engine::Session) -> i64 {
-        let depth = session.undo_depth().0;
-        let by_depth = depth as i64 - self.depth as i64;
-        let Ok(ds) = session.ds() else { return by_depth };
-        // A live document's history is the shared session's: only its depth is known here.
-        if self.live || session.live_doc(ds.uid) {
-            return by_depth;
-        }
-        let undo = &ds.history.undo;
-        let Some(top) = &self.top else { return undo.len() as i64 };
-        match undo.iter().rposition(|h| Arc::ptr_eq(&h.doc, top)) {
-            Some(at) => (undo.len() - 1 - at) as i64,
-            // The marked step was undone, or dropped as the oldest.
-            None => by_depth,
-        }
+        let Some((undo, redo, _held)) = step_keys(session, self.uid) else { return 0 };
+        let marked: std::collections::HashMap<u64, usize> = self.undo.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+        let added = undo.iter().rev().take_while(|k| !marked.contains_key(k)).count();
+        let undone = match undo.iter().rev().find_map(|k| marked.get(k)) {
+            Some(at) => self.undo.len() - 1 - at,
+            // None of the marked steps is left: all undone (the last one waits to be redone), or
+            // dropped as the oldest.
+            None if self.undo.last().is_some_and(|top| redo.contains(top)) => self.undo.len(),
+            None => 0,
+        };
+        added as i64 - undone as i64
+    }
+
+    /// The document's undo depth now.
+    fn depth(&self, session: &figcraft_engine::Session) -> usize {
+        step_keys(session, self.uid).map_or(0, |(undo, _, _)| undo.len())
     }
 }
 

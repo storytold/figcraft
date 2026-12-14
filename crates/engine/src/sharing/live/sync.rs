@@ -38,6 +38,12 @@ impl Session {
         self.live.doc(uid).is_some_and(Live::syncing)
     }
 
+    /// The user's undo and redo steps in live document `uid`, by id ([`figcraft_collab::Client::step_ids`]);
+    /// `None` when it is no live session's synced document.
+    pub fn live_step_ids(&self, uid: u64) -> Option<(Vec<u64>, Vec<u64>)> {
+        self.live.doc(uid).filter(|l| l.syncing()).and_then(Live::client).map(figcraft_collab::Client::step_ids)
+    }
+
     /// Sync the edits of session document `uid` as one batch: one step of the user's undo history
     /// called `label`, or not undoable (`None`: also what changed it outside a command). Nothing
     /// while a gesture or preview shows, or inside a group (it syncs when the group ends).
