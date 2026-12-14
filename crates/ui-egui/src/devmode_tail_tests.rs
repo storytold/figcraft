@@ -615,6 +615,18 @@ fn a_press_on_a_callout_of_the_page_just_left_goes_nowhere() {
 
 #[test]
 fn a_press_on_a_label_just_hidden_never_reaches_the_layer_under_it() {
+    press_on_a_label_just_hidden(false);
+}
+
+#[test]
+fn a_press_with_the_measurement_tool_on_a_label_just_hidden_measures_nothing() {
+    press_on_a_label_just_hidden(true);
+}
+
+/// A press on a kept measurement's label, then on its line, each still on screen just after View ▸
+/// Measurements went off (`measure`: with the Measurement tool): neither selects, deletes nor
+/// measures anything.
+fn press_on_a_label_just_hidden(measure: bool) {
     let mut s = Session::new();
     let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400})).unwrap());
     // A layer filling the frame, under the measured ones and the label.
@@ -624,7 +636,11 @@ fn a_press_on_a_label_just_hidden_never_reaches_the_layer_under_it() {
     let mut u = Ui::new(s);
     u.run("devMode.addMeasurement", json!({"from": a, "to": b}));
     u.run("select.none", json!({}));
+    if measure {
+        u.run("tool.measure", json!({}));
+    }
     u.frames(2, Vec::new);
+    let measured = |u: &Ui| [under, a, b].map(|n| u.app.session.doc().unwrap().node(n).unwrap().measurements.len());
     let label = crate::dev_mode::first_label(&u.app).expect("a label drawn");
     // View ▸ Measurements goes off, and the press on the label still on screen comes before the
     // canvas is drawn again: it selects nothing, and Delete deletes nothing.
@@ -632,6 +648,7 @@ fn a_press_on_a_label_just_hidden_never_reaches_the_layer_under_it() {
     u.button(label, true);
     u.button(label, false);
     assert!(u.app.session.selection().is_empty());
+    assert_eq!(measured(&u), [0, 1, 0], "nothing is measured");
     u.key(label, egui::Key::Delete);
     let doc = u.app.session.doc().unwrap();
     assert!(doc.contains(under), "the layer under the label stays");
@@ -647,10 +664,25 @@ fn a_press_on_a_label_just_hidden_never_reaches_the_layer_under_it() {
     u.button(on_line, true);
     u.button(on_line, false);
     assert!(u.app.session.selection().is_empty());
+    assert_eq!(measured(&u), [0, 1, 0], "nothing is measured");
     u.key(on_line, egui::Key::Delete);
     let doc = u.app.session.doc().unwrap();
     assert!(doc.contains(under), "the layer under the line stays");
     assert_eq!(doc.node(a).unwrap().measurements.len(), 1);
+}
+
+#[test]
+fn a_long_measurement_label_fits_across_the_canvas() {
+    let mut s = Session::new();
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 20, "y": 30, "width": 120, "height": 40})).unwrap());
+    let mut u = Ui::new(s);
+    let long = "W".repeat(200);
+    u.run("devMode.addMeasurement", json!({"from": a, "side": "top", "label": long}));
+    u.run("select.none", json!({}));
+    u.frames(2, Vec::new);
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    let (_, _, size) = crate::live_tests::texts(&shapes).into_iter().find(|(t, ..)| *t == long).expect("the label is drawn");
+    assert!(size.x < u.app.canvas.rect.width(), "{} across a canvas of {}", size.x, u.app.canvas.rect.width());
 }
 
 /// A frame with a layer filling it (`under`) and a measurement between two layers over it, drawn,

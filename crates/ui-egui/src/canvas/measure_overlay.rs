@@ -49,10 +49,21 @@ pub fn draw(app: &FigApp, painter: &egui::Painter, t: &Tokens, avoid: Option<Rec
             }
         }
     }
-    let galleys: Vec<_> = labels.iter().map(|(_, _, l, _)| painter.layout_no_wrap(l.clone(), semibold(10.0), Color32::WHITE)).collect();
+    // A label (a custom one runs to 200 characters) is cut short with an ellipsis to fit the canvas
+    // across: its whole text is in the label editor (a double-click, or Enter on its stop) and in
+    // its accessible name.
+    let clip = painter.clip_rect();
+    let fit = (clip.width() - 2.0 * (PAD.x + GAP)).max(PAD.x);
+    let galleys: Vec<_> = labels
+        .iter()
+        .map(|(_, _, l, _)| {
+            let mut job = egui::text::LayoutJob::simple_singleline(l.clone(), semibold(10.0), Color32::WHITE);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(fit);
+            painter.layout_job(job)
+        })
+        .collect();
     let lines: Vec<(Pos2, Pos2, Vec2)> = labels.iter().zip(&galleys).map(|((a, b, ..), g)| (*a, *b, g.size() + PAD * 2.0)).collect();
     let mut hits = Vec::new();
-    let clip = painter.clip_rect();
     for ((r, g), (a, b, text, owner)) in place_labels(&lines, avoid.as_slice()).into_iter().zip(galleys).zip(&labels) {
         painter.rect_filled(r, CornerRadius::same(3), t.guide);
         painter.galley(r.min + PAD, g, Color32::WHITE);

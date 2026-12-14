@@ -608,14 +608,21 @@ fn stale_under(app: &FigApp, pos: Pos2) -> bool {
         *uid != ds.uid || changed || !shows_now(ds, &dev.categories, &dev.measured, shows, false, w)
     };
     // A label or line still drawn after View ▸ Measurements went off is stale too (`shows_now`
-    // says so). The order is `hit`'s: a callout, else a label, else a line.
+    // says so).
+    painted_under(app, pos).is_some_and(stale)
+}
+
+/// The callout or measurement drawn last under `pos`, in `hit`'s order (a callout, else a label,
+/// else a line), whether or not it still shows or is still in the file.
+fn painted_under(app: &FigApp, pos: Pos2) -> Option<Picked> {
+    let dev = &app.ui.dev;
     if let Some((_, w)) = dev.callouts.iter().rev().find(|(r, _)| r.contains(pos)) {
-        return stale(*w);
+        return Some(*w);
     }
     if let Some((_, l)) = dev.labels.borrow().iter().rev().find(|(r, _)| r.contains(pos)) {
-        return stale(l.what);
+        return Some(l.what);
     }
-    dev.lines.borrow().iter().rev().find(|(a, b, _)| near_segment(pos, *a, *b, 5.0)).is_some_and(|(.., l)| stale(l.what))
+    dev.lines.borrow().iter().rev().find(|(a, b, _)| near_segment(pos, *a, *b, 5.0)).map(|(.., l)| l.what)
 }
 
 /// Where a primary button went up this frame, if it did.
@@ -743,10 +750,13 @@ fn input_with(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, b: &Buttons) -> 
     let tool = app.session.tool.tool;
     let now = ctx.input(|i| i.modifiers);
     let mods = if pressed { app.canvas.press_modifiers().unwrap_or(now) } else { now };
+    // A press on a measurement drawn before it went (hidden, removed or edited since) is held as
+    // stale below, as with the Move tool, rather than measure what is under it.
     let (kept, to_tool) = if tool == figcraft_engine::ToolId::Measure {
         let at = if pressed { b.press_at.unwrap_or(pos) } else { pos };
         let (zoom, deep) = (app.session.ds().map_or(1.0, |d| d.view.zoom), mods.command);
-        let kept = hit(app, at).is_some_and(|(l, _)| matches!(l.what, Picked::Measurement(..)));
+        let kept = hit(app, at).is_some_and(|(l, _)| matches!(l.what, Picked::Measurement(..)))
+            || (pressed && matches!(painted_under(app, at), Some(Picked::Measurement(..))) && stale_under(app, at));
         (kept, kept && app.session.measure_layer_at(app.to_page(at), zoom, deep).is_some())
     } else {
         (false, false)
