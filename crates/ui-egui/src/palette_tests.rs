@@ -50,6 +50,23 @@ fn query_filters_to_matches() {
     assert!(crate::menus::command_sections("zzz-no-such-action").iter().all(|(_, r)| r.is_empty()));
 }
 
+/// The nested menu breadcrumb is part of the accessible search result, and remains there
+/// when the command is listed in Recents. A top-level grouping alone cannot identify its submenu.
+#[test]
+fn search_and_recent_rows_expose_the_nested_menu_path() {
+    let mut u = Ui::new(Session::new());
+    crate::menus::record_recent(&mut u.app, "command:edit.copyAsCss");
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.app.ui.palette = Some("Copy as CSS".into());
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let labels: Vec<_> = update.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+    let rows: Vec<_> = labels.iter().filter(|label| label.starts_with("Copy as CSS,")).collect();
+    assert!(rows.len() >= 2, "the search and recent rows are both exposed: {labels:?}");
+    assert!(rows.iter().all(|label| label.contains("Edit ▸ Copy as")), "both rows name their submenu: {rows:?}");
+}
+
 /// The handoff mode is "Developer Mode", and the name it had before is still a search term: a
 /// person who knows "Dev Mode" finds the command, and its row reads the new name.
 #[test]
