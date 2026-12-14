@@ -783,7 +783,6 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         (tr("Bring forward"), "arrange.forward"),
                         (tr("Send backward"), "arrange.backward"),
                         (tr("Send to back"), "arrange.back"),
-                        (&*move_to_page, "object.moveToPage"),
                         ("-", ""),
                         (tr("Group selection"), "object.group"),
                         (tr("Frame selection"), "object.frameSelection"),
@@ -820,6 +819,12 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         (tr("Pixel grid"), "view.pixelGrid"),
                     ]
                 };
+                if has_sel
+                    && app.session.ds().is_ok_and(|ds| ds.doc.pages.iter().any(|&p| p != ds.page && !ds.doc.is_divider(p)))
+                    && let Some(at) = entries.iter().position(|e| e.1 == "arrange.back")
+                {
+                    entries.insert(at + 1, (&move_to_page, "object.moveToPage"));
+                }
                 if let Some(label) = section_toggle
                     && let Some(at) = entries.iter().position(|e| e.1 == "object.toggleLock")
                 {

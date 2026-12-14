@@ -128,7 +128,7 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                     }
                 });
             }
-            MenuInput::MoveToPage => {
+            MenuInput::MoveToPage => super::scrolling_body(ui, |ui| {
                 let mut choices = 0;
                 if let Ok(ds) = app.session.ds() {
                     for &page in &ds.doc.pages {
@@ -146,7 +146,7 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                 if choices == 0 {
                     crate::widgets::label(ui, tr("No other pages"), t.text_secondary);
                 }
-            }
+            }),
             MenuInput::MotionFromStates => match (state_frame(app), app.session.ds()) {
                 (Some(from), Ok(ds)) => {
                     crate::widgets::label(ui, tr("Animate the selected frame's layers to the frame:"), t.text_secondary);

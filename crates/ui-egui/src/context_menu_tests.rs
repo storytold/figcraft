@@ -420,3 +420,22 @@ fn the_context_menu_moves_selected_layers_to_another_page() {
         assert_eq!(doc.node(layer).unwrap().parent, Some(destination));
     }
 }
+
+#[test]
+fn copy_as_opens_with_a_move_to_page_destination() {
+    let mut s = Session::new();
+    s.execute("page.add", &json!({})).unwrap();
+    let f = id(&s.execute("frame.create", &json!({"width": 300, "height": 200})).unwrap());
+    let mut u = Ui::new(s);
+    u.frame(vec![]);
+    u.app.ui.context_menu = Some((Pos2::new(700.0, 300.0), vec![f]));
+    // The menu measures its rows before it switches to scrolling.
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(has_text(&shapes, "Move to page"));
+    let at = text_center(&shapes, "Copy as");
+    u.button(at, true);
+    u.button(at, false);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "Copy as CSS"));
+}
