@@ -1734,6 +1734,15 @@ pub fn checker(painter: &egui::Painter, rect: Rect, cell: f32) {
     }
 }
 
+/// The colour typed into a background's hex field. It keeps `current`'s opacity unless it carries
+/// one: 4 or 8 hex digits (`FF000080`; `FF0000FF` asks for opaque).
+pub fn typed_color(text: &str, current: figcraft_color::Color) -> Option<figcraft_color::Color> {
+    let c = figcraft_color::Color::from_hex_or_name(text)?;
+    let digits = text.trim().trim_start_matches('#');
+    let carries_alpha = matches!(digits.len(), 4 | 8) && digits.chars().all(|ch| ch.is_ascii_hexdigit());
+    Some(if carries_alpha { c } else { c.with_alpha(current.a) })
+}
+
 /// Shared sidebar paint control: one background, a 16 pt swatch,
 /// caller-provided colour content, and a separated, scrubbable opacity field.
 /// The caller owns picker routing and commands; this widget only draws and reports edits.

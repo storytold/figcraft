@@ -508,14 +508,42 @@ fn settings(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
         }
     });
     widgets::sublabels(ui, tr("Background"), None);
+    // The new colour and, from a scrub, whether the scrub is over (live edits stay one undo step).
+    let mut new_color: Option<(figcraft_color::Color, Option<bool>)> = None;
     row(ui, 32.0, |ui| {
-        widgets::swatch(ui, &Paint::solid(bg), 16.0);
-        if let Some(h) = widgets::text_field(ui, Id::unique("proto_bg"), &bg.to_hex(), 96.0, "")
-            && let Some(c) = figcraft_color::Color::from_hex_or_name(&h)
-        {
-            app.run("proto.settings", json!({"background": c.to_css_hex()}));
+        let p = Paint::solid(bg);
+        let (sw, opacity) =
+            widgets::paint_field(ui, Id::unique("proto_bg_swatch"), Id::unique("proto_bg_a"), &p, ui.available_width(), |child, text_r| {
+                if let Some(h) =
+                    widgets::text_field_inline(child, Id::unique("proto_bg"), &bg.to_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0))
+                    && let Some(c) = widgets::typed_color(&h, bg)
+                {
+                    new_color = Some((c, None));
+                }
+            });
+        app.picker_control(crate::colorpicker::PickerTarget::PrototypeBackground, &sw);
+        let alpha = |v: f64| bg.with_alpha((v / 100.0).clamp(0.0, 1.0) as f32);
+        match opacity {
+            Some(FieldEdit::Set(v)) => new_color = Some((alpha(v), None)),
+            Some(FieldEdit::Scrub(v, done)) => new_color = Some((alpha(v), Some(done))),
+            None => {}
         }
     });
+    if let Some((c, scrub)) = new_color {
+        let p = json!({"background": c.to_css_hex()});
+        match scrub {
+            None => {
+                app.run("proto.settings", p);
+            }
+            Some(done) => {
+                let _ = app.session.begin_interaction("Prototype background");
+                let _ = app.session.execute("proto.settings", &p);
+                if done {
+                    let _ = app.session.commit_interaction();
+                }
+            }
+        }
+    }
 }
 
 /// What "Responsive" does, on hover.

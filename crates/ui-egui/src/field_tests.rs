@@ -2204,6 +2204,45 @@ fn page_background_shows_fractional_opacity_like_fill_and_keeps_it_when_opening_
     assert_eq!(undo_steps(&u), steps, "neither toggle creates an edit");
 }
 
+/// The Prototype settings' Background row is the shared paint control: its swatch toggles the
+/// colour picker on the prototype background, and its opacity field keeps the colour's alpha.
+#[test]
+fn prototype_background_swatch_opens_the_picker_and_shows_its_opacity() {
+    let mut u = Ui::new(Session::new());
+    u.ctx.enable_accesskit();
+    u.app.run("proto.settings", json!({"background": "#00FF0080"}));
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.frame(vec![]);
+    assert_eq!(field(&mut u, "Opacity").1, "50.2%");
+    let page = u.app.session.page().unwrap();
+    let background = |u: &Ui| match &u.app.session.doc().unwrap().node(page).unwrap().kind {
+        figcraft_doc::NodeKind::Page { prototype, .. } => prototype.background,
+        _ => panic!("the page"),
+    };
+    let original = background(&u);
+    let steps = undo_steps(&u);
+    let swatch = u.ctx.read_response(Id::unique("proto_bg_swatch")).expect("shared prototype background swatch").rect.center();
+    click(&mut u, swatch);
+    assert!(matches!(u.app.ui.picker, Some(crate::colorpicker::PickerTarget::PrototypeBackground)));
+    assert_eq!(background(&u), original, "opening the picker does not edit the colour");
+    click(&mut u, swatch);
+    assert!(u.app.ui.picker.is_none(), "the swatch toggles the picker closed");
+    assert_eq!(undo_steps(&u), steps, "neither toggle creates an edit");
+    // A typed colour without alpha keeps the opacity.
+    let hex = u.ctx.read_response(Id::unique("proto_bg").with("click")).expect("the hex field").rect.center();
+    click(&mut u, hex);
+    u.frame(vec![Event::Text("336699".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(background(&u).to_css_hex(), "#33669980");
+    assert_eq!(undo_steps(&u), steps + 1, "a typed colour is one undo step");
+    // The opacity field changes only the alpha.
+    type_into(&mut u, "Opacity", "25", Key::Enter);
+    let c = background(&u);
+    assert!(c.a < original.a, "{c:?}");
+    assert_eq!(c.to_hex(), "336699");
+    assert_eq!(undo_steps(&u), steps + 2);
+}
+
 /// The shared page colour row uses the sidebar's width without hiding either field.
 #[test]
 fn page_background_colour_and_opacity_fit_a_resized_sidebar() {
