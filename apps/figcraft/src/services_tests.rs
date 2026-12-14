@@ -119,6 +119,79 @@ fn quitting_keeps_the_preferences_and_ends_the_live_sessions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A stand-in OpenAI-compatible model on this machine that answers every request "Done.".
+fn stand_in_model() -> String {
+    use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let (mut first, mut length) = (String::new(), 0);
+            let _ = reader.read_line(&mut first);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let (kind, reply) = if first.starts_with("GET") {
+                ("application/json", json!({"data": []}).to_string())
+            } else {
+                let done = json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]});
+                ("text/event-stream", format!("data: {done}\n\ndata: [DONE]\n\n"))
+            };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+            let _ = stream.flush();
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
+/// The system's own Quit reaches the shutdown without the main window's close: an Agent turn that
+/// ended while no frame drew its chat still keeps its answer in the file's chat.
+#[test]
+fn quitting_keeps_an_agent_answer_no_frame_took_in() {
+    let dir = root("agent-quit");
+    let ctx = figcraft_ui_egui::framework::headless_context();
+    let mut fig = start(&dir);
+    // The chat's settings and files in this test's folder, with the stand-in model connected.
+    let agents = dir.join("agents.json");
+    let provider = json!({"name": "Stand-in", "kind": "openAiCompletions", "baseUrl": stand_in_model(), "apiKey": "k", "model": "m"});
+    std::fs::write(&agents, json!({"providers": [provider], "active": 0}).to_string()).unwrap();
+    fig.chat.ensure_loaded(Some(agents));
+    assert!(fig.run("file.saveAs", json!({"path": dir.join("card.figcraft").to_string_lossy()})).is_some());
+    frames(&mut fig, &ctx);
+    figcraft_ui_egui::chat::ask(&mut fig, Some("Make a pricing card"));
+    assert!(fig.chat.running, "the request went");
+    // The agent is through with the turn (it keeps the model's context last), and no frame came.
+    let chats = dir.join("agent-chats");
+    let in_chats = |ext: &str, what: &str| {
+        std::fs::read_dir(&chats)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(ext) && std::fs::read_to_string(e.path()).unwrap_or_default().contains(what))
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !in_chats(".context.json", "Done.") && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(in_chats(".context.json", "Done."), "the turn ended");
+    assert!(!in_chats(".ui.json", "Done."), "not taken in yet");
+    crate::services::shutdown(&mut fig, Some(&dir), None);
+    assert!(in_chats(".ui.json", "Done."), "the file's chat keeps the answer");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #3029: two app windows open at once each keep the list they read at start. The one that quits
 /// last keeps the other's new recent files, and doesn't bring back one it removed itself.
 #[test]
