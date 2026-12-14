@@ -927,7 +927,7 @@ fn run(input: Input) -> Result<Value> {
         return Err("Select some layers first".into());
     }
     for id in &input.selection {
-        let layer = call("node.get", &json!({"id": id}))?;
+        let layer = call("node.get", &json!({"id": id, "depth": 0, "fields": ["name"]}))?;
         let name = layer["name"].as_str().unwrap_or_default().to_uppercase();
         call("object.rename", &json!({"ids": [id], "name": name}))?;
     }
