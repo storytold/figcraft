@@ -171,6 +171,11 @@ impl Session {
     /// Take in what happened in every session (the UI calls it every frame; the network wakes the
     /// UI when something arrives). Returns whether anything changed.
     pub fn live_poll(&mut self) -> bool {
+        // Inside a command group what arrived waits in the link: a failed group puts its documents
+        // back as they were, which would undo what the server decided meanwhile.
+        if self.group_depth > 0 {
+            return false;
+        }
         self.library_notices_due();
         // Also with no events: leaving a session sends none.
         self.live_merges_decided();
@@ -223,8 +228,14 @@ impl Session {
         let open = self.docs.iter().find(|d| Some(d.uid) == live.doc_uid).map(|d| d.doc.name.as_str());
         let behind = open.or(live.file_name()).filter(|_| live.tab != front).map(|n| format!(" {n}")).unwrap_or_default();
         match e {
-            Event::Status(Status::Failed { reason }) => self.live_fail(id, reason),
+            // What the server sent before the connection ended for good (in this same poll too)
+            // was its last word.
+            Event::Status(Status::Failed { reason }) => {
+                self.live_take_decisions(id);
+                self.live_fail(id, reason);
+            }
             Event::Status(Status::Off) => {
+                self.live_take_decisions(id);
                 self.live.end(id);
             }
             Event::Status(st) => {

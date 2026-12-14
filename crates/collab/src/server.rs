@@ -1609,15 +1609,24 @@ impl Server {
             return reject(reason);
         }
         rows.insert(reviewer.clone(), review.clone());
+        // Both messages the decision goes out in must fit, before it is kept: the list a client
+        // joining gets, and the decision itself, which also names its author and revision.
+        let rev = branch.rev.saturating_add(1);
         let snapshot = ServerMsg::Branch(Box::new(BranchEvent::Reviews { id: id.clone(), reviewers: rows }));
-        if !crate::message::encode(&snapshot).is_ok_and(|msg| msg.len() <= self.limits.max_message_bytes) {
+        let event = ServerMsg::Branch(Box::new(BranchEvent::Reviewed {
+            id: id.clone(),
+            rev,
+            author: from,
+            reviewer: reviewer.clone(),
+            review: review.clone(),
+        }));
+        let max = self.limits.max_message_bytes;
+        if ![&snapshot, &event].into_iter().all(|m| crate::message::encode(m).is_ok_and(|msg| msg.len() <= max)) {
             return reject("these reviews exceed the session message limit");
         }
+        branch.rev = rev;
         self.reviews.entry(id.clone()).or_default().insert(reviewer.clone(), review.clone());
-        branch.rev = branch.rev.saturating_add(1);
-        let rev = branch.rev;
-        self.note(Journal::Reviewed { id: id.clone(), rev, reviewer: reviewer.clone(), review: review.clone() });
-        let event = ServerMsg::Branch(Box::new(BranchEvent::Reviewed { id, rev, author: from, reviewer, review }));
+        self.note(Journal::Reviewed { id, rev, reviewer, review });
         self.branches_capable.iter().map(|peer| Outgoing::To(*peer, event.clone())).collect()
     }
 

@@ -156,7 +156,8 @@ impl super::Lives {
                 &mut self.review_drafts[last]
             }
         };
-        drafts.path = drafts.path.take().or(path);
+        // Where the file is now (a Save As moves it).
+        drafts.path = path.or(drafts.path.take());
         drafts.session = drafts.session.or(session);
         drafts.notes.extend(notes);
     }
@@ -205,11 +206,12 @@ impl Session {
         self.live.keep_review_drafts(main, path, session, id, pending);
     }
 
-    /// The tab with uid `main` closes: the review notes its session keeps belong to its file.
+    /// The tab with uid `main` closes: the review notes its session keeps belong to its file, where
+    /// it is saved now (Save As may have moved it since the notes were kept).
     pub(crate) fn review_drafts_tab_closed(&mut self, main: u64) {
         let Some(path) = self.docs.iter().find(|d| d.uid == main).and_then(|d| d.path.clone()) else { return };
         for d in self.live.review_drafts.iter_mut().filter(|d| d.tab == main) {
-            d.path.get_or_insert_with(|| path.clone());
+            d.path = Some(path.clone());
         }
         if self.live.doc(main).is_some_and(|l| !l.pending_reviews.is_empty()) {
             self.live.closed_files.insert(main, path);

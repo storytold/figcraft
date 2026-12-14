@@ -880,14 +880,20 @@ impl Client {
         let offline = || "it no longer applied when the connection came back".to_string();
         // An accepted merge was based on this confirmed state plus this client's accepted
         // batches. The server refuses it if a foreign main edit intervened. Rebuild just that
-        // prefix when catch-up has compacted away the individual confirmations.
-        if let Some(last_merge) =
-            self.pending.iter().rev().find(|p| p.merge.is_some() && p.batch_id <= last_batch && !processed.refused.contains(&p.batch_id))
-        {
+        // prefix when catch-up has compacted away the individual confirmations. The server keeps
+        // only its latest refusals: a merge older than all of them, with the list full, may have
+        // been refused, so it is not taken as accepted (the snapshot has whatever was).
+        let forgotten = |batch_id: u64| {
+            processed.refused.len() >= crate::message::MAX_REFUSED && processed.refused.first().is_some_and(|&oldest| batch_id < oldest)
+        };
+        let accepted = |batch_id: u64| batch_id <= last_batch && !processed.refused.contains(&batch_id) && !forgotten(batch_id);
+        if let Some(last_merge) = self.pending.iter().rev().find(|p| p.merge.is_some() && accepted(p.batch_id)) {
             let mut checkpoint = self.confirmed.clone();
             for p in self.pending.iter().take_while(|p| p.batch_id <= last_merge.batch_id).filter(|p| !processed.refused.contains(&p.batch_id)) {
                 checkpoint.apply(&p.changes, Mode::Lenient)?;
-                if let Some((id, ..)) = &p.merge {
+                if let Some((id, ..)) = &p.merge
+                    && accepted(p.batch_id)
+                {
                     self.merged.push((id.clone(), checkpoint.document().clone()));
                 }
             }

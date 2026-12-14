@@ -177,6 +177,11 @@ impl Session {
     /// Apply the server's batches that waited in session `id` (none while a gesture or preview
     /// shows on its document).
     pub(super) fn live_deferred(&mut self, id: SessionId) {
+        // Nor inside a command group: a failed one puts its documents back as they were, which
+        // would undo what the server said there (a refused merge back in, without its marker).
+        if self.group_depth > 0 {
+            return;
+        }
         let Some(live) = self.live.sessions.get(&id).filter(|l| !l.deferred.is_empty() && l.syncing()) else { return };
         let Some(uid) = live.doc_uid else { return };
         if self.docs.iter().find(|d| d.uid == uid).is_none_or(busy) {
@@ -311,7 +316,7 @@ impl Session {
     /// waited here (behind a gesture or preview, or in this same poll). The file's tab stops what
     /// it shows over its design (a gesture is cancelled, previews end, as when an undecided merge
     /// is rolled back) so that all of it applies; behind a busy branch tab, the branch's review
-    /// answers still do. A review or merge the server accepted is then neither kept as a draft nor
+    /// answers and review lists still do. A review or merge the server accepted is then neither kept as a draft nor
     /// rolled back as undecided.
     pub(super) fn live_take_decisions(&mut self, id: SessionId) {
         let Some(uid) = self.live.sessions.get(&id).filter(|l| !l.deferred.is_empty()).and_then(|l| l.doc_uid) else { return };
@@ -335,7 +340,7 @@ impl Session {
         let waiting = self.live.sessions.get_mut(&id).map(|l| std::mem::take(&mut l.deferred)).unwrap_or_default();
         for m in waiting {
             if let ServerMsg::Branch(ev) = m
-                && matches!(*ev, BranchEvent::Reviewed { .. } | BranchEvent::ReviewRejected { .. })
+                && matches!(*ev, BranchEvent::Reviewed { .. } | BranchEvent::ReviewRejected { .. } | BranchEvent::Reviews { .. })
             {
                 self.live_branch_event(id, *ev);
             }

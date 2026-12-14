@@ -242,9 +242,21 @@ pub fn needs_copy(s: &Session, d: &DocState) -> bool {
 
 /// What a recovery copy of `d` holds: the document itself (not a version or live text preview
 /// shown in its place: a crash during a preview must bring the file back, not the version),
-/// its version history and its branches as they are now ([`current`]).
+/// its version history and its branches as they are now ([`current`]). A shared merge the server
+/// hasn't decided isn't in it, as in a save: the edits made since are; when one of them builds on
+/// the merge, the copy holds the file as it was before the merge, with the whole design (merge and
+/// edits) as a version of its own.
 pub fn recovery_copy(s: &Session, d: &DocState) -> (Arc<Document>, Vec<figcraft_format::Version>, Vec<Branch>) {
-    (d.document_itself().clone(), d.versions.clone(), current(s, d.uid))
+    let Some(p) = &d.pending_merge else { return (d.document_itself().clone(), d.versions.clone(), current(s, d.uid)) };
+    match p.taken_out_of(d.document_itself()) {
+        Ok(doc) => (doc, d.versions.clone(), current(s, d.uid)),
+        Err(_) => {
+            let mut copy = d.clone();
+            let name = format!("{} (with the undecided merge)", d.document_itself().name);
+            crate::cmd::file::add_version_of(&mut copy, d.document_itself().clone(), &name, "", false);
+            (p.before.clone(), copy.versions, current(s, d.uid))
+        }
+    }
 }
 
 /// The file a recovery copy of `d` is of, as the note kept beside the copy: its path, then (when

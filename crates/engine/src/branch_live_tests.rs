@@ -1510,8 +1510,10 @@ fn rejoin(s: &mut Session, script: &Arc<Mutex<Script>>, server: &mut figcraft_co
 
 #[test]
 fn decisions_that_arrive_with_the_end_of_the_session_still_count() {
-    // With nothing in the way, and with a version shown over the design the answer is for.
-    for (merge, busy) in [(true, false), (true, true), (false, false), (false, true)] {
+    // With nothing in the way, and with a version shown over the design the answer is for; the
+    // session ended by the server, or its connection failed for good.
+    let cases = [(true, false), (true, true), (false, false), (false, true)];
+    for ((merge, busy), failed) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
         let doc = base();
         let (_, rect) = frame_and_rect(&doc);
         let (mut s, script, mut server, peer) = reviewing_guest(&doc);
@@ -1535,19 +1537,48 @@ fn decisions_that_arrive_with_the_end_of_the_session_still_count() {
         // The server's answer and the end of the session arrive together.
         s.live_sync();
         let mut events = relay(&script, &mut server, peer);
-        events.push(Event::Ended { reason: "The server stopped".into() });
+        events.push(if failed {
+            Event::Status(crate::live::Status::Failed { reason: "Connection ended".into() })
+        } else {
+            Event::Ended { reason: "The server stopped".into() }
+        });
         push(&script, events);
         s.live_poll();
         if merge {
             let m = s.docs.iter().find(|d| d.uid == main).unwrap();
-            assert_eq!(m.doc.node(rect).unwrap().name, "Proposal", "the accepted merge stays (busy {busy})");
+            assert_eq!(m.doc.node(rect).unwrap().name, "Proposal", "the accepted merge stays (busy {busy}, failed {failed})");
             assert_eq!(server.document().node(rect).unwrap().name, "Proposal");
             assert!(m.branches.iter().any(|b| b.id == id && b.state == figcraft_format::BranchState::Merged), "the merge was decided");
         } else {
-            assert_eq!(ok(&mut s, "branch.reviewDrafts", json!({"id":id})), json!([]), "an accepted review is no draft (busy {busy})");
+            assert_eq!(
+                ok(&mut s, "branch.reviewDrafts", json!({"id":id})),
+                json!([]),
+                "an accepted review is no draft (busy {busy}, failed {failed})"
+            );
             assert_eq!(ok(&mut s, "branch.review", json!({"id":id}))["reviewers"]["Pat"]["note"], "Spacing");
         }
     }
+}
+
+#[test]
+fn a_review_list_waiting_behind_a_branch_preview_confirms_a_note_at_the_end_of_the_session() {
+    use figcraft_collab::{BranchEvent, ServerMsg};
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let (mut s, script, mut server, peer) = reviewing_guest(&base());
+    let id = ok(&mut s, "branch.create", json!({}))["id"].as_str().unwrap().to_owned();
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "branch.requestReview", json!({"id":id,"reviewer":"Pat","note":"Spacing"}));
+    // Its acknowledgement is lost; the branch's tab shows a version when the server's list of the
+    // branch's reviews (as after a reconnect) arrives with the end of the session.
+    s.live_sync();
+    script.lock().unwrap().msgs.clear();
+    ok(&mut s, "version.preview", json!({"index":0}));
+    let review = BranchReview { decision: Decision::Requested, note: "Spacing".into() };
+    let list = BranchEvent::Reviews { id: id.clone(), reviewers: [("Pat".to_owned(), review)].into() };
+    push(&script, vec![Event::Sync(ServerMsg::Branch(Box::new(list))), Event::Ended { reason: "The server stopped".into() }]);
+    s.live_poll();
+    assert_eq!(ok(&mut s, "branch.reviewDrafts", json!({"id":id})), json!([]), "the server's list has the note");
+    assert_eq!(ok(&mut s, "branch.review", json!({"id":id}))["reviewers"]["Pat"]["note"], "Spacing");
 }
 
 #[test]
@@ -1822,6 +1853,53 @@ fn a_group_that_leaves_polls_and_fails_keeps_the_undecided_merge_out() {
 }
 
 #[test]
+fn a_file_with_an_undecided_merge_is_not_shared_anew() {
+    let (mut s, ..) = merge_waiting();
+    for (cmd, p) in [("collab.host", json!({})), ("collab.publish", json!({"server":"127.0.0.1:1"}))] {
+        let err = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(err.contains("decide a branch merge"), "{cmd}: {err}");
+    }
+}
+
+#[test]
+fn a_recovery_copy_keeps_the_undecided_merge_out() {
+    let (mut s, _script, _server, _peer, _, frame, rect) = merge_waiting();
+    // Edits made since stay; the merge doesn't.
+    ok(&mut s, "node.set", json!({"id":frame,"props":{"name":"After merge"}}));
+    let (doc, _, _) = crate::branches::recovery_copy(&s, s.ds().unwrap());
+    assert_ne!(doc.node(rect).unwrap().name, "Proposal");
+    assert_eq!(doc.node(frame).unwrap().name, "After merge");
+    // An edit to what the merge changed can't be told apart from it: the file comes back as it
+    // was before the merge, with everything as a version beside it.
+    ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Proposal, edited"}}));
+    let (doc, versions, _) = crate::branches::recovery_copy(&s, s.ds().unwrap());
+    assert_ne!(doc.node(rect).unwrap().name, "Proposal, edited");
+    let kept = versions.last().unwrap();
+    assert!(kept.name.contains("undecided merge"), "{}", kept.name);
+    assert_eq!(kept.document().unwrap().node(rect).unwrap().name, "Proposal, edited");
+}
+
+#[test]
+fn a_group_that_polls_a_refused_merge_and_fails_keeps_it_out() {
+    use figcraft_collab::{ClientMsg, ServerMsg};
+    let (mut s, script, _server, _peer, _, _, rect) = merge_waiting();
+    s.live_sync();
+    let batch_id = script.lock().unwrap().msgs.iter().find_map(|m| if let ClientMsg::Merge { batch_id, .. } = m { Some(*batch_id) } else { None });
+    let refusal = ServerMsg::Reject { batch_id: batch_id.expect("the merge went out"), reason: "changes have been requested".into(), fixes: vec![] };
+    push(&script, vec![Event::Sync(refusal)]);
+    let failed = s.grouped("Poll and fail", |s| {
+        s.live_poll();
+        Err::<(), _>(crate::EngineError::Other("failed".into()))
+    });
+    assert!(failed.is_err());
+    s.live_poll();
+    assert_ne!(s.ds().unwrap().doc.node(rect).unwrap().name, "Proposal", "the refused merge is undone");
+    let path = temp_file("group-refused");
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    assert_ne!(saved_name(&path, rect), "Proposal", "the refused merge isn't saved");
+}
+
+#[test]
 fn a_batch_that_leaves_and_fails_keeps_the_undecided_merge_out() {
     let (mut s, _script, _server, _peer, id, _, rect) = merge_waiting();
     let batch = |merge: Value| json!({"commands": [{"command": "collab.leave"}, {"command": "branch.merge", "params": {"id": merge}}]});
@@ -1867,6 +1945,29 @@ fn unacknowledged_review_notes_are_there_when_the_closed_file_opens_again() {
     assert_eq!(drafts[0][1]["note"], "Check the spacing");
     ok(&mut s, "branch.dismissReviewDrafts", json!({"id":id}));
     assert_eq!(ok(&mut s, "branch.reviewDrafts", json!({"id":id})), json!([]));
+}
+
+#[test]
+fn review_notes_move_with_a_file_saved_somewhere_else() {
+    let (mut s, script, mut server, peer) = reviewing_guest(&base());
+    let main = s.active;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    let (first, moved) = (temp_file("drafts-first"), temp_file("drafts-moved"));
+    ok(&mut s, "file.saveAs", json!({"path":first}));
+    ok(&mut s, "branch.requestReview", json!({"id":id,"reviewer":"Pat","note":"Check the spacing"}));
+    // Refused, it is kept as a draft of the file where it is saved then; the file is saved
+    // elsewhere since.
+    let refused = figcraft_collab::BranchEvent::ReviewRejected { id: id.as_str().unwrap().into(), reason: "try again".into() };
+    push(&script, vec![Event::Sync(figcraft_collab::ServerMsg::Branch(Box::new(refused)))]);
+    s.live_poll();
+    ok(&mut s, "file.saveAs", json!({"path":moved}));
+    ok(&mut s, "file.close", json!({"force":true}));
+    ok(&mut s, "file.open", json!({"path":moved}));
+    let _ = (std::fs::remove_file(&first), std::fs::remove_file(&moved));
+    let drafts = ok(&mut s, "branch.reviewDrafts", json!({"id":id}));
+    assert_eq!(drafts[0][1]["note"], "Check the spacing");
 }
 
 #[test]
