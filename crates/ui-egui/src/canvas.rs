@@ -577,7 +577,7 @@ impl FigApp {
     /// the same way the eyedropper *picks* it — one screen pixel rendered on the CPU (see
     /// `CanvasTool::eyedrop`) — instead of showing no swatch at all on GPU pages.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn pixel_under_live(&self, p: Point, page_color: Color32) -> Option<Color32> {
+    pub(crate) fn pixel_under_live(&self, p: Point, page_color: Color32, dark_sections: bool) -> Option<Color32> {
         let ds = self.session.ds().ok()?;
         let of = Some((ds.uid, ds.page));
         if let Some(c) = self.canvas.pixel_under(p, of, page_color) {
@@ -585,14 +585,17 @@ impl FigApp {
         }
         let zoom = ds.view.zoom.max(0.01);
         let view = figcraft_render::View { origin: (p.x - 0.5 / zoom, p.y - 0.5 / zoom), scale: zoom, width: 1, height: 1 };
-        let opts = figcraft_render::Options { magnified_image_pixels: true, ..Default::default() };
+        // As the canvas draws a section (the theme its tones follow) and magnified images their
+        // pixels, so the swatch shows the colour actually on screen, not one drawn under another
+        // theme.
+        let opts = figcraft_render::Options { magnified_image_pixels: true, dark_sections, ..Default::default() };
         let pix = figcraft_render::render_view(&ds.doc, ds.page, &view, &opts)?;
         let rgba = figcraft_render::to_rgba8(&pix);
         Some(Color32::from_rgb(*rgba.first()?, *rgba.get(1)?, *rgba.get(2)?))
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn pixel_under_live(&self, p: Point, page_color: Color32) -> Option<Color32> {
+    pub(crate) fn pixel_under_live(&self, p: Point, page_color: Color32, _dark_sections: bool) -> Option<Color32> {
         self.canvas.pixel_under(p, self.session.ds().ok().map(|ds| (ds.uid, ds.page)), page_color)
     }
 
@@ -908,7 +911,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
         }
         shown.show(&ctx, at, app.services.can_hide_pointer());
         if shown == crate::cursors::Shown::Drawn(crate::cursors::Glyph::Eyedropper)
-            && let Some(c) = app.pixel_under_live(app.to_page(at), bg)
+            && let Some(c) = app.pixel_under_live(app.to_page(at), bg, Tokens::get(&ctx).dark)
         {
             crate::cursors::sampled_swatch(&ctx, at, c);
         }

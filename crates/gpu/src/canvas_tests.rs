@@ -313,7 +313,7 @@ fn a_kept_effect_layer_sees_its_pattern_source_and_the_documents_images() {
     d.get_mut(source).unwrap().fills = vec![Paint::solid(Color::from_hex("20C060").unwrap_or(Color::WHITE))];
     let card = d.node(p).and_then(|n| n.children.get(1).copied()).unwrap();
     d.get_mut(card).unwrap().fills = vec![Paint::pattern(source.0)];
-    let key = |d: &Document| scene::layer_key_for(d, d.node(card).unwrap(), 1, figcraft_geom::Affine::IDENTITY);
+    let key = |d: &Document| scene::layer_key_for(d, d.node(card).unwrap(), 1, figcraft_geom::Affine::IDENTITY, false);
     let edited = recoloured(&d, source, "102030");
     assert_ne!(key(&edited), key(&d), "the pattern's source changed");
     let mut arrived = d.clone();
@@ -2641,7 +2641,7 @@ fn a_whole_pixel_move_keeps_the_layer_key() {
         let (x0, y0, ..) = scene::layer_rect_for(doc, card, &view).expect("a layer");
         let xf = view.transform() * n.transform;
         let layer_xf = figcraft_geom::Affine::translate((-x0, -y0)) * xf;
-        scene::layer_key_for(doc, n, u64::MAX, layer_xf)
+        scene::layer_key_for(doc, n, u64::MAX, layer_xf, false)
     };
     let moved = |dx: f64, dy: f64| {
         let mut e = d.clone();

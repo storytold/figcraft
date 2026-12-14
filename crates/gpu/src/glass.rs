@@ -367,6 +367,11 @@ fn uniform_bytes(values: [f32; 20]) -> [u8; 80] {
 
 fn read_back(device: &Device, queue: &Queue, mut encoder: wgpu::CommandEncoder, texture: &Texture, w: u32, h: u32) -> Option<Pixmap> {
     let row = (w as usize * 4).div_ceil(256) * 256;
+    // A read-back buffer past the device's `max_buffer_size` would be a validation error (a panic)
+    // before the caller could decline: leave the glass to the CPU instead.
+    if (row as u64).saturating_mul(u64::from(h)) > device.limits().max_buffer_size {
+        return None;
+    }
     let buffer = device.create_buffer(&BufferDescriptor {
         label: Some("figcraft glass read-back"),
         size: (row as u64).saturating_mul(u64::from(h)),

@@ -241,6 +241,9 @@ pub(crate) fn key(ctx: &Ctx, n: &Node, page_xf: Affine) -> Key {
     // An image that arrived (or changed) after a layer was drawn changes what its paints show
     // without changing a node: a collaborative image entry, an import finishing.
     ctx.images.hash(&mut first);
+    // A section's tones (its dark fill/child colours) depend on the theme, not on the node, so the
+    // same layer drawn in another theme must not hit.
+    ctx.dark_sections.hash(&mut first);
     subtree(ctx.doc, n, 0, false).hash(&mut first);
     let mut second = DefaultHasher::new();
     for v in page_xf.as_coeffs().map(f64::to_bits) {

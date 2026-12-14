@@ -309,7 +309,25 @@ pub fn blends_with_backdrop(doc: &Document, n: &Node) -> bool {
     if !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough | BlendMode::PlusDarker) {
         return true;
     }
+    // A pass-through node's own paints blend with what lies below it in the segment (it draws them
+    // straight into the page, not into an isolating ground): a Multiply fill here blends with the
+    // artwork under the segment boundary just as a blended child would.
+    if n.blend == BlendMode::PassThrough && n.fills.iter().chain(&n.strokes).any(|p| p.visible && p.blend != BlendMode::Normal) {
+        return true;
+    }
+    // A *pass-through* node does not isolate its children (an opaque `Normal` one does — the GPU
+    // gives it its own ground, see [`isolates`] — so its children blend only among themselves, not
+    // with the segment below).
     n.blend == BlendMode::PassThrough && n.children.iter().filter_map(|c| doc.node(*c)).any(|cn| blends_with_backdrop(doc, cn))
+}
+
+/// Whether `n` is drawn into a layer of its own before its blend and opacity apply, so its content
+/// (its own paints and its children) blends against that layer's transparent ground rather than
+/// what is already painted. That is: it fades (`opacity < 1`), blends by a mode of its own, or is an
+/// isolating `Normal` container — whose children blend among themselves, as the CPU's
+/// [`Node::isolates_children`] does. Opaque pass-through containers stay unisolated.
+fn isolates(n: &Node) -> bool {
+    n.opacity < 1.0 || !matches!(n.blend, BlendMode::PassThrough | BlendMode::Normal) || n.isolates_children()
 }
 
 /// Whether the CPU groups `n`'s drop shadows into one layer composited as Normal: a shadow with a
@@ -971,7 +989,7 @@ impl Builder<'_> {
                 })
             })
             .collect();
-        let key = self.shadow_key_masked(mask, u64::MAX - 2, xf * Affine::translate((x0, y0)), &masked);
+        let key = self.shadow_key_masked(mask, u64::MAX - 2, xf * Affine::translate((x0, y0)), &masked, (w, h));
         let sampler = ImageSampler { x_extend: Extend::Pad, y_extend: Extend::Pad, quality: ImageQuality::Low, alpha: 1.0 };
         if let Some(hit) = self.layers.kept_shadow(key) {
             if let Some(s) = &mut self.scene {
@@ -1095,7 +1113,7 @@ impl Builder<'_> {
             return Err(Unsupported::Structure);
         }
         let xf = parent_xf * n.transform;
-        let isolated = n.opacity < 1.0 || !matches!(n.blend, BlendMode::PassThrough | BlendMode::Normal);
+        let isolated = isolates(n);
         if isolated {
             self.push_layer(n);
         }
@@ -1255,7 +1273,7 @@ impl Builder<'_> {
         let view = self.view.clone();
         let parent = n.parent.map(|p| self.doc.world_transform(p)).unwrap_or(Affine::IDENTITY);
         let xf = view.transform() * parent * n.transform;
-        let isolated = n.opacity < 1.0 || !matches!(n.blend, BlendMode::PassThrough | BlendMode::Normal);
+        let isolated = isolates(n);
         if isolated {
             self.push_layer(n);
         }
@@ -1457,7 +1475,7 @@ impl Builder<'_> {
         }
         // The node over its shadows: the layer the effects made, or its content drawn straight
         // into the scene when nothing had to read it.
-        let isolated = n.opacity < 1.0 || !matches!(n.blend, BlendMode::PassThrough | BlendMode::Normal);
+        let isolated = isolates(n);
         if isolated {
             self.push_layer(n);
         }
@@ -1674,14 +1692,14 @@ impl Builder<'_> {
     /// list — plus the document's shape (ids, node count), so another file's nodes at the same
     /// addresses can't match.
     fn shadow_key(&self, n: &Node, index: u64, xf: Affine) -> (u64, u64) {
-        layer_key(self.doc, n, index, xf)
+        layer_key(self.doc, n, index, xf, self.dark_sections)
     }
 
     /// [`shadow_key`] for a masked layer: the contents the mask clips (their hashes) are part of
     /// the key too, because the key of the mask itself can't see a sibling that changed without
     /// moving (a recolour or an edit that keeps its bounds).
-    fn shadow_key_masked(&self, mask: &Node, index: u64, xf: Affine, content: &[(NodeId, u64)]) -> (u64, u64) {
-        layer_key_with(self.doc, mask, index, xf, content, true)
+    fn shadow_key_masked(&self, mask: &Node, index: u64, xf: Affine, content: &[(NodeId, u64)], crop: (u32, u32)) -> (u64, u64) {
+        layer_key_with(self.doc, mask, index, xf, content, true, Some(crop), self.dark_sections)
     }
 
     /// A layer for the node's opacity and blend mode, clipped to what the scene can see: the whole
@@ -2216,8 +2234,8 @@ fn node_hash(doc: &Document, n: &Node, depth: usize, own_transform: bool) -> u64
 
 /// [`Builder::shadow_key`]: what `n` draws, its layer's placement, and the document's shape.
 #[cfg(test)]
-pub(crate) fn layer_key_for(doc: &Document, n: &Node, index: u64, xf: Affine) -> (u64, u64) {
-    layer_key(doc, n, index, xf)
+pub(crate) fn layer_key_for(doc: &Document, n: &Node, index: u64, xf: Affine, dark_sections: bool) -> (u64, u64) {
+    layer_key(doc, n, index, xf, dark_sections)
 }
 
 /// `id`'s layer rectangle at its exact device corner (tests: the layer's own placement).
@@ -2226,8 +2244,8 @@ pub(crate) fn layer_rect_for(doc: &Document, id: NodeId, view: &View) -> Option<
     layer_rect_exact_impl(doc, doc.node(id)?, view).ok().flatten()
 }
 
-fn layer_key(doc: &Document, n: &Node, index: u64, xf: Affine) -> (u64, u64) {
-    layer_key_with(doc, n, index, xf, &[], false)
+fn layer_key(doc: &Document, n: &Node, index: u64, xf: Affine, dark_sections: bool) -> (u64, u64) {
+    layer_key_with(doc, n, index, xf, &[], false, None, dark_sections)
 }
 
 /// [`layer_key`], with `masked` — the contents a mask clips — hashed in as well. The mask's own
@@ -2236,13 +2254,29 @@ fn layer_key(doc: &Document, n: &Node, index: u64, xf: Affine) -> (u64, u64) {
 /// placement in its content hash: a mask's coverage is *where the mask is*, and moving the mask
 /// alone leaves the crop (taken from the masked content's bounds) and the rest of the key unchanged,
 /// so the old coverage would be kept — the mask's placement must be part of its key.
-fn layer_key_with(doc: &Document, n: &Node, index: u64, xf: Affine, masked: &[(NodeId, u64)], own_transform: bool) -> (u64, u64) {
+fn layer_key_with(
+    doc: &Document,
+    n: &Node,
+    index: u64,
+    xf: Affine,
+    masked: &[(NodeId, u64)],
+    own_transform: bool,
+    crop: Option<(u32, u32)>,
+    dark_sections: bool,
+) -> (u64, u64) {
     let mut first = std::collections::hash_map::DefaultHasher::new();
     node_hash(doc, n, 0, own_transform).hash(&mut first);
     for (id, h) in masked {
         id.hash(&mut first);
         h.hash(&mut first);
     }
+    // The composite's crop size: a wider window can expose more of a masked object with the view
+    // origin, scale and crop origin unchanged, so without it the cached (narrower) composite would
+    // be reused and the newly visible part left missing.
+    crop.hash(&mut first);
+    // A section in the layer draws in dark tones on a dark interface (see [`Builder`]'s
+    // `dark_sections`), so a theme switch changes the layer's pixels: the key must change too.
+    dark_sections.hash(&mut first);
     // What the layer draws from outside its subtree, as in [`step_key`].
     hash_pattern_sources(doc, n, 0, &mut std::collections::HashSet::new(), &mut first);
     figcraft_render::images_id(doc).hash(&mut first);

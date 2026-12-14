@@ -1224,6 +1224,11 @@ pub(crate) fn read(device: &Device, queue: &Queue, texture: &Texture, (width, he
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let padded = unpadded.div_ceil(align).checked_mul(align)?;
     let size = u64::from(padded).checked_mul(u64::from(height))?;
+    // A buffer past the device's `max_buffer_size` would be a validation error before the caller
+    // could handle a `None`.
+    if size > device.limits().max_buffer_size {
+        return None;
+    }
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("figcraft canvas read-back"),
         size,
