@@ -232,8 +232,29 @@ pub(super) fn navigate(app: &mut FigApp, ui: &Ui, resp: &egui::Response) {
 /// One frame of a pan (the middle or a side button held, or Space + drag): the view follows the
 /// pointer from where the pan began, and the pan ends once no button that pans is held. A primary
 /// drag the pan began over ends with `release` (where the button went up and the modifiers held
-/// then) when this frame has one.
+/// then) when this frame has one, in the view as the pan had it then.
 fn pan_view(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, mods: &egui::Modifiers, middle_down: bool, release: Option<(Pos2, egui::Modifiers)>) {
+    // A primary drag under way when the pan began ends when its button is let go, pan or
+    // not: the engine gets its release here, as it does over the canvas or off it. The view is
+    // panned to where the pointer was let go first, so the release lands on what was under it
+    // then, however the pointer moved on before the frame ended.
+    if app.canvas.dragging && !ctx.input(|i| i.pointer.primary_down()) {
+        app.canvas.dragging = false;
+        let (at, m) = release.unwrap_or((pos, *mods));
+        if app.canvas.middle_pan.is_some() {
+            pan_to(app, at);
+        }
+        send(app, PointerKind::Up, at, &m);
+    }
+    pan_to(app, pos);
+    if !middle_down && !ctx.input(|i| i.pointer.primary_down()) {
+        app.canvas.middle_pan = None;
+    }
+}
+
+/// The view of a pan with the pointer at `pos`: moved by as much as the pointer since the pan
+/// began (which begins here, when none is under way).
+fn pan_to(app: &mut FigApp, pos: Pos2) {
     if let Ok(ds) = app.session.ds_mut() {
         match app.canvas.middle_pan {
             None => app.canvas.middle_pan = Some((pos, ds.view.cx, ds.view.cy)),
@@ -244,16 +265,6 @@ fn pan_view(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, mods: &egui::Modif
                 ds.revision += 1;
             }
         }
-    }
-    // A primary drag under way when the pan began ends when its button is let go, pan or
-    // not: the engine gets its release here, as it does over the canvas or off it.
-    if app.canvas.dragging && !ctx.input(|i| i.pointer.primary_down()) {
-        app.canvas.dragging = false;
-        let (at, m) = release.unwrap_or((pos, *mods));
-        send(app, PointerKind::Up, at, &m);
-    }
-    if !middle_down && !ctx.input(|i| i.pointer.primary_down()) {
-        app.canvas.middle_pan = None;
     }
 }
 
@@ -320,8 +331,8 @@ fn space_at_release(i: &egui::InputState) -> Option<bool> {
 /// Where the primary button last went down and up this frame, each with the modifiers held then.
 #[derive(Clone, Copy, Default)]
 pub(super) struct ButtonEvents {
-    press: Option<(Pos2, egui::Modifiers)>,
-    release: Option<(Pos2, egui::Modifiers)>,
+    pub(super) press: Option<(Pos2, egui::Modifiers)>,
+    pub(super) release: Option<(Pos2, egui::Modifiers)>,
 }
 
 /// This frame's primary press and release, the modifiers at each followed through the frame's
@@ -367,6 +378,7 @@ fn overlay_press(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<Pos2>)
 /// then doesn't show.
 pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> bool {
     let buttons = ui.ctx().input(|i| button_events(i, app.canvas.held));
+    app.canvas.buttons = buttons;
     app.canvas.held = ui.ctx().input(|i| i.modifiers);
     settle_click(app, ui.ctx());
     if crate::proto_canvas::input(app, ui, resp) {
@@ -639,16 +651,17 @@ fn crop_mode_multi_click(app: &mut FigApp, resp: &egui::Response, pos: Pos2, mod
 }
 
 /// A press the canvas overlays held (a kept measurement's line over a layer, with the Measurement
-/// tool) that became a drag: the tool gets it after all, pressed where it went down with
-/// modifiers `m` and moved to `to`, then let go there when `released`, as if it had had it all along.
-pub(crate) fn hand_press_to_tool(app: &mut FigApp, from: Pos2, to: Pos2, m: &egui::Modifiers, released: bool) {
+/// tool) that became a drag: the tool gets it after all, pressed where and with the modifiers it
+/// went down with (`from`) and moved to `to` with `m` held, then let go there with the modifiers
+/// `release` holds when it was, as if it had had it all along.
+pub(crate) fn hand_press_to_tool(app: &mut FigApp, from: (Pos2, egui::Modifiers), to: Pos2, m: &egui::Modifiers, release: Option<egui::Modifiers>) {
     app.canvas.dragging = true;
     app.ui.context_menu = None;
-    send(app, PointerKind::Down, from, m);
-    send(app, PointerKind::Move, to, m);
-    if released {
+    send(app, PointerKind::Down, from.0, &from.1);
+    send(app, PointerKind::Move, to, &release.unwrap_or(*m));
+    if let Some(r) = release {
         app.canvas.dragging = false;
-        send(app, PointerKind::Up, to, m);
+        send(app, PointerKind::Up, to, &r);
     }
 }
 

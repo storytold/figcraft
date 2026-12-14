@@ -152,6 +152,20 @@ pub struct CanvasState {
     /// The modifiers held as the last frame ended: where this frame's events start from, to tell
     /// what was held when a button went down or up ([`input::button_events`]).
     held: egui::Modifiers,
+    /// This frame's primary press and release, each with the modifiers held then.
+    buttons: input::ButtonEvents,
+}
+
+impl CanvasState {
+    /// The modifiers held when the primary button went down this frame, if it did.
+    pub(crate) fn press_modifiers(&self) -> Option<egui::Modifiers> {
+        self.buttons.press.map(|p| p.1)
+    }
+
+    /// The modifiers held when the primary button went up this frame, if it did.
+    pub(crate) fn release_modifiers(&self) -> Option<egui::Modifiers> {
+        self.buttons.release.map(|r| r.1)
+    }
 }
 
 #[cfg(test)]
@@ -263,6 +277,7 @@ impl Default for CanvasState {
             wheel_is_mouse: false,
             click_pending_since: None,
             held: egui::Modifiers::NONE,
+            buttons: input::ButtonEvents::default(),
         }
     }
 }

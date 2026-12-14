@@ -252,8 +252,10 @@ struct Press {
     across: Vec2,
     moved: bool,
     /// Pressed with the Measurement tool where it would also measure a layer: a click picks the
-    /// measurement, a drag is the tool's new measurement instead.
+    /// measurement, a drag is the tool's new measurement instead ([`hand_over`]).
     to_tool: bool,
+    /// The modifiers held when it went down.
+    mods: egui::Modifiers,
 }
 
 /// Keep what the canvas holds (the picked callout or measurement, a press, its menu, the label
@@ -781,7 +783,8 @@ fn input_with(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, b: &Buttons) -> 
         pick(app, what);
     }
     if pressed {
-        let p = Press { what, from: pos, at: pos, origin, line, across, moved: false, to_tool };
+        let mods = app.canvas.press_modifiers().unwrap_or_else(|| ctx.input(|i| i.modifiers));
+        let p = Press { what, from: pos, at: pos, origin, line, across, moved: false, to_tool, mods };
         if down {
             app.ui.dev.press = Some(p);
         } else {
@@ -810,13 +813,8 @@ fn follow_press(app: &mut FigApp, ctx: &egui::Context, mut p: Press, pos: Pos2, 
     };
     p.moved |= (pos - p.from).length() > DRAG_SLOP;
     p.at = pos;
-    if p.to_tool && p.moved {
-        // A drag from a kept measurement over a layer measures that layer anew: the tool gets the
-        // press, and the kept one is let go.
-        app.ui.dev.preview.clear();
-        (app.ui.dev.picked, app.ui.dev.gone) = (None, None);
-        let mods = ctx.input(|i| i.modifiers);
-        crate::canvas::input::hand_press_to_tool(app, p.from, pos, &mods, !down);
+    let now = ctx.input(|i| i.modifiers);
+    if hand_over(app, p, now, (!down).then(|| app.canvas.release_modifiers().unwrap_or(now))) {
         return;
     }
     if down {
@@ -1016,9 +1014,33 @@ pub fn end_released(app: &mut FigApp, ctx: &egui::Context) {
         p.moved |= (at - p.from).length() > DRAG_SLOP;
         p.at = at;
     }
+    let now = ctx.input(|i| i.modifiers);
+    if hand_over(app, p, now, Some(app.canvas.release_modifiers().unwrap_or(now))) {
+        return;
+    }
     if p.moved {
         drop_moved(app, p);
     }
+}
+
+/// Press `p` on a kept measurement the Measurement tool could also start from, at `p.at` with `m`
+/// held, let go (with the modifiers `release` holds) or not: once dragged past the slop it is the
+/// tool's after all, pressed where and as it went down, and the kept one is let go. With another
+/// tool chosen since, it is nobody's until let go (no other tool gets a press that went down on
+/// a measurement). False while it is still a press on the measurement (or not such a press).
+fn hand_over(app: &mut FigApp, p: Press, m: egui::Modifiers, release: Option<egui::Modifiers>) -> bool {
+    let measuring = app.session.tool.tool == figcraft_engine::ToolId::Measure;
+    if !p.to_tool || (measuring && !p.moved) {
+        return false;
+    }
+    app.ui.dev.preview.clear();
+    if measuring {
+        (app.ui.dev.picked, app.ui.dev.gone) = (None, None);
+        crate::canvas::input::hand_press_to_tool(app, (p.from, p.mods), p.at, &m, release);
+    } else if release.is_none() {
+        app.ui.dev.press = Some(p);
+    }
+    true
 }
 
 /// Leave a dragged callout or measurement where it was let go.
