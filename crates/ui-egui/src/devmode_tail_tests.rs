@@ -814,6 +814,32 @@ fn tab_from_the_canvas_reaches_a_measurement_with_the_measurement_tool() {
 }
 
 #[test]
+fn escape_right_after_tab_from_the_canvas_lets_the_measurement_go() {
+    let (mut u, _, a, _) = line_over_a_layer();
+    u.ctx.enable_accesskit();
+    // The canvas has the keyboard from a press on it (away from the layers).
+    let empty = u.app.canvas.rect.right_bottom() - egui::vec2(6.0, 6.0);
+    u.button(empty, true);
+    u.button(empty, false);
+    u.run("select.none", json!({}));
+    u.run("tool.measure", json!({}));
+    u.frames(2, Vec::new);
+    let canvas = crate::a11y::canvas_id(&u.ctx);
+    assert_eq!(u.ctx.memory(|m| m.focused()), canvas);
+    // Tab, and Escape on the very next pass: the measurement takes the Escape and lets go, and the
+    // canvas has the keyboard again.
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    u.frame(vec![key(egui::Key::Tab, true)]);
+    u.frame(vec![key(egui::Key::Tab, false), key(egui::Key::Escape, true)]);
+    u.frame(vec![key(egui::Key::Escape, false)]);
+    u.frames(2, Vec::new);
+    assert_eq!(u.ctx.memory(|m| m.focused()), canvas, "the canvas has the keyboard");
+    let (_, selected, _) = overlay_node(&mut u, "80").expect("the measurement's node");
+    assert!(!selected, "the measurement is let go");
+    assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().measurements.len(), 1);
+}
+
+#[test]
 fn a_focused_overlay_that_goes_or_is_let_go_gives_the_canvas_the_keyboard() {
     let (mut u, _, a, _) = line_over_a_layer();
     u.ctx.enable_accesskit();
@@ -1356,8 +1382,9 @@ fn the_measurement_tool_starts_a_new_one_on_an_edge_already_measured() {
     u.frames(2, Vec::new);
     let to = u.app.to_screen(280.0, 260.0);
     u.button(line, true);
-    assert!(!crate::dev_mode::pressing(&u.app), "the kept one is not grabbed");
     u.frame(vec![egui::Event::PointerMoved(line + egui::vec2(20.0, 0.0))]);
+    assert!(!crate::dev_mode::pressing(&u.app), "past the slop, the kept one is let go");
+    assert!(u.app.canvas.tool_dragging(), "and the tool has the drag");
     u.frame(vec![egui::Event::PointerMoved(to)]);
     u.button(to, false);
     u.frames(2, Vec::new);
@@ -1385,6 +1412,30 @@ fn the_measurement_tool_starts_a_new_one_on_an_edge_already_measured() {
     assert!(crate::live_tests::has_text(&shapes, "Remove measurement"), "its menu is open");
     assert!(u.app.ui.context_menu.is_none(), "the canvas's menu is not");
     assert_eq!(u.app.session.selection(), selected, "the selection is unchanged");
+}
+
+#[test]
+fn a_click_on_a_measurement_along_a_layer_edge_picks_it_for_delete() {
+    let mut s = Session::new();
+    let keep = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 300, "width": 80, "height": 80})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80})).unwrap());
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Design;
+    // A's width, kept along its top edge, where the Measurement tool would also measure a.
+    u.run("devMode.addMeasurement", json!({"from": a, "side": "top"}));
+    u.run("select.set", json!({"ids": [keep]}));
+    u.run("tool.measure", json!({}));
+    u.frames(2, Vec::new);
+    let line = kept_line(&u, |_| true);
+    u.button(line, true);
+    u.button(line, false);
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.session.tool.tool, figcraft_engine::ToolId::Measure);
+    key_press(&mut u, egui::Key::Delete, egui::Modifiers::NONE);
+    u.frames(2, Vec::new);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.node(a).unwrap().measurements.is_empty(), "the measurement is removed");
+    assert!(doc.contains(keep) && doc.contains(a), "no layer is");
 }
 
 #[test]
@@ -1447,6 +1498,18 @@ fn a_new_measurement_ends_on_the_layer_it_was_let_go_over() {
 
 #[test]
 fn a_new_measurement_keeps_the_modifiers_held_when_it_was_let_go() {
+    measure_with_cmd_let_go_after_the_button(false);
+}
+
+#[test]
+fn a_new_measurement_let_go_while_panning_keeps_where_and_how_it_was_let_go() {
+    measure_with_cmd_let_go_after_the_button(true);
+}
+
+/// A Measurement tool drag with Cmd/Ctrl held, let go over a layer behind an unfilled frame with
+/// Cmd/Ctrl let go after the button in the same frame (`pan`: while the middle button pans, held
+/// still over that layer): kept to the layer, not the frame.
+fn measure_with_cmd_let_go_after_the_button(pan: bool) {
     let mut s = Session::new();
     let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 400, "height": 400})).unwrap());
     let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80, "parent": f})).unwrap());
@@ -1465,6 +1528,13 @@ fn a_new_measurement_keeps_the_modifiers_held_when_it_was_let_go() {
     // Held down with Cmd/Ctrl (the layer behind the frame, not the frame)...
     u.frame(vec![egui::Event::ModifiersChanged(cmd), egui::Event::PointerMoved(on_a), button(on_a, true)]);
     u.frame(vec![egui::Event::ModifiersChanged(cmd), egui::Event::PointerMoved(on_a + egui::vec2(20.0, 20.0))]);
+    let middle = |pressed| egui::Event::PointerButton { pos: on_c, button: egui::PointerButton::Middle, pressed, modifiers: cmd };
+    if pan {
+        // Over that layer, the middle button starts a pan (the pointer still: the view stays).
+        u.frame(vec![egui::Event::ModifiersChanged(cmd), egui::Event::PointerMoved(on_c)]);
+        u.frame(vec![egui::Event::ModifiersChanged(cmd), middle(true)]);
+        assert!(u.app.canvas.panning(), "panning");
+    }
     // ...let go over that layer, and Cmd/Ctrl let go too before the frame ends.
     u.frame(vec![
         egui::Event::ModifiersChanged(cmd),
@@ -1472,6 +1542,9 @@ fn a_new_measurement_keeps_the_modifiers_held_when_it_was_let_go() {
         button(on_c, false),
         egui::Event::ModifiersChanged(egui::Modifiers::NONE),
     ]);
+    if pan {
+        u.frame(vec![middle(false)]);
+    }
     u.frames(2, Vec::new);
     let doc = u.app.session.doc().unwrap();
     let kept: Vec<_> = [a, g, c].into_iter().flat_map(|n| doc.node(n).unwrap().measurements.iter().map(move |m| (n, m.to))).collect();

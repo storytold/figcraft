@@ -67,10 +67,13 @@ pub fn draw(app: &FigApp, painter: &egui::Painter, t: &Tokens, avoid: Option<Rec
 
 /// Where label `label` of the line from `a` to `b` can be pointed at or focused within `clip`: the
 /// part of the label that shows, else (the label placed wholly out of view) the part of its line
-/// that shows, widened to be found; none when neither shows.
+/// that shows, widened to be found; none when neither shows (a line just past the edge is cut
+/// away however close it runs).
 fn shown_part(label: Rect, a: Pos2, b: Pos2, clip: Rect) -> Option<Rect> {
     let shown = |r: Rect| Some(r.intersect(clip)).filter(|r| r.is_positive());
-    shown(label).or_else(|| shown(Rect::from_two_pos(a, b).expand(GAP)))
+    // What is painted of the line: its stroke, or a marker's cross around its point.
+    let painted = if a == b { Rect::from_center_size(a, vec2(8.0, 8.0)) } else { Rect::from_two_pos(a, b) };
+    shown(label).or_else(|| painted.intersects(clip).then(|| shown(painted.expand(GAP))).flatten())
 }
 
 /// The part of the segment from `a` to `b` (screen points in `f64`) inside `r`, if any.
@@ -147,8 +150,10 @@ mod tests {
         let past = Rect::from_min_max(pos2(104.0, 40.0), pos2(130.0, 54.0));
         let on_line = shown_part(past, pos2(99.0, 40.0), pos2(99.0, 50.0), view).unwrap();
         assert!(view.contains_rect(on_line) && on_line.contains(pos2(99.0, 45.0)), "{on_line:?}");
-        // Neither shows: nothing to focus.
+        // Neither shows: nothing to focus, even with the line just past the edge (inside the view
+        // the lines are cut to, which reaches a little beyond it).
         assert!(shown_part(past, pos2(120.0, 40.0), pos2(120.0, 50.0), view).is_none());
+        assert!(shown_part(past, pos2(102.0, 40.0), pos2(102.0, 50.0), view).is_none());
     }
 
     #[test]

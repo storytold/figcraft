@@ -112,6 +112,41 @@ fn the_pointer_and_keys_only_look_around() {
 }
 
 #[test]
+fn a_kept_measurement_is_read_but_not_edited_from_the_keyboard() {
+    use egui::accesskit::{Action, ActionRequest, Role, TreeId};
+    let (mut h, _) = Harness::new();
+    let s = &mut h.app.session;
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Start"})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80, "parent": f})).unwrap());
+    s.execute("devMode.addMeasurement", &json!({"from": a, "side": "top"})).unwrap();
+    embed(&mut h, LINK, Access::View, false);
+    h.ctx.enable_accesskit();
+    h.frames(2);
+    // Read: the measurement is there for assistive technology, named by its label.
+    let tree = h.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let (node, _) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::ListBoxOption && n.label().is_some_and(|l| l.contains("measurement")))
+        .expect("the measurement's node");
+    let node = *node;
+    // Focused there, Enter opens no label field and Delete removes nothing.
+    let focus = ActionRequest { action: Action::Focus, target_tree: TreeId::ROOT, target_node: node, data: None };
+    h.frame(vec![Event::AccessKitActionRequest(focus)]);
+    h.frames(1);
+    let before = h.app.session.doc().unwrap().clone();
+    for k in [Key::Enter, Key::Delete] {
+        h.frame(key(k, Modifiers::NONE));
+        h.frames(1);
+    }
+    let shapes = h.frames(2);
+    assert!(crate::dev_mode::label_line(&h.app).is_none(), "no label field");
+    assert!(!has_text(&shapes, "Remove measurement"), "no menu");
+    assert!(h.app.session.doc().unwrap() == &before, "the file is unchanged");
+    assert!(h.app.session.selection().is_empty(), "nothing was selected");
+}
+
+#[test]
 fn play_starts_the_prototype() {
     let h = embedded(Access::View, true);
     assert!(note(&h).is_empty(), "{}", note(&h));

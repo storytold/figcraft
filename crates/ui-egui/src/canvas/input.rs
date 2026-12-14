@@ -225,13 +225,15 @@ pub(super) fn navigate(app: &mut FigApp, ui: &Ui, resp: &egui::Response) {
         zoom_or_scroll(app, pos, zoom_delta, wheel + pan, mods.shift);
     }
     if (down && resp.hovered()) || app.canvas.middle_pan.is_some() {
-        pan_view(app, &ctx, pos, &mods, down);
+        pan_view(app, &ctx, pos, &mods, down, None);
     }
 }
 
 /// One frame of a pan (the middle or a side button held, or Space + drag): the view follows the
-/// pointer from where the pan began, and the pan ends once no button that pans is held.
-fn pan_view(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, mods: &egui::Modifiers, middle_down: bool) {
+/// pointer from where the pan began, and the pan ends once no button that pans is held. A primary
+/// drag the pan began over ends with `release` (where the button went up and the modifiers held
+/// then) when this frame has one.
+fn pan_view(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, mods: &egui::Modifiers, middle_down: bool, release: Option<(Pos2, egui::Modifiers)>) {
     if let Ok(ds) = app.session.ds_mut() {
         match app.canvas.middle_pan {
             None => app.canvas.middle_pan = Some((pos, ds.view.cx, ds.view.cy)),
@@ -247,7 +249,8 @@ fn pan_view(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, mods: &egui::Modif
     // not: the engine gets its release here, as it does over the canvas or off it.
     if app.canvas.dragging && !ctx.input(|i| i.pointer.primary_down()) {
         app.canvas.dragging = false;
-        send(app, PointerKind::Up, pos, mods);
+        let (at, m) = release.unwrap_or((pos, *mods));
+        send(app, PointerKind::Up, at, &m);
     }
     if !middle_down && !ctx.input(|i| i.pointer.primary_down()) {
         app.canvas.middle_pan = None;
@@ -448,7 +451,7 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     // Middle-button (or side-button) / space panning.
     let middle_down = ctx.input(pan_button_down);
     if (middle_down || (app.canvas.space_pan && ctx.input(|i| i.pointer.primary_down()))) && resp.hovered() || app.canvas.middle_pan.is_some() {
-        pan_view(app, &ctx, pos, &mods, middle_down);
+        pan_view(app, &ctx, pos, &mods, middle_down, buttons.release);
         return true;
     }
     // Images waiting to be placed take the pointer from the tools.
@@ -633,6 +636,20 @@ fn crop_mode_multi_click(app: &mut FigApp, resp: &egui::Response, pos: Pos2, mod
         send(app, PointerKind::Up, pos, mods);
     }
     true
+}
+
+/// A press the canvas overlays held (a kept measurement's line over a layer, with the Measurement
+/// tool) that became a drag: the tool gets it after all, pressed where it went down with
+/// modifiers `m` and moved to `to`, then let go there when `released`, as if it had had it all along.
+pub(crate) fn hand_press_to_tool(app: &mut FigApp, from: Pos2, to: Pos2, m: &egui::Modifiers, released: bool) {
+    app.canvas.dragging = true;
+    app.ui.context_menu = None;
+    send(app, PointerKind::Down, from, m);
+    send(app, PointerKind::Move, to, m);
+    if released {
+        app.canvas.dragging = false;
+        send(app, PointerKind::Up, to, m);
+    }
 }
 
 fn send(app: &mut FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers) {

@@ -251,6 +251,9 @@ struct Press {
     line: usize,
     across: Vec2,
     moved: bool,
+    /// Pressed with the Measurement tool where it would also measure a layer: a click picks the
+    /// measurement, a drag is the tool's new measurement instead.
+    to_tool: bool,
 }
 
 /// Keep what the canvas holds (the picked callout or measurement, a press, its menu, the label
@@ -730,17 +733,21 @@ fn input_with(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, b: &Buttons) -> 
     if right_released && !pressed && !secondary {
         return false;
     }
-    // The Measurement tool starts a new one from a layer; where it would find none, a kept
-    // measurement's line or label is picked (and moved) as with the Move tool, so a click on one
-    // drawn across empty canvas picks it rather than letting go of it.
+    // With the Measurement tool, a click on a kept measurement's line or label picks it as with the
+    // Move tool, so Delete then removes it and not the layers selected. Where it would also
+    // measure a layer, a drag past the slop is the tool's new measurement instead, and hovering
+    // there stays the tool's; elsewhere a drag moves the kept one.
     let tool = app.session.tool.tool;
-    let measure_free = tool == figcraft_engine::ToolId::Measure && {
+    let (kept, to_tool) = if tool == figcraft_engine::ToolId::Measure {
         let at = if pressed { b.press_at.unwrap_or(pos) } else { pos };
         let (zoom, deep) = (app.session.ds().map_or(1.0, |d| d.view.zoom), ctx.input(|i| i.modifiers.command));
-        hit(app, at).is_some_and(|(l, _)| matches!(l.what, Picked::Measurement(..)))
-            && app.session.measure_layer_at(app.to_page(at), zoom, deep).is_none()
+        let kept = hit(app, at).is_some_and(|(l, _)| matches!(l.what, Picked::Measurement(..)));
+        (kept, kept && app.session.measure_layer_at(app.to_page(at), zoom, deep).is_some())
+    } else {
+        (false, false)
     };
-    if tool != figcraft_engine::ToolId::Move && !measure_free && (pressed || !secondary) {
+    let measure_kept = kept && (pressed || !to_tool);
+    if tool != figcraft_engine::ToolId::Move && !measure_kept && (pressed || !secondary) {
         if pressed {
             (app.ui.dev.picked, app.ui.dev.gone) = (None, None);
         }
@@ -774,7 +781,7 @@ fn input_with(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, b: &Buttons) -> 
         pick(app, what);
     }
     if pressed {
-        let p = Press { what, from: pos, at: pos, origin, line, across, moved: false };
+        let p = Press { what, from: pos, at: pos, origin, line, across, moved: false, to_tool };
         if down {
             app.ui.dev.press = Some(p);
         } else {
@@ -803,6 +810,15 @@ fn follow_press(app: &mut FigApp, ctx: &egui::Context, mut p: Press, pos: Pos2, 
     };
     p.moved |= (pos - p.from).length() > DRAG_SLOP;
     p.at = pos;
+    if p.to_tool && p.moved {
+        // A drag from a kept measurement over a layer measures that layer anew: the tool gets the
+        // press, and the kept one is let go.
+        app.ui.dev.preview.clear();
+        (app.ui.dev.picked, app.ui.dev.gone) = (None, None);
+        let mods = ctx.input(|i| i.modifiers);
+        crate::canvas::input::hand_press_to_tool(app, p.from, pos, &mods, !down);
+        return;
+    }
     if down {
         if p.moved {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -853,6 +869,7 @@ pub fn focus_stops(app: &mut FigApp, ui: &mut Ui) {
         stops.push((*r, l.what, l.line, trf("{label}, measurement", &[("label", text)])));
     }
     let picked = dev.picked.as_ref().map(|p| p.0);
+    let view_only = app.ui.view_only.is_some();
     let canvas = crate::a11y::canvas_id(ui.ctx());
     let to_canvas = |ui: &Ui| {
         if let Some(c) = canvas {
@@ -865,6 +882,11 @@ pub fn focus_stops(app: &mut FigApp, ui: &mut Ui) {
         order.push(stop);
         let resp = ui.interact(rect, stop, Sense::focusable_noninteractive());
         crate::a11y::list_item(&resp, &name, picked == Some(what));
+        // A view-only canvas (an embed) is only looked around in: its overlays are read, never
+        // picked, edited, removed or given a menu.
+        if view_only {
+            continue;
+        }
         // Newly focused: as egui reports it, or given the keyboard earlier this frame (Tab from
         // the canvas), which egui doesn't count as gained.
         if resp.gained_focus() || (resp.has_focus() && app.ui.dev.focused_stop != Some(stop)) {
@@ -880,7 +902,7 @@ pub fn focus_stops(app: &mut FigApp, ui: &mut Ui) {
         }
         focused = Some(stop);
         // Escape is the stop's (it lets the overlay go), not egui's way of dropping the keyboard.
-        ui.memory_mut(|m| m.set_focus_lock_filter(stop, egui::EventFilter { escape: true, ..Default::default() }));
+        ui.memory_mut(|m| m.set_focus_lock_filter(stop, stop_keys()));
         // The keys act only on the pick this stop holds, as checked above. Let go of (an edit
         // made it uncertain, or another was picked), the stop gives the keyboard back to the
         // canvas, so a key never lands on whatever came into its place.
@@ -937,8 +959,15 @@ pub fn tab_into(app: &FigApp, ctx: &egui::Context, back: bool) -> bool {
     }
     let order = &app.ui.dev.stop_order;
     let Some(to) = (if back { order.last() } else { order.first() }).copied() else { return false };
-    ctx.memory_mut(|m| m.request_focus(to));
+    // With Escape already the stop's: one pressed before the stop draws again still reaches it.
+    ctx.memory_mut(|m| m.request_focus_with_filter(to, stop_keys()));
     true
+}
+
+/// The keys an overlay focus stop keeps from egui: Escape lets the overlay go, rather than drop
+/// the keyboard.
+fn stop_keys() -> egui::EventFilter {
+    egui::EventFilter { escape: true, ..Default::default() }
 }
 
 /// The keyboard stop of callout or measurement `what`, drawn on page `page` of document `uid`

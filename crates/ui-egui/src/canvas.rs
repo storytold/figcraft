@@ -156,6 +156,16 @@ pub struct CanvasState {
 
 #[cfg(test)]
 impl CanvasState {
+    /// Whether a pan (the middle or a side button, or Space + drag) is under way.
+    pub(crate) fn panning(&self) -> bool {
+        self.middle_pan.is_some()
+    }
+
+    /// Whether the tool has the pointer's press (a drag under way).
+    pub(crate) fn tool_dragging(&self) -> bool {
+        self.dragging
+    }
+
     /// Stand in for a finished render of request `seq` going on screen.
     pub(crate) fn set_tex_seq(&mut self, seq: u64) {
         self.tex_seq = seq;
