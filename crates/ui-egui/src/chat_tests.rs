@@ -149,7 +149,8 @@ fn a_new_chat_keeps_the_last_one_in_the_history_and_it_opens_again() {
     assert!(matches!(chat.entries.first(), Some(Entry::User(t)) if t == "first request"), "the old chat comes back");
     assert!(chat.queue.is_empty(), "the queued request waits for its own chat");
     chat.switch_conversation(second);
-    assert_eq!(chat.queue, ["typed while it worked"], "and is there again when that chat opens");
+    let queued: Vec<&str> = chat.queue.iter().map(|q| q.draft.as_str()).collect();
+    assert_eq!(queued, ["typed while it worked"], "and is there again when that chat opens");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

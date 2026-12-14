@@ -24,7 +24,9 @@ use clipboard::text_layers_text;
 pub(crate) use clipboard::{paste_mind_image, paste_mind_list, paste_mind_topics};
 use palette::palette;
 #[cfg(test)]
-pub(crate) use palette::{ActionRow, ShortcutAction, command_sections, palette_sections, recent_row, run_action, shortcut_action};
+pub(crate) use palette::{
+    ActionRow, ShortcutAction, command_sections, command_sections_on, palette_sections, recent_row, run_action, shortcut_action,
+};
 pub use palette::{PaletteTab, set_palette, toggle_palette};
 pub use select_layer::open_select_layer;
 use select_layer::{SELECT_LAYER, select_layer_ask_id, select_layer_menu};
@@ -352,20 +354,28 @@ pub(crate) fn export_page_file(app: &mut FigApp, id: &str, ext: &str, params: Va
 
 /// Whether a menu id is available (registered in the engine or handled by the UI).
 pub fn available(id: &str) -> bool {
+    available_on(id, IN_BROWSER)
+}
+
+/// Whether a menu id is available in the browser build (`browser`) or the desktop app.
+pub(crate) fn available_on(id: &str, browser: bool) -> bool {
     !id.is_empty()
         && (figcraft_engine::find_command(id).is_some() || UI_COMMANDS.contains(&id))
         && (PLUGINS_RUN || !is_plugin_command(id))
-        && !platform_hides(id)
+        && !(browser && browser_lacks(id))
 }
+
+/// This build runs in the browser.
+const IN_BROWSER: bool = cfg!(target_arch = "wasm32");
 
 /// Commands this platform can't run, left out of its menus and the Actions palette.
 fn platform_hides(id: &str) -> bool {
-    cfg!(target_arch = "wasm32") && browser_lacks(id)
+    IN_BROWSER && browser_lacks(id)
 }
 
 /// Commands the browser can't run: it can neither start another app nor see the file it saves,
 /// has no video encoder, and has one window, so the Agent chat can't move into another.
-pub(crate) fn browser_lacks(id: &str) -> bool {
+fn browser_lacks(id: &str) -> bool {
     matches!(id, "image.editInPhotoCraft" | "motion.export" | "agent.window")
 }
 

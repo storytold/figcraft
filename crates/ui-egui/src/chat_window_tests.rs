@@ -108,9 +108,13 @@ fn a_one_window_build_keeps_the_chat_in_the_panel() {
     assert_eq!(popped(&u), Value::Null, "the browser has one window");
     assert_eq!(u.app.ui.left_tab, LeftTab::Agent);
     // The browser's Actions palette doesn't offer it either; the desktop app's search finds it.
-    assert!(crate::menus::browser_lacks("agent.window"));
-    let found = crate::menus::command_sections("chat in a new window").iter().any(|(_, rows)| rows.iter().any(|r| r.key == "command:agent.window"));
-    assert_eq!(found, cfg!(not(target_arch = "wasm32")));
+    let found = |browser| {
+        crate::menus::command_sections_on("chat in a new window", browser)
+            .iter()
+            .any(|(_, rows)| rows.iter().any(|r| r.key == "command:agent.window"))
+    };
+    assert!(found(false), "the desktop app's Actions search finds it");
+    assert!(!found(true), "the browser's doesn't");
 }
 
 #[test]
@@ -484,9 +488,12 @@ fn saving_the_file_keeps_its_conversation_and_what_its_composer_holds() {
     let now = u.app.chat.doc_key.clone().expect("the file's conversation");
     assert_ne!(now, key, "kept under the file's new name");
     assert_eq!(u.app.chat.entries.len(), 2, "its history");
-    assert_eq!(u.app.chat.queue, ["Then a footer"], "its queue");
+    assert_eq!(u.app.chat.queue.iter().map(|q| q.draft.as_str()).collect::<Vec<_>>(), ["Then a footer"], "its queue");
     assert_eq!((u.app.chat.draft.as_str(), u.app.chat.images.len()), ("unsent", 1), "the draft and its image are still in the composer");
-    let context = std::fs::read_to_string(chats.join(format!("{now}.context.json"))).unwrap_or_default();
+    // The file under its new name goes on with that conversation, whose context the agent keeps.
+    let current = std::fs::read_to_string(chats.join(format!("{now}.current"))).unwrap_or_default();
+    assert_eq!(current.trim(), key, "the new name's current chat is the one it had");
+    let context = std::fs::read_to_string(chats.join(format!("{key}.context.json"))).unwrap_or_default();
     assert!(context.contains("the model's context"), "the model's context goes on: {context:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -533,24 +540,161 @@ fn a_quick_action_asked_in_another_file_during_a_turn_waits_for_that_file() {
     // A turn for the main window's file is running when a quick action is picked in the other one.
     u.app.chat.running = true;
     crate::windows::as_window(&mut u.app, other, |app| crate::chat::ask(app, Some("Add a frame")));
-    assert_eq!(popped(&u)["home"], json!(other), "the chat's window works in that file from now on");
+    assert_eq!(popped(&u)["home"], json!(0), "the chat's window stays with the running turn's file until it is over");
     assert!(u.app.chat.queue.is_empty(), "not queued behind the running turn's conversation");
     assert_eq!(
         (u.app.chat.doc_key.clone(), u.app.chat.draft.as_str()),
         (key.clone(), "unsent"),
         "the running conversation and its draft as they were"
     );
+    // Enter in the chat's window meanwhile queues the draft in the conversation it shows.
+    second.frame(&mut u, vec![]);
+    second.key(&mut u, Key::Enter);
+    let queued: Vec<&str> = u.app.chat.queue.iter().map(|q| q.draft.as_str()).collect();
+    assert_eq!((u.app.chat.doc_key.clone(), queued), (key.clone(), vec!["unsent"]), "for the file it shows");
+    assert_eq!(popped(&u)["home"], json!(0));
 
-    // The turn ends: the chat's window, drawn in the other window's frames now, sends the request
-    // in that file's conversation, acting on that file.
+    // The turn ends: the request queued there goes in that file's conversation; then the chat's
+    // window moves on, drawn in the other window's frames, and sends the quick action in that
+    // file's conversation, acting on that file.
     u.app.chat.running = false;
-    draw_chat_in(&mut u, other);
+    let mut sent_here = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < deadline && !u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "Add a frame")) {
+        second.frame(&mut u, vec![]);
+        sent_here |= u.app.chat.doc_key == key && u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "unsent"));
+        draw_chat_in(&mut u, other);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(sent_here, "the request typed during the handoff went to the file it was typed for");
+    assert_eq!(popped(&u)["home"], json!(other), "then the chat's window works in the file it was asked for in");
     assert!(u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "Add a frame")), "sent in that file's conversation");
+    assert!(!u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "unsent")));
     assert_ne!(u.app.chat.doc_key, key);
     assert_eq!((u.app.chat.window, u.app.chat.document), (Some(other), Some(other_file)), "its tool calls act on the file it was asked in");
     assert_ne!(u.app.chat.document, Some(file));
     assert!(!u.app.chat.entries.iter().any(|e| matches!(e, Entry::Refs { images, .. } if !images.is_empty())), "sent without the person's image");
     assert_eq!((u.app.chat.draft.as_str(), u.app.chat.images.len()), ("my own", 1), "the person's draft and image are still in its composer");
+}
+
+/// Use the stand-in model at `base`.
+fn connect(u: &mut Ui, base: &str) {
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, base);
+    p.model = "m".into();
+    p.api_key = "k".into();
+    u.app.chat.agents.providers.push(p);
+    u.app.chat.agents.active = u.app.chat.agents.providers.len() - 1;
+}
+
+/// The main window's frames, drawing the chat's window, until its turn and queue are done.
+fn finish_turns(u: &mut Ui, second: &Second) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while (u.app.chat.running || !u.app.chat.queue.is_empty()) && std::time::Instant::now() < deadline {
+        second.frame(u, vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!u.app.chat.running && u.app.chat.queue.is_empty(), "the turns finished: {:?}", u.app.chat.entries);
+}
+
+/// A folder of its own for one test, with an `agent-chats` folder the chat keeps its files in.
+fn chats_in(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("figcraft-{name}-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(dir.join("agent-chats"));
+    dir
+}
+
+#[test]
+fn saving_during_a_turn_keeps_the_finished_exchange_for_the_next_request() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    let dir = chats_in("chat-turn-save");
+    u.app.chat.chats_dir = Some(dir.join("agent-chats"));
+    let (base, bodies) = crate::chat_tests::stand_in(json!({"data": []})).expect("stand-in");
+    connect(&mut u, &base);
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    second.type_text(&mut u, "Make a pricing card");
+    second.key(&mut u, Key::Enter);
+    assert!(u.app.chat.running, "the turn runs");
+    // Saved under a name for the first time while the turn runs (its answer may already be in).
+    u.run("file.saveAs", json!({"path": dir.join("saved.figcraft").to_string_lossy()}));
+    finish_turns(&mut u, &second);
+    second.type_text(&mut u, "Now a footer");
+    second.key(&mut u, Key::Enter);
+    finish_turns(&mut u, &second);
+    let wait = std::time::Duration::from_secs(10);
+    let _first = bodies.recv_timeout(wait).expect("the first request");
+    let next = bodies.recv_timeout(wait).expect("the next request");
+    assert!(next.contains("Now a footer"), "{next}");
+    assert!(next.contains("Make a pricing card") && next.contains("Done."), "the next request carries the finished exchange: {next}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_saved_while_another_files_conversation_shows_keeps_its_own() {
+    let (mut u, second, other) = two_windows().expect("a second window");
+    let dir = chats_in("chat-parked-save");
+    u.app.chat.chats_dir = Some(dir.join("agent-chats"));
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    let key = u.app.chat.doc_key.clone();
+    // The main window's file: its history and a request held in its queue.
+    u.app.chat.entries = vec![Entry::User("Make a pricing card".into()), Entry::Assistant("Done: one card.".into())];
+    u.app.chat.queue.push("Then a footer".into());
+    u.app.chat.turn_failed = true;
+    // The chat's window works in the other file for a while...
+    crate::windows::as_window(&mut u.app, other, |app| crate::chat::ask(app, None));
+    draw_chat_in(&mut u, other);
+    assert!(u.app.chat.entries.is_empty() && u.app.chat.queue.is_empty(), "the other file's conversation");
+    // ...while the main window's file is saved under a name.
+    u.run("file.saveAs", json!({"path": dir.join("saved.figcraft").to_string_lossy()}));
+    // Back to it: its conversation, under its new name.
+    crate::chat::ask(&mut u.app, None);
+    second.frame(&mut u, vec![]);
+    assert_ne!(u.app.chat.doc_key, key, "the file's new name");
+    assert_eq!(u.app.chat.entries.len(), 2, "its history");
+    assert_eq!(u.app.chat.queue.iter().map(|q| q.draft.as_str()).collect::<Vec<_>>(), ["Then a footer"], "its queue");
+    u.app.chat.list_conversations();
+    assert!(u.app.chat.past.iter().any(|p| p.current && p.title == "Make a pricing card"), "listed as its current chat");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_request_queued_during_a_turn_goes_with_its_own_image() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    let (base, bodies) = crate::chat_tests::stand_in(json!({"data": []})).expect("stand-in");
+    connect(&mut u, &base);
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    second.type_text(&mut u, "Make a pricing card");
+    second.key(&mut u, Key::Enter);
+    assert!(u.app.chat.running);
+    // Queued with a screenshot while the turn runs.
+    let ctx = u.ctx.clone();
+    u.app.chat.attach_png(&ctx, "shot.png".into(), &png());
+    second.type_text(&mut u, "Rebuild this screenshot");
+    second.key(&mut u, Key::Enter);
+    assert_eq!(u.app.chat.queue.len(), 1, "queued");
+    assert!(u.app.chat.images.is_empty(), "the image went with it");
+    // Then the person starts another request with an image of its own.
+    u.app.chat.attach_png(&ctx, "later.png".into(), &png());
+    u.app.chat.draft = "mine".into();
+    finish_turns(&mut u, &second);
+    let refs: Vec<Vec<String>> = u
+        .app
+        .chat
+        .entries
+        .iter()
+        .filter_map(|e| if let Entry::Refs { images, .. } = e { Some(images.clone()).filter(|i| !i.is_empty()) } else { None })
+        .collect();
+    assert_eq!(refs, [vec!["shot.png".to_string()]], "the queued request went with its screenshot, and only it");
+    let wait = std::time::Duration::from_secs(10);
+    let _first = bodies.recv_timeout(wait).expect("the first request");
+    let queued = bodies.recv_timeout(wait).expect("the queued request");
+    assert!(queued.contains("Rebuild this screenshot") && queued.contains("image"), "the model gets the image: {}", &queued[..queued.len().min(400)]);
+    let later: Vec<&str> = u.app.chat.images.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!((u.app.chat.draft.as_str(), later), ("mine", vec!["later.png"]), "the person's own request is still in the composer");
 }
 
 #[test]

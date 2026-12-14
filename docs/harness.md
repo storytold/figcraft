@@ -118,13 +118,14 @@ offers a few example requests, or the connection choices when nothing is connect
   under `agent-chats/cli/attachments/`.
 - **Messages.** *Copy* under an answer, *Edit* under the last request (it goes back in the box),
   *Try again* on a failed turn. A request typed while the agent works is queued above the composer
-  (removable) and sent when the turn ends; a failed turn holds the queue. A quick action picked in
-  another file while a turn runs waits for that file's conversation and goes once it is on screen,
-  as a queued request does: on its own, leaving whatever the composer holds there. The draft, its
-  images, @-named layers and picked skills stay with their open file: another file's conversation
-  shows an empty composer, and they come back with their file. Saving a file under a new name
-  keeps its conversation going (history, the model's context, queue and composer), kept from then
-  on under the new name; the old name keeps a copy. Two new files never saved have a conversation
+  (removable) with its images, @-named and selected layers, skills and instructions, and sent with
+  them when the turn ends, whatever the composer holds by then; a failed turn holds the queue. A
+  quick action picked in another file while a turn runs waits for that file's conversation and
+  goes once it is on screen, the same way. The draft, its images, @-named layers and picked skills
+  stay with their open file: another file's conversation shows an empty composer, and they come
+  back with their file. A file saved under a new name keeps its conversation (history, the model's
+  context, queue and composer), whether it was on screen or waiting: the new name's current chat
+  is the one it had, and the old name shows it too. Two new files never saved have a conversation
   each, even with one name.
 - **History.** The clock in the header lists this file's chats; *New chat* keeps the last one there.
   Each chat is `<slug>[-<time>].ui.json` / `.context.json`, and `<slug>.current` names the one
@@ -136,12 +137,13 @@ offers a few example requests, or the connection choices when nothing is connect
   It shows and works in the file in front of the window it was moved out of, so a turn sent from
   it is pinned to that window and file (`chat.window`, `chat.document`), whichever window was last
   in front; *Ask agent…* or ⌘⇧M in another window brings it to the front and makes that window its
-  own. Meanwhile the Agent tab says where the chat is, with *Show chat window* (which only brings
+  own (while a turn runs, once that turn and the requests queued behind it are done: until then it
+  shows that turn's conversation, and what is typed there goes to it). Meanwhile the Agent tab says where the chat is, with *Show chat window* (which only brings
   it to the front, keeping its file, as `agent.window {on: true}` does) and *Return chat to the
   side panel*. It stays open while that window shows Home or a presentation. Closing the window, or its *Return chat to the side panel* button, puts the
   conversation back in the side panel with its history. The window publishes its own screen-reader
   tree, and session restore opens it again where it was (`agentWindow` on the window it came out
-  of). Not in the browser build, which has one window: the button isn't there.
+  of). Not in the browser build, which has one window: the button isn't there, nor the command in the Actions palette.
 
 ## What it is
 

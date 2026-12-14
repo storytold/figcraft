@@ -258,23 +258,34 @@ pub(crate) struct Popped {
     /// Asked back into the side panel from another window: it goes back into its own window's
     /// panel, with its conversation, when that window draws next.
     returning: bool,
+    /// Asked for in another window while a turn runs: the window it works in once the turn is
+    /// over. Until then it shows, and takes requests for, the conversation of the running turn.
+    next_home: Option<u64>,
 }
 
 impl Popped {
     pub(crate) fn new(home: u64, place: Geometry) -> Self {
-        Popped { home, place, geo: place, returning: false }
+        Popped { home, place, geo: place, returning: false, next_home: None }
     }
 }
 
 /// What the composer holds for one conversation: the draft, its attachments, the layers named
-/// with @, the skills picked with / and the instructions that go with it unseen.
+/// with @, the skills picked with / and the instructions that go with it unseen. A queued request
+/// is one too, with the layers selected when it was queued among its @-named ones.
 #[derive(Default)]
-struct Composer {
-    draft: String,
+pub(crate) struct Composer {
+    pub(crate) draft: String,
     images: Vec<Attachment>,
     mentioned: Vec<(LayerRef, icons::Icon)>,
     skills: Vec<String>,
     hidden: Option<String>,
+}
+
+impl From<&str> for Composer {
+    /// A request of words alone.
+    fn from(text: &str) -> Self {
+        Composer { draft: text.to_string(), ..Default::default() }
+    }
 }
 
 /// The chat panel's state, kept on the window.
@@ -386,11 +397,12 @@ pub struct Chat {
     excluded: Vec<u64>,
     /// Images going with the next request.
     pub images: Vec<Attachment>,
-    /// Requests typed while the agent was working, sent in turn when it finishes.
-    pub queue: Vec<String>,
+    /// Requests typed while the agent was working, each with what went with it, sent in turn when
+    /// it finishes.
+    pub(crate) queue: Vec<Composer>,
     /// Queued requests of other conversations (by conversation key), kept until that conversation
     /// is on screen again, with whether its last turn failed.
-    parked: std::collections::HashMap<String, (Vec<String>, bool)>,
+    parked: std::collections::HashMap<String, (Vec<Composer>, bool)>,
     /// What the composer held for each open document while another one's conversation shows (by
     /// the document's uid): a draft never goes to a file it wasn't typed for.
     composers: std::collections::HashMap<u64, Composer>,
@@ -399,7 +411,10 @@ pub struct Chat {
     live_doc: Option<u64>,
     /// Quick actions asked for in an open document (by uid) while another one's turn ran, sent once
     /// its conversation is on screen.
-    waiting: std::collections::HashMap<u64, Vec<String>>,
+    waiting: std::collections::HashMap<u64, Vec<Composer>>,
+    /// The file each open document (by uid) last showed its conversation for (`doc_key`): one
+    /// saved under a new name since takes that conversation along.
+    doc_keys: std::collections::HashMap<u64, String>,
     /// The last turn ended in an error: queued requests wait for the person.
     pub(crate) turn_failed: bool,
     /// New chat was asked for while a turn was running: it opens once that turn is over.
@@ -742,7 +757,10 @@ impl Chat {
         for e in read.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let Some(key) = name.strip_suffix(".ui.json") else { continue };
-            let ours = key == doc || key.strip_prefix(&doc).and_then(|r| r.strip_prefix('-')).is_some_and(|r| r.chars().all(|c| c.is_ascii_digit()));
+            // The current one may be the chat it had under the name it was saved from.
+            let ours = key == doc
+                || current.as_deref() == Some(key)
+                || key.strip_prefix(&doc).and_then(|r| r.strip_prefix('-')).is_some_and(|r| r.chars().all(|c| c.is_ascii_digit()));
             if !ours {
                 continue;
             }
@@ -788,17 +806,46 @@ impl Chat {
         if self.running {
             return;
         }
+        // A document saved under a new name since its conversation last showed (on screen, or
+        // waiting while another one's did) takes that conversation along.
+        let renamed = uid.and_then(|d| self.doc_keys.get(&d)).filter(|was| Some(*was) != key.as_ref()).cloned();
+        if let (Some(was), Some(doc)) = (renamed, key.as_deref()) {
+            self.adopt_conversation(&was, doc);
+        }
         if self.doc_key != key {
             if uid.is_some() && self.live_doc == uid {
-                self.carry_conversation(key);
+                // Still on screen: it goes on as it is.
+                self.save_entries();
+                self.doc_key = key.clone();
             } else {
-                self.show_document(key, uid);
+                self.show_document(key.clone(), uid);
             }
         }
         self.live_doc = uid;
+        if let (Some(d), Some(k)) = (uid, key) {
+            self.doc_keys.insert(d, k);
+        }
         // Quick actions asked for in this document while another one's turn ran.
         if let Some(waiting) = uid.and_then(|d| self.waiting.remove(&d)) {
             self.queue.extend(waiting);
+        }
+    }
+
+    /// Document `was`, now saved as `doc`, keeps its conversation: `doc`'s current conversation is
+    /// the one `was` showed, under its own files, so its history, the model's context (which the
+    /// agent goes on writing to the same file) and its queue stay as they are. A chat `doc` had
+    /// before stays in its history list.
+    fn adopt_conversation(&mut self, was: &str, doc: &str) {
+        let conv = if self.doc_key.as_deref() == Some(was) {
+            self.conv().unwrap_or_else(|| was.to_string())
+        } else {
+            self.newer_conversation(was).unwrap_or_else(|| was.to_string())
+        };
+        if let Some(dir) = &self.chats_dir {
+            let _ = figcraft_agent::config::write_private(&dir.join(format!("{doc}.current")), conv.as_bytes());
+        }
+        if self.doc_key.as_deref() == Some(was) {
+            self.conv_key = (conv != doc).then_some(conv);
         }
     }
 
@@ -825,40 +872,6 @@ impl Chat {
         }
     }
 
-    /// The document on screen was saved under a new name (`key`): its conversation goes on as it
-    /// was, with its history, the model's context, queue and composer, now kept under the new
-    /// name. The file under the old name keeps a copy.
-    fn carry_conversation(&mut self, key: Option<String>) {
-        self.save_entries();
-        let was = self.conv();
-        self.doc_key = key;
-        let (Some(was), Some(doc)) = (was, self.doc_key.clone()) else {
-            self.conv_key = None;
-            return;
-        };
-        let taken = |key: &str| {
-            ["ui.json", "context.json"].iter().any(|ext| self.chats_dir.as_ref().is_some_and(|d| d.join(format!("{key}.{ext}")).exists()))
-        };
-        let conv = if taken(&doc) {
-            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-            format!("{doc}-{stamp}")
-        } else {
-            doc.clone()
-        };
-        if let Some(dir) = &self.chats_dir {
-            for ext in ["ui.json", "context.json"] {
-                let _ = std::fs::copy(dir.join(format!("{was}.{ext}")), dir.join(format!("{conv}.{ext}")));
-            }
-        }
-        self.conv_key = (conv != doc).then(|| conv.clone());
-        if let Some(path) = self.current_path() {
-            let _ = figcraft_agent::config::write_private(&path, conv.as_bytes());
-        }
-        if let Some(w) = &self.worker {
-            let _ = w.set_history(self.context_path());
-        }
-    }
-
     /// The conversation document `doc` moved on to, when it is not the document's first one.
     fn newer_conversation(&self, doc: &str) -> Option<String> {
         let path = self.chats_dir.as_ref()?.join(format!("{doc}.current"));
@@ -869,7 +882,7 @@ impl Chat {
     /// Queue `request` for open document `doc` while another one's turn runs: it goes once that
     /// document's conversation is on screen again (even under a new name), never into the running
     /// one.
-    fn queue_for(&mut self, doc: u64, request: String) {
+    fn queue_for(&mut self, doc: u64, request: Composer) {
         self.waiting.entry(doc).or_default().push(request);
     }
 
@@ -882,6 +895,17 @@ impl Chat {
             skills: std::mem::take(&mut self.picked_skills),
             hidden: self.hidden.take(),
         }
+    }
+
+    /// `request` with the layers selected now (those not taken off it) among its @-named ones, so
+    /// it goes later with the selection it was asked about.
+    fn with_selection(&self, mut request: Composer) -> Composer {
+        for (l, icon) in self.selection.iter().filter(|(l, _)| !self.excluded.contains(&l.id)) {
+            if !request.mentioned.iter().any(|(m, _)| m.id == l.id) {
+                request.mentioned.push((l.clone(), *icon));
+            }
+        }
+        request
     }
 
     /// Put `c` back in the composer.
@@ -1692,10 +1716,10 @@ impl Chat {
             inset(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr("Queued")).font(semibold(10.0)).color(t.text_secondary));
-                    let shown = widgets::elide_font(ui, q, (ui.available_width() - 30.0).max(40.0), regular(10.5));
+                    let shown = widgets::elide_font(ui, &q.draft, (ui.available_width() - 30.0).max(40.0), regular(10.5));
                     ui.label(RichText::new(shown).font(regular(10.5)).color(t.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if small_x(ui, t, &trf("Remove queued request: {text}", &[("text", q)])) {
+                        if small_x(ui, t, &trf("Remove queued request: {text}", &[("text", &q.draft)])) {
                             *action = Some(Action::Unqueue(i));
                         }
                     });
@@ -3212,15 +3236,18 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
     }
 }
 
-/// Send a queued `request` as it was queued: what the composer holds meanwhile (a draft, its
-/// images, @-named layers, skills) stays there for the person's own next request.
-fn send_queued(app: &mut FigApp, ctx: &egui::Context, request: String) {
+/// Send a queued `request` as it was queued, with its own images, layers, skills and
+/// instructions: what the composer holds meanwhile, and the selection now, stay for the person's
+/// own next request.
+fn send_queued(app: &mut FigApp, ctx: &egui::Context, request: Composer) {
     let kept = app.chat.take_composer();
-    app.chat.draft = request;
+    let selection = std::mem::take(&mut app.chat.selection);
+    app.chat.put_composer(request);
     send(app, ctx);
-    let unsent = std::mem::take(&mut app.chat.draft);
+    let unsent = app.chat.take_composer();
+    app.chat.selection = selection;
     app.chat.put_composer(kept);
-    if !unsent.is_empty() {
+    if !unsent.draft.is_empty() {
         // Not sent (no connection): it waits at the head of the queue, held like after a failed turn.
         app.chat.queue.insert(0, unsent);
         app.chat.turn_failed = true;
@@ -3233,9 +3260,10 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         return;
     }
     if app.chat.running {
-        // Typed while the agent works: it goes when the turn is over.
-        app.chat.queue.push(text);
-        app.chat.draft.clear();
+        // Typed while the agent works: it goes when the turn is over, with what went with it.
+        let mut request = app.chat.take_composer();
+        request.draft = text;
+        app.chat.queue.push(app.chat.with_selection(request));
         app.chat.retry = None;
         return;
     }
@@ -3923,13 +3951,26 @@ fn elsewhere(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
 /// That window gone, it works in the main window. Closing it puts the conversation back in the
 /// side panel.
 pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
-    let Some(home) = app.chat.popped.as_ref().map(|p| p.home) else { return };
+    if app.chat.popped.is_none() {
+        return;
+    }
     if !crate::present::pops_out(ctx) {
         app.chat.popped = None;
         return;
     }
-    let home = if app.windows.exists(home) { home } else { 0 };
+    // The turn it waited for is over, and the requests queued behind it there have gone (or wait
+    // for the person after a failure): it moves on to the window it was asked for in.
+    let busy = app.chat.running || !app.chat.queue.is_empty() && !app.chat.turn_failed;
+    let next = app.chat.popped.as_mut().and_then(|p| if busy { None } else { p.next_home.take() }).filter(|n| app.windows.exists(*n));
     let Some(p) = app.chat.popped.as_mut() else { return };
+    if let Some(next) = next {
+        p.home = next;
+        ctx.request_repaint_of(crate::windows::viewport(next));
+        // The saved session names the window it belongs to now.
+        wake_main(app, ctx);
+    }
+    let Some(p) = app.chat.popped.as_mut() else { return };
+    let home = if app.windows.exists(p.home) { p.home } else { 0 };
     p.home = home;
     if home != app.windows.current {
         // The agent's thread wakes the main window: while a turn runs, the window the chat draws
@@ -3973,6 +4014,9 @@ pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
     });
     if back {
         set_window(app, ctx, Some(false));
+    } else if !app.chat.running && app.chat.popped.as_ref().is_some_and(|p| p.next_home.is_some()) {
+        // The turn it waited for just ended: the next frame moves it on.
+        ctx.request_repaint();
     }
 }
 
@@ -3984,12 +4028,17 @@ pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
     app.chat.ensure_loaded(path);
     let popped = app.chat.popped.is_some() && ctx.as_ref().is_some_and(crate::present::pops_out);
     if let (true, Some(ctx)) = (popped, &ctx) {
-        // In its own window, which comes to the front and works in this window's file from now on.
-        let here = app.windows.current;
-        if let Some(p) = app.chat.popped.as_mut().filter(|p| p.home != here) {
-            p.home = here;
-            // The saved session names the window it belongs to now.
-            wake_main(app, ctx);
+        // In its own window, which comes to the front and works in this window's file from now on,
+        // or, while a turn runs, once that turn is over: until then what is typed there goes to
+        // the conversation it shows.
+        let (here, running) = (app.windows.current, app.chat.running);
+        if let Some(p) = app.chat.popped.as_mut() {
+            p.next_home = (running && p.home != here).then_some(here);
+            if !running && p.home != here {
+                p.home = here;
+                // The saved session names the window it belongs to now.
+                wake_main(app, ctx);
+            }
         }
         set_window(app, ctx, Some(true));
     } else {
@@ -4009,7 +4058,8 @@ pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
         // Another file's turn is running: the request waits for this file's conversation, and the
         // composer keeps what was typed there.
         if let Some(uid) = uid {
-            app.chat.queue_for(uid, prompt.to_string());
+            let request = app.chat.with_selection(Composer::from(prompt));
+            app.chat.queue_for(uid, request);
         }
         return;
     }

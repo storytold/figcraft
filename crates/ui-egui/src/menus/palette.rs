@@ -363,6 +363,12 @@ const DATA_ONLY: &[&str] = &["component.map"];
 /// match in the UI language and in English. The Plugins menu's items come with the plugins
 /// ([`plugin_rows`]).
 pub(crate) fn command_sections(q: &str) -> Vec<(String, Vec<ActionRow>)> {
+    command_sections_on(q, cfg!(target_arch = "wasm32"))
+}
+
+/// [`command_sections`] as the browser build (`browser`) or the desktop app lists them.
+pub(crate) fn command_sections_on(q: &str, browser: bool) -> Vec<(String, Vec<ActionRow>)> {
+    let available = |id: &str| super::available_on(id, browser);
     let ql = q.trim().to_lowercase();
     let mut menu_of = std::collections::HashMap::new();
     for m in MENU.iter().filter(|m| m.label != SEP) {
