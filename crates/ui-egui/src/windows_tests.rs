@@ -224,6 +224,56 @@ fn another_hidden_window_answers_requests_that_need_no_frame_in_its_own_file() {
     app.clock.set_test_now(None);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_agent_edit_is_checked_against_the_mode_of_the_window_it_runs_in() {
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 0})).unwrap()["window"].as_u64().unwrap();
+    frame(&ctx, &mut app, false);
+    let other = crate::windows::viewport(w);
+    let dirty = |app: &FigApp, name: &str| app.session.docs.iter().find(|d| d.doc.name == name).unwrap().is_dirty();
+    let set_mode = |app: &mut FigApp, inspect: bool| {
+        crate::windows::as_window(app, w, |app| app.ui.right_tab = if inspect { crate::RightTab::Inspect } else { crate::RightTab::Design });
+    };
+    // An agent edit, as the Agent tab queues it: `turn` is whether its turn was sent in Developer Mode.
+    let edit = |window: u64, turn: bool| json!({"window": window, "command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}, crate::chat::READ_ONLY_MARK: turn});
+
+    // Queued while the other window designs, run after it switched to Developer Mode: refused there.
+    set_mode(&mut app, false);
+    let queued = request(&mut app, "engine.execute", edit(w, false));
+    set_mode(&mut app, true);
+    logic(&ctx, &mut app, &[other]);
+    assert!(queued.try_recv().expect("answered").result.unwrap_err().contains("Developer Mode only inspects"));
+    assert!(!dirty(&app, "A"), "nothing changed in the other window's file");
+
+    // The main window still designs: the same edit, run in its next frame, changes its file.
+    assert!(!crate::chat::developer_mode(&app));
+    let main = request(&mut app, "engine.execute", edit(0, false));
+    logic(&ctx, &mut app, &[other]);
+    frame(&ctx, &mut app, false);
+    assert!(main.try_recv().expect("answered").result.is_ok());
+    assert!(dirty(&app, "B"));
+
+    // A turn sent in Developer Mode stays read-only in a window that designs.
+    set_mode(&mut app, false);
+    let read_only = request(&mut app, "engine.execute", edit(w, true));
+    logic(&ctx, &mut app, &[other]);
+    assert!(read_only.try_recv().expect("answered").result.is_err());
+    assert!(!dirty(&app, "A"));
+    // And a read runs in Developer Mode.
+    set_mode(&mut app, true);
+    let read = request(&mut app, "document.inspect", json!({"window": w, "depth": 0, crate::chat::READ_ONLY_MARK: true}));
+    logic(&ctx, &mut app, &[other]);
+    assert_eq!(read.try_recv().expect("answered").result.unwrap()["name"], json!("A"));
+}
+
 #[test]
 fn a_request_for_a_window_on_screen_wakes_it_while_the_main_window_is_hidden() {
     let mut s = Session::empty();

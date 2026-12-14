@@ -630,7 +630,18 @@ fn offer(app: &mut crate::FigApp, ids: &[u64]) -> Option<usize> {
     let assets: Vec<figcraft_agent::readonly::OfferedAsset> = serde_json::from_value(listed["assets"].clone()).ok()?;
     app.chat.begin_turn(&app.session);
     app.chat.apply(figcraft_agent::ChatEvent::ExportOffer(assets));
+    // As the frame that shows it does.
+    crate::chat::bind_offers(app);
     app.chat.entries.iter().rposition(|e| matches!(e, Entry::Exports { .. }))
+}
+
+/// Add, in the file in front, frames like `two_assets` makes, with ids that overlap its own.
+fn same_layers(app: &mut crate::FigApp) -> Option<()> {
+    for name in ["Logo", "Badge"] {
+        let id = node(&mut app.session, json!({"type": "frame", "name": name, "width": 32, "height": 32}))?;
+        app.session.execute("export.add", &json!({"ids": [id]})).ok()?;
+    }
+    Some(())
 }
 
 fn files_in(dir: &std::path::Path) -> usize {
@@ -689,6 +700,73 @@ fn an_asset_added_after_the_offer_is_shown_before_anything_is_exported() {
     crate::chat::export_offered(&mut app, i);
     app.poll_dialog(&egui::Context::default());
     assert_eq!(files_in(&dir), 3, "every listed asset, the new one included");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The file names an export into `dir` wrote.
+fn names_in(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir).map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default()
+}
+
+#[test]
+fn a_new_file_suffix_is_shown_again_before_anything_is_exported() {
+    let (mut app, dir, ids) = two_assets("suffix").expect("a file with two assets");
+    let i = offer(&mut app, &ids).expect("the offer is a card");
+    // The same assets and formats, written under other names.
+    app.session.execute("export.update", &json!({"ids": [ids[0]], "index": 0, "suffix": "-dark"})).expect("a new suffix");
+
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(files_in(&dir), 0, "the file names changed: nothing is written");
+    assert!(app.chat.error.is_some(), "and the panel says why");
+
+    // Confirmed again, the files carry the new name.
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    assert!(names_in(&dir).iter().any(|f| f.contains("-dark")), "{:?}", names_in(&dir));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_asset_added_while_the_folder_picker_is_open_stops_the_export() {
+    let (mut app, dir, ids) = two_assets("picker").expect("a file with two assets");
+    let i = offer(&mut app, &ids).expect("the offer is a card");
+    crate::chat::export_offered(&mut app, i);
+    // The picker is open: an asset appears under an offered frame.
+    let inner = node(&mut app.session, json!({"type": "frame", "name": "Inner", "parent": ids[0], "width": 8, "height": 8})).expect("a child");
+    app.session.execute("export.add", &json!({"ids": [inner]})).expect("an export setting");
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(files_in(&dir), 0, "nothing is written once the folder is picked");
+    let listed = match &app.chat.entries[i] {
+        Entry::Exports { assets, .. } => assets.iter().map(|a| a.id).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    assert!(listed.contains(&inner), "the card shows the new list to confirm: {listed:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_list_read_back_from_history_is_not_exported_from_a_file_of_the_same_name() {
+    let (mut app, dir, ids) = two_assets("history").expect("a file with two assets");
+    offer(&mut app, &ids).expect("the offer is a card");
+    let name = app.session.doc().map(|d| d.name.clone()).expect("a file");
+    // Another unsaved file of the same name, with layers of the same ids and export settings.
+    app.session.execute("file.new", &json!({"name": name})).expect("a new file");
+    same_layers(&mut app).expect("layers in the new file");
+    assert!(ids.iter().all(|id| app.session.doc().is_ok_and(|d| d.contains(figcraft_doc::NodeId(*id)))), "the ids overlap");
+
+    // The conversation as it is saved and read back.
+    let saved = serde_json::to_string(&app.chat.entries).expect("saved");
+    app.chat.entries = serde_json::from_str(&saved).expect("read back");
+    crate::chat::bind_offers(&mut app);
+    let i = app.chat.entries.iter().rposition(|e| matches!(e, Entry::Exports { .. })).expect("the card is read back");
+    for front in [1, 0] {
+        app.session.execute("doc.switch", &json!({"index": front})).expect("a file in front");
+        crate::chat::export_offered(&mut app, i);
+        app.poll_dialog(&egui::Context::default());
+        assert_eq!(files_in(&dir), 0, "file {front}: nothing is written without a fresh offer");
+        assert!(app.chat.error.is_some(), "and the panel says why");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -1680,6 +1680,9 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
     // panel can tell its steps from the person's (Undo answer takes back only the agent's).
     #[cfg(not(target_arch = "wasm32"))]
     {
+        // An in-app agent call checks this window's mode here, as it runs, not where it was queued.
+        let unmarked = crate::chat::refuse_in_developer_mode(app, method, p)?;
+        let p = unmarked.as_ref().unwrap_or(p);
         let ours = app.chat.running && p.get("agent").and_then(Value::as_str) == Some(figcraft_agent::AGENT_NAME);
         let before = if ours { app.chat.before_agent_call(&app.session) } else { None };
         let r = handle_method(app, ctx, method, p);

@@ -74,10 +74,14 @@ pub enum Entry {
     Exports {
         assets: Vec<figcraft_agent::readonly::OfferedAsset>,
         /// The open file the list was made from (its uid in this run of the app): Export works
-        /// only while that file is in front. A list read back from disk has none and belongs to
-        /// the file of its conversation.
+        /// only while that file is in front. A list read back from disk has none, so its source
+        /// can't be told from another file of the same name: it is offered afresh before export.
         #[serde(skip)]
         document: Option<u64>,
+        /// The files the list stands for, as the person saw it: each layer, file name and
+        /// setting. Export writes exactly these, or nothing ([`bind_offers`]).
+        #[serde(skip)]
+        jobs: Option<Vec<OfferedJob>>,
     },
     /// Code the agent read with `inspect.code` (Developer Mode), whole, as Inspect generated it.
     Code {
@@ -532,7 +536,7 @@ impl Chat {
             ChatEvent::Permission { id: _, name, args, reason, reply } => {
                 self.approvals.push(Approval { reason, name, args, reply });
             }
-            ChatEvent::ExportOffer(assets) => self.entries.push(Entry::Exports { assets, document: self.document }),
+            ChatEvent::ExportOffer(assets) => self.entries.push(Entry::Exports { assets, document: self.document, jobs: None }),
             ChatEvent::Code { language, code } => self.entries.push(Entry::Code { language, code }),
             ChatEvent::Usage(u) => self.usage = u,
             ChatEvent::Error(e) => {
@@ -670,7 +674,9 @@ impl Chat {
     }
 
     /// The tool calls waiting to run: each becomes a control request, exactly like one from the
-    /// control channel, so window routing, screenshots and automation roots apply.
+    /// control channel, so window routing, screenshots and automation roots apply. Each carries
+    /// [`READ_ONLY_MARK`] (the turn was sent in Developer Mode), which the window it reaches checks
+    /// with its own mode just before it runs the call ([`refuse_in_developer_mode`]).
     ///
     /// `developer_mode`: the window is in Developer Mode now. It runs every frame, the Agent tab
     /// shown or not, so it keeps the agent's flag current, and while the window is in Developer
@@ -688,6 +694,8 @@ impl Chat {
             let (tx, rx) = channel();
             self.pending.push((rx, call.reply));
             let mut params = call.params;
+            // The window the call reaches checks this, with its own mode, as it runs it.
+            params[READ_ONLY_MARK] = json!(self.running && self.turn_read_only);
             if let Some(window) = self.window {
                 params["window"] = json!(window);
             }
@@ -2574,11 +2582,11 @@ fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo:
 /// Most offered assets listed by name; the rest are counted.
 const OFFER_ROWS: usize = 8;
 
-/// One offered asset as the card lists it: its name and how it exports.
+/// One offered asset as the card lists it: its whole name and how it exports, wrapped onto more
+/// lines rather than cut, so a long name never hides its formats.
 fn offered_row(ui: &mut Ui, t: &Tokens, a: &figcraft_agent::readonly::OfferedAsset) {
     let line = format!("{} · {}", a.name, a.exports.join(", "));
-    let shown = widgets::elide_font(ui, &line, ui.available_width(), regular(10.5));
-    let resp = ui.label(RichText::new(shown).font(regular(10.5)).color(t.text_secondary));
+    let resp = ui.add(egui::Label::new(RichText::new(&line).font(regular(10.5)).color(t.text_secondary)).wrap());
     a11y::label(&resp, &line);
 }
 
@@ -2972,6 +2980,7 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
             app.chat.record_step(&app.session);
         }
     }
+    bind_offers(app);
     app.chat.finish_turn(&app.session);
     if was_running && !app.chat.running {
         app.chat.save_entries();
@@ -3834,52 +3843,127 @@ pub(crate) fn developer_mode(app: &FigApp) -> bool {
     app.ui.right_tab == crate::RightTab::Inspect
 }
 
+/// The parameter an in-app agent request carries: `true` when its turn was sent in Developer Mode.
+pub(crate) const READ_ONLY_MARK: &str = "agentReadOnly";
+
+/// Check an in-app agent request in the window about to run it, whose mode may differ from the one
+/// it was queued in: a call that isn't a read is refused when its turn was sent in Developer Mode
+/// or this window is in it now. Returns the request's parameters without the mark.
+pub(crate) fn refuse_in_developer_mode(app: &FigApp, method: &str, p: &Value) -> Result<Option<Value>, String> {
+    let Some(turn) = p.get(READ_ONLY_MARK) else { return Ok(None) };
+    let mut params = p.clone();
+    if let Some(o) = params.as_object_mut() {
+        o.remove(READ_ONLY_MARK);
+    }
+    if (turn.as_bool() != Some(false) || developer_mode(app)) && !figcraft_agent::readonly::dispatch_allows(method, &params) {
+        return Err("Developer Mode only inspects: switch to Design (Shift+D) to edit".into());
+    }
+    Ok(Some(params))
+}
+
+/// One file an offered list stands for: the layer, the file name and the export setting.
+pub(crate) type OfferedJob = (u64, String, figcraft_doc::ExportSetting);
+
+/// An offered list (sorted by id) and the files it stands for.
+type Offered = (Vec<figcraft_agent::readonly::OfferedAsset>, Vec<OfferedJob>);
+
+/// What exporting the assets of `ids` in open file `uid` writes now, in the card's terms. `None`
+/// when that file isn't open.
+fn offered_now(app: &FigApp, uid: u64, ids: &[u64]) -> Option<Offered> {
+    let doc = &app.session.docs.iter().find(|d| d.uid == uid)?.doc;
+    let ids: Vec<figcraft_doc::NodeId> = ids.iter().map(|id| figcraft_doc::NodeId(*id)).collect();
+    let mut assets: Vec<figcraft_agent::readonly::OfferedAsset> =
+        serde_json::to_value(figcraft_engine::devinspect::assets(doc, &ids)).ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    assets.sort_by_key(|a| a.id);
+    let jobs = figcraft_engine::devinspect::asset_jobs(doc, &ids).into_iter().map(|j| (j.id.0, j.file, j.setting)).collect();
+    Some((assets, jobs))
+}
+
+/// Tie each new offer to the files it stands for, as it is first shown: Export writes those or
+/// nothing. Runs each frame after the agent's events.
+pub(crate) fn bind_offers(app: &mut FigApp) {
+    for i in 0..app.chat.entries.len() {
+        let Some(Entry::Exports { assets, document: Some(uid), jobs: None }) = app.chat.entries.get(i) else { continue };
+        let ids: Vec<u64> = assets.iter().map(|a| a.id).collect();
+        let Some((listed, files)) = offered_now(app, *uid, &ids) else { continue };
+        if let Some(Entry::Exports { assets, jobs, .. }) = app.chat.entries.get_mut(i) {
+            let mut shown = assets.clone();
+            shown.sort_by_key(|a| a.id);
+            // Changed between the agent's look and now: the card shows the list its files make.
+            if shown != listed {
+                *assets = listed;
+            }
+            *jobs = Some(files);
+        }
+    }
+}
+
+/// The offer at entry `i` from file `uid` no longer matches it: show the list as it is now, to be
+/// confirmed again, and say why nothing was written.
+fn reoffer(app: &mut FigApp, i: usize, uid: u64, now: Option<Offered>) {
+    let Some((listed, files)) = now.filter(|(listed, _)| !listed.is_empty()) else {
+        app.chat.error = Some(tr("Those layers are no longer in this file.").to_string());
+        return;
+    };
+    app.chat.error = Some(tr("The assets changed since this list was made: check it and click Export again.").to_string());
+    if let Some(Entry::Exports { assets, document: Some(d), jobs }) = app.chat.entries.get_mut(i)
+        && *d == uid
+    {
+        *assets = listed;
+        *jobs = Some(files);
+    }
+}
+
 /// Export the assets the agent offered at entry `i`, as the Inspect tab's Export all does: one
 /// file through a save dialog, several into a folder the person picks.
 ///
-/// It exports from the file the list was made from, and exactly what the card lists: in another
-/// file it refuses, and when the assets changed since (an asset added under a listed frame, one
-/// gone, another format) the card shows the list as it is now to be confirmed again.
+/// It writes exactly the files the card stood for when the person saw it (each layer, file name
+/// and setting), from the file the list was made from, or nothing: in another file, or for a list
+/// read back from an earlier session, it refuses; when the files changed since (an asset added
+/// under a listed frame, one gone, a new suffix or format), also while the folder picker was open,
+/// the card shows the list as it is now to be confirmed again.
 pub(crate) fn export_offered(app: &mut FigApp, i: usize) {
-    let Some(Entry::Exports { assets, document }) = app.chat.entries.get(i) else { return };
-    let front = app.session.ds().ok().map(|d| d.uid);
-    let ours = match document {
-        Some(uid) => front == Some(*uid),
-        // Read back from disk: the conversation's own file, when it is the one in front.
-        None => document_key(app).is_some() && document_key(app) == app.chat.doc_key,
+    let Some(Entry::Exports { assets, document, jobs }) = app.chat.entries.get(i) else { return };
+    let Some(uid) = *document else {
+        app.chat.error = Some(tr("This list is from an earlier session: ask again to export these assets.").to_string());
+        return;
     };
-    if !ours {
+    if app.session.ds().ok().map(|d| d.uid) != Some(uid) {
         app.chat.error = Some(tr("Open the file this list came from to export it.").to_string());
         return;
     }
-    let Ok(doc) = app.session.doc() else { return };
-    let ids: Vec<figcraft_doc::NodeId> = assets.iter().map(|a| figcraft_doc::NodeId(a.id)).collect();
-    // What exporting these layers' assets writes now, in the card's terms.
-    let now: Vec<figcraft_agent::readonly::OfferedAsset> =
-        serde_json::to_value(figcraft_engine::devinspect::assets(doc, &ids)).ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-    let sorted = |list: &[figcraft_agent::readonly::OfferedAsset]| {
-        let mut l = list.to_vec();
-        l.sort_by_key(|a| a.id);
-        l
-    };
-    if sorted(&now) != sorted(assets) {
-        app.chat.error = Some(
-            if now.is_empty() {
-                tr("Those layers are no longer in this file.")
-            } else {
-                tr("The assets changed since this list was made: check it and click Export again.")
-            }
-            .to_string(),
-        );
-        if !now.is_empty()
-            && let Some(Entry::Exports { assets, document }) = app.chat.entries.get_mut(i)
-        {
-            *assets = now;
-            *document = front;
-        }
+    let ids: Vec<u64> = assets.iter().map(|a| a.id).collect();
+    let mut shown = assets.clone();
+    shown.sort_by_key(|a| a.id);
+    let confirmed = jobs.clone();
+    let now = offered_now(app, uid, &ids);
+    let Some(files) = confirmed.filter(|files| now.as_ref().is_some_and(|(listed, now)| *listed == shown && now == files)) else {
+        reoffer(app, i, uid, now);
         return;
+    };
+    match files.as_slice() {
+        [] => {}
+        // The suggested name keeps only the file's own name (a layer's folders apply to folders).
+        [(id, file, setting)] => {
+            crate::export_panel::save_one(app, &[figcraft_doc::NodeId(*id)], setting, file.rsplit('/').next().unwrap_or(file));
+        }
+        _ => {
+            let params = json!({"ids": ids, "assets": true});
+            crate::export_panel::export_files_if(app, params, move |app| {
+                // The picker was open: the file in front and its files must still be the confirmed ones.
+                let now = offered_now(app, uid, &ids);
+                if app.session.ds().ok().map(|d| d.uid) != Some(uid) {
+                    app.chat.error = Some(tr("Open the file this list came from to export it.").to_string());
+                    false
+                } else if now.as_ref().is_some_and(|(_, now)| *now == files) {
+                    true
+                } else {
+                    reoffer(app, i, uid, now);
+                    false
+                }
+            });
+        }
     }
-    crate::export_panel::export_layers(app, &ids, true);
 }
 
 /// Attach a render of the selected layers.
