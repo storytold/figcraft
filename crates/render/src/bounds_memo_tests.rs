@@ -54,6 +54,25 @@ fn turned_copies_under_an_uneven_scale_reach_as_far_as_each_copys_effects() {
     });
 }
 
+/// A blurred group drawn as an unturned and a quarter-turned copy under an uneven page map: the
+/// bounds kept for the first copy aren't read back for the second, which reaches further.
+#[test]
+fn kept_bounds_follow_each_turned_copy_under_an_uneven_scale() {
+    let mut d = Document::new("turned kept");
+    let p = d.first_page().unwrap();
+    let g = d.create(p, NodeKind::Group, "Blurred", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.node_mut(g).unwrap().effects.push(Effect::layer_blur());
+    d.create(g, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let gn = d.node(g).unwrap();
+    let squash = Affine::scale_non_uniform(1.0, 0.1);
+    let memo = draw::Bounds::default();
+    for turn in [Affine::IDENTITY, Affine::rotate(std::f64::consts::FRAC_PI_2)] {
+        let to_page = squash * turn;
+        let kept = draw::bounds_within(&d, gn, to_page, 0, None, Some(&memo)).0;
+        assert_eq!(kept, draw::local_paint_bounds(&d, gn, to_page, 0, None), "under {turn:?}");
+    }
+}
+
 #[test]
 fn the_largest_background_blur_follows_edits() {
     let mut d = Document::new("blur");

@@ -299,12 +299,14 @@ impl Session {
             cmd::structure::repeat::check_cells(id, bdoc, &ds.doc)?;
         }
         let doc = &ds.doc;
-        let repeated = |i: NodeId| std::iter::successors(doc.node(i), |n| n.parent.and_then(|p| doc.node(p))).any(|n| n.repeat_shown().is_some());
+        let repeated =
+            |d: &Document, i: NodeId| std::iter::successors(d.node(i), |n| n.parent.and_then(|p| d.node(p))).any(|n| n.repeat_shown().is_some());
         let capped = |d: &Document, i: NodeId| d.node(i).is_some_and(|n| n.repeat_shown().is_some() && d.shown_repeat(n).is_none());
-        // Only a layer under (or with) a repeat can change what a repeat in its subtree draws.
+        // Only a layer under (or with) a repeat, before or after the edit, can change what a
+        // repeat in its subtree draws (clearing an outer repeat frees the inner ones).
         let newly = finite_check_candidates(doc, bdoc)
             .into_iter()
-            .filter(|i| repeated(*i))
+            .filter(|i| repeated(doc, *i) || repeated(bdoc, *i))
             .flat_map(|i| doc.subtree(i))
             .find(|i| capped(doc, *i) && !capped(bdoc, *i));
         match newly {

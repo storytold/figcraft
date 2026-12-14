@@ -128,8 +128,10 @@ impl Hasher for IdHash {
     }
 }
 
-/// A layer, and the scale its text is greeked at (none: drawn in full).
-type BoundsKey = (NodeId, Option<u64>);
+/// A layer, the scale its text is greeked at (none: drawn in full), and the linear part of its
+/// page map when that stretches unevenly (then its effects reach differently as it turns, and a
+/// repeat draws it turned under several maps).
+type BoundsKey = (NodeId, Option<u64>, Option<[u64; 4]>);
 
 /// Deepest nesting the paint bounds walk follows.
 const MAX_BOUNDS_DEPTH: usize = 64;
@@ -708,7 +710,9 @@ const MAX_LOCAL_REACH: f64 = 1e150;
 /// [`local_paint_bounds`], kept in and read from `memo` when there is one. Also returns how many
 /// levels the walk went down, or `None` when the nesting cap cut it short: such bounds depend on
 /// the depth they were asked at and aren't kept, and kept bounds are read only where their levels
-/// still fit under the cap. They are kept by node: one render meets a node under one `to_page`.
+/// still fit under the cap. They are kept by node, and by the linear part of `to_page` where that
+/// stretches unevenly: a repeat can draw a node turned under several such maps (an even one
+/// reaches as far in the layer whichever way it turns).
 pub(crate) fn bounds_within<'a>(
     doc: &'a Document,
     n: &Node,
@@ -719,7 +723,11 @@ pub(crate) fn bounds_within<'a>(
 ) -> (Rect, Option<usize>) {
     // A layer without children is quicker to work out again than to look up.
     let memo = memo.filter(|_| !n.children.is_empty());
-    let key = (n.id, greek_scale.map(f64::to_bits));
+    let linear = (!keeps_shape(to_page)).then(|| {
+        let [a, b, c, d, _, _] = to_page.as_coeffs();
+        [a, b, c, d].map(f64::to_bits)
+    });
+    let key = (n.id, greek_scale.map(f64::to_bits), linear);
     if let Some((r, levels)) = memo.and_then(|m| m.paint.borrow().get(&key).copied())
         && depth + levels <= MAX_BOUNDS_DEPTH
     {

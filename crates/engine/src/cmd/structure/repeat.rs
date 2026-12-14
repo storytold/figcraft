@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use figcraft_color::PaintKind;
-use figcraft_doc::{Document, MAX_APPLIED_LAYERS, NodeId};
+use figcraft_doc::{Document, MAX_APPLIED_LAYERS, NodeId, NodeKind};
 use serde_json::{Value, json};
 
 use crate::params::req_targets;
@@ -41,8 +41,9 @@ pub(super) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Refuses an Apply (`before` → `doc`, normalised: auto layout has run) that changed a layer a
-/// pattern tiles, its cell: its size, or where in it the layers of a group it applied sit. Each
-/// applied group's first layer stays put (it is the first copy), so it marks where they sit.
+/// pattern tiles, its cell: its size, or where in it (or how large) a layer it drew before sits:
+/// the applied group's own layers (the first copy stays put) and the others, which auto layout
+/// may push aside for the bigger group. Groups only hold layers, so their own boxes don't count.
 pub(crate) fn check_cells(cmd: &str, before: &Document, doc: &Document) -> Result<()> {
     let sources: HashSet<NodeId> = before
         .nodes()
@@ -54,13 +55,19 @@ pub(crate) fn check_cells(cmd: &str, before: &Document, doc: &Document) -> Resul
         })
         .collect();
     let applied = before.nodes().filter(|n| n.repeat_shown().is_some() && doc.node(n.id).is_some_and(|m| m.repeat_shown().is_none()));
+    let near = |x: f64, y: f64| (x - y).abs() < 1e-6;
     for g in applied {
-        let Some(first) = g.children.first().copied().filter(|f| doc.contains(*f)) else { continue };
         for s in std::iter::once(g.id).chain(before.ancestors(g.id)).filter(|i| sources.contains(i)) {
             let (Some(a), Some(b)) = (before.node(s), doc.node(s)) else { continue };
-            let at = |d: &Document| d.world_transform(s).inverse() * d.world_transform(first);
-            let near = |x: f64, y: f64| (x - y).abs() < 1e-6;
-            let moved = at(before).as_coeffs().iter().zip(at(doc).as_coeffs()).any(|(x, y)| !near(*x, y));
+            let at = |d: &Document, i: NodeId| d.world_transform(s).inverse() * d.world_transform(i);
+            let changed = |i: NodeId| {
+                let (Some(x), Some(y)) = (before.node(i), doc.node(i)) else { return false };
+                !matches!(x.kind, NodeKind::Group)
+                    && (!near(x.width, y.width)
+                        || !near(x.height, y.height)
+                        || at(before, i).as_coeffs().iter().zip(at(doc, i).as_coeffs()).any(|(p, q)| !near(*p, q)))
+            };
+            let moved = before.subtree(s).into_iter().filter(|i| *i != s).any(changed);
             if moved || !near(a.width, b.width) || !near(a.height, b.height) {
                 return Err(bad(
                     cmd,

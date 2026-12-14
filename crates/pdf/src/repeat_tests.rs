@@ -195,3 +195,20 @@ fn copies_tiling_a_copied_repeated_source_draw_as_the_png_does() {
     let (diff, _) = pdf_vs_png(&d, f);
     assert!(diff <= 3, "{diff}");
 }
+
+/// A repeated subtraction whose cutter is fully transparent still cuts in each copy: the outline
+/// follows the shown operands however transparent, in the PDF as in the PNG.
+#[test]
+fn a_transparent_cutter_in_a_repeat_still_cuts() {
+    let (mut d, f, g) = frame_with_a_repeated_group();
+    let bo = d.create(g, NodeKind::BooleanOp { op: figcraft_doc::BoolOp::Subtract }, "Cut", 0.0, 0.0, 60.0, 60.0).unwrap();
+    d.get_mut(bo).unwrap().fills = vec![Paint::solid(Color::from_hex("E03030").unwrap())];
+    d.create(bo, NodeKind::Rectangle, "Base", 0.0, 0.0, 60.0, 60.0).unwrap();
+    let cutter = d.create(bo, NodeKind::Rectangle, "Cutter", 20.0, 20.0, 20.0, 20.0).unwrap();
+    d.get_mut(cutter).unwrap().opacity = 0.0;
+    let (diff, png) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff}");
+    // The hole in the first copy shows the frame's white, beside the red.
+    let k = crate::PdfOptions::default().raster_scale;
+    assert_ne!(png.at((40.0 * k) as u32, (50.0 * k) as u32), png.at((15.0 * k) as u32, (25.0 * k) as u32));
+}

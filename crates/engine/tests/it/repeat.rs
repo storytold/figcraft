@@ -427,3 +427,49 @@ fn a_repeat_capped_in_a_file_stays_editable_and_undoable() {
     run(&mut s, "edit.undo", json!({}));
     assert!(s.doc().unwrap().node(middle).unwrap().repeat.is_some(), "back to the file as it opened");
 }
+
+/// A fixed-size auto layout frame as the source: Apply keeps its box, but the wider group would
+/// push the layer after it along the row, in every tile. Refused, nothing changed.
+#[test]
+fn apply_keeps_the_layers_of_a_fixed_pattern_cell_in_place() {
+    let mut s = Session::new();
+    let square = shape(&mut s, "shape.rectangle", (300, 0, 40, 40), json!({"fill": "#E03030"}));
+    let g = group(&mut s, &[square], json!({"kind": "horizontal", "count": 3, "offset": 4}));
+    let mark = shape(&mut s, "shape.rectangle", (350, 0, 10, 10), json!({"fill": "#3030E0"}));
+    run(&mut s, "layout.add", json!({"ids": [g, mark]}));
+    let frame = s.doc().unwrap().node(g).unwrap().parent.unwrap();
+    run(&mut s, "node.set", json!({"ids": [frame], "props": {"sizingH": "fixed", "sizingV": "fixed"}}));
+    let filled = shape(&mut s, "shape.rectangle", (0, 0, 200, 200), json!({"fill": "#FFFFFF"}));
+    s.doc_mut().unwrap().get_mut(filled).unwrap().fills = vec![figcraft_color::Paint::pattern(frame.0)];
+    let doc = s.doc().unwrap().clone();
+    assert!(s.execute("object.applyRepeat", &json!({"ids": [g]})).is_err());
+    assert_eq!(s.doc().unwrap().node(mark), doc.node(mark));
+    assert_eq!(s.doc().unwrap().node(g), doc.node(g));
+}
+
+/// Taking off an outer repeat that capped one inside it can let that one draw, and so cap one
+/// further in: refused, each inner repeat capped or drawn as it was.
+#[test]
+fn clearing_a_repeat_that_would_cap_another_inside_is_refused() {
+    use figcraft_doc::{NodeKind, Repeat, RepeatKind};
+    let mut d = Document::new("capped");
+    let page = d.first_page().unwrap();
+    let mut parent = page;
+    let mut groups = Vec::new();
+    for count in [100, 0, 200, 60] {
+        let kind = if count == 0 { NodeKind::Frame } else { NodeKind::Group };
+        parent = d.create(parent, kind, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+        if count > 0 {
+            d.get_mut(parent).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count, offset: 2.0 }));
+            groups.push(parent);
+        }
+    }
+    d.create(parent, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let mut s = Session::with_document(d);
+    let capped = |s: &Session, i: NodeId| s.doc().unwrap().shown_repeat(s.doc().unwrap().node(i).unwrap()).is_none();
+    let (outer, middle, inner) = (groups[0], groups[1], groups[2]);
+    assert!(capped(&s, middle) && !capped(&s, inner));
+    assert!(s.execute("node.set", &json!({"ids": [outer], "props": {"repeat": null}})).is_err());
+    assert!(s.doc().unwrap().node(outer).unwrap().repeat.is_some());
+    assert!(capped(&s, middle) && !capped(&s, inner));
+}

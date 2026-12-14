@@ -268,3 +268,40 @@ fn an_export_copy_leaves_out_what_is_not_drawn() {
     let near = filled(&mut d, page, two);
     assert!(d.with_repeats_applied(&[far, near]).is_err());
 }
+
+/// A hidden pattern source isn't drawn, so its repeat isn't copied (unless kept to show later); a
+/// shown source under a hidden group still is.
+#[test]
+fn a_hidden_pattern_source_is_not_expanded() {
+    let mut d = Document::new("hidden source");
+    let page = d.first_page().unwrap();
+    let source = oversized(&mut d, page);
+    d.get_mut(source).unwrap().visible = false;
+    let shown = filled(&mut d, page, source);
+    assert!(d.with_repeats_applied(&[shown]).is_ok());
+    assert!(d.with_repeats_applied_to(&[shown], true).is_err(), "kept to show later, it is copied");
+
+    let mut d = Document::new("hidden around");
+    let page = d.first_page().unwrap();
+    let around = d.create(page, NodeKind::Group, "Around", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(around).unwrap().visible = false;
+    let source = oversized(&mut d, around);
+    let shown = filled(&mut d, page, source);
+    assert!(d.with_repeats_applied(&[shown]).is_err(), "the source is drawn");
+}
+
+/// A boolean's fully transparent operand still shapes its outline, so a repeat's export copy keeps
+/// it in every copy.
+#[test]
+fn a_transparent_boolean_operand_stays_in_the_export_copy() {
+    let mut d = Document::new("cutter");
+    let page = d.first_page().unwrap();
+    let g = d.create(page, NodeKind::Group, "G", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let bo = d.create(g, NodeKind::BooleanOp { op: crate::BoolOp::Subtract }, "Cut", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.create(bo, NodeKind::Rectangle, "Base", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let cutter = d.create(bo, NodeKind::Rectangle, "Cutter", 5.0, 5.0, 10.0, 10.0).unwrap();
+    d.get_mut(cutter).unwrap().opacity = 0.0;
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 4.0 }));
+    let applied = d.with_repeats_applied(&[page]).unwrap();
+    assert_eq!(applied.nodes().filter(|n| n.name == "Cutter").count(), 3);
+}

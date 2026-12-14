@@ -212,7 +212,7 @@ impl Document {
     /// This document with the repeats an export of `roots` draws expanded as drawn, for writers
     /// that draw each layer from its place in the document: those in the drawn layers of `roots`
     /// (shown, and not fully transparent unless a mask), and of the sources their showing pattern
-    /// paints tile (drawn hidden or not, as a root is) as deep as patterns nest
+    /// paints tile (drawn when shown themselves, under a hidden group or not) as deep as patterns nest
     /// ([`MAX_PATTERN_DEPTH`]). The copies are made as [`Document::apply_repeat`] makes them, but
     /// no box is fitted, so the grain and pattern cells of the groups stay as drawn. Itself when
     /// there are none. Refuses to make more than [`MAX_APPLIED_LAYERS`] layers.
@@ -223,9 +223,18 @@ impl Document {
     /// [`Document::with_repeats_applied`] for writers that also keep the hidden layers (to show
     /// later) when `with_hidden`: those are kept and expanded too.
     pub fn with_repeats_applied_to(&self, roots: &[NodeId], with_hidden: bool) -> DocResult<Cow<'_, Document>> {
-        // What the writers draw: no hidden or fully transparent layer (a mask still masks).
-        let shown =
-            |d: &Document, i: &NodeId| d.node(*i).is_some_and(|n| with_hidden || n.visible && (n.is_mask || n.opacity > 0.0 || n.opacity.is_nan()));
+        // What the writers draw: no hidden or fully transparent layer (a mask still masks, and a
+        // boolean's shown operands still shape its outline however transparent).
+        let shown = |d: &Document, i: &NodeId| {
+            d.node(*i).is_some_and(|n| {
+                with_hidden
+                    || n.visible
+                        && (n.is_mask
+                            || n.opacity > 0.0
+                            || n.opacity.is_nan()
+                            || d.ancestors(n.id).iter().any(|a| d.node(*a).is_some_and(|a| matches!(a.kind, NodeKind::BooleanOp { .. }))))
+            })
+        };
         // The layers drawn, the tops they are drawn from (and how deep in patterns), and the layers
         // left out among their children. Level by level, so a source counts as deep as it is drawn.
         let (mut drawn, mut hidden, mut tops) = (HashSet::new(), Vec::new(), Vec::new());
@@ -242,7 +251,7 @@ impl Document {
                     if !drawn.insert(n.id) {
                         continue;
                     }
-                    next.extend(drawn_sources(self, n));
+                    next.extend(drawn_sources(self, n).filter(|s| shown(self, s)));
                     walk.extend(n.children.iter().filter(|c| shown(self, c)));
                     hidden.extend(n.children.iter().filter(|c| !shown(self, c)).map(|c| (*c, true)));
                 }
@@ -290,7 +299,7 @@ impl Document {
                 let Some(n) = d.node(id) else { continue };
                 walk.extend(n.children.iter().filter(|c| shown(&d, c)).map(|c| (*c, depth)));
                 if depth < MAX_PATTERN_DEPTH {
-                    walk.extend(drawn_sources(&d, n).map(|s| (s, depth + 1)));
+                    walk.extend(drawn_sources(&d, n).filter(|s| shown(&d, s)).map(|s| (s, depth + 1)));
                 }
             }
         }
