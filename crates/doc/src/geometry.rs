@@ -312,6 +312,12 @@ fn covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize, result:
     if depth >= 512 {
         return false;
     }
+    // A boolean group draws its result, not its operands (a cutter's area is a hole in it).
+    if matches!(n.kind, NodeKind::BooleanOp { .. })
+        && let Some(hit) = hits_result(doc, id, n, pt, 0.0, result, false, None)
+    {
+        return hit;
+    }
     if hits_node_itself(doc, id, n, pt, 0.0, false, None) {
         return true;
     }

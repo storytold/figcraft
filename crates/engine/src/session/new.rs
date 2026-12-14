@@ -10,6 +10,8 @@ impl Session {
 
     /// A session with no documents (the home screen).
     pub fn empty() -> Self {
+        // Before any pick, hover or tool tests a vector mask.
+        crate::booleans::register_mask_outline();
         Self {
             docs: Vec::new(),
             active: 0,

@@ -56,6 +56,49 @@ pub(crate) fn finite_check_candidates(doc: &Document, before: &Document) -> Vec<
     doc.changed_ids(before, usize::MAX).unwrap_or_default()
 }
 
+/// Why an edit from `before` to `doc` loses repeat copies without a word, if it does: it leaves a
+/// repeat it touches past `MAX_REPEAT_LOAD` copies with the repeats around it (one capped before
+/// stays as it was), or puts a copy beyond the number range. Commands ([`Session::execute`]) and
+/// canvas drops refuse such an edit.
+pub(crate) fn repeat_refusal(doc: &Document, before: &Document) -> Option<String> {
+    let candidates = finite_check_candidates(doc, before);
+    let repeated =
+        |d: &Document, i: NodeId| std::iter::successors(d.node(i), |n| n.parent.and_then(|p| d.node(p))).any(|n| n.repeat_shown().is_some());
+    let capped = |d: &Document, i: NodeId| d.node(i).is_some_and(|n| n.repeat_shown().is_some() && d.shown_repeat(n).is_none());
+    // Only a layer under (or with) a repeat, before or after the edit, can change what a repeat in
+    // its subtree draws (clearing an outer repeat frees the inner ones).
+    let newly = candidates
+        .iter()
+        .filter(|i| repeated(doc, **i) || repeated(before, **i))
+        .flat_map(|i| doc.subtree(*i))
+        .find(|i| capped(doc, *i) && !capped(before, *i));
+    if newly.is_some() {
+        return Some(format!("repeat: repeats inside repeats draw at most {} copies together", figcraft_doc::MAX_REPEAT_LOAD));
+    }
+    // A finite gap or size can still put a later copy beyond the number range (its place is the
+    // gap times its index): refuse a repeat, or a box, that would, as for a layer's own place.
+    // Checked on the boxes as normalising left them.
+    let finite = |t: figcraft_geom::Affine| t.as_coeffs().iter().all(|c| c.is_finite());
+    let overflows = |d: &Document, g: NodeId| {
+        d.node(g).and_then(|n| Some((n, n.repeat_shown()?))).is_some_and(|(n, r)| {
+            r.copies(n.width, n.height).any(|t| !finite(t) || n.children.iter().filter_map(|c| d.node(*c)).any(|c| !finite(t * c.transform)))
+        })
+    };
+    let groups = candidates.iter().flat_map(|i| [Some(*i), doc.node(*i).and_then(|n| n.parent)]).flatten();
+    groups
+        .filter_map(|g| doc.node(g))
+        .find(|g| overflows(doc, g.id) && !overflows(before, g.id))
+        .map(|g| format!("repeat: the copies of \"{}\" would reach beyond the number range", g.name))
+}
+
+/// Commands that put back a document the file had (or run steps checked on their own), which the
+/// repeat checks don't refuse: a refusal would roll the document back, but not the history or
+/// version state they moved.
+/// Why a repeat edit is refused in a live session whose server is older than repeats.
+const LIVE_NO_REPEATS: &str = "this file's server is older than repeats and couldn't keep them: update the server to repeat groups in this file";
+
+const REINSTATES: &[&str] = &["edit.undo", "edit.redo", "command.batch", "version.preview", "version.exitPreview", "version.restore"];
+
 /// Whether command `id` (`history`: it edits the document) keeps a waiting vector edit click's
 /// point first (`Session::settle_click`): an edit, a file command, a version command (a preview
 /// shows another document and drops the open edit) or a change of edit mode. Queries and view
@@ -286,31 +329,26 @@ impl Session {
     fn check_repeats(&self, id: &str, before: &Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)>) -> Result<()> {
         let Some((bdoc, _, _, uid)) = before else { return Ok(()) };
         let Some(ds) = self.docs.iter().find(|d| d.uid == *uid) else { return Ok(()) };
-        // Undo and Redo bring back a state the document had (and move the history, which a
-        // refusal would not put back).
-        if Arc::ptr_eq(&ds.doc, bdoc) || matches!(id, "edit.undo" | "edit.redo") {
-            return Ok(());
-        }
         let effective = match (&self.last_command, id) {
             (Some((last, _)), "edit.repeat") => last.as_str(),
             _ => id,
         };
+        // Undo, Redo and the versions bring back a state the document had (and move the history or
+        // the preview, which a refusal would not put back). A batch's steps were each checked as
+        // they ran, so the batch adds nothing of its own to check.
+        if Arc::ptr_eq(&ds.doc, bdoc) || REINSTATES.contains(&effective) {
+            return Ok(());
+        }
+        // A server older than repeats couldn't decode one, so the edit would never reach the
+        // others (or the server's copy of the file): refuse it rather than show what isn't shared.
+        if self.live_drops_repeats(*uid) && ds.doc.nodes().any(|n| n.repeat.is_some() && bdoc.get(n.id).map_or(true, |b| b.repeat != n.repeat)) {
+            return Err(EngineError::Disabled(id.to_string(), LIVE_NO_REPEATS.into()));
+        }
         if effective == "object.applyRepeat" {
             cmd::structure::repeat::check_cells(id, bdoc, &ds.doc)?;
         }
-        let doc = &ds.doc;
-        let repeated =
-            |d: &Document, i: NodeId| std::iter::successors(d.node(i), |n| n.parent.and_then(|p| d.node(p))).any(|n| n.repeat_shown().is_some());
-        let capped = |d: &Document, i: NodeId| d.node(i).is_some_and(|n| n.repeat_shown().is_some() && d.shown_repeat(n).is_none());
-        // Only a layer under (or with) a repeat, before or after the edit, can change what a
-        // repeat in its subtree draws (clearing an outer repeat frees the inner ones).
-        let newly = finite_check_candidates(doc, bdoc)
-            .into_iter()
-            .filter(|i| repeated(doc, *i) || repeated(bdoc, *i))
-            .flat_map(|i| doc.subtree(i))
-            .find(|i| capped(doc, *i) && !capped(bdoc, *i));
-        match newly {
-            Some(_) => Err(bad(id, format!("repeat: repeats inside repeats draw at most {} copies together", figcraft_doc::MAX_REPEAT_LOAD))),
+        match repeat_refusal(&ds.doc, bdoc) {
+            Some(why) => Err(bad(id, why)),
             None => Ok(()),
         }
     }

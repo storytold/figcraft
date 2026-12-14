@@ -40,12 +40,38 @@ pub(super) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"ids": groups}))
 }
 
-/// Refuses an Apply (`before` → `doc`, normalised: auto layout has run) that changed a layer a
-/// pattern tiles, its cell: its size, or where in it (or how large) a layer it drew before sits:
-/// the applied group's own layers (the first copy stays put) and the others, which auto layout
-/// may push aside for the bigger group. Groups only hold layers, so their own boxes don't count.
+/// Refuses an Apply (`before` → `doc`, normalised: auto layout has run) that moved what was drawn:
+/// a layer of an applied group (its own layers stay where they are, the copies about them), which
+/// auto layout may place anew by the group's bigger box; or, in any layer a pattern tiles, its
+/// cell: its size, or where in it (or how large) a layer it drew before sits, which the reflow
+/// around the bigger group may change too, in the group's frame or a sibling it resizes. Groups
+/// only hold layers, so their own boxes don't count.
 pub(crate) fn check_cells(cmd: &str, before: &Document, doc: &Document) -> Result<()> {
-    let sources: HashSet<NodeId> = before
+    let near = |x: f64, y: f64| (x - y).abs() < 1e-6;
+    // Where layer `i` sits in `frame`'s space (the page's for none), and how large it is.
+    let placed = |d: &Document, frame: Option<NodeId>, i: NodeId| {
+        let to = frame.map_or(figcraft_geom::Affine::IDENTITY, |f| d.world_transform(f).inverse());
+        d.node(i).map(|n| ((to * d.world_transform(i)).as_coeffs(), n.width, n.height))
+    };
+    let moved_in = |frame: Option<NodeId>, i: NodeId| {
+        let real = before.node(i).is_some_and(|n| !matches!(n.kind, NodeKind::Group));
+        match (placed(before, frame, i), placed(doc, frame, i)) {
+            (Some((t, w, h)), Some((u, x, y))) => real && (!near(w, x) || !near(h, y) || t.iter().zip(u).any(|(p, q)| !near(*p, q))),
+            _ => false,
+        }
+    };
+    let applied: Vec<&figcraft_doc::Node> =
+        before.nodes().filter(|n| n.repeat_shown().is_some() && doc.node(n.id).is_some_and(|m| m.repeat_shown().is_none())).collect();
+    if let Some(g) = applied.iter().find(|g| before.subtree(g.id).into_iter().any(|i| moved_in(None, i))) {
+        return Err(bad(
+            cmd,
+            format!(
+                "the auto layout around \"{}\" would place it anew by the box of its copies, moving them: take it out of the auto layout first",
+                g.name
+            ),
+        ));
+    }
+    let mut sources: Vec<NodeId> = before
         .nodes()
         .flat_map(|n| {
             n.paints().filter_map(|p| match &p.kind {
@@ -53,27 +79,18 @@ pub(crate) fn check_cells(cmd: &str, before: &Document, doc: &Document) -> Resul
                 _ => None,
             })
         })
+        .collect::<HashSet<_>>()
+        .into_iter()
         .collect();
-    let applied = before.nodes().filter(|n| n.repeat_shown().is_some() && doc.node(n.id).is_some_and(|m| m.repeat_shown().is_none()));
-    let near = |x: f64, y: f64| (x - y).abs() < 1e-6;
-    for g in applied {
-        for s in std::iter::once(g.id).chain(before.ancestors(g.id)).filter(|i| sources.contains(i)) {
-            let (Some(a), Some(b)) = (before.node(s), doc.node(s)) else { continue };
-            let at = |d: &Document, i: NodeId| d.world_transform(s).inverse() * d.world_transform(i);
-            let changed = |i: NodeId| {
-                let (Some(x), Some(y)) = (before.node(i), doc.node(i)) else { return false };
-                !matches!(x.kind, NodeKind::Group)
-                    && (!near(x.width, y.width)
-                        || !near(x.height, y.height)
-                        || at(before, i).as_coeffs().iter().zip(at(doc, i).as_coeffs()).any(|(p, q)| !near(*p, q)))
-            };
-            let moved = before.subtree(s).into_iter().filter(|i| *i != s).any(changed);
-            if moved || !near(a.width, b.width) || !near(a.height, b.height) {
-                return Err(bad(
-                    cmd,
-                    format!("\"{}\" is tiled by a pattern, and holding the copies would change its box, so the pattern's tiles would change", a.name),
-                ));
-            }
+    sources.sort();
+    for s in sources {
+        let (Some(a), Some(b)) = (before.node(s), doc.node(s)) else { continue };
+        let moved = before.subtree(s).into_iter().filter(|i| *i != s).any(|i| moved_in(Some(s), i));
+        if moved || !near(a.width, b.width) || !near(a.height, b.height) {
+            return Err(bad(
+                cmd,
+                format!("\"{}\" is tiled by a pattern, and holding the copies would change its box, so the pattern's tiles would change", a.name),
+            ));
         }
     }
     Ok(())

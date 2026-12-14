@@ -75,13 +75,19 @@ pub fn shown_op(doc: &Document, ids: &[NodeId]) -> Option<BoolOp> {
 /// hit testing the renderer's vector mask outlines ([`mask_outline`]), so a click goes through a
 /// mask where the canvas shows what it masks.
 pub fn result_outline<'a>(doc: &'a Document, selection: &'a [NodeId]) -> impl Fn(NodeId, &Node) -> Option<BezPath> + 'a {
-    figcraft_doc::geometry::set_mask_outline(mask_outline);
+    register_mask_outline();
     move |id, n| {
         if selection.iter().any(|s| doc.is_ancestor(id, *s)) {
             return None;
         }
         figcraft_render::node_outline(doc, n).map(|(p, _)| p)
     }
+}
+
+/// Hand hit testing the renderer's vector mask outlines ([`mask_outline`]). A session does as it
+/// starts, so every pick, hover and tool tests a mask as the canvas draws it from the first.
+pub(crate) fn register_mask_outline() {
+    figcraft_doc::geometry::set_mask_outline(mask_outline);
 }
 
 /// The outline vector mask `n` masks with as the renderer draws it (its repeats' copies, glyphs and

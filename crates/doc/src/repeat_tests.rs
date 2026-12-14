@@ -501,3 +501,73 @@ fn a_vector_mask_region_without_a_shown_paint_lets_nothing_through() {
     d.get_mut(bar).unwrap().fills = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
     assert_ne!(d.hit_test(page, Point::new(25.0, 5.0), 0.0, None), Some(bar));
 }
+
+/// A stroke the writers skip (no weight) tiles nothing, so its pattern's source isn't expanded; a
+/// stroke they draw brings it along.
+#[test]
+fn a_pattern_on_a_stroke_without_weight_is_not_followed() {
+    let mut d = Document::new("stroke");
+    let page = d.first_page().unwrap();
+    let source = oversized(&mut d, page);
+    let r = d.create(page, NodeKind::Rectangle, "Stroked", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let n = d.get_mut(r).unwrap();
+    (n.strokes, n.stroke.weight) = (vec![pattern(source, true)], 0.0);
+    assert!(d.with_repeats_applied(&[r]).is_ok());
+    d.get_mut(r).unwrap().stroke.weight = 1.0;
+    assert!(d.with_repeats_applied(&[r]).is_err(), "the stroke is drawn, and its source with it");
+}
+
+/// A copy of a text tiling a pattern of a layer copied with it tiles that copy, in its own fill
+/// and in a run's, as a copied layer's fill does.
+#[test]
+fn applied_copies_of_a_text_tile_the_copy_of_their_source() {
+    let (mut d, groups, rect) = nested(3, 1);
+    let g = groups[0];
+    let mut td = crate::TextData::new("Hi");
+    td.style.fills = Some(vec![pattern(rect, true)]);
+    let text = d.create(g, NodeKind::Text(td.into()), "T", 0.0, 0.0, 10.0, 10.0).unwrap();
+    if let NodeKind::Text(t) = &mut d.get_mut(text).unwrap().kind {
+        let mut run = t.style.clone();
+        (run.fills, run.font_size) = (Some(vec![pattern(rect, true)]), 30.0);
+        t.runs.push(crate::StyleRun { start: 1, end: 2, style: run });
+    }
+    d.apply_repeat(g, 100).unwrap();
+    for copy in d.node(g).unwrap().children.clone() {
+        let kids = &d.node(copy).unwrap().children;
+        let (source, text) = (kids[0], kids[1]);
+        let sources: Vec<u64> = d
+            .node(text)
+            .unwrap()
+            .own_paints()
+            .filter_map(|p| match &p.kind {
+                figcraft_color::PaintKind::Pattern(pt) => Some(pt.source),
+                _ => None,
+            })
+            .collect();
+        assert!(sources.len() >= 2 && sources.iter().all(|s| *s == source.0), "{sources:?} tile {source:?}");
+    }
+}
+
+/// What a fully transparent alpha mask masks isn't drawn, so its repeats aren't expanded for an
+/// export; a mask that shows something, or a hidden one (which masks nothing), lets them be, and
+/// so does a pattern tiling one of them elsewhere.
+#[test]
+fn what_a_clear_mask_masks_is_not_expanded() {
+    let mut d = Document::new("clear mask");
+    let page = d.first_page().unwrap();
+    let g = d.create(page, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let mask = d.create(g, NodeKind::Rectangle, "Mask", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.opacity) = (true, 0.0);
+    let big = oversized(&mut d, g);
+    assert!(d.with_repeats_applied(&[g]).is_ok());
+    assert!(d.with_repeats_applied_to(&[g], true).is_err(), "kept to show later, it is copied");
+    for (opacity, visible) in [(1.0, true), (0.0, false)] {
+        let mut shown = d.clone();
+        let m = shown.get_mut(mask).unwrap();
+        (m.opacity, m.visible) = (opacity, visible);
+        assert!(shown.with_repeats_applied(&[g]).is_err(), "opacity {opacity}, visible {visible}");
+    }
+    filled(&mut d, page, big);
+    assert!(d.with_repeats_applied(&[page]).is_err(), "tiled elsewhere, it is drawn");
+}

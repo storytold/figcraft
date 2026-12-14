@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use figcraft_collab::Replica;
-use figcraft_collab::message::{Access, Admin, AdminReply, NewLink};
+use figcraft_collab::message::{Access, Admin, AdminReply, NewLink, ServerReads};
 use figcraft_doc::Document;
 use figcraft_engine::live::{Published, Shared, SharedLink};
 
@@ -57,6 +57,10 @@ pub(crate) fn directory_error(server: &Endpoint, e: String) -> String {
     if e.contains("couldn't be read") { format!("{} has no plugin directory (update the server)", server.display()) } else { e }
 }
 
+/// Why a document with a repeat isn't published on a server older than repeats.
+pub(crate) const NO_REPEATS: &str =
+    "this server is older than repeats and couldn't keep them: apply the repeats or take them off first, or update the server";
+
 pub(crate) fn hosting_error(server: &Endpoint, e: String) -> String {
     if e.contains("couldn't be read") {
         format!("{} takes files only with its key (it is older than this app): add ?key=… to the address", server.display())
@@ -67,12 +71,17 @@ pub(crate) fn hosting_error(server: &Endpoint, e: String) -> String {
 
 /// The request that keeps `doc` on a server as a new file named `name`. The upload goes out
 /// before any session exists to negotiate on: unless the admin handshake proved the server reads
-/// layer tokens (`preserve_guids`, from its `ReadyGuid` answer), token properties are stripped —
-/// a server from before tokens couldn't decode the property at all, and a current one derives
-/// tokens for the tokenless creations on apply.
-pub(crate) fn upload(name: &str, doc: &Document, preserve_guids: bool) -> Result<Admin, String> {
+/// layer tokens (`reads`, from its `ReadyGuid` or `ReadyWith` answer), token properties are
+/// stripped — a server from before tokens couldn't decode the property at all, and a current one
+/// derives tokens for the tokenless creations on apply. A document with a repeat goes only to a
+/// server that reads repeats: an older one couldn't decode them, and leaving them out would
+/// publish another drawing.
+pub(crate) fn upload(name: &str, doc: &Document, reads: ServerReads) -> Result<Admin, String> {
+    if !reads.repeat && doc.nodes().any(|n| n.repeat.is_some()) {
+        return Err(NO_REPEATS.into());
+    }
     let snapshot = Replica::new(doc.clone()).snapshot().map_err(|e| e.to_string())?;
-    let snapshot = if preserve_guids { snapshot } else { figcraft_collab::change::strip_guid_changes(snapshot) };
+    let snapshot = if reads.node_guid { snapshot } else { figcraft_collab::change::strip_guid_changes(snapshot) };
     Ok(Admin::Publish { name: name.to_string(), snapshot })
 }
 
@@ -215,7 +224,7 @@ mod key_tests {
         let mut doc = Document::new("Up");
         let page = doc.first_page().unwrap();
         doc.create(page, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
-        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc, false).unwrap() else { panic!("publish") };
+        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc, ServerReads::default()).unwrap() else { panic!("publish") };
         assert!(
             snapshot.iter().all(|c| match c {
                 figcraft_collab::Change::Create { props, .. } => props.iter().all(|(p, _)| *p != Prop::Guid),
@@ -228,16 +237,35 @@ mod key_tests {
         // Proven capable (the ReadyGuid answer): the exact tokens ride along untouched — the
         // page's minted token, and an explicit zero stays zero (never reminted or derived).
         let page_guid = doc.node(page).unwrap().guid;
-        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc, true).unwrap() else { panic!("publish") };
+        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc, ServerReads { node_guid: true, repeat: false }).unwrap() else {
+            panic!("publish")
+        };
         assert!(
             snapshot.iter().any(|c| matches!(c, figcraft_collab::Change::Create { id, props, .. } if *id == page && props.iter().any(|(p, v)| *p == Prop::Guid && *v == figcraft_collab::Json::of(&page_guid).unwrap()))),
             "the exact minted token for a capable server: {snapshot:?}"
         );
         doc.node_mut(page).unwrap().guid = figcraft_doc::NodeGuid::ZERO;
-        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc, true).unwrap() else { panic!("publish") };
+        let Admin::Publish { snapshot, .. } = super::upload("Up", &doc, ServerReads { node_guid: true, repeat: false }).unwrap() else {
+            panic!("publish")
+        };
         assert!(
             snapshot.iter().any(|c| matches!(c, figcraft_collab::Change::Create { id, props, .. } if *id == page && props.iter().any(|(p, v)| *p == Prop::Guid && *v == figcraft_collab::Json::of(&figcraft_doc::NodeGuid::ZERO).unwrap()))),
             "an explicit zero stays zero: {snapshot:?}"
         );
+    }
+
+    /// A document with a repeat isn't uploaded to a server that didn't say it reads repeats: it
+    /// couldn't decode the property, and dropping it would publish another drawing.
+    #[test]
+    fn an_upload_with_a_repeat_needs_a_server_that_reads_repeats() {
+        use figcraft_doc::NodeKind;
+        let mut doc = Document::new("Up");
+        let page = doc.first_page().unwrap();
+        let g = doc.create(page, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+        let tokens = ServerReads { node_guid: true, repeat: false };
+        assert!(super::upload("Up", &doc, tokens).is_ok(), "nothing repeated: uploads");
+        doc.node_mut(g).unwrap().repeat = Some(Box::new(figcraft_doc::Repeat { kind: figcraft_doc::RepeatKind::Radial, count: 8, offset: 20.0 }));
+        assert_eq!(super::upload("Up", &doc, tokens).err().as_deref(), Some(NO_REPEATS), "an older server is refused");
+        assert!(super::upload("Up", &doc, ServerReads::ALL).is_ok(), "a server that reads repeats takes it");
     }
 }

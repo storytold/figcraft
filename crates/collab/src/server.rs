@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use figcraft_doc::{Document, ImageData, NodeGuid, NodeId};
+use figcraft_doc::{Document, ImageData, NodeGuid, NodeId, Repeat};
 use serde::{Deserialize, Serialize};
 
 use crate::change::{Change, Entry, Family, Json, Prop, Reads, Target};
@@ -13,7 +13,7 @@ use crate::message::{
     Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, Hello, ImageBytes, ImageRef,
     MAX_IMAGES_PER_REQUEST, MAX_SHARED_BRANCHES, MAX_SHARED_VERSION_DESCRIPTION, MAX_SHARED_VERSION_NAME, MAX_SHARED_VERSIONS, PROTOCOL, Peer,
     Presence, Processed, Resume, ServerMsg, SharedBranch, SharedVersion, Signal, reads_branch_versions, reads_branches, reads_comments,
-    reads_delta_snapshot, reads_high_fives, reads_image_cache, reads_signals,
+    reads_delta_snapshot, reads_high_fives, reads_image_cache, reads_repeat, reads_signals,
 };
 use crate::replica::{Mode, Replica, create_change_restoring};
 use crate::{Error, Limits, docprops, same_secret};
@@ -207,6 +207,10 @@ pub struct Server {
     /// before tokens) is given the deleted layer's token before it applies, so every replica
     /// rejoins the same identity instead of deriving a new one. Bounded together with `deleted`.
     deleted_guids: BTreeMap<NodeId, NodeGuid>,
+    /// The repeat of each remembered deleted group that had one: a restoration from a client that
+    /// doesn't read repeats (`repeat`) arrives without it, and is given it back before it applies,
+    /// so the group comes back repeated for everyone. Bounded together with `deleted`.
+    deleted_repeats: BTreeMap<NodeId, Box<Repeat>>,
     /// Removed document-level entries (styles, variables, collections, comments): these may be
     /// put back by anyone (undo); a new one must not have an id from another client's space.
     removed: BTreeSet<Entry>,
@@ -335,6 +339,11 @@ pub struct SessionState {
     /// states saved before base tombstones were tracked apart.
     #[serde(default)]
     pub branch_base_deleted_guids: BTreeMap<String, BTreeMap<NodeId, NodeGuid>>,
+    /// The repeats of deleted groups (see `Server::deleted_repeats`). Absent in states saved
+    /// before repeats were tracked (last, so an older
+    /// snapshot's layout is this one without it).
+    #[serde(default)]
+    pub deleted_repeats: BTreeMap<NodeId, Box<Repeat>>,
 }
 
 impl Server {
@@ -355,6 +364,7 @@ impl Server {
             acked: BTreeMap::new(),
             deleted: BTreeSet::new(),
             deleted_guids: BTreeMap::new(),
+            deleted_repeats: BTreeMap::new(),
             removed: BTreeSet::new(),
             issued: BTreeMap::new(),
             secrets: BTreeMap::new(),
@@ -388,6 +398,7 @@ impl Server {
             issued: self.issued.clone(),
             deleted: self.deleted.clone(),
             deleted_guids: self.deleted_guids.clone(),
+            deleted_repeats: self.deleted_repeats.clone(),
             removed: self.removed.clone(),
             log: self.log.iter().cloned().collect(),
             branches: self.wire_branches(),
@@ -419,6 +430,7 @@ impl Server {
         server.issued = state.issued.into_iter().filter(|(id, _)| *id < server.next_client).collect();
         server.deleted = state.deleted;
         server.deleted_guids = state.deleted_guids;
+        server.deleted_repeats = state.deleted_repeats;
         server.forget_deleted();
         server.removed = state.removed;
         let contiguous = state.log.windows(2).all(|w| matches!(w, [a, b] if a.seq + 1 == b.seq));
@@ -631,6 +643,7 @@ impl Server {
             self.deleted.pop_first();
         }
         self.deleted_guids.retain(|id, _| self.deleted.contains(id));
+        self.deleted_repeats.retain(|id, _| self.deleted.contains(id));
     }
 
     /// Beyond [`MAX_REMEMBERED`] client ids, forget the oldest one that isn't connected.
@@ -779,6 +792,11 @@ impl Server {
             // them to a server that can decode them (an older server never says this, and its
             // clients keep stripping the token properties).
             outs.push(Outgoing::To(id, ServerMsg::Signal { client_id: id, signal: Signal::ready_for(Signal::NODE_GUID) }));
+            // And groups' repeats, likewise, to a client that knows them: it sends them, and lets
+            // them be edited, only once its server said so.
+            if reads_repeat(&hello_version) {
+                outs.push(Outgoing::To(id, ServerMsg::Signal { client_id: id, signal: Signal::ready_for(Signal::REPEAT) }));
+            }
             if reads_high_fives(&hello_version) {
                 self.high_five_capable.insert(id);
                 outs.push(Outgoing::To(id, ServerMsg::Signal { client_id: id, signal: Signal::ready_for(Signal::HIGH_FIVE) }));
@@ -883,6 +901,8 @@ impl Server {
                 // tombstone before it applies, so every replica rejoins the same identity
                 // instead of deriving a new one; relays to peers that can't decode the property
                 // strip it again as usual.
+                // Likewise a deleted group's repeat, from a client that can't send one.
+                let reads_repeat = self.reads(from).repeat;
                 for c in &mut changes {
                     if let Change::Create { id, props, .. } = c
                         && !props.iter().any(|(p, _)| *p == Prop::Guid)
@@ -890,6 +910,14 @@ impl Server {
                         && let Ok(v) = Json::of(&g)
                     {
                         props.push((Prop::Guid, v));
+                    }
+                    if let Change::Create { id, props, .. } = c
+                        && !reads_repeat
+                        && let Some(r) = self.deleted_repeats.get(id)
+                        && let Ok(v) = Json::of(&Some(r))
+                    {
+                        props.retain(|(p, _)| *p != Prop::Repeat);
+                        props.push((Prop::Repeat, v));
                     }
                 }
                 let mut denied = true;
@@ -1064,6 +1092,7 @@ impl Server {
             if let Change::Create { id, .. } = c {
                 self.deleted.remove(id);
                 self.deleted_guids.remove(id);
+                self.deleted_repeats.remove(id);
             }
         }
         // Only deletions that stay deleted tombstone: a layer deleted and recreated in this
@@ -1072,6 +1101,7 @@ impl Server {
         // ends absent, so its final capture — the recreated token — is kept.)
         self.deleted.extend(applied.deleted.iter().filter(|id| !next.document().contains(**id)));
         self.deleted_guids.extend(applied.deleted_guids.iter().filter(|(id, _)| !next.document().contains(**id)).map(|(id, g)| (*id, *g)));
+        self.deleted_repeats.extend(applied.deleted_repeats.iter().filter(|(id, _)| !next.document().contains(**id)).map(|(id, r)| (*id, r.clone())));
         // Pruning walks the tombstone map: only pay it when this batch changed the deleted set
         // (a deletion, or a creation resurrecting a remembered id), never on ordinary edits.
         if !applied.deleted.is_empty() || changes.iter().any(|c| matches!(c, Change::Create { .. })) {

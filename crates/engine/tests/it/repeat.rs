@@ -360,6 +360,18 @@ fn commands_that_would_drop_the_copies_ask_for_apply_first() {
     assert!(near(applied.0, b.width()) && near(applied.1, b.height()), "{b:?} {:?}", (applied.0, applied.1));
 }
 
+/// Flatten traces what is shown: a hidden repeated group loses nothing, so it doesn't hold
+/// Flatten back; a shown one still does.
+#[test]
+fn flatten_goes_past_a_hidden_repeat() {
+    let (mut s, g) = repeated(json!({"kind": "radial", "count": 8, "offset": 60}));
+    let bar = shape(&mut s, "shape.rectangle", (300, 0, 40, 10), json!({"fill": "#00FF00"}));
+    let frame = id(&run(&mut s, "object.frameSelection", json!({"ids": [g, bar]}))["id"]);
+    assert!(s.execute("vector.flatten", &json!({"ids": [frame]})).is_err(), "its copies would go");
+    run(&mut s, "node.set", json!({"ids": [g], "props": {"visible": false}}));
+    run(&mut s, "vector.flatten", json!({"ids": [frame]}));
+}
+
 /// A main component with a group in it, and an instance of it inside a group repeated 20 times.
 /// Returns the main's group, the instance and the instance's copy of the group.
 fn main_and_instance(s: &mut Session) -> (NodeId, NodeId, NodeId) {
@@ -426,6 +438,49 @@ fn a_repeat_capped_in_a_file_stays_editable_and_undoable() {
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
     assert!(s.doc().unwrap().node(middle).unwrap().repeat.is_some(), "back to the file as it opened");
+}
+
+/// Undo in a batch, and going back from a version shown in place of the file, bring back a capped
+/// repeat the file had, as Undo itself does: neither is refused half way, the history or the
+/// preview already moved.
+#[test]
+fn a_capped_repeat_comes_back_through_a_batched_undo_and_a_version_preview() {
+    let (mut s, [_, middle, _]) = capped_file();
+    let has_repeat = |s: &Session| s.doc().unwrap().node(middle).unwrap().repeat.is_some();
+    run(&mut s, "node.set", json!({"ids": [middle], "props": {"repeat": null}}));
+    run(&mut s, "command.batch", json!({"commands": [{"command": "edit.undo"}]}));
+    assert!(has_repeat(&s), "the batch's undo brought the capped repeat back");
+
+    // A version without the repeat, shown and left again: the file has its capped repeat back.
+    run(&mut s, "node.set", json!({"ids": [middle], "props": {"repeat": null}}));
+    let v = run(&mut s, "file.saveVersion", json!({"name": "Without"}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(has_repeat(&s));
+    run(&mut s, "version.preview", json!({"id": v["id"]}));
+    assert!(!has_repeat(&s));
+    run(&mut s, "version.exitPreview", json!({}));
+    assert!(has_repeat(&s), "back to the file, its capped repeat included");
+    // A new edit that caps a repeat is still refused, in a batch too.
+    let r =
+        s.execute("command.batch", &json!({"commands": [{"command": "node.set", "params": {"ids": [middle], "props": {"repeat": {"count": 3}}}}]}));
+    assert!(r.is_ok(), "under the cap");
+    let inner = s.doc().unwrap().node(middle).unwrap().children[0];
+    run(&mut s, "node.set", json!({"ids": [inner], "props": {"repeat": {"count": 5}}}));
+    let r =
+        s.execute("command.batch", &json!({"commands": [{"command": "node.set", "params": {"ids": [inner], "props": {"repeat": {"count": 1000}}}}]}));
+    assert!(r.is_err(), "past it");
+}
+
+/// A gap or size that is a finite number can still put a later copy beyond the number range.
+#[test]
+fn a_repeat_whose_copies_would_reach_past_the_number_range_is_refused() {
+    let (mut s, g) = repeated(json!(null));
+    let doc = s.doc().unwrap().clone();
+    assert!(s.execute("node.set", &json!({"ids": [g], "props": {"repeat": {"kind": "horizontal", "count": 4, "offset": 1e308}}})).is_err());
+    assert_eq!(s.doc().unwrap().node(g), doc.node(g), "nothing changed");
+    run(&mut s, "node.set", json!({"ids": [g], "props": {"repeat": {"kind": "vertical", "count": 4, "offset": 1e307}}}));
+    let petal = s.doc().unwrap().node(g).unwrap().children[0];
+    assert!(s.execute("node.set", &json!({"ids": [petal], "props": {"y": 1.7e308}})).is_err(), "nor a layer moved where its copies would");
 }
 
 /// A fixed-size auto layout frame as the source: Apply keeps its box, but the wider group would
@@ -574,4 +629,114 @@ fn a_selected_boolean_masks_cutter_stays_pickable_in_its_cutout() {
     assert!(listed.iter().any(|(i, _)| *i == mask) && !listed.iter().any(|(i, _)| *i == bar), "{listed:?}");
     // Outside the cutout the masked layer shows and is picked.
     assert_eq!(hit_leaf(&d, page, figcraft_geom::Point::new(5.0, 5.0), 0.0, Some(&f)), Some(bar));
+}
+
+/// A subtract group as an alpha mask in a repeated group: in a later copy, its hole shows nothing
+/// masked, and nothing masked is clicked or listed there; around it the masked layer shows, is
+/// clicked and listed.
+#[test]
+fn picking_through_a_repeated_boolean_alpha_mask_follows_its_result() {
+    use figcraft_color::{Color, Paint};
+    use figcraft_doc::geometry::{hit_leaf, layers_at};
+    use figcraft_doc::{BoolOp, NodeKind, Repeat, RepeatKind};
+    let mut d = Document::new("boolean alpha mask");
+    let page = d.first_page().unwrap();
+    let frame = d.create(page, NodeKind::Frame, "Frame", 0.0, 0.0, 80.0, 20.0).unwrap();
+    d.get_mut(frame).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    // Copies of the group at 0..20, 30..50 and 60..80.
+    let g = d.create(frame, NodeKind::Group, "G", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let mask = d.create(g, NodeKind::BooleanOp { op: BoolOp::Subtract }, "Cut", 0.0, 0.0, 20.0, 20.0).unwrap();
+    for (x, w) in [(0.0, 20.0), (5.0, 10.0)] {
+        let r = d.create(mask, NodeKind::Rectangle, "R", x, x, w, w).unwrap();
+        d.get_mut(r).unwrap().fills = vec![Paint::solid(Color::BLACK)];
+    }
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.fills) = (true, vec![Paint::solid(Color::BLACK)]);
+    let bar = d.create(g, NodeKind::Rectangle, "Bar", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(bar).unwrap().fills = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 10.0 }));
+    let seen = |x: f64, y: f64| {
+        let red = render_node(&d, frame, 1.0).unwrap().pixel(x as u32, y as u32).unwrap().green() < 128;
+        let at = figcraft_geom::Point::new(x, y);
+        let f = figcraft_engine::booleans::result_outline(&d, &[]);
+        let clicked = hit_leaf(&d, page, at, 0.0, Some(&f)) == Some(bar);
+        let listed = layers_at(&d, page, at, 0.0, Some(&f)).iter().any(|(i, _)| *i == bar);
+        (red, clicked, listed)
+    };
+    assert_eq!(seen(40.0, 10.0), (false, false, false), "in the hole of the second copy");
+    assert_eq!(seen(32.0, 10.0), (true, true, true), "around it");
+}
+
+/// Dragged into a frame in a group repeated 20 times, a group repeated 1000 times would draw past
+/// the cap: the drop is undone with the reason, as `node.reparent` refuses it. Within it the drop
+/// goes through.
+#[test]
+fn a_drop_that_would_cap_a_repeat_is_undone() {
+    use figcraft_engine::tools::{PointerEvent, PointerKind};
+    for (count, lands) in [(1000, false), (400, true)] {
+        let mut s = Session::new();
+        let board = shape(&mut s, "shape.rectangle", (300, 0, 100, 100), json!({"fill": "#FFFFFF"}));
+        let frame = id(&run(&mut s, "object.frameSelection", json!({"ids": [board]}))["id"]);
+        let outer = group(&mut s, &[frame], json!({"kind": "horizontal", "count": 20, "offset": 10}));
+        let petal = shape(&mut s, "shape.rectangle", (0, 0, 20, 20), json!({"fill": "#FF0000"}));
+        let g = group(&mut s, &[petal], json!({"kind": "vertical", "count": count, "offset": 4}));
+        run(&mut s, "select.none", json!({}));
+        let page = s.page().unwrap();
+        s.pointer(&PointerEvent::at(PointerKind::Down, 10.0, 10.0, 1.0)).unwrap();
+        s.pointer(&PointerEvent::at(PointerKind::Move, 200.0, 30.0, 1.0)).unwrap();
+        s.pointer(&PointerEvent::at(PointerKind::Move, 340.0, 50.0, 1.0)).unwrap();
+        let up = s.pointer(&PointerEvent::at(PointerKind::Up, 340.0, 50.0, 1.0));
+        let parent = s.doc().unwrap().node(g).unwrap().parent;
+        if lands {
+            assert!(up.is_ok(), "{up:?}");
+            assert_eq!(parent, Some(frame), "dropped into the frame in {outer:?}");
+        } else {
+            assert!(up.is_err_and(|e| e.to_string().contains("repeat")));
+            assert_eq!(parent, Some(page), "the drop was undone");
+            let n = s.doc().unwrap().node(g).unwrap().clone();
+            assert!(s.doc().unwrap().shown_repeat(&n).is_some(), "its copies all draw");
+        }
+    }
+}
+
+/// In an auto layout row, a group whose copies reach to its left would be placed anew by their
+/// box, moving every copy; and a wider group would shrink a sibling that fills the row, the source
+/// of a pattern elsewhere, changing its tiles. Both Applies are refused, nothing changed; out of the
+/// auto layout, Apply leaves every copy where it was drawn.
+#[test]
+fn apply_in_auto_layout_moves_nothing_that_is_drawn() {
+    let mut s = Session::new();
+    let square = shape(&mut s, "shape.rectangle", (300, 0, 40, 40), json!({"fill": "#E03030"}));
+    let g = group(&mut s, &[square], json!({"kind": "radial", "count": 4, "offset": 60}));
+    let mark = shape(&mut s, "shape.rectangle", (350, 0, 10, 10), json!({"fill": "#3030E0"}));
+    run(&mut s, "layout.add", json!({"ids": [g, mark]}));
+    let doc = s.doc().unwrap().clone();
+    let refused = s.execute("object.applyRepeat", &json!({"ids": [g]}));
+    assert!(refused.is_err_and(|e| e.to_string().contains("moving them")));
+    assert_eq!(s.doc().unwrap().node(square), doc.node(square));
+    assert_eq!(s.doc().unwrap().node(g), doc.node(g));
+
+    let mut s = Session::new();
+    let square = shape(&mut s, "shape.rectangle", (0, 0, 40, 40), json!({"fill": "#E03030"}));
+    let g = group(&mut s, &[square], json!({"kind": "horizontal", "count": 3, "offset": 4}));
+    let filler = shape(&mut s, "shape.rectangle", (50, 0, 100, 40), json!({"fill": "#3030E0"}));
+    run(&mut s, "layout.add", json!({"ids": [g, filler]}));
+    let frame = s.doc().unwrap().node(g).unwrap().parent.unwrap();
+    run(&mut s, "node.set", json!({"ids": [frame], "props": {"sizingH": "fixed"}}));
+    run(&mut s, "node.set", json!({"ids": [filler], "props": {"sizingH": "fill"}}));
+    let tiled = shape(&mut s, "shape.rectangle", (0, 300, 200, 200), json!({"fill": "#FFFFFF"}));
+    s.doc_mut().unwrap().get_mut(tiled).unwrap().fills = vec![figcraft_color::Paint::pattern(filler.0)];
+    let doc = s.doc().unwrap().clone();
+    let refused = s.execute("object.applyRepeat", &json!({"ids": [g]}));
+    assert!(refused.is_err_and(|e| e.to_string().contains("tiled by a pattern")));
+    assert_eq!(s.doc().unwrap().node(filler), doc.node(filler), "the sibling keeps its width, and its tiles");
+
+    // Out of the auto layout, the copies reaching left stay where they were drawn.
+    let (mut s, g) = repeated(json!({"kind": "radial", "count": 4, "offset": 60}));
+    let before = png(s.doc().unwrap(), g);
+    let petal = s.doc().unwrap().node(g).unwrap().children[0];
+    let world = s.doc().unwrap().world_bounds(petal);
+    run(&mut s, "object.applyRepeat", json!({"ids": [g]}));
+    assert_eq!(s.doc().unwrap().world_bounds(petal), world, "the first copy stays");
+    assert!(changed(&png(s.doc().unwrap(), g).2, &before.2) * 1000 < before.2.len());
 }

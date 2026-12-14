@@ -197,6 +197,32 @@ pub fn reads_repeat(client_version: &str) -> bool {
     announces(client_version, REPEAT)
 }
 
+/// What a server reads beyond the protocol, as it said when it let a connection in: a client
+/// sends those properties only to a server that said so (an older one never does).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServerReads {
+    /// Layer tokens ([`NODE_GUID`]).
+    pub node_guid: bool,
+    /// Groups' repeats ([`REPEAT`]).
+    pub repeat: bool,
+}
+
+impl ServerReads {
+    /// Everything this build reads.
+    pub const ALL: ServerReads = ServerReads { node_guid: true, repeat: true };
+
+    /// The words this build's server answers with ([`AdminReply::ReadyWith`],
+    /// [`ServerMsg::HostingWith`]).
+    pub fn words() -> Vec<String> {
+        vec![NODE_GUID.to_string(), REPEAT.to_string()]
+    }
+
+    /// What a server reads by the `words` of its answer.
+    pub fn of(words: &[String]) -> ServerReads {
+        ServerReads { node_guid: words.iter().any(|w| w == NODE_GUID), repeat: words.iter().any(|w| w == REPEAT) }
+    }
+}
+
 /// A [`Hello::client_version`] that announces [`BRANCHES`].
 pub fn reads_branches(client_version: &str) -> bool {
     announces(client_version, BRANCHES)
@@ -456,6 +482,11 @@ impl Signal {
     /// properties out of what it sends, as the server leaves them out for peers that don't
     /// announce [`NODE_GUID`].
     pub const NODE_GUID: &str = "nodeGuid";
+    /// From the server, about the client itself (with [`ready`](Self::ready)): it reads groups'
+    /// repeats ([`Prop::Repeat`](crate::Prop::Repeat)), so the client sends them in its changes.
+    /// Until a server says so (an older one never does), the client leaves repeat properties out
+    /// of what it sends, and its app refuses repeat edits to the file.
+    pub const REPEAT: &str = "repeat";
     /// The shortest time between two high-fives from one person (milliseconds): the server drops
     /// the ones that come sooner (on its clock), and a client doesn't send its own sooner. A client
     /// takes the server's spacing of others' high-fives as it is: they may arrive together.
@@ -486,7 +517,8 @@ impl Signal {
     }
 
     /// From the server, about the client itself, after its [`ready`](Self::ready): it takes and
-    /// passes on signals of `kind` too ([`Signal::HIGH_FIVE`] and [`Signal::NODE_GUID`] so far).
+    /// passes on signals of `kind` too ([`Signal::HIGH_FIVE`], [`Signal::NODE_GUID`] and
+    /// [`Signal::REPEAT`] so far).
     /// Clients from before it drop a `ready` with a text, so they never take it for the plain one.
     pub fn ready_for(kind: &str) -> Signal {
         Signal { kind: Signal::READY.into(), text: kind.into() }
@@ -570,7 +602,9 @@ impl Signal {
                 Some(Signal::chat(if text.trim().is_empty() { "" } else { &text }))
             }
             Signal::SPOTLIGHT if self.text.is_empty() || self.on() => Some(self),
-            Signal::READY if self.text.is_empty() || self.text == Signal::HIGH_FIVE || self.text == Signal::NODE_GUID => Some(self),
+            Signal::READY if self.text.is_empty() || [Signal::HIGH_FIVE, Signal::NODE_GUID, Signal::REPEAT].contains(&self.text.as_str()) => {
+                Some(self)
+            }
             Signal::EMOTE => self.emote_of().map(|(kind, page, x, y)| Signal::emote(kind, page, x, y)),
             Signal::HIGH_FIVE => self.high_five_of().map(|(peer, clap)| if clap { Signal::high_five_clap(peer) } else { Signal::high_five(peer) }),
             Signal::NAME => {
@@ -960,7 +994,7 @@ impl AdminReply {
         match self {
             AdminReply::LinksWithExpiry(links) => AdminReply::Links(links),
             AdminReply::LinkWithExpiry(l) => AdminReply::Link(l),
-            AdminReply::ReadyGuid => AdminReply::Ready,
+            AdminReply::ReadyGuid | AdminReply::ReadyWith(_) => AdminReply::Ready,
             other => other,
         }
     }
@@ -1030,6 +1064,10 @@ pub enum AdminReply {
     /// clients that announce [`NODE_GUID`], so a publish upload from one may carry token
     /// properties (an older client never triggers it, and an older server answers plain `Ready`).
     ReadyGuid,
+    /// Like [`Ready`](Self::Ready), with the words of what the server reads beyond the protocol
+    /// ([`ServerReads::words`]): sent only to clients that announce [`REPEAT`], so a publish upload
+    /// from one carries what the server reads (an older server answers `Ready` or `ReadyGuid`).
+    ReadyWith(Vec<String>),
 }
 
 /// A file with what its operator moderates by.
@@ -2005,6 +2043,10 @@ pub enum ServerMsg {
     /// token properties. Sent only to clients that announce it (older clients get plain
     /// `Hosting`, older servers answer plain `Hosting` to everyone).
     HostingGuid(Box<HostInfo>),
+    /// Like [`Hosting`](Self::Hosting), with the words of what the server reads beyond the
+    /// protocol ([`ServerReads::words`]), from an open-hosting connection whose hello announced
+    /// [`REPEAT`] (older clients get `Hosting` or `HostingGuid`, older servers never send it).
+    HostingWith(Box<HostInfo>, Vec<String>),
 }
 
 /// (days since 1970-01-01, seconds-of-day, nanos) → (proleptic Gregorian year, the same wall-clock

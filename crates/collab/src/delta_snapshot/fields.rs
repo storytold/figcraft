@@ -123,7 +123,7 @@ delta_fields! {
         Guid(NodeGuid) => guid via eq_plain,
         // Appended, so earlier postcard discriminants stay as they are; delta snapshots go only to
         // peers that announce `repeat` (`crate::message::REPEAT`).
-        Repeat(Option<Box<Repeat>>) => repeat via eq_plain,
+        Repeat(Option<Box<Repeat>>) => repeat via eq_opt_exact,
     ]
 }
 

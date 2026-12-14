@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
-use figcraft_color::PaintKind;
+use figcraft_color::{Paint, PaintKind};
 use figcraft_geom::{Affine, Point, Vec2};
 use serde::{Deserialize, Serialize};
 
@@ -227,7 +227,8 @@ impl Document {
         // What the writers draw: no hidden or fully transparent layer, but a mask still masks, and
         // in an outline (a boolean's operands, a vector mask's layers) the shown layers count
         // however transparent.
-        // Nothing in a fully transparent alpha or luminance mask is drawn (the mask still ends a run).
+        // Nothing in a fully transparent alpha or luminance mask, or masked by one, is drawn (the
+        // mask still ends a run).
         let shown = |d: &Document, i: &NodeId, at: Drawn| {
             d.node(*i).is_some_and(|n| with_hidden || !at.void && n.visible && (n.is_mask || at.outline || n.opacity > 0.0 || n.opacity.is_nan()))
         };
@@ -255,9 +256,13 @@ impl Document {
                     if paints(n, at) {
                         next.extend(drawn_sources(self, n).filter(|s| shown(self, s, Drawn::TOP)));
                     }
-                    let inner = at.inside(n);
-                    walk.extend(n.children.iter().filter(|c| shown(self, c, inner)).map(|c| (*c, inner)));
-                    hidden.extend(n.children.iter().filter(|c| !shown(self, c, inner)).map(|c| (*c, true)));
+                    for (c, inner) in layers_drawn(self, n, at.inside(n)) {
+                        if shown(self, &c, inner) {
+                            walk.push((c, inner));
+                        } else {
+                            hidden.push((c, true));
+                        }
+                    }
                 }
             }
             level = next;
@@ -268,8 +273,10 @@ impl Document {
         let mut d = self.clone();
         // Layers left out aren't copied (nor counted) either: removed, but for the way down to a
         // source drawn from inside one, and a mask left out among drawn layers, which still ends
-        // the run of the mask below (its own layers go).
-        let keep: HashSet<NodeId> = tops.iter().flat_map(|(t, _)| std::iter::once(*t).chain(self.ancestors(*t))).collect();
+        // the run of the mask below (its own layers go). A root the writer was asked for stays
+        // too, drawn or not (it may look for it), but without its undrawn layers.
+        let keep: HashSet<NodeId> =
+            roots.iter().copied().chain(tops.iter().map(|(t, _)| *t)).flat_map(|t| std::iter::once(t).chain(self.ancestors(t))).collect();
         while let Some((h, among_drawn)) = hidden.pop() {
             let Some(n) = self.node(h).filter(|_| !drawn.contains(&h)) else { continue };
             let gone: Vec<NodeId> = if keep.contains(&h) {
@@ -303,8 +310,9 @@ impl Document {
                 done.insert((id, at), depth);
                 made += d.expand_repeat(id, MAX_APPLIED_LAYERS - made)?;
                 let Some(n) = d.node(id) else { continue };
-                let inner = at.inside(n);
-                walk.extend(n.children.iter().filter(|c| shown(&d, c, inner)).map(|c| (*c, depth, inner)));
+                walk.extend(
+                    layers_drawn(&d, n, at.inside(n)).into_iter().filter(|(c, inner)| shown(&d, c, *inner)).map(|(c, inner)| (c, depth, inner)),
+                );
                 if depth < MAX_PATTERN_DEPTH && paints(n, at) {
                     walk.extend(drawn_sources(&d, n).filter(|s| shown(&d, s, Drawn::TOP)).map(|s| (s, depth + 1, Drawn::TOP)));
                 }
@@ -351,6 +359,25 @@ impl Drawn {
     }
 }
 
+/// How each of `n`'s layers is drawn, `inner` being how its layers are ([`Drawn::inside`]): the
+/// layers a shown, fully transparent alpha or luminance mask masks (up to the next mask) show
+/// nowhere outside an outline, as the mask's own layers don't. The masks themselves are drawn as
+/// `inner`, so each still ends the run below it.
+fn layers_drawn(doc: &Document, n: &Node, inner: Drawn) -> Vec<(NodeId, Drawn)> {
+    let mut run = inner;
+    n.children
+        .iter()
+        .map(|c| match doc.node(*c).filter(|k| k.is_mask) {
+            Some(m) => {
+                let clear = m.visible && m.mask_type != crate::MaskType::Vector && !(m.opacity > 0.0 || m.opacity.is_nan());
+                run = Drawn { void: inner.void || clear && !inner.outline, ..inner };
+                (*c, inner)
+            }
+            None => (*c, run),
+        })
+        .collect()
+}
+
 impl Node {
     /// A vector mask not also shown as a layer: only its outline is drawn, not its paints.
     fn outline_only(&self) -> bool {
@@ -359,9 +386,13 @@ impl Node {
 }
 
 /// The layers `n`'s showing pattern paints tile, as the writers draw them: not a switched-off or
-/// fully transparent paint, nor a page.
+/// fully transparent paint, nor a stroke the writers skip ([`Node::has_visible_stroke`]), nor a page.
 fn drawn_sources<'a>(doc: &'a Document, n: &'a Node) -> impl Iterator<Item = NodeId> + 'a {
-    n.paints()
+    let strokes: &[Paint] = if n.has_visible_stroke() { &n.strokes } else { &[] };
+    n.fills
+        .iter()
+        .chain(strokes)
+        .chain(n.own_paints())
         .filter(|p| p.visible && (p.opacity > 0.0 || p.opacity.is_nan()))
         .filter_map(|p| match &p.kind {
             PaintKind::Pattern(pt) => Some(NodeId(pt.source)),

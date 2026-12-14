@@ -19,12 +19,22 @@ fn doc() -> (Document, NodeId, NodeId) {
     (d, page, frame)
 }
 
-/// Join and return the client built from its welcome.
+/// Join and return the client built from its welcome, told what the server reads (its own
+/// signals after the welcome).
 fn join(server: &mut Server) -> Client {
     let (id, out) = server.join(hello("tok")).unwrap();
-    let Some(Outgoing::To(to, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut out = out.into_iter();
+    let Some(Outgoing::To(to, welcome)) = out.next() else { panic!("no welcome") };
     assert_eq!(to, id);
-    Client::join(welcome).unwrap()
+    let mut c = Client::join(welcome).unwrap();
+    for o in out {
+        if let Outgoing::To(to, m @ ServerMsg::Signal { .. }) = o
+            && to == id
+        {
+            c.receive(m, &NoRecompute).unwrap();
+        }
+    }
+    c
 }
 
 /// The message the server sends `to` among `out`.
@@ -625,6 +635,59 @@ fn a_client_strips_tokens_until_the_server_says_it_reads_them() {
     );
 }
 
+/// Repeats are negotiated the same way: a client doesn't send a group's repeat (nor lets the app
+/// edit one, see `server_reads_repeat`) until the server says it reads them, and a server of this
+/// build says so to a client that announces repeats.
+#[test]
+fn a_client_strips_repeats_until_the_server_says_it_reads_them() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let old_version = client_version().replace(" repeat", "");
+    let (_, out) = s.join(hello_of(&old_version)).unwrap();
+    assert!(
+        !out.iter().any(|o| matches!(o, Outgoing::To(_, ServerMsg::Signal { signal, .. }) if signal.text == Signal::REPEAT)),
+        "no repeat announcement to a client that doesn't know them: {out:?}"
+    );
+    let welcome = out
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::To(_, w @ ServerMsg::Welcome { .. }) => Some(w),
+            _ => None,
+        })
+        .unwrap();
+    let mut c = Client::join(welcome).unwrap();
+    let carries_repeat = |msg: &ClientMsg| match msg {
+        ClientMsg::Changes { changes, .. } => changes.iter().any(|ch| match ch {
+            Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Repeat),
+            Change::Set { prop: Prop::Repeat, .. } => true,
+            _ => false,
+        }),
+        _ => panic!("not a batch"),
+    };
+    let repeat = |count| Some(Box::new(figcraft_doc::Repeat { kind: figcraft_doc::RepeatKind::Radial, count, offset: 20.0 }));
+    let msg = edit(&mut c, |d| {
+        let g = d.create(frame, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(g).unwrap().repeat = repeat(8);
+    });
+    assert!(!c.server_reads_repeat());
+    assert!(!carries_repeat(&msg), "no repeat rides before the server says it reads them: {msg:?}");
+
+    c.receive(ServerMsg::Signal { client_id: c.id(), signal: Signal::ready_for(Signal::REPEAT) }, &NoRecompute).unwrap();
+    assert!(c.server_reads_repeat());
+    let msg = edit(&mut c, |d| {
+        let g = d.create(frame, NodeKind::Group, "G2", 20.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(g).unwrap().repeat = repeat(4);
+    });
+    assert!(carries_repeat(&msg), "repeats ride along once the server said so: {msg:?}");
+
+    let (_, out) = s.join(hello_of(&client_version())).unwrap();
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Outgoing::To(_, ServerMsg::Signal { signal, .. }) if signal.kind == Signal::READY && signal.text == Signal::REPEAT)),
+        "join announces repeat: {out:?}"
+    );
+}
+
 /// A legacy peer deletes a layer and undoes the deletion: its restoration goes out tokenless
 /// (stripped for a server it believes older), but the server's tombstone rejoins the deleted
 /// layer's token before applying and relaying, so capable peers keep the identity instead of
@@ -962,4 +1025,47 @@ fn a_repair_for_an_older_peer_leaves_out_the_repeat() {
     }
     assert_eq!(old.pending(), 0);
     assert!(old.document().node(group).is_some_and(|n| n.repeat.is_none()), "back, without its repeat");
+}
+
+/// A peer built before repeats deletes a repeated group and undoes it: its restoration can't carry
+/// the repeat, so the server gives it back from the deleted group, and the group returns repeated
+/// for everyone who reads repeats (a restart in between included).
+#[test]
+fn an_older_peers_undo_brings_a_repeated_group_back_repeated() {
+    use figcraft_doc::{Repeat, RepeatKind};
+    let (mut d, page, _) = doc();
+    let group = d.create(page, NodeKind::Group, "Ring", 200.0, 0.0, 10.0, 10.0).unwrap();
+    d.create(group, NodeKind::Rectangle, "Petal", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let rep = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 8, offset: 30.0 }));
+    d.get_mut(group).unwrap().repeat = rep.clone();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let older = client_version().replace(" repeat", "");
+    let (_, out) = s.join(hello_of(&older)).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut old = Client::join(welcome).unwrap();
+    let deliver = |c: &mut Client, out: &[Outgoing]| {
+        for m in for_client(out, c.id()) {
+            c.receive(m, &NoRecompute).unwrap();
+        }
+    };
+
+    let msg = edit(&mut old, |d| d.remove(group).unwrap());
+    let out = s.receive(old.id(), msg);
+    deliver(&mut capable, &out);
+    deliver(&mut old, &out);
+    assert!(s.document().node(group).is_none());
+    // Saved and restored meanwhile: the deleted group's repeat is kept with the session.
+    let mut s = Server::restore(s.state().unwrap(), "tok", Limits::default()).unwrap();
+    for c in [&capable, &old] {
+        let version = if c.id() == old.id() { older.clone() } else { client_version() };
+        s.join(Hello { resume: Some(c.resume()), ..hello_of(&version) }).unwrap();
+    }
+
+    let msgs = old.undo(&NoRecompute).unwrap();
+    let undo = msgs.into_iter().find(|m| matches!(m, ClientMsg::Changes { .. })).expect("the undo batch");
+    let out = s.receive(old.id(), undo);
+    assert_eq!(s.document().node(group).map(|n| n.repeat.clone()), Some(rep.clone()), "back with its repeat");
+    deliver(&mut capable, &out);
+    assert_eq!(capable.document().node(group).map(|n| n.repeat.clone()), Some(rep), "for the peers that read it too");
 }

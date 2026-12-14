@@ -511,7 +511,17 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.doc_mut()?;
     let ids = z_sorted(doc, &roots(doc, &ids));
     // The copies of a repeat aren't layers to trace: flattening would keep only the originals.
-    if let Some(n) = ids.iter().flat_map(|i| doc.subtree(*i)).filter_map(|i| doc.node(i)).find(|n| doc.shown_repeat(n).is_some()) {
+    // Hidden layers aren't traced (`collect_flatten_parts`), so a repeat among them loses nothing.
+    let mut traced = ids.clone();
+    let mut repeated = None;
+    while let Some(n) = traced.pop().and_then(|i| doc.node(i)) {
+        if doc.shown_repeat(n).is_some() {
+            repeated = Some(n);
+            break;
+        }
+        traced.extend(n.children.iter().filter(|c| doc.node(**c).is_some_and(|c| c.visible)));
+    }
+    if let Some(n) = repeated {
         return Err(bad("vector.flatten", format!("\"{}\" has a repeat: apply it or take it off first", n.name)));
     }
     let top = *ids.last().ok_or_else(|| bad("vector.flatten", "nothing selected"))?;

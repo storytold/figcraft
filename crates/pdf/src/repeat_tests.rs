@@ -281,3 +281,15 @@ fn a_clear_alpha_mask_in_a_repeated_vector_mask_still_masks() {
     let k = crate::PdfOptions::default().raster_scale;
     assert_ne!(png.at((55.0 * k) as u32, (50.0 * k) as u32), png.at((230.0 * k) as u32, (230.0 * k) as u32));
 }
+
+/// A layer named for export by itself stays in the expanded copy when hidden, beside a repeat
+/// elsewhere on the page that is expanded: the export goes ahead.
+#[test]
+fn a_hidden_layer_asked_for_beside_its_page_still_exports() {
+    let (mut d, f, g) = frame_with_a_repeated_group();
+    let p = d.first_page().unwrap();
+    d.create(g, NodeKind::Rectangle, "R", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let hidden = d.create(f, NodeKind::Rectangle, "Hidden", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(hidden).unwrap().visible = false;
+    assert!(crate::export_nodes_pdf(&d, &[p, hidden]).is_ok());
+}

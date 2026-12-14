@@ -552,3 +552,26 @@ fn tokens_ride_only_after_the_hosts_node_guid_ready() {
     s.live_poll();
     assert_eq!(s.doc().unwrap().node(second).unwrap().guid, optimistic, "the ack does not change the token");
 }
+
+/// A server older than repeats couldn't decode one: until the host's `ready_for(repeat)` lands,
+/// a repeat edit in the session is refused (nothing changes), not stripped on its way out.
+#[test]
+fn a_repeat_edit_waits_for_the_hosts_repeat_ready() {
+    let (mut s, script) = session();
+    s.execute("collab.join", &json!({"link": "figcraft://join?host=a:1&file=f&token=t"})).unwrap();
+    let (_server, me, welcome) = serve(s.doc().unwrap());
+    push(&script, vec![Event::Welcome { info: info(Role::Guest, me), peers: vec![] }, welcome, Event::Signal(me, Signal::ready())]);
+    s.live_poll();
+    let page = s.doc().unwrap().first_page().unwrap();
+    let out = s.execute("node.create", &json!({"type": "rectangle", "parent": page, "name": "Petal", "width": 10, "height": 10})).unwrap();
+    let petal = crate::params::id_of(&out["id"]).unwrap();
+    let out = s.execute("object.group", &json!({"ids": [petal]})).unwrap();
+    let g = crate::params::id_of(&out["id"]).unwrap();
+    let repeat = json!({"ids": [g], "props": {"repeat": {"count": 8}}});
+    assert!(s.execute("node.set", &repeat).is_err(), "an older server: refused");
+    assert!(s.doc().unwrap().node(g).unwrap().repeat.is_none(), "and nothing changed");
+    push(&script, vec![Event::Signal(me, Signal::ready_for(Signal::REPEAT))]);
+    s.live_poll();
+    s.execute("node.set", &repeat).unwrap();
+    assert!(s.doc().unwrap().node(g).unwrap().repeat.is_some());
+}

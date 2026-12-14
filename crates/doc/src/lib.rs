@@ -1194,27 +1194,21 @@ impl Document {
                 b.remap(map);
             }
             // A pattern tiling a layer of the copy tiles the copy's layer.
-            for p in c.fills.iter_mut().chain(c.strokes.iter_mut()) {
+            let remap = |p: &mut figcraft_color::Paint| {
                 if let figcraft_color::PaintKind::Pattern(pt) = &mut p.kind
                     && let Some(m) = map.get(&NodeId(pt.source))
                 {
                     pt.source = m.0;
                 }
-            }
-            if let NodeKind::Vector { network } = &mut c.kind
-                && network
-                    .regions
-                    .iter()
-                    .filter_map(|r| r.fills.as_deref())
-                    .flatten()
-                    .any(|p| matches!(&p.kind, figcraft_color::PaintKind::Pattern(pt) if map.contains_key(&NodeId(pt.source))))
-            {
-                for p in network.regions.iter_mut().filter_map(|r| r.fills.as_mut()).flatten() {
-                    if let figcraft_color::PaintKind::Pattern(pt) = &mut p.kind
-                        && let Some(m) = map.get(&NodeId(pt.source))
-                    {
-                        pt.source = m.0;
-                    }
+            };
+            c.fills.iter_mut().chain(c.strokes.iter_mut()).for_each(remap);
+            // A vector's regions and a text's styles are shared with the layer copied: only
+            // written (and so unshared) when one of their paints tiles a copied layer.
+            if c.own_paints().any(|p| matches!(&p.kind, figcraft_color::PaintKind::Pattern(pt) if map.contains_key(&NodeId(pt.source)))) {
+                match &mut c.kind {
+                    NodeKind::Vector { network } => network.regions.iter_mut().filter_map(|r| r.fills.as_mut()).flatten().for_each(remap),
+                    NodeKind::Text(t) => t.each_style(|s| s.fills.iter_mut().flatten().for_each(remap)),
+                    _ => {}
                 }
             }
             self.reserve_ids(*new_id);
