@@ -328,7 +328,7 @@ fn timeline_bars_keys_and_fields_stand_out_with_enhanced_contrast() {
         assert!(keys.len() >= 2, "{theme}: the keyframes are painted");
         for (what, col) in bars.iter().map(|b| ("a bar's outline", *b)).chain(keys.iter().map(|k| ("a keyframe's outline", *k))) {
             for bg in [t.panel, t.selected_row, t.selected_row_child] {
-                let ratio = c(col).contrast(c(bg));
+                let ratio = c(bg.blend(col)).contrast(c(bg));
                 assert!(ratio >= 3.0, "{theme}: {what} {col:?} on the row {bg:?} is {ratio:.2}:1");
             }
         }
@@ -380,8 +380,9 @@ fn playhead_links_and_hidden_keys_stand_out_with_enhanced_contrast() {
             crate::live_tests::flat(&u.frame_output(vec![]).shapes)
         };
         let check = |theme: &str, what: &str, col: egui::Color32, t: &crate::theme::Tokens| {
+            // Composite the (possibly translucent) colour over the row, as it is shown.
             for bg in [t.panel, t.selected_row, t.selected_row_child] {
-                let ratio = c(col).contrast(c(bg));
+                let ratio = c(bg.blend(col)).contrast(c(bg));
                 assert!(ratio >= 3.0, "{theme}: {what} {col:?} on {bg:?} is {ratio:.2}:1");
             }
         };
@@ -411,16 +412,44 @@ fn playhead_links_and_hidden_keys_stand_out_with_enhanced_contrast() {
             })
             .expect("the playhead's head is painted");
         check(theme, "the playhead's head", head.1, &t);
-        let line = shapes
+        // Every stroke down the playhead's x, in paint order: the last is the line itself.
+        let down: Vec<(usize, egui::Stroke)> = shapes
             .iter()
-            .find_map(|s| match s {
+            .enumerate()
+            .filter_map(|(i, s)| match s {
                 egui::Shape::LineSegment { points, stroke } if points[0].x == head.0.x && points[1].x == head.0.x && points[1].y > head.0.y => {
-                    Some(stroke.color)
+                    Some((i, *stroke))
                 }
                 _ => None,
             })
-            .expect("the playhead's line is painted");
-        check(theme, "the playhead's line", line, &t);
+            .collect();
+        let &(line_at, line) = down.last().expect("the playhead's line is painted");
+        check(theme, "the playhead's line", line.color, &t);
+        // It crosses the layer's animation span, a translucent accent bar: whatever sits right
+        // under the line there must be a halo it stands out from, painted over the bar.
+        let spans: Vec<usize> = shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s {
+                egui::Shape::Rect(x)
+                    if (x.rect.height() - 22.0).abs() < 0.5 && x.fill.a() > 0 && x.rect.left() < head.0.x && x.rect.right() > head.0.x =>
+                {
+                    Some(i)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!spans.is_empty(), "{theme}: the playhead crosses the animation span");
+        let (_, halo) = down
+            .iter()
+            .rev()
+            .skip(1)
+            .find(|(i, h)| *i > *spans.iter().max().unwrap() && *i < line_at && h.width >= line.width + 2.0)
+            .copied()
+            .expect("a halo under the playhead covers the span");
+        assert_eq!(halo.color.a(), 255, "{theme}: the halo is opaque");
+        let ratio = c(halo.color.blend(line.color)).contrast(c(halo.color));
+        assert!(ratio >= 3.0, "{theme}: the playhead on its halo is {ratio:.2}:1");
         // The link between two keys of one row: it runs from one diamond's tip to the next's, the
         // same short way in from each centre.
         let centres: Vec<egui::Pos2> = keys.iter().map(|k| k.0).collect();

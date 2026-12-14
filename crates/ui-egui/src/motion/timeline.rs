@@ -661,6 +661,11 @@ fn draw_rows(
     // The head sits on the ruler's tick line (bottom of the header) so the axis reads against the
     // time scale instead of floating at the top of the band.
     let y0 = header_top + HEADER_H - 6.0;
+    // Spans and clips are tinted with the accent too: enhanced contrast sets the line in a panel
+    // halo, so it reads over a filled bar as well as over a bare row.
+    if t.contrast {
+        ui.painter().line_segment([pos2(px, y0), pos2(px, body.max.y)], Stroke::new(3.0, t.panel));
+    }
     ui.painter().line_segment([pos2(px, y0), pos2(px, body.max.y)], Stroke::new(1.0, t.indicator()));
     ui.painter().circle_filled(pos2(px, y0 + 1.0), 5.5, t.indicator());
     acts
