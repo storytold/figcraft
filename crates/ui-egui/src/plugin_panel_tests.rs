@@ -249,14 +249,98 @@ fn a_callback_that_opens_another_windows_tab_keeps_this_windows_tab() {
 }
 
 #[test]
+fn a_panel_closed_by_an_earlier_callback_in_the_frame_is_not_called() {
+    let mut u = Ui::new(Session::new());
+    let manifest =
+        json!({"id": "org.test.widget", "name": "Widget test", "main": "w.wasm", "api": 15, "widget": true, "permissions": {"access": "write"}});
+    let wasm = base64::engine::general_purpose::STANDARD.encode(widget_module());
+    u.app.run("plugin.import", json!({"manifest": manifest, "wasm": wasm})).unwrap();
+    let widget = u.app.run("widget.insert", json!({"plugin": "org.test.widget", "x": 0, "y": 0})).unwrap()["id"].clone();
+    // The first panel's callback deletes the widget whose panel opens after it.
+    let deleter = module_calling(&json!({"title": "Deleter", "controls": []}), "edit.delete", &json!({"ids": [widget]}).to_string());
+    open_plugin(&mut u.app.session, "org.test.deleter", 15, &deleter);
+    u.app.run("widget.click", json!({"id": widget, "target": "open"})).unwrap();
+    u.app.run("shape.rectangle", json!({"x": 40, "y": 0, "width": 10, "height": 10})).unwrap();
+    assert_eq!(figcraft_engine::plugins::pending_panel_events(&u.app.session), ["org.test.deleter", "org.test.widget"]);
+    u.app.ui.toast = None;
+    u.frame(vec![]);
+    assert!(u.app.session.plugins.panel("org.test.widget").is_none(), "deleting the widget closed its panel");
+    assert!(u.app.ui.toast.is_none(), "no error for the closed panel: {:?}", u.app.ui.toast);
+}
+
+#[test]
 fn a_remote_edit_wakes_the_idle_detached_window_whose_panel_it_concerns() {
+    remote_change_in_a_detached_window(false);
+}
+
+#[test]
+fn a_remote_widget_deletion_closes_its_panel_and_wakes_the_idle_detached_window() {
+    remote_change_in_a_detached_window(true);
+}
+
+/// A widget plugin (API 15) whose click on `open` shows a panel and whose other calls draw it.
+fn widget_module() -> Vec<u8> {
+    const INPUT: usize = 100_000;
+    let quoted = |v: &str| v.replace('"', "\\\"");
+    let look = json!({"root": {"type": "frame", "children": [{"type": "rectangle", "target": "open"}]}}).to_string();
+    let spec = json!({"title": "Widget panel", "controls": []}).to_string();
+    let needle = r#""target":"open""#;
+    let wat = format!(
+        r#"(module
+          (import "figcraft" "reply_read" (func $reply_read (param i32 i32) (result i32)))
+          (import "figcraft" "widget_render" (func $render (param i32 i32) (result i32)))
+          (import "figcraft" "ui_show" (func $ui_show (param i32 i32) (result i32)))
+          (memory (export "memory") 4)
+          (data (i32.const 1000) "{}") (data (i32.const 3000) "{}") (data (i32.const 5000) "{}")
+          (func $has (param $p i32) (param $l i32) (param $n i32) (result i32) (local $i i32) (local $j i32)
+            (block $no (loop $outer
+              (br_if $no (i32.gt_s (i32.add (local.get $i) (local.get $l)) (local.get $n)))
+              (local.set $j (i32.const 0))
+              (block $miss (loop $inner
+                (if (i32.ge_s (local.get $j) (local.get $l)) (then (return (i32.const 1))))
+                (br_if $miss (i32.ne (i32.load8_u (i32.add (i32.const {INPUT}) (i32.add (local.get $i) (local.get $j))))
+                                     (i32.load8_u (i32.add (local.get $p) (local.get $j)))))
+                (local.set $j (i32.add (local.get $j) (i32.const 1)))
+                (br $inner)))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $outer)))
+            (i32.const 0))
+          (func (export "figcraft_run") (param $n i32) (result i32)
+            (drop (call $reply_read (i32.const {INPUT}) (local.get $n)))
+            (if (call $has (i32.const 5000) (i32.const {}) (local.get $n))
+              (then (return (call $ui_show (i32.const 3000) (i32.const {})))))
+            (call $render (i32.const 1000) (i32.const {}))))"#,
+        quoted(&look),
+        quoted(&spec),
+        quoted(needle),
+        needle.len(),
+        spec.len(),
+        look.len(),
+    );
+    wat::parse_str(&wat).unwrap()
+}
+
+/// A collaborator renames a layer (or, with `widget`, deletes the widget whose panel is open) in
+/// the file an idle detached window shows: the window is woken to deliver it (or to stop showing
+/// the closed panel).
+fn remote_change_in_a_detached_window(widget: bool) {
     use figcraft_engine::figcraft_collab::message::{ClientMsg, ServerMsg};
     use figcraft_engine::figcraft_collab::{Client, Limits, Outgoing, Server};
     use figcraft_engine::live::Event;
 
     let (mut h, rect) = crate::live_tests::Harness::new();
+    let id = "org.test.widget";
+    let target = if widget {
+        let manifest = json!({"id": id, "name": "Widget test", "main": "w.wasm", "api": 15, "widget": true, "permissions": {"access": "write"}});
+        let wasm = base64::engine::general_purpose::STANDARD.encode(widget_module());
+        h.app.session.execute("plugin.import", &json!({"manifest": manifest, "wasm": wasm})).unwrap();
+        let placed = h.app.session.execute("widget.insert", &json!({"plugin": id, "x": 0, "y": 0})).unwrap()["id"].clone();
+        serde_json::from_value(placed).unwrap()
+    } else {
+        rect
+    };
     h.joined();
-    // Hana stays connected to rename the rectangle later.
+    // Hana stays connected to change the document later.
     let mut server = Server::new(h.app.session.doc().unwrap().clone(), "", Limits::default());
     let ClientMsg::Hello(host) = Client::hello("f", "", "Hana", "") else { panic!("no hello") };
     let (hana_id, outs) = server.join(host).unwrap();
@@ -270,7 +354,12 @@ fn a_remote_edit_wakes_the_idle_detached_window_whose_panel_it_concerns() {
     assert!(h.app.session.live_shared());
 
     let shared = h.app.session.ds().unwrap().uid;
-    open_panel(&mut h.app.session, 15);
+    if widget {
+        h.app.session.execute("widget.click", &json!({"id": target, "target": "open"})).unwrap();
+        assert!(h.app.session.plugins.panel(id).is_some());
+    } else {
+        open_panel(&mut h.app.session, 15);
+    }
     h.ctx.set_embed_viewports(false);
     let win = crate::windows::open(&mut h.app, &h.ctx, None, None, None).unwrap();
     let other = h.app.session.ds().unwrap().uid;
@@ -280,17 +369,26 @@ fn a_remote_edit_wakes_the_idle_detached_window_whose_panel_it_concerns() {
     h.frames(2);
     assert!(!woken(&h.frame_output(vec![])), "the detached window is idle");
 
-    let mut renamed = hana.document().clone();
-    renamed.node_mut(rect).unwrap().name = "Renamed".into();
-    let batch = hana.edit(&renamed).unwrap().unwrap();
+    let mut changed = hana.document().clone();
+    if widget {
+        changed.remove(target).unwrap();
+    } else {
+        changed.node_mut(target).unwrap().name = "Renamed".into();
+    }
+    let batch = hana.edit(&changed).unwrap().unwrap();
     for o in server.receive(hana_id, batch) {
         if let Outgoing::All(m @ ServerMsg::Changes(_)) = o {
             h.send(vec![Event::Sync(m)]);
         }
     }
-    assert!(woken(&h.frame_output(vec![])), "the collaborator's edit wakes the window that delivers it");
+    assert!(woken(&h.frame_output(vec![])), "the collaborator's edit wakes the window that shows it");
     let ds = h.app.session.docs.iter().find(|d| d.uid == shared).unwrap();
-    assert_eq!(ds.doc.node(rect).unwrap().name, "Renamed");
+    if widget {
+        assert!(ds.doc.node(target).is_none());
+        assert!(h.app.session.plugins.panel(id).is_none(), "the panel closed without a callback");
+    } else {
+        assert_eq!(ds.doc.node(target).unwrap().name, "Renamed");
+    }
 }
 
 #[test]

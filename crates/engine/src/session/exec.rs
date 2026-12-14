@@ -115,12 +115,18 @@ impl Session {
     /// as it was.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let mark = crate::fonts::stand_ins_mark(self);
+        let file = self.docs.get(self.active).map(|d| d.uid);
         self.exec_depth += 1;
         let result = self.execute_one(id, params);
         self.exec_depth -= 1;
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
         if self.at_outermost() {
             self.plugins.prune_panels(&self.docs);
+            // Moving to another tab yourself ends what a panel callback's own tab switch hid.
+            let now = self.docs.get(self.active).map(|d| d.uid);
+            if id != "plugin.event" && now != file {
+                self.plugins.expire_switches(now);
+            }
         }
         if id == "plugin.event"
             && params["changes"] == true

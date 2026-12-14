@@ -328,6 +328,10 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
             if app.session.ds().map(|ds| ds.uid).ok() != file {
                 break;
             }
+            // An earlier callback may have closed this panel (deleting its widget) or caught it up.
+            if !app.session.plugins.panel(&id).is_some_and(|p| p.has_pending_event(&app.session)) {
+                continue;
+            }
             app.run("plugin.event", json!({"id": id, "changes": true}));
             ctx.request_repaint();
             // A file another window owns opens there; this window keeps the tab it showed.
@@ -354,11 +358,22 @@ fn window_panels(app: &FigApp) -> impl Iterator<Item = &OpenPanel> {
     app.session.plugins.panels.iter().filter(move |p| p.opening_file.is_none_or(|uid| showing_active && app.shows(uid)))
 }
 
-/// Wake the detached windows whose shown file has changes waiting for one of their panels: a
-/// window delivers them only when it draws, and a change from elsewhere (a collaborator's edit)
+/// Each open API 15 panel and the window that owns it.
+pub fn panel_windows_now(app: &FigApp) -> Vec<(String, u64)> {
+    app.session.plugins.panels.iter().filter_map(|p| Some((p.manifest.id.clone(), app.windows.of(p.opening_file?)))).collect()
+}
+
+/// Wake the detached windows whose shown file has changes waiting for one of their panels, or
+/// that had a panel of `before` ([`panel_windows_now`]) that is now closed: a window delivers
+/// and draws its panels only when it draws, and a change from elsewhere (a collaborator's edit)
 /// does not repaint it.
-pub fn wake_detached_panels(app: &FigApp, ctx: &Context) {
+pub fn wake_detached_panels(app: &FigApp, ctx: &Context, before: &[(String, u64)]) {
     let s = &app.session;
+    for (id, win) in before {
+        if *win != 0 && s.plugins.panel(id).is_none() {
+            ctx.request_repaint_of(crate::windows::viewport(*win));
+        }
+    }
     for w in &app.windows.list {
         let Some(ds) = w.active.and_then(|uid| s.docs.iter().find(|d| d.uid == uid)) else { continue };
         let pending = s.plugins.panels.iter().any(|p| p.opening_file.is_some_and(|uid| app.windows.of(uid) == w.id) && p.has_pending_event_in(ds));

@@ -432,6 +432,37 @@ fn a_collaborator_deleting_the_widget_closes_its_panel_without_a_callback() {
 }
 
 #[test]
+fn visiting_a_tab_a_callback_opened_tells_observers_again() {
+    let mut s = Session::new();
+    let switch = |s: &mut Session, uid| {
+        let index = s.docs.iter().position(|d| d.uid == uid).unwrap();
+        ex(s, "doc.switch", json!({"index": index}));
+    };
+    let main = s.ds().unwrap().uid;
+    let branch = ex(&mut s, "branch.create", json!({"name": "Draft"}))["id"].clone();
+    let draft = s.ds().unwrap().uid;
+    let shape = rect(&mut s, 0.0);
+    switch(&mut s, main);
+    watch(&mut s, "observer", 0);
+    let mut w = Wat::default();
+    let steps = [w.show(&panel("Opener")), w.call("branch.open", &json!({"id": branch}))];
+    let mut m = manifest("opener", "write", &[]);
+    m["api"] = json!(15);
+    install(&mut s, m, &w.build(&steps));
+    ex(&mut s, "plugin.run", json!({"id": "opener"}));
+    rect(&mut s, 30.0);
+    let notify = |s: &mut Session, id: &str| ex(s, "plugin.event", json!({"id": id, "changes": true}));
+    notify(&mut s, "observer");
+    notify(&mut s, "opener");
+    assert_eq!(s.ds().unwrap().uid, draft, "the callback opened the branch");
+    assert!(crate::plugins::pending_panel_events(&s).is_empty(), "its own switch wakes no observer");
+    switch(&mut s, main);
+    switch(&mut s, draft);
+    assert!(crate::plugins::pending_panel_events(&s).contains(&"observer".to_string()), "a visit is a change");
+    assert_eq!(notify(&mut s, "observer")["output"]["selection"], json!([shape]), "the observer sees the branch's selection");
+}
+
+#[test]
 fn deleting_a_widget_closes_the_panel_it_opened() {
     use crate::widgets_tests::W;
 

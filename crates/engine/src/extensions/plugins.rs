@@ -91,6 +91,15 @@ impl Runtime {
         });
     }
 
+    /// Forget the tabs change callbacks switched to, other than `active`: the user navigated.
+    pub(crate) fn expire_switches(&mut self, active: Option<u64>) {
+        for p in &mut self.panels {
+            if p.switched_to.as_ref().is_some_and(|to| Some(to.file) != active) {
+                p.switched_to = None;
+            }
+        }
+    }
+
     /// Plugin `id`'s open panel.
     pub fn panel(&self, id: &str) -> Option<&OpenPanel> {
         self.panels.iter().find(|o| o.manifest.id == id)
