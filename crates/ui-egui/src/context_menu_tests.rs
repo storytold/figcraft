@@ -408,6 +408,9 @@ fn the_context_menu_moves_selected_layers_to_another_page() {
     let at = text_center(&flat(&u.frame_output(vec![]).shapes), "Move to page");
     u.button(at, true);
     u.button(at, false);
+    assert_eq!(u.app.ui.menu_input, Some(crate::dialogs::MenuInput::MoveToPage));
+    u.app.ui.pages_open = false;
+    u.frame(vec![]);
     u.frame(vec![]);
     let at = text_center(&flat(&u.frame_output(vec![]).shapes), "Destination page");
     u.button(at, true);
