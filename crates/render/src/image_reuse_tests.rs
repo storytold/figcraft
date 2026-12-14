@@ -235,3 +235,21 @@ fn exposure_from_samples_of_its_curve_is_the_one_computed() {
         assert!(changed, "exposure {exposure} changed nothing");
     }
 }
+
+#[test]
+fn translucent_design_filters_see_original_png_channels_before_coverage() {
+    use figcraft_color::ImageFilterModel;
+    let mut png = Vec::new();
+    let rgba = image::RgbaImage::from_fn(3, 1, |x, _| image::Rgba([100, 32, 211, [11, 0, 255][x as usize]]));
+    rgba.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let data = ImageData::new(Arc::new(png), 3, 1);
+    let f = ImageFilters { saturation: -1.0, model: ImageFilterModel::DesignArchive, ..Default::default() };
+    let hash = "design-straight-rgb-before-alpha";
+    let p = images::get(hash, Some(&data), &f, ColorProfile::Srgb).unwrap();
+    assert_eq!(&p.data()[..4], &[4, 4, 4, 11], "premultiplying first would yield 3");
+    assert_eq!(&p.data()[4..8], &[0, 0, 0, 0], "transparent source RGB never escapes");
+    let muted = p.data()[8];
+    assert_eq!(&p.data()[8..], &[muted, muted, muted, 255]);
+    let cached = images::get(hash, Some(&data), &f, ColorProfile::Srgb).unwrap();
+    assert!(Arc::ptr_eq(&p, &cached));
+}

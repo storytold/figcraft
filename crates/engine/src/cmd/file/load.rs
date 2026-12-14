@@ -485,8 +485,13 @@ pub(crate) fn load_fig(bytes: &[u8], name: &str) -> Option<Result<figcraft_forma
 
 /// A `.fig` read (`None` when `bytes` are not one) for layers pasted from the clipboard, whose mains keep their Figma identity so
 /// instances pasted later can link to them.
-pub(crate) fn load_fig_pasted(bytes: &[u8], name: &str) -> Option<Result<figcraft_format::Loaded>> {
-    let r = figcraft_format::fig::try_import_pasted(bytes, name)?;
+pub(crate) fn load_fig_pasted(
+    bytes: &[u8],
+    name: &str,
+    image: &dyn Fn(&str) -> Option<Vec<u8>>,
+    renditions: &figcraft_format::rest::SourceRenditions,
+) -> Option<Result<figcraft_format::Loaded>> {
+    let r = figcraft_format::fig::try_import_pasted_with_renditions(bytes, name, image, renditions)?;
     Some(r.map_err(|e| EngineError::Other(e.to_string())).map(|(mut doc, warnings)| {
         link_instances(&mut doc, true);
         installed_fonts_first();

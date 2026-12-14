@@ -166,6 +166,33 @@ fn segment_point(doc: &Document, id: NodeId, seg: usize, t: f64) -> Option<Point
     Some(doc.world_transform(id) * c.eval(t.clamp(0.0, 1.0)))
 }
 
+/// Alt-hover in edit mode: the distances from the selected points (of every edited layer, by their
+/// page bounds) to the hovered point of layer `on`, or to the place under the pointer on a hovered
+/// segment. Nothing over a selected point, a handle, or with no point selected.
+pub(crate) fn point_distances(doc: &Document, ve: &VectorEdit, on: NodeId, h: VHit) -> Vec<crate::snap::Guide> {
+    let mut hovered_selected = false;
+    let mut from: Option<Rect> = None;
+    for part in ve.parts() {
+        let Some(net) = network(doc, part.id) else { continue };
+        let w = doc.world_transform(part.id);
+        for v in points_of(net, &part.vertices, &part.segments) {
+            hovered_selected |= part.id == on && h == (VHit::Vertex { index: v });
+            if let Some(p) = net.vertices.get(v).map(|x| w * x.point()) {
+                from = Some(from.map_or(Rect::from_points(p, p), |r| r.union_pt(p)));
+            }
+        }
+    }
+    let to = match h {
+        VHit::Vertex { index } => network(doc, on).and_then(|n| n.vertices.get(index)).map(|v| doc.world_transform(on) * v.point()),
+        VHit::Segment { seg, t } => segment_point(doc, on, seg, t),
+        _ => None,
+    };
+    match (from, to) {
+        (Some(a), Some(b)) if !hovered_selected => crate::distance::between(a, Rect::from_points(b, b)),
+        _ => Vec::new(),
+    }
+}
+
 fn erase_all(net: &mut VectorNetwork, stamps: &[Point], radius: f64) -> bool {
     stamps.iter().fold(false, |acc, c| ops::erase(net, *c, radius) | acc)
 }
@@ -613,6 +640,14 @@ impl Session {
             }
             VTool::Width => self.width_hover(ve, ev)?,
             _ => {}
+        }
+        // Alt: the distances from the selected points to the hovered point or segment.
+        if ev.alt
+            && !ev.cmd
+            && ve.tool == VTool::Move
+            && let (Some(on), Some(h)) = (self.tool.overlay.vector_hover_on, self.tool.overlay.vector_hover)
+        {
+            self.tool.overlay.guides = point_distances(&doc, ve, on, h);
         }
         let topo = region.and_then(|(on, _)| network(&doc, on)).map_or(0, VectorNetwork::topology_key);
         if let Ok(ds) = self.ds_mut() {

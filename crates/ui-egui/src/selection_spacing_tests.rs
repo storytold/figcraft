@@ -482,6 +482,193 @@ fn spacing_handles_shrink_with_the_zoom_and_hide_between_small_layers() {
     }
 }
 
+/// The pink handle bars drawn this frame, by their centres on screen.
+fn bars(output: &egui::FullOutput) -> Vec<Pos2> {
+    crate::live_tests::flat(&output.shapes)
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::LineSegment { points: [a, b], stroke } if stroke.color == crate::handles::PINK => Some(a.lerp(*b, 0.5)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The row's layers 100..150, 180..230 and 260..310 (from [`scene`]) and a wide layer under them
+/// from `x`, `w` wide, all selected.
+fn wide_scene(x: i32, w: i32) -> (Ui, Vec<NodeId>) {
+    let (mut u, mut ids) = scene(false);
+    let wide = u.app.session.execute("shape.rectangle", &json!({"x":x,"y":200,"width":w,"height":60})).unwrap()["id"].as_u64().unwrap();
+    ids.push(NodeId(wide));
+    u.app.session.execute("select.set", &json!({"ids":ids})).unwrap();
+    u.frame(vec![]);
+    (u, ids)
+}
+
+/// A wide layer under a row, lined up with the row's first or last layer or with none of them,
+/// leaves the row's handles in its own gaps, one in each, and puts none on a layer.
+#[test]
+fn a_wide_layer_under_a_row_leaves_the_rows_handles_in_its_gaps() {
+    for (x, w) in [(100, 210), (40, 270), (40, 271)] {
+        let (mut u, ids) = wide_scene(x, w);
+        // Hover a layer, not a gap, so the handles show without being hot.
+        let output = u.frame_output(vec![Event::PointerMoved(u.app.to_screen(101., 101.))]);
+        let bars = bars(&output);
+        let doc = u.app.session.doc().unwrap();
+        for id in &ids {
+            let b = doc.world_bounds(*id).unwrap();
+            let r = egui::Rect::from_two_pos(u.app.to_screen(b.x0, b.y0), u.app.to_screen(b.x1, b.y1));
+            assert!(bars.iter().all(|p| !r.contains(*p)), "wide layer at {x}: a handle on a layer: {bars:?}");
+        }
+        let (top, bottom) = (u.app.to_screen(0., 100.).y, u.app.to_screen(0., 160.).y);
+        let in_row: Vec<f32> = bars.iter().filter(|p| p.y > top && p.y < bottom).map(|p| p.x).collect();
+        for (x0, x1) in [(150., 180.), (230., 260.)] {
+            let (lo, hi) = (u.app.to_screen(x0, 0.).x, u.app.to_screen(x1, 0.).x);
+            assert_eq!(in_row.iter().filter(|x| **x > lo && **x < hi).count(), 1, "wide layer at {x}: one handle in {x0}..{x1}: {in_row:?}");
+        }
+        assert_eq!(in_row.len(), 2, "wide layer at {x}: {in_row:?}");
+    }
+}
+
+/// A wide layer above a row of smaller ones has a handle over each of them, not one at a side.
+#[test]
+fn a_wide_layer_above_a_row_has_a_handle_over_each_layer() {
+    let mut s = Session::new();
+    let mut ids = vec![NodeId(s.execute("shape.rectangle", &json!({"x":100,"y":100,"width":210,"height":60})).unwrap()["id"].as_u64().unwrap())];
+    for x in [100, 180, 260] {
+        ids.push(NodeId(s.execute("shape.rectangle", &json!({"x":x,"y":200,"width":50,"height":60})).unwrap()["id"].as_u64().unwrap()));
+    }
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    let mut u = Ui::new(s);
+    let output = u.frame_output(vec![Event::PointerMoved(u.app.to_screen(101., 101.))]);
+    let (top, bottom) = (u.app.to_screen(0., 160.).y, u.app.to_screen(0., 200.).y);
+    let flat: Vec<f32> = bars(&output).iter().filter(|p| p.y > top && p.y < bottom).map(|p| p.x).collect();
+    for x0 in [100., 180., 260.] {
+        let (lo, hi) = (u.app.to_screen(x0, 0.).x, u.app.to_screen(x0 + 50., 0.).x);
+        assert_eq!(flat.iter().filter(|x| **x > lo && **x < hi).count(), 1, "one handle over the layer at {x0}: {flat:?}");
+    }
+}
+
+/// The texts drawn this frame within 40 points of `near` (a handle's label beside it).
+fn labels(output: &egui::FullOutput, near: Pos2) -> Vec<String> {
+    crate::live_tests::flat(&output.shapes)
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) if egui::Rect::from_min_size(t.pos, t.galley.size()).center().distance(near) < 40. => {
+                Some(t.galley.text().trim().to_owned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// While a drag moves the layers onto and past one another, the pressed handle stays with its two
+/// layers and its label shows the spacing being applied.
+#[test]
+fn the_dragged_handle_stays_and_shows_its_gap_as_layers_cross() {
+    let (mut u, ids) = scene(false);
+    let p = u.app.to_screen(165., 130.);
+    let z = u.app.session.ds().unwrap().view.zoom as f32;
+    // From 30 to -50 (the layers start together), then to -55 (they have passed each other).
+    drag(&mut u, p, vec2(-80. * z, 0.), false);
+    for (by, gap) in [(-80., "-50"), (-85., "-55")] {
+        let at = p + vec2(by * z, 0.);
+        u.frame(vec![Event::PointerMoved(at)]);
+        let output = u.frame_output(vec![Event::PointerMoved(at)]);
+        let b = u.app.session.doc().unwrap().world_bounds(ids[1]).unwrap();
+        assert!((b.x0 - u.app.session.doc().unwrap().world_bounds(ids[0]).unwrap().x1 - gap.parse::<f64>().unwrap()).abs() < 1e-6);
+        let bars = bars(&output);
+        assert_eq!(bars.len(), 1, "the pressed handle alone, at {gap}");
+        // Not the gap of the layers' new order (-45 once they have passed each other).
+        assert_eq!(labels(&output, bars[0]), [gap], "its label, at {gap}");
+    }
+    u.button(p + vec2(-85. * z, 0.), false);
+}
+
+/// With mixed gaps, a handle is labelled with its own gap and a drag on it widens that gap alone:
+/// the next gap in the row keeps its size and nothing overlaps.
+#[test]
+fn a_drag_on_a_mixed_gap_changes_only_that_gap() {
+    // The wide layer (100..210) shares the first column: the columns are -30 and 30 apart.
+    let (mut u, ids) = wide_scene(100, 110);
+    let p = u.app.to_screen(165., 130.);
+    let output = u.frame_output(vec![Event::PointerMoved(p)]);
+    assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal);
+    let labels: Vec<String> = crate::live_tests::flat(&output.shapes)
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) => Some(t.galley.text().trim().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert!(labels.iter().any(|l| l == "30"), "labelled with the gap it sits in: {labels:?}");
+    let before = u.app.session.undo_depth().0;
+    let z = u.app.session.ds().unwrap().view.zoom as f32;
+    drag(&mut u, p, vec2(10. * z, 0.), true);
+    let x = |i: usize| u.app.session.doc().unwrap().world_bounds(ids[i]).unwrap();
+    assert!((x(1).x0 - x(0).x1 - 40.).abs() < 1e-6, "the dragged gap grew: {:?}", x(1));
+    assert!((x(2).x0 - x(1).x1 - 30.).abs() < 1e-6, "the next gap kept its size: {:?}", x(2));
+    assert_eq!(xy(&u, ids[3]), (100., 200.), "the wide layer stays");
+    assert_eq!(u.app.session.undo_depth().0, before + 1);
+}
+
+/// In a grid whose column is wider than one of its cells, the handle beside that cell sits in
+/// its gap and is labelled with it; a drag widens that gap by as much as the pointer moved and
+/// leaves the other row's gap as it was.
+#[test]
+fn a_handle_beside_a_narrow_cell_shows_and_drags_its_own_gap() {
+    let mut s = Session::new();
+    let mut ids = vec![];
+    // Columns 100..150 and 180..230, 30 apart; the lower left cell is 20 wide, 60 from its neighbour.
+    for (x, y, w) in [(100, 100, 50), (180, 100, 50), (100, 200, 20), (180, 200, 50)] {
+        ids.push(NodeId(s.execute("shape.rectangle", &json!({"x":x,"y":y,"width":w,"height":60})).unwrap()["id"].as_u64().unwrap()));
+    }
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    let mut u = Ui::new(s);
+    let p = u.app.to_screen(150., 230.);
+    let output = u.frame_output(vec![Event::PointerMoved(p)]);
+    assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal, "the handle sits in the cells' gap");
+    let labels: Vec<String> = crate::live_tests::flat(&output.shapes)
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) => Some(t.galley.text().trim().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert!(labels.iter().any(|l| l == "60"), "labelled with the gap it sits in: {labels:?}");
+    let z = u.app.session.ds().unwrap().view.zoom as f32;
+    drag(&mut u, p, vec2(10. * z, 0.), true);
+    let gap = |u: &Ui, a: usize, b: usize| {
+        let doc = u.app.session.doc().unwrap();
+        doc.world_bounds(ids[b]).unwrap().x0 - doc.world_bounds(ids[a]).unwrap().x1
+    };
+    assert!((gap(&u, 2, 3) - 70.).abs() < 1e-6, "the gap grew by the drag: {}", gap(&u, 2, 3));
+    assert!((gap(&u, 0, 1) - 30.).abs() < 1e-6, "the upper row's gap is kept: {}", gap(&u, 0, 1));
+}
+
+/// Two small layers lined up with each edge of a wide one share its column; a gap between them
+/// that happens to equal the gap to the next column is still not a column gap, so a drag on it
+/// changes that gap and not the next column's.
+#[test]
+fn a_gap_inside_one_column_drags_alone_even_when_it_matches_the_column_gap() {
+    let mut s = Session::new();
+    let mut ids = vec![];
+    // The column 100..200 (the wide layer, and cells at each edge 60 apart), then one 60 past it.
+    for (x, y, w) in [(100, 100, 100), (100, 200, 20), (180, 200, 20), (260, 200, 50)] {
+        ids.push(NodeId(s.execute("shape.rectangle", &json!({"x":x,"y":y,"width":w,"height":60})).unwrap()["id"].as_u64().unwrap()));
+    }
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    let mut u = Ui::new(s);
+    let p = u.app.to_screen(150., 230.);
+    let output = u.frame_output(vec![Event::PointerMoved(p)]);
+    assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal, "the handle sits in the cells' gap");
+    let z = u.app.session.ds().unwrap().view.zoom as f32;
+    drag(&mut u, p, vec2(10. * z, 0.), true);
+    let x0 = |i: usize| u.app.session.doc().unwrap().world_bounds(ids[i]).unwrap().x0;
+    assert!(x0(2) > 180., "the pressed gap grew: {}", x0(2));
+    assert!((x0(3) - x0(2) - 80.).abs() < 1e-6, "the next cell moved with it, keeping its gap");
+    assert_eq!(x0(0), 100.);
+}
+
 /// Three 50 x 60 layers 30 apart along a row from (100, 100), or along a column.
 fn line(vertical: bool) -> (Ui, Vec<NodeId>) {
     if !vertical {

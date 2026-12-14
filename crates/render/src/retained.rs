@@ -556,6 +556,7 @@ fn moved_points_area(before: &Document, after: &Document, page: NodeId, id: Node
             && n.stroke.dashes.is_empty()
             && n.stroke.width_profile.is_none()
             && n.stroke.brush.is_none()
+            && n.stroke.dynamic.is_none()
             && plain(&n.fills)
             && plain(&n.strokes)
             && net.regions.iter().all(|r| r.fills.as_deref().is_none_or(plain))

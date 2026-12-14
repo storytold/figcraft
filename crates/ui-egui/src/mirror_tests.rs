@@ -193,6 +193,63 @@ fn a_minimized_window_has_its_expand_button_where_the_rail_was() {
     }
 }
 
+/// With the rulers on, the minimized window's Expand button sits in the canvas past them, not on
+/// them: below the top ruler, and right of the left one when it's on that side.
+#[test]
+fn a_minimized_window_keeps_its_expand_button_off_the_rulers() {
+    use egui::accesskit::Role;
+    for mirrored in [true, false] {
+        let mut u = ui(mirrored);
+        u.app.run("select.set", json!({"ids": []}));
+        u.app.run("view.minimize", json!({"on": true}));
+        u.app.run("view.rulers", json!({"on": true}));
+        u.frame(vec![]);
+        let canvas = u.app.canvas.rect;
+        let expand = crate::panel_width_tests::control(&mut u, Role::Button, "Expand the interface").expect("the Expand button");
+        // The button is 32 points square, `expand` its centre.
+        assert!(expand.y - 16.0 > canvas.min.y + crate::canvas::RULER, "below the top ruler (mirrored: {mirrored})");
+        if !mirrored {
+            assert!(expand.x - 16.0 > canvas.min.x + crate::canvas::RULER, "right of the left ruler");
+        }
+    }
+}
+
+/// A narrow window's panel buttons keep their size and sit in the canvas past the rulers, whichever
+/// panel is open (the strip beside it grows to hold them) and in either direction.
+#[test]
+fn a_narrow_windows_panel_buttons_keep_off_the_rulers() {
+    use crate::MobilePanel;
+    use egui::accesskit::Role;
+    for mirrored in [true, false] {
+        for panel in [None, Some(MobilePanel::Left), Some(MobilePanel::Right)] {
+            let mut u = ui(mirrored);
+            u.screen = egui::vec2(390.0, 844.0);
+            u.app.run("view.rulers", json!({"on": true}));
+            u.app.ui.mobile_panel = panel;
+            u.ctx.enable_accesskit();
+            u.frame(vec![]);
+            let out = u.frame_output(vec![]);
+            let canvas = u.app.canvas.rect;
+            let ruler = f64::from(crate::canvas::RULER);
+            let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+            for name in ["Layers", "Design"] {
+                // The panel button of that name: the one 40 points square (other controls share it).
+                let b = nodes
+                    .iter()
+                    .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(name))
+                    .find_map(|(_, n)| n.bounds().filter(|b| (b.width() - 40.0).abs() < 0.5 && (b.height() - 40.0).abs() < 0.5))
+                    .expect("the panel button");
+                let at = format!("{name}, {panel:?}, mirrored: {mirrored}");
+                assert!(b.y0 > f64::from(canvas.min.y) + ruler, "below the top ruler ({at})");
+                assert!(
+                    b.x0 > f64::from(canvas.min.x) + ruler && b.x1 <= f64::from(canvas.max.x),
+                    "on the canvas past the left ruler ({at}): {b:?} {canvas:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Mirrored, a layer's icon sits at its row's right end (8 + 4 + 22 points in from it), and a
 /// double-click there zooms to the layer instead of renaming it, as on the left in English.
 #[test]
@@ -378,6 +435,7 @@ struct AssetsLayout {
     search_field: (f32, f32),
     search_text: f32,
     libraries_button: f32,
+    map_button: f32,
     folder_chevron: (f32, f32),
     folder_name: f32,
     tile: (f32, f32),
@@ -405,10 +463,12 @@ fn assets_layout(u: &mut Ui) -> AssetsLayout {
     let (style_name, brand) = text_span(u, &shapes, "Brand");
     let style_swatch = marks_at(u, &shapes, brand.center().y, 30.0);
     let libraries = crate::panel_width_tests::control(u, egui::accesskit::Role::Button, "Libraries").expect("the Libraries button");
+    let map = crate::panel_width_tests::control(u, egui::accesskit::Role::Button, "Design system map").expect("the map button");
     AssetsLayout {
         search_field,
         search_text,
         libraries_button: from_start(u, libraries.x),
+        map_button: from_start(u, map.x),
         folder_chevron,
         folder_name,
         tile,
@@ -427,12 +487,13 @@ fn the_assets_panel_mirrors_from_its_right_end() {
     let mut english = assets_ui(false);
     let ltr = assets_layout(&mut english);
     // English, from the panel's left edge (its 1 pt border first), as before: the search field
-    // with its magnifier and hint, the Libraries button after it, the folder's chevron and name,
-    // the first tile and its name, the style's swatch and name.
+    // with its magnifier and hint, the design-system map and Libraries buttons after it, the
+    // folder's chevron and name, the first tile and its name, the style's swatch and name.
     let english_layout = AssetsLayout {
-        search_field: (13.0, 194.0),
+        search_field: (13.0, 166.0),
         search_text: 37.0,
         libraries_button: 212.0,
+        map_button: 184.0,
         folder_chevron: (19.0, 25.0),
         folder_name: 34.0,
         tile: (17.0, 115.5),

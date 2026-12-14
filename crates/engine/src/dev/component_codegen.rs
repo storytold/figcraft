@@ -414,6 +414,7 @@ const TYPES: &[&str] = &[
     "Row",
     "Shape",
     "SizedBox",
+    "Spacer",
     "Stack",
     "StatelessWidget",
     "String",

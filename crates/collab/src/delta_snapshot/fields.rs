@@ -11,8 +11,8 @@ use figcraft_doc::geom::Affine;
 use figcraft_doc::proto::{Interaction, Overflow, ScrollPosition};
 use figcraft_doc::{
     Annotation, AutoLayout, BoardItem, BoolOp, ChildLayout, CodeLink, CollectionId, Constraints, Corners, DevResource, DevStatus, Effect,
-    ExportSetting, Guide, LayoutGrid, MaskType, Measurement, ModeId, Node, NodeKind, Region, Segment, Shared, StrokeProps, StyleRefs, VariableId,
-    VectorNetwork, Vertex,
+    ExportSetting, Guide, LayoutGrid, MaskType, Measurement, ModeId, Node, NodeGuid, NodeKind, Region, Segment, Shared, StrokeProps, StyleRefs,
+    VariableId, VectorNetwork, Vertex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -117,6 +117,10 @@ delta_fields! {
         Board(Option<BoardItem>) => board via eq_opt_exact,
         ShowMask(bool) => show_mask via eq_plain,
         Markdown(Option<Shared<String>>) => markdown via eq_plain,
+        DocsUrl(Option<Shared<String>>) => docs_url via eq_plain,
+        // Appended last, and capability-gated: delta snapshots are only sent to peers announcing
+        // `node-guid` (see `Server::join`), so older clients never meet this variant.
+        Guid(NodeGuid) => guid via eq_plain,
     ]
 }
 
@@ -125,6 +129,7 @@ delta_fields! {
 fn every_node_field_visited(n: &Node) {
     let Node {
         id: _,
+        guid: _,
         name: _,
         kind: _,
         parent: _,
@@ -170,6 +175,7 @@ fn every_node_field_visited(n: &Node) {
         plugin_data: _,
         annotations: _,
         code_links: _,
+        docs_url: _,
         dev_resources: _,
         measurements: _,
         board: _,
@@ -232,7 +238,12 @@ fn eq_opt_exact<T: Serialize + PartialEq>(a: &Option<T>, b: &Option<T>) -> bool 
 }
 
 fn eq_paint(a: &Paint, b: &Paint) -> bool {
-    if a.visible != b.visible || a.blend != b.blend || !eq_f32(&a.opacity, &b.opacity) || !eq_f32(&a.color_alpha, &b.color_alpha) {
+    if a.visible != b.visible
+        || a.show_in_export != b.show_in_export
+        || a.blend != b.blend
+        || !eq_f32(&a.opacity, &b.opacity)
+        || !eq_f32(&a.color_alpha, &b.color_alpha)
+    {
         return false;
     }
     match (&a.kind, &b.kind) {

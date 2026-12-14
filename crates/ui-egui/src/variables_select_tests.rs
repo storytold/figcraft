@@ -1,7 +1,7 @@
 //! Selecting several variables in the Local variables window (#2002): a click selects one row,
 //! Shift+click the range from the anchor, Ctrl/Cmd+click toggles a row, Escape and a click on the
-//! empty space clear; delete, move to a group and scope then act on the whole selection in one
-//! undo step.
+//! empty space clear; delete, move to a group, an existing or a new one, and scope then act on the
+//! whole selection in one undo step.
 
 use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use figcraft_engine::Session;
@@ -158,6 +158,26 @@ fn bulk_move_to_a_group_renames_every_selected_variable_in_one_step() {
     assert_eq!(u.app.session.undo_labels(100).len(), before + 1, "one undo step");
     u.app.session.undo().unwrap();
     assert!(names(&u).contains(&"bravo".to_string()) && names(&u).contains(&"delta".to_string()));
+}
+
+#[test]
+fn move_to_new_group_shows_the_new_group_and_an_undo_shows_every_variable_again() {
+    let mut u = window();
+    let menu = select_three_and_open_menu(&mut u);
+    let before = u.app.session.undo_labels(100).len();
+    click(&mut u, text_center(&menu, "Move to new group"), PointerButton::Primary, Modifiers::NONE);
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+    assert_eq!(names(&u), ["alpha", "New group/bravo", "New group/charlie", "New group/delta", "echo"]);
+    assert_eq!(u.app.session.undo_labels(100).len(), before + 1, "one undo step");
+    assert_eq!(selected(&u), ["New group/bravo", "New group/charlie", "New group/delta"], "still selected");
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(has_text(&shapes, "delta") && !has_text(&shapes, "echo"), "the table shows the new group alone");
+
+    u.app.session.undo().unwrap();
+    u.frame(vec![]);
+    assert_eq!(names(&u), NAMES);
+    assert_eq!(selected(&u), ["bravo", "charlie", "delta"]);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "echo"), "that group is gone, so the table shows every variable");
 }
 
 #[test]

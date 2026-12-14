@@ -111,8 +111,10 @@ pub struct DiffArgs {
 /// or --node, writes one file. `fig` (or an <OUT> ending in .fig) writes the whole file as .fig,
 /// experimental: other apps may not open every file. `jam` (or an <OUT> ending in .jam) writes a
 /// board as a FigJam whiteboard, experimental too; a design file is refused. `penpot` (or an <OUT> ending in .penpot)
-/// writes the whole file as a Penpot 2.x archive. The format comes from --format, else <OUT>'s
-/// extension, else png.
+/// writes the whole file as a Penpot 2.x archive. `mp4` (or an <OUT> ending in .mp4) writes the
+/// page's Motion timeline, or --node's part of it, as an H.264 video at --scale, and `webm` (or an
+/// <OUT> ending in .webm) as a VP9 video. The format comes from --format, else <OUT>'s extension,
+/// else png.
 #[derive(Args)]
 pub struct ExportArgs {
     /// The document to read
@@ -121,7 +123,7 @@ pub struct ExportArgs {
     /// The folder or file to write
     #[arg(short = 'o', long = "out", value_name = "OUT")]
     pub out: String,
-    /// png, jpg, svg, webp, pdf, xml (Android Vector Drawable), fig, jam or penpot
+    /// png, jpg, svg, webp, pdf, xml (Android Vector Drawable), fig, jam, penpot, mp4 or webm (the Motion timeline)
     #[arg(long, value_name = "FORMAT", value_parser = format)]
     pub format: Option<String>,
     #[command(flatten)]
@@ -152,7 +154,7 @@ pub struct ExportArgs {
     #[arg(long, value_name = "bestEffort|exact|ignore", value_parser = vd_compat, default_value = "bestEffort")]
     pub vd_compat: VdCompat,
     /// Write nothing and fail (exit 1, listing why) when the export would leave out or change
-    /// content. For fig, jam, penpot and xml, the formats that report what they can't hold
+    /// content. For fig, jam, penpot, xml and webm, the formats that report what they can't hold
     #[arg(long)]
     pub strict: bool,
     /// Write PNGs in the folders an app project reads, at the scales it wants: flat (one file per
@@ -369,7 +371,7 @@ enum ValueError {
     Bleed,
     #[error("expected bestEffort, exact or ignore")]
     VdCompat,
-    #[error("expected png, jpg, svg, webp, pdf, xml, fig, jam or penpot")]
+    #[error("expected png, jpg, svg, webp, pdf, xml, fig, jam, penpot, mp4 or webm")]
     Format,
     #[error("expected flat, flutter, ios or android")]
     Layout,
@@ -414,7 +416,7 @@ fn vd_compat(s: &str) -> Result<VdCompat, ValueError> {
 fn format(s: &str) -> Result<String, ValueError> {
     let f = s.to_ascii_lowercase();
     match f.as_str() {
-        "png" | "jpg" | "jpeg" | "svg" | "webp" | "pdf" | "xml" | "fig" | "jam" | "penpot" => Ok(f),
+        "png" | "jpg" | "jpeg" | "svg" | "webp" | "pdf" | "xml" | "fig" | "jam" | "penpot" | "mp4" | "webm" => Ok(f),
         _ => Err(ValueError::Format),
     }
 }

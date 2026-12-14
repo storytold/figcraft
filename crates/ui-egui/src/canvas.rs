@@ -34,6 +34,7 @@ pub use input::open_context_menu;
 pub(crate) use outline::{TextOnScreen, node_quad};
 use overlays::{accent, overlays};
 use render::{JobKey, request_render, shows};
+pub(crate) use rulers::RULER;
 pub use rulers::fmt;
 pub(crate) use rulers::{status_badge, status_label};
 pub mod board_bar;
@@ -41,7 +42,9 @@ pub mod board_connect;
 pub mod board_facilitate;
 pub mod board_fit;
 pub mod comments;
+pub(crate) mod crop_bar;
 pub mod cursors;
+pub mod frame_add;
 pub mod frame_labels;
 pub mod frame_stats;
 pub mod guides;
@@ -50,6 +53,7 @@ pub(crate) mod ink_bar;
 pub mod live_text;
 pub mod measure_overlay;
 pub mod mind_handles;
+pub mod place_queue;
 pub mod proto_canvas;
 pub mod render_worker;
 pub(crate) mod selection_spacing;
@@ -117,6 +121,10 @@ pub struct CanvasState {
     zoom_drag: Option<Pos2>,
     /// The stamp wheel, while it is open (Y held on a board).
     pub wheel: Option<stamp_wheel::Wheel>,
+    /// An emote clicked on the wheel, streaming from the pointer while its button stays down.
+    pub emote_stream: Option<stamp_wheel::Stream>,
+    /// Images picked to place one at a time, while some wait ([`place_queue`]).
+    pub placing: Option<place_queue::Queue>,
     pub last_pointer: Option<Point>,
     /// The real pointer was over the canvas last frame (leaving it clears what it hovered).
     hovering: bool,
@@ -229,6 +237,8 @@ impl Default for CanvasState {
             cursor: None,
             zoom_tool: None,
             wheel: None,
+            emote_stream: None,
+            placing: None,
             zoom_drag: None,
             last_pointer: None,
             hovering: false,
@@ -517,7 +527,8 @@ fn pointer_event(app: &FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers
         y: p.y,
         sx: f64::from(pos.x),
         sy: f64::from(pos.y),
-        shift: m.shift,
+        // Resizing the layer in crop mode keeps the aspect ratio chosen in its bar.
+        shift: m.shift || (app.canvas.crop_resize && app.ui.crop.is_some() && app.ui.crop_ratio.is_some()),
         alt: m.alt,
         // Crop mode, or a resize of the layer under a Crop image fill open in the colour picker
         // (#3347): resizing the layer crops it, as Cmd/Ctrl-resizing does (not while its points
@@ -551,6 +562,20 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     }
     let key_box = app.ui.key_box;
     crate::a11y::canvas(&mut app.ui.nav, &resp, || key_box.map_or_else(|| describe(&app.session), describe_box));
+    // A board is never presented: its images are read by their alt text on the canvas itself, and
+    // its objects in reading order.
+    if crate::a11y::active(&ctx)
+        && let Ok(ds) = app.session.ds()
+        && figcraft_engine::board::is_board(&ds.doc)
+    {
+        let at = |x, y| {
+            let (sx, sy) = ds.view.page_to_screen(x, y);
+            pos2(rect.min.x + sx as f32, rect.min.y + sy as f32)
+        };
+        let place = |b: figcraft_geom::Rect| Rect::from_min_max(at(b.x0, b.y0), at(b.x1, b.y1));
+        crate::a11y::image_alts(ui, &ds.doc, ds.page, rect, place);
+        crate::a11y::board_objects(ui, &ds.doc, ds.page, &ds.selection, place);
+    }
     if let Ok(ds) = app.session.ds_mut() {
         let resized = (ds.view.vw - f64::from(rect.width())).abs() > 0.5 || (ds.view.vh - f64::from(rect.height())).abs() > 0.5;
         // The first sizing after opening re-fits.
@@ -598,9 +623,13 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     } else {
         tr("Drop to import")
     };
-    match crate::colorpicker::image_drop_target(app, &ctx).filter(|_| !documents && app.ui.right_tab != crate::RightTab::Inspect) {
-        Some((rect, _)) => crate::drop_overlay(&ctx, rect, tr("Drop to use this image")),
-        None => crate::drop_overlay(&ctx, ctx.content_rect(), label),
+    if let Some(rect) = crate::motion::timeline::audio_drop_target(app, &ctx) {
+        crate::drop_overlay(&ctx, rect, tr("Drop to add audio"));
+    } else {
+        match crate::colorpicker::image_drop_target(app, &ctx).filter(|_| !documents && app.ui.right_tab != crate::RightTab::Inspect) {
+            Some((rect, _)) => crate::drop_overlay(&ctx, rect, tr("Drop to use this image")),
+            None => crate::drop_overlay(&ctx, ctx.content_rect(), label),
+        }
     }
     crate::guides::end_released(app, &ctx);
     crate::live::track_pointer(app, &ctx);
@@ -702,7 +731,9 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::board_facilitate::badges(app, &painter);
     crate::board_bar::stamp_author(app, &painter, ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)));
     crate::stamp_wheel::emotes(app, &painter, &ctx);
+    crate::place_queue::draw(app, &painter);
     crate::board_bar::show(app, &ctx);
+    crop_bar::show(app, &ctx);
     crate::board_connect::show(app, &ctx);
     crate::board_fit::show(app, &ctx);
     crate::mind_handles::show(app, &ctx);
@@ -711,6 +742,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::board_facilitate::show(app, &ctx, rect);
     crate::widget_bar::show(app, &ctx);
     crate::variant_add::show(app, &ctx);
+    crate::frame_add::show(app, &ctx);
     crate::selection_spacing::draw(app, &painter);
     crate::comments::draw(app, &painter);
     crate::live_text::draw(app, &painter);
@@ -722,6 +754,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::live::spotlight_banner(app, &ctx, banners);
     crate::comments::popovers(app, &ctx);
     crate::versions::preview_banner(app, &ctx, banners);
+    crate::place_queue::banner(app, &ctx, banners);
     crate::branch_ui::banner(app, &ctx, banners);
     crate::dev_mode::focus_bar(app, &ctx, banners);
     // The cursor: the tool's, unless something on the canvas with its own has the pointer.

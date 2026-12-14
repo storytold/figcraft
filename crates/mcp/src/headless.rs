@@ -338,7 +338,7 @@ impl Backend for Headless {
                     return Err(format!("no such node {i}"));
                 }
             }
-            return figcraft_engine::cmd::file::export_bytes(doc, &ids, ExportFormat::Png, scale).map_err(|e| e.to_string());
+            return figcraft_engine::cmd::file::design_bytes(doc, &ids, ExportFormat::Png, scale).map_err(|e| e.to_string());
         }
         let bounds = doc.page_content_bounds(page).ok_or("the current page is empty: nothing to render")?;
         let side = bounds.width().max(bounds.height()).max(1.0);

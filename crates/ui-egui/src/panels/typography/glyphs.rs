@@ -91,6 +91,7 @@ pub(super) fn feature_row(ui: &mut Ui, tag: &str, label: &str, on: Option<bool>,
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
     let resp = if supported { resp } else { resp.on_hover_text(tr("Not in this font")) };
+    crate::a11y::checkbox_tri(&resp, label, on);
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(4), t.hover);
     }
@@ -202,7 +203,7 @@ mod tests {
             let mut out = FontPick::default();
             let mut shown = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 let resp = ui.interact(field, egui::Id::unique("font_field"), egui::Sense::click());
-                out = font_picker(ui, &resp, Some(current), 240.0, |_| false).unwrap_or_default();
+                out = font_picker(ui, &resp, Some(current), 240.0, None, |_| false).unwrap_or_default();
             });
             shown.textures_delta.clear();
             out

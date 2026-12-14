@@ -868,6 +868,33 @@ fn a_refusal_names_a_renamed_asset_by_its_current_name() {
     assert_eq!((r["components"].as_u64(), r["styles"].as_u64()), (Some(1), Some(1)), "{r}");
 }
 
+/// A component's interaction timing bound to a library variable stays bound once placed, to the
+/// copy of that variable the file takes along.
+#[test]
+fn interaction_timing_bindings_follow_a_placed_component() {
+    let d = dir("interaction-vars");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    ex(&mut lib, "variable.createCollection", json!({"name": "Motion"}));
+    ex(&mut lib, "variable.create", json!({"collection": "Motion", "name": "speed", "type": "number", "value": 640}));
+    let f = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 50, "height": 50, "name": "Fade"})));
+    ex(&mut lib, "proto.interaction.add", json!({"id": f, "action": {"type": "back"}}));
+    ex(&mut lib, "proto.interaction.bind", json!({"id": f, "index": 0, "field": "duration", "variable": "speed"}));
+    ex(&mut lib, "component.create", json!({"ids": [f]}));
+    let lid = publish_to(&mut lib, &lib_path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    let inst = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Fade", "x": 0, "y": 0})));
+    let doc = s.doc().unwrap();
+    let NodeKind::Instance { component, .. } = node(&s, inst).kind else { panic!("not an instance") };
+    let it = &doc.node(component).unwrap().interactions[0];
+    let var = it.bound.get("duration").and_then(|v| doc.variables.get_by_id(v));
+    assert_eq!(var.map(|v| v.name.as_str()), Some("speed"), "bound to the file's copy: {:?}", it.bound);
+    assert_eq!(it.duration_ms, 640);
+    let _ = std::fs::remove_dir_all(d);
+}
+
 #[test]
 fn a_code_shader_in_an_effect_style_carries_through_a_library() {
     let d = dir("shader-style");
@@ -887,5 +914,53 @@ fn a_code_shader_in_an_effect_style_carries_through_a_library() {
     let Some(figcraft_doc::EffectKind::Shader(sh)) = applied.first().map(|e| &e.kind) else { panic!("no shader: {applied:?}") };
     assert_eq!((sh.source.as_str(), sh.params.len()), ("fract(x + speed * time)", 1));
     assert!(matches!(sh.code(), Some(Ok(p)) if p.reads(figcraft_doc::ShaderInput::Time)), "it still plays");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A library carries its file's guideline documents (but those named to stay private); a file
+/// using it reads them, and a guideline edit alone is a change worth a new version.
+#[test]
+fn guideline_documents_go_with_the_library() {
+    let d = dir("guidelines");
+    let path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    kit(&mut lib);
+    let voice = idv(&ex(&mut lib, "node.create", json!({"type": "document", "name": "Voice", "markdown": "Short sentences."})));
+    ex(&mut lib, "node.create", json!({"type": "document", "name": "_Notes", "markdown": "Not ready."}));
+    publish_to(&mut lib, &path);
+
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": path}));
+    assert!(ex(&mut s, "library.list", json!({}))["libraries"][0].get("documents").is_none(), "only when asked");
+    let docs = ex(&mut s, "library.list", json!({"documents": true}))["libraries"][0]["documents"].clone();
+    assert_eq!(docs, json!([{"name": "Voice", "markdown": "Short sentences."}]));
+
+    ex(&mut lib, "node.set", json!({"id": voice, "props": {"markdown": "Short sentences. No jargon."}}));
+    assert_eq!(ex(&mut lib, "library.publish", json!({}))["version"], 2, "a guideline edit alone publishes");
+    ex(&mut lib, "file.save", json!({}));
+    let docs = ex(&mut s, "library.list", json!({"documents": true}))["libraries"][0]["documents"].clone();
+    assert_eq!(docs[0]["markdown"], "Short sentences. No jargon.");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Confined to automation roots, a team library's server isn't asked for a newer version, but the
+/// guidelines of the version this file already has are still read.
+#[test]
+fn a_cached_team_library_gives_its_guidelines_when_confined() {
+    let mut lib = Session::new();
+    kit(&mut lib);
+    ex(&mut lib, "node.create", json!({"type": "document", "name": "Voice", "markdown": "Short sentences."}));
+    ex(&mut lib, "library.publish", json!({}));
+    let published = lib.doc().unwrap().published.clone().unwrap();
+    let link = "figcraft://library.test/guidelines";
+    let mut s = Session::new();
+    s.libraries.insert(link, Ok(published));
+    ex(&mut s, "library.add", json!({"path": link}));
+    let d = dir("guidelines-confined");
+    let roots = Arc::new(crate::file_access::Roots::new(&[], &[path_str(&d)]).unwrap());
+    let l = crate::file_access::confined(Some(&roots), || ex(&mut s, "library.list", json!({"documents": true})));
+    let entry = &l["libraries"][0];
+    assert!(entry["error"].as_str().is_some_and(|e| e.contains(crate::file_access::NETWORK_REFUSED)), "{l}");
+    assert_eq!(entry["documents"], json!([{"name": "Voice", "markdown": "Short sentences."}]), "{l}");
     let _ = std::fs::remove_dir_all(&d);
 }

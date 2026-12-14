@@ -11,7 +11,7 @@ use std::sync::Arc;
 use super::{CRAFT_FONTS, Face, FontBytes, FontDb, LocalFont, Pending, scan_dir, style_words, system_font_dirs};
 
 fn entry(style: &str) -> Pending {
-    Pending { path: format!("no-such-dir/{style}.ttf").into(), index: 0, style: style.into(), postscript: None, local: None }
+    Pending { path: format!("no-such-dir/{style}.ttf").into(), index: 0, style: style.into(), postscript: None, local: None, variable: false }
 }
 
 fn installed(families: &[(&str, &[&str])]) -> FontDb {
@@ -245,4 +245,117 @@ fn a_missing_cjk_family_draws_with_an_installed_one_of_its_language() {
     // No installed family of its language: the default, as before.
     assert!(Arc::ptr_eq(&db.find_or_stand_in("Noto Sans KR", "Regular").unwrap(), &inter));
     assert!(!db.has_family("Noto Sans SC"));
+}
+
+#[test]
+fn a_users_stand_in_wins_over_the_built_in_one_and_the_default() {
+    // Synthetic faces under the families' names: only the names matter here.
+    let bytes: &'static [u8] = Box::leak(super::fallback_tests::synthetic_font_with_advance("Synthetic Stand-in", 500).into_boxed_slice());
+    let face = |family: &str, style: &str| Face::from_bytes(FontBytes::Static(bytes), 0, Some(family), Some(style)).unwrap();
+    let mut db = FontDb::default();
+    let inter = db.add(face("Inter", "Regular"));
+    let inter_bold = db.add(face("Inter", "Bold"));
+    let pretendard = db.add(face("Pretendard", "Regular"));
+    let mono = db.add(face("Synthetic Mono", "Regular"));
+    let names = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    // Over the built-in table: SF Pro draws in Pretendard instead of Inter.
+    let set = db.set_stand_in(" SF Pro ", &names(&["Not Installed", "Pretendard", "pretendard"])).unwrap();
+    assert_eq!(set, super::StandIn { family: "SF Pro".into(), uses: names(&["Not Installed", "Pretendard"]), from_env: false });
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("SF Pro", "Regular").unwrap(), &pretendard), "the first one installed");
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("sf-pro", "Regular").unwrap(), &pretendard), "any spelling");
+    assert_eq!(db.stand_in_family("SF Pro", "Regular").as_deref(), Some("Pretendard"));
+    // Over the default face: a family the table doesn't know.
+    db.set_stand_in("Synthetic Code", &names(&["Synthetic Mono"])).unwrap();
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Synthetic Code", "Regular").unwrap(), &mono));
+    // It only draws: the family stays missing.
+    assert!(!db.has_family("SF Pro") && !db.has_family("Synthetic Code"));
+    // None of its families installed: the built-in stand-in, then the default, in the style asked.
+    db.set_stand_in("SF Pro", &names(&["Not Installed"])).unwrap();
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("SF Pro", "Bold").unwrap(), &inter_bold), "the built-in table");
+    db.set_stand_in("Synthetic Code", &names(&["Also Not Installed"])).unwrap();
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Synthetic Code", "Regular").unwrap(), &inter), "the default face");
+    // An installed family draws in its own faces whatever is set for it.
+    db.set_stand_in("Inter", &names(&["Pretendard"])).unwrap();
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("Inter", "Regular").unwrap(), &inter));
+    // Cleared: the built-in table again.
+    assert_eq!(db.clear_stand_in("sf pro").map(|s| s.family), Some("SF Pro".into()));
+    assert_eq!(db.clear_stand_in("SF Pro"), None);
+    assert!(Arc::ptr_eq(&db.find_or_stand_in("SF Pro", "Regular").unwrap(), &inter));
+    assert_eq!(db.user_stand_ins().len(), 2);
+    assert_eq!(db.clear_stand_ins().len(), 2);
+    assert!(db.user_stand_ins().is_empty());
+}
+
+#[test]
+fn invalid_stand_ins_are_refused_with_a_reason() {
+    let names = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    let mut db = FontDb::default();
+    for (family, uses) in [
+        ("", names(&["Inter"])),
+        ("  ", names(&["Inter"])),
+        ("SF Pro", names(&[])),
+        ("SF Pro", names(&["Inter", " "])),
+        ("SF Pro", names(&["SF-Pro"])),
+        ("SF\u{0}Pro", names(&["Inter"])),
+        (&*"x".repeat(300), names(&["Inter"])),
+        ("SF Pro", (0..20).map(|i| format!("Family {i}")).collect()),
+    ] {
+        let why = db.set_stand_in(family, &uses).unwrap_err();
+        assert!(!why.is_empty());
+    }
+    assert!(db.user_stand_ins().is_empty(), "nothing refused is kept");
+    for i in 0..super::MAX_STAND_INS {
+        db.set_stand_in(&format!("Missing {i}"), &names(&["Inter"])).unwrap();
+    }
+    assert!(db.set_stand_in("One Too Many", &names(&["Inter"])).is_err());
+    assert!(db.set_stand_in("Missing 0", &names(&["Roboto"])).is_ok(), "replacing one is fine");
+}
+
+#[test]
+fn the_environment_variable_sets_stand_ins_and_notes_what_it_ignores() {
+    let mut db = FontDb::default();
+    db.load_stand_ins(" SF Pro = Pretendard , Inter ; Menlo=JetBrains Mono;;junk; =Inter; Euclid= ;Google Sans=Google Sans;SF Mono=Consolas,,Menlo");
+    let set = db.user_stand_ins();
+    let got: Vec<(&str, Vec<&str>, bool)> =
+        set.iter().map(|s| (s.family.as_str(), s.uses.iter().map(String::as_str).collect(), s.from_env)).collect();
+    assert_eq!(got, vec![("Menlo", vec!["JetBrains Mono"], true), ("SF Pro", vec!["Pretendard", "Inter"], true)]);
+    // `junk`, the empty family, Euclid with nothing to draw it with, Google Sans for itself, and
+    // SF Mono with an empty name among its families, as `set_stand_in` refuses it.
+    assert_eq!(db.stand_in_notes().len(), 5, "{:?}", db.stand_in_notes());
+    assert!(db.stand_in_notes().iter().any(|n| n.contains("empty")), "{:?}", db.stand_in_notes());
+    assert!(db.stand_in_notes().iter().all(|n| n.starts_with(super::STAND_INS_ENV)));
+    // Nothing at all, or only separators: nothing set, nothing to note.
+    let mut db = FontDb::default();
+    db.load_stand_ins(" ; ;");
+    assert!(db.user_stand_ins().is_empty() && db.stand_in_notes().is_empty());
+}
+
+#[test]
+fn a_stand_in_is_put_back_as_it_was() {
+    let names = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    let mut db = FontDb::default();
+    db.set_stand_in("SF Pro", &names(&["Inter"])).unwrap();
+    let was = db.user_stand_in("sf-pro");
+    assert_eq!(was.as_ref().map(|s| s.uses.clone()), Some(names(&["Inter"])), "any spelling");
+    db.set_stand_in("SF Pro", &names(&["Roboto"])).unwrap();
+    db.restore_stand_in("SF Pro", was.clone());
+    assert_eq!(db.user_stand_in("SF Pro"), was);
+    assert_eq!(db.user_stand_in("Menlo"), None);
+    db.set_stand_in("Menlo", &names(&["Consolas"])).unwrap();
+    db.restore_stand_in("menlo", None);
+    assert_eq!(db.user_stand_in("Menlo"), None, "none set before: none again");
+    assert_eq!(db.user_stand_ins().len(), 1, "the others are left alone");
+}
+
+#[test]
+fn an_environment_stand_in_naming_no_installed_family_is_noted_and_kept() {
+    let bytes: &'static [u8] = Box::leak(super::fallback_tests::synthetic_font_with_advance("Synthetic Stand-in", 500).into_boxed_slice());
+    let mut db = FontDb::default();
+    db.add(Face::from_bytes(FontBytes::Static(bytes), 0, Some("Inter"), Some("Regular")).unwrap());
+    db.load_stand_ins("SF Pro=Not Installed;Menlo=Inter");
+    assert!(db.stand_in_notes().is_empty(), "both are well formed");
+    let notes = db.unavailable_stand_in_notes();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("SF Pro") && notes[0].contains("Not Installed"));
+    assert_eq!(db.user_stand_ins().len(), 2, "kept, for a family installed later");
 }

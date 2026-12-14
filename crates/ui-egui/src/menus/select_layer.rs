@@ -59,7 +59,7 @@ pub(super) fn select_layer_menu(app: &mut FigApp, ui: &mut Ui, pos: egui::Pos2, 
         |ui| {
             let mut picked = None;
             for (id, depth, name, locked) in &layers {
-                if indented_item(ui, name, "", true, sel.contains(id), *locked, 12.0 * (*depth).min(8) as f32, t) {
+                if indented_item(ui, name, "", true, sel.contains(id), *locked, 12.0 * (*depth).min(8) as f32, t).0 {
                     picked = Some(*id);
                 }
             }

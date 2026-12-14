@@ -162,7 +162,7 @@ graphic or a simple mockup. Same method, with the core features a casual user to
 | Colour picker, fills and strokes; place and crop images | 10 | 72% | no HEIC images |
 | Layers panel: rename, hide, lock, reorder | 7 | 80% | |
 | Basic auto layout (add, gap, padding) | 6 | 70% | |
-| Undo / redo | 5 | 90% | unlimited, one step per gesture |
+| Undo / redo | 5 | 90% | unlimited, one step per gesture; Cmd/Ctrl+Z and redo work on the page shown: its newest step, past later edits on other pages (which stay), never changing page, also in live sessions; with nothing of the page left they say which page the file's next step is on (#3421; the file-wide history is `scope: "file"`) |
 | Export PNG, JPG, SVG, PDF | 6 | 85% | |
 | Copy and paste, incl. images from other apps | 3 | 75% | |
 | **Weighted** | 100 | **77.8%** | |
@@ -297,7 +297,10 @@ Hours in this narrative are the builders' estimates; the tables above supersede 
    the right, wrapped lines hanging from the right, the paragraph indent on the right, trailing
    spaces hanging outside the line (canvas, PNG, PDF and SVG). A behaviour suite from the public
    documentation (`crates/text/src/behaviour_tests.rs`, `crates/engine/src/text_behaviour_tests.rs`):
-   Auto / % / px line heights with the leading split above and below every line, letter spacing in
+   Auto / % / px line heights with the leading split above and below each line by its own font
+   (consecutive lines whose styles all set one px height, whatever their fonts and sizes, keep
+   their baselines that height apart, plus any paragraph or list spacing between them: each leans
+   from its centre as the first of the run does), letter spacing in
    % and px, paragraph spacing and indent (start-aligned text only), resizing and truncation,
    decorations from the font's metrics; CJK line breaking (between ideographs, kana and Hangul, no
    break inside Latin words, kinsoku to JIS X 4051 for closing and opening punctuation, small kana

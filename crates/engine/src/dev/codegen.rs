@@ -50,20 +50,54 @@ pub(crate) use uno::{
 #[cfg(test)]
 pub(crate) use uno::{asset_name, path_data};
 
+/// Installed generators, identified separately from built-in languages and their aliases.
+pub fn plugin_languages(s: &crate::Session) -> impl Iterator<Item = (&str, &figcraft_plugin::manifest::Codegen)> {
+    s.prefs.plugins.iter().filter_map(|p| Some((p.manifest.id.as_str(), p.manifest.codegen.as_ref()?)))
+}
+
+/// A short budget keeps an automatic callback responsive when a generator loops.
+const CODEGEN_FUEL: u64 = 10_000_000;
+
+/// Snapshot the document and installation. Loading the module, inspecting the layer and
+/// creating its metered sandbox all happen when the caller runs the job.
+pub fn plugin_code_job(
+    s: &crate::Session,
+    id: NodeId,
+    plugin_id: &str,
+) -> crate::Result<impl FnOnce() -> crate::Result<(String, String)> + Send + 'static + use<>> {
+    let cmd = "inspect.code";
+    let plugin = crate::plugins::validated_install(s, cmd, plugin_id)?;
+    let doc = s.ds()?.doc.clone();
+    let memory = s.plugins.modules.get(plugin_id).cloned();
+    let install_dir = s.plugins.install_dir.clone();
+    let roots = crate::file_access::current();
+    Ok(move || {
+        let generator = plugin.manifest.codegen.as_ref().ok_or_else(|| bad(cmd, "plugin has no code generator"))?;
+        let bytes = crate::file_access::confined(roots.as_ref(), || crate::plugins::load_module(memory, install_dir.as_deref(), &plugin))?;
+        let layer = crate::inspect::node_json(&doc, id, 0);
+        let limits = figcraft_plugin::Limits { fuel: CODEGEN_FUEL, ..Default::default() };
+        let code = figcraft_plugin::generate_code(&bytes, layer, &limits).map_err(|e| crate::plugins::plugin_error(&plugin.manifest.name, e))?;
+        Ok((code, generator.extension.clone()))
+    })
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![spec!(
         "inspect.code",
         "Code for layer",
-        "{id?, language?: css|html|react|leptos|vue|tailwind|swiftui|uikit|compose|android|arkui|flutter|uno|raw (default css; android is layout XML: LinearLayout for auto layout, ConstraintLayout otherwise; raw is a component's code connect template as written, other layers HTML; html, react, leptos and vue are the whole layer tree; components take their properties as parameters, instances pass their values; a component connected to code (codeConnect.set) gives its import and snippet instead; tailwind is React with Tailwind CSS v4 utilities for pages: fluid auto layout boxes, instances inlined with their overrides, bound variables as theme utilities), mobile? (tailwind: a mobile frame with the same layer names; the code is mobile first with the desktop layer's classes behind lg:), unit?: px|rem (CSS, HTML, React, Leptos and Vue; default px), rootFontSize? (rem: pixels per rem, default 16)} → {code, language, connected}",
+        "{listLanguages? (return available language ids and labels), id?, language?: plugin:<plugin-id>|css|html|react|leptos|vue|tailwind|swiftui|uikit|compose|android|arkui|flutter|uno|raw (default css; android is layout XML: LinearLayout for auto layout, ConstraintLayout otherwise; raw is a component's code connect template as written, other layers HTML; html, react, leptos and vue are the whole layer tree; components take their properties as parameters, instances pass their values; a component connected to code (codeConnect.set) gives its import and snippet instead; tailwind is React with Tailwind CSS v4 utilities for pages: fluid auto layout boxes, instances inlined with their overrides, bound variables as theme utilities), mobile? (tailwind: a mobile frame with the same layer names; the code is mobile first with the desktop layer's classes behind lg:), unit?: px|rem (CSS, HTML, React, Leptos and Vue; default px), rootFontSize? (rem: pixels per rem, default 16)} → {code, language, connected}",
         false,
         |s, p| {
             let cmd = "inspect.code";
+            if crate::params::boolean(p, "listLanguages") == Some(true) {
+                let languages: Vec<_> = CodeLang::ALL
+                    .iter()
+                    .map(|l| json!({"id": l.id(), "label": l.label()}))
+                    .chain(plugin_languages(s).map(|(id, g)| json!({"id": format!("plugin:{id}"), "label": g.language, "extension": g.extension})))
+                    .collect();
+                return Ok(json!({"languages": languages}));
+            }
             let id = targets(s, p).first().copied().ok_or_else(|| bad(cmd, "select a layer"))?;
-            let lang = match string(p, "language") {
-                Some(l) => CodeLang::from_id(&l)
-                    .ok_or_else(|| bad(cmd, "language: css|html|react|leptos|vue|tailwind|swiftui|uikit|compose|android|arkui|flutter|uno|raw"))?,
-                None => CodeLang::Css,
-            };
             let rem = match string(p, "unit").map(|u| u.to_ascii_lowercase()).as_deref() {
                 None | Some("px") => None,
                 Some("rem") => Some(num_or(p, "rootFontSize", 16.0)).filter(|r| r.is_finite() && *r > 0.0 && *r <= 1000.0),
@@ -76,6 +110,22 @@ pub fn specs() -> Vec<CommandSpec> {
             if !doc.contains(id) {
                 return Err(bad(cmd, "no such layer"));
             }
+            let language = string(p, "language").unwrap_or_else(|| "css".into());
+            let Some(lang) = CodeLang::from_id(&language) else {
+                let plugin_id = match language.strip_prefix("plugin:") {
+                    Some(id) => id,
+                    None => {
+                        let mut matches = plugin_languages(s).filter(|(_, g)| g.language.eq_ignore_ascii_case(&language));
+                        let (id, _) = matches.next().ok_or_else(|| bad(cmd, "unknown language (use listLanguages for available ids)"))?;
+                        if matches.next().is_some() {
+                            return Err(bad(cmd, "multiple plugins offer this language (choose an id from listLanguages)"));
+                        }
+                        id
+                    }
+                };
+                let (code, extension) = plugin_code_job(s, id, plugin_id)?()?;
+                return Ok(json!({"code": code, "language": format!("plugin:{plugin_id}"), "extension": extension, "connected": false}));
+            };
             let connected = crate::code_connect::link(doc, id, lang).is_some();
             let mobile = match get(p, "mobile") {
                 None | Some(serde_json::Value::Null) => None,
@@ -816,6 +866,104 @@ mod tests {
         let v = s.execute("inspect.code", &json!({"id": f, "language": "compose"})).unwrap();
         assert_eq!(v["code"].as_str().unwrap(), kt);
         assert!(s.execute("inspect.code", &json!({"id": f, "language": "cobol"})).is_err());
+    }
+
+    /// A 300 x 200 auto layout frame (gap 8) with three boxes, aligned as asked, as `lang` code.
+    fn aligned(layout: &str, main: &str, cross: &str, lang: CodeLang) -> String {
+        let mut s = Session::new();
+        let f = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Bar"})).unwrap()["id"]).unwrap();
+        for _ in 0..3 {
+            s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 30, "parent": f})).unwrap();
+        }
+        s.execute("layout.add", &json!({"ids": [f]})).unwrap();
+        let props = json!({"layout": layout, "mainAlign": main, "crossAlign": cross, "gap": 8});
+        s.execute("node.set", &json!({"id": f, "props": props})).unwrap();
+        code_for(s.doc().unwrap(), f, lang)
+    }
+
+    #[test]
+    fn compose_aligns_an_auto_layout_frame_as_the_canvas_does() {
+        for (layout, main, cross, want) in [
+            ("horizontal", "min", "min", ["horizontalArrangement = Arrangement.spacedBy(8.dp)", "verticalAlignment = Alignment.Top"]),
+            (
+                "horizontal",
+                "center",
+                "center",
+                [
+                    "horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)",
+                    "verticalAlignment = Alignment.CenterVertically",
+                ],
+            ),
+            (
+                "horizontal",
+                "max",
+                "max",
+                ["horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)", "verticalAlignment = Alignment.Bottom"],
+            ),
+            ("vertical", "min", "min", ["verticalArrangement = Arrangement.spacedBy(8.dp)", "horizontalAlignment = Alignment.Start"]),
+            (
+                "vertical",
+                "center",
+                "center",
+                [
+                    "verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)",
+                    "horizontalAlignment = Alignment.CenterHorizontally",
+                ],
+            ),
+            ("vertical", "max", "max", ["verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom)", "horizontalAlignment = Alignment.End"]),
+            // An auto gap comes from the free space, so the frame's own gap isn't written.
+            ("horizontal", "spaceBetween", "min", ["horizontalArrangement = Arrangement.SpaceBetween", "verticalAlignment = Alignment.Top"]),
+            ("vertical", "spaceAround", "min", ["verticalArrangement = Arrangement.SpaceAround", "horizontalAlignment = Alignment.Start"]),
+            ("vertical", "spaceEvenly", "min", ["verticalArrangement = Arrangement.SpaceEvenly", "horizontalAlignment = Alignment.Start"]),
+        ] {
+            let code = aligned(layout, main, cross, CodeLang::Compose);
+            for line in want {
+                assert!(code.contains(&format!("\n    {line},\n")), "{layout} {main} {cross}, {line}:\n{code}");
+            }
+            assert!(!code.contains("left out"), "{code}");
+        }
+        // Baselines are aligned child by child: the code says it doesn't.
+        let code = aligned("horizontal", "min", "baseline", CodeLang::Compose);
+        assert!(code.starts_with("// baseline alignment left out: ") && code.contains("verticalAlignment = Alignment.Top"), "{code}");
+    }
+
+    #[test]
+    fn swiftui_aligns_an_auto_layout_frame_as_the_canvas_does() {
+        for (layout, main, cross, stack, frame) in [
+            ("horizontal", "min", "min", "HStack(alignment: .top, spacing: 8)", ".topLeading"),
+            ("horizontal", "center", "center", "HStack(alignment: .center, spacing: 8)", ".center"),
+            ("horizontal", "max", "min", "HStack(alignment: .top, spacing: 8)", ".topTrailing"),
+            ("horizontal", "min", "max", "HStack(alignment: .bottom, spacing: 8)", ".bottomLeading"),
+            ("horizontal", "min", "baseline", "HStack(alignment: .firstTextBaseline, spacing: 8)", ".topLeading"),
+            ("vertical", "min", "center", "VStack(alignment: .center, spacing: 8)", ".top"),
+            ("vertical", "center", "min", "VStack(alignment: .leading, spacing: 8)", ".leading"),
+            ("vertical", "max", "max", "VStack(alignment: .trailing, spacing: 8)", ".bottomTrailing"),
+        ] {
+            let code = aligned(layout, main, cross, CodeLang::SwiftUi);
+            assert!(code.starts_with(stack), "{layout} {main} {cross}:\n{code}");
+            assert!(code.contains(&format!("alignment: {frame})")), "{layout} {main} {cross}:\n{code}");
+            assert!(!code.contains("Spacer"), "{code}");
+        }
+    }
+
+    /// The order of the boxes (`B`) and spacers (`-`) in SwiftUI `code`.
+    fn spread(code: &str) -> String {
+        code.lines()
+            .filter_map(|l| match l.trim() {
+                "Spacer(minLength: 0)" => Some('-'),
+                l if l.starts_with("RoundedRectangle(") => Some('B'),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn swiftui_spreads_an_auto_gap_with_spacers() {
+        for (main, want) in [("spaceBetween", "B-B-B"), ("spaceAround", "-B--B--B-"), ("spaceEvenly", "-B-B-B-")] {
+            let code = aligned("horizontal", main, "center", CodeLang::SwiftUi);
+            assert!(code.starts_with("HStack(alignment: .center, spacing: 0)"), "{main}:\n{code}");
+            assert_eq!(spread(&code), want, "{main}:\n{code}");
+        }
     }
 
     const ANDROID: &str = "http://schemas.android.com/apk/res/android";

@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 /// The manifest's file name.
 pub const MANIFEST_FILE: &str = "figcraft-plugin.json";
 /// The plugin API version this build implements (`api` in the manifest).
-pub const API_VERSION: u32 = 14;
+pub const API_VERSION: u32 = 15;
 /// Largest manifest read.
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 
@@ -57,6 +57,15 @@ const MAX_CONTROLS: usize = 64;
 /// Longest text parameter value.
 const MAX_TEXT_VALUE: usize = 10_000;
 
+/// A language offered by the plugin in Developer Mode.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Codegen {
+    /// Label in the Inspect language menu.
+    pub language: String,
+    /// File extension without the leading dot.
+    pub extension: String,
+}
+
 /// A parsed, validated manifest.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -80,12 +89,14 @@ pub struct Manifest {
     pub api: u32,
     #[serde(default)]
     pub permissions: Permissions,
-    /// Menu commands; a manifest without any gets one, `run` (a widget needs none).
+    /// Menu commands; a manifest without any gets one, `run` (widgets and code generators need none).
     #[serde(default)]
     pub commands: Vec<PluginCommand>,
     /// API 3: the plugin draws a widget (Plugins ▸ Widgets, `widget.insert`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub widget: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codegen: Option<Codegen>,
     /// Its picture in menus: an `.svg` or `.png` file of its `assets` folder, by plain file name
     /// (`"assets/icon.svg"` is kept as `icon.svg`). Without one, a tile with its name's first letter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -607,6 +618,19 @@ impl Manifest {
                 return Err(format!("`{}` in `permissions.commands` isn't a command id or `prefix.*`", truncate(p)));
             }
         }
+        if let Some(generator) = &mut self.codegen {
+            if self.api < 15 {
+                return Err("codegen needs plugin API 15".into());
+            }
+            generator.language = clean("codegen language", &generator.language, MAX_NAME)?;
+            if generator.language.is_empty() {
+                return Err("codegen language is empty".into());
+            }
+            let ext = &generator.extension;
+            if ext.is_empty() || ext.len() > 16 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err("codegen extension must be 1–16 letters or digits".into());
+            }
+        }
         if self.widget && self.api < 3 {
             return Err("a widget needs plugin API 3 (`\"api\": 3`)".into());
         }
@@ -622,7 +646,7 @@ impl Manifest {
             }
             net.check(self.api, self.permissions.access)?;
         }
-        if self.commands.is_empty() && !self.widget {
+        if self.commands.is_empty() && !self.widget && self.codegen.is_none() {
             self.commands.push(PluginCommand { id: "run".into(), label: "Run".into(), params: Vec::new() });
         }
         if self.commands.len() > MAX_COMMANDS {

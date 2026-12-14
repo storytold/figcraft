@@ -55,6 +55,60 @@ fn the_context_menu_groups_the_copy_commands_under_copy_as() {
     assert!(u.app.ui.context_menu.is_none(), "the menu closes");
 }
 
+/// Right-click the frame `f`, open Copy as and find `item`: where it is and whether it says it is
+/// disabled (in the AccessKit tree).
+fn copy_as_item(u: &mut Ui, f: figcraft_doc::NodeId, item: &str) -> (Pos2, bool) {
+    // A menu left open by the last call closes first, so this one starts with its submenu shut.
+    u.app.ui.context_menu = None;
+    u.frame(vec![]);
+    u.app.ui.context_menu = Some((Pos2::new(700.0, 300.0), vec![f]));
+    u.frame(vec![]);
+    let at = text_center(&flat(&u.frame_output(vec![]).shapes), "Copy as");
+    u.button(at, true);
+    u.button(at, false);
+    u.ctx.enable_accesskit();
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let disabled = nodes.iter().find(|(_, n)| n.label().is_some_and(|l| l.starts_with(item))).expect(item).1.is_disabled();
+    (text_center(&flat(&out.shapes), item), disabled)
+}
+
+/// Right-click the frame `f`, open Copy as and click `item`.
+fn click_copy_as(u: &mut Ui, f: figcraft_doc::NodeId, item: &str) {
+    let (at, _) = copy_as_item(u, f, item);
+    u.button(at, true);
+    u.button(at, false);
+}
+
+#[test]
+fn copy_as_swiftui_and_compose_copy_the_frames_code_and_wait_for_a_selection() {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 200, "name": "Card"})).unwrap());
+    s.execute("select.set", &json!({"ids": [f]})).unwrap();
+    let code = |s: &mut Session, language: &str| {
+        s.execute("inspect.code", &json!({"id": f, "language": language})).unwrap()["code"].as_str().unwrap_or_default().to_string()
+    };
+    let want = [code(&mut s, "swiftui"), code(&mut s, "compose")];
+    let copied = Arc::new(Mutex::new(Vec::new()));
+    let mut u = Ui::new(s);
+    u.app.services = Box::new(Copied(copied.clone()));
+    u.frame(vec![]);
+    for item in ["Copy as SwiftUI", "Copy as Compose"] {
+        assert!(!copy_as_item(&mut u, f, item).1, "{item} is enabled for a selected frame");
+    }
+    click_copy_as(&mut u, f, "Copy as SwiftUI");
+    click_copy_as(&mut u, f, "Copy as Compose");
+    assert_eq!(*copied.lock().unwrap(), want, "each entry copies the frame's code in its language");
+    // The selection goes while the menu is open (a collaborator deleted it, say): the entries are off.
+    u.app.session.execute("select.none", &json!({})).unwrap();
+    for item in ["Copy as SwiftUI", "Copy as Compose"] {
+        assert!(copy_as_item(&mut u, f, item).1, "{item} is disabled with nothing selected");
+        click_copy_as(&mut u, f, item);
+        assert_eq!(copied.lock().unwrap().len(), 2, "{item} copies nothing");
+        assert!(u.app.ui.context_menu.is_some(), "a click on disabled {item} leaves the menu open");
+    }
+}
+
 #[test]
 fn the_context_menu_offers_go_to_main_for_an_instance() {
     // Right-clicking an instance reaches its main component: the menu offers "Go to main
