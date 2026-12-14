@@ -316,10 +316,6 @@ impl Document {
         if !drawn.iter().filter_map(|i| self.node(*i)).any(|n| n.repeat_shown().is_some()) {
             return Ok(Cow::Borrowed(self));
         }
-        // A layer left out where it sits (in a fully transparent mask's run) but drawn by itself
-        // as a pattern's source stays for that, but no copy of what it is in shows it: the copies
-        // leave it out.
-        let alone: HashSet<NodeId> = hidden.iter().filter(|(h, _)| drawn.contains(h)).map(|(h, _)| *h).collect();
         let mut d = self.clone();
         // Layers left out aren't copied (nor counted) either: removed, but for the way down to a
         // source drawn from inside one, and a mask left out among drawn layers, which still ends
@@ -327,6 +323,16 @@ impl Document {
         // too, drawn or not (it may look for it), but without its undrawn layers.
         let keep: HashSet<NodeId> =
             roots.iter().copied().chain(tops.iter().map(|(t, _)| *t)).flat_map(|t| std::iter::once(t).chain(self.ancestors(t))).collect();
+        // A layer left out where it sits (hidden, or in a fully transparent mask's run) but drawn
+        // by itself as a pattern's source stays for that, and so does the way down to one inside
+        // it; no copy of what it is in shows them, so the copies leave them out. A mask among
+        // them still ends its run in the copies: only its own layers are left out.
+        let alone: HashSet<NodeId> = hidden
+            .iter()
+            .filter(|(h, _)| drawn.contains(h) || keep.contains(h))
+            .filter_map(|(h, _)| self.node(*h))
+            .flat_map(|n| if n.is_mask { n.children.clone() } else { vec![n.id] })
+            .collect();
         while let Some((h, among_drawn)) = hidden.pop() {
             let Some(n) = self.node(h).filter(|_| !drawn.contains(&h)) else { continue };
             let gone: Vec<NodeId> = if keep.contains(&h) {

@@ -595,3 +595,27 @@ fn a_source_a_clear_mask_hides_is_not_copied_with_its_group() {
     assert_eq!(out.nodes().filter(|n| n.name == "Dot").count(), 1000, "every copy shows the dot");
     assert_eq!(out.nodes().filter(|n| n.name == "Source").count(), 1, "the source isn't copied");
 }
+
+/// The same with the source one level further in, in a frame the clear mask hides: the frame stays
+/// as the way down to the source, but the copies leave it out too.
+#[test]
+fn a_source_inside_a_layer_a_clear_mask_hides_is_not_copied_with_its_group() {
+    let mut d = Document::new("clear mask holder");
+    let page = d.first_page().unwrap();
+    let g = d.create(page, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.create(g, NodeKind::Rectangle, "Dot", 0.0, 0.0, 2.0, 2.0).unwrap();
+    let mask = d.create(g, NodeKind::Rectangle, "Mask", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.opacity) = (true, 0.0);
+    let holder = d.create(g, NodeKind::Frame, "Holder", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let source = d.create(holder, NodeKind::Frame, "Source", 0.0, 0.0, 10.0, 10.0).unwrap();
+    for i in 0..100 {
+        d.create(source, NodeKind::Rectangle, "r", f64::from(i % 10), 0.0, 1.0, 1.0).unwrap();
+    }
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 1000, offset: 2.0 }));
+    filled(&mut d, page, source);
+    let out = d.with_repeats_applied(&[page]).unwrap();
+    assert!(out.contains(source) && out.contains(holder), "the source and the way down to it stay");
+    assert_eq!(out.nodes().filter(|n| n.name == "Dot").count(), 1000, "every copy shows the dot");
+    assert_eq!(out.nodes().filter(|n| n.name == "Holder" || n.name == "Source").count(), 2, "neither is copied");
+}
