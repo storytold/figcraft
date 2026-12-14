@@ -881,9 +881,16 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
     // The browser sends Shift/Alt+Cmd/Ctrl+V's keys along with its paste event: the chord on the
     // key, not the modifiers still held when the paste is handled, says to match the style.
     let match_style = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if match_style_chord(*m)));
+    // The text as the IME last saw it, held from the batch's first preedit to the commit that
+    // follows: an empty preedit just before a commit over a selection puts the selected text
+    // back in view, and the commit's receipt must still start from what the IME saw.
+    let mut ime_seen = None;
     for ev in events {
         if reject_ime && matches!(ev, Event::Ime(_)) {
             continue;
+        }
+        if !matches!(ev, Event::Ime(_)) {
+            ime_seen = None;
         }
         match ev {
             Event::Text(t) => {
@@ -891,7 +898,7 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
                     insert_text(app, ctx, t);
                 }
             }
-            Event::Ime(ime) => ime_event(app, ctx, ime),
+            Event::Ime(ime) => ime_event(app, ctx, ime, &mut ime_seen),
             Event::Paste(t) => paste_text(app, ctx, t, match_style),
             // An image copied in another app, while typing in a mind map node: it goes on the node.
             Event::PasteImage(_) if !paste_in_batch => {
@@ -959,13 +966,17 @@ fn paste_text(app: &mut FigApp, ctx: &Context, t: &str, match_style: bool) {
     }
 }
 
-/// An IME commit, preedit or surrounding-text deletion for the edit.
-fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent) {
+/// An IME commit, preedit or surrounding-text deletion for the edit. `seen` holds the text as the
+/// IME saw it before this batch's preedits, for the commit that follows them.
+fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent, seen: &mut Option<Option<ImeMutationStamp>>) {
+    if !matches!(ev, egui::ImeEvent::Preedit { .. } | egui::ImeEvent::Commit(_)) {
+        *seen = None;
+    }
     match ev {
         // An accepted IME commit earns an explicit receipt only around the exact mutation.
         // List AutoFormat inside the same command is an application transformation.
         egui::ImeEvent::Commit(t) => {
-            let before = ime_stamp(app);
+            let before = seen.take().unwrap_or_else(|| ime_stamp(app));
             match figcraft_engine::textedit::insert_ime_commit(&mut app.session, t) {
                 Ok(ImeInsertion::Plain) => ime_receipt(app, ctx, before),
                 Ok(ImeInsertion::Transformed) => note_ime_application_change(app, ctx),
@@ -975,6 +986,7 @@ fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent) {
         }
         // The composition shows inline at the caret; the document gets it on Commit.
         egui::ImeEvent::Preedit { text, active_range_chars } => {
+            seen.get_or_insert_with(|| ime_stamp(app));
             let cursor = active_range_chars.as_ref().map(|r| r.start);
             if let Err(e) = figcraft_engine::textedit::preedit(&mut app.session, text, cursor) {
                 app.toast(e.to_string());

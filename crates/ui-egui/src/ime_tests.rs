@@ -651,3 +651,45 @@ fn ime_delete_surrounding_chars_keeps_the_selection_for_the_paired_commit() {
     assert_eq!(available(&out).cursor, 2);
     assert_eq!(out.change_cause, ImeChangeCause::InputMethod);
 }
+
+/// Asserts a composition over a selection that the platform ends with an empty preedit right
+/// before its commit, in one frame, replaces the selection and is still `InputMethod`.
+#[test]
+fn an_empty_preedit_before_the_commit_over_a_selection_keeps_the_input_method_cause() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let t = text_layer(&mut s, "abcd");
+    let mut u = Ui::new(s);
+    figcraft_engine::textedit::begin(&mut u.app.session, t, Some(1), false).unwrap();
+    figcraft_engine::textedit::set_caret(&mut u.app.session, 3, true).unwrap(); // "bc"
+    ime(&mut u, vec![]);
+
+    let composing = ime_descriptor(&mut u, vec![preedit("に")]);
+    assert_eq!(available(&composing).text, "ad", "the IME sees the selection replaced");
+
+    let out = ime_descriptor(&mut u, vec![preedit(""), Event::Ime(ImeEvent::Commit("に".into()))]);
+    assert_eq!(text(&u, t), "aにd");
+    assert_eq!(available(&out).text, "aにd");
+    assert_eq!(out.change_cause, ImeChangeCause::InputMethod);
+}
+
+/// Asserts the canvas's composition view follows the selection, not only the caret: the same
+/// composition at the same caret over a collapsed selection keeps the text it replaced before.
+#[test]
+fn the_composition_view_is_rebuilt_when_only_the_selection_anchor_moves() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let t = text_layer(&mut s, "abcd");
+    let mut u = Ui::new(s);
+    figcraft_engine::textedit::begin(&mut u.app.session, t, None, false).unwrap(); // all selected
+    ime(&mut u, vec![preedit("x")]);
+    let shown = |u: &Ui| match &u.app.preedit_view().expect("composing").doc.node(t).unwrap().kind {
+        NodeKind::Text(t) => t.characters.clone(),
+        _ => panic!("not text"),
+    };
+    assert_eq!(shown(&u), "x", "the composition replaces the selection");
+
+    // Cancel, collapse the selection to its end, and compose the same text at the same caret.
+    ime(&mut u, vec![preedit(""), key(Key::ArrowRight, true), key(Key::ArrowRight, false), preedit("x")]);
+    assert_eq!(shown(&u), "abcdx", "nothing is selected any more");
+}

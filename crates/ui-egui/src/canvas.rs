@@ -419,8 +419,8 @@ impl CanvasState {
 /// What the canvas shows while an IME composition is in progress: the document with the
 /// composition inserted at the caret (the real document only gets it on commit).
 pub struct PreeditView {
-    /// The document, composition and caret it was built from.
-    key: (Arc<Document>, Preedit, usize),
+    /// The document, composition, edited layer and selection (caret, anchor) it was built from.
+    key: (Arc<Document>, Preedit, NodeId, usize, usize),
     pub doc: Arc<Document>,
     /// The composition's char range, and the IME cursor, in `doc`'s edited text.
     pub range: (usize, usize),
@@ -428,10 +428,10 @@ pub struct PreeditView {
 }
 
 impl FigApp {
-    fn preedit_key(&self) -> Option<(Arc<Document>, Preedit, usize)> {
+    fn preedit_key(&self) -> Option<(Arc<Document>, Preedit, NodeId, usize, usize)> {
         let ds = self.session.ds().ok()?;
         let te = ds.text_edit.as_ref()?;
-        Some((ds.doc.clone(), te.preedit.clone()?, te.caret))
+        Some((ds.doc.clone(), te.preedit.clone()?, te.id, te.caret, te.anchor))
     }
 
     /// Rebuild the composition view when the document or composition changed.
@@ -448,8 +448,8 @@ impl FigApp {
     /// The composition view, when it matches the current state.
     pub fn preedit_view(&self) -> Option<&PreeditView> {
         let p = self.canvas.preedit.as_ref()?;
-        let (doc, pe, caret) = self.preedit_key()?;
-        (Arc::ptr_eq(&p.key.0, &doc) && p.key.1 == pe && p.key.2 == caret).then_some(p)
+        let (doc, pe, id, caret, anchor) = self.preedit_key()?;
+        (Arc::ptr_eq(&p.key.0, &doc) && p.key.1 == pe && (p.key.2, p.key.3, p.key.4) == (id, caret, anchor)).then_some(p)
     }
 
     /// Rebuild the view of an empty widget field being edited, with its placeholder drawn, when
