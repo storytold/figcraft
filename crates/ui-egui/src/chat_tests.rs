@@ -600,12 +600,54 @@ fn in_developer_mode_the_agent_tab_sends_only_reading_tools_and_design_gives_the
     assert!(tools.iter().any(|t| t == "run_command") && tools.iter().any(|t| t == "create_node"), "{tools:?}");
 }
 
-/// The folder picker answers `self.0`.
+#[test]
+fn a_turn_sent_from_a_separate_window_works_in_that_window_and_its_mode_whichever_has_focus() {
+    let mut s = figcraft_engine::Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).expect("a file");
+    }
+    let mut app = crate::FigApp::new(s, Box::new(crate::NoServices));
+    let (base, received) = stand_in(json!({"data": []})).expect("stand-in");
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
+    p.model = "m".into();
+    p.api_key = "k".into();
+    app.chat.agents.providers.push(p);
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 0})).expect("a window")["window"].as_u64().expect("its id");
+    let tab = |inspect: bool| if inspect { crate::RightTab::Inspect } else { crate::RightTab::Design };
+    // The agent's live mode after the app's background work, which dispatches its calls.
+    let live = |app: &mut crate::FigApp| {
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| crate::control::background(app, ctx));
+        app.chat.live_read_only
+    };
+
+    for other_inspects in [true, false] {
+        app.ui.right_tab = tab(!other_inspects);
+        crate::windows::as_window(&mut app, w, |app| app.ui.right_tab = tab(other_inspects));
+        // Focus is on the main window; the other window's panel sends (a follow-up taken from its
+        // queue once the last answer is in, as its frame does).
+        app.windows.focused = 0;
+        app.chat.running = false;
+        crate::windows::as_window(&mut app, w, |app| crate::chat::send_in_place(app, &ctx, "And this one?".into()));
+        assert_eq!(app.chat.window, Some(w), "the turn works in the window that sent it");
+        assert_eq!(app.chat.live_read_only, other_inspects, "the agent's live mode is that window's from the start");
+        let body = received.recv_timeout(Duration::from_secs(10)).expect("the request reached the model");
+        let edits = offered_tools(&body).iter().any(|t| t == "create_node");
+        assert_eq!(edits, !other_inspects, "the tools are that window's mode: {other_inspects}");
+        assert_eq!(live(&mut app), other_inspects, "and polling keeps that window's mode, not the main window's");
+    }
+}
+
+/// The folder picker answers `self.0`; the save dialog, the name it suggests in that folder.
 struct Folder(std::path::PathBuf);
 
 impl crate::Services for Folder {
     fn pick_folder(&mut self, _title: &str) -> crate::DialogFuture {
         Box::pin(std::future::ready(Some(self.0.clone())))
+    }
+    fn pick_save(&mut self, _title: &str, name: &str, _exts: &[&str]) -> crate::DialogFuture {
+        Box::pin(std::future::ready(Some(self.0.join(name))))
     }
 }
 
@@ -706,6 +748,74 @@ fn an_asset_added_after_the_offer_is_shown_before_anything_is_exported() {
 /// The file names an export into `dir` wrote.
 fn names_in(dir: &std::path::Path) -> Vec<String> {
     std::fs::read_dir(dir).map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default()
+}
+
+/// The rows the card at entry `i` shows.
+fn card_rows(app: &crate::FigApp, i: usize) -> Vec<String> {
+    match &app.chat.entries[i] {
+        Entry::Exports { assets, jobs, .. } => crate::chat::offer_rows(assets, jobs.as_deref()),
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn one_offered_file_shows_the_name_its_save_dialog_suggests_and_waits_for_a_change_made_while_it_is_open() {
+    let dir = std::env::temp_dir().join(format!("figcraft-agent-offer-one-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let mut s = figcraft_engine::Session::new();
+    let id = node(&mut s, json!({"type": "frame", "name": "Icons/Search", "width": 24, "height": 24})).expect("a frame");
+    s.execute("export.add", &json!({"ids": [id]})).expect("an export setting");
+    let mut app = crate::FigApp::new(s, Box::new(Folder(dir.clone())));
+    let i = offer(&mut app, &[id]).expect("the offer is a card");
+    let rows = card_rows(&app, i);
+    assert!(rows.len() == 1 && rows[0].starts_with("Search.png") && !rows[0].contains("Icons/"), "the dialog's name: {rows:?}");
+
+    // The save dialog is open: the setting changes.
+    crate::chat::export_offered(&mut app, i);
+    app.session.execute("export.update", &json!({"ids": [id], "index": 0, "format": "svg"})).expect("another format");
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(files_in(&dir), 0, "the confirmed file is no longer what it writes: nothing is written");
+    assert!(app.chat.error.is_some(), "and the panel says why");
+    assert!(card_rows(&app, i)[0].starts_with("Search.svg"), "the card shows the new file: {:?}", card_rows(&app, i));
+
+    // Confirmed again, it is written under the name shown.
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(names_in(&dir), vec!["Search.svg".to_string()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_refreshed_offer_listed_out_of_order_keeps_its_files_and_their_repeat_numbers() {
+    let dir = std::env::temp_dir().join(format!("figcraft-agent-offer-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = figcraft_engine::Session::new();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        // Two layers whose files share a name: one of them is numbered.
+        let id = node(&mut s, json!({"type": "frame", "name": "Logo", "width": 32, "height": 32})).expect("a frame");
+        s.execute("export.add", &json!({"ids": [id]})).expect("an export setting");
+        ids.push(id);
+    }
+    let mut app = crate::FigApp::new(s, Box::new(Folder(dir.clone())));
+    // The agent lists them out of id order.
+    let i = offer(&mut app, &[ids[1], ids[0]]).expect("the offer is a card");
+    let inner = node(&mut app.session, json!({"type": "frame", "name": "Inner", "parent": ids[0], "width": 8, "height": 8})).expect("a child");
+    app.session.execute("export.add", &json!({"ids": [inner]})).expect("an export setting");
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(files_in(&dir), 0, "the list changed: shown again first");
+
+    // One more click writes the refreshed list, without asking again, under the names shown.
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    let mut written = names_in(&dir);
+    written.sort();
+    let mut shown: Vec<String> = card_rows(&app, i).iter().filter_map(|r| r.split(" · ").next().map(str::to_string)).collect();
+    shown.sort();
+    assert_eq!(written, shown, "error: {:?}", app.chat.error);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

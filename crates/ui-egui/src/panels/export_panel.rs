@@ -560,10 +560,19 @@ fn exported_toast(app: &mut FigApp, r: &Value, layout: bool) {
 
 /// Export `ids` together as one file with `setting`, through a save dialog suggesting `file`.
 pub(crate) fn save_one(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting, file: &str) {
+    save_one_if(app, ids, setting, file, |_| true);
+}
+
+/// [`save_one`], written only when `still` holds just before writing (after the file is picked):
+/// what was confirmed may have changed while the save dialog was open.
+pub(crate) fn save_one_if(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting, file: &str, still: impl FnOnce(&mut FigApp) -> bool + 'static) {
     let ext = setting.format.ext();
     let mut params = setting_params(setting);
     params["ids"] = json!(ids);
     if app.services.downloads() {
+        if !still(app) {
+            return;
+        }
         if let Some(r) = app.run("file.export", params)
             && app.download(file, &r)
         {
@@ -572,6 +581,9 @@ pub(crate) fn save_one(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting
         return;
     }
     app.pick_save(tr("Export"), file, &[ext], move |app, p| {
+        if !still(app) {
+            return;
+        }
         params["path"] = json!(p.to_string_lossy());
         if let Some(r) = app.run("file.export", params) {
             let name = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();

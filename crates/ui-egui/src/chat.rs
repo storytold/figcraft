@@ -2601,10 +2601,13 @@ fn offered_row(ui: &mut Ui, t: &Tokens, line: &str) {
 }
 
 /// The rows an offer card shows: each file Export writes, by the name it gets, with its format
-/// and size, once the card is tied to its files; until then, each asset and how it exports.
+/// and size, once the card is tied to its files (one file: the name its save dialog suggests);
+/// until then, each asset and how it exports.
 pub(crate) fn offer_rows(assets: &[figcraft_agent::readonly::OfferedAsset], jobs: Option<&[OfferedJob]>) -> Vec<String> {
+    let row = |file: &str, s: &figcraft_doc::ExportSetting| format!("{file} · {} {}", s.format.label(), s.size.label());
     match jobs {
-        Some(jobs) => jobs.iter().map(|(_, file, s)| format!("{file} · {} {}", s.format.label(), s.size.label())).collect(),
+        Some([(_, file, s)]) => vec![row(suggested_name(file), s)],
+        Some(jobs) => jobs.iter().map(|(_, file, s)| row(file, s)).collect(),
         None => assets.iter().map(|a| format!("{} · {}", a.name, a.exports.join(", "))).collect(),
     }
 }
@@ -3241,9 +3244,11 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         app.chat.retry = None;
         return;
     }
-    // Developer Mode as it is now decides the turn's tools, and holds for its calls to its end.
+    // Developer Mode as it is now in the window sending the turn decides the turn's tools, holds
+    // for its calls to its end, and is the agent's live mode until that window changes it.
     app.chat.set_read_only(developer_mode(app));
     app.chat.turn_read_only = app.chat.read_only;
+    app.chat.live_read_only = app.chat.read_only;
     if app.chat.worker.is_none() && !app.chat.start_worker(ctx) {
         app.chat.retry = None;
         return;
@@ -3301,10 +3306,14 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     app.chat.entries.push(Entry::User(text));
     app.chat.entries.push(Entry::Assistant(String::new()));
     app.chat.running = true;
-    app.chat.window = Some(app.windows.focused);
+    // The turn works in the window that sends it (its panel is drawing now), whichever has focus.
+    app.chat.window = Some(app.windows.current);
     app.chat.begin_turn(&app.session);
     let read_only = app.chat.turn_read_only;
-    let sent = app.chat.worker.as_ref().map(|w| w.send_turn_as(model_text, context, images, read_only));
+    let sent = app.chat.worker.as_ref().map(|w| {
+        w.set_read_only(read_only);
+        w.send_turn_as(model_text, context, images, read_only)
+    });
     if let Some(Err(e)) = sent {
         app.chat.entries.push(Entry::Error(e));
         app.chat.running = false;
@@ -3887,8 +3896,8 @@ pub(crate) type OfferedJob = (u64, String, figcraft_doc::ExportSetting);
 /// An offered list (sorted by id) and the files it stands for.
 type Offered = (Vec<figcraft_agent::readonly::OfferedAsset>, Vec<OfferedJob>);
 
-/// What exporting the assets of `ids` in open file `uid` writes now, in the card's terms. `None`
-/// when that file isn't open.
+/// What exporting the assets of `ids` (in [`offer_ids`] order) in open file `uid` writes now, in
+/// the card's terms. `None` when that file isn't open.
 fn offered_now(app: &FigApp, uid: u64, ids: &[u64]) -> Option<Offered> {
     let doc = &app.session.docs.iter().find(|d| d.uid == uid)?.doc;
     let ids: Vec<figcraft_doc::NodeId> = ids.iter().map(|id| figcraft_doc::NodeId(*id)).collect();
@@ -3904,7 +3913,7 @@ fn offered_now(app: &FigApp, uid: u64, ids: &[u64]) -> Option<Offered> {
 pub(crate) fn bind_offers(app: &mut FigApp) {
     for i in 0..app.chat.entries.len() {
         let Some(Entry::Exports { assets, document: Some(uid), jobs: None }) = app.chat.entries.get(i) else { continue };
-        let ids: Vec<u64> = assets.iter().map(|a| a.id).collect();
+        let ids = offer_ids(assets);
         let Some((listed, files)) = offered_now(app, *uid, &ids) else { continue };
         if let Some(Entry::Exports { assets, jobs, .. }) = app.chat.entries.get_mut(i) {
             let mut shown = assets.clone();
@@ -3952,7 +3961,7 @@ pub(crate) fn export_offered(app: &mut FigApp, i: usize) {
         app.chat.error = Some(tr("Open the file this list came from to export it.").to_string());
         return;
     }
-    let ids: Vec<u64> = assets.iter().map(|a| a.id).collect();
+    let ids = offer_ids(assets);
     let mut shown = assets.clone();
     shown.sort_by_key(|a| a.id);
     let confirmed = jobs.clone();
@@ -3963,26 +3972,45 @@ pub(crate) fn export_offered(app: &mut FigApp, i: usize) {
     };
     match files.as_slice() {
         [] => {}
-        // The suggested name keeps only the file's own name (a layer's folders apply to folders).
         [(id, file, setting)] => {
-            crate::export_panel::save_one(app, &[figcraft_doc::NodeId(*id)], setting, file.rsplit('/').next().unwrap_or(file));
+            let (id, setting, name) = (figcraft_doc::NodeId(*id), setting.clone(), suggested_name(file).to_string());
+            crate::export_panel::save_one_if(app, &[id], &setting, &name, move |app| still_confirmed(app, i, uid, &ids, &files));
         }
         _ => {
             let params = json!({"ids": ids, "assets": true});
-            crate::export_panel::export_files_if(app, params, move |app| {
-                // The picker was open: the file in front and its files must still be the confirmed ones.
-                let now = offered_now(app, uid, &ids);
-                if app.session.ds().ok().map(|d| d.uid) != Some(uid) {
-                    app.chat.error = Some(tr("Open the file this list came from to export it.").to_string());
-                    false
-                } else if now.as_ref().is_some_and(|(_, now)| *now == files) {
-                    true
-                } else {
-                    reoffer(app, i, uid, now);
-                    false
-                }
-            });
+            crate::export_panel::export_files_if(app, params, move |app| still_confirmed(app, i, uid, &ids, &files));
         }
+    }
+}
+
+/// The layers an offer lists, in the one order its files are worked out in (by id): the card, a
+/// refresh and the export name repeats (" 2") alike.
+fn offer_ids(assets: &[figcraft_agent::readonly::OfferedAsset]) -> Vec<u64> {
+    let mut ids: Vec<u64> = assets.iter().map(|a| a.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// The name a one-file export suggests in its save dialog: the file's own name (a layer's
+/// folders apply to folders).
+fn suggested_name(file: &str) -> &str {
+    file.rsplit('/').next().unwrap_or(file)
+}
+
+/// After the save dialog or folder picker: the offer at entry `i` still stands for `files` in file
+/// `uid`, and that file is in front. Otherwise nothing is written, and the card shows what it is
+/// now, to be confirmed again.
+fn still_confirmed(app: &mut FigApp, i: usize, uid: u64, ids: &[u64], files: &[OfferedJob]) -> bool {
+    let now = offered_now(app, uid, ids);
+    if app.session.ds().ok().map(|d| d.uid) != Some(uid) {
+        app.chat.error = Some(tr("Open the file this list came from to export it.").to_string());
+        false
+    } else if now.as_ref().is_some_and(|(_, now)| now == files) {
+        true
+    } else {
+        reoffer(app, i, uid, now);
+        false
     }
 }
 
