@@ -241,10 +241,6 @@ pub struct DocState {
     /// Inside a group of commands, where the first gesture it ended (committed or cancelled) began:
     /// a gesture open as the group started is taken back with the group's step from there.
     pub(crate) group_gesture: Option<(Arc<Document>, Vec<NodeId>)>,
-    /// While a composition started over selected text: the document and edit before the selection
-    /// went, and the document right after. A composition cancelled with nothing else changed
-    /// puts the selected text back.
-    pub(crate) composing_over: Option<(Arc<Document>, Arc<Document>, TextEdit)>,
     pub text_edit: Option<TextEdit>,
     /// Hovered node (canvas hover outline).
     pub hover: Option<NodeId>,
@@ -352,7 +348,6 @@ impl DocState {
             interaction: None,
             committed: None,
             group_gesture: None,
-            composing_over: None,
             text_edit: None,
             hover: None,
             vector_edit: None,

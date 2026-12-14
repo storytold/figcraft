@@ -20,8 +20,6 @@ struct GroupDocCheckpoint {
     /// group finishes is taken back with the group's step, from where it began.
     interaction: Option<Interaction>,
     text_edit: Option<crate::TextEdit>,
-    /// The selected text a composition in progress replaced, to put back if it is cancelled.
-    composing_over: Option<(Arc<Document>, Arc<Document>, crate::TextEdit)>,
     /// Where the first gesture ended before the group began, for a group around it.
     group_gesture: Option<(Arc<Document>, Vec<NodeId>)>,
 }
@@ -450,7 +448,6 @@ impl Session {
                 image_edits: ds.image_edits.clone(),
                 interaction: ds.interaction.clone(),
                 text_edit: ds.text_edit.clone(),
-                composing_over: ds.composing_over.clone(),
             })
             .collect();
         let before = GroupCheckpoint {
@@ -501,7 +498,6 @@ impl Session {
                 ds.image_edits = saved.image_edits;
                 ds.interaction = saved.interaction;
                 ds.text_edit = saved.text_edit;
-                ds.composing_over = saved.composing_over;
                 ds.group_gesture = saved.group_gesture;
                 cmd::image::forget_own_writes(ds);
             }

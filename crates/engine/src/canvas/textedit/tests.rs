@@ -308,18 +308,22 @@ fn ime_composition_is_shown_but_not_in_the_document_until_committed() {
     assert!(preedit_state(&s).is_none());
     assert_eq!(data(&s, id).characters, "Hello日本 world");
     assert_eq!(sel(&s), (7, 7));
-    // Composing over a selection replaces it; moving the caret abandons the composition.
+    // Composing over a selection shows in its place, the document keeping the selected text;
+    // moving the caret abandons the composition and takes nothing.
     set_caret(&mut s, 7, false).unwrap();
     set_caret(&mut s, 13, true).unwrap();
     preedit(&mut s, "x", None).unwrap();
-    assert_eq!(data(&s, id).characters, "Hello日本");
+    assert_eq!(data(&s, id).characters, "Hello日本 world");
+    let (shown, range, _) = preedit_doc(&s).unwrap();
+    assert_eq!((shown.node(id).unwrap().kind.text().unwrap().characters.as_str(), range), ("Hello日本x", (7, 8)));
     set_caret(&mut s, 0, false).unwrap();
     assert!(preedit_state(&s).is_none());
-    assert_eq!(data(&s, id).characters, "Hello日本");
+    assert_eq!(data(&s, id).characters, "Hello日本 world");
     // Ending the edit drops an uncommitted composition; the session stays one undo step.
+    set_caret(&mut s, 13, true).unwrap();
     preedit(&mut s, "zz", None).unwrap();
     end(&mut s).unwrap();
-    assert_eq!(data(&s, id).characters, "Hello日本");
+    assert_eq!(data(&s, id).characters, "Hello日本 world");
     assert_eq!(s.ds().unwrap().history.undo.len(), undo_before + 1);
     // Not editing: an error, not a crash.
     assert!(preedit(&mut s, "a", None).is_err());
@@ -1060,23 +1064,32 @@ fn cut_command_reports_a_cut_made_only_in_another_layer() {
     assert_eq!(data(&s, ids[1]).characters, "B");
 }
 
-/// A composition started over every layer's selected text and then cancelled, by an empty
-/// composition, an empty commit or ending the edit, takes nothing: every layer keeps its text.
+/// Start a composition through the command, as automation and the IME input path do.
+fn compose(s: &mut Session, text: &str) {
+    s.execute("text.edit.preedit", &json!({"text": text})).unwrap();
+}
+
+/// Composing over every layer's selected text shows the composition in place of the first one's
+/// selection and leaves the document alone; cancelling it, by an empty composition, an empty
+/// commit or ending the edit, takes nothing.
 #[test]
 fn a_cancelled_composition_over_several_layers_keeps_their_text() {
     for cancel in ["preedit", "commit", "end"] {
         let mut s = Session::new();
         let ids = texts(&mut s, &["One", "Two"]);
         s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
-        preedit(&mut s, "に", None).unwrap();
-        assert_eq!(data(&s, ids[1]).characters, "", "composing replaces the selections");
+        compose(&mut s, "に");
+        assert_eq!((data(&s, ids[0]).characters, data(&s, ids[1]).characters), ("One".into(), "Two".into()), "the document keeps the text");
+        let (shown, _, _) = preedit_doc(&s).unwrap();
+        assert_eq!(shown.node(ids[0]).unwrap().kind.text().unwrap().characters, "に", "the composition shows in the selection's place");
         match cancel {
-            "preedit" => preedit(&mut s, "", None).unwrap(),
+            "preedit" => compose(&mut s, ""),
             "commit" => assert_eq!(insert_ime_commit(&mut s, "").unwrap(), ImeInsertion::Nothing),
             _ => {}
         }
         if cancel != "end" {
-            assert_eq!(sel(&s), (0, 3), "{cancel}: the selection is back");
+            assert!(preedit_state(&s).is_none());
+            assert_eq!(sel(&s), (0, 3), "{cancel}: the selection stays");
         }
         end(&mut s).unwrap();
         assert_eq!(data(&s, ids[0]).characters, "One", "{cancel}");
@@ -1084,15 +1097,38 @@ fn a_cancelled_composition_over_several_layers_keeps_their_text() {
     }
 }
 
-/// A click into one of several layers while a composition replaces their selected text abandons
-/// the composition: every layer gets its text back before the others left empty would go.
+/// A committed composition replaces every layer's selection, as typing does.
+#[test]
+fn a_committed_composition_replaces_each_layers_selection() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["One", "Two"]);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    compose(&mut s, "に");
+    assert_eq!(insert_ime_commit(&mut s, "日").unwrap(), ImeInsertion::Plain);
+    assert_eq!(data(&s, ids[0]).characters, "日");
+    assert_eq!(data(&s, ids[1]).characters, "日");
+}
+
+/// The IME sees the text as shown while composing over a selection: the selection gone and the
+/// caret where the composition goes.
+#[test]
+fn ime_surrounding_while_composing_over_a_selection_leaves_it_out() {
+    let (mut s, id) = setup("Hello world");
+    begin(&mut s, id, Some(5), false).unwrap();
+    set_caret(&mut s, 11, true).unwrap();
+    compose(&mut s, "x");
+    let got = ime_surrounding(&s).unwrap();
+    assert_eq!((got.text.as_str(), got.cursor, got.anchor), ("Hello", 5, 5));
+}
+
+/// A click into one of several layers while composing over their selected text abandons the
+/// composition and takes nothing: no layer goes as emptied.
 #[test]
 fn a_click_during_a_composition_over_several_layers_keeps_their_text() {
     let mut s = Session::new();
     let ids = texts(&mut s, &["One", "Two"]);
     s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
-    preedit(&mut s, "に", None).unwrap();
-    assert_eq!(data(&s, ids[0]).characters, "", "composing replaces the selections");
+    compose(&mut s, "に");
     let b = s.doc().unwrap().world_bounds(ids[1]).expect("the layer has bounds");
     let (x, y) = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
     s.pointer(&ev(PointerKind::Down, x, y, false)).unwrap();
@@ -1103,38 +1139,67 @@ fn a_click_during_a_composition_over_several_layers_keeps_their_text() {
     assert_eq!(data(&s, ids[1]).characters, "Two");
 }
 
-/// A batch that ends the edit during a composition and then fails leaves the composition able to
-/// put the selected text back when it is cancelled.
+/// A caret move while composing over several layers' selected text abandons the composition and
+/// takes nothing.
 #[test]
-fn a_failed_batch_keeps_a_composition_able_to_put_text_back() {
+fn a_caret_move_during_a_composition_over_several_layers_keeps_their_text() {
     let mut s = Session::new();
     let ids = texts(&mut s, &["One", "Two"]);
     s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
-    preedit(&mut s, "に", None).unwrap();
+    compose(&mut s, "に");
+    s.execute("text.edit.key", &json!({"key": "Right"})).unwrap();
+    assert!(preedit_state(&s).is_none());
+    s.execute("text.edit.key", &json!({"key": "Escape"})).unwrap();
+    assert_eq!(data(&s, ids[0]).characters, "One");
+    assert_eq!(data(&s, ids[1]).characters, "Two");
+}
+
+/// A batch that ends the edit during a composition and then fails leaves every layer's text as it
+/// was, whether the composition is then cancelled or the edit ends.
+#[test]
+fn a_failed_batch_during_a_composition_keeps_the_text() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["One", "Two"]);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    compose(&mut s, "に");
     let commands = json!({"commands": [{"command": "text.edit.end", "params": {}}, {"command": "no.such.command", "params": {}}]});
     assert!(s.execute("command.batch", &commands).is_err());
-    preedit(&mut s, "", None).unwrap();
+    compose(&mut s, "");
     end(&mut s).unwrap();
     assert_eq!(data(&s, ids[0]).characters, "One");
     assert_eq!(data(&s, ids[1]).characters, "Two");
 }
 
-/// During a composition that emptied the selected layers, starting to edit one of them is checked
-/// against their text as ending the edit puts it back, not refused as if they would go.
+/// Starting to edit one of the layers during a composition over several is checked against their
+/// text, which the composition leaves in place: neither request is refused.
 #[test]
-fn beginning_during_a_composition_checks_the_text_it_replaced() {
+fn beginning_during_a_composition_keeps_the_layers() {
     let mut s = Session::new();
     let ids = texts(&mut s, &["One", "Two"]);
     s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
-    preedit(&mut s, "に", None).unwrap();
+    compose(&mut s, "に");
     s.execute("text.edit.begin", &json!({"ids": [ids[0]]})).unwrap();
     assert_eq!(s.ds().unwrap().text_edit.as_ref().map(|te| te.id), Some(ids[0]));
     assert_eq!(data(&s, ids[1]).characters, "Two");
     s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
-    preedit(&mut s, "に", None).unwrap();
+    compose(&mut s, "に");
     s.execute("text.edit.begin", &json!({"id": ids[1]})).unwrap();
     assert_eq!(s.ds().unwrap().text_edit.as_ref().map(|te| te.id), Some(ids[1]));
     assert_eq!(data(&s, ids[0]).characters, "One");
+}
+
+/// A file saved while composing over several layers' selected text holds the text as committed.
+#[test]
+fn a_save_during_a_composition_writes_the_committed_text() {
+    let mut s = Session::new();
+    let ids = texts(&mut s, &["One", "Two"]);
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    compose(&mut s, "に");
+    let bytes = crate::cmd::file::FileSnapshot::of(s.ds().unwrap()).encode().unwrap();
+    let (doc, _) = figcraft_format::load_bytes(&bytes).unwrap();
+    for (id, was) in [(ids[0], "One"), (ids[1], "Two")] {
+        assert_eq!(doc.node(id).and_then(|n| n.kind.text()).map(|t| t.characters.as_str()), Some(was));
+    }
 }
 
 /// An IME's byte-counted delete takes the same number of characters from every layer: one

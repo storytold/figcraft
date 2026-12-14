@@ -180,7 +180,6 @@ impl Session {
             // here would replace the IME owner's epoch and drop a composition on a plain gesture.
             // In one of several layers being edited, editing goes on in that one alone. The
             // character is the one clicked, before removing the others left empty moves it.
-            textedit::before_narrowing(self, target)?;
             let idx = self.text_index_at(target, ev.p())?;
             if !textedit::edit_only(self, target)? {
                 return Ok(());
@@ -267,7 +266,6 @@ impl Session {
 
     pub(super) fn text_click(&mut self, id: NodeId, ev: &PointerEvent, extend: bool) -> Result<()> {
         // The character clicked, before removing the layers left empty moves the layer.
-        textedit::before_narrowing(self, id)?;
         let idx = self.text_index_at(id, ev.p())?;
         if !textedit::edit_only(self, id)? {
             return Ok(());

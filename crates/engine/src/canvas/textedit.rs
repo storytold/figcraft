@@ -218,31 +218,12 @@ pub(crate) fn edited_at(s: &Session, p: figcraft_geom::Point, pad: f64) -> Optio
     edited(te).find(|id| ds.doc.world_bounds(*id).is_some_and(|b| b.inflate(pad, pad).contains(p)))
 }
 
-/// Whether a click in layer `id` narrows the edit to it: it is one of several layers being edited.
-fn narrows_to(s: &Session, id: NodeId) -> Result<bool> {
-    Ok(s.ds()?.text_edit.as_ref().is_some_and(|te| !te.others.is_empty() && edited(te).any(|e| e == id)))
-}
-
-/// Before a click in layer `id` narrows the edit ([`edit_only`]) or picks its character: a
-/// composition in progress is abandoned, and the selected text it replaced comes back first, so no
-/// layer goes as emptied for text that was never committed and the click finds the text it shows.
-pub(crate) fn before_narrowing(s: &mut Session, id: NodeId) -> Result<()> {
-    if narrows_to(s, id)? {
-        restore_composed_over(s)?;
-    }
-    Ok(())
-}
-
 /// A click in layer `id`, one of those being edited, puts a caret in that layer alone: editing
 /// goes on there, in the same session and undo step, and the other layers stop taking keys; those
 /// left empty go, as when the edit ends. When `id` went with them (an emptied main component's
 /// text takes its instances' copies), the edit ends instead and this returns false.
 pub(crate) fn edit_only(s: &mut Session, id: NodeId) -> Result<bool> {
-    if !narrows_to(s, id)? {
-        return Ok(true);
-    }
-    before_narrowing(s, id)?;
-    let Some(te) = s.ds()?.text_edit.as_ref() else { return Ok(true) };
+    let Some(te) = s.ds()?.text_edit.as_ref().filter(|te| !te.others.is_empty() && edited(te).any(|e| e == id)) else { return Ok(true) };
     let left: Vec<NodeId> = edited(te).filter(|e| *e != id).collect();
     let before = s.ds()?.doc.clone();
     remove_emptied(s, left, &before)?;
@@ -328,8 +309,6 @@ fn each_layer_in_turn<R>(s: &mut Session, mut f: impl FnMut(&mut Session) -> Res
 
 /// Finish editing: an empty new text layer is removed; the session becomes one undo step.
 pub fn end(s: &mut Session) -> Result<()> {
-    // A composition left uncommitted is dropped, and selected text it replaced comes back.
-    restore_composed_over(s)?;
     let Some(te) = s.ds()?.text_edit.clone() else { return Ok(()) };
     s.ds_mut()?.text_edit = None;
     // A widget's editable field: the typing is put back and the new value goes to the widget's
@@ -399,18 +378,11 @@ fn removed_on_end(doc: &Document, te: &TextEdit) -> Vec<NodeId> {
 /// The document as [`end`] leaves it, for the layers it removes: those and what normalising takes
 /// with them gone. `None` when ending the running edit (or no edit) removes nothing.
 fn after_end(s: &Session) -> Result<Option<Document>> {
-    let ds = s.ds()?;
-    // Ending first cancels a composition, putting back the selected text it replaced.
-    let (doc, te): (&Document, &TextEdit) = match composed_over(ds) {
-        Some((before, te)) => (before, te),
-        None => match ds.text_edit.as_ref() {
-            Some(te) => (&ds.doc, te),
-            None => return Ok(None),
-        },
-    };
+    let doc = s.doc()?;
+    let Some(te) = s.ds()?.text_edit.as_ref() else { return Ok(None) };
     let gone = removed_on_end(doc, te);
     if gone.is_empty() {
-        return Ok(composed_over(ds).map(|(before, _)| (**before).clone()));
+        return Ok(None);
     }
     let mut after = doc.clone();
     for id in gone {
@@ -533,10 +505,6 @@ fn insert_one(s: &mut Session, text: &str) -> Result<()> {
 fn clear_composition(s: &mut Session) -> Result<()> {
     let composing = s.ds().ok().and_then(|d| d.text_edit.as_ref()).is_some_and(|te| te.preedit.is_some());
     if !composing {
-        return Ok(());
-    }
-    // Nothing committed: selected text the composition replaced comes back.
-    if restore_composed_over(s)? {
         return Ok(());
     }
     let ds = s.ds_mut()?;
@@ -1133,9 +1101,18 @@ pub fn ime_surrounding(s: &Session) -> std::result::Result<ImeSurrounding, ImeSu
     let te = ds.text_edit.as_ref().ok_or(ImeSurroundingUnavailable::NotEditing)?;
     let node = ds.doc.node(te.id).ok_or(ImeSurroundingUnavailable::NotText)?;
     let NodeKind::Text(t) = &node.kind else { return Err(ImeSurroundingUnavailable::NotText) };
-    let text = t.characters.as_str();
+    // Composed over a selection, the IME sees the text as shown: the selection gone, the caret
+    // where the composition goes. The document keeps it until the composition commits.
+    let (a, b) = range(te);
+    let shown: String;
+    let (text, caret, anchor) = if te.preedit.is_some() && a < b {
+        shown = t.characters.chars().take(a).chain(t.characters.chars().skip(b)).collect();
+        (shown.as_str(), a, a)
+    } else {
+        (t.characters.as_str(), te.caret, te.anchor)
+    };
     // One pass for both offsets (the caret and anchor are already clamped by `edit`/`select`).
-    let (cursor, anchor) = char_byte_offsets(text, te.caret, te.anchor);
+    let (cursor, anchor) = char_byte_offsets(text, caret, anchor);
     let (selection_start, selection_end) = (cursor.min(anchor), cursor.max(anchor));
     let selection_len = selection_end - selection_start;
     if selection_len > MAX_IME_SURROUNDING_BYTES {
@@ -1171,29 +1148,15 @@ pub fn ime_surrounding(s: &Session) -> std::result::Result<ImeSurrounding, ImeSu
 
 /// Show an IME composition inline at the caret (`cursor` = the IME's cursor inside it, in chars;
 /// default its end). The document doesn't change until the composition is committed with
-/// [`insert`]; an empty `text` cancels it. Starting to compose over a selection deletes it, as
-/// typing would.
+/// [`insert`], which replaces the selection as typing does; an empty `text` cancels it. Composed
+/// over a selection, it shows in the selection's place ([`preedit_doc`]) while the selected text
+/// stays in the document, so a composition cancelled or abandoned (a caret move, a click, the end
+/// of the edit) takes nothing, and a save meanwhile writes the text as committed.
 pub fn preedit(s: &mut Session, text: &str, cursor: Option<usize>) -> Result<()> {
     let Some(te) = s.ds()?.text_edit.clone() else { return Err(EngineError::Other("not editing text".into())) };
     let text: String = text.chars().filter(|c| !c.is_control()).take(MAX_PREEDIT).collect();
     if text.is_empty() && te.preedit.is_none() {
         return Ok(()); // IMEs send empty compositions when idle
-    }
-    // An empty composition cancels it: selected text it replaced comes back.
-    if text.is_empty() && restore_composed_over(s)? {
-        return Ok(());
-    }
-    if !text.is_empty() && te.preedit.is_none() {
-        // Kept until the composition commits, so cancelling it puts the selection back.
-        let replaced = if te.caret != te.anchor {
-            let before = s.ds()?.doc.clone();
-            delete_selection(s)?;
-            let ds = s.ds()?;
-            Some((before, ds.doc.clone(), te.clone()))
-        } else {
-            None
-        };
-        s.ds_mut()?.composing_over = replaced;
     }
     let n = text.chars().count();
     let ds = s.ds_mut()?;
@@ -1223,30 +1186,6 @@ pub fn delete_selection(s: &mut Session) -> Result<bool> {
         Ok(changed)
     })?;
     Ok(any)
-}
-
-/// Cancel a composition that started over selected text: when nothing else changed the document
-/// since, the selected text and every layer's caret and selection come back. False (and nothing
-/// done) otherwise.
-fn restore_composed_over(s: &mut Session) -> Result<bool> {
-    let ds = s.ds_mut()?;
-    let Some((before, te)) = composed_over(ds).map(|(d, t)| (d.clone(), t.clone())) else {
-        ds.composing_over = None;
-        return Ok(false);
-    };
-    ds.composing_over = None;
-    ds.doc = before;
-    ds.text_edit = Some(te);
-    ds.revision += 1;
-    Ok(true)
-}
-
-/// The document and edit a cancelled composition goes back to ([`restore_composed_over`]): set
-/// while one started over selected text is still being composed and nothing else changed since.
-fn composed_over(ds: &crate::DocState) -> Option<(&std::sync::Arc<Document>, &TextEdit)> {
-    let (before, after, te) = ds.composing_over.as_ref()?;
-    let composing = ds.text_edit.as_ref().is_some_and(|t| t.preedit.is_some() && t.editing_session == te.editing_session);
-    (composing && std::sync::Arc::ptr_eq(&ds.doc, after)).then_some((before, te))
 }
 
 /// Longest composition shown (IMEs compose a phrase at a time).
@@ -1281,8 +1220,10 @@ pub fn preedit_doc(s: &Session) -> Option<(Document, (usize, usize), usize)> {
     let pe = te.preedit.as_ref()?;
     let mut doc = (*ds.doc).clone();
     let NodeKind::Text(t) = &mut doc.get_mut(te.id).ok()?.kind else { return None };
-    let at = te.caret.min(t.char_count());
-    t.replace_range(at, at, &pe.text);
+    // Composed over a selection, the composition shows in its place.
+    let len = t.char_count();
+    let (at, end) = (te.caret.min(te.anchor).min(len), te.caret.max(te.anchor).min(len));
+    t.replace_range(at, end, &pe.text);
     crate::normalize(&mut doc, &ds.doc);
     let n = pe.text.chars().count();
     Some((doc, (at, at + n), at + pe.cursor.min(n)))
