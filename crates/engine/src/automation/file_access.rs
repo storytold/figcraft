@@ -1009,6 +1009,18 @@ fn dest_is_staged(
     }
     #[cfg(not(unix))]
     let _ = staged_meta;
+    // Windows: an attributes-only handle (`FILE_READ_ATTRIBUTES`) identifies
+    // the file without read access to its data — a destination replaced
+    // under a write-only ACL still verifies instead of looking concurrent.
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        let mut attr_opts = cap_std::fs::OpenOptions::new();
+        attr_opts.access_mode(0x0080).custom_flags(0x0200_0000);
+        if let Ok(f) = parent.open_with(name, &attr_opts) {
+            return file_identity(&f).map(|now| &now == staged_id);
+        }
+    }
     let mut read_opts = cap_std::fs::OpenOptions::new();
     read_opts.read(true);
     parent.open_with(name, &read_opts).ok().and_then(|f| file_identity(&f)).map(|now| &now == staged_id)
@@ -1286,30 +1298,63 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                             }
                             Ok(())
                         } else if dest_match == Some(true) {
-                            // The destination still is our staged file (the
-                            // folder check failed, not a concurrent writer):
-                            // roll back, restoring any backup atomically.
-                            if let Some(bak) = &backed_up {
-                                match parent_dir.rename(bak, &parent_dir, Path::new(file_name)) {
-                                    Ok(()) => {
+                            // Re-verify immediately before restoring: a writer
+                            // that published between the first lookup and now
+                            // must not be overwritten. The remaining gap is the
+                            // single restoring rename itself.
+                            let dest_now = dest_is_staged(&parent_dir, Path::new(file_name), &staged_meta, &staged_id);
+                            match dest_now {
+                                Some(true) => {
+                                    if let Some(bak) = &backed_up {
+                                        match parent_dir.rename(bak, &parent_dir, Path::new(file_name)) {
+                                            Ok(()) => {
+                                                drop(parent_dir);
+                                                remove_created(created);
+                                                Err(refused("the destination folder changed while it was being written"))
+                                            }
+                                            Err(restore) => Err(std::io::Error::new(
+                                                std::io::ErrorKind::PermissionDenied,
+                                                format!(
+                                                    "the destination folder changed while it was being written and restoring the previous file failed ({restore}); the previous file is kept at {}",
+                                                    bak.display()
+                                                ),
+                                            )),
+                                        }
+                                    } else {
+                                        // Unbacked: the previous file was already
+                                        // replaced by the commit and there is no
+                                        // copy to restore — leave the new file in
+                                        // place and report, rather than deleting
+                                        // the only remaining version.
                                         drop(parent_dir);
                                         remove_created(created);
-                                        Err(refused("the destination folder changed while it was being written"))
+                                        Err(refused(
+                                            "the destination folder changed while it was being written; the replacement was left in place (no backup was possible)",
+                                        ))
                                     }
-                                    Err(restore) => Err(std::io::Error::new(
-                                        std::io::ErrorKind::PermissionDenied,
-                                        format!(
-                                            "the destination folder changed while it was being written and restoring the previous file failed ({restore}); the previous file is kept at {}",
-                                            bak.display()
-                                        ),
-                                    )),
                                 }
-                            } else {
-                                let _ = parent_dir.rename(Path::new(file_name), &parent_dir, &tmp);
-                                let _ = parent_dir.remove_file(&tmp);
-                                drop(parent_dir);
-                                remove_created(created);
-                                Err(refused("the destination folder changed while it was being written"))
+                                Some(false) => {
+                                    if let Some(bak) = &backed_up {
+                                        let _ = parent_dir.remove_file(bak);
+                                    }
+                                    drop(parent_dir);
+                                    remove_created(created);
+                                    Err(refused("the destination was replaced by a concurrent write while it was being written"))
+                                }
+                                None => {
+                                    drop(parent_dir);
+                                    remove_created(created);
+                                    Err(std::io::Error::new(
+                                        std::io::ErrorKind::PermissionDenied,
+                                        match &backed_up {
+                                            Some(bak) => format!(
+                                                "could not verify the destination after commit; the previous file is kept at {}",
+                                                bak.display()
+                                            ),
+                                            None => "could not verify the destination after commit".to_string(),
+                                        },
+                                    ))
+                                }
                             }
                         } else if dest_match == Some(false) {
                             // Another writer's completed replacement sits at
@@ -1473,11 +1518,21 @@ fn ensure_dir_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) -> 
         cur = match cur.open_dir(name) {
             Ok(next) => next,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&at)?;
+                // A concurrent creator winning the mkdir race is found, not
+                // an error (parallel exports share new parents routinely);
+                // the anchored re-open + identity check below still applies,
+                // and the gated cleanup only ever removes what this call
+                // itself created on the paths that created it.
+                let mut created_here = false;
+                match std::fs::create_dir(&at) {
+                    Ok(()) => created_here = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
                 match cur.open_dir(name) {
                     Ok(next) => next,
                     Err(e) => {
-                        if chain.iter().all(|(dir, path)| same_folder(dir, path)) && plain_dir(&at) {
+                        if created_here && chain.iter().all(|(dir, path)| same_folder(dir, path)) && plain_dir(&at) {
                             let _ = std::fs::remove_dir(&at);
                         }
                         return Err(e);
@@ -1647,27 +1702,49 @@ fn write_anchored_unc(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path,
                             }
                             Ok(())
                         } else if dest_match == Some(true) {
-                            // The destination still is our staged file (the
-                            // folder check failed, not a concurrent writer):
-                            // roll back, restoring any backup atomically.
-                            if let Some((_, bak_path)) = &backed_up {
-                                match std::fs::rename(bak_path, resolved) {
-                                    Ok(()) => Err(refused("the destination folder changed while it was being written")),
-                                    Err(restore) => {
-                                        let restore = std::io::Error::new(
-                                            std::io::ErrorKind::PermissionDenied,
-                                            format!(
-                                                "the destination folder changed while it was being written and restoring the previous file failed ({restore}); the previous file is kept at {}",
-                                                bak_path.display()
-                                            ),
-                                        );
-                                        Err(EngineError::Other(format!("{}: {restore}", resolved.display())))
+                            // Re-verify immediately before restoring: a writer
+                            // that published between the first lookup and now
+                            // must not be overwritten. The remaining gap is the
+                            // single restoring rename itself.
+                            let dest_now = dest_is_staged(&parent_dir, Path::new(file_name), &staged_meta, &staged_id);
+                            match dest_now {
+                                Some(true) => {
+                                    if let Some((_, bak_path)) = &backed_up {
+                                        match std::fs::rename(bak_path, resolved) {
+                                            Ok(()) => Err(refused("the destination folder changed while it was being written")),
+                                            Err(restore) => {
+                                                let restore = std::io::Error::new(
+                                                    std::io::ErrorKind::PermissionDenied,
+                                                    format!(
+                                                        "the destination folder changed while it was being written and restoring the previous file failed ({restore}); the previous file is kept at {}",
+                                                        bak_path.display()
+                                                    ),
+                                                );
+                                                Err(EngineError::Other(format!("{}: {restore}", resolved.display())))
+                                            }
+                                        }
+                                    } else {
+                                        // Unbacked: leave the new file in place
+                                        // and report, rather than deleting the
+                                        // only remaining version.
+                                        Err(refused(
+                                            "the destination folder changed while it was being written; the replacement was left in place (no backup was possible)",
+                                        ))
                                     }
                                 }
-                            } else {
-                                let _ = std::fs::rename(resolved, &staging_path);
-                                let _ = remove_anchored(&parent_dir, &tmp);
-                                Err(refused("the destination folder changed while it was being written"))
+                                Some(false) => {
+                                    if let Some((bak_name, _)) = &backed_up {
+                                        let _ = remove_anchored(&parent_dir, bak_name);
+                                    }
+                                    Err(refused("the destination was replaced by a concurrent write while it was being written"))
+                                }
+                                None => Err(EngineError::Other(match &backed_up {
+                                    Some((_, bak_path)) => format!(
+                                        "automation path rejected: could not verify the destination after commit; the previous file is kept at {}",
+                                        bak_path.display()
+                                    ),
+                                    None => "automation path rejected: could not verify the destination after commit".to_string(),
+                                })),
                             }
                         } else if dest_match == Some(false) {
                             // Another writer's completed replacement sits at
