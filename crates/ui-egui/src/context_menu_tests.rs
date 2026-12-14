@@ -390,3 +390,30 @@ fn the_inspect_header_copies_the_selected_layers_link() {
     assert_eq!(rect.link().parse::<figcraft_doc::NodeId>(), Ok(rect));
     assert_eq!(u.app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Link copied"));
 }
+
+#[test]
+fn the_context_menu_moves_selected_layers_to_another_page() {
+    let mut s = Session::new();
+    let source = s.page().unwrap();
+    let destination = id(&s.execute("page.add", &json!({})).unwrap());
+    s.execute("page.rename", &json!({"id": destination, "name": "Destination page"})).unwrap();
+    s.execute("page.select", &json!({"id": source})).unwrap();
+    let a = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 60})).unwrap());
+    let b = id(&s.execute("frame.create", &json!({"x": 150, "y": 0, "width": 100, "height": 60})).unwrap());
+    s.set_selection(vec![a, b]);
+    let mut u = Ui::new(s);
+    u.frame(vec![]);
+    u.app.ui.context_menu = Some((Pos2::new(700.0, 300.0), vec![a, b]));
+    u.frame(vec![]);
+    let at = text_center(&flat(&u.frame_output(vec![]).shapes), "Move to page");
+    u.button(at, true);
+    u.button(at, false);
+    u.frame(vec![]);
+    let at = text_center(&flat(&u.frame_output(vec![]).shapes), "Destination page");
+    u.button(at, true);
+    u.button(at, false);
+    let doc = u.app.session.doc().unwrap();
+    for layer in [a, b] {
+        assert_eq!(doc.node(layer).unwrap().parent, Some(destination));
+    }
+}
