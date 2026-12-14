@@ -2962,12 +2962,11 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
                 app.run(RENAME_COMMAND, json!({"ids": ids}));
             }
         }
+        // The typed description stays in the composer until the drawing is placed
+        // (`generate_vector::place`), so a failure leaves it there to try again.
         Some(Action::GenerateVector(prompt)) => {
-            if !crate::menus::dev_mode_refuses(app, VECTOR_COMMAND) && app.run(VECTOR_COMMAND, json!({"prompt": prompt})).is_some() {
-                // A typed description was used up: the composer is free for the next request.
-                if app.chat.draft.trim() == prompt {
-                    app.chat.draft.clear();
-                }
+            if !crate::menus::dev_mode_refuses(app, VECTOR_COMMAND) {
+                app.run(VECTOR_COMMAND, json!({"prompt": prompt}));
             }
         }
         Some(Action::RemoveImage(i)) if i < app.chat.images.len() => {

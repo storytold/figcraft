@@ -72,27 +72,65 @@ fn the_window_is_asked_with_the_place_the_drawing_goes() {
     assert!(s.execute("vector.generate", &json!({"prompt": "  "})).is_err(), "an empty description is refused");
 
     // Nothing selected: the middle of the view, on the page.
+    let page = s.page().unwrap();
     ex(&mut s, "vector.generate", json!({"prompt": "a settings gear", "size": 48}));
     let r = request(&s).unwrap();
     let view = s.ds().unwrap().view.clone();
     assert_eq!((r["x"].as_f64(), r["y"].as_f64()), (Some(view.cx), Some(view.cy)));
-    assert!(r["parent"].is_null());
+    assert_eq!((r["parent"].as_u64(), r["page"].as_u64()), (Some(page.0), Some(page.0)));
     assert_eq!(r["prompt"], "a settings gear");
 
     // A frame selected: its middle, inside it.
-    let page = s.page().unwrap();
     let frame = s.doc_mut().unwrap().create(page, NodeKind::Frame, "Frame 1", 500.0, 500.0, 200.0, 100.0).unwrap();
     s.set_selection(vec![frame]);
     ex(&mut s, "vector.generate", json!({"prompt": "a settings gear"}));
     let r = request(&s).unwrap();
-    assert_eq!(r["parent"].as_u64(), Some(frame.0));
+    assert_eq!((r["parent"].as_u64(), r["page"].as_u64()), (Some(frame.0), Some(page.0)));
     assert_eq!((r["x"].as_f64(), r["y"].as_f64()), (Some(100.0), Some(50.0)));
 
     // A selected rectangle isn't a place for it: the view.
     let rect = s.doc_mut().unwrap().create(page, NodeKind::Rectangle, "Rectangle 1", 0.0, 0.0, 10.0, 10.0).unwrap();
     s.set_selection(vec![rect]);
     ex(&mut s, "vector.generate", json!({"prompt": "a settings gear"}));
-    assert!(request(&s).unwrap()["parent"].is_null());
+    assert_eq!(request(&s).unwrap()["parent"].as_u64(), Some(page.0));
+}
+
+/// The window's answer: the request's place with the drawing, as `generate_vector::import_params`
+/// sends it when that place still exists.
+fn answer(r: &Value) -> Value {
+    json!({"prompt": r["prompt"], "svg": GEAR, "size": r["size"], "parent": r["parent"], "x": r["x"], "y": r["y"]})
+}
+
+#[test]
+fn the_drawing_goes_where_it_was_asked_for_whatever_is_selected_or_shown_meanwhile() {
+    let mut s = Session::new();
+    s.agent_model = AgentModel::Ready;
+    let page = s.page().unwrap();
+    let frame = s.doc_mut().unwrap().create(page, NodeKind::Frame, "Frame 1", 500.0, 500.0, 200.0, 100.0).unwrap();
+
+    // Asked on the page; a frame is selected before the answer: it stays on the page.
+    ex(&mut s, "vector.generate", json!({"prompt": "gear"}));
+    let on_page = request(&s).unwrap();
+    s.set_selection(vec![frame]);
+    let id = idv(&ex(&mut s, "vector.generate", answer(&on_page)));
+    assert_eq!(node(&s, id).parent, Some(page));
+
+    // Asked in the frame; another page is shown before the answer: it goes in the frame, and what
+    // is selected on the page shown stays selected.
+    s.set_selection(vec![frame]);
+    ex(&mut s, "vector.generate", json!({"prompt": "gear"}));
+    let in_frame = request(&s).unwrap();
+    ex(&mut s, "page.add", json!({}));
+    let other = s.page().unwrap();
+    assert_ne!(other, page);
+    let rect = s.doc_mut().unwrap().create(other, NodeKind::Rectangle, "Rectangle 1", 0.0, 0.0, 10.0, 10.0).unwrap();
+    s.set_selection(vec![rect]);
+    let v = ex(&mut s, "vector.generate", answer(&in_frame));
+    let id = idv(&v);
+    assert_eq!(node(&s, id).parent, Some(frame));
+    assert_eq!(v["page"].as_u64(), Some(page.0));
+    assert_eq!(s.page().unwrap(), other);
+    assert_eq!(s.selection(), vec![rect]);
 }
 
 #[test]
@@ -172,6 +210,10 @@ fn markup_the_importer_cant_read_is_refused_with_its_reason() {
     }
     let err = s.execute("vector.generate", &json!({"prompt": "gear", "svg": "<svg><path d=\"M0 0</svg>"})).unwrap_err();
     assert!(err.to_string().contains("can't be imported"), "{err}");
+    // An answer cut off before `</svg>` reaches the importer, which says what is wrong with it.
+    let unclosed = "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"3\" stroke=\"#000\"/>";
+    let err = s.execute("vector.generate", &json!({"prompt": "gear", "svg": unclosed})).unwrap_err();
+    assert!(err.to_string().contains("can't be imported"), "{err}");
     assert_eq!(node(&s, page).children.len(), count);
     assert_eq!(s.undo_depth().0, depth);
     assert!(s.execute("vector.generate", &json!({"prompt": "gear", "svg": GEAR, "size": 0})).is_err());
@@ -179,8 +221,31 @@ fn markup_the_importer_cant_read_is_refused_with_its_reason() {
 }
 
 #[test]
+fn text_and_images_are_refused_as_they_have_no_editable_points() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let count = node(&s, page).children.len();
+    let depth = s.undo_depth().0;
+    let text = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><text x="2" y="16" font-size="12">Gear</text></svg>"#;
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let image = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><image width="24" height="24" href="data:image/png;base64,{png}"/></svg>"#
+    );
+    // Text comes in only where a font draws it; with none, nothing is drawn, which is refused too.
+    let text_said = if figcraft_text::fontdb::find_face("Inter", "Regular").is_some() { "text" } else { "no shapes" };
+    for (svg, said) in [(text.to_string(), text_said), (image, "image")] {
+        let err = s.execute("vector.generate", &json!({"prompt": "gear", "svg": svg})).unwrap_err();
+        assert!(matches!(&err, EngineError::BadParams { msg, .. } if msg.contains(said)), "{said}: {err}");
+    }
+    assert_eq!(node(&s, page).children.len(), count);
+    assert_eq!(s.undo_depth().0, depth);
+}
+
+#[test]
 fn the_svg_is_found_in_an_answer_with_words_around_it() {
     assert_eq!(svg_markup("Here it is:\n```svg\n<svg a=\"1\"><path/></svg>\n```\nEnjoy"), Some("<svg a=\"1\"><path/></svg>"));
     assert_eq!(svg_markup("no drawing"), None);
-    assert_eq!(svg_markup("</svg> then <svg>"), None);
+    // Never closed: the rest of the answer, for the importer to judge.
+    assert_eq!(svg_markup("Here:\n<svg a=\"1\"><path/>\n"), Some("<svg a=\"1\"><path/>"));
+    assert_eq!(svg_markup("</svg> then <svg>"), Some("<svg>"));
 }

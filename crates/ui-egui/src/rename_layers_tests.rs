@@ -850,7 +850,7 @@ fn a_rename_names_the_selection_in_one_step_and_leaves_the_composer_alone() {
 }
 
 /// Connect `app` to a stand-in model that answers every request with `answer`.
-fn connect(app: &mut crate::FigApp, answer: String) -> Option<std::sync::mpsc::Receiver<String>> {
+pub(crate) fn connect(app: &mut crate::FigApp, answer: String) -> Option<std::sync::mpsc::Receiver<String>> {
     let (base, received) = stand_in(answer)?;
     let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
     p.model = "m".into();

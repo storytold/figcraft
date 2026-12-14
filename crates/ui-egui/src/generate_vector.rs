@@ -120,18 +120,22 @@ pub(crate) fn poll(app: &mut FigApp) {
     }
 }
 
-/// The command's parameters that import `answer` where the request said, or why it can't be.
-pub(crate) fn import_params(request: &Value, answer: &str, parent_exists: bool) -> Result<Value, String> {
+/// The command's parameters that import `answer` where the request said (whatever is selected or
+/// shown now), with `exists` telling which layers are still in the file; or why it can't be.
+pub(crate) fn import_params(request: &Value, answer: &str, exists: impl Fn(u64) -> bool) -> Result<Value, String> {
     let svg = svg_markup(answer).ok_or_else(|| tr("the model's answer held no SVG drawing").to_string())?;
     let mut params = json!({"prompt": request["prompt"], "svg": svg, "size": request["size"]});
     if request["stroke"].is_number() {
         params["stroke"] = request["stroke"].clone();
     }
-    // The frame it was to go in was deleted meanwhile: the middle of the view instead.
-    if !request["parent"].is_u64() || parent_exists {
-        params["parent"] = request["parent"].clone();
+    let still = |key: &str| request[key].as_u64().filter(|id| exists(*id));
+    if let Some(parent) = still("parent") {
+        params["parent"] = json!(parent);
         params["x"] = request["x"].clone();
         params["y"] = request["y"].clone();
+    } else if let Some(page) = still("page") {
+        // The frame it was to go in was deleted meanwhile: the middle of the view, on its page.
+        params["parent"] = json!(page);
     }
     if let Some(o) = params.as_object_mut() {
         o.retain(|_, v| !v.is_null());
@@ -149,11 +153,16 @@ fn place(app: &mut FigApp, job: &Job, answer: &str) {
         app.toast(tr("Developer Mode only inspects: the vector was not placed."));
         return;
     }
-    let parent_exists = job.request["parent"].as_u64().is_some_and(|id| app.session.doc().is_ok_and(|d| d.node(figcraft_doc::NodeId(id)).is_some()));
-    match import_params(&job.request, answer, parent_exists) {
+    let exists = |id: u64| app.session.doc().is_ok_and(|d| d.node(figcraft_doc::NodeId(id)).is_some());
+    match import_params(&job.request, answer, exists) {
         Err(e) => app.toast(trf("Can't generate the vector: {error}", &[("error", &e)])),
         Ok(params) => {
             if app.run(COMMAND, params).is_some() {
+                // Only now is a description typed in the composer used up: after a failure it stays
+                // there to try again. A newer draft is left alone.
+                if job.request["prompt"].as_str().is_some_and(|p| app.chat.draft.trim() == p) {
+                    app.chat.draft.clear();
+                }
                 app.toast(tr("Vector placed: its points are editable."));
             }
         }

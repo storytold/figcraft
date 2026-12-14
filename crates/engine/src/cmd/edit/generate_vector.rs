@@ -4,10 +4,11 @@
 //!
 //! Without `svg` the command checks that a model can be asked and hands the description to the
 //! window, with where the result goes: inside the one selected frame (its middle), else the middle
-//! of the view. The window asks the model and comes back with `svg` and that place, and the
-//! drawing is imported, sized and placed there as one undo step. With `svg` given (an agent's own
-//! drawing) no model is asked. The importer's limits apply, and markup it can't read is refused
-//! with its reason.
+//! of the view, on that page. The window asks the model and comes back with `svg` and that place,
+//! whatever is selected or shown by then, and the drawing is imported, sized and placed there as
+//! one undo step. With `svg` given (an agent's own drawing) no model is asked. The importer's
+//! limits apply, markup it can't read is refused with its reason, and so is a drawing with text or
+//! images, which have no points to edit.
 
 use figcraft_doc::{Document, NodeId, NodeKind};
 use figcraft_geom::Affine;
@@ -29,11 +30,29 @@ pub const MAX_SIZE: f64 = 4096.0;
 const MAX_NAME: usize = 60;
 
 /// The SVG document in a model's answer: from the first `<svg` to the last `</svg>`, so code
-/// fences and words around it are dropped. `None` when the answer holds none.
+/// fences and words around it are dropped. A document that is never closed runs to the end of the
+/// answer, for the importer to say what is wrong with it. `None` when the answer holds no `<svg`.
 pub fn svg_markup(answer: &str) -> Option<&str> {
     let start = answer.find("<svg")?;
-    let end = answer.rfind("</svg>")? + "</svg>".len();
-    answer.get(start..end).filter(|_| end > start)
+    let end = answer.rfind("</svg>").map(|e| e + "</svg>".len()).filter(|e| *e > start).unwrap_or(answer.len());
+    answer.get(start..end).map(str::trim_end)
+}
+
+/// Why layer `n` of an imported drawing isn't a shape whose points edit in vector edit mode, if it
+/// isn't: text, an image, or a layer of another kind.
+fn not_editable(n: &figcraft_doc::Node) -> Option<&'static str> {
+    let image = |paints: &[figcraft_color::Paint]| paints.iter().any(|p| matches!(p.kind, figcraft_color::PaintKind::Image(_)));
+    match n.kind {
+        NodeKind::Text(_) => Some("the SVG holds text, which has no editable points: draw letters as paths"),
+        _ if image(&n.fills) || image(&n.strokes) => Some("the SVG holds an image, which has no editable points: draw it with paths"),
+        NodeKind::Vector { .. }
+        | NodeKind::Rectangle
+        | NodeKind::Ellipse { .. }
+        | NodeKind::Line
+        | NodeKind::Polygon { .. }
+        | NodeKind::Star { .. } => None,
+        _ => Some("the SVG holds layers that aren't shapes with editable points: draw it with paths"),
+    }
 }
 
 /// The description, trimmed: refused when it is empty or longer than [`MAX_PROMPT`] characters.
@@ -70,22 +89,21 @@ fn holds_drawing(doc: &Document, i: NodeId) -> bool {
     })
 }
 
-/// Where the drawing goes: `parent` (a frame), else the one selected frame, else the page; and the
-/// point its middle goes to in that layer's space: `x`, `y`, else the middle of the frame, or of
-/// the view on the page.
+/// Where the drawing goes: `parent` (a page or a frame, on any page), else the one selected frame,
+/// else the current page; and the point its middle goes to in that layer's space: `x`, `y`, else
+/// the middle of the frame, or of the view on a page.
 fn placement(s: &Session, p: &Value) -> Result<(NodeId, f64, f64)> {
     let page = s.page()?;
     let doc = s.doc()?;
     let parent = match id(p, "parent") {
-        Some(i) if i == page => page,
-        Some(i) if holds_drawing(doc, i) && doc.page_of(i) == Some(page) => i,
-        Some(i) => return Err(bad(CMD, format!("`parent` {} is not a frame on the current page that can hold the drawing", i.0))),
+        Some(i) if doc.node(i).is_some_and(|n| n.is_page()) || holds_drawing(doc, i) => i,
+        Some(i) => return Err(bad(CMD, format!("`parent` {} is not a page, or a frame that can hold the drawing", i.0))),
         None => {
             let sel = s.selection();
             sel.first().copied().filter(|i| sel.len() == 1 && holds_drawing(doc, *i)).unwrap_or(page)
         }
     };
-    let middle = if parent == page {
+    let middle = if doc.node(parent).is_some_and(|n| n.is_page()) {
         let v = &s.ds()?.view;
         (v.cx, v.cy)
     } else {
@@ -142,8 +160,10 @@ pub(crate) fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Disabled(CMD.into(), why.into()));
     }
     let doc = ds.uid;
-    let parent = (parent != s.page()?).then_some(parent.0);
-    let request = json!({"doc": doc, "prompt": prompt, "size": size.unwrap_or(DEFAULT_SIZE), "stroke": stroke, "parent": parent, "x": x, "y": y});
+    // The place as it is now, page included: the drawing goes there however the selection or the
+    // page changes while the model draws. `page` is where it goes when the frame is deleted meanwhile.
+    let page = s.doc()?.page_of(parent).unwrap_or(s.page()?);
+    let request = json!({"doc": doc, "prompt": prompt, "size": size.unwrap_or(DEFAULT_SIZE), "stroke": stroke, "parent": parent.0, "page": page.0, "x": x, "y": y});
     s.request_ui("agent.generateVector", request);
     Ok(json!({"sent": true}))
 }
@@ -161,8 +181,13 @@ fn import(s: &mut Session, prompt: &str, svg: &str, size: f64, stroke: Option<f6
         let id = imported.frame;
         let layers = doc.subtree(id);
         // The layers that draw: paths come in as vectors, circles and rectangles as the shapes they
-        // are (vector edit mode turns those into vectors when it opens on them).
-        let shapes = layers.iter().filter(|i| doc.node(**i).is_some_and(|n| !n.kind.is_container())).count();
+        // are (vector edit mode turns those into vectors when it opens on them). Text and images
+        // have no points to edit, so a drawing with them is refused.
+        let drawn: Vec<&figcraft_doc::Node> = layers.iter().filter_map(|i| doc.node(*i)).filter(|n| !n.kind.is_container()).collect();
+        if let Some(why) = drawn.iter().find_map(|n| not_editable(n)) {
+            return Err(bad(CMD, why));
+        }
+        let shapes = drawn.len();
         if shapes == 0 {
             return Err(bad(CMD, "the SVG draws no shapes"));
         }
@@ -186,15 +211,19 @@ fn import(s: &mut Session, prompt: &str, svg: &str, size: f64, stroke: Option<f6
         crate::normalize(s.doc_mut()?, &before);
         Ok((id, imported.notes, shapes))
     })?;
-    s.set_selection(vec![id]);
-    Ok(json!({"id": id, "shapes": shapes, "notes": notes}))
+    // Selected when it is on the page shown; one placed on another page leaves this selection be.
+    let page = s.doc()?.page_of(id);
+    if page == Some(s.page()?) {
+        s.set_selection(vec![id]);
+    }
+    Ok(json!({"id": id, "page": page.map(|p| p.0), "shapes": shapes, "notes": notes}))
 }
 
 pub(crate) fn spec() -> CommandSpec {
     crate::spec!(
         CMD,
         "Generate vector",
-        "{prompt (what to draw, such as \"a settings gear\"; at most 1000 characters), size? (px of its longer side, above 0 to 4096; default 24), stroke? (px: every stroke this wide; default: as drawn, scaled with it), svg? (the drawing as SVG markup: imported as given, no model is asked), parent? (a frame on the current page to put it in; default: the one selected frame, else the page), x?, y? (its middle in the parent's space; default: the middle of the frame, else of the view)}  the AI model connected in the Agent tab draws the description as SVG; it is imported as a frame of editable vector layers (strokes stay strokes with their weight, caps and joins), sized and placed as one undo step and selected. Without svg the window asks the model and places the drawing when it answers → {sent}; refused when no model is connected, it is connected through a command-line agent (which runs with tools of its own setup) or a vector is already being drawn. With svg → {id, shapes (the drawn layers made: paths as vectors, circles and rectangles as those shapes), notes (what the importer couldn't keep)}; refused with the importer's reason when it can't read the markup or the markup is past its limits",
+        "{prompt (what to draw, such as \"a settings gear\"; at most 1000 characters), size? (px of its longer side, above 0 to 4096; default 24), stroke? (px: every stroke this wide; default: as drawn, scaled with it), svg? (the drawing as SVG markup: imported as given, no model is asked), parent? (a page, or a frame on any page, to put it in; default: the one selected frame, else the current page), x?, y? (its middle in the parent's space; default: the middle of the frame, else of the view)}  the AI model connected in the Agent tab draws the description as SVG; it is imported as a frame of editable vector layers (strokes stay strokes with their weight, caps and joins), sized and placed as one undo step and selected (when on the page shown). Without svg the window asks the model and places the drawing where the command was run (that frame, or that page), whatever is selected or shown when it answers → {sent}; refused when no model is connected, it is connected through a command-line agent (which runs with tools of its own setup) or a vector is already being drawn. With svg → {id, page, shapes (the drawn layers made: paths as vectors, circles and rectangles as those shapes), notes (what the importer couldn't keep)}; refused with the importer's reason when it can't read the markup (an unclosed <svg> included) or the markup is past its limits, and refused when it draws no shapes or holds text or images, which have no editable points",
         false,
         generate
     )
