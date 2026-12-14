@@ -340,7 +340,7 @@ impl FigApp {
         crate::design_paste::poll(self);
         // An overlay background scrub whose row went away last frame is its own undo step before
         // this frame's requests and keys edit or undo.
-        crate::proto_panel::finish_lost_scrub(self, &ctx);
+        crate::proto_panel::finish_lost_scrub(self, &ctx, false);
         // Control requests run first so their results reflect this frame.
         crate::control::drain(self, &ctx);
         windows::requests(self, &ctx);
@@ -601,8 +601,9 @@ impl FigApp {
             live::dialog_keys(self, &ctx);
             super::shortcuts_panel::keys(self, &ctx);
             dialogs::keys(self, &ctx);
-            // The editor may have closed under a scrub this frame (a press on the canvas).
-            crate::proto_panel::finish_lost_scrub(self, &ctx);
+            // The editor may have closed under a scrub this frame (a press on the canvas), or the
+            // interface been hidden: the panels drew its row this frame if it still shows.
+            crate::proto_panel::finish_lost_scrub(self, &ctx, true);
             shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
             menus::popups(self, &ctx);
             variable_ui::picker(self, &ctx);

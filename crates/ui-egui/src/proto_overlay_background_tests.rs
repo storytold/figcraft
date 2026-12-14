@@ -63,11 +63,11 @@ fn build(s: &mut Session) -> (NodeId, NodeId, NodeId) {
 
 /// The picker on the button's overlay background in the open file.
 fn target(u: &Ui, btn: NodeId) -> PickerTarget {
-    let action = u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions[0].clone();
+    let doc = u.app.session.doc().unwrap();
     PickerTarget::OverlayBackground {
         slot: slot(btn),
         document: u.app.session.ds().unwrap().uid,
-        action: crate::colorpicker::overlay_identity(&action),
+        actions: crate::colorpicker::overlay_identity(doc, &slot(btn)).expect("an Open overlay action"),
     }
 }
 
@@ -243,6 +243,56 @@ fn undo_right_after_the_editor_closes_under_a_scrub_undoes_the_scrub() {
     }
 }
 
+/// Show/Hide UI during a held scrub stops drawing its row while the editor stays open: undo on
+/// the first hidden frame undoes the scrub, not an older edit.
+#[test]
+fn undo_on_the_first_frame_the_interface_is_hidden_undoes_the_scrub() {
+    let (mut u, _, _, btn) = setup();
+    let steps = undo_steps(&u);
+    let (from, _) = start_scrub(&mut u, btn);
+    u.frame(key(Key::Backslash, cmd()));
+    assert!(u.app.session.ds().unwrap().view.ui_hidden, "the interface is hidden");
+    assert_eq!(crate::proto_panel::editor(&u.ctx), Some((btn, 0)), "the editor is still the open one");
+    u.frame(key(Key::Z, cmd()));
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the scrub was finished");
+    assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "the scrub undone");
+    assert_eq!(undo_steps(&u), steps, "nothing older undone");
+    u.frame(vec![pointer(pos2(from.x + 40.0, from.y), false)]);
+}
+
+/// Another window's frame during a held scrub (a detached window on another file redrawing) says
+/// nothing of the scrub's row: the drag stays one undo step.
+#[test]
+fn another_windows_frame_leaves_a_held_scrub_alone() {
+    let (mut u, _, _, btn) = setup();
+    u.app.session.execute("file.new", &json!({"name": "Other"})).unwrap();
+    u.app.session.active = 0;
+    settle(&mut u);
+    let steps = undo_steps(&u);
+    let (from, _) = start_scrub(&mut u, btn);
+    for k in 6..=10 {
+        // The other window draws its file between this one's frames.
+        u.app.session.active = 1;
+        let id = egui::ViewportId::from_hash_of("other window");
+        let mut other = egui::RawInput { viewport_id: id, ..Default::default() };
+        other.viewports.insert(id, egui::ViewportInfo::default());
+        let _ = u.ctx.run_ui(other, |ui| {
+            crate::proto_panel::finish_lost_scrub(&mut u.app, ui.ctx(), false);
+            crate::proto_panel::finish_lost_scrub(&mut u.app, ui.ctx(), true);
+        });
+        u.app.session.active = 0;
+        u.frame(vec![Event::PointerMoved(pos2(from.x + 8.0 * k as f32, from.y))]);
+    }
+    let held = background(&u, btn).expect("a background").a;
+    u.frame(vec![pointer(pos2(from.x + 80.0, from.y), false)]);
+    settle(&mut u);
+    assert!(u.app.session.ds().unwrap().interaction.is_none());
+    assert_eq!(undo_steps(&u), steps + 1, "the whole drag is one undo step");
+    assert!(held > dim().a);
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "one undo restores it");
+}
+
 /// The next edit after the editor closes under a scrub gets its own undo step.
 #[test]
 fn an_edit_right_after_the_editor_closes_under_a_scrub_gets_its_own_step() {
@@ -294,18 +344,65 @@ fn a_scrub_held_across_a_file_switch_stays_in_its_file() {
 /// Another action moved into the picker's place dismisses it rather than taking its colours.
 #[test]
 fn the_picker_closes_when_another_action_takes_its_place() {
-    let (mut u, a, _, btn) = setup();
-    let second = json!({"type": "openOverlay", "dest": a, "background": "#FF000080"});
-    u.app.run("proto.action.add", json!({"id": btn, "index": 0, "action": second}));
+    // Another overlay, and one the same as the picker's but for its background.
+    for same_but_background in [false, true] {
+        let (mut u, a, _, btn) = setup();
+        let red = Color::from_hex("#FF000080").unwrap();
+        let second = match u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions[0].clone() {
+            Action::OpenOverlay { dest, position, close_on_outside, offset, anchor, .. } => Action::OpenOverlay {
+                dest: if same_but_background { dest } else { a },
+                position,
+                close_on_outside,
+                background: Some(red),
+                offset,
+                anchor,
+            },
+            other => panic!("{other:?}"),
+        };
+        u.app.run("proto.action.add", json!({"id": btn, "index": 0, "action": second}));
+        settle(&mut u);
+        let at = swatch(&mut u, btn);
+        click(&mut u, at);
+        assert_eq!(u.app.ui.picker, Some(target(&u, btn)));
+        u.app.run("proto.action.move", json!({"id": btn, "index": 0, "path": [0], "to": 1}));
+        settle(&mut u);
+        assert_eq!(u.app.ui.picker, None, "the picker was for the action that moved away (same but background: {same_but_background})");
+        let actions = u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions.clone();
+        let bg = |i: usize| match &actions[i] {
+            Action::OpenOverlay { background, .. } => background.map(|c| c.to_rgba8()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((bg(0), bg(1)), (Some(red.to_rgba8()), Some(dim().to_rgba8())), "both keep their own backgrounds");
+    }
+}
+
+/// The picker's eyedropper samples the canvas for the overlay background: the press on the canvas
+/// doesn't close the interaction editor, and with it the picker, before the colour arrives.
+#[test]
+fn the_pickers_eyedropper_colours_the_overlay_background() {
+    let (mut u, _, _, btn) = setup();
+    u.app.run("node.set", json!({"ids": [btn], "props": {"fill": "#3366FF"}}));
     settle(&mut u);
     let at = swatch(&mut u, btn);
     click(&mut u, at);
     assert_eq!(u.app.ui.picker, Some(target(&u, btn)));
-    u.app.run("proto.action.move", json!({"id": btn, "index": 0, "path": [0], "to": 1}));
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let b = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.role() == Role::Button && n.label() == Some("Pick color (I)"))
+        .and_then(|n| n.bounds())
+        .expect("the eyedropper button");
+    click(&mut u, pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
+    assert!(u.app.session.tool.pick_only, "the eyedropper is sampling for the picker");
+    // On the blue button, in the frame the editor sits beside.
+    let on_blue = u.app.to_screen(80.0, 40.0);
+    click(&mut u, on_blue);
     settle(&mut u);
-    assert_eq!(u.app.ui.picker, None, "the picker was for the action that moved away");
-    let actions = u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions.clone();
-    assert!(matches!(actions[1], Action::OpenOverlay { background: Some(c), .. } if c.to_rgba8() == dim().to_rgba8()));
+    assert_eq!(background(&u, btn).map(|c| c.with_alpha(1.0).to_hex()), Some("3366FF".to_string()), "the backdrop takes the sampled colour");
+    assert_eq!(crate::proto_panel::editor(&u.ctx), Some((btn, 0)), "the editor stays open");
+    assert!(matches!(u.app.ui.picker, Some(PickerTarget::OverlayBackground { .. })), "and its picker");
 }
 
 #[test]
