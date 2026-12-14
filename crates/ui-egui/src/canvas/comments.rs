@@ -68,6 +68,9 @@ pub struct CommentUi {
     /// Images pasted into a composer that the browser is still reading: each paste's number, its
     /// composer, and its size, held from the message's room until the read ends.
     reading: Vec<(u64, Composing, u64)>,
+    /// The composer the file pick or drop being read was started from (it is read while the app's
+    /// pending dialog is).
+    picking: Option<Composing>,
     /// The number the next such paste gets.
     next_paste: u64,
 }
@@ -116,6 +119,7 @@ impl Default for CommentUi {
             composer: 0,
             reading: Vec::new(),
             next_paste: 0,
+            picking: None,
         }
     }
 }
@@ -673,7 +677,7 @@ enum Ask {
 /// the names in `people` (arrows choose, Enter or Tab or a click inserts, Escape dismisses). With
 /// `pending` (a new message), the images going with it show above the field, each with a button
 /// that takes it off, and an image button asks to attach another; such a message may post with
-/// images and no text.
+/// images and no text. While an image for it is still `loading`, it says so and doesn't post.
 fn composer(
     ui: &mut Ui,
     id: Id,
@@ -684,6 +688,7 @@ fn composer(
     pick: &mut MentionPick,
     existing_images: bool,
     mut pending: Option<&mut Vec<Pending>>,
+    loading: bool,
 ) -> Ask {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
@@ -692,6 +697,10 @@ fn composer(
     if let Some(list) = pending.as_deref_mut().filter(|l| !l.is_empty()) {
         pending_row(ui, &t, list);
         ui.add_space(6.0);
+    }
+    if loading {
+        ui.label(egui::RichText::new(tr("Loading image…")).font(regular(11.0)).color(t.text_secondary));
+        ui.add_space(4.0);
     }
     let has_images = existing_images || pending.as_deref().is_some_and(|l| !l.is_empty());
     // The picker's keys and Enter, before the text field sees them.
@@ -739,14 +748,14 @@ fn composer(
                 attach = icons::button(ui, Icon::Image, 24.0, false, tr("Attach image or GIF")).clicked();
             }
             let (br, bresp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-            let ready = !text.trim().is_empty() || has_images;
+            let ready = (!text.trim().is_empty() || has_images) && !loading;
             ui.painter().circle_filled(br.center(), 12.0, if ready { ACCENT } else { t.hover });
             let c = br.center();
             let col = if ready { Color32::WHITE } else { t.icon_secondary };
             ui.painter().line_segment([c + vec2(0.0, 5.0), c + vec2(0.0, -5.0)], Stroke::new(1.6, col));
             ui.painter().line_segment([c + vec2(-4.0, -1.0), c + vec2(0.0, -5.0)], Stroke::new(1.6, col));
             ui.painter().line_segment([c + vec2(4.0, -1.0), c + vec2(0.0, -5.0)], Stroke::new(1.6, col));
-            if bresp.on_hover_text(tr("Post")).clicked() {
+            if bresp.on_hover_text(if loading { tr("Loading image…") } else { tr("Post") }).clicked() {
                 submit = true;
             }
         });
@@ -803,7 +812,7 @@ fn composer(
             *pick = MentionPick::default();
         }
     }
-    if submit && (!text.trim().is_empty() || has_images) {
+    if submit && !loading && (!text.trim().is_empty() || has_images) {
         Ask::Post
     } else if attach {
         Ask::Attach
@@ -990,12 +999,29 @@ fn attach(app: &mut FigApp, name: String, bytes: Vec<u8>) {
     }
 }
 
+/// A file pick or drop for the composer being written in is about to start (unless another dialog
+/// is open, and then it doesn't): its message waits for it ([`loading`]).
+fn started_reading(app: &mut FigApp) {
+    if app.pending_dialog.is_none() {
+        app.ui.comments.picking = Some(composing_here(app));
+    }
+}
+
+/// Whether an image for the composer being written in is still being read: a browser paste, or a
+/// file pick or drop. Its message doesn't post until it has come (or couldn't be read).
+fn loading(app: &FigApp) -> bool {
+    let to = composing_here(app);
+    let cu = &app.ui.comments;
+    cu.reading.iter().any(|r| r.1 == to) || (app.pending_dialog.is_some() && cu.picking == Some(to))
+}
+
 /// Ask for an image file to attach to the message being written (still that message's when the
 /// pick comes back, or it is left out).
 fn pick_image(app: &mut FigApp) {
     let composing = app.ui.comments.composing();
     // What the message's images may still add up to: a browser refuses a larger file before reading it.
     let left = Attachment::MAX_BYTES.saturating_sub(app.ui.comments.pending.iter().map(|p| p.data.byte_len()).sum::<u64>());
+    started_reading(app);
     app.pick_file_at_most(tr("Attach image or GIF"), &crate::colorpicker::IMAGE_FILES, true, Some(left), move |app, file| {
         if app.ui.comments.composing() != composing {
             return;
@@ -1128,6 +1154,7 @@ fn take_drop(app: &mut FigApp, ctx: &egui::Context, area: Rect) {
         return;
     }
     let composing = app.ui.comments.composing();
+    started_reading(app);
     app.start_pick(
         move |_| {
             Box::pin(async move {
@@ -1329,6 +1356,7 @@ fn message(
                             pick,
                             !m.attachments.is_empty(),
                             None,
+                            false,
                         ) == Ask::Post
                         {
                             let mut p = message_params(id, i);
@@ -1458,11 +1486,12 @@ fn draft_composer(app: &mut FigApp, ctx: &egui::Context, at: Pos2, bounds: Rect,
     let mut pick = std::mem::take(&mut app.ui.comments.mention);
     let mut pending = std::mem::take(&mut app.ui.comments.pending);
     let field = Id::unique("comment_draft_text");
+    let loading = loading(app);
     let mut ask = Ask::Nothing;
     let area = egui::Area::new(Id::unique("comment_draft")).order(egui::Order::Foreground).fixed_pos(popover_pos(at, bounds)).show(ctx, |ui| {
         popover_frame(&t).show(ui, |ui| {
             ui.set_width(POPOVER_W - 24.0);
-            ask = composer(ui, field, &mut text, tr("Add a comment"), &people, &me, &mut pick, false, Some(&mut pending));
+            ask = composer(ui, field, &mut text, tr("Add a comment"), &people, &me, &mut pick, false, Some(&mut pending), loading);
         });
     });
     app.ui.comments.mention = pick;
@@ -1543,6 +1572,7 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     let mut pending = std::mem::take(&mut app.ui.comments.pending);
     let mut act: Option<Act> = None;
     let mut post = false;
+    let loading = loading(app);
     let cx = ThreadCtx { c: &c, me: &me, people: &people, images: &doc.images, profile: doc.color_profile };
     let area = egui::Area::new(Id::unique("comment_thread")).order(egui::Order::Foreground).fixed_pos(popover_pos(anchor, bounds)).show(ctx, |ui| {
         popover_frame(&t).show(ui, |ui| {
@@ -1589,7 +1619,7 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
                     message(ui, &cx, i, m, &mut editing, &mut pick, &mut act);
                 }
             });
-            match composer(ui, reply_id(id), &mut reply, tr("Reply"), &people, &me, &mut pick, false, Some(&mut pending)) {
+            match composer(ui, reply_id(id), &mut reply, tr("Reply"), &people, &me, &mut pick, false, Some(&mut pending), loading) {
                 Ask::Post => post = true,
                 Ask::Attach => act = Some(Act::Attach),
                 Ask::Nothing => {}

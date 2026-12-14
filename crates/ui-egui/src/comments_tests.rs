@@ -1050,7 +1050,7 @@ impl Services for Slow {
 }
 
 #[test]
-fn an_image_read_that_finishes_after_the_reply_went_stays_out_of_the_next_one() {
+fn a_reply_waits_for_an_image_still_being_picked() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let mut s = Session::new();
     let id = add(&mut s, 100.0, 100.0, "Review", "Sam");
@@ -1062,17 +1062,25 @@ fn an_image_read_that_finishes_after_the_reply_went_stays_out_of_the_next_one() 
     u.frames(2, Vec::new);
     let button = control(&mut u, egui::accesskit::Role::Button, "Attach image or GIF").expect("reply attachment button");
     click(&mut u, button.center());
-    // The reply goes while the image is still on its way.
-    u.app.ui.comments.reply = "Looks good".into();
-    u.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("comment_reply", id))));
-    u.frame(vec![]);
+    // Enter while the image is still on its way: the reply waits, and says why.
+    writing_reply(&mut u, id, "Looks good");
     key(&mut u, Key::Enter, Modifiers::NONE);
     let replies = |u: &Ui| u.app.session.doc().unwrap().comment(id).unwrap().replies.clone();
-    assert_eq!(replies(&u).iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Looks good"]);
+    assert!(replies(&u).is_empty(), "not posted yet");
+    assert_eq!(u.app.ui.comments.reply, "Looks good", "the text is kept");
+    // A fresh AccessKit tree (once on, an update holds only what changed).
+    u.ctx.disable_accesskit();
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    assert!(nodes.iter().any(|(_, n)| n.label() == Some("Loading image…")), "the composer says it is loading");
+    // Once it has come, the reply goes with it.
     released.store(true, Ordering::SeqCst);
     u.frames(3, Vec::new);
-    assert_eq!((comments(&u)["open"].as_u64(), comments(&u)["pending"].clone()), (Some(id), json!([])), "the next reply starts empty");
-    assert!(replies(&u).iter().all(|r| r.attachments.is_empty()));
+    assert_eq!(comments(&u)["pending"], json!(["late.png"]));
+    writing_reply(&mut u, id, "Looks good");
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(replies(&u).iter().map(|r| (r.text.as_str(), r.attachments.len())).collect::<Vec<_>>(), [("Looks good", 1)]);
 }
 
 #[test]
@@ -1198,10 +1206,20 @@ fn a_browser_paste_goes_only_to_the_composer_it_was_pasted_in() {
     u.app.comment_paste_arrived(paste, Ok(png()));
     key(&mut u, Key::Enter, Modifiers::NONE);
     assert_eq!(replies(&u).last().map(|r| r.attachments.len()), Some(1), "posted with the image");
-    // Two reads at once: the first reply goes before its image comes, the second waits for its own.
-    writing_reply(&mut u, id, "Without");
-    let first = browser_paste(&mut u, size);
+    // Enter before the image has come: the reply waits for it, then goes with it.
+    writing_reply(&mut u, id, "Waited");
+    let waited = browser_paste(&mut u, size);
     key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!((replies(&u).len(), u.app.ui.comments.reply.as_str()), (1, "Waited"), "not posted yet, the text kept");
+    u.app.comment_paste_arrived(waited, Ok(png()));
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(replies(&u).last().map(|r| (r.text.as_str(), r.attachments.len())), Some(("Waited", 1)));
+    // Two reads at once, the first for a composer that closed meanwhile: only the second is the new one's.
+    writing_reply(&mut u, id, "");
+    let first = browser_paste(&mut u, size);
+    u.app.ui.comments.close();
+    u.app.ui.comments.show(id);
+    u.frame(vec![]);
     writing_reply(&mut u, id, "Next");
     let second = browser_paste(&mut u, size);
     u.app.comment_paste_arrived(first, Ok(png()));
@@ -1210,7 +1228,6 @@ fn a_browser_paste_goes_only_to_the_composer_it_was_pasted_in() {
     u.app.comment_paste_arrived(second, Ok(png()));
     u.frame(vec![]);
     assert_eq!(comments(&u)["pending"], json!([""]), "the second is");
-    assert!(replies(&u).iter().find(|r| r.text == "Without").is_some_and(|r| r.attachments.is_empty()));
     // A read that ends after the composer closed goes nowhere: not to the canvas either.
     let late = browser_paste(&mut u, size);
     u.app.ui.comments.close();
@@ -1218,6 +1235,18 @@ fn a_browser_paste_goes_only_to_the_composer_it_was_pasted_in() {
     u.app.comment_paste_arrived(late, Ok(png()));
     u.frames(2, Vec::new);
     assert_eq!((comments(&u)["pending"].clone(), u.app.session.doc().unwrap().nodes().count()), (json!([]), nodes));
+    // A new comment waits the same way.
+    let threads = u.app.session.doc().unwrap().comments.len();
+    start_draft(&mut u.app, 150.0, 150.0);
+    u.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("comment_draft_text")));
+    u.frame(vec![]);
+    let pasted = browser_paste(&mut u, size);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(u.app.session.doc().unwrap().comments.len(), threads, "not posted yet");
+    u.app.comment_paste_arrived(pasted, Ok(png()));
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!((doc.comments.len(), doc.comments.last().map(|c| c.first.attachments.len())), (threads + 1, Some(1)));
 }
 
 #[test]
