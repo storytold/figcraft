@@ -2,8 +2,8 @@ use super::cycles::expansion_layers;
 use super::diff::diff_groups;
 use super::instances::{Carry, apply_prop, carry_overrides, carry_prop_bindings, copy_group, field_group, follow_variant_resizing, path_map};
 use super::{
-    Affine, BTreeMap, BTreeSet, DocError, Document, MAX_DEPTH, Node, NodeId, NodeKind, SLOT, Sizing, Value, default_instance_name, default_props,
-    holds_content, inside_instance, is_slot, owning_component, variant_set,
+    Affine, BTreeMap, BTreeSet, DocError, Document, MAX_DEPTH, Node, NodeGuid, NodeId, NodeKind, SLOT, Sizing, Value, default_instance_name,
+    default_props, holds_content, inside_instance, is_slot, owning_component, variant_set,
 };
 
 /// `spare`: layers the outer rebuild didn't reuse that were below `inst` (a swapped nested
@@ -234,6 +234,9 @@ fn copy_layers(
         n.overrides.clear();
         n.prop_refs.clear();
         let prev = old.get(&nid);
+        // A copy made for the first time gets a token of its own; one rebuilt by a later sync
+        // keeps the token of the copy it replaces (see `NodeGuid`).
+        n.guid = prev.map_or_else(NodeGuid::fresh, |o| o.guid);
         // Annotations belong to the layer they were added to, not to its copies.
         n.annotations = prev.map(|o| o.annotations.clone()).unwrap_or_default();
         n.measurements = prev.map(|o| o.measurements.clone()).unwrap_or_default();
@@ -460,6 +463,8 @@ fn fresh_root(
     let order: Vec<NodeId> = comp.children.iter().filter_map(|c| map.get(c).copied()).filter(|c| doc.contains(*c)).collect();
     let mut fresh = comp.clone();
     fresh.id = inst;
+    // The instance root is the layer being synced, not the main: it keeps its own token.
+    fresh.guid = root.guid;
     fresh.parent = root.parent;
     fresh.children = order;
     fresh.transform = root.transform;

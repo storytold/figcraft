@@ -490,10 +490,150 @@ impl NodeKind {
     }
 }
 
+/// A layer's generation token: assigned when the layer is made and again when it is copied, and
+/// never changed while the layer lives, so undoing a deletion restores the same token with the
+/// same layer. [`NodeId`]s are rewound by undo snapshots and so are reused by the next layer made
+/// after an undo (#3604); a plugin holding an old id can then mistake the new layer for the one it
+/// meant. Comparing ids together with this token tells the two layers apart.
+///
+/// Serialized as a 32-digit hex string in text formats (a JSON number would lose bits past 2^53
+/// in plugin hosts) and as a bare `u128` in binary ones. `ZERO` is "no token": layers from files
+/// saved before tokens existed read as `ZERO`, are left out of the file again, and readers treat
+/// them by id alone until the layer is copied or remade.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeGuid(pub u128);
+
+impl NodeGuid {
+    /// No token (a layer from a file saved before tokens existed).
+    pub const ZERO: NodeGuid = NodeGuid(0);
+
+    /// Whether this is [`ZERO`](Self::ZERO): no token, only the id identifies the layer.
+    pub fn is_zero(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// A token no earlier call in this process returned. The counter lives outside the document,
+    /// so restoring an undo snapshot (which rewinds the document's own id counter) cannot rewind
+    /// it. The seed is per-runtime entropy (see `seed_material`), so another process's (or tab's)
+    /// sequence does not line up with this one's either.
+    pub fn fresh() -> NodeGuid {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let seed = *SEED.get_or_init(seed_material);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Both halves are bijections of `n` for a fixed seed, so distinct counters never collide.
+        let lo = mix64(n ^ seed);
+        let hi = mix64(n.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seed.rotate_left(32));
+        let v = ((u128::from(hi)) << 64) | u128::from(lo);
+        NodeGuid(if v == 0 { 1 } else { v })
+    }
+}
+
+/// This runtime's seed for [`NodeGuid::fresh`]: its random bytes (where it has any) mixed with
+/// its clock. Two runtimes must not share a seed — on the web every tab would otherwise mint the
+/// same tokens in the same order, and saved-and-synced files would carry the duplicates.
+pub(crate) fn seed_material() -> u64 {
+    mix_seed(random_bytes(), clock_bits())
+}
+
+/// Mix a runtime's random bytes (when it has any) with its clock reading into a seed. Pure, so
+/// the mixing is testable on every platform; which inputs a platform supplies is `random_bytes`
+/// and `clock_bits` below.
+pub(crate) fn mix_seed(random: Option<[u8; 8]>, clock: u64) -> u64 {
+    let random = random.map_or(0x9E37_79B9_7F4A_7C15, u64::from_le_bytes);
+    mix64(clock ^ random.rotate_left(32) ^ 0xD1B5_4A32_D192_ED03)
+}
+
+/// Eight bytes from the platform's random source, where it has one: the browser's
+/// `crypto.getRandomValues` on wasm (eight bytes make two tabs' token sequences unrelated, where
+/// a clock alone could still collide within the same millisecond). Native builds have none here
+/// and rely on the clock below (system time and pid), which no other process shares either.
+#[cfg(target_arch = "wasm32")]
+fn random_bytes() -> Option<[u8; 8]> {
+    let window = web_sys::window()?;
+    let crypto = window.crypto().ok()?;
+    let mut bytes = [0u8; 8];
+    crypto.get_random_values_with_u8_array(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn random_bytes() -> Option<[u8; 8]> {
+    None
+}
+
+/// The runtime clock as seed bits: system time (and pid) natively; the browser's `Date.now`
+/// mixed with the standard library's per-process hash keys on wasm — the fallback when `crypto`
+/// is unavailable (a non-secure context), and still per-runtime through the load-time clock.
+#[cfg(not(target_arch = "wasm32"))]
+fn clock_bits() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    now ^ u64::from(std::process::id()).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn clock_bits() -> u64 {
+    use std::hash::BuildHasher as _;
+    let keys = std::collections::hash_map::RandomState::new().hash_one(0u8);
+    js_sys::Date::now().to_bits() ^ keys
+}
+
+/// SplitMix64's finalizer: a bijection on `u64` that avalanches the counter's bits.
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+impl std::fmt::Display for NodeGuid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+
+impl Serialize for NodeGuid {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() { serializer.serialize_str(&self.to_string()) } else { serializer.serialize_u128(self.0) }
+    }
+}
+
+impl<'de> Deserialize<'de> for NodeGuid {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Hex;
+        impl serde::de::Visitor<'_> for Hex {
+            type Value = NodeGuid;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a guid as 32 hex digits (or an empty string for none)")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<NodeGuid, E> {
+                let hex: String = s.chars().filter(|c| *c != '-').collect();
+                if hex.is_empty() {
+                    return Ok(NodeGuid::ZERO);
+                }
+                u128::from_str_radix(hex.trim(), 16).map(NodeGuid).map_err(serde::de::Error::custom)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<NodeGuid, E> {
+                Ok(NodeGuid(u128::from(v)))
+            }
+
+            fn visit_u128<E: serde::de::Error>(self, v: u128) -> Result<NodeGuid, E> {
+                Ok(NodeGuid(v))
+            }
+        }
+        if deserializer.is_human_readable() { deserializer.deserialize_any(Hex) } else { deserializer.deserialize_u128(Hex) }
+    }
+}
+
 /// One node of the scene graph.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub id: NodeId,
+    /// Generation token (see [`NodeGuid`]): fresh for every layer made or copied, kept by undo.
+    #[serde(default, skip_serializing_if = "NodeGuid::is_zero")]
+    pub guid: NodeGuid,
     pub name: String,
     #[serde(flatten)]
     pub kind: NodeKind,
@@ -811,6 +951,7 @@ impl Node {
         };
         Self {
             id,
+            guid: NodeGuid::fresh(),
             name: name.into(),
             kind,
             parent: None,

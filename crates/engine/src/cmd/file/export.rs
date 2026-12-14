@@ -114,6 +114,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         "fig" => return export_fig(s, p),
         "jam" => return export_jam(s, p),
         "penpot" => return export_penpot(s, p),
+        "csv" => return export_csv(s, p),
         _ => {}
     }
     let doc = s.doc()?;
@@ -179,6 +180,28 @@ fn export_jam(s: &mut Session, p: &Value) -> Result<Value> {
 /// written as plain layers; a design file is refused.
 pub fn jam_bytes(doc: &Document) -> Result<(Vec<u8>, Vec<String>)> {
     figcraft_format::fig::export_jam(doc, thumbnail(doc).as_deref()).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// The selected stickies, or the selected board table's cells, as a CSV file (RFC 4180) that
+/// `file.import` reads back as a table: see [`crate::board_table::csv_rows`]. `warnings` lists
+/// the CSV import's limits the file passes; the file itself keeps everything.
+fn export_csv(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "file.export";
+    crate::board::require(s, cmd)?;
+    let ids = req_targets(cmd, s, p)?;
+    let doc = s.doc()?;
+    let rows = crate::board_table::csv_rows(doc, &ids).map_err(|why| EngineError::Disabled(cmd.into(), why.into()))?;
+    let bytes = crate::board_table::csv_text(&rows).into_bytes();
+    let mut out = match string(p, "path") {
+        Some(path) => {
+            write(&path, &bytes)?;
+            json!({"path": path, "bytes": bytes.len(), "format": "csv"})
+        }
+        None => json!({"format": "csv", "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}),
+    };
+    out["rows"] = json!(rows.len());
+    out["warnings"] = json!(crate::board_table::csv_import_limits(&rows, bytes.len()));
+    Ok(out)
 }
 
 fn export_penpot(s: &mut Session, p: &Value) -> Result<Value> {

@@ -459,6 +459,11 @@ fn go_to_library_main(s: &mut Session, instance: NodeId, library: &str, name: &s
     if crate::library_server::is_server_link(&path) {
         return Err(refuse(format!("the main component is in the team library \"{name}\": open its file from the server to edit it")));
     }
+    if crate::library_builtin::is_builtin_link(&path) {
+        return Err(refuse(format!(
+            "the main component is in the built-in library \"{name}\", which can't be edited: detach the instance to change it"
+        )));
+    }
     if !craft_docpath::is_local(&path) {
         return Err(refuse(format!("{path}: a library is opened only from this computer")));
     }

@@ -190,6 +190,29 @@ fn the_environment_overrides_the_config_file_and_flags_override_it() {
     assert_eq!(parse_env(&args(&["--version"]), bad).unwrap().command, Command::Version);
 }
 
+/// The CLI publish request strips token properties unless the daemon proved it reads them
+/// (its `ReadyGuid` handshake answer): a pre-token daemon receives a snapshot it can decode,
+/// a capable one receives the publisher's tokens untouched.
+#[test]
+fn a_publish_request_strips_tokens_unless_the_daemon_proved_it_reads_them() {
+    use figcraft_collab::change::Prop;
+    use figcraft_collab::message::Admin;
+    let mut doc = Document::new("Up");
+    let page = doc.first_page().unwrap();
+    doc.create(page, figcraft_doc::NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let snapshot = || Replica::new(doc.clone()).snapshot().unwrap();
+    let has_guid = |admin: &Admin| match admin {
+        Admin::Publish { snapshot, .. } => snapshot.iter().any(|c| match c {
+            figcraft_collab::Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Guid),
+            figcraft_collab::Change::Set { prop, .. } => *prop == Prop::Guid,
+            _ => false,
+        }),
+        _ => false,
+    };
+    assert!(!has_guid(&cli::publish_request("Up", snapshot(), false)), "unproven daemon: stripped");
+    assert!(has_guid(&cli::publish_request("Up", snapshot(), true)), "proven daemon: tokens ride along");
+}
+
 #[test]
 fn healthcheck_needs_a_server_answering() {
     let dir = TempDir::new("healthcheck");

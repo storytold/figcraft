@@ -552,9 +552,10 @@ again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh`, 
 Shift as the app starts (Windows, macOS, X11), starts without them. `ui.inspect` reports it as `session`:
 
 - `saved`: the session kept now, `{windows: [{rect, scale, maximized, fullscreen, monitor, tabs: [{path}
-  | {server, file}, page, view: [cx, cy, zoom]], front, leftTab, rightTab, leftCollapsed,
-  panelWidths}]}`, the main window first. Tabs are saved files and your online files (their
-  server and id, never a token); documents never saved aren't in it.
+  | {server, file}, page, view: [cx, cy, zoom], group?], front, leftTab, rightTab, leftCollapsed,
+  panelWidths, groups?: [{name, color, folded}]}]}`, the main window first. Tabs are saved files and your online files (their
+  server and id, never a token); documents never saved aren't in it. A tab's `group` is its tab
+  group's place in its window's `groups`.
   `rect` and `monitor` are in the points of the screen the window was on, and `scale` is that
   screen's pixels a point, so a window comes back at the same place and size in pixels on a
   screen of another scale than the main window's. A session kept without `scale` is read in
@@ -582,6 +583,22 @@ the tab's place, on the page and at the view it was left at. When the server sti
 reached, the tab stays and says why. Closing the tab forgets it and calls off a retry on its way.
 Saved files that are gone are different: they are skipped and named in `missing`, as are online
 files no longer recorded on this computer or removed from their server.
+
+### Tab groups
+
+Tabs can be gathered in named, coloured groups that fold away behind their header in the tab bar.
+A group's tabs stay side by side; a tab that closes leaves its group, and a group with no tabs left
+is gone. Groups come back with the session. Tabs are named by their place among the open
+documents (as `doc.list` lists them):
+
+- `tabGroup.create {tabs, name?, color?, folded?}` → the group `{id, name, color, folded, tabs}`;
+  `color` is one of gray, blue, purple, pink, red, orange, yellow and green.
+- `tabGroup.add {group, tabs}`, `tabGroup.remove {tabs}` move tabs into a group and out of theirs.
+- `tabGroup.set {group, name?, color?, folded?, toggleFolded?}` names, colours, folds or unfolds it.
+- `tabGroup.ungroup {group}` ends the group; its tabs stay open.
+- `tabGroup.list {}` → `{groups}`.
+- `file.moveTab {from, to, group?}` moves a tab into a group (its id) or out of one (`null`); without
+  `group` it joins the group of the tabs either side of it.
 
 ## Example session (shell)
 

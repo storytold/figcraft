@@ -4,18 +4,19 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use figcraft_doc::{Document, ImageData, NodeId};
+use figcraft_doc::{Document, ImageData, NodeGuid, NodeId};
 use serde::{Deserialize, Serialize};
 
-use crate::change::{Change, Entry, Family, Prop, Reads, Target};
+use crate::change::{Change, Entry, Family, Json, Prop, Reads, Target};
+use crate::diff::diff_restoring;
 use crate::message::{
     Accepted, Access, BranchEvent, BranchReq, BranchStatus, BranchVersionEvent, BranchVersionReq, CatchUp, ClientMsg, Hello, ImageBytes, ImageRef,
     MAX_IMAGES_PER_REQUEST, MAX_SHARED_BRANCHES, MAX_SHARED_VERSION_DESCRIPTION, MAX_SHARED_VERSION_NAME, MAX_SHARED_VERSIONS, PROTOCOL, Peer,
     Presence, Processed, Resume, ServerMsg, SharedBranch, SharedVersion, Signal, reads_branch_versions, reads_branches, reads_comments,
     reads_delta_snapshot, reads_high_fives, reads_image_cache, reads_signals,
 };
-use crate::replica::{Mode, Replica, create_change};
-use crate::{Error, Limits, diff, docprops, same_secret};
+use crate::replica::{Mode, Replica, create_change_restoring};
+use crate::{Error, Limits, docprops, same_secret};
 
 /// A message for the transport to deliver.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,10 +55,31 @@ pub enum Journal {
     Refused { client: u32, batch_id: u64 },
     /// A shared branch was created.
     BranchCreate(SharedBranch),
-    /// A shared branch was edited.
-    BranchEdit { id: String, rev: u64, changes: Vec<Change> },
-    /// A shared branch was updated from main.
-    BranchUpdateFromMain { id: String, rev: u64, base_changes: Vec<Change>, head_changes: Vec<Change> },
+    /// A shared branch was edited. `deleted_guids` is the tombstone delta the edit's own apply
+    /// captured: the canonical diff can't represent every deletion the edit made (a layer
+    /// deleted, recreated with a new token and deleted again nets to one delete of the
+    /// original), so the tokens the deletes actually saw ride along — replaying the diff
+    /// alone would rejoin the original layer's token instead. Empty in entries written before
+    /// the field existed (decoded through the fallback in the server's log reader).
+    BranchEdit {
+        id: String,
+        rev: u64,
+        changes: Vec<Change>,
+        #[serde(default)]
+        deleted_guids: BTreeMap<NodeId, NodeGuid>,
+    },
+    /// A shared branch was updated from main, with each side's tombstone delta alongside its
+    /// canonical diff for the same reason as [`BranchEdit`](Journal::BranchEdit).
+    BranchUpdateFromMain {
+        id: String,
+        rev: u64,
+        base_changes: Vec<Change>,
+        head_changes: Vec<Change>,
+        #[serde(default)]
+        base_deleted_guids: BTreeMap<NodeId, NodeGuid>,
+        #[serde(default)]
+        head_deleted_guids: BTreeMap<NodeId, NodeGuid>,
+    },
     /// A shared branch changed state (merged or archived).
     BranchState { id: String, rev: u64, status: BranchStatus },
     /// A version was saved in a shared branch's history (`diff` from the branch's base then).
@@ -66,6 +88,19 @@ pub enum Journal {
     BranchVersionRename { branch: String, id: String, name: String, description: String },
     /// A version was deleted from a shared branch's history.
     BranchVersionDelete { branch: String, id: String },
+    /// The tombstones a shared branch's creation diffs captured, journaled right after its
+    /// [`BranchCreate`](Journal::BranchCreate): the wire diffs in that entry are the canonical
+    /// net diffs, which cannot represent a layer the initial diffs created and deleted again,
+    /// so replaying them alone would lose the tombstone (and with it, another editor's right
+    /// to restore that id). Persisting the capture as metadata keeps the broadcast and
+    /// snapshot wire diffs canonical and untouched.
+    BranchCreateDeletedGuids {
+        id: String,
+        #[serde(default)]
+        base_deleted_guids: BTreeMap<NodeId, NodeGuid>,
+        #[serde(default)]
+        head_deleted_guids: BTreeMap<NodeId, NodeGuid>,
+    },
 }
 
 /// A shared branch's version history as saved with the session's state: each version's `diff`
@@ -101,8 +136,19 @@ struct BranchData {
     /// saved from another base is refused, to be sent again.
     base_rev: u64,
     head: Replica,
-    /// Node ids deleted on this branch (so undo can bring a peer-created layer back with its id).
+    /// Node ids deleted on this branch — in its base, its head, or both (so undo can bring a
+    /// peer-created layer back with its id). The union both sides' guid maps below retain
+    /// against; the maps themselves stay apart, because the same id can carry different tokens
+    /// on the two sides (main's layer replaced on the branch, then deleted on each side).
     deleted: BTreeSet<NodeId>,
+    /// The generation token of each layer deleted from this branch's head, captured as deletes
+    /// apply (the branch counterpart of the main session's tombstones): a tokenless head
+    /// restoration rejoins this identity instead of deriving a new one.
+    head_deleted_guids: BTreeMap<NodeId, NodeGuid>,
+    /// The generation token of each layer deleted from this branch's base (by a base diff at
+    /// creation or an update from main), kept apart from the head's: a tokenless base
+    /// restoration rejoins this identity, never the head layer's token for the same id.
+    base_deleted_guids: BTreeMap<NodeId, NodeGuid>,
     /// Document-level entries removed on this branch (so undo can bring them back).
     removed: BTreeSet<Entry>,
     /// The branch's own version history, oldest first.
@@ -120,6 +166,23 @@ impl BranchData {
         doc.apply(&v.diff, Mode::Lenient)?;
         self.versions.push(VersionData { id: v.id, name: v.name, description: v.description, time: v.time, auto: v.auto, doc });
         Ok(())
+    }
+
+    /// Forget tombstones a side no longer needs and cap the rest — the one rule every
+    /// accumulation path follows (branch create/edit, update-from-main, journal replay, snapshot
+    /// restore), so none of them can grow past the limit or keep a stale entry a later
+    /// compaction persists: a layer a side has again leaves that side's token map, an id no
+    /// side tombstones leaves the deleted set, and beyond [`MAX_DELETED`] remembered ids the
+    /// lowest go first, tokens (both sides') with them.
+    fn prune_deleted(&mut self) {
+        self.head_deleted_guids.retain(|id, _| !self.head.document().contains(*id));
+        self.base_deleted_guids.retain(|id, _| !self.base.document().contains(*id));
+        self.deleted.retain(|id| self.head_deleted_guids.contains_key(id) || self.base_deleted_guids.contains_key(id));
+        while self.deleted.len() > MAX_DELETED {
+            self.deleted.pop_first();
+        }
+        self.head_deleted_guids.retain(|id, _| self.deleted.contains(id));
+        self.base_deleted_guids.retain(|id, _| self.deleted.contains(id));
     }
 }
 
@@ -139,6 +202,11 @@ pub struct Server {
     /// Deleted node ids: only these may be created again (by undo); new ids must come from the
     /// creating client's id space. At most [`MAX_DELETED`].
     deleted: BTreeSet<NodeId>,
+    /// The generation token of each remembered deleted layer (subtrees included): a restoration
+    /// that arrives without one (a client that stripped it for an older server, or one from
+    /// before tokens) is given the deleted layer's token before it applies, so every replica
+    /// rejoins the same identity instead of deriving a new one. Bounded together with `deleted`.
+    deleted_guids: BTreeMap<NodeId, NodeGuid>,
     /// Removed document-level entries (styles, variables, collections, comments): these may be
     /// put back by anyone (undo); a new one must not have an id from another client's space.
     removed: BTreeSet<Entry>,
@@ -157,6 +225,11 @@ pub struct Server {
     limited: BTreeMap<u32, Access>,
     /// What changed the lasting state since it was last taken (`None`: not kept).
     journal: Option<Vec<Journal>>,
+    /// Shared branches this server's journal replay created itself (not ones a restored
+    /// snapshot already carried): their creation tombstone delta applies only to those, so
+    /// replaying an old log over a newer snapshot (an interrupted compaction) cannot overwrite
+    /// newer tombstones with creation-time tokens.
+    replay_new_branches: BTreeSet<String>,
     /// The connected clients that read signals (cursor chat, spotlight).
     signals: BTreeSet<u32>,
     /// The connected clients that read shared branches.
@@ -248,6 +321,20 @@ pub struct SessionState {
     /// Absent in states saved before shared branch histories.
     #[serde(default)]
     pub branch_versions: Vec<BranchHistory>,
+    /// Absent in states saved before deleted layers' tokens were tracked.
+    #[serde(default)]
+    pub deleted_guids: BTreeMap<NodeId, NodeGuid>,
+    /// Branch id → the generation tokens of that branch's head-deleted layers: a layer created
+    /// and deleted on a branch leaves no trace in either wire diff, so without this its token
+    /// (and its deleted-id allowance for a restoration) would not survive a save/restore.
+    /// Absent (empty) in states saved before branch tombstones were tracked.
+    #[serde(default)]
+    pub branch_deleted_guids: BTreeMap<String, BTreeMap<NodeId, NodeGuid>>,
+    /// Branch id → the generation tokens of that branch's base-deleted layers, kept apart from
+    /// the head's (the same id can carry a different token on each side). Absent (empty) in
+    /// states saved before base tombstones were tracked apart.
+    #[serde(default)]
+    pub branch_base_deleted_guids: BTreeMap<String, BTreeMap<NodeId, NodeGuid>>,
 }
 
 impl Server {
@@ -267,6 +354,7 @@ impl Server {
             presence: BTreeMap::new(),
             acked: BTreeMap::new(),
             deleted: BTreeSet::new(),
+            deleted_guids: BTreeMap::new(),
             removed: BTreeSet::new(),
             issued: BTreeMap::new(),
             secrets: BTreeMap::new(),
@@ -275,6 +363,7 @@ impl Server {
             log_bytes: 0,
             limited: BTreeMap::new(),
             journal: None,
+            replay_new_branches: BTreeSet::new(),
             signals: BTreeSet::new(),
             branches_capable: BTreeSet::new(),
             branches: Vec::new(),
@@ -298,10 +387,16 @@ impl Server {
             next_client: self.next_client,
             issued: self.issued.clone(),
             deleted: self.deleted.clone(),
+            deleted_guids: self.deleted_guids.clone(),
             removed: self.removed.clone(),
             log: self.log.iter().cloned().collect(),
             branches: self.wire_branches(),
             branch_versions: self.branches.iter().map(|b| BranchHistory { branch: b.id.clone(), versions: wire_versions(b) }).collect(),
+            // Every branch gets an entry, empty map included: presence is how a later restore
+            // tells a current snapshot (whose recorded tombstones are authoritative) from a
+            // legacy one that carries none and must infer from the wire diffs.
+            branch_deleted_guids: self.branches.iter().map(|b| (b.id.clone(), b.head_deleted_guids.clone())).collect(),
+            branch_base_deleted_guids: self.branches.iter().map(|b| (b.id.clone(), b.base_deleted_guids.clone())).collect(),
         })
     }
 
@@ -323,6 +418,7 @@ impl Server {
         server.next_client = server.next_client.max(saved);
         server.issued = state.issued.into_iter().filter(|(id, _)| *id < server.next_client).collect();
         server.deleted = state.deleted;
+        server.deleted_guids = state.deleted_guids;
         server.forget_deleted();
         server.removed = state.removed;
         let contiguous = state.log.windows(2).all(|w| matches!(w, [a, b] if a.seq + 1 == b.seq));
@@ -340,7 +436,14 @@ impl Server {
             }
         }
         for wb in state.branches.into_iter().take(MAX_SHARED_BRANCHES) {
-            if let Ok(b) = branch_from_wire(&server.state, wb) {
+            // A snapshot that recorded this branch's tombstones (every current one does, entry
+            // present even when empty) is their only source of truth: inferring them from the
+            // wire diffs would turn main's later changes relative to the branch base (a layer
+            // main gained after the branch was made shows up as a base deletion) into phantom
+            // tombstones the live branch never had. Inference is only for legacy snapshots
+            // carrying no recorded tombstones for the branch.
+            let infer_tombstones = !state.branch_deleted_guids.contains_key(&wb.id) && !state.branch_base_deleted_guids.contains_key(&wb.id);
+            if let Ok(b) = branch_from_wire(&server.state, wb, infer_tombstones) {
                 if b.client < u32::MAX {
                     server.next_client = server.next_client.max(b.client.saturating_add(1));
                 }
@@ -354,6 +457,25 @@ impl Server {
                     let _ = b.add_version(v);
                 }
             }
+        }
+        // Branch tombstones saved alongside the diffs: their ids also rejoin the deleted set
+        // (a layer created and deleted on the branch is in neither diff after compaction).
+        for (id, guids) in state.branch_deleted_guids {
+            if let Some(b) = server.branches.iter_mut().find(|b| b.id == id) {
+                b.deleted.extend(guids.keys().copied());
+                b.head_deleted_guids.extend(guids);
+            }
+        }
+        for (id, guids) in state.branch_base_deleted_guids {
+            if let Some(b) = server.branches.iter_mut().find(|b| b.id == id) {
+                b.deleted.extend(guids.keys().copied());
+                b.base_deleted_guids.extend(guids);
+            }
+        }
+        // A saved state may carry more (or staler) tombstones than the cap allows —
+        // compaction must not let them change restoration behavior after a restart.
+        for b in &mut server.branches {
+            b.prune_deleted();
         }
         Ok(server)
     }
@@ -414,27 +536,62 @@ impl Server {
             }
             Journal::BranchCreate(wb) => {
                 if !self.branches.iter().any(|b| b.id == wb.id) && self.branches.len() < MAX_SHARED_BRANCHES {
-                    let b = branch_from_wire(&self.state, wb)?;
+                    let b = branch_from_wire(&self.state, wb, true)?;
                     if b.client < u32::MAX {
                         self.next_client = self.next_client.max(b.client.saturating_add(1));
                     }
+                    self.replay_new_branches.insert(b.id.clone());
                     self.branches.push(b);
                 }
                 Ok(())
             }
-            Journal::BranchEdit { id, rev, changes } => {
+            Journal::BranchEdit { id, rev, changes, deleted_guids } => {
                 if let Some(b) = self.branches.iter_mut().find(|b| b.id == id && rev > b.rev) {
-                    b.head.apply(&changes, Mode::Lenient)?;
+                    let applied = b.head.apply(&changes, Mode::Lenient)?;
+                    b.deleted.extend(applied.deleted.iter().copied());
+                    b.head_deleted_guids.extend(applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
+                    // The canonical diff nets a delete-create-delete edit to deleting the
+                    // original layer; the tokens its deletes actually saw (the delta) win.
+                    b.deleted.extend(deleted_guids.keys().copied());
+                    b.head_deleted_guids.extend(deleted_guids.iter().map(|(id, g)| (*id, *g)));
+                    b.prune_deleted();
                     b.rev = rev;
                 }
                 Ok(())
             }
-            Journal::BranchUpdateFromMain { id, rev, base_changes, head_changes } => {
+            Journal::BranchUpdateFromMain { id, rev, base_changes, head_changes, base_deleted_guids, head_deleted_guids } => {
                 if let Some(b) = self.branches.iter_mut().find(|b| b.id == id && rev > b.rev) {
-                    b.base.apply(&base_changes, Mode::Lenient)?;
-                    b.head.apply(&head_changes, Mode::Lenient)?;
+                    let base_applied = b.base.apply(&base_changes, Mode::Lenient)?;
+                    let applied = b.head.apply(&head_changes, Mode::Lenient)?;
+                    b.deleted.extend(base_applied.deleted.iter().copied());
+                    b.deleted.extend(applied.deleted.iter().copied());
+                    b.base_deleted_guids.extend(base_applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
+                    b.head_deleted_guids.extend(applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
+                    b.deleted.extend(base_deleted_guids.keys().copied());
+                    b.deleted.extend(head_deleted_guids.keys().copied());
+                    b.base_deleted_guids.extend(base_deleted_guids.iter().map(|(id, g)| (*id, *g)));
+                    b.head_deleted_guids.extend(head_deleted_guids.iter().map(|(id, g)| (*id, *g)));
+                    b.prune_deleted();
                     b.rev = rev;
                     b.base_rev = rev;
+                }
+                Ok(())
+            }
+            Journal::BranchCreateDeletedGuids { id, base_deleted_guids, head_deleted_guids } => {
+                // Only for a branch this replay just created (like `BranchCreate` itself): over
+                // a snapshot that already carries the branch, the creation-time tokens are
+                // stale — the snapshot's later tombstones stand, and the delta must not
+                // overwrite them when an old log replays over a newer snapshot. The marker is
+                // consumed as it applies, so replaying the same journal again on this instance
+                // (creation skipped, edits revision-skipped) cannot reapply it either.
+                if self.replay_new_branches.remove(&id)
+                    && let Some(b) = self.branches.iter_mut().find(|b| b.id == id)
+                {
+                    b.deleted.extend(base_deleted_guids.keys().copied());
+                    b.deleted.extend(head_deleted_guids.keys().copied());
+                    b.base_deleted_guids.extend(base_deleted_guids.iter().map(|(id, g)| (*id, *g)));
+                    b.head_deleted_guids.extend(head_deleted_guids.iter().map(|(id, g)| (*id, *g)));
+                    b.prune_deleted();
                 }
                 Ok(())
             }
@@ -473,6 +630,7 @@ impl Server {
         while self.deleted.len() > MAX_DELETED {
             self.deleted.pop_first();
         }
+        self.deleted_guids.retain(|id, _| self.deleted.contains(id));
     }
 
     /// Beyond [`MAX_REMEMBERED`] client ids, forget the oldest one that isn't connected.
@@ -554,14 +712,16 @@ impl Server {
             // A client that keeps the images it has seen gets the document without the bytes of
             // its content-addressed images, and takes them from its cache or asks for them.
             _ if reads_image_cache(&hello.client_version) && self.state.document().images.keys().any(|k| ImageData::claims_content_hash(k)) => {
-                self.lean_catch_up(reads_delta && reads.design_review && delta_fits).map_err(|e| refuse(&e.to_string()))?
+                self.lean_catch_up(reads_delta && reads.design_review && reads.node_guid && delta_fits).map_err(|e| refuse(&e.to_string()))?
             }
-            // Only send the cached delta snapshot to peers that also read `design-review`, since
-            // the compressed payload carries the document's review config without per-peer filtering,
-            // and only when the document fits within the client decoder's default node cap. (Its
-            // plugin data is a key older decoders pass over.)
+            // Only send the cached delta snapshot to peers that also read `design-review` and the
+            // layer tokens (`node-guid`), since the compressed payload carries the document's
+            // review config and its layers' tokens without per-peer filtering, and only when the
+            // document fits within the client decoder's default node cap. (Its plugin data is a
+            // key older decoders pass over.) Everyone else catches up with a snapshot, filtered
+            // per peer by `filter_catch_up` below.
             // If delta encoding fails (e.g. materialized budget exceeded), fall back to `Snapshot`.
-            _ if reads_delta && reads.design_review && delta_fits => match self.cached_delta_snapshot() {
+            _ if reads_delta && reads.design_review && reads.node_guid && delta_fits => match self.cached_delta_snapshot() {
                 Ok(bytes) => CatchUp::DeltaSnapshot(bytes),
                 Err(_) => CatchUp::Snapshot(self.state.snapshot().map_err(|e| refuse(&e.to_string()))?),
             },
@@ -591,7 +751,20 @@ impl Server {
         let branch_versions = branches && reads_branch_versions(&hello.client_version);
         let peer = Peer { client_id: id, name: hello.name, color: hello.color };
         let others = self.peers.values().filter(|p| p.client_id != id).cloned().collect();
-        let welcome = ServerMsg::Welcome { session: self.session, client_id: id, seq: self.seq, catch_up, processed, peers: others, access, secret };
+        // The welcome itself carries the token capability (only serialized when true, so
+        // older clients decode this exactly as before): the client applies it before its
+        // first flush on this connection, with no signal round-trip to race against.
+        let welcome = ServerMsg::Welcome {
+            session: self.session,
+            client_id: id,
+            seq: self.seq,
+            catch_up,
+            processed,
+            peers: others,
+            access,
+            secret,
+            guid_capable: reads.node_guid,
+        };
         self.peers.insert(id, peer.clone());
         if access == Access::Edit {
             self.limited.remove(&id);
@@ -602,6 +775,10 @@ impl Server {
         if signals {
             self.signals.insert(id);
             outs.push(Outgoing::To(id, ServerMsg::Signal { client_id: id, signal: Signal::ready() }));
+            // This server reads layer tokens: say so, so a client that can send them only sends
+            // them to a server that can decode them (an older server never says this, and its
+            // clients keep stripping the token properties).
+            outs.push(Outgoing::To(id, ServerMsg::Signal { client_id: id, signal: Signal::ready_for(Signal::NODE_GUID) }));
             if reads_high_fives(&hello_version) {
                 self.high_five_capable.insert(id);
                 outs.push(Outgoing::To(id, ServerMsg::Signal { client_id: id, signal: Signal::ready_for(Signal::HIGH_FIVE) }));
@@ -700,7 +877,21 @@ impl Server {
             // A batch already processed (a copy sent again around a reconnect) is ignored: the
             // client learned what happened to it from the catch-up.
             ClientMsg::Changes { batch_id, .. } if self.issued.get(&from).is_some_and(|p| batch_id <= p.last_batch) => Vec::new(),
-            ClientMsg::Changes { base_seq, batch_id, changes } => {
+            ClientMsg::Changes { base_seq, batch_id, mut changes } => {
+                // A restoration that arrives without its token (the sender stripped it for an
+                // older server, or predates tokens) is given the deleted layer's token from the
+                // tombstone before it applies, so every replica rejoins the same identity
+                // instead of deriving a new one; relays to peers that can't decode the property
+                // strip it again as usual.
+                for c in &mut changes {
+                    if let Change::Create { id, props, .. } = c
+                        && !props.iter().any(|(p, _)| *p == Prop::Guid)
+                        && let Some(g) = self.deleted_guids.get(id).copied()
+                        && let Ok(v) = Json::of(&g)
+                    {
+                        props.push((Prop::Guid, v));
+                    }
+                }
                 let mut denied = true;
                 let result = match self.limited.get(&from) {
                     Some(Access::View) => Err(Error::Invalid(VIEW_ONLY.into())),
@@ -724,7 +915,10 @@ impl Server {
                         self.note(Journal::Refused { client: from, batch_id });
                         // A refusal for lack of permission costs no repair: the client's confirmed copy
                         // already is the server's state, so the fixes would only repeat it.
-                        let fixes = if denied { Vec::new() } else { self.fixes(&changes).unwrap_or_default() };
+                        // The fixes are built from the server's state, so they can carry what the
+                        // author can't decode (a restored node's token property, from a change a
+                        // pre-token author never sent): only what the author reads goes back.
+                        let fixes = if denied { Vec::new() } else { self.reads(from).keep(self.fixes(&changes).unwrap_or_default()) };
                         vec![Outgoing::To(from, ServerMsg::Reject { batch_id, reason: reason(&e), fixes })]
                     }
                 }
@@ -783,11 +977,12 @@ impl Server {
     }
 
     /// Send an accepted batch to every connected peer. A peer that doesn't read the review
-    /// settings or the plugin data can't decode them, so it gets the same batch (its seq, batch id
-    /// and the peer's own accounting included) with those edits left out and everything else in
+    /// settings, the plugin data or the layer tokens can't decode them, so it gets the same batch
+    /// (its seq, batch id and the peer's own accounting included) with those edits left out (a
+    /// creation's token property stripped, its other properties kept) and everything else in
     /// order.
     fn relay_changes(&self, acc: Accepted) -> Vec<Outgoing> {
-        let oldest = Reads { design_review: false, plugin_data: false };
+        let oldest = Reads { design_review: false, plugin_data: false, node_guid: false };
         if acc.changes.iter().all(|c| oldest.reads(c)) || self.peers.keys().all(|id| self.reads(*id) == Reads::ALL) {
             return vec![Outgoing::All(ServerMsg::Changes(acc))];
         }
@@ -799,9 +994,10 @@ impl Server {
             .copied()
             .map(|id| {
                 let mut sent = acc.clone();
-                if id != acc.author {
-                    sent.changes = self.reads(id).keep(sent.changes);
-                }
+                // Every recipient gets only what it can decode — the author included: a batch
+                // the server itself amended (a tombstone token rejoined into a restoration) can
+                // carry more than the author's build reads, and its ack is a copy like any other.
+                sent.changes = self.reads(id).keep(sent.changes);
                 Outgoing::To(id, ServerMsg::Changes(sent))
             })
             .collect()
@@ -856,6 +1052,9 @@ impl Server {
                 return Err(Error::Invalid(format!("new node {id} isn't in client {from}'s id space")));
             }
         }
+        // Tokens of deleted layers are captured by the apply itself (`Applied::deleted_guids`),
+        // at the moment each delete lands — batch-internal moves and creations included, at no
+        // extra traversal cost even for a batch that ends up refused (it applies to a clone).
         let mut next = self.state.clone();
         let applied = next.apply(changes, Mode::Strict)?;
         if next.document().node_count() > self.limits.max_nodes {
@@ -865,10 +1064,20 @@ impl Server {
         for c in changes {
             if let Change::Create { id, .. } = c {
                 self.deleted.remove(id);
+                self.deleted_guids.remove(id);
             }
         }
-        self.deleted.extend(applied.deleted);
-        self.forget_deleted();
+        // Only deletions that stay deleted tombstone: a layer deleted and recreated in this
+        // batch is live in `next`, and counting it against the cap would evict a genuinely
+        // deleted layer's remembered id for another editor's undo. (Delete-create-delete
+        // ends absent, so its final capture — the recreated token — is kept.)
+        self.deleted.extend(applied.deleted.iter().filter(|id| !next.document().contains(**id)));
+        self.deleted_guids.extend(applied.deleted_guids.iter().filter(|(id, _)| !next.document().contains(**id)).map(|(id, g)| (*id, *g)));
+        // Pruning walks the tombstone map: only pay it when this batch changed the deleted set
+        // (a deletion, or a creation resurrecting a remembered id), never on ordinary edits.
+        if !applied.deleted.is_empty() || changes.iter().any(|c| matches!(c, Change::Create { .. })) {
+            self.forget_deleted();
+        }
         for (entry, now) in entries {
             if now {
                 self.removed.remove(&entry);
@@ -1055,7 +1264,9 @@ impl Server {
             while let Some(d) = stack.pop() {
                 let Some(n) = doc.node(d) else { continue };
                 if restored.insert(d) {
-                    nodes.push(create_change(n, self.state.key(d))?);
+                    // A repair restoring a deleted subtree is authoritative: the layers come
+                    // back with their tokens explicit (zero included), never re-derived.
+                    nodes.push(create_change_restoring(n, self.state.key(d))?);
                     stack.extend(n.children.iter().rev());
                 }
             }
@@ -1069,8 +1280,8 @@ impl Server {
         self.branches
             .iter()
             .filter_map(|b| {
-                let base_diff = diff(&self.state, b.base.document()).ok()?.changes;
-                let head_diff = diff(&b.base, b.head.document()).ok()?.changes;
+                let base_diff = diff_restoring(&self.state, b.base.document()).ok()?.changes;
+                let head_diff = diff_restoring(&b.base, b.head.document()).ok()?.changes;
                 Some(SharedBranch {
                     id: b.id.clone(),
                     name: b.name.clone(),
@@ -1128,8 +1339,8 @@ impl Server {
     }
 
     fn wire_branch(&self, b: &BranchData) -> Option<SharedBranch> {
-        let base_diff = diff(&self.state, b.base.document()).ok()?.changes;
-        let head_diff = diff(&b.base, b.head.document()).ok()?.changes;
+        let base_diff = diff_restoring(&self.state, b.base.document()).ok()?.changes;
+        let head_diff = diff_restoring(&b.base, b.head.document()).ok()?.changes;
         Some(SharedBranch {
             id: b.id.clone(),
             name: b.name.clone(),
@@ -1209,7 +1420,23 @@ impl Server {
         Some(entries)
     }
 
-    fn apply_branch(&self, replica: &Replica, changes: &[Change]) -> Option<(Replica, Vec<NodeId>)> {
+    /// Give tokenless restoration creations their tombstone tokens (see `deleted_guids` on the
+    /// main session and on [`BranchData`]): the identity a deleted layer had is rejoined before
+    /// the creation applies, so replicas keep it instead of deriving a new one. Creations that
+    /// carry their token are untouched.
+    fn inject_tombstone_guids(changes: &mut [Change], tombstones: &BTreeMap<NodeId, NodeGuid>) {
+        for c in changes.iter_mut() {
+            if let Change::Create { id, props, .. } = c
+                && !props.iter().any(|(p, _)| *p == Prop::Guid)
+                && let Some(g) = tombstones.get(id).copied()
+                && let Ok(v) = Json::of(&g)
+            {
+                props.push((Prop::Guid, v));
+            }
+        }
+    }
+
+    fn apply_branch(&self, replica: &Replica, changes: &[Change]) -> Option<(Replica, Vec<NodeId>, BTreeMap<NodeId, NodeGuid>)> {
         for c in changes {
             if matches!(c, Change::Put { entry: Entry::Image(_), .. }) {
                 let mut probe = replica.clone();
@@ -1219,7 +1446,7 @@ impl Server {
         let mut next = replica.clone();
         let applied = next.apply(changes, Mode::Lenient).ok()?;
         next.check(&applied.touched).ok()?;
-        (next.document().node_count() <= self.limits.max_nodes).then_some((next, applied.deleted))
+        (next.document().node_count() <= self.limits.max_nodes).then_some((next, applied.deleted.clone(), applied.deleted_guids.clone()))
     }
 
     fn branch_create(&mut self, from: u32, req: NewBranch) -> Vec<Outgoing> {
@@ -1243,7 +1470,7 @@ impl Server {
         if name.is_empty() {
             return self.branch_reject(from, &id, "branch name can't be empty");
         }
-        let Some((base, _)) = self.apply_branch(&self.state, &base_diff) else {
+        let Some((base, base_deleted, base_guids)) = self.apply_branch(&self.state, &base_diff) else {
             return self.branch_reject(from, &id, "branch base couldn't be applied");
         };
         if self.branch_entries_ok(from, self.state.document(), &base_diff, base.document(), &[], None).is_none()
@@ -1251,13 +1478,13 @@ impl Server {
         {
             return self.branch_reject(from, &id, "branch uses an id outside your id space");
         }
-        let Some((head, _)) = self.apply_branch(&base, &head_diff) else {
+        let Some((head, head_deleted, head_guids)) = self.apply_branch(&base, &head_diff) else {
             return self.branch_reject(from, &id, "branch edits couldn't be applied");
         };
         if self.branch_entries_ok(from, base.document(), &head_diff, head.document(), &[self.state.document()], None).is_none() {
             return self.branch_reject(from, &id, "branch uses an entry id outside your id space");
         }
-        let candidate = BranchData {
+        let mut candidate = BranchData {
             id: id.clone(),
             name: name.clone(),
             time,
@@ -1267,18 +1494,33 @@ impl Server {
             base,
             base_rev: 0,
             head,
-            deleted: BTreeSet::new(),
+            // Deleted ids from both diffs start the tombstone set (a base layer the head diff
+            // deletes included): starting empty would let the next unrelated edit's prune drop
+            // its captured token before any restoration could rejoin it.
+            deleted: base_deleted.into_iter().chain(head_deleted).collect(),
+            head_deleted_guids: head_guids,
+            base_deleted_guids: base_guids,
             removed: BTreeSet::new(),
             versions: Vec::new(),
         };
+        candidate.prune_deleted();
         if !self.branches_fit_wire(None, &candidate) {
             return self.branch_reject(from, &id, "shared branches would exceed the session's message size limit");
         }
         let Some(wb) = self.wire_branch(&candidate) else {
             return self.branch_reject(from, &id, "branch couldn't be encoded");
         };
+        let journal_base_guids = candidate.base_deleted_guids.clone();
+        let journal_head_guids = candidate.head_deleted_guids.clone();
         self.branches.push(candidate);
         self.note(Journal::BranchCreate(wb.clone()));
+        if !journal_base_guids.is_empty() || !journal_head_guids.is_empty() {
+            self.note(Journal::BranchCreateDeletedGuids {
+                id: id.clone(),
+                base_deleted_guids: journal_base_guids,
+                head_deleted_guids: journal_head_guids,
+            });
+        }
         self.broadcast_branch(None, BranchEvent::Created { author: from, branch: wb })
     }
 
@@ -1296,37 +1538,33 @@ impl Server {
         if !self.branch_node_ids_ok(from, changes, &existing, Some(&branch.deleted)) {
             return self.branch_reject(from, id, "branch edit uses a node id outside your id space");
         }
-        let Some((next, deleted)) = self.apply_branch(&branch.head, changes) else {
+        // As on the main path: a restoration that arrives without its token (a legacy peer's
+        // undo) is given the branch tombstone's token before it applies, so the head, the
+        // broadcast and the journal all keep the deleted layer's identity; relays to peers
+        // that can't decode the property strip it again (broadcast_branch filters per peer).
+        let mut changes = changes.to_vec();
+        Self::inject_tombstone_guids(&mut changes, &branch.head_deleted_guids);
+        let Some((next, deleted, deleted_guids)) = self.apply_branch(&branch.head, &changes) else {
             return self.branch_reject(from, id, "branch edit couldn't be applied");
         };
         let existing: Vec<&Document> = [self.state.document(), branch.base.document()].into_iter().chain(versions).collect();
-        let Some(entries) = self.branch_entries_ok(from, branch.head.document(), changes, next.document(), &existing, Some(&branch.removed)) else {
+        let Some(entries) = self.branch_entries_ok(from, branch.head.document(), &changes, next.document(), &existing, Some(&branch.removed)) else {
             return self.branch_reject(from, id, "branch edit uses an entry id outside your id space");
         };
-        let Ok(applied) = diff(&branch.head, next.document()) else {
+        // The committed edit's diff is what broadcasts and journals: serialize it restoring-style
+        // (explicit tokens, zero included) like snapshots, so a tokenless layer in the head keeps
+        // its identity on every peer and on replay instead of deriving a fresh one there.
+        let Ok(applied) = diff_restoring(&branch.head, next.document()) else {
             return self.branch_reject(from, id, "branch edit couldn't be diffed");
         };
-        if applied.changes.is_empty() {
-            // Still echo an empty no-op edit to the sender so pending queues drain cleanly.
-            return vec![Outgoing::To(
-                from,
-                ServerMsg::Branch(Box::new(BranchEvent::Edited { id: id.to_string(), author: from, rev: branch.rev, changes: Vec::new() })),
-            )];
-        }
         let mut candidate = branch.clone();
         candidate.head = next;
-        candidate.rev = branch.rev.saturating_add(1);
-        for c in &applied.changes {
-            if let Change::Create { id: nid, .. } = c {
-                candidate.deleted.remove(nid);
-            }
-        }
         candidate.deleted.extend(deleted);
-        while candidate.deleted.len() > self.limits.max_nodes {
-            if candidate.deleted.pop_first().is_none() {
-                break;
-            }
-        }
+        // The journal delta is the apply's own capture, before the candidate takes it: the
+        // canonical diff below cannot represent every deletion this edit made.
+        let journal_guids = deleted_guids.clone();
+        candidate.head_deleted_guids.extend(deleted_guids);
+        candidate.prune_deleted();
         for (entry, now) in entries {
             if now {
                 candidate.removed.remove(&entry);
@@ -1334,6 +1572,21 @@ impl Server {
                 candidate.removed.insert(entry);
             }
         }
+        // An edit whose document diff is empty can still commit: creating and deleting a
+        // layer in one batch leaves the head unchanged but a new tombstone behind, which
+        // another editor's restoration depends on. Only an edit that changes neither the
+        // document nor the tombstones is a no-op (echoed so pending queues drain cleanly,
+        // without a revision or journal entry).
+        let tombstones_changed = candidate.deleted != branch.deleted
+            || candidate.head_deleted_guids != branch.head_deleted_guids
+            || candidate.base_deleted_guids != branch.base_deleted_guids;
+        if applied.changes.is_empty() && !tombstones_changed {
+            return vec![Outgoing::To(
+                from,
+                ServerMsg::Branch(Box::new(BranchEvent::Edited { id: id.to_string(), author: from, rev: branch.rev, changes: Vec::new() })),
+            )];
+        }
+        candidate.rev = branch.rev.saturating_add(1);
         if !self.branches_fit_wire(Some(bi), &candidate) {
             return self.branch_reject(from, id, "shared branches would exceed the session's message size limit");
         }
@@ -1341,7 +1594,7 @@ impl Server {
         if let Some(b) = self.branches.get_mut(bi) {
             *b = candidate;
         }
-        self.note(Journal::BranchEdit { id: id.to_string(), rev, changes: applied.changes.clone() });
+        self.note(Journal::BranchEdit { id: id.to_string(), rev, changes: applied.changes.clone(), deleted_guids: journal_guids });
         self.broadcast_branch(None, BranchEvent::Edited { id: id.to_string(), author: from, rev, changes: applied.changes })
     }
 
@@ -1358,17 +1611,26 @@ impl Server {
         {
             return self.branch_reject(from, id, "branch update uses a node id outside your id space");
         }
-        let Some((next_base, _)) = self.apply_branch(&branch.base, base_changes) else {
+        // As in `branch_edit`: a merge that resurrects a branch-deleted layer (conflict picked
+        // from main) arrives tokenless from an ordinary diff (a zero token is omitted there) —
+        // rejoin its tombstone token before applying, each side from its own map: the same id
+        // can carry the base layer's token and the head replacement's, and neither may stand
+        // in for the other side's restoration.
+        let mut base_changes = base_changes.to_vec();
+        let mut head_changes = head_changes.to_vec();
+        Self::inject_tombstone_guids(&mut base_changes, &branch.base_deleted_guids);
+        Self::inject_tombstone_guids(&mut head_changes, &branch.head_deleted_guids);
+        let Some((next_base, base_deleted, base_guids)) = self.apply_branch(&branch.base, &base_changes) else {
             return self.branch_reject(from, id, "branch base update couldn't be applied");
         };
-        let Some((next_head, deleted)) = self.apply_branch(&branch.head, head_changes) else {
+        let Some((next_head, deleted, head_guids)) = self.apply_branch(&branch.head, &head_changes) else {
             return self.branch_reject(from, id, "branch head update couldn't be applied");
         };
         if self
             .branch_entries_ok(
                 from,
                 branch.base.document(),
-                base_changes,
+                &base_changes,
                 next_base.document(),
                 &[self.state.document(), branch.head.document()],
                 Some(&branch.removed),
@@ -1380,17 +1642,17 @@ impl Server {
         let Some(entries) = self.branch_entries_ok(
             from,
             branch.head.document(),
-            head_changes,
+            &head_changes,
             next_head.document(),
             &[self.state.document(), branch.base.document(), next_base.document()],
             Some(&branch.removed),
         ) else {
             return self.branch_reject(from, id, "branch head update uses an entry id outside your id space");
         };
-        let Ok(bd) = diff(&branch.base, next_base.document()) else {
+        let Ok(bd) = diff_restoring(&branch.base, next_base.document()) else {
             return self.branch_reject(from, id, "branch base update couldn't be diffed");
         };
-        let Ok(hd) = diff(&branch.head, next_head.document()) else {
+        let Ok(hd) = diff_restoring(&branch.head, next_head.document()) else {
             return self.branch_reject(from, id, "branch head update couldn't be diffed");
         };
         let mut candidate = branch.clone();
@@ -1403,7 +1665,13 @@ impl Server {
         if !candidate.versions.iter().all(|v| wire_version(&candidate, v).is_some_and(|w| self.version_fits(&candidate, &w))) {
             return self.branch_reject(from, id, "a version in the branch's history would exceed the session's message size limit");
         }
+        candidate.deleted.extend(base_deleted.iter().copied());
         candidate.deleted.extend(deleted);
+        let journal_base_guids = base_guids.clone();
+        let journal_head_guids = head_guids.clone();
+        candidate.base_deleted_guids.extend(base_guids);
+        candidate.head_deleted_guids.extend(head_guids);
+        candidate.prune_deleted();
         for (entry, now) in entries {
             if now {
                 candidate.removed.remove(&entry);
@@ -1418,7 +1686,14 @@ impl Server {
         if let Some(b) = self.branches.get_mut(bi) {
             *b = candidate;
         }
-        self.note(Journal::BranchUpdateFromMain { id: id.to_string(), rev, base_changes: bd.changes.clone(), head_changes: hd.changes.clone() });
+        self.note(Journal::BranchUpdateFromMain {
+            id: id.to_string(),
+            rev,
+            base_changes: bd.changes.clone(),
+            head_changes: hd.changes.clone(),
+            base_deleted_guids: journal_base_guids,
+            head_deleted_guids: journal_head_guids,
+        });
         self.broadcast_branch(
             None,
             BranchEvent::UpdatedFromMain { id: id.to_string(), author: from, rev, base_changes: bd.changes, head_changes: hd.changes },
@@ -1596,7 +1871,7 @@ impl Server {
         if !self.branch_node_ids_ok(from, &v.diff, &existing, Some(&b.deleted)) {
             return reject("the version uses a node id outside your id space");
         }
-        let Some((doc, _)) = self.apply_branch(&b.base, &v.diff) else {
+        let Some((doc, _, _)) = self.apply_branch(&b.base, &v.diff) else {
             return reject("the version couldn't be applied");
         };
         if self.branch_entries_ok(from, b.base.document(), &v.diff, doc.document(), &existing, Some(&b.removed)).is_none() {
@@ -1676,12 +1951,30 @@ fn clean_branch_name(name: &str) -> String {
     name.trim().chars().filter(|c| !c.is_control()).take(256).collect()
 }
 
-fn branch_from_wire(main: &Replica, wb: SharedBranch) -> Result<BranchData, Error> {
+fn branch_from_wire(main: &Replica, wb: SharedBranch, infer_tombstones: bool) -> Result<BranchData, Error> {
     let mut base = main.clone();
-    base.apply(&wb.base_diff, Mode::Lenient)?;
+    let base_applied = base.apply(&wb.base_diff, Mode::Lenient)?;
     let mut head = base.clone();
-    head.apply(&wb.head_diff, Mode::Lenient)?;
-    Ok(BranchData {
+    let head_applied = head.apply(&wb.head_diff, Mode::Lenient)?;
+    // Inference is only for legacy snapshots (and journal replay, whose following delta entry
+    // overrides it): the wire diffs are restoring-style (explicit tokens), so replay observes
+    // the same deletions it would live, each side in its own map. Current snapshots record
+    // their tombstones separately, and those are authoritative — a base_diff deletion can be
+    // main having gained a layer after the branch was made, which the branch never deleted.
+    let (deleted, base_deleted_guids, head_deleted_guids) = if infer_tombstones {
+        let mut deleted: BTreeSet<NodeId> = base_applied.deleted.iter().copied().collect();
+        deleted.extend(head_applied.deleted.iter().copied());
+        let mut base_deleted_guids: BTreeMap<NodeId, NodeGuid> = BTreeMap::new();
+        base_deleted_guids.extend(base_applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
+        base_deleted_guids.retain(|id, _| deleted.contains(id));
+        let mut head_deleted_guids: BTreeMap<NodeId, NodeGuid> = BTreeMap::new();
+        head_deleted_guids.extend(head_applied.deleted_guids.iter().map(|(id, g)| (*id, *g)));
+        head_deleted_guids.retain(|id, _| deleted.contains(id));
+        (deleted, base_deleted_guids, head_deleted_guids)
+    } else {
+        (BTreeSet::new(), BTreeMap::new(), BTreeMap::new())
+    };
+    let mut branch = BranchData {
         id: wb.id,
         name: wb.name,
         time: wb.time,
@@ -1691,10 +1984,14 @@ fn branch_from_wire(main: &Replica, wb: SharedBranch) -> Result<BranchData, Erro
         base,
         base_rev: wb.rev,
         head,
-        deleted: BTreeSet::new(),
+        deleted,
+        head_deleted_guids,
+        base_deleted_guids,
         removed: BTreeSet::new(),
         versions: Vec::new(),
-    })
+    };
+    branch.prune_deleted();
+    Ok(branch)
 }
 
 /// A branch's history as sent and saved: each version as the diff from the branch's base (a
@@ -1710,7 +2007,7 @@ fn wire_version(b: &BranchData, v: &VersionData) -> Option<SharedVersion> {
         description: v.description.clone(),
         time: v.time,
         auto: v.auto,
-        diff: diff(&b.base, v.doc.document()).ok()?.changes,
+        diff: diff_restoring(&b.base, v.doc.document()).ok()?.changes,
     })
 }
 

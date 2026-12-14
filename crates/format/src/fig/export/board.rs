@@ -68,14 +68,13 @@ pub(super) fn shape_kind(shape: BoardShape) -> Option<&'static str> {
 /// its warning.
 fn unmapped(item: &BoardItem) -> Option<(&'static str, &'static str)> {
     Some(match item {
-        BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Connector(_) => return None,
+        BoardItem::Sticky { .. } | BoardItem::Shape { .. } | BoardItem::Connector(_) | BoardItem::MindNode { .. } => return None,
         BoardItem::Ink => ("ink stroke", "a plain vector, which the eraser and the ink lasso don't take"),
         BoardItem::Label { .. } => ("connector label", "a plain frame, not attached to its connector"),
         BoardItem::Table => ("board table", "a plain frame"),
         BoardItem::CodeBlock { .. } => ("code block", "a plain frame"),
         BoardItem::Stamp { .. } => ("stamp", "a plain frame"),
         BoardItem::Sticker { .. } => ("sticker", "a plain frame"),
-        BoardItem::MindNode { .. } => ("mind map node", "a plain frame"),
         BoardItem::Tape { .. } => ("washi tape", "a plain frame"),
         BoardItem::Link { .. } => ("link card", "a plain frame"),
         BoardItem::Stack { .. } => ("sticky stack", "a plain frame holding its stickies"),
@@ -115,6 +114,10 @@ impl<'d> Exporter<'d> {
                 self.warn(&format!("{} isn't a line, so it was written as its plain layer", named("board connector", n)));
             }
             return written;
+        }
+        if let BoardItem::MindNode { folded, kept_hidden } = item {
+            self.mind_node_record(n, *folded, kept_hidden, f);
+            return None;
         }
         if let Some((what, written)) = unmapped(item) {
             self.warn(&format!("{} was written as {written}", named(what, n)));

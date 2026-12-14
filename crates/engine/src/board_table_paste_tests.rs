@@ -72,8 +72,10 @@ fn pasted_cells_make_a_board_table() {
 
 #[test]
 fn junk_never_panics() {
-    let parts = ["\t", "\n", "\r", "\r\n", "\"", "\"\"", "a", "é", "漢", " "];
+    let parts = ["\t", ",", "\n", "\r", "\r\n", "\"", "\"\"", "a", "é", "漢", " "];
     let mut seed = 7u64;
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
     for _ in 0..2000 {
         let mut text = String::new();
         for _ in 0..(seed % 24) {
@@ -84,5 +86,103 @@ fn junk_never_panics() {
             assert!(cells.len() <= MAX_ROWS && cells.iter().all(|r| r.len() <= MAX_COLUMNS));
             assert!(cells.iter().any(|r| r.len() > 1), "{text:?}");
         }
+        if let Ok(r) = s.execute("file.import", &csv_params(text.as_bytes())) {
+            assert!(r["rows"].as_u64() <= Some(MAX_ROWS as u64) && r["columns"].as_u64() <= Some(MAX_COLUMNS as u64));
+        }
+    }
+}
+
+fn csv_params(bytes: &[u8]) -> serde_json::Value {
+    use base64::Engine as _;
+    json!({"name": "records.CSV", "data": base64::engine::general_purpose::STANDARD.encode(bytes), "x": 12, "y": 34})
+}
+
+#[test]
+fn csv_import_preserves_cell_text_and_undoes_as_one_table() {
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    let before = s.doc().unwrap().node_count();
+    let csv = "\u{feff}\"last, first\",\"two\r\nlines\"\r\n\"say \"\"yes\"\"\",\r\n";
+    let result = s.execute("file.import", &csv_params(csv.as_bytes())).unwrap();
+    assert!(result.get("warnings").is_none());
+    assert_eq!((result["rows"].as_u64(), result["columns"].as_u64()), (Some(2), Some(2)));
+    for (row, expected) in [["last, first", "two\nlines"], ["say \"yes\"", ""]].iter().enumerate() {
+        for (column, text) in expected.iter().enumerate() {
+            let id = crate::params::id_of(&result["cells"][row][column]).unwrap();
+            assert_eq!(&s.doc().unwrap().node(id).unwrap().kind.text().unwrap().characters, text);
+        }
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().node_count(), before);
+}
+
+#[test]
+fn csv_import_warns_only_when_a_row_or_column_is_lost() {
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    for (csv, rows, cols, truncated) in [
+        ("one\n".repeat(MAX_ROWS), MAX_ROWS, 1, false),
+        ("one\n".repeat(MAX_ROWS + 1), MAX_ROWS, 1, true),
+        (",".repeat(MAX_COLUMNS - 1), 1, MAX_COLUMNS, false),
+        (",".repeat(MAX_COLUMNS), 1, MAX_COLUMNS, true),
+    ] {
+        let r = s.execute("file.import", &csv_params(csv.as_bytes())).unwrap();
+        assert_eq!(r["rows"], rows);
+        assert_eq!(r["columns"], cols);
+        assert_eq!(r["warnings"].as_array().is_some_and(|w| !w.is_empty()), truncated);
+    }
+}
+
+#[test]
+fn a_pasted_last_cell_with_an_open_quote_drops_the_final_line_break() {
+    assert_eq!(spreadsheet_cells("a\t\"b\n").unwrap().0, [["a", "b"]]);
+}
+
+#[test]
+fn a_blank_row_after_a_full_paste_is_reported_as_cut_off() {
+    let full = "a\tb\n".repeat(MAX_ROWS);
+    assert!(!spreadsheet_cells(&full).unwrap().1);
+    let (cells, more) = spreadsheet_cells(&format!("{full}\n")).unwrap();
+    assert_eq!(cells.len(), MAX_ROWS);
+    assert!(more);
+}
+
+#[test]
+fn csv_over_the_size_or_cell_limit_is_refused_before_it_is_read() {
+    use crate::board_table::{MAX_CSV_BYTES, MAX_CSV_CELL_CHARS};
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    let before = s.doc().unwrap().node_count();
+    let big = vec![b'a'; MAX_CSV_BYTES as usize + 1];
+    let dir = std::env::temp_dir().join(format!("figcraft-csv-limit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("big.csv");
+    std::fs::write(&path, &big).unwrap();
+    let by_path = s.execute("file.import", &json!({"path": path.to_string_lossy()}));
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(by_path.is_err());
+    // As base64 data: a file of exactly the limit (its encoding padded) imports, a byte more doesn't.
+    let mut at_limit = b"a\n".repeat(MAX_CSV_BYTES as usize / 2);
+    let imported = s.execute("file.import", &csv_params(&at_limit)).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(imported["warnings"].is_array(), "its rows are cut to the table's limit");
+    at_limit.push(b'a');
+    assert!(s.execute("file.import", &csv_params(&at_limit)).is_err());
+    let long = "b".repeat(MAX_CSV_CELL_CHARS + 1);
+    assert!(s.execute("file.import", &csv_params(long.as_bytes())).is_err());
+    assert_eq!(s.doc().unwrap().node_count(), before);
+    // At the cell limit it still imports.
+    assert!(s.execute("file.import", &csv_params(&long.as_bytes()[1..])).is_ok());
+}
+
+#[test]
+fn invalid_csv_and_csv_outside_a_board_leave_the_document_intact() {
+    let mut s = Session::new();
+    assert!(s.execute("file.import", &csv_params(b"a,b")).is_err());
+    s.execute("file.newBoard", &json!({})).unwrap();
+    let before = s.doc().unwrap().node_count();
+    for bytes in [b"".as_slice(), b"a,\"no end", b"\"a\"b", b"stray\"quote", b"\xff"] {
+        assert!(s.execute("file.import", &csv_params(bytes)).is_err());
+        assert_eq!(s.doc().unwrap().node_count(), before);
     }
 }
