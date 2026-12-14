@@ -268,10 +268,7 @@ fn pdfs_placed_in_one_batch_share_its_live_message() {
 fn an_image_placed_after_a_pdf_in_one_batch_stays_within_its_live_message() {
     let mut room = Room::new(board().doc().unwrap().clone(), 2, 36);
     let pdf = |seed| json!({"command": "board.placePdf", "params": {"data": heavy_pdf(1, seed), "x": 0, "y": 0}});
-    let image = |side, seed| {
-        let data = base64::engine::general_purpose::STANDARD.encode(noise_png(side, seed));
-        json!({"command": "file.import", "params": {"data": data, "name": "noise.png", "x": 0, "y": 700}})
-    };
+    let image = |side, seed| json!({"command": "file.import", "params": noise_import(side, seed)});
     // A picture too large for what the PDF's page left: the whole batch is refused.
     let before = room.s(0).doc().unwrap().clone();
     let err = room.s(0).execute("command.batch", &json!({"commands": [pdf(9), image(1400, 10)]})).unwrap_err().to_string();
@@ -301,13 +298,56 @@ fn a_pdf_placed_on_a_shared_branch_stays_within_the_servers_message() {
     let out = room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(6, 14)})).unwrap();
     let placed = ids(&out);
     assert!(!placed.is_empty() && placed.len() < 6, "stopped at the budget: {out}");
-    // A branch's edits go out as the next command starts.
-    room.s(0).execute("branch.list", &json!({})).unwrap();
+    // A branch's edits go out at the next live sync.
     let largest = room.largest_unsent();
     assert!(largest > 0 && largest <= OPEN_SERVER_MESSAGE, "{largest} bytes against a public server's {OPEN_SERVER_MESSAGE}");
     room.settle();
     assert!(room.s(0).live_branch_shared(main_uid, &branch), "the server took the edit");
     room.s(0).execute("doc.switch", &json!({"index": main})).unwrap();
+    room.check();
+}
+
+/// `file.import` of a noise picture `side` pixels square at the PDF pages' right.
+fn noise_import(side: u32, seed: u64) -> Value {
+    let data = base64::engine::general_purpose::STANDARD.encode(noise_png(side, seed));
+    json!({"data": data, "name": "noise.png", "x": 0, "y": 700})
+}
+
+#[test]
+fn a_pdfs_pages_count_until_they_go_out_on_a_branch_and_across_tabs() {
+    let mut room = Room::new(board().doc().unwrap().clone(), 2, 38);
+    room.settle();
+    let main = room.s(0).active;
+    room.s(0).execute("branch.create", &json!({"name": "Scans"})).unwrap();
+    room.settle();
+    let branch = room.s(0).active;
+    // On the branch, separate commands wait for the next sync together: a picture imported after
+    // the PDF, before that sync, that its message can't carry is refused.
+    room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(1, 15)})).unwrap();
+    let err = room.s(0).execute("file.import", &noise_import(1400, 16)).unwrap_err().to_string();
+    assert!(err.contains("same edit"), "{err}");
+    let largest = room.largest_unsent();
+    assert!(largest > 0 && largest <= OPEN_SERVER_MESSAGE, "{largest} bytes against a public server's {OPEN_SERVER_MESSAGE}");
+    room.settle();
+    // Once the pages went out, the picture is no business of theirs.
+    room.s(0).execute("file.import", &noise_import(1400, 16)).unwrap();
+    room.settle();
+    // On main, a batch that places a PDF, looks at the clean branch and comes back: the picture
+    // after it is still counted with the pages.
+    room.s(0).execute("doc.switch", &json!({"index": main})).unwrap();
+    let before = room.s(0).doc().unwrap().clone();
+    let step = |command: &str, params: Value| json!({"command": command, "params": params});
+    let batch = json!({"commands": [
+        step("board.placePdf", json!({"data": heavy_pdf(1, 17), "x": 0, "y": 0})),
+        step("doc.switch", json!({"index": branch})),
+        step("doc.switch", json!({"index": main})),
+        step("file.import", noise_import(1400, 18)),
+    ]});
+    let err = room.s(0).execute("command.batch", &batch).unwrap_err().to_string();
+    assert!(err.contains("same edit"), "{err}");
+    room.s(0).execute("doc.switch", &json!({"index": main})).unwrap();
+    assert!(*room.s(0).doc().unwrap() == before, "nothing placed");
+    room.settle();
     room.check();
 }
 

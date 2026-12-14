@@ -119,10 +119,6 @@ impl Session {
         let result = self.execute_one(id, params);
         self.exec_depth -= 1;
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
-        // The outermost command's edit has gone out, or was rolled back.
-        if self.at_outermost() {
-            crate::board_pdf::pdf_pages_sent(self);
-        }
         result
     }
 

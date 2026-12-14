@@ -1295,9 +1295,11 @@ one undo step and returns the ids it made:
   were left out and why. In `file.import {files}` with a PDF among them, the pictures of all the
   files share that one budget,
   and a list that leaves a PDF no room for a page is refused. PDFs placed in one `command.batch`
-  share it the same way, as the batch's edits go out together, and a later step of the batch that
-  takes the batch's pictures past it (another picture placed after the PDF) is refused, so the
-  whole batch is. A damaged or encrypted file (with
+  share it the same way, as the batch's edits go out together. Until a PDF's pages have gone out
+  (at the end of the batch, or for a shared branch at its next sync), any later command that
+  takes the pictures waiting in that file past the budget (another picture placed after the PDF,
+  in that tab or after switching tabs and back) is refused, and in a batch so is the whole
+  batch. A damaged or encrypted file (with
   or without a password), one whose page list names a page it lacks (or a part of the list that
   can't be read), and one with a page that
   can't be drawn whole (a picture that fails to decode, or content it names but lacks), is

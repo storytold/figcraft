@@ -188,10 +188,11 @@ pub struct Live {
     publish_failed: bool,
     /// The layer the join link named (`&node=`): the file opens on it when it first arrives.
     open_on: Option<NodeId>,
-    /// A PDF's pages were placed in the edit on its way to the next message: until it goes out, a
-    /// command that leaves more pictures waiting than that message carries is refused
+    /// The pictures (by hash) of PDF pages placed in a document this session sends, kept while
+    /// one of its documents holds them unsent: until they go out, a command that leaves more
+    /// pictures waiting in that document than one message carries is refused
     /// ([`crate::board_pdf`]).
-    pub(crate) pdf_pages_waiting: bool,
+    pub(crate) pdf_pictures: BTreeSet<String>,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work

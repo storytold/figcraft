@@ -66,58 +66,72 @@ fn tab(s: &Session) -> Option<u64> {
     s.ds().ok().map(|d| d.uid)
 }
 
-/// The most bytes of pictures one edit of the file in front may add: half the largest message the
-/// live session that sends its edits carries (a shared branch's are its main file's session; the
-/// server's, as its hosting says; with no word from it, what a public server takes by default),
-/// and never more than [`MAX_PICTURE_BYTES`].
-pub(crate) fn picture_budget(s: &Session) -> usize {
-    match tab(s).and_then(|uid| s.live_outgoing(uid)) {
+/// What one edit of tab `uid` may add in pictures: half the largest message the live session that
+/// sends its edits carries (a shared branch's are its main file's session; the server's, as its
+/// hosting says; with no word from it, what a public server takes by default), and never more
+/// than [`MAX_PICTURE_BYTES`].
+fn budget_of(s: &Session, uid: u64) -> usize {
+    match s.live_outgoing(uid) {
         Some((live, _)) => (live.hosting.as_ref().map_or(OPEN_SERVER_MESSAGE, server_message) / 2).min(MAX_PICTURE_BYTES),
         None => MAX_PICTURE_BYTES,
     }
 }
 
-/// Bytes of the pictures the file in front gained since its live session last sent it: they go
-/// out with the next message (a `command.batch`'s edits go out together at its end).
-fn pictures_waiting(s: &Session) -> usize {
-    let (Some((_, Some(synced))), Ok(doc)) = (tab(s).and_then(|uid| s.live_outgoing(uid)), s.doc()) else { return 0 };
-    doc.images.iter().filter(|(k, _)| !synced.images.contains_key(*k)).map(|(_, d)| d.bytes().map_or(0, |b| b.len())).sum()
+/// [`budget_of`] the file in front.
+pub(crate) fn picture_budget(s: &Session) -> usize {
+    tab(s).map_or(MAX_PICTURE_BYTES, |uid| budget_of(s, uid))
+}
+
+/// The pictures (hash and bytes) tab `uid` gained since its live session last sent it: they go
+/// out with its next message (a `command.batch`'s edits, and a shared branch's edits until the
+/// next sync, go out together).
+fn waiting_in(s: &Session, uid: u64) -> Vec<(&str, usize)> {
+    let (Some((_, Some(synced))), Some(ds)) = (s.live_outgoing(uid), s.docs.iter().find(|d| d.uid == uid)) else { return Vec::new() };
+    ds.doc.images.iter().filter(|(k, _)| !synced.images.contains_key(*k)).map(|(k, d)| (k.as_str(), d.bytes().map_or(0, |b| b.len()))).collect()
 }
 
 /// What of [`picture_budget`] the command running may still add: the pictures waiting to go out
 /// with its edit took the rest.
 pub(crate) fn pictures_left(s: &Session) -> usize {
-    picture_budget(s).saturating_sub(pictures_waiting(s))
+    let Some(uid) = tab(s) else { return MAX_PICTURE_BYTES };
+    budget_of(s, uid).saturating_sub(waiting_in(s, uid).iter().map(|(_, n)| n).sum())
 }
 
-/// After command `id`: when a PDF's pages wait to go out with the live session's next message,
-/// refuse (and so roll back) a command that leaves more pictures waiting than that message
-/// carries, such as an image placed after the PDF in the same `command.batch`.
+/// After command `id`: in every tab where a PDF's pages wait to go out with its live session's
+/// next message, refuse (and so roll back) a command that leaves more pictures waiting than that
+/// message carries, such as an image placed after the PDF before its edit was sent. The pages of
+/// a PDF stay marked until no tab holds them unsent, whichever tab the commands are in.
 pub(crate) fn check_waiting_pictures(s: &mut Session, id: &str) -> Result<()> {
-    let Some(uid) = tab(s) else { return Ok(()) };
-    if !s.live_outgoing(uid).is_some_and(|(l, _)| l.pdf_pages_waiting) {
-        return Ok(());
+    // Pages still waiting somewhere, by session.
+    let mut still: std::collections::BTreeMap<crate::live::SessionId, (u64, std::collections::BTreeSet<String>)> = Default::default();
+    for uid in s.docs.iter().map(|d| d.uid).collect::<Vec<_>>() {
+        let Some((live, _)) = s.live_outgoing(uid).filter(|(l, _)| !l.pdf_pictures.is_empty()) else { continue };
+        let (session, marked) = (live.id, &live.pdf_pictures);
+        let waiting = waiting_in(s, uid);
+        let pages: Vec<String> = waiting.iter().filter(|(k, _)| marked.contains(*k)).map(|(k, _)| k.to_string()).collect();
+        let entry = still.entry(session).or_insert_with(|| (uid, Default::default()));
+        if pages.is_empty() {
+            continue;
+        }
+        let (bytes, whole) = (waiting.iter().map(|(_, n)| n).sum::<usize>(), budget_of(s, uid));
+        if bytes > whole {
+            return Err(bad(
+                id,
+                format!(
+                    "with the pages of a PDF placed in the same edit, its pictures would pass the {} MB placed at once: place fewer at a time",
+                    megabytes(whole)
+                ),
+            ));
+        }
+        entry.1.extend(pages);
     }
-    let (waiting, whole) = (pictures_waiting(s), picture_budget(s));
-    if waiting == 0 {
-        pdf_pages_sent(s);
-    } else if waiting > whole {
-        return Err(bad(
-            id,
-            format!(
-                "with the pages of a PDF placed in the same edit, its pictures would pass the {} MB placed at once: place fewer at a time",
-                megabytes(whole)
-            ),
-        ));
+    // Pages that went out (or were rolled back) are no longer checked.
+    for (uid, pages) in still.into_values() {
+        if let Some(live) = s.live_outgoing_mut(uid) {
+            live.pdf_pictures.retain(|k| pages.contains(k));
+        }
     }
     Ok(())
-}
-
-/// The edit with the PDF's pages went out (or was rolled back): later commands are not checked.
-pub(crate) fn pdf_pages_sent(s: &mut Session) {
-    if let Some(live) = tab(s).and_then(|uid| s.live_outgoing_mut(uid)) {
-        live.pdf_pages_waiting = false;
-    }
 }
 
 /// `bytes` in megabytes for a person: "32", "8.5".
@@ -182,9 +196,10 @@ pub(crate) fn place(s: &mut Session, cmd: &str, bytes: &[u8], name: &str, x: Opt
     }
     let page = s.page()?;
     let doc = s.doc_mut()?;
-    let mut ids = Vec::with_capacity(got.pages.len());
+    let (mut ids, mut hashes) = (Vec::with_capacity(got.pages.len()), Vec::with_capacity(got.pages.len()));
     for (i, picture) in got.pages.into_iter().enumerate() {
         let (hash, _, _) = add_readable_image(doc, picture.png).map_err(EngineError::Other)?;
+        hashes.push(hash.clone());
         let id = doc.alloc_id();
         let mut node = Node::new(id, NodeKind::Rectangle, format!("{name} – page {}", i + 1), picture.width, picture.height);
         node.transform = Affine::translate((x, y));
@@ -194,9 +209,10 @@ pub(crate) fn place(s: &mut Session, cmd: &str, bytes: &[u8], name: &str, x: Opt
         x += picture.width + GAP;
     }
     s.set_selection(ids.clone());
-    // Commands after it in the same edit are checked against what is left (`check_waiting_pictures`).
+    // Commands after it, until its pages go out, are checked against what is left
+    // (`check_waiting_pictures`).
     if let Some(live) = tab(s).and_then(|uid| s.live_outgoing_mut(uid)) {
-        live.pdf_pages_waiting = true;
+        live.pdf_pictures.extend(hashes);
     }
     let mut out = json!({"ids": ids, "total": got.total});
     if got.total > ids.len() {

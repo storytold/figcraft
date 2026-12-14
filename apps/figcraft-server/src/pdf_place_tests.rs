@@ -120,6 +120,40 @@ fn image_heavy_pdfs_placed_in_one_batch_on_a_public_server_reach_everyone() {
     server.stop();
 }
 
+/// The head of branch `id` of the file `s` has open (its first tab), once `s` knows the branch.
+fn branch_head(s: &Session, id: &str) -> Option<std::sync::Arc<figcraft_doc::Document>> {
+    s.docs.iter().flat_map(|d| &d.branches).find(|b| b.id == id).map(|b| b.head.clone())
+}
+
+#[test]
+fn a_picture_imported_after_a_pdf_on_a_shared_branch_waits_for_its_pages_to_go_out() {
+    let dir = TempDir::new("pdf-branch");
+    let (mut server, mut a, mut b) = public_board(&dir);
+    let main = a.active;
+    let id = a.execute("branch.create", &json!({"name": "Scans"})).unwrap()["id"].as_str().unwrap().to_string();
+    pump(&mut [&mut a, &mut b], "the branch at Bo's", |s| branch_head(s[1], &id).is_some());
+    // On the branch's tab: the PDF's page and then a picture, before the branch's next sync, would
+    // go out in one message the server can't take.
+    let pdf = dir.path().join("scans.pdf");
+    std::fs::write(&pdf, noisy_pdf(1, 10)).unwrap();
+    a.execute("board.placePdf", &json!({"path": pdf.to_string_lossy()})).unwrap();
+    let images = |s: &Session| s.doc().unwrap().images.keys().cloned().collect::<Vec<_>>();
+    let page = images(&a);
+    let big = |seed: u64| json!({"path": noisy_png(&dir, seed).to_string_lossy(), "x": 0, "y": 700});
+    let (fits, too_many) = (big(11), big(12));
+    a.execute("file.import", &fits).unwrap();
+    let waiting = images(&a);
+    let err = a.execute("file.import", &too_many).unwrap_err().to_string();
+    assert!(err.contains("same edit"), "{err}");
+    assert_eq!(images(&a), waiting, "the second picture isn't placed");
+    // The page and the first picture reach Bo, and Ada is still in the session.
+    assert!(page.iter().all(|k| waiting.contains(k)));
+    pump(&mut [&mut a, &mut b], "the page at Bo's", |s| branch_head(s[1], &id).is_some_and(|h| waiting.iter().all(|k| h.images.contains_key(k))));
+    a.execute("doc.switch", &json!({"index": main})).unwrap();
+    assert!(live(&a) && live(&b), "{} {}", a.live_summary(), b.live_summary());
+    server.stop();
+}
+
 /// A PNG of noise, several MB: the picture of a page of [`noisy_pdf`], placed off line.
 fn noisy_png(dir: &TempDir, seed: u64) -> std::path::PathBuf {
     let pdf = dir.path().join(format!("page-{seed}.pdf"));
