@@ -92,6 +92,8 @@ pub struct BatchScope {
     names: HashMap<String, usize>,
     results: Vec<Value>,
     failed: HashSet<usize>,
+    /// The plugin panels each step's result reports, kept out of the results that references read.
+    reported: Vec<Option<crate::plugins::Reported>>,
 }
 
 impl BatchScope {
@@ -104,7 +106,7 @@ impl BatchScope {
                 return Err(bad("command.batch", format!("step {i}: `as` \"{name}\" is already step {first}'s name")));
             }
         }
-        Ok(Self { names, results: Vec::with_capacity(steps.len()), failed: HashSet::new() })
+        Ok(Self { names, results: Vec::with_capacity(steps.len()), failed: HashSet::new(), reported: Vec::new() })
     }
 
     /// The results of the steps run so far, in order (failed slots hold null).
@@ -121,14 +123,27 @@ impl BatchScope {
         self.results.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn push(&mut self, result: Value) {
+        self.push_reporting(result, None);
+    }
+
+    /// Record the next step's result, and the plugin panels it reports.
+    pub(crate) fn push_reporting(&mut self, result: Value, reported: Option<crate::plugins::Reported>) {
         self.results.push(result);
+        self.reported.push(reported);
     }
 
     pub(crate) fn push_failed(&mut self) {
         // Keep positions even after a failure; a successful null result is not a failed step.
         self.failed.insert(self.next_step());
         self.results.push(Value::Null);
+        self.reported.push(None);
+    }
+
+    /// The plugin panels the steps' results report, one entry per step.
+    pub(crate) fn reported(&self) -> Vec<Option<crate::plugins::Reported>> {
+        self.reported.clone()
     }
 
     /// `params` of the next step with every reference in it replaced.

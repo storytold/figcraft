@@ -542,9 +542,16 @@ impl<B: Backend> Hub<B> {
         }
         log::info!("live session: connection {conn} manages files");
         let (comments, expiry) = (message::reads_comments(&m.client_version), message::reads_link_expiry(&m.client_version));
-        // A client announcing node-guid may publish token properties; say so in the ready answer
-        // so its upload can carry them (clients that don't announce it get the plain ready).
-        let reply = if message::reads_node_guid(&m.client_version) { AdminReply::ReadyGuid } else { AdminReply::Ready };
+        // A client announcing node-guid may publish token properties, one announcing repeat
+        // repeats too; say so in the ready answer so its upload can carry them (clients that
+        // don't announce either get the plain ready).
+        let reply = if message::reads_repeat(&m.client_version) {
+            AdminReply::ReadyWith(message::ServerReads::words())
+        } else if message::reads_node_guid(&m.client_version) {
+            AdminReply::ReadyGuid
+        } else {
+            AdminReply::Ready
+        };
         self.take_in(conn, c, Kind::Managing { comments, expiry }, &ServerMsg::Admin(Box::new(reply)));
     }
 
@@ -590,8 +597,13 @@ impl<B: Backend> Hub<B> {
         let (comments, expiry) = (message::reads_comments(&o.client_version), message::reads_link_expiry(&o.client_version));
         // A client announcing node-guid learns from this answer that a publish upload on it may
         // carry token properties; everyone else gets the plain hosting answer as always.
-        let reply =
-            if message::reads_node_guid(&o.client_version) { ServerMsg::HostingGuid(Box::new(info)) } else { ServerMsg::Hosting(Box::new(info)) };
+        let reply = if message::reads_repeat(&o.client_version) {
+            ServerMsg::HostingWith(Box::new(info), message::ServerReads::words())
+        } else if message::reads_node_guid(&o.client_version) {
+            ServerMsg::HostingGuid(Box::new(info))
+        } else {
+            ServerMsg::Hosting(Box::new(info))
+        };
         self.take_in(conn, c, Kind::Hosting { owns, comments, expiry }, &reply);
     }
 

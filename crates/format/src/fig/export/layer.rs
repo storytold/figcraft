@@ -184,6 +184,7 @@ impl<'d> Exporter<'d> {
                 if !description.is_empty() {
                     f.push(("symbolDescription", s(description)));
                 }
+                publishable(n, f);
             }
             NodeKind::ComponentSet { description } if !nested => {
                 f.push(("isStateGroup", b(true)));
@@ -191,6 +192,7 @@ impl<'d> Exporter<'d> {
                 if !description.is_empty() {
                     f.push(("symbolDescription", s(description)));
                 }
+                publishable(n, f);
             }
             NodeKind::Instance { props, .. } if !nested => {
                 if let Some(main) = main {
@@ -347,7 +349,7 @@ impl<'d> Exporter<'d> {
         // The identity a paste records (#2022) and the library key an import leaves on an unlinked
         // instance (#2442) are FigCraft's own bookkeeping, not plugin data.
         let own = |k: &str| {
-            matches!(k, "fig.main" | "fig.mainFile" | figcraft_doc::FIGMA_MAIN_KEY | figcraft_doc::FIGMA_MAIN_PROPS)
+            matches!(k, "fig.main" | "fig.mainFile" | figcraft_doc::FIGMA_MAIN_KEY | figcraft_doc::FIGMA_MAIN_PROPS | figcraft_doc::NAMED_BY_HAND_KEY)
                 || figcraft_doc::FIGMA_IDENTITY_KEYS.contains(&k)
         };
         if n.plugin_data.keys().any(|k| !own(k)) {
@@ -540,4 +542,12 @@ impl<'d> Exporter<'d> {
             }
         }
     }
+}
+
+/// Whether component or set `n` is offered when its file is published as a library. Left out,
+/// readers keep it out of the library; like the editor's libraries, a name starting with `.` or
+/// `_` keeps it out.
+fn publishable(n: &Node, f: &mut Fields) {
+    let shown = !n.name.starts_with(['.', '_']);
+    f.extend([("isSymbolPublishable", b(shown)), ("isPublishable", b(shown))]);
 }

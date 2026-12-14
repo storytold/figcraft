@@ -33,6 +33,47 @@ fn kept_paint_bounds_are_the_bounds_worked_out_afresh() {
 }
 
 #[test]
+fn turned_copies_under_an_uneven_scale_reach_as_far_as_each_copys_effects() {
+    use figcraft_doc::{Repeat, RepeatKind};
+    let mut d = Document::new("turned");
+    let p = d.first_page().unwrap();
+    let g = d.create(p, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.node_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 4, offset: 30.0 }));
+    let r = d.create(g, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.node_mut(r).unwrap().effects.push(Effect::layer_blur());
+    // Squashed on the page: a quarter turn swaps which local axis the blur reaches far along.
+    let to_page = Affine::scale_non_uniform(1.0, 0.1);
+    let (gn, rn) = (d.node(g).unwrap(), d.node(r).unwrap());
+    let memo = draw::Bounds::default();
+    let all = draw::bounds_within(&d, gn, to_page, 0, None, Some(&memo)).0;
+    assert_eq!(all, draw::local_paint_bounds(&d, gn, to_page, 0, None));
+    figcraft_doc::each_repeat(&d, gn, |t| {
+        let own = draw::local_paint_bounds(&d, rn, to_page * t * rn.transform, 1, None);
+        let copy = figcraft_geom::transform_rect_bbox(t * rn.transform, own);
+        assert_eq!(all.union(copy), all, "a copy's blur reaches past the group's bounds: {copy:?} in {all:?}");
+    });
+}
+
+/// A blurred group drawn as an unturned and a quarter-turned copy under an uneven page map: the
+/// bounds kept for the first copy aren't read back for the second, which reaches further.
+#[test]
+fn kept_bounds_follow_each_turned_copy_under_an_uneven_scale() {
+    let mut d = Document::new("turned kept");
+    let p = d.first_page().unwrap();
+    let g = d.create(p, NodeKind::Group, "Blurred", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.node_mut(g).unwrap().effects.push(Effect::layer_blur());
+    d.create(g, NodeKind::Rectangle, "R", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let gn = d.node(g).unwrap();
+    let squash = Affine::scale_non_uniform(1.0, 0.1);
+    let memo = draw::Bounds::default();
+    for turn in [Affine::IDENTITY, Affine::rotate(std::f64::consts::FRAC_PI_2)] {
+        let to_page = squash * turn;
+        let kept = draw::bounds_within(&d, gn, to_page, 0, None, Some(&memo)).0;
+        assert_eq!(kept, draw::local_paint_bounds(&d, gn, to_page, 0, None), "under {turn:?}");
+    }
+}
+
+#[test]
 fn the_largest_background_blur_follows_edits() {
     let mut d = Document::new("blur");
     let p = d.first_page().unwrap();

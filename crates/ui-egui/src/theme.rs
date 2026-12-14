@@ -316,6 +316,11 @@ fn visuals(t: Tokens) -> Visuals {
     v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: t.shadow };
     v.window_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: t.shadow };
     v.text_cursor.stroke = Stroke::new(1.0, ACCENT);
+    // Every glyph starts on a whole pixel. egui otherwise draws each letter at one of four
+    // quarter-pixel offsets, so a letter's stems land on one pixel column in one place and smear
+    // over two in the next: a line of 11 px text reads ragged, worst as light text on the dark
+    // theme at 100% scale.
+    v.text_options.subpixel_binning = false;
     v
 }
 
@@ -666,6 +671,39 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// A letter is drawn from the same pixels wherever it falls on a line, in both themes: its stems
+    /// are as sharp at the end of a label as at the start, not smeared over two pixel columns there.
+    #[test]
+    fn a_letter_looks_the_same_wherever_it_falls_on_a_line() {
+        for t in [Tokens::light(), Tokens::dark()] {
+            let ctx = Context::default();
+            install_fonts(&ctx, false, 0);
+            apply(&ctx, t);
+            let input =
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 100.0))), ..Default::default() };
+            ctx.run_ui(input.clone(), |_| {}).textures_delta.clear();
+            // Forty letters at a size whose advance is not a whole pixel, so they fall at many
+            // fractions of a pixel along the line.
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.painter().text(egui::pos2(0.0, 0.0), egui::Align2::LEFT_TOP, "l".repeat(40), regular(11.0), Color32::WHITE);
+            });
+            out.textures_delta.clear();
+            let text: Vec<_> = out.shapes.into_iter().filter(|s| matches!(s.shape, egui::Shape::Text(_))).collect();
+            let mut glyphs = 0;
+            let mut drawn = std::collections::HashSet::new();
+            for p in ctx.tessellate(text, 1.0) {
+                let egui::epaint::Primitive::Mesh(mesh) = p.primitive else { continue };
+                for quad in mesh.vertices.chunks_exact(4) {
+                    glyphs += 1;
+                    drawn.insert((quad[0].uv.x.to_bits(), quad[0].uv.y.to_bits()));
+                }
+            }
+            let theme = if t.dark { "dark" } else { "light" };
+            assert_eq!(glyphs, 40, "{theme}: every letter is drawn");
+            assert_eq!(drawn.len(), 1, "{theme}: the same letter comes from one image in the font atlas");
+        }
     }
 
     #[test]

@@ -85,8 +85,11 @@ pub use types::{
 
 /// The view a follow last applied, and the canvas size it was fitted to: any other view means the
 /// user moved; another size (the canvas got its first size, or the window was resized) fits it again.
+/// `from` is the peer's viewport it showed: until that changes, news from the session (a cursor,
+/// a selection) leaves the view as it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FollowedView {
+    from: (NodeId, f64, f64, f64, f64),
     page: NodeId,
     cx: f64,
     cy: f64,
@@ -158,6 +161,10 @@ pub struct Live {
     /// a client replaced by a welcome inherits it for the same connection (and a signal that
     /// lands before its welcome isn't lost).
     pub server_reads_guid: bool,
+    /// The host reads groups' repeats (it said so with `ready_for(repeat)`), kept as
+    /// [`server_reads_guid`](Self::server_reads_guid) is: until then a repeat edit couldn't reach
+    /// it, so the app refuses one.
+    pub server_reads_repeat: bool,
     /// The hands raised for high-fives, yours among them (under your client id).
     pub hands: Hands,
     /// The branches of the session's file made or last updated from main in this session: every

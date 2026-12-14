@@ -38,6 +38,7 @@ fn reset_for_reconnect(live: &mut Live) {
     live.chat.clear();
     live.high_fives = false;
     live.server_reads_guid = false;
+    live.server_reads_repeat = false;
     live.hands.clear();
     live.spotlight = None;
     // What the dropped connection had waiting goes again once it is back.
@@ -128,6 +129,12 @@ impl Session {
         }
         ds.clean_selection();
         ds.revision += 1;
+        crate::plugins::remote_panel_events(&mut self.plugins.panels, ds, &old);
+        // A panel whose widget a collaborator deleted closes before it is called back; inside a
+        // command or group (a live undo) it closes once that settles, which a failure rolls back.
+        if self.at_outermost() {
+            self.plugins.prune_panels(&self.docs);
+        }
     }
 
     /// Your presence in the active document's session now: its page, selection, viewport and
@@ -185,11 +192,15 @@ impl Session {
         for (id, e) in &events {
             if let Event::Signal(peer, sig) = e
                 && sig.kind == Signal::READY
-                && sig.text == Signal::NODE_GUID
+                && (sig.text == Signal::NODE_GUID || sig.text == Signal::REPEAT)
                 && let Some(live) = self.live.sessions.get_mut(id)
                 && live.info.as_ref().is_none_or(|i| i.me == *peer)
             {
-                live.server_reads_guid = true;
+                if sig.text == Signal::NODE_GUID {
+                    live.server_reads_guid = true;
+                } else {
+                    live.server_reads_repeat = true;
+                }
             }
         }
         for (id, e) in events {
@@ -329,6 +340,13 @@ impl Session {
                 live.server_reads_guid = true;
                 if let Some(c) = live.client.as_mut() {
                     c.note_server_reads_guid();
+                }
+            }
+            // Likewise groups' repeats.
+            (Signal::READY, _) if sig.text == Signal::REPEAT && live.info.as_ref().is_some_and(|i| i.me == peer) => {
+                live.server_reads_repeat = true;
+                if let Some(c) = live.client.as_mut() {
+                    c.note_server_reads_repeat();
                 }
             }
             (Signal::READY, _) if sig.text.is_empty() && live.info.as_ref().is_some_and(|i| i.me == peer) => {
@@ -511,6 +529,9 @@ impl Session {
         // the server derive different ones than the ones shown here.
         if self.live.sessions.get(&id).is_some_and(|l| l.server_reads_guid) {
             client.note_server_reads_guid();
+        }
+        if self.live.sessions.get(&id).is_some_and(|l| l.server_reads_repeat) {
+            client.note_server_reads_repeat();
         }
         let mut merged = None;
         let Some(live) = self.live.sessions.get(&id) else { return };
@@ -701,6 +722,12 @@ impl Session {
     pub(crate) fn live_comment_edit(&self, uid: u64, doc: &Document) -> bool {
         let client = self.live.doc(uid).and_then(|l| l.client.as_ref());
         client.is_some_and(|c| c.access() == Access::Comment && c.changes_only_comments(doc))
+    }
+
+    /// Whether document `uid` is in a live session whose server hasn't said it reads groups'
+    /// repeats (an older one couldn't decode them): a repeat edit there wouldn't be shared.
+    pub(crate) fn live_drops_repeats(&self, uid: u64) -> bool {
+        self.live.doc(uid).is_some_and(|l| !l.server_reads_repeat && !l.client.as_ref().is_some_and(|c| c.server_reads_repeat()))
     }
 
     /// The active document can't be edited now (see [`live_read_only`](Self::live_read_only)).

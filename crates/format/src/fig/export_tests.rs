@@ -112,8 +112,9 @@ fn effect(r: &mut Lcg) -> Effect {
             secondary: rgb(r),
             opacity: 0.5,
             blend: BlendMode::Normal,
+            anchor: None,
         }),
-        _ => EffectKind::Texture(Texture { size: r.f(1.0, 4.0), size_y: None, radius: r.f(0.0, 4.0), clip_to_shape: r.chance(50) }),
+        _ => EffectKind::Texture(Texture { size: r.f(1.0, 4.0), size_y: None, radius: r.f(0.0, 4.0), clip_to_shape: r.chance(50), anchor: None }),
     };
     Effect { kind, visible: r.chance(90) }
 }
@@ -1660,6 +1661,35 @@ fn set_properties_round_trip() {
     let i = back.nodes().find(|n| &n.name == name && matches!(n.kind, NodeKind::Instance { .. })).unwrap();
     let NodeKind::Instance { props, .. } = &i.kind else { panic!() };
     assert_eq!(props.get("Label"), Some(&Value::String("Hi".into())));
+}
+
+/// #3651: components and sets are offered when the file is published as a library (a reader
+/// keeps one without the flags out of it), except those whose name keeps them out.
+#[test]
+fn components_and_sets_are_published_unless_their_name_hides_them() {
+    let (mut doc, _) = set_with_properties();
+    let page = doc.first_page().unwrap();
+    let comp = || NodeKind::Component { description: String::new(), props: BTreeMap::new(), prop_order: Vec::new() };
+    doc.create(page, comp(), ".Private", 0.0, 400.0, 20.0, 20.0).unwrap();
+    doc.create(page, comp(), "_Internal", 40.0, 400.0, 20.0, 20.0).unwrap();
+    let (bytes, _) = export(&doc, None).unwrap();
+    let (schema, message) = decode_canvas(&Archive::open(&bytes).unwrap().canvas).unwrap();
+    let msg = schema.decode_message(schema.find("Message").unwrap(), &message).unwrap();
+    let changes = msg.get("nodeChanges").unwrap().list();
+    let assets: Vec<&Kv> = changes.iter().filter(|n| n.get("type").and_then(Kv::str) == Some("SYMBOL") || n.get("isStateGroup").is_some()).collect();
+    // The set, its two variants, the glyph and the two hidden ones.
+    assert_eq!(assets.len(), 6);
+    for n in assets {
+        let name = n.get("name").and_then(Kv::str).unwrap();
+        let shown = !name.starts_with(['.', '_']);
+        for field in ["isPublishable", "isSymbolPublishable"] {
+            assert_eq!(n.get(field), Some(&Kv::Bool(shown)), "{name}.{field}");
+        }
+    }
+    // Instances and plain layers say nothing about publishing.
+    for n in changes.iter().filter(|n| n.get("type").and_then(Kv::str) != Some("SYMBOL") && n.get("isStateGroup").is_none()) {
+        assert!(n.get("isPublishable").is_none() && n.get("isSymbolPublishable").is_none(), "{n:?}");
+    }
 }
 
 /// #2045: an instance layer bound to a property and then edited directly (the editor keeps the

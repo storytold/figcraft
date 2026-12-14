@@ -938,6 +938,10 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
                 }
                 skip_text = true;
             }
+            // The board text's @mention picker takes its keys first.
+            Event::Key { key, pressed: true, modifiers: m, .. } if crate::board_mention::key(app, *key, *m) => {
+                skip_text = true;
+            }
             Event::Key { key, physical_key, pressed: true, modifiers: m, .. } if text_key_event(app, ctx, *key, *physical_key, *m) => {
                 skip_text = true;
             }
@@ -1224,7 +1228,7 @@ fn ime_target(app: &FigApp) -> Option<ImeTarget> {
 }
 
 /// The caret rectangle for the current edit (inside the composition while composing).
-fn ime_cursor_rect(app: &FigApp) -> Option<egui::Rect> {
+pub(crate) fn ime_cursor_rect(app: &FigApp) -> Option<egui::Rect> {
     let te = app.session.ds().ok()?.text_edit.clone()?;
     let preedit = app.preedit_view();
     let doc = preedit.map(|p| &*p.doc).or_else(|| app.session.doc().ok())?;

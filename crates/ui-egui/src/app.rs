@@ -257,6 +257,7 @@ impl FigApp {
         // The Comments panel says again which row the pointer is over, if it shows at all.
         self.ui.comments.panel_hover = None;
         self.frame(ui);
+        crate::board_mention::forget_closed(self);
         windows::quit_key(&ctx);
         windows::settle(self, &ctx, files);
         if self.session.prefs != prefs {
@@ -318,6 +319,8 @@ impl FigApp {
                 self.ui.left_collapsed = false;
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::chat::publish_model(self);
         #[cfg(not(target_arch = "wasm32"))]
         crate::chat::shortcut(self, &ctx);
         // A field that had the keyboard when the frame began keeps its keys from the shortcuts

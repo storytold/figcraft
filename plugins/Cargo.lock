@@ -61,6 +61,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "selection-name"
+version = "0.1.0"
+dependencies = [
+ "figcraft-plugin-sdk",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -146,6 +153,13 @@ name = "unicode-ident"
 version = "1.0.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954"
+
+[[package]]
+name = "watchface-check"
+version = "0.1.0"
+dependencies = [
+ "figcraft-plugin-sdk",
+]
 
 [[package]]
 name = "zmij"

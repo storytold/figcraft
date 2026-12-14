@@ -15,7 +15,9 @@ pub(super) fn batch_rename(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.doc_mut()?;
     let names = rename.plan(doc, &ids);
     for (i, name) in &names {
-        doc.get_mut(*i)?.name = name.clone();
+        let n = doc.get_mut(*i)?;
+        n.name = name.clone();
+        super::rename_content::mark_named(n);
     }
     Ok(json!({"names": names.iter().map(|(i, n)| json!({"id": i, "name": n})).collect::<Vec<_>>()}))
 }

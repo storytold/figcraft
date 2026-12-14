@@ -270,7 +270,13 @@ fn patchable(doc: &Document, b: &Node, n: &Node) -> Option<Vec<&'static str>> {
     if b.children != n.children || b.parent != n.parent || b.kind.type_name() != n.kind.type_name() {
         return None;
     }
-    let groups = diff_groups(b, n);
+    let mut groups = diff_groups(b, n);
+    // A name marked as given by hand (or no longer) travels with the name to the copies. Only for
+    // carrying the edit over: an instance's name override is still judged on the name alone.
+    let key = figcraft_doc::NAMED_BY_HAND_KEY;
+    if b.plugin_data.get(key) != n.plugin_data.get(key) && !groups.contains(&"name") {
+        groups.push("name");
+    }
     if groups.is_empty() || groups.iter().any(|g| !VALUES.contains(g)) {
         return None;
     }
