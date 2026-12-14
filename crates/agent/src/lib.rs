@@ -248,9 +248,14 @@ pub fn answers_without_tools(kind: ApiKind) -> bool {
     !kind.is_cli()
 }
 
+/// What [`complete`] answers when the model stopped at its answer length: the endpoint's own
+/// limit where none was asked for (an endpoint that reports no output limit isn't sent one).
+pub const CUT_SHORT: &str = "the model's answer was cut off at its length limit";
+
 /// One request on its own, outside any conversation and with no tools: the model's whole answer to
 /// `prompt`. A connection that can't be held to no tools ([`answers_without_tools`]) is refused
-/// before anything is sent. Setting `cancel` stops it.
+/// before anything is sent; an answer the model stopped at its length limit is [`CUT_SHORT`], so
+/// the caller can ask for less at once. Setting `cancel` stops it.
 pub fn complete(provider: &Provider, system: &str, prompt: &str, cancel: &Arc<AtomicBool>) -> Result<String, String> {
     if !answers_without_tools(provider.kind) {
         return Err(format!(
@@ -267,6 +272,10 @@ pub fn complete(provider: &Provider, system: &str, prompt: &str, cancel: &Arc<At
     } else {
         anthropic::stream(&http, provider, system, &messages, &[], "figcraft-one-request", &mut on_text, cancel)?
     };
+    // OpenAI-compatible endpoints say "length", the Messages API "max_tokens".
+    if matches!(step.stop.as_str(), "length" | "max_tokens") {
+        return Err(CUT_SHORT.to_string());
+    }
     Ok(if step.text.is_empty() { text } else { step.text })
 }
 

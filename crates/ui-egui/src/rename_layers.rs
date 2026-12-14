@@ -149,51 +149,81 @@ pub(crate) struct Plan {
     /// Runs of the layers in order, each listed by one naming request (when it has layers to
     /// rename): at most [`CHUNK`] layers, and no more than the budget takes in or asks back.
     parts: Vec<std::ops::Range<usize>>,
-    /// The layers to rename that hold something their own summary doesn't quote in full: they
-    /// may be given phrases about it, and their request keeps room for one ([`PHRASE_ROOM`]).
+    /// The layers to rename that hold something neither their own request lists nor their summary
+    /// quotes in full: they may be given phrases about it, and their request keeps room for one
+    /// ([`PHRASE_ROOM`]).
     roomy: BTreeSet<u64>,
 }
 
 /// The [`Plan`] for the layers; an error when the model's window can't take even one of them.
+/// Parts are filled in layer order; a layer to rename takes room for a phrase only while
+/// something it holds that its summary doesn't quote in full lies outside its part, so a frame
+/// that comes with all its text in one request needs none.
 pub(crate) fn plan(layers: &[Value], budget: Budget) -> Result<Plan, String> {
     let tree = Tree::new(layers);
     let renamed = eligible(layers);
+    // Each layer to rename -> the first and last place of what it holds that its summary misses.
     let mut covered: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
-    let mut roomy = BTreeSet::new();
-    for l in layers {
+    let mut missed: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+    for (i, l) in layers.iter().enumerate() {
         let (Some(id), Some((_, e))) = (l["id"].as_u64(), entry(l)) else { continue };
         for up in tree.ancestors(id) {
-            if renamed.contains(&up) && !roomy.contains(&up) && !covered.entry(up).or_insert_with(|| tree.covered(up)).contains(&e) {
-                roomy.insert(up);
+            if renamed.contains(&up) && !covered.entry(up).or_insert_with(|| tree.covered(up)).contains(&e) {
+                let span = missed.entry(up).or_insert((i, i));
+                *span = (span.0.min(i), span.1.max(i));
             }
         }
     }
+    // What each layer costs a naming request, room for phrases aside, and whether it is named.
+    let cost: Vec<(usize, bool, Option<u64>)> = layers
+        .iter()
+        .map(|l| {
+            let id = l["id"].as_u64().filter(|_| l["rename"] == json!(true));
+            let inside = id.map_or(0, |id| tokens(&json!(contents(&tree.children, id)).to_string()) + 8);
+            (tokens(&l.to_string()) + 1 + inside, id.is_some(), id)
+        })
+        .collect();
     let fixed = tokens(&prompt(&[], &[]));
-    let (mut parts, mut start, mut used, mut naming) = (Vec::new(), 0, fixed, 0);
-    for (i, l) in layers.iter().enumerate() {
-        let renames = l["rename"] == json!(true);
-        let mut cost = tokens(&l.to_string()) + 1;
-        if let Some(id) = l["id"].as_u64().filter(|_| renames) {
-            cost += tokens(&json!(contents(&tree.children, id)).to_string()) + 8;
-            if roomy.contains(&id) {
-                cost += PHRASE_ROOM;
+    // The layers of `range` that need room for a phrase: what they miss lies outside it.
+    let short = |range: std::ops::Range<usize>| -> Vec<u64> {
+        let (a, b) = (range.start, range.end);
+        cost[range].iter().filter_map(|(_, _, id)| *id).filter(|id| missed.get(id).is_some_and(|(first, last)| *first < a || *last >= b)).collect()
+    };
+    // What the naming request for `range` takes in (with and without room for phrases) and asks
+    // back, and whether that fits.
+    let measure = |range: std::ops::Range<usize>| -> (bool, bool) {
+        let base = fixed + cost[range.clone()].iter().map(|(c, _, _)| c).sum::<usize>();
+        let names = cost[range.clone()].iter().filter(|(_, named, _)| *named).count();
+        let within = range.len() <= CHUNK && names * NAME_TOKENS <= budget.output;
+        let room = short(range).len() * PHRASE_ROOM;
+        (within && base + room <= budget.input, within && base <= budget.input)
+    };
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for i in 0..layers.len() {
+        if measure(start..i + 1).0 {
+            continue;
+        }
+        if i > start && measure(start..i).0 {
+            parts.push(start..i);
+            start = i;
+            if measure(i..i + 1).0 {
+                continue;
             }
         }
-        let names = usize::from(renames);
-        if fixed + cost > budget.input || names * NAME_TOKENS > budget.output {
+        // A part that doesn't fit yet: only its room for phrases is over, and the layers that
+        // follow (what its layers hold) may still take that away; anything more is too much.
+        if !measure(start..i + 1).1 {
             return Err(too_small());
         }
-        let fits = i - start < CHUNK && used + cost <= budget.input && (naming + names) * NAME_TOKENS <= budget.output;
-        if !fits {
-            parts.push(start..i);
-            (start, used, naming) = (i, fixed, 0);
-        }
-        used += cost;
-        naming += names;
     }
     if start < layers.len() {
         parts.push(start..layers.len());
     }
+    if parts.last().is_some_and(|r| !measure(r.clone()).0) {
+        return Err(too_small());
+    }
+    let roomy = parts.iter().flat_map(|r| short(r.clone())).collect();
     Ok(Plan { budget, parts, roomy })
 }
 
@@ -542,11 +572,40 @@ pub(crate) fn fit(
 /// The names for the layers to rename, from a model with `budget` asked with `ask`: the phrases
 /// about what no naming request shows ([`context_requests`], [`summarize`], [`fit`]), then the
 /// names ([`requests`], [`ask_all`]).
+///
+/// An endpoint that reports no output limit isn't told one, and may stop an answer at a shorter
+/// limit of its own ([`figcraft_agent::CUT_SHORT`]): then everything is planned again for answers
+/// half as long, while a name still fits one, and asked again; answers already given to the same
+/// request are kept.
 pub(crate) fn name_layers(
     layers: &[Value],
-    budget: Budget,
+    mut budget: Budget,
     mut ask: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<BTreeMap<u64, String>, String> {
+    // Answers from earlier rounds; a request asked again within a round (an answer that fell
+    // short) goes to the model again.
+    let mut answered: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    loop {
+        let mut this_round: BTreeSet<String> = BTreeSet::new();
+        let remembered = |request: &str| -> Result<String, String> {
+            if this_round.insert(request.to_string())
+                && let Some(answer) = answered.get(request)
+            {
+                return Ok(answer.clone());
+            }
+            let answer = ask(request)?;
+            answered.insert(request.to_string(), answer.clone());
+            Ok(answer)
+        };
+        match name_within(layers, budget, remembered) {
+            Err(e) if e == figcraft_agent::CUT_SHORT && budget.output / 2 >= NAME_TOKENS => budget.output /= 2,
+            outcome => return outcome,
+        }
+    }
+}
+
+/// [`name_layers`] for one budget.
+fn name_within(layers: &[Value], budget: Budget, mut ask: impl FnMut(&str) -> Result<String, String>) -> Result<BTreeMap<u64, String>, String> {
     let plan = plan(layers, budget)?;
     let summaries = summarize(&context_requests(layers, &plan)?, &mut ask)?;
     let summaries = fit(layers, &plan, summaries, &mut ask)?;

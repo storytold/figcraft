@@ -479,8 +479,13 @@ fn answer_json(stream: &mut std::net::TcpStream, body: &Value) {
 
 /// Answer a stand-in's chat request with `text`, streamed as an OpenAI-compatible endpoint does.
 fn answer_text(stream: &mut std::net::TcpStream, text: &str) {
+    answer_streamed(stream, text, "stop");
+}
+
+/// [`answer_text`], saying why the answer ended (`finish_reason`).
+fn answer_streamed(stream: &mut std::net::TcpStream, text: &str, finish: &str) {
     use std::io::Write;
-    let chunk = json!({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]});
+    let chunk = json!({"choices": [{"delta": {"content": text}, "finish_reason": finish}]});
     let reply = format!("data: {chunk}\n\ndata: [DONE]\n\n");
     let _ =
         write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
@@ -507,12 +512,18 @@ fn model_answer(request: &str) -> String {
     }
 }
 
-/// A stand-in OpenAI-compatible endpoint for a small model: `GET /models` reports a context window
-/// of `window` tokens and answers of `output` at most. A chat request that doesn't ask for an answer
-/// within that, or whose messages and answer together take more than the window (four characters
-/// to a token, as many models' tokenizers count), is refused; the answer is cut to what was asked
-/// for. Each chat request's size in tokens and the answer it asked for are handed over.
-fn small_model(window: usize, output: usize) -> Option<(String, std::sync::mpsc::Receiver<(usize, usize)>)> {
+/// What a [`small_model`] saw of one chat request: its size in tokens, the answer length it got
+/// and whether its answer was cut short.
+type Served = (usize, usize, bool);
+
+/// A stand-in OpenAI-compatible endpoint for a small model with a context window of `window` tokens
+/// and answers of `output` at most. `GET /models` reports the window, and the answer limit too when
+/// `reports_output`; a request that asks for no answer length gets `output`. A chat request that
+/// asks for a longer answer, or whose messages and answer together take more than the window (four
+/// characters to a token, as many models' tokenizers count), is refused; an answer longer than its
+/// length is cut there and said to be (`finish_reason` "length"). Each chat request's size in
+/// tokens, its answer length and whether its answer was cut are handed over.
+fn small_model(window: usize, output: usize, reports_output: bool) -> Option<(String, std::sync::mpsc::Receiver<Served>)> {
     use std::io::Write;
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let addr = listener.local_addr().ok()?;
@@ -522,10 +533,11 @@ fn small_model(window: usize, output: usize) -> Option<(String, std::sync::mpsc:
             let Ok(mut stream) = stream else { break };
             let (head, body) = crate::chat_tests::read_request(&stream);
             if head.starts_with("GET") {
-                answer_json(
-                    &mut stream,
-                    &json!({"data": [{"id": "m", "context_length": window, "top_provider": {"max_completion_tokens": output}}]}),
-                );
+                let mut model = json!({"id": "m", "context_length": window});
+                if reports_output {
+                    model["top_provider"] = json!({"max_completion_tokens": output});
+                }
+                answer_json(&mut stream, &json!({"data": [model]}));
                 continue;
             }
             let request: Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -535,10 +547,10 @@ fn small_model(window: usize, output: usize) -> Option<(String, std::sync::mpsc:
                 other => other.to_string(),
             };
             let text: String = request["messages"].as_array().into_iter().flatten().map(content).collect();
-            let asked = request["max_tokens"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
+            let asked = request["max_tokens"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(output);
             let read = text.chars().count().div_ceil(4);
-            let _ = sizes.send((read, asked));
             if asked > output || read + asked > window {
+                let _ = sizes.send((read, asked, false));
                 let refusal = "{\"error\": {\"message\": \"the request is longer than the model takes\"}}";
                 let _ = write!(
                     stream,
@@ -549,19 +561,23 @@ fn small_model(window: usize, output: usize) -> Option<(String, std::sync::mpsc:
                 continue;
             }
             let prompt = request["messages"].as_array().and_then(|m| m.last()).map(content).unwrap_or_default();
-            let answer: String = model_answer(&prompt).chars().take(asked.saturating_mul(4)).collect();
-            answer_text(&mut stream, &answer);
+            let whole = model_answer(&prompt);
+            let answer: String = whole.chars().take(asked.saturating_mul(4)).collect();
+            let cut = answer.len() < whole.len();
+            let _ = sizes.send((read, asked, cut));
+            answer_streamed(&mut stream, &answer, if cut { "length" } else { "stop" });
         }
     });
     Some((format!("http://{addr}/v1"), received))
 }
 
-#[test]
-fn a_rename_is_sized_by_the_limits_the_models_endpoint_reports() {
-    // A frame of 200 default-named rectangles, on a connection left at its default limits to a
-    // model whose endpoint reports a 4,000-token window and 500-token answers.
+/// Rename a frame of 200 default-named rectangles, on a connection left at its default limits, with
+/// the [`small_model`] given: what each request read and asked back, and whether it was cut short.
+fn rename_with_small_model(window: usize, output: usize, reports_output: bool) -> Vec<(usize, usize, bool)> {
     let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
-    let frame = created(&mut app, json!({"type": "frame", "name": "Frame 1", "x": 0, "y": 0, "width": 300, "height": 200})).expect("a frame");
+    let Some(frame) = created(&mut app, json!({"type": "frame", "name": "Frame 1", "x": 0, "y": 0, "width": 300, "height": 200})) else {
+        return Vec::new();
+    };
     let rects: Vec<u64> = (0..200)
         .filter_map(|i| {
             created(
@@ -570,9 +586,8 @@ fn a_rename_is_sized_by_the_limits_the_models_endpoint_reports() {
             )
         })
         .collect();
-    created(&mut app, json!({"type": "text", "characters": "Order summary", "parent": frame, "x": 0, "y": 0})).expect("a heading");
-    let (window, output) = (4_000, 500);
-    let (base, sizes) = small_model(window, output).expect("stand-in");
+    created(&mut app, json!({"type": "text", "characters": "Order summary", "parent": frame, "x": 0, "y": 0}));
+    let Some((base, sizes)) = small_model(window, output, reports_output) else { return Vec::new() };
     let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
     p.model = "m".into();
     p.api_key = "k".into();
@@ -581,15 +596,56 @@ fn a_rename_is_sized_by_the_limits_the_models_endpoint_reports() {
     crate::chat::publish_model(&mut app);
 
     let depth = app.session.undo_depth().0;
-    app.run("object.renameFromContent", json!({"ids": [frame]})).expect("sent");
+    assert!(app.run("object.renameFromContent", json!({"ids": [frame]})).is_some(), "sent");
     until_answered(&mut app);
     crate::chat::publish_model(&mut app);
     assert!(app.chat.rename_job.is_none(), "the model answered");
-    let sizes: Vec<(usize, usize)> = sizes.try_iter().collect();
-    assert!(sizes.len() > 1, "split over requests the model takes: {}", sizes.len());
-    assert!(sizes.iter().all(|(read, asked)| *asked <= output && read + asked <= window), "every request within the limits: {sizes:?}");
+    assert_eq!(rects.len(), 200);
     assert!(rects.iter().all(|r| name(&app, *r).is_some_and(|n| n.starts_with("Section "))), "every rectangle named");
     assert_eq!(app.session.undo_depth().0, depth + 1, "one undo step");
+    sizes.try_iter().collect()
+}
+
+#[test]
+fn a_rename_is_sized_by_the_limits_the_models_endpoint_reports() {
+    // The endpoint reports a 4,000-token window and 500-token answers.
+    let (window, output) = (4_000, 500);
+    let sizes = rename_with_small_model(window, output, true);
+    assert!(sizes.len() > 1, "split over requests the model takes: {}", sizes.len());
+    assert!(sizes.iter().all(|(read, asked, cut)| *asked <= output && read + asked <= window && !cut), "every request within the limits: {sizes:?}");
+}
+
+#[test]
+fn a_model_that_reports_only_its_window_is_asked_again_for_less_when_it_cuts_an_answer_short() {
+    // The endpoint reports a 4,000-token window only; unasked, it stops answers at 150 tokens.
+    let (window, output) = (4_000, 150);
+    let sizes = rename_with_small_model(window, output, false);
+    assert!(sizes.iter().any(|(_, _, cut)| *cut), "an answer was cut short: {sizes:?}");
+    assert!(sizes.iter().all(|(read, asked, _)| read + asked <= window), "every request within the window: {sizes:?}");
+    assert!(sizes.last().is_some_and(|(_, _, cut)| !cut));
+}
+
+#[test]
+fn a_frame_that_comes_with_its_long_text_keeps_no_room_for_phrases() {
+    // A frame and one text longer than a summary entry keeps, on a model whose window takes the two
+    // together with little to spare: the request lists the text whole, so nothing is summed up.
+    let layers = vec![
+        json!({"id": 1, "kind": "frame", "name": "Frame 1", "rename": true}),
+        json!({"id": 2, "kind": "text", "name": "Label", "text": "Choose how you would like to receive your order, then Place order", "parent": 1, "rename": false}),
+    ];
+    let whole = requests(&layers, &BTreeMap::new());
+    assert_eq!(whole.len(), 1);
+    let budget = Budget { input: tokens(&whole[0].0) + 30, output: 400 };
+    assert!(budget.input < tokens(&whole[0].0) + rl::PHRASE_ROOM, "no room for a phrase as well");
+    let mut asked = Vec::new();
+    let names = name_layers(&layers, budget, |request| {
+        asked.push(request.to_string());
+        Ok(model_answer(request))
+    })
+    .expect("named");
+    assert_eq!(names.get(&1).map(String::as_str), Some("Section 1"));
+    assert_eq!(asked.len(), 1, "one naming request and nothing to sum up");
+    assert!(asked[0].contains("then Place order"), "the text whole in it");
 }
 
 #[test]
