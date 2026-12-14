@@ -360,6 +360,34 @@ fn a_rejected_widget_redraw_consumes_the_notification() {
 }
 
 #[test]
+fn a_history_notification_cannot_schedule_a_widget_timer() {
+    use crate::widgets_tests::W;
+
+    let mut s = Session::new();
+    let mut w = W::default();
+    let clicked = w.has(r#""target":"open""#);
+    let changed = w.has(r#""changes""#);
+    let show = w.show(&panel("Watching"));
+    let timer = w.timer(&json!({"name": "later", "afterMs": 60_000.0}));
+    let render = w.render(&json!({"root": {"type": "frame", "children": [{"type": "rectangle", "target": "open"}]}}));
+    let wasm = w.build(&format!("(if {clicked} (then {show} (return (i32.const 0)))) (if {changed} (then {timer} (return (i32.const 0)))) {render}"));
+    let mut m = manifest("dial", "write", &[]);
+    m["api"] = json!(15);
+    m["widget"] = json!(true);
+    install(&mut s, m, &wasm);
+    let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
+    ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
+    let notify = json!({"id": "dial", "changes": true});
+    rect(&mut s, 30.0);
+    ex(&mut s, "plugin.event", notify.clone());
+    assert_eq!(s.plugins.timers.len(), 1, "a local change may schedule a timer");
+    s.plugins.timers.clear();
+    ex(&mut s, "edit.undo", json!({}));
+    assert!(event_err(&mut s, notify).contains("read-only"));
+    assert!(s.plugins.timers.is_empty(), "an undo notification schedules no deferred edit");
+}
+
+#[test]
 fn a_panel_round_trip_keeps_state_and_edits_are_one_undo_step_per_callback() {
     let mut s = Session::new();
     let mut w = Wat::default();

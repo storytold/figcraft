@@ -322,7 +322,7 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
     }
     if !ctx.input(|i| i.pointer.any_down()) {
         let pending: Vec<_> = window_panels(app).filter(|p| p.has_pending_event(&app.session)).map(|p| p.manifest.id.clone()).collect();
-        // A callback that switches tabs (to another window's file) ends this frame's deliveries.
+        // A callback that switches this window's tab ends this frame's deliveries.
         let file = app.session.ds().map(|ds| ds.uid).ok();
         for id in pending {
             if app.session.ds().map(|ds| ds.uid).ok() != file {
@@ -330,6 +330,16 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
             }
             app.run("plugin.event", json!({"id": id, "changes": true}));
             ctx.request_repaint();
+            // A file another window owns opens there; this window keeps the tab it showed.
+            let now = app.session.ds().map(|ds| ds.uid).ok();
+            if let (Some(source), Some(opened)) = (file, now)
+                && opened != source
+                && !app.shows(opened)
+                && let Some(i) = app.session.docs.iter().position(|d| d.uid == source)
+            {
+                app.session.active = i;
+                crate::windows::focus_doc(app, ctx, opened);
+            }
         }
     }
     show_docked_tab(app);

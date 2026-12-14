@@ -1086,11 +1086,13 @@ fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value)
         let mut usable = true;
         let result = s.grouped(&open.label, |s| {
             let before = PanelContext::new(s.ds()?);
+            // A widget timer would call back later with the installed manifest's permissions.
+            let timers = s.plugins.timers.clone();
             let out = invoke(s).map_err(|(error, keep)| {
                 usable = keep;
                 error
             })?;
-            if before.changes(s.ds()?).next().is_some() {
+            if before.changes(s.ds()?).next().is_some() || s.plugins.timers != timers {
                 return Err(bad("plugin.event", "history and remote change notifications are read-only"));
             }
             Ok(out)

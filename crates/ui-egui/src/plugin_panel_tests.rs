@@ -162,8 +162,11 @@ fn closing_the_opening_tab_ends_its_panel_in_a_detached_window() {
 }
 
 #[test]
-fn a_callback_that_opens_another_windows_tab_ends_the_frames_deliveries() {
+fn a_callback_that_opens_another_windows_tab_keeps_this_windows_tab() {
     let mut u = Ui::new(Session::new());
+    let first = u.app.session.ds().unwrap().uid;
+    // The source is the main window's second tab.
+    u.app.run("file.new", json!({})).unwrap();
     let main = u.app.session.ds().unwrap().uid;
     let id = u.app.run("branch.create", json!({"name": "Draft"})).unwrap()["id"].clone();
     let branch = u.app.session.ds().unwrap().uid;
@@ -177,24 +180,22 @@ fn a_callback_that_opens_another_windows_tab_ends_the_frames_deliveries() {
     open_plugin(&mut u.app.session, "org.test.opener", 15, &opener);
     open_panel(&mut u.app.session, 15);
     u.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    let count = |u: &Ui, uid| u.app.session.docs.iter().find(|d| d.uid == uid).map(|d| d.doc.node(d.page).unwrap().children.len()).unwrap();
+    let before = count(&u, main);
+    let shown = |u: &Ui| u.app.windows.list.iter().find(|w| w.id == win).and_then(|w| w.active);
     u.frame(vec![]);
-    let ds = u.app.session.ds().unwrap();
-    assert_eq!(ds.uid, branch, "the first callback opened the branch");
-    assert!(ds.doc.node(ds.page).unwrap().children.is_empty(), "the second panel did not edit the branch");
-    let main_layers = |u: &Ui| u.app.session.docs.iter().find(|d| d.uid == main).map(|d| d.doc.node(d.page).unwrap().children.len()).unwrap();
-    let before = main_layers(&u);
-    u.frame(vec![]);
-    assert_eq!(u.app.session.ds().unwrap().uid, main, "the opener's event was consumed for the file it was delivered for");
-    assert_eq!(main_layers(&u), before + 1, "the second panel got its event for its own file");
+    assert_eq!(shown(&u), Some(branch), "the first callback opened the branch in its window");
+    assert_eq!(u.app.session.ds().unwrap().uid, main, "the main window keeps the tab it showed");
+    assert_eq!(count(&u, main), before + 1, "the second panel got its event for its own file");
     // The second panel's edit is a real change for the opener: it answers it once, then stays idle.
     u.app.run("plugin.close", json!({"id": "org.test.panel"})).unwrap();
-    u.frame(vec![]);
-    for _ in 0..3 {
+    for _ in 0..4 {
         u.frame(vec![]);
-        assert_eq!(u.app.session.ds().unwrap().uid, main, "the opener does not requeue itself");
+        assert_eq!(u.app.session.ds().unwrap().uid, main, "the main window keeps its tab");
     }
-    let branch_doc = u.app.session.docs.iter().find(|d| d.uid == branch).unwrap();
-    assert!(branch_doc.doc.node(branch_doc.page).unwrap().children.is_empty(), "the branch stays untouched");
+    assert!(figcraft_engine::plugins::pending_panel_events(&u.app.session).is_empty(), "the opener does not requeue itself");
+    assert_eq!(count(&u, first), 0, "the other main-window tab stays untouched");
+    assert_eq!(count(&u, branch), 0, "the branch stays untouched");
     assert_eq!(u.app.windows.of(branch), win, "the branch stays in its window");
 }
 
