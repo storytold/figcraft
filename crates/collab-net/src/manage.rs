@@ -358,6 +358,40 @@ mod tests {
         assert_eq!(publish_error(reason, 9 << 20, 0), reason);
     }
 
+    /// Exercise the actual WebSocket send failure, not just its error formatter. Shutting down
+    /// the client's write half after the handshake forces the next socket write to fail without
+    /// depending on the kernel's send-buffer size or on a racing server close.
+    #[test]
+    fn failed_publish_socket_write_reports_the_advertised_file_limit() {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            // The half-closed client cannot send a complete publish or a Close frame.
+            assert!(ws.read().is_err());
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (transport, _, socket) = Duplex::split(stream, None).unwrap();
+        let (mut ws, _) = tungstenite::client(format!("ws://{addr}/"), transport).unwrap();
+        socket.shutdown(Shutdown::Write).unwrap();
+
+        let request = Admin::Publish { name: "x".repeat(1 << 20), snapshot: Vec::new() };
+        let result = send_publish(&mut ws, request, 1);
+        drop(ws);
+        server.join().unwrap();
+
+        let error = result.unwrap_err();
+        assert!(error.contains("the connection to the server dropped"), "{error}");
+        assert!(error.contains("up to 1 MiB"), "{error}");
+    }
+
     /// A loopback server advertising 1 MiB receives a publish larger than that and answers
     /// however the test asks. The client must not reject it on the wire size alone.
     fn large_publish(serve: impl FnOnce(WebSocket<std::net::TcpStream>) + Send + 'static) -> Result<(HostInfo, Vec<AdminReply>), String> {
