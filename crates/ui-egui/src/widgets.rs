@@ -1745,20 +1745,21 @@ pub fn paint_field(
     width: f32,
     content: impl FnOnce(&mut Ui, Rect),
 ) -> (Response, Option<FieldEdit>) {
-    let (swatch, opacity) = paint_field_of(ui, id, opacity_id, Some(paint), Some(f64::from(paint.opacity) * 100.0), width, content);
+    let (swatch, opacity) = paint_field_of(ui, id, opacity_id, Some(paint), (Some(f64::from(paint.opacity) * 100.0), None), width, content);
     (swatch, opacity.and_then(Edit::settled))
 }
 
 /// A [`paint_field`] over paints that may differ: `paint` None (no single paint) leaves the swatch
-/// empty, and `opacity` None (in %) shows "Mixed" in the opacity field, whose relative edits (an
-/// arrow key's step, a scrub, `+10`) come back for each paint to make from its own value
-/// ([`number_field_mixed`]); a typed value is one for all of them.
+/// empty. `opacity` is the opacity field's value in % (None shows "Mixed", whose relative edits,
+/// an arrow key's step, a scrub or `+10`, come back for each paint to make from its own value
+/// ([`number_field_mixed`]); a typed value is one for all of them) and, when it can't be edited
+/// there, why: the field is then disabled and says so on hover.
 pub fn paint_field_of(
     ui: &mut Ui,
     id: Id,
     opacity_id: Id,
     paint: Option<&figcraft_color::Paint>,
-    opacity: Option<f64>,
+    opacity: (Option<f64>, Option<&str>),
     width: f32,
     content: impl FnOnce(&mut Ui, Rect),
 ) -> (Response, Option<Edit>) {
@@ -1785,8 +1786,12 @@ pub fn paint_field_of(
     let op_r = Rect::from_min_max(pos2(r.max.x - 48.0, r.min.y), r.max);
     ui.painter().line_segment([pos2(op_r.min.x, r.min.y + 4.0), pos2(op_r.min.x, r.max.y - 4.0)], Stroke::new(1.0, t.panel));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(op_r));
-    let opacity = number_field_mixed(&mut child, opacity_id, Lead::Named(tr("Opacity")), opacity, "%", 48.0, 1.0);
-    (swatch, opacity)
+    let (value, off) = opacity;
+    let field = child.add_enabled_ui(off.is_none(), |ui| number_field_mixed(ui, opacity_id, Lead::Named(tr("Opacity")), value, "%", 48.0, 1.0));
+    if let Some(why) = off {
+        field.response.on_disabled_hover_text(why);
+    }
+    (swatch, field.inner.filter(|_| off.is_none()))
 }
 
 /// A paint swatch (with checkerboard under transparent colours).

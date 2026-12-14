@@ -222,9 +222,47 @@ fn scrubbing_the_opacity_is_live_and_one_undo_step() {
     assert_eq!(paint_at(&u, t, 0), before, "undo restores the range");
 }
 
-/// 50% typed into the field draws only the selected glyphs half-transparent, on the canvas and in
-/// a PNG export: over the white frame they are a lighter blue, the others stay solid. Compared
-/// where a system font lays the text out (a machine with none draws nothing there).
+/// Variants edited together: what was typed in one variant's label before an opacity edit reaches
+/// the other variant's label, and the typing and the edit are steps of their own.
+#[test]
+fn typing_before_an_opacity_edit_reaches_the_other_variants_in_a_step_of_its_own() {
+    let mut s = Session::new();
+    let id = |v: serde_json::Value| NodeId(v["id"].as_u64().unwrap());
+    let mut variants = Vec::new();
+    let mut labels = Vec::new();
+    for (k, size) in ["S", "L"].into_iter().enumerate() {
+        let f = id(s
+            .execute("frame.create", &json!({"x": k as f64 * 200.0, "y": 0, "width": 120, "height": 40, "name": format!("Size={size}")}))
+            .unwrap());
+        labels.push(id(s.execute("text.create", &json!({"text": size, "x": 10, "y": 10, "parent": f, "props": {"name": "Label"}})).unwrap()));
+        variants.push(id(s.execute("component.create", &json!({"ids": [f]})).unwrap()));
+    }
+    s.execute("component.combineVariants", &json!({"ids": variants})).unwrap();
+    s.execute("component.multiEditVariants", &json!({"on": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [labels[0]]})).unwrap();
+    figcraft_engine::textedit::begin(&mut s, labels[0], Some(1), false).unwrap();
+    figcraft_engine::textedit::insert(&mut s, "!").unwrap();
+    s.ds_mut().unwrap().text_edit.as_mut().unwrap().anchor = 0;
+    let (mut u, t) = ui_of(s);
+    let chars = |u: &Ui, id: NodeId| u.app.session.doc().unwrap().node(id).unwrap().kind.text().unwrap().characters.clone();
+    // A text in a variant has more sections above its Fill: a screen tall enough to show it.
+    u.screen.y = 1400.0;
+    let steps = u.app.session.undo_depth().0;
+    type_opacity(&mut u, "50");
+    assert!((paint_at(&u, t, 0).opacity - 0.5).abs() < 1e-6, "{:?}", paint_at(&u, t, 0));
+    assert_eq!(chars(&u, labels[1]), "S!", "the typing reached the other variant");
+    assert_eq!(u.app.session.undo_depth().0, steps + 2, "the typing and the edit: a step each");
+    key(&mut u, Key::Z, Modifiers::COMMAND);
+    assert_eq!(paint_at(&u, t, 0).opacity, 1.0, "the edit is taken back");
+    assert_eq!((chars(&u, t), chars(&u, labels[1])), ("S!".into(), "S!".into()), "the typing stays, in both");
+    key(&mut u, Key::Z, Modifiers::COMMAND);
+    assert_eq!((chars(&u, t), chars(&u, labels[1])), ("S".into(), "L".into()), "then the typing");
+}
+
+/// "50%" typed into the field draws only the selected glyphs half-transparent, in the canvas's
+/// view while they are still selected and in a PNG export: over the white frame they are a
+/// lighter blue, the others stay solid. Compared where a system font lays the text out (a machine
+/// with none draws nothing there).
 #[test]
 fn fifty_percent_draws_only_the_selected_glyphs_half_transparent_on_the_canvas_and_in_a_png() {
     figcraft_text::scan_system_fonts();
@@ -239,18 +277,20 @@ fn fifty_percent_draws_only_the_selected_glyphs_half_transparent_on_the_canvas_a
     let (mut u, t) = ui_of(s);
     // A text in a frame has more sections above its Fill: a screen tall enough to show it.
     u.screen.y = 1400.0;
-    type_opacity(&mut u, "50");
+    type_opacity(&mut u, "50%");
     assert!((paint_at(&u, t, 0).opacity - 0.5).abs() < 1e-6, "{:?}", paint_at(&u, t, 0));
-    figcraft_engine::textedit::end(&mut u.app.session).unwrap();
-    let doc = u.app.session.doc().unwrap().clone();
-    if figcraft_text::layout_node(doc.node(t).unwrap()).is_none_or(|(l, _)| l.glyphs.is_empty()) {
+    assert_eq!(figcraft_engine::textedit::selected_range(&u.app.session), Some((t, 0, 3)), "still selected");
+    if figcraft_text::layout_node(u.app.session.doc().unwrap().node(t).unwrap()).is_none_or(|(l, _)| l.glyphs.is_empty()) {
         return;
     }
-    let setting = figcraft_doc::ExportSetting::default();
-    let area = figcraft_engine::cmd::file::export_area(&doc, &[f], &setting).unwrap();
-    let page = doc.first_page().unwrap();
-    let canvas = figcraft_render::render_area(&doc, &doc.get(page).unwrap().children.clone(), area, 1.0).unwrap();
+    // What the canvas shows: the view of the document it draws (the text being edited included).
+    let ds = u.app.session.ds().unwrap();
+    let view = figcraft_render::View { origin: (0.0, 0.0), scale: 1.0, width: 400, height: 100 };
+    let canvas = figcraft_render::render_view(&u.app.canvas_document(ds).0, ds.page, &view, &Default::default()).unwrap();
     let canvas = image::RgbaImage::from_raw(canvas.width(), canvas.height(), figcraft_render::to_rgba8(&canvas)).unwrap();
+    figcraft_engine::textedit::end(&mut u.app.session).unwrap();
+    let doc = u.app.session.doc().unwrap().clone();
+    let setting = figcraft_doc::ExportSetting::default();
     let (png, _) = figcraft_engine::cmd::file::export_file(&doc, &[f], &setting, 1.0).unwrap();
     let png = image::load_from_memory(&png).unwrap().to_rgba8();
     for (name, img) in [("canvas", &canvas), ("png", &png)] {

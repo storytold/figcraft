@@ -312,7 +312,10 @@ fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: 
     let paint = fills.as_ref().and_then(|f| f.first());
     row(ui, 32.0, |ui| {
         let w = ui.available_width() - if paint.is_some() { 56.0 } else { 28.0 };
-        let op = opacity.map(|o| f64::from(o) * 100.0);
+        // A widget's field takes its value from its plugin when editing ends, which would leave an
+        // opacity set meanwhile out: the field shows the opacity without taking edits.
+        let off = figcraft_engine::textedit::is_widget_field(&app.session).then(|| tr("Not available in a widget's field"));
+        let op = (opacity.map(|o| f64::from(o) * 100.0), off);
         let (swatch, e) = widgets::paint_field_of(ui, Id::unique("range_swatch"), Id::unique("range_op"), paint, op, w, |child, text_r| {
             let y = child.max_rect().center().y;
             match paint {
@@ -398,28 +401,34 @@ fn range_parts(doc: &Document, id: NodeId, start: usize, end: usize) -> Vec<(usi
 }
 
 /// Set the first paint's opacity of each part of the characters `start..end` of text `id`
-/// (`range`) to `to(its own, in %)` (None: that part stays) through `text.style`, keeping its colour, blend, visibility and
-/// export setting and the list's other paints. Its parts' fills may differ, so it can take a
-/// command per part: they are one undo step of their own, committed when `done` (a scrub's
-/// frames go live until then; `restart`: the frames so far are taken back first). The text's
-/// editing session, open while a range is selected, is cut there: what was typed before is a step
-/// of its own, and editing goes on in a new session with the characters still selected, so Undo
-/// takes back the latest edit only. `report`: a failure shows, as a typed value's does.
+/// (`range`) to `to(its own, in %)` (None: that part stays) through `text.style`, keeping its
+/// colour, blend, visibility and export setting and the list's other paints. Its parts' fills may
+/// differ, so it can take a command per part: they are one undo step of their own, committed when
+/// `done` (a scrub's frames go live until then; `restart`: the frames so far are taken back
+/// first). The text's editing session, open while a range is selected, is closed there
+/// ([`figcraft_engine::textedit::checkpoint`]): what was typed before is a step of its own, and
+/// editing goes on in a new session with the characters still selected, so Undo takes back the
+/// latest edit only. A widget's field, whose session can't be cut, takes none. `report`: a failure
+/// shows, as a typed value's does.
 fn set_range_opacity(app: &mut FigApp, range: (NodeId, usize, usize), to: impl Fn(f64) -> Option<f64>, restart: bool, done: bool, report: bool) {
+    use figcraft_engine::textedit;
     const LABEL: &str = "Opacity";
     let (id, start, end) = range;
+    if textedit::is_widget_field(&app.session) {
+        return;
+    }
     let Ok(ds) = app.session.ds() else { return };
     let (open, ours) = (ds.interaction.is_some(), ds.interaction.as_ref().is_some_and(|it| it.label == LABEL));
     if ours && restart {
         let _ = app.session.cancel_interaction();
-    } else if open && !ours {
+    } else if open && !ours && !textedit::checkpoint(&mut app.session).unwrap_or(false) {
         let _ = app.session.commit_interaction();
     }
     if let Err(e) = app.session.begin_interaction(LABEL) {
         if report {
             app.failed("text.style", &e);
         }
-        resume_text_session(app);
+        let _ = textedit::resume(&mut app.session);
         return;
     }
     let parts = app.session.doc().map(|d| range_parts(d, id, start, end)).unwrap_or_default();
@@ -437,15 +446,7 @@ fn set_range_opacity(app: &mut FigApp, range: (NodeId, usize, usize), to: impl F
     }
     if done {
         let _ = app.session.commit_interaction();
-        resume_text_session(app);
-    }
-}
-
-/// Go on editing the text being edited in a session of its own (one undo step when it ends), as
-/// [`figcraft_engine::textedit::begin`] opens it, after an edit was recorded on its own.
-fn resume_text_session(app: &mut FigApp) {
-    if app.session.ds().is_ok_and(|d| d.text_edit.is_some() && d.interaction.is_none()) {
-        let _ = app.session.begin_interaction("Edit text");
+        let _ = textedit::resume(&mut app.session);
     }
 }
 
