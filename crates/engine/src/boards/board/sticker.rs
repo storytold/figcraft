@@ -34,7 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.stickers",
             "List stickers",
-            "{query? (only the stickers whose name holds it, any case), recents? (true: the stickers used last instead, newest first, those that can still be placed)} → [{id, name}] for the built-in stickers, then [{component, name, library, libraryName}] for each enabled library's stickers (every published component of a library whose name has the word \"sticker\" or \"stickers\", else those of its published components whose name has it)",
+            "{query? (only the stickers whose name holds it, any case), recents? (true: the stickers used last instead, newest first, those that can still be placed)} → [{id, name}] for the built-in stickers, then [{component, name, library, libraryName}] for each enabled library's stickers (what its file marked with library.setStickers: every published component of a sticker library, else those from its pages marked for stickers)",
             false,
             stickers_cmd
         ),
@@ -72,12 +72,6 @@ pub struct StickerLibrary {
     pub stickers: Vec<LibrarySticker>,
 }
 
-/// Whether `name` has the word "sticker" or "stickers" in it, in any case ("Stickers/Heart",
-/// "Heart sticker", "Team stickers").
-pub fn names_sticker(name: &str) -> bool {
-    name.split(|c: char| !c.is_alphanumeric()).any(|w| w.eq_ignore_ascii_case("sticker") || w.eq_ignore_ascii_case("stickers"))
-}
-
 /// Whether a sticker named `name` shows for search `query`: its name holds it, in any case (an
 /// empty query shows every sticker).
 pub fn sticker_matches(name: &str, query: &str) -> bool {
@@ -85,32 +79,30 @@ pub fn sticker_matches(name: &str, query: &str) -> bool {
     q.is_empty() || name.to_lowercase().contains(&q.to_lowercase())
 }
 
-/// The stickers library `lib` offers: every published component when its name says it is a
-/// sticker library, else those published components whose own name says they are stickers.
+/// The stickers library `lib` offers, as its file marked them (`library.setStickers`): every
+/// published component of a sticker library, else the published components from its pages marked
+/// for stickers.
 pub fn library_stickers(lib: &PublishedLibrary) -> Vec<LibrarySticker> {
-    let all = names_sticker(&lib.manifest.name);
+    let marks = &lib.doc.libraries.stickers;
     lib.manifest
         .components
         .iter()
-        .filter(|a| a.published && (all || names_sticker(&a.name)))
+        .filter(|a| a.published && marks.offers(a.id))
         .map(|a| LibrarySticker { component: a.id, name: a.name.clone() })
         .collect()
 }
 
-/// The active file's enabled libraries that have stickers whose name holds `query` (any case;
-/// every sticker with an empty one), with those stickers, in the order the file enabled them.
-/// Libraries that can't be read now are left out. With `fetch`, a team library not fetched yet is
-/// asked for; without it only what is already at hand is read (the Stamp flyout, every frame).
-pub fn sticker_libraries(s: &mut Session, query: &str, fetch: bool) -> Vec<StickerLibrary> {
+/// The active file's enabled libraries that have stickers, with all their stickers, in the order
+/// the file enabled them. Libraries that can't be read now are left out. With `fetch`, a library
+/// is read (a team library not fetched yet is asked for); without it only the libraries already
+/// read are looked at (the Stamp flyout, every frame: the app re-reads them now and then).
+pub fn sticker_libraries(s: &mut Session, fetch: bool) -> Vec<StickerLibrary> {
     let links: Vec<LibraryLink> = s.doc().map(|d| d.libraries.enabled.clone()).unwrap_or_default();
     let mut out = Vec::new();
     for l in links {
-        let lib = if fetch { s.load_library(&l.path) } else { s.libraries.load(&l.path) };
-        let Ok(lib) = lib else { continue };
-        if lib.manifest.id != l.id {
-            continue;
-        }
-        let stickers: Vec<LibrarySticker> = library_stickers(&lib).into_iter().filter(|k| sticker_matches(&k.name, query)).collect();
+        let lib = if fetch { s.load_library(&l.path).ok() } else { s.libraries.cached(&l.path).and_then(|r| r.ok()).cloned() };
+        let Some(lib) = lib.filter(|lib| lib.manifest.id == l.id) else { continue };
+        let stickers = library_stickers(&lib);
         if !stickers.is_empty() {
             out.push(StickerLibrary { id: l.id, name: lib.manifest.name.clone(), library: lib, stickers });
         }
@@ -118,24 +110,31 @@ pub fn sticker_libraries(s: &mut Session, query: &str, fetch: bool) -> Vec<Stick
     out
 }
 
-/// The stickers used last that can still be placed (a library one while its library is enabled
-/// and still has it), newest first, with their names.
-pub fn recent_stickers(s: &mut Session, fetch: bool) -> Vec<(StickerRef, String)> {
-    let recents = s.prefs.sticker_recents.clone();
-    if recents.is_empty() {
-        return Vec::new();
-    }
-    let libraries = sticker_libraries(s, "", fetch);
+/// `libraries` with only the stickers whose name holds `query` (any case), and only the libraries
+/// left with any.
+pub fn matching_stickers(libraries: &[StickerLibrary], query: &str) -> Vec<StickerLibrary> {
+    libraries
+        .iter()
+        .filter_map(|l| {
+            let stickers: Vec<LibrarySticker> = l.stickers.iter().filter(|k| sticker_matches(&k.name, query)).cloned().collect();
+            (!stickers.is_empty()).then(|| StickerLibrary { stickers, ..l.clone() })
+        })
+        .collect()
+}
+
+/// The stickers used last, `recents`, that can still be placed (a library one while `libraries`
+/// still offers it), newest first, with their names.
+pub fn recent_stickers(recents: &[StickerRef], libraries: &[StickerLibrary]) -> Vec<(StickerRef, String)> {
     recents
-        .into_iter()
+        .iter()
         .filter_map(|r| {
-            let name = match &r {
+            let name = match r {
                 StickerRef::Builtin { sticker } => sticker.label().to_string(),
                 StickerRef::Library { library, component } => {
                     libraries.iter().find(|l| l.id == *library)?.stickers.iter().find(|k| k.component == *component)?.name.clone()
                 }
             };
-            Some((r, name))
+            Some((r.clone(), name))
         })
         .collect()
 }
@@ -191,7 +190,7 @@ fn library_sticker_of(s: &mut Session, cmd: &str, p: &Value) -> Result<(String, 
         ),
         Some(_) => return Err(bad(cmd, "`library` is an enabled library's id, name or path")),
     };
-    let libraries = sticker_libraries(s, "", true);
+    let libraries = sticker_libraries(s, true);
     let mut found = Vec::new();
     for l in libraries.into_iter().filter(|l| only.as_ref().is_none_or(|o| *o == l.id)) {
         // An id names the component; a name is looked up only when no id matches in that library.
@@ -302,13 +301,14 @@ fn stickers_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             json!({"component": component, "name": name, "library": library, "libraryName": library_name(library)})
         }
     };
+    let libraries = sticker_libraries(s, true);
     if recents {
-        let list = recent_stickers(s, true);
+        let list = recent_stickers(&s.prefs.sticker_recents, &libraries);
         return Ok(Value::Array(list.iter().filter(|(_, n)| sticker_matches(n, &query)).map(|(r, n)| entry(r, n)).collect()));
     }
     let mut out: Vec<Value> =
         Sticker::ALL.iter().filter(|k| sticker_matches(k.label(), &query)).map(|k| json!({"id": k.id(), "name": k.label()})).collect();
-    for l in sticker_libraries(s, &query, true) {
+    for l in matching_stickers(&libraries, &query) {
         out.extend(l.stickers.iter().map(|k| json!({"component": k.component, "name": k.name, "library": l.id, "libraryName": l.name})));
     }
     Ok(Value::Array(out))

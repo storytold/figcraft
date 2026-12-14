@@ -690,6 +690,42 @@ fn the_page_menu_sets_the_opening_page_and_not_on_dividers() {
     assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
 }
 
+/// The pages list's menu marks a page for board stickers (`library.setStickers`), and unmarks it.
+#[test]
+fn the_page_menu_offers_a_pages_components_as_board_stickers() {
+    let mut s = Session::new();
+    let p1 = s.page().unwrap();
+    let p2 = id(s.execute("page.add", &json!({})).unwrap());
+    s.execute("page.select", &json!({"id": p1})).unwrap();
+    let mut u = Ui::new(s);
+    let r2 = page_row(&mut u, p2, p1);
+    u.app.session.execute("page.select", &json!({"id": p1})).unwrap();
+    u.frame(vec![]);
+    let marked = |u: &Ui| u.app.session.doc().unwrap().libraries.stickers.pages.contains(&p2);
+    for want in [true, false] {
+        u.frame(vec![
+            Event::PointerMoved(r2),
+            Event::PointerButton { pos: r2, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        u.frame(vec![Event::PointerButton { pos: r2, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+        let shapes: Vec<egui::Shape> = u.frame_output(vec![]).shapes.into_iter().map(|c| c.shape).collect();
+        // The item's label follows its check (or the room for one).
+        let item = crate::live_tests::texts(&shapes)
+            .into_iter()
+            .find(|(t, ..)| t.ends_with(" Offer as board stickers"))
+            .map(|(_, p, size)| p + size / 2.0)
+            .expect("the page's menu offers it");
+        u.frame(vec![Event::PointerMoved(item)]);
+        u.button(item, true);
+        u.button(item, false);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        assert_eq!(marked(&u), want);
+    }
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+}
+
 /// Right-clicks `at` in the pages list and returns the menu's "Copy link to page" item, if shown.
 fn copy_link_item(u: &mut Ui, at: Pos2) -> Option<Pos2> {
     u.frame(vec![

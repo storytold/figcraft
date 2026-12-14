@@ -1043,6 +1043,13 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             ),
         );
     }
+    // Boards that use the library offer every component as a sticker (else only those from pages
+    // marked for stickers in the Pages list).
+    let sticker_library = doc.libraries.stickers.library;
+    let mut toggle_stickers = false;
+    start_row(ui, |ui| {
+        toggle_stickers = crate::widgets::checkbox(ui, sticker_library, tr("Offer every component as a board sticker"));
+    });
     ui.add_space(8.0);
     let description = form.description.clone().unwrap_or_else(|| m.map(|m| m.description.clone()).unwrap_or_default());
     start_row(ui, |ui| {
@@ -1052,6 +1059,9 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             form.description = Some(d);
         }
     });
+    if toggle_stickers {
+        app.run("library.setStickers", json!({"library": !sticker_library}));
+    }
     ui.add_space(8.0);
     let any = !include.is_empty();
     let (mut publish, mut to_server) = (false, false);

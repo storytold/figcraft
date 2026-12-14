@@ -1299,9 +1299,13 @@ one undo step and returns the ids it made:
   sticks to what it lands on; it resizes, its picture with it, and turns like any layer. One undo
   step. `tool.stamp {sticker}` makes clicks place that sticker; `tool.stamp {stamp}` goes back to
   stamps.
-- Library stickers: an enabled library offers stickers when its name has the word "sticker" or
-  "stickers" (then every published component is one), or through the published components whose
-  own name has that word ("Stickers/Heart", "Heart sticker"). `board.stickers {query?, recents?}`
+- Library stickers: a library file marks what it offers as stickers with
+  `library.setStickers {library?, pages?, stickers?}` → `{library, pages}` (one undo step):
+  `library: true` makes it a sticker library, every published component a sticker; `pages` (page
+  ids) are marked, or unmarked with `stickers: false`, and their published components are
+  stickers. The marks are saved with the file and published with the library (republish after a
+  change). In the app, a page's menu in the Pages list has "Offer as board stickers", and the
+  publish form "Offer every component as a board sticker". `board.stickers {query?, recents?}`
   lists the built-in stickers, then each library's as `{component, name, library, libraryName}`;
   `query` keeps those whose name holds it (any case), and `recents: true` lists the stickers placed
   last instead (newest first, at most eight, kept with the preferences; a library sticker only
@@ -1311,6 +1315,9 @@ one undo step and returns the ids it made:
   sticker does. It counts as one insertion in the library's usage, and is one undo step.
   `component` is the id or name from `board.stickers`; `library` (id, name or path) is needed only
   when two enabled libraries have it. `tool.stamp {component, library?}` makes clicks place it.
+  In the Stamp flyout a sticker is picked with a click, or dragged onto the board and placed where
+  it is let go; a recent library sticker's menu has "Show in its library", which scrolls to its
+  library's group.
 - `board.tape {x1, y1, x2, y2, pattern?: stripes|dots|grid|plain|image, path? | data?, color?}` →
   `{id}`: a see-through strip of washi tape 32 wide with torn ends, from the first point to the
   second at any angle (1 to 10000 apart); `board.setColor` recolours it. With `pattern: image`, a

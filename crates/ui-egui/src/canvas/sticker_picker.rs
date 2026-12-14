@@ -1,11 +1,13 @@
 //! The sticker part of the Stamp flyout, above its stamps and built-in stickers: a search field
 //! (it filters the built-in stickers too), the stickers used last (Recents, kept with the
 //! preferences) and one group for each enabled library that has stickers, each sticker drawn from
-//! its component. A pick chooses the Stamp tool with that sticker (`tool.stamp`).
+//! its component. A pick chooses the Stamp tool with that sticker (`tool.stamp`); a sticker dragged
+//! onto the board is placed where it is let go (`board.sticker`). A recent library sticker's menu
+//! shows its library's group.
 
 use std::collections::HashMap;
 
-use egui::{CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
+use egui::{CornerRadius, Id, Rect, Response, Sense, Ui, pos2, vec2};
 use figcraft_doc::NodeId;
 use figcraft_engine::board::{StickerLibrary, StickerRef};
 use serde_json::{Value, json};
@@ -37,9 +39,22 @@ pub(crate) struct Stickers {
     all: Vec<StickerLibrary>,
 }
 
+/// What a sticker cell asked for.
+pub(crate) enum Pick {
+    /// Clicked: the `tool.stamp` params that pick it.
+    Choose(Value),
+    /// Dragged onto the board: the `board.sticker` params that place it where it was let go.
+    Drop(Value),
+}
+
 /// Where the search text is kept while the app runs.
 fn query_id() -> Id {
     Id::unique("sticker_query")
+}
+
+/// The library whose group a recent sticker's menu asked to show (its id), until it is shown.
+fn reveal_id() -> Id {
+    Id::unique("sticker_reveal")
 }
 
 /// The rendered library sticker thumbnails, by library, its version and the component.
@@ -53,18 +68,12 @@ impl Stickers {
     /// What the active file offers now, for the search typed so far.
     pub(crate) fn read(app: &mut FigApp, ctx: &egui::Context) -> Stickers {
         let query: String = ctx.data(|d| d.get_temp(query_id())).unwrap_or_default();
-        let all = figcraft_engine::board::sticker_libraries(&mut app.session, "", false);
-        let libraries = if query.trim().is_empty() {
-            all.clone()
-        } else {
-            all.iter()
-                .filter_map(|l| {
-                    let stickers: Vec<_> = l.stickers.iter().filter(|k| figcraft_engine::board::sticker_matches(&k.name, &query)).cloned().collect();
-                    (!stickers.is_empty()).then(|| StickerLibrary { stickers, ..l.clone() })
-                })
-                .collect()
-        };
-        let recents = if query.trim().is_empty() { figcraft_engine::board::recent_stickers(&mut app.session, false) } else { Vec::new() };
+        // Only the libraries read already (the app re-reads them now and then): no file is looked
+        // at while drawing.
+        let all = figcraft_engine::board::sticker_libraries(&mut app.session, false);
+        let libraries = figcraft_engine::board::matching_stickers(&all, &query);
+        let recents =
+            if query.trim().is_empty() { figcraft_engine::board::recent_stickers(&app.session.prefs.sticker_recents, &all) } else { Vec::new() };
         Stickers { query, recents, libraries, all }
     }
 
@@ -97,12 +106,13 @@ impl Stickers {
         h
     }
 
-    /// Draw the part in `r` (`cols` cells a row, `builtin` built-in stickers matching); the
-    /// `tool.stamp` params of the sticker picked, if one was.
-    pub(crate) fn show(&self, app: &FigApp, ui: &mut Ui, r: Rect, cols: usize, builtin: usize) -> Option<Value> {
+    /// Draw the part in `r` (`cols` cells a row, `builtin` built-in stickers matching) of the
+    /// flyout `flyout`; the sticker picked or dropped on the board, if one was.
+    pub(crate) fn show(&self, app: &FigApp, ui: &mut Ui, r: Rect, flyout: Rect, cols: usize, builtin: usize) -> Option<Pick> {
         let t = Tokens::get(ui.ctx());
         let rtl = app.ui.mirrored;
         let mut picked = None;
+        let reveal: Option<String> = ui.data(|d| d.get_temp(reveal_id()));
         let mut query = self.query.clone();
         let field = Rect::from_min_size(r.min, vec2(r.width(), FIELD_H));
         let name = tr("Search stickers");
@@ -130,8 +140,10 @@ impl Stickers {
                     StickerRef::Builtin { sticker } => tr(sticker.label()).to_string(),
                     StickerRef::Library { .. } => name.clone(),
                 };
-                if sticker_cell(ui, cell, ("sticker_recent", i), &label, now.as_ref() == Some(k), &art, &t) {
-                    picked = Some(params(k));
+                let resp = sticker_cell(ui, cell, ("sticker_recent", i), &label, now.as_ref() == Some(k), &art, &t);
+                picked = picked.or_else(|| act(app, ui, &resp, k, &art, flyout, &t));
+                if let StickerRef::Library { library, .. } = k {
+                    library_menu(ui, &resp, library);
                 }
             }
             y += STEP;
@@ -144,6 +156,13 @@ impl Stickers {
                 for l in &self.libraries {
                     let (head, _) = ui.allocate_exact_size(vec2(area.width(), HEADING_H), Sense::hover());
                     heading(ui, head, &l.name, rtl, &t);
+                    // The group a recent sticker's menu asked for scrolls into view, its first
+                    // sticker focused.
+                    let mut revealing = reveal.as_deref() == Some(l.id.as_str());
+                    if revealing {
+                        ui.scroll_to_rect(head, Some(egui::Align::TOP));
+                        ui.data_mut(|d| d.remove::<String>(reveal_id()));
+                    }
                     for row in l.stickers.chunks(cols) {
                         let (line, _) = ui.allocate_exact_size(vec2(area.width(), STEP), Sense::hover());
                         for (i, k) in row.iter().enumerate() {
@@ -151,12 +170,17 @@ impl Stickers {
                             let cell = crate::widgets::flip_rect(rtl, line, cell);
                             let key = StickerRef::Library { library: l.id.clone(), component: k.component };
                             // Only the cells in view are drawn (and rendered).
-                            if !ui.is_rect_visible(cell) {
+                            if !revealing && !ui.is_rect_visible(cell) {
                                 continue;
                             }
                             let art = thumb(ui.ctx(), &mut thumbs, &mut budget, l, k.component);
-                            if sticker_cell(ui, cell, ("sticker_lib", &l.id, k.component.0), &k.name, now.as_ref() == Some(&key), &art, &t) {
-                                picked = Some(params(&key));
+                            let resp = sticker_cell(ui, cell, ("sticker_lib", &l.id, k.component.0), &k.name, now.as_ref() == Some(&key), &art, &t);
+                            if revealing {
+                                resp.request_focus();
+                                revealing = false;
+                            }
+                            if picked.is_none() {
+                                picked = act(app, ui, &resp, &key, &art, flyout, &t);
                             }
                         }
                     }
@@ -211,30 +235,70 @@ fn thumb(ctx: &egui::Context, thumbs: &mut Thumbs, budget: &mut usize, l: &Stick
     thumbs.get(&key).cloned().flatten().map_or(Art::None, Art::Image)
 }
 
-/// A sticker's cell at `r` named `label`, lit when it is the one picked (`on`): whether it was
-/// clicked.
-fn sticker_cell(ui: &mut Ui, r: Rect, key: impl std::hash::Hash + std::fmt::Debug, label: &str, on: bool, art: &Art, t: &Tokens) -> bool {
-    let resp = ui.interact(r, ui.scope_id().with(key), Sense::click()).on_hover_text(label);
+/// A sticker's cell at `r` named `label`, lit when it is the one picked (`on`): clicked to pick
+/// it, or dragged out onto the board.
+fn sticker_cell(ui: &mut Ui, r: Rect, key: impl std::hash::Hash + std::fmt::Debug, label: &str, on: bool, art: &Art, t: &Tokens) -> Response {
+    let resp = ui.interact(r, ui.scope_id().with(key), Sense::click_and_drag()).on_hover_text(label);
     a11y::menu_item(&resp, label, "", Some(on));
     a11y::own_focus(&resp);
     if on || resp.hovered() || resp.has_focus() {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
     }
-    let inner = r.shrink(4.0);
+    paint_art(ui.painter(), r.shrink(4.0), art, t);
+    resp
+}
+
+/// Sticker art `art` in `r`.
+fn paint_art(painter: &egui::Painter, r: Rect, art: &Art, t: &Tokens) {
     match art {
-        Art::Builtin(k) => crate::board_bar::paint_choice(ui.painter(), inner, &crate::board_bar::Mark::Sticker(*k), t.menu_text),
+        Art::Builtin(k) => crate::board_bar::paint_choice(painter, r, &crate::board_bar::Mark::Sticker(*k), t.menu_text),
         Art::Image(tex) => {
             // Fitted in the cell, keeping its shape.
             let size = tex.size_vec2();
-            let k = (inner.width() / size.x).min(inner.height() / size.y);
-            let fit = Rect::from_center_size(inner.center(), size * k);
-            ui.painter().image(tex.id(), fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
+            let k = (r.width() / size.x).min(r.height() / size.y);
+            let fit = Rect::from_center_size(r.center(), size * k);
+            painter.image(tex.id(), fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
         }
         Art::None => {
-            ui.painter().rect_stroke(inner, CornerRadius::same(4), egui::Stroke::new(1.0, t.menu_dim), egui::StrokeKind::Inside);
+            painter.rect_stroke(r, CornerRadius::same(4), egui::Stroke::new(1.0, t.menu_dim), egui::StrokeKind::Inside);
         }
     }
-    resp.clicked()
+}
+
+/// What sticker `k`'s cell `resp` (showing `art`) asks for: picked when clicked; while dragged its
+/// art follows the pointer, and let go over the board outside the flyout `flyout`, it is placed
+/// there.
+fn act(app: &FigApp, ui: &Ui, resp: &Response, k: &StickerRef, art: &Art, flyout: Rect, t: &Tokens) -> Option<Pick> {
+    if resp.clicked() {
+        return Some(Pick::Choose(params(k)));
+    }
+    let at = ui.ctx().pointer_latest_pos();
+    if resp.dragged()
+        && let Some(p) = at
+    {
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("sticker_drag")));
+        paint_art(&painter, Rect::from_center_size(p, vec2(CELL, CELL)), art, t);
+    }
+    let over_board = |p: &egui::Pos2| app.canvas.rect.contains(*p) && !flyout.contains(*p);
+    if resp.drag_stopped()
+        && let Some(p) = at.filter(over_board)
+    {
+        let p = app.to_page(p);
+        return Some(Pick::Drop(drop_params(k, p.x, p.y)));
+    }
+    None
+}
+
+/// The menu of a recent library sticker's cell `resp` (a secondary click, or Shift+F10 while it
+/// has the focus): show the group of its library, `library`.
+fn library_menu(ui: &Ui, resp: &Response, library: &str) {
+    let keys = resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    crate::right::context_popup_or_keys(resp, keys).show(|ui| {
+        if crate::right::menu_item(ui, tr("Show in its library"), "") {
+            ui.data_mut(|d| d.insert_temp(reveal_id(), library.to_string()));
+            ui.close();
+        }
+    });
 }
 
 /// The `tool.stamp` params that pick sticker `k`.
@@ -242,5 +306,13 @@ fn params(k: &StickerRef) -> Value {
     match k {
         StickerRef::Builtin { sticker } => json!({"sticker": sticker.id()}),
         StickerRef::Library { library, component } => json!({"component": component, "library": library}),
+    }
+}
+
+/// The `board.sticker` params that place sticker `k` centred on page point `(x, y)`.
+fn drop_params(k: &StickerRef, x: f64, y: f64) -> Value {
+    match k {
+        StickerRef::Builtin { sticker } => json!({"name": sticker.id(), "x": x, "y": y}),
+        StickerRef::Library { library, component } => json!({"component": component, "library": library, "x": x, "y": y}),
     }
 }

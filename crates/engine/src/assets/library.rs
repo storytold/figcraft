@@ -519,8 +519,17 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         kept(&doc.libraries.variables, &|l| snap.variables.variables.iter().any(|v| v.id == l)),
         kept(&doc.libraries.collections, &|l| snap.variables.collections.iter().any(|c| c.id == l)),
     );
+    // Which published components are board stickers: the snapshot keeps no pages, so a page's mark
+    // goes on the components published from it.
+    let marks = &doc.libraries.stickers;
+    let stickers = figcraft_doc::StickerMarks {
+        library: marks.library,
+        pages: BTreeSet::new(),
+        components: components.iter().filter(|c| doc.page_of(**c).is_some_and(|p| marks.pages.contains(&p))).copied().collect(),
+    };
     let libs = snap.libraries_mut();
     (libs.styles, libs.variables, libs.collections) = from;
+    libs.stickers = stickers;
     for h in used_images(&snap) {
         if let Some(img) = doc.images.get(&h) {
             snap.images.insert(h, img.clone());
@@ -606,6 +615,7 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
     if let Some(p) = prev
         && (LibraryManifest { version: p.manifest.version, time: p.manifest.time, ..manifest.clone() }) == p.manifest
         && texts(&p.doc) == texts(&snap)
+        && p.doc.libraries.stickers == snap.libraries.stickers
     {
         return Err(disabled(cmd, format!("no changes to publish since version {}", p.manifest.version)));
     }

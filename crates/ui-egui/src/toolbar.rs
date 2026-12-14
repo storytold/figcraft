@@ -943,15 +943,18 @@ fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, anchor: Rect, bottom
     let rows = items.len().div_ceil(cols);
     let size = vec2(cols as f32 * (cell + 4.0) - 4.0 + 2.0 * pad, rows as f32 * (cell + 4.0) - 4.0 + 2.0 * pad + top);
     let rtl = app.ui.mirrored;
-    let mut chosen = None;
+    let (mut chosen, mut dropped) = (None, None);
     let corner = pos2(flyout_x(anchor, size.x, rtl), bottom - size.y);
     egui::Area::new(flyout_id(g.key)).fixed_pos(corner).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         ui.painter().rect_filled(rect, CornerRadius::same(crate::theme::MENU_RADIUS), t.menu);
         if let Some(s) = &stickers {
+            use crate::canvas::sticker_picker::Pick;
             let part = Rect::from_min_size(rect.min + vec2(pad, pad), vec2(size.x - 2.0 * pad, top));
-            if let Some(params) = s.show(app, ui, part, cols, builtin) {
-                chosen = Some((tool, params));
+            match s.show(app, ui, part, rect, cols, builtin) {
+                Some(Pick::Choose(params)) => chosen = Some((tool, params)),
+                Some(Pick::Drop(params)) => dropped = Some(params),
+                None => {}
             }
         }
         for (i, c) in items.iter().enumerate() {
@@ -974,6 +977,11 @@ fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, anchor: Rect, bottom
     }
     if let Some((tool, params)) = chosen {
         app.run(&format!("tool.{}", tool.id()), params);
+        app.ui.tool_flyout = None;
+    }
+    // A sticker dragged out of the flyout is placed where it was let go.
+    if let Some(params) = dropped {
+        app.run("board.sticker", params);
         app.ui.tool_flyout = None;
     }
 }
