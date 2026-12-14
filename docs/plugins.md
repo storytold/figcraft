@@ -617,8 +617,9 @@ it left, until you leave that tab yourself (a panel button that switches tabs co
 picking another tab of that window from the branch menu): coming back to it later is a change
 again. Switching tabs in another window keeps it quiet. A panel a widget opened redraws that
 widget, so its change callback may not open, create, update, merge or archive branches: those
-calls are refused, and so is any other call that would switch tabs, even for a visit (going to a
-component's main in a library file, say): it is undone and returns an error. The
+calls are refused, and so is any other call that would switch tabs, even for a visit: going to a
+component's main in a library file, or returning to an instance in another file, is refused
+before it runs, and anything else that switches tabs is undone and returns an error. The
 panel shows, and its controls answer, only while the widget's own file is the active tab: a branch
 can hold a copy of the widget. Changes since the last delivery arrive together
 in `event.changes`, an array containing any of `"selection"`, `"page"` and `"document"`. A drag

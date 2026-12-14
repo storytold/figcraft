@@ -656,6 +656,22 @@ fn a_batch_reports_the_panel_its_callback_closed() {
 }
 
 #[test]
+fn a_script_s_results_report_the_panel_its_callback_closed() {
+    let mut s = Session::new();
+    dial(&mut s, None, r#""control""#, None);
+    let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
+    dial(&mut s, None, r#""control""#, Some(("edit.delete", json!({"ids": [widget]}))));
+    ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
+    // As the command-line script runner does: its own group, step by step.
+    let step = crate::BatchStep { command: "plugin.event".into(), params: json!({"id": "dial", "control": "go"}), name: None };
+    let mut scope = crate::BatchScope::new(std::slice::from_ref(&step)).unwrap();
+    s.grouped("Script", |s| s.batch_step(&mut scope, &step.command, &step.params)).unwrap();
+    assert!(s.plugins.panel("dial").is_none());
+    assert!(!scope.results()[0]["panel"].is_null(), "while the script ran, the step's panel was open");
+    assert!(s.batch_results(&scope)[0]["panel"].is_null(), "the script's end closed it");
+}
+
+#[test]
 fn each_batch_step_reports_the_panel_as_it_left_it() {
     let mut s = Session::new();
     watch(&mut s, "observer", 0);
@@ -664,7 +680,46 @@ fn each_batch_step_reports_the_panel_as_it_left_it() {
     let out = ex(&mut s, "command.batch", json!({"commands": [set(5), set(7)]}));
     assert_eq!(out[0]["panel"]["title"], "Refresh 0", "{out}");
     assert_eq!(out[1]["panel"]["title"], "Refresh 1", "{out}");
-    assert!(!out.to_string().contains("panelSerial"), "which panel it was stays inside: {out}");
+}
+
+/// Save a library file with a Chip component at `path`, link it to `s`'s file and place a Chip:
+/// the instance's id.
+fn chip_from_a_library(s: &mut Session, path: &str) -> Value {
+    let mut lib = Session::new();
+    let chip = ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Chip"}))["id"].clone();
+    ex(&mut lib, "component.create", json!({"ids": [chip]}));
+    let library = ex(&mut lib, "library.publish", json!({"description": "Kit"}))["id"].clone();
+    ex(&mut lib, "file.saveAs", json!({"path": path}));
+    ex(s, "library.add", json!({"path": path}));
+    ex(s, "library.place", json!({"library": library, "component": "Chip", "x": 0, "y": 100}))["id"].clone()
+}
+
+#[test]
+fn a_widget_change_callback_cannot_return_to_an_instance_in_another_tab() {
+    let path = std::env::temp_dir().join(format!("figcraft-panel-return-{}.figcraft", std::process::id())).to_string_lossy().into_owned();
+    let mut s = Session::new();
+    let placed = chip_from_a_library(&mut s, &path);
+    let source = s.ds().unwrap().uid;
+    // A widget in the library's file, whose change callback goes back to the instance.
+    ex(&mut s, "file.open", json!({"path": path}));
+    let library_tab = s.ds().unwrap().uid;
+    dial(&mut s, None, r#""changes""#, Some(("component.returnToInstance", json!({}))));
+    let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 300, "y": 0}))["id"].clone();
+    ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
+    // You go from the instance to its main, which leaves the way back.
+    let index = s.docs.iter().position(|d| d.uid == source).unwrap();
+    ex(&mut s, "doc.switch", json!({"index": index}));
+    let main = ex(&mut s, "component.goToMain", json!({"id": placed}))["id"].clone();
+    let _ = std::fs::remove_file(&path);
+    let view = |s: &Session| format!("{:?}", s.docs.iter().find(|d| d.uid == source).unwrap().view);
+    let before = view(&s);
+    // Renaming the main changes the file but keeps it selected, so the way back stays.
+    ex(&mut s, "node.set", json!({"id": main, "props": {"name": "Chip 2"}}));
+    let out = ex(&mut s, "plugin.event", json!({"id": "dial", "changes": true}));
+    assert!(out["output"].to_string().contains("would switch tabs"), "{out}");
+    assert_eq!(s.ds().unwrap().uid, library_tab);
+    assert_eq!(s.return_to_instance_target(), Some(source), "the way back is still there");
+    assert_eq!(view(&s), before, "the instance's tab didn't move");
 }
 
 #[test]
@@ -672,14 +727,8 @@ fn a_widget_change_callback_cannot_visit_a_library_and_come_back() {
     use crate::widgets_tests::W;
 
     let path = std::env::temp_dir().join(format!("figcraft-panel-visit-{}.figcraft", std::process::id())).to_string_lossy().into_owned();
-    let mut lib = Session::new();
-    let chip = ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Chip"}))["id"].clone();
-    ex(&mut lib, "component.create", json!({"ids": [chip]}));
-    let library = ex(&mut lib, "library.publish", json!({"description": "Kit"}))["id"].clone();
-    ex(&mut lib, "file.saveAs", json!({"path": path}));
     let mut s = Session::new();
-    ex(&mut s, "library.add", json!({"path": path}));
-    let placed = ex(&mut s, "library.place", json!({"library": library, "component": "Chip", "x": 0, "y": 100}))["id"].clone();
+    let placed = chip_from_a_library(&mut s, &path);
     // The change callback goes to the chip's main in the library's file, draws there and comes back.
     let mut w = W::default();
     let clicked = w.has(r#""target":"open""#);
@@ -698,12 +747,28 @@ fn a_widget_change_callback_cannot_visit_a_library_and_come_back() {
     install(&mut s, m, &wasm);
     let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
     ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
-    let (source, tabs) = (s.ds().unwrap().uid, s.docs.len());
+    let source = s.ds().unwrap().uid;
+    let tabs = s.docs.len();
     rect(&mut s, 30.0);
     let out = ex(&mut s, "plugin.event", json!({"id": "dial", "changes": true}));
+    assert!(out["output"].to_string().contains("would switch tabs"), "{out}");
+    assert_eq!((s.ds().unwrap().uid, s.docs.len()), (source, tabs), "no library tab was opened");
+    // With the library already open in a tab, refused before it comes to the front or moves.
+    ex(&mut s, "file.open", json!({"path": path}));
+    let library_tab = s.ds().unwrap().uid;
+    let index = s.docs.iter().position(|d| d.uid == source).unwrap();
+    ex(&mut s, "doc.switch", json!({"index": index}));
+    let seen = |s: &Session| {
+        let tab = s.docs.iter().find(|d| d.uid == library_tab).unwrap();
+        format!("{:?} {:?} {:?} {:?}", tab.view, tab.selection, tab.page, s.prefs.recent_files)
+    };
+    let before = seen(&s);
+    rect(&mut s, 40.0);
+    let out = ex(&mut s, "plugin.event", json!({"id": "dial", "changes": true}));
     let _ = std::fs::remove_file(&path);
-    assert!(out["output"].to_string().contains("switches tabs"), "{out}");
-    assert_eq!((s.ds().unwrap().uid, s.docs.len()), (source, tabs), "no library tab was left open");
+    assert!(out["output"].to_string().contains("would switch tabs"), "{out}");
+    assert_eq!(s.ds().unwrap().uid, source);
+    assert_eq!(seen(&s), before, "the library's tab and the recent files are untouched");
 }
 
 #[test]

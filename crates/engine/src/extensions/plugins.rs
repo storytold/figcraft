@@ -57,6 +57,11 @@ pub struct Runtime {
     pinned: bool,
     /// Panels opened this session: each one's [`OpenPanel::serial`].
     opened: u64,
+    /// The panels the last command's result reports (a batch's: its steps'), kept beside the
+    /// result rather than in it, so settling can tell which of them closed ([`settle_reported`]).
+    pub(crate) reported: Option<Reported>,
+    /// Serials of the panels [`Runtime::prune_panels`] closed since the outermost command began.
+    pub(crate) pruned: Vec<u64>,
     /// Where plugins installed from a directory are kept (the app sets a folder of the user's;
     /// without one, such plugins last for the session only).
     pub install_dir: Option<std::path::PathBuf>,
@@ -87,12 +92,17 @@ impl Runtime {
     /// a command or group has settled.
     pub(crate) fn prune_panels(&mut self, docs: &[crate::DocState]) {
         let is_open = |uid| docs.iter().any(|d| d.uid == uid);
+        let pruned = &mut self.pruned;
         self.panels.retain_mut(|p| {
             p.read_only_files.retain(|uid| is_open(*uid));
-            p.opening_file.is_none_or(|uid| {
+            let keep = p.opening_file.is_none_or(|uid| {
                 let tab = docs.iter().find(|d| d.uid == uid);
                 tab.is_some_and(|d| p.widget.is_none_or(|w| d.document_itself().node(w).is_some()))
-            })
+            });
+            if !keep {
+                pruned.push(p.serial);
+            }
+            keep
         });
     }
 
@@ -301,6 +311,23 @@ const DENIED: &[&str] = &[
 ];
 /// Read-only exceptions to [`DENIED`].
 const ALLOWED: &[&str] = &["doc.list", "version.list"];
+
+/// Whether `command` with `params` would bring another tab to the front: going to a main in a
+/// library file, or returning to an instance in another file.
+fn leaves_tab(s: &Session, command: &str, params: &Value) -> bool {
+    let Ok(ds) = s.ds() else { return false };
+    match command {
+        "component.goToMain" => crate::params::targets(s, params).first().is_some_and(|&id| {
+            let main = crate::components::owning_instance(&ds.doc, id).and_then(|i| match ds.doc.node(i).map(|n| &n.kind) {
+                Some(figcraft_doc::NodeKind::Instance { component, .. }) => Some(*component),
+                _ => None,
+            });
+            main.is_some_and(|c| crate::library::library_source(&ds.doc, c).is_some())
+        }),
+        "component.returnToInstance" => s.return_to_instance_target().is_some_and(|tab| tab != ds.uid),
+        _ => false,
+    }
+}
 
 /// Commands that change a file's branches.
 const BRANCH_EDITS: [&str; 4] = ["branch.create", "branch.updateFromMain", "branch.merge", "branch.archive"];
@@ -563,6 +590,10 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         // Even a switch there and back would let it edit another file.
         if self.s.plugins.pinned && command == "branch.open" {
             return Err("`branch.open` switches tabs, which a widget's change callback can't do".into());
+        }
+        // Before it opens, fits or lists anything in the other file.
+        if self.s.plugins.pinned && leaves_tab(self.s, command, &params) {
+            return Err(format!("`{command}` would switch tabs here, which a widget's change callback can't do"));
         }
         // An image (up to 256 MB) whose reply couldn't fit is refused before it is loaded or encoded.
         if command == "image.data" {
@@ -1078,7 +1109,7 @@ pub(crate) fn call_plugin(
 }
 
 /// What `plugin.run` and `plugin.event` return.
-fn report(s: &Session, id: &str, command: &str, mut out: RunOutput) -> Value {
+fn report(s: &mut Session, id: &str, command: &str, mut out: RunOutput) -> Value {
     // Only a widget's callback can be called back later.
     if !out.timers.is_empty() {
         out.logs.push("widget_timer: ignored, only a widget's callback can ask for a timer".into());
@@ -1086,42 +1117,42 @@ fn report(s: &Session, id: &str, command: &str, mut out: RunOutput) -> Value {
     let output = serde_json::from_str::<Value>(&out.output).unwrap_or(Value::String(out.output));
     let open = s.plugins.panel(id);
     let panel = open.map(OpenPanel::describe);
-    // Which panel it was, until the outermost command settles (see [`settle_reports`]).
-    let serial = open.map(|p| p.serial);
-    json!({"plugin": id, "command": command, "output": output, "logs": out.logs, "calls": out.calls, "fuel": out.fuel, "panel": panel, PANEL_SERIAL: serial})
+    s.plugins.reported = open.map(|p| Reported::Panel(p.serial));
+    json!({"plugin": id, "command": command, "output": output, "logs": out.logs, "calls": out.calls, "fuel": out.fuel, "panel": panel})
 }
 
-/// The key under which a callback's result names its panel until [`settle_reports`] takes it out.
-const PANEL_SERIAL: &str = "panelSerial";
-
-/// The panels open now, by [`OpenPanel::serial`].
-pub(crate) fn open_serials(s: &Session) -> Vec<u64> {
-    s.plugins.panels.iter().map(|p| p.serial).collect()
+/// Which panels a command's result reports, by [`OpenPanel::serial`]: a plugin callback's one
+/// panel, or a batch's steps' (`None`: a step that reports none).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reported {
+    Panel(u64),
+    /// `command.batch`: one per step.
+    Steps(Vec<Option<Reported>>),
+    /// `command.batch` with `onError: "continue"`: one per step, whose outcome holds the result.
+    Outcomes(Vec<Option<Reported>>),
 }
 
-/// In `out`, the result of command `id` run with `params` (a batch's steps too): each plugin
-/// callback's report keeps the panel as it was then, unless settling closed that panel (one of
-/// `closed`, say its widget is gone), which it reports as `null`.
-pub(crate) fn settle_reports(id: &str, params: &Value, out: &mut Value, closed: &[u64]) {
-    match id {
-        "plugin.run" | "plugin.event" => {
-            let serial = out.as_object_mut().and_then(|o| o.remove(PANEL_SERIAL)).and_then(|v| v.as_u64());
-            if serial.is_some_and(|n| closed.contains(&n)) {
-                out["panel"] = Value::Null;
+/// In `out`, a result that reports the panels `reported`: each panel stays as it was then,
+/// unless settling closed that very panel (one of `closed`: say its widget is gone), which then
+/// reports as `null`.
+pub(crate) fn settle_reported(out: &mut Value, reported: &Reported, closed: &[u64]) {
+    match reported {
+        Reported::Panel(serial) => {
+            if closed.contains(serial)
+                && let Some(panel) = out.get_mut("panel")
+            {
+                *panel = Value::Null;
             }
         }
-        "command.batch" => {
-            let (Some(steps), Some(results)) = (get(params, "commands").and_then(Value::as_array), out.as_array_mut()) else { return };
-            // With `onError: "continue"` each outcome holds its step's result.
-            let outcomes = get(params, "onError").is_some_and(|mode| mode == "continue");
-            for (step, result) in steps.iter().zip(results) {
+        Reported::Steps(steps) | Reported::Outcomes(steps) => {
+            let outcomes = matches!(reported, Reported::Outcomes(_));
+            for (result, step) in out.as_array_mut().into_iter().flatten().zip(steps) {
                 let result = if outcomes { result.get_mut("result") } else { Some(result) };
-                if let (Some(result), Some(command)) = (result, string(step, "command")) {
-                    settle_reports(&command, get(step, "params").unwrap_or(&Value::Null), result, closed);
+                if let (Some(result), Some(step)) = (result, step) {
+                    settle_reported(result, step, closed);
                 }
             }
         }
-        _ => {}
     }
 }
 

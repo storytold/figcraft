@@ -116,16 +116,22 @@ impl Session {
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let mark = crate::fonts::stand_ins_mark(self);
         let file = self.docs.get(self.active).map(|d| d.uid);
+        if self.at_outermost() {
+            self.plugins.pruned.clear();
+        }
+        // Set by the command if its result reports plugin panels.
+        self.plugins.reported = None;
         self.exec_depth += 1;
         let mut result = self.execute_one(id, params);
         self.exec_depth -= 1;
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
-        let mut closed = Vec::new();
         if self.at_outermost() {
-            let open = crate::plugins::open_serials(self);
             self.plugins.prune_panels(&self.docs);
-            let kept = crate::plugins::open_serials(self);
-            closed = open.into_iter().filter(|n| !kept.contains(n)).collect();
+            // A callback whose widget is gone (it deleted it) reports its panel closed. Inside a
+            // caller's own group, the caller settles the results ([`Session::batch_results`]).
+            if let (Ok(out), Some(reported)) = (result.as_mut(), self.plugins.reported.take()) {
+                crate::plugins::settle_reported(out, &reported, &self.plugins.pruned);
+            }
             // Leaving a tab yourself (a panel's button too) ends what a change callback's own
             // switch to it hid.
             let now = self.docs.get(self.active).map(|d| d.uid);
@@ -133,13 +139,6 @@ impl Session {
             if let Some(left) = file.filter(|_| !automatic && now != file) {
                 self.plugins.expire_switches(left);
             }
-        }
-        // A callback whose widget is gone (it deleted it) reports its panel closed. Inside a
-        // caller's own group, the panels settle when that ends.
-        if self.exec_depth == 0
-            && let Ok(out) = result.as_mut()
-        {
-            crate::plugins::settle_reports(id, params, out, &closed);
         }
         if id == "plugin.event"
             && params["changes"] == true

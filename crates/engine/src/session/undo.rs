@@ -311,23 +311,26 @@ impl Session {
     /// except inside a nested `command.batch` step: its references are to its own steps.
     pub fn batch(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
-        self.grouped(label, |s| {
+        let (reported, results) = self.grouped(label, |s| {
             for step in steps {
                 s.batch_step(&mut scope, &step.command, &step.params)?;
             }
-            Ok(scope.into_results())
-        })
+            Ok((scope.reported(), scope.into_results()))
+        })?;
+        self.plugins.reported = Some(crate::plugins::Reported::Steps(reported));
+        Ok(results)
     }
 
     /// Run every step, rolling back failed steps and returning each outcome, still as one undo step.
     pub(crate) fn batch_continue(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
-        self.grouped(label, |s| {
+        let (outcomes, reported) = self.grouped(label, |s| {
             let mut outcomes = Vec::with_capacity(steps.len());
             for (i, step) in steps.iter().enumerate() {
                 let outcome = match s.checkpointed(None, |s| s.execute_batch_step(&scope, &step.command, &step.params)) {
                     Ok(v) => {
-                        scope.push(v.clone());
+                        let reported = s.plugins.reported.take();
+                        scope.push_reporting(v.clone(), reported);
                         json!({"step": i, "command": step.command, "ok": true, "result": v})
                     }
                     Err(EngineError::Waiting) => return Err(EngineError::Waiting),
@@ -338,8 +341,10 @@ impl Session {
                 };
                 outcomes.push(outcome);
             }
-            Ok(outcomes)
-        })
+            Ok((outcomes, scope.reported()))
+        })?;
+        self.plugins.reported = Some(crate::plugins::Reported::Outcomes(reported));
+        Ok(outcomes)
     }
 
     /// The next step of a batch: the references in `params` resolve against `scope` (the steps
@@ -348,8 +353,22 @@ impl Session {
     /// so its steps resolve references the same way, inside its own [`Session::grouped`].
     pub fn batch_step(&mut self, scope: &mut BatchScope, cmd: &str, params: &Value) -> Result<()> {
         let v = self.execute_batch_step(scope, cmd, params)?;
-        scope.push(v);
+        let reported = self.plugins.reported.take();
+        scope.push_reporting(v, reported);
         Ok(())
+    }
+
+    /// The results of the steps a caller ran with [`Session::batch_step`] inside its own group,
+    /// once that group has ended: each plugin panel a step reports stays as the step left it,
+    /// unless the group's end closed that very panel (its widget is gone, say), which reports
+    /// `null`, as in `command.batch`'s results.
+    pub fn batch_results(&self, scope: &BatchScope) -> Vec<Value> {
+        let mut results = Value::Array(scope.results().to_vec());
+        crate::plugins::settle_reported(&mut results, &crate::plugins::Reported::Steps(scope.reported()), &self.plugins.pruned);
+        match results {
+            Value::Array(results) => results,
+            _ => Vec::new(),
+        }
     }
 
     fn execute_batch_step(&mut self, scope: &BatchScope, cmd: &str, params: &Value) -> Result<Value> {
