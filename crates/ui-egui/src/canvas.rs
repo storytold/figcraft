@@ -19,6 +19,10 @@ use crate::theme::{COMPONENT, Tokens, doc_c32, regular, semibold};
 #[cfg(not(target_arch = "wasm32"))]
 type GpuTexture = (u64, egui::TextureId, (u32, u32), wgpu::FilterMode);
 
+/// A cached eyedropper hover sample: (file uid, page, sub-pixel x, sub-pixel y, dark) and its colour.
+#[cfg(not(target_arch = "wasm32"))]
+type HoverSample = ((u64, NodeId, i64, i64, bool), Color32);
+
 mod autopan;
 mod background;
 mod builder;
@@ -93,6 +97,11 @@ pub struct CanvasState {
     /// screen.
     #[cfg(not(target_arch = "wasm32"))]
     gpu_displayed: bool,
+    /// The last eyedropper hover sample on a GPU page, by (file, page, sub-pixel x, sub-pixel y,
+    /// dark) and the colour it found: the one-pixel CPU render is cached so a still pointer doesn't
+    /// re-render the page every frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    hover_sample: Option<HoverSample>,
     /// The textures registered with egui, by canvas buffer.
     #[cfg(not(target_arch = "wasm32"))]
     gpu_ids: [Option<GpuTexture>; 2],
@@ -256,6 +265,8 @@ impl Default for CanvasState {
             gpu_uv: [0.0, 0.0, 1.0, 1.0],
             #[cfg(not(target_arch = "wasm32"))]
             gpu_displayed: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            hover_sample: None,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_ids: [None, None],
             tex_view: None,
@@ -593,11 +604,19 @@ impl FigApp {
     /// the same way the eyedropper *picks* it — one screen pixel rendered on the CPU (see
     /// `CanvasTool::eyedrop`) — instead of showing no swatch at all on GPU pages.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn pixel_under_live(&self, p: Point, page_color: Color32, dark_sections: bool) -> Option<Color32> {
+    pub(crate) fn pixel_under_live(&mut self, p: Point, page_color: Color32, dark_sections: bool) -> Option<Color32> {
         let ds = self.session.ds().ok()?;
         let of = Some((ds.uid, ds.page));
         if let Some(c) = self.canvas.pixel_under(p, of, page_color) {
             return Some(c);
+        }
+        // The one-pixel CPU render scans the document (and can run effects) on every paint, and the
+        // hover swatch is asked for each frame: cache it by page, sub-pixel position and theme, so a
+        // still pointer costs one lookup. A move, or a page/theme change, renders once more.
+        let sub = ((p.x * 64.0) as i64, (p.y * 64.0) as i64);
+        let key = (ds.uid, ds.page, sub.0, sub.1, dark_sections);
+        if self.canvas.hover_sample.as_ref().is_some_and(|(k, _)| *k == key) {
+            return self.canvas.hover_sample.as_ref().map(|(_, c)| *c);
         }
         let zoom = ds.view.zoom.max(0.01);
         let view = figcraft_render::View { origin: (p.x - 0.5 / zoom, p.y - 0.5 / zoom), scale: zoom, width: 1, height: 1 };
@@ -607,7 +626,9 @@ impl FigApp {
         let opts = figcraft_render::Options { magnified_image_pixels: true, dark_sections, ..Default::default() };
         let pix = figcraft_render::render_view(&ds.doc, ds.page, &view, &opts)?;
         let rgba = figcraft_render::to_rgba8(&pix);
-        Some(Color32::from_rgb(*rgba.first()?, *rgba.get(1)?, *rgba.get(2)?))
+        let c = Color32::from_rgb(*rgba.first()?, *rgba.get(1)?, *rgba.get(2)?);
+        self.canvas.hover_sample = Some((key, c));
+        Some(c)
     }
 
     #[cfg(target_arch = "wasm32")]

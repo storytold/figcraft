@@ -1453,8 +1453,11 @@ impl Builder<'_> {
             }
             let sigma = s.radius / 2.0 * scale;
             // The shadow's pixels are built in the layer's own space too: the node's place on the
-            // page is its separate placement, so a drag keeps the cast shadow.
-            let key = self.shadow_key(n, index as u64, layer_xf, None);
+            // page is its separate placement, so a drag keeps the cast shadow. Its key hashes the
+            // viewport-clipped `(w, h)` like the layer's: a wider canvas can expose more shadow with
+            // the crop origin and transform unchanged, and a key without the size would reuse the
+            // narrower shadow and leave the newly visible region without it.
+            let key = self.shadow_key(n, index as u64, layer_xf, Some((w, h)));
             let (image, at) = match self.layers.kept_shadow(key) {
                 Some(image) => (Some(image), shadow_place(self.doc, n, &silhouette, spread, (x0, y0), (dx, dy))),
                 None => {
@@ -1626,7 +1629,7 @@ impl Builder<'_> {
             if !(s.offset.0.is_finite() && s.offset.1.is_finite() && s.radius.is_finite() && s.spread.is_finite()) {
                 return Err(Unsupported::Effect);
             }
-            let key = self.shadow_key(n, 1u64 << 32 | index as u64, layer_xf, None);
+            let key = self.shadow_key(n, 1u64 << 32 | index as u64, layer_xf, Some((w, h)));
             let (image, at) = match self.layers.kept_shadow(key) {
                 Some(image) => {
                     let (dx, dy) = (s.offset.0 * scale, s.offset.1 * scale);
@@ -1736,6 +1739,42 @@ impl Builder<'_> {
 
     /// Fills, children and strokes of `n`, without opacity, blend or effects.
     fn content(&mut self, n: &Node, xf: Affine, depth: usize) -> Result<(), Unsupported> {
+        // Guards for CPU-only structure the builder would otherwise draw differently. They live here
+        // (not only in `node`) so they also cover the effect-layer pipeline, which calls `content`
+        // directly.
+        // A group with a shown repeat draws its children once per copy (the renderer's
+        // `each_repeat`); the builder walks them once, so its canvas would show only the first copy.
+        if self.doc.shown_repeat(n).is_some() {
+            return Err(Unsupported::Structure);
+        }
+        // A vector whose colour lives on its regions (per-region fills or paint frames) is drawn
+        // region by region by the renderer; the builder fills the combined outline with the node's
+        // fills, so a region-only colour would vanish or blend wrong.
+        if let NodeKind::Vector { network } = &n.kind
+            && network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some())
+        {
+            return Err(Unsupported::Structure);
+        }
+        // An unclipped frame draws its stroke under its children (the CPU's `strokes_under_children`),
+        // so a child may cover the border; the builder strokes after the children. Only matters when
+        // there is a visible stroke and children that could cover it.
+        if n.strokes_under_children() && n.has_visible_stroke() && !n.children.is_empty() && !n.hides_contents() {
+            return Err(Unsupported::Structure);
+        }
+        // Noise/Texture grain can carry an anchor (placed when a repeat is applied) so it stays put
+        // across layer ids and transforms; the builder uses the raw id and transform, which moves the
+        // pattern.
+        let anchored_grain = n.effects.iter().any(|e| {
+            e.visible
+                && match &e.kind {
+                    figcraft_doc::EffectKind::Noise(nz) => nz.anchor.is_some(),
+                    figcraft_doc::EffectKind::Texture(t) => t.anchor.is_some(),
+                    _ => false,
+                }
+        });
+        if anchored_grain {
+            return Err(Unsupported::Effect);
+        }
         if matches!(n.kind, NodeKind::Page { .. } | NodeKind::Group) {
             return self.children(n.id, xf, depth + 1);
         }
