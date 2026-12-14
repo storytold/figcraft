@@ -1179,6 +1179,11 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let op = n.opacity.clamp(0.0, 1.0);
     // Drawn onto the canvas after its shadows, the layer below is only what they are cast from.
     let through = !ctx.casting && blends_through(ctx.doc, n, casts || first_back.is_some());
+    // A `through` layer draws its children straight onto the backdrop after its shadows; the kept
+    // composite would instead store the isolated shadow caster and return before that, so the group
+    // could change appearance once the cache warms. Never keep such a layer (drop `kept`, so neither
+    // the shadow nor the layer is stored and the `through` path below always runs).
+    let kept = kept.filter(|_| !through);
     {
         // Inner shadows paint over the fills, under the children and strokes: cast from around the
         // outline, or around the fills' pixels where images paint their own alpha.

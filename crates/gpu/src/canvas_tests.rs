@@ -2017,6 +2017,31 @@ fn the_gpu_draws_masks() {
 /// unchanged): the mask's own subtree can't see that sibling, so a key of the mask alone would
 /// serve the old contents' pixels (#1456 review).
 #[test]
+fn a_shown_mask_inside_a_container_is_left_to_the_cpu() {
+    // A shown mask (Show mask) is itself painted by the CPU child walker; the builder's `masked`
+    // would only composite the clipped siblings, so a nested shown mask could disappear. It must
+    // decline the frame to the CPU.
+    let mut d = Document::new("gpu shown mask");
+    let p = d.first_page().unwrap();
+    let frame = d.create(p, NodeKind::Frame, "frame", 20.0, 20.0, 300.0, 200.0).unwrap();
+    let under = d.create(frame, NodeKind::Rectangle, "under", 0.0, 0.0, 300.0, 200.0).unwrap();
+    d.get_mut(under).unwrap().fills = vec![Paint::solid(Color::from_hex("E8F0FF").unwrap_or(Color::WHITE))];
+    let mask = d.create(frame, NodeKind::Ellipse { start: 0.0, sweep: std::f64::consts::TAU, inner: 0.0 }, "mask", 40.0, 20.0, 220.0, 160.0).unwrap();
+    d.get_mut(mask).unwrap().fills = vec![Paint::solid(Color::from_hex("FFFFFF").unwrap_or(Color::WHITE))];
+    d.get_mut(mask).unwrap().is_mask = true;
+    let over = d.create(frame, NodeKind::Rectangle, "over", 0.0, 0.0, 300.0, 200.0).unwrap();
+    d.get_mut(over).unwrap().fills = vec![Paint::solid(Color::from_hex("F06030").unwrap_or(Color::WHITE))];
+    // Show mask off: the builder draws the masked frame on the GPU.
+    assert_eq!(scene::supported(&d, p), Ok(()), "a plain nested mask stays on the GPU");
+    // Show mask on: the frame goes to the CPU.
+    d.get_mut(mask).unwrap().show_mask = true;
+    assert_eq!(scene::supported(&d, p), Err(crate::scene::Unsupported::Mask), "a shown nested mask is left to the CPU");
+}
+
+/// A mask's kept layer is drawn again when a sibling it clips is edited in place (its bounds
+/// unchanged): the mask's own subtree can't see that sibling, so a key of the mask alone would
+/// serve the old contents' pixels (#1456 review).
+#[test]
 fn a_masked_layer_is_drawn_again_when_its_content_changes_in_place() {
     let Some((device, queue)) = device() else {
         eprintln!("no GPU adapter: skipping");

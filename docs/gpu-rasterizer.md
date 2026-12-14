@@ -40,7 +40,10 @@ pixels crossing the bus.
   (`figcraft_gpu::scene::supported`) plus `scene::plan` for backdrop effects, extended phase by
   phase with a test either way.
 - Determinism: the GPU texture is read back only for screenshots, exports and tests. The parity
-  suite compares GPU and CPU pixel by pixel with a stated tolerance.
+  suite compares GPU and CPU pixel by pixel with a stated tolerance. Effect layers are also read
+  back while a frame is built — grain (Noise), Texture and group inner shadows run the CPU's own
+  pixel-based pass on a layer's pixels — so an edit to an affected layer can read one back during
+  interactive rendering.
 
 Invariants:
 

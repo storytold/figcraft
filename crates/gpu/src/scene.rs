@@ -1521,7 +1521,17 @@ impl Builder<'_> {
         let sampler = ImageSampler { x_extend: Extend::Pad, y_extend: Extend::Pad, quality: ImageQuality::Low, alpha: 1.0 };
         let mut scene = Scene::new();
         scene.draw_image(ImageBrush { image: &layer.image, sampler }, KAffine::IDENTITY);
+        // The CPU composites the shadow in its configured blend mode (s.blend): a coloured Multiply
+        // or Screen inner shadow blends with the layer's pixels, not source-over.
+        let blended = s.blend != BlendMode::Normal && s.blend != BlendMode::PassThrough;
+        if blended {
+            let target = KRect::new(0.0, 0.0, f64::from(layer.size.0), f64::from(layer.size.1));
+            scene.push_layer(Fill::NonZero, blend(s.blend), 1.0, KAffine::IDENTITY, &target);
+        }
         scene.draw_image(ImageBrush { image: &shadow, sampler }, KAffine::IDENTITY);
+        if blended {
+            scene.pop_layer();
+        }
         self.layers.layer(&scene, layer.size.0, layer.size.1, None).ok_or(Unsupported::Effect)
     }
 
