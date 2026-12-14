@@ -48,6 +48,22 @@ impl AgentPresence {
     }
 }
 
+/// Whether the window's Agent tab has an AI model to send a request to, as the app last said
+/// ([`Session::agent_model`]). Headless sessions (CLI, MCP, the browser) never have one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentModel {
+    /// No model is connected.
+    #[default]
+    None,
+    /// A model is connected and free.
+    Ready,
+    /// A model is connected and working on a request.
+    Busy,
+    /// A model is connected through a command-line agent, which runs with the tools of the
+    /// person's own setup, so it is not sent a request that wants only text back.
+    ToolsOnly,
+}
+
 /// Following the agent named `name` at work in file `doc`: the view the follow last left (page,
 /// centre, zoom), any other view meaning the user moved it; and the count of files chosen to be in
 /// front then ([`Session::document_selection_revision`]), so choosing another one ends it.

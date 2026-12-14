@@ -42,6 +42,8 @@ impl Session {
             save_gates: Vec::new(),
             agent: None,
             agent_presence: None,
+            agent_model: Default::default(),
+            behind_front: false,
             return_point: None,
             agent_follow: None,
         }

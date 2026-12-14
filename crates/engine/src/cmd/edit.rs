@@ -18,6 +18,7 @@ mod css;
 pub use css::{has_design_css_prefix, looks_like_design_css};
 pub mod design_images;
 mod props;
+pub mod rename_content;
 pub mod source_renditions;
 pub(crate) use props::font_warnings;
 pub(crate) use props::{edit_region_fills, fill_regions};
@@ -361,10 +362,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 return ok();
             }
             let name = req_string("object.rename", p, "name")?;
-            let doc = s.doc_mut()?;
-            for i in ids {
-                doc.get_mut(i)?.name = name.clone();
-            }
+            rename_content::rename(s.doc_mut()?, &ids, &name)?;
             ok()
         }),
         spec!(
@@ -373,6 +371,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids?, find? (match; empty: none), regex? (find is a regular expression), replace? (for each match), name? (pattern for the whole name), start? (where $n starts and $N stops; default 1)} codes in replace and name: $& current name (or the match), $` and $' text before and after the match, $1…$9 groups, $n up, $N down, $nnn padded; layers are numbered in stacking order, bottom first",
             true,
             batch_rename
+        ),
+        spec!(
+            "object.renameFromContent",
+            "Rename layers",
+            "{ids?, list? (only describe the layers), names? ({id: name} or [{id, name}]: apply them, as one undo step, to the layers of ids (or the selection) the rule lets change; others are skipped)} the AI model connected in the Agent tab names the layers and all their descendants from their content; only default names (Frame 12, Rectangle 3) change: names given by hand (object.rename, object.batchRename, node.set), text named after its words and instances stay; refused when no model is connected or it is connected through a command-line agent (which runs with tools of its own setup), and for more than 5000 layers or 1000 to rename",
+            false,
+            rename_content::rename_from_content
         ),
         spec!("object.toggleVisible", "Show/Hide selection", "{ids?, visible?}", true, |s, p| toggle(s, p, "visible")),
         spec!("object.toggleLock", "Lock/Unlock selection", "{ids?, locked?}", true, |s, p| toggle(s, p, "locked")),

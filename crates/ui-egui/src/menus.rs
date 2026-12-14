@@ -726,7 +726,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                 let has_sel = !ids.is_empty();
                 // The agent, first for a selection: ask about it, or one of the quick requests.
                 #[cfg(not(target_arch = "wasm32"))]
-                if has_sel && crate::chat::context_menu(app, ui, &t) {
+                if has_sel && crate::chat::context_menu(app, ui, &t, &ids) {
                     close = true;
                 }
                 // Sections in the selection add a contents toggle naming what it will do.
