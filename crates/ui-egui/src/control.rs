@@ -547,7 +547,9 @@ pub fn background(app: &mut FigApp, ctx: &Context) {
     {
         crate::control_async::poll(app, ctx);
         let roots = app.automation_roots.clone();
-        let developer_mode = crate::chat::developer_mode(app);
+        // The mode of the window the turn works in, not of the main window.
+        let turn_window = app.chat.turn_window().unwrap_or(app.windows.focused);
+        let developer_mode = crate::windows::as_window(app, turn_window, |app| crate::chat::developer_mode(app)).unwrap_or(false);
         let calls = app.chat.take_bridge_calls(roots, developer_mode);
         app.control_queue.extend(calls);
     }
@@ -828,6 +830,14 @@ fn route_queued(app: &mut FigApp, ctx: &Context, viewport: egui::ViewportId, now
         // file switch can't send the batch's keys or pointer into another document (#1503).
         ctx.request_repaint();
         app.control_queue.push(r);
+        return;
+    }
+    // An in-app agent call checks this window's mode before any path can start its work (a save
+    // or a video export runs on a worker without reaching `handle`).
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(e) = crate::chat::refuse_in_developer_mode(app, &r.method, &r.params) {
+        let _ = r.reply.send(ControlReply { id: r.id, result: Err(e) });
+        ctx.request_repaint();
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]

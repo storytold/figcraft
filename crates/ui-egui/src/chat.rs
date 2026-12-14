@@ -356,7 +356,7 @@ pub struct Chat {
     composer_id: Option<egui::Id>,
     /// The window and document the conversation works in, pinned when a request is sent: a turn
     /// must not follow the person to another tab or window halfway through.
-    window: Option<u64>,
+    pub(crate) window: Option<u64>,
     pub(crate) document: Option<u64>,
     /// The conversation on screen belongs to this file (a slug of its path or name).
     pub(crate) doc_key: Option<String>,
@@ -415,11 +415,14 @@ pub struct Chat {
     conv_key: Option<String>,
     /// The document's conversations, listed when the history menu opens.
     pub(crate) past: Vec<PastChat>,
-    /// The window is in Developer Mode: the agent reads the design and never changes it.
+    /// The window drawing the panel is in Developer Mode: the agent reads the design and never
+    /// changes it.
     pub(crate) read_only: bool,
     /// The running turn was sent in Developer Mode: its calls stay read-only to its end, whatever
     /// the window does meanwhile.
     pub(crate) turn_read_only: bool,
+    /// The window the turn works in is in Developer Mode now (the agent's live flag).
+    pub(crate) live_read_only: bool,
 }
 
 impl Chat {
@@ -589,7 +592,7 @@ impl Chat {
         let worker = Worker::spawn(provider, remote, wake);
         worker.set_auto(self.auto);
         worker.set_review(self.agents.review);
-        worker.set_read_only(self.read_only);
+        worker.set_read_only(self.live_read_only);
         if let Some(path) = self.context_path() {
             let _ = worker.set_history(Some(path));
         }
@@ -623,12 +626,16 @@ impl Chat {
         }
     }
 
-    /// Developer Mode on or off: the agent's next turn reads only, or gets its full tool set back.
+    /// The window drawing the panel is in Developer Mode or not: the panel offers reading and the
+    /// next turn sent from it reads only, or gets its full tool set back. The agent's own live flag
+    /// follows the window its turn works in instead ([`Self::take_bridge_calls`]).
     pub(crate) fn set_read_only(&mut self, on: bool) {
         self.read_only = on;
-        if let Some(w) = &self.worker {
-            w.set_read_only(on);
-        }
+    }
+
+    /// The window the turn works in (the one it was sent from), if a turn was sent.
+    pub(crate) fn turn_window(&self) -> Option<u64> {
+        self.window
     }
 
     /// Stop the turn and deny anything waiting for the person's Allow, so the agent is not left
@@ -678,11 +685,15 @@ impl Chat {
     /// [`READ_ONLY_MARK`] (the turn was sent in Developer Mode), which the window it reaches checks
     /// with its own mode just before it runs the call ([`refuse_in_developer_mode`]).
     ///
-    /// `developer_mode`: the window is in Developer Mode now. It runs every frame, the Agent tab
-    /// shown or not, so it keeps the agent's flag current, and while the window is in Developer
-    /// Mode, or the turn was sent in it, a call that isn't a read is refused here instead of run.
+    /// `developer_mode`: the window the turn works in ([`Self::turn_window`]) is in Developer Mode
+    /// now. It runs every frame, the Agent tab shown or not, so it keeps the agent's live flag
+    /// current, and while that window is in Developer Mode, or the turn was sent in it, a call that
+    /// isn't a read is refused here instead of run.
     pub(crate) fn take_bridge_calls(&mut self, roots: Option<Arc<figcraft_engine::file_access::Roots>>, developer_mode: bool) -> Vec<ControlRequest> {
-        self.set_read_only(developer_mode);
+        self.live_read_only = developer_mode;
+        if let Some(w) = &self.worker {
+            w.set_read_only(developer_mode);
+        }
         let reading = developer_mode || (self.running && self.turn_read_only);
         let mut requests = Vec::new();
         let Some(bridge) = &self.bridge else { return requests };
@@ -1580,8 +1591,8 @@ impl Chat {
                         *action = Some(a);
                     }
                 }
-                Entry::Exports { assets, .. } => {
-                    if exports_card(ui, t, assets, i) {
+                Entry::Exports { assets, jobs, .. } => {
+                    if exports_card(ui, t, &offer_rows(assets, jobs.as_deref()), i) {
                         *action = Some(Action::ExportAssets(i));
                     }
                 }
@@ -2582,33 +2593,41 @@ fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo:
 /// Most offered assets listed by name; the rest are counted.
 const OFFER_ROWS: usize = 8;
 
-/// One offered asset as the card lists it: its whole name and how it exports, wrapped onto more
-/// lines rather than cut, so a long name never hides its formats.
-fn offered_row(ui: &mut Ui, t: &Tokens, a: &figcraft_agent::readonly::OfferedAsset) {
-    let line = format!("{} · {}", a.name, a.exports.join(", "));
-    let resp = ui.add(egui::Label::new(RichText::new(&line).font(regular(10.5)).color(t.text_secondary)).wrap());
-    a11y::label(&resp, &line);
+/// One row of an offer, wrapped onto more lines rather than cut, so a long name never hides its
+/// format.
+fn offered_row(ui: &mut Ui, t: &Tokens, line: &str) {
+    let resp = ui.add(egui::Label::new(RichText::new(line).font(regular(10.5)).color(t.text_secondary)).wrap());
+    a11y::label(&resp, line);
 }
 
-/// The assets the agent offered to export (entry `n`), each with how it exports, and the Export
-/// button that writes them: the first few at once, the rest under a header that opens to list
-/// every one. `true` when Export was clicked.
-fn exports_card(ui: &mut Ui, t: &Tokens, assets: &[figcraft_agent::readonly::OfferedAsset], n: usize) -> bool {
+/// The rows an offer card shows: each file Export writes, by the name it gets, with its format
+/// and size, once the card is tied to its files; until then, each asset and how it exports.
+pub(crate) fn offer_rows(assets: &[figcraft_agent::readonly::OfferedAsset], jobs: Option<&[OfferedJob]>) -> Vec<String> {
+    match jobs {
+        Some(jobs) => jobs.iter().map(|(_, file, s)| format!("{file} · {} {}", s.format.label(), s.size.label())).collect(),
+        None => assets.iter().map(|a| format!("{} · {}", a.name, a.exports.join(", "))).collect(),
+    }
+}
+
+/// The files the agent offered to export (entry `n`), each with its format and size, and the
+/// Export button that writes them: the first few at once, the rest under a header that opens to
+/// list every one. `true` when Export was clicked.
+fn exports_card(ui: &mut Ui, t: &Tokens, rows: &[String], n: usize) -> bool {
     let title = tr("Ready to export");
     let mut clicked = false;
     card(ui, t, title, false, |ui| {
         let resp = ui.label(RichText::new(title).font(semibold(11.0)).color(t.text));
         a11y::label(&resp, title);
         ui.add_space(2.0);
-        for a in assets.iter().take(OFFER_ROWS) {
-            offered_row(ui, t, a);
+        for line in rows.iter().take(OFFER_ROWS) {
+            offered_row(ui, t, line);
         }
-        if assets.len() > OFFER_ROWS {
-            let more = trf("+{count} more", &[("count", &(assets.len() - OFFER_ROWS))]);
+        if rows.len() > OFFER_ROWS {
+            let more = trf("+{count} more", &[("count", &(rows.len() - OFFER_ROWS))]);
             egui::CollapsingHeader::new(RichText::new(more).font(regular(10.0)).color(t.text_secondary)).id_salt(("agent-offer", n)).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt(("agent-offer-rest", n)).max_height(200.0).show(ui, |ui| {
-                    for a in &assets[OFFER_ROWS..] {
-                        offered_row(ui, t, a);
+                    for line in &rows[OFFER_ROWS..] {
+                        offered_row(ui, t, line);
                     }
                 });
             });
@@ -3284,7 +3303,8 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     app.chat.running = true;
     app.chat.window = Some(app.windows.focused);
     app.chat.begin_turn(&app.session);
-    let sent = app.chat.worker.as_ref().map(|w| w.send_turn_with(model_text, context, images));
+    let read_only = app.chat.turn_read_only;
+    let sent = app.chat.worker.as_ref().map(|w| w.send_turn_as(model_text, context, images, read_only));
     if let Some(Err(e)) = sent {
         app.chat.entries.push(Entry::Error(e));
         app.chat.running = false;

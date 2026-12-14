@@ -215,8 +215,23 @@ impl Agent {
         out: &dyn Fn(ChatEvent),
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
+        let read_only = self.read_only.load(Ordering::Relaxed);
+        self.run_turn_as(text, context, images, read_only, out, cancel)
+    }
+
+    /// [`run_turn_with`](Self::run_turn_with) for a turn that reads only (`read_only`: sent in
+    /// Developer Mode) or not, as decided when it was sent, not by the live flag now.
+    pub fn run_turn_as(
+        &mut self,
+        text: &str,
+        context: Option<String>,
+        images: Vec<crate::neutral::Image>,
+        read_only: bool,
+        out: &dyn Fn(ChatEvent),
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(), String> {
         let context = context.filter(|c| !c.trim().is_empty());
-        self.turn_read_only.store(self.read_only.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.turn_read_only.store(read_only, Ordering::Relaxed);
         if self.provider.kind.is_cli() {
             let prompt = context.map_or_else(|| text.to_string(), |c| format!("{c}\n\n{text}"));
             return self.run_cli_turn(&prompt, &images, out, cancel);
@@ -1768,6 +1783,20 @@ mod tests {
             assert!(tools.iter().any(|x| x == t), "{t} is back: {tools:?}");
         }
         assert!(!body.contains("Developer Mode is on"), "and the note is gone");
+    }
+
+    #[test]
+    fn a_turn_sent_in_developer_mode_reads_only_whatever_the_live_flag_says_when_it_runs() {
+        let (base, bodies) = stand_in(json!({"data": []}), |_| json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
+        let mut agent = stand_in_agent(&base, "m");
+        let cancel = Arc::new(AtomicBool::new(false));
+        // The flag was set back (another window designs) before the thread took the turn up.
+        agent.read_only.store(false, Ordering::Relaxed);
+        agent.run_turn_as("what is this?", None, Vec::new(), true, &|_| {}, &cancel).expect("a turn");
+        let body = bodies.try_recv().expect("the request reached the model");
+        let tools = offered_tools(&body);
+        assert!(tools.iter().all(|t| !mutating(t, &json!({}))), "{tools:?}");
+        assert!(body.contains("Developer Mode is on"), "the instructions say so");
     }
 
     #[test]

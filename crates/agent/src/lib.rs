@@ -67,6 +67,9 @@ pub enum Command {
         context: Option<String>,
         /// Images the person attached (references, a render of the selection).
         images: Vec<neutral::Image>,
+        /// The turn reads only (sent in Developer Mode), whatever the live flag says when the
+        /// thread takes it up; `None` follows the live flag.
+        read_only: Option<bool>,
     },
     /// Switch the model (or endpoint) without losing the conversation.
     SetProvider(Provider),
@@ -143,9 +146,10 @@ impl Worker {
             let sink = |event: ChatEvent| shared(event);
             while let Ok(command) = inbox.recv() {
                 match command {
-                    Command::Turn { text, context, images } => {
+                    Command::Turn { text, context, images, read_only } => {
                         thread_cancel.store(false, Ordering::Relaxed);
-                        match agent.run_turn_with(&text, context, images, &sink, &thread_cancel) {
+                        let read_only = read_only.unwrap_or_else(|| agent.read_only.load(Ordering::Relaxed));
+                        match agent.run_turn_as(&text, context, images, read_only, &sink, &thread_cancel) {
                             Ok(()) => {}
                             Err(e) => {
                                 sink(ChatEvent::Error(e));
@@ -202,7 +206,14 @@ impl Worker {
 
     /// [`send_turn`](Self::send_turn) with images attached to the request.
     pub fn send_turn_with(&self, text: String, context: Option<String>, images: Vec<neutral::Image>) -> Result<(), String> {
-        self.commands.send(Command::Turn { text, context, images }).map_err(|_| "the agent thread stopped".to_string())
+        self.commands.send(Command::Turn { text, context, images, read_only: None }).map_err(|_| "the agent thread stopped".to_string())
+    }
+
+    /// [`send_turn_with`](Self::send_turn_with) for a turn whose mode was decided when it was
+    /// sent: `read_only` (Developer Mode) holds for the whole turn, however the live flag changes
+    /// before the thread takes it up.
+    pub fn send_turn_as(&self, text: String, context: Option<String>, images: Vec<neutral::Image>, read_only: bool) -> Result<(), String> {
+        self.commands.send(Command::Turn { text, context, images, read_only: Some(read_only) }).map_err(|_| "the agent thread stopped".to_string())
     }
 
     pub fn clear(&self) -> Result<(), String> {

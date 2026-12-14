@@ -712,6 +712,11 @@ fn names_in(dir: &std::path::Path) -> Vec<String> {
 fn a_new_file_suffix_is_shown_again_before_anything_is_exported() {
     let (mut app, dir, ids) = two_assets("suffix").expect("a file with two assets");
     let i = offer(&mut app, &ids).expect("the offer is a card");
+    let shown = |app: &crate::FigApp| match &app.chat.entries[i] {
+        Entry::Exports { assets, jobs, .. } => crate::chat::offer_rows(assets, jobs.as_deref()),
+        _ => Vec::new(),
+    };
+    assert!(shown(&app).iter().all(|r| !r.contains("-dark")), "{:?}", shown(&app));
     // The same assets and formats, written under other names.
     app.session.execute("export.update", &json!({"ids": [ids[0]], "index": 0, "suffix": "-dark"})).expect("a new suffix");
 
@@ -719,6 +724,8 @@ fn a_new_file_suffix_is_shown_again_before_anything_is_exported() {
     app.poll_dialog(&egui::Context::default());
     assert_eq!(files_in(&dir), 0, "the file names changed: nothing is written");
     assert!(app.chat.error.is_some(), "and the panel says why");
+    // The card shows the name the next click writes.
+    assert!(shown(&app).iter().any(|r| r.contains("-dark")), "{:?}", shown(&app));
 
     // Confirmed again, the files carry the new name.
     crate::chat::export_offered(&mut app, i);
@@ -787,7 +794,7 @@ fn the_window_refuses_an_edit_for_a_developer_mode_turn_whatever_the_agent_tab_s
             std::thread::sleep(Duration::from_millis(2));
         }
         // The panel was never drawn: the agent's own flag still follows the window.
-        assert_eq!(chat.read_only, developer_mode);
+        assert_eq!(chat.live_read_only, developer_mode);
         if runs {
             assert_eq!(requests.len(), 1, "outside Developer Mode the call runs");
             // Unanswered: the agent thread is let go.
