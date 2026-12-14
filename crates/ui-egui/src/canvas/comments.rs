@@ -59,6 +59,9 @@ pub struct CommentUi {
     pub pending: Vec<Pending>,
     /// The attachment shown larger: its image key and name.
     pub viewing: Option<(String, String)>,
+    /// The file (tab) and page the draft or the open thread belongs to ([`follow`](Self::follow));
+    /// a thread opened by id is bound on the first frame that shows it.
+    place: Option<(u64, NodeId)>,
 }
 
 /// An image or GIF waiting to go with the message being written, checked as it was attached
@@ -88,6 +91,7 @@ impl Default for CommentUi {
             panel_hover: None,
             pending: Vec::new(),
             viewing: None,
+            place: None,
         }
     }
 }
@@ -104,6 +108,7 @@ impl CommentUi {
             self.reply.clear();
             self.pending.clear();
             self.viewing = None;
+            self.place = None;
         }
         self.open = Some(id);
         self.draft = None;
@@ -119,6 +124,21 @@ impl CommentUi {
         self.mention = MentionPick::default();
         self.pending.clear();
         self.viewing = None;
+        self.place = None;
+    }
+
+    /// Keep the draft and the open thread, with the reply and images going with them, on the file
+    /// and page they were started on (`here`: the active tab's id and page): elsewhere they are put
+    /// away, so nothing is posted to another file or to a thread there that has the same id.
+    pub fn follow(&mut self, here: Option<(u64, NodeId)>) {
+        if self.open.is_none() && self.draft.is_none() {
+            return;
+        }
+        match self.place {
+            None => self.place = here,
+            Some(p) if Some(p) != here => self.close(),
+            Some(_) => {}
+        }
     }
 
     /// Drop the draft (with the images attached to it), if there is one.
@@ -583,6 +603,7 @@ pub fn start_draft_on(app: &mut FigApp, x: f64, y: f64, area: Option<[f64; 2]>) 
     app.ui.comments.close();
     app.ui.comments.draft = Some((x, y, String::new()));
     app.ui.comments.draft_area = area.filter(|[w, h]| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0);
+    app.ui.comments.place = here(app);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -996,6 +1017,7 @@ pub(super) fn take_composer_drop(app: &mut FigApp, ctx: &egui::Context) {
     if ctx.input(|i| i.raw.dropped_files.is_empty()) {
         return;
     }
+    app.ui.comments.follow(here(app));
     let composer = if app.ui.comments.draft.is_some() {
         "comment_draft"
     } else if app.ui.comments.open.is_some() {
@@ -1388,8 +1410,14 @@ fn draft_composer(app: &mut FigApp, ctx: &egui::Context, at: Pos2, bounds: Rect,
     }
 }
 
+/// The active tab and its page, which the canvas's draft and open thread belong to.
+fn here(app: &FigApp) -> Option<(u64, NodeId)> {
+    app.session.ds().ok().map(|ds| (ds.uid, ds.page))
+}
+
 /// The thread popover and the draft composer, floating next to their pins on the canvas.
 pub fn popovers(app: &mut FigApp, ctx: &egui::Context) {
+    app.ui.comments.follow(here(app));
     if escape(app, ctx) {
         return;
     }

@@ -996,6 +996,43 @@ fn an_image_dropped_on_the_composer_goes_with_the_comment_and_a_damaged_one_is_r
 }
 
 #[test]
+fn images_waiting_in_a_composer_stay_with_their_file_when_the_tab_changes() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"name": "Other"})).unwrap();
+    let theirs = add(&mut s, 100.0, 100.0, "Other file", "Sam");
+    s.execute("doc.switch", &json!({"index": 0})).unwrap();
+    let mine = add(&mut s, 100.0, 100.0, "This file", "Sam");
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    let count = |u: &Ui| u.app.session.docs.iter().map(|d| d.doc.comments.len()).collect::<Vec<_>>();
+    let before = count(&u);
+    // A draft with an image, then the other tab: the draft and its image are put away.
+    start_draft(&mut u.app, 150.0, 150.0);
+    u.frame(vec![]);
+    let composer = u.ctx.memory(|m| m.area_rect(egui::Id::unique("comment_draft"))).expect("the draft's composer");
+    drop_files(&mut u, composer.center(), &[("idea.png", png())]);
+    assert_eq!(comments(&u)["pending"], json!(["idea.png"]));
+    u.run("doc.switch", json!({"index": 1}));
+    u.frame(vec![]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!((comments(&u)["draft"].clone(), comments(&u)["pending"].clone()), (Value::Null, json!([])));
+    assert_eq!(count(&u), before, "nothing was posted to either file");
+    // A reply with an image, then the other tab, even where a thread there has the same id.
+    u.run("doc.switch", json!({"index": 0}));
+    u.app.ui.comments.show(mine);
+    u.frames(2, Vec::new);
+    let composer = u.ctx.memory(|m| m.area_rect(egui::Id::unique("comment_thread"))).expect("the thread's composer");
+    drop_files(&mut u, composer.center(), &[("idea.png", png())]);
+    assert_eq!(comments(&u)["pending"], json!(["idea.png"]));
+    u.run("doc.switch", json!({"index": 1}));
+    u.app.ui.comments.show(theirs);
+    u.frames(2, Vec::new);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(comments(&u)["pending"], json!([]));
+    assert!(u.app.session.docs.iter().all(|d| d.doc.comments.iter().all(|c| c.replies.is_empty())), "no reply went anywhere");
+}
+
+#[test]
 fn picking_an_image_adds_it_to_the_draft() {
     struct Files;
     impl Services for Files {

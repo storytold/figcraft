@@ -588,12 +588,18 @@ impl Session {
         let me = u64::from(client.id());
         let own = mine.is_some_and(|m| m.iter().all(|c| !matches!(c, Change::Create { id, .. } if id.0 >> 32 != me)));
         let merged = plan.as_ref().filter(|_| own).and_then(|p| p.merge(client.document(), Side::Branch, &|_| Some(Side::Main)).ok());
-        let mut too_large = false;
+        let (mut too_large, mut not_allowed) = (false, false);
         let sent = merged.and_then(|(mut doc, touched)| {
             doc.mark_dirty(touched);
-            // Sized before the client takes it in: a batch the server can't receive would end the connection.
-            too_large = client.edit_size(&doc).is_ok_and(|size| size as u64 > limit);
-            (!too_large).then(|| client.edit_with(&doc, Some("Changes made while disconnected")).ok()).flatten()
+            // Checked before the client takes it in: the server refuses a whole batch the link doesn't
+            // allow (a comment link's with a layer edit in it), and one it can't receive ends the connection.
+            not_allowed = match client.access() {
+                Access::Edit => false,
+                Access::Comment => !client.changes_only_comments(&doc),
+                Access::View => true,
+            };
+            too_large = !not_allowed && client.edit_size(&doc).is_ok_and(|size| size as u64 > limit);
+            (!too_large && !not_allowed).then(|| client.edit_with(&doc, Some("Changes made while disconnected")).ok()).flatten()
         });
         if sent.is_some() && plan.is_some_and(|p| p.conflicts.is_empty()) {
             self.message = Some(format!("Reconnected to {name}. What you changed while disconnected is in the file"));
@@ -603,7 +609,11 @@ impl Session {
         let copy_name = format!("{name} (offline copy)");
         Arc::make_mut(&mut copy.doc).name.clone_from(&copy_name);
         self.docs.push(copy);
-        self.message = Some(if too_large {
+        self.message = Some(if not_allowed {
+            format!(
+                "Reconnected to {name}. The link you joined with doesn't allow what you changed while disconnected, so none of it went in: your whole version is open beside it as “{copy_name}”"
+            )
+        } else if too_large {
             format!(
                 "Reconnected to {name}. What you changed while disconnected exceeds the {} MiB live upload limit, so none of it went in: your whole version is open beside it as “{copy_name}”",
                 limit >> 20

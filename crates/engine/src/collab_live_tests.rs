@@ -358,14 +358,21 @@ fn a_dropped_connection_keeps_editing_and_catches_up() {
 impl Room {
     /// Person `i` has been told to join again: the server takes them as `resume` says.
     fn welcome_as(&mut self, i: usize, resume: Option<figcraft_collab::Resume>) {
+        self.welcome_with(i, resume, crate::live::Access::Edit);
+    }
+
+    /// [`welcome_as`](Self::welcome_as) through a link that lets them do only `access`.
+    fn welcome_with(&mut self, i: usize, resume: Option<figcraft_collab::Resume>, access: crate::live::Access) {
         let ClientMsg::Hello(mut h) = Client::hello("f", "t", "Person", "") else { panic!("not a hello") };
         h.resume = resume;
-        let (id, out) = self.server.join(h).unwrap();
+        let (id, out) = self.server.join_as(h, access).unwrap();
         let w = welcome_of(&out, id);
         let p = &mut self.people[i];
         p.id = id;
         p.online = true;
-        p.script.lock().unwrap().events.extend([Event::Welcome { info: info(Role::Guest, id), peers: vec![] }, Event::Sync(w)]);
+        let mut me = info(Role::Guest, id);
+        me.access = access;
+        p.script.lock().unwrap().events.extend([Event::Welcome { info: me, peers: vec![] }, Event::Sync(w)]);
         p.s.live_poll();
     }
 
@@ -479,6 +486,34 @@ fn offline_posts_that_exceed_the_upload_limit_together_open_beside_the_file() {
     assert_eq!(s.docs.len(), tabs + 1);
     assert_eq!(s.docs.last().unwrap().doc.comments.len(), 2, "the posts are in the offline copy");
     assert!(s.message.as_deref().is_some_and(|m| m.contains("1 MiB live upload limit")), "{:?}", s.message);
+}
+
+#[test]
+fn offline_work_a_comment_link_refuses_opens_beside_the_file() {
+    let mut room = Room::new(base(), 1, 7);
+    let (_, r) = frame_and_rect(room.server.document());
+    let tabs = room.s(0).docs.len();
+    room.disconnect(0);
+    room.event(0, Event::Status(Status::Failed { reason: "gone".into() }));
+    // Stranded, the tab is yours to edit: a layer change and a post with an image.
+    room.s(0).execute("node.set", &json!({"id": r, "props": {"name": "Offline"}})).unwrap();
+    let post = json!({"x": 0, "y": 0, "text": "See this", "attachments": [crate::live_upload_tests::gif_attachment(1 << 10)]});
+    room.s(0).execute("comment.add", &post).unwrap();
+    room.s(0).execute("collab.reconnect", &json!({})).unwrap();
+    let resumed = room.people[0].script.lock().unwrap().resumed;
+    // The link you join again with lets you only comment.
+    room.welcome_with(0, resumed, crate::live::Access::Comment);
+    room.settle();
+    room.check();
+    let doc = room.server.document();
+    assert!(doc.comments.is_empty() && doc.node(r).unwrap().name != "Offline", "nothing the link refuses was sent");
+    let s = room.s(0);
+    assert_eq!(s.live().status, Status::Live, "still connected");
+    assert_eq!(s.docs.len(), tabs + 1, "your version opens beside it");
+    let copy = s.docs.last().unwrap();
+    assert_eq!(copy.doc.node(r).unwrap().name, "Offline");
+    assert!(copy.doc.comments.iter().any(|t| !t.first.attachments.is_empty()), "with the post and its image");
+    assert!(s.message.as_deref().is_some_and(|m| m.contains("doesn't allow")), "{:?}", s.message);
 }
 
 #[test]
