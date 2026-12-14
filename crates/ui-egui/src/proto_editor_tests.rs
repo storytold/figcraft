@@ -176,6 +176,47 @@ fn the_interaction_editor_shows_conditionals_and_picks_their_variables() {
     assert_eq!(condition(&u, btn, 0), "done == done");
 }
 
+/// A set variable action on a colour variable: a click on its swatch opens the colour picker for
+/// the action's value, and a hex typed without alpha keeps the alpha the value had.
+#[test]
+fn a_set_variable_colour_opens_the_picker_and_keeps_its_alpha() {
+    let (mut s, _, _, btn) = setup();
+    s.execute("variable.create", &json!({"collection": "State", "name": "tint", "type": "color", "value": "#0D6EFD"})).unwrap();
+    let action = json!({"type": "setVariable", "variable": "tint", "value": "#11223344"});
+    s.execute("proto.action.set", &json!({"ids": [btn], "index": 0, "path": [0], "action": action})).unwrap();
+    s.execute("select.set", &json!({"ids": [btn]})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Prototype;
+    crate::proto_panel::open_editor(&u.ctx, Some((btn, 0)));
+    u.ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("proto_open_action", btn, 0usize)), vec![0usize]));
+    u.frames(3, Vec::new);
+    let slot = Slot { node: btn, k: 0, path: vec![0] };
+    let swatch = u.ctx.read_response(slot.id("proto_set_swatch")).expect("the colour row shows a swatch").rect;
+    click(&mut u, swatch.center());
+    u.frames(2, Vec::new);
+    let target = crate::colorpicker::PickerTarget::SetVariableValue { node: btn, interaction: 0, path: vec![0] };
+    assert_eq!(u.app.ui.picker, Some(target));
+    crate::colorpicker::close(&mut u.app);
+    u.frames(2, Vec::new);
+    // Six digits typed: the colour changes, the alpha stays.
+    let hex = u.ctx.read_response(slot.id("proto_set_value").with("click")).expect("the hex field shows").rect;
+    click(&mut u, hex.center());
+    let key = |k, command| Event::Key {
+        key: k,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers { command, ctrl: command, ..Default::default() },
+    };
+    u.frame(vec![key(Key::A, true)]);
+    u.frame(vec![Event::Text("FF0000".into())]);
+    u.frame(vec![key(Key::Enter, false)]);
+    u.frames(2, Vec::new);
+    let doc = u.app.session.doc().unwrap();
+    let a = &doc.node(btn).unwrap().interactions[0].actions[0];
+    assert!(matches!(a, Action::SetVariable { value, .. } if *value == json!("#FF000044")), "{a:?}");
+}
+
 #[test]
 fn the_builder_takes_variable_operator_value_conditions() {
     let lit = |v| Simple { var: "a".into(), op: ExprOp::Less, rhs: Rhs::Value(v) };

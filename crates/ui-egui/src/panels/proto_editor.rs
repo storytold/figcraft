@@ -5,6 +5,7 @@
 //! `proto.conditional.*` command (one undo step each).
 
 use egui::{Align2, CornerRadius, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
+use figcraft_color::{Color, Paint};
 use figcraft_doc::proto::{Action, ConditionalBlock, Expr, ExprOp};
 use figcraft_doc::{Document, NodeId, VariableType, VariableValue, Variables};
 use figcraft_engine::cmd::proto_actions::{action_at, start_value};
@@ -12,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::FigApp;
 use crate::a11y::Tip;
+use crate::colorpicker::PickerTarget;
 use crate::i18n::{tr, tr_noop};
 use crate::icons::{self, Icon};
 use crate::list_drag::ListDrag;
@@ -635,7 +637,9 @@ fn set_variable_fields(app: &mut FigApp, ui: &mut Ui, cx: &Cx, slot: &Slot, vari
             let cur = figcraft_engine::proto_run::literal(var.kind, value).unwrap_or_else(|| start_value(vars, var));
             row(ui, 32.0, |ui| {
                 let w = ui.available_width() - 32.0;
-                if let Some(v) = literal_field(ui, slot.id("proto_set_value"), &cur, w) {
+                if let VariableValue::Color(c) = cur {
+                    set_variable_color_field(app, ui, slot, c, w);
+                } else if let Some(v) = literal_field(ui, slot.id("proto_set_value"), &cur, w) {
                     set(app, value_json(&v), None);
                 }
                 toggled = toggle(ui);
@@ -646,6 +650,70 @@ fn set_variable_fields(app: &mut FigApp, ui: &mut Ui, cx: &Cx, slot: &Slot, vari
             }
         }
     }
+}
+
+/// A set variable action's fixed colour, as other colour rows show one: a swatch that opens the
+/// colour picker, the hex, and an opacity field for the alpha the variable gets. A scrub of the
+/// opacity is one undo step.
+fn set_variable_color_field(app: &mut FigApp, ui: &mut Ui, slot: &Slot, c: Color, w: f32) {
+    // The new colour and, from a scrub, whether the scrub is over.
+    let mut new: Option<(Color, Option<bool>)> = None;
+    let (swatch, opacity) =
+        widgets::paint_field(ui, slot.id("proto_set_swatch"), slot.id("proto_set_opacity"), &Paint::solid(c), w, |child, text_r| {
+            if let Some(h) = widgets::text_field_inline(child, slot.id("proto_set_value"), &c.to_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0))
+                && let Some(n) = Color::from_hex_or_name(&h)
+            {
+                new = Some((typed_color(&h, n, c.a), None));
+            }
+        });
+    let target = PickerTarget::SetVariableValue { node: slot.node, interaction: slot.k, path: slot.path.clone() };
+    app.picker_control(target, &swatch);
+    let alpha = |v: f64| c.with_alpha((v / 100.0).clamp(0.0, 1.0) as f32);
+    match opacity {
+        Some(FieldEdit::Set(v)) => new = Some((alpha(v), None)),
+        Some(FieldEdit::Scrub(v, done)) => new = Some((alpha(v), Some(done))),
+        None => {}
+    }
+    let Some((n, scrub)) = new else { return };
+    if scrub.is_none() && n.to_rgba8() == c.to_rgba8() {
+        return;
+    }
+    let Some(params) = set_color_params(app, slot, n) else { return };
+    match scrub {
+        None => {
+            app.run("proto.action.set", params);
+        }
+        Some(done) => crate::typography::live(app, "Set variable value", "proto.action.set", params, done),
+    }
+}
+
+/// The colour typed as `text` (read as `parsed`): it keeps alpha `a` unless it carries its own,
+/// as 4 or 8 hex digits (`FF000080`; `FF0000FF` asks for opaque).
+fn typed_color(text: &str, parsed: Color, a: f32) -> Color {
+    let digits = text.trim().trim_start_matches('#');
+    let carries_alpha = matches!(digits.len(), 4 | 8) && digits.chars().all(|ch| ch.is_ascii_hexdigit());
+    if carries_alpha { parsed } else { parsed.with_alpha(a) }
+}
+
+/// The fixed colour the set variable action at `slot` gives its colour variable (the variable's
+/// own value until one is set), with the variable's id. None for any other action, or one that
+/// computes its value from an expression.
+pub fn set_variable_color(doc: &Document, slot: &Slot) -> Option<(String, Color)> {
+    let it = doc.node(slot.node)?.interactions.get(slot.k)?;
+    let Action::SetVariable { variable, value, expr: None } = action_at(&it.actions, &slot.path)? else { return None };
+    let var = doc.variables.get_by_id(variable).filter(|v| v.kind == VariableType::Color)?;
+    match figcraft_engine::proto_run::literal(var.kind, value).unwrap_or_else(|| start_value(&doc.variables, var)) {
+        VariableValue::Color(c) => Some((var.id.clone(), c)),
+        _ => None,
+    }
+}
+
+/// The `proto.action.set` params that give the set variable action at `slot` (on every layer
+/// edited together) the fixed colour `c`, alpha included.
+pub fn set_color_params(app: &FigApp, slot: &Slot, c: Color) -> Option<Value> {
+    let (variable, _) = set_variable_color(app.session.doc().ok()?, slot)?;
+    let action = Action::SetVariable { variable, value: json!(c.to_css_hex()), expr: None };
+    Some(json!({"ids": targets_for(app, slot.node), "index": slot.k, "path": slot.path, "action": action}))
 }
 
 /// An expression typed as text in a row (with a `trailing` button after the field): what `check`

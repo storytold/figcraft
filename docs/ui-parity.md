@@ -241,7 +241,7 @@ The remaining custom controls are:
 | Layout-grid colour | `panels/right/effects.rs`, `grid_settings` | Separate painted swatch, HEX and rounded opacity; the swatch is not interactive. |
 | Prototype overlay background | `panels/proto_panel.rs`, `action_fields` | Separate swatch, HEX and rounded opacity; opacity scrubs apply only on release. |
 | Prototype device background | `panels/proto_panel.rs`, `settings` | Swatch and HEX only; no opacity field or picker routing. |
-| Prototype Set variable colour value | `panels/proto_editor.rs`, `literal_field` | Swatch and HEX only; no opacity field or picker routing. |
+| Prototype Set variable colour value | `panels/proto_editor.rs`, `set_variable_color_field` | Reuses `widgets::paint_field`: the swatch opens the colour picker for the action's value (`PickerTarget::SetVariableValue`), the opacity field keeps the alpha, and a hex without alpha keeps it too. No variable binding on the value. |
 | Selected-text Fill | `panels/right/paints.rs`, `range_fill` | Custom combined swatch/HEX row, with picker routing but no sidebar opacity field. |
 
 Device-colour presets and Developer Mode inspection swatches are display controls, so they
