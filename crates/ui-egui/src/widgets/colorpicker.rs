@@ -273,6 +273,30 @@ fn finish_document(app: &mut FigApp, uid: u64) {
     app.session.active = active;
 }
 
+/// The layer's interactions as a set variable value's picker last drew them (its own value left
+/// out), and the frame it did.
+fn set_variable_seen_id() -> Id {
+    Id::unique("cp_set_variable_seen")
+}
+
+/// Whether the interactions of a set variable value's layer changed, other than in that value,
+/// since its picker drew the frame before: an undo or redo put another interaction or action where
+/// it points. The picker then closes rather than edit whatever has that place now. A picker just
+/// opened starts from what it finds.
+fn set_variable_moved(app: &FigApp, ctx: &egui::Context, target: &PickerTarget) -> bool {
+    let PickerTarget::SetVariableValue { node, interaction, path } = target else { return false };
+    let Some(mut list) = app.session.doc().ok().and_then(|d| d.node(*node)).map(|n| n.interactions.clone()) else { return true };
+    if let Some(it) = list.get_mut(*interaction) {
+        crate::proto_editor::forget_value(&mut it.actions, path);
+    }
+    let frame = ctx.cumulative_frame_nr();
+    let seen = ctx.data(|d| d.get_temp::<(PickerTarget, u64, Vec<figcraft_doc::proto::Interaction>)>(set_variable_seen_id()));
+    // Drawn this frame (another pass) or the one before: still the same opening.
+    let moved = seen.is_some_and(|(t, at, before)| t == *target && frame <= at + 1 && before != list);
+    ctx.data_mut(|d| d.insert_temp(set_variable_seen_id(), (target.clone(), frame, list)));
+    moved
+}
+
 /// The same layers, in any order.
 fn same_layers(a: &[NodeId], b: &[NodeId]) -> bool {
     a.len() == b.len() && a.iter().all(|id| b.contains(id))
@@ -320,8 +344,10 @@ fn sync_picker_target(app: &mut FigApp) -> bool {
         close_picker(app);
         return false;
     }
-    let image_owner =
-        matches!(target, PickerTarget::Paint { .. }) && current_paint(app, &target).is_some_and(|paint| matches!(paint.kind, PaintKind::Image(_)));
+    // An image-adjustment picker, and a set variable value's (whose layer and action path could
+    // resolve in another file too), belong to the document and page they were opened on.
+    let image_owner = matches!(target, PickerTarget::SetVariableValue { .. })
+        || matches!(target, PickerTarget::Paint { .. }) && current_paint(app, &target).is_some_and(|paint| matches!(paint.kind, PaintKind::Image(_)));
     app.ui.picker_context = Some((target.clone(), uid, page, image_owner));
 
     let (fills, index, ids) = match &target {
@@ -1210,7 +1236,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         PickerTarget::Paint { ids, .. } | PickerTarget::Effect { ids, .. } => !same_layers(ids, &app.session.selection()),
         PickerTarget::TextRange { id, .. } => !app.session.selection().contains(id),
         // The interaction editor shows the selected layer's actions: another selection hides it.
-        PickerTarget::SetVariableValue { node, .. } => !app.session.selection().contains(node),
+        PickerTarget::SetVariableValue { node, .. } => !app.session.selection().contains(node) || set_variable_moved(app, ctx, &target),
         PickerTarget::Ink { tool } => *tool != app.session.tool.tool,
         _ => false,
     };

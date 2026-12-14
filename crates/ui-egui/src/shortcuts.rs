@@ -500,9 +500,6 @@ pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
 pub fn run_binding(app: &mut FigApp, id: &str) {
     // Dev Mode places and edits nothing: Enter selects children.
     let dev = app.ui.right_tab == crate::RightTab::Inspect;
-    // A shortcut run during an opacity scrub of a set variable colour is an undo step of its own,
-    // not folded into the scrub's.
-    crate::proto_editor::end_scrub_step(app);
     match id {
         "select.none" => {
             if let Some(ctx) = &app.ui_context

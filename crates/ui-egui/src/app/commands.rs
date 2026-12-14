@@ -36,6 +36,9 @@ impl FigApp {
 
     fn run_command(&mut self, id: &str, params: &Value) -> figcraft_engine::Result<Value> {
         let layers_generation = self.session.clipboard.layers_generation;
+        // A command run during an opacity scrub of a set variable colour (a shortcut, an arrow
+        // nudge, Delete removing the interaction) is an undo step of its own, not the scrub's.
+        crate::proto_editor::end_scrub_step(self);
         let r = self.session.execute(id, params);
         self.clear_comment_draft_after_tool_set(id, r.is_ok());
         self.handle_ui_requests();

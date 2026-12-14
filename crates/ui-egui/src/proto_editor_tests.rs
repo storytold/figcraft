@@ -309,6 +309,64 @@ fn an_unbound_key_during_an_opacity_scrub_keeps_it_one_undo_step() {
     assert_eq!(set_value(&u, btn), json!("#11223344"), "one undo takes back the whole drag");
 }
 
+/// An arrow nudge during an opacity scrub is an undo step of its own: the first undo moves the
+/// layer back and keeps the scrubbed alpha.
+#[test]
+fn an_arrow_nudge_during_an_opacity_scrub_is_its_own_undo_step() {
+    let (mut u, btn, slot) = color_action();
+    let x = |u: &Ui| u.app.session.doc().unwrap().node(btn).unwrap().transform;
+    let before = x(&u);
+    let (scrubbed, at) = start_opacity_scrub(&mut u, btn, &slot);
+    press(&mut u, Key::ArrowRight, Modifiers::NONE);
+    assert_ne!(x(&u), before, "the arrow nudges the layer");
+    u.button(at, false);
+    u.frames(2, Vec::new);
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(x(&u), before, "the first undo takes back the nudge");
+    assert_eq!(set_value(&u, btn), scrubbed, "and leaves the scrub");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(set_value(&u, btn), json!("#11223344"));
+}
+
+/// Undoing the deletion of the first of two interactions brings it back where the picker of the
+/// second one points: the picker closes rather than edit the interaction brought back.
+#[test]
+fn undoing_a_deletion_closes_the_picker_of_the_interaction_it_moves() {
+    let (mut u, btn, slot) = color_action();
+    u.run("proto.interaction.add", json!({"id": btn, "action": {"type": "setVariable", "variable": "tint", "value": "#55667788"}}));
+    press(&mut u, Key::Delete, Modifiers::NONE);
+    crate::proto_panel::open_editor(&u.ctx, Some((btn, 0)));
+    u.frames(3, Vec::new);
+    let swatch = u.ctx.read_response(slot.id("proto_set_swatch")).expect("the colour row shows a swatch").rect;
+    click(&mut u, swatch.center());
+    u.frames(2, Vec::new);
+    assert!(u.app.ui.picker.is_some());
+    u.run("edit.undo", json!({}));
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.ui.picker, None, "the picker closes once another interaction has its place");
+    assert_eq!(set_value(&u, btn), json!("#11223344"), "the interaction brought back is untouched");
+}
+
+/// Two copies of the file, the same layer selected in both: switching files closes the picker,
+/// which belongs to the file it was opened in, rather than edit the same place in the other.
+#[test]
+fn switching_files_closes_a_set_variable_picker() {
+    let (mut u, btn, slot) = color_action();
+    u.run("file.duplicate", json!({}));
+    u.run("select.set", json!({"ids": [btn]}));
+    u.run("doc.switch", json!({"index": 0}));
+    crate::proto_panel::open_editor(&u.ctx, Some((btn, 0)));
+    u.ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("proto_open_action", btn, 0usize)), vec![0usize]));
+    u.frames(3, Vec::new);
+    let swatch = u.ctx.read_response(slot.id("proto_set_swatch")).expect("the colour row shows a swatch").rect;
+    click(&mut u, swatch.center());
+    u.frames(2, Vec::new);
+    assert!(u.app.ui.picker.is_some());
+    u.run("doc.switch", json!({"index": 1}));
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.ui.picker, None, "the picker closes with its file out of view");
+}
+
 /// Two interactions on the layer set the colour at the same place: deleting the first while its
 /// colour picker is open closes the picker, so it doesn't go on to edit the second, which moves
 /// into the first one's place.
