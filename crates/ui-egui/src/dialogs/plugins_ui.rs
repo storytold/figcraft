@@ -364,8 +364,9 @@ pub fn show(app: &mut FigApp, ctx: &Context) {
 
 fn window_panels(app: &FigApp) -> impl Iterator<Item = &OpenPanel> {
     // A tab shortcut changes the active file before the destination window takes over the frame.
-    let showing_active = app.session.ds().is_ok_and(|ds| app.shows(ds.uid));
-    app.session.plugins.panels.iter().filter(move |p| p.opening_file.is_none_or(|uid| showing_active && app.shows(uid)))
+    let active = app.session.ds().ok().map(|ds| ds.uid).filter(|&uid| app.shows(uid));
+    // A widget's panel shows only with the widget's own file: a branch can hold a copy of it.
+    app.session.plugins.panels.iter().filter(move |p| p.opening_file.is_none_or(|uid| active.is_some_and(|a| app.shows(uid) && p.shows_in(a))))
 }
 
 /// Each open API 16 panel and the window that owns it.

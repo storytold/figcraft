@@ -130,12 +130,8 @@ impl Session {
                 self.plugins.expire_switches(left);
             }
             // A callback whose widget is gone (it deleted it) reports its panel closed.
-            if matches!(id, "plugin.run" | "plugin.event")
-                && let Ok(out) = result.as_mut()
-                && out.get("panel").is_some()
-                && let Some(plugin) = out["plugin"].as_str().map(str::to_owned)
-            {
-                out["panel"] = self.plugins.panel(&plugin).map_or(Value::Null, crate::plugins::OpenPanel::describe);
+            if let Ok(out) = result.as_mut() {
+                crate::plugins::settle_reports(self, id, params, out);
             }
         }
         if id == "plugin.event"

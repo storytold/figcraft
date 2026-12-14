@@ -224,6 +224,12 @@ impl OpenPanel {
         !defer_panel_events(ds) && self.changes(ds).next().is_some()
     }
 
+    /// Whether the panel can be used while open file `uid` is active: an API 16 widget's panel
+    /// only in the widget's own file.
+    pub fn shows_in(&self, uid: u64) -> bool {
+        self.widget.is_none() || self.opening_file.is_none_or(|opening| opening == uid)
+    }
+
     fn observes_file(&self, uid: u64) -> bool {
         // A widget's node id is local to its file.
         self.opening_file.is_some_and(|opening| self.widget.is_none() || opening == uid)
@@ -247,7 +253,7 @@ impl OpenPanel {
         if self.panel.title.is_empty() { &self.manifest.name } else { &self.panel.title }
     }
 
-    pub(crate) fn describe(&self) -> Value {
+    fn describe(&self) -> Value {
         let p = &self.panel;
         json!({"plugin": self.manifest.id, "command": self.command, "title": self.title(), "placement": p.placement, "controls": p.controls, "values": self.values})
     }
@@ -545,6 +551,10 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         }
         if self.s.plugins.pinned && BRANCH_EDITS.contains(&command) {
             return Err(format!("`{command}` changes the file's branches, which a widget's change callback can't do"));
+        }
+        // Even a switch there and back would let it edit another file.
+        if self.s.plugins.pinned && command == "branch.open" {
+            return Err("`branch.open` switches tabs, which a widget's change callback can't do".into());
         }
         // An image (up to 256 MB) whose reply couldn't fit is refused before it is loaded or encoded.
         if command == "image.data" {
@@ -1065,6 +1075,32 @@ fn report(s: &Session, id: &str, command: &str, mut out: RunOutput) -> Value {
     json!({"plugin": id, "command": command, "output": output, "logs": out.logs, "calls": out.calls, "fuel": out.fuel, "panel": panel})
 }
 
+/// Show each plugin panel that `out`, the result of command `id` run with `params` (a batch's
+/// steps too), reports as it is now that the panels have settled.
+pub(crate) fn settle_reports(s: &Session, id: &str, params: &Value, out: &mut Value) {
+    match id {
+        "plugin.run" | "plugin.event" => {
+            if out.get("panel").is_some()
+                && let Some(plugin) = out["plugin"].as_str().map(str::to_owned)
+            {
+                out["panel"] = s.plugins.panel(&plugin).map_or(Value::Null, OpenPanel::describe);
+            }
+        }
+        "command.batch" => {
+            let (Some(steps), Some(results)) = (get(params, "commands").and_then(Value::as_array), out.as_array_mut()) else { return };
+            // With `onError: "continue"` each outcome holds its step's result.
+            let outcomes = get(params, "onError").is_some_and(|mode| mode == "continue");
+            for (step, result) in steps.iter().zip(results) {
+                let result = if outcomes { result.get_mut("result") } else { Some(result) };
+                if let (Some(result), Some(command)) = (result, string(step, "command")) {
+                    settle_reports(s, &command, get(step, "params").unwrap_or(&Value::Null), result);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Close plugin `id`'s panel, if it has one open.
 pub(crate) fn close_panel(s: &mut Session, id: &str) {
     s.plugins.panels.retain(|o| o.manifest.id != id);
@@ -1103,6 +1139,10 @@ fn event(s: &mut Session, p: &Value) -> Result<Value> {
         .control(&control)
         .filter(|c| c.is_field() || c.is_pressable(open.manifest.api))
         .ok_or_else(|| bad(cmd, format!("the panel has no control `{control}`")))?;
+    // A widget's id is local to its file: a branch's tab can hold a copy with the same one.
+    if !open.shows_in(s.ds()?.uid) {
+        return Err(bad(cmd, "the panel's widget is in another tab: go back to it first"));
+    }
     let field = c.is_field();
     let value = if field { c.coerce(get(p, "value").unwrap_or(&Value::Null)).map_err(|e| bad(cmd, e))? } else { Value::Null };
     let mut open = s.plugins.panels.remove(at);

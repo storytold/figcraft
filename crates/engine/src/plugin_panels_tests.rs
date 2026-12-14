@@ -394,7 +394,9 @@ fn a_widget_change_callback_cannot_redraw_the_copy_in_a_branch() {
     };
     let before = children(&s, draft);
     rect(&mut s, 30.0);
-    assert!(event_err(&mut s, json!({"id": "dial", "changes": true})).contains("cannot switch tabs"));
+    // Refused before it switches: even a switch there and back would let it edit the branch.
+    let out = ex(&mut s, "plugin.event", json!({"id": "dial", "changes": true}));
+    assert!(out["output"].to_string().contains("switches tabs"), "{out}");
     assert_eq!(children(&s, draft), before, "the branch's copy of the widget is untouched");
     assert_eq!(s.ds().unwrap().uid, source, "the switch was rolled back");
     assert!(s.plugins.panel("dial").is_some(), "the panel stays open");
@@ -633,6 +635,24 @@ fn a_widget_click_that_opens_a_branch_keeps_its_panel_in_the_widget_s_file() {
     ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
     assert_ne!(s.ds().unwrap().uid, source, "the click opened the branch");
     assert_eq!(s.plugins.panel("dial").unwrap().opening_file, Some(source));
+    // The branch holds a copy of the widget with the same id: its buttons wait for the widget's file.
+    let go = json!({"id": "dial", "control": "go"});
+    assert!(event_err(&mut s, go.clone()).contains("another tab"));
+    ex(&mut s, "doc.switch", json!({"index": index}));
+    ex(&mut s, "plugin.event", go);
+}
+
+#[test]
+fn a_batch_reports_the_panel_its_callback_closed() {
+    let mut s = Session::new();
+    dial(&mut s, None, r#""control""#, None);
+    let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
+    dial(&mut s, None, r#""control""#, Some(("edit.delete", json!({"ids": [widget]}))));
+    ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
+    let step = json!({"command": "plugin.event", "params": {"id": "dial", "control": "go"}});
+    let out = ex(&mut s, "command.batch", json!({"commands": [step]}));
+    assert!(s.plugins.panel("dial").is_none());
+    assert!(out[0]["panel"].is_null(), "{out}");
 }
 
 #[test]
@@ -665,6 +685,23 @@ fn an_undo_in_a_failed_batch_leaves_callbacks_writable() {
 }
 
 #[test]
+fn a_panel_opened_in_a_failed_batch_before_an_undo_stays_writable() {
+    let mut s = Session::new();
+    rect(&mut s, 0.0);
+    let result = s.grouped("Open, undo, fail", |s| {
+        watch(s, "writer", 4);
+        s.execute("edit.undo", &json!({}))?;
+        Err::<(), _>(EngineError::Other("rollback".into()))
+    });
+    assert!(result.is_err());
+    assert!(s.plugins.panel("writer").is_some(), "the panel's tab is still open");
+    let layers = layer_count(&s);
+    rect(&mut s, 5.0);
+    ex(&mut s, "plugin.event", json!({"id": "writer", "changes": true}));
+    assert_eq!(layer_count(&s), layers + 2, "the undo never happened, so the callback could edit");
+}
+
+#[test]
 fn undoing_a_widget_s_insertion_closes_its_panel() {
     let mut s = Session::new();
     dial(&mut s, None, r#""control""#, None);
@@ -678,7 +715,7 @@ fn undoing_a_widget_s_insertion_closes_its_panel() {
 }
 
 #[test]
-fn a_failed_batch_with_a_live_undo_keeps_the_widget_s_panel() {
+fn a_batch_refuses_a_live_undo_and_keeps_the_widget_s_panel() {
     use crate::live::{Event, Role};
     use crate::live_tests::{info, push, serve, session};
 
@@ -691,14 +728,17 @@ fn a_failed_batch_with_a_live_undo_keeps_the_widget_s_panel() {
     let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
     ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
     let node = serde_json::from_value(widget).unwrap();
+    // Collaborators would get a live undo at once, so a batch that fails later can't take it back.
     let result = s.grouped("Undo then fail", |s| {
         s.execute("edit.undo", &json!({}))?;
-        assert!(s.doc()?.node(node).is_none(), "the undo took the widget out");
         Err::<(), _>(EngineError::Other("rollback".into()))
     });
-    assert!(matches!(result, Err(EngineError::Other(_))), "{result:?}");
+    assert!(matches!(result, Err(EngineError::Disabled(ref id, _)) if id == "edit.undo"), "{result:?}");
     assert!(s.doc().unwrap().node(node).is_some());
-    assert!(s.plugins.panel("dial").is_some(), "the rolled-back undo closed no panel");
+    assert!(s.plugins.panel("dial").is_some(), "the refused undo closed no panel");
+    ex(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().node(node).is_none(), "an undo of its own still works");
+    assert!(s.plugins.panel("dial").is_none());
 }
 
 #[test]

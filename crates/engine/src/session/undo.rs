@@ -3,6 +3,9 @@ use super::{
     Value, cmd, components, figcraft_collab, json, normalize, textpreview,
 };
 
+/// Why undo and redo of a live session's file are refused inside a batch.
+const LIVE_HISTORY_IN_GROUP: &str = "in a live session, undo and redo reach collaborators at once: run them on their own, not in a batch";
+
 struct GroupDocCheckpoint {
     uid: u64,
     doc: Arc<Document>,
@@ -203,9 +206,13 @@ impl Session {
             return Ok(true);
         }
         let live = self.ds().is_ok_and(|d| self.live_doc(d.uid));
+        let id = if back { "edit.undo" } else { "edit.redo" };
+        // A live session's undo goes out to collaborators at once, which a failed group can't take back.
+        if live && self.group_depth > 0 {
+            return Err(EngineError::Disabled(id.into(), LIVE_HISTORY_IN_GROUP.into()));
+        }
         let ds = self.ds_mut()?;
         if ds.preview.is_some() {
-            let id = if back { "edit.undo" } else { "edit.redo" };
             return Err(EngineError::Disabled(id.into(), PREVIEW_READ_ONLY.into()));
         }
         if let Some(it) = ds.interaction.take()
@@ -521,10 +528,11 @@ impl Session {
             self.last_command = before.last_command;
         }
         crate::widgets::restore_timers(self, before.widget_timers);
-        for (id, files) in before.read_only_files {
-            if let Some(panel) = self.plugins.panels.iter_mut().find(|p| p.manifest.id == id) {
-                panel.read_only_files = files;
-            }
+        // A panel the group opened had seen none of its history steps either.
+        let mut saved = before.read_only_files;
+        for panel in &mut self.plugins.panels {
+            let at = saved.iter().position(|(id, _)| *id == panel.manifest.id);
+            panel.read_only_files = at.map(|at| saved.swap_remove(at).1).unwrap_or_default();
         }
     }
 }

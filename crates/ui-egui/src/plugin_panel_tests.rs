@@ -417,6 +417,29 @@ fn widget_module() -> Vec<u8> {
     wat::parse_str(&wat).unwrap()
 }
 
+#[test]
+fn a_widget_s_panel_shows_only_with_the_widget_s_own_file() {
+    let mut u = Ui::new(Session::new());
+    let id = "org.test.widget";
+    let manifest = json!({"id": id, "name": "Widget test", "main": "w.wasm", "api": 16, "widget": true, "permissions": {"access": "write"}});
+    let wasm = base64::engine::general_purpose::STANDARD.encode(widget_module());
+    u.app.run("plugin.import", json!({"manifest": manifest, "wasm": wasm})).unwrap();
+    let widget = u.app.run("widget.insert", json!({"plugin": id, "x": 0, "y": 0})).unwrap()["id"].clone();
+    u.app.run("widget.click", json!({"id": widget, "target": "open"})).unwrap();
+    u.ctx.enable_accesskit();
+    let shown = |u: &mut Ui| {
+        u.frame(vec![]);
+        let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+        nodes.into_iter().any(|(_, n)| [n.label(), n.value()].into_iter().flatten().any(|l| l.contains("Widget panel")))
+    };
+    assert!(shown(&mut u), "the panel shows with its widget");
+    // The branch's tab holds a copy of the widget with the same id, in this window.
+    u.app.run("branch.create", json!({"name": "Draft"})).unwrap();
+    assert!(!shown(&mut u), "the panel hides while the copy's file shows");
+    u.app.run("doc.switch", json!({"index": 0})).unwrap();
+    assert!(shown(&mut u), "and shows again with the widget's file");
+}
+
 /// A collaborator renames a layer (or, with `widget`, deletes the widget whose panel is open) in
 /// the file an idle detached window shows: the window is woken to deliver it (or to stop showing
 /// the closed panel).
