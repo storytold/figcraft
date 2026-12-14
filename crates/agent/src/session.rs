@@ -87,12 +87,10 @@ pub struct Agent {
     pub workdir: Option<PathBuf>,
     /// The command-line agent's conversation to resume, and which program it belongs to.
     cli_session: Option<(ApiKind, String)>,
-    /// A copy's starting point (a file saved under another name): the original's command-line
-    /// conversation, branched on the next turn where the program can, and what was said in it,
-    /// handed to a new conversation where it can't. Never resumed in place, so the two files'
-    /// conversations stay apart.
-    cli_fork: Option<(ApiKind, String)>,
-    cli_seed: Option<String>,
+    /// A copy's start (a file saved under another name): it never resumes the original's
+    /// command-line conversation, which goes on without it, but starts a new one, told what was
+    /// said in the chat up to the save (empty: nothing).
+    cli_seed: Option<(ApiKind, String)>,
     /// FigCraft's tools served to a command-line agent, started on its first turn.
     endpoint: Option<crate::mcp_http::Endpoint>,
     /// Set by the endpoint when the command-line agent changed the document this turn.
@@ -155,7 +153,6 @@ impl Agent {
             sink: None,
             workdir: None,
             cli_session: None,
-            cli_fork: None,
             cli_seed: None,
             endpoint: None,
             cli_edited: Arc::new(AtomicBool::new(false)),
@@ -171,8 +168,7 @@ impl Agent {
         if self.cli_session.as_ref().is_some_and(|(kind, _)| *kind != provider.kind) {
             self.cli_session = None;
         }
-        if self.cli_fork.as_ref().is_some_and(|(kind, _)| *kind != provider.kind) {
-            self.cli_fork = None;
+        if self.cli_seed.as_ref().is_some_and(|(kind, _)| *kind != provider.kind) {
             self.cli_seed = None;
         }
         self.provider = provider;
@@ -192,20 +188,26 @@ impl Agent {
         self.messages.clear();
         self.usage = Usage::default();
         self.cli_session = None;
-        self.cli_fork = None;
         self.cli_seed = None;
     }
 
     /// Make this conversation a copy of the one it was (a file saved under another name): the
-    /// command-line agent's conversation is no longer resumed in place but branched, or started
-    /// anew with `seed` (what was said so far), on the next turn. The original's own saved
-    /// conversation keeps resuming as before.
+    /// command-line agent's conversation is no longer resumed, so whatever the original goes on
+    /// with never reaches the copy; the copy's next turn starts a new one, told `seed` (what was
+    /// said in the chat up to the save). The original's own saved conversation keeps resuming.
     pub fn fork(&mut self, seed: Option<String>) {
-        if let Some(session) = self.cli_session.take() {
-            self.cli_fork = Some(session);
-            self.cli_seed = seed;
-        } else if self.cli_fork.is_some() && self.cli_seed.is_none() {
-            self.cli_seed = seed;
+        if let Some((kind, _)) = self.cli_session.take() {
+            self.cli_seed = Some((kind, seed.unwrap_or_default()));
+        } else {
+            self.reseed(seed);
+        }
+    }
+
+    /// What a copy not yet started tells its new command-line conversation, now that the exchange
+    /// running when it was saved has finished ([`fork`](Self::fork)).
+    pub fn reseed(&mut self, seed: Option<String>) {
+        if let (Some((_, s)), Some(seed)) = (self.cli_seed.as_mut(), seed) {
+            *s = seed;
         }
     }
 
@@ -410,7 +412,6 @@ impl Agent {
             program: &program,
             model: &self.provider.model,
             session: start.session.as_deref(),
-            fork: start.fork,
             prompt: &start.prompt,
             system: &system,
             mcp_url: &endpoint.url,
@@ -420,7 +421,7 @@ impl Agent {
         };
         let mut on_text = |t: &str| out(ChatEvent::Text(t.to_string()));
         let outcome = crate::cli::run(&turn, &mut on_text, cancel);
-        self.cli_started(kind, &start, outcome.session);
+        self.cli_started(kind, outcome.session);
         self.usage.input = self.usage.input.saturating_add(outcome.usage.input);
         self.usage.output = self.usage.output.saturating_add(outcome.usage.output);
         out(ChatEvent::Usage(self.usage));
@@ -433,29 +434,23 @@ impl Agent {
         }
     }
 
-    /// How a command-line turn of `kind` starts: the conversation it resumes, or, for a copy, the
-    /// original's branched where the program can and a new one told what was said so far elsewhere.
+    /// How a command-line turn of `kind` starts: the conversation it resumes, or, for a copy, a new
+    /// one told what was said in the chat up to the save.
     fn cli_start(&self, kind: ApiKind, prompt: &str) -> CliStart {
         if let Some((_, s)) = self.cli_session.as_ref().filter(|(k, _)| *k == kind) {
-            return CliStart { session: Some(s.clone()), fork: false, prompt: prompt.to_string() };
+            return CliStart { session: Some(s.clone()), prompt: prompt.to_string() };
         }
-        match self.cli_fork.as_ref().filter(|(k, _)| *k == kind) {
-            Some((_, s)) if crate::cli::forks(kind) => CliStart { session: Some(s.clone()), fork: true, prompt: prompt.to_string() },
-            Some(_) => {
-                let prompt = self.cli_seed.as_deref().map_or_else(|| prompt.to_string(), |seed| format!("{seed}\n\n{prompt}"));
-                CliStart { session: None, fork: false, prompt }
-            }
-            None => CliStart { session: None, fork: false, prompt: prompt.to_string() },
-        }
+        let prompt = match self.cli_seed.as_ref().filter(|(k, s)| *k == kind && !s.trim().is_empty()) {
+            Some((_, seed)) => format!("{seed}\n\n{prompt}"),
+            None => prompt.to_string(),
+        };
+        CliStart { session: None, prompt }
     }
 
-    /// Keep the conversation a command-line turn reported. A copy's new conversation is its own
-    /// from then on; a branch that never reported its own id is still the original's, so the copy
-    /// stays a copy.
-    fn cli_started(&mut self, kind: ApiKind, start: &CliStart, reported: Option<String>) {
-        let Some(s) = reported.filter(|s| !(start.fork && start.session.as_ref() == Some(s))) else { return };
+    /// Keep the conversation a command-line turn reported: a copy's new one is its own from then on.
+    fn cli_started(&mut self, kind: ApiKind, reported: Option<String>) {
+        let Some(s) = reported else { return };
         self.cli_session = Some((kind, s));
-        self.cli_fork = None;
         self.cli_seed = None;
     }
 
@@ -600,13 +595,12 @@ impl Agent {
 
     /// Save the model's conversation beside the document's chat.
     pub fn save_history(&self, path: &Path) -> Result<(), String> {
-        let (cli_kind, cli_session, cli_fork) = match (&self.cli_session, &self.cli_fork) {
+        let (cli_kind, cli_session, cli_seed) = match (&self.cli_session, &self.cli_seed) {
             (Some((k, s)), _) => (Some(*k), Some(s.clone()), None),
             (None, Some((k, s))) => (Some(*k), None, Some(s.clone())),
             (None, None) => (None, None, None),
         };
-        let cli_seed = cli_fork.as_ref().and(self.cli_seed.clone());
-        let file = ContextFile { version: 1, messages: self.messages.clone(), usage: self.usage, cli_kind, cli_session, cli_fork, cli_seed };
+        let file = ContextFile { version: 1, messages: self.messages.clone(), usage: self.usage, cli_kind, cli_session, cli_seed };
         file.write(path)
     }
 
@@ -616,8 +610,7 @@ impl Agent {
         self.messages = file.messages;
         self.usage = file.usage;
         self.cli_session = file.cli_kind.zip(file.cli_session);
-        self.cli_fork = if self.cli_session.is_some() { None } else { file.cli_kind.zip(file.cli_fork) };
-        self.cli_seed = self.cli_fork.as_ref().and(file.cli_seed);
+        self.cli_seed = if self.cli_session.is_some() { None } else { file.cli_kind.zip(file.cli_seed) };
         // Not trimmed here: the next request trims it once the model's own limits are known, so
         // a conversation the model has room for keeps its older steps.
         Ok(())
@@ -899,10 +892,7 @@ struct ContextFile {
     cli_kind: Option<ApiKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cli_session: Option<String>,
-    /// A copy's original command-line conversation, branched on the next turn ([`Agent::fork`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cli_fork: Option<String>,
-    /// What was said so far, for a program that can't branch a conversation.
+    /// A copy's start instead of a session: what was said up to the save ([`Agent::fork`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cli_seed: Option<String>,
 }
@@ -926,20 +916,21 @@ impl ContextFile {
 /// How one command-line turn starts ([`Agent::cli_start`]).
 struct CliStart {
     session: Option<String>,
-    fork: bool,
     prompt: String,
 }
 
 /// Save a copy of the conversation saved at `from` to `to`, for a file saved under another name:
-/// the copy's command-line conversation branches from the original's instead of resuming it
-/// ([`Agent::fork`]), so the two files' conversations stay apart. `seed` is what was said so far.
+/// the copy never resumes the original's command-line conversation but starts a new one told
+/// `seed`, what was said up to the save ([`Agent::fork`]), so the two files' conversations stay
+/// apart.
 pub fn fork_history(from: &Path, to: &Path, seed: Option<String>) -> Result<(), String> {
     let mut file = ContextFile::read(from)?;
-    if let Some(session) = file.cli_session.take() {
-        file.cli_fork = Some(session);
-        file.cli_seed = seed;
-    } else if file.cli_fork.is_some() && file.cli_seed.is_none() {
-        file.cli_seed = seed;
+    if file.cli_session.take().is_some() {
+        file.cli_seed = Some(seed.unwrap_or_default());
+    } else if file.cli_seed.is_some()
+        && let Some(seed) = seed
+    {
+        file.cli_seed = Some(seed);
     }
     file.write(to)
 }
@@ -1257,47 +1248,40 @@ mod tests {
             agent.load_history(path).expect("loaded");
             agent
         };
-        let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
-        drop(bridge);
-        let mut agent = Agent::new(Provider::new("CLI", ApiKind::ClaudeCode, ""), remote);
-        agent.cli_session = Some((ApiKind::ClaudeCode, "s-1".into()));
-        agent.save_history(&original).expect("saved");
-        // Saved under another name while open (the worker's copy) and while closed (the file's).
-        fork_history(&original, &copied, Some("Earlier: a blue card".into())).expect("copied");
-        agent.fork(Some("Earlier: a blue card".into()));
-        agent.save_history(&moved).expect("moved");
+        for kind in [ApiKind::ClaudeCode, ApiKind::Codex, ApiKind::OpenCode] {
+            let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+            drop(bridge);
+            let mut agent = Agent::new(Provider::new("CLI", kind, ""), remote);
+            agent.cli_session = Some((kind, "s-1".into()));
+            agent.save_history(&original).expect("saved");
+            // Saved under another name while open (the worker's copy, whose running exchange ends
+            // after the save) and while closed (the file's).
+            fork_history(&original, &copied, Some("Earlier: a blue card".into())).expect("copied");
+            agent.fork(Some("Earlier: a blue".into()));
+            agent.reseed(Some("Earlier: a blue card".into()));
+            agent.save_history(&moved).expect("moved");
 
-        let a = reopen(ApiKind::ClaudeCode, &original);
-        let a_turn = a.cli_start(ApiKind::ClaudeCode, "go");
-        assert_eq!((a_turn.session.as_deref(), a_turn.fork), (Some("s-1"), false), "the original resumes its own");
-        for path in [&moved, &copied] {
-            let mut b = reopen(ApiKind::ClaudeCode, path);
-            let b_turn = b.cli_start(ApiKind::ClaudeCode, "go");
-            assert_eq!((b_turn.session.as_deref(), b_turn.fork), (Some("s-1"), true), "the copy branches it");
-            // A branch that reported no id of its own is not taken for the copy's.
-            b.cli_started(ApiKind::ClaudeCode, &b_turn, Some("s-1".into()));
-            assert!(b.cli_start(ApiKind::ClaudeCode, "go").fork, "still a copy");
-            b.cli_started(ApiKind::ClaudeCode, &b_turn, Some("s-2".into()));
-            let next = b.cli_start(ApiKind::ClaudeCode, "go");
-            assert_eq!((next.session.as_deref(), next.fork), (Some("s-2"), false), "then goes on in its own");
-            b.save_history(path).expect("saved");
-            assert_eq!(reopen(ApiKind::ClaudeCode, path).cli_start(ApiKind::ClaudeCode, "go").session.as_deref(), Some("s-2"));
-            assert_eq!(reopen(ApiKind::ClaudeCode, &original).cli_start(ApiKind::ClaudeCode, "go").session.as_deref(), Some("s-1"));
+            // The original goes on first, in its own conversation, which moves on.
+            let mut a = reopen(kind, &original);
+            let a_turn = a.cli_start(kind, "Then a footer");
+            assert_eq!(a_turn.session.as_deref(), Some("s-1"), "the original resumes its own");
+            a.cli_started(kind, Some("s-1".into()));
+            a.save_history(&original).expect("saved");
+            for path in [&moved, &copied] {
+                // The copy never resumes it, so nothing said there since the save reaches it: a
+                // new conversation, told what was said up to the save.
+                let mut b = reopen(kind, path);
+                let b_turn = b.cli_start(kind, "go");
+                assert_eq!(b_turn.session, None, "a new conversation");
+                assert_eq!(b_turn.prompt, "Earlier: a blue card\n\ngo", "told the chat up to the save");
+                b.cli_started(kind, Some("s-2".into()));
+                let next = b.cli_start(kind, "go");
+                assert_eq!((next.session.as_deref(), next.prompt.as_str()), (Some("s-2"), "go"), "then goes on in its own, told once");
+                b.save_history(path).expect("saved");
+                assert_eq!(reopen(kind, path).cli_start(kind, "go").session.as_deref(), Some("s-2"));
+                assert_eq!(reopen(kind, &original).cli_start(kind, "go").session.as_deref(), Some("s-1"));
+            }
         }
-
-        // A program that can't branch a conversation starts a new one, told what was said.
-        let mut codex = reopen(ApiKind::Codex, &original);
-        codex.cli_session = Some((ApiKind::Codex, "th-1".into()));
-        codex.save_history(&original).expect("saved");
-        fork_history(&original, &copied, Some("Earlier: a blue card".into())).expect("copied");
-        let mut copy = reopen(ApiKind::Codex, &copied);
-        let fresh = copy.cli_start(ApiKind::Codex, "go");
-        assert_eq!(fresh.session, None, "a new conversation");
-        assert!(fresh.prompt.starts_with("Earlier: a blue card") && fresh.prompt.ends_with("go"), "{}", fresh.prompt);
-        copy.cli_started(ApiKind::Codex, &fresh, Some("th-2".into()));
-        let next = copy.cli_start(ApiKind::Codex, "go");
-        assert_eq!((next.session.as_deref(), next.prompt.as_str()), (Some("th-2"), "go"), "told once");
-        assert_eq!(reopen(ApiKind::Codex, &original).cli_start(ApiKind::Codex, "go").session.as_deref(), Some("th-1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

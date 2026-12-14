@@ -74,12 +74,16 @@ pub enum Command {
     SetHistory(Option<std::path::PathBuf>),
     /// Keep the conversation in another file from now on (its document was saved under a new
     /// name): it is written there as it stands, after any turn before it, and goes on from there.
-    /// A command-line agent's conversation is branched for it ([`Agent::fork`], with `seed`, what
-    /// was said so far), so the original file's own conversation stays its own.
+    /// A command-line agent's conversation is not resumed there: the next turn starts a new one,
+    /// told `seed`, what was said so far ([`Agent::fork`]), so the original file's own
+    /// conversation stays its own.
     MoveHistory {
         path: std::path::PathBuf,
         seed: Option<String>,
     },
+    /// What a conversation moved by [`Command::MoveHistory`] tells its new command-line agent
+    /// conversation, once the exchange running at the move has finished ([`Agent::reseed`]).
+    Reseed(String),
     Clear,
     Shutdown,
 }
@@ -204,6 +208,14 @@ impl Worker {
                         }
                         history = Some(path);
                     }
+                    Command::Reseed(seed) => {
+                        agent.reseed(Some(seed));
+                        if let Some(path) = &history
+                            && let Err(e) = agent.save_history(path)
+                        {
+                            log::warn!("{e}");
+                        }
+                    }
                     Command::Shutdown => break,
                 }
             }
@@ -255,6 +267,12 @@ impl Worker {
     /// as a copy of its own ([`Command::MoveHistory`]).
     pub fn move_history(&self, path: std::path::PathBuf, seed: Option<String>) -> Result<(), String> {
         self.commands.send(Command::MoveHistory { path, seed }).map_err(|_| "the agent thread stopped".to_string())
+    }
+
+    /// Tell a moved conversation's copy what was said, now that the exchange running at the move
+    /// has finished ([`Command::Reseed`]).
+    pub fn reseed(&self, seed: String) -> Result<(), String> {
+        self.commands.send(Command::Reseed(seed)).map_err(|_| "the agent thread stopped".to_string())
     }
 }
 

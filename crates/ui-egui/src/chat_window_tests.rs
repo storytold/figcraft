@@ -670,9 +670,9 @@ fn a_file_saved_while_another_files_conversation_shows_keeps_its_own() {
     assert!(read("ui.json").contains("Make a pricing card"), "its history under the new name");
     let copied: Value = serde_json::from_str(&read("context.json")).unwrap_or_default();
     assert_eq!(copied["usage"]["input"], json!(7), "the model's context under the new name: {copied}");
-    // Its command-line agent conversation branches from the original's instead of resuming it,
-    // told what was said; the file under the old name still resumes its own.
-    assert_eq!((copied.get("cli_session"), &copied["cli_fork"]), (None, &json!("the-original-session")), "{copied}");
+    // Its command-line agent conversation is a new one, never the original's, told what was said;
+    // the file under the old name still resumes its own.
+    assert_eq!(copied.get("cli_session"), None, "{copied}");
     assert!(copied["cli_seed"].as_str().is_some_and(|s| s.contains("Make a pricing card")), "{copied}");
     let kept: Value = serde_json::from_slice(&std::fs::read(&original).unwrap_or_default()).unwrap_or_default();
     assert_eq!(kept["cli_session"], json!("the-original-session"));
@@ -817,6 +817,81 @@ fn asking_in_another_tab_during_a_turn_waits_to_take_the_keyboard() {
 }
 
 #[test]
+fn saving_the_chat_on_screen_during_a_turn_keeps_its_context_at_once_and_its_reply_for_the_copy() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    let dir = chats_in("chat-held-on-screen-save");
+    let chats = dir.join("agent-chats");
+    u.app.chat.chats_dir = Some(chats.clone());
+    u.frame(vec![]);
+    // The model's context of the turns before, with a command-line agent's conversation.
+    let key = u.app.chat.doc_key.clone().expect("the file's conversation");
+    let original = chats.join(format!("{key}.context.json"));
+    let _ = std::fs::write(&original, model_context().to_string());
+    let (base, _bodies, release) = held_stand_in().expect("stand-in");
+    connect(&mut u, &base);
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    second.type_text(&mut u, "Make a pricing card");
+    second.key(&mut u, Key::Enter);
+    assert!(u.app.chat.running, "the turn runs, its reply held");
+    // Saved under a name meanwhile: the new name has the model's context at once, so the app can
+    // close before the reply comes.
+    u.run("file.saveAs", json!({"path": dir.join("saved.figcraft").to_string_lossy()}));
+    second.frame(&mut u, vec![]);
+    let saved = u.app.session.ds().ok().and_then(|d| d.path.clone()).expect("saved");
+    let copy = chats.join(format!("{}.context.json", crate::chat::slug(&saved)));
+    let read = |path: &std::path::Path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap_or_default()).unwrap_or_default();
+    assert!(u.app.chat.running);
+    let early = read(&copy);
+    assert!(early.to_string().contains("the model's context"), "{early}");
+    assert_eq!(early.get("cli_session"), None, "the copy never resumes the original's conversation: {early}");
+    // The reply comes: the copy's new command-line conversation is told it too.
+    let _ = release.send(());
+    finish_turns(&mut u, &second);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let told = |v: &Value| v["cli_seed"].as_str().is_some_and(|s| s.contains("Make a pricing card") && s.contains("Agent: Done."));
+    while !told(&read(&copy)) && std::time::Instant::now() < deadline {
+        second.frame(&mut u, vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let late = read(&copy);
+    assert!(told(&late), "{late}");
+    assert_eq!(late.get("cli_session"), None);
+    assert_eq!(read(&original)["cli_session"], json!("the-original-session"), "the original keeps its own");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_tab_brought_forward_before_the_turn_ends_doesnt_get_what_was_asked_for_another() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    connect(&mut u, "http://127.0.0.1:9/v1");
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    let key = u.app.chat.doc_key.clone();
+    // Ask agent… in a second tab while this file's turn runs, then a third tab comes forward.
+    u.app.chat.running = true;
+    u.run("file.new", json!({}));
+    crate::chat::ask(&mut u.app, None);
+    second.frame(&mut u, vec![]);
+    u.run("file.new", json!({}));
+    let third = u.app.session.ds().expect("the third tab").uid;
+    second.frame(&mut u, vec![]);
+    // The turn ends: the chat's window shows the third tab's conversation, as the window in front
+    // has it, but doesn't take the keyboard for it: what was meant for the second tab can't reach it.
+    u.app.chat.running = false;
+    second.frame(&mut u, vec![]);
+    second.frame(&mut u, vec![]);
+    assert_ne!(u.app.chat.doc_key, key);
+    assert_eq!(u.app.session.ds().expect("in front").uid, third);
+    second.type_text(&mut u, "For the second tab");
+    second.key(&mut u, Key::Enter);
+    assert!(u.app.chat.draft.is_empty() && u.app.chat.queue.is_empty(), "nothing typed into the third tab's composer");
+    assert!(!u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "For the second tab")), "nor sent");
+}
+
+#[test]
 fn a_file_saved_while_another_files_turn_runs_keeps_its_model_context_at_once() {
     let (mut u, second, other) = two_windows().expect("a second window");
     let dir = chats_in("chat-held-save");
@@ -934,8 +1009,10 @@ fn try_again_repeats_the_request_of_the_conversation_on_screen() {
     second.key(&mut u, Key::Enter);
     finish_turns(&mut u, &second);
     let _other = bodies.recv_timeout(wait).expect("the other tab's request");
-    // Back in the first: Try again sends its own request, screenshot and all.
+    // Back in the first, with nothing selected now: Try again sends its own request, screenshot and
+    // the layer it named all.
     u.run("doc.switch", json!({"index": 0}));
+    u.run("select.set", json!({"ids": []}));
     second.frame(&mut u, vec![]);
     second.frame(&mut u, vec![]);
     let tree: Vec<Node> = second.tree().nodes.into_iter().map(|(_, n)| n).collect();
@@ -944,9 +1021,41 @@ fn try_again_repeats_the_request_of_the_conversation_on_screen() {
     finish_turns(&mut u, &second);
     let again = bodies.recv_timeout(wait).expect("the request again");
     assert!(again.contains("Rebuild this screenshot") && !again.contains("For the new tab"), "{}", &again[..again.len().min(400)]);
-    let shots = u.app.chat.entries.iter().filter(|e| matches!(e, Entry::Refs { images, .. } if images == &["shot.png".to_string()])).count();
-    assert_eq!(shots, 2, "with its screenshot again: {:?}", u.app.chat.entries);
+    let refs: Vec<(Vec<u64>, Vec<String>)> = u
+        .app
+        .chat
+        .entries
+        .iter()
+        .filter_map(|e| if let Entry::Refs { layers, images, .. } = e { Some((layers.iter().map(|l| l.id).collect(), images.clone())) } else { None })
+        .collect();
+    assert_eq!(refs.len(), 2, "{:?}", u.app.chat.entries);
+    assert!(!refs[0].0.is_empty() && refs[0].1 == ["shot.png"], "the first went with a layer and its screenshot: {refs:?}");
+    assert_eq!(refs[1], refs[0], "and Try again with the same ones");
+    // The failure before it is answered now: it offers Try again no more.
+    second.frame(&mut u, vec![]);
+    let tree: Vec<Node> = second.tree().nodes.into_iter().map(|(_, n)| n).collect();
+    assert!(button(&tree, "Try again").is_none(), "an older failure can't repeat the newer request");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_the_latest_failure_offers_try_again() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    connect(&mut u, "http://127.0.0.1:9/v1");
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    u.app.chat.entries = vec![
+        Entry::User("Make a pricing card".into()),
+        Entry::Error("not this time".into()),
+        Entry::User("Make a footer".into()),
+        Entry::Error("not this time either".into()),
+    ];
+    second.frame(&mut u, vec![]);
+    second.frame(&mut u, vec![]);
+    let tree: Vec<Node> = second.tree().nodes.into_iter().map(|(_, n)| n).collect();
+    let offered = tree.iter().filter(|n| n.role() == Role::Button && n.label() == Some("Try again")).count();
+    assert_eq!(offered, 1, "one Try again, for the request it repeats");
 }
 
 #[test]

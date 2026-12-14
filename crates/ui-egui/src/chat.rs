@@ -229,6 +229,8 @@ pub(crate) struct SentRequest {
     skills: Vec<String>,
     image_names: Vec<String>,
     images: Vec<figcraft_agent::neutral::Image>,
+    /// The layers it named (selected and @-named), not the ones selected when it is tried again.
+    layers: Vec<LayerRef>,
 }
 
 /// An API-key connection being tried: the preset, and the provider with its model list once the
@@ -258,14 +260,18 @@ pub(crate) struct Popped {
     /// Asked back into the side panel from another window: it goes back into its own window's
     /// panel, with its conversation, when that window draws next.
     returning: bool,
-    /// Asked for in another window while a turn runs: the window it works in once the turn is
-    /// over. Until then it shows, and takes requests for, the conversation of the running turn.
-    next_home: Option<u64>,
+    /// Asked for in another window or tab while a turn runs: the window it works in once the turn
+    /// is over, and the open document it was asked for (by uid). Until then it shows, and takes
+    /// requests for, the conversation of the running turn.
+    next_home: Option<(u64, Option<u64>)>,
+    /// Moved on to the window it was asked for in: it takes the keyboard once it shows that
+    /// document's conversation, and not when another tab came to the front meanwhile.
+    arriving: Option<Option<u64>>,
 }
 
 impl Popped {
     pub(crate) fn new(home: u64, place: Geometry) -> Self {
-        Popped { home, place, geo: place, returning: false, next_home: None }
+        Popped { home, place, geo: place, returning: false, next_home: None, arriving: None }
     }
 }
 
@@ -421,6 +427,9 @@ pub struct Chat {
     pending_new_chat: bool,
     /// The last request sent in each conversation (by key), for Try again there.
     last_sent: std::collections::HashMap<String, SentRequest>,
+    /// The conversation on screen was saved under a new name while its turn ran: once that turn is
+    /// over, the copy's new command-line agent conversation is told the finished exchange too.
+    reseed_copy: bool,
     /// Try again: the request `send` repeats instead of reading the composer.
     retry: Option<SentRequest>,
     /// Undo steps the agent's own calls added this turn (minus the ones they undid); anything
@@ -875,19 +884,17 @@ impl Chat {
             // The copy's command-line agent conversation branches from the original's, or starts
             // anew told what was said: the two files never resume the same one.
             let said = if on_screen { conversation_so_far(&self.entries) } else { conversation_so_far(&self.load_entries_of(&from)) };
-            match &self.worker {
-                // The agent holds the conversation on screen, and writes it after each turn: it
-                // hands it over in order.
-                Some(w) if on_screen => {
-                    let _ = w.move_history(new, said);
-                }
-                // One waiting is on disk already: the agent wrote it when it was put aside, before
-                // any turn sent since. Copied now, so a turn running meanwhile can't hold it up.
-                _ => {
-                    if let Err(e) = figcraft_agent::session::fork_history(&old, &new, said) {
-                        log::debug!("no model context to copy for {to}: {e}");
-                    }
-                }
+            // What the agent wrote after the last finished turn is copied at once, so the new name
+            // has it even if the app closes before a turn running now ends. One waiting was
+            // written when it was put aside, before any turn sent since.
+            if let Err(e) = figcraft_agent::session::fork_history(&old, &new, said.clone()) {
+                log::debug!("no model context to copy for {to}: {e}");
+            }
+            // The agent holds the conversation on screen: it hands it over as it stands after the
+            // turn running now, and is told what was said once that turn is over.
+            if let Some(w) = self.worker.as_ref().filter(|_| on_screen) {
+                let _ = w.move_history(new, said);
+                self.reseed_copy |= self.running;
             }
             let _ = figcraft_agent::config::write_private(&dir.join(format!("{doc}.current")), to.as_bytes());
         }
@@ -1745,7 +1752,8 @@ impl Chat {
                         *action = Some(a);
                     }
                 }
-                Entry::Error(text) => match error_card(ui, t, text, last_user.is_some() && !self.running) {
+                // Try again repeats the latest request: only the failure that ended it offers it.
+                Entry::Error(text) => match error_card(ui, t, text, last_user.is_some_and(|u| u < i) && !self.running) {
                     Some(true) => *action = Some(Action::Retry),
                     Some(false) => *action = Some(Action::OpenSettings),
                     None => {}
@@ -2953,7 +2961,7 @@ fn conversation_so_far(entries: &[Entry]) -> Option<String> {
     for e in entries.iter().rev() {
         let line = match e {
             Entry::User(t) => format!("Person: {}", t.trim()),
-            Entry::Assistant(t) => format!("Agent: {}", t.trim()),
+            Entry::Assistant(t) if !t.trim().is_empty() => format!("Agent: {}", t.trim()),
             _ => continue,
         };
         let Some(rest) = left.checked_sub(line.len()) else {
@@ -3141,6 +3149,11 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     app.chat.finish_turn(&app.session);
     if was_running && !app.chat.running {
         app.chat.save_entries();
+        if std::mem::take(&mut app.chat.reseed_copy)
+            && let (Some(w), Some(said)) = (&app.chat.worker, conversation_so_far(&app.chat.entries))
+        {
+            let _ = w.reseed(said);
+        }
     }
     // New chat asked for during the turn opens now that the turn's last events are in.
     if app.chat.pending_new_chat && !app.chat.running {
@@ -3153,6 +3166,7 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     // draws or takes a key.
     let (key, uid) = on_screen(app);
     app.chat.sync_document(key, uid);
+    arrive(app, ctx);
     // The next queued request goes once the turn is over (not after a failure: the person may want
     // to fix the connection first), and only into the file and conversation it was typed in.
     if !app.chat.running && !app.chat.turn_failed && !app.chat.queue.is_empty() && document_key(app) == app.chat.doc_key {
@@ -3252,15 +3266,20 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
         }
         Some(Action::Retry) => {
             // The request this conversation's failed turn sent, as it went; without it (sent in an
-            // earlier run), its words.
-            let failed = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.as_str()) } else { None });
-            let sent = app.chat.last_sent.get(&app.chat.conv().unwrap_or_default()).filter(|r| Some(r.text.as_str()) == failed).cloned();
-            if let Some(request) = sent {
+            // earlier run), its words and the layers it named.
+            let last = app.chat.entries.iter().rposition(|e| matches!(e, Entry::User(_)));
+            let failed = last.and_then(|i| if let Some(Entry::User(t)) = app.chat.entries.get(i) { Some(t.clone()) } else { None });
+            let sent = app.chat.last_sent.get(&app.chat.conv().unwrap_or_default()).filter(|r| Some(&r.text) == failed.as_ref()).cloned();
+            let request = sent.or_else(|| {
+                let layers = match last.and_then(|i| app.chat.entries.get(i.checked_sub(1)?)) {
+                    Some(Entry::Refs { layers, .. }) => layers.clone(),
+                    _ => Vec::new(),
+                };
+                Some(SentRequest { text: failed?, hidden: String::new(), skills: Vec::new(), image_names: Vec::new(), images: Vec::new(), layers })
+            });
+            if let Some(request) = request {
                 app.chat.draft = request.text.clone();
                 app.chat.retry = Some(request);
-                send(app, ctx);
-            } else if let Some(text) = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }) {
-                app.chat.draft = text;
                 send(app, ctx);
             }
         }
@@ -3399,17 +3418,18 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         return;
     }
     let retry = app.chat.retry.take();
-    let mut layers: Vec<LayerRef> = app.chat.selection.iter().map(|(l, _)| l.clone()).filter(|l| !app.chat.excluded.contains(&l.id)).collect();
-    for (l, _) in std::mem::take(&mut app.chat.mentioned) {
-        if !layers.iter().any(|x| x.id == l.id) {
-            layers.push(l);
-        }
-    }
-    // Try again repeats the request as it went: its instructions, skills and images, not what the
-    // composer holds now.
-    let (hidden, skill_names, image_names, images) = match retry {
-        Some(r) => (r.hidden, r.skills, r.image_names, r.images),
+    // Try again repeats the request as it went: its instructions, skills, images and layers, not
+    // what the composer holds or the canvas selects now.
+    let (hidden, skill_names, image_names, images, layers) = match retry {
+        Some(r) => (r.hidden, r.skills, r.image_names, r.images, r.layers),
         None => {
+            let mut layers: Vec<LayerRef> =
+                app.chat.selection.iter().map(|(l, _)| l.clone()).filter(|l| !app.chat.excluded.contains(&l.id)).collect();
+            for (l, _) in std::mem::take(&mut app.chat.mentioned) {
+                if !layers.iter().any(|x| x.id == l.id) {
+                    layers.push(l);
+                }
+            }
             let mut hidden = app.chat.hidden.take().unwrap_or_default();
             let skill_names = std::mem::take(&mut app.chat.picked_skills);
             for name in &skill_names {
@@ -3420,7 +3440,7 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
             let attachments = std::mem::take(&mut app.chat.images);
             let image_names: Vec<String> = attachments.iter().map(|a| a.name.clone()).collect();
             let images: Vec<figcraft_agent::neutral::Image> = attachments.into_iter().map(|a| a.image).collect();
-            (hidden, skill_names, image_names, images)
+            (hidden, skill_names, image_names, images, layers)
         }
     };
     let request = SentRequest {
@@ -3429,6 +3449,7 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         skills: skill_names.clone(),
         image_names: image_names.clone(),
         images: images.clone(),
+        layers: layers.clone(),
     };
     app.chat.last_sent.insert(app.chat.conv().unwrap_or_default(), request);
     let variants = app.chat.agents.variants.clamp(1, 3);
@@ -4094,6 +4115,21 @@ fn elsewhere(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     }
 }
 
+/// The chat's window moved on to the window it was asked for in, after a turn: it comes to the
+/// front with its composer ready if it shows the document it was asked for, and leaves the
+/// keyboard alone if another tab came to the front meanwhile (its composer then holds that tab's
+/// draft, which nothing typed for the asked-for file may reach).
+fn arrive(app: &mut FigApp, ctx: &egui::Context) {
+    if app.chat.running {
+        return;
+    }
+    let Some(doc) = app.chat.popped.as_mut().and_then(|p| p.arriving.take()) else { return };
+    if doc.is_none() || doc == app.chat.live_doc {
+        ctx.send_viewport_cmd_to(chat_viewport(), egui::ViewportCommand::Focus);
+        app.chat.focus_composer = true;
+    }
+}
+
 /// Draw the conversation in its own window while it is there: in the frame of the window it was
 /// moved out of (call once per frame), whose file it shows and works in, as the side panel would.
 /// That window gone, it works in the main window. Closing it puts the conversation back in the
@@ -4109,15 +4145,15 @@ pub fn show_window(app: &mut FigApp, ctx: &egui::Context) {
     // The turn it waited for is over, and the requests queued behind it there have gone (or wait
     // for the person after a failure): it moves on to the window it was asked for in.
     let busy = app.chat.running || !app.chat.queue.is_empty() && !app.chat.turn_failed;
-    let next = app.chat.popped.as_mut().and_then(|p| if busy { None } else { p.next_home.take() }).filter(|n| app.windows.exists(*n));
-    if let Some(next) = next {
+    let next = app.chat.popped.as_mut().and_then(|p| if busy { None } else { p.next_home.take() }).filter(|(n, _)| app.windows.exists(*n));
+    if let Some((next, doc)) = next {
         if let Some(p) = app.chat.popped.as_mut() {
             p.home = next;
+            // It comes to the front with its composer ready once it shows the file it was asked
+            // for ([`arrive`]).
+            p.arriving = Some(doc);
         }
         ctx.request_repaint_of(crate::windows::viewport(next));
-        // Now the other file's, it comes to the front with its composer ready, as asked.
-        ctx.send_viewport_cmd_to(chat_viewport(), egui::ViewportCommand::Focus);
-        app.chat.focus_composer = true;
         // The saved session names the window it belongs to now.
         wake_main(app, ctx);
     }
@@ -4191,7 +4227,8 @@ pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
         let mut deferred = false;
         if let Some(p) = app.chat.popped.as_mut() {
             deferred = running && (p.home != here || elsewhere);
-            p.next_home = deferred.then_some(here);
+            p.next_home = deferred.then_some((here, uid));
+            p.arriving = None;
             if !running && p.home != here {
                 p.home = here;
                 // The saved session names the window it belongs to now.
