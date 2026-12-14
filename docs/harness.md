@@ -141,16 +141,18 @@ offers a few example requests, or the connection choices when nothing is connect
   ones the Agent tab sizes its requests by: what the model's endpoint reports (asked once per
   rename), else the connection's own; a request asks for an answer no longer than that. An
   endpoint that reports no answer length isn't sent one and may stop answers at a shorter
-  limit of its own: when it cuts one short, that request alone is asked again in two halves
-  (half its names, or half its phrases), down to one name or one phrase about one layer, and
-  everything already answered is kept. A request takes as many layers as fit; a frame whose
+  limit of its own: when it cuts a naming or summing-up request short, that request alone is
+  asked again in two halves (half its names, or half its phrases), down to one name or one
+  phrase about one layer, and everything already answered is kept. A request takes as many layers as fit; a frame whose
   text follows it is planned together with that text where they fit, so it needs no phrase about
   it. A naming request
   writes each phrase once, however many of its layers carry it, and keeps room for one phrase
   per layer that may get some (one holding something that neither the request itself lists nor
   its summary quotes in full); when a request's phrases take more, the model first joins a
   layer's phrases into one (each phrase is kept short enough, quoting included, that two
-  always fit such a request). A model whose window can't take even one layer is refused before
+  always fit such a request). When the model cuts its answer to such a join short, the window
+  joins those phrases itself instead: the start of each, in order, cut to the room of one phrase,
+  so later phrases may be left out. The rename then goes on to the names. A model whose window can't take even one layer is refused before
   anything is sent; one with room for names but not for phrases is refused only when the
   selection needs phrases. A file shown at an earlier version, or one
   that can't be edited in a live session, is refused before the model is asked. Only a model

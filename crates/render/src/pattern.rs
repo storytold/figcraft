@@ -16,7 +16,7 @@ use crate::paint::Prepared;
 const MAX_CELL_PX: f64 = 2048.0;
 /// How deep patterns nest (a source filled with a pattern); deeper ones, and a source filled
 /// with its own pattern, draw nothing.
-pub const MAX_DEPTH: u32 = 2;
+pub const MAX_DEPTH: u32 = figcraft_doc::MAX_PATTERN_DEPTH;
 
 thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -55,7 +55,9 @@ pub fn cell_pixmap(
     let cell = pt.cell(src.width, src.height, w, h)?;
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let k = scale.min(MAX_CELL_PX / cell.size.0.max(cell.size.1));
-    let (pw, ph) = ((cell.size.0 * k).ceil().clamp(1.0, MAX_CELL_PX), (cell.size.1 * k).ceil().clamp(1.0, MAX_CELL_PX));
+    // Whole pixels, not counting rounding noise in the size (a box refitted to turned layers).
+    let px = |v: f64| (v - 1e-6).ceil().clamp(1.0, MAX_CELL_PX);
+    let (pw, ph) = (px(cell.size.0 * k), px(cell.size.1 * k));
     let (kx, ky) = (pw / cell.size.0, ph / cell.size.1);
     let mut pix = Pixmap::new(pw as u32, ph as u32)?;
     let bounds = Bounds::default();

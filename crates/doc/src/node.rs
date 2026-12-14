@@ -683,6 +683,9 @@ pub struct Node {
     /// A mask that also draws as a layer, under what it masks, instead of only masking.
     #[serde(default, skip_serializing_if = "is_default")]
     pub show_mask: bool,
+    /// A group's repeat: its layers drawn again around a circle or along a line ([`crate::Repeat`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<Box<crate::Repeat>>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub grids: Vec<LayoutGrid>,
     /// A page's or frame's ruler guides, in its own coordinates (see [`guides_key`]).
@@ -901,6 +904,27 @@ pub const FIGMA_MAIN_KEY: &str = "fig.mainKey";
 pub const FIGMA_MAIN_PROPS: &str = "fig.mainProps";
 
 impl Node {
+    /// The paints a vector's regions or a text's style and runs draw with besides the layer's own
+    /// fills.
+    pub fn own_paints(&self) -> impl Iterator<Item = &Paint> {
+        let regions = match &self.kind {
+            NodeKind::Vector { network } => network.regions.as_slice(),
+            _ => &[],
+        };
+        let text = match &self.kind {
+            NodeKind::Text(t) => Some(t),
+            _ => None,
+        };
+        let styles = text.into_iter().flat_map(|t| std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style)));
+        regions.iter().filter_map(|r| r.fills.as_deref()).chain(styles.filter_map(|s| s.fills.as_deref())).flatten()
+    }
+
+    /// Every paint the layer draws with: its fills and strokes, its vector regions' own fills and
+    /// its text runs' own fills.
+    pub fn paints(&self) -> impl Iterator<Item = &Paint> {
+        self.fills.iter().chain(&self.strokes).chain(self.own_paints())
+    }
+
     /// This main component's or set's documentation link (empty when it has none).
     pub fn docs_url(&self) -> &str {
         self.docs_url.as_deref().map_or("", String::as_str)
@@ -979,6 +1003,7 @@ impl Node {
             is_mask: false,
             mask_type: MaskType::Alpha,
             show_mask: false,
+            repeat: None,
             grids: Vec::new(),
             guides: Vec::new(),
             exports: Vec::new(),

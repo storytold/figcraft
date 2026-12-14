@@ -476,11 +476,13 @@ impl FigApp {
         crate::control::background(self, ctx);
         self.restore.main_was = self.session.ds().ok().map(|d| d.uid);
         // What happened in a live session (the network woke us for it).
+        let panels = plugins_ui::panel_windows_now(self);
         if self.session.live_poll() {
             if let Some(m) = self.session.message.take() {
                 self.toast(live::failure_text(&m));
             }
             self.background_done(ctx);
+            plugins_ui::wake_detached_panels(self, ctx, &panels);
         }
         // A pass applies others' batches for a limited time: the rest come next frame.
         if self.session.live_backlog() {

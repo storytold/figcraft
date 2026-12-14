@@ -71,14 +71,30 @@ pub fn shown_op(doc: &Document, ids: &[NodeId]) -> Option<BoolOp> {
 }
 
 /// Boolean group results for hit testing ([`figcraft_doc::geometry::BoolResult`]): none for a
-/// group that is selected or holds a selected layer, whose operands are hit instead.
+/// group that is selected or holds a selected layer, whose operands are hit instead. Also hands
+/// hit testing the renderer's vector mask outlines ([`mask_outline`]), so a click goes through a
+/// mask where the canvas shows what it masks.
 pub fn result_outline<'a>(doc: &'a Document, selection: &'a [NodeId]) -> impl Fn(NodeId, &Node) -> Option<BezPath> + 'a {
+    register_mask_outline();
     move |id, n| {
         if selection.iter().any(|s| doc.is_ancestor(id, *s)) {
             return None;
         }
         figcraft_render::node_outline(doc, n).map(|(p, _)| p)
     }
+}
+
+/// Hand hit testing the renderer's vector mask outlines ([`mask_outline`]). A session does as it
+/// starts, so every pick, hover and tool tests a mask as the canvas draws it from the first.
+pub(crate) fn register_mask_outline() {
+    figcraft_doc::geometry::set_mask_outline(mask_outline);
+}
+
+/// The outline vector mask `n` masks with as the renderer draws it (its repeats' copies, glyphs and
+/// shapes that cancel included), and whether it fills even-odd.
+fn mask_outline(doc: &Document, n: &Node) -> Option<(BezPath, bool)> {
+    let (path, rule) = figcraft_render::subtree_outline(doc, n, 0)?;
+    Some((path, matches!(rule, figcraft_render::FillRule::EvenOdd)))
 }
 
 /// The operands to outline on the canvas while layers inside a boolean group are selected or
@@ -159,6 +175,11 @@ pub(crate) fn apply_each(s: &mut Session, cmd: &str, p: &Value, op: BoolOp) -> R
     let mut items = Vec::new();
     for r in roots {
         layers_to_cut(doc, r, &mut items);
+    }
+    // A cut inside a repeated group would be repeated with its cutter.
+    let repeated = items.iter().chain([&cutter]).flat_map(|i| doc.ancestors(*i)).find_map(|a| doc.node(a).filter(|n| doc.shown_repeat(n).is_some()));
+    if let Some(n) = repeated {
+        return Err(bad(cmd, format!("\"{}\" has a repeat: apply it or take it off first", n.name)));
     }
     let last = items.len().saturating_sub(1);
     let mut groups = Vec::with_capacity(items.len());

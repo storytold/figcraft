@@ -552,3 +552,42 @@ fn tokens_ride_only_after_the_hosts_node_guid_ready() {
     s.live_poll();
     assert_eq!(s.doc().unwrap().node(second).unwrap().guid, optimistic, "the ack does not change the token");
 }
+
+/// A server older than repeats couldn't decode one: until the host says it reads them (its
+/// welcome, or its `ready_for(repeat)`), a repeat edit in the session is refused (nothing
+/// changes), not stripped on its way out. A branch tab of the session's file syncs through the
+/// same server: a repeat edit there is refused too, a repeat-only one and one that changes
+/// something the server reads as well.
+#[test]
+fn a_repeat_edit_waits_for_the_hosts_repeat_ready() {
+    let (mut s, script) = session();
+    s.execute("collab.join", &json!({"link": "figcraft://join?host=a:1&file=f&token=t"})).unwrap();
+    let (_server, me, mut welcome) = serve(s.doc().unwrap());
+    // As a welcome from a server of before repeats: no repeat readiness in it.
+    if let Event::Sync(ServerMsg::Welcome { repeat_capable, .. }) = &mut welcome {
+        *repeat_capable = false;
+    }
+    push(&script, vec![Event::Welcome { info: info(Role::Guest, me), peers: vec![] }, welcome, Event::Signal(me, Signal::ready())]);
+    s.live_poll();
+    let page = s.doc().unwrap().first_page().unwrap();
+    let out = s.execute("node.create", &json!({"type": "rectangle", "parent": page, "name": "Petal", "width": 10, "height": 10})).unwrap();
+    let petal = crate::params::id_of(&out["id"]).unwrap();
+    let out = s.execute("object.group", &json!({"ids": [petal]})).unwrap();
+    let g = crate::params::id_of(&out["id"]).unwrap();
+    let repeat = json!({"ids": [g], "props": {"repeat": {"count": 8}}});
+    let renamed = json!({"ids": [g], "props": {"name": "Ring", "repeat": {"count": 8}}});
+    assert!(s.execute("node.set", &repeat).is_err(), "an older server: refused");
+    assert!(s.doc().unwrap().node(g).unwrap().repeat.is_none(), "and nothing changed");
+
+    s.execute("branch.create", &json!({"name": "Explore"})).unwrap();
+    assert!(s.ds().unwrap().branch_of.is_some(), "on the branch tab");
+    assert!(s.execute("node.set", &repeat).is_err(), "on a branch of the file: refused");
+    assert!(s.execute("node.set", &renamed).is_err(), "with a change the server reads beside it too");
+    let n = s.doc().unwrap().node(g).unwrap();
+    assert!(n.repeat.is_none() && n.name != "Ring", "and nothing of it changed");
+
+    push(&script, vec![Event::Signal(me, Signal::ready_for(Signal::REPEAT))]);
+    s.live_poll();
+    s.execute("node.set", &renamed).unwrap();
+    assert!(s.doc().unwrap().node(g).unwrap().repeat.is_some(), "the branch takes it once the server reads repeats");
+}

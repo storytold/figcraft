@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::edit::{roots, z_sorted};
 use super::{CommandSpec, ok};
 
+pub(crate) mod repeat;
 mod suggest;
 use crate::params::{f64_of, get, id_of, num_or, req_id, req_index, req_num, req_targets, string, targets};
 use crate::{EngineError, Result, Session, bad, spec};
@@ -23,6 +24,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("object.ungroup", "Ungroup selection", "{ids?}", true, ungroup),
         spec!("object.frameSelection", "Frame selection", "{ids?, name?}", true, |s, p| wrap(s, p, "object.frameSelection", Wrap::Frame)),
         spec!("object.removeFrame", "Remove frame", "{ids?}", true, ungroup),
+        spec!(
+            "object.applyRepeat",
+            "Apply repeat",
+            "{ids?} (each repeated group gets real copies of its layers in place of its repeat, as they were drawn; groups without a repeat are left alone)",
+            true,
+            repeat::apply
+        ),
         spec!(
             "object.convertToGroup",
             "Convert to group",
@@ -342,6 +350,8 @@ fn convert(s: &mut Session, p: &Value, cmd: &'static str, to_frame: bool) -> Res
                 return refuse("is inside an instance: edit its main component, or detach the instance");
             }
             (NodeKind::Frame, false) if n.children.is_empty() => return refuse("is empty: a group needs layers"),
+            // A frame doesn't repeat: its copies would go.
+            (NodeKind::Group, true) if n.repeat_shown().is_some() => return refuse("has a repeat: apply it or take it off first"),
             (NodeKind::Frame, false) | (NodeKind::Group, true) => todo.push(i),
             (NodeKind::Frame | NodeKind::Group, _) => {}
             _ => return refuse("is neither a frame nor a group"),
@@ -429,6 +439,10 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let Some(parent) = n.parent else { continue };
+        // Its copies exist only through the repeat: dropping the group silently would lose them.
+        if n.repeat_shown().is_some() {
+            return Err(bad("object.ungroup", format!("\"{}\" has a repeat: apply it or take it off first", n.name)));
+        }
         let idx = doc.index_in_parent(g).unwrap_or(0);
         let kids = n.children.clone();
         // Ungrouping a group keeps its opacity on the children (multiplied).
@@ -496,6 +510,20 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets("vector.flatten", s, p)?;
     let doc = s.doc_mut()?;
     let ids = z_sorted(doc, &roots(doc, &ids));
+    // The copies of a repeat aren't layers to trace: flattening would keep only the originals.
+    // Hidden layers aren't traced (`collect_flatten_parts`), so a repeat among them loses nothing.
+    let mut traced = ids.clone();
+    let mut repeated = None;
+    while let Some(n) = traced.pop().and_then(|i| doc.node(i)) {
+        if doc.shown_repeat(n).is_some() {
+            repeated = Some(n);
+            break;
+        }
+        traced.extend(n.children.iter().filter(|c| doc.node(**c).is_some_and(|c| c.visible)));
+    }
+    if let Some(n) = repeated {
+        return Err(bad("vector.flatten", format!("\"{}\" has a repeat: apply it or take it off first", n.name)));
+    }
     let top = *ids.last().ok_or_else(|| bad("vector.flatten", "nothing selected"))?;
     let parent = doc.get(top)?.parent.ok_or_else(|| bad("vector.flatten", "can't flatten a page"))?;
     let index = doc.index_in_parent(top).map(|i| i + 1);

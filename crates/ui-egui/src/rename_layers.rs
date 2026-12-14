@@ -570,7 +570,8 @@ pub(crate) fn clip_phrase(mut phrase: String) -> String {
 
 /// `phrases` joined into one by the model, in as many rounds as the budget takes: each request
 /// joins as many as fit in it. An answer without a phrase is asked for once more; when that one
-/// has none too, or a request fails, the whole rename fails; so does a model whose window can't
+/// has none too, or a request fails, the whole rename fails (one the model cut short at its length
+/// has its phrases joined here instead, [`join`]); so does a model whose window can't
 /// take two of the phrases, or whose answer can't hold one ([`too_small`]), as no round would
 /// leave fewer.
 pub(crate) fn condense(phrases: &[String], budget: Budget, ask: &mut impl FnMut(&str) -> Result<String, String>) -> Result<String, String> {
@@ -600,18 +601,37 @@ pub(crate) fn condense(phrases: &[String], budget: Budget, ask: &mut impl FnMut(
     Ok(list.pop().unwrap_or_default())
 }
 
-/// One request of [`condense`]: one phrase is kept as it is.
+/// One request of [`condense`]: one phrase is kept as it is. An answer the model cut short at its
+/// length ([`figcraft_agent::CUT_SHORT`]) leaves the phrases joined here instead ([`join_here`]):
+/// they are usable as they are, and a shorter request would only be cut short again.
 fn join(batch: &[String], ask: &mut impl FnMut(&str) -> Result<String, String>) -> Result<String, String> {
     if let [one] = batch {
         return Ok(one.clone());
     }
     let request = condense_prompt(batch);
     for _ in 0..2 {
-        if let Some(p) = parse_condensed(&ask(&request)?) {
+        let answer = match ask(&request) {
+            Err(e) if e == figcraft_agent::CUT_SHORT => return Ok(join_here(batch)),
+            answer => answer?,
+        };
+        if let Some(p) = parse_condensed(&answer) {
             return Ok(p);
         }
     }
     Err(tr("the model's answer left out some of the layers; nothing was renamed").to_string())
+}
+
+/// The shortest a phrase is cut to when [`join_here`] joins many.
+const JOINED_PART_CHARS: usize = 20;
+
+/// The phrases joined without the model: the start of each, in order, as one phrase of
+/// [`SUMMARY_CHARS`] at most ([`clip_phrase`]). Each takes an equal share of it, but no less than
+/// [`JOINED_PART_CHARS`], so of very many phrases only the first ones fit.
+fn join_here(phrases: &[String]) -> String {
+    let share = (SUMMARY_CHARS / phrases.len().max(1)).max(JOINED_PART_CHARS);
+    let parts: Vec<String> =
+        phrases.iter().map(|p| p.trim().chars().take(share).collect::<String>().trim_end().to_string()).filter(|p| !p.is_empty()).collect();
+    clip_phrase(parts.join("; ").chars().take(SUMMARY_CHARS).collect())
 }
 
 /// The phrases, made to fit the room each naming request keeps for them ([`PHRASE_ROOM`] per layer
