@@ -1032,7 +1032,20 @@ fn dest_is_staged(
 /// which exFAT returns and Rust classifies as Uncategorized.
 #[cfg(not(target_arch = "wasm32"))]
 fn hardlink_unsupported(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::Unsupported || e.raw_os_error() == Some(1)
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    // Windows `ERROR_INVALID_FUNCTION` (1) — exFAT's hard-link answer, which
+    // Rust classifies as Uncategorized. Scoped to Windows: on Unix raw
+    // error 1 is EPERM (a permission denial to refuse on, not a fallback).
+    #[cfg(windows)]
+    {
+        e.raw_os_error() == Some(1)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Copy the destination `src_name` in `parent` to the fresh name `bak_name`
@@ -1052,8 +1065,23 @@ fn copy_backup(parent: &cap_std::fs::Dir, src_name: &Path, bak_name: &Path) -> s
     if let Ok(m) = parent.metadata(src_name) {
         let _ = dst.set_permissions(m.permissions());
     }
-    match std::io::copy(&mut src, &mut dst).and_then(|_| dst.flush()) {
-        Ok(_) => Ok(()),
+    // The copy must not silently widen access: replicate the source's
+    // readonly state and verify the backup carries it; on Windows the
+    // inherited ACL may differ from the source's (no ACL-carrying API is
+    // available without unsafe FFI — a backup whose readonly state cannot
+    // be matched is removed and the write refuses instead).
+    let copied = std::io::copy(&mut src, &mut dst).and_then(|_| dst.flush());
+    let verified = copied.and_then(|_| {
+        let src_meta = parent.metadata(src_name)?;
+        let dst_meta = parent.metadata(bak_name)?;
+        if src_meta.permissions().readonly() != dst_meta.permissions().readonly() {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "backup permissions do not match the destination"))
+        } else {
+            Ok(())
+        }
+    });
+    match verified {
+        Ok(()) => Ok(()),
         Err(e) => {
             drop(dst);
             drop(src);
@@ -1308,7 +1336,17 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                             }
                         }
                     }
-                    _ => None,
+                    Ok(_) => None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    // Destination state uncertain (metadata failed): refuse
+                    // rather than replacing without knowing whether a
+                    // previous file needs a recovery copy.
+                    Err(e) => {
+                        let _ = parent_dir.remove_file(&tmp);
+                        drop(parent_dir);
+                        remove_created(created);
+                        return Err(e);
+                    }
                 };
                 return match parent_dir.rename(&tmp, &parent_dir, file_name) {
                     Ok(()) => {
@@ -1671,9 +1709,14 @@ fn write_anchored_unc(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path,
                     let _ = remove_anchored(&parent_dir, &tmp);
                     return Err(refused("the destination folder changed while it was being written"));
                 }
-                let dest_exists = parent_dir.metadata(file_name).is_ok_and(|m| !m.is_dir());
+                // One metadata lookup decides both whether a backup is
+                // required and which destination state we are in: an error
+                // other than NotFound means the state is *uncertain*, and
+                // uncertain state refuses rather than replacing unbacked.
+                let dest_meta = parent_dir.metadata(file_name);
+                let dest_exists = dest_meta.as_ref().is_ok_and(|m| !m.is_dir());
                 let mut backup_error: Option<std::io::Error> = None;
-                let backed_up: Option<(PathBuf, PathBuf)> = match parent_dir.metadata(file_name) {
+                let backed_up: Option<(PathBuf, PathBuf)> = match dest_meta {
                     Ok(old) if !old.is_dir() => {
                         let mut bak = None;
                         for _ in 0..16 {
@@ -1706,7 +1749,13 @@ fn write_anchored_unc(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path,
                         }
                         bak
                     }
-                    _ => None,
+                    Ok(_) => None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => {
+                        drop(file);
+                        let _ = remove_anchored(&parent_dir, &tmp);
+                        return Err(io_err(resolved, e));
+                    }
                 };
                 if dest_exists && backed_up.is_none() {
                     // No backup could be made (name exhaustion or a
