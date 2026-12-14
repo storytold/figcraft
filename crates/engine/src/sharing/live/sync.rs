@@ -1,4 +1,4 @@
-use figcraft_collab::message::BranchEvent;
+use figcraft_collab::message::{BranchEvent, BranchVersionEvent};
 use figcraft_doc::NodeId;
 
 use super::host::hosting_json;
@@ -248,7 +248,7 @@ impl Session {
                     continue;
                 }
                 ServerMsg::BranchVersion(ev) => {
-                    self.live_branch_version_event(id, *ev);
+                    self.live_branch_version_taken(id, *ev);
                     continue;
                 }
                 _ => {}
@@ -359,9 +359,9 @@ impl Session {
     /// waited here (behind a gesture or preview, or in this same poll). The file's tab stops what
     /// it shows over its design (a gesture is cancelled, previews end, as when an undecided merge
     /// is rolled back) so that all of it applies; behind a busy branch tab, the branch's events
-    /// (edits, updates from main, review answers and lists, closures) still do, in order, so a
-    /// closed branch keeps its last edit. A review or merge the server accepted is then neither kept as a draft nor
-    /// rolled back as undecided.
+    /// (edits, updates from main, versions, review answers and lists, closures) still do, in
+    /// order, so a closed branch keeps its last edit and version. A review or merge the server
+    /// accepted is then neither kept as a draft nor rolled back as undecided.
     pub(super) fn live_take_decisions(&mut self, id: SessionId) {
         let Some(uid) = self.live.sessions.get(&id).filter(|l| !l.deferred.is_empty()).and_then(|l| l.doc_uid) else { return };
         if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
@@ -383,12 +383,30 @@ impl Session {
         }
         let waiting = self.live.sessions.get_mut(&id).map(|l| std::mem::take(&mut l.deferred)).unwrap_or_default();
         for m in waiting {
-            if let ServerMsg::Branch(ev) = m {
-                self.live_branch_event(id, *ev);
+            match m {
+                ServerMsg::Branch(ev) => self.live_branch_event(id, *ev),
+                ServerMsg::BranchVersion(ev) => self.live_branch_version_taken(id, *ev),
+                _ => {}
             }
         }
         // Merges the client heard back about are decided while the session is still here.
         self.live_merges_decided();
+    }
+
+    /// A change to a shared branch's version history from session `id`; someone else's is
+    /// unsaved work where the file keeps its branches ([`Session::branch_changes_kept`]).
+    fn live_branch_version_taken(&mut self, id: SessionId, ev: BranchVersionEvent) {
+        let me = self.live.sessions.get(&id).and_then(|l| l.client.as_ref()).map(Client::id);
+        let uid = self.live.sessions.get(&id).and_then(|l| l.doc_uid);
+        let theirs = matches!(
+            &ev,
+            BranchVersionEvent::Saved { author, .. } | BranchVersionEvent::Renamed { author, .. } | BranchVersionEvent::Deleted { author, .. }
+                if Some(*author) != me
+        );
+        self.live_branch_version_event(id, ev);
+        if theirs && let Some(uid) = uid {
+            self.branch_changes_kept(uid);
+        }
     }
 
     /// Show the peer followed in session `id`: their viewport (and their page, in the session's

@@ -140,6 +140,15 @@ fn find_step<'a>(undo: &'a mut [Step], redo: &'a mut [Step], id: u64) -> Option<
     undo.iter_mut().chain(redo.iter_mut()).find(|s| s.id == id)
 }
 
+/// The styles layer `n` links to: its own, its text's and its regions' fills, and its clips'.
+fn style_links(n: &figcraft_doc::Node) -> impl Iterator<Item = &String> {
+    let chars =
+        n.kind.text().into_iter().flat_map(|t| std::iter::once(&t.style).chain(t.runs.iter().map(|r| &r.style))).filter_map(|s| s.style_id.as_ref());
+    let regions = n.linked_regions().filter_map(|(_, r)| r.fill_style.as_ref());
+    let own = [&n.styles.fill, &n.styles.stroke, &n.styles.effect, &n.styles.grid, &n.styles.text].into_iter().flatten();
+    own.chain(chars).chain(regions).chain(n.motion.clip_styles())
+}
+
 /// Whether a batch, which turned `with_before` into `with_after` where it was made, does nothing
 /// more when made again without a refused merge (`made`, from `before`): every layer it deletes,
 /// creates, moves or changes there ends up the same where it was made, and its document-level
@@ -161,7 +170,12 @@ fn same_effect(before: &Replica, made: &Diff, with_before: &Replica, with_after:
             .zip(wa.node(id))
             .is_some_and(|(w, m)| w.children != m.children && m.children.iter().filter(|c| n.children.contains(c)).eq(n.children.iter()))
     };
+    // A style only the merge brought: a layer linking to it here would link to nothing.
+    let merge_only = |s: &String| !va.styles.iter().any(|st| st.id == *s) && wa.styles.iter().any(|st| st.id == *s);
     let Some(ids) = va.changed_ids(vb, usize::MAX) else { return false };
+    if ids.iter().filter_map(|id| va.node(*id)).any(|n| style_links(n).any(merge_only)) {
+        return false;
+    }
     ids.into_iter().all(|id| match (vb.node(id), va.node(id)) {
         (Some(_), None) => wb.node(id).is_some() && wa.node(id).is_none(),
         (None, Some(n)) => wb.node(id).is_none() && wa.node(id).is_some_and(|m| m.parent == n.parent),

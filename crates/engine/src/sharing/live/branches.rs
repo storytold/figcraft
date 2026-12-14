@@ -345,7 +345,7 @@ impl Session {
             self.apply_remote(tab_uid, doc);
         }
         if let Some(mine) = lost {
-            self.branch_design_beside(main_uid, branch_id, &mine);
+            self.branch_design_beside(main_uid, branch_id, &mine, true);
         }
         let Some(live) = self.live.doc_mut(main_uid) else { return };
         let Some(sb) = live.branch_replicas.get_mut(branch_id) else { return };
@@ -364,16 +364,20 @@ impl Session {
 
     /// Your design `mine` of shared branch `branch_id` of main file `main_uid` couldn't go together
     /// with what was synced meanwhile: it opens beside the file, and you are told.
-    fn branch_design_beside(&mut self, main_uid: u64, branch_id: &str, mine: &Arc<Document>) {
+    fn branch_design_beside(&mut self, main_uid: u64, branch_id: &str, mine: &Arc<Document>, active: bool) {
         let name = format!("{} (your changes that couldn't sync)", mine.name);
         let mut copy = crate::DocState::new((**mine).clone(), None);
         Arc::make_mut(&mut copy.doc).name = name.clone();
         self.docs.push(copy);
         let branch = self.docs.iter().find(|d| d.uid == main_uid).and_then(|m| m.branches.iter().find(|b| b.id == branch_id)).map(|b| b.name.clone());
         let branch = branch.unwrap_or_else(|| mine.name.clone());
-        self.message = Some(format!(
-            "Your changes on branch “{branch}” couldn't go together with what was synced meanwhile: they are open beside it as “{name}”"
-        ));
+        self.message = Some(if active {
+            format!("Your changes on branch “{branch}” couldn't go together with what was synced meanwhile: they are open beside it as “{name}”")
+        } else {
+            format!(
+                "Branch “{branch}” was closed while you were away, before your changes on it reached the server: they are open beside it as “{name}”"
+            )
+        });
     }
 
     /// Sync edits on all open shared branch tabs belonging to live document `main_uid`.
@@ -664,26 +668,30 @@ impl Session {
         let mut to_send = None;
         let tab_base = previous.as_ref().map(SyncedBranch::since);
         if can_edit
-            && wb.status == BranchStatus::Active
             && let Some(old) = previous
             && !old.pending.is_empty()
         {
             // Edits of yours that no longer go on the branch as the server has it (a frame moved
-            // into one that was moved into it meanwhile) are left out of what is sent: the design
-            // they were in opens beside the file, so none is lost.
+            // into one that was moved into it meanwhile), or that can't go on it at all (it was
+            // merged or archived meanwhile), aren't sent: the design they were in opens beside
+            // the file, so none is lost. A layer the server already has was made by an edit it
+            // took before the connection dropped (the layer's id is yours): that edit isn't lost.
+            let head = head_rep.document();
             let mut replayed = head_rep.clone();
             let mut partial = false;
             for batch in &old.pending {
-                partial |= !replayed.apply(batch, Mode::Lenient).is_ok_and(|a| a.skipped == 0);
+                let batch: Vec<Change> =
+                    batch.iter().filter(|c| !matches!(c, Change::Create { id, .. } if head.node(*id).is_some())).cloned().collect();
+                partial |= !replayed.apply(&batch, Mode::Lenient).is_ok_and(|a| a.skipped == 0);
             }
-            if partial {
+            let net = diff(&head_rep, replayed.document()).ok().filter(|net| !net.changes.is_empty());
+            let active = wb.status == BranchStatus::Active;
+            if partial || !active && net.is_some() {
                 let tab = branches::tab_of(self, main_uid, &wb.id).and_then(|t| self.docs.get(t));
                 let mine = tab.map_or_else(|| Arc::new(old.view.document().clone()), |t| t.document_itself().clone());
-                self.branch_design_beside(main_uid, &wb.id, &mine);
+                self.branch_design_beside(main_uid, &wb.id, &mine, active);
             }
-            if let Ok(net) = diff(&head_rep, replayed.document())
-                && !net.changes.is_empty()
-            {
+            if let Some(net) = net.filter(|_| active) {
                 view_rep = net.replica;
                 pending.push(net.changes.clone());
                 to_send = Some(ClientMsg::Branch(Box::new(BranchReq::Edit { id: wb.id.clone(), changes: net.changes })));
@@ -854,6 +862,30 @@ impl Session {
         if covered {
             return;
         }
+        let theirs = matches!(
+            &ev,
+            BranchEvent::Created { author, .. } | BranchEvent::Edited { author, .. } | BranchEvent::UpdatedFromMain { author, .. } | BranchEvent::State { author, .. }
+                if *author != me
+        );
+        self.live_branch_event_applied(session_id, main_uid, me, &confirmed, ev);
+        if theirs {
+            self.branch_changes_kept(main_uid);
+        }
+    }
+
+    /// Someone else's change to the file's branches: unsaved work in a file this computer keeps
+    /// ([`Session::reviews_kept_here`]), so closing it asks first.
+    pub(super) fn branch_changes_kept(&mut self, main: u64) {
+        if self.reviews_kept_here(main)
+            && let Some(m) = self.docs.iter_mut().find(|d| d.uid == main)
+        {
+            m.branches_mut();
+        }
+    }
+
+    /// [`Session::live_branch_event`] once it is known to be news: client `me`, whose confirmed
+    /// main state is `confirmed`, takes it in.
+    fn live_branch_event_applied(&mut self, session_id: SessionId, main_uid: u64, me: u32, confirmed: &Replica, ev: BranchEvent) {
         match ev {
             BranchEvent::ReviewsReady => {
                 if let Some(live) = self.live.sessions.get_mut(&session_id) {
@@ -895,7 +927,7 @@ impl Session {
                 if base.apply(&branch.base_diff, Mode::Lenient).is_ok() {
                     self.live_branch_history_new(session_id, &id, base);
                 }
-                self.install_shared_branch(session_id, main_uid, &confirmed, branch, author == me);
+                self.install_shared_branch(session_id, main_uid, confirmed, branch, author == me);
                 if author != me {
                     let who = self.peer_name(session_id, author);
                     self.message = Some(format!("{who} created branch “{name}”"));

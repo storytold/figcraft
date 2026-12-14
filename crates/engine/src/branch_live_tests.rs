@@ -923,6 +923,50 @@ fn shared_branch_preserves_and_syncs_edits_made_while_disconnected() {
     assert!(room.s(1).doc().unwrap().contains(online_shape));
 }
 
+/// Whether `s` has a tab holding branch changes that couldn't sync.
+fn has_unsynced_copy(s: &Session) -> bool {
+    s.docs.iter().any(|d| d.doc.name.contains("couldn't sync"))
+}
+
+#[test]
+fn an_edit_queued_on_a_branch_closed_while_away_opens_beside_it() {
+    let mut room = Room::new(base(), 2, 45);
+    room.settle();
+    let (_, r) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "Closing"}))["id"].as_str().unwrap().to_string();
+    room.settle();
+    room.disconnect(0);
+    ok(room.s(0), "node.set", json!({"id": r, "props": {"name": "Queued"}}));
+    ok(room.s(1), "branch.archive", json!({"id": id}));
+    room.settle();
+    let rev = room.server.state().unwrap().branches[0].rev;
+    room.reconnect(0);
+    room.settle();
+    assert_eq!(room.server.state().unwrap().branches[0].rev, rev, "a closed branch takes no edit");
+    let copy = room.s(0).docs.iter().find(|d| d.doc.name.contains("couldn't sync")).expect("the queued edit is kept beside");
+    assert_eq!(copy.doc.node(r).unwrap().name, "Queued");
+    assert!(room.s(0).message.as_deref().is_some_and(|m| m.contains("closed")));
+}
+
+#[test]
+fn a_creation_the_server_took_before_its_echo_was_lost_opens_no_copy() {
+    let mut room = Room::new(base(), 1, 46);
+    room.settle();
+    ok(room.s(0), "branch.create", json!({"name": "Echo"}));
+    room.settle();
+    let made = NodeId(ok(room.s(0), "shape.rectangle", json!({"x": 300, "y": 50, "width": 30, "height": 30}))["id"].as_u64().unwrap());
+    let rev = room.server.state().unwrap().branches[0].rev;
+    room.send_up(0);
+    assert!(room.server.state().unwrap().branches[0].rev > rev, "the server took the creation");
+    // Its echo is lost with the connection.
+    room.disconnect(0);
+    room.reconnect(0);
+    room.settle();
+    assert!(!has_unsynced_copy(room.s(0)));
+    assert!(!room.s(0).message.as_deref().is_some_and(|m| m.contains("couldn't")));
+    assert!(room.s(0).doc().unwrap().contains(made));
+}
+
 /// The names in branch `id`'s history as `s` has it (its tab's when open).
 fn branch_history(s: &Session, id: &str) -> Vec<String> {
     let main = s.docs[crate::branches::file_tab(s)].uid;
@@ -1590,27 +1634,53 @@ fn a_review_list_waiting_behind_a_branch_preview_confirms_a_note_at_the_end_of_t
 
 #[test]
 fn a_branch_closed_behind_a_branch_preview_is_closed_at_the_end_of_the_session() {
-    use figcraft_collab::{BranchEvent, BranchStatus, Change, Json, Prop, ServerMsg};
+    use figcraft_collab::{BranchEvent, BranchStatus, BranchVersionEvent, Change, Json, Prop, ServerMsg, SharedVersion};
     let doc = base();
     let (_, rect) = frame_and_rect(&doc);
     let (mut s, script, mut server, peer) = reviewing_guest(&doc);
     let main = s.docs[s.active].uid;
     let id = ok(&mut s, "branch.create", json!({}))["id"].as_str().unwrap().to_owned();
     exchange(&mut s, &script, &mut server, peer);
-    // The branch's tab shows a version when someone edits the branch and then archives it, and
-    // the session ends.
+    // A copy of the file is saved here.
+    let index = s.docs.iter().position(|d| d.uid == main).unwrap();
+    ok(&mut s, "doc.switch", json!({"index":index}));
+    let path = temp_file("closed-behind-preview");
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    ok(&mut s, "branch.open", json!({"id":id}));
+    // The branch's tab shows a version when someone edits the branch, saves a version of it and
+    // archives it, and the session ends.
     ok(&mut s, "version.preview", json!({"index":0}));
     let someone = peer + 1;
     let changes = vec![Change::Set { id: rect, prop: Prop::Name, value: Json::of(&"Last edit").unwrap() }];
     let edited = BranchEvent::Edited { id: id.clone(), author: someone, rev: 8, changes };
+    let version = SharedVersion { id: "theirs".into(), name: "Kept".into(), description: String::new(), time: 1, auto: false, diff: Vec::new() };
+    let saved = BranchVersionEvent::Saved { branch: id.clone(), author: someone, version };
     let archived = BranchEvent::State { id: id.clone(), author: someone, status: BranchStatus::Archived, rev: 9 };
-    let events = [edited, archived].map(|ev| Event::Sync(ServerMsg::Branch(Box::new(ev))));
-    push(&script, events.into_iter().chain([Event::Ended { reason: "The server stopped".into() }]).collect());
+    push(
+        &script,
+        vec![
+            Event::Sync(ServerMsg::Branch(Box::new(edited))),
+            Event::Sync(ServerMsg::BranchVersion(Box::new(saved))),
+            Event::Sync(ServerMsg::Branch(Box::new(archived))),
+            Event::Ended { reason: "The server stopped".into() },
+        ],
+    );
     poll(&mut s);
     let m = s.docs.iter().find(|d| d.uid == main).unwrap();
     let b = m.branches.iter().find(|b| b.id == id).unwrap();
     assert_eq!(b.state, figcraft_format::BranchState::Archived, "the server had closed it");
     assert_eq!(b.head.node(rect).unwrap().name, "Last edit", "with the edit made before");
+    assert!(b.versions.iter().any(|v| v.name == "Kept"), "and the version saved before");
+    // What the session brought is the file's to save.
+    assert!(m.is_dirty(), "the saved copy doesn't have it yet");
+    let index = s.docs.iter().position(|d| d.uid == main).unwrap();
+    ok(&mut s, "doc.switch", json!({"index":index}));
+    ok(&mut s, "file.save", json!({}));
+    let reopened = reopen(&path);
+    let b = reopened.ds().unwrap().branches.iter().find(|b| b.id == id).unwrap().clone();
+    assert_eq!(b.state, figcraft_format::BranchState::Archived);
+    assert_eq!(b.head.node(rect).unwrap().name, "Last edit");
+    assert!(b.versions.iter().any(|v| v.name == "Kept"));
 }
 
 #[test]
@@ -2029,6 +2099,39 @@ fn a_style_of_a_waiting_merge_used_on_main_waits_for_the_decision_or_goes_with_t
     let m = s.docs.iter().find(|d| d.doc.node(frame).is_some() && d.pending_merge.is_none() && !d.doc.name.ends_with(")")).unwrap();
     let links = m.doc.node(frame).unwrap().styles.fill.clone();
     assert!(links.is_none_or(|l| m.doc.styles.iter().any(|st| st.id == l)), "the file links to no style it lacks");
+}
+
+#[test]
+fn a_style_of_a_refused_merge_used_on_main_stays_off_main_and_goes_with_the_copy() {
+    use figcraft_collab::{BranchReq, Client, ClientMsg};
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let doc = base();
+    let (frame, rect) = frame_and_rect(&doc);
+    let (mut s, script, mut server, peer) = reviewing_guest(&doc);
+    let main = s.active;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].as_str().unwrap().to_owned();
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "style.create", json!({"type":"paint","name":"Brand","from":rect}));
+    exchange(&mut s, &script, &mut server, peer);
+    assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    // Main's frame takes the style the merge brings while the server decides; then it refuses.
+    ok(&mut s, "style.apply", json!({"ids":[frame],"style":"Brand"}));
+    let ClientMsg::Hello(h) = Client::hello("f", "", "Lee", "") else { panic!() };
+    let (lee, _) = server.join(h).unwrap();
+    for decision in [Decision::Requested, Decision::ChangesRequested] {
+        let review = BranchReview { decision, note: String::new() };
+        server.receive(lee, ClientMsg::Branch(Box::new(BranchReq::Review { id: id.clone(), reviewer: "Lee".into(), review })));
+    }
+    exchange(&mut s, &script, &mut server, peer);
+    exchange(&mut s, &script, &mut server, peer);
+    let linked = |d: &figcraft_doc::Document| d.node(frame).unwrap().styles.fill.clone();
+    assert!(server.document().styles.is_empty() && linked(server.document()).is_none(), "main on the server links to nothing");
+    let m = s.docs.iter().find(|d| d.doc.node(frame).is_some() && !d.doc.name.ends_with(")")).unwrap();
+    assert!(m.doc.styles.is_empty() && linked(&m.doc).is_none(), "the file is as the server has it");
+    let beside = s.docs.iter().find(|d| d.doc.name.ends_with("(with the refused merge)")).expect("a copy beside the file");
+    let link = linked(&beside.doc).expect("the copy keeps the link");
+    assert!(beside.doc.styles.iter().any(|st| st.id == link), "and the style it links to");
 }
 
 #[test]

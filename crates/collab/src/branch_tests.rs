@@ -1579,7 +1579,7 @@ fn a_frame_deleted_once_a_refused_merge_emptied_it_keeps_its_layers_on_main() {
     let moved = |d: &mut Document, page: NodeId, rect: NodeId| d.reparent(rect, page, None).unwrap();
     let deleted = |d: &mut Document, _: NodeId, rect: NodeId| d.remove(rect).unwrap();
     for merge in [&moved as &dyn Fn(&mut Document, NodeId, NodeId), &deleted] {
-        let (server, page, frame, rect) = after_a_refused_merge(merge, &|d, _, frame| d.remove(frame).unwrap());
+        let (server, _, page, frame, rect) = after_a_refused_merge(merge, &|d, _, frame| d.remove(frame).unwrap());
         // Here the frame still holds the rectangle: deleting it would delete a layer nobody deleted.
         assert_eq!(server.document().node(rect).unwrap().parent, Some(frame));
         assert!(server.document().node(frame).is_some());
@@ -1598,7 +1598,7 @@ fn a_layer_reordered_where_a_refused_merge_moved_it_keeps_its_old_siblings_order
         }
         d.reparent(rect, page, Some(0)).unwrap();
     };
-    let (server, _, frame, rect) = after_a_refused_merge(&moved, &|d, page, _| {
+    let (server, _, _, frame, rect) = after_a_refused_merge(&moved, &|d, page, _| {
         let rect = d.node(page).unwrap().children[0];
         d.reparent(rect, page, None).unwrap();
     });
@@ -1607,14 +1607,38 @@ fn a_layer_reordered_where_a_refused_merge_moved_it_keeps_its_old_siblings_order
     assert_eq!(server.document().node(rect).unwrap().parent, Some(frame));
 }
 
+#[test]
+fn a_layer_linked_to_a_style_a_refused_merge_brought_links_to_nothing_on_main() {
+    // The merge brings a paint style; a layer of main is linked to it while the merge waits.
+    let styled = |d: &mut Document, _: NodeId, _: NodeId| {
+        let id = d.new_style_id();
+        d.styles.push(Style {
+            id,
+            name: "Brand".into(),
+            description: String::new(),
+            kind: StyleKind::Paint { paints: Vec::new() },
+            bound: Default::default(),
+        });
+    };
+    let (server, c, page, frame, _) = after_a_refused_merge(&styled, &|d, _, frame| {
+        let style = d.styles.last().unwrap().id.clone();
+        d.node_mut(frame).unwrap().styles.fill = Some(style);
+    });
+    for main in [server.document(), c.document()] {
+        assert!(main.styles.is_empty(), "the style stays with the refused merge");
+        assert_eq!(main.node(frame).unwrap().styles.fill, None, "no layer links to a style main lacks");
+        assert_eq!(main.node(page).unwrap().name, "Renamed page", "what doesn't build on the merge goes out");
+    }
+}
+
 /// A server and a client on the test document with one more layer in its frame (above the
 /// rectangle): `merge` makes the branch's change (given the page and the rectangle) and merges it;
 /// `after` edits main (given the page and the frame) while the merge waits, the page is renamed,
-/// and then the server refuses the merge. The ids: page, frame, rectangle.
+/// and then the server refuses the merge. The client, and the ids: page, frame, rectangle.
 fn after_a_refused_merge(
     merge: &dyn Fn(&mut Document, NodeId, NodeId),
     after: &dyn Fn(&mut Document, NodeId, NodeId),
-) -> (Server, NodeId, NodeId, NodeId) {
+) -> (Server, Client, NodeId, NodeId, NodeId) {
     let (mut doc, page, frame, rect) = doc();
     doc.create(frame, NodeKind::Rectangle, "Other", 60.0, 10.0, 40.0, 40.0).unwrap();
     let mut server = Server::new(doc, "tok", Limits::default());
@@ -1636,7 +1660,7 @@ fn after_a_refused_merge(
             server.receive(peer, msg);
         }
     }
-    (server, page, frame, rect)
+    (server, c, page, frame, rect)
 }
 
 #[test]
