@@ -211,11 +211,13 @@ fn edited(te: &TextEdit) -> impl Iterator<Item = NodeId> + '_ {
     std::iter::once(te.id).chain(te.others.iter().map(|o| o.id))
 }
 
-/// The layer being edited whose box, grown by `pad` on each side, holds `p`.
+/// The layer being edited whose box holds `p`, or else whose box grown by `pad` on each side does:
+/// a click inside one layer never goes to a neighbour whose padding reaches over it.
 pub(crate) fn edited_at(s: &Session, p: figcraft_geom::Point, pad: f64) -> Option<NodeId> {
     let ds = s.ds().ok()?;
     let te = ds.text_edit.as_ref()?;
-    edited(te).find(|id| ds.doc.world_bounds(*id).is_some_and(|b| b.inflate(pad, pad).contains(p)))
+    let hit = |pad: f64| edited(te).find(|id| ds.doc.world_bounds(*id).is_some_and(|b| b.inflate(pad, pad).contains(p)));
+    hit(0.0).or_else(|| hit(pad))
 }
 
 /// A click in layer `id`, one of those being edited, puts a caret in that layer alone: editing

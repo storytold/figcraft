@@ -1336,3 +1336,26 @@ fn a_click_in_another_edited_layer_edits_that_one_alone() {
     assert_eq!(data(&s, ids[0]).characters, "Alpha");
     assert!(data(&s, ids[1]).characters.contains('!'));
 }
+
+/// A click inside one edited layer edits that one, even where it is also within the hit
+/// padding of another edited layer just above it.
+#[test]
+fn a_click_inside_an_adjacent_edited_layer_edits_that_layer_not_its_neighbour() {
+    let mut s = Session::new();
+    let a = texts(&mut s, &["Alpha"])[0];
+    let Some(ab) = s.doc().unwrap().world_bounds(a) else { return };
+    let r = s.execute("text.create", &json!({"text": "Beta", "x": 0, "y": ab.y1 + 1.0, "props": {"fontSize": 24}})).unwrap();
+    let b = crate::params::id_of(&r["id"]).unwrap();
+    s.execute("text.edit.begin", &json!({"ids": [a, b]})).unwrap();
+    let Some(bb) = s.doc().unwrap().world_bounds(b) else { return };
+    // Inside the second layer, and within the first one's padding below its bottom edge.
+    let (x, y) = ((bb.x0 + bb.x1) / 2.0, bb.y0 + 1.0);
+    assert!(bb.contains(figcraft_geom::Point::new(x, y)) && ab.inflate(4.0, 4.0).contains(figcraft_geom::Point::new(x, y)));
+    s.pointer(&ev(PointerKind::Down, x, y, false)).unwrap();
+    s.pointer(&ev(PointerKind::Up, x, y, false)).unwrap();
+    let te = s.ds().unwrap().text_edit.clone().expect("still editing");
+    assert_eq!(te.id, b, "the clicked layer is the one edited");
+    insert(&mut s, "!").unwrap();
+    assert_eq!(data(&s, a).characters, "Alpha");
+    assert!(data(&s, b).characters.contains('!'));
+}

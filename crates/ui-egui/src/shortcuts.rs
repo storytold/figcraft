@@ -881,9 +881,9 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
     // The browser sends Shift/Alt+Cmd/Ctrl+V's keys along with its paste event: the chord on the
     // key, not the modifiers still held when the paste is handled, says to match the style.
     let match_style = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if match_style_chord(*m)));
-    // The text as the IME last saw it, held from the batch's first preedit to the commit that
-    // follows: an empty preedit just before a commit over a selection puts the selected text
-    // back in view, and the commit's receipt must still start from what the IME saw.
+    // The text as the IME last saw it, held from the batch's first preedit to the deletion or
+    // commit that follows: an empty preedit just before them over a selection puts the selected
+    // text back in view, and their receipt must still start from what the IME saw.
     let mut ime_seen = None;
     for ev in events {
         if reject_ime && matches!(ev, Event::Ime(_)) {
@@ -967,11 +967,8 @@ fn paste_text(app: &mut FigApp, ctx: &Context, t: &str, match_style: bool) {
 }
 
 /// An IME commit, preedit or surrounding-text deletion for the edit. `seen` holds the text as the
-/// IME saw it before this batch's preedits, for the commit that follows them.
+/// IME saw it before this batch's preedits, for the deletion or commit that follows them.
 fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent, seen: &mut Option<Option<ImeMutationStamp>>) {
-    if !matches!(ev, egui::ImeEvent::Preedit { .. } | egui::ImeEvent::Commit(_)) {
-        *seen = None;
-    }
     match ev {
         // An accepted IME commit earns an explicit receipt only around the exact mutation.
         // List AutoFormat inside the same command is an application transformation.
@@ -995,7 +992,7 @@ fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent, seen: &mut Op
         // An IME replacing text around the caret (0.37's incoming byte-counted deletion)
         // deletes it before the paired Commit inserts the replacement.
         egui::ImeEvent::DeleteSurroundingBytes { before_bytes, after_bytes } => {
-            let before = ime_stamp(app);
+            let before = seen.take().unwrap_or_else(|| ime_stamp(app));
             match figcraft_engine::textedit::delete_surrounding_bytes(&mut app.session, *before_bytes, *after_bytes) {
                 Ok(true) => ime_receipt(app, ctx, before),
                 Ok(false) => {}
@@ -1003,7 +1000,7 @@ fn ime_event(app: &mut FigApp, ctx: &Context, ev: &egui::ImeEvent, seen: &mut Op
             }
         }
         egui::ImeEvent::DeleteSurrounding { before_chars, after_chars } => {
-            let before = ime_stamp(app);
+            let before = seen.take().unwrap_or_else(|| ime_stamp(app));
             match figcraft_engine::textedit::delete_surrounding_chars(&mut app.session, *before_chars, *after_chars) {
                 Ok(true) => ime_receipt(app, ctx, before),
                 Ok(false) => {}

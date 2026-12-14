@@ -693,3 +693,31 @@ fn the_composition_view_is_rebuilt_when_only_the_selection_anchor_moves() {
     ime(&mut u, vec![preedit(""), key(Key::ArrowRight, true), key(Key::ArrowRight, false), preedit("x")]);
     assert_eq!(shown(&u), "abcdx", "nothing is selected any more");
 }
+
+/// Asserts an empty preedit, a byte deletion and the paired commit in one frame, over a
+/// composed selection, replace the text as the IME saw it and stay `InputMethod`.
+#[test]
+fn an_empty_preedit_then_a_paired_delete_and_commit_over_a_selection_is_input_method() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let t = text_layer(&mut s, "abcd");
+    let mut u = Ui::new(s);
+    figcraft_engine::textedit::begin(&mut u.app.session, t, Some(1), false).unwrap();
+    figcraft_engine::textedit::set_caret(&mut u.app.session, 3, true).unwrap(); // "bc"
+    ime(&mut u, vec![]);
+    let composing = ime_descriptor(&mut u, vec![preedit("に")]);
+    assert_eq!(available(&composing).text, "ad", "the IME sees the selection replaced");
+
+    // The IME replaces the "a" it sees before the caret along with the composition.
+    let out = ime_descriptor(
+        &mut u,
+        vec![
+            preedit(""),
+            Event::Ime(ImeEvent::DeleteSurroundingBytes { before_bytes: 1, after_bytes: 0 }),
+            Event::Ime(ImeEvent::Commit("に".into())),
+        ],
+    );
+    assert_eq!(text(&u, t), "にd");
+    assert_eq!(available(&out).text, "にd");
+    assert_eq!(out.change_cause, ImeChangeCause::InputMethod);
+}
