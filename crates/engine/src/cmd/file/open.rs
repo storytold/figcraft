@@ -401,9 +401,10 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     // A live session sends the whole edit in one message: with a PDF in the list, the pictures
     // all the files add share one budget, and the PDFs take what the files before them left (and
     // earlier commands of a batch, whose edits go out with these).
-    let (whole, budget) = (crate::board_pdf::picture_budget(s), crate::board_pdf::pictures_left(s));
     let name_of = |f: &Value| string(f, "path").or_else(|| string(f, "name")).unwrap_or_default();
     let has_pdf = files.iter().any(|f| ext(&name_of(f)) == "pdf");
+    // Sizing what is left measures the file's shared branches: only for a list with a PDF.
+    let (whole, budget) = if has_pdf { (crate::board_pdf::picture_budget(s), crate::board_pdf::pictures_left(s)) } else { (0, 0) };
     // The images there before: `added` is only asked with a PDF in the list.
     let known: std::collections::BTreeSet<String> = if has_pdf { s.doc()?.images.keys().cloned().collect() } else { Default::default() };
     let added = |s: &Session| -> Result<usize> {

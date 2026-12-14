@@ -546,8 +546,8 @@ impl Session {
 
     /// When tab `uid` is a shared branch's: the bytes, encoded as the server sends them, of the
     /// changes its server keeps for every shared branch of the file (each one's base against the
-    /// file, its head against its base, this branch's head as the tab has it now). The server
-    /// refuses a branch edit after which they pass one message.
+    /// file, its head against its base: as the branch's open tab has it now, edits not yet synced
+    /// included). The server refuses a branch edit after which they pass one message.
     pub(crate) fn live_branch_list_bytes(&self, uid: u64) -> Option<usize> {
         let tab = self.docs.iter().find(|d| d.uid == uid)?;
         let (main, id) = tab.branch_of.as_ref()?;
@@ -556,12 +556,28 @@ impl Session {
         let encoded = |changes: &Vec<figcraft_collab::Change>| figcraft_collab::message::encode(changes).ok().map(|b| b.len());
         let mut total = 0usize;
         for (branch, sb) in &live.branch_replicas {
-            let head = if branch == id { tab.doc.as_ref() } else { sb.view.document() };
+            let open = self.docs.iter().find(|d| d.branch_of.as_ref().is_some_and(|(m, b)| m == main && b == branch));
+            let head = open.map_or(sb.view.document(), |d| d.doc.as_ref());
             let base = figcraft_collab::diff_restoring(file, sb.base.document()).ok()?.changes;
             let head = figcraft_collab::diff_restoring(&sb.base, head).ok()?.changes;
             total = total.saturating_add(encoded(&base)?).saturating_add(encoded(&head)?);
         }
         Some(total)
+    }
+
+    /// Every live session's marked PDF pages ([`Live::pdf_pictures`]), to put back with
+    /// [`Session::restore_live_pdf_pictures`] when a command fails.
+    pub(crate) fn live_pdf_pictures(&self) -> Vec<(SessionId, BTreeSet<String>)> {
+        self.live.sessions.iter().filter(|(_, l)| !l.pdf_pictures.is_empty()).map(|(id, l)| (*id, l.pdf_pictures.clone())).collect()
+    }
+
+    /// Put the marked PDF pages back as [`Session::live_pdf_pictures`] found them: a failed command
+    /// (a batch among them) is rolled back, the pages it placed with it.
+    pub(crate) fn restore_live_pdf_pictures(&mut self, marked: Vec<(SessionId, BTreeSet<String>)>) {
+        let mut marked: BTreeMap<SessionId, BTreeSet<String>> = marked.into_iter().collect();
+        for (id, live) in &mut self.live.sessions {
+            live.pdf_pictures = marked.remove(id).unwrap_or_default();
+        }
     }
 }
 

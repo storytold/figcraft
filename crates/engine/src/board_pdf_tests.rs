@@ -342,6 +342,52 @@ fn a_pdf_on_a_branch_already_holding_pages_fits_what_the_server_keeps_of_branche
 }
 
 #[test]
+fn a_picture_after_a_pdf_on_a_branch_holding_pages_stays_within_what_the_server_keeps() {
+    let limits = figcraft_collab::Limits { max_message_bytes: OPEN_SERVER_MESSAGE, ..Default::default() };
+    let mut room = Room::new_with_limits(board().doc().unwrap().clone(), 2, 41, limits);
+    room.settle();
+    let id = room.s(0).execute("branch.create", &json!({"name": "Scans"})).unwrap()["id"].as_str().unwrap().to_string();
+    room.settle();
+    room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(2, 24)})).unwrap();
+    room.settle();
+    // A third page fits; a picture as large after it, before the sync, fits one edit but not
+    // what the server keeps of the branches.
+    let out = room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(1, 25), "x": 0, "y": 700})).unwrap();
+    assert_eq!(ids(&out).len(), 1, "{out}");
+    let err = room.s(0).execute("file.import", &noise_import(1120, 26)).unwrap_err().to_string();
+    assert!(err.contains("shared branches"), "{err}");
+    room.settle();
+    assert!(!room.s(0).message.as_deref().unwrap_or_default().contains("refused"), "{:?}", room.s(0).message);
+    let placed = room.s(0).doc().unwrap().images.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(placed.len(), 3);
+    let theirs = branch_head(room.s(1), &id).unwrap();
+    assert!(placed.iter().all(|k| theirs.images.contains_key(k)), "everyone has the pages");
+}
+
+#[test]
+fn a_failed_batch_leaves_no_pdf_pages_marked() {
+    let pdf = heavy_pdf(1, 27);
+    // The page's picture, placed off line.
+    let mut off = board();
+    off.execute("board.placePdf", &json!({"data": pdf})).unwrap();
+    let page = off.doc().unwrap().images.values().next().and_then(|d| d.bytes()).unwrap().to_vec();
+    let mut room = Room::new(board().doc().unwrap().clone(), 2, 42);
+    let batch = json!({"commands": [
+        {"command": "board.placePdf", "params": {"data": pdf}},
+        {"command": "node.set", "params": {"id": 999_999, "props": {"name": "nobody"}}},
+    ]});
+    room.s(0).execute("command.batch", &batch).unwrap_err();
+    // The same picture placed as an ordinary one, with another past what a PDF's pages may
+    // take beside it: ordinary pictures are not held to it.
+    let same = json!({"data": base64::engine::general_purpose::STANDARD.encode(page), "name": "scan.png", "x": 0, "y": 0});
+    let batch = json!({"commands": [{"command": "file.import", "params": same}, {"command": "file.import", "params": noise_import(1400, 28)}]});
+    room.s(0).execute("command.batch", &batch).unwrap();
+    assert_eq!(room.s(0).doc().unwrap().images.len(), 2);
+    room.settle();
+    room.check();
+}
+
+#[test]
 fn pdf_pages_brought_back_unsent_still_count() {
     let mut room = Room::new(board().doc().unwrap().clone(), 2, 40);
     room.settle();

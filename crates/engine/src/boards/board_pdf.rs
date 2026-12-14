@@ -93,6 +93,9 @@ fn waiting_in(s: &Session, uid: u64) -> Vec<(&str, usize)> {
 /// Room for the layers of the pages a PDF places, beside their pictures, in what the server keeps
 /// of a file's shared branches.
 const BRANCH_LIST_MARGIN: usize = 256 << 10;
+/// Room for what the server's message of a file's shared branches carries beside their changes
+/// (their names, times and states).
+const BRANCH_LIST_FRAMING: usize = 64 << 10;
 
 /// The largest message the server of tab `uid`'s live session takes ([`server_message`]).
 fn message_of(s: &Session, uid: u64) -> usize {
@@ -136,6 +139,17 @@ pub(crate) fn check_waiting_pictures(s: &Session, id: &str) -> Result<()> {
                 format!(
                     "with the pages of a PDF placed in the same edit, its pictures would pass the {} MB placed at once: place fewer at a time",
                     megabytes(whole)
+                ),
+            ));
+        }
+        // On a shared branch, what the server keeps of the file's branches with this edit in it.
+        let message = message_of(s, ds.uid);
+        if s.live_branch_list_bytes(ds.uid).is_some_and(|kept| kept.saturating_add(BRANCH_LIST_FRAMING) > message) {
+            return Err(bad(
+                id,
+                format!(
+                    "with the pages of a PDF placed on this branch, this file's shared branches would pass the {} MB its server keeps of them",
+                    megabytes(message)
                 ),
             ));
         }

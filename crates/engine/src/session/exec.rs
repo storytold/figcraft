@@ -163,6 +163,8 @@ impl Session {
             ds.end_preview();
         }
         let before = self.ds().ok().map(|d| (d.doc.clone(), d.selection.clone(), d.page, d.uid));
+        // A failed command doesn't leave the PDF pages it placed marked.
+        let pdf_pictures_before = self.live_pdf_pictures();
         // Cut and copy write the clipboard before a later check can refuse the command.
         let clipboard_before = self.clipboard.clone();
         // A failed command must not count a document selection made by a nested batch.
@@ -228,6 +230,7 @@ impl Session {
                     ds.page = page;
                 }
                 self.clipboard = clipboard_before;
+                self.restore_live_pdf_pictures(pdf_pictures_before);
                 self.document_selection_revision = selection_revision_before;
             }
         }

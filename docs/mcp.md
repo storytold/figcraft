@@ -1303,7 +1303,9 @@ one undo step and returns the ids it made:
   takes the pictures waiting in that file past the budget (another picture placed after the PDF,
   in that tab or after switching tabs and back) is refused, and in a batch so is the whole
   batch. Pages an undo, redo or failed batch brings back before they went out count the same
-  way. A damaged or encrypted file (with
+  way, and pages a failed command placed don't. On a shared branch, such a command is also
+  refused when it would take the file's shared branches past what the server keeps of them.
+  A damaged or encrypted file (with
   or without a password), one whose page list names a page it lacks (or a part of the list that
   can't be read), and one with a page that
   can't be drawn whole (a picture that fails to decode, or content it names but lacks), is
