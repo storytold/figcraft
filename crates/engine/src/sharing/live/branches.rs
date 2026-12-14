@@ -108,20 +108,68 @@ fn from_status(s: BranchStatus) -> BranchState {
     }
 }
 
+/// Review notes of one branch the server never took: kept by the tab they were written in and the
+/// file it showed (its path, its session on the server), so they are there when the file opens
+/// again in another tab.
+pub(super) struct ReviewDrafts {
+    tab: u64,
+    path: Option<String>,
+    session: Option<u64>,
+    branch: String,
+    notes: Vec<(String, BranchReview)>,
+}
+
+impl ReviewDrafts {
+    /// Of the file in tab `tab`, saved at `path`, in server session `session`.
+    fn of(&self, tab: u64, path: Option<&str>, session: Option<u64>) -> bool {
+        let same_path = self.path.as_deref().zip(path).is_some_and(|(a, b)| crate::file_access::same_file(a, b));
+        self.tab == tab || same_path || (session.is_some() && self.session == session)
+    }
+}
+
+/// The server session `live` is in (the same for the file each time it is joined).
+fn server_session(live: &super::Live) -> Option<u64> {
+    live.client.as_ref().map(|c| c.resume().session)
+}
+
 impl super::Lives {
-    fn keep_review_drafts(&mut self, main: u64, id: &str, pending: impl IntoIterator<Item = PendingReview>) {
-        for p in pending {
-            self.review_drafts.entry((main, id.to_owned())).or_default().push((p.reviewer, p.review));
+    /// Keep `pending` as drafts of branch `id` of the file in tab `main`, saved at `path` (for a tab
+    /// closed since: where it was) and in server session `session`.
+    fn keep_review_drafts(
+        &mut self,
+        main: u64,
+        path: Option<String>,
+        session: Option<u64>,
+        id: &str,
+        pending: impl IntoIterator<Item = PendingReview>,
+    ) {
+        let mut notes = pending.into_iter().map(|p| (p.reviewer, p.review)).peekable();
+        if notes.peek().is_none() {
+            return;
         }
+        let path = path.or_else(|| self.closed_files.get(&main).cloned());
+        let drafts = match self.review_drafts.iter().position(|d| d.tab == main && d.branch == id) {
+            Some(i) => &mut self.review_drafts[i],
+            None => {
+                self.review_drafts.push(ReviewDrafts { tab: main, path: None, session: None, branch: id.to_owned(), notes: Vec::new() });
+                let last = self.review_drafts.len() - 1;
+                &mut self.review_drafts[last]
+            }
+        };
+        drafts.path = drafts.path.take().or(path);
+        drafts.session = drafts.session.or(session);
+        drafts.notes.extend(notes);
     }
 
     /// A session that is over (left, or failed for good) keeps the notes the server never
     /// acknowledged as drafts.
     pub(super) fn keep_unacknowledged_reviews(&mut self, live: &mut super::Live) {
         let Some(main) = live.doc_uid else { return };
+        let session = server_session(live);
         for (id, pending) in std::mem::take(&mut live.pending_reviews) {
-            self.keep_review_drafts(main, &id, pending);
+            self.keep_review_drafts(main, None, session, &id, pending);
         }
+        self.closed_files.remove(&main);
     }
 }
 
@@ -135,17 +183,43 @@ impl Session {
         self.live.doc(main).and_then(|l| l.info.as_ref()).map(|i| i.name.clone()).unwrap_or_else(|| crate::cmd::comment::user_name(self))
     }
 
-    /// Unsent notes stay available even after the server closes the branch.
-    pub fn branch_review_drafts(&self, main: u64, id: &str) -> &[(String, BranchReview)] {
-        self.live.review_drafts.get(&(main, id.to_owned())).map(Vec::as_slice).unwrap_or_default()
+    /// Unsent notes stay available even after the server closes the branch, and after the file
+    /// is closed and opened again (from the same path, or joined in the same session).
+    pub fn branch_review_drafts(&self, main: u64, id: &str) -> Vec<(String, BranchReview)> {
+        let (path, session) = self.drafts_file(main);
+        self.live
+            .review_drafts
+            .iter()
+            .filter(|d| d.branch == id && d.of(main, path.as_deref(), session))
+            .flat_map(|d| d.notes.iter().cloned())
+            .collect()
     }
 
     pub(crate) fn dismiss_review_drafts(&mut self, main: u64, id: String) {
-        self.live.review_drafts.remove(&(main, id));
+        let (path, session) = self.drafts_file(main);
+        self.live.review_drafts.retain(|d| !(d.branch == id && d.of(main, path.as_deref(), session)));
     }
 
     pub(super) fn keep_review_drafts(&mut self, main: u64, id: &str, pending: impl IntoIterator<Item = PendingReview>) {
-        self.live.keep_review_drafts(main, id, pending);
+        let (path, session) = self.drafts_file(main);
+        self.live.keep_review_drafts(main, path, session, id, pending);
+    }
+
+    /// The tab with uid `main` closes: the review notes its session keeps belong to its file.
+    pub(crate) fn review_drafts_tab_closed(&mut self, main: u64) {
+        let Some(path) = self.docs.iter().find(|d| d.uid == main).and_then(|d| d.path.clone()) else { return };
+        for d in self.live.review_drafts.iter_mut().filter(|d| d.tab == main) {
+            d.path.get_or_insert_with(|| path.clone());
+        }
+        if self.live.doc(main).is_some_and(|l| !l.pending_reviews.is_empty()) {
+            self.live.closed_files.insert(main, path);
+        }
+    }
+
+    /// Where the file in tab `main` is saved, and the server session it is in.
+    fn drafts_file(&self, main: u64) -> (Option<String>, Option<u64>) {
+        let path = self.docs.iter().find(|d| d.uid == main).and_then(|d| d.path.clone());
+        (path, self.live.doc(main).and_then(server_session))
     }
 
     /// Shared decisions become visible on server confirmation, in the same order for all peers.
@@ -326,6 +400,11 @@ impl Session {
                 continue;
             }
             if live.is_none() {
+                // Not inside a command group: a failed one puts its documents back as they were,
+                // the merge in them, so the marker that keeps it out of saves stays until it ends.
+                if self.group_depth > 0 {
+                    continue;
+                }
                 self.merge_left_undecided(i);
             }
             self.docs[i].pending_merge = None;
@@ -590,6 +669,18 @@ impl Session {
         let covered = match &ev {
             BranchEvent::Edited { id, rev, .. } | BranchEvent::UpdatedFromMain { id, rev, .. } | BranchEvent::Reviewed { id, rev, .. } => {
                 self.live.doc(main_uid).and_then(|l| l.branch_replicas.get(id)).is_some_and(|b| *rev <= b.rev)
+            }
+            // A branch is created once: when the server's list already has it (in step, or no longer
+            // active), its creation is old news.
+            BranchEvent::Created { branch, .. } => {
+                let replica = self.live.doc(main_uid).and_then(|l| l.branch_replicas.get(&branch.id));
+                let closed = self
+                    .docs
+                    .iter()
+                    .find(|d| d.uid == main_uid)
+                    .and_then(|m| m.branches.iter().find(|b| b.id == branch.id))
+                    .is_some_and(|b| b.state != BranchState::Active);
+                closed || replica.is_some_and(|b| b.confirmed_on_server && branch.rev <= b.rev)
             }
             _ => false,
         };

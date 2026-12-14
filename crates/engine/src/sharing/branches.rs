@@ -568,16 +568,14 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     }
     // Flush any local edits on a shared branch before merging into main so the server already
     // holds every node/entry the merge brings in.
-    if from == Side::Branch {
-        s.live_branch_edit(main_uid, &id);
-        // The merge takes the branch from its tab: one behind would merge an older design under
-        // the server's current revision.
-        if s.live_branch_tab_behind(main_uid, &id) {
-            return Err(disabled(
-                cmd,
-                "the branch's tab is behind the session: close its version preview or finish what's under way there, then merge",
-            ));
-        }
+    s.live_branch_edit(main_uid, &id);
+    // Both take the branch from its tab: one behind would merge an older design under the server's
+    // current revision, or send the branch back to it.
+    if s.live_branch_tab_behind(main_uid, &id) {
+        return Err(disabled(
+            cmd,
+            "the branch's tab is behind the session: close its version preview or finish what's under way there, then try again",
+        ));
     }
     let no_ids = |why: String| disabled(cmd, format!("can't give what the branch adds ids in this live session: {why}"));
     // The branch as Review and merge shows it ([`for_merge`]), merging or updating from main.
@@ -759,10 +757,18 @@ pub fn review_with_documents(s: &Session, mi: usize, bi: usize) -> Result<(Revie
     // What merging would go by; when your id space is full the merge says so, and the review shows
     // the branch as it is.
     let live = s.docs.get(mi).and_then(|m| s.live_client_id("branch.review", m.uid).ok().flatten());
-    let (base, head, main) = match for_merge(s, mi, bi, live) {
+    let (base, head, mut main) = match for_merge(s, mi, bi, live) {
         Ok(Some((base, head, main, _))) => (base, head, main),
         _ => documents(s, mi, bi).ok_or(EngineError::NoDocument)?,
     };
+    // Another branch's merge the server hasn't decided is not main's yet: compared without it, or
+    // not until it is decided when the edits since can't be told apart from it.
+    if let Some(p) = s.docs.get(mi).and_then(|m| m.pending_merge.as_ref()).filter(|p| p.branch != b.id) {
+        main = p.taken_out_of(&main).map_err(|_| {
+            let name = s.docs[mi].branches.iter().find(|x| x.id == p.branch).map_or("another branch", |x| x.name.as_str());
+            disabled("branch.review", format!("waiting for the server to decide the merge of “{name}”: try again once it has"))
+        })?;
+    }
     let plan = merge::plan(&base, &head, &main).map_err(|e| EngineError::Other(e.to_string()))?;
     let review = Review {
         id: b.id.clone(),

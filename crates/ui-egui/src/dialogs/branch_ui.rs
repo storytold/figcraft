@@ -268,23 +268,25 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             if decision == Decision::Requested {
                 params["reviewer"] = json!(view.reviewer);
             }
-            if let Some(result) = app.run(cmd, params)
+            if let Some(result) = run_on(app, view.main, cmd, params)
                 && let Some(name) = result["reviewer"].as_str()
             {
                 view.submitted = Some((name.to_owned(), BranchReview { decision, note: view.note.clone() }));
             }
         }
         Some(Action::DismissDrafts) => {
-            app.run("branch.dismissReviewDrafts", json!({"id":view.id}));
+            run_on(app, view.main, "branch.dismissReviewDrafts", json!({"id":view.id}));
         }
         Some(Action::Update) => {
-            if app.run("branch.updateFromMain", json!({"id": view.id, "resolutions": resolutions()})).is_some() {
+            if run_on(app, view.main, "branch.updateFromMain", json!({"id": view.id, "resolutions": resolutions()})).is_some() {
                 app.toast(tr("Branch updated from main"));
                 view.picks.clear();
             }
         }
         Some(Action::Merge) => {
-            if let Some(result) = app.run("branch.merge", json!({"id": view.id, "resolutions": resolutions(), "confirmChangesRequested": warning})) {
+            if let Some(result) =
+                run_on(app, view.main, "branch.merge", json!({"id": view.id, "resolutions": resolutions(), "confirmChangesRequested": warning}))
+            {
                 app.toast(if result["pending"] == true { tr("Merge submitted") } else { tr("Branch merged") });
                 view.awaiting_merge = result["pending"] == true;
                 open = view.awaiting_merge;
@@ -296,6 +298,23 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     if open {
         app.ui.branch_review = Some(view);
     }
+}
+
+/// Run `cmd` on the file the dialog shows (the tab with uid `main`), whichever tab is in front:
+/// branch commands act on the file in front. The tab in front stays there unless `cmd` moved it.
+fn run_on(app: &mut FigApp, main: u64, cmd: &str, params: serde_json::Value) -> Option<serde_json::Value> {
+    let front = app.session.docs.get(app.session.active).map(|d| (d.uid, d.branch_of.as_ref().map(|(m, _)| *m)));
+    if front.is_some_and(|(uid, of)| uid == main || of == Some(main)) {
+        return app.run(cmd, params);
+    }
+    let mi = app.session.docs.iter().position(|d| d.uid == main)?;
+    app.session.active = mi;
+    let result = app.run(cmd, params);
+    let still = app.session.docs.get(app.session.active).is_some_and(|d| d.uid == main);
+    if still && let Some(i) = front.and_then(|(uid, _)| app.session.docs.iter().position(|d| d.uid == uid)) {
+        app.session.active = i;
+    }
+    result
 }
 
 /// A section title with a count.

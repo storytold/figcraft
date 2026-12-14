@@ -557,6 +557,8 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     cancel_saves(s, uid);
     let active_uid = s.docs.get(s.active).map(|d| d.uid);
     s.remember_view(i);
+    // Review notes its session never sent stay with the file, for when it opens again.
+    s.review_drafts_tab_closed(uid);
     s.remove_tabs(|d| d.uid == uid);
     s.restore_closed(uid);
     if let Some(path) = reopenable {

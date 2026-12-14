@@ -353,7 +353,11 @@ impl Live {
 pub struct Lives {
     link: Option<Box<dyn LiveLink>>,
     sessions: BTreeMap<SessionId, Live>,
-    review_drafts: BTreeMap<(u64, String), Vec<(String, figcraft_doc::branch_review::BranchReview)>>,
+    /// Review notes the server never took, kept by the file they were written in.
+    review_drafts: Vec<branches::ReviewDrafts>,
+    /// The files of closed tabs whose session still has reviews on their way (their path): notes
+    /// it keeps once it ends belong to that file.
+    closed_files: BTreeMap<u64, String>,
     /// The last session id handed out.
     last: SessionId,
     /// A pass over the server's waiting batches ran out of time with some left

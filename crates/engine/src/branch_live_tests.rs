@@ -1222,25 +1222,59 @@ fn reviewer_decisions_reach_the_branch_owner() {
 fn a_peers_branch_edit_made_during_a_reconnect_reaches_main_after_a_version_preview() {
     let mut room = Room::new(base(), 2, 91);
     room.settle();
-    let (_, rect) = frame_and_rect(room.server.document());
+    let (frame, rect) = frame_and_rect(room.server.document());
     let id = ok(room.s(0), "branch.create", json!({"name":"Preview"}))["id"].clone();
     room.settle();
     // The branch's tab shows one of its versions while its connection drops.
     ok(room.s(0), "version.preview", json!({"index":0}));
+    room.disconnect(0);
+    ok(room.s(1), "node.set", json!({"id":frame,"props":{"name":"Main edit"}}));
+    ok(room.s(1), "branch.open", json!({"id":id}));
+    ok(room.s(1), "node.set", json!({"id":rect,"props":{"name":"Peer edit"}}));
+    room.settle();
+    room.reconnect(0);
+    room.settle();
+    for cmd in ["branch.merge", "branch.updateFromMain"] {
+        let err = room.s(0).execute(cmd, &json!({"id":id})).unwrap_err().to_string();
+        assert!(err.contains("behind"), "{cmd}: {err}");
+    }
+    ok(room.s(0), "version.exitPreview", json!({}));
+    room.settle();
+    assert_eq!(room.s(0).ds().unwrap().doc.node(rect).unwrap().name, "Peer edit", "the tab took the branch as it is now");
+    ok(room.s(0), "branch.updateFromMain", json!({"id":id}));
+    room.settle();
+    let peer = room.s(1).ds().unwrap();
+    assert_eq!(peer.doc.node(rect).unwrap().name, "Peer edit", "updating from main kept the peer's edit");
+    assert_eq!(peer.doc.node(frame).unwrap().name, "Main edit");
+    ok(room.s(0), "branch.merge", json!({"id":id}));
+    room.settle();
+    assert_eq!(room.server.document().node(rect).unwrap().name, "Peer edit");
+}
+
+#[test]
+fn a_creation_that_waited_for_a_version_preview_leaves_the_branch_mergeable_after_a_reconnect() {
+    let mut room = Room::new(base(), 2, 93);
+    room.settle();
+    let (_, rect) = frame_and_rect(room.server.document());
+    // The branch's own tab shows its first version before the server confirms the branch: the
+    // confirmation waits for it.
+    let id = ok(room.s(0), "branch.create", json!({"name":"Preview"}))["id"].clone();
+    ok(room.s(0), "version.preview", json!({"index":0}));
+    room.settle();
+    // A peer changes the branch while the connection is down: only the list on reconnect has it.
     room.disconnect(0);
     ok(room.s(1), "branch.open", json!({"id":id}));
     ok(room.s(1), "node.set", json!({"id":rect,"props":{"name":"Peer edit"}}));
     room.settle();
     room.reconnect(0);
     room.settle();
-    let err = room.s(0).execute("branch.merge", &json!({"id":id})).unwrap_err().to_string();
-    assert!(err.contains("behind"), "{err}");
     ok(room.s(0), "version.exitPreview", json!({}));
     room.settle();
     assert_eq!(room.s(0).ds().unwrap().doc.node(rect).unwrap().name, "Peer edit", "the tab took the branch as it is now");
     ok(room.s(0), "branch.merge", json!({"id":id}));
     room.settle();
     assert_eq!(room.server.document().node(rect).unwrap().name, "Peer edit");
+    assert_eq!(ok(room.s(1), "branch.list", json!({}))[0]["state"], "merged", "the server took the merge as current");
 }
 
 #[test]
@@ -1472,6 +1506,48 @@ fn rejoin(s: &mut Session, script: &Arc<Mutex<Script>>, server: &mut figcraft_co
     s.live_poll();
     exchange(s, script, server, peer);
     peer
+}
+
+#[test]
+fn decisions_that_arrive_with_the_end_of_the_session_still_count() {
+    // With nothing in the way, and with a version shown over the design the answer is for.
+    for (merge, busy) in [(true, false), (true, true), (false, false), (false, true)] {
+        let doc = base();
+        let (_, rect) = frame_and_rect(&doc);
+        let (mut s, script, mut server, peer) = reviewing_guest(&doc);
+        let main = s.docs[s.active].uid;
+        let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+        exchange(&mut s, &script, &mut server, peer);
+        ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Proposal"}}));
+        exchange(&mut s, &script, &mut server, peer);
+        if merge {
+            assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
+        } else {
+            ok(&mut s, "branch.requestReview", json!({"id":id,"reviewer":"Pat","note":"Spacing"}));
+        }
+        if busy {
+            if merge {
+                let index = s.docs.iter().position(|d| d.uid == main).unwrap();
+                ok(&mut s, "doc.switch", json!({"index":index}));
+            }
+            ok(&mut s, "version.preview", json!({"index":0}));
+        }
+        // The server's answer and the end of the session arrive together.
+        s.live_sync();
+        let mut events = relay(&script, &mut server, peer);
+        events.push(Event::Ended { reason: "The server stopped".into() });
+        push(&script, events);
+        s.live_poll();
+        if merge {
+            let m = s.docs.iter().find(|d| d.uid == main).unwrap();
+            assert_eq!(m.doc.node(rect).unwrap().name, "Proposal", "the accepted merge stays (busy {busy})");
+            assert_eq!(server.document().node(rect).unwrap().name, "Proposal");
+            assert!(m.branches.iter().any(|b| b.id == id && b.state == figcraft_format::BranchState::Merged), "the merge was decided");
+        } else {
+            assert_eq!(ok(&mut s, "branch.reviewDrafts", json!({"id":id})), json!([]), "an accepted review is no draft (busy {busy})");
+            assert_eq!(ok(&mut s, "branch.review", json!({"id":id}))["reviewers"]["Pat"]["note"], "Spacing");
+        }
+    }
 }
 
 #[test]
@@ -1710,6 +1786,42 @@ fn a_session_ending_during_a_gesture_leaves_no_way_back_to_the_merge() {
 }
 
 #[test]
+fn another_branchs_review_leaves_out_a_merge_the_server_hasnt_decided() {
+    let doc = base();
+    let (_, rect) = frame_and_rect(&doc);
+    let (mut s, script, mut server, peer) = reviewing_guest(&doc);
+    let main = s.active;
+    let merged = ok(&mut s, "branch.create", json!({"name":"Merged"}))["id"].clone();
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "node.set", json!({"id":rect,"props":{"name":"Proposal"}}));
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    let other = ok(&mut s, "branch.create", json!({"name":"Other"}))["id"].clone();
+    exchange(&mut s, &script, &mut server, peer);
+    assert_eq!(ok(&mut s, "branch.merge", json!({"id":merged}))["pending"], true);
+    let review = ok(&mut s, "branch.review", json!({"id":other}));
+    assert_eq!(review["main"]["layers"], json!([]), "the undecided merge isn't a change on main: {review}");
+    // Accepted, it is.
+    exchange(&mut s, &script, &mut server, peer);
+    let review = ok(&mut s, "branch.review", json!({"id":other}));
+    assert_ne!(review["main"]["layers"], json!([]));
+}
+
+#[test]
+fn a_group_that_leaves_polls_and_fails_keeps_the_undecided_merge_out() {
+    let (mut s, _script, _server, _peer, _, _, rect) = merge_waiting();
+    let failed = s.grouped("Leave and fail", |s| {
+        s.execute("collab.leave", &json!({}))?;
+        s.live_poll();
+        Err::<(), _>(crate::EngineError::Other("failed".into()))
+    });
+    assert!(failed.is_err());
+    let path = temp_file("group-left");
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    assert_ne!(saved_name(&path, rect), "Proposal", "the merge the server never decided isn't saved");
+}
+
+#[test]
 fn a_batch_that_leaves_and_fails_keeps_the_undecided_merge_out() {
     let (mut s, _script, _server, _peer, id, _, rect) = merge_waiting();
     let batch = |merge: Value| json!({"commands": [{"command": "collab.leave"}, {"command": "branch.merge", "params": {"id": merge}}]});
@@ -1733,6 +1845,28 @@ fn leaving_keeps_unacknowledged_review_notes_as_drafts() {
     ok(&mut s, "collab.leave", json!({}));
     let drafts = ok(&mut s, "branch.reviewDrafts", json!({"id":id}));
     assert_eq!(drafts[0][1]["note"], "Check the spacing");
+}
+
+#[test]
+fn unacknowledged_review_notes_are_there_when_the_closed_file_opens_again() {
+    let (mut s, script, mut server, peer) = reviewing_guest(&base());
+    let main = s.active;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].clone();
+    exchange(&mut s, &script, &mut server, peer);
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    let path = temp_file("closed-with-drafts");
+    ok(&mut s, "file.saveAs", json!({"path":path}));
+    ok(&mut s, "branch.requestReview", json!({"id":id,"reviewer":"Pat","note":"Check the spacing"}));
+    assert!(!s.ds().unwrap().is_dirty(), "closing doesn't ask");
+    ok(&mut s, "file.close", json!({}));
+    // The session of a closed tab ends.
+    s.live_sync();
+    ok(&mut s, "file.open", json!({"path":path}));
+    let _ = std::fs::remove_file(&path);
+    let drafts = ok(&mut s, "branch.reviewDrafts", json!({"id":id}));
+    assert_eq!(drafts[0][1]["note"], "Check the spacing");
+    ok(&mut s, "branch.dismissReviewDrafts", json!({"id":id}));
+    assert_eq!(ok(&mut s, "branch.reviewDrafts", json!({"id":id})), json!([]));
 }
 
 #[test]

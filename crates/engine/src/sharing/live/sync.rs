@@ -1,3 +1,4 @@
+use figcraft_collab::message::BranchEvent;
 use figcraft_doc::NodeId;
 
 use super::host::hosting_json;
@@ -267,16 +268,8 @@ impl Session {
                     return;
                 }
             }
-            for (branch, doc) in client.take_merges() {
-                let doc = super::events::with_own_library(&self.docs, uid, doc);
-                if let Some(m) = self.docs.iter_mut().find(|m| m.uid == uid)
-                    && let Some(b) = m.branches_mut().iter_mut().find(|b| b.id == branch)
-                {
-                    b.state = figcraft_format::BranchState::Merged;
-                    let name = format!("Merged “{}”", b.name);
-                    crate::cmd::file::add_version_of(m, doc, &name, "", false);
-                }
-            }
+            let merges = client.take_merges();
+            self.record_merges(uid, merges);
         }
         if !still_waiting.is_empty()
             && let Some(live) = self.live.sessions.get_mut(&id)
@@ -297,6 +290,58 @@ impl Session {
             self.live.send(id, out);
             self.apply_remote(uid, doc);
         }
+    }
+
+    /// Branch merges the server accepted in document `uid`: each branch is merged, and main keeps a
+    /// version of the design the merge made.
+    fn record_merges(&mut self, uid: u64, merges: Vec<(String, figcraft_doc::Document)>) {
+        for (branch, doc) in merges {
+            let doc = super::events::with_own_library(&self.docs, uid, doc);
+            if let Some(m) = self.docs.iter_mut().find(|m| m.uid == uid)
+                && let Some(b) = m.branches_mut().iter_mut().find(|b| b.id == branch)
+            {
+                b.state = figcraft_format::BranchState::Merged;
+                let name = format!("Merged “{}”", b.name);
+                crate::cmd::file::add_version_of(m, doc, &name, "", false);
+            }
+        }
+    }
+
+    /// Session `id` is ending: what the server decided before it ended still stands, though it
+    /// waited here (behind a gesture or preview, or in this same poll). The file's tab stops what
+    /// it shows over its design (a gesture is cancelled, previews end, as when an undecided merge
+    /// is rolled back) so that all of it applies; behind a busy branch tab, the branch's review
+    /// answers still do. A review or merge the server accepted is then neither kept as a draft nor
+    /// rolled back as undecided.
+    pub(super) fn live_take_decisions(&mut self, id: SessionId) {
+        let Some(uid) = self.live.sessions.get(&id).filter(|l| !l.deferred.is_empty()).and_then(|l| l.doc_uid) else { return };
+        if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
+            if let Some(gesture) = ds.interaction.take() {
+                ds.doc = gesture.doc;
+                ds.selection = gesture.selection;
+            }
+            if let Some(base) = ds.text_preview.take() {
+                ds.doc = base;
+            }
+            ds.end_preview();
+        }
+        loop {
+            let left = self.live.sessions.get(&id).map_or(0, |l| l.deferred.len());
+            self.live_deferred(id);
+            if self.live.sessions.get(&id).is_none_or(|l| l.deferred.is_empty() || l.deferred.len() >= left) {
+                break;
+            }
+        }
+        let waiting = self.live.sessions.get_mut(&id).map(|l| std::mem::take(&mut l.deferred)).unwrap_or_default();
+        for m in waiting {
+            if let ServerMsg::Branch(ev) = m
+                && matches!(*ev, BranchEvent::Reviewed { .. } | BranchEvent::ReviewRejected { .. })
+            {
+                self.live_branch_event(id, *ev);
+            }
+        }
+        // Merges the client heard back about are decided while the session is still here.
+        self.live_merges_decided();
     }
 
     /// Show the peer followed in session `id`: their viewport (and their page, in the session's

@@ -272,6 +272,8 @@ impl Session {
             Event::Ended { reason } => {
                 let joined = live.syncing() && live.role() == Some(Role::Guest);
                 let text = if behind.is_empty() { reason.clone() } else { format!("{}: {reason}", behind.trim_start()) };
+                // What came before the end (in this same poll too) was the server's last word.
+                self.live_take_decisions(id);
                 if joined {
                     // The tab says so and stays yours: it doesn't pass for a file of your own.
                     self.live_fail(id, reason);
