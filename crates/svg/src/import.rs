@@ -433,9 +433,13 @@ fn path(cx: &mut Ctx, p: &usvg::Path, parent: NodeId, base: Affine) {
         return;
     }
     let dashed = stroke.is_some_and(|s| s.dasharray().is_some_and(|d| !d.is_empty()));
+    // A lone cap where a dash ends right at each line's start has no place in a fitted pattern:
+    // that stroke is outlined as the file draws it.
+    let cut = stroke.is_some_and(starts_on_a_cut_dash);
     // A dashed stroke's pattern runs from where its path starts: a primitive that starts elsewhere
     // (or runs the other way) would move the dashes, so that path stays a vector.
     let shaped = shape::recognize(&local, stroke.is_none())
+        .filter(|_| !cut)
         .and_then(|prim| primitive(prim, world))
         .filter(|(kind, transform, w, h, radius)| !dashed || starts_alike(kind, *transform, *w, *h, *radius, &local, world));
     let (kind, transform, w, h, radius, lines) = match shaped {
@@ -479,8 +483,8 @@ fn path(cx: &mut Ctx, p: &usvg::Path, parent: NodeId, base: Affine) {
             // A stroke whose subpaths need different dash offsets can't be one layer's stroke: it
             // becomes its outline, dashed as the file dashes it and painted once as a fill, so
             // where parts overlap is painted once too.
-            let parts = by_dash_offset(stroked, stroke, length_scale(world));
-            let outlined = stroke.filter(|_| parts.len() > 1).and_then(|s| outlined_stroke(cx, p, s, stroked, at, world));
+            let outline_it = cut || offsets_differ(stroked, stroke, length_scale(world));
+            let outlined = stroke.filter(|_| outline_it).and_then(|s| outlined_stroke(cx, p, s, stroked, at, world));
             if split_fill || outlined.is_some() {
                 let mut layers = Vec::with_capacity(2);
                 if fill.is_some() {
@@ -565,20 +569,16 @@ fn outlined_stroke(cx: &mut Ctx, p: &usvg::Path, s: &usvg::Stroke, path: &BezPat
         .with_miter_limit(props.miter_limit)
         .with_dashes(f64::from(s.dashoffset()), pattern.clone());
     let mut outlines: Vec<BezPath> = Vec::new();
-    // Dashes laid out so far, over all subpaths: each restarts the pattern, so many short ones
-    // can add up past what the length alone allows.
-    let mut placed = 0.0;
+    // Dashes laid out over all subpaths: each restarts the pattern, so many short ones can add up
+    // past what the length alone allows.
+    let mut budget = MAX_OUTLINED_DASHES;
     for sub in figcraft_geom::split_subpaths(&stroked) {
+        let spans = dash_spans(&pattern, f64::from(s.dashoffset()), sub.perimeter(0.05), &mut budget)?;
         outlines.push(kurbo::stroke(sub.iter(), &style, &kurbo::StrokeOpts::default(), 0.01));
         // A dash with no length on the line draws only its caps, a dot the outliner leaves out:
         // drawn here where the file's own pattern puts it.
         if matches!(props.cap_start, StrokeCap::Round | StrokeCap::Square) {
-            let spans = dash_spans(&pattern, f64::from(s.dashoffset()), sub.perimeter(0.05))?;
-            placed += spans.len() as f64;
-            if placed > MAX_OUTLINED_DASHES {
-                return None;
-            }
-            outlines.extend(cap_dots(&sub, spans.iter().filter(|d| d.dot).map(|d| d.from), props.weight, props.cap_start));
+            outlines.extend(cap_dots(&sub, spans.filter(|d| d.dot).map(|d| d.from), props.weight, props.cap_start));
         }
     }
     for o in &mut outlines {
@@ -628,25 +628,54 @@ struct DashSpan {
 }
 
 /// The dashes `pattern` started `offset` into it puts along a line `len` long, as SVG lays them
-/// out: from the line's start, with no fitting. `None` past [`MAX_OUTLINED_DASHES`].
-fn dash_spans(pattern: &[f64], offset: f64, len: f64) -> Option<Vec<DashSpan>> {
+/// out, in order: from the line's start, with no fitting. The interval the start falls in (or
+/// that ends right at it) is placed cut to the line; after it, none from the line's end on. Each
+/// call spends its share of `budget` (the intervals it can lay out); `None`, spending nothing,
+/// when that is more than is left or the line can't be measured.
+fn dash_spans<'a>(pattern: &'a [f64], offset: f64, len: f64, budget: &mut f64) -> Option<impl Iterator<Item = DashSpan> + 'a> {
     let total: f64 = pattern.iter().sum();
-    if !(total > 0.0 && len.is_finite() && len >= 0.0) || len / total * pattern.len() as f64 > MAX_OUTLINED_DASHES {
+    if !(total > 0.0 && len.is_finite() && len >= 0.0) {
         return None;
     }
-    let mut pos = -(if offset.is_finite() { offset.rem_euclid(total) } else { 0.0 });
-    let mut out = Vec::new();
-    let mut i = 0;
-    while pos <= len {
-        let d = pattern.get(i % pattern.len()).copied().unwrap_or(0.0);
-        if i % 2 == 0 && pos + d >= 0.0 {
-            let (from, to) = (pos.max(0.0), (pos + d).min(len));
-            out.push(DashSpan { from, to, dot: to - from <= 1e-9 });
-        }
-        pos += d;
-        i += 1;
+    let cost = (len / total + 1.0) * pattern.len() as f64;
+    if cost > *budget {
+        return None;
     }
-    Some(out)
+    *budget -= cost;
+    let mut pos = -(if offset.is_finite() { offset.rem_euclid(total) } else { 0.0 });
+    let mut i = 0;
+    Some(std::iter::from_fn(move || {
+        while pos < len || pos <= 0.0 {
+            let (start, d, dash) = (pos, pattern.get(i % pattern.len()).copied().unwrap_or(0.0), i % 2 == 0);
+            pos += d;
+            i += 1;
+            if dash && start + d >= -DASH_EPSILON {
+                let (from, to) = (start.max(0.0), (start + d).min(len));
+                return Some(DashSpan { from, to: to.max(from), dot: to - from <= DASH_EPSILON });
+            }
+        }
+        None
+    }))
+}
+
+/// How near (in the file's units) a dash's end may come to a line's start and still meet it.
+const DASH_EPSILON: f64 = 1e-9;
+
+/// Whether stroke `s` starts each line right at the end of a dash with some length, which the file
+/// draws as a lone cap (round or square) that a stroke fitted to its lines leaves out.
+fn starts_on_a_cut_dash(s: &usvg::Stroke) -> bool {
+    let Some(pattern) = file_pattern(s).filter(|_| matches!(s.linecap(), usvg::LineCap::Round | usvg::LineCap::Square)) else {
+        return false;
+    };
+    let offset = f64::from(s.dashoffset());
+    let phase = if offset.is_finite() { offset.rem_euclid(pattern.iter().sum()) } else { 0.0 };
+    // Where each dash ends, from the pattern's start ([`dash_spans`] cuts a dash ending at the
+    // phase to a dot).
+    let mut end = 0.0;
+    pattern.iter().enumerate().any(|(i, d)| {
+        end += d;
+        i % 2 == 0 && *d > 0.0 && (end - phase).abs() <= DASH_EPSILON
+    })
 }
 
 /// Whether stroke `s` paints anything along `path` (in the file's own coordinates) by its own dash
@@ -655,9 +684,13 @@ fn dash_spans(pattern: &[f64], offset: f64, len: f64) -> Option<Vec<DashSpan>> {
 fn paints_any(path: &BezPath, s: &usvg::Stroke) -> bool {
     let Some(pattern) = file_pattern(s) else { return true };
     let dots = matches!(s.linecap(), usvg::LineCap::Round | usvg::LineCap::Square);
-    figcraft_geom::split_subpaths(&as_stroked(path)).iter().any(|sub| match dash_spans(&pattern, f64::from(s.dashoffset()), sub.perimeter(0.05)) {
-        Some(spans) => spans.iter().any(|d| if d.dot { dots } else { d.to - d.from > 1e-9 }),
-        None => true,
+    // One budget for every line: past it the rest isn't laid out, and the stroke counts as painted.
+    let mut budget = MAX_OUTLINED_DASHES;
+    figcraft_geom::split_subpaths(&as_stroked(path)).iter().any(|sub| {
+        match dash_spans(&pattern, f64::from(s.dashoffset()), sub.perimeter(0.05), &mut budget) {
+            Some(mut spans) => spans.any(|d| if d.dot { dots } else { d.to - d.from > DASH_EPSILON }),
+            None => true,
+        }
     })
 }
 
@@ -802,8 +835,8 @@ fn primitive(prim: Prim, world: Affine) -> Option<(NodeKind, Affine, f64, f64, f
 /// The stroke of `s` on a layer whose lengths `world` scales by `k`, stroking `lines` (each
 /// subpath's length on the layer and whether it closes; none for outlines that all close). A dash
 /// offset is converted for each line's own fit of the pattern ([`dash_offset`]); should the lines
-/// need different ones, the longest line's is taken (see [`by_dash_offset`], which splits such
-/// paths first).
+/// need different ones, the longest line's is taken (see [`offsets_differ`]: such paths are
+/// outlined first).
 pub(crate) fn stroke_props(s: &usvg::Stroke, k: f64, lines: &[(f64, bool)]) -> figcraft_doc::StrokeProps {
     let cap = match s.linecap() {
         usvg::LineCap::Round => StrokeCap::Round,
@@ -893,30 +926,22 @@ fn as_stroked(path: &BezPath) -> BezPath {
     out
 }
 
-/// The subpaths of `path` grouped by the dash offset stroke `s` (on a layer whose lengths are
-/// scaled by `k`) needs on each ([`dash_offset`]), each group one path, in the order they first
-/// come. One group, `path` itself, when they all take the same: a closed outline and an open line,
-/// or open lines that fit the pattern differently, mostly need different ones, and a layer has
-/// one.
-fn by_dash_offset(path: &BezPath, s: Option<&usvg::Stroke>, k: f64) -> Vec<BezPath> {
+/// Whether the subpaths of `path` need different dash offsets for stroke `s` (on a layer whose
+/// lengths are scaled by `k`; see [`dash_offset`]): a closed outline and an open line, or open
+/// lines that fit the pattern differently, mostly do, and a layer has one. Stops at the first
+/// that differs.
+fn offsets_differ(path: &BezPath, s: Option<&usvg::Stroke>, k: f64) -> bool {
     let Some(s) = s.filter(|s| s.dasharray().is_some_and(|d| !d.is_empty()) && s.dashoffset() != 0.0) else {
-        return vec![path.clone()];
+        return false;
     };
     let dashes: Vec<f64> = s.dasharray().unwrap_or(&[]).iter().map(|v| f64::from(*v) * k).collect();
     let phase = f64::from(s.dashoffset()) * k;
-    let mut groups: Vec<(f64, BezPath)> = Vec::new();
-    for sub in figcraft_geom::split_subpaths(path) {
-        let Some(&(len, closed)) = stroked_lines(&sub).first() else { continue };
+    let mut first = None;
+    figcraft_geom::split_subpaths(path).iter().any(|sub| {
+        let Some(&(len, closed)) = stroked_lines(sub).first() else { return false };
         let o = dash_offset(&dashes, phase, len, closed);
-        match groups.iter_mut().find(|(g, _)| (g - o).abs() < 1e-3) {
-            Some((_, p)) => p.extend(sub.elements().iter().copied()),
-            None => groups.push((o, sub)),
-        }
-    }
-    if groups.len() <= 1 {
-        return vec![path.clone()];
-    }
-    groups.into_iter().map(|(_, p)| p).collect()
+        (*first.get_or_insert(o) - o).abs() >= 1e-3
+    })
 }
 
 fn image(cx: &mut Ctx, img: &usvg::Image, id: &str, parent: NodeId, base: Affine, depth: usize) {

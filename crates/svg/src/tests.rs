@@ -632,6 +632,34 @@ fn a_dash_the_offset_ends_at_the_start_keeps_its_cap() {
     }
 }
 
+/// The same on a single line, which would otherwise become an editable line whose fitted pattern
+/// has no lone cap: the cap at the start, and nothing of the gap up to the far end.
+#[test]
+fn a_single_line_the_offset_starts_on_a_dash_end_keeps_its_cap() {
+    for cap in ["round", "square"] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><path d="M10 100 L30 100" fill="none" stroke="#000" stroke-width="4" stroke-linecap="{cap}" stroke-dasharray="10 30" stroke-dashoffset="10"/></svg>"##
+        );
+        assert_eq!(
+            inked_at(&svg, &[(9.5, 100.5), (15.5, 100.5), (25.5, 100.5), (29.5, 100.5)]),
+            vec![true, false, false, false],
+            "{cap}: the cap, then the gap"
+        );
+    }
+}
+
+/// A gap that ends right at a line's end leaves it empty: the next dash would start there, past
+/// the line, and draws no cap (runs of 5 and 30, so the stroke is outlined).
+#[test]
+fn a_dash_starting_at_a_lines_end_draws_no_cap() {
+    for cap in ["round", "square"] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><path d="M10 100 L15 100 M10 150 L40 150" fill="none" stroke="#000" stroke-width="4" stroke-linecap="{cap}" stroke-dasharray="10 10" stroke-dashoffset="15"/></svg>"##
+        );
+        assert_eq!(inked_at(&svg, &[(15.5, 100.5), (12.5, 100.5), (20.5, 150.5)]), vec![false, false, true], "{cap}: the short run stays empty");
+    }
+}
+
 /// Zero-length dashes with square caps on a single line, which stays an editable stroke, draw as
 /// square dots, as in the file.
 #[test]
