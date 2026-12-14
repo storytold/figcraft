@@ -218,7 +218,8 @@ offers a few example requests, or the connection choices when nothing is connect
   maximizes like any window (where FigCraft draws its own title bar, the chat's window has one too).
   It shows and works in the file in front of the window it was moved out of, so a turn sent from
   it is pinned to that window and file (`chat.window`, `chat.document`), whichever window was last
-  in front; *Ask agent…* or ⌘⇧M in another window brings it to the front and makes that window its
+  in front. With no file in front there (its last tab closed, or Home showing) a request isn't sent
+  to another window's file: the chat asks for a file to be opened in that window. *Ask agent…* or ⌘⇧M in another window brings it to the front and makes that window its
   own, with that file's selection (while a turn of another file runs, asked in another window or
   another tab of the same one, once that turn and the requests queued behind it are done: until then it
   stays where it is, without the keyboard, showing that turn's conversation, and its composer
@@ -226,7 +227,7 @@ offers a few example requests, or the connection choices when nothing is connect
   it to the front, keeping its file, as `agent.window {on: true}` does) and *Return chat to the
   side panel*. It stays open while that window shows Home or a presentation. Closing the window, or its *Return chat to the side panel* button, puts the
   conversation back in the side panel with its history. The window publishes its own screen-reader
-  tree, and session restore opens it again where it was (`agentWindow` on the window it came out
+  tree, and session restore opens it again where it was, at its size (`agentWindow` on the window it came out
   of). Not in the browser build, which has one window: the button isn't there, nor the command in the Actions palette.
 
 ## What it is

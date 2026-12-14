@@ -374,6 +374,7 @@ fn agent_window(app: &FigApp, id: Option<u64>) -> Option<SavedPlace> {
             maximized: geo.left_maximized(),
             monitor: geo.monitor(&app.monitors, &app.restore.screens),
             scale: geo.scale.filter(|_| geo.rect().is_some()),
+            size: Some([geo.size.x, geo.size.y]).filter(|s| s.iter().all(|n| n.is_finite() && *n > 0.0)),
         });
     }
     #[cfg(target_arch = "wasm32")]
@@ -388,10 +389,10 @@ fn agent_back(app: &mut FigApp, ctx: &Context, id: u64, saved: &SavedWindow) {
     if let Some(place) = &saved.agent_window {
         let at = SavedWindow { rect: place.rect, maximized: place.maximized, monitor: place.monitor, scale: place.scale, ..SavedWindow::default() };
         let mut geo = Geometry::of(&at, &app.monitors, &app.restore.screens);
-        // Saved without a place (a system that doesn't say where windows are): the chat's own
-        // size, not an editor window's.
+        // Saved without a place (a system that doesn't say where windows are): the size it had,
+        // or the chat's own default, not an editor window's.
         if place.rect.is_none() {
-            geo.size = crate::chat::WINDOW_SIZE;
+            geo.size = place.size.map_or(crate::chat::WINDOW_SIZE, |[w, h]| egui::vec2(w, h));
         }
         crate::chat::restore_window(app, ctx, id, geo);
     }

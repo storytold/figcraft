@@ -202,15 +202,19 @@ impl Agent {
         if let Some((kind, _)) = self.cli_session.take() {
             self.cli_seed = Some((kind, seed.unwrap_or_default()));
         } else {
-            self.reseed(seed);
+            self.reseed(seed, self.provider.kind);
         }
     }
 
     /// What a copy not yet started tells its new command-line conversation (a copy saved again
-    /// under another name before its first turn: [`fork`](Self::fork)).
-    fn reseed(&mut self, seed: Option<String>) {
-        if let (Some((_, s)), Some(seed)) = (self.cli_seed.as_mut(), seed) {
-            *s = seed;
+    /// under another name before its first turn: [`fork`](Self::fork)). A command-line agent of
+    /// `kind` that reported no conversation to resume is told too: its answers are only in `seed`.
+    fn reseed(&mut self, seed: Option<String>, kind: ApiKind) {
+        let Some(seed) = seed else { return };
+        match self.cli_seed.as_mut() {
+            Some((_, s)) => *s = seed,
+            None if kind.is_cli() => self.cli_seed = Some((kind, seed)),
+            None => {}
         }
     }
 
@@ -942,15 +946,19 @@ struct CliStart {
 /// Save a copy of the conversation saved at `from` to `to`, for a file saved under another name:
 /// the copy never resumes the original's command-line conversation but starts a new one told
 /// `seed`, what was said up to the save ([`Agent::fork`]), so the two files' conversations stay
-/// apart.
-pub fn fork_history(from: &Path, to: &Path, seed: Option<String>) -> Result<(), String> {
+/// apart. `cli` is the command-line agent the chat works with now, if any: a conversation it
+/// reported no session for keeps what was said in the copy all the same.
+pub fn fork_history(from: &Path, to: &Path, seed: Option<String>, cli: Option<ApiKind>) -> Result<(), String> {
     let mut file = ContextFile::read(from)?;
     if file.cli_session.take().is_some() {
         file.cli_seed = Some(seed.unwrap_or_default());
-    } else if file.cli_seed.is_some()
-        && let Some(seed) = seed
-    {
-        file.cli_seed = Some(seed);
+    } else if let Some(seed) = seed {
+        if file.cli_seed.is_some() {
+            file.cli_seed = Some(seed);
+        } else if let Some(kind) = cli.filter(|k| k.is_cli()) {
+            file.cli_kind = Some(kind);
+            file.cli_seed = Some(seed);
+        }
     }
     file.write(to)
 }
@@ -1276,7 +1284,7 @@ mod tests {
             agent.cli_session = Some((kind, "s-1".into()));
             agent.save_history(&original).expect("saved");
             // Saved under another name while open (the worker's copy) and while closed (the file's).
-            fork_history(&original, &copied, Some("Earlier: a blue card".into())).expect("copied");
+            fork_history(&original, &copied, Some("Earlier: a blue card".into()), Some(kind)).expect("copied");
             agent.fork(Some("Earlier: a blue card".into()));
             agent.save_history(&moved).expect("moved");
 
@@ -1304,19 +1312,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_copy_of_a_command_line_conversation_with_no_session_is_still_told_what_was_said() {
+        let dir = std::env::temp_dir().join(format!("figcraft-conv-fork-unreported-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let (original, moved, copied) = (dir.join("a.context.json"), dir.join("b.context.json"), dir.join("c.context.json"));
+        let agent = |kind: ApiKind| {
+            let (bridge, remote) = crate::bridge::pair("Test", Arc::new(|| {}));
+            drop(bridge);
+            Agent::new(Provider::new("CLI", kind, ""), remote)
+        };
+        for kind in [ApiKind::ClaudeCode, ApiKind::Codex, ApiKind::OpenCode] {
+            // A turn answered without reporting a conversation to resume.
+            let mut open = agent(kind);
+            open.cli_started(kind, None);
+            open.save_history(&original).expect("saved");
+            // Saved under another name while open (the worker's copy) and while closed (the file's).
+            open.fork(Some("Earlier: a blue card".into()));
+            open.save_history(&moved).expect("moved");
+            fork_history(&original, &copied, Some("Earlier: a blue card".into()), Some(kind)).expect("copied");
+            for path in [&moved, &copied] {
+                let mut b = agent(kind);
+                b.load_history(path).expect("loaded");
+                assert_eq!(b.cli_start(kind, "go").prompt, "Earlier: a blue card\n\ngo", "told the chat up to the save");
+            }
+        }
+        // A model the app talks to itself keeps its own messages: nothing to tell.
+        fork_history(&original, &copied, Some("Earlier".into()), Some(ApiKind::OpenAiCompletions)).expect("copied");
+        assert_eq!(ContextFile::read(&copied).expect("the copy").cli_seed, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A stand-in OpenCode in `dir`: it notes each turn's arguments and request in `calls.txt`
-    /// (`====` after each), waits for a `release` file, then answers "Done." in session `ses_new`.
+    /// (`====` after each), waits for a `release` file, then answers "Done.", in session `ses_orig`
+    /// when it resumes that one and in a new one, `ses_new`, otherwise.
     fn held_opencode(dir: &Path) -> PathBuf {
         let answer = [
-            r#"{"type":"step_start","sessionID":"ses_new","part":{"type":"step-start"}}"#,
-            r#"{"type":"text","sessionID":"ses_new","part":{"type":"text","text":"Done."}}"#,
+            r#"{"type":"step_start","sessionID":"SESSION","part":{"type":"step-start"}}"#,
+            r#"{"type":"text","sessionID":"SESSION","part":{"type":"text","text":"Done."}}"#,
         ];
         #[cfg(windows)]
         let program = {
             // The request comes on standard input to a launcher.
             let p = dir.join("opencode.cmd");
+            let answer = answer.map(|a| a.replace("SESSION", "%S%"));
             let body = format!(
-                "@echo off\nif \"%2\"==\"--help\" exit /b 0\necho %* >> \"%~dp0calls.txt\"\nfindstr \"^\" >> \"%~dp0calls.txt\"\necho ==== >> \"%~dp0calls.txt\"\n:wait\nif exist \"%~dp0release\" goto answer\nping -n 2 127.0.0.1 > nul\ngoto wait\n:answer\necho {}\necho {}\n",
+                "@echo off\nif \"%2\"==\"--help\" exit /b 0\nset S=ses_new\necho %* | findstr /C:\"--session ses_orig\" > nul && set S=ses_orig\necho %* >> \"%~dp0calls.txt\"\nfindstr \"^\" >> \"%~dp0calls.txt\"\necho ==== >> \"%~dp0calls.txt\"\n:wait\nif exist \"%~dp0release\" goto answer\nping -n 2 127.0.0.1 > nul\ngoto wait\n:answer\necho {}\necho {}\n",
                 answer[0], answer[1]
             );
             std::fs::write(&p, body.replace('\n', "\r\n")).expect("write");
@@ -1327,8 +1368,9 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             // The request comes as the last argument.
             let p = dir.join("opencode");
+            let answer = answer.map(|a| a.replace("SESSION", "'\"$S\"'"));
             let body = format!(
-                "#!/bin/sh\n[ \"$2\" = \"--help\" ] && exit 0\nd=$(dirname \"$0\")\nprintf '%s\\n====\\n' \"$*\" >> \"$d/calls.txt\"\nwhile [ ! -e \"$d/release\" ]; do sleep 0.1; done\nprintf '%s\\n%s\\n' '{}' '{}'\n",
+                "#!/bin/sh\n[ \"$2\" = \"--help\" ] && exit 0\ncase \"$*\" in *\"--session ses_orig\"*) S=ses_orig;; *) S=ses_new;; esac\nd=$(dirname \"$0\")\nprintf '%s\\n====\\n' \"$*\" >> \"$d/calls.txt\"\nwhile [ ! -e \"$d/release\" ]; do sleep 0.1; done\nprintf '%s\\n%s\\n' '{}' '{}'\n",
                 answer[0], answer[1]
             );
             std::fs::write(&p, body).expect("write");
@@ -1396,10 +1438,11 @@ mod tests {
         let first = turns.get(1).copied().unwrap_or_default();
         assert!(!first.contains("--session"), "a new conversation, not the original's: {first}");
         assert!(first.contains("Person: Make a card") && first.contains("Agent: Done.") && first.contains("go"), "told what was said: {first}");
-        assert!(ContextFile::read(&original).expect("the original").cli_session.is_some(), "the original keeps its own");
-        let own = || ContextFile::read(&copy).is_ok_and(|f| f.cli_session.is_some() && f.cli_seed.is_none());
+        let session = |path: &Path| ContextFile::read(path).ok().and_then(|f| f.cli_session);
+        assert_eq!(session(&original).as_deref(), Some("ses_orig"), "the original keeps its own");
+        let own = || session(&copy).as_deref() == Some("ses_new") && ContextFile::read(&copy).is_ok_and(|f| f.cli_seed.is_none());
         wait_for(&own);
-        assert!(own(), "the copy goes on in the one it started");
+        assert!(own(), "the copy goes on in the one it started, never the original's: {:?}", session(&copy));
         drop(worker);
         let _ = std::fs::remove_dir_all(&dir);
     }

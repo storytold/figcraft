@@ -88,6 +88,7 @@ fn a_saved_session_survives_the_preferences_file() {
                     maximized: false,
                     monitor: Some([1920.0, 0.0, 1920.0, 1080.0]),
                     scale: Some(1.5),
+                    size: Some([420.0, 720.0]),
                 }),
             },
             window(vec![tab("/home/me/b.figcraft")], 0),
@@ -116,11 +117,14 @@ fn junk_in_a_saved_session_never_panics_or_costs_the_other_preferences() {
         json!({"windows": [{"tabs": [{"path": "a\u{0}b"}, {"path": "p".repeat(100_000)}, {"server": "wss://x/", "file": "bad id"}, {"server": "wss://x/", "file": "i".repeat(65)}]}]}),
         json!({"windows": deep}),
         json!({"windows": [{"scale": 0}, {"scale": -2}, {"scale": "2"}, {"scale": 1e9}, {"scale": 1e-9}, {"scale": null}]}),
+        json!({"windows": [{"agentWindow": {"size": [0, 0]}}, {"agentWindow": {"size": [1e9, 500]}}, {"agentWindow": {"size": "big"}}, {"agentWindow": {"size": [420]}}]}),
     ];
     for j in &junk {
         let read = SavedSession::read(j);
         assert!(read.windows.len() <= MAX_WINDOWS);
         for w in &read.windows {
+            let size = w.agent_window.and_then(|a| a.size);
+            assert!(size.is_none_or(|s| s.iter().all(|n| (100.0..=16_384.0).contains(n))), "a size no window has: {j}");
             assert!(w.tabs.is_empty() || w.front < w.tabs.len(), "{j}");
             assert!(w.rect.is_none_or(|r| r.iter().all(|n| n.is_finite()) && r[2] >= 100.0 && r[3] >= 100.0 && r[2] <= 16_384.0), "{j}");
             assert!(w.scale.is_none(), "a scale no screen has: {j}");

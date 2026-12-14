@@ -172,7 +172,8 @@ fn quitting_keeps_an_agent_answer_no_frame_took_in() {
     frames(&mut fig, &ctx);
     figcraft_ui_egui::chat::ask(&mut fig, Some("Make a pricing card"));
     assert!(fig.chat.running, "the request went");
-    // The agent is through with the turn (it keeps the model's context last), and no frame came.
+    // The app quits at once, with no frame between, while the agent may still be answering or saving.
+    crate::services::shutdown(&mut fig, Some(&dir), None);
     let chats = dir.join("agent-chats");
     let in_chats = |ext: &str, what: &str| {
         std::fs::read_dir(&chats)
@@ -181,14 +182,8 @@ fn quitting_keeps_an_agent_answer_no_frame_took_in() {
             .flatten()
             .any(|e| e.file_name().to_string_lossy().ends_with(ext) && std::fs::read_to_string(e.path()).unwrap_or_default().contains(what))
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !in_chats(".context.json", "Done.") && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert!(in_chats(".context.json", "Done."), "the turn ended");
-    assert!(!in_chats(".ui.json", "Done."), "not taken in yet");
-    crate::services::shutdown(&mut fig, Some(&dir), None);
     assert!(in_chats(".ui.json", "Done."), "the file's chat keeps the answer");
+    assert!(in_chats(".context.json", "Done."), "and the model's context of the turn");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

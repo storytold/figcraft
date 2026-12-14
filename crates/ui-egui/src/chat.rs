@@ -236,8 +236,9 @@ pub(crate) struct SentRequest {
     images: Vec<figcraft_agent::neutral::Image>,
     /// The layers it named (selected and @-named), not the ones selected when it is tried again.
     layers: Vec<LayerRef>,
-    /// It went as one version, whatever the Versions setting says (an edit in place).
-    one_version: bool,
+    /// How many versions it asked for (one for an edit in place), whatever Versions says when it
+    /// is tried again.
+    variants: u8,
 }
 
 /// An API-key connection being tried: the preset, and the provider with its model list once the
@@ -415,6 +416,9 @@ pub struct Chat {
     composer_focused: bool,
     /// The canvas selection as the composer's chips, with each layer's icon.
     selection: Vec<(LayerRef, icons::Icon)>,
+    /// The open document `selection` and `excluded` are of (its uid): another file's layers with
+    /// the same ids are another selection.
+    selection_doc: Option<u64>,
     /// Selected layers the person took off the next request; forgotten when the selection changes.
     excluded: Vec<u64>,
     /// Images going with the next request.
@@ -754,7 +758,14 @@ impl Chat {
     /// Show conversation `key` of this document (a new one when it has no files yet).
     pub(crate) fn switch_conversation(&mut self, key: String) {
         self.save_entries();
-        let key = self.adopt_legacy(key);
+        // An earlier chat that can't be copied leaves the one on screen as it is, and says why.
+        let key = match self.adopt_legacy(key) {
+            Ok(key) => key,
+            Err(e) => {
+                self.error = Some(trf("Can't open that earlier chat: {error}", &[("error", &e)]));
+                return;
+            }
+        };
         self.park_queue();
         self.conv_key = (Some(&key) != self.doc_key.as_ref()).then_some(key.clone());
         if let Some(path) = self.current_path() {
@@ -828,22 +839,25 @@ impl Chat {
     /// The conversation to show for `key`: a chat kept by this file's name, which another file of
     /// that name may pick too, is copied into a conversation of this file's own first (its model
     /// context forked, so the two never resume one command-line conversation), and the original
-    /// stays for the others.
-    fn adopt_legacy(&self, key: String) -> String {
-        let (Some(dir), Some(doc)) = (self.chats_dir.clone(), self.doc_key.clone()) else { return key };
+    /// stays for the others. Why not, when its history can't be copied.
+    fn adopt_legacy(&self, key: String) -> Result<String, String> {
+        let (Some(dir), Some(doc)) = (self.chats_dir.clone(), self.doc_key.clone()) else { return Ok(key) };
         if !self.is_legacy(&key) {
-            return key;
+            return Ok(key);
         }
         let to = self.fresh_conversation(&doc);
         let path = |k: &str, ext: &str| dir.join(format!("{k}.{ext}"));
-        if std::fs::copy(path(&key, "ui.json"), path(&to, "ui.json")).is_err() {
-            return to;
-        }
+        std::fs::copy(path(&key, "ui.json"), path(&to, "ui.json")).map_err(|e| e.to_string())?;
         let said = conversation_so_far(&self.load_entries_of(&key));
-        if let Err(e) = figcraft_agent::session::fork_history(&path(&key, "context.json"), &path(&to, "context.json"), said) {
+        if let Err(e) = figcraft_agent::session::fork_history(&path(&key, "context.json"), &path(&to, "context.json"), said, self.cli_kind()) {
             log::debug!("no model context to copy for {to}: {e}");
         }
-        to
+        Ok(to)
+    }
+
+    /// The command-line agent the chat works with now, if it is one.
+    fn cli_kind(&self) -> Option<ApiKind> {
+        self.agents.providers.get(self.agents.active).map(|p| p.kind).filter(|k| k.is_cli())
     }
 
     /// Forget conversation `key` of this document (never one kept by its name, which other files
@@ -937,6 +951,11 @@ impl Chat {
             self.doc_key = Some(doc.to_string());
             self.conv_key = (to != doc).then(|| to.clone());
             self.save_entries();
+            // The copy's new command-line conversation has heard only what was said: the design
+            // system, skills and pages go with its next request again.
+            self.design_sent = None;
+            self.catalog_sent = None;
+            self.pages_sent = None;
         } else {
             if let Some(dir) = &self.chats_dir {
                 let _ = std::fs::copy(ext(dir, &from, "ui.json"), ext(dir, &to, "ui.json"));
@@ -962,7 +981,7 @@ impl Chat {
             // What the agent wrote after the last finished turn is copied at once, so the new name
             // has it even if the app closes before a turn running now ends. One waiting was
             // written when it was put aside, before any turn sent since.
-            if let Err(e) = figcraft_agent::session::fork_history(&old, &new, said.clone()) {
+            if let Err(e) = figcraft_agent::session::fork_history(&old, &new, said.clone(), self.cli_kind()) {
                 log::debug!("no model context to copy for {to}: {e}");
             }
             // The agent holds the conversation on screen: it hands it over as it stands after the
@@ -3116,9 +3135,49 @@ pub fn track_files(app: &mut FigApp) {
         let path = app.services.agent_config_path();
         app.chat.ensure_loaded(path);
     }
+    let open: std::collections::HashSet<u64> = keys.iter().map(|(uid, _)| *uid).collect();
     for (uid, key) in keys {
         app.chat.track(uid, &key);
     }
+    app.chat.forget_closed(&open);
+}
+
+impl Chat {
+    /// Let go of what was kept for open documents that closed since (their composers with any
+    /// images, their waiting requests, the names they were known by): a file opened again is
+    /// another open document. Its conversation's own files, and the turn running now, stay.
+    fn forget_closed(&mut self, open: &std::collections::HashSet<u64>) {
+        self.composers.retain(|uid, _| open.contains(uid));
+        self.waiting.retain(|uid, _| open.contains(uid));
+        self.doc_keys.retain(|uid, _| open.contains(uid));
+    }
+
+    /// The open documents something is kept for.
+    #[cfg(test)]
+    pub(crate) fn kept_for(&self) -> std::collections::BTreeSet<u64> {
+        self.composers.keys().chain(self.waiting.keys()).chain(self.doc_keys.keys()).copied().collect()
+    }
+}
+
+/// The open document a save prepared in `s` writes (its uid) and its chat's key as it was then.
+pub(crate) fn saved_file(s: &figcraft_engine::Session) -> Option<(u64, String)> {
+    let ds = s.docs.get(figcraft_engine::branches::file_tab(s))?;
+    Some((ds.uid, key_of(s, ds)))
+}
+
+/// A save of `source` ([`saved_file`]) finished with `result`. When its tab closed while it was
+/// written, nothing open is left to notice the new name: its chat goes to the new file here, so
+/// the file opened again finds it.
+pub(crate) fn saved_after_close(app: &mut FigApp, source: Option<(u64, String)>, result: &Value) {
+    let (Some((uid, was)), Some(path)) = (source, result.get("path").and_then(Value::as_str)) else { return };
+    let now = slug(path);
+    if was == now || app.session.docs.iter().any(|d| d.uid == uid) {
+        return;
+    }
+    let config = app.services.agent_config_path();
+    app.chat.ensure_loaded(config);
+    app.chat.renamed(uid, &was, &now);
+    app.chat.doc_keys.remove(&uid);
 }
 
 /// The document the panel's conversation belongs to.
@@ -3276,13 +3335,19 @@ pub fn background(app: &mut FigApp, ctx: &egui::Context) {
     take_events_unseen(app);
 }
 
+/// How long quitting waits for the agent to finish what it was given: a turn whose answer is on
+/// its way, its context kept, a conversation moved to a saved copy. A turn still waiting on its
+/// model past that is not waited for.
+const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// The app is closing (the main window's close, or the desktop shutdown, which an exit can reach
-/// without it): what the agent sent that no frame took in yet goes into the conversation, and a
-/// turn it ended is saved, however recently the chat was drawn.
+/// without it): the agent finishes what it was given, for [`SETTLE_LIMIT`] at most, then what it
+/// sent that no frame took in yet goes into the conversation, and a turn it ended is saved,
+/// however recently the chat was drawn.
 pub fn settle(app: &mut FigApp) {
-    if app.chat.worker.is_some() {
-        take_events_unseen(app);
-    }
+    let Some(worker) = app.chat.worker.as_ref() else { return };
+    worker.flush(SETTLE_LIMIT);
+    take_events_unseen(app);
 }
 
 /// [`take_events`] in the window the turn works in, as its frames would.
@@ -3307,6 +3372,9 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
         app.chat.error = None;
         app.chat.focus_composer = true;
     }
+    // A request queued behind the turn that just ended goes first, in the file it was typed for,
+    // even where another tab came to the front meanwhile (Ask agent there waits its turn).
+    send_queued_in_its_file(app, ctx);
     // With the turn over, the conversation of the file now in front shows before its composer
     // draws or takes a key.
     let (key, uid) = on_screen(app);
@@ -3528,6 +3596,31 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
     }
 }
 
+/// The next request queued in the conversation on screen, sent in its file while another tab of
+/// the same window is in front: that tab's conversation shows only once this one's queue is done.
+/// (Its file in front, [`prepare`] sends it as usual.)
+fn send_queued_in_its_file(app: &mut FigApp, ctx: &egui::Context) {
+    if app.chat.running || app.chat.turn_failed || app.chat.queue.is_empty() {
+        return;
+    }
+    let Some(doc) = app.chat.live_doc else { return };
+    let Some(i) = app.session.docs.iter().position(|d| d.uid == doc) else { return };
+    if i == app.session.active || app.windows.of(doc) != owner(app) || key_of_uid(app, doc) != app.chat.doc_key {
+        return;
+    }
+    let front = std::mem::replace(&mut app.session.active, i);
+    let request = app.chat.queue.remove(0);
+    send_queued(app, ctx, request);
+    if front < app.session.docs.len() {
+        app.session.active = front;
+    }
+}
+
+/// The conversation key of open document `uid`.
+fn key_of_uid(app: &FigApp, uid: u64) -> Option<String> {
+    app.session.docs.iter().find(|d| d.uid == uid).map(|d| key_of(&app.session, d))
+}
+
 /// Send a queued `request` as it was queued, with its own images, layers, skills and
 /// instructions: what the composer holds meanwhile, and the selection now, stay for the person's
 /// own next request.
@@ -3568,14 +3661,22 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         app.chat.retry = None;
         return;
     }
+    // A turn works in the file in front in the chat's own window, never one another window has
+    // in front: with none there (its last tab closed, Home showing), the request stays in the
+    // composer.
+    if work_file(app).is_none() {
+        app.chat.error = Some(tr("Open a file in this window to ask the agent about it.").to_string());
+        app.chat.retry = None;
+        return;
+    }
     if app.chat.worker.is_none() && !app.chat.start_worker(ctx) {
         app.chat.retry = None;
         return;
     }
     let retry = app.chat.retry.take();
     // Try again repeats the request as it went: its instructions, skills, images, layers and
-    // versions, not what the composer holds or the canvas selects now.
-    let in_place = retry.as_ref().map_or(in_place, |r| r.one_version);
+    // number of versions, not what the composer holds, the canvas selects or Versions says now.
+    let variants = retry.as_ref().map_or_else(|| if in_place { 1 } else { app.chat.agents.variants.clamp(1, 3) }, |r| r.variants);
     let (hidden, skill_names, image_names, images, layers) = match retry {
         Some(r) => (r.hidden, r.skills, r.image_names, r.images, r.layers),
         None => {
@@ -3606,10 +3707,9 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         image_names: image_names.clone(),
         images: images.clone(),
         layers: layers.clone(),
-        one_version: in_place,
+        variants,
     };
     app.chat.last_sent.insert(app.chat.conv().unwrap_or_default(), request);
-    let variants = if in_place { 1 } else { app.chat.agents.variants.clamp(1, 3) };
     let mut model_text = text.clone();
     if !hidden.trim().is_empty() {
         model_text.push_str("\n\n");
@@ -3628,7 +3728,7 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     app.chat.entries.push(Entry::Assistant(String::new()));
     app.chat.running = true;
     // In a window of its own, the conversation works in the window it was moved out of.
-    app.chat.window = Some(app.chat.popped.as_ref().map_or(app.windows.focused, |p| p.home));
+    app.chat.window = Some(owner(app));
     app.chat.begin_turn(&app.session);
     let sent = app.chat.worker.as_ref().map(|w| w.send_turn_with(model_text, context, images));
     if let Some(Err(e)) = sent {
@@ -3636,6 +3736,20 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         app.chat.running = false;
         app.chat.turn_failed = true;
     }
+}
+
+/// The open document a turn sent now works in (its uid): the one in front in the window the
+/// conversation belongs to (the one it was moved out of, when in its own window), when that
+/// window shows a file of its own.
+fn work_file(app: &FigApp) -> Option<u64> {
+    let front = app.session.ds().ok()?.uid;
+    (!app.ui.home && app.windows.of(front) == owner(app)).then_some(front)
+}
+
+/// The window the conversation works in: the one it was moved out of while in a window of its
+/// own, else the one in front.
+fn owner(app: &FigApp) -> u64 {
+    app.chat.popped.as_ref().map_or(app.windows.focused, |p| p.home)
 }
 
 /// Everything a request carries besides the person's words: the skills, the design system and
@@ -3708,7 +3822,8 @@ fn refresh_selection(app: &mut FigApp) {
     }
     let ids = app.session.selection();
     let raw: Vec<u64> = ids.iter().map(|i| i.0).collect();
-    if app.chat.selection.iter().map(|(l, _)| l.id).eq(raw.iter().copied()) {
+    let doc = app.session.ds().ok().map(|d| d.uid);
+    if app.chat.selection_doc == doc && app.chat.selection.iter().map(|(l, _)| l.id).eq(raw.iter().copied()) {
         // Same layers: only their names may have changed.
         if let Ok(doc) = app.session.doc() {
             for (l, _) in &mut app.chat.selection {
@@ -3722,6 +3837,7 @@ fn refresh_selection(app: &mut FigApp) {
     app.chat.excluded.clear();
     app.chat.sel_kind = app.session.doc().map(|doc| selection_kind(doc, &ids)).unwrap_or_default();
     app.chat.selection = selected_layers(app);
+    app.chat.selection_doc = doc;
 }
 
 /// The layers selected in the file in front, with their icons.

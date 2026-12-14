@@ -82,6 +82,10 @@ pub struct SavedPlace {
     pub monitor: Option<[f32; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scale: Option<f32>,
+    /// Its width and height, kept also where `rect` can't be: a system that doesn't say where
+    /// windows are still says how big they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<[f32; 2]>,
 }
 
 impl SavedPlace {
@@ -92,6 +96,7 @@ impl SavedPlace {
             maximized: v.get("maximized").and_then(Value::as_bool).unwrap_or(false),
             monitor: rect(v.get("monitor")),
             scale: scale(v.get("scale")),
+            size: numbers::<2>(v.get("size")).map(|s| s.map(|n| n as f32)).filter(|s| s.iter().all(|n| SIDE.contains(n))),
         })
     }
 }

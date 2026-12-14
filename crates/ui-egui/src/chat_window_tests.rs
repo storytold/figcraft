@@ -354,6 +354,28 @@ fn session_restore_opens_the_chat_window_again_where_it_was() {
     let b = crate::chat::window_builder(place, false);
     assert_eq!(b.position, None);
     assert_eq!(b.inner_size, Some(crate::chat::WINDOW_SIZE));
+
+    // Resized where the system says how big the window is but not where: that size comes back.
+    let resized = vec2(510.0, 660.0);
+    let mut input = RawInput::default();
+    let info = ViewportInfo { inner_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), resized)), outer_rect: None, ..Default::default() };
+    input.viewports.insert(ViewportId::ROOT, info);
+    let measure = egui::Context::default();
+    let _ = measure.run_logic(&input, |ctx| {
+        if let Some(p) = u.app.chat.popped.as_mut() {
+            p.geo.track(ctx);
+        }
+    });
+    let saved = crate::restore::snapshot(&u.app);
+    let place = saved.windows[0].agent_window.expect("kept");
+    assert_eq!((place.rect, place.size), (None, Some([resized.x, resized.y])), "its size without a place");
+    u.run("agent.window", json!({"on": false}));
+    let session = serde_json::to_value(&saved).expect("a session");
+    u.run("session.restore", json!({"session": session}));
+    u.frame(vec![]);
+    let place = &u.app.chat.popped.as_ref().expect("popped").geo;
+    let b = crate::chat::window_builder(place, false);
+    assert_eq!((b.position, b.inner_size), (None, Some(resized)), "back at the size it had");
 }
 
 #[test]
@@ -923,21 +945,14 @@ fn quit_after_an_unseen_turn(name: &str, exit: impl FnOnce(&mut Ui)) -> Option<(
     u.run("agent.window", json!({"on": false}));
     u.app.ui.left_tab = LeftTab::File;
     u.frame(vec![]);
+    // The answer is let through and the app quits at once, the agent perhaps still saving the turn.
     let _ = release.send(());
-    // The agent is through with the turn: it has told the copy the answer.
-    let told = || {
-        serde_json::from_slice::<Value>(&std::fs::read(chats.join(format!("{key}.context.json"))).unwrap_or_default()).unwrap_or_default()["cli_seed"]
-            .as_str()
-            .is_some_and(|s| s.ends_with("Agent: Done."))
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !told() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert!(told(), "the turn ended");
     exit(&mut u);
     let transcript = std::fs::read_to_string(chats.join(format!("{key}.ui.json"))).unwrap_or_default();
     assert!(transcript.contains("Make a pricing card") && transcript.contains("Done."), "the file's chat keeps the answer: {transcript}");
+    // The agent was through with the turn before the app let go: it told the copy the answer.
+    let context: Value = serde_json::from_slice(&std::fs::read(chats.join(format!("{key}.context.json"))).unwrap_or_default()).unwrap_or_default();
+    assert!(context["cli_seed"].as_str().is_some_and(|s| s.ends_with("Agent: Done.")), "{context}");
     let _ = std::fs::remove_dir_all(&dir);
     Some(())
 }
@@ -1333,6 +1348,233 @@ fn a_branch_chat_an_earlier_version_kept_by_its_name_is_offered_in_its_history_n
     u.app.chat.delete_conversation(&own);
     assert!(chats.join(format!("{legacy}.ui.json")).exists() && shared.exists(), "kept for the other files");
     assert_eq!(read(&legacy)["cli_session"], json!("the-original-session"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_earlier_chat_that_cant_be_copied_leaves_the_chat_on_screen_as_it_was() {
+    let mut u = agent_tab();
+    let dir = chats_in("chat-branch-legacy-gone");
+    let chats = dir.join("agent-chats");
+    u.app.chat.chats_dir = Some(chats.clone());
+    u.run("file.saveAs", json!({"path": dir.join("main.figcraft").to_string_lossy()}));
+    u.frame(vec![]);
+    u.run("branch.create", json!({"name": "Explore"}));
+    u.frame(vec![]);
+    let name = u.app.session.ds().map(|d| d.doc.name.clone()).expect("the branch");
+    let legacy = crate::chat::slug(&format!("untitled:{name}"));
+    write_chat(&chats.join(format!("{legacy}.ui.json")), &[Entry::User("Earlier on the branch".into())]);
+    u.app.chat.list_conversations();
+    assert!(u.app.chat.past.iter().any(|p| p.key == legacy), "offered in the history");
+    // The branch's own chat, with a request held, when the earlier one is picked and can't be read.
+    u.app.chat.entries = vec![Entry::User("Now on the branch".into())];
+    u.app.chat.queue.push("Then a footer".into());
+    let _ = std::fs::remove_file(chats.join(format!("{legacy}.ui.json")));
+    u.app.chat.switch_conversation(legacy);
+    assert!(u.app.chat.error.is_some(), "says why");
+    assert!(matches!(u.app.chat.entries.as_slice(), [Entry::User(t)] if t == "Now on the branch"), "{:?}", u.app.chat.entries);
+    assert_eq!(u.app.chat.queue.iter().map(|q| q.draft.as_str()).collect::<Vec<_>>(), ["Then a footer"], "its request still held");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_turn_asked_with_no_file_left_in_the_chats_window_touches_no_other_windows_file() {
+    let (mut u, second, other) = two_windows().expect("a second window");
+    let base = edits_once().expect("stand-in");
+    connect(&mut u, &base);
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    assert_eq!(popped(&u)["home"], json!(0));
+    // The main window's last tab closes; the other window still has its file open.
+    let index = u.app.session.docs.iter().position(|d| u.app.windows.of(d.uid) == 0).expect("the main window's file");
+    u.run("file.close", json!({"index": index, "force": true}));
+    u.frame(vec![]);
+    second.frame(&mut u, vec![]);
+    second.type_text(&mut u, "Add a frame");
+    second.key(&mut u, Key::Enter);
+    assert!(!u.app.chat.running, "no turn starts");
+    assert_eq!(u.app.chat.error.as_deref(), Some("Open a file in this window to ask the agent about it."));
+    let other_file = u.app.windows.list.iter().find(|w| w.id == other).and_then(|w| w.docs.first().copied()).expect("its file");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    second.frame(&mut u, vec![]);
+    assert!(!has_layer(&u, other_file, EDIT_NAME), "the other window's file is untouched");
+}
+
+#[test]
+fn a_follow_up_queued_in_one_tab_goes_in_its_file_before_asking_in_another_tab_takes_the_chat() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    let (base, bodies, release) = held_stand_in().expect("stand-in");
+    connect(&mut u, &base);
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    let key = u.app.chat.doc_key.clone();
+    second.type_text(&mut u, "Make a pricing card");
+    second.key(&mut u, Key::Enter);
+    assert!(u.app.chat.running);
+    second.type_text(&mut u, "Then a footer");
+    second.key(&mut u, Key::Enter);
+    assert_eq!(u.app.chat.queue.len(), 1, "a follow-up queued");
+    // Ask agent… in another tab of the same window while the turn runs, then the turn ends.
+    u.run("file.new", json!({}));
+    crate::chat::ask(&mut u.app, Some("Add a frame"));
+    let _ = release.send(());
+    let asked = |u: &Ui| u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "Add a frame"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while (u.app.chat.running || !asked(&u)) && std::time::Instant::now() < deadline {
+        second.frame(&mut u, vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(asked(&u) && !u.app.chat.running, "{:?}", u.app.chat.entries);
+    assert_ne!(u.app.chat.doc_key, key, "the other tab's conversation shows");
+    let wait = std::time::Duration::from_secs(10);
+    let sent: Vec<String> = (0..3).map(|_| bodies.recv_timeout(wait).expect("a request")).collect();
+    assert!(
+        sent[1].contains("Then a footer") && sent[1].contains("Make a pricing card") && !sent[1].contains("Add a frame"),
+        "the follow-up goes first, in its own conversation: {}",
+        &sent[1][..sent[1].len().min(400)]
+    );
+    assert!(sent[2].contains("Add a frame") && !sent[2].contains("Then a footer"), "then the other tab's request, in its own");
+}
+
+#[test]
+fn a_layer_left_out_in_one_file_is_offered_in_another_with_the_same_id() {
+    fn select_new_card(u: &mut Ui) -> u64 {
+        let made = u.run("node.create", json!({"type": "frame", "name": "Card", "x": 0, "y": 0, "width": 50, "height": 50}));
+        let id = crate::present_tests::id(&made);
+        u.run("select.set", json!({"ids": [id.0]}));
+        id.0
+    }
+    let leave_out = "Leave Card out of the request";
+    let mut u = agent_tab();
+    // Two files, each with its own layer of the same id selected.
+    u.run("file.new", json!({}));
+    let first = u.app.session.active;
+    let a = select_new_card(&mut u);
+    u.run("file.new", json!({}));
+    let other = u.app.session.active;
+    let b = select_new_card(&mut u);
+    assert_eq!(a, b, "the two files' layers share an id");
+    // Left out of the first file's request...
+    u.run("doc.switch", json!({"index": first}));
+    let at = middle(&main_tree(&mut u), leave_out).expect("the selected layer's chip");
+    click_main(&mut u, at);
+    assert!(button(&main_tree(&mut u), leave_out).is_none(), "left out of the request");
+    // ...the other file's layer still goes with its own.
+    u.run("doc.switch", json!({"index": other}));
+    assert!(button(&main_tree(&mut u), leave_out).is_some(), "offered with the other file's request");
+}
+
+#[test]
+fn a_closed_files_composer_is_let_go() {
+    let mut u = agent_tab();
+    let first = u.app.session.ds().expect("a file").uid;
+    u.app.chat.draft = "For the first file".into();
+    u.run("file.new", json!({}));
+    u.frame(vec![]);
+    assert!(u.app.chat.kept_for().contains(&first), "its draft waits for it");
+    let index = u.app.session.docs.iter().position(|d| d.uid == first).expect("open");
+    u.run("file.close", json!({"index": index, "force": true}));
+    u.frame(vec![]);
+    assert!(!u.app.chat.kept_for().contains(&first), "nothing kept for a file no longer open");
+}
+
+#[test]
+fn a_file_closed_while_saved_to_a_new_path_in_the_background_takes_its_chat_along() {
+    let (mut u, ..) = setup();
+    u.app.ui.left_tab = LeftTab::File;
+    let dir = chats_in("chat-background-save-closed");
+    let chats = dir.join("agent-chats");
+    u.app.chat.ensure_loaded(None);
+    u.app.chat.chats_dir = Some(chats.clone());
+    u.run("file.saveAs", json!({"path": dir.join("first.figcraft").to_string_lossy()}));
+    let first = u.app.session.ds().ok().and_then(|d| d.path.clone()).expect("saved");
+    write_chat(&chats.join(format!("{}.ui.json", crate::chat::slug(&first))), &[Entry::User("Make a pricing card".into())]);
+    // Saved under a new path on a worker; the tab closes once the file is written, before the save
+    // is answered.
+    let target = dir.join("second.figcraft");
+    let (reply, answers) = std::sync::mpsc::channel();
+    let request = crate::control::ControlRequest {
+        roots: None,
+        id: json!(1),
+        method: "engine.execute".into(),
+        params: json!({"command": "file.save", "params": {"path": target.to_string_lossy()}}),
+        reply,
+        state: Default::default(),
+    };
+    let ctx = u.ctx.clone();
+    assert!(crate::control_async::try_dispatch(&mut u.app, &ctx, request).is_none(), "saved on a worker");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !target.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let index = u.app.session.active;
+    u.run("file.close", json!({"index": index, "force": true}));
+    crate::control_async::finish_saves(&mut u.app);
+    let answer = answers.try_recv().expect("answered");
+    assert!(answer.result.is_ok(), "{:?}", answer.result);
+    // Opened again from its new path: its chat is there.
+    u.run("file.open", json!({"path": target.to_string_lossy()}));
+    u.app.ui.left_tab = LeftTab::Agent;
+    u.app.ui.left_collapsed = false;
+    u.frame(vec![]);
+    assert!(u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "Make a pricing card")), "{:?}", u.app.chat.entries);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn try_again_builds_as_many_versions_as_the_request_asked_for() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    let (base, bodies) = failing_once_stand_in().expect("stand-in");
+    connect(&mut u, &base);
+    u.app.chat.agents.variants = 2;
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    second.type_text(&mut u, "Make a pricing card");
+    second.key(&mut u, Key::Enter);
+    finish_turns(&mut u, &second);
+    let wait = std::time::Duration::from_secs(10);
+    let versions = "Build 2 versions";
+    let failed = bodies.recv_timeout(wait).expect("the failed request");
+    assert!(failed.contains(versions), "{}", &failed[..failed.len().min(400)]);
+    // Versions is set to one before Try again.
+    u.app.chat.agents.variants = 1;
+    second.frame(&mut u, vec![]);
+    let tree: Vec<Node> = second.tree().nodes.into_iter().map(|(_, n)| n).collect();
+    let at = middle(&tree, "Try again").unwrap_or_else(|| panic!("Try again: {:?}", u.app.chat.entries));
+    second.click(&mut u, at);
+    finish_turns(&mut u, &second);
+    let again = bodies.recv_timeout(wait).expect("the request again");
+    let asked = again.rfind("Make a pricing card").map_or("", |i| &again[i..]);
+    assert!(asked.contains(versions), "asked for as many versions as it went with: {}", &again[..again.len().min(400)]);
+}
+
+#[test]
+fn a_file_saved_as_another_tells_the_copys_conversation_its_pages_again() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    let dir = chats_in("chat-save-as-pages");
+    u.app.chat.chats_dir = Some(dir.join("agent-chats"));
+    let (base, bodies) = crate::chat_tests::stand_in(json!({"data": []})).expect("stand-in");
+    connect(&mut u, &base);
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    for (i, words) in ["Make a pricing card", "Now a footer", "And a header"].into_iter().enumerate() {
+        if i == 2 {
+            u.run("file.saveAs", json!({"path": dir.join("copy.figcraft").to_string_lossy()}));
+            second.frame(&mut u, vec![]);
+        }
+        second.type_text(&mut u, words);
+        second.key(&mut u, Key::Enter);
+        finish_turns(&mut u, &second);
+    }
+    let wait = std::time::Duration::from_secs(10);
+    let sent: Vec<String> = (0..3).map(|_| bodies.recv_timeout(wait).expect("a request")).collect();
+    let pages = |s: &str| s.matches("The file's pages").count();
+    assert!(pages(&sent[0]) > 0);
+    assert!(pages(&sent[1]) <= pages(&sent[0]), "not told again while they are the same");
+    assert!(pages(&sent[2]) > pages(&sent[1]), "told again once the copy's conversation starts");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

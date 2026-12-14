@@ -85,6 +85,9 @@ pub enum Command {
         answered: bool,
     },
     Clear,
+    /// Answer once everything sent before is done: the turns run, their context kept, the
+    /// conversations moved ([`Worker::flush`]).
+    Flush(Sender<()>),
     Shutdown,
 }
 
@@ -219,6 +222,9 @@ impl Worker {
                         move_history(&mut agent, history.as_deref(), &path, seed);
                         history = Some(path);
                     }
+                    Command::Flush(done) => {
+                        let _ = done.send(());
+                    }
                     Command::Shutdown => break,
                 }
             }
@@ -270,6 +276,14 @@ impl Worker {
     /// as a copy of its own ([`Command::MoveHistory`]).
     pub fn move_history(&self, path: std::path::PathBuf, seed: Option<String>, answered: bool) -> Result<(), String> {
         self.commands.send(Command::MoveHistory { path, seed, answered }).map_err(|_| "the agent thread stopped".to_string())
+    }
+
+    /// Wait, at most `limit`, until everything sent before is done: a turn's answer in and its
+    /// context kept, conversations moved to their new files. `false` when the time ran out (a turn
+    /// still waiting on its model) or the thread had stopped. The app does this before it quits.
+    pub fn flush(&self, limit: std::time::Duration) -> bool {
+        let (done, wait) = channel();
+        self.commands.send(Command::Flush(done)).is_ok() && wait.recv_timeout(limit).is_ok()
     }
 }
 

@@ -22,9 +22,11 @@ use crate::FigApp;
 use crate::control::{ControlReply, ControlRequest, in_document, render_png, render_request};
 use crate::i18n::{tr, trf};
 
+/// A finished background save, with the tab it saved and that tab's chat key when it was prepared
+/// ([`crate::chat::saved_file`]).
 enum DoneSave {
-    Control { id: Value, reply: Sender<ControlReply>, result: Result<CompletedNativeSave, String> },
-    Ui(Result<CompletedNativeSave, String>),
+    Control { id: Value, reply: Sender<ControlReply>, result: Result<CompletedNativeSave, String>, source: Option<(u64, String)> },
+    Ui(Result<CompletedNativeSave, String>, Option<(u64, String)>),
 }
 
 /// Completion channel for background saves that need a fast UI-thread commit once their disk write
@@ -120,16 +122,21 @@ pub(crate) fn finish_saves(app: &mut FigApp) {
 fn finish(app: &mut FigApp, done: DoneSave) {
     app.async_control.in_flight = app.async_control.in_flight.saturating_sub(1);
     match done {
-        DoneSave::Control { id, reply, result } => {
-            // A file saved under a new path takes its Agent chat along before the save is answered.
+        DoneSave::Control { id, reply, result, source } => {
+            // A file saved under a new path takes its Agent chat along before the save is answered,
+            // its tab open or closed since.
             let res = app.track_chat_files(|app| result.map(|saved| saved.commit(&mut app.session)));
+            if let Ok(saved) = &res {
+                crate::chat::saved_after_close(app, source, saved);
+            }
             let _ = reply.send(ControlReply { id, result: res });
         }
-        DoneSave::Ui(Ok(saved)) => {
+        DoneSave::Ui(Ok(saved), source) => {
             let r = app.track_chat_files(|app| saved.commit(&mut app.session));
+            crate::chat::saved_after_close(app, source, &r);
             app.toast_saved(&r);
         }
-        DoneSave::Ui(Err(err)) => app.show_error(err),
+        DoneSave::Ui(Err(err), _) => app.show_error(err),
     }
     while !app.async_control.has_in_flight() && !app.async_control.save_again.is_empty() {
         let (uid, roots) = app.async_control.save_again.remove(0);
@@ -266,10 +273,11 @@ pub(crate) fn spawn_ui_save(app: &mut FigApp) -> bool {
     let prepared = figcraft_engine::file_access::confined(roots.as_ref(), || PreparedNativeSave::prepare(&mut app.session, &json!({})));
     match prepared {
         Ok(Some(prepared)) => {
+            let source = crate::chat::saved_file(&app.session);
             let tx = app.async_control.tx.clone();
             let repaint = app.ui_context.clone();
             let spawned = std::thread::Builder::new().name("figcraft-save".into()).stack_size(figcraft_render::RENDER_STACK).spawn(move || {
-                let _ = tx.send(DoneSave::Ui(write(prepared, roots.as_ref())));
+                let _ = tx.send(DoneSave::Ui(write(prepared, roots.as_ref()), source));
                 if let Some(ctx) = repaint {
                     ctx.request_repaint();
                 }
@@ -377,10 +385,13 @@ fn dispatch_save(app: &mut FigApp, ctx: &Context, r: ControlRequest) -> Option<C
     let params = r.params.get("params").cloned().unwrap_or_else(|| json!({}));
     let roots = r.roots.clone().or_else(|| app.automation_roots.clone());
     let prepared = figcraft_engine::file_access::confined(roots.as_ref(), || {
-        in_document(app, &r.params, |s| PreparedNativeSave::prepare(s, &params).map_err(|e| e.to_string()))
+        in_document(app, &r.params, |s| {
+            let prepared = PreparedNativeSave::prepare(s, &params).map_err(|e| e.to_string())?;
+            Ok(prepared.map(|p| (p, crate::chat::saved_file(s))))
+        })
     });
     match prepared {
-        Ok(Some(prepared)) => {
+        Ok(Some((prepared, source))) => {
             let tx = app.async_control.tx.clone();
             let id = r.id;
             let reply = r.reply;
@@ -388,7 +399,7 @@ fn dispatch_save(app: &mut FigApp, ctx: &Context, r: ControlRequest) -> Option<C
             let reply_bg = reply.clone();
             let repaint = ctx.clone();
             let spawned = std::thread::Builder::new().name("figcraft-mcp-save".into()).stack_size(figcraft_render::RENDER_STACK).spawn(move || {
-                let _ = tx.send(DoneSave::Control { id: id_bg, reply: reply_bg, result: write(prepared, roots.as_ref()) });
+                let _ = tx.send(DoneSave::Control { id: id_bg, reply: reply_bg, result: write(prepared, roots.as_ref()), source });
                 repaint.request_repaint();
             });
             match spawned {
