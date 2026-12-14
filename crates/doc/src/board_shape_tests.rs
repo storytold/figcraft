@@ -101,4 +101,28 @@ fn searching_finds_shapes_by_name_word_and_set() {
     let sets = ShapeSet::search("server");
     assert!(sets.iter().all(|(s, b)| *s == ShapeSet::Architecture && !b.is_empty()), "{sets:?}");
     assert_eq!(ShapeSet::search("  ").len(), ShapeSet::ALL.len(), "an empty search shows every set");
+    // A set's name finds the shapes under it, not the same shapes in other sets; a shape's own
+    // name or word finds it in every set it is in.
+    let uml = ShapeSet::search("uml");
+    assert!(uml.len() == 1 && uml[0].0 == ShapeSet::Uml && uml[0].1.contains(&BoardShape::Diamond), "{uml:?}");
+    let decision = ShapeSet::search("decision");
+    assert!(decision.iter().any(|(s, _)| *s == ShapeSet::Basic) && decision.iter().any(|(s, _)| *s == ShapeSet::Uml), "{decision:?}");
+}
+
+/// Connectors attach to the middle of a shape's sides, so on the further shapes those points are
+/// on the drawn outline, not in empty space beside it.
+#[test]
+fn the_further_shapes_are_drawn_through_the_middle_of_each_side() {
+    use figcraft_geom::Point;
+    use figcraft_geom::kurbo::ParamCurveNearest;
+    for (w, h) in [(160.0, 160.0), (240.0, 120.0), (120.0, 240.0)] {
+        for b in BoardShape::MORE {
+            let path = b.path(w, h);
+            for (side, p) in [("top", (w / 2.0, 0.0)), ("right", (w, h / 2.0)), ("bottom", (w / 2.0, h)), ("left", (0.0, h / 2.0))] {
+                let p = Point::new(p.0, p.1);
+                let d = path.segments().map(|s| s.nearest(p, 1e-9).distance_sq).fold(f64::INFINITY, f64::min).sqrt();
+                assert!(d <= w.min(h) * 0.03, "{} at {w}×{h}: its {side} middle is {d:.1} from its outline", b.id());
+            }
+        }
+    }
 }

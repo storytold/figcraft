@@ -603,7 +603,9 @@ impl BoardShape {
             BoardShape::State => with_lines(RoundedRect::new(0.0, 0.0, w, h, r * 0.16).to_path(0.1), w, h, &[[0.0, 0.28, 1.0, 0.28]]),
             BoardShape::FinalNode => sets::final_node(w, h),
             BoardShape::SendSignal => poly(&[(0.0, 0.0), (0.8, 0.0), (1.0, 0.5), (0.8, 1.0), (0.0, 1.0)]),
-            BoardShape::ReceiveSignal => poly(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.2, 0.5)]),
+            // The notch is drawn as lines on a full box, so its left side's middle, where a
+            // connector arrives, is on the outline.
+            BoardShape::ReceiveSignal => with_lines(Rect::new(0.0, 0.0, w, h).to_path(0.1), w, h, &[[0.0, 0.0, 0.2, 0.5], [0.2, 0.5, 0.0, 1.0]]),
             BoardShape::Page => with_lines(Rect::new(0.0, 0.0, w, h).to_path(0.1), w, h, &[[0.0, 0.2, 1.0, 0.2]]),
             BoardShape::PageGroup => sets::page_group(w, h),
             BoardShape::Milestone => sets::milestone(w, h),
@@ -669,7 +671,7 @@ impl BoardShape {
             BoardShape::ReceiveSignal => [0.08, 0.08, 0.08, 0.22],
             BoardShape::Page => [0.26, 0.08, 0.08, 0.08],
             BoardShape::PageGroup => [0.16, 0.16, 0.08, 0.08],
-            BoardShape::Milestone => [0.06, 0.22, 0.46, 0.16],
+            BoardShape::Milestone => [0.06, 0.2, 0.46, 0.08],
         }
     }
 }

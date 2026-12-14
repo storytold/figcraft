@@ -1,13 +1,14 @@
 //! The More shapes panel on a board: its search narrows the tiles, a click on a tile places the
 //! shape in the middle of the view and a drag places it where it is let go on the board.
 
-use egui::{Event, Pos2};
+use egui::{Event, Key, Modifiers, Pos2};
 use figcraft_doc::{BoardItem, BoardShape, NodeId};
 use serde_json::json;
 
 use crate::LeftTab;
 use crate::board_ui_tests::{board, click};
 use crate::layers_drag_tests::Ui;
+use crate::shortcuts_tests::press;
 
 /// The board with the panel open, AccessKit on.
 fn panel() -> Ui {
@@ -84,4 +85,51 @@ fn a_tile_dragged_onto_the_board_places_the_shape_where_it_is_let_go() {
     u.button(tile + egui::vec2(0.0, 60.0), false);
     u.frame(vec![]);
     assert_eq!(shapes(&u).len(), 1);
+}
+
+/// Let go of a button other than the one dragging: the drag goes on, and the shape is placed only
+/// where the dragging button is let go.
+#[test]
+fn another_buttons_release_does_not_end_the_drag() {
+    let mut u = panel();
+    let tile = find(&mut u, "Server").expect("the server tile");
+    let (first, second) = (u.app.canvas.rect.center(), u.app.canvas.rect.center() + egui::vec2(-150.0, -60.0));
+    u.drag_to(tile, first);
+    let secondary = Event::PointerButton { pos: first, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerButton { pos: first, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }]);
+    u.frame(vec![secondary]);
+    assert!(shapes(&u).is_empty(), "nothing is placed on the other button's release");
+    u.frame(vec![Event::PointerMoved(second)]);
+    u.button(second, false);
+    u.frame(vec![]);
+    let placed = shapes(&u);
+    assert_eq!(placed.len(), 1);
+    let (want, at) = (u.app.to_page(second), u.app.session.doc().unwrap().world_bounds(placed[0].0).unwrap().center());
+    assert!((at.x - want.x).abs() < 1.0 && (at.y - want.y).abs() < 1.0, "{at:?} where the drag ended {want:?}");
+}
+
+/// Escape during a drag cancels it: letting go afterwards places nothing.
+#[test]
+fn escape_cancels_a_drag() {
+    let mut u = panel();
+    let tile = find(&mut u, "Cloud").expect("the cloud tile");
+    let drop = u.app.canvas.rect.center();
+    u.drag_to(tile, drop);
+    press(&mut u, Key::Escape, Modifiers::NONE);
+    u.button(drop, false);
+    u.frame(vec![]);
+    assert!(shapes(&u).is_empty(), "the cancelled drag placed nothing");
+}
+
+/// The floating toolbar over the board isn't a place to drop a shape.
+#[test]
+fn a_drop_on_the_toolbar_places_nothing() {
+    let mut u = panel();
+    let tile = find(&mut u, "Cloud").expect("the cloud tile");
+    let bar = crate::toolbar::bar_rect(&u.app, &u.ctx).center();
+    assert!(u.app.canvas.rect.contains(bar), "the toolbar floats over the canvas");
+    u.drag_to(tile, bar);
+    u.button(bar, false);
+    u.frame(vec![]);
+    assert!(shapes(&u).is_empty(), "nothing is placed under the toolbar");
 }

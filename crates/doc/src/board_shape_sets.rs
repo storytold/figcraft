@@ -89,19 +89,27 @@ impl ShapeSet {
         }
     }
 
-    /// The sets with the shapes in them that `query` finds ([`BoardShape::matches`]), in order,
+    /// The sets with the shapes in them that `query` finds ([`ShapeSet::finds`]), in order,
     /// leaving out sets with none; every set, whole, for an empty query.
     pub fn search(query: &str) -> Vec<(ShapeSet, Vec<BoardShape>)> {
         ShapeSet::ALL
             .into_iter()
-            .map(|set| (set, set.shapes().iter().copied().filter(|b| b.matches(query)).collect::<Vec<_>>()))
+            .map(|set| (set, set.shapes().iter().copied().filter(|b| set.finds(*b, query)).collect::<Vec<_>>()))
             .filter(|(_, shapes)| !shapes.is_empty())
             .collect()
+    }
+
+    /// Whether search `query` finds `shape` in this set: every word of it is part of the shape's
+    /// English name or its other words, or of this set's name (not another set's, so a set's name
+    /// finds only the shapes under it), ignoring case. An empty query finds every shape.
+    pub fn finds(self, shape: BoardShape, query: &str) -> bool {
+        let hay = format!("{} {} {}", shape.label(), shape.keywords(), self.label()).to_lowercase();
+        query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
     }
 }
 
 impl BoardShape {
-    /// Other English words it is searched by, besides its name and its sets' names.
+    /// Other English words it is searched by, besides its name and its set's name.
     fn keywords(self) -> &'static str {
         match self {
             BoardShape::Database => "data storage sql store table",
@@ -126,14 +134,6 @@ impl BoardShape {
             _ => "",
         }
     }
-
-    /// Whether search `query` finds it: every word of it is part of its English name, its other
-    /// words or the name of a set it is in, ignoring case. An empty query finds every shape.
-    pub fn matches(self, query: &str) -> bool {
-        let sets: Vec<&str> = ShapeSet::ALL.into_iter().filter(|s| s.shapes().contains(&self)).map(ShapeSet::label).collect();
-        let hay = format!("{} {} {}", self.label(), self.keywords(), sets.join(" ")).to_lowercase();
-        query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
-    }
 }
 
 /// A circle of radius `r` about (`x`, `y`), closed so lines can follow it in the same path.
@@ -154,27 +154,30 @@ pub(crate) fn server(w: f64, h: f64) -> BezPath {
 pub(crate) fn cloud(w: f64, h: f64) -> BezPath {
     let at = |x: f64, y: f64| (x * w, y * h);
     let mut p = BezPath::new();
+    // Each side's middle, where connectors attach, is on the outline: the side lobes reach the
+    // box's edges at half its height and the big lobe its top at half its width.
     p.move_to(at(0.2, 1.0));
-    p.curve_to(at(0.09, 1.0), at(0.0, 0.87), at(0.0, 0.72));
-    p.curve_to(at(0.0, 0.56), at(0.1, 0.45), at(0.22, 0.45));
-    p.curve_to(at(0.22, 0.15), at(0.4, 0.0), at(0.55, 0.0));
-    p.curve_to(at(0.72, 0.0), at(0.84, 0.15), at(0.82, 0.35));
-    p.curve_to(at(0.94, 0.36), at(1.0, 0.52), at(1.0, 0.68));
-    p.curve_to(at(1.0, 0.86), at(0.91, 1.0), at(0.8, 1.0));
+    p.curve_to(at(0.08, 1.0), at(0.0, 0.8), at(0.0, 0.5));
+    p.curve_to(at(0.0, 0.38), at(0.1, 0.3), at(0.24, 0.32));
+    p.curve_to(at(0.26, 0.12), at(0.38, 0.0), at(0.5, 0.0));
+    p.curve_to(at(0.66, 0.0), at(0.78, 0.12), at(0.8, 0.3));
+    p.curve_to(at(0.92, 0.3), at(1.0, 0.4), at(1.0, 0.5));
+    p.curve_to(at(1.0, 0.8), at(0.92, 1.0), at(0.8, 1.0));
     p.close_path();
     p
 }
 
-/// A person: a round head over rounded shoulders, the text on the body.
+/// A person: a round head over rounded shoulders, the text on the body. The shoulders reach the
+/// box's sides at half its height, where connectors attach.
 pub(crate) fn user(w: f64, h: f64) -> BezPath {
     let r = (w * 0.2).min(h * 0.2);
     let mut p = Ellipse::from_rect(Rect::new(w / 2.0 - r, 0.0, w / 2.0 + r, 2.0 * r)).to_path(0.1);
     p.close_path();
     let at = |x: f64, y: f64| (x * w, y * h);
     p.move_to(at(0.0, 1.0));
-    p.line_to(at(0.0, 0.78));
-    p.curve_to(at(0.0, 0.56), at(0.24, 0.44), at(0.5, 0.44));
-    p.curve_to(at(0.76, 0.44), at(1.0, 0.56), at(1.0, 0.78));
+    p.line_to(at(0.0, 0.5));
+    p.curve_to(at(0.0, 0.46), at(0.2, 0.42), at(0.5, 0.42));
+    p.curve_to(at(0.8, 0.42), at(1.0, 0.46), at(1.0, 0.5));
     p.line_to(at(1.0, 1.0));
     p.close_path();
     p
@@ -244,19 +247,22 @@ pub(crate) fn page_group(w: f64, h: f64) -> BezPath {
     p
 }
 
-/// A flag on a pole standing on a short base, the text on the flag.
+/// A banner with a notched end on a post standing on a short base, the text on the banner. Each
+/// side's middle, where connectors attach, is on the outline: the banner's left edge and its
+/// notch's point on the right, its top, and the foot of the post in the middle of the bottom.
 pub(crate) fn milestone(w: f64, h: f64) -> BezPath {
     let at = |x: f64, y: f64| (x * w, y * h);
     let mut p = BezPath::new();
-    p.move_to(at(0.1, 0.0));
+    p.move_to(at(0.0, 0.0));
     p.line_to(at(1.0, 0.0));
-    p.line_to(at(0.84, 0.3));
+    p.line_to(at(0.86, 0.25));
+    p.line_to(at(1.0, 0.5));
     p.line_to(at(1.0, 0.6));
-    p.line_to(at(0.1, 0.6));
+    p.line_to(at(0.0, 0.6));
     p.close_path();
-    p.move_to(at(0.1, 0.6));
-    p.line_to(at(0.1, 1.0));
-    p.move_to(at(0.0, 1.0));
-    p.line_to(at(0.2, 1.0));
+    p.move_to(at(0.5, 0.6));
+    p.line_to(at(0.5, 1.0));
+    p.move_to(at(0.35, 1.0));
+    p.line_to(at(0.65, 1.0));
     p
 }

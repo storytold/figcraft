@@ -68,6 +68,30 @@ fn a_more_shape_takes_connectors_and_saves() {
     assert_eq!(back.node(c).unwrap().board, node(&s, c).board);
 }
 
+/// A connector attached to any side of a further shape ends just outside its drawn outline, not
+/// in empty space beside it.
+#[test]
+fn connectors_end_at_the_drawn_outline_of_every_side() {
+    use figcraft_geom::kurbo::ParamCurveNearest;
+    use figcraft_geom::Point;
+    let mut s = board();
+    for (i, b) in BoardShape::MORE.into_iter().enumerate() {
+        let (x, y) = (i as f64 * 1000.0, 0.0);
+        let sh = id(&s.execute("board.shape", &json!({"shape": b.id(), "x": x, "y": y})).unwrap(), "id");
+        let n = node(&s, sh);
+        let outline = figcraft_geom::Affine::translate((x, y)) * b.path(n.width, n.height);
+        let centre = Point::new(x + n.width / 2.0, y + n.height / 2.0);
+        for (side, far) in [("top", (0.0, -600.0)), ("right", (600.0, 0.0)), ("bottom", (0.0, 600.0)), ("left", (-600.0, 0.0))] {
+            let to = json!({"x": centre.x + far.0, "y": centre.y + far.1});
+            let c = id(&s.execute("board.connector", &json!({"from": sh, "fromSide": side, "to": to})).unwrap(), "id");
+            assert_eq!(connector(&s, c).from.node(), Some(sh));
+            let end = crate::board_tests::drawn(&s, c)[0];
+            let d = outline.segments().map(|seg| seg.nearest(end, 1e-9).distance_sq).fold(f64::INFINITY, f64::min).sqrt();
+            assert!(d <= figcraft_doc::END_GAP + 5.0, "{} {side}: the line ends {d:.1} from the outline", b.id());
+        }
+    }
+}
+
 #[test]
 fn more_shapes_sync_in_live_sessions() {
     let s = board();

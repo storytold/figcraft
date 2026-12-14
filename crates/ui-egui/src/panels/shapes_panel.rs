@@ -80,15 +80,15 @@ enum Pick {
     Drag(BoardShape),
 }
 
-/// The sets with the shapes in them `query` finds: by their English names and other words
-/// ([`ShapeSet::search`]), or by the name the interface shows for them or their set.
+/// The sets with the shapes in them `query` finds: by their English names and other words or the
+/// set's English name ([`ShapeSet::finds`]), or by the name the interface shows for them or the set.
 pub(crate) fn found(query: &str) -> Vec<(ShapeSet, Vec<BoardShape>)> {
     let q = query.trim().to_lowercase();
     let shown = |label: &str| !q.is_empty() && q.split_whitespace().all(|w| tr(label).to_lowercase().contains(w));
     ShapeSet::ALL
         .into_iter()
         .map(|set| {
-            let shapes = set.shapes().iter().copied().filter(|b| b.matches(&q) || shown(b.label()) || shown(set.label())).collect::<Vec<_>>();
+            let shapes = set.shapes().iter().copied().filter(|b| set.finds(*b, &q) || shown(b.label()) || shown(set.label())).collect::<Vec<_>>();
             (set, shapes)
         })
         .filter(|(_, shapes)| !shapes.is_empty())
@@ -121,7 +121,7 @@ fn set_tiles(ui: &mut Ui, set: ShapeSet, shapes: &[BoardShape]) -> Option<Pick> 
             }
             paint_choice(ui.painter(), Rect::from_center_size(tile.center(), vec2(GLYPH, GLYPH)), &Mark::Shape(shape), t.icon);
             let resp = resp.on_hover_text(trf("{name}\nClick to place it in the middle of the view, or drag it onto the board.", &[("name", &name)]));
-            if resp.drag_started() {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
                 pick = Some(Pick::Drag(shape));
             } else if resp.clicked() {
                 pick = Some(Pick::Click(shape));
@@ -138,22 +138,35 @@ fn place(app: &mut FigApp, shape: BoardShape, x: f64, y: f64) {
     app.run("board.shape", json!({"shape": shape.id(), "x": x - half, "y": y - half}));
 }
 
-/// While a shape is dragged out: its outline under the pointer; let go over the canvas, it is
-/// placed there, and anywhere else nothing is.
+/// While a shape is dragged out with the primary button: its outline under the pointer. Let go of
+/// that button over the board, it is placed there; over the floating toolbar, a panel or outside
+/// the window, nothing is. Escape, or the button found up without its release, ends the drag
+/// placing nothing; other buttons don't end it.
 fn drag_feedback(app: &mut FigApp, ui: &mut Ui) {
     let Some(shape) = ui.data(|d| d.get_temp::<BoardShape>(drag_id())) else { return };
-    let (pointer, released) = ui.input(|i| (i.pointer.hover_pos().or(i.pointer.latest_pos()), i.pointer.any_released()));
+    let (pointer, released, down, escape) = ui.input(|i| {
+        (i.pointer.hover_pos().or(i.pointer.latest_pos()), i.pointer.primary_released(), i.pointer.primary_down(), i.key_pressed(egui::Key::Escape))
+    });
+    if escape || !(released || down) {
+        ui.data_mut(|d| d.remove::<BoardShape>(drag_id()));
+        return;
+    }
     if let Some(p) = pointer {
         ghost(ui, p, shape);
     }
     if released {
         ui.data_mut(|d| d.remove::<BoardShape>(drag_id()));
-        if let Some(p) = pointer.filter(|p| app.canvas.rect.contains(*p)) {
+        if let Some(p) = pointer.filter(|p| on_board(app, ui.ctx(), *p)) {
             let at = app.to_page(p);
             place(app, shape, at.x, at.y);
         }
     }
     ui.ctx().request_repaint();
+}
+
+/// Whether screen point `p` is on the board: on the canvas and not over the floating toolbar.
+fn on_board(app: &FigApp, ctx: &egui::Context, p: Pos2) -> bool {
+    app.canvas.rect.contains(p) && !crate::toolbar::bar_rect(app, ctx).contains(p)
 }
 
 /// The dragged shape's outline on the tooltip layer at `p`.
