@@ -241,32 +241,46 @@ fn copy_points(doc: &Document, id: NodeId, n: &Node, pt: Point) -> Vec<Point> {
     copies
 }
 
-/// Whether `pt` is inside layer `id`'s outline as a vector mask draws it: the shapes of all its
-/// shown layers however they are painted or how transparent (a frame's own box where it is
-/// filled, a boolean group's result where `result` gives it, else its operands).
+/// Whether `pt` is inside layer `id`'s outline as a vector mask draws it, the renderer's subtree
+/// outline: however its layers are painted or how transparent, a group, frame, component or
+/// instance with layers is the shapes of its shown layers in each copy (and a frame's own box
+/// where it is filled); anything else is its own shape (an empty frame's box, painted or not; a
+/// vector's regions that have a shown paint, or its fill under the network's rule; a boolean
+/// group's result where `result` gives it, else its operands; text by its box).
 fn outline_covers(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize, result: BoolResult) -> bool {
-    if depth >= 512 {
+    // The renderer's nesting cap for outlines.
+    if depth > 64 {
         return false;
     }
     let lp = doc.world_transform(id).inverse() * pt;
+    let layers = |doc: &Document| {
+        copy_points(doc, id, n, pt).into_iter().any(|q| {
+            n.children.iter().filter_map(|c| doc.node(*c).map(|k| (*c, k))).any(|(c, k)| k.visible && outline_covers(doc, c, k, q, depth + 1, result))
+        })
+    };
     match &n.kind {
-        NodeKind::BooleanOp { .. } => {
-            if let Some(path) = result.and_then(|f| f(id, n)) {
-                return path.winding(lp) % 2 != 0;
+        NodeKind::Group | NodeKind::Frame | NodeKind::Component { .. } | NodeKind::Instance { .. } if !n.children.is_empty() => {
+            (n.kind.is_frame_like() && n.fills.iter().any(|f| f.visible) && shape_path(n).is_some_and(|p| p.winding(lp) != 0)) || layers(doc)
+        }
+        NodeKind::BooleanOp { .. } => match result.and_then(|f| f(id, n)) {
+            Some(path) => path.winding(lp) % 2 != 0,
+            None => layers(doc),
+        },
+        NodeKind::Text(_) => n.local_rect().contains(lp),
+        NodeKind::Vector { network } => {
+            let drawn = drawn_network(network, n.corners.smoothing);
+            let net = drawn.as_ref();
+            if network.regions.iter().any(|r| r.fills.is_some() || r.paint_space.is_some()) {
+                net.regions
+                    .iter()
+                    .enumerate()
+                    .any(|(i, region)| region.fills.as_deref().unwrap_or(&n.fills).iter().any(|p| p.visible) && net.region_contains(i, lp))
+            } else {
+                net.fill_contains(lp)
             }
         }
-        NodeKind::Text(_) => return n.local_rect().contains(lp),
-        NodeKind::Group | NodeKind::Page { .. } => {}
-        k if k.is_frame_like() => {
-            if n.fills.iter().any(|f| f.visible) && shape_path(n).is_some_and(|p| p.winding(lp) != 0) {
-                return true;
-            }
-        }
-        _ => return shape_path(n).is_some_and(|p| fills_point(n, &p, lp)),
+        _ => shape_path(n).is_some_and(|p| p.winding(lp) != 0),
     }
-    copy_points(doc, id, n, pt).into_iter().any(|q| {
-        n.children.iter().filter_map(|c| doc.node(*c).map(|k| (*c, k))).any(|(c, k)| k.visible && outline_covers(doc, c, k, q, depth + 1, result))
-    })
 }
 
 /// Whether mask `id` draws at `pt` (its shape, or for a group or frame what its layers draw:

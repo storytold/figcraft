@@ -458,3 +458,46 @@ fn a_clear_alpha_masks_patterns_are_not_followed() {
     let applied = d.with_repeats_applied(&[g]).unwrap();
     assert_eq!(applied.nodes().filter(|n| n.is_mask).count(), 2, "the mask stays in each copy");
 }
+
+/// A repeated vector mask of an empty, unfilled frame: its box is its outline, so the masked
+/// layer is clicked and listed through a later copy, and not in the gap after it.
+#[test]
+fn a_masked_layer_is_picked_through_an_empty_frame_of_a_repeated_vector_mask() {
+    let mut d = Document::new("empty frame mask");
+    let page = d.first_page().unwrap();
+    // Mask copies at 0..10, 20..30 and 40..50.
+    let mask = d.create(page, NodeKind::Group, "Mask", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let frame = d.create(mask, NodeKind::Frame, "Empty", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(frame).unwrap().fills.clear();
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.mask_type) = (true, crate::MaskType::Vector);
+    m.repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 10.0 }));
+    let bar = d.create(page, NodeKind::Rectangle, "Bar", 0.0, 0.0, 50.0, 10.0).unwrap();
+    d.get_mut(bar).unwrap().fills = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    let at = Point::new(45.0, 5.0);
+    assert_eq!(d.hit_test(page, at, 0.0, None), Some(bar), "through the third copy");
+    assert!(crate::geometry::layers_at(&d, page, at, 0.0, None).iter().any(|(i, _)| *i == bar));
+    let gap = Point::new(35.0, 5.0);
+    assert_eq!(d.hit_test(page, gap, 0.0, None), None, "in the gap");
+    assert!(!crate::geometry::layers_at(&d, page, gap, 0.0, None).iter().any(|(i, _)| *i == bar));
+}
+
+/// A vector mask's region with no shown paint isn't in its outline: nothing is picked through it.
+#[test]
+fn a_vector_mask_region_without_a_shown_paint_lets_nothing_through() {
+    let mut d = Document::new("unpainted region");
+    let page = d.first_page().unwrap();
+    let mask = d.create(page, NodeKind::Group, "Mask", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let square = figcraft_geom::rounded_rect(10.0, 10.0, [0.0; 4], 0.0);
+    let mut network = crate::VectorNetwork::from_path(&square);
+    for r in &mut network.regions {
+        r.fills = Some(vec![figcraft_color::Paint { visible: false, ..figcraft_color::Paint::solid(figcraft_color::Color::BLACK) }]);
+    }
+    d.create(mask, NodeKind::Vector { network: network.into() }, "Shape", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.mask_type) = (true, crate::MaskType::Vector);
+    m.repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 2, offset: 10.0 }));
+    let bar = d.create(page, NodeKind::Rectangle, "Bar", 0.0, 0.0, 30.0, 10.0).unwrap();
+    d.get_mut(bar).unwrap().fills = vec![figcraft_color::Paint::solid(figcraft_color::Color::BLACK)];
+    assert_ne!(d.hit_test(page, Point::new(25.0, 5.0), 0.0, None), Some(bar));
+}
