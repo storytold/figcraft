@@ -190,17 +190,21 @@ offers a few example requests, or the connection choices when nothing is connect
   gear icon with rounded strokes*. From the Actions palette it opens the Agent tab for the
   description (the browser version has no Agent tab and doesn't list it). The window asks the connected model on its own, outside the conversation and with
   no tools, for SVG drawn with strokes on a 24-unit grid, and imports the answer with FigCraft's
-  own SVG importer: a frame of vector layers named after the description, whose points edit in
-  vector edit mode (Enter) and whose strokes stay strokes, with their weight, caps and joins,
-  not outlined. It is sized so its longer side is `size` (24 px by default; strokes scale with it,
+  own SVG importer: a frame of vector layers named after the description, whose strokes stay
+  strokes, with their weight, caps and joins, not outlined. The frame is what gets selected: to
+  edit points, select a shape inside it (double-click into the frame, or pick it in the layers
+  panel) and press Enter for vector edit mode. It is sized so its longer side is `size` (24 px by default; strokes scale with it,
   or are all `stroke` px wide when that is given), placed in the middle of the one selected frame
   (put inside it), else in the middle of the view, selected, and recorded as one undo step. The
   place, page included, is taken when the command runs: selecting another frame or going to
   another page while the model draws doesn't move it (it is selected only when it lands on the
-  page shown), and a frame deleted meanwhile leaves the drawing in the middle of the view on that
-  frame's page. The importer's limits apply: markup it can't read (an answer cut off before
-  `</svg>` included) is refused with its reason, and so is a drawing with no shapes, or with text
-  or images, which have no points to edit; nothing changes then. The description stays in the
+  page shown), and a frame deleted meanwhile leaves the drawing in the middle of that frame's
+  page's view (as that page was last left). The importer's limits apply: markup it can't read (an
+  answer cut off before `</svg>` included) is refused with its reason, and so is a drawing with no
+  shapes, or with text or images, which have no points to edit; nothing changes then. An answer
+  the model was cut off in at its length limit is never placed: the window says so, with what the
+  importer says of the SVG it began. When the importer had to leave parts out (past its depth or
+  layer limits, or something it can't represent), the notice after placing says what. The description stays in the
   composer until the drawing is placed, so after a failure it is there to try again. With no model connected, or only a
   command-line agent, the command is refused and says why before anything is sent; one drawing is
   made at a time, and a file shown at an earlier version, one that can't be edited in a live

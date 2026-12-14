@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::generate_vector::{import_params, request_text};
+use crate::generate_vector::{import_params, placed, request_text};
 
 /// The `stroke-width` the request asks the model for (NaN when it asks for none).
 fn asked_weight(text: &str) -> f64 {
@@ -56,8 +56,13 @@ fn the_answer_goes_back_with_the_place_and_weight_asked_for() {
 /// after asking for it to be drawn from the composer and waiting for the drawing to be placed or
 /// refused.
 fn generate_from_the_composer(answer: &str, typed: &str) -> Option<crate::FigApp> {
+    generate_ending(answer, "stop", typed)
+}
+
+/// [`generate_from_the_composer`] with a model whose answer ends for `finish` ("length": cut off).
+fn generate_ending(answer: &str, finish: &'static str, typed: &str) -> Option<crate::FigApp> {
     let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
-    crate::rename_layers_tests::connect(&mut app, answer.to_string())?;
+    crate::rename_layers_tests::connect_ending(&mut app, answer.to_string(), finish)?;
     app.chat.draft = typed.to_string();
     app.run("vector.generate", json!({"prompt": typed.trim()}))?;
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -87,4 +92,23 @@ fn a_placed_drawing_uses_the_description_up() {
     assert!(app.chat.vector_job.is_none(), "the model answered");
     assert_eq!(layers_on_page(&app), 1, "placed");
     assert!(app.chat.draft.is_empty());
+}
+
+#[test]
+fn an_answer_cut_off_at_the_length_limit_says_what_the_importer_found_and_places_nothing() {
+    let cut = "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#000\"><circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M12 2v3M1";
+    let app = generate_ending(cut, "length", "a settings gear").expect("a stand-in model");
+    assert!(app.chat.vector_job.is_none(), "the model answered");
+    assert_eq!(layers_on_page(&app), 0, "nothing placed");
+    assert_eq!(app.chat.draft, "a settings gear");
+    let said = app.ui.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+    assert!(said.contains(figcraft_agent::CUT_SHORT) && said.contains("can't be imported"), "{said}");
+}
+
+#[test]
+fn what_the_importer_left_out_is_said_after_placing() {
+    let clean = placed(&json!({"id": 3, "notes": []}));
+    let partial = placed(&json!({"id": 3, "notes": ["a filter was left out"]}));
+    assert!(clean.contains("Enter"), "{clean}");
+    assert!(partial.contains("a filter was left out") && partial != clean, "{partial}");
 }

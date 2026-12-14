@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use figcraft_engine::cmd::edit::generate_vector::{DEFAULT_SIZE, svg_markup};
+use figcraft_engine::cmd::edit::generate_vector::{DEFAULT_SIZE, import_problem, svg_markup};
 use serde_json::{Value, json};
 
 use crate::FigApp;
@@ -66,6 +66,15 @@ pub(crate) fn request_text(prompt: &str, size: f64, stroke: Option<f64>) -> Stri
     )
 }
 
+/// Why an answer the model was cut off in at its length limit isn't placed: that, and what the
+/// importer says is wrong with the SVG it began, when it began one.
+pub(crate) fn cut_short(answer: &str) -> String {
+    match svg_markup(answer).and_then(import_problem) {
+        Some(problem) => format!("{}: {problem}", figcraft_agent::CUT_SHORT),
+        None => figcraft_agent::CUT_SHORT.to_string(),
+    }
+}
+
 /// The command found a description and a model is connected: ask the model for the drawing.
 pub(crate) fn start(app: &mut FigApp, data: &Value) {
     if app.chat.vector_job.is_some() {
@@ -85,7 +94,13 @@ pub(crate) fn start(app: &mut FigApp, data: &Value) {
     let spawned = std::thread::Builder::new().name("generate-vector".into()).spawn(move || {
         // Sized as the Agent tab sizes its requests: by the limits the endpoint reports for the model.
         let provider = figcraft_agent::sized_for_requests(&provider, SYSTEM);
-        let _ = tx.send(figcraft_agent::complete(&provider, SYSTEM, &text, &thread_cancel));
+        let answer = match figcraft_agent::complete_partial(&provider, SYSTEM, &text, &thread_cancel) {
+            Ok((answer, false)) => Ok(answer),
+            // Cut off at the model's length limit: never placed, with what the importer says of it.
+            Ok((answer, true)) => Err(cut_short(&answer)),
+            Err(e) => Err(e),
+        };
+        let _ = tx.send(answer);
         if let Some(ctx) = wake {
             ctx.request_repaint();
         }
@@ -157,14 +172,25 @@ fn place(app: &mut FigApp, job: &Job, answer: &str) {
     match import_params(&job.request, answer, exists) {
         Err(e) => app.toast(trf("Can't generate the vector: {error}", &[("error", &e)])),
         Ok(params) => {
-            if app.run(COMMAND, params).is_some() {
+            if let Some(result) = app.run(COMMAND, params) {
                 // Only now is a description typed in the composer used up: after a failure it stays
                 // there to try again. A newer draft is left alone.
                 if job.request["prompt"].as_str().is_some_and(|p| app.chat.draft.trim() == p) {
                     app.chat.draft.clear();
                 }
-                app.toast(tr("Vector placed: its points are editable."));
+                app.toast(placed(&result));
             }
         }
+    }
+}
+
+/// What placing a drawing tells the person, from the command's result: that it is placed, and what
+/// the importer couldn't keep of it (`notes`), so a partial drawing is said to be one.
+pub(crate) fn placed(result: &Value) -> String {
+    let notes: Vec<&str> = result["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if notes.is_empty() {
+        tr("Vector placed: select a shape inside it and press Enter to edit its points.").to_string()
+    } else {
+        trf("Vector placed, but not all of the drawing came in: {notes}", &[("notes", &notes.join("; "))])
     }
 }

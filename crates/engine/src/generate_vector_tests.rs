@@ -6,7 +6,7 @@ use figcraft_doc::*;
 use serde_json::{Value, json};
 
 use crate::agent::AgentModel;
-use crate::cmd::edit::generate_vector::svg_markup;
+use crate::cmd::edit::generate_vector::{import_problem, svg_markup};
 use crate::components::tests::{ex, idv};
 use crate::{EngineError, Session};
 
@@ -218,6 +218,39 @@ fn markup_the_importer_cant_read_is_refused_with_its_reason() {
     assert_eq!(s.undo_depth().0, depth);
     assert!(s.execute("vector.generate", &json!({"prompt": "gear", "svg": GEAR, "size": 0})).is_err());
     assert!(s.execute("vector.generate", &json!({"prompt": "gear", "svg": GEAR, "stroke": -1})).is_err());
+}
+
+#[test]
+fn a_drawing_for_a_page_not_shown_goes_to_the_middle_of_that_pages_own_view() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    {
+        let v = &mut s.ds_mut().unwrap().view;
+        (v.cx, v.cy) = (1000.0, 800.0);
+    }
+    ex(&mut s, "page.add", json!({}));
+    let other = s.page().unwrap();
+    assert_ne!(other, first);
+    {
+        let v = &mut s.ds_mut().unwrap().view;
+        (v.cx, v.cy) = (-500.0, -300.0);
+    }
+    // As the window sends it when the frame it was asked for is gone: that frame's page, no point.
+    let id = idv(&ex(&mut s, "vector.generate", json!({"prompt": "gear", "svg": GEAR, "parent": first.0})));
+    let n = node(&s, id);
+    assert_eq!(n.parent, Some(first));
+    let (x, y) = (n.transform.as_coeffs()[4] + n.width / 2.0, n.transform.as_coeffs()[5] + n.height / 2.0);
+    assert!((x - 1000.0).abs() <= 1.0 && (y - 800.0).abs() <= 1.0, "in the middle of the first page's view: {x}, {y}");
+}
+
+#[test]
+fn the_importer_says_what_is_wrong_with_cut_off_markup_without_placing_it() {
+    let s = Session::new();
+    let count = node(&s, s.page().unwrap()).children.len();
+    let cut = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M1";
+    assert!(import_problem(cut).is_some_and(|why| why.contains("can't be imported")));
+    assert_eq!(import_problem(GEAR), None);
+    assert_eq!(node(&s, s.page().unwrap()).children.len(), count);
 }
 
 #[test]

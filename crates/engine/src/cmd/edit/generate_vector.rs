@@ -38,6 +38,15 @@ pub fn svg_markup(answer: &str) -> Option<&str> {
     answer.get(start..end).map(str::trim_end)
 }
 
+/// What the importer says is wrong with `svg`, read into a file of its own (nothing is placed);
+/// `None` when it reads it. For markup that can't be placed anyway, such as an answer the model
+/// was cut off in.
+pub fn import_problem(svg: &str) -> Option<String> {
+    let mut doc = Document::new("SVG check");
+    let page = doc.first_page()?;
+    figcraft_svg::import_svg(&mut doc, svg.as_bytes(), page, 0.0, 0.0, "SVG").err().map(|e| format!("the SVG can't be imported: {e}"))
+}
+
 /// Why layer `n` of an imported drawing isn't a shape whose points edit in vector edit mode, if it
 /// isn't: text, an image, or a layer of another kind.
 fn not_editable(n: &figcraft_doc::Node) -> Option<&'static str> {
@@ -104,8 +113,12 @@ fn placement(s: &Session, p: &Value) -> Result<(NodeId, f64, f64)> {
         }
     };
     let middle = if doc.node(parent).is_some_and(|n| n.is_page()) {
-        let v = &s.ds()?.view;
-        (v.cx, v.cy)
+        // The middle of that page's view: the one shown, or the one it was left at.
+        let ds = s.ds()?;
+        match ds.page_views.get(&parent) {
+            Some(&(cx, cy, _)) if parent != page => (cx, cy),
+            _ => (ds.view.cx, ds.view.cy),
+        }
     } else {
         let n = doc.get(parent)?;
         (n.width / 2.0, n.height / 2.0)
