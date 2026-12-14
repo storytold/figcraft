@@ -82,6 +82,11 @@ pub enum Entry {
         /// setting. Export writes exactly these, or nothing ([`bind_offers`]).
         #[serde(skip)]
         jobs: Option<Vec<OfferedJob>>,
+        /// The layers the files are worked out from, in [`offer_ids`] order: those the agent
+        /// offered. Kept as they were when a refresh lists more, so the card, a refresh and the
+        /// export walk the same layers in the same order (and number repeated names alike).
+        #[serde(skip)]
+        roots: Vec<u64>,
     },
     /// Code the agent read with `inspect.code` (Developer Mode), whole, as Inspect generated it.
     Code {
@@ -539,7 +544,10 @@ impl Chat {
             ChatEvent::Permission { id: _, name, args, reason, reply } => {
                 self.approvals.push(Approval { reason, name, args, reply });
             }
-            ChatEvent::ExportOffer(assets) => self.entries.push(Entry::Exports { assets, document: self.document, jobs: None }),
+            ChatEvent::ExportOffer(assets) => {
+                let roots = offer_ids(&assets);
+                self.entries.push(Entry::Exports { assets, document: self.document, jobs: None, roots });
+            }
             ChatEvent::Code { language, code } => self.entries.push(Entry::Code { language, code }),
             ChatEvent::Usage(u) => self.usage = u,
             ChatEvent::Error(e) => {
@@ -3912,9 +3920,8 @@ fn offered_now(app: &FigApp, uid: u64, ids: &[u64]) -> Option<Offered> {
 /// nothing. Runs each frame after the agent's events.
 pub(crate) fn bind_offers(app: &mut FigApp) {
     for i in 0..app.chat.entries.len() {
-        let Some(Entry::Exports { assets, document: Some(uid), jobs: None }) = app.chat.entries.get(i) else { continue };
-        let ids = offer_ids(assets);
-        let Some((listed, files)) = offered_now(app, *uid, &ids) else { continue };
+        let Some(Entry::Exports { document: Some(uid), jobs: None, roots, .. }) = app.chat.entries.get(i) else { continue };
+        let Some((listed, files)) = offered_now(app, *uid, roots) else { continue };
         if let Some(Entry::Exports { assets, jobs, .. }) = app.chat.entries.get_mut(i) {
             let mut shown = assets.clone();
             shown.sort_by_key(|a| a.id);
@@ -3935,7 +3942,7 @@ fn reoffer(app: &mut FigApp, i: usize, uid: u64, now: Option<Offered>) {
         return;
     };
     app.chat.error = Some(tr("The assets changed since this list was made: check it and click Export again.").to_string());
-    if let Some(Entry::Exports { assets, document: Some(d), jobs }) = app.chat.entries.get_mut(i)
+    if let Some(Entry::Exports { assets, document: Some(d), jobs, .. }) = app.chat.entries.get_mut(i)
         && *d == uid
     {
         *assets = listed;
@@ -3952,7 +3959,7 @@ fn reoffer(app: &mut FigApp, i: usize, uid: u64, now: Option<Offered>) {
 /// under a listed frame, one gone, a new suffix or format), also while the folder picker was open,
 /// the card shows the list as it is now to be confirmed again.
 pub(crate) fn export_offered(app: &mut FigApp, i: usize) {
-    let Some(Entry::Exports { assets, document, jobs }) = app.chat.entries.get(i) else { return };
+    let Some(Entry::Exports { assets, document, jobs, roots }) = app.chat.entries.get(i) else { return };
     let Some(uid) = *document else {
         app.chat.error = Some(tr("This list is from an earlier session: ask again to export these assets.").to_string());
         return;
@@ -3961,7 +3968,7 @@ pub(crate) fn export_offered(app: &mut FigApp, i: usize) {
         app.chat.error = Some(tr("Open the file this list came from to export it.").to_string());
         return;
     }
-    let ids = offer_ids(assets);
+    let ids = roots.clone();
     let mut shown = assets.clone();
     shown.sort_by_key(|a| a.id);
     let confirmed = jobs.clone();
@@ -3983,8 +3990,8 @@ pub(crate) fn export_offered(app: &mut FigApp, i: usize) {
     }
 }
 
-/// The layers an offer lists, in the one order its files are worked out in (by id): the card, a
-/// refresh and the export name repeats (" 2") alike.
+/// The layers an offer is made of, in the one order its files are worked out in (by id): kept as
+/// the card's roots, so the card, a refresh and the export number repeated names (" 2") alike.
 fn offer_ids(assets: &[figcraft_agent::readonly::OfferedAsset]) -> Vec<u64> {
     let mut ids: Vec<u64> = assets.iter().map(|a| a.id).collect();
     ids.sort_unstable();

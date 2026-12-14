@@ -611,11 +611,29 @@ fn a_turn_sent_from_a_separate_window_works_in_that_window_and_its_mode_whicheve
     let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
     p.model = "m".into();
     p.api_key = "k".into();
+    // The settings are read (none here) before the connection is added, as the panel would.
+    app.chat.ensure_loaded(None);
     app.chat.agents.providers.push(p);
     let ctx = crate::framework::headless_context();
     ctx.set_embed_viewports(false);
     let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 0})).expect("a window")["window"].as_u64().expect("its id");
     let tab = |inspect: bool| if inspect { crate::RightTab::Inspect } else { crate::RightTab::Design };
+    // One frame of the other window's Agent panel: it takes in the agent's answers and, once a
+    // turn is over, sends the next queued request.
+    let draw_other = |app: &mut crate::FigApp| {
+        crate::windows::as_window(app, w, |app| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::chat::panel(app, ui));
+            out.textures_delta.clear();
+        });
+    };
+    // Draw the other window's panel until `done`, or give up.
+    let draw_until = |app: &mut crate::FigApp, done: &dyn Fn(&crate::FigApp) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(app) && Instant::now() < deadline {
+            draw_other(app);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
     // The agent's live mode after the app's background work, which dispatches its calls.
     let live = |app: &mut crate::FigApp| {
         let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| crate::control::background(app, ctx));
@@ -625,17 +643,26 @@ fn a_turn_sent_from_a_separate_window_works_in_that_window_and_its_mode_whicheve
     for other_inspects in [true, false] {
         app.ui.right_tab = tab(!other_inspects);
         crate::windows::as_window(&mut app, w, |app| app.ui.right_tab = tab(other_inspects));
-        // Focus is on the main window; the other window's panel sends (a follow-up taken from its
-        // queue once the last answer is in, as its frame does).
-        app.windows.focused = 0;
-        app.chat.running = false;
+        // The person works in the other window: its panel sends a request, and a follow-up typed
+        // while the agent answers waits in the queue.
+        app.windows.focused = w;
+        draw_other(&mut app);
+        crate::windows::as_window(&mut app, w, |app| crate::chat::send_in_place(app, &ctx, "What is this?".into()));
+        received.recv_timeout(Duration::from_secs(10)).expect("the first request reached the model");
         crate::windows::as_window(&mut app, w, |app| crate::chat::send_in_place(app, &ctx, "And this one?".into()));
-        assert_eq!(app.chat.window, Some(w), "the turn works in the window that sent it");
-        assert_eq!(app.chat.live_read_only, other_inspects, "the agent's live mode is that window's from the start");
-        let body = received.recv_timeout(Duration::from_secs(10)).expect("the request reached the model");
+        assert_eq!(app.chat.queue.len(), 1, "the follow-up waits for the answer");
+
+        // Focus moves to the main window; the other window's panel takes the answer in and sends
+        // the follow-up.
+        app.windows.focused = 0;
+        draw_until(&mut app, &|app| app.chat.queue.is_empty());
+        let body = received.recv_timeout(Duration::from_secs(10)).expect("the follow-up reached the model");
+        assert_eq!(app.chat.window, Some(w), "the follow-up works in the window that sent it");
         let edits = offered_tools(&body).iter().any(|t| t == "create_node");
-        assert_eq!(edits, !other_inspects, "the tools are that window's mode: {other_inspects}");
+        assert_eq!(edits, !other_inspects, "its tools are that window's mode: {other_inspects}");
+        assert_eq!(app.chat.live_read_only, other_inspects, "the agent's live mode is that window's from the start");
         assert_eq!(live(&mut app), other_inspects, "and polling keeps that window's mode, not the main window's");
+        draw_until(&mut app, &|app| !app.chat.running);
     }
 }
 
@@ -808,6 +835,43 @@ fn a_refreshed_offer_listed_out_of_order_keeps_its_files_and_their_repeat_number
     assert_eq!(files_in(&dir), 0, "the list changed: shown again first");
 
     // One more click writes the refreshed list, without asking again, under the names shown.
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    let mut written = names_in(&dir);
+    written.sort();
+    let mut shown: Vec<String> = card_rows(&app, i).iter().filter_map(|r| r.split(" · ").next().map(str::to_string)).collect();
+    shown.sort();
+    assert_eq!(written, shown, "error: {:?}", app.chat.error);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_older_layer_nested_in_an_offered_frame_keeps_the_refreshed_file_names() {
+    let dir = std::env::temp_dir().join(format!("figcraft-agent-offer-nested-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = figcraft_engine::Session::new();
+    // A layer made before the frame it ends up in, named like the offered assets.
+    let older = node(&mut s, json!({"type": "frame", "name": "Logo", "width": 8, "height": 8})).expect("a layer");
+    let mut offered = Vec::new();
+    for _ in 0..2 {
+        let id = node(&mut s, json!({"type": "frame", "name": "Logo", "width": 32, "height": 32})).expect("a frame");
+        s.execute("export.add", &json!({"ids": [id]})).expect("an export setting");
+        offered.push(id);
+    }
+    s.execute("node.reparent", &json!({"ids": [older], "parent": offered[0]})).expect("moved into the first frame");
+    assert!(older < offered[0], "the nested layer is the older one");
+    let mut app = crate::FigApp::new(s, Box::new(Folder(dir.clone())));
+    let i = offer(&mut app, &offered).expect("the offer is a card");
+
+    // It gains an export setting: the card is shown again, with it.
+    app.session.execute("export.add", &json!({"ids": [older]})).expect("an export setting");
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(files_in(&dir), 0, "the list changed: shown again first");
+    assert_eq!(card_rows(&app, i).len(), 3, "{:?}", card_rows(&app, i));
+
+    // One more click writes it, without asking again, each file under the name the card showed.
+    app.chat.error = None;
     crate::chat::export_offered(&mut app, i);
     app.poll_dialog(&egui::Context::default());
     let mut written = names_in(&dir);
