@@ -11,8 +11,8 @@ use figcraft_doc::geom::Affine;
 use figcraft_doc::proto::{Interaction, Overflow, ScrollPosition};
 use figcraft_doc::{
     Annotation, AutoLayout, BoardItem, BoolOp, ChildLayout, CodeLink, CollectionId, Constraints, Corners, DevResource, DevStatus, Effect,
-    ExportSetting, Guide, LayoutGrid, MaskType, Measurement, ModeId, Node, NodeGuid, NodeKind, Region, Segment, Shared, StrokeProps, StyleRefs,
-    VariableId, VectorNetwork, Vertex,
+    ExportSetting, Guide, LayoutGrid, MaskType, Measurement, ModeId, Node, NodeGuid, NodeKind, Region, Repeat, Segment, Shared, StrokeProps,
+    StyleRefs, VariableId, VectorNetwork, Vertex,
 };
 use serde::{Deserialize, Serialize};
 
@@ -121,6 +121,9 @@ delta_fields! {
         // Appended last, and capability-gated: delta snapshots are only sent to peers announcing
         // `node-guid` (see `Server::join`), so older clients never meet this variant.
         Guid(NodeGuid) => guid via eq_plain,
+        // Appended, so earlier postcard discriminants stay as they are; delta snapshots go only to
+        // peers that announce `repeat` (`crate::message::REPEAT`).
+        Repeat(Option<Box<Repeat>>) => repeat via eq_opt_exact,
     ]
 }
 
@@ -153,6 +156,7 @@ fn every_node_field_visited(n: &Node) {
         is_mask: _,
         mask_type: _,
         show_mask: _,
+        repeat: _,
         grids: _,
         guides: _,
         exports: _,
@@ -299,4 +303,14 @@ fn exact_kind_eq(a: &NodeKind, b: &NodeKind) -> bool {
         (NodeKind::Text(ta), NodeKind::Text(tb)) => ta.ptr_eq(tb) || eq_exact(&**ta, &**tb),
         _ => eq_exact(a, b),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_new_field_keeps_the_wire_tags_older_clients_know() {
+    let tag = |d: FieldDelta| postcard::to_allocvec(&d).unwrap()[0];
+    let (markdown, repeat) = (tag(FieldDelta::Markdown(None)), tag(FieldDelta::Repeat(None)));
+    // Markdown's tag as builds before repeats sent it.
+    assert_eq!(markdown, 45);
+    assert!(repeat > markdown && repeat > tag(FieldDelta::DocsUrl(None)));
 }

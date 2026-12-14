@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use figcraft_collab::message::{
     self, Admin, AdminReply, ClientMsg, HostInfo, LibraryReply, LibraryReq, Manage, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL, PluginReply,
-    PluginReq, ServerMsg,
+    PluginReq, ServerMsg, ServerReads,
 };
 use figcraft_engine::live::Shared;
 use tungstenite::{Bytes, Message, WebSocket};
@@ -31,16 +31,17 @@ pub fn request(server: &Endpoint, key: &str, requests: Vec<Admin>, limits: &NetL
 }
 
 /// Like [`request`], but the requests are built only once the server let this connection in —
-/// with whether it reads layer tokens (its `ReadyGuid` answer instead of plain `Ready`, which
-/// an older server sends): a publish upload can then carry tokens exactly when the server that
-/// receives it can decode them. Returns the replies and that capability.
+/// with what it reads beyond the protocol (layer tokens: its `ReadyGuid` answer, or
+/// `ReadyWith` naming them and repeats, instead of plain `Ready`, which an older server sends):
+/// a publish upload can then carry those exactly when the server that receives it can decode
+/// them. Returns the replies and that capability.
 pub fn request_capable(
     server: &Endpoint,
     key: &str,
-    make_requests: impl FnOnce(bool) -> Result<Vec<Admin>, String>,
+    make_requests: impl FnOnce(ServerReads) -> Result<Vec<Admin>, String>,
     limits: &NetLimits,
     timeout: Duration,
-) -> Result<(Vec<AdminReply>, bool), String> {
+) -> Result<(Vec<AdminReply>, ServerReads), String> {
     let admin = |m: ServerMsg| match m {
         ServerMsg::Admin(r) => Some(r.read()),
         _ => None,
@@ -48,24 +49,25 @@ pub fn request_capable(
     let manage = Manage { protocol: PROTOCOL, key: key.to_string(), client_version: message::client_version() };
     let mut ws = connect(server, limits, timeout)?;
     send(&mut ws, &ClientMsg::Manage(manage))?;
-    // Read the ready answer raw (before `read()` folds ReadyGuid into Ready) to learn whether
-    // this server reads layer tokens.
-    let guid_capable = match reply(&mut ws, limits, |m| match m {
+    // Read the ready answer raw (before `read()` folds ReadyGuid and ReadyWith into Ready) to
+    // learn what this server reads.
+    let reads = match reply(&mut ws, limits, |m| match m {
         ServerMsg::Admin(r) => Some(*r),
         _ => None,
     })? {
-        AdminReply::Ready => false,
-        AdminReply::ReadyGuid => true,
+        AdminReply::Ready => ServerReads::default(),
+        AdminReply::ReadyGuid => ServerReads { node_guid: true, repeat: false },
+        AdminReply::ReadyWith(words) => ServerReads::of(&words),
         other => return Err(format!("the server answered {other:?} instead of letting this connection manage files")),
     };
-    let requests = make_requests(guid_capable)?;
+    let requests = make_requests(reads)?;
     let mut replies = Vec::with_capacity(requests.len());
     for r in requests {
         send(&mut ws, &ClientMsg::Admin(r))?;
         replies.push(reply(&mut ws, limits, admin)?);
     }
     close(ws);
-    Ok((replies, guid_capable))
+    Ok((replies, reads))
 }
 
 /// Ask the server at `server` about its hosting, with a file's owner token when `file` and `owner`
@@ -85,18 +87,18 @@ pub fn hosting(
 }
 
 /// Like [`hosting`], but the requests are built only once the server's hosting answer is known —
-/// with whether it reads layer tokens (its `HostingGuid` answer instead of plain `Hosting`,
-/// which an older server also sends): a publish upload can then carry tokens exactly when the
-/// server that receives it can decode them. Returns the hosting info, the replies, and that
-/// capability.
+/// with what it reads beyond the protocol (its `HostingGuid` or `HostingWith` answer instead of
+/// plain `Hosting`, which an older server also sends): a publish upload can then carry those
+/// exactly when the server that receives it can decode them. Returns the hosting info, the
+/// replies, and that capability.
 pub(crate) fn hosting_capable(
     server: &Endpoint,
     file: &str,
     owner: &str,
-    make_requests: impl FnOnce(bool) -> Result<Vec<Admin>, String>,
+    make_requests: impl FnOnce(ServerReads) -> Result<Vec<Admin>, String>,
     limits: &NetLimits,
     timeout: Duration,
-) -> Result<(HostInfo, Vec<AdminReply>, bool), String> {
+) -> Result<(HostInfo, Vec<AdminReply>, ServerReads), String> {
     let admin = |m: ServerMsg| match m {
         ServerMsg::Admin(r) => Some(r.read()),
         _ => None,
@@ -104,13 +106,14 @@ pub(crate) fn hosting_capable(
     let open = OpenHosting { protocol: PROTOCOL, client_version: message::client_version(), file: file.to_string(), owner: owner.to_string() };
     let mut ws = connect(server, limits, timeout)?;
     send(&mut ws, &ClientMsg::OpenHosting(open))?;
-    let (info, guid_capable) = reply(&mut ws, limits, |m| match m {
-        ServerMsg::Hosting(i) => Some((*i, false)),
-        ServerMsg::HostingGuid(i) => Some((*i, true)),
+    let (info, reads) = reply(&mut ws, limits, |m| match m {
+        ServerMsg::Hosting(i) => Some((*i, ServerReads::default())),
+        ServerMsg::HostingGuid(i) => Some((*i, ServerReads { node_guid: true, repeat: false })),
+        ServerMsg::HostingWith(i, words) => Some((*i, ServerReads::of(&words))),
         _ => None,
     })
     .map_err(|e| hosting_error(server, e))?;
-    let requests = make_requests(guid_capable)?;
+    let requests = make_requests(reads)?;
     let mut replies = Vec::with_capacity(requests.len());
     for r in requests {
         if matches!(&r, Admin::Publish { .. }) {
@@ -122,7 +125,7 @@ pub(crate) fn hosting_capable(
         }
     }
     close(ws);
-    Ok((info, replies, guid_capable))
+    Ok((info, replies, reads))
 }
 
 /// Ask `invite`'s server what `lookup` stands for: which file a join code opens, or the team link

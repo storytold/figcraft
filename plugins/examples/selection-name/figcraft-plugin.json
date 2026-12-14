@@ -1,0 +1,14 @@
+{
+  "id": "org.figcraft.examples.selection-name",
+  "name": "Selection name",
+  "version": "1.0.0",
+  "description": "Shows the name of the selected layer.",
+  "main": "selection_name.wasm",
+  "api": 16,
+  "permissions": {
+    "access": "read",
+    "commands": [
+      "node.get"
+    ]
+  }
+}
