@@ -94,12 +94,13 @@ fn is_container_type(ty: &str) -> bool {
     matches!(ty, "FRAME" | "GROUP" | "COMPONENT" | "COMPONENT_SET" | "SECTION" | "INSTANCE")
 }
 
-/// Bounds a layer/frame name at read time (at most 512 chars: first 384,
-/// an ellipsis, last 127) so no downstream copy — root names, layer names
-/// in details, clones into the report JSON — can carry an unbounded string
-/// and blow the sandbox memory cap before any report limiter runs. The
-/// suffix is preserved because variant/twin logic keys on it (`_ACTIVE`/
-/// `_AOD`), and the prefix because presence logic keys on it (`hand_`/`idx_`).
+/// Bounds a name for DISPLAY (at most 512 chars: first 384, an ellipsis,
+/// last 127) so retained detail strings and the serialized report cannot
+/// carry unbounded copies and blow the sandbox memory cap. Display only:
+/// logic (variant/twin matching, `_arc`/`_prog` exemptions, `hand_`/`idx_`
+/// presence) always runs on the full name — truncating the stored name
+/// would lose a middle marker and break twin matching for long names whose
+/// tails differ by suffix length.
 fn bounded_name(name: &str) -> String {
     let total = name.chars().count();
     if total <= 512 {
@@ -130,7 +131,7 @@ fn read_light(engine: EngineCall, id: u64) -> Result<LightRead> {
         .iter()
         .any(|key| node[*key].as_array().is_some_and(|a| a.iter().any(|entry| entry["visible"].as_bool().unwrap_or(true))));
     Ok((
-        bounded_name(node["name"].as_str().unwrap_or_default()),
+        node["name"].as_str().unwrap_or_default().to_string(),
         node["type"].as_str().unwrap_or_default().to_string(),
         bounds_of(&node),
         size,
@@ -457,17 +458,20 @@ fn name_list(names: &[String]) -> String {
 /// candidates would classify a judged layer differently (`ambiguous_ancestor`).
 fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, variant: &str, examined: bool, ambiguous_ancestor: bool) -> Vec<Check> {
     let mut checks = Vec::new();
+    // Display copies are bounded; matching/exemption logic above and below
+    // always uses the full names (see `bounded_name`).
+    let shown_root = bounded_name(&root.name);
     // Local size first: a rotated 466×466 frame's axis-aligned box is larger
     // than 466 on both axes and must not warn. Fall back to the box dims when
     // no local size was reported.
     let root_size = root.size.or_else(|| root.bounds.map(|(_, _, w, h)| (w, h)));
     let size_ok = matches!(root_size, Some((w, h)) if w == DIAL_SIZE && h == DIAL_SIZE);
     checks.push(if size_ok {
-        Check { id: "size", status: "pass", detail: format!("{} is 466x466", root.name) }
+        Check { id: "size", status: "pass", detail: format!("{} is 466x466", shown_root) }
     } else {
         let detail = match root_size {
-            Some((w, h)) => format!("{} is {w}x{h}, not 466x466", root.name),
-            None => format!("{} has no readable bounds", root.name),
+            Some((w, h)) => format!("{} is {w}x{h}, not 466x466", shown_root),
+            None => format!("{} has no readable bounds", shown_root),
         };
         Check { id: "size", status: "warn", detail }
     });
@@ -476,13 +480,13 @@ fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, varia
             Check {
                 id: "aod-twin",
                 status: "pass",
-                detail: format!("{} has its {} twin", root.name, if variant == "active" { "AOD" } else { "ACTIVE" }),
+                detail: format!("{} has its {} twin", shown_root, if variant == "active" { "AOD" } else { "ACTIVE" }),
             }
         } else {
             Check {
                 id: "aod-twin",
                 status: "warn",
-                detail: format!("{} has no {} twin among the discovered frames", root.name, if variant == "active" { "_AOD" } else { "_ACTIVE" }),
+                detail: format!("{} has no {} twin among the discovered frames", shown_root, if variant == "active" { "_AOD" } else { "_ACTIVE" }),
             }
         });
     }
@@ -520,7 +524,7 @@ fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, varia
             };
             if layer.ty == "TEXT" {
                 if reach > DIAL_CONTENT_R + 16.0 {
-                    warns.push(format!("{} r={reach:.1}", layer.name));
+                    warns.push(format!("{} r={reach:.1}", bounded_name(&layer.name)));
                 }
                 continue;
             }
@@ -530,15 +534,15 @@ fn frame_checks(root: &RootInfo, layers: &[LayerInfo], twin_present: bool, varia
                 // definitive failure: warn with the estimate named instead.
                 if layer.world_rotation_unknown {
                     estimates += 1;
-                    warns.push(format!("{} r={reach:.1} (enclosing-box estimate)", layer.name));
+                    warns.push(format!("{} r={reach:.1} (enclosing-box estimate)", bounded_name(&layer.name)));
                 } else {
-                    fails.push(format!("{} r={reach:.1}", layer.name));
+                    fails.push(format!("{} r={reach:.1}", bounded_name(&layer.name)));
                 }
             } else if reach > DIAL_CONTENT_R {
                 if is_furniture(&layer.name) {
-                    furniture.push((reach, layer.name.clone()));
+                    furniture.push((reach, bounded_name(&layer.name)));
                 } else {
-                    warns.push(format!("{} r={reach:.1}", layer.name));
+                    warns.push(format!("{} r={reach:.1}", bounded_name(&layer.name)));
                 }
             }
         }
@@ -663,7 +667,7 @@ impl Clone for RootInfo {
 /// line, 1 MiB total — breaching any aborts the run before notify/result): emit
 /// at most this many check lines, then one disclosure line naming how many were
 /// omitted. The full detail survives in the result JSON, subject to its
-/// size bound (and names bounded at read time).
+/// size bound (names there are display-bounded; logic uses full names).
 const MAX_CHECK_LOG_LINES: usize = 900;
 /// Per-line byte cap for log output (sandbox limit is 8 KiB/line).
 const MAX_LOG_LINE_BYTES: usize = 8000;
@@ -674,7 +678,7 @@ const LOG_DISCLOSURE_RESERVE: usize = 128;
 
 /// Truncates one log line to `max` bytes at a UTF-8 character boundary, with an
 /// ellipsis when cut. Frame names may be truncated *in the log*; the
-/// result JSON carries names bounded at read time, subject to its size bound.
+/// result JSON carries display-bounded names, subject to its size bound.
 fn truncate_log_line(line: &str, max: usize) -> String {
     if line.len() <= max {
         return line.to_string();
@@ -702,7 +706,12 @@ fn check_log_lines(frames: &[FrameReport], truncated: bool) -> Vec<String> {
     };
     for (root, checks, _) in frames {
         for check in checks {
-            push(format!("watchface-check: {} {} [{}] {}", root.name, check.id, check.status, check.detail), &mut lines, &mut omitted, &mut bytes);
+            push(
+                format!("watchface-check: {} {} [{}] {}", bounded_name(&root.name), check.id, check.status, check.detail),
+                &mut lines,
+                &mut omitted,
+                &mut bytes,
+            );
         }
     }
     if truncated {
@@ -780,7 +789,7 @@ fn run_with(engine: EngineCall, selection: &[u64], inside: bool) -> Result<Value
         }
         let report_size = root.size.or_else(|| root.bounds.map(|b| (b.2, b.3)));
         frame_values.push(json!({
-            "name": root.name,
+            "name": bounded_name(&root.name),
             "width": report_size.map(|s| s.0),
             "height": report_size.map(|s| s.1),
             "variant": variant_of(&root.name).0,
@@ -1031,6 +1040,19 @@ mod tests {
                 kids.insert(60, vec![66, 62, 64]);
                 extras.insert(60, figcraft_plugin_sdk::json!({"width": 466, "height": 466}));
                 extras.insert(66, figcraft_plugin_sdk::json!({"rotation": 30, "width": 40, "height": 40}));
+            }
+            16 => {
+                // Long twin names (>512 chars) plus a layer whose `_arc`
+                // exemption marker sits in the middle of a 600-char name:
+                // matching and exemptions run on full names, so the twins
+                // still find each other and the arc layer stays exempt even
+                // though its display name would be truncated.
+                let base = format!("S{}_", "N".repeat(600));
+                nodes.insert(60, (format!("{base}ACTIVE"), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
+                nodes.insert(70, (format!("{base}AOD"), "FRAME".to_string(), (700.0, 200.0, 466.0, 466.0)));
+                nodes.insert(61, (format!("{}_arc{}", "x".repeat(300), "y".repeat(300)), "RECTANGLE".to_string(), (100.0, 200.0, 30.0, 30.0)));
+                kids.insert(77, vec![60, 70]);
+                kids.insert(60, vec![61]);
             }
             3 => {
                 // 200 sibling dial frames (log-cap fixture): ids 1000..1200.
@@ -1401,6 +1423,25 @@ mod tests {
     }
 
     #[test]
+    fn long_twin_names_still_match_and_middle_exemption_markers_survive() {
+        // Mode 16: both twin names exceed the 512-char display bound (with
+        // different tail lengths after _ACTIVE/_AOD) and the _arc marker sits
+        // mid-name. Logic on full names: twins found, arc layer exempt.
+        // Display copies in the report stay bounded.
+        let _guard = test_lock();
+        fake_seed(16);
+        let result = run_fake(fake_engine, &[60, 70], true);
+        assert_eq!(result["frames"].as_array().map(Vec::len), Some(2));
+        for frame in result["frames"].as_array().expect("frames") {
+            assert_eq!(check(frame, "aod-twin")["status"], "pass", "twins matched on full names: {}", frame["name"]);
+            assert_eq!(check(frame, "overflow-fail")["status"], "pass", "the _arc layer in the corner stays exempt: {}", frame["name"]);
+            let shown = frame["name"].as_str().expect("name");
+            assert!(shown.chars().count() <= 512, "report name is display-bounded: {} chars", shown.chars().count());
+        }
+        assert_eq!(result["fails"].as_u64(), Some(0));
+    }
+
+    #[test]
     fn actual_corners_follow_the_figma_rotation_convention() {
         // Positive rotation turns counter-clockwise on screen (the engine's
         // `from_position_rotation`): a 40x4 box centred (100,50) from the dial
@@ -1496,6 +1537,12 @@ mod tests {
         let lines = super::check_log_lines(&frames, false);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].len() <= super::MAX_LOG_LINE_BYTES, "one line, {} bytes", lines[0].len());
-        assert!(lines[0].ends_with('…'), "truncated with ellipsis");
+        // The name is display-bounded before the line is built, so the line
+        // may now fit without the byte-cap truncation (ellipsis) kicking in.
+        assert!(
+            lines[0].len() < super::MAX_LOG_LINE_BYTES || lines[0].ends_with('…'),
+            "bounded, truncated only if it still had to be: {}",
+            lines[0].len()
+        );
     }
 }

@@ -44,11 +44,11 @@ orientation. Output is one log line per check plus a summary result:
   ancestor candidate stays consistent with the reported boxes (for example
   a scaled ancestor), a layer's enclosing-box reach is reported only as a
   warning labelled an estimate — it never fails overflow-fail on its own.
-  Frame names are bounded at read time (512 chars, prefix and suffix
-  preserved) and the serialized report is bounded under the host's
-  one-message cap by truncating over-long strings (frame names repeat
-  across details); hidden ancestors above the frame are likewise not
-  reported, so effective visibility starts at the frame itself.
+  Names in details and in the report are display-bounded (512 chars,
+  prefix and suffix preserved) while all matching and exemption logic runs
+  on the full names; the serialized report is additionally bounded under
+  the host's one-message cap. Hidden ancestors above the frame are likewise
+  not reported, so effective visibility starts at the frame itself.
 - `aodTwin` reflects only the frames this run discovered (selection or page
   scan); a twin outside that set reads as missing.
 - This mirrors the local production audit's rules (r219 fail / r205 warn);
