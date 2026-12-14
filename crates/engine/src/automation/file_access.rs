@@ -1669,17 +1669,29 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                                     break;
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                                Err(e) if link_unsupported(&parent_dir, &e) => match copy_backup(&parent_dir, Path::new(file_name), &candidate) {
-                                    Ok(()) => {
-                                        bak = Some(candidate);
-                                        break;
+                                // Copy fallback also when the link was denied
+                                // for this file specifically (PermissionDenied
+                                // with a successful own-file probe): in a
+                                // shared, non-sticky folder with Linux
+                                // protected_hardlinks, linking a teammate's
+                                // export we cannot write is denied even though
+                                // links work here — a copy backup preserves a
+                                // readable destination the rename-only writer
+                                // could replace. An unreadable destination
+                                // fails the copy and refuses below, as before.
+                                Err(e) if link_unsupported(&parent_dir, &e) || e.kind() == std::io::ErrorKind::PermissionDenied => {
+                                    match copy_backup(&parent_dir, Path::new(file_name), &candidate) {
+                                        Ok(()) => {
+                                            bak = Some(candidate);
+                                            break;
+                                        }
+                                        Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                                        Err(ce) => {
+                                            backup_error = Some(ce);
+                                            break;
+                                        }
                                     }
-                                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                                    Err(ce) => {
-                                        backup_error = Some(ce);
-                                        break;
-                                    }
-                                },
+                                }
                                 Err(e) => {
                                     backup_error = Some(e);
                                     break;
@@ -2107,17 +2119,19 @@ fn unc_backup(parent_dir: &cap_std::fs::Dir, resolved: &Path, parent_path: &Path
                         break;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) if link_unsupported(parent_dir, &e) => match copy_backup(parent_dir, Path::new(file_name), &bak_name) {
-                        Ok(()) => {
-                            bak = Some((bak_name, bak_path));
-                            break;
+                    Err(e) if link_unsupported(parent_dir, &e) || e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        match copy_backup(parent_dir, Path::new(file_name), &bak_name) {
+                            Ok(()) => {
+                                bak = Some((bak_name, bak_path));
+                                break;
+                            }
+                            Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                            Err(ce) => {
+                                backup_error = Some(ce);
+                                break;
+                            }
                         }
-                        Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                        Err(ce) => {
-                            backup_error = Some(ce);
-                            break;
-                        }
-                    },
+                    }
                     Err(e) => {
                         backup_error = Some(e);
                         break;
