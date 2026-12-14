@@ -821,8 +821,7 @@ again from each call back.
 
 `plugins/` in the repository is a workspace of its own: `plugins/sdk` (the crate
 `figcraft-plugin-sdk`, `no_std` with `alloc`) wraps the ABI with serde_json, and
-`plugins/examples` has seven plugins:
-`plugins/examples` has six plugins:
+`plugins/examples` has eight plugins:
 
 - **Tidy names** (`tidy-names`): cleans up the selected layers' names (extra spaces, the "copy" left
   by duplicating) and optionally their letter case, inside the selection too. Two commands: one
@@ -877,12 +876,10 @@ again from each call back.
   omitted ones — narrow the scope and Check again to see the rest. A single finding whose own details exceed the
   256 KiB byte budget stays omitted even then — narrowing the scope cannot display it, only
   the counts still show it.
-  nothing; the manifest is the handoff document the slice PNGs are exported by hand from.
 - **Watchface check** (`watchface-check`, API 4): read-only dial audit for the selected frame(s) — or
   every `S*_ACTIVE`/`S*_AOD` frame on the page: 466×466 size, AOD twin presence, layers reaching past the r219
   bezel-safe radius (fail) or r205 content boundary (warn) from the dial centre, and `hand_*`/`idx_*`
-  presence. The full dial flow (starter, naming, checks, AOD twin) is described in a separate
-  guide (`watchfaces.md`) landing in its own PR; a link can be added here once it merges.
+  presence. See [Watch faces](watchfaces.md) for the full dial flow (starter, naming, checks, AOD twin).
 
 `cargo xtask plugins` (part of `cargo xtask wasm` and `cargo xtask ci`; it needs the
 `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`) checks, tests and

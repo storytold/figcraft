@@ -612,13 +612,21 @@ fn collect(engine: EngineCall, selection: &[u64], inside: bool) -> Result<(Vec<F
             "No dial frame selected or found on this page — select a dial frame, or use S*_ACTIVE frames".into()
         });
     }
+    // Twin presence is decided on the full names up front; roots are then
+    // MOVED into the reports (no second full copy of every name retained).
     let names: HashSet<&str> = roots.iter().map(|root| root.name.as_str()).collect();
+    let twin_flags: Vec<bool> = roots
+        .iter()
+        .map(|root| {
+            let (_, twin) = variant_of(&root.name);
+            twin.as_deref().is_some_and(|t| names.contains(t))
+        })
+        .collect();
     let mut budget = MAX_LAYERS;
     let mut frames = Vec::new();
-    for root in &roots {
-        let (variant, twin) = variant_of(&root.name);
-        let twin_present = twin.as_deref().is_some_and(|t| names.contains(t));
-        let (mut layers, examined) = collect_layers(engine, root, inside, &mut budget, &mut truncated)?;
+    for (root, twin_present) in roots.into_iter().zip(twin_flags) {
+        let (variant, _) = variant_of(&root.name);
+        let (mut layers, examined) = collect_layers(engine, &root, inside, &mut budget, &mut truncated)?;
         // Fold in the rotation of the ancestors above the dial (recovered
         // from the reported boxes). Several candidates can stay consistent
         // with every box (dims fix no sign): the smallest surviving |A| is
@@ -626,7 +634,7 @@ fn collect(engine: EngineCall, selection: &[u64], inside: bool) -> Result<(Vec<F
         // a judged layer differently the world orientation is not
         // established and the overflow checks skip instead of guessing.
         // No consistent candidate at all falls back to enclosing-box corners.
-        let candidates = ancestor_candidates(root, &layers);
+        let candidates = ancestor_candidates(&root, &layers);
         let ambiguous_ancestor = match root.bounds {
             Some((x, y, w, h)) => ancestor_ambiguous((x + w / 2.0, y + h / 2.0), &layers, &candidates),
             None => false,
@@ -643,8 +651,8 @@ fn collect(engine: EngineCall, selection: &[u64], inside: bool) -> Result<(Vec<F
                 }
             }
         }
-        let checks = frame_checks(root, &layers, twin_present, variant, examined, ambiguous_ancestor);
-        frames.push((root.clone(), checks, twin_present));
+        let checks = frame_checks(&root, &layers, twin_present, variant, examined, ambiguous_ancestor);
+        frames.push((root, checks, twin_present));
     }
     Ok((frames, truncated, skipped_non_frame))
 }
@@ -1050,7 +1058,7 @@ mod tests {
                 let base = format!("S{}_", "N".repeat(600));
                 nodes.insert(60, (format!("{base}ACTIVE"), "FRAME".to_string(), (100.0, 200.0, 466.0, 466.0)));
                 nodes.insert(70, (format!("{base}AOD"), "FRAME".to_string(), (700.0, 200.0, 466.0, 466.0)));
-                nodes.insert(61, (format!("{}_arc{}", "x".repeat(300), "y".repeat(300)), "RECTANGLE".to_string(), (100.0, 200.0, 30.0, 30.0)));
+                nodes.insert(61, (format!("{}_arc{}", "x".repeat(400), "y".repeat(200)), "RECTANGLE".to_string(), (100.0, 200.0, 30.0, 30.0)));
                 kids.insert(77, vec![60, 70]);
                 kids.insert(60, vec![61]);
             }
