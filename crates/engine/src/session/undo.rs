@@ -361,10 +361,12 @@ impl Session {
     /// The results of the steps a caller ran with [`Session::batch_step`] inside its own group,
     /// once that group has ended: each plugin panel a step reports stays as the step left it,
     /// unless the group's end closed that very panel (its widget is gone, say), which reports
-    /// `null`, as in `command.batch`'s results.
-    pub fn batch_results(&self, scope: &BatchScope) -> Vec<Value> {
-        let mut results = Value::Array(scope.results().to_vec());
-        crate::plugins::settle_reported(&mut results, &crate::plugins::Reported::Steps(scope.reported()), &self.plugins.pruned);
+    /// `null`, as in `command.batch`'s results. Takes the scope, so the results are settled where
+    /// they are rather than copied.
+    pub fn batch_results(&self, scope: BatchScope) -> Vec<Value> {
+        let reported = crate::plugins::Reported::Steps(scope.reported());
+        let mut results = Value::Array(scope.into_results());
+        crate::plugins::settle_reported(&mut results, &reported, &self.plugins.pruned);
         match results {
             Value::Array(results) => results,
             _ => Vec::new(),

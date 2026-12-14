@@ -668,7 +668,17 @@ fn a_script_s_results_report_the_panel_its_callback_closed() {
     s.grouped("Script", |s| s.batch_step(&mut scope, &step.command, &step.params)).unwrap();
     assert!(s.plugins.panel("dial").is_none());
     assert!(!scope.results()[0]["panel"].is_null(), "while the script ran, the step's panel was open");
-    assert!(s.batch_results(&scope)[0]["panel"].is_null(), "the script's end closed it");
+    assert!(s.batch_results(scope)[0]["panel"].is_null(), "the script's end closed it");
+}
+
+#[test]
+fn a_script_s_results_are_settled_without_copying_them() {
+    let s = Session::new();
+    let mut scope = crate::BatchScope::default();
+    scope.push(json!({"data": "x".repeat(4096)}));
+    let data = |v: &Value| v["data"].as_str().unwrap().as_ptr();
+    let held = data(&scope.results()[0]);
+    assert_eq!(data(&s.batch_results(scope)[0]), held, "the result is the one the script made, not a copy");
 }
 
 #[test]
@@ -767,6 +777,39 @@ fn a_widget_change_callback_cannot_visit_a_library_and_come_back() {
     let out = ex(&mut s, "plugin.event", json!({"id": "dial", "changes": true}));
     let _ = std::fs::remove_file(&path);
     assert!(out["output"].to_string().contains("would switch tabs"), "{out}");
+    assert_eq!(s.ds().unwrap().uid, source);
+    assert_eq!(seen(&s), before, "the library's tab and the recent files are untouched");
+}
+
+#[test]
+fn a_history_notification_cannot_visit_an_open_library() {
+    let path = std::env::temp_dir().join(format!("figcraft-panel-undo-visit-{}.figcraft", std::process::id())).to_string_lossy().into_owned();
+    let mut s = Session::new();
+    let placed = chip_from_a_library(&mut s, &path);
+    ex(&mut s, "file.open", json!({"path": path}));
+    let library_tab = s.ds().unwrap().uid;
+    ex(&mut s, "doc.switch", json!({"index": 0}));
+    let source = s.ds().unwrap().uid;
+    // A panel (no widget) that redraws on its first change and goes to the chip's main on the next.
+    let mut m = v2("visitor");
+    m["api"] = json!(16);
+    let mut w = Wat::default();
+    let show = w.show(&panel("Watching"));
+    let refresh = w.show(&panel("Refresh"));
+    let visit = w.call("component.goToMain", &json!({"id": placed}));
+    install(&mut s, m, &w.build(&[show, refresh, visit]));
+    ex(&mut s, "plugin.run", json!({"id": "visitor"}));
+    rect(&mut s, 40.0);
+    ex(&mut s, "plugin.event", json!({"id": "visitor", "changes": true}));
+    let seen = |s: &Session| {
+        let tab = s.docs.iter().find(|d| d.uid == library_tab).unwrap();
+        format!("{:?} {:?} {:?} {:?}", tab.view, tab.selection, tab.page, s.prefs.recent_files)
+    };
+    let before = seen(&s);
+    ex(&mut s, "edit.undo", json!({}));
+    let out = s.execute("plugin.event", &json!({"id": "visitor", "changes": true}));
+    let _ = std::fs::remove_file(&path);
+    assert!(format!("{out:?}").contains("would switch tabs"), "{out:?}");
     assert_eq!(s.ds().unwrap().uid, source);
     assert_eq!(seen(&s), before, "the library's tab and the recent files are untouched");
 }
