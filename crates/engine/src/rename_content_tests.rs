@@ -70,6 +70,23 @@ fn a_document_named_by_the_app_is_renamed() {
 }
 
 #[test]
+fn a_document_name_given_by_the_caller_and_other_layers_called_document_are_kept() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let holder = add(&mut s, page, NodeKind::Frame, "Frame 1");
+    let named = idv(&ex(&mut s, "node.create", json!({"type": "document", "name": "Document 3", "parent": holder})));
+    let frames: Vec<NodeId> = ["Document", "Document 1"]
+        .into_iter()
+        .map(|n| idv(&ex(&mut s, "node.create", json!({"type": "frame", "name": n, "parent": holder}))))
+        .collect();
+    let layers = listed(&ex(&mut s, "object.renameFromContent", json!({"ids": [holder], "list": true})));
+    for kept in [named, frames[0], frames[1]] {
+        assert!(layers.contains(&(kept.0, false)), "{kept:?} must be kept: {layers:?}");
+    }
+    assert!(layers.contains(&(holder.0, true)));
+}
+
+#[test]
 fn the_listing_marks_default_names_only_and_lists_instance_contents_as_context() {
     let mut s = Session::new();
     let c = card(&mut s);

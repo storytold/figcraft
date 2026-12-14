@@ -42,7 +42,6 @@ const DEFAULT_BASES: &[&str] = &[
     "Vector",
     "Text",
     "Image",
-    "Document",
     "Component",
     "Component set",
     "Instance",
@@ -71,6 +70,17 @@ pub fn is_default_name(name: &str) -> bool {
         _ => name,
     };
     DEFAULT_BASES.contains(&base)
+}
+
+/// Is `name` the name the app gives a new Markdown document ("Document 3")? Only a document's:
+/// another layer called that was named so by hand.
+fn is_document_name(name: &str) -> bool {
+    name.trim().strip_prefix("Document ").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Is the layer's name one the app gave it, by the look of it?
+fn has_default_name(n: &Node) -> bool {
+    is_default_name(&n.name) || (n.markdown.is_some() && is_document_name(&n.name))
 }
 
 /// Mark the layer's name as given by hand, so Rename layers keeps it.
@@ -103,7 +113,7 @@ fn renameable(doc: &Document, id: NodeId) -> bool {
     !matches!(n.kind, NodeKind::Page { .. } | NodeKind::Instance { .. })
         && !n.plugin_data.contains_key(NAMED_KEY)
         && !named_after_text
-        && is_default_name(&n.name)
+        && has_default_name(n)
         && !in_instance(doc, id)
         // A library's copy is read-only: it changes in the library file.
         && !doc.is_remote(id)
