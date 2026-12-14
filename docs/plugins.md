@@ -813,7 +813,7 @@ again from each call back.
 
 `plugins/` in the repository is a workspace of its own: `plugins/sdk` (the crate
 `figcraft-plugin-sdk`, `no_std` with `alloc`) wraps the ABI with serde_json, and
-`plugins/examples` has five plugins:
+`plugins/examples` has seven plugins:
 
 - **Tidy names** (`tidy-names`): cleans up the selected layers' names (extra spaces, the "copy" left
   by duplicating) and optionally their letter case, inside the selection too. Two commands: one
@@ -837,7 +837,12 @@ again from each call back.
   watch-dial frame(s) — or every `S*_ACTIVE`/`S*_AOD` frame on the page when nothing is selected —
   listing each layer's intended slice file, its Theme Studio role by naming prefix, frame-relative
   bounds, centre offset and a pivot candidate for hands. Read-only: it exports no PNGs and renames
-  nothing; the manifest is the handoff document the slice PNGs are exported by hand from.
+  nothing; the manifest is the handoff document the slice PNGs are exported by hand from. See
+  [Watch faces](watchfaces.md) for the full dial flow (starter, naming, checks, AOD twin).
+- **Tick ring** (`tick-ring`, API 2): makes a radial tick ring around the selected frame (or
+  centred on the selected layer): 60 minute ticks (`mtick_0..59`, majors every fifth) and 12 hour
+  batons (`idx_1..12`, the 12 o'clock baton as an offset pair), created rotated in place in one
+  undo step, with radii and sizes in the parameters form.
 - **Watchface layer names** (`theme-names`, API 2): checks the selected layers' names (or the
   whole page's) against our team's naming convention for a Theme Studio handoff — the
   `bg_`/`time_`/`date_`/`comp_`/`hand_`/`aod_`/`label_` prefixes. Check logs the findings and

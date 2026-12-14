@@ -110,7 +110,7 @@ the mobile apps 4–8 h; about 115–195 h in all, without the web-page capture 
 
 | Milestone | Feature | Gap | Hours |
 |---|---|---|---|
-| M1 | Editing in bulk and finding: align each to its own parent, match preview, paste into several frames, multi-edit text and variants, find across pages, the frame "+" | [35](gaps.md#35-editing-in-bulk-and-finding) | 10–18 |
+| M1 | Editing in bulk and finding: align each to its own parent, match preview, paste into several frames, multi-edit text, find across pages (variants: editing together and selecting matching layers with Q have landed), the frame "+" | [35](gaps.md#35-editing-in-bulk-and-finding) | 10–18 |
 | M3 | Libraries and components: per-asset updates with a preview, documentation links, slot settings, a dependency map, guidelines published with a library, a built-in kit | [40](gaps.md#40-libraries-and-components-the-tail) | 14–24 |
 | M4 | Typography details: the rest of the OpenType features, font picker filters | [36](gaps.md#36-typography-details-in-the-panel) | 3–5 |
 | M4 | Images, colour and export details: contrast category and fix, crop presets, placing several images, fills hidden from exports, Copy as native code | [37](gaps.md#37-images-colour-and-export-details) | 6–10 |
