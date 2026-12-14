@@ -233,7 +233,7 @@ fn layer_row(app: &FigApp, q: &str) -> Option<ActionRow> {
         return None;
     }
     let hint = if node.is_page() { tr("Page") } else { tr("Layer") };
-    Some(ActionRow { key: format!("layer:{}", id.0), label: node.name.clone(), hint: format!("{hint} {}", id.0), tile: None })
+    Some(ActionRow { key: format!("layer:{}", id.0), label: node.name.clone(), hint: format!("{hint} {}", id.0), menu_path: None, tile: None })
 }
 
 /// Run a palette row: `command:<id>`, `plugin:<plugin>/<command>`, `widget:<plugin>`,
@@ -340,6 +340,8 @@ pub(crate) struct ActionRow {
     pub(crate) key: String,
     pub(crate) label: String,
     hint: String,
+    /// Translated parent menu breadcrumb; only menu-backed commands have one.
+    menu_path: Option<String>,
     /// The plugin whose tile (its icon, else its first letter) leads the row.
     tile: Option<String>,
 }
@@ -356,10 +358,19 @@ fn section(ui: &mut Ui, t: &Tokens, name: &str, rows: impl FnOnce(&mut Ui)) {
 /// `highlighted` when Enter runs it.
 fn draw_row(ui: &mut Ui, t: &Tokens, s: &figcraft_engine::Session, row: &ActionRow, highlighted: bool) -> egui::Response {
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
-    // Read out as drawn: the label, then the hint (a shortcut, or which layer an id names); the
-    // highlighted row, which Enter runs, is the selected option.
-    let name = if row.hint.is_empty() { row.label.clone() } else { format!("{}, {}", row.label, row.hint) };
+    let height = if row.menu_path.is_some() { 42.0 } else { 34.0 };
+    let (r, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
+    // The row's name starts with the visible action, followed by its menu path and shortcut.
+    // The highlighted row, which Enter runs, is the selected option.
+    let mut name = row.label.clone();
+    if let Some(path) = &row.menu_path {
+        name.push_str(", ");
+        name.push_str(path);
+    }
+    if !row.hint.is_empty() {
+        name.push_str(", ");
+        name.push_str(&row.hint);
+    }
     crate::a11y::list_item(&resp, &name, highlighted);
     // The highlight pill stays inside the row: it never touches the panel's edges.
     let pill = r.shrink2(vec2(4.0, 1.0));
@@ -372,9 +383,20 @@ fn draw_row(ui: &mut Ui, t: &Tokens, s: &figcraft_engine::Session, row: &ActionR
         plugin_tile(ui, t, s, &p.manifest, tile);
         label_x = r.min.x + 38.0;
     }
-    ui.painter().text(pos2(label_x, r.center().y), Align2::LEFT_CENTER, &row.label, regular(13.0), t.text);
-    ui.painter().text(pos2(r.max.x - 10.0, r.center().y), Align2::RIGHT_CENTER, &row.hint, regular(11.0), t.text_secondary);
-    resp
+    let y = if row.menu_path.is_some() { r.min.y + 13.0 } else { r.center().y };
+    let hint_width = ui.painter().layout_no_wrap(row.hint.clone(), regular(11.0), t.text_secondary).size().x;
+    let label_width = (r.max.x - 10.0 - hint_width - 8.0 - label_x).max(0.0);
+    let label = crate::widgets::elide_font(ui, &row.label, label_width, regular(13.0));
+    let painter = ui.painter().with_clip_rect(r);
+    painter.text(pos2(label_x, y), Align2::LEFT_CENTER, &label, regular(13.0), t.text);
+    painter.text(pos2(r.max.x - 10.0, y), Align2::RIGHT_CENTER, &row.hint, regular(11.0), t.text_secondary);
+    let mut truncated = label != row.label;
+    if let Some(path) = &row.menu_path {
+        let shown = crate::widgets::elide_font(ui, path, (r.max.x - 10.0 - label_x).max(0.0), regular(11.0));
+        painter.text(pos2(label_x, r.min.y + 29.0), Align2::LEFT_CENTER, &shown, regular(11.0), t.text_secondary);
+        truncated |= shown != *path;
+    }
+    if truncated { resp.on_hover_text(name) } else { resp }
 }
 
 /// The text a search reads besides the label in the UI's language: the English label, the id, and
@@ -395,9 +417,15 @@ fn matches(q: &str, label: &str, extra: &str) -> bool {
     q.is_empty() || label.to_lowercase().contains(q) || extra.to_lowercase().contains(q)
 }
 
-/// A command's row: its label, and its shortcut as the hint.
-fn command_row(id: &str, label: String) -> ActionRow {
-    ActionRow { key: format!("command:{id}"), label, hint: crate::shortcuts::shortcut(id).map(pretty_shortcut).unwrap_or_default(), tile: None }
+/// A command's row: its label, shortcut and the menu path from the same catalog as the main menu.
+fn command_row(id: &str, label: String, menu: Option<&str>) -> ActionRow {
+    ActionRow {
+        key: format!("command:{id}"),
+        label,
+        hint: crate::shortcuts::shortcut(id).map(pretty_shortcut).unwrap_or_default(),
+        menu_path: menu.map(|path| path.split('/').map(tr).collect::<Vec<_>>().join(" ▸ ")),
+        tile: None,
+    }
 }
 
 /// Most rows a search shows (the best matches).
@@ -453,7 +481,7 @@ pub(crate) fn command_sections(q: &str) -> Vec<(String, Vec<ActionRow>)> {
             continue;
         }
         if matches(&ql, &label, &search_text(english, id)) {
-            hits.push((group, command_row(id, label.into_owned())));
+            hits.push((group, command_row(id, label.into_owned(), menu.map(|m| m.menu))));
         }
     }
     if !ql.is_empty() {
@@ -491,6 +519,7 @@ fn plugin_rows(app: &FigApp, q: &str) -> Vec<ActionRow> {
                 key: format!("plugin:{}/{}", m.id, c.id),
                 label,
                 hint: if c.params.is_empty() { tr("Plugin").to_string() } else { c.label.clone() },
+                menu_path: None,
                 tile: Some(m.id.clone()),
             });
         }
@@ -499,7 +528,7 @@ fn plugin_rows(app: &FigApp, q: &str) -> Vec<ActionRow> {
     for m in MENU.iter().filter(|m| m.label != SEP && m.menu.split('/').next() == Some("Plugins") && available(m.id)) {
         let label = i18n::menu_item(m.id, m.label);
         if matches(&ql, &label, &format!("{} {}", m.label, m.id)) {
-            rows.push(command_row(m.id, label.into_owned()));
+            rows.push(command_row(m.id, label.into_owned(), Some(m.menu)));
         }
     }
     rows
@@ -518,6 +547,7 @@ fn widget_rows(app: &FigApp, q: &str) -> Vec<ActionRow> {
             key: format!("widget:{}", p.manifest.id),
             label: p.manifest.name.clone(),
             hint: tr("Widget").to_string(),
+            menu_path: None,
             tile: Some(p.manifest.id.clone()),
         })
         .collect()
@@ -531,11 +561,11 @@ fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
         .iter()
         .filter_map(|id| doc.node(*id))
         .filter(|n| matches(&ql, &n.name, ""))
-        .map(|n| ActionRow { key: format!("component:{}", n.id.0), label: n.name.clone(), hint: tr("Component").to_string(), tile: None })
+        .map(|n| ActionRow { key: format!("component:{}", n.id.0), label: n.name.clone(), hint: tr("Component").to_string(), menu_path: None, tile: None })
         .collect();
     let styles: Vec<ActionRow> = figcraft_engine::library::local_styles(doc)
         .filter(|s| matches(&ql, &s.name, ""))
-        .map(|s| ActionRow { key: format!("style:{}", s.id), label: s.name.clone(), hint: tr("Style").to_string(), tile: None })
+        .map(|s| ActionRow { key: format!("style:{}", s.id), label: s.name.clone(), hint: tr("Style").to_string(), menu_path: None, tile: None })
         .collect();
     let mut out = Vec::new();
     if !components.is_empty() {
@@ -554,11 +584,14 @@ pub(crate) fn recent_row(app: &FigApp, key: &str, q: &str) -> Option<ActionRow> 
         let spec = figcraft_engine::find_command(id);
         let menu_label = figcraft_engine::catalog::MENU.iter().find(|m| m.id == id);
         let english = menu_label.map(|m| m.label).or_else(|| spec.map(|s| s.label)).unwrap_or(id);
-        let label = i18n::command(id, english);
+        let label = match menu_label {
+            Some(m) => i18n::menu_item(id, m.label),
+            None => i18n::command(id, english),
+        };
         if !available(id) || !matches(&ql, &label, &format!("{english} {id}")) {
             return None;
         }
-        return Some(command_row(id, label.into_owned()));
+        return Some(command_row(id, label.into_owned(), menu_label.map(|m| m.menu)));
     }
     // No plugins in the browser version: nor do old plugin and widget entries come back as recents.
     if !super::PLUGINS_RUN && (key.starts_with("plugin:") || key.starts_with("widget:")) {
@@ -572,14 +605,14 @@ pub(crate) fn recent_row(app: &FigApp, key: &str, q: &str) -> Option<ActionRow> 
         if !matches(&ql, &label, pid) {
             return None;
         }
-        return Some(ActionRow { key: key.to_string(), label, hint: tr("Plugin").to_string(), tile: Some(pid.to_string()) });
+        return Some(ActionRow { key: key.to_string(), label, hint: tr("Plugin").to_string(), menu_path: None, tile: Some(pid.to_string()) });
     }
     if let Some(pid) = key.strip_prefix("widget:") {
         let p = app.session.prefs.plugins.iter().find(|p| p.manifest.id == pid && p.manifest.widget)?;
         if !matches(&ql, &p.manifest.name, pid) {
             return None;
         }
-        return Some(ActionRow { key: key.to_string(), label: p.manifest.name.clone(), hint: tr("Widget").to_string(), tile: Some(pid.to_string()) });
+        return Some(ActionRow { key: key.to_string(), label: p.manifest.name.clone(), hint: tr("Widget").to_string(), menu_path: None, tile: Some(pid.to_string()) });
     }
     None
 }
