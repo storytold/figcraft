@@ -27,8 +27,8 @@ fn requests(layers: &[Value], summaries: &BTreeMap<u64, Vec<String>>) -> Vec<(St
 }
 
 /// The context requests ([`rl::context_requests`]) for that model.
-fn context_requests(layers: &[Value]) -> Vec<(String, BTreeMap<u64, Vec<u64>>)> {
-    plan_of(layers).map(|p| rl::context_requests(layers, &p)).unwrap_or_default()
+fn context_requests(layers: &[Value]) -> Vec<rl::ContextRequest> {
+    plan_of(layers).and_then(|p| rl::context_requests(layers, &p).ok()).unwrap_or_default()
 }
 
 #[test]
@@ -450,26 +450,182 @@ fn deeply_nested_frames_are_summed_up_in_requests_a_model_can_answer() {
 /// A stand-in OpenAI-compatible endpoint that answers every request with `answer` and hands the
 /// request bodies over.
 fn stand_in(answer: String) -> Option<(String, std::sync::mpsc::Receiver<String>)> {
-    use std::io::Write;
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let addr = listener.local_addr().ok()?;
     let (bodies, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let (_, body) = crate::chat_tests::read_request(&stream);
+            let (head, body) = crate::chat_tests::read_request(&stream);
+            // The model's limits are asked for first: it lists none.
+            if head.starts_with("GET") {
+                answer_json(&mut stream, &json!({"data": []}));
+                continue;
+            }
             let _ = bodies.send(String::from_utf8_lossy(&body).into_owned());
-            let chunk = json!({"choices": [{"delta": {"content": answer}, "finish_reason": "stop"}]});
-            let reply = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
-                reply.len()
-            );
-            let _ = stream.flush();
+            answer_text(&mut stream, &answer);
         }
     });
     Some((format!("http://{addr}/v1"), received))
+}
+
+/// Answer a stand-in's request with `body` as JSON.
+fn answer_json(stream: &mut std::net::TcpStream, body: &Value) {
+    use std::io::Write;
+    let body = body.to_string();
+    let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+    let _ = stream.flush();
+}
+
+/// Answer a stand-in's chat request with `text`, streamed as an OpenAI-compatible endpoint does.
+fn answer_text(stream: &mut std::net::TcpStream, text: &str) {
+    use std::io::Write;
+    let chunk = json!({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]});
+    let reply = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    let _ =
+        write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+    let _ = stream.flush();
+}
+
+/// What a stand-in model answers a request of the rename: a phrase for a request to join phrases,
+/// one for each layer a context request lists, and a name for each layer a naming request asks
+/// to rename.
+fn model_answer(request: &str) -> String {
+    if request.contains("\nPhrases: ") {
+        json!({"summary": "Rows of labels"}).to_string()
+    } else if request.contains("\nSummarize: ") {
+        let phrases: serde_json::Map<String, Value> = summarize_map(request).keys().map(|id| (id.to_string(), json!("Labels below"))).collect();
+        Value::Object(phrases).to_string()
+    } else {
+        let (_, listed) = naming_parts(request);
+        let named: serde_json::Map<String, Value> = listed
+            .iter()
+            .filter(|l| l["rename"] == json!(true))
+            .filter_map(|l| Some((l["id"].as_u64()?.to_string(), json!(format!("Section {}", l["id"])))))
+            .collect();
+        Value::Object(named).to_string()
+    }
+}
+
+/// A stand-in OpenAI-compatible endpoint for a small model: `GET /models` reports a context window
+/// of `window` tokens and answers of `output` at most. A chat request that doesn't ask for an answer
+/// within that, or whose messages and answer together take more than the window (four characters
+/// to a token, as many models' tokenizers count), is refused; the answer is cut to what was asked
+/// for. Each chat request's size in tokens and the answer it asked for are handed over.
+fn small_model(window: usize, output: usize) -> Option<(String, std::sync::mpsc::Receiver<(usize, usize)>)> {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let addr = listener.local_addr().ok()?;
+    let (sizes, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let (head, body) = crate::chat_tests::read_request(&stream);
+            if head.starts_with("GET") {
+                answer_json(
+                    &mut stream,
+                    &json!({"data": [{"id": "m", "context_length": window, "top_provider": {"max_completion_tokens": output}}]}),
+                );
+                continue;
+            }
+            let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let content = |m: &Value| match &m["content"] {
+                Value::String(s) => s.clone(),
+                Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
+                other => other.to_string(),
+            };
+            let text: String = request["messages"].as_array().into_iter().flatten().map(content).collect();
+            let asked = request["max_tokens"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
+            let read = text.chars().count().div_ceil(4);
+            let _ = sizes.send((read, asked));
+            if asked > output || read + asked > window {
+                let refusal = "{\"error\": {\"message\": \"the request is longer than the model takes\"}}";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{refusal}",
+                    refusal.len()
+                );
+                let _ = stream.flush();
+                continue;
+            }
+            let prompt = request["messages"].as_array().and_then(|m| m.last()).map(content).unwrap_or_default();
+            let answer: String = model_answer(&prompt).chars().take(asked.saturating_mul(4)).collect();
+            answer_text(&mut stream, &answer);
+        }
+    });
+    Some((format!("http://{addr}/v1"), received))
+}
+
+#[test]
+fn a_rename_is_sized_by_the_limits_the_models_endpoint_reports() {
+    // A frame of 200 default-named rectangles, on a connection left at its default limits to a
+    // model whose endpoint reports a 4,000-token window and 500-token answers.
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let frame = created(&mut app, json!({"type": "frame", "name": "Frame 1", "x": 0, "y": 0, "width": 300, "height": 200})).expect("a frame");
+    let rects: Vec<u64> = (0..200)
+        .filter_map(|i| {
+            created(
+                &mut app,
+                json!({"type": "rectangle", "name": format!("Rectangle {i}"), "parent": frame, "x": 0, "y": 0, "width": 5, "height": 5}),
+            )
+        })
+        .collect();
+    created(&mut app, json!({"type": "text", "characters": "Order summary", "parent": frame, "x": 0, "y": 0})).expect("a heading");
+    let (window, output) = (4_000, 500);
+    let (base, sizes) = small_model(window, output).expect("stand-in");
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
+    p.model = "m".into();
+    p.api_key = "k".into();
+    assert!(p.context_window as usize > window && p.max_tokens as usize > output, "the saved limits are larger");
+    app.chat.agents.providers.push(p);
+    crate::chat::publish_model(&mut app);
+
+    let depth = app.session.undo_depth().0;
+    app.run("object.renameFromContent", json!({"ids": [frame]})).expect("sent");
+    until_answered(&mut app);
+    crate::chat::publish_model(&mut app);
+    assert!(app.chat.rename_job.is_none(), "the model answered");
+    let sizes: Vec<(usize, usize)> = sizes.try_iter().collect();
+    assert!(sizes.len() > 1, "split over requests the model takes: {}", sizes.len());
+    assert!(sizes.iter().all(|(read, asked)| *asked <= output && read + asked <= window), "every request within the limits: {sizes:?}");
+    assert!(rects.iter().all(|r| name(&app, *r).is_some_and(|n| n.starts_with("Section "))), "every rectangle named");
+    assert_eq!(app.session.undo_depth().0, depth + 1, "one undo step");
+}
+
+#[test]
+fn a_model_with_room_only_for_names_names_a_layer_with_nothing_in_it() {
+    // One rectangle: nothing to sum up, so an answer too short for a phrase still holds its name.
+    let layers = vec![json!({"id": 1, "kind": "rectangle", "name": "Rectangle 1", "rename": true})];
+    let mut asked = 0;
+    let names = name_layers(&layers, Budget { input: 2_000, output: 64 }, |request| {
+        asked += 1;
+        Ok(model_answer(request))
+    })
+    .expect("named");
+    assert_eq!(names.get(&1).map(String::as_str), Some("Section 1"));
+    assert_eq!(asked, 1, "only the naming request");
+}
+
+#[test]
+fn joining_phrases_full_of_escapes_ends_within_a_small_window() {
+    // Phrases whose quoting takes several times their length: kept to the room a request keeps for
+    // one, so two of them always fit a window with room for two, and joining ends.
+    let budget = Budget { input: tokens(&rl::condense_prompt(&[])) + 2 * rl::PHRASE_ROOM, output: 400 };
+    let raw = "\"\u{1}".repeat(100);
+    let wanted: BTreeSet<u64> = [1].into();
+    let clipped = rl::parse_summaries(&json!({"1": raw}).to_string(), &wanted).and_then(|p| p.get(&1).cloned()).unwrap_or_default();
+    assert!(!clipped.is_empty() && tokens(&json!(clipped).to_string()) < rl::PHRASE_ROOM);
+    let mut asked = 0;
+    let joined = rl::condense(&[clipped.clone(), clipped.clone(), clipped], budget, &mut |_| {
+        asked += 1;
+        Ok(json!({"summary": raw}).to_string())
+    });
+    assert!(joined.is_ok_and(|p| tokens(&json!(p).to_string()) < rl::PHRASE_ROOM), "joined");
+    assert!(asked >= 2);
+
+    // Phrases that don't fit two to a request at all are refused rather than asked for forever.
+    let refused = rl::condense(&[raw.clone(), raw.clone(), raw.clone()], budget, &mut |_| Ok(json!({"summary": "x"}).to_string()));
+    assert!(refused.is_err_and(|e| e.contains("too small")));
 }
 
 fn created(app: &mut crate::FigApp, params: Value) -> Option<u64> {

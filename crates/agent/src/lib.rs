@@ -270,6 +270,20 @@ pub fn complete(provider: &Provider, system: &str, prompt: &str, cancel: &Arc<At
     Ok(if step.text.is_empty() { text } else { step.text })
 }
 
+/// `provider` sized for requests on their own ([`complete`]) with the instructions `system`, as
+/// the Agent tab sizes its own: the context window and output limit its endpoint reports for the
+/// model, else the connection's, the output limit kept to half of what the window leaves. The
+/// endpoint is asked once, within the Agent's deadline; one that doesn't answer leaves the
+/// connection's limits in use.
+pub fn sized_for_requests(provider: &Provider, system: &str) -> Provider {
+    let reported = if answers_without_tools(provider.kind) {
+        model_limits(&http::Http::with_deadline(session::LIMITS_DEADLINE), provider).unwrap_or_default()
+    } else {
+        ModelLimits::default()
+    };
+    session::sized(provider, reported, system.len())
+}
+
 /// The model ids an endpoint lists (`GET {base}/models`).
 pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
     if provider.kind.is_cli() {

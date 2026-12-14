@@ -95,7 +95,7 @@ const NAME_TOKENS: usize = 50;
 const PHRASE_TOKENS: usize = 100;
 /// The room a naming request keeps for a layer that may be given phrases: one phrase of
 /// [`SUMMARY_CHARS`], quoted, in any script, and its number.
-const PHRASE_ROOM: usize = SUMMARY_CHARS + 40;
+pub(crate) const PHRASE_ROOM: usize = SUMMARY_CHARS + 40;
 /// A summary of a part of the selection is cut to this many characters.
 const SUMMARY_CHARS: usize = 200;
 /// Most layers to rename one context request asks phrases for.
@@ -168,7 +168,6 @@ pub(crate) fn plan(layers: &[Value], budget: Budget) -> Result<Plan, String> {
             }
         }
     }
-    let too_small = || tr("the connected model's context window is too small to rename these layers").to_string();
     let fixed = tokens(&prompt(&[], &[]));
     let (mut parts, mut start, mut used, mut naming) = (Vec::new(), 0, fixed, 0);
     for (i, l) in layers.iter().enumerate() {
@@ -195,11 +194,12 @@ pub(crate) fn plan(layers: &[Value], budget: Budget) -> Result<Plan, String> {
     if start < layers.len() {
         parts.push(start..layers.len());
     }
-    // Phrases are asked for and joined in requests of their own.
-    if budget.input < tokens(&condense_prompt(&[])) + 2 * PHRASE_ROOM || budget.output < PHRASE_TOKENS {
-        return Err(too_small());
-    }
     Ok(Plan { budget, parts, roomy })
+}
+
+/// The error for a model whose window can't take what a request must hold.
+fn too_small() -> String {
+    tr("the connected model's context window is too small to rename these layers").to_string()
 }
 
 /// The parts of the layers a naming request lists ([`Plan`]), leaving out those with nothing to
@@ -304,8 +304,10 @@ fn entry(l: &Value) -> Option<(usize, String)> {
 /// and the phrases they ask back, and ask for at most [`SUMMARY_KEYS`] phrases about at most
 /// [`SUMMARY_IDS`] ids, each listing only the layers its phrases are about; a layer holding more
 /// than one request can list gets a phrase per request. A request's second half maps each key the
-/// answer must have to the layers to rename its phrase is for.
-pub(crate) fn context_requests(layers: &[Value], plan: &Plan) -> Vec<(String, BTreeMap<u64, Vec<u64>>)> {
+/// answer must have to the layers to rename its phrase is for. A model whose window can't take one
+/// of the layers to sum up, or whose answer can't hold a phrase, is refused ([`too_small`]); one
+/// that only names layers isn't asked for any of this.
+pub(crate) fn context_requests(layers: &[Value], plan: &Plan) -> Result<Vec<ContextRequest>, String> {
     let tree = Tree::new(layers);
     let renamed = eligible(layers);
     let part: BTreeMap<u64, usize> = plan
@@ -355,8 +357,12 @@ pub(crate) fn context_requests(layers: &[Value], plan: &Plan) -> Vec<(String, BT
                 pieces.into_iter().map(move |p| (p, ups.clone()))
             })
             .collect();
+        // A layer one request can't list, or a phrase the model can't write: too small a model.
+        if !units.is_empty() && (PHRASE_TOKENS > budget.output || units.iter().any(|(held, _)| fixed + weigh(held) > budget.input)) {
+            return Err(too_small());
+        }
         let mut batch: Vec<(Vec<u64>, Vec<u64>)> = Vec::new();
-        let flush = |batch: &mut Vec<(Vec<u64>, Vec<u64>)>, out: &mut Vec<(String, BTreeMap<u64, Vec<u64>>)>| {
+        let flush = |batch: &mut Vec<(Vec<u64>, Vec<u64>)>, out: &mut Vec<ContextRequest>| {
             if batch.is_empty() {
                 return;
             }
@@ -384,23 +390,24 @@ pub(crate) fn context_requests(layers: &[Value], plan: &Plan) -> Vec<(String, BT
         }
         flush(&mut batch, &mut out);
     }
-    out
+    Ok(out)
 }
+
+/// A context request ([`context_requests`]): what the model is asked, and the layers to rename
+/// each key of its answer is the phrase for.
+pub(crate) type ContextRequest = (String, BTreeMap<u64, Vec<u64>>);
 
 /// The phrases in an answer to a [`context_requests`] prompt for the layers of `wanted`, when it
 /// gives every one of them one, each cut to [`SUMMARY_CHARS`]; `None` otherwise.
 pub(crate) fn parse_summaries(answer: &str, wanted: &BTreeSet<u64>) -> Option<BTreeMap<u64, String>> {
-    let summaries = parse_object(answer, wanted, SUMMARY_CHARS);
+    let summaries: BTreeMap<u64, String> = parse_object(answer, wanted, SUMMARY_CHARS).into_iter().map(|(id, p)| (id, clip_phrase(p))).collect();
     (summaries.len() == wanted.len()).then_some(summaries)
 }
 
 /// Every part's phrases ([`context_requests`]), asked with `ask`, gathered by the layer to rename
 /// each is about (every layer sharing it). An answer that leaves one out is asked for once more;
 /// when that one falls short too, or a request fails, the whole rename fails.
-pub(crate) fn summarize(
-    parts: &[(String, BTreeMap<u64, Vec<u64>>)],
-    mut ask: impl FnMut(&str) -> Result<String, String>,
-) -> Result<BTreeMap<u64, Vec<String>>, String> {
+pub(crate) fn summarize(parts: &[ContextRequest], mut ask: impl FnMut(&str) -> Result<String, String>) -> Result<BTreeMap<u64, Vec<String>>, String> {
     let mut summaries: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for (request, phrases_for) in parts {
         let wanted: BTreeSet<u64> = phrases_for.keys().copied().collect();
@@ -424,7 +431,7 @@ pub(crate) fn summarize(
 }
 
 /// What the model is asked to join phrases about one layer into one.
-fn condense_prompt(phrases: &[String]) -> String {
+pub(crate) fn condense_prompt(phrases: &[String]) -> String {
     format!(
         "Each phrase below sums up part of what one layer of a design holds. Join them into one short phrase, at most twenty \
 words, that keeps the text telling the most about the layer (a call to action, a heading, a label that stands out), in \
@@ -438,15 +445,28 @@ fn parse_condensed(answer: &str) -> Option<String> {
     let (start, end) = (answer.find('{')?, answer.rfind('}')?);
     let object = serde_json::from_str::<Map<String, Value>>(answer.get(start..=end)?).ok()?;
     let phrase: String = object.get("summary")?.as_str()?.trim().chars().take(SUMMARY_CHARS).collect();
-    (!phrase.is_empty()).then_some(phrase)
+    (!phrase.is_empty()).then(|| clip_phrase(phrase))
+}
+
+/// A phrase cut until, written into a request (quoted, its escapes included) with its number, it
+/// takes no more than the [`PHRASE_ROOM`] a request keeps for it.
+pub(crate) fn clip_phrase(mut phrase: String) -> String {
+    while tokens(&json!(phrase).to_string()) + 4 > PHRASE_ROOM && phrase.pop().is_some() {}
+    phrase
 }
 
 /// `phrases` joined into one by the model, in as many rounds as the budget takes: each request
 /// joins as many as fit in it. An answer without a phrase is asked for once more; when that one
-/// has none too, or a request fails, the whole rename fails.
-fn condense(phrases: &[String], budget: Budget, ask: &mut impl FnMut(&str) -> Result<String, String>) -> Result<String, String> {
+/// has none too, or a request fails, the whole rename fails; so does a model whose window can't
+/// take two of the phrases, or whose answer can't hold one ([`too_small`]), as no round would
+/// leave fewer.
+pub(crate) fn condense(phrases: &[String], budget: Budget, ask: &mut impl FnMut(&str) -> Result<String, String>) -> Result<String, String> {
     let mut list = phrases.to_vec();
+    if list.len() > 1 && PHRASE_TOKENS > budget.output {
+        return Err(too_small());
+    }
     while list.len() > 1 {
+        let before = list.len();
         let mut next = Vec::new();
         let mut batch: Vec<String> = Vec::new();
         for p in list {
@@ -459,6 +479,9 @@ fn condense(phrases: &[String], budget: Budget, ask: &mut impl FnMut(&str) -> Re
             batch.push(p);
         }
         next.push(join(&batch, ask)?);
+        if next.len() >= before {
+            return Err(too_small());
+        }
         list = next;
     }
     Ok(list.pop().unwrap_or_default())
@@ -525,7 +548,7 @@ pub(crate) fn name_layers(
     mut ask: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<BTreeMap<u64, String>, String> {
     let plan = plan(layers, budget)?;
-    let summaries = summarize(&context_requests(layers, &plan), &mut ask)?;
+    let summaries = summarize(&context_requests(layers, &plan)?, &mut ask)?;
     let summaries = fit(layers, &plan, summaries, &mut ask)?;
     ask_all(&requests(layers, &plan, &summaries), &current_names(layers), &mut ask)
 }
@@ -653,11 +676,13 @@ pub(crate) fn start(app: &mut FigApp, data: &Value) {
         eligible(&layers).into_iter().filter_map(|id| Some((id, data["guids"][id.to_string()].as_str()?.to_string()))).collect();
     let (Some(doc), false) = (data["doc"].as_u64(), eligible.is_empty()) else { return };
     let roots: Vec<u64> = data["ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
-    let budget = Budget::of(&provider);
     let (tx, result) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let (thread_cancel, wake) = (cancel.clone(), app.ui_context.clone());
     let spawned = std::thread::Builder::new().name("rename-layers".into()).spawn(move || {
+        // Sized as the Agent tab sizes its requests: by the limits the endpoint reports for the model.
+        let provider = figcraft_agent::sized_for_requests(&provider, SYSTEM);
+        let budget = Budget::of(&provider);
         let outcome = name_layers(&layers, budget, |request| figcraft_agent::complete(&provider, SYSTEM, request, &thread_cancel));
         let _ = tx.send(outcome);
         if let Some(ctx) = wake {

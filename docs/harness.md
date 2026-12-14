@@ -131,11 +131,15 @@ offers a few example requests, or the connection choices when nothing is connect
   override deep in a long list still reaches the request naming its frame, and a nested frame is
   not described by its sibling's text. Every request is sized for the connected model: what it
   sends and the answer it asks for fit the model's context window and answer length (an
-  estimate on the safe side), so a small model gets more, smaller requests. A naming request
+  estimate on the safe side), so a small model gets more, smaller requests. The limits are the
+  ones the Agent tab sizes its requests by: what the model's endpoint reports (asked once per
+  rename), else the connection's own; a request asks for an answer no longer than that. A naming request
   writes each phrase once, however many of its layers carry it, and keeps room for one phrase
   per layer that may get some; when a request's phrases take more, the model first joins a
-  layer's phrases into one. A model whose window can't take even one layer is refused before
-  anything is sent. A file shown at an earlier version, or one
+  layer's phrases into one (each phrase is kept short enough, quoting included, that two
+  always fit such a request). A model whose window can't take even one layer is refused before
+  anything is sent; one with room for names but not for phrases is refused only when the
+  selection needs phrases. A file shown at an earlier version, or one
   that can't be edited in a live session, is refused before the model is asked. Only a model
   connected with an API key is asked: a command-line agent (Claude Code, Codex, OpenCode) runs
   with the tools, hooks and MCP servers of its own setup, so with one connected the command is

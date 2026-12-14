@@ -699,31 +699,45 @@ impl Agent {
     /// never more than half the context window, nor half of what the instructions and tools
     /// leave of it, so the request keeps room.
     fn output_limit(&self) -> u32 {
-        let wanted = match self.reported().max_output {
-            Some(reported) => reported.min(self.provider.max_tokens.max(OUTPUT_CAP)),
-            None => self.provider.max_tokens,
-        };
-        // At most half of what the instructions and tools leave, so a small window keeps room for
-        // the request.
-        let fixed = u32::try_from(self.overhead() / CHARS_PER_TOKEN).unwrap_or(u32::MAX);
-        let window = self.context_window();
-        wanted.min(window / 2).min(window.saturating_sub(fixed) / 2).max(1)
+        output_limit(&self.provider, self.reported(), self.overhead())
     }
 
     /// The connection with the limits a request is sized by.
     fn sized_provider(&self) -> Provider {
-        let mut provider = self.provider.clone();
-        provider.context_window = self.context_window();
-        provider.max_tokens = self.output_limit();
-        provider.output_limit = self.reported().max_output.map(|_| provider.max_tokens);
-        provider
+        sized(&self.provider, self.reported(), self.overhead())
     }
+}
+
+/// The most output tokens a request on `provider` asks for, with `reported` the limits its
+/// endpoint gave for the model and `overhead` the characters every request carries besides its
+/// messages: see [`Agent::output_limit`].
+fn output_limit(provider: &Provider, reported: ModelLimits, overhead: usize) -> u32 {
+    let wanted = match reported.max_output {
+        Some(reported) => reported.min(provider.max_tokens.max(OUTPUT_CAP)),
+        None => provider.max_tokens,
+    };
+    // At most half of what the instructions and tools leave, so a small window keeps room for
+    // the request.
+    let fixed = u32::try_from(overhead / CHARS_PER_TOKEN).unwrap_or(u32::MAX);
+    let window = reported.context_window.unwrap_or(provider.context_window);
+    wanted.min(window / 2).min(window.saturating_sub(fixed) / 2).max(1)
+}
+
+/// `provider` with the limits a request is sized by: the context window its endpoint reported
+/// for the model (else the connection's) and the output limit [`output_limit`] gives, which the
+/// request also asks for where the endpoint reported one.
+pub(crate) fn sized(provider: &Provider, reported: ModelLimits, overhead: usize) -> Provider {
+    let mut sized = provider.clone();
+    sized.context_window = reported.context_window.unwrap_or(provider.context_window);
+    sized.max_tokens = output_limit(provider, reported, overhead);
+    sized.output_limit = reported.max_output.map(|_| sized.max_tokens);
+    sized
 }
 
 /// How long a failed lookup of the model's limits stands before the next request tries again.
 const LIMITS_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long a request waits for the model's limits before going on with the connection's.
-const LIMITS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const LIMITS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What the endpoint reported for one connection, or when asking it failed.
 struct LimitsLookup {
