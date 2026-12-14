@@ -47,6 +47,8 @@ pub enum PickerTarget {
         /// Each layer's grid variable bindings (`layoutGrids/<i>/<field>`) when it was opened: a
         /// reorder moves them too, so equal grids moved back show here.
         bound: Vec<Vec<(String, figcraft_doc::VariableId)>>,
+        /// The document the layers are in (node ids repeat across open files).
+        document: u64,
     },
     /// The fill of a character range of a text layer being edited.
     TextRange {
@@ -85,11 +87,18 @@ fn style_paints(doc: &figcraft_doc::Document, id: &str) -> Option<Vec<Paint>> {
     }
 }
 
-/// The picker of grid `index` of `ids`, whose shared grid list is `list`.
+/// The picker of grid `index` of `ids` in the active document, whose shared grid list is `list`.
 pub fn grid_target(app: &FigApp, ids: Vec<NodeId>, list: &[figcraft_doc::LayoutGrid], index: usize) -> PickerTarget {
     let others = list.iter().enumerate().filter(|(k, _)| *k != index).map(|(_, g)| g.clone()).collect();
-    let bound = app.session.doc().map(|d| grid_bindings(d, &ids)).unwrap_or_default();
-    PickerTarget::Grid { ids, index, others, bound }
+    let (bound, document) = app.session.ds().map_or((Vec::new(), 0), |ds| (grid_bindings(&ds.doc, &ids), ds.uid));
+    PickerTarget::Grid { ids, index, others, bound, document }
+}
+
+/// Whether the open picker is grid `index` of `ids` in the active document (so its swatch
+/// refreshes the anchor without building a new target).
+pub(crate) fn is_grid_picker(app: &FigApp, ids: &[NodeId], index: usize) -> bool {
+    let uid = app.session.ds().map(|ds| ds.uid).ok();
+    matches!(&app.ui.picker, Some(PickerTarget::Grid { ids: i, index: k, document, .. }) if *k == index && i == ids && Some(*document) == uid)
 }
 
 /// Each of `ids`' layout grid variable bindings.
@@ -103,28 +112,25 @@ fn grid_bindings(doc: &figcraft_doc::Document, ids: &[NodeId]) -> Vec<Vec<(Strin
         .collect()
 }
 
-/// The grid list `ids` share, while it and their grid bindings are still the ones a
-/// [`PickerTarget::Grid`] was opened on.
-fn grid_list(
-    doc: &figcraft_doc::Document,
-    ids: &[NodeId],
-    index: usize,
-    others: &[figcraft_doc::LayoutGrid],
-    bound: &[Vec<(String, figcraft_doc::VariableId)>],
-) -> Option<Vec<figcraft_doc::LayoutGrid>> {
+/// The grid list a [`PickerTarget::Grid`]'s layers share, while it, their grid bindings and the
+/// active document are still the ones it was opened on.
+fn grid_list(app: &FigApp, target: &PickerTarget) -> Option<Vec<figcraft_doc::LayoutGrid>> {
+    let PickerTarget::Grid { ids, index, others, bound, document } = target else { return None };
+    let ds = app.session.ds().ok().filter(|ds| ds.uid == *document)?;
+    let doc = &ds.doc;
     let list = &doc.node(*ids.first()?)?.grids;
     let same = ids.iter().all(|id| doc.node(*id).is_some_and(|n| n.grids == *list));
     let unchanged =
-        index < list.len() && list.len() == others.len() + 1 && list.iter().enumerate().filter(|(k, _)| *k != index).map(|(_, g)| g).eq(others);
-    (same && unchanged && grid_bindings(doc, ids) == bound).then(|| list.clone())
+        *index < list.len() && list.len() == others.len() + 1 && list.iter().enumerate().filter(|(k, _)| k != index).map(|(_, g)| g).eq(others);
+    (same && unchanged && grid_bindings(doc, ids) == *bound).then(|| list.clone())
 }
 
 /// Keep an open grid picker on its grid after the panel moved or removed grids: `to` maps its old
-/// index to the new one (`None`: its grid went, and the picker closes).
+/// index to the new one (`None`: its grid went, and the picker closes, as it does in another file).
 pub(crate) fn follow_grid(app: &mut FigApp, to: impl FnOnce(usize) -> Option<usize>) {
-    let Some(PickerTarget::Grid { ids, index, .. }) = &app.ui.picker else { return };
-    let (ids, index) = (ids.clone(), *index);
-    let list = ids.first().and_then(|id| Some(app.session.doc().ok()?.node(*id)?.grids.clone()));
+    let Some(PickerTarget::Grid { ids, index, document, .. }) = &app.ui.picker else { return };
+    let (ids, index, document) = (ids.clone(), *index, *document);
+    let list = app.session.ds().ok().filter(|ds| ds.uid == document).and_then(|ds| Some(ds.doc.node(*ids.first()?)?.grids.clone()));
     app.ui.picker = to(index).zip(list).map(|(k, list)| grid_target(app, ids, &list, k));
 }
 
@@ -160,7 +166,7 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
             list.get(*index).cloned()
         }
         PickerTarget::Effect { ids, index, secondary } => doc.node(*ids.first()?)?.effects.get(*index)?.color(*secondary).map(Paint::solid),
-        PickerTarget::Grid { ids, index, others, bound } => Some(Paint::solid(grid_list(doc, ids, *index, others, bound)?.get(*index)?.color)),
+        PickerTarget::Grid { index, .. } => Some(Paint::solid(grid_list(app, target)?.get(*index)?.color)),
         PickerTarget::TextRange { id, start, .. } => range_fills(doc, *id, *start)?.into_iter().next(),
         PickerTarget::Variable { id, mode } => match doc.variables.get_by_id(id)?.values.get(mode)? {
             figcraft_doc::VariableValue::Color(c) => {
@@ -209,8 +215,8 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
         }
         // The grid list the layers share, still the one the picker was opened on, with grid
         // `index` in the new colour.
-        PickerTarget::Grid { ids, index, others, bound } => {
-            let mut grids = grid_list(app.session.doc().ok()?, ids, *index, others, bound)?;
+        PickerTarget::Grid { ids, index, .. } => {
+            let mut grids = grid_list(app, target)?;
             grids.get_mut(*index)?.color = paint.solid_color().unwrap_or(Color::BLACK);
             ("node.set", json!({"ids": ids, "props": {"grids": grids}}))
         }

@@ -2008,7 +2008,8 @@ pub fn text_field_inline(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egu
 
 /// [`text_field_inline`] for a value of the selected layers (a hex field), named `name` for
 /// screen readers while shown and while edited. An edit begun for one selection is dropped,
-/// uncommitted, once the selection changes: the field may be drawn for other layers by then.
+/// uncommitted, once the selection or the value changes: the field may be drawn for other layers,
+/// or another item, by then.
 pub fn text_field_inline_named(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui::FontId, name: &str) -> Option<String> {
     text_field_inline_in(ui, id, value, rect, font, name, true)
 }
@@ -2023,12 +2024,17 @@ fn text_field_inline_in(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui
     let selection: Option<SelectionSnapshot> = ui.data(|d| d.get_temp(egui::Id::unique("app_current_selection")));
     let mut focused = ui.memory(|m| m.has_focus(te_id));
     let mut buf: Option<String> = ui.data(|d| d.get_temp(buf_id));
+    let owner_text_id = id.with("owner_text");
     if owned && (buf.is_some() || focused) {
         let owner: Option<SelectionSnapshot> = ui.data(|d| d.get_temp(owner_id));
-        if owner.is_some_and(|o| Some(o) != selection) {
+        let owner_text: Option<String> = ui.data(|d| d.get_temp(owner_text_id));
+        // Another selection, or the value changed under the edit (another grid moved into its
+        // place, an edit from elsewhere): the draft was for something else.
+        if owner.is_some_and(|o| Some(o) != selection) || owner_text.is_some_and(|t| t != value) {
             ui.data_mut(|d| {
                 d.remove::<String>(buf_id);
                 d.remove::<SelectionSnapshot>(owner_id);
+                d.remove::<String>(owner_text_id);
             });
             ui.memory_mut(|m| m.surrender_focus(te_id));
             (buf, focused) = (None, false);
@@ -2041,8 +2047,13 @@ fn text_field_inline_in(ui: &mut Ui, id: Id, value: &str, rect: Rect, font: egui
         buf = Some(value.to_string());
         ui.memory_mut(|m| m.request_focus(te_id));
         select_all_next(ui, te_id, value);
-        if owned && let Some(s) = selection {
-            ui.data_mut(|d| d.insert_temp(owner_id, s));
+        if owned {
+            ui.data_mut(|d| {
+                if let Some(s) = selection {
+                    d.insert_temp(owner_id, s);
+                }
+                d.insert_temp(owner_text_id, value.to_string());
+            });
         }
     }
     match buf {

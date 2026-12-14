@@ -682,7 +682,15 @@ fn grid_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], list: &[LayoutGr
                 );
             },
         );
-        app.picker_control(crate::colorpicker::grid_target(app, ids.to_vec(), list, i), &sw);
+        // The picker's snapshot of the list is taken only when the swatch is activated; an open
+        // picker on this grid only follows the swatch.
+        if sw.clicked() {
+            app.picker_control(crate::colorpicker::grid_target(app, ids.to_vec(), list, i), &sw);
+        } else if crate::colorpicker::is_grid_picker(app, ids, i)
+            && let Some(open) = app.ui.picker.clone()
+        {
+            app.refresh_picker_control(&open, &sw);
+        }
         if let Some(c) = hex.and_then(|h| figcraft_color::Color::from_hex_or_name(&h)) {
             app.run("node.set", set(&|x| x.color = c.with_alpha(x.color.a)));
         }

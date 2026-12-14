@@ -98,6 +98,58 @@ fn the_hex_field_is_named_while_edited_and_drops_its_draft_when_the_selection_ch
 }
 
 #[test]
+fn the_hex_field_drops_its_draft_when_the_colour_changes_under_it() {
+    let (mut u, f) = framed();
+    let hex = Id::unique(("grid_hex", 1));
+    let at = in_view(&mut u, hex.with("click"));
+    u.button(at, true);
+    u.button(at, false);
+    u.frame(vec![]);
+    u.frame(vec![Event::Text("00FF00".into())]);
+    // The same frame stays selected while its grid is recoloured from elsewhere.
+    let mut changed = grids(&u, f);
+    changed[1].color = Color::from_hex("#0000FF").unwrap().with_alpha(changed[1].color.a);
+    u.app.set_props(&[f], json!({"grids": changed}));
+    u.frame(vec![]);
+    press(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert_eq!(grids(&u, f), changed, "the old draft does not overwrite the new colour");
+}
+
+#[test]
+fn switching_to_a_tab_with_the_same_frame_and_grids_closes_the_picker() {
+    let mut s = Session::new();
+    let frame = |s: &mut Session| -> NodeId {
+        let f =
+            serde_json::from_value(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 200})).unwrap()["id"].clone()).unwrap();
+        for kind in ["grid", "columns"] {
+            s.execute("grid.add", &json!({"ids": [f], "grid": {"kind": kind}})).unwrap();
+        }
+        s.execute("select.set", &json!({"ids": [f]})).unwrap();
+        f
+    };
+    let f = frame(&mut s);
+    s.execute("file.new", &json!({})).unwrap();
+    let f2 = frame(&mut s);
+    assert_eq!(f, f2, "both files have the same frame id");
+    s.active = 0;
+    let mut u = Ui::new(s);
+    let t = target(&u, f, 1);
+    u.app.ui.picker = Some(t.clone());
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.picker, Some(t.clone()), "the picker opens in the first file");
+    // The other tab: the same frame id, grids and selection.
+    u.app.session.active = 1;
+    let other = grids(&u, f);
+    assert!(current_paint(&u.app, &t).is_none(), "the picker reads nothing in another file");
+    write(&mut u.app, &t, &Paint::solid(Color::from_hex("#00FF00").unwrap()), false);
+    assert_eq!(grids(&u, f), other, "nor writes there");
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert!(u.app.ui.picker.is_none(), "it closes");
+}
+
+#[test]
 fn the_grid_swatch_opens_the_picker_by_click_and_by_keyboard() {
     let (mut u, f) = framed();
     let target = target(&u, f, 1);
