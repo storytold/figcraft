@@ -668,7 +668,7 @@ fn a_script_s_results_report_the_panel_its_callback_closed() {
     s.grouped("Script", |s| s.batch_step(&mut scope, &step.command, &step.params)).unwrap();
     assert!(s.plugins.panel("dial").is_none());
     assert!(!scope.results()[0]["panel"].is_null(), "while the script ran, the step's panel was open");
-    assert!(s.batch_results(scope)[0]["panel"].is_null(), "the script's end closed it");
+    assert_eq!(s.batch_results(scope)[0].get("panel"), Some(&Value::Null), "the script's end closed it");
 }
 
 #[test]
