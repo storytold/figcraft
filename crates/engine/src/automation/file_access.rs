@@ -1062,15 +1062,16 @@ fn copy_backup(parent: &cap_std::fs::Dir, src_name: &Path, bak_name: &Path) -> s
     let mut write_opts = cap_std::fs::OpenOptions::new();
     write_opts.write(true).create_new(true);
     let mut dst = parent.open_with(bak_name, &write_opts)?;
-    if let Ok(m) = parent.metadata(src_name) {
-        let _ = dst.set_permissions(m.permissions());
-    }
-    // The copy must not silently widen access: replicate the source's
-    // readonly state and verify the backup carries it; on Windows the
-    // inherited ACL may differ from the source's (no ACL-carrying API is
-    // available without unsafe FFI — a backup whose readonly state cannot
-    // be matched is removed and the write refuses instead).
-    let copied = std::io::copy(&mut src, &mut dst).and_then(|_| dst.flush());
+    // Restrict the backup BEFORE any source bytes are written into it, and
+    // propagate a failure to do so: the copy must not silently widen access
+    // (on Windows the inherited ACL may differ from the source's — no
+    // ACL-carrying API is available without unsafe FFI — so a backup whose
+    // readonly state cannot be matched is removed and the write refuses).
+    let restricted = match parent.metadata(src_name) {
+        Ok(m) => dst.set_permissions(m.permissions()),
+        Err(e) => Err(e),
+    };
+    let copied = restricted.and_then(|()| std::io::copy(&mut src, &mut dst)).and_then(|_| dst.flush());
     let verified = copied.and_then(|_| {
         let src_meta = parent.metadata(src_name)?;
         let dst_meta = parent.metadata(bak_name)?;
@@ -1085,8 +1086,16 @@ fn copy_backup(parent: &cap_std::fs::Dir, src_name: &Path, bak_name: &Path) -> s
         Err(e) => {
             drop(dst);
             drop(src);
-            let _ = parent.remove_file(bak_name);
-            Err(e)
+            // Handle-relative cleanup (works on shares too); if even that
+            // fails, say where the partial backup was left rather than
+            // discarding the fact.
+            match remove_anchored(parent, bak_name) {
+                Ok(()) => Err(e),
+                Err(ce) => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{e}; partial backup kept at {} (removal failed: {ce})", bak_name.display()),
+                )),
+            }
         }
     }
 }
@@ -1568,6 +1577,22 @@ fn plain_dir(path: &Path) -> bool {
 /// can therefore create at most one empty folder at the pathname it resolves
 /// to, which is then left alone and reported by the refusal — never descended
 /// into, and never removed through a pathname nobody verified.
+/// The metadata identity (device/inode on Unix) of `name` in `parent`, for
+/// proving a folder about to be removed is the one this call created.
+#[cfg(not(target_arch = "wasm32"))]
+fn dir_key(parent: &cap_std::fs::Dir, name: &std::ffi::OsStr) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt as _;
+        parent.metadata(name).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (parent, name);
+        None
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn ensure_dir_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) -> std::io::Result<cap_std::fs::Dir> {
     let refused = |why: &str| std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("automation path rejected: {why}"));
@@ -1595,10 +1620,18 @@ fn ensure_dir_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) -> 
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(e) => return Err(e),
                 }
+                // Identity of the folder this call just made (stat through
+                // the parent handle, before any open): cleanup below removes
+                // it only while the entry still *is* that folder.
+                let created_key = if created_here { dir_key(&cur, name) } else { None };
                 match cur.open_dir(name) {
                     Ok(next) => next,
                     Err(e) => {
-                        if created_here && chain.iter().all(|(dir, path)| same_folder(dir, path)) && plain_dir(&at) {
+                        let still_ours = match created_key {
+                            Some(key) => dir_key(&cur, name) == Some(key),
+                            None => created_here,
+                        };
+                        if still_ours && chain.iter().all(|(dir, path)| same_folder(dir, path)) && plain_dir(&at) {
                             let _ = std::fs::remove_dir(&at);
                         }
                         return Err(e);
@@ -1774,6 +1807,17 @@ fn write_anchored_unc(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path,
                 // this without re-opening the destination for reading.
                 let staged_meta = file.metadata().ok();
                 drop(file);
+                // Fresh parent check immediately before the pathname rename:
+                // backup creation above may have taken time (copy fallback),
+                // and the rename must not run against a parent that has
+                // since moved.
+                if !parent_still_at(&parent_dir, &parent_path) {
+                    if let Some((bak_name, _)) = &backed_up {
+                        let _ = remove_anchored(&parent_dir, bak_name);
+                    }
+                    let _ = remove_anchored(&parent_dir, &tmp);
+                    return Err(refused("the destination folder changed while it was being written"));
+                }
                 return match std::fs::rename(&staging_path, resolved) {
                     Ok(()) => {
                         // Destination identity through the parent handle: if
@@ -1795,6 +1839,17 @@ fn write_anchored_unc(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path,
                             match dest_now {
                                 Some(true) => {
                                     if let Some((_, bak_path)) = &backed_up {
+                                        // The pathname restore only runs while the
+                                        // parent still verifies at its pathname;
+                                        // after a move it could act in a different
+                                        // directory than the one checked, so the
+                                        // backup is kept and named instead.
+                                        if !parent_still_at(&parent_dir, &parent_path) {
+                                            return Err(EngineError::Other(format!(
+                                                "automation path rejected: the destination folder changed while it was being written; the previous file is kept at {}",
+                                                bak_path.display()
+                                            )));
+                                        }
                                         match std::fs::rename(bak_path, resolved) {
                                             Ok(()) => Err(refused("the destination folder changed while it was being written")),
                                             Err(restore) => {
