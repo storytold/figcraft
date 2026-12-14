@@ -1745,12 +1745,14 @@ pub fn paint_field(
     width: f32,
     content: impl FnOnce(&mut Ui, Rect),
 ) -> (Response, Option<FieldEdit>) {
-    paint_field_of(ui, id, opacity_id, Some(paint), Some(f64::from(paint.opacity) * 100.0), width, content)
+    let (swatch, opacity) = paint_field_of(ui, id, opacity_id, Some(paint), Some(f64::from(paint.opacity) * 100.0), width, content);
+    (swatch, opacity.and_then(Edit::settled))
 }
 
 /// A [`paint_field`] over paints that may differ: `paint` None (no single paint) leaves the swatch
-/// empty, and `opacity` None (in %) shows "Mixed" in the opacity field, where a typed value is
-/// one for all of them and a scrub does nothing.
+/// empty, and `opacity` None (in %) shows "Mixed" in the opacity field, whose relative edits (an
+/// arrow key's step, a scrub, `+10`) come back for each paint to make from its own value
+/// ([`number_field_mixed`]); a typed value is one for all of them.
 pub fn paint_field_of(
     ui: &mut Ui,
     id: Id,
@@ -1759,7 +1761,7 @@ pub fn paint_field_of(
     opacity: Option<f64>,
     width: f32,
     content: impl FnOnce(&mut Ui, Rect),
-) -> (Response, Option<FieldEdit>) {
+) -> (Response, Option<Edit>) {
     let t = Tokens::get(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
     ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
@@ -1783,7 +1785,7 @@ pub fn paint_field_of(
     let op_r = Rect::from_min_max(pos2(r.max.x - 48.0, r.min.y), r.max);
     ui.painter().line_segment([pos2(op_r.min.x, r.min.y + 4.0), pos2(op_r.min.x, r.max.y - 4.0)], Stroke::new(1.0, t.panel));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(op_r));
-    let opacity = number_field(&mut child, opacity_id, Lead::Named(tr("Opacity")), opacity, "%", 48.0, 1.0);
+    let opacity = number_field_mixed(&mut child, opacity_id, Lead::Named(tr("Opacity")), opacity, "%", 48.0, 1.0);
     (swatch, opacity)
 }
 

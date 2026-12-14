@@ -1,7 +1,8 @@
 //! The Fill row of a character range selected in a text: its opacity field sets the range's first
 //! paint's opacity (`text.style {textFills}`), keeping the paint's colour, blend, visibility and
-//! export setting and the rest of the text's fills, in one undo step, and shows Mixed while the
-//! range's first paints differ.
+//! export setting and the rest of the text's fills. Each edit is an undo step of its own while the
+//! text is edited, and the field shows Mixed while the range's first paints differ, taking edits
+//! relative to each part's own opacity.
 
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, Pos2, pos2};
@@ -22,6 +23,11 @@ fn edited_text(start: usize, end: usize) -> (Ui, NodeId) {
     s.execute("select.set", &json!({"ids": [t]})).unwrap();
     figcraft_engine::textedit::begin(&mut s, t, Some(start), false).unwrap();
     s.ds_mut().unwrap().text_edit.as_mut().unwrap().caret = end;
+    ui_of(s)
+}
+
+fn ui_of(s: Session) -> (Ui, NodeId) {
+    let t = s.ds().unwrap().text_edit.as_ref().unwrap().id;
     let mut u = Ui::new(s);
     u.ctx.enable_accesskit();
     u.frame(vec![]);
@@ -49,15 +55,41 @@ fn range_opacity(u: &mut Ui) -> (Pos2, String) {
         .expect("an opacity field on the Fill row")
 }
 
-fn type_opacity(u: &mut Ui, text: &str) {
+fn key(u: &mut Ui, key: Key, modifiers: Modifiers) {
+    let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    u.frame_with(vec![event(true), event(false)], modifiers);
+    u.frame(vec![]);
+}
+
+fn click_opacity(u: &mut Ui) {
     let (p, _) = range_opacity(u);
     u.button(p, true);
     u.button(p, false);
     u.frame(vec![]);
+}
+
+fn type_opacity(u: &mut Ui, text: &str) {
+    click_opacity(u);
     u.frame(vec![Event::Text(text.into())]);
-    let key = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
-    u.frame(vec![key(true), key(false)]);
+    key(u, Key::Enter, Modifiers::NONE);
+}
+
+/// Drag the opacity field's scrub handle (the strip at its left edge) `dx` points; the opacity of
+/// character `i` of `t` after each frame of the drag.
+fn scrub_opacity(u: &mut Ui, t: NodeId, i: usize, dx: f32) -> Vec<f32> {
+    let (centre, _) = range_opacity(u);
+    let from = pos2(centre.x - 22.0, centre.y);
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(from), press(true, from)]);
+    let mut seen = Vec::new();
+    for k in 1..=10 {
+        u.frame(vec![Event::PointerMoved(pos2(from.x + dx * k as f32 / 10.0, from.y))]);
+        seen.push(paint_at(u, t, i).opacity);
+    }
+    let to = pos2(from.x + dx, from.y);
+    u.frame(vec![Event::PointerMoved(to), press(false, to)]);
     u.frame(vec![]);
+    seen
 }
 
 #[test]
@@ -78,12 +110,40 @@ fn typing_an_opacity_sets_only_the_selected_characters_first_paint_in_one_undo_s
     assert_eq!(paint_at(&u, t, 1).blend, BlendMode::Multiply);
     assert!(!paint_at(&u, t, 1).show_in_export);
     assert_eq!(range_opacity(&mut u).1, "50%");
-    // The editing session is the step: leaving it records one, and one undo takes it back.
-    figcraft_engine::textedit::end(&mut u.app.session).unwrap();
     assert_eq!(u.app.session.undo_depth().0, steps + 1, "one undo step");
+    let te = u.app.session.ds().unwrap().text_edit.clone().expect("the text is still edited");
+    assert_eq!((te.anchor, te.caret), (1, 4), "with the characters still selected");
+    figcraft_engine::textedit::end(&mut u.app.session).unwrap();
+    assert_eq!(u.app.session.undo_depth().0, steps + 1, "leaving the text adds no step");
     u.app.session.execute("edit.undo", &json!({})).unwrap();
     let after: Vec<Paint> = (0..11).map(|i| paint_at(&u, t, i)).collect();
     assert_eq!(after, before, "undo restores every character");
+}
+
+/// Typing, then two opacity edits in one editing session: the Undo shortcut takes back the
+/// latest edit only, then the one before, then the typing.
+#[test]
+fn the_undo_shortcut_takes_back_the_latest_opacity_edit_and_keeps_the_typing() {
+    let mut s = Session::new();
+    let t = NodeId(s.execute("text.create", &json!({"text": "Hello", "x": 0, "y": 0})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    figcraft_engine::textedit::begin(&mut s, t, Some(5), false).unwrap();
+    figcraft_engine::textedit::insert(&mut s, "!").unwrap();
+    let te = s.ds_mut().unwrap().text_edit.as_mut().unwrap();
+    (te.anchor, te.caret) = (0, 5);
+    let (mut u, t) = ui_of(s);
+    let chars = |u: &Ui| u.app.session.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters.clone();
+    type_opacity(&mut u, "50");
+    type_opacity(&mut u, "30");
+    assert!((paint_at(&u, t, 0).opacity - 0.3).abs() < 1e-6);
+    key(&mut u, Key::Z, Modifiers::COMMAND);
+    assert!((paint_at(&u, t, 0).opacity - 0.5).abs() < 1e-6, "the latest edit only: {:?}", paint_at(&u, t, 0));
+    assert_eq!(chars(&u), "Hello!", "the typing stays");
+    key(&mut u, Key::Z, Modifiers::COMMAND);
+    assert_eq!(paint_at(&u, t, 0).opacity, 1.0, "then the edit before");
+    assert_eq!(chars(&u), "Hello!");
+    key(&mut u, Key::Z, Modifiers::COMMAND);
+    assert_eq!(chars(&u), "Hello", "then the typing");
 }
 
 #[test]
@@ -111,32 +171,99 @@ fn a_range_over_fills_that_differ_shows_mixed_and_a_typed_opacity_keeps_each_col
     assert_eq!(range_opacity(&mut u).1, "50%");
 }
 
+/// "lo wo" over first paints at 25% and 60%: an arrow key steps and a scrub moves each from its
+/// own opacity, each one undo step.
 #[test]
-fn scrubbing_the_opacity_is_live_and_one_undo_step_with_the_editing_session() {
+fn a_mixed_opacity_steps_and_scrubs_each_part_from_its_own_value() {
+    let (mut u, t) = edited_text(3, 8);
+    for (start, end, opacity) in [(0, 5, 0.25), (5, 11, 0.6)] {
+        let paint = json!({"type": "solid", "color": "#FF0000", "opacity": opacity});
+        u.app.session.execute("text.style", &json!({"id": t, "start": start, "end": end, "textFills": [paint]})).unwrap();
+    }
+    // Those fills are a step of their own: editing starts again over them.
+    figcraft_engine::textedit::end(&mut u.app.session).unwrap();
+    figcraft_engine::textedit::begin(&mut u.app.session, t, Some(3), false).unwrap();
+    u.app.session.ds_mut().unwrap().text_edit.as_mut().unwrap().caret = 8;
+    let opacities = |u: &Ui| (paint_at(u, t, 3).opacity, paint_at(u, t, 6).opacity);
+    let (low, high) = opacities(&u);
+    let steps = u.app.session.undo_depth().0;
+    click_opacity(&mut u);
+    key(&mut u, Key::ArrowUp, Modifiers::NONE);
+    let (a, b) = opacities(&u);
+    assert!(a > low && a < high && b > high && b < 1.0, "each steps up from its own: {low} {high} → {a} {b}");
+    assert!(((a - low) - (b - high)).abs() < 1e-4, "by the same step");
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    assert_eq!(u.app.session.undo_depth().0, steps + 1, "one undo step");
+    let (low, high) = opacities(&u);
+    let seen = scrub_opacity(&mut u, t, 3, -40.0);
+    let (a, b) = opacities(&u);
+    assert!(seen.iter().any(|o| *o < low), "live: {seen:?}");
+    assert!(a < low && b < high, "both move down: {low} {high} → {a} {b}");
+    assert!(((low - a) - (high - b)).abs() < 1e-4, "by the same amount from where the drag began: {low} {high} → {a} {b}");
+    assert_eq!(u.app.session.undo_depth().0, steps + 2, "the scrub is one more step");
+    assert_eq!(paint_at(&u, t, 2).opacity, 0.25, "before the range: unchanged");
+    assert_eq!(paint_at(&u, t, 8).opacity, 0.6, "after the range: unchanged");
+}
+
+#[test]
+fn scrubbing_the_opacity_is_live_and_one_undo_step() {
     let (mut u, t) = edited_text(0, 5);
     let (before, rest) = (paint_at(&u, t, 0), paint_at(&u, t, 6));
     let steps = u.app.session.undo_depth().0;
-    // The field's scrub handle is the strip at its left edge.
-    let (centre, _) = range_opacity(&mut u);
-    let from = pos2(centre.x - 22.0, centre.y);
-    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-    u.frame(vec![Event::PointerMoved(from), press(true, from)]);
-    let mut seen = Vec::new();
-    for k in 1..=10 {
-        u.frame(vec![Event::PointerMoved(pos2(from.x - 6.0 * k as f32, from.y))]);
-        seen.push(paint_at(&u, t, 0).opacity);
-    }
-    let to = pos2(from.x - 60.0, from.y);
-    u.frame(vec![Event::PointerMoved(to), press(false, to)]);
-    u.frame(vec![]);
+    let seen = scrub_opacity(&mut u, t, 0, -60.0);
     let after = paint_at(&u, t, 0);
     assert!(seen.iter().any(|o| *o < before.opacity), "the range changes while the drag goes on: {seen:?}");
     assert!(after.opacity < before.opacity, "{after:?}");
     assert_eq!(after.kind, before.kind, "the colour stays");
     assert_eq!(paint_at(&u, t, 6), rest, "outside the range: unchanged");
-    assert_eq!(u.app.session.undo_depth().0, steps, "no step of its own while the text is edited");
-    figcraft_engine::textedit::end(&mut u.app.session).unwrap();
     assert_eq!(u.app.session.undo_depth().0, steps + 1, "one undo step");
+    assert!(u.app.session.ds().unwrap().text_edit.is_some(), "the text is still edited");
     u.app.session.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(paint_at(&u, t, 0), before, "undo restores the range");
+}
+
+/// 50% typed into the field draws only the selected glyphs half-transparent, on the canvas and in
+/// a PNG export: over the white frame they are a lighter blue, the others stay solid. Compared
+/// where a system font lays the text out (a machine with none draws nothing there).
+#[test]
+fn fifty_percent_draws_only_the_selected_glyphs_half_transparent_on_the_canvas_and_in_a_png() {
+    figcraft_text::scan_system_fonts();
+    let mut s = Session::new();
+    let f = NodeId(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 400, "height": 100})).unwrap()["id"].as_u64().unwrap());
+    s.execute("node.set", &json!({"ids": [f], "props": {"fills": ["#FFFFFF"]}})).unwrap();
+    let t = NodeId(s.execute("text.create", &json!({"text": "HHHHHH", "x": 10, "y": 10, "parent": f})).unwrap()["id"].as_u64().unwrap());
+    s.execute("text.style", &json!({"id": t, "start": 0, "end": 6, "fontSize": 48, "textFills": ["#0000FF"]})).unwrap();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    figcraft_engine::textedit::begin(&mut s, t, Some(0), false).unwrap();
+    s.ds_mut().unwrap().text_edit.as_mut().unwrap().caret = 3;
+    let (mut u, t) = ui_of(s);
+    // A text in a frame has more sections above its Fill: a screen tall enough to show it.
+    u.screen.y = 1400.0;
+    type_opacity(&mut u, "50");
+    assert!((paint_at(&u, t, 0).opacity - 0.5).abs() < 1e-6, "{:?}", paint_at(&u, t, 0));
+    figcraft_engine::textedit::end(&mut u.app.session).unwrap();
+    let doc = u.app.session.doc().unwrap().clone();
+    if figcraft_text::layout_node(doc.node(t).unwrap()).is_none_or(|(l, _)| l.glyphs.is_empty()) {
+        return;
+    }
+    let setting = figcraft_doc::ExportSetting::default();
+    let area = figcraft_engine::cmd::file::export_area(&doc, &[f], &setting).unwrap();
+    let page = doc.first_page().unwrap();
+    let canvas = figcraft_render::render_area(&doc, &doc.get(page).unwrap().children.clone(), area, 1.0).unwrap();
+    let canvas = image::RgbaImage::from_raw(canvas.width(), canvas.height(), figcraft_render::to_rgba8(&canvas)).unwrap();
+    let (png, _) = figcraft_engine::cmd::file::export_file(&doc, &[f], &setting, 1.0).unwrap();
+    let png = image::load_from_memory(&png).unwrap().to_rgba8();
+    for (name, img) in [("canvas", &canvas), ("png", &png)] {
+        // Blue ink: solid (as drawn at 100%) or half (blue over white at 50%).
+        let solid = |p: &image::Rgba<u8>| p.0[2] > 200 && p.0[0] < 40 && p.0[1] < 40;
+        let half = |p: &image::Rgba<u8>| p.0[2] > 200 && (100..=160).contains(&p.0[0]) && (100..=160).contains(&p.0[1]);
+        let inked: Vec<u32> = img.enumerate_pixels().filter(|(_, _, p)| p.0[0] < 200 && p.0[2] > 200).map(|(x, _, _)| x).collect();
+        let (lo, hi) = (inked.iter().min().copied().unwrap(), inked.iter().max().copied().unwrap());
+        let mid = (lo + hi) / 2;
+        let count = |left: bool, f: &dyn Fn(&image::Rgba<u8>) -> bool| img.enumerate_pixels().filter(|(x, _, p)| (*x < mid) == left && f(p)).count();
+        assert_eq!(count(true, &solid), 0, "{name}: the selected glyphs have no solid ink");
+        assert!(count(true, &half) > 0, "{name}: the selected glyphs are half-transparent");
+        // (Their antialiased edges blend with white too, so only their solid ink tells them.)
+        assert!(count(false, &solid) > 0, "{name}: the other glyphs stay solid");
+    }
 }
