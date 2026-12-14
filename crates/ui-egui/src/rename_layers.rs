@@ -198,30 +198,25 @@ pub(crate) fn plan(layers: &[Value], budget: Budget) -> Result<Plan, String> {
         let room = short(range).len() * PHRASE_ROOM;
         (within && base + room <= budget.input, within && base <= budget.input)
     };
+    // Each part runs to the furthest end that fits. A run that is over only by its room for
+    // phrases may fit again further on, once what its layers hold has joined it, so the search goes
+    // on as long as the run itself (its layers, names and count) still fits.
     let mut parts = Vec::new();
     let mut start = 0;
-    for i in 0..layers.len() {
-        if measure(start..i + 1).0 {
-            continue;
-        }
-        if i > start && measure(start..i).0 {
-            parts.push(start..i);
-            start = i;
-            if measure(i..i + 1).0 {
-                continue;
+    while start < layers.len() {
+        let mut end = None;
+        for e in start + 1..=layers.len() {
+            let (fits, run_fits) = measure(start..e);
+            if fits {
+                end = Some(e);
+            }
+            if !run_fits {
+                break;
             }
         }
-        // A part that doesn't fit yet: only its room for phrases is over, and the layers that
-        // follow (what its layers hold) may still take that away; anything more is too much.
-        if !measure(start..i + 1).1 {
-            return Err(too_small());
-        }
-    }
-    if start < layers.len() {
-        parts.push(start..layers.len());
-    }
-    if parts.last().is_some_and(|r| !measure(r.clone()).0) {
-        return Err(too_small());
+        let Some(end) = end else { return Err(too_small()) };
+        parts.push(start..end);
+        start = end;
     }
     let roomy = parts.iter().flat_map(|r| short(r.clone())).collect();
     Ok(Plan { budget, parts, roomy })
@@ -258,7 +253,7 @@ else: each key the id of a layer with \"rename\": true, as a string, each value 
 /// named from its contents even where they fall in another request, and the phrases about what
 /// else it holds (`summaries`, by layer: [`summarize`], [`fit`]); a phrase several layers of a
 /// request carry is written into it once.
-pub(crate) fn requests(layers: &[Value], plan: &Plan, summaries: &BTreeMap<u64, Vec<String>>) -> Vec<(String, BTreeSet<u64>)> {
+pub(crate) fn requests(layers: &[Value], plan: &Plan, summaries: &BTreeMap<u64, Vec<String>>) -> Vec<Naming> {
     let tree = Tree::new(layers);
     chunks(layers, plan)
         .into_iter()
@@ -292,9 +287,48 @@ pub(crate) fn requests(layers: &[Value], plan: &Plan, summaries: &BTreeMap<u64, 
                     l
                 })
                 .collect();
-            (prompt(&listed, &phrases), eligible(c))
+            Naming { listed, phrases, wanted: eligible(c) }
         })
         .collect()
+}
+
+/// One naming request ([`requests`]): the layers it lists, the phrases their `alsoContains`
+/// numbers, and the layers it asks names for.
+#[derive(Clone, Debug)]
+pub(crate) struct Naming {
+    listed: Vec<Value>,
+    phrases: Vec<String>,
+    pub(crate) wanted: BTreeSet<u64>,
+}
+
+impl Naming {
+    /// What the model is asked: a layer whose name another request asks for is listed here as
+    /// context only (`"rename": false`).
+    pub(crate) fn prompt(&self) -> String {
+        let listed: Vec<Value> = self
+            .listed
+            .iter()
+            .map(|l| {
+                let mut l = l.clone();
+                if l["rename"] == json!(true) && !l["id"].as_u64().is_some_and(|id| self.wanted.contains(&id)) {
+                    l["rename"] = json!(false);
+                }
+                l
+            })
+            .collect();
+        prompt(&listed, &self.phrases)
+    }
+
+    /// The request in two, each asking half its names with the same layers and phrases, for an
+    /// answer cut short at the model's length; `None` for one name.
+    fn split(&self) -> Option<(Self, Self)> {
+        if self.wanted.len() < 2 {
+            return None;
+        }
+        let first: BTreeSet<u64> = self.wanted.iter().take(self.wanted.len() / 2).copied().collect();
+        let second = self.wanted.difference(&first).copied().collect();
+        Some((Self { wanted: first, ..self.clone() }, Self { wanted: second, ..self.clone() }))
+    }
 }
 
 /// What the model is asked about one part of the layers: for each layer to rename in `wanted`
@@ -400,7 +434,7 @@ pub(crate) fn context_requests(layers: &[Value], plan: &Plan) -> Result<Vec<Cont
             let listed: Vec<Value> = c.iter().filter(|l| l["id"].as_u64().is_some_and(|id| asked.contains(&id))).cloned().collect();
             let keys: BTreeMap<u64, Vec<u64>> = batch.iter().map(|(held, ups)| (ups[0], held.clone())).collect();
             let phrases_for: BTreeMap<u64, Vec<u64>> = batch.drain(..).map(|(_, ups)| (ups[0], ups)).collect();
-            out.push((context_prompt(&listed, &keys), phrases_for));
+            out.push(ContextRequest { listed, keys, phrases_for });
         };
         let (mut ids, mut used) = (0, fixed);
         for (held, ups) in units {
@@ -423,9 +457,45 @@ pub(crate) fn context_requests(layers: &[Value], plan: &Plan) -> Result<Vec<Cont
     Ok(out)
 }
 
-/// A context request ([`context_requests`]): what the model is asked, and the layers to rename
-/// each key of its answer is the phrase for.
-pub(crate) type ContextRequest = (String, BTreeMap<u64, Vec<u64>>);
+/// A context request ([`context_requests`]): the layers it lists, for each key of its answer the
+/// ones its phrase is about, and the layers to rename that phrase is for.
+#[derive(Clone, Debug)]
+pub(crate) struct ContextRequest {
+    listed: Vec<Value>,
+    keys: BTreeMap<u64, Vec<u64>>,
+    pub(crate) phrases_for: BTreeMap<u64, Vec<u64>>,
+}
+
+impl ContextRequest {
+    /// What the model is asked.
+    pub(crate) fn prompt(&self) -> String {
+        let asked: BTreeSet<u64> = self.keys.values().flatten().copied().collect();
+        let listed: Vec<Value> = self.listed.iter().filter(|l| l["id"].as_u64().is_some_and(|id| asked.contains(&id))).cloned().collect();
+        context_prompt(&listed, &self.keys)
+    }
+
+    /// The request in two halves, for an answer cut short at the model's length: half its phrases
+    /// each, or, for one phrase, half its layers each (each half then gives a phrase of its own).
+    /// `None` for one phrase about one layer.
+    fn split(&self) -> Option<(Self, Self)> {
+        let half = |keys: BTreeMap<u64, Vec<u64>>| Self {
+            listed: self.listed.clone(),
+            phrases_for: self.phrases_for.iter().filter(|(k, _)| keys.contains_key(k)).map(|(k, v)| (*k, v.clone())).collect(),
+            keys,
+        };
+        if self.keys.len() > 1 {
+            let first: BTreeMap<u64, Vec<u64>> = self.keys.iter().take(self.keys.len() / 2).map(|(k, v)| (*k, v.clone())).collect();
+            let second = self.keys.iter().filter(|(k, _)| !first.contains_key(k)).map(|(k, v)| (*k, v.clone())).collect();
+            return Some((half(first), half(second)));
+        }
+        let (key, held) = self.keys.iter().next()?;
+        if held.len() < 2 {
+            return None;
+        }
+        let (a, b) = held.split_at(held.len() / 2);
+        Some((half(BTreeMap::from([(*key, a.to_vec())])), half(BTreeMap::from([(*key, b.to_vec())]))))
+    }
+}
 
 /// The phrases in an answer to a [`context_requests`] prompt for the layers of `wanted`, when it
 /// gives every one of them one, each cut to [`SUMMARY_CHARS`]; `None` otherwise.
@@ -436,14 +506,27 @@ pub(crate) fn parse_summaries(answer: &str, wanted: &BTreeSet<u64>) -> Option<BT
 
 /// Every part's phrases ([`context_requests`]), asked with `ask`, gathered by the layer to rename
 /// each is about (every layer sharing it). An answer that leaves one out is asked for once more;
-/// when that one falls short too, or a request fails, the whole rename fails.
+/// when that one falls short too, or a request fails, the whole rename fails. An answer the model
+/// cut short at its length ([`figcraft_agent::CUT_SHORT`]) is asked for again in two halves
+/// ([`ContextRequest::split`]), the phrases already given kept.
 pub(crate) fn summarize(parts: &[ContextRequest], mut ask: impl FnMut(&str) -> Result<String, String>) -> Result<BTreeMap<u64, Vec<String>>, String> {
     let mut summaries: BTreeMap<u64, Vec<String>> = BTreeMap::new();
-    for (request, phrases_for) in parts {
-        let wanted: BTreeSet<u64> = phrases_for.keys().copied().collect();
+    let mut queue: std::collections::VecDeque<ContextRequest> = parts.iter().cloned().collect();
+    'requests: while let Some(request) = queue.pop_front() {
+        let wanted: BTreeSet<u64> = request.phrases_for.keys().copied().collect();
+        let prompt = request.prompt();
         let mut answered = None;
         for _ in 0..2 {
-            answered = parse_summaries(&ask(request)?, &wanted);
+            match ask(&prompt) {
+                Ok(answer) => answered = parse_summaries(&answer, &wanted),
+                Err(e) if e == figcraft_agent::CUT_SHORT => {
+                    let Some((first, second)) = request.split() else { return Err(e) };
+                    queue.push_front(second);
+                    queue.push_front(first);
+                    continue 'requests;
+                }
+                Err(e) => return Err(e),
+            }
             if answered.is_some() {
                 break;
             }
@@ -452,7 +535,7 @@ pub(crate) fn summarize(parts: &[ContextRequest], mut ask: impl FnMut(&str) -> R
             return Err(tr("the model's answer left out some of the layers; nothing was renamed").to_string());
         };
         for (key, summary) in part {
-            for id in phrases_for.get(&key).into_iter().flatten() {
+            for id in request.phrases_for.get(&key).into_iter().flatten() {
                 summaries.entry(*id).or_default().push(summary.clone());
             }
         }
@@ -571,41 +654,13 @@ pub(crate) fn fit(
 
 /// The names for the layers to rename, from a model with `budget` asked with `ask`: the phrases
 /// about what no naming request shows ([`context_requests`], [`summarize`], [`fit`]), then the
-/// names ([`requests`], [`ask_all`]).
-///
-/// An endpoint that reports no output limit isn't told one, and may stop an answer at a shorter
-/// limit of its own ([`figcraft_agent::CUT_SHORT`]): then everything is planned again for answers
-/// half as long, while a name still fits one, and asked again; answers already given to the same
-/// request are kept.
+/// names ([`requests`], [`ask_all`]). A request whose answer the model cuts short is asked again in
+/// halves, the rest kept as it is.
 pub(crate) fn name_layers(
     layers: &[Value],
-    mut budget: Budget,
+    budget: Budget,
     mut ask: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<BTreeMap<u64, String>, String> {
-    // Answers from earlier rounds; a request asked again within a round (an answer that fell
-    // short) goes to the model again.
-    let mut answered: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    loop {
-        let mut this_round: BTreeSet<String> = BTreeSet::new();
-        let remembered = |request: &str| -> Result<String, String> {
-            if this_round.insert(request.to_string())
-                && let Some(answer) = answered.get(request)
-            {
-                return Ok(answer.clone());
-            }
-            let answer = ask(request)?;
-            answered.insert(request.to_string(), answer.clone());
-            Ok(answer)
-        };
-        match name_within(layers, budget, remembered) {
-            Err(e) if e == figcraft_agent::CUT_SHORT && budget.output / 2 >= NAME_TOKENS => budget.output /= 2,
-            outcome => return outcome,
-        }
-    }
-}
-
-/// [`name_layers`] for one budget.
-fn name_within(layers: &[Value], budget: Budget, mut ask: impl FnMut(&str) -> Result<String, String>) -> Result<BTreeMap<u64, String>, String> {
     let plan = plan(layers, budget)?;
     let summaries = summarize(&context_requests(layers, &plan)?, &mut ask)?;
     let summaries = fit(layers, &plan, summaries, &mut ask)?;
@@ -675,17 +730,31 @@ pub(crate) fn complete_names(answer: &str, wanted: &BTreeSet<u64>, current: &BTr
 
 /// Every request's names, asked with `ask`. A request whose answer falls short ([`complete_names`])
 /// is asked once more; when that answer falls short too, or a request fails, the whole rename
-/// fails and nothing of it is kept.
+/// fails and nothing of it is kept. An answer the model cut short at its length
+/// ([`figcraft_agent::CUT_SHORT`]: an endpoint that reports no answer length isn't told one, and
+/// may stop at a shorter one of its own) is asked for again in two requests, each for half the
+/// names ([`Naming::split`]), the names already given kept.
 pub(crate) fn ask_all(
-    requests: &[(String, BTreeSet<u64>)],
+    requests: &[Naming],
     current: &BTreeMap<u64, String>,
     mut ask: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<BTreeMap<u64, String>, String> {
     let mut names = BTreeMap::new();
-    for (request, wanted) in requests {
+    let mut queue: std::collections::VecDeque<Naming> = requests.iter().cloned().collect();
+    'requests: while let Some(request) = queue.pop_front() {
+        let prompt = request.prompt();
         let mut answered = None;
         for _ in 0..2 {
-            answered = complete_names(&ask(request)?, wanted, current);
+            match ask(&prompt) {
+                Ok(answer) => answered = complete_names(&answer, &request.wanted, current),
+                Err(e) if e == figcraft_agent::CUT_SHORT => {
+                    let Some((first, second)) = request.split() else { return Err(e) };
+                    queue.push_front(second);
+                    queue.push_front(first);
+                    continue 'requests;
+                }
+                Err(e) => return Err(e),
+            }
             if answered.is_some() {
                 break;
             }

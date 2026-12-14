@@ -23,6 +23,11 @@ fn chunks(layers: &[Value]) -> Vec<&[Value]> {
 
 /// The naming requests ([`rl::requests`]) for that model.
 fn requests(layers: &[Value], summaries: &BTreeMap<u64, Vec<String>>) -> Vec<(String, BTreeSet<u64>)> {
+    namings(layers, summaries).into_iter().map(|n| (n.prompt(), n.wanted)).collect()
+}
+
+/// The naming requests themselves, as [`ask_all`] takes them.
+fn namings(layers: &[Value], summaries: &BTreeMap<u64, Vec<String>>) -> Vec<rl::Naming> {
     plan_of(layers).map(|p| rl::requests(layers, &p, summaries)).unwrap_or_default()
 }
 
@@ -52,7 +57,7 @@ fn every_layer_to_rename_goes_in_some_request_however_many_there_are() {
 #[test]
 fn an_answer_that_leaves_layers_out_is_asked_again_and_then_fails_the_whole_rename() {
     let layers: Vec<Value> = (0..CHUNK as u64 + 10).map(|i| json!({"id": i, "rename": true})).collect();
-    let (parts, current) = (requests(&layers, &BTreeMap::new()), current_names(&layers));
+    let (parts, current) = (namings(&layers, &BTreeMap::new()), current_names(&layers));
     assert_eq!(parts.len(), 2);
     let all = |wanted: &BTreeSet<u64>| json!(wanted.iter().map(|id| (id.to_string(), json!("Card"))).collect::<serde_json::Map<_, _>>()).to_string();
     let partial = |wanted: &BTreeSet<u64>| json!({wanted.first().copied().unwrap_or(0).to_string(): "Card"}).to_string();
@@ -61,7 +66,7 @@ fn an_answer_that_leaves_layers_out_is_asked_again_and_then_fails_the_whole_rena
     let mut asked = Vec::new();
     let names = ask_all(&parts, &current, |request| {
         asked.push(request.to_string());
-        let wanted = &parts.iter().find(|(r, _)| r == request).expect("a request made").1;
+        let wanted = &parts.iter().find(|n| n.prompt() == request).expect("a request made").wanted;
         Ok(if asked.len() == 2 { partial(wanted) } else { all(wanted) })
     })
     .expect("the retry named them");
@@ -72,7 +77,7 @@ fn an_answer_that_leaves_layers_out_is_asked_again_and_then_fails_the_whole_rena
     let mut asked = 0;
     let failed = ask_all(&parts, &current, |request| {
         asked += 1;
-        let wanted = &parts.iter().find(|(r, _)| r == request).expect("a request made").1;
+        let wanted = &parts.iter().find(|n| n.prompt() == request).expect("a request made").wanted;
         Ok(if asked == 1 { all(wanted) } else { partial(wanted) })
     });
     assert!(failed.is_err(), "{failed:?}");
@@ -84,7 +89,7 @@ fn an_answer_that_leaves_layers_out_is_asked_again_and_then_fails_the_whole_rena
 #[test]
 fn an_answer_that_gives_a_layer_back_its_default_name_is_asked_again() {
     let layers = vec![json!({"id": 1, "name": "Rectangle 3", "rename": true}), json!({"id": 2, "name": "Frame 4", "rename": true})];
-    let (parts, current) = (requests(&layers, &BTreeMap::new()), current_names(&layers));
+    let (parts, current) = (namings(&layers, &BTreeMap::new()), current_names(&layers));
     let mut asked = 0;
     let names = ask_all(&parts, &current, |_| {
         asked += 1;
@@ -183,7 +188,7 @@ fn every_part_no_request_lists_is_summed_up_for_the_request_naming_its_frame() {
 
     // Each part past the frame's own request is asked about once, for the frame that holds it.
     let context = context_requests(&layers);
-    assert!(context.len() > 1 && context.iter().all(|(_, holders)| holders.values().any(|ups| ups.contains(&1))));
+    assert!(context.len() > 1 && context.iter().all(|c| c.phrases_for.values().any(|ups| ups.contains(&1))));
     let mut asked_about = 0;
     let summaries = summarize(&context, |request| {
         asked_about += 1;
@@ -260,7 +265,7 @@ fn a_long_label_cut_short_in_its_frames_summary_is_still_summed_up_whole() {
     assert!(!first.contains("Place order"), "the frame's own request has only the start of it");
 
     let context = context_requests(&layers);
-    assert!(context.iter().any(|(r, _)| summarize_map(r).get(&1).is_some_and(|held| held.contains(&900))), "the label is summed up");
+    assert!(context.iter().any(|c| summarize_map(&c.prompt()).get(&1).is_some_and(|held| held.contains(&900))), "the label is summed up");
     let summaries = summarize(&context, |request| Ok(model_summaries(request, &layers, |texts| texts.join(", ")))).expect("summed up");
     let outer = also_contains(&layers, &summaries, 1);
     assert!(outer.iter().any(|e| e.contains("Place order")), "{outer:?}");
@@ -350,7 +355,7 @@ fn a_part_spanning_a_nested_frame_and_its_sibling_sums_up_each_frame_on_its_own(
 
     let context = context_requests(&layers);
     assert_eq!(context.len(), 1, "one part to sum up");
-    let wanted = summarize_map(&context[0].0);
+    let wanted = summarize_map(&context[0].prompt());
     assert!(wanted.get(&2).is_some_and(|held| !held.is_empty() && held.iter().all(|id| (400..420).contains(id))), "{wanted:?}");
     assert!(wanted.get(&1).is_some_and(|held| held.contains(&619)), "{wanted:?}");
 
@@ -381,7 +386,10 @@ fn a_late_override_in_a_part_that_also_renames_layers_reaches_its_frame() {
     assert_eq!(chunks(&layers).len(), 2, "the later part renames a layer too");
 
     let context = context_requests(&layers);
-    assert!(context.iter().any(|(r, _)| summarize_map(r).get(&1).is_some_and(|held| held.contains(&802))), "the override is summed up for the frame");
+    assert!(
+        context.iter().any(|c| summarize_map(&c.prompt()).get(&1).is_some_and(|held| held.contains(&802))),
+        "the override is summed up for the frame"
+    );
     let summaries = summarize(&context, |request| Ok(model_summaries(request, &layers, |texts| texts.join(", ")))).expect("summed up");
     let outer = also_contains(&layers, &summaries, 1);
     assert!(outer.iter().any(|e| e.contains("Place order")), "{outer:?}");
@@ -398,7 +406,7 @@ fn a_late_override_in_a_part_that_also_renames_layers_reaches_its_frame() {
     layers.push(json!({"id": 800, "kind": "rectangle", "name": "Rectangle 4", "parent": 1, "rename": true}));
     layers.push(json!({"id": 802, "kind": "text", "name": "Label", "text": format!("{lead}or Place order"), "parent": 1, "rename": false}));
     let context = context_requests(&layers);
-    assert!(context.iter().any(|(r, _)| summarize_map(r).get(&1).is_some_and(|held| held.contains(&802))), "the late label is summed up");
+    assert!(context.iter().any(|c| summarize_map(&c.prompt()).get(&1).is_some_and(|held| held.contains(&802))), "the late label is summed up");
     let summaries = summarize(&context, |request| Ok(model_summaries(request, &layers, |texts| texts.join(", ")))).expect("summed up");
     let outer = also_contains(&layers, &summaries, 1);
     assert!(outer.iter().any(|e| e.contains("Place order")), "{outer:?}");
@@ -512,22 +520,31 @@ fn model_answer(request: &str) -> String {
     }
 }
 
-/// What a [`small_model`] saw of one chat request: its size in tokens, the answer length it got
-/// and whether its answer was cut short.
-type Served = (usize, usize, bool);
+/// What a [`small_model`] saw of one chat request.
+#[derive(Debug)]
+struct Served {
+    /// Its size in tokens.
+    read: usize,
+    /// The answer length it asked for, or the endpoint's own.
+    asked: usize,
+    /// Whether its answer was cut short.
+    cut: bool,
+    /// Whether it asked for phrases about what layers hold.
+    summing_up: bool,
+}
 
 /// A stand-in OpenAI-compatible endpoint for a small model with a context window of `window` tokens
 /// and answers of `output` at most. `GET /models` reports the window, and the answer limit too when
 /// `reports_output`; a request that asks for no answer length gets `output`. A chat request that
 /// asks for a longer answer, or whose messages and answer together take more than the window (four
 /// characters to a token, as many models' tokenizers count), is refused; an answer longer than its
-/// length is cut there and said to be (`finish_reason` "length"). Each chat request's size in
-/// tokens, its answer length and whether its answer was cut are handed over.
+/// length is cut there and said to be (`finish_reason` "length"). What it saw of each chat request
+/// is handed over.
 fn small_model(window: usize, output: usize, reports_output: bool) -> Option<(String, std::sync::mpsc::Receiver<Served>)> {
     use std::io::Write;
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let addr = listener.local_addr().ok()?;
-    let (sizes, received) = std::sync::mpsc::channel();
+    let (seen, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
@@ -549,8 +566,10 @@ fn small_model(window: usize, output: usize, reports_output: bool) -> Option<(St
             let text: String = request["messages"].as_array().into_iter().flatten().map(content).collect();
             let asked = request["max_tokens"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(output);
             let read = text.chars().count().div_ceil(4);
+            let prompt = request["messages"].as_array().and_then(|m| m.last()).map(content).unwrap_or_default();
+            let summing_up = prompt.contains("\nSummarize: ");
             if asked > output || read + asked > window {
-                let _ = sizes.send((read, asked, false));
+                let _ = seen.send(Served { read, asked, cut: false, summing_up });
                 let refusal = "{\"error\": {\"message\": \"the request is longer than the model takes\"}}";
                 let _ = write!(
                     stream,
@@ -560,20 +579,20 @@ fn small_model(window: usize, output: usize, reports_output: bool) -> Option<(St
                 let _ = stream.flush();
                 continue;
             }
-            let prompt = request["messages"].as_array().and_then(|m| m.last()).map(content).unwrap_or_default();
             let whole = model_answer(&prompt);
             let answer: String = whole.chars().take(asked.saturating_mul(4)).collect();
             let cut = answer.len() < whole.len();
-            let _ = sizes.send((read, asked, cut));
+            let _ = seen.send(Served { read, asked, cut, summing_up });
             answer_streamed(&mut stream, &answer, if cut { "length" } else { "stop" });
         }
     });
     Some((format!("http://{addr}/v1"), received))
 }
 
-/// Rename a frame of 200 default-named rectangles, on a connection left at its default limits, with
-/// the [`small_model`] given: what each request read and asked back, and whether it was cut short.
-fn rename_with_small_model(window: usize, output: usize, reports_output: bool) -> Vec<(usize, usize, bool)> {
+/// Rename a frame of 200 default-named rectangles, then a heading and `labels` more lines of text
+/// (more than its summary quotes, so a frame with many of them needs a phrase), on a connection
+/// left at its default limits, with the [`small_model`] given; what it saw of each request.
+fn rename_with_small_model(window: usize, output: usize, reports_output: bool, labels: usize) -> Vec<Served> {
     let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
     let Some(frame) = created(&mut app, json!({"type": "frame", "name": "Frame 1", "x": 0, "y": 0, "width": 300, "height": 200})) else {
         return Vec::new();
@@ -587,7 +606,10 @@ fn rename_with_small_model(window: usize, output: usize, reports_output: bool) -
         })
         .collect();
     created(&mut app, json!({"type": "text", "characters": "Order summary", "parent": frame, "x": 0, "y": 0}));
-    let Some((base, sizes)) = small_model(window, output, reports_output) else { return Vec::new() };
+    for i in 0..labels {
+        created(&mut app, json!({"type": "text", "characters": format!("Delivery option {i}"), "parent": frame, "x": 0, "y": 0}));
+    }
+    let Some((base, seen)) = small_model(window, output, reports_output) else { return Vec::new() };
     let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
     p.model = "m".into();
     p.api_key = "k".into();
@@ -601,28 +623,31 @@ fn rename_with_small_model(window: usize, output: usize, reports_output: bool) -
     crate::chat::publish_model(&mut app);
     assert!(app.chat.rename_job.is_none(), "the model answered");
     assert_eq!(rects.len(), 200);
+    assert!(name(&app, frame).is_some_and(|n| n.starts_with("Section ")), "the frame named");
     assert!(rects.iter().all(|r| name(&app, *r).is_some_and(|n| n.starts_with("Section "))), "every rectangle named");
     assert_eq!(app.session.undo_depth().0, depth + 1, "one undo step");
-    sizes.try_iter().collect()
+    seen.try_iter().collect()
 }
 
 #[test]
 fn a_rename_is_sized_by_the_limits_the_models_endpoint_reports() {
     // The endpoint reports a 4,000-token window and 500-token answers.
     let (window, output) = (4_000, 500);
-    let sizes = rename_with_small_model(window, output, true);
-    assert!(sizes.len() > 1, "split over requests the model takes: {}", sizes.len());
-    assert!(sizes.iter().all(|(read, asked, cut)| *asked <= output && read + asked <= window && !cut), "every request within the limits: {sizes:?}");
+    let seen = rename_with_small_model(window, output, true, 0);
+    assert!(seen.len() > 1, "split over requests the model takes: {}", seen.len());
+    assert!(seen.iter().all(|s| s.asked <= output && s.read + s.asked <= window && !s.cut), "every request within the limits: {seen:?}");
 }
 
 #[test]
-fn a_model_that_reports_only_its_window_is_asked_again_for_less_when_it_cuts_an_answer_short() {
-    // The endpoint reports a 4,000-token window only; unasked, it stops answers at 150 tokens.
-    let (window, output) = (4_000, 150);
-    let sizes = rename_with_small_model(window, output, false);
-    assert!(sizes.iter().any(|(_, _, cut)| *cut), "an answer was cut short: {sizes:?}");
-    assert!(sizes.iter().all(|(read, asked, _)| read + asked <= window), "every request within the window: {sizes:?}");
-    assert!(sizes.last().is_some_and(|(_, _, cut)| !cut));
+fn a_model_that_reports_only_its_window_is_asked_again_in_halves_when_it_cuts_an_answer_short() {
+    // The endpoint reports a 4,000-token window only and, unasked, stops answers at 8 tokens: room
+    // for one name, or one short phrase, at a time. The frame holds more lines than its summary
+    // quotes, after its rectangles, so it needs a phrase about them as well.
+    let (window, output) = (4_000, 8);
+    let seen = rename_with_small_model(window, output, false, 20);
+    assert!(seen.iter().any(|s| s.cut), "answers were cut short");
+    assert!(seen.iter().any(|s| s.summing_up && !s.cut), "a phrase was given");
+    assert!(seen.iter().all(|s| s.read + s.asked <= window), "every request within the window");
 }
 
 #[test]
@@ -646,6 +671,31 @@ fn a_frame_that_comes_with_its_long_text_keeps_no_room_for_phrases() {
     assert_eq!(names.get(&1).map(String::as_str), Some("Section 1"));
     assert_eq!(asked.len(), 1, "one naming request and nothing to sum up");
     assert!(asked[0].contains("then Place order"), "the text whole in it");
+}
+
+#[test]
+fn a_frame_and_two_long_texts_that_fit_together_are_named_in_one_request() {
+    // Each text alone leaves the other outside the request, so the frame would need room for a
+    // phrase; the three together need none. The answer has room for a name but not a phrase.
+    let line = |end: &str| format!("{}{end}", "ご注文の受け取り方法を選んでください。".repeat(7));
+    let layers = vec![
+        json!({"id": 1, "kind": "frame", "name": "Frame 1", "rename": true}),
+        json!({"id": 2, "kind": "text", "name": "Label", "text": line("配送"), "parent": 1, "rename": false}),
+        json!({"id": 3, "kind": "text", "name": "Label", "text": line("店舗で受け取る"), "parent": 1, "rename": false}),
+    ];
+    let whole = requests(&layers, &BTreeMap::new());
+    assert_eq!(whole.len(), 1);
+    let budget = Budget { input: tokens(&whole[0].0) + 30, output: 80 };
+    let text = |id: usize| tokens(&layers[id].to_string());
+    assert!(text(1) + text(2) > rl::PHRASE_ROOM, "the frame alone, with room for a phrase, would fit");
+    let mut asked = 0;
+    let names = name_layers(&layers, budget, |request| {
+        asked += 1;
+        Ok(model_answer(request))
+    })
+    .expect("named");
+    assert_eq!(names.get(&1).map(String::as_str), Some("Section 1"));
+    assert_eq!(asked, 1, "one naming request and nothing to sum up");
 }
 
 #[test]
