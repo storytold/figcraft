@@ -583,10 +583,12 @@ pub(crate) enum Gesture {
     CommentArea {
         start: Point,
     },
-    /// The Measurement tool, pressed at `start` on side `side` of layer `from`, on page `page` of
-    /// document `doc` (its uid).
+    /// The Measurement tool, pressed at `start` on side `side` of layer `from` (its token `guid`:
+    /// another layer given the same id after an undo is not it), on page `page` of document `doc`
+    /// (its uid).
     Measure {
         from: NodeId,
+        guid: figcraft_doc::NodeGuid,
         side: figcraft_doc::Side,
         start: Point,
         doc: u64,

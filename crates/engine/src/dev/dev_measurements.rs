@@ -86,6 +86,19 @@ fn distance_or_marker(out: &mut Vec<Guide>, p: Point, q: Point) {
     }
 }
 
+/// The distance lines between boxes `a` and `b`; with none to label (the boxes came to touch), a
+/// marker labelled 0 where they meet, so a kept measurement stays on the canvas to pick, move and
+/// relabel, as an edge measurement's does.
+fn between_or_marker(a: Rect, b: Rect) -> Vec<Guide> {
+    let mut out = between(a, b);
+    if out.iter().all(|g| g.label.is_none()) && a.is_finite() && b.is_finite() {
+        let mid = |a0: f64, a1: f64, b0: f64, b1: f64| overlap_mid(a0, a1, b0, b1).unwrap_or((a0 + a1 + b0 + b1) / 4.0);
+        let p = Point::new(mid(a.x0, a.x1, b.x0, b.x1), mid(a.y0, a.y1, b.y0, b.y1));
+        out.push(Guide { label: Some("0".into()), ..Guide::new(p, p) });
+    }
+    out
+}
+
 /// Whether edge-to-edge measurement `m` from layer `from` runs between sides that line up (no
 /// distance between them, drawn as a marker).
 pub fn lines_up(doc: &Document, from: NodeId, m: &Measurement) -> bool {
@@ -169,7 +182,7 @@ pub fn lines(doc: &Document, from: NodeId, m: &Measurement) -> Vec<Guide> {
     let Some(a) = doc.world_bounds(from) else { return Vec::new() };
     let base = match (m.to, m.side, m.to_side) {
         (Some(to), Some(sa), Some(sb)) => doc.world_bounds(to).map(|b| edge_line(a, sa, b, sb)).unwrap_or_default(),
-        (Some(to), _, _) => doc.world_bounds(to).map(|b| between(a, b)).unwrap_or_default(),
+        (Some(to), _, _) => doc.world_bounds(to).map(|b| between_or_marker(a, b)).unwrap_or_default(),
         (None, Some(side), _) => side_line(a, side),
         (None, None, _) => Vec::new(),
     };

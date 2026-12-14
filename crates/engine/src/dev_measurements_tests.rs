@@ -172,6 +172,23 @@ fn an_edge_measurement_whose_sides_come_to_line_up_stays_as_a_marker() {
 }
 
 #[test]
+fn a_measurement_between_two_layers_that_come_to_touch_stays_as_a_marker() {
+    let (mut s, _, a, b) = setup();
+    ok(&mut s, "devMode.addMeasurement", json!({"from": a, "to": b, "label": "Gap"}));
+    assert_eq!(labels(&mut s, Some(a)), [vec!["Gap"]]);
+    // b moved flush against a: still there, with its label, where they meet.
+    ok(&mut s, "node.set", json!({"id": b, "props": {"x": 70}}));
+    assert_eq!(labels(&mut s, Some(a)), [vec!["Gap"]]);
+    let line = first_line(&mut s, a).0;
+    assert_eq!((line["x0"].as_f64(), line["x1"].as_f64()), (Some(70.0), Some(70.0)), "{line}");
+    // Its own distance once the label is reset, and the gap again once they part.
+    ok(&mut s, "devMode.editMeasurement", json!({"from": a, "index": 0, "label": null}));
+    assert_eq!(labels(&mut s, Some(a)), [vec!["0"]]);
+    ok(&mut s, "node.set", json!({"id": b, "props": {"x": 90}}));
+    assert_eq!(labels(&mut s, Some(a)), [vec!["20"]]);
+}
+
+#[test]
 fn a_measurement_started_in_one_file_keeps_nothing_in_another() {
     use crate::tools::{PointerEvent, PointerKind};
     // Two files built the same way: the same layer ids.
@@ -241,8 +258,12 @@ fn the_measurement_tool_measures_what_it_is_dragged_across() {
     let m = s.doc().unwrap().node(a).unwrap().measurements.clone();
     assert_eq!((m[1].to, m[1].side, m[1].to_side), (Some(f), Some(Side::Bottom), Some(Side::Bottom)));
     assert_eq!(labels(&mut s, None), [vec!["30"], vec!["40"], vec!["60"]]);
-    // From a's top to b's, which lines up with it: nothing to keep, and no error.
-    drag(&mut s, (45.0, 21.0), (130.0, 21.0));
+    // From a's top to b's, which lines up with it: nothing to keep, and no error; nor does the
+    // drag show anything to keep on the way.
+    s.pointer(&ev(PointerKind::Down, 45.0, 21.0)).unwrap();
+    s.pointer(&ev(PointerKind::Move, 130.0, 21.0)).unwrap();
+    assert!(s.tool.overlay.guides.is_empty() && s.tool.overlay.measure_box.is_none(), "{:?}", s.tool.overlay.guides);
+    s.pointer(&ev(PointerKind::Up, 130.0, 21.0)).unwrap();
     assert_eq!(s.doc().unwrap().node(a).unwrap().measurements.len(), 2);
     // One undo step each; the tool stays until another is chosen.
     ok(&mut s, "edit.undo", json!({}));
@@ -250,6 +271,26 @@ fn the_measurement_tool_measures_what_it_is_dragged_across() {
     assert_eq!(s.tool.tool, crate::tools::ToolId::Measure);
     // Developer Mode keeps the tool.
     assert!(crate::devinspect::dev_mode_allows("tool.measure"));
+}
+
+#[test]
+fn a_measurement_whose_layer_was_undone_and_its_id_reused_keeps_nothing() {
+    use crate::tools::{PointerEvent, PointerKind};
+    let (mut s, f, _, b) = setup();
+    let ev = |kind, x, y| PointerEvent::at(kind, x, y, 1.0);
+    let c = rect(&mut s, 200.0, 40.0, Some(f));
+    ok(&mut s, "tool.measure", json!({}));
+    // Pressed on c; c is undone and another layer takes its id before the release.
+    s.pointer(&ev(PointerKind::Down, 238.0, 40.0)).unwrap();
+    ok(&mut s, "edit.undo", json!({}));
+    let d = rect(&mut s, 240.0, 40.0, Some(f));
+    assert_eq!(c, d, "the id is reused");
+    s.pointer(&ev(PointerKind::Move, 158.0, 40.0)).unwrap();
+    // Only the hover's side guide: no distance from the new layer.
+    assert!(s.tool.overlay.guides.iter().all(|g| g.label.is_none()), "{:?}", s.tool.overlay.guides);
+    s.pointer(&ev(PointerKind::Up, 158.0, 40.0)).unwrap();
+    let doc = s.doc().unwrap();
+    assert!(doc.node(d).unwrap().measurements.is_empty() && doc.node(b).unwrap().measurements.is_empty(), "nothing is kept");
 }
 
 #[test]

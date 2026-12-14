@@ -32,10 +32,19 @@ fn side_guide(b: Rect, side: Side) -> Guide {
 impl Session {
     /// The layer under the Measurement tool (never the page) and its bounds.
     fn measure_hit(&self, ev: &PointerEvent) -> Option<(NodeId, Rect)> {
+        let id = self.measure_layer_at(ev.p(), ev.zoom, ev.cmd)?;
+        Some((id, self.ds().ok()?.doc.world_bounds(id)?))
+    }
+
+    /// The layer a Measurement tool press at page point `p` would start from (at zoom `zoom`, with
+    /// Cmd/Ctrl held when `deep`), if any: where there is none, the UI may give the press to what it
+    /// draws there (a kept measurement to pick).
+    pub fn measure_layer_at(&self, p: Point, zoom: f64, deep: bool) -> Option<NodeId> {
         let ds = self.ds().ok()?;
         let doc = &ds.doc;
-        let id = self.hit_pick(doc, ds.page, ev.p(), ev.tol() * 2.0, ev.cmd).filter(|i| doc.node(*i).is_some_and(|n| !n.is_page()))?;
-        Some((id, doc.world_bounds(id)?))
+        let tol = 2.0 / zoom.max(1e-6);
+        let id = self.hit_pick(doc, ds.page, p, tol, deep).filter(|i| doc.node(*i).is_some_and(|n| !n.is_page()))?;
+        doc.world_bounds(id).map(|_| id)
     }
 
     /// What a release at `ev` keeps, for a measurement started at side `side` of `from` (`None`:
@@ -71,10 +80,11 @@ impl Session {
     pub(crate) fn measure_pointer(&mut self, ev: &PointerEvent) -> Result<()> {
         self.tool.overlay.cursor = Cursor::Crosshair;
         // A measurement started in another document or on another page (switched to since) is
-        // over: its layer is not this one's, even with the same id.
+        // over: its layer is not this one's, even with the same id. So is one whose layer is gone,
+        // or whose id another layer has now (made after an undo).
         // (A switch by a command ends it at once: [`Self::end_measure_gesture`].)
-        if let Gesture::Measure { doc, page, .. } = self.tool.gesture
-            && self.ds().is_ok_and(|d| d.uid != doc || d.page != page)
+        if let Gesture::Measure { from, guid, doc, page, .. } = self.tool.gesture
+            && self.ds().is_ok_and(|d| d.uid != doc || d.page != page || d.doc.node(from).is_none_or(|n| n.guid != guid))
         {
             self.end_measure_gesture();
             if matches!(ev.kind, PointerKind::Up | PointerKind::DoubleClick) {
@@ -85,8 +95,9 @@ impl Session {
             PointerKind::Hover | PointerKind::Move => {
                 let (mut guides, mut outline) = (Vec::new(), None);
                 if let Gesture::Measure { from, side, start, .. } = self.tool.gesture {
-                    if let Some(m) = self.measure_target(ev, from, side, start) {
-                        let doc = &self.ds()?.doc;
+                    // What a release here would keep, and only that: sides that line up show nothing.
+                    let doc = &self.ds()?.doc;
+                    if let Some(m) = self.measure_target(ev, from, side, start).filter(|m| !lines_up(doc, from, m)) {
                         guides = lines(doc, from, &m);
                         outline = m.to.and_then(|t| doc.world_bounds(t));
                     }
@@ -99,8 +110,9 @@ impl Session {
             }
             PointerKind::Down => {
                 if let Some((from, b)) = self.measure_hit(ev) {
-                    let (doc, page) = self.ds().map(|d| (d.uid, d.page))?;
-                    self.tool.gesture = Gesture::Measure { from, side: nearest_side(b, ev.p(), None), start: ev.p(), doc, page };
+                    let ds = self.ds()?;
+                    let (doc, page, guid) = (ds.uid, ds.page, ds.doc.node(from).map(|n| n.guid).unwrap_or_default());
+                    self.tool.gesture = Gesture::Measure { from, guid, side: nearest_side(b, ev.p(), None), start: ev.p(), doc, page };
                 }
             }
             PointerKind::Up | PointerKind::DoubleClick => {

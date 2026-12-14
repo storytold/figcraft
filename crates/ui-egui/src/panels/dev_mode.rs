@@ -131,6 +131,12 @@ pub struct DevUi {
     /// The overlay focus stop the open menu was opened from with the keyboard, and whether the
     /// menu's first item has had the keyboard yet: the menu takes it, and gives it back on closing.
     menu_keys: Option<(Id, bool)>,
+    /// The overlay focus stops drawn last frame, in Tab order: where Tab from the canvas goes
+    /// ([`tab_into`]).
+    stop_order: Vec<Id>,
+    /// The overlay focus stop that had the keyboard last frame: when it is no longer drawn (hidden,
+    /// filtered out, removed) and nothing else took the keyboard, the canvas gets it back.
+    focused_stop: Option<Id>,
     /// The labelled measurement lines drawn last frame (screen ends), with their line: a press on
     /// one before the next paint is checked as one on a label is.
     lines: std::cell::RefCell<Vec<(Pos2, Pos2, LineOf)>>,
@@ -724,7 +730,17 @@ fn input_with(app: &mut FigApp, ctx: &egui::Context, pos: Pos2, b: &Buttons) -> 
     if right_released && !pressed && !secondary {
         return false;
     }
-    if app.session.tool.tool != figcraft_engine::ToolId::Move && (pressed || !secondary) {
+    // The Measurement tool starts a new one from a layer; where it would find none, a kept
+    // measurement's line or label is picked (and moved) as with the Move tool, so a click on one
+    // drawn across empty canvas picks it rather than letting go of it.
+    let tool = app.session.tool.tool;
+    let measure_free = tool == figcraft_engine::ToolId::Measure && {
+        let at = if pressed { b.press_at.unwrap_or(pos) } else { pos };
+        let (zoom, deep) = (app.session.ds().map_or(1.0, |d| d.view.zoom), ctx.input(|i| i.modifiers.command));
+        hit(app, at).is_some_and(|(l, _)| matches!(l.what, Picked::Measurement(..)))
+            && app.session.measure_layer_at(app.to_page(at), zoom, deep).is_none()
+    };
+    if tool != figcraft_engine::ToolId::Move && !measure_free && (pressed || !secondary) {
         if pressed {
             (app.ui.dev.picked, app.ui.dev.gone) = (None, None);
         }
@@ -838,24 +854,39 @@ pub fn focus_stops(app: &mut FigApp, ui: &mut Ui) {
     }
     let picked = dev.picked.as_ref().map(|p| p.0);
     let canvas = crate::a11y::canvas_id(ui.ctx());
+    let to_canvas = |ui: &Ui| {
+        if let Some(c) = canvas {
+            ui.memory_mut(|m| m.request_focus(c));
+        }
+    };
+    let (mut order, mut focused) = (Vec::with_capacity(stops.len()), None);
     for (rect, what, line, name) in stops {
         let stop = stop_id(uid, page, what);
+        order.push(stop);
         let resp = ui.interact(rect, stop, Sense::focusable_noninteractive());
         crate::a11y::list_item(&resp, &name, picked == Some(what));
-        if resp.gained_focus() {
+        // Newly focused: as egui reports it, or given the keyboard earlier this frame (Tab from
+        // the canvas), which egui doesn't count as gained.
+        if resp.gained_focus() || (resp.has_focus() && app.ui.dev.focused_stop != Some(stop)) {
             pick(app, what);
+            // A menu left open on another overlay (from the pointer or the keyboard) goes: the keys
+            // are this one's now.
+            if app.ui.dev.menu.is_some_and(|m| m.1 != what) {
+                (app.ui.dev.menu, app.ui.dev.menu_keys) = (None, None);
+            }
         }
         if !resp.has_focus() {
             continue;
         }
+        focused = Some(stop);
+        // Escape is the stop's (it lets the overlay go), not egui's way of dropping the keyboard.
+        ui.memory_mut(|m| m.set_focus_lock_filter(stop, egui::EventFilter { escape: true, ..Default::default() }));
         // The keys act only on the pick this stop holds, as checked above. Let go of (an edit
         // made it uncertain, or another was picked), the stop gives the keyboard back to the
         // canvas, so a key never lands on whatever came into its place.
         let holds = app.ui.dev.picked.as_ref().is_some_and(|(w, sel)| *w == what && *sel == app.session.selection());
         if !holds {
-            if let Some(c) = canvas {
-                ui.memory_mut(|m| m.request_focus(c));
-            }
+            to_canvas(ui);
             continue;
         }
         // An open overlay menu has the keyboard: nothing behind it acts while it shows (it closes
@@ -882,11 +913,32 @@ pub fn focus_stops(app: &mut FigApp, ui: &mut Ui) {
                 remove(app, what);
             }
             app.ui.dev.picked = None;
-            if let Some(c) = canvas {
-                ui.memory_mut(|m| m.request_focus(c));
-            }
+            to_canvas(ui);
+            focused = None;
         }
     }
+    // The stop that had the keyboard is no longer drawn (its overlay hidden, filtered out or
+    // removed): unless something else took the keyboard, the canvas has it back.
+    if let Some(gone) = app.ui.dev.focused_stop.filter(|s| !order.contains(s))
+        && ui.memory(|m| m.focused().is_none_or(|f| f == gone))
+    {
+        to_canvas(ui);
+    }
+    (app.ui.dev.stop_order, app.ui.dev.focused_stop) = (order, focused);
+}
+
+/// Tab (Shift+Tab: back) on the canvas while the Annotation or Measurement tool is chosen: the
+/// keyboard goes to the first (last) callout or kept measurement drawn, which picks it. With
+/// another tool, or none drawn, Tab is the canvas's own (the next layer). True when it moved.
+pub fn tab_into(app: &FigApp, ctx: &egui::Context, back: bool) -> bool {
+    use figcraft_engine::ToolId;
+    if !matches!(app.session.tool.tool, ToolId::Annotation | ToolId::Measure) {
+        return false;
+    }
+    let order = &app.ui.dev.stop_order;
+    let Some(to) = (if back { order.last() } else { order.first() }).copied() else { return false };
+    ctx.memory_mut(|m| m.request_focus(to));
+    true
 }
 
 /// The keyboard stop of callout or measurement `what`, drawn on page `page` of document `uid`

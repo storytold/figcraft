@@ -780,6 +780,91 @@ fn a_menu_opened_from_the_keyboard_takes_it_and_gives_it_back() {
     assert!(doc.contains(under) && doc.node(a).unwrap().measurements.len() == 1);
 }
 
+/// Give the canvas the keyboard, as a press on it does.
+fn focus_canvas(u: &mut Ui) {
+    let canvas = crate::a11y::canvas_id(&u.ctx).expect("the canvas");
+    u.ctx.memory_mut(|m| m.request_focus(canvas));
+    u.frames(2, Vec::new);
+    assert_eq!(u.ctx.memory(|m| m.focused()), Some(canvas));
+}
+
+#[test]
+fn tab_from_the_canvas_reaches_a_measurement_with_the_measurement_tool() {
+    let (mut u, under, a, _) = line_over_a_layer();
+    u.ctx.enable_accesskit();
+    // With the Move tool, Tab is the canvas's: the next layer, not the measurement.
+    focus_canvas(&mut u);
+    key_press(&mut u, egui::Key::Tab, egui::Modifiers::NONE);
+    u.frames(2, Vec::new);
+    assert_ne!(focused_node(&mut u).0, egui::accesskit::Role::ListBoxOption, "Tab steps the layers");
+    // With the Measurement tool, Tab from the canvas goes to the measurement and picks it.
+    u.run("select.none", json!({}));
+    u.run("tool.measure", json!({}));
+    focus_canvas(&mut u);
+    key_press(&mut u, egui::Key::Tab, egui::Modifiers::NONE);
+    u.frames(2, Vec::new);
+    let (_, selected, focused) = overlay_node(&mut u, "80").expect("the measurement's node");
+    assert!(selected && focused, "reached and picked from the canvas");
+    // And Delete there removes it, giving the keyboard back to the canvas.
+    key_press(&mut u, egui::Key::Delete, egui::Modifiers::NONE);
+    u.frames(2, Vec::new);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.node(a).unwrap().measurements.is_empty() && doc.contains(under));
+    assert_eq!(u.ctx.memory(|m| m.focused()), crate::a11y::canvas_id(&u.ctx));
+}
+
+#[test]
+fn a_focused_overlay_that_goes_or_is_let_go_gives_the_canvas_the_keyboard() {
+    let (mut u, _, a, _) = line_over_a_layer();
+    u.ctx.enable_accesskit();
+    u.frames(2, Vec::new);
+    let canvas = crate::a11y::canvas_id(&u.ctx);
+    // Escape on it: let go, and the canvas has the keyboard.
+    let (node, ..) = overlay_node(&mut u, "80").expect("the measurement's node");
+    focus_node(&mut u, node);
+    key_press(&mut u, egui::Key::Escape, egui::Modifiers::NONE);
+    u.frames(2, Vec::new);
+    assert_eq!(u.ctx.memory(|m| m.focused()), canvas, "Escape gives the canvas the keyboard");
+    let (_, selected, _) = overlay_node(&mut u, "80").unwrap();
+    assert!(!selected, "and lets the measurement go");
+    // Hidden while it has the keyboard: the canvas has it back.
+    let (node, ..) = overlay_node(&mut u, "80").unwrap();
+    focus_node(&mut u, node);
+    assert!(overlay_node(&mut u, "80").unwrap().2);
+    u.run("view.measurements", json!({"on": false}));
+    u.frames(3, Vec::new);
+    assert!(overlay_node(&mut u, "80").is_none(), "hidden");
+    assert_eq!(u.ctx.memory(|m| m.focused()), canvas, "the canvas has the keyboard back");
+    assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().measurements.len(), 1);
+}
+
+#[test]
+fn a_menu_left_open_goes_when_another_overlay_takes_the_keyboard() {
+    let (mut u, _, a, on_line) = line_over_a_layer();
+    u.run("annotation.add", json!({"id": a, "label": "Spacing", "position": {"x": 40.0, "y": 0.0}}));
+    u.run("select.none", json!({}));
+    u.ctx.enable_accesskit();
+    u.frames(2, Vec::new);
+    // The measurement's menu, opened with the pointer.
+    let right = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+    u.frame(vec![egui::Event::PointerMoved(on_line), right(on_line, true)]);
+    u.frame(vec![right(on_line, false)]);
+    u.frames(2, Vec::new);
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    assert!(crate::live_tests::has_text(&shapes, "Remove measurement"), "its menu is open");
+    // Assistive technology moves the keyboard to the callout: the menu goes, and the keys are the
+    // callout's.
+    let (node, ..) = overlay_node(&mut u, "Spacing").expect("the callout's node");
+    focus_node(&mut u, node);
+    let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+    assert!(!crate::live_tests::has_text(&shapes, "Remove measurement"), "the menu is closed");
+    key_press(&mut u, egui::Key::Delete, egui::Modifiers::NONE);
+    u.frames(2, Vec::new);
+    let n = u.app.session.doc().unwrap().node(a).unwrap().clone();
+    assert!(n.annotations.is_empty(), "Delete removes the callout");
+    assert_eq!(n.measurements.len(), 1, "and leaves the measurement");
+}
+
 #[test]
 fn the_keyboard_reaches_a_kept_measurement_and_a_callout_and_removes_them() {
     let (mut u, under, a, _) = line_over_a_layer();
@@ -1300,6 +1385,36 @@ fn the_measurement_tool_starts_a_new_one_on_an_edge_already_measured() {
     assert!(crate::live_tests::has_text(&shapes, "Remove measurement"), "its menu is open");
     assert!(u.app.ui.context_menu.is_none(), "the canvas's menu is not");
     assert_eq!(u.app.session.selection(), selected, "the selection is unchanged");
+}
+
+#[test]
+fn a_click_on_a_new_measurement_across_empty_canvas_picks_it_for_delete() {
+    let mut s = Session::new();
+    let keep = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 300, "width": 80, "height": 80})).unwrap());
+    let a = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 120, "height": 80})).unwrap());
+    let b = id(&s.execute("shape.rectangle", &json!({"x": 260, "y": 60, "width": 80, "height": 80})).unwrap());
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Design;
+    u.run("select.set", json!({"ids": [keep]}));
+    u.run("tool.measure", json!({}));
+    u.frames(2, Vec::new);
+    // From a's right side to b's left, across the empty canvas between them.
+    let (from, to) = (u.app.to_screen(158.0, 100.0), u.app.to_screen(262.0, 100.0));
+    drag(&mut u, from, to);
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.session.doc().unwrap().node(a).unwrap().measurements.len(), 1, "kept");
+    assert_eq!(u.app.session.selection(), vec![keep], "the selection is as it was");
+    // A click on its line, in the gap and away from its label, with the tool still chosen.
+    let on_line = u.app.to_screen(180.0, 100.0);
+    u.button(on_line, true);
+    u.button(on_line, false);
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.session.tool.tool, figcraft_engine::ToolId::Measure);
+    key_press(&mut u, egui::Key::Delete, egui::Modifiers::NONE);
+    u.frames(2, Vec::new);
+    let doc = u.app.session.doc().unwrap();
+    assert!(doc.node(a).unwrap().measurements.is_empty(), "the measurement is removed");
+    assert!(doc.contains(keep) && doc.contains(a) && doc.contains(b), "no layer is");
 }
 
 #[test]

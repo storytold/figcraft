@@ -52,14 +52,25 @@ pub fn draw(app: &FigApp, painter: &egui::Painter, t: &Tokens, avoid: Option<Rec
     let galleys: Vec<_> = labels.iter().map(|(_, _, l, _)| painter.layout_no_wrap(l.clone(), semibold(10.0), Color32::WHITE)).collect();
     let lines: Vec<(Pos2, Pos2, Vec2)> = labels.iter().zip(&galleys).map(|((a, b, ..), g)| (*a, *b, g.size() + PAD * 2.0)).collect();
     let mut hits = Vec::new();
-    for ((r, g), (_, _, text, owner)) in place_labels(&lines, avoid.as_slice()).into_iter().zip(galleys).zip(&labels) {
+    let clip = painter.clip_rect();
+    for ((r, g), (a, b, text, owner)) in place_labels(&lines, avoid.as_slice()).into_iter().zip(galleys).zip(&labels) {
         painter.rect_filled(r, CornerRadius::same(3), t.guide);
         painter.galley(r.min + PAD, g, Color32::WHITE);
-        if let Some(l) = owner {
-            hits.push((r, *l, text.clone()));
+        if let Some(l) = owner
+            && let Some(shown) = shown_part(r, *a, *b, clip)
+        {
+            hits.push((shown, *l, text.clone()));
         }
     }
     crate::dev_mode::labels_drawn(app, hits, lines_drawn);
+}
+
+/// Where label `label` of the line from `a` to `b` can be pointed at or focused within `clip`: the
+/// part of the label that shows, else (the label placed wholly out of view) the part of its line
+/// that shows, widened to be found; none when neither shows.
+fn shown_part(label: Rect, a: Pos2, b: Pos2, clip: Rect) -> Option<Rect> {
+    let shown = |r: Rect| Some(r.intersect(clip)).filter(|r| r.is_positive());
+    shown(label).or_else(|| shown(Rect::from_two_pos(a, b).expand(GAP)))
 }
 
 /// The part of the segment from `a` to `b` (screen points in `f64`) inside `r`, if any.
@@ -123,8 +134,22 @@ pub fn place_labels(lines: &[(Pos2, Pos2, Vec2)], avoid: &[Rect]) -> Vec<Rect> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clip_segment, place_labels};
+    use super::{clip_segment, place_labels, shown_part};
     use egui::{Pos2, Rect, pos2, vec2};
+
+    #[test]
+    fn a_label_out_of_view_is_found_on_its_line() {
+        let view = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0));
+        // Half shown: only that half.
+        let half = shown_part(Rect::from_min_max(pos2(90.0, 40.0), pos2(110.0, 50.0)), pos2(95.0, 0.0), pos2(95.0, 30.0), view).unwrap();
+        assert!(view.contains_rect(half) && half.width() > 0.0, "{half:?}");
+        // Placed wholly past the right edge, beside a short line at it: the line's shown part.
+        let past = Rect::from_min_max(pos2(104.0, 40.0), pos2(130.0, 54.0));
+        let on_line = shown_part(past, pos2(99.0, 40.0), pos2(99.0, 50.0), view).unwrap();
+        assert!(view.contains_rect(on_line) && on_line.contains(pos2(99.0, 45.0)), "{on_line:?}");
+        // Neither shows: nothing to focus.
+        assert!(shown_part(past, pos2(120.0, 40.0), pos2(120.0, 50.0), view).is_none());
+    }
 
     #[test]
     fn lines_are_cut_to_the_view() {

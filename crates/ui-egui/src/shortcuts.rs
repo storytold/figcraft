@@ -567,6 +567,11 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     if matches!(key, Key::Backspace | Key::Delete | Key::Escape) && m.is_none() && crate::dev_mode::key(app, key) {
         return true;
     }
+    // With the Annotation or Measurement tool, Tab and Shift+Tab take the keyboard to the callouts
+    // and kept measurements on the canvas (with the other tools they step through the layers).
+    if key == Key::Tab && (m.is_none() || m == Modifiers::SHIFT) && crate::dev_mode::tab_into(app, ctx, m.shift) {
+        return true;
+    }
     // Vector edit mode and the shape builder have their own keys (tools, nudging points, delete,
     // join, Enter to finish); the rest fall through.
     match app.session.tool_key(key.name(), m.shift, m.alt, m.command) {
