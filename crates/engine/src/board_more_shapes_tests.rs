@@ -72,8 +72,8 @@ fn a_more_shape_takes_connectors_and_saves() {
 /// in empty space beside it.
 #[test]
 fn connectors_end_at_the_drawn_outline_of_every_side() {
-    use figcraft_geom::kurbo::ParamCurveNearest;
     use figcraft_geom::Point;
+    use figcraft_geom::kurbo::ParamCurveNearest;
     let mut s = board();
     for (i, b) in BoardShape::MORE.into_iter().enumerate() {
         let (x, y) = (i as f64 * 1000.0, 0.0);

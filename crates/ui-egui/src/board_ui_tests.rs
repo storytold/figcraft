@@ -690,6 +690,21 @@ fn the_shapes_flyout_ends_in_more_shapes_that_opens_its_panel() {
     assert_eq!(u.app.session.tool.tool, ToolId::Move, "no tool was picked");
 }
 
+/// With the interface minimized, the toolbar's More shapes still opens a panel that shows.
+#[test]
+fn more_shapes_from_the_minimized_toolbar_shows_its_panel() {
+    let mut u = board();
+    u.ctx.enable_accesskit();
+    u.app.run("view.minimize", serde_json::json!({"on": true}));
+    u.frame(vec![]);
+    assert!(crate::more_shapes_panel_tests::find(&mut u, "Search shapes").is_none(), "minimized, no panel shows");
+    let cells = BoardShape::ALL.len() + 2;
+    pick_option(&mut u, 3, cells - 1, cells);
+    u.frame(vec![]);
+    assert!(!u.app.session.ds().unwrap().view.ui_minimized, "the sidebars show again");
+    assert!(crate::more_shapes_panel_tests::find(&mut u, "Search shapes").is_some(), "the panel shows");
+}
+
 #[test]
 fn the_shapes_flyout_ends_in_a_mind_map_that_a_click_places_and_types_in() {
     let mut u = board();

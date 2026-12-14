@@ -22,7 +22,7 @@ fn panel() -> Ui {
 }
 
 /// The centre of the drawn control named `label`, if any.
-fn find(u: &mut Ui, label: &str) -> Option<Pos2> {
+pub(crate) fn find(u: &mut Ui, label: &str) -> Option<Pos2> {
     let tree = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
     let b = tree.into_iter().map(|(_, n)| n).find(|n| n.label() == Some(label))?.bounds()?;
     Some(Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
@@ -119,6 +119,45 @@ fn escape_cancels_a_drag() {
     u.button(drop, false);
     u.frame(vec![]);
     assert!(shapes(&u).is_empty(), "the cancelled drag placed nothing");
+}
+
+/// A touch lifts with its release and then the pointer going in one frame: the shape is placed
+/// where the finger lifted.
+#[test]
+fn a_touch_drop_places_the_shape_where_the_finger_lifts() {
+    let mut u = panel();
+    let tile = find(&mut u, "Server").expect("the server tile");
+    let drop = u.app.canvas.rect.center() + egui::vec2(-90.0, 40.0);
+    u.drag_to(tile, drop);
+    u.frame(vec![
+        Event::PointerMoved(drop),
+        Event::PointerButton { pos: drop, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        Event::PointerGone,
+    ]);
+    u.frame(vec![]);
+    let placed = shapes(&u);
+    assert_eq!(placed.len(), 1, "the touch drop placed the shape");
+    let (want, at) = (u.app.to_page(drop), u.app.session.doc().unwrap().world_bounds(placed[0].0).unwrap().center());
+    assert!((at.x - want.x).abs() < 1.0 && (at.y - want.y).abs() < 1.0, "{at:?} where the finger lifted {want:?}");
+}
+
+/// A drag whose release was lost outside the window, or that the window losing focus ended,
+/// leaves nothing behind for a later click to place.
+#[test]
+fn a_lost_drag_places_nothing_on_a_later_click() {
+    let ends: [Vec<Event>; 2] = [vec![Event::PointerGone], vec![Event::WindowFocused(false)]];
+    for end in ends {
+        let mut u = panel();
+        let tile = find(&mut u, "Cloud").expect("the cloud tile");
+        let spot = u.app.canvas.rect.center();
+        u.drag_to(tile, spot);
+        u.frame(end.clone());
+        u.frame(vec![]);
+        u.button(spot, true);
+        u.button(spot, false);
+        u.frame(vec![]);
+        assert!(shapes(&u).is_empty(), "after {end:?}, the later click placed nothing");
+    }
 }
 
 /// The floating toolbar over the board isn't a place to drop a shape.

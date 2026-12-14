@@ -291,11 +291,18 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             shapes_cmd
         ),
-        spec!("board.moreShapes", "More shapes", "{}  opens the More shapes panel beside the board (the app; a no-op headless)", false, |s, _| {
-            require(s, "board.moreShapes")?;
-            s.request_ui("panel.moreShapes", json!({}));
-            Ok(json!({}))
-        }),
+        spec!(
+            "board.moreShapes",
+            "More shapes",
+            "{}  opens the More shapes panel beside the board (the app); a minimized interface (view.minimize) shows its sidebars again so the panel can show",
+            false,
+            |s, _| {
+                require(s, "board.moreShapes")?;
+                s.ds_mut()?.view.ui_minimized = false;
+                s.request_ui("panel.moreShapes", json!({}));
+                Ok(json!({}))
+            }
+        ),
         spec!(
             "board.connector",
             "Connector",

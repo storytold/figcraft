@@ -61,6 +61,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         }
     });
     ui.data_mut(|d| d.insert_temp(query_id(), query));
+    let fresh = matches!(placed, Some(Pick::Drag(_)));
     match placed {
         Some(Pick::Click(shape)) => {
             let at = app.to_page(app.canvas.rect.center());
@@ -71,7 +72,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         }),
         None => {}
     }
-    drag_feedback(app, ui);
+    drag_feedback(app, ui, fresh);
 }
 
 /// What was done with a tile this frame.
@@ -138,30 +139,61 @@ fn place(app: &mut FigApp, shape: BoardShape, x: f64, y: f64) {
     app.run("board.shape", json!({"shape": shape.id(), "x": x - half, "y": y - half}));
 }
 
-/// While a shape is dragged out with the primary button: its outline under the pointer. Let go of
-/// that button over the board, it is placed there; over the floating toolbar, a panel or outside
-/// the window, nothing is. Escape, or the button found up without its release, ends the drag
-/// placing nothing; other buttons don't end it.
-fn drag_feedback(app: &mut FigApp, ui: &mut Ui) {
-    let Some(shape) = ui.data(|d| d.get_temp::<BoardShape>(drag_id())) else { return };
-    let (pointer, released, down, escape) = ui.input(|i| {
-        (i.pointer.hover_pos().or(i.pointer.latest_pos()), i.pointer.primary_released(), i.pointer.primary_down(), i.key_pressed(egui::Key::Escape))
-    });
-    if escape || !(released || down) {
-        ui.data_mut(|d| d.remove::<BoardShape>(drag_id()));
-        return;
-    }
-    if let Some(p) = pointer {
-        ghost(ui, p, shape);
-    }
-    if released {
-        ui.data_mut(|d| d.remove::<BoardShape>(drag_id()));
-        if let Some(p) = pointer.filter(|p| on_board(app, ui.ctx(), *p)) {
-            let at = app.to_page(p);
-            place(app, shape, at.x, at.y);
+/// How a drag out of the panel goes on in a frame.
+#[derive(Debug, PartialEq)]
+enum Gesture {
+    /// Still dragging.
+    Going,
+    /// The primary button was let go here.
+    Dropped(Pos2),
+    /// Ended without a drop.
+    Cancelled,
+}
+
+/// What this frame's `events` do to a drag held with the primary button (`fresh`: it started this
+/// frame, whose press began it). Its release ends it at the point the release carries (a touch's
+/// release is followed by the pointer going, which leaves no position to look up). The window
+/// losing focus, a touch cancelled, or a new primary press (the drag's release was missed) end it
+/// without a drop, as does Escape. Other buttons don't end it.
+fn gesture(events: &[egui::Event], fresh: bool) -> Gesture {
+    use egui::{Event, PointerButton, TouchPhase};
+    for e in events {
+        match e {
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => return Gesture::Dropped(*pos),
+            Event::PointerButton { button: PointerButton::Primary, pressed: true, .. } if !fresh => return Gesture::Cancelled,
+            Event::WindowFocused(false) | Event::Touch { phase: TouchPhase::Cancel, .. } => return Gesture::Cancelled,
+            Event::Key { key: egui::Key::Escape, pressed: true, .. } => return Gesture::Cancelled,
+            _ => {}
         }
     }
-    ui.ctx().request_repaint();
+    Gesture::Going
+}
+
+/// While a shape is dragged out with the primary button: its outline under the pointer. Let go of
+/// that button over the board, it is placed there; over the floating toolbar, a panel or outside
+/// the window, nothing is. Anything that ends the drag otherwise ([`gesture`]), or the button
+/// found up without a release seen, places nothing.
+fn drag_feedback(app: &mut FigApp, ui: &mut Ui, fresh: bool) {
+    let Some(shape) = ui.data(|d| d.get_temp::<BoardShape>(drag_id())) else { return };
+    let (pointer, down, end) = ui.input(|i| (i.pointer.hover_pos().or(i.pointer.latest_pos()), i.pointer.primary_down(), gesture(&i.events, fresh)));
+    match end {
+        Gesture::Going if down => {
+            if let Some(p) = pointer {
+                ghost(ui, p, shape);
+            }
+            ui.ctx().request_repaint();
+        }
+        Gesture::Dropped(p) => {
+            ui.data_mut(|d| d.remove::<BoardShape>(drag_id()));
+            if on_board(app, ui.ctx(), p) {
+                let at = app.to_page(p);
+                place(app, shape, at.x, at.y);
+            }
+        }
+        _ => ui.data_mut(|d| {
+            d.remove::<BoardShape>(drag_id());
+        }),
+    }
 }
 
 /// Whether screen point `p` is on the board: on the canvas and not over the floating toolbar.

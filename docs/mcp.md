@@ -1256,8 +1256,8 @@ one undo step and returns the ids it made:
   them (`data` finds the database, `person` the user) or the name of the set being listed hold every word of it, any
   case (a set's name finds only the shapes under it), and leaves out sets with none; every `id` is a kind
   `board.shape` takes.
-- `board.moreShapes {}` → `{}`: opens the More shapes panel beside the board in the app (a no-op headless); boards
-  only. The panel searches the same sets; a click on a shape places it in the middle of the view, and a drag places it
+- `board.moreShapes {}` → `{}`: opens the More shapes panel beside the board in the app; boards only. A minimized
+  interface (`view.minimize`) shows its sidebars again, so the panel shows. The panel searches the same sets; a click on a shape places it in the middle of the view, and a drag places it
   where it is let go.
 - `board.fitShape {ids?}` → `{ids}`: shapes with text (default the selection) made shorter than their
   text fit it again and go on growing as they are typed in; anything that isn't a shape with text refuses.
