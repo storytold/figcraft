@@ -369,6 +369,49 @@ fn concurrent_edits_on_a_shared_branch_converge_and_echo_to_sender() {
     assert_eq!(rep.document().node(frame).unwrap().name, "Kept");
 }
 
+/// On a shared branch too, a peer built before saved brushes that changes the weight of a stroke
+/// drawn with one (sending it back without the outline it couldn't read) keeps the outline, and
+/// taking the brush off still takes it off.
+#[test]
+fn an_older_peer_editing_a_branch_stroke_keeps_its_brush_outline() {
+    let (d, _, _, rect) = doc();
+    let mut server = Server::new(d, "tok", Limits::default());
+    let older = crate::message::client_version().replace(" brushes", "");
+    let (old_id, _) = join_as(&mut server, Hello { client_version: older, ..hello("Old") }, Access::Edit);
+    let a_id = join_editor(&mut server, "Ada");
+    let shape = figcraft_doc::BrushShape { name: "Star".into(), scatter: true, path: "M0 -0.5L0.3 0.4L-0.3 0.4Z".into() };
+    let brush = figcraft_doc::Brush { custom: Some(Box::new(shape)), ..figcraft_doc::Brush::new("Star") };
+    let mut stroke = server.document().node(rect).unwrap().stroke.clone();
+    stroke.brush = Some(brush.clone());
+    let set = |s: &figcraft_doc::StrokeProps| Change::Set { id: rect, prop: Prop::Stroke, value: Json::of(s).unwrap() };
+    assert!(!is_rejected(&server.receive(a_id, create_req("b1", "Brushes", server.seq(), Vec::new(), vec![set(&stroke)])), a_id));
+    let edit = |server: &mut Server, s: &figcraft_doc::StrokeProps| {
+        let outs = server.receive(old_id, ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes: vec![set(s)] })));
+        assert!(!is_rejected(&outs, old_id), "{outs:?}");
+    };
+    // The branch's head, as a newcomer builds it.
+    let head_stroke = |server: &mut Server| {
+        let (_, out) = join_as(server, hello("Cy"), Access::Edit);
+        let list = out.into_iter().find_map(|o| if let Outgoing::To(_, ServerMsg::Branches(l)) = o { Some(l) } else { None }).unwrap();
+        let mut rep = server.replica().clone();
+        rep.apply(&list[0].base_diff, crate::Mode::Lenient).unwrap();
+        rep.apply(&list[0].head_diff, crate::Mode::Lenient).unwrap();
+        rep.document().node(rect).unwrap().stroke.clone()
+    };
+
+    // What an older build sends back: the stroke as it read it, without the outline.
+    let mut read = stroke.clone();
+    read.weight = 4.0;
+    read.brush.as_mut().unwrap().custom = None;
+    edit(&mut server, &read);
+    let head = head_stroke(&mut server);
+    assert_eq!((head.weight, head.brush.as_ref()), (4.0, Some(&brush)), "the weight changes, the brush stays whole");
+
+    read.brush = None;
+    edit(&mut server, &read);
+    assert_eq!(head_stroke(&mut server).brush, None, "taking the brush off still does");
+}
+
 /// A branch-capable peer built before document plugin data gets shared branches without it: in the
 /// branch list it joins with, and in creations and edits.
 #[test]

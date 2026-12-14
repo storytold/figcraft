@@ -245,9 +245,19 @@ pub fn can_be_brush(n: &Node) -> bool {
 }
 
 /// Whether `paints` show anything, as the renderer draws them: a paint that is on and not fully
-/// transparent.
+/// transparent, its opacity and its colours' alpha together (a solid colour with no alpha, or a
+/// gradient whose every stop has none, shows nothing).
 fn shows_paint(paints: &[figcraft_color::Paint]) -> bool {
-    paints.iter().any(|p| p.visible && p.opacity > 0.0)
+    use figcraft_color::PaintKind;
+    paints.iter().any(|p| {
+        p.visible
+            && p.opacity > 0.0
+            && match &p.kind {
+                PaintKind::Solid { color } => color.a > 0.0,
+                PaintKind::Gradient(g) => g.stops.iter().any(|s| s.color.a > 0.0),
+                PaintKind::Image(_) | PaintKind::Pattern(_) => true,
+            }
+    })
 }
 
 /// The outline a brush made of `n` draws, filled by the non-zero rule: the shape's own, or the

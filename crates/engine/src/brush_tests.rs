@@ -460,7 +460,8 @@ fn a_narrow_hole_in_a_small_vector_stays_in_its_brush() {
     assert_eq!(unit.winding(Point::new(0.5, 0.0)), 0, "the hole");
 }
 
-/// Areas painted with nothing that shows, hidden or fully transparent, are no part of the brush;
+/// Areas painted with nothing that shows (hidden, at no opacity, or a colour with no alpha) are
+/// no part of the brush;
 /// a vector whose areas show nothing at all makes no brush.
 #[test]
 fn transparent_areas_are_left_out_of_a_brush() {
@@ -470,6 +471,8 @@ fn transparent_areas_are_left_out_of_a_brush() {
     let v = id(s.execute("vector.create", &json!({"path": path, "x": 0, "y": 0})).unwrap());
     let clear = Paint { opacity: 0.0, ..Paint::solid(Color::BLACK) };
     let hidden = Paint { visible: false, ..Paint::solid(Color::BLACK) };
+    // On and at full opacity, but its colour has no alpha.
+    let no_alpha = Paint { kind: figcraft_color::PaintKind::Solid { color: Color::new(0.0, 0.0, 0.0, 0.0) }, ..Paint::solid(Color::BLACK) };
     let set = |s: &mut Session, fills: Vec<Paint>, right: Option<Vec<Paint>>| {
         let n = s.doc_mut().unwrap().get_mut(v).unwrap();
         n.fills = fills;
@@ -487,7 +490,7 @@ fn transparent_areas_are_left_out_of_a_brush() {
         let k = right_side.expect("the right square is an area of its own");
         network.regions[k].fills = right;
     };
-    for paint in [clear, hidden] {
+    for paint in [clear, hidden, no_alpha] {
         set(&mut s, vec![Paint::solid(Color::BLACK)], Some(vec![paint.clone()]));
         let unit = saved_unit(&mut s, v);
         // Fitted to the left square alone, which then spans the whole brush, gap and all.

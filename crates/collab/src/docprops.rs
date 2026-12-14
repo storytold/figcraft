@@ -419,8 +419,13 @@ doc_scalars! {
     DesignReview => design_review,
 }
 
+/// The key a saved brush's value carries when the put adds a brush rather than replacing one
+/// ([`Entry::Brush`]).
+const NEW_BRUSH: &str = "new";
+
 /// Saved brushes, by name: changed and added ones are put (new ones in list order), missing ones
-/// removed. Each syncs on its own, so two people saving different brushes both keep theirs.
+/// removed. Each syncs on its own, so two people saving different brushes both keep theirs. A brush
+/// the edit adds says so ([`NEW_BRUSH`]), so it can't replace one of that name saved meanwhile.
 fn diff_brushes(a: &[BrushShape], b: &[BrushShape], out: &mut Vec<Change>) -> Result<(), Error> {
     for x in a {
         if !b.iter().any(|y| y.name == x.name) {
@@ -428,15 +433,21 @@ fn diff_brushes(a: &[BrushShape], b: &[BrushShape], out: &mut Vec<Change>) -> Re
         }
     }
     for y in b {
-        if a.iter().find(|x| x.name == y.name) != Some(y) {
-            out.push(Change::Put { entry: Entry::Brush(y.name.clone()), value: Json::of(y)? });
+        let was = a.iter().find(|x| x.name == y.name);
+        if was != Some(y) {
+            let mut value = Json::of(y)?;
+            if let (None, serde_json::Value::Object(o)) = (was, &mut value.0) {
+                o.insert(NEW_BRUSH.into(), serde_json::Value::Bool(true));
+            }
+            out.push(Change::Put { entry: Entry::Brush(y.name.clone()), value });
         }
     }
     Ok(())
 }
 
 /// Put saved brush `name` (a peer's claim): replaced where it is, or added at the end within the
-/// limits `stroke.saveBrush` keeps.
+/// limits `stroke.saveBrush` keeps. A put that adds a brush is refused where one of that name is
+/// saved already (someone saved it meanwhile): saving never replaces a brush unasked.
 fn put_brush(doc: &mut Document, name: &str, value: &Json) -> Result<(), Error> {
     let shape: BrushShape = value.read("brush")?;
     if shape.name != name {
@@ -444,6 +455,10 @@ fn put_brush(doc: &mut Document, name: &str, value: &Json) -> Result<(), Error> 
     }
     if name.trim().is_empty() || name.chars().count() > MAX_BRUSH_NAME {
         return Err(Error::Invalid(format!("brush: a name has 1–{MAX_BRUSH_NAME} characters")));
+    }
+    let adds = value.0.get(NEW_BRUSH) == Some(&serde_json::Value::Bool(true));
+    if adds && doc.brushes.iter().any(|x| x.name == name) {
+        return Err(Error::Invalid(format!("brush: a brush named {name:?} was saved meanwhile; save this one under another name")));
     }
     if let Some(x) = doc.brushes.iter_mut().find(|x| x.name == name) {
         *x = shape;

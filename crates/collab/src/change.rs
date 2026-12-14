@@ -277,7 +277,9 @@ pub enum Entry {
     PluginData(String, String),
     /// A brush made from a vector layer and saved in the file, by name (value:
     /// [`BrushShape`](figcraft_doc::BrushShape)). Each brush syncs on its own, so two people
-    /// saving different brushes both keep theirs; a new name goes at the end of the list. Added
+    /// saving different brushes both keep theirs; a new name goes at the end of the list. A put
+    /// that adds a brush carries `"new": true` in its value and is refused where that name is
+    /// saved already, so two people saving under one name don't replace each other's. Added
     /// after [`Entry::PluginData`], for the same reason; read only by peers that announce
     /// [`crate::message::BRUSHES`].
     Brush(String),

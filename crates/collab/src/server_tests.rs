@@ -613,6 +613,37 @@ fn brushes_saved_at_once_by_two_people_both_stay() {
     }
 }
 
+/// Two people saving different outlines under the same name from the same starting point: the
+/// first is kept, the second is refused rather than replacing it, and both end up with the first.
+/// A replacement asked for (the name already saved where it was made) still replaces.
+#[test]
+fn a_brush_saved_meanwhile_under_the_same_name_is_not_replaced() {
+    let (d, _, _) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut a = join(&mut s);
+    let mut b = join(&mut s);
+    let other = figcraft_doc::BrushShape { path: "M0 -0.5L0.5 0.5L1 -0.5Z".into(), ..brush_shape("Star") };
+    let from_a = edit(&mut a, |d| d.brushes.push(brush_shape("Star")));
+    let from_b = edit(&mut b, |d| d.brushes.push(other.clone()));
+    let mut out = s.receive(a.id(), from_a);
+    let refused = s.receive(b.id(), from_b);
+    assert!(
+        matches!(refused.as_slice(), [Outgoing::To(to, ServerMsg::Reject { reason, .. })] if *to == b.id() && reason.contains("Star")),
+        "{refused:?}"
+    );
+    out.extend(refused);
+    assert_eq!(s.document().brushes, vec![brush_shape("Star")], "the first save stays");
+    for c in [&mut a, &mut b] {
+        for m in for_client(&out, c.id()) {
+            c.receive(m, &NoRecompute).unwrap();
+        }
+        assert_eq!(c.document().brushes, s.document().brushes);
+    }
+    // Now that b has it, replacing it on purpose goes through.
+    s.receive(b.id(), edit(&mut b, |d| d.brushes[0] = other.clone()));
+    assert_eq!(s.document().brushes, vec![other]);
+}
+
 /// A peer built before saved brushes reads a stroke without its brush's outline: changing that
 /// stroke's weight keeps the outline the layer has, while taking the brush off still takes it off.
 #[test]

@@ -639,6 +639,17 @@ impl Server {
         self.reads.get(&id).copied().unwrap_or(Reads::ALL)
     }
 
+    /// `changes` peer `from` makes to `doc` (the document, or a shared branch's base or head), as
+    /// it meant them: a peer that can't read saved brushes keeps the brush outlines of the strokes
+    /// it edits ([`keep_brush_shapes`]).
+    fn as_meant(&self, from: u32, doc: &Document, changes: &[Change]) -> Vec<Change> {
+        let mut changes = changes.to_vec();
+        if !self.reads(from).brushes {
+            keep_brush_shapes(doc, &mut changes);
+        }
+        changes
+    }
+
     /// Whether `r` may take its client id back: it carries the secret that id was given with, or
     /// (after a restart, which forgets secrets) a secret for an id nobody is connected as.
     fn may_resume(&self, r: &Resume) -> bool {
@@ -1245,9 +1256,11 @@ impl Server {
         if name.is_empty() {
             return self.branch_reject(from, &id, "branch name can't be empty");
         }
+        let base_diff = self.as_meant(from, self.state.document(), &base_diff);
         let Some((base, _)) = self.apply_branch(&self.state, &base_diff) else {
             return self.branch_reject(from, &id, "branch base couldn't be applied");
         };
+        let head_diff = self.as_meant(from, base.document(), &head_diff);
         if self.branch_entries_ok(from, self.state.document(), &base_diff, base.document(), &[], None).is_none()
             || !self.branch_node_ids_ok(from, &head_diff, &[base.document()], None)
         {
@@ -1292,6 +1305,7 @@ impl Server {
             return self.branch_reject(from, id, "the branch isn't active");
         };
         let branch = &self.branches[bi];
+        let changes = &self.as_meant(from, branch.head.document(), changes)[..];
         // A version in the branch's history may bring back what was deleted since (a restore).
         let versions = branch.versions.iter().map(|v| v.doc.document());
         let existing: Vec<&Document> = [branch.head.document(), branch.base.document()].into_iter().chain(versions.clone()).collect();
@@ -1355,6 +1369,8 @@ impl Server {
             return self.branch_reject(from, id, "the branch isn't active");
         };
         let branch = &self.branches[bi];
+        let base_changes = &self.as_meant(from, branch.base.document(), base_changes)[..];
+        let head_changes = &self.as_meant(from, branch.head.document(), head_changes)[..];
         if !self.branch_node_ids_ok(from, base_changes, &[branch.base.document(), branch.head.document()], Some(&branch.deleted))
             || !self.branch_node_ids_ok(from, head_changes, &[branch.base.document(), branch.head.document()], Some(&branch.deleted))
         {
