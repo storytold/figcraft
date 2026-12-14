@@ -17,7 +17,7 @@
         { "name": "tickRadius", "label": "Minute tick orbit radius", "type": "number", "default": 204, "min": 1, "max": 2000 },
         { "name": "tickMajorRadius", "label": "Major tick orbit radius (every 5th)", "type": "number", "default": 204, "min": 1, "max": 2000 },
         { "name": "batonRadius", "label": "Hour baton orbit radius", "type": "number", "default": 178, "min": 1, "max": 2000 },
-        { "name": "baton12Offset", "label": "12 o'clock baton pair offset (px, tangential; 0 stacks both layers on identical bounds)", "type": "number", "default": 0, "min": 0, "max": 100 },
+        { "name": "baton12Offset", "label": "12 o'clock baton pair offset (px; 0 = stacked)", "type": "number", "default": 0, "min": 0, "max": 100 },
         { "name": "tickWidth", "label": "Minute tick width", "type": "number", "default": 2, "min": 0.25, "max": 256 },
         { "name": "tickHeight", "label": "Minute tick length", "type": "number", "default": 14, "min": 0.25, "max": 1024 },
         { "name": "majorTickWidth", "label": "Major tick width", "type": "number", "default": 3, "min": 0.25, "max": 256 },

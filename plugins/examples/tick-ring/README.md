@@ -35,9 +35,10 @@ must sit on the orbit — for a frame at (x, y) of size W×H,
 not skipped) is `(x + W/2 + tickMajorRadius, y + H/2)` — both are major ticks (every
 5th), so they orbit at the major radius, which equals the ordinary tick radius only
 at the defaults — and `idx_3`'s is `(x + W/2 + batonRadius, y + H/2)`. These page-coordinate
-formulas assume the frame's own transform is translation-only: `absoluteBounds` are
-page coordinates while the plugin places ticks in the frame's local coordinates, so
-on a rotated frame the same correct ring will not match them.
+formulas assume the frame's full page transform (its own and its ancestors') is
+translation-only: `absoluteBounds` are page coordinates while the plugin places ticks
+in the frame's local coordinates, so on a frame under a rotated or scaled ancestor
+the same correct ring will not match them either.
 
 ## Limits of this first version
 
