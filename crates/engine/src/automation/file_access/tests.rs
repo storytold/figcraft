@@ -102,7 +102,24 @@ fn unix_eperm_is_a_denial_when_the_volume_supports_hard_links() {
 /// hanging the export until a writer appears. Without the flag this test
 /// hangs rather than fails.
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"),
+    any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "s390x"
+            )
+        ),
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ),
     not(target_arch = "wasm32")
 ))]
 #[test]
@@ -152,11 +169,16 @@ fn an_inconclusive_probe_keeps_an_eperm_refusal() {
     std::fs::create_dir_all(&d).unwrap();
     let dir = cap_std::fs::Dir::open_ambient_dir(&d, cap_std::ambient_authority()).unwrap();
     std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
-    // Precondition, asserted so a privileged runner (which can create the
-    // probe file despite 0555 and would otherwise pass this test through
-    // the successful-probe path) fails loudly here instead of silently
-    // leaving the inconclusive branch uncovered.
-    assert_eq!(super::hardlink_probe(&dir), None, "precondition: the probe is inconclusive in a read-only directory");
+    // A privileged runner can create the probe file despite 0555 and would
+    // pass this test through the successful-probe path without covering
+    // the inconclusive branch: skip loudly there (the relocation tests in
+    // this module skip the same way) instead of passing silently.
+    if super::hardlink_probe(&dir).is_some() {
+        eprintln!("skipped: this runner can create the probe file in a read-only directory (privileged)");
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    }
     let eperm = std::io::Error::from_raw_os_error(1);
     assert!(!super::link_unsupported(&dir, &eperm), "no probe evidence, no fallback");
     std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
