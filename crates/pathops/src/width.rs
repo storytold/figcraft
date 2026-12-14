@@ -270,12 +270,21 @@ pub fn line_dashes(len: f64, closed: bool, pattern: &[f64]) -> (Vec<f64>, f64) {
     if closed || !(len > 1e-9 && total > 0.0) {
         return (pattern.to_vec(), 0.0);
     }
-    // A hair under a whole number is that number: a pattern already fitted stays as it is, also
-    // after a trip through a file that rounds it.
-    let scale = len / ((len / total + 0.01).floor().max(1.0) * total);
+    let scale = line_scale(len, closed, total);
     let fitted: Vec<f64> = pattern.iter().map(|d| d * scale).collect();
     let offset = fitted.first().map_or(0.0, |d| d / 2.0);
     (fitted, offset)
+}
+
+/// How much [`line_dashes`] scales a pattern `total` long to fit a line `len` long (1 for a closed
+/// line, which runs it as it is, or a line or pattern with no length).
+pub fn line_scale(len: f64, closed: bool, total: f64) -> f64 {
+    if closed || !(len > 1e-9 && total > 0.0) {
+        return 1.0;
+    }
+    // A hair under a whole number is that number: a pattern already fitted stays as it is, also
+    // after a trip through a file that rounds it.
+    len / ((len / total + 0.01).floor().max(1.0) * total)
 }
 
 /// [`line_dashes`] for a subpath.

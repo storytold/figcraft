@@ -117,6 +117,22 @@ fn an_open_lines_offset_follows_its_fitted_pattern() {
     assert!((start - 3.0).abs() < 1e-9, "2 into [10, 10] is 3 into [15, 15], not {start}");
 }
 
+/// The offset taken from the pattern's length and first dash alone is the one the line's fitted
+/// pattern gives: open and closed lines, odd patterns (drawn twice over) and lines with no length.
+#[test]
+fn a_lines_offset_matches_its_fitted_pattern() {
+    for (dashes, len, closed) in
+        [(&[10.0, 10.0][..], 30.0, false), (&[4.0, 2.0, 1.0][..], 37.0, false), (&[4.0, 2.0, 1.0][..], 37.0, true), (&[6.0, 3.0][..], 0.0, false)]
+    {
+        let pattern: Vec<f64> = if dashes.len() % 2 == 1 { [dashes, dashes].concat() } else { dashes.to_vec() };
+        let (fitted, own) = figcraft_pathops::width::line_dashes(len, closed, &pattern);
+        let (total, fitted_total) = (pattern.iter().sum::<f64>(), fitted.iter().sum::<f64>());
+        let expected = (3.0 * fitted_total / total - own).rem_euclid(fitted_total);
+        let o = dash_offset(dashes, 3.0, len, closed);
+        assert!((o - expected).abs() < 1e-9, "{dashes:?} on {len} (closed {closed}): {o}, not {expected}");
+    }
+}
+
 #[test]
 fn layer_names_decode_id_escapes() {
     assert_eq!(layer_name("My_x20_Layer", "Group"), "My Layer");

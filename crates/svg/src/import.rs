@@ -874,20 +874,45 @@ pub(crate) fn stroke_props(s: &usvg::Stroke, k: f64, lines: &[(f64, bool)]) -> f
 /// to that fit, as a line without one always drew). Within one fitted pattern, and 0 for a solid
 /// stroke or an offset that is no number.
 pub(crate) fn dash_offset(dashes: &[f64], offset: f64, len: f64, closed: bool) -> f64 {
-    // Odd patterns draw repeated: one pattern is the list twice over.
-    let pattern: Vec<f64> = if dashes.len() % 2 == 1 { [dashes, dashes].concat() } else { dashes.to_vec() };
-    let total: f64 = pattern.iter().sum();
-    if !(total > 0.0 && total.is_finite() && offset.is_finite() && offset != 0.0) || dashes.iter().any(|d| !d.is_finite() || *d < 0.0) {
-        return 0.0;
+    OffsetFit::new(dashes, offset).map_or(0.0, |fit| fit.on(len, closed))
+}
+
+/// What [`dash_offset`] needs of a dash pattern and offset, read from the pattern once so that
+/// each line's offset then takes no more than its length.
+struct OffsetFit {
+    /// One pattern's length (odd patterns draw repeated: one pattern is the list twice over).
+    total: f64,
+    /// The first dash.
+    first: f64,
+    offset: f64,
+}
+
+impl OffsetFit {
+    /// `None` for a solid stroke, a pattern that can't be drawn or an offset that is no number
+    /// or none, whose lines all take offset 0.
+    fn new(dashes: &[f64], offset: f64) -> Option<Self> {
+        let listed: f64 = dashes.iter().sum();
+        let total = if dashes.len() % 2 == 1 { listed * 2.0 } else { listed };
+        let drawable = total > 0.0 && total.is_finite() && dashes.iter().all(|d| d.is_finite() && *d >= 0.0);
+        (drawable && offset.is_finite() && offset != 0.0).then(|| Self { total, first: dashes.first().copied().unwrap_or(0.0), offset })
     }
-    let (fitted, own) = figcraft_pathops::width::line_dashes(len, closed, &pattern);
-    let fitted_total: f64 = fitted.iter().sum();
-    if !(fitted_total > 0.0 && fitted_total.is_finite()) {
-        return 0.0;
+
+    /// The offset on a line `len` long, `closed` when it closes on itself.
+    fn on(&self, len: f64, closed: bool) -> f64 {
+        let scale = figcraft_pathops::width::line_scale(len, closed, self.total);
+        let fitted_total = self.total * scale;
+        if !(fitted_total > 0.0 && fitted_total.is_finite()) {
+            return 0.0;
+        }
+        // An open line starts half its first dash in by itself ([`line_dashes`]); a closed one
+        // (or one with no length) at its start.
+        //
+        // [`line_dashes`]: figcraft_pathops::width::line_dashes
+        let own = if !closed && len > 1e-9 { self.first * scale / 2.0 } else { 0.0 };
+        let o = (self.offset * fitted_total / self.total - own).rem_euclid(fitted_total);
+        // A hair either side of a whole pattern (rounding in the file) is none.
+        if o < 1e-3 || fitted_total - o < 1e-3 { 0.0 } else { o }
     }
-    let o = (offset * fitted_total / total - own).rem_euclid(fitted_total);
-    // A hair either side of a whole pattern (rounding in the file) is none.
-    if o < 1e-3 || fitted_total - o < 1e-3 { 0.0 } else { o }
 }
 
 /// Each subpath of `path` with its length and whether it closes, as [`stroke_props`] takes them.
@@ -935,11 +960,12 @@ fn offsets_differ(path: &BezPath, s: Option<&usvg::Stroke>, k: f64) -> bool {
         return false;
     };
     let dashes: Vec<f64> = s.dasharray().unwrap_or(&[]).iter().map(|v| f64::from(*v) * k).collect();
-    let phase = f64::from(s.dashoffset()) * k;
+    // The pattern is read once; each subpath then takes only its own length.
+    let Some(fit) = OffsetFit::new(&dashes, f64::from(s.dashoffset()) * k) else { return false };
     let mut first = None;
     figcraft_geom::split_subpaths(path).iter().any(|sub| {
         let Some(&(len, closed)) = stroked_lines(sub).first() else { return false };
-        let o = dash_offset(&dashes, phase, len, closed);
+        let o = fit.on(len, closed);
         (*first.get_or_insert(o) - o).abs() >= 1e-3
     })
 }

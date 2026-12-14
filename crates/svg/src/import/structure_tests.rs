@@ -195,6 +195,18 @@ fn a_path_whose_subpaths_need_different_offsets_becomes_one_outline() {
     assert_eq!((same[0].stroke.dash_offset, same[0].strokes.len()), (2.0, 1), "a stroke with its offset");
 }
 
+/// Many runs that all take the same offset, under a long dash list, stay one layer with that
+/// offset: the list is read once for them all, not once a run.
+#[test]
+fn many_runs_with_one_offset_under_a_long_pattern_stay_one_stroke() {
+    let runs: String = (0..2000).map(|i| format!("M0 {i} L30 {i} ")).collect();
+    let pattern = vec!["4 2"; 500].join(" ");
+    let (d, f) = import(&format!(r##"<path id="many" d="{runs}" fill="none" stroke="#000" stroke-dasharray="{pattern}" stroke-dashoffset="1"/>"##));
+    let many = nodes(&d, f, "many");
+    assert_eq!(many.len(), 1, "one layer");
+    assert!(many[0].strokes.len() == 1 && many[0].stroke.dash_offset != 0.0, "a stroke with its offset");
+}
+
 /// A filled and stroked path with an open subpath becomes a fill layer and a stroke layer: the
 /// stroke layer is open, so it starts half a dash in like any open path and that offset is left
 /// out; one whose subpaths need different offsets has its stroke outlined; a filled and stroked
