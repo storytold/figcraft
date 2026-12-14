@@ -346,6 +346,24 @@ fn task_enter_types_into_several_text_layers() {
     assert_eq!(characters(&mut c), ["One", "Three", "Two"]);
 }
 
+/// The Cut shortcut while several text layers are edited cuts the selected characters: a layer
+/// with only a caret keeps its text and both layers stay.
+#[test]
+fn task_cut_shortcut_in_several_text_layers_cuts_characters() {
+    let mut c = Client::new();
+    let ids: Vec<_> = ["A", "BC"].iter().enumerate().map(|(i, t)| c.create(json!({"type": "text", "text": t, "x": 0, "y": 100 * i}))).collect();
+    c.ok("select", json!({"ids": ids}));
+    c.ok("key", json!({"key": "Enter"}));
+    c.ok("key", json!({"key": "Home"}));
+    c.ok("key", json!({"key": "ArrowRight"}));
+    c.ok("key", json!({"key": "ArrowRight", "shift": true}));
+    let r = c.ok("key", json!({"key": "X", "cmd": true}));
+    assert_eq!(r["result"]["text"], "C", "{r}");
+    let mut characters: Vec<String> = c.page_children().iter().map(|k| k["characters"].as_str().unwrap_or_default().to_owned()).collect();
+    characters.sort();
+    assert_eq!(characters, ["A", "B"], "both layers stay");
+}
+
 #[test]
 fn task_node_find_without_selecting_then_use_ids_in_batch() {
     let mut c = Client::new();

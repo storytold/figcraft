@@ -144,6 +144,11 @@ impl Headless {
                 self.execute(bd.id, &json!({}))?;
                 return Ok(json!({"command": bd.id}));
             }
+            // Cut takes the selected characters of every edited layer, never the layers.
+            if lookup(platform, Context::Canvas, key, m).is_some_and(|bd| bd.id == "edit.cut") {
+                let r = self.execute("text.edit.cut", &json!({}))?;
+                return Ok(json!({"command": "text.edit.cut", "result": r}));
+            }
             if !(m.cmd && key.len() == 1) {
                 let (word, line) = figcraft_engine::keymap::text_motion(platform, key, m);
                 textedit::key(&mut self.session, key, m.shift, word, line).map_err(|e| e.to_string())?;

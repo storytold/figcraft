@@ -182,6 +182,27 @@ fn menu_cut_in_several_text_layers_cuts_characters_not_layers() {
     assert_eq!([text(&u, ids[0]), text(&u, ids[1])], ["Aa", "Beta"]);
 }
 
+/// Edit ▸ Delete while several text layers are edited deletes characters as the Delete key does,
+/// never the layers.
+#[test]
+fn menu_delete_in_several_text_layers_deletes_characters_not_layers() {
+    let mut s = Session::new();
+    let ids: Vec<NodeId> = ["Alpha", "Beta"]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| NodeId(s.execute("text.create", &json!({"text": t, "x": 20, "y": 20 + 60 * i})).unwrap()["id"].as_u64().unwrap()))
+        .collect();
+    s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+    // "lph" selected in Alpha, a caret before "e" in Beta.
+    let te = s.ds_mut().unwrap().text_edit.as_mut().expect("editing both");
+    (te.anchor, te.caret) = (1, 4);
+    (te.others[0].anchor, te.others[0].caret) = (1, 1);
+    let mut u = Ui::new(s);
+    crate::menus::invoke(&mut u.app, "edit.delete");
+    assert!(ids.iter().all(|id| u.app.session.doc().unwrap().node(*id).is_some()), "no layer is removed");
+    assert_eq!([text(&u, ids[0]), text(&u, ids[1])], ["Aa", "Bta"]);
+}
+
 #[test]
 fn a_new_file_takes_the_page_colour_of_the_theme_and_keeps_it() {
     let mut s = Session::new();

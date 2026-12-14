@@ -309,6 +309,8 @@ fn each_layer_in_turn<R>(s: &mut Session, mut f: impl FnMut(&mut Session) -> Res
 
 /// Finish editing: an empty new text layer is removed; the session becomes one undo step.
 pub fn end(s: &mut Session) -> Result<()> {
+    // A composition left uncommitted is dropped, and selected text it replaced comes back.
+    restore_composed_over(s)?;
     let Some(te) = s.ds()?.text_edit.clone() else { return Ok(()) };
     s.ds_mut()?.text_edit = None;
     // A widget's editable field: the typing is put back and the new value goes to the widget's
@@ -505,6 +507,10 @@ fn insert_one(s: &mut Session, text: &str) -> Result<()> {
 fn clear_composition(s: &mut Session) -> Result<()> {
     let composing = s.ds().ok().and_then(|d| d.text_edit.as_ref()).is_some_and(|te| te.preedit.is_some());
     if !composing {
+        return Ok(());
+    }
+    // Nothing committed: selected text the composition replaced comes back.
+    if restore_composed_over(s)? {
         return Ok(());
     }
     let ds = s.ds_mut()?;
@@ -1147,8 +1153,21 @@ pub fn preedit(s: &mut Session, text: &str, cursor: Option<usize>) -> Result<()>
     if text.is_empty() && te.preedit.is_none() {
         return Ok(()); // IMEs send empty compositions when idle
     }
-    if !text.is_empty() && te.preedit.is_none() && te.caret != te.anchor {
-        delete_selection(s)?;
+    // An empty composition cancels it: selected text it replaced comes back.
+    if text.is_empty() && restore_composed_over(s)? {
+        return Ok(());
+    }
+    if !text.is_empty() && te.preedit.is_none() {
+        // Kept until the composition commits, so cancelling it puts the selection back.
+        let replaced = if te.caret != te.anchor {
+            let before = s.ds()?.doc.clone();
+            delete_selection(s)?;
+            let ds = s.ds()?;
+            Some((before, ds.doc.clone(), te.clone()))
+        } else {
+            None
+        };
+        s.ds_mut()?.composing_over = replaced;
     }
     let n = text.chars().count();
     let ds = s.ds_mut()?;
@@ -1178,6 +1197,22 @@ pub fn delete_selection(s: &mut Session) -> Result<bool> {
         Ok(changed)
     })?;
     Ok(any)
+}
+
+/// Cancel a composition that started over selected text: when nothing else changed the document
+/// since, the selected text and every layer's caret and selection come back. False (and nothing
+/// done) otherwise.
+fn restore_composed_over(s: &mut Session) -> Result<bool> {
+    let ds = s.ds_mut()?;
+    let Some((before, after, te)) = ds.composing_over.take() else { return Ok(false) };
+    let composing = ds.text_edit.as_ref().is_some_and(|t| t.preedit.is_some() && t.editing_session == te.editing_session);
+    if !composing || !std::sync::Arc::ptr_eq(&ds.doc, &after) {
+        return Ok(false);
+    }
+    ds.doc = before;
+    ds.text_edit = Some(te);
+    ds.revision += 1;
+    Ok(true)
 }
 
 /// Longest composition shown (IMEs compose a phrase at a time).

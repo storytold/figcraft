@@ -97,6 +97,11 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         return;
     }
     match id {
+        // While text is edited, Edit ▸ Delete deletes as the Delete key does in every edited layer
+        // (the selected characters, else the one after the caret), never the layers themselves.
+        "edit.delete" if app.session.ds().is_ok_and(|d| d.text_edit.is_some()) => {
+            app.run("text.edit.key", json!({"key": "Delete"}));
+        }
         // Edit ▸ Delete (and the Delete binding) with an interaction open in the Prototype tab
         // removes that interaction, not the layer (#767).
         "edit.delete" if app.ui_context.clone().is_some_and(|ctx| crate::proto_panel::delete_selected_interaction(app, &ctx)) => {}

@@ -1060,6 +1060,30 @@ fn cut_command_reports_a_cut_made_only_in_another_layer() {
     assert_eq!(data(&s, ids[1]).characters, "B");
 }
 
+/// A composition started over every layer's selected text and then cancelled, by an empty
+/// composition, an empty commit or ending the edit, takes nothing: every layer keeps its text.
+#[test]
+fn a_cancelled_composition_over_several_layers_keeps_their_text() {
+    for cancel in ["preedit", "commit", "end"] {
+        let mut s = Session::new();
+        let ids = texts(&mut s, &["One", "Two"]);
+        s.execute("text.edit.begin", &json!({"ids": ids})).unwrap();
+        preedit(&mut s, "に", None).unwrap();
+        assert_eq!(data(&s, ids[1]).characters, "", "composing replaces the selections");
+        match cancel {
+            "preedit" => preedit(&mut s, "", None).unwrap(),
+            "commit" => assert_eq!(insert_ime_commit(&mut s, "").unwrap(), ImeInsertion::Nothing),
+            _ => {}
+        }
+        if cancel != "end" {
+            assert_eq!(sel(&s), (0, 3), "{cancel}: the selection is back");
+        }
+        end(&mut s).unwrap();
+        assert_eq!(data(&s, ids[0]).characters, "One", "{cancel}");
+        assert_eq!(data(&s, ids[1]).characters, "Two", "{cancel}");
+    }
+}
+
 /// An IME's byte-counted delete takes the same number of characters from every layer: one
 /// two-byte character in the first is one character in the others.
 #[test]
