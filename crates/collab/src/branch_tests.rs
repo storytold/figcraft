@@ -474,50 +474,150 @@ fn an_older_peers_update_from_main_keeps_brush_outlines() {
     assert_eq!(rep.document().node(rect).unwrap().stroke.brush, Some(brush), "the branch's head");
 }
 
+/// A Star brush with outline `path`, as a stroke carries it.
+fn star_brush(path: &str) -> figcraft_doc::Brush {
+    let shape = figcraft_doc::BrushShape { name: "Star".into(), scatter: true, path: path.into() };
+    figcraft_doc::Brush { custom: Some(Box::new(shape)), ..figcraft_doc::Brush::new("Star") }
+}
+
+/// The first shared branch's base and head, as a newcomer builds them from what it is sent.
+fn branch_docs(server: &mut Server) -> (Document, Document) {
+    let (_, out) = join_as(server, hello("Cy"), Access::Edit);
+    let list = out.into_iter().find_map(|o| if let Outgoing::To(_, ServerMsg::Branches(l)) = o { Some(l) } else { None }).unwrap();
+    let mut rep = server.replica().clone();
+    rep.apply(&list[0].base_diff, crate::Mode::Lenient).unwrap();
+    let base = rep.document().clone();
+    rep.apply(&list[0].head_diff, crate::Mode::Lenient).unwrap();
+    (base, rep.document().clone())
+}
+
+/// A server whose rectangle draws with `brush`, an older peer and a newer one (`(old, new)`), and a
+/// shared branch "b1" made by the newer one.
+fn branched(brush: Option<figcraft_doc::Brush>) -> (Server, NodeId, u32, u32) {
+    let (mut d, _, _, rect) = doc();
+    d.node_mut(rect).unwrap().stroke.brush = brush;
+    let mut server = Server::new(d, "tok", Limits::default());
+    let older = crate::message::client_version().replace(" brushes", "");
+    let (old_id, _) = join_as(&mut server, Hello { client_version: older, ..hello("Old") }, Access::Edit);
+    let new_id = join_editor(&mut server, "Ada");
+    server.receive(new_id, create_req("b1", "Brushes", server.seq(), Vec::new(), Vec::new()));
+    (server, rect, old_id, new_id)
+}
+
+fn set_stroke(id: NodeId, s: &figcraft_doc::StrokeProps) -> Change {
+    Change::Set { id, prop: Prop::Stroke, value: Json::of(s).unwrap() }
+}
+
+/// A stroke as a peer that can't read saved brushes sends it back: without the outline.
+fn as_read(s: &figcraft_doc::StrokeProps) -> figcraft_doc::StrokeProps {
+    let mut read = s.clone();
+    if let Some(b) = read.brush.as_mut() {
+        b.custom = None;
+    }
+    read
+}
+
+fn update(server: &mut Server, from: u32, base_changes: Vec<Change>, head_changes: Vec<Change>) -> Vec<Outgoing> {
+    server.receive(from, ClientMsg::Branch(Box::new(BranchReq::UpdateFromMain { id: "b1".into(), base_changes, head_changes })))
+}
+
+fn rejection(outs: &[Outgoing], to: u32) -> Option<String> {
+    outs.iter().find_map(|o| match o {
+        Outgoing::To(t, ServerMsg::Branch(ev)) if *t == to => match ev.as_ref() {
+            BranchEvent::Rejected { reason, .. } => Some(reason.clone()),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
 /// Main replaces the outline of the saved brush a layer draws with, under the same name, after the
-/// branch was made; an older peer, which can't see the difference, updates the branch from main,
-/// sending nothing for the stroke or only the weight it can see change. Either way the branch's
-/// base and head draw with main's new outline.
+/// branch was made. An older peer can't tell, so it can't bring that into the branch, whether it
+/// sends nothing for the stroke or only the weight it sees change: its update is refused, naming
+/// the brush, and the branch stays as it was rather than drawing an outline main no longer has.
 #[test]
-fn an_older_peers_update_from_main_follows_a_brush_replaced_under_its_name() {
-    let star = |path: &str| {
-        let shape = figcraft_doc::BrushShape { name: "Star".into(), scatter: true, path: path.into() };
-        figcraft_doc::Brush { custom: Some(Box::new(shape)), ..figcraft_doc::Brush::new("Star") }
-    };
-    let (old, new) = (star("M0 -0.5L0.3 0.4L-0.3 0.4Z"), star("M0 0.5L0.3 -0.4L-0.3 -0.4Z"));
+fn an_older_peer_cant_update_a_branch_past_a_brush_replaced_on_main() {
+    let (old, new) = (star_brush("M0 -0.5L0.3 0.4L-0.3 0.4Z"), star_brush("M0 0.5L0.3 -0.4L-0.3 -0.4Z"));
     for weight_too in [false, true] {
-        let (mut d, _, _, rect) = doc();
-        d.node_mut(rect).unwrap().stroke.brush = Some(old.clone());
-        let mut server = Server::new(d, "tok", Limits::default());
-        let older = crate::message::client_version().replace(" brushes", "");
-        let (old_id, _) = join_as(&mut server, Hello { client_version: older, ..hello("Old") }, Access::Edit);
-        let a_id = join_editor(&mut server, "Ada");
-        server.receive(a_id, create_req("b1", "Brushes", server.seq(), Vec::new(), Vec::new()));
-        // Main replaces the brush on the rectangle (and, the second time, changes its weight).
+        let (mut server, rect, old_id, new_id) = branched(Some(old.clone()));
+        let before = branch_docs(&mut server);
         let mut stroke = server.document().node(rect).unwrap().stroke.clone();
         stroke.brush = Some(new.clone());
         if weight_too {
             stroke.weight = 4.0;
         }
-        let set = |s: &figcraft_doc::StrokeProps| Change::Set { id: rect, prop: Prop::Stroke, value: Json::of(s).unwrap() };
-        server.receive(a_id, ClientMsg::Changes { base_seq: server.seq(), batch_id: 1, changes: vec![set(&stroke)] });
-        assert_eq!(server.document().node(rect).unwrap().stroke.brush, Some(new.clone()));
-        // What the older peer sends: the weight it sees change, the stroke without its outline.
-        let mut read = stroke.clone();
-        read.brush.as_mut().unwrap().custom = None;
-        let changes = if weight_too { vec![set(&read)] } else { Vec::new() };
-        let update = BranchReq::UpdateFromMain { id: "b1".into(), base_changes: changes.clone(), head_changes: changes };
-        assert!(!is_rejected(&server.receive(old_id, ClientMsg::Branch(Box::new(update))), old_id));
-        let (_, out) = join_as(&mut server, hello("Cy"), Access::Edit);
-        let list = out.into_iter().find_map(|o| if let Outgoing::To(_, ServerMsg::Branches(l)) = o { Some(l) } else { None }).unwrap();
-        let mut rep = server.replica().clone();
-        rep.apply(&list[0].base_diff, crate::Mode::Lenient).unwrap();
-        let drawn = |rep: &crate::Replica| rep.document().node(rect).map(|n| (n.stroke.weight, n.stroke.brush.clone())).unwrap();
-        let want = (stroke.weight, Some(new.clone()));
-        assert_eq!(drawn(&rep), want, "the branch's base, weight too: {weight_too}");
-        rep.apply(&list[0].head_diff, crate::Mode::Lenient).unwrap();
-        assert_eq!(drawn(&rep), want, "the branch's head, weight too: {weight_too}");
+        server.receive(new_id, ClientMsg::Changes { base_seq: server.seq(), batch_id: 1, changes: vec![set_stroke(rect, &stroke)] });
+        let changes = if weight_too { vec![set_stroke(rect, &as_read(&stroke))] } else { Vec::new() };
+        let why = rejection(&update(&mut server, old_id, changes.clone(), changes), old_id);
+        assert!(why.as_deref().is_some_and(|w| w.contains("Star")), "weight too: {weight_too}: {why:?}");
+        assert_eq!(branch_docs(&mut server), before, "weight too: {weight_too}");
     }
+}
+
+/// A brush main saved without drawing with it: an older peer can't bring it into the branch, so its
+/// update is refused, naming it, and the branch's brushes stay as they were; a newer peer's update
+/// brings it in.
+#[test]
+fn an_older_peer_cant_update_a_branch_past_a_brush_saved_on_main() {
+    let (mut server, _, old_id, new_id) = branched(None);
+    let leaf = new_brush("Leaf", "M0 -0.5L1 0L0 0.5Z");
+    server.receive(new_id, ClientMsg::Changes { base_seq: server.seq(), batch_id: 1, changes: vec![leaf.clone()] });
+    assert_eq!(server.document().brushes.len(), 1);
+    let why = rejection(&update(&mut server, old_id, Vec::new(), Vec::new()), old_id);
+    assert!(why.as_deref().is_some_and(|w| w.contains("Leaf")), "{why:?}");
+    let names = |d: &Document| d.brushes.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let (base, head) = branch_docs(&mut server);
+    assert!(names(&base).is_empty() && names(&head).is_empty(), "the branch's brushes stay as they were");
+    assert_eq!(rejection(&update(&mut server, new_id, vec![leaf.clone()], vec![leaf]), new_id), None);
+    let (base, head) = branch_docs(&mut server);
+    assert_eq!((names(&base), names(&head)), (vec!["Leaf".to_string()], vec!["Leaf".to_string()]));
+}
+
+/// The branch replaced the outline of the Star a layer draws with; main changes only that stroke's
+/// weight. An older peer's update sends the new weight without the outline: the base keeps main's
+/// outline and the head the branch's own, each with the new weight.
+#[test]
+fn an_older_peers_update_keeps_a_branchs_own_brush_outline() {
+    let (old, branch_own) = (star_brush("M0 -0.5L0.3 0.4L-0.3 0.4Z"), star_brush("M0 0.5L0.3 -0.4L-0.3 -0.4Z"));
+    let (mut server, rect, old_id, new_id) = branched(Some(old.clone()));
+    let mut on_branch = server.document().node(rect).unwrap().stroke.clone();
+    on_branch.brush = Some(branch_own.clone());
+    let edit = BranchReq::Edit { id: "b1".into(), changes: vec![set_stroke(rect, &on_branch)] };
+    assert!(!is_rejected(&server.receive(new_id, ClientMsg::Branch(Box::new(edit))), new_id));
+    let mut on_main = server.document().node(rect).unwrap().stroke.clone();
+    on_main.weight = 4.0;
+    server.receive(new_id, ClientMsg::Changes { base_seq: server.seq(), batch_id: 1, changes: vec![set_stroke(rect, &on_main)] });
+    on_branch.weight = 4.0;
+    let outs = update(&mut server, old_id, vec![set_stroke(rect, &as_read(&on_main))], vec![set_stroke(rect, &as_read(&on_branch))]);
+    assert_eq!(rejection(&outs, old_id), None);
+    let (base, head) = branch_docs(&mut server);
+    let drawn = |d: &Document| d.node(rect).map(|n| (n.stroke.weight, n.stroke.brush.clone())).unwrap();
+    assert_eq!(drawn(&base), (4.0, Some(old)), "the base follows main");
+    assert_eq!(drawn(&head), (4.0, Some(branch_own)), "the head keeps the branch's outline");
+}
+
+/// An update from main brings a brush into a branch that someone filled to the limit while the
+/// update was on its way: it fits the base but not the head, so the whole update is refused, naming
+/// the brush, rather than the head going without it.
+#[test]
+fn an_update_from_main_that_cant_keep_a_brush_is_refused_whole() {
+    let (mut d, _, _, _) = doc();
+    d.brushes = (1..figcraft_doc::MAX_BRUSHES)
+        .map(|k| figcraft_doc::BrushShape { name: format!("Brush {k}"), scatter: false, path: "M0 -0.5L1 0L0 0.5Z".into() })
+        .collect();
+    let mut server = Server::new(d, "tok", Limits::default());
+    let a = join_editor(&mut server, "Ada");
+    let b = join_editor(&mut server, "Bo");
+    server.receive(a, create_req("b1", "Brushes", server.seq(), Vec::new(), Vec::new()));
+    let leaf = new_brush("Leaf", "M0 -0.5L1 0L0 0.5Z");
+    server.receive(a, ClientMsg::Changes { base_seq: server.seq(), batch_id: 1, changes: vec![leaf.clone()] });
+    // Meanwhile Bo takes the branch's last place.
+    let edit = BranchReq::Edit { id: "b1".into(), changes: vec![new_brush("Wave", "M0 0.5L1 0L0 -0.5Z")] };
+    assert!(!is_rejected(&server.receive(b, ClientMsg::Branch(Box::new(edit))), b));
+    let before = branch_docs(&mut server);
+    let why = rejection(&update(&mut server, a, vec![leaf.clone()], vec![leaf]), a);
+    assert!(why.as_deref().is_some_and(|w| w.contains("Leaf")), "{why:?}");
+    assert_eq!(branch_docs(&mut server), before, "neither half changes");
 }
 
 /// Two people saving different brushes on a shared branch with one place left before the limit:

@@ -103,6 +103,23 @@ fn scatter_copies_are_budgeted_across_every_line() {
     assert!(!crate::stroke_outline_of(&line(1.0), &props(10.0, &b), false, None).elements().is_empty());
 }
 
+/// A built-in scatter brush on disconnected segments within its budget: each segment starts its own
+/// copies, so a short one past the first still gets its dot.
+#[test]
+fn scatter_copies_start_again_on_each_segment_within_the_budget() {
+    let mut p = BezPath::new();
+    p.move_to((0.0, 0.0));
+    p.line_to((20.0, 0.0));
+    p.move_to((100.0, 0.0));
+    p.line_to((108.0, 0.0));
+    let b = brush("dots");
+    let out = outline(&p, 8.0, &props(8.0, &b), &b).unwrap();
+    let moves = |p: &BezPath| p.elements().iter().filter(|e| matches!(e, figcraft_geom::kurbo::PathEl::MoveTo(_))).count();
+    // A dot every 12: at 6 and 18 on the first segment, at 6 on the second.
+    assert_eq!(moves(&out), 3);
+    assert_ne!(out.winding(Point::new(104.0, 0.0)), 0, "the second segment has its dot");
+}
+
 /// A reversed brush on a straight line is the forward one turned half a turn about the line's
 /// middle (scatter copies included, jitter and all), and differs from it for an asymmetric shape.
 #[test]
