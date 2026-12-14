@@ -199,12 +199,13 @@ fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId, bu
     let mut pieces: Vec<(&str, u32, u32, Voiced)> = Vec::new();
     let (mut voices, mut warnings) = (Vec::new(), Vec::new());
     let mut room = budget;
-    // `from` to `to` ms of `source`, decoded within what `room` has left, which it then takes.
-    let decode = |room: &mut usize, source: &str, from: u32, to: u32| -> std::result::Result<Voiced, DecodeError> {
+    // `from` to `to` ms of `source`, decoded within what `room` has left, which it then takes; of
+    // those frames, `shared` (at the ends) are held by pieces next to it already and aren't charged.
+    let decode = |room: &mut usize, source: &str, from: u32, to: u32, shared: usize| -> std::result::Result<Voiced, DecodeError> {
         let missing = || DecodeError::Unreadable("the sound file is missing from this document".into());
         let bytes = doc.images.get(source).and_then(|i| i.bytes()).ok_or_else(missing)?;
-        let (sound, from_ms) = audio::decode_range(&bytes, from, to, *room, &AtomicBool::new(false))?;
-        *room -= sound.frames.len();
+        let (sound, from_ms) = audio::decode_range(&bytes, from, to, room.saturating_add(shared), &AtomicBool::new(false))?;
+        *room -= sound.frames.len().saturating_sub(shared).min(*room);
         Ok((Arc::new(sound), from_ms))
     };
     for (track, from, to) in heard {
@@ -212,7 +213,7 @@ fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId, bu
         let Some(i) = joined.iter().position(|(s, f, t)| *s == source && *f <= from && to <= *t) else { continue };
         let (_, part_from, part_to) = joined[i];
         let whole = tried[i].get_or_insert_with(|| {
-            let voiced = decode(&mut room, source, part_from, part_to)?;
+            let voiced = decode(&mut room, source, part_from, part_to, 0)?;
             pieces.push((source, part_from, part_to, voiced));
             Ok(())
         });
@@ -237,7 +238,11 @@ fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId, bu
                 continue;
             }
             let end = pieces.iter().filter(|(s, f, ..)| *s == source && at < *f).map(|(_, f, ..)| *f).fold(to, u32::min);
-            match decode(&mut room, source, at, end) {
+            // A piece holds the frame at its end ms too: one ending at `at`, or starting at `end`,
+            // already holds this gap's first or last frame.
+            let next_to = |ms: u32, of: fn(&(&str, u32, u32, Voiced)) -> u32| pieces.iter().any(|p| p.0 == source && of(p) == ms);
+            let shared = usize::from(next_to(at, |p| p.2)) + usize::from(next_to(end, |p| p.1));
+            match decode(&mut room, source, at, end, shared) {
                 Ok(voiced) => pieces.push((source, at, end, voiced)),
                 Err(why) => {
                     failed = Some(why);
@@ -462,14 +467,15 @@ mod tests {
     fn overlapping_tracks_are_charged_only_for_what_they_add() {
         let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav_after(1000, 1000, 8000));
         let mut s = Session::new();
-        // 1201, then 801 more, then 1201 more frames: 3201 joined. The second track's whole part
-        // (1201) wouldn't fit beside the first's in the 2100 budget; what it adds does.
+        // 1201, then 800 more, then 1200 more frames: 3201 joined. The first two hold 2001 frames
+        // together, the whole budget; the second track's part would charge 1201 on its own, and
+        // its tail 801 if the frame at 1150 ms, which the first's part holds, were counted twice.
         for (name, start, trim_in, trim_out) in [("First", 0, 1000, 1150), ("Second", 250, 1100, 1250), ("Third", 500, 1200, 1400)] {
             let id = s.execute("motion.audio", &json!({"data": wav, "name": name})).expect("add")["id"].clone();
             s.execute("motion.audioUpdate", &json!({"id": id, "start": start, "trimIn": trim_in, "trimOut": trim_out})).expect("trim");
         }
         let page = s.ds().expect("doc").page;
-        let (sound, warnings) = soundtrack(s.doc().expect("doc"), page, 800, CodecId::Opus, 2_100).expect("a soundtrack");
+        let (sound, warnings) = soundtrack(s.doc().expect("doc"), page, 800, CodecId::Opus, 2_001).expect("a soundtrack");
         assert!(warnings.len() == 1 && warnings[0].contains("Third"), "{warnings:?}");
         let mut webm = figcraft_format::video::WebmWriter::with_sound(2, 2, 2, sound).expect("a writer");
         webm.push(&[255; 16]).expect("a frame");
@@ -479,10 +485,10 @@ mod tests {
             let at = |ms: u32| (ms * heard.rate / 1000) as usize;
             heard.frames[at(from)..at(to)].iter().fold(0.0f32, |m, [l, r]| m.max(l.abs()).max(r.abs()))
         };
-        // The second track is heard on both sides of where the first's samples end (60 ms in).
-        let (first, second, third) = (loudest(20, 130), loudest(270, 380), loudest(520, 680));
-        assert!(first > 0.2 && second > 0.2, "the tracks that fit are heard: {first} {second}");
-        assert!(loudest(320, 380) > 0.2, "the second track plays past the first's samples");
+        // The second track plays from the first's samples for 50 ms, then from its own.
+        let (first, shared, own, third) = (loudest(20, 130), loudest(260, 295), loudest(310, 390), loudest(520, 680));
+        assert!(first > 0.2, "the first track is heard: {first}");
+        assert!(shared > 0.2 && own > 0.2, "both halves of the second track are heard: {shared} {own}");
         assert!(third < first / 10.0, "the one left out is not: {third}");
     }
 }
