@@ -527,7 +527,7 @@ fn invalid_options_are_errors_and_unknown_names_list_the_catalogue() {
 }
 
 #[test]
-fn node_get_uses_options_but_keeps_its_existing_depth_and_selection() {
+fn node_get_uses_options_and_depth_without_changing_selection() {
     let (mut s, frame, _) = tree();
     let selection = s.selection();
     let history = s.undo_depth();
@@ -535,8 +535,13 @@ fn node_get_uses_options_but_keeps_its_existing_depth_and_selection() {
     assert_eq!(run(&mut s, "node.get", json!({"id": frame})), default);
     let compact = run(&mut s, "node.get", json!({"id": frame, "fields": []}));
     assert!(compact["children"].is_array(), "the engine command still inspects to depth 1");
-    let error = s.execute("node.get", &json!({"id": frame, "fields": [], "depth": 0})).unwrap_err();
-    assert!(error.to_string().contains("unknown parameter `depth`"), "{error}");
+    let shallow = run(&mut s, "node.get", json!({"id": frame, "fields": [], "depth": 0}));
+    assert_eq!(shallow, json!({"id": frame, "childCount": 2}));
+    assert_eq!(run(&mut s, "node.get", json!({"id": frame, "depth": 1})), default);
+    for depth in [json!(-1), json!(65), json!(0.5), json!("0")] {
+        let error = s.execute("node.get", &json!({"id": frame, "depth": depth})).unwrap_err();
+        assert!(error.to_string().contains("`depth`"), "{error}");
+    }
     keys(&compact, &["id", "children", "childCount"]);
     assert!(s.execute("node.get", &json!({"id": frame, "outline": true, "fields": []})).is_err());
     assert_eq!(s.selection(), selection);
@@ -655,4 +660,17 @@ fn guid_is_readable_by_name_and_unique_per_layer() {
     for key in ["Guid", "GUID", "token"] {
         assert!(InspectOptions::parse(&json!({"fields": [key]})).is_err(), "{key} stays unknown");
     }
+}
+
+#[test]
+fn shallow_node_get_does_not_serialize_long_child_names() {
+    let (mut s, frame, text) = tree();
+    let long_name = "x".repeat(32 * 1024);
+    s.doc_mut().unwrap().get_mut(text).unwrap().name = long_name.clone();
+    let shallow = run(&mut s, "node.get", json!({"id": frame, "fields": ["name"], "depth": 0}));
+    assert_eq!(shallow, json!({"id": frame, "name": "Card", "childCount": 2}));
+    let full = run(&mut s, "node.get", json!({"id": frame, "fields": ["name"]}));
+    assert_eq!(full["children"][0]["name"], long_name);
+    let ids = run(&mut s, "node.get", json!({"id": frame, "fields": ["children"]}));
+    assert_eq!(ids["children"][0], json!({"id": text}));
 }
