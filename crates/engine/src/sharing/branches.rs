@@ -458,9 +458,12 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
         return Err(disabled(cmd, why));
     }
     let live = s.live_client_id(cmd, main_uid)?;
-    // One update at a time: the next is made against the base the server answers this one with.
-    if from == Side::Main && s.live_branch_updating(main_uid, &id) {
-        return Err(disabled(cmd, "the last update from main is still waiting for the server; try again when it has answered"));
+    // A shared branch takes one update at a time, and none while its session reconnects: each goes
+    // to the server whole, against the base the server has.
+    if from == Side::Main
+        && let Some(why) = s.live_branch_update_blocked(main_uid, &id)
+    {
+        return Err(disabled(cmd, why));
     }
     let picks = resolutions(cmd, p)?;
     // Flush any local edits on a shared branch before merging into main so the server already
@@ -584,9 +587,12 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
         }
         if live.is_some() {
             s.live_branch_base(main_uid, &id);
-            s.live_branch_update_from_main(main_uid, &id, &main, &doc, history);
         }
-        note(s, mi, bi, UPDATED);
+        // Sent to the server, the update goes in the branch's history once the server accepts it
+        // ([`note_updated`]); made here alone, now.
+        if !(live.is_some() && s.live_branch_update_from_main(main_uid, &id, &main, &doc, history)) {
+            note(s, mi, bi, UPDATED, None);
+        }
         out["updated"] = json!(true);
     }
     Ok(out)
@@ -597,17 +603,31 @@ const CREATED: &str = "Branch created";
 const UPDATED: &str = "Updated from main";
 
 /// Add version `name` to the history of branch `bi` of the file in tab `mi`: its tab's when it is
-/// open (it goes into the branch with [`sync`]), else the branch's.
-fn note(s: &mut Session, mi: usize, bi: usize, name: &str) {
+/// open (it goes into the branch with [`sync`]), else the branch's. Of `head` when given, else of
+/// the branch as it is.
+fn note(s: &mut Session, mi: usize, bi: usize, name: &str, head: Option<Arc<Document>>) {
     let Some((uid, id)) = s.docs.get(mi).and_then(|m| Some((m.uid, m.branches.get(bi)?.id.clone()))) else { return };
     if let Some(tab) = tab_of(s, uid, &id).and_then(|t| s.docs.get_mut(t)) {
+        let shown = head.map(|h| std::mem::replace(&mut tab.doc, h));
         crate::cmd::file::add_version(tab, name, "", false);
+        if let Some(shown) = shown {
+            tab.doc = shown;
+        }
         return;
     }
     let Some(b) = s.docs.get_mut(mi).and_then(|m| m.branches_mut().get_mut(bi)) else { return };
-    let mut tab = DocState::new((*b.head).clone(), None).with_versions(std::mem::take(&mut b.versions));
+    let head = head.unwrap_or_else(|| b.head.clone());
+    let mut tab = DocState::new((*head).clone(), None).with_versions(std::mem::take(&mut b.versions));
     crate::cmd::file::add_version(&mut tab, name, "", false);
     b.versions = tab.versions;
+}
+
+/// The server accepted an update from main of shared branch `id` (of main document `main_uid`):
+/// the branch's history records it as `head`, the branch the server has after it.
+pub(crate) fn note_updated(s: &mut Session, main_uid: u64, id: &str, head: Arc<Document>) {
+    let Some(mi) = s.docs.iter().position(|d| d.uid == main_uid) else { return };
+    let Some(bi) = s.docs.get(mi).and_then(|m| m.branches.iter().position(|b| b.id == id)) else { return };
+    note(s, mi, bi, UPDATED, Some(head));
 }
 
 /// Show merged `doc` in tab `ds`.
