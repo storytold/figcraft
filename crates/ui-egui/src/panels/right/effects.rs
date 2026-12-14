@@ -682,7 +682,7 @@ fn grid_settings(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], list: &[LayoutGr
                 );
             },
         );
-        app.picker_control(crate::colorpicker::grid_target(ids.to_vec(), list, i), &sw);
+        app.picker_control(crate::colorpicker::grid_target(app, ids.to_vec(), list, i), &sw);
         if let Some(c) = hex.and_then(|h| figcraft_color::Color::from_hex_or_name(&h)) {
             app.run("node.set", set(&|x| x.color = c.with_alpha(x.color.a)));
         }

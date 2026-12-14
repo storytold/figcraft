@@ -31,28 +31,17 @@ fn grids(u: &Ui, f: NodeId) -> Vec<figcraft_doc::LayoutGrid> {
 
 /// The picker of grid `i` of `f`, as its swatch opens it.
 fn target(u: &Ui, f: NodeId, i: usize) -> PickerTarget {
-    grid_target(vec![f], &grids(u, f), i)
+    grid_target(&u.app, vec![f], &grids(u, f), i)
 }
 
 fn swatch() -> Id {
     Id::unique(("grid_swatch", 1))
 }
 
-#[test]
-fn the_grid_swatch_opens_the_picker_by_click_and_by_keyboard() {
-    let (mut u, f) = framed();
-    let target = target(&u, f, 1);
-    let before = grids(&u, f);
-    // Named for screen readers by their labels, as a fill's swatch is; the hex field as a hex field.
-    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
-    let name = |id: Id| nodes.iter().find(|(at, _)| *at == id.accesskit_id()).and_then(|(_, n)| n.label().map(str::to_owned));
-    let swatch_name = name(swatch());
-    assert!(swatch_name.as_deref().is_some_and(|n| n.starts_with(tr("Edit colour"))), "the swatch's name: {swatch_name:?}");
-    assert_eq!(name(Id::unique(("grid_hex", 1)).with("click")).as_deref(), Some(tr("Hex")), "the hex field's name");
-
-    // Scroll the Design panel until the swatch is in view.
+/// Scroll the Design panel until widget `id` is in view; its centre.
+fn in_view(u: &mut Ui, id: Id) -> egui::Pos2 {
     for _ in 0..20 {
-        if u.ctx.read_response(swatch()).expect("the grid's swatch").rect.max.y < 860.0 {
+        if u.ctx.read_response(id).expect("the widget").rect.max.y < 860.0 {
             break;
         }
         let wheel = Event::MouseWheel {
@@ -67,8 +56,60 @@ fn the_grid_swatch_opens_the_picker_by_click_and_by_keyboard() {
             u.frame(vec![]);
         }
     }
-    let at = u.ctx.read_response(swatch()).expect("the grid's swatch").rect.center();
-    assert!(at.y < 860.0, "the swatch is in view: {at:?}");
+    let at = u.ctx.read_response(id).expect("the widget").rect.center();
+    assert!(at.y < 860.0, "the widget is in view: {at:?}");
+    at
+}
+
+/// The label of the AccessKit node of widget `id`.
+fn a11y_name(u: &mut Ui, id: Id) -> Option<String> {
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    nodes.iter().find(|(at, _)| *at == id.accesskit_id()).and_then(|(_, n)| n.label().map(str::to_owned))
+}
+
+fn press(u: &mut Ui, key: Key) {
+    let ev = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    u.frame(vec![ev(true), ev(false)]);
+    u.frame(vec![]);
+}
+
+#[test]
+fn the_hex_field_is_named_while_edited_and_drops_its_draft_when_the_selection_changes() {
+    let (mut u, f) = framed();
+    let g: NodeId =
+        serde_json::from_value(u.app.run("frame.create", json!({"x": 300, "y": 0, "width": 200, "height": 200})).unwrap()["id"].clone()).unwrap();
+    u.app.set_props(&[g], json!({"grids": grids(&u, f)}));
+    u.app.run("select.set", json!({"ids": [f]}));
+    let hex = Id::unique(("grid_hex", 1));
+    let at = in_view(&mut u, hex.with("click"));
+    u.button(at, true);
+    u.button(at, false);
+    u.frame(vec![]);
+    assert!(u.ctx.memory(|m| m.has_focus(hex.with("te"))), "a click starts the edit");
+    assert_eq!(a11y_name(&mut u, hex.with("te")).as_deref(), Some(tr("Hex")), "the editor with the keyboard is named too");
+    u.frame(vec![Event::Text("00FF00".into())]);
+    let (fs, gs) = (grids(&u, f), grids(&u, g));
+    // Another frame with the same grids is selected while the edit is open.
+    u.app.run("select.set", json!({"ids": [g]}));
+    u.frame(vec![]);
+    press(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert_eq!((grids(&u, f), grids(&u, g)), (fs, gs), "the draft begun on one frame recolours neither");
+}
+
+#[test]
+fn the_grid_swatch_opens_the_picker_by_click_and_by_keyboard() {
+    let (mut u, f) = framed();
+    let target = target(&u, f, 1);
+    let before = grids(&u, f);
+    // Named for screen readers by their labels, as a fill's swatch is; the hex field as a hex field.
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let name = |id: Id| nodes.iter().find(|(at, _)| *at == id.accesskit_id()).and_then(|(_, n)| n.label().map(str::to_owned));
+    let swatch_name = name(swatch());
+    assert!(swatch_name.as_deref().is_some_and(|n| n.starts_with(tr("Edit colour"))), "the swatch's name: {swatch_name:?}");
+    assert_eq!(name(Id::unique(("grid_hex", 1)).with("click")).as_deref(), Some(tr("Hex")), "the hex field's name");
+
+    let at = in_view(&mut u, swatch());
     u.button(at, true);
     u.button(at, false);
     u.frame(vec![]);
@@ -146,12 +187,44 @@ fn undoing_a_reorder_closes_the_picker_rather_than_edit_another_grid() {
 }
 
 #[test]
+fn undoing_a_reorder_of_equal_grids_with_different_bindings_closes_the_picker() {
+    let mut s = Session::new();
+    let f: NodeId =
+        serde_json::from_value(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 400, "height": 300})).unwrap()["id"].clone()).unwrap();
+    s.execute("variable.createCollection", &json!({"name": "T"})).unwrap();
+    s.execute("variable.create", &json!({"collection": "T", "name": "gap", "type": "number", "value": 20})).unwrap();
+    for _ in 0..2 {
+        s.execute("grid.add", &json!({"ids": [f], "grid": {"kind": "columns", "count": 4, "gutter": 20}})).unwrap();
+    }
+    // Grid 0's gutter follows a variable worth what grid 1 holds: the two grids are equal.
+    s.execute("variable.bind", &json!({"ids": [f], "field": "layoutGrids/0/gutter", "variable": "gap"})).unwrap();
+    s.execute("select.set", &json!({"ids": [f]})).unwrap();
+    let mut u = Ui::new(s);
+    let g = grids(&u, f);
+    assert_eq!(g[0], g[1], "the grids are equal but for the binding");
+    u.app.run("grid.move", json!({"ids": [f], "from": 0, "to": 1}));
+    // The bound grid's picker; undo moves the binding back to grid 0.
+    let t = target(&u, f, 1);
+    u.app.ui.picker = Some(t.clone());
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.picker, Some(t.clone()), "the picker opens on the bound grid");
+    u.app.session.undo().unwrap();
+    let restored = grids(&u, f);
+    assert!(current_paint(&u.app, &t).is_none(), "the picker no longer reads a grid");
+    write(&mut u.app, &t, &Paint::solid(Color::from_hex("#00FF00").unwrap()), false);
+    assert_eq!(grids(&u, f), restored, "nor recolours the unbound grid");
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert!(u.app.ui.picker.is_none(), "it closes");
+}
+
+#[test]
 fn a_picker_on_several_frames_writes_only_while_they_share_the_list() {
     let (mut u, f) = framed();
     let g: NodeId =
         serde_json::from_value(u.app.run("frame.create", json!({"x": 300, "y": 0, "width": 200, "height": 200})).unwrap()["id"].clone()).unwrap();
     u.app.set_props(&[g], json!({"grids": grids(&u, f)}));
-    let t = grid_target(vec![f, g], &grids(&u, f), 1);
+    let t = grid_target(&u.app, vec![f, g], &grids(&u, f), 1);
     assert!(current_paint(&u.app, &t).is_some(), "the frames share the list");
     let mut other = grids(&u, g);
     other[1].color = Color::from_hex("#0000FF").unwrap();
