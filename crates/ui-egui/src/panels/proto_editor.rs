@@ -713,9 +713,9 @@ pub fn end_orphan_scrub(app: &mut FigApp, ctx: &egui::Context) {
     }
 }
 
-/// Close the undo step an opacity scrub of a set variable colour holds open, if one is: a key
-/// pressed during the scrub then runs its command (Delete removing the interaction) as a step of
-/// its own, and a scrub that goes on starts another. True when one was open.
+/// Close the undo step an opacity scrub of a set variable colour holds open, if one is: a command
+/// that interrupts the scrub (a shortcut, Delete removing the interaction) is then a step of its
+/// own, and a scrub that goes on starts another. True when one was open.
 pub fn end_scrub_step(app: &mut FigApp) -> bool {
     let open = app.session.ds().ok().and_then(|d| d.interaction.as_ref()).is_some_and(|i| i.label == SCRUB_LABEL);
     if open {

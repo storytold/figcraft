@@ -500,6 +500,9 @@ pub fn paste_events(app: &mut FigApp, ctx: &Context) -> PasteEvents {
 pub fn run_binding(app: &mut FigApp, id: &str) {
     // Dev Mode places and edits nothing: Enter selects children.
     let dev = app.ui.right_tab == crate::RightTab::Inspect;
+    // A shortcut run during an opacity scrub of a set variable colour is an undo step of its own,
+    // not folded into the scrub's.
+    crate::proto_editor::end_scrub_step(app);
     match id {
         "select.none" => {
             if let Some(ctx) = &app.ui_context
@@ -534,9 +537,6 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     if crate::stamp_wheel::open(app) {
         return true;
     }
-    // A key pressed during an opacity scrub of a set variable colour: what it runs (Delete removing
-    // the interaction) is an undo step of its own, not folded into the scrub's.
-    crate::proto_editor::end_scrub_step(app);
     // The colour picker of a set variable action's value sits over its interaction editor: Escape
     // closes one of its dropdowns (egui does; the picker stays), else the picker, and only the
     // next press the editor.

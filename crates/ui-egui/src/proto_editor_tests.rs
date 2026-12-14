@@ -293,6 +293,43 @@ fn delete_during_an_opacity_scrub_is_its_own_undo_step() {
     assert_eq!(set_value(&u, btn), json!("#11223344"), "the next takes back the scrub");
 }
 
+/// A key that runs nothing, pressed while an opacity scrub goes on: the whole drag is still one
+/// undo step.
+#[test]
+fn an_unbound_key_during_an_opacity_scrub_keeps_it_one_undo_step() {
+    let (mut u, btn, slot) = color_action();
+    let (_, at) = start_opacity_scrub(&mut u, btn, &slot);
+    press(&mut u, Key::F20, Modifiers::NONE);
+    for k in 1..=3 {
+        u.frame(vec![Event::PointerMoved(at + egui::vec2(10.0 * k as f32, 0.0))]);
+    }
+    u.button(at + egui::vec2(30.0, 0.0), false);
+    u.frames(2, Vec::new);
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(set_value(&u, btn), json!("#11223344"), "one undo takes back the whole drag");
+}
+
+/// Two interactions on the layer set the colour at the same place: deleting the first while its
+/// colour picker is open closes the picker, so it doesn't go on to edit the second, which moves
+/// into the first one's place.
+#[test]
+fn deleting_an_interaction_closes_its_colour_picker() {
+    let (mut u, btn, slot) = color_action();
+    u.run("proto.interaction.add", json!({"id": btn, "action": {"type": "setVariable", "variable": "tint", "value": "#55667788"}}));
+    u.frames(2, Vec::new);
+    let swatch = u.ctx.read_response(slot.id("proto_set_swatch")).expect("the colour row shows a swatch").rect;
+    click(&mut u, swatch.center());
+    u.frames(2, Vec::new);
+    assert!(u.app.ui.picker.is_some());
+    press(&mut u, Key::Delete, Modifiers::NONE);
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.ui.picker, None, "the picker closes with its interaction");
+    assert_eq!(u.app.session.doc().unwrap().node(btn).unwrap().interactions.len(), 1);
+    assert_eq!(set_value(&u, btn), json!("#55667788"), "the other interaction is untouched");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(set_value(&u, btn), json!("#11223344"), "one undo brings the deleted interaction back");
+}
+
 #[test]
 fn the_builder_takes_variable_operator_value_conditions() {
     let lit = |v| Simple { var: "a".into(), op: ExprOp::Less, rhs: Rhs::Value(v) };
