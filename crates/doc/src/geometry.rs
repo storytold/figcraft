@@ -181,10 +181,21 @@ pub type ImageCoverage<'a> = Option<&'a dyn Fn(&ImagePaint, &Node, Point) -> Opt
 /// A boolean group's computed result outline in its local space (filled even-odd), or `None` to
 /// hit-test its operands instead. Boolean operations live above this crate: callers that can
 /// compute results pass them in; `None` for the whole argument hit-tests operands everywhere.
-/// Asked for a vector mask layer (`is_mask`, [`MaskType::Vector`](crate::MaskType::Vector)), it
-/// gives the outline the mask masks with, its repeats' copies included (filled non-zero), or
-/// `None` to work that outline out here.
 pub type BoolResult<'a> = Option<&'a dyn Fn(NodeId, &Node) -> Option<BezPath>>;
+
+/// The outline a vector mask layer masks with, in its local space, and whether it fills
+/// even-odd (`None`: no outline, nothing shows through). The renderer that draws masks lives above
+/// this crate: [`set_mask_outline`] hands its account to hit testing.
+pub type MaskOutline = fn(&Document, &Node) -> Option<(BezPath, bool)>;
+
+static MASK_OUTLINE: std::sync::OnceLock<MaskOutline> = std::sync::OnceLock::new();
+
+/// Hit testing goes through vector masks by `outline` (the renderer's, set once; later calls
+/// change nothing). Without it, this crate works the outline out itself, as near as it can
+/// (text by its box; shapes that cancel in the renderer's fill don't here).
+pub fn set_mask_outline(outline: MaskOutline) {
+    let _ = MASK_OUTLINE.set(outline);
+}
 
 /// With a result for boolean group `id`, whether `pt` hits it (`None`: no result, test operands).
 fn hits_result(doc: &Document, id: NodeId, n: &Node, pt: Point, tol: f64, result: BoolResult, outline: bool, image: ImageCoverage) -> Option<bool> {
@@ -230,9 +241,13 @@ fn masked_out_by(doc: &Document, parent: &Node, c: NodeId, pt: Point, result: Bo
 /// transparent (a vector mask masks with its outline, whatever its opacity).
 fn lets_through(doc: &Document, id: NodeId, n: &Node, pt: Point, depth: usize, result: BoolResult) -> bool {
     if n.mask_type == crate::MaskType::Vector {
-        // The renderer's own outline where the caller gives it, else this crate's account of it.
-        if let Some(path) = result.and_then(|f| f(id, n)) {
-            return path.winding(doc.world_transform(id).inverse() * pt) != 0;
+        // The renderer's own outline and fill rule where it was handed over, else this crate's
+        // account of it.
+        if let Some(outline) = MASK_OUTLINE.get() {
+            return outline(doc, n).is_some_and(|(path, even_odd)| {
+                let w = path.winding(doc.world_transform(id).inverse() * pt);
+                if even_odd { w % 2 != 0 } else { w != 0 }
+            });
         }
         return outline_covers(doc, id, n, pt, depth, result);
     }

@@ -71,23 +71,24 @@ pub fn shown_op(doc: &Document, ids: &[NodeId]) -> Option<BoolOp> {
 }
 
 /// Boolean group results for hit testing ([`figcraft_doc::geometry::BoolResult`]): none for a
-/// group that is selected or holds a selected layer, whose operands are hit instead. A vector
-/// mask's outline as the renderer masks with it, filled non-zero.
+/// group that is selected or holds a selected layer, whose operands are hit instead. Also hands
+/// hit testing the renderer's vector mask outlines ([`mask_outline`]), so a click goes through a
+/// mask where the canvas shows what it masks.
 pub fn result_outline<'a>(doc: &'a Document, selection: &'a [NodeId]) -> impl Fn(NodeId, &Node) -> Option<BezPath> + 'a {
+    figcraft_doc::geometry::set_mask_outline(mask_outline);
     move |id, n| {
-        if n.is_mask && n.mask_type == figcraft_doc::MaskType::Vector {
-            let (path, rule) = figcraft_render::subtree_outline(doc, n, 0)?;
-            // Without overlaps (when that can be worked out), the even-odd fill is the non-zero one.
-            return Some(match rule {
-                figcraft_render::FillRule::EvenOdd => figcraft_pathops::simplify_with_rule(&path, true).unwrap_or(path),
-                figcraft_render::FillRule::Winding => path,
-            });
-        }
         if selection.iter().any(|s| doc.is_ancestor(id, *s)) {
             return None;
         }
         figcraft_render::node_outline(doc, n).map(|(p, _)| p)
     }
+}
+
+/// The outline vector mask `n` masks with as the renderer draws it (its repeats' copies, glyphs and
+/// shapes that cancel included), and whether it fills even-odd.
+fn mask_outline(doc: &Document, n: &Node) -> Option<(BezPath, bool)> {
+    let (path, rule) = figcraft_render::subtree_outline(doc, n, 0)?;
+    Some((path, matches!(rule, figcraft_render::FillRule::EvenOdd)))
 }
 
 /// The operands to outline on the canvas while layers inside a boolean group are selected or

@@ -508,3 +508,70 @@ fn picking_through_a_repeated_vector_mask_follows_its_drawn_outline() {
     d.get_mut(turned).unwrap().visible = false;
     assert_eq!(seen(&d), (true, true, true), "the square alone lets the bar show");
 }
+
+/// An even-odd vector mask in a repeated group: in a later copy, the hole between its two nested
+/// squares shows nothing masked, and nothing masked is clicked or listed there; its ring shows,
+/// is clicked and listed.
+#[test]
+fn picking_through_an_even_odd_mask_in_a_later_copy_follows_its_fill() {
+    use figcraft_color::{Color, Paint};
+    use figcraft_doc::geometry::{hit_leaf, layers_at};
+    use figcraft_doc::{MaskType, NodeKind, Repeat, RepeatKind, VectorNetwork, WindingRule};
+    let mut d = Document::new("even-odd mask");
+    let page = d.first_page().unwrap();
+    let frame = d.create(page, NodeKind::Frame, "Frame", 0.0, 0.0, 80.0, 20.0).unwrap();
+    d.get_mut(frame).unwrap().fills = vec![Paint::solid(Color::WHITE)];
+    // Copies of the group at 0..20, 30..50 and 60..80.
+    let g = d.create(frame, NodeKind::Group, "G", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let mut rings = figcraft_geom::rounded_rect(20.0, 20.0, [0.0; 4], 0.0);
+    let mut inner = figcraft_geom::rounded_rect(10.0, 10.0, [0.0; 4], 0.0);
+    inner.apply_affine(figcraft_geom::Affine::translate((5.0, 5.0)));
+    rings.extend(inner);
+    let mut network = VectorNetwork::from_path(&rings);
+    for r in &mut network.regions {
+        r.winding = WindingRule::EvenOdd;
+    }
+    let mask = d.create(g, NodeKind::Vector { network: network.into() }, "Mask", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.mask_type, m.fills) = (true, MaskType::Vector, vec![Paint::solid(Color::BLACK)]);
+    let bar = d.create(g, NodeKind::Rectangle, "Bar", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(bar).unwrap().fills = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 10.0 }));
+    let seen = |x: f64, y: f64| {
+        let red = render_node(&d, frame, 1.0).unwrap().pixel(x as u32, y as u32).unwrap().green() < 128;
+        let at = figcraft_geom::Point::new(x, y);
+        let f = figcraft_engine::booleans::result_outline(&d, &[]);
+        let clicked = hit_leaf(&d, page, at, 0.0, Some(&f)) == Some(bar);
+        let listed = layers_at(&d, page, at, 0.0, Some(&f)).iter().any(|(i, _)| *i == bar);
+        (red, clicked, listed)
+    };
+    assert_eq!(seen(40.0, 10.0), (false, false, false), "in the hole of the second copy");
+    assert_eq!(seen(32.0, 10.0), (true, true, true), "on the ring of the second copy");
+}
+
+/// A subtract group used as a vector mask: while its cutter is selected, a click in the cutout
+/// still picks the cutter, and the masked layer above stays out there.
+#[test]
+fn a_selected_boolean_masks_cutter_stays_pickable_in_its_cutout() {
+    use figcraft_color::{Color, Paint};
+    use figcraft_doc::geometry::{hit_leaf, layers_at};
+    use figcraft_doc::{BoolOp, MaskType, NodeKind};
+    let mut d = Document::new("boolean mask");
+    let page = d.first_page().unwrap();
+    let mask = d.create(page, NodeKind::BooleanOp { op: BoolOp::Subtract }, "Cut", 0.0, 0.0, 40.0, 40.0).unwrap();
+    d.create(mask, NodeKind::Rectangle, "Base", 0.0, 0.0, 40.0, 40.0).unwrap();
+    let cutter = d.create(mask, NodeKind::Rectangle, "Cutter", 10.0, 10.0, 20.0, 20.0).unwrap();
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.mask_type, m.fills) = (true, MaskType::Vector, vec![Paint::solid(Color::BLACK)]);
+    let bar = d.create(page, NodeKind::Rectangle, "Bar", 0.0, 0.0, 40.0, 40.0).unwrap();
+    d.get_mut(bar).unwrap().fills = vec![Paint::solid(Color::from_hex("FF0000").unwrap())];
+    let at = figcraft_geom::Point::new(20.0, 20.0);
+    let selection = [cutter];
+    let f = figcraft_engine::booleans::result_outline(&d, &selection);
+    assert_eq!(hit_leaf(&d, page, at, 0.0, Some(&f)), Some(cutter));
+    let listed = layers_at(&d, page, at, 0.0, Some(&f));
+    // Select Layer lists a boolean group as a whole.
+    assert!(listed.iter().any(|(i, _)| *i == mask) && !listed.iter().any(|(i, _)| *i == bar), "{listed:?}");
+    // Outside the cutout the masked layer shows and is picked.
+    assert_eq!(hit_leaf(&d, page, figcraft_geom::Point::new(5.0, 5.0), 0.0, Some(&f)), Some(bar));
+}
