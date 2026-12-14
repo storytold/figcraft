@@ -240,8 +240,9 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   confined shared writer is refused with an error naming the root: folder creation cannot
   be anchored to a handle on a network share yet (cap-std#453), so it is not done through a
   pathname a concurrent change could redirect outside the root. Exports into folders that
-  already exist there proceed through the anchored staging path (with the single pathname
-  rename bracketed by identity checks). A share mounted under an ordinary path is not
+  already exist there proceed through the anchored staging path (pathname link and
+  rename operations bracketed by parent identity checks — cap-std#453 means they cannot
+  be anchored to the handle). A share mounted under an ordinary path is not
   detected by spelling and does not take that branch; reading inside either kind of root
   is unaffected.
 - **Joining and publishing on one approved server:** add one or more
