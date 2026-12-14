@@ -396,6 +396,30 @@ fn merge_into_child(cx: &mut Ctx, id: NodeId, child: NodeId) -> bool {
     true
 }
 
+/// Whether a layer of `kind` placed at `transform`, `w` × `h` with corner `radius`, strokes its
+/// outline from where path `local` (placed by `world`) starts, and the same way round.
+fn starts_alike(kind: &NodeKind, transform: Affine, w: f64, h: f64, radius: f64, local: &BezPath, world: Affine) -> bool {
+    let mut n = Node::new(NodeId(0), kind.clone(), "", w, h);
+    n.corners.radii = [radius; 4];
+    let Some(mut ours) = figcraft_doc::geometry::stroke_geometry(&n) else { return false };
+    ours.apply_affine(transform);
+    let mut theirs = local.clone();
+    theirs.apply_affine(world);
+    // Where each starts, and the way its first segment sets off.
+    let start = |p: &BezPath| {
+        use figcraft_geom::kurbo::ParamCurve as _;
+        let seg = p.segments().find(|s| s.start().distance(s.end()) > 1e-9)?;
+        let (a, b) = (seg.eval(0.0), seg.eval(1e-3));
+        let d = b - a;
+        (d.hypot() > 0.0).then(|| (a, d / d.hypot()))
+    };
+    let tol = 1e-3 * w.max(h).max(1e-9);
+    match (start(&ours), start(&theirs)) {
+        (Some((a, da)), Some((b, db))) => a.distance(b) <= tol && da.dot(db) > 0.99,
+        _ => false,
+    }
+}
+
 fn path(cx: &mut Ctx, p: &usvg::Path, parent: NodeId, base: Affine) {
     let world = base * xf(p.abs_transform());
     if !p.is_visible() || !finite(world) {
@@ -403,7 +427,12 @@ fn path(cx: &mut Ctx, p: &usvg::Path, parent: NodeId, base: Affine) {
     }
     let local = to_bez(p.data());
     let (fill, stroke) = (p.fill(), p.stroke());
-    let shaped = shape::recognize(&local, stroke.is_none()).and_then(|prim| primitive(prim, world));
+    let dashed = stroke.is_some_and(|s| s.dasharray().is_some_and(|d| !d.is_empty()));
+    // A dashed stroke's pattern runs from where its path starts: a primitive that starts elsewhere
+    // (or runs the other way) would move the dashes, so that path stays a vector.
+    let shaped = shape::recognize(&local, stroke.is_none())
+        .and_then(|prim| primitive(prim, world))
+        .filter(|(kind, transform, w, h, radius)| !dashed || starts_alike(kind, *transform, *w, *h, *radius, &local, world));
     let (kind, transform, w, h, radius, lines) = match shaped {
         Some((kind, transform, w, h, radius)) => {
             // Rectangles and ellipses close; a line is open.
@@ -443,10 +472,10 @@ fn path(cx: &mut Ctx, p: &usvg::Path, parent: NodeId, base: Affine) {
                 &path
             };
             // A stroke whose subpaths need different dash offsets can't be one layer's stroke: it
-            // becomes its outline, each part dashed with its own offset, painted once as a fill
-            // so where parts overlap is painted once too.
+            // becomes its outline, dashed as the file dashes it and painted once as a fill, so
+            // where parts overlap is painted once too.
             let parts = by_dash_offset(stroked, stroke, length_scale(world));
-            let outlined = stroke.filter(|_| parts.len() > 1).and_then(|s| outlined_stroke(cx, p, s, &parts, at, world));
+            let outlined = stroke.filter(|_| parts.len() > 1).and_then(|s| outlined_stroke(cx, p, s, stroked, at, world));
             if split_fill || outlined.is_some() {
                 let mut layers = Vec::with_capacity(2);
                 if fill.is_some() {
@@ -485,19 +514,46 @@ fn path(cx: &mut Ctx, p: &usvg::Path, parent: NodeId, base: Affine) {
     cx.add(n, parent);
 }
 
-/// The stroke `s` of path `p` (its subpaths in layer coordinates at `at`, grouped into `parts` that
-/// each take one dash offset) as a filled outline layer: each part dashed as a stroke with its own
-/// offset would draw it, all of them joined into one shape painted with the stroke's paint, so a
-/// translucent stroke's overlaps show once, as in the file. `None` when it outlines to nothing.
-fn outlined_stroke(cx: &mut Ctx, p: &usvg::Path, s: &usvg::Stroke, parts: &[BezPath], at: Affine, world: Affine) -> Option<Node> {
+/// Most dashes an outlined stroke is cut into; past that the stroke stays a stroke.
+const MAX_OUTLINED_DASHES: f64 = 50_000.0;
+
+/// The stroke `s` of path `p` (`path`, its subpaths in layer coordinates at `at`) as a filled
+/// outline layer, dashed as the file dashes it: the file's own dash lengths and phase, the pattern
+/// starting again on each subpath, with no fitting to the lines. The pieces are joined into one
+/// shape painted with the stroke's paint, so a translucent stroke's overlaps show once, as in the
+/// file. `None` when it outlines to nothing or would be cut into too many dashes.
+fn outlined_stroke(cx: &mut Ctx, p: &usvg::Path, s: &usvg::Stroke, path: &BezPath, at: Affine, world: Affine) -> Option<Node> {
+    use figcraft_geom::kurbo;
     let k = length_scale(world);
-    let outlines: Vec<BezPath> = parts
-        .iter()
-        .map(|part| {
-            let part = as_stroked(part);
-            figcraft_pathops::stroke_outline(&part, &stroke_props(s, k, &stroked_lines(&part)), false)
-        })
-        .collect();
+    let props = stroke_props(s, k, &[]);
+    let listed: Vec<f64> = s.dasharray().unwrap_or(&[]).iter().map(|v| f64::from(*v) * k).collect();
+    // Odd patterns draw repeated: one pattern is the list twice over.
+    let pattern = if listed.len() % 2 == 1 { [&listed[..], &listed[..]].concat() } else { listed };
+    let total: f64 = pattern.iter().sum();
+    let stroked = as_stroked(path);
+    let len = stroked.perimeter(0.05);
+    if !(total > 0.0 && total.is_finite() && pattern.iter().all(|d| d.is_finite() && *d >= 0.0))
+        || len / total * pattern.len() as f64 > MAX_OUTLINED_DASHES
+    {
+        return None;
+    }
+    let cap = match props.cap_start {
+        StrokeCap::Round => kurbo::Cap::Round,
+        StrokeCap::Square => kurbo::Cap::Square,
+        _ => kurbo::Cap::Butt,
+    };
+    let join = match props.join {
+        StrokeJoin::Round => kurbo::Join::Round,
+        StrokeJoin::Bevel => kurbo::Join::Bevel,
+        _ => kurbo::Join::Miter,
+    };
+    let style = kurbo::Stroke::new(props.weight)
+        .with_caps(cap)
+        .with_join(join)
+        .with_miter_limit(props.miter_limit)
+        .with_dashes(f64::from(s.dashoffset()) * k, pattern);
+    let outlines: Vec<BezPath> =
+        figcraft_geom::split_subpaths(&stroked).iter().map(|sub| kurbo::stroke(sub.iter(), &style, &kurbo::StrokeOpts::default(), 0.05)).collect();
     let (mut outline, rule) = match figcraft_pathops::boolean(&outlines, figcraft_doc::BoolOp::Union) {
         Ok(u) => (u, WindingRule::EvenOdd),
         Err(_) => (outlines.iter().flat_map(|o| o.elements().iter().copied()).collect(), WindingRule::NonZero),

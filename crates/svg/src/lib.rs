@@ -1011,9 +1011,13 @@ impl W<'_> {
         };
         // Dashes centred on the bends of an open subpath are written out for that subpath alone,
         // which read back is an ordinary pattern fitted again to the line: only the outline keeps
-        // them where they are.
-        if k.dash_corners && !k.dashes.is_empty() && figcraft_geom::split_subpaths(&path).iter().any(|s| !ends_closed(s)) {
-            return None;
+        // them where they are. Several subpaths take an element each, each painted on its own, so
+        // a translucent stroke would darken where they overlap: the outline paints them once.
+        if k.dash_corners && !k.dashes.is_empty() {
+            let subs = figcraft_geom::split_subpaths(&path);
+            if subs.len() > 1 || subs.iter().any(|s| !ends_closed(s)) {
+                return None;
+            }
         }
         let cap = match k.band_caps()[0] {
             StrokeCap::Round => Some("round"),

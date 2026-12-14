@@ -469,6 +469,29 @@ fn a_dash_offset_survives_export_and_import() {
     }
 }
 
+/// Two overlapping loops of one translucent stroke with dashes on corners are painted once, as the
+/// canvas paints them: one outline, not an element per loop whose overlaps would darken.
+#[test]
+fn overlapping_corner_dashed_loops_export_as_one_outline() {
+    let square = |x: f64| [Vertex::new(x, 0.0), Vertex::new(x + 60.0, 0.0), Vertex::new(x + 60.0, 60.0), Vertex::new(x, 60.0)];
+    let mut d = Document::new("loops");
+    let p = d.first_page().unwrap();
+    let vertices: Vec<Vertex> = square(0.0).into_iter().chain(square(20.0)).collect();
+    let segments = (0..2).flat_map(|s| (0..4).map(move |i| Segment::line(s * 4 + i, s * 4 + (i + 1) % 4))).collect();
+    let net = VectorNetwork { vertices, segments, ..Default::default() };
+    let n = d.create(p, NodeKind::Vector { network: net.into() }, "Loops", 0.0, 0.0, 80.0, 60.0).unwrap();
+    let node = d.get_mut(n).unwrap();
+    node.fills.clear();
+    let mut black = Paint::solid(Color::from_hex("000000").unwrap());
+    black.opacity = 0.5;
+    node.strokes = vec![black];
+    node.stroke.align = figcraft_doc::StrokeAlign::Center;
+    (node.stroke.weight, node.stroke.dashes, node.stroke.dash_corners) = (4.0, vec![10.0, 10.0], true);
+    let svg = export_svg(&d, &[n], &SvgOptions { simplify_stroke: true, ..SvgOptions::default() }).unwrap();
+    assert!(!svg.contains("stroke-dasharray"), "{svg}");
+    assert_eq!(svg.matches("<path").count(), 1, "one painted shape: {svg}");
+}
+
 /// An open path with dashes centred on its bend, sides of unequal length, draws the same after a
 /// trip through SVG: its dashes stay where they were, the one on the bend included.
 #[test]
@@ -541,6 +564,9 @@ fn an_imported_dash_offset_starts_each_line_where_the_file_does() {
     // A triangle that comes back to its start without a close is a loop on its layer, which runs
     // the pattern from its start: 2 in is in the first dash.
     assert_eq!(inked_at(&svg("M10 140 L50 140 L50 170 L10 140"), &[(11.5, 140.5)]), vec![true], "a loop without a close");
+    // A rectangle traced from its top-right corner starts its right edge in a dash; one from the
+    // top-left would reach that edge 47 in, in a gap.
+    assert_eq!(inked_at(&svg("M57 100 L57 130 L10 130 L10 100 Z"), &[(57.5, 102.5)]), vec![true], "a rectangle started at another corner");
 }
 
 /// Overlapping dashed runs that need different offsets keep a translucent stroke painted once,
@@ -549,9 +575,11 @@ fn an_imported_dash_offset_starts_each_line_where_the_file_does() {
 fn overlapping_runs_of_a_translucent_dashed_stroke_paint_once() {
     // Runs 40 and 30 long on the same line, both in a dash at the start.
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><path d="M10 100 L50 100 M10 100 L40 100" fill="none" stroke="#000" stroke-opacity="0.5" stroke-width="4" stroke-dasharray="10 10" stroke-dashoffset="2"/><path d="M10 150 L50 150" fill="none" stroke="#000" stroke-opacity="0.5" stroke-width="4"/></svg>"##;
-    let [both, one] = red_at(svg, &[(11.5, 100.5), (11.5, 150.5)])[..] else { panic!() };
+    // The file's own dashes on both runs: 10 to 18 and 28 to 38 are dashes, 18 to 28 a gap.
+    let [both, gap, again, one] = red_at(svg, &[(11.5, 100.5), (21.5, 100.5), (31.5, 100.5), (11.5, 150.5)])[..] else { panic!() };
     assert!(one < 200, "the plain stroke draws there: {one}");
-    assert!(both.abs_diff(one) < 12, "both runs {both}, one stroke {one}");
+    assert!(both.abs_diff(one) < 12 && again.abs_diff(one) < 12, "both runs {both} and {again}, one stroke {one}");
+    assert!(gap > 230, "the gap the file has stays a gap: {gap}");
 }
 
 /// The `stroke-linecap` a dashed or solid line with a round start cap and `dash_cap` writes.
