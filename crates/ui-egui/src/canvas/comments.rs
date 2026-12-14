@@ -65,6 +65,11 @@ pub struct CommentUi {
     /// Counts the composers opened: an image read that finishes later goes only to the one it was
     /// started from, not to a thread elsewhere that has the same id.
     composer: u64,
+    /// Images pasted into a composer that the browser is still reading: each paste's number, its
+    /// composer, and its size, held from the message's room until the read ends.
+    reading: Vec<(u64, Composing, u64)>,
+    /// The number the next such paste gets.
+    next_paste: u64,
 }
 
 /// A composer as an image read that finishes later checks it: the active file and page, and
@@ -74,17 +79,10 @@ type Composing = (Option<(u64, NodeId)>, (u64, Option<u64>, Option<(u64, u64)>))
 /// An image pasted into a comment composer's field that the browser is still reading
 /// ([`FigApp::image_paste_started`]): it goes back with its read to that composer only
 /// ([`FigApp::comment_paste_arrived`]).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct CommentPaste {
+    id: u64,
     to: Composing,
-    room: u64,
-}
-
-impl CommentPaste {
-    /// The bytes the composer's message still has room for: a larger image is refused unread.
-    pub fn room(&self) -> u64 {
-        self.room
-    }
 }
 
 /// An image or GIF waiting to go with the message being written, checked as it was attached
@@ -116,6 +114,8 @@ impl Default for CommentUi {
             viewing: None,
             place: None,
             composer: 0,
+            reading: Vec::new(),
+            next_paste: 0,
         }
     }
 }
@@ -1058,16 +1058,29 @@ fn composing_here(app: &FigApp) -> Composing {
 }
 
 impl FigApp {
-    /// The browser is about to read an image pasted into the page. Pasted into a comment composer's
-    /// field, the image is that composer's: the read goes back with what this returns to
-    /// [`comment_paste_arrived`](Self::comment_paste_arrived), and is refused unread when it is
-    /// over [`CommentPaste::room`]. `None`: not a comment's, an ordinary image paste.
-    pub fn image_paste_started(&self) -> Option<CommentPaste> {
+    /// The browser is about to read the image file `name` of `size` bytes pasted into the page.
+    /// `None`: it wasn't pasted into a comment composer's field, an ordinary image paste. Pasted
+    /// into one, it is that composer's: `Ok` to read it, then hand the read back with what this
+    /// returns to [`comment_paste_arrived`](Self::comment_paste_arrived); its size is held from the
+    /// message's room until then. `Err` (why) without reading it, when the message hasn't room for
+    /// it besides its images and the pastes into it still being read.
+    pub fn image_paste_started(&mut self, name: &str, size: f64) -> Option<Result<CommentPaste, String>> {
         let cu = &self.ui.comments;
         let field = if cu.draft.is_some() { Some(Id::unique("comment_draft_text")) } else { cu.open.map(reply_id) };
-        let focused = field.is_some_and(|f| self.ui_context.as_ref().is_some_and(|ctx| ctx.memory(|m| m.has_focus(f))));
-        let room = Attachment::MAX_BYTES.saturating_sub(cu.pending.iter().map(|p| p.data.byte_len()).sum::<u64>());
-        focused.then(|| CommentPaste { to: composing_here(self), room })
+        if !field.is_some_and(|f| self.ui_context.as_ref().is_some_and(|ctx| ctx.memory(|m| m.has_focus(f)))) {
+            return None;
+        }
+        let to = composing_here(self);
+        let cu = &mut self.ui.comments;
+        let held = cu.pending.iter().map(|p| p.data.byte_len()).sum::<u64>() + cu.reading.iter().filter(|r| r.1 == to).map(|r| r.2).sum::<u64>();
+        if let Err(why) = crate::browser_fits(name, size, Attachment::MAX_BYTES.saturating_sub(held)) {
+            return Some(Err(why));
+        }
+        let id = cu.next_paste;
+        cu.next_paste += 1;
+        // `browser_fits` passed: `size` is a whole number of bytes, at most the room.
+        cu.reading.push((id, to, size as u64));
+        Some(Ok(CommentPaste { id, to }))
     }
 
     /// The image pasted into a comment composer ([`image_paste_started`](Self::image_paste_started))
@@ -1075,6 +1088,7 @@ impl FigApp {
     /// is still the one it was pasted in. Otherwise (the message went, the composer closed or
     /// changed) it is dropped, and never pasted anywhere else.
     pub fn comment_paste_arrived(&mut self, paste: CommentPaste, read: Result<Vec<u8>, String>) {
+        self.ui.comments.reading.retain(|r| r.0 != paste.id);
         if paste.to != composing_here(self) {
             return;
         }
@@ -1528,6 +1542,7 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     let mut pick = std::mem::take(&mut app.ui.comments.mention);
     let mut pending = std::mem::take(&mut app.ui.comments.pending);
     let mut act: Option<Act> = None;
+    let mut post = false;
     let cx = ThreadCtx { c: &c, me: &me, people: &people, images: &doc.images, profile: doc.color_profile };
     let area = egui::Area::new(Id::unique("comment_thread")).order(egui::Order::Foreground).fixed_pos(popover_pos(anchor, bounds)).show(ctx, |ui| {
         popover_frame(&t).show(ui, |ui| {
@@ -1575,13 +1590,7 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
                 }
             });
             match composer(ui, reply_id(id), &mut reply, tr("Reply"), &people, &me, &mut pick, false, Some(&mut pending)) {
-                Ask::Post => {
-                    let mut p = json!({"id": id, "text": reply.trim()});
-                    if !pending.is_empty() {
-                        p["attachments"] = json!(pending_params(&pending));
-                    }
-                    act = Some(Act::Run("comment.reply", p));
-                }
+                Ask::Post => post = true,
                 Ask::Attach => act = Some(Act::Attach),
                 Ask::Nothing => {}
             }
@@ -1592,6 +1601,16 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     app.ui.comments.mention = pick;
     app.ui.comments.pending = pending;
     take_images(app, ctx, reply_id(id), area.response.rect);
+    // Built after the images pasted or dropped this frame: one that comes with the key that sends
+    // the reply goes with it.
+    if post {
+        let cu = &app.ui.comments;
+        let mut p = json!({"id": id, "text": cu.reply.trim()});
+        if !cu.pending.is_empty() {
+            p["attachments"] = json!(pending_params(&cu.pending));
+        }
+        act = Some(Act::Run("comment.reply", p));
+    }
     match act {
         Some(Act::Close) => app.ui.comments.close(),
         Some(Act::View(key, name)) => app.ui.comments.viewing = Some((key, name)),

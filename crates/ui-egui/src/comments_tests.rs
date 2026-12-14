@@ -1152,11 +1152,34 @@ fn pasting_clipboard_pixels_attaches_them_to_a_reply() {
     }
 }
 
+#[test]
+fn a_desktop_paste_that_comes_with_the_key_that_sends_the_reply_goes_with_it() {
+    let mut s = Session::new();
+    let id = add(&mut s, 100.0, 100.0, "Review", "Sam");
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    u.app.ui.comments.show(id);
+    u.frames(2, Vec::new);
+    writing_reply(&mut u, id, "With it");
+    let enter = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let pixels = Event::PasteImage(Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::RED)));
+    u.frame(vec![pixels, enter(true), enter(false)]);
+    u.frame(vec![]);
+    let c = u.app.session.doc().unwrap().comment(id).unwrap();
+    assert_eq!(c.replies.iter().map(|r| (r.text.as_str(), r.attachments.len())).collect::<Vec<_>>(), [("With it", 1)]);
+    assert_eq!(comments(&u)["pending"], json!([]));
+}
+
 /// A thread open with its reply field focused and `text` typed in it.
 fn writing_reply(u: &mut Ui, id: u64, text: &str) {
     u.app.ui.comments.reply = text.into();
     u.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("comment_reply", id))));
     u.frame(vec![]);
+}
+
+/// A browser paste of a file of `size` bytes into the composer with the keyboard.
+fn browser_paste(u: &mut Ui, size: u64) -> crate::comments::CommentPaste {
+    u.app.image_paste_started("pasted.png", size as f64).expect("pasted into a composer").expect("room for it")
 }
 
 #[test]
@@ -1170,16 +1193,17 @@ fn a_browser_paste_goes_only_to_the_composer_it_was_pasted_in() {
     let replies = |u: &Ui| u.app.session.doc().unwrap().comment(id).unwrap().replies.clone();
     // Read in time for the key that sends the reply (both before the same frame): it goes with it.
     writing_reply(&mut u, id, "With it");
-    let paste = u.app.image_paste_started().expect("pasted into the reply field");
+    let size = png().len() as u64;
+    let paste = browser_paste(&mut u, size);
     u.app.comment_paste_arrived(paste, Ok(png()));
     key(&mut u, Key::Enter, Modifiers::NONE);
     assert_eq!(replies(&u).last().map(|r| r.attachments.len()), Some(1), "posted with the image");
     // Two reads at once: the first reply goes before its image comes, the second waits for its own.
     writing_reply(&mut u, id, "Without");
-    let first = u.app.image_paste_started().expect("pasted into the reply field");
+    let first = browser_paste(&mut u, size);
     key(&mut u, Key::Enter, Modifiers::NONE);
     writing_reply(&mut u, id, "Next");
-    let second = u.app.image_paste_started().expect("pasted into the next reply");
+    let second = browser_paste(&mut u, size);
     u.app.comment_paste_arrived(first, Ok(png()));
     u.frame(vec![]);
     assert_eq!(comments(&u)["pending"], json!([]), "the first image isn't the next reply's");
@@ -1188,7 +1212,7 @@ fn a_browser_paste_goes_only_to_the_composer_it_was_pasted_in() {
     assert_eq!(comments(&u)["pending"], json!([""]), "the second is");
     assert!(replies(&u).iter().find(|r| r.text == "Without").is_some_and(|r| r.attachments.is_empty()));
     // A read that ends after the composer closed goes nowhere: not to the canvas either.
-    let late = u.app.image_paste_started().expect("pasted into the reply field");
+    let late = browser_paste(&mut u, size);
     u.app.ui.comments.close();
     let nodes = u.app.session.doc().unwrap().nodes().count();
     u.app.comment_paste_arrived(late, Ok(png()));
@@ -1198,6 +1222,7 @@ fn a_browser_paste_goes_only_to_the_composer_it_was_pasted_in() {
 
 #[test]
 fn a_browser_paste_has_only_the_room_its_message_has_left() {
+    use figcraft_doc::Attachment;
     let mut s = Session::new();
     let id = add(&mut s, 100.0, 100.0, "Review", "Sam");
     let mut u = Ui::new(s);
@@ -1205,17 +1230,25 @@ fn a_browser_paste_has_only_the_room_its_message_has_left() {
     u.app.ui.comments.show(id);
     u.frames(2, Vec::new);
     writing_reply(&mut u, id, "");
-    let first = u.app.image_paste_started().expect("pasted into the reply field");
-    u.app.comment_paste_arrived(first.clone(), Ok(png()));
+    // An image already with the message takes its room.
+    let small = png().len() as u64;
+    let paste = browser_paste(&mut u, small);
+    u.app.comment_paste_arrived(paste, Ok(png()));
     u.frame(vec![]);
-    let second = u.app.image_paste_started().expect("pasted into the reply field");
-    assert!(first.room() <= figcraft_doc::Attachment::MAX_BYTES && second.room() < first.room(), "{} {}", first.room(), second.room());
-    // A file over it is refused before it is read.
-    assert!(crate::browser_fits("big.png", (second.room() + 1) as f64, second.room()).is_err());
+    let over = |u: &mut Ui, size: u64| matches!(u.app.image_paste_started("big.png", size as f64), Some(Err(_)));
+    assert!(over(&mut u, Attachment::MAX_BYTES - small + 1), "refused before it is read");
+    // Two pastes still being read: together they are more than the room, so the second is refused.
+    let half = (Attachment::MAX_BYTES - small) / 2 + 1;
+    let reading = browser_paste(&mut u, half);
+    assert!(over(&mut u, half), "the first read holds its size");
+    // Once that read ends (here: it couldn't be read), its room is free again.
+    u.app.comment_paste_arrived(reading, Err("unreadable".into()));
+    let again = browser_paste(&mut u, half);
+    u.app.comment_paste_arrived(again, Err("unreadable".into()));
     // Not pasted in a composer: an ordinary paste.
     u.app.ui.comments.close();
     u.frame(vec![]);
-    assert!(u.app.image_paste_started().is_none());
+    assert!(u.app.image_paste_started("pasted.png", small as f64).is_none());
 }
 
 #[test]

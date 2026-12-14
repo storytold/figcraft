@@ -63,23 +63,8 @@ pub fn begin_frame(fig: &mut FigApp, raw_input: &mut RawInput, ctx: &egui::Conte
         p.png = None;
         (p.file.take(), std::mem::take(&mut p.read))
     });
-    let command = |e: &Event| matches!(e, Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.shift || modifiers.alt);
-    if let Some(file) = file.filter(|_| !raw_input.events.iter().any(command)) {
-        raw_input.events.retain(|e| !matches!(e, Event::Key { key: Key::V, pressed: true, .. }));
-        // Pasted into a comment's composer: the image is that composer's, and is read only if its
-        // message has room for it.
-        let comment = fig.image_paste_started();
-        let ctx = ctx.clone();
-        wasm_bindgen_futures::spawn_local(async move {
-            let read = match comment.as_ref().map(|c| figcraft_ui_egui::browser_fits(&file.name(), file.size(), c.room())) {
-                Some(Err(why)) => Err(why),
-                _ => crate::web::read_file(&file).await,
-            };
-            PASTED.with_borrow_mut(|p| p.read.push((comment, read)));
-            ctx.request_repaint();
-        });
-    }
-    // Before the frame draws: an image that arrives with the key that sends its message goes with it.
+    // First what has been read: an image that arrives with the key that sends its message goes
+    // with it (this is before the frame draws), and what it took counts before another paste.
     for (comment, read) in reads {
         match (comment, read) {
             (Some(comment), read) => fig.comment_paste_arrived(comment, read),
@@ -92,6 +77,26 @@ pub fn begin_frame(fig: &mut FigApp, raw_input: &mut RawInput, ctx: &egui::Conte
             }
             (None, Err(why)) => fig.toast(why),
         }
+    }
+    let command = |e: &Event| matches!(e, Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.shift || modifiers.alt);
+    if let Some(file) = file.filter(|_| !raw_input.events.iter().any(command)) {
+        raw_input.events.retain(|e| !matches!(e, Event::Key { key: Key::V, pressed: true, .. }));
+        // Pasted into a comment's composer: the image is that composer's, and is read only if its
+        // message has room for it besides its images and the pastes into it still being read.
+        let comment = match fig.image_paste_started(&file.name(), file.size()) {
+            Some(Err(why)) => {
+                fig.toast(why);
+                return;
+            }
+            Some(Ok(comment)) => Some(comment),
+            None => None,
+        };
+        let ctx = ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let read = crate::web::read_file(&file).await;
+            PASTED.with_borrow_mut(|p| p.read.push((comment, read)));
+            ctx.request_repaint();
+        });
     }
 }
 
