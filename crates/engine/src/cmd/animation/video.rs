@@ -1,7 +1,8 @@
 //! `motion.export {format: "mp4" | "webm"}`: a page's Motion timeline as video, H.264 in an MP4 or
 //! VP9 in a WebM. Each frame is the timeline evaluated at that frame's time and drawn as a PNG
 //! export of the same layers would draw it, over one area that holds every frame, so moving layers
-//! stay in the picture. [`Frames`] is that step, shared by both formats.
+//! stay in the picture. [`Frames`] is that step, shared by both formats. The page's audio tracks
+//! are mixed as the preview plays them and carried as AAC in an MP4, Opus in a WebM.
 
 use super::LaidOutText;
 use super::smil::{export_setting, exported};
@@ -10,7 +11,8 @@ use crate::params::{num, string};
 use crate::{EngineError, Result, Session, bad};
 use figcraft_doc::anim::motion::{self, TimelineSettings};
 use figcraft_doc::{Document, ExportSetting, ExportSize, NodeId};
-use figcraft_format::video::{MAX_SIDE, Mp4Encoder, WebmWriter};
+use figcraft_format::audio::Voice;
+use figcraft_format::video::{CodecId, MAX_SIDE, Mp4Encoder, Soundtrack, WebmWriter};
 use figcraft_geom::Rect;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -34,7 +36,7 @@ pub struct Video {
     /// The encoded picture's size.
     pub width: u32,
     pub height: u32,
-    /// What the video leaves out (a WebM: the page's audio tracks).
+    /// What the video leaves out: audio tracks whose files can't be read or don't fit in memory.
     pub warnings: Vec<String>,
 }
 
@@ -89,6 +91,10 @@ impl Job {
             r["warnings"] = json!(v.warnings);
         } else {
             r["duration"] = json!(v.duration_ms);
+            // An MP4 answers as it always has, and names a track left out only when there is one.
+            if !v.warnings.is_empty() {
+                r["warnings"] = json!(v.warnings);
+            }
         }
         deliver(self.path, &v.bytes, r)
     }
@@ -121,25 +127,26 @@ fn deliver(path: Option<PathBuf>, bytes: &[u8], mut r: Value) -> Result<Value> {
 pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], scale: f64, progress: &dyn Fn(u32, u32)) -> Result<Video> {
     let frames = Frames::new(doc, page, ids, ExportSetting::default(), Some(scale))?;
     let timeline = frames.timeline;
-    let mut video = Mp4Encoder::new(frames.width, frames.height, timeline.fps).map_err(EngineError::Other)?;
+    let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Aac)?;
+    let mut video = Mp4Encoder::with_sound(frames.width, frames.height, timeline.fps, sound).map_err(EngineError::Other)?;
     for i in 0..frames.count {
         video.push(&frames.render(i)?).map_err(EngineError::Other)?;
         progress(i + 1, frames.count);
     }
     let (width, height) = video.size();
     let bytes = video.finish(u64::from(timeline.duration_ms)).map_err(EngineError::Other)?;
-    Ok(Video { bytes, frames: frames.count, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height, warnings: Vec::new() })
+    Ok(Video { bytes, frames: frames.count, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height, warnings })
 }
 
 /// `ids` (on `page`) drawn with `setting` as a VP9 WebM of the page's timeline at `scale`, else at
-/// the setting's size of the area the frames cover; refused as [`mp4`] is. Its `warnings` name the
-/// page's audio tracks, which it leaves out. `progress` hears (frames drawn, frames in all) after
-/// each frame.
+/// the setting's size of the area the frames cover, with the page's sound as Opus; refused as
+/// [`mp4`] is. `progress` hears (frames drawn, frames in all) after each frame.
 pub fn webm(doc: &Document, page: NodeId, ids: &[NodeId], setting: ExportSetting, scale: Option<f64>, progress: &dyn Fn(u32, u32)) -> Result<Video> {
     let frames = Frames::new(doc, page, ids, setting, scale)?;
     let timeline = frames.timeline;
+    let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Opus)?;
     let encode_err = |e: String| EngineError::Other(format!("WebM export failed: {e}"));
-    let mut out = WebmWriter::new(frames.width, frames.height, timeline.fps).map_err(encode_err)?;
+    let mut out = WebmWriter::with_sound(frames.width, frames.height, timeline.fps, sound).map_err(encode_err)?;
     for i in 0..frames.count {
         out.push(&frames.render(i)?).map_err(encode_err)?;
         progress(i + 1, frames.count);
@@ -147,13 +154,37 @@ pub fn webm(doc: &Document, page: NodeId, ids: &[NodeId], setting: ExportSetting
     // The size encoded: an odd side is a pixel larger than the render.
     let (width, height) = out.size();
     let bytes = out.finish().map_err(encode_err)?;
-    // shortcut: the video carries pictures only; mux the page's audio tracks once craft-audio encodes Opus or Vorbis.
-    let warnings: Vec<String> = match doc.node(page).map_or(0, |n| motion::audio_of(n).len()) {
-        0 => Vec::new(),
-        1 => vec!["the timeline's audio track is not in the video: the WebM export writes pictures only".into()],
-        n => vec![format!("the timeline's {n} audio tracks are not in the video: the WebM export writes pictures only")],
-    };
     Ok(Video { bytes, frames: frames.count, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height, warnings })
+}
+
+/// The sound of `page`'s audio tracks over the first `duration_ms` of its timeline, encoded as
+/// `codec`: `None` when no track plays in that time. Each track's file is decoded as the timeline
+/// reaches it, so only the samples around where the tracks play are held, however long or many
+/// they are. A track whose file is missing or can't be read is left out, one that stops early or
+/// plays only past its file's end is kept, and each is named in the warnings.
+fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId) -> Result<(Option<Soundtrack>, Vec<String>)> {
+    let tracks = doc.node(page).map(motion::audio_of).unwrap_or_default();
+    let mut warnings = Vec::new();
+    // Each track heard in the video (a track that starts at or after the end of the timeline
+    // isn't), with its file.
+    let voices: Vec<Voice> = tracks
+        .iter()
+        .filter(|t| t.start_ms < duration_ms)
+        .filter_map(|track| match doc.images.get(&track.source).and_then(|i| i.bytes()) {
+            Some(bytes) => Some(Voice { track: track.clone(), bytes }),
+            None => {
+                warnings.push(format!("the audio track {} is not in the video: the sound file is missing from this document", track.name));
+                None
+            }
+        })
+        .collect();
+    if voices.is_empty() {
+        return Ok((None, warnings));
+    }
+    let (sound, lost) =
+        Soundtrack::encode(&voices, duration_ms, codec).map_err(|e| EngineError::Other(format!("the timeline's sound can't be encoded: {e}")))?;
+    warnings.extend(lost.into_iter().filter_map(|(i, why)| voices.get(i).map(|v| format!("the audio track {} {why}", v.track.name))));
+    Ok((sound, warnings))
 }
 
 /// The frames of a video export: `ids` through the page's timeline, one per frame of its rate,
@@ -258,4 +289,71 @@ fn fits(area: Rect, scale: f64, frames: u32) -> Result<(u32, u32)> {
         ));
     }
     Ok((w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CodecId, soundtrack};
+    use crate::Session;
+    use base64::Engine as _;
+    use serde_json::json;
+
+    /// Two tracks playing the same part of the same file are both heard, each at its own place,
+    /// whichever comes first.
+    #[test]
+    fn tracks_playing_the_same_part_of_a_file_are_each_heard_at_their_place() {
+        // A second of silence, then a second of tone.
+        let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav_after(1000, 1000, 8000));
+        // The same 150 ms of the file from two places on a 500 ms timeline. From 400 ms the end of the timeline cuts the part to 100
+        // ms, inside the other's; that track comes first the second time.
+        for (starts, quiet) in [([0, 300], (190, 270)), ([400, 0], (190, 370))] {
+            let mut s = Session::new();
+            for start in starts {
+                let id = s.execute("motion.audio", &json!({"data": wav})).expect("add")["id"].clone();
+                s.execute("motion.audioUpdate", &json!({"id": id, "start": start, "trimIn": 1000, "trimOut": 1150})).expect("trim");
+            }
+            let page = s.ds().expect("doc").page;
+            let (sound, warnings) = soundtrack(s.doc().expect("doc"), page, 500, CodecId::Opus).expect("a soundtrack");
+            assert!(warnings.is_empty(), "{starts:?}: both tracks play: {warnings:?}");
+            // Heard through a WebM of one white frame.
+            let mut webm = figcraft_format::video::WebmWriter::with_sound(2, 2, 2, sound).expect("a writer");
+            webm.push(&[255; 16]).expect("a frame");
+            let bytes = webm.finish().expect("a file");
+            let heard = figcraft_format::audio::decode(&bytes, usize::MAX, &std::sync::atomic::AtomicBool::new(false)).expect("its sound");
+            let loudest = |from: u32, to: u32| {
+                let at = |ms: u32| (ms * heard.rate / 1000) as usize;
+                heard.frames[at(from)..at(to)].iter().fold(0.0f32, |m, [l, r]| m.max(l.abs()).max(r.abs()))
+            };
+            let at = |start: u32| loudest(start + 20, start + 90);
+            let (first, second, between) = (at(starts[0]), at(starts[1]), loudest(quiet.0, quiet.1));
+            assert!(first > 0.2 && second > 0.2, "{starts:?}: both tracks are heard: {first} {second}");
+            assert!(between < first / 10.0, "{starts:?}: quiet between them: {between}");
+        }
+    }
+
+    /// Chained overlapping parts of one file, each played by its own track, are all heard: each
+    /// track's file is decoded as it plays, so none is left out for the sound the others hold.
+    #[test]
+    fn overlapping_parts_of_one_file_are_all_heard() {
+        let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav_after(1000, 1000, 8000));
+        let mut s = Session::new();
+        for (name, start, trim_in, trim_out) in [("First", 0, 1000, 1150), ("Second", 250, 1100, 1250), ("Third", 500, 1200, 1400)] {
+            let id = s.execute("motion.audio", &json!({"data": wav, "name": name})).expect("add")["id"].clone();
+            s.execute("motion.audioUpdate", &json!({"id": id, "start": start, "trimIn": trim_in, "trimOut": trim_out})).expect("trim");
+        }
+        let page = s.ds().expect("doc").page;
+        let (sound, warnings) = soundtrack(s.doc().expect("doc"), page, 800, CodecId::Opus).expect("a soundtrack");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut webm = figcraft_format::video::WebmWriter::with_sound(2, 2, 2, sound).expect("a writer");
+        webm.push(&[255; 16]).expect("a frame");
+        let heard = figcraft_format::audio::decode(&webm.finish().expect("a file"), usize::MAX, &std::sync::atomic::AtomicBool::new(false))
+            .expect("its sound");
+        let loudest = |from: u32, to: u32| {
+            let at = |ms: u32| (ms * heard.rate / 1000) as usize;
+            heard.frames[at(from)..at(to)].iter().fold(0.0f32, |m, [l, r]| m.max(l.abs()).max(r.abs()))
+        };
+        let (first, second, third, after) = (loudest(20, 130), loudest(270, 380), loudest(520, 680), loudest(720, 790));
+        assert!(first > 0.2 && second > 0.2 && third > 0.2, "every track is heard: {first} {second} {third}");
+        assert!(after < first / 10.0, "quiet after the last: {after}");
+    }
 }
