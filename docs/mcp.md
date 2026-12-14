@@ -235,12 +235,13 @@ Each may be given more than once, as `--flag DIR` or `--flag=DIR`:
   `--automation-allow-server` flags name. One exception: a root on a network
   share (a UNC path such as `\\server\share\…`, or a mounted network drive) is still a root, so
   reading and writing inside it reaches that file server, and saving there sends the document to
-  it. Give only roots you would let the agent's files go to. Inside a UNC *write* root,
-  confined folder creation and file writes through the shared writer (exports) are refused
-  with an error naming the root: creating folders and the commit rename cannot be anchored
-  to a handle on a network share yet (cap-std#453), so they are not done through a pathname
-  a concurrent change could redirect outside the root. Reading inside such a root is
-  unaffected.
+  it. Give only roots you would let the agent's files go to. Inside a write root *spelled as
+  a UNC path* (`\\server\share\…`, `\\?\UNC\…`), confined folder creation and file writes
+  through the shared writer (exports) are refused with an error naming the root: creating
+  folders and the commit rename cannot be anchored to a handle on a network share yet
+  (cap-std#453), so they are not done through a pathname a concurrent change could redirect
+  outside the root. A share mounted under an ordinary path is not detected by spelling and
+  does not take that branch; reading inside either kind of root is unaffected.
 - **Joining and publishing on one approved server:** add one or more
   `--automation-allow-server wss://figcraft.example.com/` flags. Each URL must be a `ws://` or
   `wss://` server address with no query or key. A join link, or the server address of

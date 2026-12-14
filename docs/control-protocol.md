@@ -145,7 +145,8 @@ by scheme, host, port and path prefix as `docs/mcp.md` › Confining file access
 applies with a root, and a malformed one stops the app at startup. A root on a network share (a UNC path such as
 `\\server\share\…`, or a mounted network drive) is the exception: files read and written inside it,
 documents saved there included, go to that file server. Confined folder creation and shared-writer
-exports under such a root are refused, though (they cannot be anchored to a handle on a share yet);
+exports under a root spelled as a UNC path are refused, though (they cannot be anchored to a handle
+on a share yet; a share mounted under an ordinary path does not take that branch);
 see `docs/mcp.md` › Confining file access. Without the flags nothing changes. The flags arrived in FigCraft 0.7.0: 0.6.0 and earlier ignore
 them and confine nothing.
 
