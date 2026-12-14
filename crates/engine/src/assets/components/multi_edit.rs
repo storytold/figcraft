@@ -800,27 +800,78 @@ fn origin(n: &Node) -> Point {
 }
 
 /// The layer of `theirs` that `id` (one of `mine`) pairs with: each layer of one list pairs with
-/// at most one of the other, the nearest pairs first (by where they sit), so a layer a variant
-/// leaves out leaves its neighbour unpaired rather than taking it.
+/// at most one of the other, as many pairs as the shorter list has layers, and of those pairings
+/// the one that moves the layers least in all (the least sum of squared distances between where
+/// they sit). Rows a variant shifts together keep their order, and a layer a variant leaves out
+/// leaves the layer nearest its place unpaired rather than taking it.
 fn paired(mine: &[&Node], theirs: &[&Node], id: NodeId) -> Option<NodeId> {
-    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
-    for (i, a) in mine.iter().enumerate() {
-        for (j, b) in theirs.iter().enumerate() {
-            pairs.push(((origin(a) - origin(b)).hypot2(), i, j));
+    let k = mine.iter().position(|n| n.id == id)?;
+    let cost = |i: usize, j: usize| (origin(mine[i]) - origin(theirs[j])).hypot2();
+    if mine.len() <= theirs.len() {
+        let to = least_moving(mine.len(), theirs.len(), cost)?;
+        to.get(k).map(|j| theirs[*j].id)
+    } else {
+        let to = least_moving(theirs.len(), mine.len(), |j, i| cost(i, j))?;
+        to.iter().position(|i| *i == k).map(|j| theirs[j].id)
+    }
+}
+
+/// The pairing of `rows` rows with as many of `cols` columns (`rows <= cols`) whose summed `cost`
+/// is least: the column of each row. The Hungarian method with potentials, `O(rows² · cols)`.
+fn least_moving(rows: usize, cols: usize, cost: impl Fn(usize, usize) -> f64) -> Option<Vec<usize>> {
+    // 1-based, as the method is written: row and column 0 stand for "none yet".
+    let (mut u, mut v) = (vec![0.0; rows + 1], vec![0.0; cols + 1]);
+    let (mut row_of, mut way) = (vec![0usize; cols + 1], vec![0usize; cols + 1]);
+    for r in 1..=rows {
+        row_of[0] = r;
+        let mut col = 0;
+        let (mut least, mut seen) = (vec![f64::INFINITY; cols + 1], vec![false; cols + 1]);
+        loop {
+            seen[col] = true;
+            let row = row_of[col];
+            let (mut delta, mut next) = (f64::INFINITY, 0);
+            for c in 1..=cols {
+                if seen[c] {
+                    continue;
+                }
+                let reduced = cost(row - 1, c - 1) - u[row] - v[c];
+                if reduced < least[c] {
+                    (least[c], way[c]) = (reduced, col);
+                }
+                if least[c] < delta {
+                    (delta, next) = (least[c], c);
+                }
+            }
+            // No column left to reach (more rows than columns, or a cost that isn't a number).
+            if next == 0 {
+                return None;
+            }
+            for c in 0..=cols {
+                if seen[c] {
+                    u[row_of[c]] += delta;
+                    v[c] -= delta;
+                } else {
+                    least[c] -= delta;
+                }
+            }
+            col = next;
+            if row_of[col] == 0 {
+                break;
+            }
+        }
+        while col != 0 {
+            let prev = way[col];
+            row_of[col] = row_of[prev];
+            col = prev;
         }
     }
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-    let (mut used_mine, mut used_theirs) = (vec![false; mine.len()], vec![false; theirs.len()]);
-    for (_, i, j) in pairs {
-        if used_mine[i] || used_theirs[j] {
-            continue;
-        }
-        (used_mine[i], used_theirs[j]) = (true, true);
-        if mine[i].id == id {
-            return Some(theirs[j].id);
+    let mut to = vec![0; rows];
+    for c in 1..=cols {
+        if row_of[c] != 0 {
+            to[row_of[c] - 1] = c - 1;
         }
     }
-    None
+    Some(to)
 }
 
 /// The layers Select matching layers in all variants pairs with layer `id` inside a variant, in

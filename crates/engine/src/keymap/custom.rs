@@ -167,11 +167,22 @@ fn overlap(a: Context, b: Context) -> bool {
     a == b || a == Context::Both || b == Context::Both
 }
 
+/// Where `id`'s keys work: its context and the files it runs in.
+fn reach(id: &str) -> (Context, Scope) {
+    KEYS.iter().find(|b| b.id == id).map_or((Context::Canvas, Scope::Any), |b| (b.context, b.scope))
+}
+
+/// Whether the keys of `a` and `b` work in a context and a file in common, so one chord cannot
+/// run both.
+fn live_together(a: &str, b: &str) -> bool {
+    let ((ca, sa), (cb, sb)) = (reach(a), reach(b));
+    overlap(ca, cb) && sa.overlaps(sb)
+}
+
 /// The other commands `spec` already runs on `platform` where `id`'s keys work (in the same
 /// context and the same files).
 pub fn holders(id: &str, spec: &str, platform: Platform) -> Vec<&'static str> {
-    let own = KEYS.iter().find(|b| b.id == id);
-    let (context, scope) = own.map_or((Context::Canvas, Scope::Any), |b| (b.context, b.scope));
+    let (context, scope) = reach(id);
     let mut out = Vec::new();
     for b in active().filter(|b| b.id != id && overlap(b.context, context) && b.scope.overlaps(scope)) {
         if b.keys(platform).iter().any(|k| same_chord(k, spec, platform)) && !out.contains(&b.id) {
@@ -380,7 +391,6 @@ fn read_file(v: &Value) -> std::result::Result<(Keys, Vec<String>), String> {
             warnings.push(format!("`{id}`: its keys must be a list; left out"));
             continue;
         };
-        let context = KEYS.iter().find(|b| b.id == id).map_or(Context::Canvas, |b| b.context);
         // A key the canvas keeps is still the command's own when it is one of its defaults (Shift+0
         // of Zoom to 100% once Cmd+0 went to another command): kept, as the panel keeps it.
         let own_defaults = defaults(id, platform);
@@ -395,10 +405,7 @@ fn read_file(v: &Value) -> std::result::Result<(Keys, Vec<String>), String> {
                 warnings.push(format!("`{id}`: `{key}` stays with the canvas and the panels; left out"));
                 continue;
             }
-            let shared = out.iter().find(|(other, keys)| {
-                let theirs = KEYS.iter().find(|b| b.id == other.as_str()).map_or(Context::Canvas, |b| b.context);
-                overlap(theirs, context) && keys.iter().any(|x| same_chord(x, &key, platform))
-            });
+            let shared = out.iter().find(|(other, keys)| live_together(id, other) && keys.iter().any(|x| same_chord(x, &key, platform)));
             if let Some((other, _)) = shared {
                 warnings.push(format!("`{id}`: `{key}` is already `{other}`'s in this file; left out"));
                 continue;

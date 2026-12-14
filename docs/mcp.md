@@ -3519,8 +3519,9 @@ turned off 0°.
   variant included) and its match in every other variant of its set, so one edit reaches them all:
   the layer of the same type at the same name path, or for a text layer still named by its
   characters, the such text of the same text style (link, font, size, spacing, case, axes) in the
-  parent at the same name path that it pairs with by x and y (the nearest pairs first, each text
-  in one pair at most), whatever it reads; a variant with no such text left for it adds none. It
+  parent at the same name path that it pairs with by x and y (each text in one pair at most, the
+  pairing that moves the texts least in all, so rows a variant shifts together keep their
+  order), whatever it reads; a variant with no such text left for it adds none. It
   is refused unless the first selected layer is inside a variant.
 - **Transform gestures**: with `pointer`, `shift` keeps proportions, `alt` resizes from the centre
   (both together too), dragging past the opposite edge flips (several layers mirror and flip);

@@ -208,6 +208,28 @@ fn select_matching_pairs_an_unnamed_text_with_the_one_where_it_sits_when_a_varia
 }
 
 #[test]
+fn select_matching_keeps_unnamed_texts_in_order_when_a_variant_shifts_them_together() {
+    let mut s = Session::new();
+    // A heading above a body text; the second variant moves both down by one row, so its heading
+    // sits exactly where the first variant's body does.
+    let variants = sized_set(&mut s, &["A", "B"], |s, f, size| {
+        let shift = if size == "A" { 0 } else { 20 };
+        ex(s, "text.create", json!({"text": format!("Heading {size}"), "x": 10, "y": shift, "parent": f}));
+        ex(s, "text.create", json!({"text": format!("Body {size}"), "x": 10, "y": 20 + shift, "parent": f}));
+    });
+    let by_y = |s: &Session, v: NodeId| {
+        let mut k = kids(s, v);
+        k.sort_by(|a, b| y_of(s, *a).total_cmp(&y_of(s, *b)));
+        k
+    };
+    let (a, b) = (by_y(&s, variants[0]), by_y(&s, variants[1]));
+    assert!(y_of(&s, b[0]) > y_of(&s, a[0]) + 10.0, "the second variant's rows moved down");
+    assert_eq!(select_in_variants(&mut s, &[a[0]]), [a[0], b[0]], "heading to heading, not to the body now in its place");
+    assert_eq!(select_in_variants(&mut s, &[a[1]]), [a[1], b[1]], "body to body");
+    assert_eq!(select_in_variants(&mut s, &[b[0]]), [b[0], a[0]], "and back");
+}
+
+#[test]
 fn select_matching_pairs_unnamed_texts_by_their_x_and_y_whatever_their_width() {
     let mut s = Session::new();
     // The first variant's short label is a long one in the second, from the same x and y; another
