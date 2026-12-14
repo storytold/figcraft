@@ -2262,13 +2262,16 @@ fn send_button(ui: &mut Ui, t: &Tokens, running: bool, enabled: bool) -> bool {
 
 /// Filter model ids and the CLI's optional default row (an empty model id), keeping the
 /// selected option first when it matches. The default stays before the other unselected models.
-fn matching_models<'a>(models: &'a [String], current: &str, query: &str, default_label: Option<&str>) -> Vec<&'a str> {
+fn matching_models<'a>(models: &'a [String], current: &'a str, query: &str, default_label: Option<&str>) -> Vec<&'a str> {
     let mut matches = Vec::new();
+    // The active model may have been entered manually or omitted by a refreshed provider list.
+    if !current.is_empty() && current.to_lowercase().contains(query) {
+        matches.push(current);
+    }
     if default_label.is_some_and(|label| label.to_lowercase().contains(query)) {
         matches.push("");
     }
-    matches.extend(models.iter().map(String::as_str).filter(|model| !model.is_empty() && model.to_lowercase().contains(query)));
-    matches.sort_by_key(|model| *model != current);
+    matches.extend(models.iter().map(String::as_str).filter(|model| !model.is_empty() && *model != current && model.to_lowercase().contains(query)));
     matches
 }
 
@@ -2284,6 +2287,17 @@ mod model_search_tests {
         assert_eq!(names("small"), ["openai/gpt-small"]);
         assert!(names("missing").is_empty());
         assert_eq!(names(""), ["openai/gpt-large", "openai/gpt-small", "other/model", "OPENAI/another"]);
+    }
+
+    #[test]
+    fn manually_selected_model_survives_provider_refresh() {
+        let models = ["sonnet", "haiku"].map(String::from);
+        assert_eq!(matching_models(&models, "custom/opus", "", Some("Default model")), ["custom/opus", "", "sonnet", "haiku"]);
+        assert_eq!(matching_models(&models, "custom/opus", "custom/opus", None), ["custom/opus"]);
+        assert_eq!(matching_models(&models, "custom/opus", "sonnet", None), ["sonnet"]);
+        assert_eq!(matching_models(&[], "custom/opus", "", None), ["custom/opus"]);
+        let refreshed = ["sonnet", "custom/opus", "haiku"].map(String::from);
+        assert_eq!(matching_models(&refreshed, "custom/opus", "", None), ["custom/opus", "sonnet", "haiku"]);
     }
 
     #[test]
