@@ -57,6 +57,9 @@ pub struct Tokens {
     /// The ring around the control with the keyboard (keyboard navigation): at least 3:1 against
     /// the panels and the canvas.
     pub focus: Color32,
+    /// Tab group colours, in the order of `figcraft_engine::tab_groups::COLORS`: at least 3:1
+    /// against the tab bar and the tab in front.
+    pub tab_groups: [Color32; 8],
 }
 
 /// FigCraft's brand green for solid surfaces.
@@ -148,6 +151,16 @@ impl Tokens {
             menu_hover: ACCENT,
             menu_dim: Color32::from_rgb(0x9A, 0x9A, 0x9A),
             focus: Color32::from_rgb(0x00, 0x7A, 0x56),
+            tab_groups: [
+                Color32::from_rgb(0x6E, 0x6E, 0x6E),
+                Color32::from_rgb(0x1F, 0x63, 0xD6),
+                Color32::from_rgb(0x7A, 0x3F, 0xD8),
+                Color32::from_rgb(0xC2, 0x28, 0x7A),
+                Color32::from_rgb(0xC9, 0x30, 0x2C),
+                Color32::from_rgb(0xB3, 0x54, 0x00),
+                Color32::from_rgb(0x8A, 0x6D, 0x00),
+                Color32::from_rgb(0x00, 0x87, 0x5F),
+            ],
         }
     }
 
@@ -196,6 +209,16 @@ impl Tokens {
             menu_hover: ACCENT,
             menu_dim: Color32::from_rgb(0x9A, 0x9A, 0x9A),
             focus: BRAND,
+            tab_groups: [
+                Color32::from_rgb(0xA0, 0xA0, 0xA0),
+                Color32::from_rgb(0x6E, 0xA8, 0xFF),
+                Color32::from_rgb(0xB8, 0x8C, 0xFF),
+                Color32::from_rgb(0xFF, 0x7A, 0xB8),
+                Color32::from_rgb(0xFF, 0x7A, 0x70),
+                Color32::from_rgb(0xFF, 0xA2, 0x4D),
+                Color32::from_rgb(0xF5, 0xD0, 0x4A),
+                Color32::from_rgb(0x3D, 0xDC, 0x97),
+            ],
         }
     }
 

@@ -141,6 +141,9 @@ pub enum Action {
     Send,
     /// Send this text (a suggestion) as the request.
     SendText(String),
+    /// Send this text as a request that edits the selection in place: one version, whatever the
+    /// Versions setting says (the tone dial's rewrite).
+    SendInPlace(String),
     Stop,
     /// Undo, or redo, the canvas changes of the answer at this entry.
     UndoChanges(usize),
@@ -226,6 +229,8 @@ pub(crate) struct SentRequest {
     skills: Vec<String>,
     image_names: Vec<String>,
     images: Vec<figcraft_agent::neutral::Image>,
+    /// It went as one version, whatever the Versions setting says (an edit in place).
+    one_version: bool,
 }
 
 /// An API-key connection being tried: the preset, and the provider with its model list once the
@@ -289,11 +294,16 @@ pub struct Chat {
     mention_closed: Option<usize>,
     /// What kind of layers are selected, for the suggestions above the composer.
     sel_kind: SelKind,
+    /// The tone dial's position for rewriting selected text: formal (-1) to casual (1), and
+    /// concise (-1) to expanded (1).
+    pub(crate) tone: [f64; 2],
     /// The design system summary last sent in this conversation (its hash): sent again only
     /// when it changed.
     design_sent: Option<u64>,
     /// Instructions for the model that go with the next request without showing in its bubble.
     hidden: Option<String>,
+    /// The next request edits the selection in place: it goes as one version.
+    one_version: bool,
     /// The skills: built in and the person's own (`agent-skills/` beside `agents.json`).
     pub(crate) skills: Vec<figcraft_agent::skills::Skill>,
     skills_dir: Option<PathBuf>,
@@ -1613,6 +1623,15 @@ impl Chat {
                             ui.add_space(4.0);
                         }
                     }
+                    // The tone dial for selected text, beside the Rewrite request. It shows without
+                    // a model too, to say what it needs.
+                    if self.sel_kind == SelKind::Text && !layers.is_empty() && self.images.is_empty() && !self.running && self.draft.trim().is_empty() {
+                        let ready = self.ready();
+                        if let Some(a) = tone_dial(ui, t, &mut self.tone, ready) {
+                            *action = Some(a);
+                        }
+                        ui.add_space(4.0);
+                    }
                     let id = ui.scope_id().with("agent-composer");
                     self.composer_id = Some(id);
                     // The layers an @ names, or the skills a / names: arrows move, Enter or Tab
@@ -2870,6 +2889,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             app.chat.draft = text;
             send(app, ctx);
         }
+        Some(Action::SendInPlace(text)) => send_in_place(app, ctx, text),
         Some(Action::Stop) => app.chat.stop_all(),
         Some(Action::UndoChanges(i)) => undo_changes(app, i, true),
         Some(Action::RedoChanges(i)) => undo_changes(app, i, false),
@@ -3024,7 +3044,16 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
     }
 }
 
+/// Send `text` as a request that edits the selection in place (the tone dial's rewrite): one
+/// version, whatever the Versions setting says, with the selection and its own undo as usual.
+pub(crate) fn send_in_place(app: &mut FigApp, ctx: &egui::Context, text: String) {
+    app.chat.draft = text;
+    app.chat.one_version = true;
+    send(app, ctx);
+}
+
 fn send(app: &mut FigApp, ctx: &egui::Context) {
+    let in_place = std::mem::take(&mut app.chat.one_version);
     let text = app.chat.draft.trim().to_string();
     if text.is_empty() {
         return;
@@ -3049,6 +3078,7 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     }
     // Try again repeats the request as it went: its instructions, skills and images, not what the
     // composer holds now.
+    let in_place = retry.as_ref().map_or(in_place, |r| r.one_version);
     let (hidden, skill_names, image_names, images) = match retry {
         Some(r) => (r.hidden, r.skills, r.image_names, r.images),
         None => {
@@ -3071,8 +3101,9 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         skills: skill_names.clone(),
         image_names: image_names.clone(),
         images: images.clone(),
+        one_version: in_place,
     });
-    let variants = app.chat.agents.variants.clamp(1, 3);
+    let variants = if in_place { 1 } else { app.chat.agents.variants.clamp(1, 3) };
     let mut model_text = text.clone();
     if !hidden.trim().is_empty() {
         model_text.push_str("\n\n");
@@ -3203,6 +3234,9 @@ fn ask_row(ui: &mut Ui, t: &Tokens, text: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(4), t.hover);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, CornerRadius::same(4), Stroke::new(2.0, t.focus), egui::StrokeKind::Inside);
     }
     ui.painter().text(pos2(rect.min.x + 4.0, rect.center().y), egui::Align2::LEFT_CENTER, "↳", regular(10.5), t.text_tertiary);
     let shown = widgets::elide_font(ui, text, (w - 22.0).max(30.0), regular(10.5));
@@ -3499,6 +3533,109 @@ fn selection_asks(kind: SelKind) -> &'static [&'static str] {
         SelKind::Frame => FRAME_ASKS,
         SelKind::Other => OTHER_ASKS,
     }
+}
+
+/// The tone dial's steps along each axis, as the dial names them.
+const TONE_FORMALITY: [&str; 5] = [
+    crate::i18n::tr_noop("very formal"),
+    crate::i18n::tr_noop("formal"),
+    crate::i18n::tr_noop("neutral"),
+    crate::i18n::tr_noop("casual"),
+    crate::i18n::tr_noop("very casual"),
+];
+const TONE_LENGTH: [&str; 5] = [
+    crate::i18n::tr_noop("very concise"),
+    crate::i18n::tr_noop("concise"),
+    crate::i18n::tr_noop("same length"),
+    crate::i18n::tr_noop("expanded"),
+    crate::i18n::tr_noop("very expanded"),
+];
+/// What each length step asks of the model.
+const TONE_LENGTH_ASK: [&str; 5] = [
+    crate::i18n::tr_noop("much shorter than it is now"),
+    crate::i18n::tr_noop("shorter than it is now"),
+    crate::i18n::tr_noop("about as long as it is now"),
+    crate::i18n::tr_noop("longer than it is now"),
+    crate::i18n::tr_noop("much longer than it is now"),
+];
+
+/// The step (0 to 4) a dial axis at `v` (-1 to 1) is on.
+pub(crate) fn tone_step(v: f64) -> usize {
+    if v.is_nan() {
+        return 2;
+    }
+    // Inside -1..=1, so the rounded value is 0 to 4.
+    ((v.clamp(-1.0, 1.0) + 1.0) * 2.0).round() as usize
+}
+
+/// The dial's position in words, as it shows and is announced: "Tone: casual, expanded".
+pub(crate) fn tone_label(tone: [f64; 2]) -> String {
+    trf("Tone: {formality}, {length}", &[("formality", &tr(TONE_FORMALITY[tone_step(tone[0])])), ("length", &tr(TONE_LENGTH[tone_step(tone[1])]))])
+}
+
+/// The rewrite request the dial sends for its position.
+pub(crate) fn tone_prompt(tone: [f64; 2]) -> String {
+    trf(
+        "Rewrite the selected copy in a {formality} tone and make it {length}. Keep what it says, and edit the text layers in place.",
+        &[("formality", &tr(TONE_FORMALITY[tone_step(tone[0])])), ("length", &tr(TONE_LENGTH_ASK[tone_step(tone[1])]))],
+    )
+}
+
+/// The tone dial for selected text: a slider from formal to casual and one from concise to
+/// expanded (the arrow keys move each one along its axis), the tone they make, and the button
+/// that asks for the rewrite. Without a model it says so in place of the button.
+pub(crate) fn tone_dial(ui: &mut Ui, t: &Tokens, tone: &mut [f64; 2], ready: bool) -> Option<Action> {
+    let axes = [
+        (tr("Formal"), tr("Casual"), tr("Formal to casual"), "agent-tone-formality"),
+        (tr("Concise"), tr("Expanded"), tr("Concise to expanded"), "agent-tone-length"),
+    ];
+    let font = regular(10.0);
+    let side = axes
+        .iter()
+        .flat_map(|(a, b, _, _)| [*a, *b])
+        .map(|s| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text).size().x)
+        .fold(0.0_f32, f32::max)
+        + 4.0;
+    for (i, (start, end, name, key)) in axes.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let lead = ui.add_sized(vec2(side, 20.0), egui::Label::new(RichText::new(*start).font(font.clone()).color(t.text_secondary)));
+            a11y::label(&lead, start);
+            let w = (ui.available_width() - side - 4.0).max(40.0);
+            let id = ui.scope_id().with(*key);
+            if let Some((v, _)) = widgets::slider(ui, id, -1.0..=1.0, Some(0.0), Some(tone[i]), w, name) {
+                // A double-click puts the axis back in the middle. A slider that was clicked takes
+                // the keyboard, so the arrows go on from where the pointer put it; one that has it
+                // keeps its arrow lock (asking again would drop it, and the next arrow would move
+                // the keyboard away).
+                tone[i] = v.unwrap_or(0.0).clamp(-1.0, 1.0);
+                if !ui.memory(|m| m.has_focus(id)) {
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
+            }
+            let trail = ui.add_sized(vec2(side, 20.0), egui::Label::new(RichText::new(*end).font(font.clone()).color(t.text_secondary)));
+            a11y::label(&trail, end);
+        });
+    }
+    let label = tone_label(*tone);
+    let mut picked = None;
+    if ready {
+        let resp = ui.label(RichText::new(&label).font(regular(10.0)).color(t.text_secondary));
+        a11y::announce(&resp, &label);
+        let ask = tr("Rewrite in this tone");
+        if ask_row(ui, t, ask) {
+            picked = Some(Action::SendInPlace(tone_prompt(*tone)));
+        }
+    } else {
+        let why = trf("{tone}. Connect a model to rewrite the text in this tone.", &[("tone", &label)]);
+        let resp = ui.label(RichText::new(&why).font(regular(10.0)).color(t.text_secondary));
+        a11y::announce(&resp, &why);
+        let connect = tr("Connect a model…");
+        if ask_row(ui, t, connect) {
+            picked = Some(Action::OpenSettings);
+        }
+    }
+    picked
 }
 
 /// Undo (or redo) the canvas changes of the answer at entry `i`, all its steps at once.

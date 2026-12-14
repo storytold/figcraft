@@ -353,6 +353,9 @@ whatever FigCraft's settings say, as above.
   (Cmd/Ctrl+L, also in the layer's right-click menu under Copy as) copies it: `figcraft://node/12`.
   A user can paste that link into a prompt and it works as any tool's `id`/`ids`, and as the
   layer's resource (#2295). It names the layer in the file in front (or the `document` given).
+  It works the other way too: an id or link a tool returned, typed or pasted into the Actions
+  palette (Cmd/Ctrl+K), offers that layer first, and Enter selects it (opening its page) and
+  zooms to it; a page's id opens the page (#3628).
 - `create_node` and `set_properties` take `x`/`y` **relative to the parent frame** (the page when
   there is none, so they are page coordinates then). Groups and boolean groups have no coordinate
   space of their own: a layer in a group is placed in the frame (or on the page) the group is in.
@@ -871,6 +874,7 @@ a later step can use `{"$step": 0, "field": "ids/0"}` to target the first match.
 | `run_command {command, params}` | Run any command (e.g. `align.left`, `layout.add`, `component.create`, `instance.place` (drop an instance at a page point into the frame or auto layout slot under it), `component.exposeInstance` / `instance.exposed` (nested instance properties on instances), `component.makeSlot` / `instance.slotInsert` / `instance.resetSlot` (slots, below), `inspect.code` (CSS, HTML + CSS for a whole frame, React, Leptos, Vue, SwiftUI, Jetpack Compose, Android layout XML (`android`), ArkUI or Flutter for a layer; components take their properties as parameters and instances are calls, see Developer Mode below), `inspect.properties` (layout, auto layout, typography, fills, strokes and effects with their style and variable names; `colorFormat`: hex, rgb, css, hsl or hsb), `inspect.assets` (layers under the selection with export settings, icons and images, each with its `kind`), `inspect.code` takes `unit: rem` and `rootFontSize` for CSS, HTML, React, Leptos and Vue, `style.create`, `variable.bind`, `variable.update` (rename, describe, scope), `variable.set` with `{alias}` or a colour calculation (`{alpha}`, `{mix}`), `variable.renameMode` / `variable.removeMode`, `variable.deleteCollection`, `proto.interaction.add`, `codeConnect.set` (components linked to real code, see Developer Mode below)). |
 | `batch {commands: [{command, params}], label?}` | Several commands as one undo step (`command.batch`), which keeps one copy of the document however many steps there are (an `edit.undo` step undoes the batch's edits so far together); all-or-nothing for open documents and their document state. Failed inner commands are removed from the journal; preferences, clipboard, tool state and UI requests are not rolled back. A step can use what an earlier step returned: name it with `"as": "card"` and `{"$ref": "card"}` anywhere in a later step's params becomes the `id` in its result (`{"$step": n}` does the same by zero-based position); `"field"` takes another key or a slash path such as `ids/0` (see Step references below). |
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, fields?, outline?}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `fields` / `outline` shrink `node` as they do for `get_node`; a bad option is an error and creates nothing. |
+| `mermaid_to_board {source, x?, y?}` | A Mermaid flowchart as editable board objects on the open board: shapes with text joined by connectors that follow them, laid out along the diagram's direction, in one undo step (`board.mermaid`, below under Boards). Returns `{direction, ids, nodes, connectors}`; what a board can't draw is refused with the reason. |
 | `set_properties {ids, props, fields?, outline?}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers (up to 20) and `warnings` (a fontFamily that isn't installed, with where to get it; a fontStyle that draws in another face), which `fields` / `outline` shrink as they do for `get_node`; a bad option is an error and sets nothing. |
 | `create_node {type, x, y, width, height, parent, index, name, text, path, props, children}` | Create a frame, rectangle, ellipse, polygon, star, line, arrow, text, vector, section, component or slice; returns `{id, node}`. `warnings` reports a fontFamily that isn't installed (with where to get it) or a fontStyle that draws in another face. `children` makes the layers inside it in the same call and undo step: each takes the same keys but `parent`, its own `children` included, and the result's `children` mirrors the tree (`[{id, children?}, …]`), so a batch step names any of them with a `field` path such as `children/1/id`. A refused child is named by its place (`children[1].children[0]: …`) and nothing is made (#2185). |
 | `set_properties {ids, props}` | `node.set` on layers (geometry, fills, strokes, effects, corner radius, auto layout, sizing, constraints, masks (`isMask`, `maskType: alpha\|vector\|luminance`, `showMask`: the mask also draws as a layer under what it masks), handoff status (`devStatus: none\|readyForDev\|completed`; marking again clears "Changed"), a section's `sectionContentsHidden`, text…); returns the updated layers. |
@@ -1268,10 +1272,12 @@ one undo step and returns the ids it made:
   placed strips (the selection by default), keeping their colour and length; anything else
   selected is left, and a selection without tape is refused. `tool.tape {pattern?, color?}` (`W`)
   lays strips along drags, a short piece on a click, and stays until Escape.
-- `board.emote {kind: heart|thumbsUp|laugh|fire|clap, x, y}` → `{kind, x, y, shared}`: a reaction
-  that floats up and fades at that point of the page for about 1.5 s. It is not an edit (nothing in
-  the file, no undo step); in a live session it goes to the others as a signal (`shared: true` says
-  it was sent; a host older than this version drops it).
+- `board.emote {kind: heart|thumbsUp|laugh|fire|clap, x, y}` → `{kind, x, y, shared, played}`: a
+  reaction that floats up and fades at that point of the page for about 1.5 s. It is not an edit
+  (nothing in the file, no undo step); in a live session it goes to the others as a signal
+  (`shared: true` says it was sent; a host older than this version drops it). Within 0.15 s of your
+  last emote nothing plays, `played` is false and `retryIn` gives the seconds until one would, so
+  a stream can't flood a live session.
 - `board.ink {path | points, highlighter?, color?, select? (default true)}` → `{id}`: a marker (or
   wide, see-through highlighter) stroke.
 - `board.setColor {ids?, color}`: stickies and shapes take it as their fill, connectors and ink as
@@ -1282,6 +1288,35 @@ one undo step and returns the ids it made:
   `retrospective brainstorm weeklyPlanner flowChart kanban`. `board.template {name, x?, y?}` →
   `{name, ids}` places one (its top-left at `x`, `y`; centred in the view without them) as ordinary
   sections, stickies, shapes, connectors and text, selected, in one undo step.
+- `board.mermaid {source, x?, y?}` → `{direction, ids, nodes: {diagram id: layer id}, connectors}`
+  (the `mermaid_to_board` tool): a Mermaid flowchart (`flowchart` or `graph`, then `TD`, `TB`, `BT`,
+  `LR` or `RL`) placed as shapes with text joined by connectors, ranked along its direction (top-left
+  at `x`, `y`; centred in the view without them), selected, in one undo step. A node's brackets give
+  its shape: `[ ]` rectangle, `( )` and `([ ])` rounded rectangle, `(( ))` ellipse, `{ }` diamond,
+  `{{ }}` hexagon, `[( )]` database, `[[ ]]` predefined process, `[/ /]` and `[\ \]`
+  parallelograms, `[/ \]` trapezoid (wider at the bottom); a node without them is a rectangle
+  showing its id. Links: `-->`, `---`, `<-->`, `--o` (filled circle end), dotted `-.->` (dashed
+  connector), thick `==>` (heavier line), with text as `-->|text|`, `-- text -->`, `-. text .->` or
+  `== text ==>`; `A & B --> C` and chains such as `A --> B --> C` work. An `o` or `x` straight after
+  a link's dashes is its end (`A---oB` links to `B`); a node whose id starts with one is set apart by
+  a space (`A --- oB`). A link's text ends within its statement: one left open before a `;` is
+  refused, not closed by the next statement's link; open text links close with three or more
+  (`-- text ---`, `== text ===`), so `-- text --` is refused. The space between two ranks fits the
+  labels of the links crossing it; a labelled link that skips ranks gets that room spread over the
+  spaces it crosses; when its two ends share a line it runs straight along it, through a channel
+  kept clear in each rank it skips (other skipping links route around shapes as any elbow does).
+  Links joining the same two shapes leave and arrive by their own sides: with two, one on each
+  side; with three, the middle one between the facing sides. The two shapes are made wide enough
+  for those links' labels side by side. They route around objects like any elbow connector, and a
+  label that a shape or another of those links' labels covers slides along its route to a clear
+  place (and back when that place is free again), so their labels stay apart and off other shapes
+  when the shapes move, even when a detour puts two of them on one run; more than
+  three links between two shapes are refused. `<br>` breaks a line, `%%` comments and front
+  matter are skipped. Other diagram kinds, subgraphs, `classDef`/`class`/`style`/`:::`,
+  `linkStyle`, `click`, outlines a board has no shape for (double circle `((( )))`, upside-down
+  trapezoid `[\ /]`, flag `>…]`), shapes given as data (`@{…}`), crossed ends (`--x`) and a node
+  linked to itself are refused with the line and the reason, and nothing is placed; so are more
+  than 500 nodes or 1000 links. A loop's link back doesn't push its target down a rank.
 - `board.table {rows?, columns?, cells?, x?, y?}` → `{id, rows, columns, cells}`: a table (default
   3 × 3, at most 50 × 20; `cells` is `[["Name", "Role"], …]` row by row and sets the size when
   `rows`/`columns` are left out). It is an auto layout frame of row frames holding cell frames, each
@@ -1446,7 +1481,8 @@ on; `key` resolves keys the way the canvas does. Commands behind keys:
   makes the node's next sibling) and `board.mindMapAdd` (`Cmd/Ctrl+Enter` on a mind map node, also
   while typing in one). Keys no design-file shortcut uses; on a design file they refuse. Holding `Y`
   over a board opens the stamp wheel in the app (`board.stamp` and `board.emote` do the same
-  headless).
+  headless). Pressing an emote on the wheel and keeping the button down plays it again and again at
+  the pointer, following it, until you let go.
 - `view.pan {dx, dy, big?}`: the arrow keys with nothing selected (`key ArrowRight` does the same)
   pan the view by 64 screen pixels a step, 320 with `big` (Shift).
 - `view.multiplayerCursors {on?}` (`Alt+Cmd+\`): show or hide others' cursors in a live session.
@@ -2222,6 +2258,23 @@ the command's `warnings` list say that the remaining cells were omitted. A CSV f
 4 MiB, or with a cell longer than 10,000 characters, is refused with an error before any table
 is made.
 
+### Exporting stickies or a table as CSV
+
+On a board, File ▸ Export ▸ Stickies or table as CSV, or `file.export {"format":"csv",
+"path":"out.csv"}` (`ids` defaults to the selection; without `path` the file comes back as base64
+`data`), writes a UTF-8 CSV file. When the selection is a table, or a layer inside one, each of
+its rows becomes a line of its cells. When the selection holds stickies (also inside selected
+sections, stacks, groups and frames), the file has a `Text,Color,Author,Stamps` header line and
+then one line per sticky, in layer order: its text, its colour (a board colour's name such as
+`blue`, otherwise `#RRGGBB`), its author and how many stamps sit on it. Fields holding a comma, a
+quote or a line break are quoted, with quotes doubled, and lines end in CRLF (RFC 4180), so the
+file imports back as the same table. A selection with both a table and stickies, more than one
+table, or neither is refused, as is an `ids` that isn't a list of layer ids; a sticky named more
+than once (or with a group it is in) gives one line. The result gives the file's `rows`, and
+`warnings` lists each CSV import limit the file passes (more than 50 lines, the header line
+included, or 20 columns; a cell over 10,000 characters; a file over 4 MiB). The file itself keeps
+everything; File ▸ Export says so in a toast and lists the limits in the export report.
+
 ### Importing SVG
 
 `open_file {path}` opens an SVG as a new document; `run_command {command: "file.import", params:
@@ -2791,15 +2844,17 @@ only: a host stops hosting it, a guest leaves it.
   `collab.peers`); a host that reads signals but is older than high-fives is refused with the
   reason, and nothing is sent. In the app, waving the pointer itself quickly side to side next
   to someone's cursor does the same (not the view panning under it, and not while dragging).
-- `collab.emote {kind: heart|thumbsUp|laugh|fire|clap, x?, y?}` → `{kind, x, y, shared}` plays a
+- `collab.emote {kind: heart|thumbsUp|laugh|fire|clap, x?, y?}` → `{kind, x, y, shared, played}` plays a
   reaction in the open file's live session, a design file or a board: a few copies float up and
   fade over about 1.5 s at that page point, for you and everyone in the session, shown with your
   name. Without `x` and `y` it plays at your cursor in the session (`collab.cursor`). It is not an
   edit: nothing goes into the file or the undo history. It needs a live session whose host reads
   signals, and the file in front must be the session's file; otherwise it says why. The host passes
   emotes on within its signal rate limit, dropping the excess, and a host older than emotes drops
-  them (`shared: true` says it was sent, not that it arrived). In the app, holding Y over the canvas
-  of a design file in a live session opens a wheel of the five emotes at the pointer.
+  them (`shared: true` says it was sent, not that it arrived). Within 0.15 s of your last emote
+  nothing plays, `played` is false and `retryIn` gives the seconds until one would. In the app, holding Y over the canvas of a design file in a
+  live session opens a wheel of the five emotes at the pointer; an emote clicked there goes on
+  playing at the pointer while the button stays down.
 - Styles, variables, collections, modes and comments you create on the session's document take
   ids from your own id space (`S:<n>`, `VariableID:<n>`, … with large numbers), so two people
   creating them at once never overwrite each other's; outside a session ids look as before (`S:1`,
@@ -3537,8 +3592,19 @@ Smart-selection spacing (movable siblings in rows, columns or aligned grids):
 `horizontal` and `vertical` are optional page-unit gaps (at least one is required, magnitude at
 most 1,000,000). The first column/row stays fixed; subsequent tracks move without changing sizes,
 parents or offsets inside each track. Nonuniform gaps become uniform. Normal auto-layout flow
-children, locked/hidden layers and instance internals are excluded. Interactive callers may pass
-`fromGesture: true` inside an interaction to keep using its original tracks during a scrub.
+children, locked/hidden layers and instance internals are excluded. An axis whose tracks don't
+follow one another (a track that ends at or past where the next one ends, such as a wide layer
+lined up with the first or last layer of a row) has no uniform spacing and is refused.
+`between: [before, after]` with one of `horizontal` or `vertical` sets only the gap between two
+neighbouring layers (`after` is the next layer past `before` in its row, or column): `after` and
+the layers that follow it in that row move by the change, so the row's other gaps keep their size
+and other rows stay where they are. This also works on such an axis. A layer beside several
+smaller ones (a wide layer above a row) has a gap to each. The edit is refused when it would also
+change a gap in another row, as with a tall layer that is the neighbour of a layer in each of two
+rows, or move layers through a gap that lies wholly in another row; and when a moving layer would
+run further into a layer that stays, in this row or reaching into it. Only `after` may move onto
+`before` (a negative gap); the layers that follow it may not. `between` takes exactly two layer ids. Interactive callers may pass `fromGesture: true` inside an interaction to
+keep using its original tracks during a scrub.
 
 Align and distribute as one undo step:
 

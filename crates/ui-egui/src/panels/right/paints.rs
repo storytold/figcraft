@@ -416,7 +416,27 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
             ui.close();
         }
     });
-    if !region {
+    // A linked colour style shows in its paints' rows, its name where a paint's hex value is (a
+    // colour variable bound to the paint keeps its name there), not on a row of its own above
+    // them, which read as a second colour (#3624). The rows keep their actions. Motion mode keeps
+    // the style's own row: its paint rows show the colours the keyframes animate. So does a text
+    // whose characters have fills of their own: its rows show those, without the layer's style
+    // or a variable bound to the layer's fill (their image controls still edit them).
+    let source = if region {
+        PaintSource::Regions
+    } else if !fills || sel.iter().all(|id| doc.node(*id).is_none_or(layer_fills_shown)) {
+        PaintSource::Layer
+    } else {
+        PaintSource::Characters
+    };
+    let linked = if source != PaintSource::Layer || keyframe.is_some() || empty {
+        None
+    } else {
+        common(doc, sel, |n| if fills { n.styles.fill.clone() } else { n.styles.stroke.clone() })
+            .flatten()
+            .map(|id| doc.style(&id).map_or_else(|| tr("Missing style").to_string(), |s| s.name.clone()))
+    };
+    if !region && linked.is_none() {
         style_picker::chip(app, ui, doc, &ids, slot);
     }
     match &list {
@@ -428,7 +448,7 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
             let first_solid = l.iter().position(|p| matches!(p.kind, PaintKind::Solid { .. }));
             for (i, p) in l.iter().enumerate().rev() {
                 let animated = keyframe.is_some() && first_solid == Some(i);
-                let r = paint_row(app, ui, &ids, i, p, fills, region, keyframe, animated);
+                let r = paint_row(app, ui, &ids, i, p, fills, source, keyframe, animated, linked.as_deref());
                 if drag.row_clicked(ui, i, r, r, || paint_label(p)) {
                     crate::property_rows::click(app, if fills { PropertyKind::Fill } else { PropertyKind::Stroke }, i, &ids, r);
                 }
@@ -534,10 +554,96 @@ pub(crate) fn paints(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeI
     }
 }
 
+/// Whether the Fill section's paints of `n` are its layer's own list: not a text whose characters
+/// carry fills of their own (which a layer's style link doesn't set).
+fn layer_fills_shown(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Text(t) => t.style.fills.is_none() && t.runs.iter().all(|r| r.style.fills.is_none()),
+        _ => true,
+    }
+}
+
+/// What was pressed in a [`style_chip`].
+#[derive(Clone, Copy, PartialEq)]
+enum ChipPress {
+    Open,
+    Detach,
+    Crop,
+}
+
+/// In a paint field's text area `text_r`: the name of the colour style `name` the paint comes
+/// from in a chip, which opens the style picker, and a button detaching the style, shown while
+/// the pointer is over the field or the chip or the button has focus (the chip has the room
+/// otherwise, and Tab from the chip reaches the button). `crop`: an image paint's Crop image
+/// button at the end, as an image row has it, in the button's place: at the panel's usual width
+/// the name would have no room left beside both, so Detach style is then in the row's menu (and
+/// the style picker) only.
+fn style_chip(ui: &mut Ui, name: &str, text_r: Rect, id: Id, crop: bool) -> Option<ChipPress> {
+    let t = Tokens::get(ui.ctx());
+    let r = ui.max_rect();
+    let cr = Rect::from_center_size(pos2(text_r.max.x - 9.0, r.center().y), vec2(18.0, 18.0));
+    let mut pressed = None;
+    let max_x = if crop {
+        let cresp = ui.interact(cr, id.with("crop"), Sense::click()).tip(tr("Crop image"));
+        icons::paint(ui.painter(), cr.shrink(3.0), Icon::Crop, if cresp.hovered() { t.icon } else { t.icon_secondary });
+        crate::home::focus_ring(ui, &t, cr, &cresp, 4);
+        if cresp.clicked() {
+            pressed = Some(ChipPress::Crop);
+        }
+        cr.min.x - 2.0
+    } else {
+        text_r.max.x
+    };
+    let dr = Rect::from_center_size(pos2(max_x - 9.0, r.center().y), vec2(18.0, 18.0));
+    let detach_id = id.with("detach");
+    let field = Rect::from_min_max(pos2(text_r.min.x - 28.0, r.min.y), pos2(text_r.max.x + 2.0, r.max.y));
+    let shown = !crop && (ui.rect_contains_pointer(field) || ui.memory(|m| m.has_focus(detach_id) || m.has_focus(id)));
+    let end = if shown { dr.min.x - 2.0 } else { max_x };
+    let chip = Rect::from_min_max(pos2(text_r.min.x - 2.0, r.min.y + 3.0), pos2(end, r.max.y - 3.0));
+    let resp = ui.interact(chip, id, Sense::click());
+    crate::a11y::combo(&resp, tr("Style"), name, false);
+    let border = if resp.hovered() { t.field_hover_border } else { t.border };
+    ui.painter().rect_filled(chip, CornerRadius::same(4), t.hover);
+    ui.painter().rect_stroke(chip, CornerRadius::same(4), egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    crate::home::focus_ring(ui, &t, chip, &resp, 4);
+    // Grouped names ("Brand/primary") show their last part; the tooltip has the whole name.
+    let short = name.rsplit('/').next().unwrap_or(name);
+    crate::bidi::paint_name(ui.painter(), pos2(chip.min.x + 5.0, chip.center().y), short, regular(11.0), t.text, chip.width() - 10.0);
+    if resp.on_hover_text(name).clicked() {
+        pressed = Some(ChipPress::Open);
+    }
+    if !shown {
+        return pressed;
+    }
+    let dresp = ui.interact(dr, detach_id, Sense::click()).tip(tr("Detach style"));
+    if dresp.hovered() {
+        ui.painter().rect_filled(dr, CornerRadius::same(4), t.hover);
+    }
+    icons::paint(ui.painter(), dr.shrink(3.0), Icon::Detach, t.icon_secondary);
+    crate::home::focus_ring(ui, &t, dr, &dresp, 4);
+    if dresp.clicked() {
+        pressed = Some(ChipPress::Detach);
+    }
+    pressed
+}
+
+/// Whose paints the Fill or Stroke rows show.
+#[derive(Clone, Copy, PartialEq)]
+enum PaintSource {
+    /// The layers' own list: its style link and variable bindings are theirs.
+    Layer,
+    /// A text's characters' fills of their own: the image controls (crop, alt text) edit them,
+    /// but the layer's style link and variable bindings are not theirs.
+    Characters,
+    /// The regions selected in vector edit mode (#1875): what belongs to the layer (its variable
+    /// binding, the image crop, alt text) stays off their rows.
+    Regions,
+}
+
 /// Paint `i`'s row (swatch, colour or kind, opacity, visibility, remove); returns its area.
-/// One paint's row; `region`: a row of the regions selected in vector edit mode (#1875), which
-/// leaves out what belongs to the layer (its variable binding, the image crop). A click on its
-/// background highlights it for Cmd/Ctrl+C ([`crate::property_rows`]).
+/// One paint's row of the paints of `source`. A click on its background highlights it for
+/// Cmd/Ctrl+C ([`crate::property_rows`]). `style`: the name of the colour style the list is
+/// linked to, shown in place of the paint's own value.
 fn paint_row(
     app: &mut FigApp,
     ui: &mut Ui,
@@ -545,12 +651,14 @@ fn paint_row(
     i: usize,
     p: &Paint,
     fills: bool,
-    region: bool,
+    source: PaintSource,
     keyframe: Option<NodeId>,
     animated: bool,
+    style: Option<&str>,
 ) -> Rect {
     let t = Tokens::get(ui.ctx());
     let ids = ids.to_vec();
+    let slot = if fills { StyleSlot::Fill } else { StyleSlot::Stroke };
     let cmd = if fills { "fill.set" } else { "stroke.set" };
     let kind = if fills { PropertyKind::Fill } else { PropertyKind::Stroke };
     let highlight = crate::property_rows::fill(app, kind, i, t.selected_row);
@@ -587,7 +695,7 @@ fn paint_row(
         let (sresp, e) = widgets::paint_field(ui, Id::unique(("swatch", fills, i)), Id::unique(("pop", fills, i)), &display, w, |child, text_r| {
             let r = child.max_rect();
             // The variable bound to this paint's colour (its key on the layers: `fill` or `fills/<i>/color`).
-            let bound = app.session.doc().ok().filter(|_| !region).and_then(|d| {
+            let bound = app.session.doc().ok().filter(|_| source == PaintSource::Layer).and_then(|d| {
                 let key = ids.first().and_then(|id| d.node(*id)).and_then(|n| figcraft_engine::cmd::lists::paint_binding_key(n, fills, i))?;
                 Some((key.to_string(), crate::variable_ui::bound_name(d, &ids, key)?))
             });
@@ -601,10 +709,26 @@ fn paint_row(
                             ids.iter().all(|id| d.node(*id).is_some_and(|n| if fills { n.fills.len() } else { n.strokes.len() } == 1))
                         });
                         if only {
-                            style_picker::open(app, child, &ids, if fills { StyleSlot::Fill } else { StyleSlot::Stroke });
+                            style_picker::open(app, child, &ids, slot);
                         } else {
                             crate::variable_ui::open(child, &ids, &key, VariableType::Color, text_r.left_bottom());
                         }
+                    }
+                }
+                // A paint from a linked colour style shows the style's name, not its own value.
+                // Its chip opens the style picker for this paint: a colour variable picked there
+                // binds to it, a style goes on the whole list.
+                _ if style.is_some() => {
+                    let crop = fills && ids.len() == 1 && matches!(p.kind, PaintKind::Image(_));
+                    match style_chip(child, style.unwrap_or_default(), text_r, Id::unique(("style_paint", fills, i)), crop) {
+                        Some(ChipPress::Detach) => {
+                            app.run("style.detach", json!({"ids": ids, "which": slot.key()}));
+                        }
+                        Some(ChipPress::Crop) => {
+                            app.run("image.crop", json!({"ids": ids, "index": i}));
+                        }
+                        Some(ChipPress::Open) => style_picker::open_for_row(app, child, &ids, slot, i),
+                        None => {}
                     }
                 }
                 PaintKind::Solid { color } => {
@@ -627,7 +751,7 @@ fn paint_row(
                 _ => {
                     child.painter().text(pos2(text_r.min.x, r.center().y), Align2::LEFT_CENTER, paint_label(p), regular(11.0), t.text);
                     // One layer's image fill: crop it on the canvas.
-                    if fills && ids.len() == 1 && !region && matches!(p.kind, PaintKind::Image(_)) {
+                    if fills && ids.len() == 1 && source != PaintSource::Regions && matches!(p.kind, PaintKind::Image(_)) {
                         let cr = Rect::from_center_size(pos2(text_r.max.x - 9.0, r.center().y), vec2(18.0, 18.0));
                         let cresp = child.interact(cr, Id::unique(("crop_image", i)), Sense::click()).tip(tr("Crop image"));
                         icons::paint(child.painter(), cr.shrink(3.0), Icon::Crop, if cresp.hovered() { t.icon } else { t.icon_secondary });
@@ -638,6 +762,8 @@ fn paint_row(
                 }
             }
         });
+        // The swatch opens the colour picker from the keyboard too: ring it while it has focus.
+        crate::home::focus_ring(ui, &t, sresp.rect, &sresp, 4);
         // A tracked colour is edited by its keyframe diamond, so the swatch leaves the picker closed.
         if !tracked {
             app.picker_control(crate::colorpicker::PickerTarget::Paint { fills, index: i, ids: ids.clone() }, &sresp);
@@ -704,6 +830,11 @@ fn paint_row(
             app.run(if fills { "fill.paste" } else { "stroke.paste" }, json!({"ids": ids, "index": i}));
             ui.close();
         }
+        // The linked style, also where a bound variable's name stands in the row.
+        if style.is_some() && menu_item(ui, tr("Detach style"), "") {
+            app.run("style.detach", json!({"ids": ids, "which": slot.key()}));
+            ui.close();
+        }
     });
     if let Some(layer) = keyframe.filter(|_| animated) {
         let area = Rect::from_min_max(pos2(r.max.x - 32.0, r.min.y), pos2(r.max.x, r.max.y));
@@ -712,7 +843,7 @@ fn paint_row(
     }
     if let PaintKind::Image(img) = &p.kind
         && fills
-        && !region
+        && source != PaintSource::Regions
         && keyframe.is_none()
     {
         alt_text_row(app, ui, &ids, i, &img.alt, &t);

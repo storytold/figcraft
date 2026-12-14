@@ -1099,6 +1099,181 @@ pub fn image_alts(ui: &Ui, doc: &figcraft_doc::Document, root: figcraft_doc::Nod
     }
 }
 
+/// A board's objects as nodes a screen reader reads in reading order: stickies, shapes, text,
+/// connectors (and what they join) and code blocks, each named by its text, said as what it is,
+/// selected or not, and "locked" when it is. Sections are regions named by their name, holding
+/// their objects (none while their contents are hidden). Hidden and fully transparent objects
+/// aren't read. `to_screen` places a page rectangle.
+pub fn board_objects(
+    ui: &Ui,
+    doc: &figcraft_doc::Document,
+    page: figcraft_doc::NodeId,
+    selection: &[figcraft_doc::NodeId],
+    to_screen: impl Fn(figcraft_geom::Rect) -> Rect,
+) {
+    board_level(ui, doc, page, ui.unique_id(), selection, &to_screen);
+}
+
+/// `parent`'s readable children, in reading order, as nodes in `container`.
+fn board_level(
+    ui: &Ui,
+    doc: &figcraft_doc::Document,
+    parent: figcraft_doc::NodeId,
+    container: Id,
+    selection: &[figcraft_doc::NodeId],
+    to_screen: &dyn Fn(figcraft_geom::Rect) -> Rect,
+) {
+    let mut shown = vec![];
+    readable(doc, parent, &mut shown);
+    for (id, (role, kind, name, description), b) in reading_order(shown) {
+        let node = ui.scope_id().with(("board_object", id));
+        // Locked itself or inside a locked layer, as the canvas treats it.
+        let (selected, locked) = (selection.contains(&id), figcraft_engine::tools::locked_in(doc, id));
+        // Platform adapters report selection only for list and tree items, so it's also said.
+        let description = [description.as_str(), if selected { tr("selected") } else { "" }, if locked { tr("locked") } else { "" }]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        ui.ctx().register_accesskit_parent(node, container);
+        ui.ctx().accesskit_node_builder(node, |n| {
+            n.set_role(role);
+            n.set_label(name);
+            n.set_bounds(bounds(to_screen(b)));
+            n.set_selected(selected);
+            if !kind.is_empty() {
+                n.set_role_description(kind);
+            }
+            if !description.is_empty() {
+                n.set_description(description);
+            }
+        });
+        if role == Role::Region && matches!(doc.node(id).map(|n| &n.kind), Some(figcraft_doc::NodeKind::Section { contents_hidden: false })) {
+            board_level(ui, doc, id, node, selection, to_screen);
+        }
+    }
+}
+
+/// A board object as it's read: its layer, how it reads, and where it is on the page.
+type Readable = (figcraft_doc::NodeId, (Role, &'static str, String, String), figcraft_geom::Rect);
+
+/// Adds `parent`'s shown board objects to `out`, with those in its shown groups and frames, which
+/// read as part of `parent`.
+fn readable(doc: &figcraft_doc::Document, parent: figcraft_doc::NodeId, out: &mut Vec<Readable>) {
+    use figcraft_doc::NodeKind;
+    let Some(p) = doc.node(parent) else { return };
+    for &c in &p.children {
+        let Some(n) = doc.node(c).filter(|n| n.visible && n.opacity > 0.0) else { continue };
+        if let Some(object) = board_object(doc, c, n) {
+            if let Some(b) = shown_bounds(doc, c) {
+                out.push((c, object, b));
+            }
+        } else if matches!(n.board, None | Some(figcraft_doc::BoardItem::Stack { .. })) && matches!(n.kind, NodeKind::Group | NodeKind::Frame) {
+            // A sticky stack's notes read one by one, as they do when it's fanned out.
+            readable(doc, c, out);
+        }
+    }
+}
+
+/// Where layer `id` shows on the page: its bounds within every frame around it that clips its
+/// content. None: it's clipped away entirely.
+fn shown_bounds(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId) -> Option<figcraft_geom::Rect> {
+    let mut b = doc.world_bounds(id)?;
+    for a in doc.ancestors(id) {
+        if !doc.node(a).is_some_and(|n| n.clip && !n.is_page()) {
+            continue;
+        }
+        let c = doc.world_bounds(a)?;
+        // Not by area: a straight connector has none, yet shows inside the frame.
+        if b.x0 >= c.x1 || b.x1 <= c.x0 || b.y0 >= c.y1 || b.y1 <= c.y0 {
+            return None;
+        }
+        b = figcraft_geom::Rect::new(b.x0.max(c.x0), b.y0.max(c.y0), b.x1.min(c.x1), b.y1.min(c.y1));
+    }
+    Some(b)
+}
+
+/// How a screen reader reads board layer `id`: its role, what it is (empty: the role says it), its
+/// name (its text, else what it is) and description. None: not a board object that is read.
+fn board_object(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId, n: &figcraft_doc::Node) -> Option<(Role, &'static str, String, String)> {
+    use figcraft_doc::{BoardItem, End, NodeKind};
+    let text = shown_text(doc, id);
+    let (role, kind, description) = match (&n.board, &n.kind) {
+        (Some(BoardItem::Sticky { author }), _) => {
+            (Role::Note, tr("Sticky note"), if author.is_empty() { String::new() } else { crate::i18n::trf("by {name}", &[("name", author)]) })
+        }
+        (Some(BoardItem::Shape { shape, .. }), _) => (Role::Group, tr("Shape"), tr(shape.label()).to_string()),
+        (Some(BoardItem::CodeBlock { language }), _) => (Role::Code, tr("Code block"), tr(language.label()).to_string()),
+        (Some(BoardItem::Connector(c)), _) => {
+            let end = |e: &End| match e {
+                End::Node { node, .. } if !is_shown(doc, *node) || shown_bounds(doc, *node).is_none() => tr("a hidden object").to_string(),
+                End::Node { node, .. } => {
+                    Some(shown_text(doc, *node)).filter(|t| !t.is_empty()).or_else(|| doc.node(*node).map(|n| n.name.clone())).unwrap_or_default()
+                }
+                End::Point { .. } => tr("a point").to_string(),
+            };
+            let (from, to) = (end(&c.from), end(&c.to));
+            let label = figcraft_engine::board::label_of(doc, id).map(|l| shown_text(doc, l)).unwrap_or_default();
+            let description = crate::i18n::trf("from {from} to {to}", &[("from", &from), ("to", &to)]);
+            return Some((Role::Group, tr("Connector"), if label.is_empty() { tr("Connector").to_string() } else { label }, description));
+        }
+        (None, NodeKind::Section { contents_hidden }) => {
+            let hidden = if *contents_hidden { tr("contents hidden").to_string() } else { String::new() };
+            return Some((Role::Region, "", n.name.clone(), hidden));
+        }
+        // An empty text shows nothing.
+        (None, NodeKind::Text(_)) if !text.is_empty() => (Role::Label, "", String::new()),
+        _ => return None,
+    };
+    let name = if text.is_empty() { kind.to_string() } else { text };
+    Some((role, kind, name, description))
+}
+
+/// The text board layer `id` shows: its own characters for a text, else its object's text (a
+/// sticky's note, a shape's or label's text); empty when it has none or it's hidden.
+fn shown_text(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId) -> String {
+    let t = figcraft_engine::board::text_of(doc, id).unwrap_or(id);
+    match doc.node(t).filter(|_| is_shown(doc, t)).map(|n| &n.kind) {
+        Some(figcraft_doc::NodeKind::Text(d)) => d.characters.trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Whether layer `id` shows: it and its parents are visible and not fully transparent, and no
+/// section it is in hides its contents.
+fn is_shown(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId) -> bool {
+    let shows = |n: &figcraft_doc::Node| n.visible && n.opacity > 0.0;
+    doc.node(id).is_some_and(shows)
+        && doc
+            .ancestors(id)
+            .into_iter()
+            .all(|a| doc.node(a).is_some_and(|n| shows(n) && !matches!(n.kind, figcraft_doc::NodeKind::Section { contents_hidden: true })))
+}
+
+/// `items` in reading order: rows top to bottom, each left to right. An item whose top is above the
+/// middle of (or level with the top of) every item already in its row reads in that row, so a sticky a little lower than the
+/// one beside it still reads after it, while two stickies one above the other stay in separate rows
+/// even when a tall object beside them spans both.
+fn reading_order<T>(mut items: Vec<(figcraft_doc::NodeId, T, figcraft_geom::Rect)>) -> Vec<(figcraft_doc::NodeId, T, figcraft_geom::Rect)> {
+    items.sort_by(|a, b| a.2.y0.total_cmp(&b.2.y0));
+    let mut rows: Vec<Vec<_>> = vec![];
+    for item in items {
+        match rows.last_mut() {
+            // Same top: same row, even with no height (a straight connector).
+            Some(row) if row.iter().all(|f: &(_, _, figcraft_geom::Rect)| item.2.y0 < (f.2.y0 + f.2.y1) / 2.0 || item.2.y0 == f.2.y0) => {
+                row.push(item)
+            }
+            _ => rows.push(vec![item]),
+        }
+    }
+    rows.into_iter()
+        .flat_map(|mut row| {
+            row.sort_by(|a, b| a.2.x0.total_cmp(&b.2.x0));
+            row
+        })
+        .collect()
+}
+
 /// A slider over `min`..=`max` at `value` (None = mixed).
 pub fn slider(resp: &Response, label: &str, value: Option<f64>, min: f64, max: f64) {
     node(resp, label, |n| {
