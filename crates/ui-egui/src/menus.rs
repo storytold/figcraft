@@ -57,7 +57,7 @@ pub const UI_COMMANDS: &[&str] = &[
 
 /// Engine commands that need parameters whose values [`invoke`] asks for in a dialog, so the
 /// Actions palette offers them though no menu lists them.
-pub const ASKED_IN_UI: &[&str] = &["motion.fromStates"];
+pub const ASKED_IN_UI: &[&str] = &["motion.fromStates", "vector.generate"];
 
 /// Dev Mode (the Inspect tab) refuses command `id` from the menus, shortcuts, clipboard, the
 /// Pages list, the layers panel, files dropped on the canvas and the Assets panel: it edits the
@@ -239,6 +239,9 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "vector.simplify" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Simplify(crate::dialogs::SIMPLIFY_DEFAULT)),
         "object.moveToPage" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MoveToPage),
         "motion.fromStates" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MotionFromStates),
+        // The description is typed in the Agent tab's composer.
+        #[cfg(not(target_arch = "wasm32"))]
+        "vector.generate" => crate::chat::describe_vector(app),
         "object.batchRename" => {
             let ids = app.session.selection();
             if !ids.is_empty() {

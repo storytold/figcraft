@@ -183,6 +183,27 @@ offers a few example requests, or the connection choices when nothing is connect
   instead. A call that names a file behind the tab in front (`document`) is refused too, before the
   model is asked: the names would come back to the file in front. Without a model, `list: true` returns the same description and `names` applies names an
   MCP client chose, to the layers of `ids` (or the selection) only.
+- **Generate vector.** *Generate vector* (`vector.generate {prompt, size?, stroke?}`) draws a
+  description, such as "a settings gear", as an icon of editable vector layers. Type the
+  description in the Agent tab's composer and choose **Make an editable icon** above it (the
+  description is drawn, not sent to the agent), or pick the empty conversation's *Draw a settings
+  gear icon with rounded strokes*. From the Actions palette it opens the Agent tab for the
+  description. The window asks the connected model on its own, outside the conversation and with
+  no tools, for SVG drawn with strokes on a 24-unit grid, and imports the answer with FigCraft's
+  own SVG importer: a frame of vector layers named after the description, whose points edit in
+  vector edit mode (Enter) and whose strokes stay strokes, with their weight, caps and joins,
+  not outlined. It is sized so its longer side is `size` (24 px by default; strokes scale with it,
+  or are all `stroke` px wide when that is given), placed in the middle of the one selected frame
+  (put inside it), else in the middle of the view, selected, and recorded as one undo step. The
+  place is taken when the command runs: a frame deleted while the model draws leaves the drawing
+  in the middle of the view. The importer's limits apply, and markup it can't read, or that draws
+  no shapes, is refused with its reason and changes nothing. With no model connected, or only a
+  command-line agent, the command is refused and says why before anything is sent; one drawing is
+  made at a time, and a file shown at an earlier version, one that can't be edited in a live
+  session, or one behind the tab in front is refused too. A drawing that arrives during a drag
+  waits for it to end; one that arrives in Inspect or after another file came to the front is
+  dropped. With `svg` (markup of an MCP client's own) no model is asked, and `parent`, `x` and
+  `y` choose the frame and the point the middle goes to.
 - **Images.** The composer's **+** pastes an image from the clipboard or attaches a render of the
   selection (`file.export` PNG); ⌘V in the composer attaches a clipboard image; an image dropped
   on the Agent tab is attached instead of placed on the canvas. Images are scaled to 1568 px at

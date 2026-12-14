@@ -30,6 +30,8 @@ mod control_async;
 mod design_paste;
 pub mod dialogs;
 pub mod framework;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod generate_vector;
 pub mod home;
 pub mod i18n;
 pub mod icons;
@@ -101,6 +103,8 @@ mod emoji_font_tests;
 mod eraser_bar_tests;
 #[cfg(test)]
 mod find_results_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod generate_vector_tests;
 #[cfg(test)]
 mod image_double_click_tests;
 #[cfg(test)]
