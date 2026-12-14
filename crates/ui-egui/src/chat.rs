@@ -740,6 +740,7 @@ impl Chat {
     /// Show conversation `key` of this document (a new one when it has no files yet).
     pub(crate) fn switch_conversation(&mut self, key: String) {
         self.save_entries();
+        let key = self.adopt_legacy(key);
         self.park_queue();
         self.conv_key = (Some(&key) != self.doc_key.as_ref()).then_some(key.clone());
         if let Some(path) = self.current_path() {
@@ -802,8 +803,41 @@ impl Chat {
         self.past = found.into_iter().map(|(_, p)| p).collect();
     }
 
-    /// Forget conversation `key` of this document.
-    fn delete_conversation(&mut self, key: &str) {
+    /// Whether `key` is a chat an earlier version kept by this file's name
+    /// ([`Chat::list_conversations`]), not one of the file's own.
+    fn is_legacy(&self, key: &str) -> bool {
+        let of =
+            |doc: &str| key == doc || key.strip_prefix(doc).and_then(|r| r.strip_prefix('-')).is_some_and(|r| r.chars().all(|c| c.is_ascii_digit()));
+        self.legacy_key.as_deref().is_some_and(of) && !self.doc_key.as_deref().is_some_and(of)
+    }
+
+    /// The conversation to show for `key`: a chat kept by this file's name, which another file of
+    /// that name may pick too, is copied into a conversation of this file's own first (its model
+    /// context forked, so the two never resume one command-line conversation), and the original
+    /// stays for the others.
+    fn adopt_legacy(&self, key: String) -> String {
+        let (Some(dir), Some(doc)) = (self.chats_dir.clone(), self.doc_key.clone()) else { return key };
+        if !self.is_legacy(&key) {
+            return key;
+        }
+        let to = self.fresh_conversation(&doc);
+        let path = |k: &str, ext: &str| dir.join(format!("{k}.{ext}"));
+        if std::fs::copy(path(&key, "ui.json"), path(&to, "ui.json")).is_err() {
+            return to;
+        }
+        let said = conversation_so_far(&self.load_entries_of(&key));
+        if let Err(e) = figcraft_agent::session::fork_history(&path(&key, "context.json"), &path(&to, "context.json"), said) {
+            log::debug!("no model context to copy for {to}: {e}");
+        }
+        to
+    }
+
+    /// Forget conversation `key` of this document (never one kept by its name, which other files
+    /// may have).
+    pub(crate) fn delete_conversation(&mut self, key: &str) {
+        if self.is_legacy(key) {
+            return;
+        }
         if let Some(dir) = &self.chats_dir {
             for ext in ["ui.json", "context.json"] {
                 let _ = std::fs::remove_file(dir.join(format!("{key}.{ext}")));
@@ -3212,7 +3246,19 @@ pub fn background(app: &mut FigApp, ctx: &egui::Context) {
         }
         return;
     }
-    // In the window the turn works in, as its frames would.
+    take_events_unseen(app);
+}
+
+/// The app is closing: what the agent sent that no frame took in yet goes into the conversation,
+/// and a turn it ended is saved, however recently the chat was drawn.
+pub fn settle(app: &mut FigApp) {
+    if app.chat.worker.is_some() {
+        take_events_unseen(app);
+    }
+}
+
+/// [`take_events`] in the window the turn works in, as its frames would.
+fn take_events_unseen(app: &mut FigApp) {
     let window = app.chat.window.filter(|w| app.windows.exists(*w)).unwrap_or(0);
     if crate::windows::as_window(app, window, take_events).is_none() {
         take_events(app);

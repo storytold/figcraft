@@ -137,8 +137,9 @@ offers a few example requests, or the connection choices when nothing is connect
   Each chat is `<slug>[-<time>].ui.json` / `.context.json`, and `<slug>.current` names the one
   shown. *Delete this chat* removes its files. A branch or online file's chat that earlier versions
   kept under the file's name (which another file may share) is listed there to pick, never
-  attached by itself. A turn goes on while no panel or window shows its chat: its answer is
-  saved to the chat's files when it ends.
+  attached by itself; picking it goes on in a copy of the file's own, leaving the original for the
+  others. A turn goes on while no panel or window shows its chat: its answer is saved to the
+  chat's files when it ends, or when the app closes just after.
 - **A window of its own.** The header's last button, *Open chat in a new window* (or the
   `agent.window {on?}` command), moves the conversation into an OS window of its own that can go on
   another screen: the same conversation, composer and queue. It moves, resizes, minimizes and

@@ -36,7 +36,7 @@ impl FigApp {
 
     fn run_command(&mut self, id: &str, params: &Value) -> figcraft_engine::Result<Value> {
         let layers_generation = self.session.clipboard.layers_generation;
-        let r = self.session.execute(id, params);
+        let r = self.track_chat_files(|app| app.session.execute(id, params));
         self.clear_comment_draft_after_tool_set(id, r.is_ok());
         self.handle_ui_requests();
         self.invalidate_synthetic_copy(layers_generation);
@@ -49,6 +49,18 @@ impl FigApp {
             self.note_skipped(id, v);
             self.note_elsewhere(id, v);
         }
+        r
+    }
+
+    /// Run `f`, a command, with each open file's Agent chat known by the name it has before, so one
+    /// the command saves under a new name takes its chat along before the command returns, with or
+    /// without a frame between it and the command that opened the file.
+    pub(crate) fn track_chat_files<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::chat::track_files(self);
+        let r = f(self);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::chat::track_files(self);
         r
     }
 

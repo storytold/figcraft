@@ -517,13 +517,20 @@ pub fn on_close_request(app: &mut FigApp, ctx: &Context) {
 /// close path ([`FigApp::close_path`]), from the main window's `logic`, which runs even while the
 /// window is minimised.
 pub(crate) fn close_decision(app: &mut FigApp, ctx: &Context) -> CloseDecision {
-    if app.ui.quit {
-        return CloseDecision::Close;
+    let decision = if app.ui.quit {
+        CloseDecision::Close
+    } else {
+        let hold = !app.unsaved().is_empty() || !app.windows.list.is_empty();
+        request_close(app, ctx);
+        // The project library couldn't be kept: asked first ([`FigApp::projects_kept_for_quit`]).
+        if hold || app.ui.home_view.projects.quit_unsaved.is_some() { CloseDecision::Hold } else { CloseDecision::Close }
+    };
+    // The app closes: an Agent turn that ended unseen keeps its answer.
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(decision, CloseDecision::Close) {
+        crate::chat::settle(app);
     }
-    let hold = !app.unsaved().is_empty() || !app.windows.list.is_empty();
-    request_close(app, ctx);
-    // The project library couldn't be kept: asked first ([`FigApp::projects_kept_for_quit`]).
-    if hold || app.ui.home_view.projects.quit_unsaved.is_some() { CloseDecision::Hold } else { CloseDecision::Close }
+    decision
 }
 
 /// The custom title bar's Close button uses the same unsaved-file check as a system close event.

@@ -879,6 +879,54 @@ fn saving_the_chat_on_screen_during_a_turn_keeps_its_context_at_once_and_its_rep
 }
 
 #[test]
+fn quitting_just_after_a_turn_ended_unseen_keeps_its_answer() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    let dir = chats_in("chat-quit-unseen");
+    let chats = dir.join("agent-chats");
+    u.app.chat.chats_dir = Some(chats.clone());
+    u.frame(vec![]);
+    // The model's context of the turns before, with a command-line agent's conversation.
+    let before = u.app.chat.doc_key.clone().expect("the file's conversation");
+    let _ = std::fs::write(chats.join(format!("{before}.context.json")), model_context().to_string());
+    let (base, _bodies, release) = held_stand_in().expect("stand-in");
+    connect(&mut u, &base);
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    second.type_text(&mut u, "Make a pricing card");
+    second.key(&mut u, Key::Enter);
+    assert!(u.app.chat.running, "the turn runs, its reply held");
+    u.run("file.saveAs", json!({"path": dir.join("saved.figcraft").to_string_lossy()}));
+    second.frame(&mut u, vec![]);
+    let saved = u.app.session.ds().ok().and_then(|d| d.path.clone()).expect("saved");
+    let key = crate::chat::slug(&saved);
+    // Docked, then the layers shown: the chat was drawn a moment ago, and no frame draws it now.
+    u.run("agent.window", json!({"on": false}));
+    u.app.ui.left_tab = LeftTab::File;
+    u.frame(vec![]);
+    let _ = release.send(());
+    // The agent is through with the turn: it has told the copy the answer.
+    let told = || {
+        serde_json::from_slice::<Value>(&std::fs::read(chats.join(format!("{key}.context.json"))).unwrap_or_default()).unwrap_or_default()["cli_seed"]
+            .as_str()
+            .is_some_and(|s| s.ends_with("Agent: Done."))
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !told() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(told(), "the turn ended");
+    // Quit at once, before any background pass took the answer in.
+    u.app.ui.quit = true;
+    let ctx = u.ctx.clone();
+    let decision = crate::windows::close_decision(&mut u.app, &ctx);
+    assert!(matches!(decision, craft_ui::shell::embed::CloseDecision::Close));
+    let transcript = std::fs::read_to_string(chats.join(format!("{key}.ui.json"))).unwrap_or_default();
+    assert!(transcript.contains("Make a pricing card") && transcript.contains("Done."), "the file's chat keeps the answer: {transcript}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_tab_brought_forward_before_the_turn_ends_doesnt_get_what_was_asked_for_another() {
     let mut u = agent_tab();
     let second = Second::install(&u);
@@ -1148,7 +1196,7 @@ fn write_chat(path: &std::path::Path, entries: &[Entry]) {
 }
 
 #[test]
-fn a_reopened_file_saved_under_a_new_name_before_its_chat_shows_takes_the_chat_along() {
+fn a_file_opened_and_saved_under_a_new_name_with_no_frame_between_takes_its_chat_along() {
     let (mut u, ..) = setup();
     u.app.ui.left_tab = LeftTab::File;
     let dir = chats_in("chat-reopened-save");
@@ -1156,21 +1204,28 @@ fn a_reopened_file_saved_under_a_new_name_before_its_chat_shows_takes_the_chat_a
     u.app.chat.ensure_loaded(None);
     u.app.chat.chats_dir = Some(chats.clone());
     u.run("file.saveAs", json!({"path": dir.join("first.figcraft").to_string_lossy()}));
-    u.frame(vec![]);
-    // The file as the next session opens it, with the chat it had: the Agent tab not drawn yet.
     let first = u.app.session.ds().ok().and_then(|d| d.path.clone()).expect("saved");
+    let index = u.app.session.active;
+    u.run("file.close", json!({"index": index, "force": true}));
+    // The file has a chat from an earlier session.
     write_chat(
         &chats.join(format!("{}.ui.json", crate::chat::slug(&first))),
         &[Entry::User("Make a pricing card".into()), Entry::Assistant("Done.".into())],
     );
     let _ = std::fs::write(chats.join(format!("{}.context.json", crate::chat::slug(&first))), model_context().to_string());
-    u.run("file.saveAs", json!({"path": dir.join("second.figcraft").to_string_lossy()}));
-    u.frame(vec![]);
+    // Automation opens it and saves it under a new name, with no frame between the two and none
+    // before the save is answered.
+    let ctx = u.ctx.clone();
+    let execute = |u: &mut Ui, command: &str, params: Value| {
+        crate::control::handle(&mut u.app, &ctx, "engine.execute", &json!({"command": command, "params": params})).expect(command);
+    };
+    execute(&mut u, "file.open", json!({"path": first}));
+    execute(&mut u, "file.saveAs", json!({"path": dir.join("second.figcraft").to_string_lossy()}));
     let second = u.app.session.ds().ok().and_then(|d| d.path.clone()).expect("saved again");
     let new = crate::chat::slug(&second);
     assert!(
         std::fs::read_to_string(chats.join(format!("{new}.ui.json"))).unwrap_or_default().contains("Make a pricing card"),
-        "kept under the new name before the chat shows"
+        "kept under the new name when the save is answered"
     );
     assert!(chats.join(format!("{new}.context.json")).exists(), "with the model's context");
     // Shown now, under its new name.
@@ -1196,6 +1251,8 @@ fn a_branch_chat_an_earlier_version_kept_by_its_name_is_offered_in_its_history_n
     let name = u.app.session.ds().map(|d| d.doc.name.clone()).expect("the branch");
     let legacy = crate::chat::slug(&format!("untitled:{name}"));
     write_chat(&chats.join(format!("{legacy}.ui.json")), &[Entry::User("Earlier on the branch".into()), Entry::Assistant("Done.".into())]);
+    let shared = chats.join(format!("{legacy}.context.json"));
+    let _ = std::fs::write(&shared, model_context().to_string());
     u.app.chat.entries.clear();
     u.frame(vec![]);
     let earlier = |u: &Ui| u.app.chat.entries.iter().any(|e| matches!(e, Entry::User(t) if t == "Earlier on the branch"));
@@ -1205,8 +1262,23 @@ fn a_branch_chat_an_earlier_version_kept_by_its_name_is_offered_in_its_history_n
     u.app.chat.list_conversations();
     let found = u.app.chat.past.iter().find(|p| p.title == "Earlier on the branch").map(|p| p.key.clone());
     assert_eq!(found.as_deref(), Some(legacy.as_str()), "offered in the history: {:?}", u.app.chat.past.iter().map(|p| &p.title).collect::<Vec<_>>());
-    u.app.chat.switch_conversation(legacy);
+    u.app.chat.switch_conversation(legacy.clone());
     assert!(earlier(&u), "{:?}", u.app.chat.entries);
+    // Picked, it goes on as a chat of the branch's own: another file of that name can pick the
+    // one kept by the name too, and never writes to or resumes this one.
+    u.app.chat.list_conversations();
+    let own = u.app.chat.past.iter().find(|p| p.current).map(|p| p.key.clone()).expect("the current chat");
+    assert_ne!(own, legacy, "a copy, not the shared one");
+    let read = |key: &str| {
+        serde_json::from_slice::<Value>(&std::fs::read(chats.join(format!("{key}.context.json"))).unwrap_or_default()).unwrap_or_default()
+    };
+    let copied = read(&own);
+    assert_eq!(copied["usage"]["input"], json!(7), "with the model's context: {copied}");
+    assert_eq!(copied.get("cli_session"), None, "never the shared command-line conversation: {copied}");
+    // Deleting it leaves the one kept by the name for the others.
+    u.app.chat.delete_conversation(&own);
+    assert!(chats.join(format!("{legacy}.ui.json")).exists() && shared.exists(), "kept for the other files");
+    assert_eq!(read(&legacy)["cli_session"], json!("the-original-session"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
