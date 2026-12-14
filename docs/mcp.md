@@ -1257,6 +1257,18 @@ one undo step and returns the ids it made:
   one leaves and arrives along the sides. The connector re-routes itself whenever what it joins
   moves or resizes, also when someone else in a live session moves it; a deleted end stays where it
   was as a point. `board.label {id, text}` sets its label (empty removes it).
+- `board.mention {name, id?}` → `{id, text, name}`: an @mention of `name` (a leading `@` is fine; 1
+  to 80 characters on one line), bold and blue, kept in the text as a run that names the person, so
+  it saves, undoes and syncs in a live session with the text. While typing in board text it goes in
+  place of the selection or the `@` typed before the caret, then a space, as picking a name from the
+  `@` picker does in the app; otherwise at the end of the text of `id` (a sticky, shape, text, mind
+  map node or connector; default the selection), and a connector without a label gets one. Typing
+  beside a mention leaves it as it is; a mention edited to read anything else is plain text again.
+  Code blocks take none. `board.mentions {page?}` (a page id, or `"all"`; default the current page)
+  → `{mentions: [{id, text, page, name, start, end}]}` lists them: the object holding each (a
+  label's connector), its text layer and its chars. `board.people` → `{people, you}` gives the names
+  the `@` picker offers: the people of the live session, everyone in the comments and every name
+  already @mentioned in comments or board text, once each in any case.
 - `board.reattach {id?, end: from|to, target, side?, at?}` → `{id}`: moves one end of a connector
   (default the selected one; its label stands for it) onto `target`, a layer id or an `{x, y}`
   page point where the end stays free. Refused when both ends would be on one layer or the target

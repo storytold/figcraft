@@ -294,6 +294,8 @@ mod board_ink_pens_tests;
 #[cfg(test)]
 mod board_link_tests;
 #[cfg(test)]
+mod board_mention_tests;
+#[cfg(test)]
 mod board_mermaid_tests;
 #[cfg(test)]
 mod board_mindmap_down_tests;
