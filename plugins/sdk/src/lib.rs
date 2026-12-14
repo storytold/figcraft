@@ -213,8 +213,7 @@ fn decode_reply(command: &str, reply: &str) -> Result<Value> {
     let mut decoder = serde_json::Deserializer::from_str(reply);
     decoder.disable_recursion_limit();
     let mut values = decoder.into_iter::<Value>();
-    let value = values.next().ok_or_else(|| format!("`{command}` returned empty JSON"))?
-        .map_err(|e| format!("`{command}` returned {e}"))?;
+    let value = values.next().ok_or_else(|| format!("`{command}` returned empty JSON"))?.map_err(|e| format!("`{command}` returned {e}"))?;
     if !reply[values.byte_offset()..].trim_matches([' ', '\n', '\r', '\t']).is_empty() {
         return Err(format!("`{command}` returned trailing JSON data"));
     }
