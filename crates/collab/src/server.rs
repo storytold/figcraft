@@ -143,6 +143,11 @@ pub enum Journal {
         reviewer: String,
         review: BranchReview,
     },
+    /// A client was admitted without shared branches (`main_only`), or with them again.
+    MainOnly {
+        client: u32,
+        main_only: bool,
+    },
 }
 
 /// A shared branch's version history as saved with the session's state: each version's `diff`
@@ -387,6 +392,10 @@ pub struct SessionState {
     pub reviews: BTreeMap<String, Reviewers>,
     #[serde(default)]
     pub guest_numbers: BTreeMap<u32, u32>,
+    /// The clients admitted without shared branches (an older build that reads branches but not
+    /// reviews): they may resume after a restart, as their queue holds main edits alone.
+    #[serde(default)]
+    pub main_only: BTreeSet<u32>,
 }
 
 impl Server {
@@ -448,6 +457,7 @@ impl Server {
             branches: self.wire_branches(),
             reviews: self.reviews.clone(),
             guest_numbers: self.guest_numbers.clone(),
+            main_only: self.main_only.clone(),
             branch_versions: self.branches.iter().map(|b| BranchHistory { branch: b.id.clone(), versions: wire_versions(b) }).collect(),
             // Every branch gets an entry, empty map included: presence is how a later restore
             // tells a current snapshot (whose recorded tombstones are authoritative) from a
@@ -475,6 +485,7 @@ impl Server {
         server.next_client = server.next_client.max(saved);
         server.issued = state.issued.into_iter().filter(|(id, _)| *id < server.next_client).collect();
         server.guest_numbers = state.guest_numbers;
+        server.main_only = state.main_only.into_iter().filter(|id| server.issued.contains_key(id)).collect();
         server.deleted = state.deleted;
         server.deleted_guids = state.deleted_guids;
         server.forget_deleted();
@@ -568,6 +579,14 @@ impl Server {
         match j {
             Journal::GuestNumber { client, number } => {
                 self.guest_numbers.insert(client, number);
+                Ok(())
+            }
+            Journal::MainOnly { client, main_only } => {
+                if main_only {
+                    self.main_only.insert(client);
+                } else {
+                    self.main_only.remove(&client);
+                }
                 Ok(())
             }
             Journal::BranchMerge { id, rev, batch } => {
@@ -844,10 +863,11 @@ impl Server {
         self.presence.remove(&id);
         let signals = reads_signals(&hello.client_version);
         let hello_version = hello.client_version.clone();
-        if legacy && (hello.resume.is_none() || self.branches.is_empty() || self.main_only.contains(&id)) {
-            self.main_only.insert(id);
-        } else {
-            self.main_only.remove(&id);
+        // Kept with the session's state: after a restart, it is what lets this client resume.
+        let main_only = legacy && (hello.resume.is_none() || self.branches.is_empty() || self.main_only.contains(&id));
+        let changed = if main_only { self.main_only.insert(id) } else { self.main_only.remove(&id) };
+        if changed {
+            self.note(Journal::MainOnly { client: id, main_only });
         }
         let branch_versions = branches && reads_branch_versions(&hello.client_version);
         let name = if hello.name.is_empty() {

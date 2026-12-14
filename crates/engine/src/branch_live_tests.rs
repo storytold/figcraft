@@ -1219,6 +1219,55 @@ fn reviewer_decisions_reach_the_branch_owner() {
 }
 
 #[test]
+fn a_peers_branch_edit_made_during_a_reconnect_reaches_main_after_a_version_preview() {
+    let mut room = Room::new(base(), 2, 91);
+    room.settle();
+    let (_, rect) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name":"Preview"}))["id"].clone();
+    room.settle();
+    // The branch's tab shows one of its versions while its connection drops.
+    ok(room.s(0), "version.preview", json!({"index":0}));
+    room.disconnect(0);
+    ok(room.s(1), "branch.open", json!({"id":id}));
+    ok(room.s(1), "node.set", json!({"id":rect,"props":{"name":"Peer edit"}}));
+    room.settle();
+    room.reconnect(0);
+    room.settle();
+    let err = room.s(0).execute("branch.merge", &json!({"id":id})).unwrap_err().to_string();
+    assert!(err.contains("behind"), "{err}");
+    ok(room.s(0), "version.exitPreview", json!({}));
+    room.settle();
+    assert_eq!(room.s(0).ds().unwrap().doc.node(rect).unwrap().name, "Peer edit", "the tab took the branch as it is now");
+    ok(room.s(0), "branch.merge", json!({"id":id}));
+    room.settle();
+    assert_eq!(room.server.document().node(rect).unwrap().name, "Peer edit");
+}
+
+#[test]
+fn a_review_that_waited_for_a_version_preview_leaves_the_branch_mergeable_after_a_reconnect() {
+    let mut room = Room::new(base(), 2, 92);
+    room.settle();
+    let id = ok(room.s(0), "branch.create", json!({"name":"Preview"}))["id"].clone();
+    room.settle();
+    ok(room.s(0), "version.preview", json!({"index":0}));
+    // A review reaches the busy tab's owner and waits there; another lands during a reconnect.
+    ok(room.s(1), "branch.requestReview", json!({"id":id,"reviewer":"Lee"}));
+    room.settle();
+    room.disconnect(0);
+    ok(room.s(1), "branch.requestReview", json!({"id":id,"reviewer":"Kim"}));
+    room.settle();
+    room.reconnect(0);
+    room.settle();
+    ok(room.s(0), "version.exitPreview", json!({}));
+    room.settle();
+    let review = ok(room.s(0), "branch.review", json!({"id":id}));
+    assert!(review["reviewers"]["Lee"].is_object() && review["reviewers"]["Kim"].is_object(), "{review}");
+    ok(room.s(0), "branch.merge", json!({"id":id}));
+    room.settle();
+    assert_eq!(ok(room.s(1), "branch.list", json!({}))[0]["state"], "merged", "the server took the merge as current");
+}
+
+#[test]
 fn branch_review_drafts_survive_archive_in_flight_and_on_reconnect() {
     for reconnect in [false, true] {
         let mut room = Room::new(base(), 2, 43);

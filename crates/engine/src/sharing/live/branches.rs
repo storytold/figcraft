@@ -28,6 +28,10 @@ pub(super) struct SyncedBranch {
     pub(super) pending: Vec<Vec<Change>>,
     /// The tab document as last diffed or installed.
     pub(super) synced: Arc<Document>,
+    /// The design the open tab was last in step with, while the branch moved on without it (the
+    /// tab was busy: a version preview, a gesture): its own changes since go on top of the branch
+    /// as it is now before anything of it is sent ([`Session::live_branch_edit`]).
+    tab_base: Option<Arc<Document>>,
     /// Whether the server has confirmed this branch exists.
     pub(super) confirmed_on_server: bool,
     /// Original create request while awaiting server confirmation.
@@ -55,6 +59,37 @@ impl SyncedBranch {
         }
         self.view = next;
     }
+
+    /// The branch moved on to `head`: until its open tab takes it, the tab stays where it was.
+    fn moved_to(&mut self, head: Arc<Document>) {
+        self.tab_base = Some(self.since());
+        self.synced = head;
+    }
+
+    /// The design the open tab was last in step with.
+    fn since(&self) -> Arc<Document> {
+        self.tab_base.clone().unwrap_or_else(|| self.synced.clone())
+    }
+}
+
+/// `head` as a branch tab with client id `client` that made ids up to `next` shows it.
+fn for_tab(head: &Document, client: u32, next: figcraft_doc::NodeId) -> Document {
+    let mut doc = head.clone();
+    doc.set_client_id(client);
+    if next.0 > doc.next_id().0 {
+        doc.reserve_ids(figcraft_doc::NodeId(next.0 - 1));
+    }
+    doc
+}
+
+/// The tab's own changes from `base` to `tab`, made to `head`; where both changed the same thing,
+/// the tab's change, as the later one. `None` when they can't be combined.
+fn on_top(base: &Document, tab: &Document, head: &Document) -> Option<Document> {
+    use figcraft_collab::merge::{self, Side};
+    let plan = merge::plan(base, tab, head).ok()?;
+    let (mut doc, touched) = plan.merge(head, Side::Branch, &|_| Some(Side::Branch)).ok()?;
+    doc.mark_dirty(touched);
+    Some(doc)
 }
 
 fn to_status(s: BranchState) -> BranchStatus {
@@ -177,6 +212,7 @@ impl Session {
                     view: head_rep,
                     pending: Vec::new(),
                     synced,
+                    tab_base: None,
                     rev: 0,
                     confirmed_on_server: false,
                     reviews_ready: false,
@@ -195,7 +231,8 @@ impl Session {
         if busy(tab) {
             return;
         }
-        let doc = tab.document_itself().clone();
+        let mut doc = tab.document_itself().clone();
+        let (tab_uid, client, next) = (tab.uid, doc.client_id(), doc.next_id());
         let Some(live) = self.live.doc_mut(main_uid) else { return };
         if !live.client.as_ref().is_some_and(|c| c.access() == Access::Edit) {
             return;
@@ -203,12 +240,31 @@ impl Session {
         let session_id = live.id;
         let send_now = live.shared_branches;
         let Some(sb) = live.branch_replicas.get_mut(branch_id) else { return };
+        // The branch moved on while the tab was busy: the tab takes it, keeping its own changes
+        // since, rather than sending back the design it still shows (that would undo the rest).
+        let mut caught_up = None;
+        if let Some(base) = sb.tab_base.take() {
+            let head = sb.view.document();
+            let merged = on_top(&base, &doc, head).unwrap_or_else(|| head.clone());
+            doc = Arc::new(for_tab(&merged, client, next));
+            caught_up = Some(doc.clone());
+        }
         if Arc::ptr_eq(&sb.synced, &doc) {
             return;
         }
         let Ok(d) = diff(&sb.view, &doc) else { return };
         sb.view = d.replica;
         sb.synced = doc.clone();
+        if let Some(doc) = caught_up {
+            if let Some(m) = self.docs.iter_mut().find(|d| d.uid == main_uid)
+                && let Some(b) = m.branches.iter_mut().find(|b| b.id == branch_id)
+            {
+                b.head = doc.clone();
+            }
+            self.apply_remote(tab_uid, doc);
+        }
+        let Some(live) = self.live.doc_mut(main_uid) else { return };
+        let Some(sb) = live.branch_replicas.get_mut(branch_id) else { return };
         if !d.changes.is_empty() {
             sb.pending.push(d.changes.clone());
             if let Some(m) = self.docs.iter_mut().find(|d| d.uid == main_uid)
@@ -331,6 +387,14 @@ impl Session {
         }
     }
 
+    /// Shared branch `id` of the file in tab `uid` is open in a tab that hasn't taken the branch as
+    /// the server has it: it is busy (a version preview, a gesture), or it still has to catch up.
+    pub(crate) fn live_branch_tab_behind(&self, uid: u64, id: &str) -> bool {
+        let Some(sb) = self.live.doc(uid).and_then(|l| l.branch_replicas.get(id)) else { return false };
+        let tab = branches::tab_of(self, uid, id).and_then(|ti| self.docs.get(ti));
+        tab.is_some_and(|t| busy(t) || sb.tab_base.is_some())
+    }
+
     pub fn branch_merge_pending(&self, uid: u64, id: &str) -> bool {
         self.live.doc(uid).and_then(|l| l.client.as_ref()).is_some_and(|c| c.merging(id))
     }
@@ -446,6 +510,7 @@ impl Session {
         let mut pending = Vec::new();
         let mut view_rep = head_rep.clone();
         let mut to_send = None;
+        let tab_base = previous.as_ref().map(SyncedBranch::since);
         if can_edit
             && wb.status == BranchStatus::Active
             && let Some(old) = previous
@@ -479,6 +544,7 @@ impl Session {
                     view: view_rep,
                     pending,
                     synced: head_doc.clone(),
+                    tab_base,
                     rev: wb.rev,
                     confirmed_on_server: true,
                     reviews_ready: false,
@@ -517,6 +583,19 @@ impl Session {
         else {
             return;
         };
+        // Every change to a branch raises its revision. An event no newer than the branch as this
+        // client holds it waited for a busy tab while a reconnect installed the branch from the
+        // server's list: that list already has it, and applying it again would take the branch
+        // (and the revision a merge is checked against) back.
+        let covered = match &ev {
+            BranchEvent::Edited { id, rev, .. } | BranchEvent::UpdatedFromMain { id, rev, .. } | BranchEvent::Reviewed { id, rev, .. } => {
+                self.live.doc(main_uid).and_then(|l| l.branch_replicas.get(id)).is_some_and(|b| *rev <= b.rev)
+            }
+            _ => false,
+        };
+        if covered {
+            return;
+        }
         match ev {
             BranchEvent::ReviewsReady => {
                 if let Some(live) = self.live.sessions.get_mut(&session_id) {
@@ -678,7 +757,7 @@ impl Session {
         sb.pending.clear();
         sb.view = sb.confirmed.clone();
         let rollback = Arc::new(sb.confirmed.document().clone());
-        sb.synced = rollback.clone();
+        sb.moved_to(rollback.clone());
         if let Some(m) = self.docs.iter_mut().find(|d| d.uid == main_uid)
             && let Some(b) = m.branches.iter_mut().find(|b| b.id == id)
         {
@@ -712,7 +791,7 @@ impl Session {
                 sb.confirmed = head_rep;
                 sb.rebuild_view();
                 let doc = Arc::new(sb.view.document().clone());
-                sb.synced = doc.clone();
+                sb.moved_to(doc.clone());
                 Some(doc)
             } else {
                 None
@@ -730,6 +809,7 @@ impl Session {
         }
         let head_doc = Arc::new(head_rep.document().clone());
         if let Some(live) = self.live.sessions.get_mut(&session_id) {
+            let tab_base = live.branch_replicas.get(&id).map(SyncedBranch::since);
             live.branch_replicas.insert(
                 id.clone(),
                 SyncedBranch {
@@ -738,6 +818,7 @@ impl Session {
                     view: head_rep,
                     pending: Vec::new(),
                     synced: head_doc.clone(),
+                    tab_base,
                     rev: wb.rev,
                     confirmed_on_server: true,
                     reviews_ready: false,
@@ -781,7 +862,7 @@ impl Session {
         }
         sb.rebuild_view();
         let head_doc = Arc::new(sb.view.document().clone());
-        sb.synced = head_doc.clone();
+        sb.moved_to(head_doc.clone());
         if let Some(m) = self.docs.iter_mut().find(|d| d.uid == main_uid)
             && let Some(b) = m.branches.iter_mut().find(|b| b.id == id)
         {
@@ -812,7 +893,7 @@ impl Session {
         sb.rebuild_view();
         let base_doc = Arc::new(sb.base.document().clone());
         let head_doc = Arc::new(sb.view.document().clone());
-        sb.synced = head_doc.clone();
+        sb.moved_to(head_doc.clone());
         if let Some(m) = self.docs.iter_mut().find(|d| d.uid == main_uid)
             && let Some(b) = m.branches.iter_mut().find(|b| b.id == id)
         {
@@ -823,22 +904,19 @@ impl Session {
     }
 
     fn update_open_branch_tab(&mut self, session_id: SessionId, main_uid: u64, id: &str, head_doc: Arc<Document>) {
-        if let Some(ti) = branches::tab_of(self, main_uid, id)
-            && let Some(tab) = self.docs.get(ti)
-            && !busy(tab)
-        {
-            let tab_uid = tab.uid;
-            let client_id = tab.doc.client_id();
-            let mut doc = (*head_doc).clone();
-            doc.set_client_id(client_id);
-            let next_id = tab.doc.next_id();
-            if next_id.0 > doc.next_id().0 {
-                doc.reserve_ids(figcraft_doc::NodeId(next_id.0 - 1));
-            }
-            let doc = Arc::new(doc);
-            if let Some(live) = self.live.sessions.get_mut(&session_id)
-                && let Some(sb) = live.branch_replicas.get_mut(id)
-            {
+        let tab = branches::tab_of(self, main_uid, id).and_then(|ti| self.docs.get(ti));
+        // A busy tab stays behind ([`SyncedBranch::tab_base`]) until it can take the branch.
+        if tab.is_some_and(busy) {
+            return;
+        }
+        let tab = tab.map(|t| (t.uid, t.doc.client_id(), t.doc.next_id()));
+        let mut sb = self.live.sessions.get_mut(&session_id).and_then(|l| l.branch_replicas.get_mut(id));
+        if let Some(sb) = sb.as_mut() {
+            sb.tab_base = None;
+        }
+        if let Some((tab_uid, client_id, next_id)) = tab {
+            let doc = Arc::new(for_tab(&head_doc, client_id, next_id));
+            if let Some(sb) = sb {
                 sb.synced = doc.clone();
             }
             if let Some(m) = self.docs.iter_mut().find(|d| d.uid == main_uid)

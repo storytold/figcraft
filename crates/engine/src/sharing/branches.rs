@@ -570,6 +570,14 @@ fn combine(s: &mut Session, p: &Value, from: Side) -> Result<Value> {
     // holds every node/entry the merge brings in.
     if from == Side::Branch {
         s.live_branch_edit(main_uid, &id);
+        // The merge takes the branch from its tab: one behind would merge an older design under
+        // the server's current revision.
+        if s.live_branch_tab_behind(main_uid, &id) {
+            return Err(disabled(
+                cmd,
+                "the branch's tab is behind the session: close its version preview or finish what's under way there, then merge",
+            ));
+        }
     }
     let no_ids = |why: String| disabled(cmd, format!("can't give what the branch adds ids in this live session: {why}"));
     // The branch as Review and merge shows it ([`for_merge`]), merging or updating from main.

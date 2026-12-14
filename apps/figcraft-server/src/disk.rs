@@ -309,6 +309,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: v6.branch_base_deleted_guids,
                 reviews: Default::default(),
                 guest_numbers: Default::default(),
+                main_only: Default::default(),
             });
             let v5 = message::decode::<SessionStateV5>(body, body.len()).map(|v5| SessionState {
                 session: v5.session,
@@ -326,6 +327,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 reviews: Default::default(),
                 guest_numbers: Default::default(),
+                main_only: Default::default(),
             });
             let v4 = message::decode::<SessionStateV4>(body, body.len()).map(|v4| SessionState {
                 session: v4.session,
@@ -343,6 +345,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 reviews: Default::default(),
                 guest_numbers: Default::default(),
+                main_only: Default::default(),
             });
             let v3 = message::decode::<SessionStateV3>(body, body.len()).map(|v3| SessionState {
                 session: v3.session,
@@ -360,6 +363,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 reviews: Default::default(),
                 guest_numbers: Default::default(),
+                main_only: Default::default(),
             });
             let v2 = message::decode::<SessionStateV2>(body, body.len()).map(|v2| SessionState {
                 session: v2.session,
@@ -377,6 +381,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 reviews: Default::default(),
                 guest_numbers: Default::default(),
+                main_only: Default::default(),
             });
             let v1 = message::decode::<SessionStateV1>(body, body.len()).map(|v1| SessionState {
                 session: v1.session,
@@ -394,6 +399,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
                 branch_base_deleted_guids: std::collections::BTreeMap::new(),
                 reviews: Default::default(),
                 guest_numbers: Default::default(),
+                main_only: Default::default(),
             });
             v6.or(v5).or(v4).or(v3).or(v2).or(v1).map_err(|_| format!("the snapshot can't be read: {err}"))?
         }

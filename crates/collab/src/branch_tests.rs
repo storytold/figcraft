@@ -1341,6 +1341,35 @@ fn branch_messages_leave_plugin_data_out_for_older_peers() {
 }
 
 #[test]
+fn a_main_only_editor_still_resumes_after_a_restart() {
+    let (doc, _, _, _) = doc();
+    let mut server = Server::new(doc, "tok", Limits::default());
+    let owner = join_editor(&mut server, "Owner");
+    server.receive(owner, create_req("b", "Branch", server.seq(), vec![], vec![]));
+    let older = || {
+        let mut h = hello("Older editor");
+        h.client_version = h.client_version.split_whitespace().filter(|w| *w != crate::message::BRANCH_REVIEWS).collect::<Vec<_>>().join(" ");
+        h
+    };
+    let before = server.state().unwrap();
+    server.journaling(true);
+    let (old, _) = join_as(&mut server, older(), Access::Edit);
+    let (session, seq) = (before.session, server.seq());
+    let back = |client_id| Hello { resume: Some(crate::message::Resume { session, client_id, seq, secret: 7 }), ..older() };
+    // Restarted from a snapshot taken since, or from an older one and the journal.
+    let from_snapshot = Server::restore(server.state().unwrap(), "tok", Limits::default()).unwrap();
+    let mut from_journal = Server::restore(before, "tok", Limits::default()).unwrap();
+    for entry in server.take_journal() {
+        from_journal.replay(entry).unwrap();
+    }
+    for mut restarted in [from_snapshot, from_journal] {
+        assert!(restarted.join_as(back(old), Access::Edit).is_ok(), "admitted without branches, it may come back");
+        // Without that record, an older editor's queue could hold half of a branch merge.
+        assert!(restarted.join_as(back(owner), Access::Edit).is_err());
+    }
+}
+
+#[test]
 fn review_responses_belong_to_the_invited_editor() {
     use figcraft_doc::branch_review::{BranchReview, Decision};
     let (doc, _, frame, _) = doc();
@@ -1428,8 +1457,12 @@ fn legacy_resume_requires_a_known_main_only_connection() {
     legacy.resume = Some(Client::join(w).unwrap().resume());
     server.leave(id);
     assert_eq!(server.join(legacy.clone()).unwrap().0, id);
-    // After an upgrade, a previously issued ID might have queued a split merge.
-    let mut restarted = Server::restore(server.state().unwrap(), "tok", Limits::default()).unwrap();
+    // A snapshot without the record (written before it was kept) cannot tell: a previously
+    // issued ID might have queued a split merge after an upgrade.
+    let mut state = server.state().unwrap();
+    assert!(state.main_only.contains(&id));
+    state.main_only.clear();
+    let mut restarted = Server::restore(state, "tok", Limits::default()).unwrap();
     assert!(matches!(restarted.join(legacy.clone()), Err(ServerMsg::Refused { .. })));
     legacy.resume = None;
     assert!(restarted.join(legacy).is_ok());
