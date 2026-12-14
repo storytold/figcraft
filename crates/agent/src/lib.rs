@@ -74,7 +74,12 @@ pub enum Command {
     SetHistory(Option<std::path::PathBuf>),
     /// Keep the conversation in another file from now on (its document was saved under a new
     /// name): it is written there as it stands, after any turn before it, and goes on from there.
-    MoveHistory(std::path::PathBuf),
+    /// A command-line agent's conversation is branched for it ([`Agent::fork`], with `seed`, what
+    /// was said so far), so the original file's own conversation stays its own.
+    MoveHistory {
+        path: std::path::PathBuf,
+        seed: Option<String>,
+    },
     Clear,
     Shutdown,
 }
@@ -185,7 +190,15 @@ impl Worker {
                             log::warn!("{e}");
                         }
                     }
-                    Command::MoveHistory(path) => {
+                    Command::MoveHistory { path, seed } => {
+                        // The original file keeps its conversation, command-line session included;
+                        // the copy goes on in one of its own.
+                        if let Some(old) = history.as_ref()
+                            && let Err(e) = agent.save_history(old)
+                        {
+                            log::warn!("{e}");
+                        }
+                        agent.fork(seed);
                         if let Err(e) = agent.save_history(&path) {
                             log::warn!("{e}");
                         }
@@ -238,9 +251,10 @@ impl Worker {
         self.commands.send(Command::SetHistory(path)).map_err(|_| "the agent thread stopped".to_string())
     }
 
-    /// Keep the conversation in file `path` from now on, as it stands after the turns sent before.
-    pub fn move_history(&self, path: std::path::PathBuf) -> Result<(), String> {
-        self.commands.send(Command::MoveHistory(path)).map_err(|_| "the agent thread stopped".to_string())
+    /// Keep the conversation in file `path` from now on, as it stands after the turns sent before,
+    /// as a copy of its own ([`Command::MoveHistory`]).
+    pub fn move_history(&self, path: std::path::PathBuf, seed: Option<String>) -> Result<(), String> {
+        self.commands.send(Command::MoveHistory { path, seed }).map_err(|_| "the agent thread stopped".to_string())
     }
 }
 

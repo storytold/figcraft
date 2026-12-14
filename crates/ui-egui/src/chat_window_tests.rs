@@ -475,7 +475,7 @@ fn saving_the_file_keeps_its_conversation_and_what_its_composer_holds() {
     let key = u.app.chat.doc_key.clone().expect("the file's conversation");
     // Its history, the model's context, a request held in the queue, a draft and an image.
     u.app.chat.entries = vec![Entry::User("Make a pricing card".into()), Entry::Assistant("Done: one card.".into())];
-    let _ = std::fs::write(chats.join(format!("{key}.context.json")), "[\"the model's context\"]");
+    let _ = std::fs::write(chats.join(format!("{key}.context.json")), model_context().to_string());
     u.app.chat.queue.push("Then a footer".into());
     u.app.chat.turn_failed = true;
     u.app.chat.draft = "unsent".into();
@@ -496,6 +496,17 @@ fn saving_the_file_keeps_its_conversation_and_what_its_composer_holds() {
     assert!(read(&now, "ui.json").contains("Make a pricing card"), "and the history");
     assert!(read(&key, "context.json").contains("the model's context") && read(&key, "ui.json").contains("Make a pricing card"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model context file as the agent keeps it: one exchange, and a command-line agent's session.
+fn model_context() -> Value {
+    json!({
+        "version": 1,
+        "messages": [{"role": "User", "blocks": [{"Text": "the model's context"}]}],
+        "usage": {"input": 7, "output": 3},
+        "cli_kind": "claudeCode",
+        "cli_session": "the-original-session",
+    })
 }
 
 /// One frame of window `window`, which draws the chat's window when the chat works in its file.
@@ -639,7 +650,8 @@ fn a_file_saved_while_another_files_conversation_shows_keeps_its_own() {
     let chats = dir.join("agent-chats");
     // The main window's file: its history, the model's context and a request held in its queue.
     u.app.chat.entries = vec![Entry::User("Make a pricing card".into()), Entry::Assistant("Done: one card.".into())];
-    let _ = std::fs::write(chats.join(format!("{}.context.json", key.clone().unwrap_or_default())), "[\"the model's context\"]");
+    let original = chats.join(format!("{}.context.json", key.clone().unwrap_or_default()));
+    let _ = std::fs::write(&original, model_context().to_string());
     u.app.chat.queue.push("Then a footer".into());
     u.app.chat.turn_failed = true;
     // The chat's window works in the other file for a while...
@@ -656,7 +668,14 @@ fn a_file_saved_while_another_files_conversation_shows_keeps_its_own() {
     let new = crate::chat::slug(&saved);
     let read = |ext: &str| std::fs::read_to_string(chats.join(format!("{new}.{ext}"))).unwrap_or_default();
     assert!(read("ui.json").contains("Make a pricing card"), "its history under the new name");
-    assert!(read("context.json").contains("the model's context"), "the model's context under the new name");
+    let copied: Value = serde_json::from_str(&read("context.json")).unwrap_or_default();
+    assert_eq!(copied["usage"]["input"], json!(7), "the model's context under the new name: {copied}");
+    // Its command-line agent conversation branches from the original's instead of resuming it,
+    // told what was said; the file under the old name still resumes its own.
+    assert_eq!((copied.get("cli_session"), &copied["cli_fork"]), (None, &json!("the-original-session")), "{copied}");
+    assert!(copied["cli_seed"].as_str().is_some_and(|s| s.contains("Make a pricing card")), "{copied}");
+    let kept: Value = serde_json::from_slice(&std::fs::read(&original).unwrap_or_default()).unwrap_or_default();
+    assert_eq!(kept["cli_session"], json!("the-original-session"));
     assert_eq!(popped(&u)["home"], json!(other), "while the other file's conversation still shows");
     // Back to it: its conversation, under its new name.
     crate::chat::ask(&mut u.app, None);
@@ -673,13 +692,18 @@ fn a_file_saved_while_another_files_conversation_shows_keeps_its_own() {
 /// A stand-in OpenAI-compatible model that hands each request's body over and answers "Done.",
 /// the first time only once `release` gets a message: its turn runs until the test lets it end.
 fn held_stand_in() -> Option<(String, std::sync::mpsc::Receiver<String>, std::sync::mpsc::Sender<()>)> {
+    held_stand_in_at(1)
+}
+
+/// [`held_stand_in`] holding the `nth` request (from 1) instead of the first.
+fn held_stand_in_at(nth: usize) -> Option<(String, std::sync::mpsc::Receiver<String>, std::sync::mpsc::Sender<()>)> {
     use std::io::Write;
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let addr = listener.local_addr().ok()?;
     let (bodies, received) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
-        let mut first = true;
+        let mut posts = 0;
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let (request, body) = crate::chat_tests::read_request(&stream);
@@ -687,7 +711,8 @@ fn held_stand_in() -> Option<(String, std::sync::mpsc::Receiver<String>, std::sy
                 ("application/json", json!({"data": []}).to_string())
             } else {
                 let _ = bodies.send(String::from_utf8_lossy(&body).into_owned());
-                if std::mem::take(&mut first) {
+                posts += 1;
+                if posts == nth {
                     let _ = released.recv_timeout(std::time::Duration::from_secs(30));
                 }
                 let done = json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]});
@@ -761,6 +786,167 @@ fn a_tab_switched_to_during_a_turn_lends_none_of_its_layers_to_the_running_conve
     second.key(&mut u, Key::Enter);
     assert_eq!(u.app.chat.queue.len(), 1, "queued");
     assert!(u.app.chat.queue[0].mentioned.iter().all(|(l, _)| l.id != id.0), "the other tab's layer doesn't go with it");
+}
+
+#[test]
+fn asking_in_another_tab_during_a_turn_waits_to_take_the_keyboard() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    connect(&mut u, "http://127.0.0.1:9/v1");
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    let key = u.app.chat.doc_key.clone();
+    u.app.chat.draft = "unsent".into();
+    // A turn for this file runs when Ask agent… is picked in another tab of the same window.
+    u.app.chat.running = true;
+    u.run("file.new", json!({}));
+    crate::chat::ask(&mut u.app, None);
+    second.frame(&mut u, vec![]);
+    // What is typed for the new tab meanwhile goes nowhere, not into the running conversation.
+    second.type_text(&mut u, "For the new tab");
+    second.key(&mut u, Key::Enter);
+    assert!(u.app.chat.queue.is_empty(), "nothing queued for the running turn's file");
+    assert_eq!((u.app.chat.doc_key.clone(), u.app.chat.draft.as_str()), (key.clone(), "unsent"), "its draft as it was");
+    // The turn ends: the new tab's conversation shows, its composer ready for it.
+    u.app.chat.running = false;
+    second.frame(&mut u, vec![]);
+    second.frame(&mut u, vec![]);
+    assert_ne!(u.app.chat.doc_key, key);
+    second.type_text(&mut u, "For the new tab");
+    assert_eq!(u.app.chat.draft, "For the new tab");
+}
+
+#[test]
+fn a_file_saved_while_another_files_turn_runs_keeps_its_model_context_at_once() {
+    let (mut u, second, other) = two_windows().expect("a second window");
+    let dir = chats_in("chat-held-save");
+    u.app.chat.chats_dir = Some(dir.join("agent-chats"));
+    // The second request (the other file's) runs until the test lets it end.
+    let (base, _bodies, release) = held_stand_in_at(2).expect("stand-in");
+    connect(&mut u, &base);
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    second.type_text(&mut u, "Make a pricing card");
+    second.key(&mut u, Key::Enter);
+    finish_turns(&mut u, &second);
+    crate::windows::as_window(&mut u.app, other, |app| crate::chat::ask(app, Some("For the other file")));
+    assert!(u.app.chat.running, "the other file's turn runs");
+    // The main window's file is saved under a name meanwhile; the app could close before the turn
+    // ends: its model context is under the new name already.
+    u.run("file.saveAs", json!({"path": dir.join("saved.figcraft").to_string_lossy()}));
+    u.frame(vec![]);
+    let saved = u.app.session.ds().ok().and_then(|d| d.path.clone()).expect("saved");
+    let context = std::fs::read_to_string(dir.join("agent-chats").join(format!("{}.context.json", crate::chat::slug(&saved)))).unwrap_or_default();
+    assert!(u.app.chat.running, "the other file's turn still runs");
+    assert!(context.contains("Make a pricing card") && context.contains("Done."), "the finished exchange: {context}");
+    let _ = release.send(());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while u.app.chat.running && std::time::Instant::now() < deadline {
+        draw_chat_in(&mut u, other);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_quick_action_asked_where_the_chat_moves_takes_that_files_selection() {
+    let (mut u, second, other) = two_windows().expect("a second window");
+    let (base, bodies) = crate::chat_tests::stand_in(json!({"data": []})).expect("stand-in");
+    connect(&mut u, &base);
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    // The chat's window shows the main window's file while a layer is selected in the other one.
+    let picked = crate::windows::as_window(&mut u.app, other, |app| {
+        let params = json!({"type": "frame", "name": "Picked over there", "x": 0, "y": 0, "width": 50, "height": 50});
+        let id = app.session.execute("node.create", &params).ok()?["id"].as_u64()?;
+        app.session.execute("select.set", &json!({"ids": [id]})).ok()?;
+        Some(id)
+    })
+    .flatten()
+    .expect("a layer selected in the other file");
+    crate::windows::as_window(&mut u.app, other, |app| crate::chat::ask(app, Some("Make it blue")));
+    assert_eq!(popped(&u)["home"], json!(other));
+    let refs = u.app.chat.entries.iter().any(|e| matches!(e, Entry::Refs { layers, .. } if layers.iter().any(|l| l.id == picked)));
+    assert!(refs, "sent with the other file's selected layer: {:?}", u.app.chat.entries);
+    let body = bodies.recv_timeout(std::time::Duration::from_secs(10)).expect("the request");
+    assert!(body.contains("Make it blue") && body.contains("Picked over there"), "{body}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while u.app.chat.running && std::time::Instant::now() < deadline {
+        draw_chat_in(&mut u, other);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// A stand-in OpenAI-compatible model that refuses the first request and answers "Done." after
+/// it, handing each request's body over.
+fn failing_once_stand_in() -> Option<(String, std::sync::mpsc::Receiver<String>)> {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let addr = listener.local_addr().ok()?;
+    let (bodies, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut failed = false;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let (request, body) = crate::chat_tests::read_request(&stream);
+            let (status, kind, reply) = if request.starts_with("GET") {
+                ("200 OK", "application/json", json!({"data": []}).to_string())
+            } else {
+                let _ = bodies.send(String::from_utf8_lossy(&body).into_owned());
+                if std::mem::replace(&mut failed, true) {
+                    let done = json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]});
+                    ("200 OK", "text/event-stream", format!("data: {done}\n\ndata: [DONE]\n\n"))
+                } else {
+                    ("400 Bad Request", "application/json", json!({"error": {"message": "not this time"}}).to_string())
+                }
+            };
+            let _ =
+                write!(stream, "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len());
+            let _ = stream.flush();
+        }
+    });
+    Some((format!("http://{addr}/v1"), received))
+}
+
+#[test]
+fn try_again_repeats_the_request_of_the_conversation_on_screen() {
+    let mut u = agent_tab();
+    let second = Second::install(&u);
+    let dir = chats_in("chat-retry");
+    u.app.chat.chats_dir = Some(dir.join("agent-chats"));
+    let (base, bodies) = failing_once_stand_in().expect("stand-in");
+    connect(&mut u, &base);
+    u.run("agent.window", json!({"on": true}));
+    second.frame(&mut u, vec![]);
+    // A request with a screenshot fails in this file's conversation...
+    let ctx = u.ctx.clone();
+    u.app.chat.attach_png(&ctx, "shot.png".into(), &png());
+    second.type_text(&mut u, "Rebuild this screenshot");
+    second.key(&mut u, Key::Enter);
+    finish_turns(&mut u, &second);
+    assert!(u.app.chat.entries.iter().any(|e| matches!(e, Entry::Error(_))), "it failed: {:?}", u.app.chat.entries);
+    let wait = std::time::Duration::from_secs(10);
+    let _failed = bodies.recv_timeout(wait).expect("the failed request");
+    // ...then one goes in another tab's.
+    u.run("file.new", json!({}));
+    second.frame(&mut u, vec![]);
+    second.type_text(&mut u, "For the new tab");
+    second.key(&mut u, Key::Enter);
+    finish_turns(&mut u, &second);
+    let _other = bodies.recv_timeout(wait).expect("the other tab's request");
+    // Back in the first: Try again sends its own request, screenshot and all.
+    u.run("doc.switch", json!({"index": 0}));
+    second.frame(&mut u, vec![]);
+    second.frame(&mut u, vec![]);
+    let tree: Vec<Node> = second.tree().nodes.into_iter().map(|(_, n)| n).collect();
+    let at = middle(&tree, "Try again").unwrap_or_else(|| panic!("the failed turn's Try again: {:?}", u.app.chat.entries));
+    second.click(&mut u, at);
+    finish_turns(&mut u, &second);
+    let again = bodies.recv_timeout(wait).expect("the request again");
+    assert!(again.contains("Rebuild this screenshot") && !again.contains("For the new tab"), "{}", &again[..again.len().min(400)]);
+    let shots = u.app.chat.entries.iter().filter(|e| matches!(e, Entry::Refs { images, .. } if images == &["shot.png".to_string()])).count();
+    assert_eq!(shots, 2, "with its screenshot again: {:?}", u.app.chat.entries);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

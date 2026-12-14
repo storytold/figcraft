@@ -117,7 +117,8 @@ offers a few example requests, or the connection choices when nothing is connect
   `stream-json` message on its input; Codex and OpenCode get files (`--image`, `--file`) written
   under `agent-chats/cli/attachments/`.
 - **Messages.** *Copy* under an answer, *Edit* under the last request (it goes back in the box),
-  *Try again* on a failed turn. A request typed while the agent works is queued above the composer
+  *Try again* on a failed turn, which repeats that conversation's own request with its images and
+  skills, whatever was sent in another file's since. A request typed while the agent works is queued above the composer
   (removable) with its images, @-named and selected layers, skills and instructions, and sent with
   them when the turn ends, whatever the composer holds by then; a failed turn holds the queue. A
   quick action picked in another file while a turn runs waits for that file's conversation and
@@ -140,7 +141,8 @@ offers a few example requests, or the connection choices when nothing is connect
   It shows and works in the file in front of the window it was moved out of, so a turn sent from
   it is pinned to that window and file (`chat.window`, `chat.document`), whichever window was last
   in front; *Ask agent…* or ⌘⇧M in another window brings it to the front and makes that window its
-  own (while a turn runs, once that turn and the requests queued behind it are done: until then it
+  own, with that file's selection (while a turn of another file runs, asked in another window or
+  another tab of the same one, once that turn and the requests queued behind it are done: until then it
   stays where it is, without the keyboard, showing that turn's conversation, and its composer
   takes nothing). Meanwhile the Agent tab says where the chat is, with *Show chat window* (which only brings
   it to the front, keeping its file, as `agent.window {on: true}` does) and *Return chat to the
@@ -202,7 +204,10 @@ on Windows: its PowerShell installer).
 A turn runs the program once, non-interactively, and reads its JSON event stream (`cli.rs`): Claude
 Code with `-p --output-format stream-json --include-partial-messages`, Codex with `exec --json`,
 OpenCode with `run --format json`. The program keeps the conversation and the next turn resumes it
-by the session id it reported (kept in `<slug>.context.json`). Its built-in tools are left out
+by the session id it reported (kept in `<slug>.context.json`). A file saved under a new name
+never resumes the same session as the file under the old name: its first turn branches the
+original's (Claude Code: `--resume <id> --fork-session`), or, with a program that can't, starts a
+new session told what was said in the chat so far. Its built-in tools are left out
 (Claude Code: `--tools "" --strict-mcp-config`; OpenCode: an agent whose only tools are
 `figcraft_*`; Codex: a read-only sandbox) and FigCraft's tools are attached over MCP:
 

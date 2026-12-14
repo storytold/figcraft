@@ -197,6 +197,8 @@ pub struct Turn<'a> {
     pub model: &'a str,
     /// The conversation to continue, from the last turn.
     pub session: Option<&'a str>,
+    /// Branch `session` into a conversation of its own instead of continuing it ([`forks`]).
+    pub fork: bool,
     pub prompt: &'a str,
     /// FigCraft's rules for the agent, added to the program's own.
     pub system: &'a str,
@@ -206,6 +208,12 @@ pub struct Turn<'a> {
     pub workdir: &'a Path,
     /// Images the person attached to this request.
     pub images: &'a [crate::neutral::Image],
+}
+
+/// Whether the program can branch a conversation into a new one ([`Turn::fork`]); the others start
+/// a new conversation for a copy instead.
+pub fn forks(kind: ApiKind) -> bool {
+    kind == ApiKind::ClaudeCode
 }
 
 /// The token's environment variable for Codex, which reads a bearer token from one.
@@ -268,6 +276,9 @@ pub fn command(turn: &Turn<'_>, files: &[PathBuf], standalone: bool) -> Command 
             }
             if let Some(s) = turn.session {
                 cmd.arg("--resume").arg(s);
+                if turn.fork {
+                    cmd.arg("--fork-session");
+                }
             }
             if piped {
                 // The request, images included, arrives as one message on standard input.
@@ -769,6 +780,7 @@ mod tests {
             program: Path::new("claude"),
             model: "",
             session: Some("s-1"),
+            fork: false,
             prompt: "--dangerous-looking prompt",
             system: "rules",
             mcp_url: "http://127.0.0.1:1/mcp",
@@ -783,8 +795,14 @@ mod tests {
         assert_eq!(at("--allowedTools").as_deref(), Some("mcp__figcraft"));
         assert!(args.contains(&"--strict-mcp-config".to_string()), "no other MCP servers");
         assert_eq!(at("--resume").as_deref(), Some("s-1"));
+        assert!(!args.iter().any(|a| a == "--fork-session"), "a file's own conversation resumes in place");
         assert_eq!(at("--").as_deref(), Some("--dangerous-looking prompt"), "the prompt is never read as a flag");
         assert!(!args.iter().any(|a| a == "--model"), "the default model");
+        let branch = Turn { fork: true, ..turn };
+        let args: Vec<String> = command(&branch, &[], false).get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let resume = args.iter().position(|a| a == "--resume").expect("the copy starts from the original");
+        assert_eq!(args[resume + 1], "s-1");
+        assert!(args.iter().any(|a| a == "--fork-session"), "and branches it: {args:?}");
     }
 
     #[test]
@@ -795,6 +813,7 @@ mod tests {
             program: Path::new("codex"),
             model: "",
             session: Some("th-1"),
+            fork: false,
             prompt: "again",
             system: "rules",
             mcp_url: "http://127.0.0.1:1/mcp",
@@ -819,6 +838,7 @@ mod tests {
             program: Path::new("codex"),
             model: "",
             session: None,
+            fork: false,
             prompt: "hi",
             system: "rules",
             mcp_url: "http://127.0.0.1:1/mcp",
@@ -854,6 +874,7 @@ mod tests {
             program: Path::new("claude"),
             model: "",
             session: None,
+            fork: false,
             prompt: "like this",
             system: "rules",
             mcp_url: "http://127.0.0.1:1/mcp",
@@ -882,6 +903,7 @@ mod tests {
             program: Path::new("opencode"),
             model: "deepseek/deepseek-flash",
             session: Some("ses_1"),
+            fork: false,
             prompt: "hi",
             system: "rules",
             mcp_url: "http://127.0.0.1:1/mcp",
@@ -956,6 +978,7 @@ mod tests {
             program: &dir.join("missing-opencode"),
             model: "",
             session: None,
+            fork: false,
             prompt: "hi",
             system: "rules",
             mcp_url: "http://127.0.0.1:1/mcp",
@@ -1022,6 +1045,7 @@ $w = [N.W]::GetConsoleWindow()
             program: Path::new("C:/pnpm/opencode.cmd"),
             model: "",
             session: None,
+            fork: false,
             prompt: "first line\nsecond line",
             system: "rules",
             mcp_url: "http://127.0.0.1:1/mcp",
@@ -1045,6 +1069,7 @@ $w = [N.W]::GetConsoleWindow()
             program: Path::new("C:/pnpm/codex.cmd"),
             model: "",
             session: None,
+            fork: false,
             prompt: "first line\nsecond line",
             system: "rules\nmore rules",
             mcp_url: "http://127.0.0.1:1/mcp",
@@ -1095,6 +1120,7 @@ $w = [N.W]::GetConsoleWindow()
             program: &program,
             model: "",
             session: None,
+            fork: false,
             prompt,
             system: "rules\nmore rules",
             mcp_url: "http://127.0.0.1:1/mcp",
@@ -1125,6 +1151,7 @@ $w = [N.W]::GetConsoleWindow()
             program: &program,
             model: "",
             session: None,
+            fork: false,
             prompt: "hi",
             system: "rules",
             mcp_url: "http://127.0.0.1:1/mcp",
@@ -1151,6 +1178,7 @@ $w = [N.W]::GetConsoleWindow()
             program: &program,
             model: "",
             session: None,
+            fork: false,
             prompt: &prompt,
             system: "rules",
             mcp_url: "http://127.0.0.1:1/mcp",
@@ -1179,6 +1207,7 @@ $w = [N.W]::GetConsoleWindow()
             program: &program,
             model: "",
             session: None,
+            fork: false,
             prompt: "go",
             system: "rules",
             mcp_url: "http://127.0.0.1:1/mcp",
@@ -1214,6 +1243,7 @@ $w = [N.W]::GetConsoleWindow()
             program: &program,
             model: "",
             session: None,
+            fork: false,
             prompt: "Reply with the two words on the next two lines, joined by one space, and nothing else:\nALPHA\nBRAVO",
             system: "This is a test of FigCraft.\nAnswer briefly; \"quotes\" & 100% stay as they are.",
             mcp_url: "http://127.0.0.1:1/mcp",

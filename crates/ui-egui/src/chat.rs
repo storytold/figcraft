@@ -419,8 +419,8 @@ pub struct Chat {
     pub(crate) turn_failed: bool,
     /// New chat was asked for while a turn was running: it opens once that turn is over.
     pending_new_chat: bool,
-    /// The last request sent, for Try again.
-    last_sent: Option<SentRequest>,
+    /// The last request sent in each conversation (by key), for Try again there.
+    last_sent: std::collections::HashMap<String, SentRequest>,
     /// Try again: the request `send` repeats instead of reading the composer.
     retry: Option<SentRequest>,
     /// Undo steps the agent's own calls added this turn (minus the ones they undid); anything
@@ -796,6 +796,7 @@ impl Chat {
             }
         }
         self.parked.remove(key);
+        self.last_sent.remove(key);
         self.past.retain(|p| p.key != key);
     }
 
@@ -851,6 +852,9 @@ impl Chat {
         let from =
             if on_screen { self.conv().unwrap_or_else(|| was.to_string()) } else { self.newer_conversation(was).unwrap_or_else(|| was.to_string()) };
         let to = self.fresh_conversation(doc);
+        if let Some(request) = self.last_sent.get(&from).cloned() {
+            self.last_sent.insert(to.clone(), request);
+        }
         let ext = |dir: &PathBuf, key: &str, ext: &str| dir.join(format!("{key}.{ext}"));
         if on_screen {
             // The file under the old name keeps the conversation as it stands, then it goes on here.
@@ -868,19 +872,21 @@ impl Chat {
         }
         if let Some(dir) = self.chats_dir.clone() {
             let (old, new) = (ext(&dir, &from, "context.json"), ext(&dir, &to, "context.json"));
+            // The copy's command-line agent conversation branches from the original's, or starts
+            // anew told what was said: the two files never resume the same one.
+            let said = if on_screen { conversation_so_far(&self.entries) } else { conversation_so_far(&self.load_entries_of(&from)) };
             match &self.worker {
                 // The agent holds the conversation on screen, and writes it after each turn: it
-                // hands it over in order. One waiting is read in, written over and put back.
+                // hands it over in order.
                 Some(w) if on_screen => {
-                    let _ = w.move_history(new);
+                    let _ = w.move_history(new, said);
                 }
-                Some(w) => {
-                    let _ = w.set_history(Some(old));
-                    let _ = w.move_history(new);
-                    let _ = w.set_history(self.context_path());
-                }
-                None => {
-                    let _ = std::fs::copy(old, new);
+                // One waiting is on disk already: the agent wrote it when it was put aside, before
+                // any turn sent since. Copied now, so a turn running meanwhile can't hold it up.
+                _ => {
+                    if let Err(e) = figcraft_agent::session::fork_history(&old, &new, said) {
+                        log::debug!("no model context to copy for {to}: {e}");
+                    }
                 }
             }
             let _ = figcraft_agent::config::write_private(&dir.join(format!("{doc}.current")), to.as_bytes());
@@ -1011,7 +1017,12 @@ impl Chat {
     }
 
     pub(crate) fn load_entries(&self) -> Vec<Entry> {
-        let Some(path) = self.conv().and_then(|k| self.entries_path(&k)) else { return Vec::new() };
+        self.conv().map(|k| self.load_entries_of(&k)).unwrap_or_default()
+    }
+
+    /// The saved history of conversation `key`.
+    fn load_entries_of(&self, key: &str) -> Vec<Entry> {
+        let Some(path) = self.entries_path(key) else { return Vec::new() };
         let Ok(bytes) = std::fs::read(&path) else { return Vec::new() };
         match serde_json::from_slice::<EntriesFile>(&bytes) {
             Ok(file) if file.version == 1 => file.entries,
@@ -2931,6 +2942,37 @@ struct EntriesFile {
     entries: Vec<Entry>,
 }
 
+/// The most of a conversation's words handed to a new command-line agent conversation.
+const SO_FAR_CHARS: usize = 8_000;
+
+/// What was said in a conversation, for the new command-line agent conversation of a file saved
+/// under another name when the program can't branch the original's: the latest exchanges.
+fn conversation_so_far(entries: &[Entry]) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut left = SO_FAR_CHARS;
+    for e in entries.iter().rev() {
+        let line = match e {
+            Entry::User(t) => format!("Person: {}", t.trim()),
+            Entry::Assistant(t) => format!("Agent: {}", t.trim()),
+            _ => continue,
+        };
+        let Some(rest) = left.checked_sub(line.len()) else {
+            // The latest words go in clipped rather than none at all.
+            if lines.is_empty() {
+                lines.push(line.chars().take(SO_FAR_CHARS).collect());
+            }
+            break;
+        };
+        left = rest;
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    Some(format!("This conversation goes on from an earlier one about this design. What was said there:\n\n{}", lines.join("\n\n")))
+}
+
 /// What one request asks for when it builds more than one version.
 pub(crate) fn variant_instruction(variants: u8) -> String {
     format!(
@@ -3209,7 +3251,11 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             }
         }
         Some(Action::Retry) => {
-            if let Some(request) = app.chat.last_sent.clone() {
+            // The request this conversation's failed turn sent, as it went; without it (sent in an
+            // earlier run), its words.
+            let failed = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.as_str()) } else { None });
+            let sent = app.chat.last_sent.get(&app.chat.conv().unwrap_or_default()).filter(|r| Some(r.text.as_str()) == failed).cloned();
+            if let Some(request) = sent {
                 app.chat.draft = request.text.clone();
                 app.chat.retry = Some(request);
                 send(app, ctx);
@@ -3377,13 +3423,14 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
             (hidden, skill_names, image_names, images)
         }
     };
-    app.chat.last_sent = Some(SentRequest {
+    let request = SentRequest {
         text: text.clone(),
         hidden: hidden.clone(),
         skills: skill_names.clone(),
         image_names: image_names.clone(),
         images: images.clone(),
-    });
+    };
+    app.chat.last_sent.insert(app.chat.conv().unwrap_or_default(), request);
     let variants = app.chat.agents.variants.clamp(1, 3);
     let mut model_text = text.clone();
     if !hidden.trim().is_empty() {
@@ -4132,15 +4179,18 @@ pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
     let path = app.services.agent_config_path();
     app.chat.ensure_loaded(path);
     let popped = app.chat.popped.is_some() && ctx.as_ref().is_some_and(crate::present::pops_out);
+    // The file in front where it was asked: its conversation is the one asked for.
+    let (key, uid) = on_screen(app);
+    let elsewhere = app.chat.running && key != app.chat.doc_key;
     if let (true, Some(ctx)) = (popped, &ctx) {
         // In its own window, which comes to the front and works in this window's file from now on;
-        // while another file's turn runs, once that turn is over. Until then it stays where it is,
-        // without the keyboard, and its composer takes nothing: what is typed for this file can't
-        // go to the other one.
+        // while another file's turn runs (in another window, or another tab of this one), once that
+        // turn is over. Until then it stays where it is, without the keyboard, and its composer
+        // takes nothing: what is typed for this file can't go to the other one.
         let (here, running) = (app.windows.current, app.chat.running);
         let mut deferred = false;
         if let Some(p) = app.chat.popped.as_mut() {
-            deferred = running && p.home != here;
+            deferred = running && (p.home != here || elsewhere);
             p.next_home = deferred.then_some(here);
             if !running && p.home != here {
                 p.home = here;
@@ -4157,16 +4207,15 @@ pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
         app.ui.open_left_panel();
         app.chat.remember_tab(true);
     }
-    let (key, uid) = on_screen(app);
-    let elsewhere = app.chat.running && key != app.chat.doc_key;
+    // The request is this file's: its conversation is on screen before its selection and the
+    // prompt go in (a running turn keeps the conversation it started with).
+    app.chat.sync_document(key.clone(), uid);
     if !elsewhere {
         app.chat.settings_open = false;
         app.chat.excluded.clear();
         refresh_selection(app);
     }
     let Some(prompt) = prompt else { return };
-    // The request is this file's: its conversation is on screen before the prompt goes in.
-    app.chat.sync_document(key.clone(), uid);
     if elsewhere {
         // Another file's turn is running: the request waits for this file's conversation, with
         // this file's selection, and the composer keeps what was typed there.
