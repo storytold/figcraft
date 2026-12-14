@@ -345,16 +345,7 @@ impl Session {
             self.apply_remote(tab_uid, doc);
         }
         if let Some(mine) = lost {
-            let name = format!("{} (your changes that couldn't sync)", mine.name);
-            let mut copy = crate::DocState::new((*mine).clone(), None);
-            Arc::make_mut(&mut copy.doc).name = name.clone();
-            self.docs.push(copy);
-            let branch =
-                self.docs.iter().find(|d| d.uid == main_uid).and_then(|m| m.branches.iter().find(|b| b.id == branch_id)).map(|b| b.name.clone());
-            let branch = branch.unwrap_or_else(|| mine.name.clone());
-            self.message = Some(format!(
-                "Your changes on branch “{branch}” couldn't go together with what was synced meanwhile: they are open beside it as “{name}”"
-            ));
+            self.branch_design_beside(main_uid, branch_id, &mine);
         }
         let Some(live) = self.live.doc_mut(main_uid) else { return };
         let Some(sb) = live.branch_replicas.get_mut(branch_id) else { return };
@@ -369,6 +360,20 @@ impl Session {
                 self.live.send(session_id, [ClientMsg::Branch(Box::new(BranchReq::Edit { id: branch_id.to_string(), changes: d.changes }))]);
             }
         }
+    }
+
+    /// Your design `mine` of shared branch `branch_id` of main file `main_uid` couldn't go together
+    /// with what was synced meanwhile: it opens beside the file, and you are told.
+    fn branch_design_beside(&mut self, main_uid: u64, branch_id: &str, mine: &Arc<Document>) {
+        let name = format!("{} (your changes that couldn't sync)", mine.name);
+        let mut copy = crate::DocState::new((**mine).clone(), None);
+        Arc::make_mut(&mut copy.doc).name = name.clone();
+        self.docs.push(copy);
+        let branch = self.docs.iter().find(|d| d.uid == main_uid).and_then(|m| m.branches.iter().find(|b| b.id == branch_id)).map(|b| b.name.clone());
+        let branch = branch.unwrap_or_else(|| mine.name.clone());
+        self.message = Some(format!(
+            "Your changes on branch “{branch}” couldn't go together with what was synced meanwhile: they are open beside it as “{name}”"
+        ));
     }
 
     /// Sync edits on all open shared branch tabs belonging to live document `main_uid`.
@@ -663,9 +668,18 @@ impl Session {
             && let Some(old) = previous
             && !old.pending.is_empty()
         {
+            // Edits of yours that no longer go on the branch as the server has it (a frame moved
+            // into one that was moved into it meanwhile) are left out of what is sent: the design
+            // they were in opens beside the file, so none is lost.
             let mut replayed = head_rep.clone();
+            let mut partial = false;
             for batch in &old.pending {
-                let _ = replayed.apply(batch, Mode::Lenient);
+                partial |= !replayed.apply(batch, Mode::Lenient).is_ok_and(|a| a.skipped == 0);
+            }
+            if partial {
+                let tab = branches::tab_of(self, main_uid, &wb.id).and_then(|t| self.docs.get(t));
+                let mine = tab.map_or_else(|| Arc::new(old.view.document().clone()), |t| t.document_itself().clone());
+                self.branch_design_beside(main_uid, &wb.id, &mine);
             }
             if let Ok(net) = diff(&head_rep, replayed.document())
                 && !net.changes.is_empty()

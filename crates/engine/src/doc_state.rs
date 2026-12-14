@@ -36,12 +36,26 @@ impl PendingMerge {
     fn without(&self, doc: &Arc<Document>, keep: bool) -> std::result::Result<(Arc<Document>, bool), String> {
         use figcraft_collab::merge::{self, Side};
         let plan = merge::plan(&self.merged, doc, &self.before).map_err(|e| e.to_string())?;
-        let carries = !plan.conflicts.is_empty();
+        let mut carries = !plan.conflicts.is_empty();
         if !keep && carries {
             return Err("an edit changes what the merge changed".to_owned());
         }
         let pick = |_: &merge::Key| keep.then_some(Side::Branch);
         let (mut out, touched) = plan.merge(&self.before, Side::Branch, &pick).map_err(|e| e.to_string())?;
+        // A layer kept may link to a style only the merge brought (one of its paint styles applied
+        // to a layer of the file): that needs the merge too, and the style comes with it.
+        let needed: BTreeSet<String> = out
+            .nodes()
+            .flat_map(|n| crate::assets::library::style_links(n).cloned())
+            .filter(|id| !out.styles.iter().any(|st| st.id == *id) && doc.styles.iter().any(|st| st.id == *id))
+            .collect();
+        if !needed.is_empty() {
+            if !keep {
+                return Err("an edit uses a style the merge brings".to_owned());
+            }
+            out.styles.extend(doc.styles.iter().filter(|st| needed.contains(&st.id)).cloned());
+            carries = true;
+        }
         // A layer made since may show an image only the merge brought (a copy of one of its
         // layers): the image stays with it.
         for hash in figcraft_doc::used_images(&out) {

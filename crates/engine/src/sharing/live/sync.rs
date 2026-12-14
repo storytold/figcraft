@@ -358,8 +358,9 @@ impl Session {
     /// Session `id` is ending: what the server decided before it ended still stands, though it
     /// waited here (behind a gesture or preview, or in this same poll). The file's tab stops what
     /// it shows over its design (a gesture is cancelled, previews end, as when an undecided merge
-    /// is rolled back) so that all of it applies; behind a busy branch tab, the branch's review
-    /// answers, review lists and closures (merged or archived) still do, in order. A review or merge the server accepted is then neither kept as a draft nor
+    /// is rolled back) so that all of it applies; behind a busy branch tab, the branch's events
+    /// (edits, updates from main, review answers and lists, closures) still do, in order, so a
+    /// closed branch keeps its last edit. A review or merge the server accepted is then neither kept as a draft nor
     /// rolled back as undecided.
     pub(super) fn live_take_decisions(&mut self, id: SessionId) {
         let Some(uid) = self.live.sessions.get(&id).filter(|l| !l.deferred.is_empty()).and_then(|l| l.doc_uid) else { return };
@@ -382,12 +383,7 @@ impl Session {
         }
         let waiting = self.live.sessions.get_mut(&id).map(|l| std::mem::take(&mut l.deferred)).unwrap_or_default();
         for m in waiting {
-            if let ServerMsg::Branch(ev) = m
-                && matches!(
-                    *ev,
-                    BranchEvent::Reviewed { .. } | BranchEvent::ReviewRejected { .. } | BranchEvent::Reviews { .. } | BranchEvent::State { .. }
-                )
-            {
+            if let ServerMsg::Branch(ev) = m {
                 self.live_branch_event(id, *ev);
             }
         }

@@ -293,115 +293,133 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(u64, SessionState), String> {
     let state = match message::decode::<SessionState>(body, body.len()) {
         Ok(state) => state,
         Err(err) => {
-            let v6 = message::decode::<SessionStateV6>(body, body.len()).map(|v6| SessionState {
-                session: v6.session,
-                snapshot: v6.snapshot,
-                seq: v6.seq,
-                next_client: v6.next_client,
-                issued: v6.issued,
-                deleted: v6.deleted,
-                removed: v6.removed,
-                log: v6.log,
-                branches: v6.branches,
-                branch_versions: v6.branch_versions,
-                deleted_guids: v6.deleted_guids,
-                branch_deleted_guids: v6.branch_deleted_guids,
-                branch_base_deleted_guids: v6.branch_base_deleted_guids,
-                reviews: Default::default(),
-                guest_numbers: Default::default(),
-                main_only: Default::default(),
-            });
-            let v5 = message::decode::<SessionStateV5>(body, body.len()).map(|v5| SessionState {
-                session: v5.session,
-                snapshot: v5.snapshot,
-                seq: v5.seq,
-                next_client: v5.next_client,
-                issued: v5.issued,
-                deleted: v5.deleted,
-                removed: v5.removed,
-                log: v5.log,
-                branches: v5.branches,
-                branch_versions: v5.branch_versions,
-                deleted_guids: v5.deleted_guids,
-                branch_deleted_guids: v5.branch_deleted_guids,
-                branch_base_deleted_guids: std::collections::BTreeMap::new(),
-                reviews: Default::default(),
-                guest_numbers: Default::default(),
-                main_only: Default::default(),
-            });
-            let v4 = message::decode::<SessionStateV4>(body, body.len()).map(|v4| SessionState {
-                session: v4.session,
-                snapshot: v4.snapshot,
-                seq: v4.seq,
-                next_client: v4.next_client,
-                issued: v4.issued,
-                deleted: v4.deleted,
-                removed: v4.removed,
-                log: v4.log,
-                branches: v4.branches,
-                branch_versions: v4.branch_versions,
-                deleted_guids: v4.deleted_guids,
-                branch_deleted_guids: std::collections::BTreeMap::new(),
-                branch_base_deleted_guids: std::collections::BTreeMap::new(),
-                reviews: Default::default(),
-                guest_numbers: Default::default(),
-                main_only: Default::default(),
-            });
-            let v3 = message::decode::<SessionStateV3>(body, body.len()).map(|v3| SessionState {
-                session: v3.session,
-                snapshot: v3.snapshot,
-                seq: v3.seq,
-                next_client: v3.next_client,
-                issued: v3.issued,
-                deleted: v3.deleted,
-                removed: v3.removed,
-                log: v3.log,
-                branches: v3.branches,
-                branch_versions: v3.branch_versions,
-                deleted_guids: std::collections::BTreeMap::new(),
-                branch_deleted_guids: std::collections::BTreeMap::new(),
-                branch_base_deleted_guids: std::collections::BTreeMap::new(),
-                reviews: Default::default(),
-                guest_numbers: Default::default(),
-                main_only: Default::default(),
-            });
-            let v2 = message::decode::<SessionStateV2>(body, body.len()).map(|v2| SessionState {
-                session: v2.session,
-                snapshot: v2.snapshot,
-                seq: v2.seq,
-                next_client: v2.next_client,
-                issued: v2.issued,
-                deleted: v2.deleted,
-                removed: v2.removed,
-                log: v2.log,
-                branches: v2.branches,
-                branch_versions: Vec::new(),
-                deleted_guids: std::collections::BTreeMap::new(),
-                branch_deleted_guids: std::collections::BTreeMap::new(),
-                branch_base_deleted_guids: std::collections::BTreeMap::new(),
-                reviews: Default::default(),
-                guest_numbers: Default::default(),
-                main_only: Default::default(),
-            });
-            let v1 = message::decode::<SessionStateV1>(body, body.len()).map(|v1| SessionState {
-                session: v1.session,
-                snapshot: v1.snapshot,
-                seq: v1.seq,
-                next_client: v1.next_client,
-                issued: v1.issued,
-                deleted: v1.deleted,
-                removed: v1.removed,
-                log: v1.log,
-                branches: Vec::new(),
-                branch_versions: Vec::new(),
-                deleted_guids: std::collections::BTreeMap::new(),
-                branch_deleted_guids: std::collections::BTreeMap::new(),
-                branch_base_deleted_guids: std::collections::BTreeMap::new(),
-                reviews: Default::default(),
-                guest_numbers: Default::default(),
-                main_only: Default::default(),
-            });
-            v6.or(v5).or(v4).or(v3).or(v2).or(v1).map_err(|_| format!("the snapshot can't be read: {err}"))?
+            let v6 = || {
+                message::decode::<SessionStateV6>(body, body.len()).map(|v6| SessionState {
+                    session: v6.session,
+                    snapshot: v6.snapshot,
+                    seq: v6.seq,
+                    next_client: v6.next_client,
+                    issued: v6.issued,
+                    deleted: v6.deleted,
+                    removed: v6.removed,
+                    log: v6.log,
+                    branches: v6.branches,
+                    branch_versions: v6.branch_versions,
+                    deleted_guids: v6.deleted_guids,
+                    branch_deleted_guids: v6.branch_deleted_guids,
+                    branch_base_deleted_guids: v6.branch_base_deleted_guids,
+                    reviews: Default::default(),
+                    guest_numbers: Default::default(),
+                    main_only: Default::default(),
+                })
+            };
+            let v5 = || {
+                message::decode::<SessionStateV5>(body, body.len()).map(|v5| SessionState {
+                    session: v5.session,
+                    snapshot: v5.snapshot,
+                    seq: v5.seq,
+                    next_client: v5.next_client,
+                    issued: v5.issued,
+                    deleted: v5.deleted,
+                    removed: v5.removed,
+                    log: v5.log,
+                    branches: v5.branches,
+                    branch_versions: v5.branch_versions,
+                    deleted_guids: v5.deleted_guids,
+                    branch_deleted_guids: v5.branch_deleted_guids,
+                    branch_base_deleted_guids: std::collections::BTreeMap::new(),
+                    reviews: Default::default(),
+                    guest_numbers: Default::default(),
+                    main_only: Default::default(),
+                })
+            };
+            let v4 = || {
+                message::decode::<SessionStateV4>(body, body.len()).map(|v4| SessionState {
+                    session: v4.session,
+                    snapshot: v4.snapshot,
+                    seq: v4.seq,
+                    next_client: v4.next_client,
+                    issued: v4.issued,
+                    deleted: v4.deleted,
+                    removed: v4.removed,
+                    log: v4.log,
+                    branches: v4.branches,
+                    branch_versions: v4.branch_versions,
+                    deleted_guids: v4.deleted_guids,
+                    branch_deleted_guids: std::collections::BTreeMap::new(),
+                    branch_base_deleted_guids: std::collections::BTreeMap::new(),
+                    reviews: Default::default(),
+                    guest_numbers: Default::default(),
+                    main_only: Default::default(),
+                })
+            };
+            let v3 = || {
+                message::decode::<SessionStateV3>(body, body.len()).map(|v3| SessionState {
+                    session: v3.session,
+                    snapshot: v3.snapshot,
+                    seq: v3.seq,
+                    next_client: v3.next_client,
+                    issued: v3.issued,
+                    deleted: v3.deleted,
+                    removed: v3.removed,
+                    log: v3.log,
+                    branches: v3.branches,
+                    branch_versions: v3.branch_versions,
+                    deleted_guids: std::collections::BTreeMap::new(),
+                    branch_deleted_guids: std::collections::BTreeMap::new(),
+                    branch_base_deleted_guids: std::collections::BTreeMap::new(),
+                    reviews: Default::default(),
+                    guest_numbers: Default::default(),
+                    main_only: Default::default(),
+                })
+            };
+            let v2 = || {
+                message::decode::<SessionStateV2>(body, body.len()).map(|v2| SessionState {
+                    session: v2.session,
+                    snapshot: v2.snapshot,
+                    seq: v2.seq,
+                    next_client: v2.next_client,
+                    issued: v2.issued,
+                    deleted: v2.deleted,
+                    removed: v2.removed,
+                    log: v2.log,
+                    branches: v2.branches,
+                    branch_versions: Vec::new(),
+                    deleted_guids: std::collections::BTreeMap::new(),
+                    branch_deleted_guids: std::collections::BTreeMap::new(),
+                    branch_base_deleted_guids: std::collections::BTreeMap::new(),
+                    reviews: Default::default(),
+                    guest_numbers: Default::default(),
+                    main_only: Default::default(),
+                })
+            };
+            let v1 = || {
+                message::decode::<SessionStateV1>(body, body.len()).map(|v1| SessionState {
+                    session: v1.session,
+                    snapshot: v1.snapshot,
+                    seq: v1.seq,
+                    next_client: v1.next_client,
+                    issued: v1.issued,
+                    deleted: v1.deleted,
+                    removed: v1.removed,
+                    log: v1.log,
+                    branches: Vec::new(),
+                    branch_versions: Vec::new(),
+                    deleted_guids: std::collections::BTreeMap::new(),
+                    branch_deleted_guids: std::collections::BTreeMap::new(),
+                    branch_base_deleted_guids: std::collections::BTreeMap::new(),
+                    reviews: Default::default(),
+                    guest_numbers: Default::default(),
+                    main_only: Default::default(),
+                })
+            };
+            // Newest layout first; an older one is only tried when the newer ones fail.
+            v6().or_else(|_| v5())
+                .or_else(|_| v4())
+                .or_else(|_| v3())
+                .or_else(|_| v2())
+                .or_else(|_| v1())
+                .map_err(|_| format!("the snapshot can't be read: {err}"))?
         }
     };
     Ok((generation, state))

@@ -791,9 +791,9 @@ pub fn review_with_documents(s: &Session, mi: usize, bi: usize) -> Result<(Revie
         Ok(Some((base, head, main, _))) => (base, head, main),
         _ => documents(s, mi, bi).ok_or(EngineError::NoDocument)?,
     };
-    // Another branch's merge the server hasn't decided is not main's yet: compared without it, or
-    // not until it is decided when the edits since can't be told apart from it.
-    if let Some(p) = s.docs.get(mi).and_then(|m| m.pending_merge.as_ref()).filter(|p| p.branch != b.id) {
+    // A merge the server hasn't decided (this branch's or another's) is not main's yet: compared
+    // without it, or not until it is decided when the edits since can't be told apart from it.
+    if let Some(p) = s.docs.get(mi).and_then(|m| m.pending_merge.as_ref()) {
         main = p.taken_out_of(&main).map_err(|_| {
             let name = s.docs[mi].branches.iter().find(|x| x.id == p.branch).map_or("another branch", |x| x.name.as_str());
             disabled("branch.review", format!("waiting for the server to decide the merge of “{name}”: try again once it has"))
