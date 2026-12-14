@@ -409,10 +409,20 @@ fn a_network_root_refusal_names_the_root_and_the_asked_path() {
     // Confined creation/write under a UNC root fails closed (cap-std cannot
     // anchor mkdir/rename there): the refusal names what was asked and the
     // root it sits under, without showing the verbatim prefix.
-    let err = super::unc_confined_refusal(Path::new(r"\\?\UNC\server\share\out"), Path::new(r"C:\asked\file.txt"));
+    let err = super::unc_confined_refusal(Path::new(r"\\?\UNC\server\share\out"), Path::new(r"C:\asked\file.txt"), None);
     let msg = format!("{err}");
     assert!(msg.contains("network write root"), "{msg}");
     assert!(msg.contains("cap-std#453"), "{msg}");
+    assert!(!msg.contains(r"\\?\"), "no verbatim prefix in the message: {msg}");
+    // With a first missing component, the refusal names that folder (the
+    // anchored walk stops there), not only the deeper requested path.
+    let err = super::unc_confined_refusal(
+        Path::new(r"\\?\UNC\server\share\out"),
+        Path::new(r"\\?\UNC\server\share\out\a\b\c"),
+        Some(Path::new(r"\\?\UNC\server\share\out\a\b")),
+    );
+    let msg = format!("{err}");
+    assert!(msg.contains(r"the folder \\server\share\out\a\b does not exist"), "{msg}");
     assert!(!msg.contains(r"\\?\"), "no verbatim prefix in the message: {msg}");
 }
 

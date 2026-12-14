@@ -87,9 +87,10 @@ fn is_unc_root(p: &Path) -> bool {
 /// root: see [`is_unc_root`]. Writes into folders that already exist there
 /// are not refused — they go through [`write_anchored_unc_existing`].
 #[cfg(not(target_arch = "wasm32"))]
-fn unc_confined_refusal(root: &Path, asked: &Path) -> EngineError {
+fn unc_confined_refusal(root: &Path, asked: &Path, missing: Option<&Path>) -> EngineError {
+    let missing = missing.map(|m| format!("the folder {} does not exist; ", shown(m))).unwrap_or_default();
     EngineError::Other(format!(
-        "automation path rejected: {} is under a network write root ({}); creating missing folders there is refused because folder creation cannot be anchored to a handle on a network share yet (cap-std#453) — use a local write root, or write into a folder that already exists",
+        "automation path rejected: {} is under a network write root ({}); creating missing folders there is refused because folder creation cannot be anchored to a handle on a network share yet (cap-std#453) — {missing}use a local write root, or write into a folder that already exists",
         shown(asked),
         shown(root)
     ))
@@ -1881,7 +1882,7 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
     let mut at = root.to_path_buf();
     for component in parent_rel.components() {
         let Component::Normal(name) = component else {
-            return Err(unc_confined_refusal(root, resolved));
+            return Err(unc_confined_refusal(root, resolved, None));
         };
         at.push(name);
         match parent_dir.open_dir(name) {
@@ -1895,12 +1896,7 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
             // share/metadata failures keep their own error instead of
             // advice that cannot help (the folder exists).
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(EngineError::Other(format!(
-                    "automation path rejected: {} is under a network write root ({}); creating missing folders there is refused because folder creation cannot be anchored to a handle on a network share yet (cap-std#453) — the folder {} does not exist; use a local write root, or write into a folder that already exists",
-                    shown(resolved),
-                    shown(root),
-                    shown(&at)
-                )));
+                return Err(unc_confined_refusal(root, resolved, Some(&at)));
             }
             Err(e) => return Err(io_err(resolved, e)),
         }
@@ -2243,21 +2239,34 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
             // Existing folders on a share are no creation at all: succeed
             // only when the anchored walk finds the folder still at its
             // pathname; missing folders are refused (creation cannot be
-            // anchored there yet — see `is_unc_root`).
-            // Only a genuinely missing folder gets the missing-folder
-            // refusal; permission/share/metadata failures keep their own
-            // error instead of advice that cannot help (the folder exists).
-            let opened = match dir.open_dir(rel) {
-                Ok(opened) => opened,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(unc_confined_refusal(root, path)),
+            // anchored there yet — see `is_unc_root`). Walk component by
+            // component like the export writer, so the refusal names the
+            // first missing folder, not the deeper requested path, and
+            // permission/share/metadata failures keep their own error
+            // instead of advice that cannot help (the folder exists).
+            let mut cur = match dir.try_clone() {
+                Ok(clone) => clone,
                 Err(e) => return Err(EngineError::Other(format!("{}: {e}", shown(path)))),
             };
-            match opened.metadata(".") {
-                Ok(m) if m.is_dir() => {}
-                Ok(_) => return Err(EngineError::Other(format!("automation path rejected: {} is not a folder", shown(path)))),
-                Err(e) => return Err(EngineError::Other(format!("{}: {e}", shown(path)))),
+            let mut at = root.to_path_buf();
+            for component in rel.components() {
+                let Component::Normal(name) = component else {
+                    return Err(unc_confined_refusal(root, path, None));
+                };
+                at.push(name);
+                match cur.open_dir(name) {
+                    Ok(next) => match next.metadata(".") {
+                        Ok(m) if m.is_dir() => cur = next,
+                        Ok(_) => return Err(EngineError::Other(format!("automation path rejected: {} is not a folder", shown(path)))),
+                        Err(e) => return Err(EngineError::Other(format!("{}: {e}", shown(path)))),
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(unc_confined_refusal(root, path, Some(&at)));
+                    }
+                    Err(e) => return Err(EngineError::Other(format!("{}: {e}", shown(path)))),
+                }
             }
-            if parent_still_at(&opened, &resolved) {
+            if parent_still_at(&cur, &resolved) {
                 return Ok(());
             }
             return Err(EngineError::Other(format!("automation path rejected: {} changed while it was being created", shown(path))));
