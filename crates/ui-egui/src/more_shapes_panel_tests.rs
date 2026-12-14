@@ -165,6 +165,34 @@ fn a_touch_drop_places_the_shape_where_the_finger_lifts() {
     assert_eq!(shapes(&u).len(), 1, "lifted over the panel, nothing more is placed");
 }
 
+/// A second finger, down before the first has moved far enough to drag, doesn't take the drag
+/// over: its lift places nothing, and the shape goes where the first finger lifts.
+#[test]
+fn a_second_finger_does_not_take_over_a_touch_drag() {
+    let mut u = panel();
+    let tile = find(&mut u, "Server").expect("the server tile");
+    let (other, lift) = (u.app.canvas.rect.center(), u.app.canvas.rect.center() + egui::vec2(-120.0, 70.0));
+    let second = |phase| Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(8), phase, pos: other, force: None };
+    touch(&mut u, egui::TouchPhase::Start, tile, tile);
+    // The second finger makes no pointer events: only the first drives the pointer.
+    u.frame(vec![second(egui::TouchPhase::Start)]);
+    // Both fingers move; the second's events come first in each frame.
+    for k in 1..=10 {
+        let p = tile + (lift - tile) * (k as f32 / 10.0);
+        let first = Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(7), phase: egui::TouchPhase::Move, pos: p, force: None };
+        u.frame(vec![second(egui::TouchPhase::Move), first, Event::PointerMoved(p)]);
+    }
+    u.frame(vec![second(egui::TouchPhase::End)]);
+    u.frame(vec![]);
+    assert!(shapes(&u).is_empty(), "the second finger's lift placed nothing");
+    touch(&mut u, egui::TouchPhase::End, lift, lift);
+    u.frame(vec![]);
+    let placed = shapes(&u);
+    assert_eq!(placed.len(), 1, "the first finger's lift placed the shape");
+    let (want, at) = (u.app.to_page(lift), u.app.session.doc().unwrap().world_bounds(placed[0].0).unwrap().center());
+    assert!((at.x - want.x).abs() < 1.0 && (at.y - want.y).abs() < 1.0, "{at:?} where the first finger lifted {want:?}");
+}
+
 /// The bar over a selected shape floats over the board: a shape let go on it isn't placed under it.
 #[test]
 fn a_drop_on_the_selection_bar_places_nothing() {

@@ -150,34 +150,42 @@ enum Gesture {
     Cancelled,
 }
 
-/// The finger dragging a shape, once one is seen.
+/// A finger on the screen.
 type Finger = (egui::TouchDeviceId, egui::TouchId);
 
+/// The finger behind the last primary press in `events`, if they hold one: `Some(None)` for a
+/// press of the mouse, `Some(Some(finger))` for the touch that began just before the press made
+/// for it (other fingers make no press).
+fn pressing_finger(events: &[egui::Event]) -> Option<Option<Finger>> {
+    use egui::{Event, PointerButton, TouchPhase};
+    let (mut touched, mut pressed) = (None, None);
+    for e in events {
+        match e {
+            Event::Touch { device_id, id, phase: TouchPhase::Start, .. } => touched = Some((*device_id, *id)),
+            Event::PointerButton { button: PointerButton::Primary, pressed: true, .. } => pressed = Some(touched.take()),
+            _ => {}
+        }
+    }
+    pressed
+}
+
 /// What this frame's `events` do to a drag held with the primary button (`fresh`: it started this
-/// frame, whose press began it); `finger` is the touch dragging it, taken from the first touch seen.
+/// frame, whose press began it); `finger` is the touch whose press began it, for a touch drag.
 /// A mouse drag ends at the point its release carries. A touch drag ends where its finger lifts:
 /// the release made for it carries the last point the finger moved to, which can lie elsewhere,
 /// and the pointer then goes, leaving no position to look up. The window losing focus, a touch
 /// cancelled, or a new primary press (the drag's release was missed) end it without a drop, as
 /// does Escape. Other buttons and other fingers don't end it.
-fn gesture(events: &[egui::Event], fresh: bool, finger: &mut Option<Finger>) -> Gesture {
+fn gesture(events: &[egui::Event], fresh: bool, finger: Option<Finger>) -> Gesture {
     use egui::{Event, PointerButton, TouchPhase};
     let mut released = None;
     for e in events {
         match e {
-            Event::Touch { device_id, id, phase, pos, .. } => {
-                let this = (*device_id, *id);
-                if finger.is_none() && matches!(phase, TouchPhase::Start | TouchPhase::Move) {
-                    *finger = Some(this);
-                }
-                if *finger == Some(this) {
-                    match phase {
-                        TouchPhase::End => return Gesture::Dropped(*pos),
-                        TouchPhase::Cancel => return Gesture::Cancelled,
-                        _ => {}
-                    }
-                }
-            }
+            Event::Touch { device_id, id, phase, pos, .. } if finger == Some((*device_id, *id)) => match phase {
+                TouchPhase::End => return Gesture::Dropped(*pos),
+                TouchPhase::Cancel => return Gesture::Cancelled,
+                _ => {}
+            },
             Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
                 released = released.or(Some(*pos));
             }
@@ -197,6 +205,7 @@ fn gesture(events: &[egui::Event], fresh: bool, finger: &mut Option<Finger>) -> 
     }
 }
 
+/// The finger whose press may begin a drag, or is dragging a shape.
 fn finger_id() -> Id {
     Id::unique("more_shapes_drag_finger")
 }
@@ -206,15 +215,25 @@ fn finger_id() -> Id {
 /// the window, nothing is. Anything that ends the drag otherwise ([`gesture`]), or the button
 /// found up without a release seen, places nothing.
 fn drag_feedback(app: &mut FigApp, ui: &mut Ui, fresh: bool) {
-    let Some(shape) = ui.data(|d| d.get_temp::<BoardShape>(drag_id())) else { return };
-    let mut finger = if fresh { None } else { ui.data(|d| d.get_temp::<Finger>(finger_id())) };
+    let shape = ui.data(|d| d.get_temp::<BoardShape>(drag_id()));
+    // Until a drag goes on, the finger of each press is kept, for the drag it may begin.
+    if shape.is_none() || fresh {
+        match ui.input(|i| pressing_finger(&i.events)) {
+            Some(Some(f)) => ui.data_mut(|d| {
+                d.insert_temp(finger_id(), f);
+            }),
+            Some(None) => ui.data_mut(|d| {
+                d.remove::<Finger>(finger_id());
+            }),
+            None => {}
+        }
+    }
+    let Some(shape) = shape else { return };
+    let finger = ui.data(|d| d.get_temp::<Finger>(finger_id()));
     let (pointer, down, end) =
-        ui.input(|i| (i.pointer.hover_pos().or(i.pointer.latest_pos()), i.pointer.primary_down(), gesture(&i.events, fresh, &mut finger)));
+        ui.input(|i| (i.pointer.hover_pos().or(i.pointer.latest_pos()), i.pointer.primary_down(), gesture(&i.events, fresh, finger)));
     match end {
         Gesture::Going if down => {
-            if let Some(f) = finger {
-                ui.data_mut(|d| d.insert_temp(finger_id(), f));
-            }
             if let Some(p) = pointer {
                 ghost(ui, p, shape);
             }
