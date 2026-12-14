@@ -1021,6 +1021,75 @@ fn dest_appeared_during_staging(parent: &cap_std::fs::Dir, file_name: &std::ffi:
     }
 }
 
+/// Probe whether this directory's volume supports hard links at all, by
+/// linking a fresh probe file in `parent` to a fresh name: `Some(true)` the
+/// volume supports them, `Some(false)` it answered "unsupported",
+/// `None` when the probe itself could not run (creation failed — the
+/// caller's copy attempt will surface any real denial).
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+fn hardlink_probe(parent: &cap_std::fs::Dir) -> Option<bool> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let stem = format!(".hlprobe-figcraft-{}-{}", std::process::id(), PROBE_SEQ.fetch_add(1, Relaxed));
+    let src_name = PathBuf::from(format!("{stem}.src"));
+    let dst_name = PathBuf::from(format!("{stem}.dst"));
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    let mut src = match parent.open_with(&src_name, &opts) {
+        Ok(f) => f,
+        Err(_) => return None,
+    };
+    let _ = src.write_all(b"link-probe");
+    drop(src);
+    let linked = parent.hard_link(&src_name, parent, &dst_name);
+    let verdict = match &linked {
+        Ok(()) => Some(true),
+        Err(e) if hardlink_unsupported(e) => Some(false),
+        Err(_) => None,
+    };
+    if linked.is_ok() {
+        let _ = parent.remove_file(&dst_name);
+    }
+    let _ = parent.remove_file(&src_name);
+    verdict
+}
+
+/// Whether a hard-link failure in `parent` means "no hard links here"
+/// (the copy/rename fallback is then the backed behaviour) as opposed to
+/// a permission denial for that file on a volume that does support links
+/// (refuse): Unix `EPERM` is both, so it is distinguished by
+/// [`hardlink_probe`] — VFAT/FAT32 answers the probe with EPERM too
+/// (genuinely unsupported), while a policy denial leaves the probe
+/// linking fine (a denial for the original file, not for the volume).
+#[cfg(not(target_arch = "wasm32"))]
+fn link_unsupported(parent: &cap_std::fs::Dir, e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let _ = parent;
+        hardlink_unsupported(e)
+    }
+    #[cfg(unix)]
+    {
+        if e.raw_os_error() != Some(1) {
+            return false;
+        }
+        // EPERM: unsupported only if a probe link in this very directory
+        // also fails as unsupported; if the probe links fine, this EPERM
+        // was a denial for the original file. If the probe cannot run,
+        // let the copy attempt surface the real error.
+        !matches!(hardlink_probe(parent), Some(true))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = parent;
+        hardlink_unsupported(e)
+    }
+}
+
 /// Outcome of publishing a staged file by hard link instead of replacing
 /// rename: linked (committed without replacing anything), appeared (a
 /// destination already sits at the name — refuse, preserving it), or
@@ -1043,7 +1112,7 @@ fn try_link_commit(parent: &cap_std::fs::Dir, tmp: &Path, file_name: &Path) -> s
             Ok(LinkCommit::Linked)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(LinkCommit::Appeared),
-        Err(e) if hardlink_unsupported(&e) => Ok(LinkCommit::Rename),
+        Err(e) if link_unsupported(parent, &e) => Ok(LinkCommit::Rename),
         Err(e) => Err(e),
     }
 }
@@ -1059,9 +1128,25 @@ fn try_link_commit_unc(parent_dir: &cap_std::fs::Dir, tmp_name: &Path, staging_p
             Ok(LinkCommit::Linked)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(LinkCommit::Appeared),
-        Err(e) if hardlink_unsupported(&e) => Ok(LinkCommit::Rename),
+        Err(e) if link_unsupported(parent_dir, &e) => Ok(LinkCommit::Rename),
         Err(e) => Err(EngineError::Other(format!("{}: {e}", resolved.display()))),
     }
+}
+
+/// Verify the anchored parent still sits at its pathname before a
+/// pathname publication (hard link / rename on a share, cap-std#453);
+/// on failure remove staging and any backup through the parent handle
+/// and refuse — the pathname may by now resolve to a different folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn unc_parent_gate(parent_dir: &cap_std::fs::Dir, parent_path: &Path, backed_up: &Option<(PathBuf, PathBuf)>, tmp: &Path) -> Result<()> {
+    if parent_still_at(parent_dir, parent_path) {
+        return Ok(());
+    }
+    if let Some((bak_name, _)) = backed_up {
+        let _ = remove_anchored(parent_dir, bak_name);
+    }
+    let _ = remove_anchored(parent_dir, tmp);
+    Err(EngineError::Other("automation path rejected: the destination folder changed while it was being written".to_string()))
 }
 
 /// Whether a hard-link failure means the filesystem simply has no hard
@@ -1383,7 +1468,7 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                                     break;
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                                Err(e) if hardlink_unsupported(&e) => match copy_backup(&parent_dir, Path::new(file_name), &candidate) {
+                                Err(e) if link_unsupported(&parent_dir, &e) => match copy_backup(&parent_dir, Path::new(file_name), &candidate) {
                                     Ok(()) => {
                                         bak = Some(candidate);
                                         break;
@@ -1700,7 +1785,7 @@ fn unc_backup(parent_dir: &cap_std::fs::Dir, resolved: &Path, parent_path: &Path
                         break;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) if hardlink_unsupported(&e) => match copy_backup(parent_dir, Path::new(file_name), &bak_name) {
+                    Err(e) if link_unsupported(parent_dir, &e) => match copy_backup(parent_dir, Path::new(file_name), &bak_name) {
                         Ok(()) => {
                             bak = Some((bak_name, bak_path));
                             break;
@@ -1851,6 +1936,10 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
                 // backup creation above may have taken time (copy fallback),
                 // and the rename must not run against a parent that has
                 // since moved.
+                // Parent gate before any pathname publication (link or
+                // rename): a moved parent refuses before either can act
+                // through the saved pathname.
+                unc_parent_gate(&parent_dir, &parent_path, &backed_up, &tmp)?;
                 // Publish without replacing when there is no backup: where
                 // hard links work, link the staged file onto the destination
                 // pathname — the link fails if a destination appeared during
@@ -1891,13 +1980,7 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
                         }
                     }
                 }
-                if !parent_still_at(&parent_dir, &parent_path) {
-                    if let Some((bak_name, _)) = &backed_up {
-                        let _ = remove_anchored(&parent_dir, bak_name);
-                    }
-                    let _ = remove_anchored(&parent_dir, &tmp);
-                    return Err(refused("the destination folder changed while it was being written"));
-                }
+                unc_parent_gate(&parent_dir, &parent_path, &backed_up, &tmp)?;
                 let commit_result = if linked { Ok(()) } else { std::fs::rename(&staging_path, resolved) };
                 return match commit_result {
                     Ok(()) => {

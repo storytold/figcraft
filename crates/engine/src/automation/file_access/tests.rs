@@ -50,6 +50,22 @@ fn hardlink_fallback_classification() {
     assert!(!super::hardlink_unsupported(&std::io::Error::from_raw_os_error(13)));
 }
 
+/// On a volume that supports hard links (any local temp dir), a Unix
+/// `EPERM` from `link(2)` is a policy denial for that file, not
+/// "unsupported": the probe distinguishes it from VFAT's answer, so the
+/// writer refuses instead of falling back.
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[test]
+fn unix_eperm_is_a_denial_when_the_volume_supports_hard_links() {
+    let d = std::env::temp_dir().join(format!("figcraft-hlprobe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let dir = cap_std::fs::Dir::open_ambient_dir(&d, cap_std::ambient_authority()).unwrap();
+    let eperm = std::io::Error::from_raw_os_error(1);
+    assert!(!super::link_unsupported(&dir, &eperm));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A fresh folder for one test: `<tmp>/figcraft-roots-<name>-<pid>`, holding `root/`, `root2/`
 /// (a sibling whose name starts like the root's) and `outside/`.
 struct Fixture(PathBuf);
