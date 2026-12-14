@@ -729,7 +729,7 @@ fn a_kept_scene_sees_its_pattern_sources_and_the_documents_images() {
     let filled = d.create(p, NodeKind::Rectangle, "filled", 0.0, 0.0, 200.0, 100.0).unwrap();
     d.get_mut(filled).unwrap().fills = vec![Paint::pattern(source.0)];
     let view = View { origin: (0.0, 0.0), scale: 1.0, width: 300, height: 200 };
-    let key = |d: &Document| (scene::step_key(d, &view, &[filled]), scene::node_scene_key(d, &view, filled));
+    let key = |d: &Document| (scene::step_key(d, &view, &[filled], false), scene::node_scene_key(d, &view, filled, false));
     let before = key(&d);
     assert!(before.1.is_some(), "a pattern fill alone keeps its scene");
     assert_eq!(key(&d.clone()), before, "an unchanged document keeps its keys");
@@ -760,7 +760,7 @@ fn the_gpu_keeps_an_unchanged_step_between_frames() {
     let stripe = d.node(p).and_then(|p| p.children.first().copied()).expect("a stripe");
     let ids = first_step(&plan).expect("the stripes are a step of their own");
     assert!(scene::step_is_self_contained(&d, &ids), "the stripes read no backdrop");
-    let key = scene::step_key(&d, &view, &ids);
+    let key = scene::step_key(&d, &view, &ids, false);
     let mut canvas = CanvasGpu::new(&device, w, h).unwrap();
     let first = segmented_pixels(&mut canvas, &device, &queue, &d, &view).expect("drawn");
     assert!(canvas.step_kept(0, key).is_some(), "the unchanged step is kept");
@@ -770,7 +770,7 @@ fn the_gpu_keeps_an_unchanged_step_between_frames() {
     // An edit inside the step gives it a new key: it is drawn again, and the frame matches one
     // from a canvas that never drew this document before.
     let edited = recoloured(&d, stripe, "102030");
-    let new_key = scene::step_key(&edited, &view, &ids);
+    let new_key = scene::step_key(&edited, &view, &ids, false);
     assert_ne!(key, new_key, "an edited step has a new key");
     let changed = segmented_pixels(&mut canvas, &device, &queue, &edited, &view).expect("drawn");
     let mut fresh = CanvasGpu::new(&device, w, h).unwrap();
@@ -790,7 +790,7 @@ fn the_gpu_keeps_a_step_while_a_later_backdrop_moves() {
     let view = View { origin: (0.0, 0.0), scale: 1.0, width: w, height: h };
     let plan = scene::plan(&d, p).unwrap();
     let ids = first_step(&plan).expect("the stripes are a step of their own");
-    let key = scene::step_key(&d, &view, &ids);
+    let key = scene::step_key(&d, &view, &ids, false);
     let mut canvas = CanvasGpu::new(&device, w, h).unwrap();
     segmented_pixels(&mut canvas, &device, &queue, &d, &view).expect("drawn");
     // The pane moves: the stripes did not change, so their step stays kept.
@@ -801,7 +801,7 @@ fn the_gpu_keeps_a_step_while_a_later_backdrop_moves() {
     if let Ok(n) = edited.get_mut(pane) {
         n.transform = moved_by * was;
     }
-    assert_eq!(scene::step_key(&edited, &view, &ids), key, "the stripes did not change");
+    assert_eq!(scene::step_key(&edited, &view, &ids, false), key, "the stripes did not change");
     let moved = segmented_pixels(&mut canvas, &device, &queue, &edited, &view).expect("drawn");
     assert!(canvas.step_kept(0, key).is_some(), "the unchanged step is kept");
     let mut fresh = CanvasGpu::new(&device, w, h).unwrap();
@@ -919,8 +919,8 @@ fn a_container_with_a_backdrop_effect_is_not_kept() {
     let children = d.node(p).map(|p| p.children.clone()).unwrap_or_default();
     let stripes = children.first().copied().expect("a stripe");
     let group = children.iter().copied().find(|id| d.node(*id).is_some_and(|n| n.name == "card group")).expect("the group");
-    assert!(scene::node_scene_key(&d, &view, stripes).is_some(), "a stripe is its own");
-    assert!(scene::node_scene_key(&d, &view, group).is_none(), "the group's glass reads the page under it");
+    assert!(scene::node_scene_key(&d, &view, stripes, false).is_some(), "a stripe is its own");
+    assert!(scene::node_scene_key(&d, &view, group, false).is_none(), "the group's glass reads the page under it");
 }
 
 /// Coloured stripes under a translucent card that darkens them (plus-darker), shadow and all.
@@ -1394,7 +1394,16 @@ fn blended_shadows_and_segmented_blends_stay_on_the_cpu() {
     let over = seg.create(sp, NodeKind::Rectangle, "over", 20.0, 20.0, 200.0, 200.0).unwrap();
     seg.get_mut(over).unwrap().fills = vec![Paint::solid(Color::from_hex("808080").unwrap_or(Color::WHITE))];
     seg.get_mut(over).unwrap().blend = BlendMode::Multiply;
-    assert!(scene::blends_with_backdrop(seg.node(over).unwrap()));
+    assert!(scene::blends_with_backdrop(&seg, seg.node(over).unwrap()));
+    // A Multiply child inside a pass-through group over the glass counts too (it blends through the
+    // pass-through group with the artwork below the segment boundary): the page stays on the CPU.
+    let group = seg.create(sp, NodeKind::Group, "group", 0.0, 0.0, 240.0, 240.0).unwrap();
+    let inner = seg.create(group, NodeKind::Rectangle, "inner", 10.0, 10.0, 80.0, 80.0).unwrap();
+    seg.get_mut(inner).unwrap().blend = BlendMode::Multiply;
+    assert!(scene::blends_with_backdrop(&seg, seg.node(group).unwrap()), "a pass-through group with a blended child blends with the backdrop");
+    // The same child under an isolating (Normal) group does not reach the segment below.
+    seg.get_mut(group).unwrap().blend = BlendMode::Normal;
+    assert!(!scene::blends_with_backdrop(&seg, seg.node(group).unwrap()), "an isolating group contains its child's blend");
     // The device is only needed to be sure the refuse path is what `present` takes; no adapter is
     // needed for the classifier above.
     assert!(scene::plan(&seg, sp).is_ok());

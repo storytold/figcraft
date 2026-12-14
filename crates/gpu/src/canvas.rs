@@ -1406,7 +1406,9 @@ pub fn present(doc: &Document, page: NodeId, view: &View, canvas: (u32, u32), da
     // A segmented page lays each run over the accumulation source-over: a page-level node with a
     // blend mode of its own would blend against transparency rather than the artwork below a
     // boundary, so such a page stays on the CPU (correctness over the GPU path).
-    if segmented && doc.node(page).is_some_and(|p| p.children.iter().filter_map(|id| doc.node(*id)).any(crate::scene::blends_with_backdrop)) {
+    if segmented
+        && doc.node(page).is_some_and(|p| p.children.iter().filter_map(|id| doc.node(*id)).any(|c| crate::scene::blends_with_backdrop(doc, c)))
+    {
         return refusal("a blended layer over a backdrop effect");
     }
     let texture = if segmented {
@@ -1469,10 +1471,11 @@ pub(crate) fn segmented_frame(
 ) -> Option<TextureView> {
     let (acc, acc_view) = canvas.page_layer(device)?;
     canvas.fill_layer(device, queue, &acc_view, background);
+    let dark_sections = canvas.dark_sections();
     for (i, step) in plan.iter().enumerate() {
         match step {
             crate::scene::Step::Nodes(ids) => {
-                let key = crate::scene::step_is_self_contained(doc, ids).then(|| crate::scene::step_key(doc, view, ids));
+                let key = crate::scene::step_is_self_contained(doc, ids).then(|| crate::scene::step_key(doc, view, ids, dark_sections));
                 if let Some(key) = key
                     && let Some(kept) = canvas.step_kept(i, key)
                 {
@@ -1511,7 +1514,7 @@ pub(crate) fn segmented_frame(
             crate::scene::Step::PlusDarker(id) => {
                 // Its own pixels (blend left to the pass), then plus-darker onto the page.
                 let ids = [*id];
-                let key = crate::scene::step_is_self_contained(doc, &ids).then(|| crate::scene::step_key(doc, view, &ids));
+                let key = crate::scene::step_is_self_contained(doc, &ids).then(|| crate::scene::step_key(doc, view, &ids, dark_sections));
                 let target = if let Some(key) = key
                     && let Some(kept) = canvas.step_kept(i, key)
                 {

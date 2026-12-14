@@ -492,6 +492,13 @@ pub(crate) fn blur(device: &Device, queue: &Queue, blur: &Blur, p: &mut Pixmap, 
     if !crate::canvas::fits(device, w, h) {
         return false;
     }
+    // The read-back buffer is a row per scanline, each row padded to 256 bytes; a view past the
+    // device's `max_buffer_size` (a 10000 × 7000 layer is ~270 MiB) would make `create_buffer` a
+    // validation error (a panic) before `boxes` could refuse — so leave it to the CPU up front.
+    let read_row = ((w as usize * 4).div_ceil(256)) * 256;
+    if (read_row as u64).saturating_mul(u64::from(h)) > device.limits().max_buffer_size {
+        return false;
+    }
     let size = Extent3d { width: w, height: h, depth_or_array_layers: 1 };
     let upload = blur.take(device, "figcraft blur in", (w, h), TextureFormat::Rgba8Unorm, TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST);
     queue.write_texture(

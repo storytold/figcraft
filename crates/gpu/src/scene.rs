@@ -223,9 +223,11 @@ pub fn plan(doc: &Document, page: NodeId) -> Result<Vec<Step>, Unsupported> {
 /// The key of a step's own pixels (`Step::Nodes`): its nodes and everything under them, the view
 /// and the zoom — plus the document's shape and text layout, as a shadow's key — so a drag re-draws
 /// only the steps it changed. The nodes' own placements are part of it: a step's pixels move with
-/// them (a layer's *texture* may not, see [`content_hash`]). What the nodes draw from outside
-/// their subtrees is part of it too: the document's images and their pattern fills' sources.
-pub fn step_key(doc: &Document, view: &View, ids: &[NodeId]) -> u64 {
+/// them (a layer's *texture* may not, see [`node_hash`]). What the nodes draw from outside
+/// their subtrees is part of it too: the document's images and their pattern fills' sources. And
+/// `dark_sections`: a section draws in dark tones on a dark interface, so a theme switch changes a
+/// step's pixels even though the document did not.
+pub fn step_key(doc: &Document, view: &View, ids: &[NodeId], dark_sections: bool) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut sources = std::collections::HashSet::new();
     for id in ids {
@@ -238,6 +240,7 @@ pub fn step_key(doc: &Document, view: &View, ids: &[NodeId]) -> u64 {
     (doc.next_id(), doc.node_count()).hash(&mut h);
     figcraft_text::layout_generation().hash(&mut h);
     doc.color_profile.hash(&mut h);
+    dark_sections.hash(&mut h);
     for v in [view.origin.0, view.origin.1, view.scale].into_iter().map(f64::to_bits) {
         v.hash(&mut h);
     }
@@ -293,8 +296,20 @@ pub fn step_is_self_contained(doc: &Document, ids: &[NodeId]) -> bool {
 /// transparency, not the artwork below the segment boundary — a different result from the CPU (which
 /// draws the whole page in one pass). When this holds, `present` draws the page on the CPU instead.
 /// A plus-darker node is fine: it goes through the plus pass, which reads the accumulation.
-pub fn blends_with_backdrop(n: &Node) -> bool {
-    n.visible && !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough | BlendMode::PlusDarker)
+///
+/// A pass-through container does not isolate its children, so a blended child inside one blends
+/// with the artwork beneath the container too — it counts even though the container itself is
+/// pass-through. (An isolating `Normal` container's children blend only against the container's own
+/// ground, not the segment below, so they don't.) A container that blends by another mode is caught
+/// by its own blend here.
+pub fn blends_with_backdrop(doc: &Document, n: &Node) -> bool {
+    if !n.visible {
+        return false;
+    }
+    if !matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough | BlendMode::PlusDarker) {
+        return true;
+    }
+    n.blend == BlendMode::PassThrough && n.children.iter().filter_map(|c| doc.node(*c)).any(|cn| blends_with_backdrop(doc, cn))
 }
 
 /// Whether the CPU groups `n`'s drop shadows into one layer composited as Normal: a shadow with a
@@ -336,14 +351,14 @@ fn draw_top(
     out: &mut Scene,
     as_normal: bool,
 ) -> Result<(), Unsupported> {
-    let key = node_scene_key(doc, view, id);
+    let dark_sections = layers.dark_sections();
+    let key = node_scene_key(doc, view, id, dark_sections);
     if let Some(key) = key
         && let Some(kept) = layers.cached_node(key)
     {
         out.append(&kept, None);
         return Ok(());
     }
-    let dark_sections = layers.dark_sections();
     let mut b = Builder {
         doc,
         scene: Some(Scene::new()),
@@ -371,12 +386,12 @@ fn draw_top(
 /// The key of a page-level node's encoded scene: its subtree, the view and the zoom — or `None`
 /// when its pixels are not its own (a backdrop effect reads the page under it, which may change
 /// without the node changing).
-pub(crate) fn node_scene_key(doc: &Document, view: &View, id: NodeId) -> Option<u64> {
+pub(crate) fn node_scene_key(doc: &Document, view: &View, id: NodeId, dark_sections: bool) -> Option<u64> {
     let n = doc.node(id)?;
     if !n.visible || n.opacity <= 0.0 || n.is_mask || reads_backdrop(doc, n) || has_effects(doc, n) {
         return None;
     }
-    Some(step_key(doc, view, &[id]))
+    Some(step_key(doc, view, &[id], dark_sections))
 }
 
 /// Whether anything under `n` draws a layer image (a blur, grain, texture, inner shadow, backdrop
@@ -1653,7 +1668,7 @@ impl Builder<'_> {
         Ok((image, (x0 - f64::from(pad), y0 - f64::from(pad))))
     }
 
-    /// A key for one of `n`'s shadows or layers: what the node draws (see [`content_hash`] — its
+    /// A key for one of `n`'s shadows or layers: what the node draws (see [`node_hash`] — its
     /// own placement left out, so a drag keeps its pixels), `xf` (the layer's own placement in its
     /// layer: whole-pixel moves leave it, fractional ones change it), the shadow's place in the
     /// list — plus the document's shape (ids, node count), so another file's nodes at the same
@@ -1666,7 +1681,7 @@ impl Builder<'_> {
     /// the key too, because the key of the mask itself can't see a sibling that changed without
     /// moving (a recolour or an edit that keeps its bounds).
     fn shadow_key_masked(&self, mask: &Node, index: u64, xf: Affine, content: &[(NodeId, u64)]) -> (u64, u64) {
-        layer_key_with(self.doc, mask, index, xf, content)
+        layer_key_with(self.doc, mask, index, xf, content, true)
     }
 
     /// A layer for the node's opacity and blend mode, clipped to what the scene can see: the whole
@@ -2175,14 +2190,6 @@ fn casts_from_outline(_doc: &Document, n: &Node, silhouette: &Option<Vec<figcraf
     silhouette.is_some() && (figcraft_render::shadows_only(n) || s.spread != 0.0)
 }
 
-/// What `n` draws, as one hash: its data with its own placement left out, and its children by
-/// value (a child holds its own placement, which moves its pixels). A drag changes only the node's
-/// translation — which the canvas applies where it draws the layer — so an effect layer keyed on
-/// this stays valid across it, while any edit to what it draws changes the hash.
-fn content_hash(doc: &Document, n: &Node, depth: usize) -> u64 {
-    node_hash(doc, n, depth, false)
-}
-
 /// A node and everything under it, hashed by value (what it draws, not where it lives): two nodes
 /// that draw the same thing hash the same, and an address the allocator hands out again cannot
 /// pass for an unchanged node — what keying nodes by their `Arc` address got wrong once a drag
@@ -2220,15 +2227,18 @@ pub(crate) fn layer_rect_for(doc: &Document, id: NodeId, view: &View) -> Option<
 }
 
 fn layer_key(doc: &Document, n: &Node, index: u64, xf: Affine) -> (u64, u64) {
-    layer_key_with(doc, n, index, xf, &[])
+    layer_key_with(doc, n, index, xf, &[], false)
 }
 
 /// [`layer_key`], with `masked` — the contents a mask clips — hashed in as well. The mask's own
 /// subtree doesn't hold them, so without them a sibling edited in place (same bounds) would keep
-/// the mask's key and the kept pixels of the old contents.
-fn layer_key_with(doc: &Document, n: &Node, index: u64, xf: Affine, masked: &[(NodeId, u64)]) -> (u64, u64) {
+/// the mask's key and the kept pixels of the old contents. `own_transform` includes the node's own
+/// placement in its content hash: a mask's coverage is *where the mask is*, and moving the mask
+/// alone leaves the crop (taken from the masked content's bounds) and the rest of the key unchanged,
+/// so the old coverage would be kept — the mask's placement must be part of its key.
+fn layer_key_with(doc: &Document, n: &Node, index: u64, xf: Affine, masked: &[(NodeId, u64)], own_transform: bool) -> (u64, u64) {
     let mut first = std::collections::hash_map::DefaultHasher::new();
-    content_hash(doc, n, 0).hash(&mut first);
+    node_hash(doc, n, 0, own_transform).hash(&mut first);
     for (id, h) in masked {
         id.hash(&mut first);
         h.hash(&mut first);
