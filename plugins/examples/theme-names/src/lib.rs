@@ -2532,6 +2532,80 @@ fn panel(note: &str, values: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// The panel note for a Fix result: a refreshed file invalidates the remembered
+/// Check, so its reason wins over the generic needs-Check prompt even though the
+/// refresh result carries both flags.
+fn fix_panel_note(result: &Value) -> String {
+    if result["refreshed"].as_bool().unwrap_or(false) {
+        "Nothing renamed: the file was refreshed from another path since the last Check — the remembered Check was invalidated; run Check again."
+            .to_string()
+    } else if result["needsCheck"].as_bool().unwrap_or(false) {
+        "Nothing renamed: run Check first in this panel/session — Fix applies to the last Check in this panel/session.".to_string()
+    } else if result["wrongDocument"].as_bool().unwrap_or(false) {
+        "Nothing renamed: checked in another document — run Check again in this document.".to_string()
+    } else {
+        format!(
+            "Renamed {} layer(s) (one undo step); {} problem(s) need manual names.{}{}{}{}{}{}{}{}{}",
+            result["renamed"].as_u64().unwrap_or(0),
+            result["unresolved"].as_u64().unwrap_or(0),
+            if result["staleRoots"].as_u64().unwrap_or(0) > 0 {
+                format!(
+                    " {} checked root(s) changed since the Check; their layers were checked by name and membership.",
+                    result["staleRoots"].as_u64().unwrap_or(0)
+                )
+            } else {
+                String::new()
+            },
+            if result["changed"].as_u64().unwrap_or(0) > 0 {
+                format!(" {} layer(s) changed since check and were skipped.", result["changed"].as_u64().unwrap_or(0))
+            } else {
+                String::new()
+            },
+            if result["missing"].as_u64().unwrap_or(0) > 0 {
+                format!(" {} layer(s) no longer exist and were skipped.", result["missing"].as_u64().unwrap_or(0))
+            } else {
+                String::new()
+            },
+            if result["noToken"].as_u64().unwrap_or(0) > 0 {
+                format!(
+                    " {} layer(s) have no guid token from an older file and were skipped (rename manually).",
+                    result["noToken"].as_u64().unwrap_or(0)
+                )
+            } else {
+                String::new()
+            },
+            if result["unreadable"].as_u64().unwrap_or(0) > 0 {
+                format!(" {} layer(s) could not be read and were skipped.", result["unreadable"].as_u64().unwrap_or(0))
+            } else {
+                String::new()
+            },
+            if result["membershipUnknown"].as_u64().unwrap_or(0) > 0 {
+                format!(" {} layer(s) could not be verified under their root and were skipped.", result["membershipUnknown"].as_u64().unwrap_or(0))
+            } else {
+                String::new()
+            },
+            if result["componentMainSkipped"].as_u64().unwrap_or(0) > 0 {
+                format!(
+                    " {} rename(s) inside component mains skipped (would sync to instances).",
+                    result["componentMainSkipped"].as_u64().unwrap_or(0)
+                )
+            } else {
+                String::new()
+            },
+            if result["ownershipUnverified"].as_u64().unwrap_or(0) > 0 {
+                format!(" {} rename(s) skipped with unverified component ownership.", result["ownershipUnverified"].as_u64().unwrap_or(0))
+            } else {
+                String::new()
+            },
+            if result["incompleteScan"].as_bool().unwrap_or(false) {
+                " Incomplete scan: the Check was truncated at 10,000 layers, so layers beyond the limit were not checked or fixed."
+            } else {
+                ""
+            }
+        )
+    }
+}
+
 /// A button pressed in the panel. Check shows its summary in the panel and remembers
 /// its scope before Fix can rename anything in it; neither button acts without the
 /// user's press, and Fix ignores the current selection and fields.
@@ -2589,76 +2663,7 @@ fn on_event(selection: &[u64], event: Event) -> Result<Value> {
         }
         "fix" => {
             let result = do_fix()?;
-            let note = if result["needsCheck"].as_bool().unwrap_or(false) {
-                "Nothing renamed: run Check first in this panel/session — Fix applies to the last Check in this panel/session.".to_string()
-            } else if result["wrongDocument"].as_bool().unwrap_or(false) {
-                "Nothing renamed: checked in another document — run Check again in this document.".to_string()
-            } else if result["refreshed"].as_bool().unwrap_or(false) {
-                "Nothing renamed: the file was refreshed from another path since the last Check — the remembered Check was invalidated; run Check again.".to_string()
-            } else {
-                format!(
-                    "Renamed {} layer(s) (one undo step); {} problem(s) need manual names.{}{}{}{}{}{}{}{}{}",
-                    result["renamed"].as_u64().unwrap_or(0),
-                    result["unresolved"].as_u64().unwrap_or(0),
-                    if result["staleRoots"].as_u64().unwrap_or(0) > 0 {
-                        format!(
-                            " {} checked root(s) changed since the Check; their layers were checked by name and membership.",
-                            result["staleRoots"].as_u64().unwrap_or(0)
-                        )
-                    } else {
-                        String::new()
-                    },
-                    if result["changed"].as_u64().unwrap_or(0) > 0 {
-                        format!(" {} layer(s) changed since check and were skipped.", result["changed"].as_u64().unwrap_or(0))
-                    } else {
-                        String::new()
-                    },
-                    if result["missing"].as_u64().unwrap_or(0) > 0 {
-                        format!(" {} layer(s) no longer exist and were skipped.", result["missing"].as_u64().unwrap_or(0))
-                    } else {
-                        String::new()
-                    },
-                    if result["noToken"].as_u64().unwrap_or(0) > 0 {
-                        format!(
-                            " {} layer(s) have no guid token from an older file and were skipped (rename manually).",
-                            result["noToken"].as_u64().unwrap_or(0)
-                        )
-                    } else {
-                        String::new()
-                    },
-                    if result["unreadable"].as_u64().unwrap_or(0) > 0 {
-                        format!(" {} layer(s) could not be read and were skipped.", result["unreadable"].as_u64().unwrap_or(0))
-                    } else {
-                        String::new()
-                    },
-                    if result["membershipUnknown"].as_u64().unwrap_or(0) > 0 {
-                        format!(
-                            " {} layer(s) could not be verified under their root and were skipped.",
-                            result["membershipUnknown"].as_u64().unwrap_or(0)
-                        )
-                    } else {
-                        String::new()
-                    },
-                    if result["componentMainSkipped"].as_u64().unwrap_or(0) > 0 {
-                        format!(
-                            " {} rename(s) inside component mains skipped (would sync to instances).",
-                            result["componentMainSkipped"].as_u64().unwrap_or(0)
-                        )
-                    } else {
-                        String::new()
-                    },
-                    if result["ownershipUnverified"].as_u64().unwrap_or(0) > 0 {
-                        format!(" {} rename(s) skipped with unverified component ownership.", result["ownershipUnverified"].as_u64().unwrap_or(0))
-                    } else {
-                        String::new()
-                    },
-                    if result["incompleteScan"].as_bool().unwrap_or(false) {
-                        " Incomplete scan: the Check was truncated at 10,000 layers, so layers beyond the limit were not checked or fixed."
-                    } else {
-                        ""
-                    }
-                )
-            };
+            let note = fix_panel_note(&result);
             panel(&note, &event.values)?;
             Ok(result)
         }
@@ -4954,6 +4959,17 @@ mod tests {
         assert_eq!(result["needsCheck"].as_bool(), Some(true), "Fix asks for a fresh Check");
         assert!(recorded_renames().is_empty(), "no rename call was made");
         assert!(remembered_scope().is_none(), "the remembered scope was invalidated, not left armed");
+    }
+
+    #[test]
+    fn the_panel_note_shows_the_refresh_reason_over_the_generic_prompt() {
+        // The refresh result carries both `refreshed` and `needsCheck`: the
+        // panel must explain the invalidation, not just ask for a Check.
+        let refreshed = figcraft_plugin_sdk::json!({"needsCheck": true, "refreshed": true});
+        let note = super::fix_panel_note(&refreshed);
+        assert!(note.contains("refreshed from another path"), "the refresh reason is shown: {note}");
+        let plain = figcraft_plugin_sdk::json!({"needsCheck": true});
+        assert!(super::fix_panel_note(&plain).contains("run Check first"), "the generic prompt still shows without a refresh");
     }
 
     #[test]
