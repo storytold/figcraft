@@ -320,6 +320,8 @@ mod board_mindmap_sides_tests;
 #[cfg(test)]
 mod board_mindmap_tests;
 #[cfg(test)]
+mod board_more_shapes_tests;
+#[cfg(test)]
 mod board_reshape_tests;
 #[cfg(test)]
 mod board_route_around_tests;

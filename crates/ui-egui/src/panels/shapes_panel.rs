@@ -1,0 +1,167 @@
+//! The More shapes tab, on boards: the sets of shapes with text (basic, flowchart, architecture
+//! and network, UML activity and state, journey and site map) as tiles under a search field. A
+//! click places the shape in the middle of the view; dragging a tile onto the board places it
+//! where it is let go (`board.shape`). The sets and their search come from the engine
+//! (`figcraft_doc::ShapeSet`, as `board.shapes` lists them); the names are also searched as the
+//! interface shows them.
+
+use egui::{Align2, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use figcraft_doc::{BoardShape, ShapeSet};
+use serde_json::json;
+
+use crate::FigApp;
+use crate::a11y;
+use crate::board_bar::{Mark, paint_choice};
+use crate::i18n::{tr, trf};
+use crate::theme::{Tokens, semibold};
+use crate::widgets;
+
+const PAD: f32 = 16.0;
+/// The smallest tile (points); tiles grow to fill a row.
+const TILE: f32 = 48.0;
+const GAP: f32 = 4.0;
+/// The outline drawn in a tile, and under the pointer while one is dragged (points).
+const GLYPH: f32 = 26.0;
+
+/// The panel's search words, kept between frames.
+fn query_id() -> Id {
+    Id::unique("more_shapes_query")
+}
+
+/// The shape being dragged out of the panel.
+fn drag_id() -> Id {
+    Id::unique("more_shapes_drag")
+}
+
+pub fn show(app: &mut FigApp, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    if !app.session.doc().is_ok_and(figcraft_engine::board::is_board) {
+        widgets::note(ui, tr("Shapes with text go on boards. Open a board to place them."), t.text_secondary);
+        return;
+    }
+    let mut query: String = ui.data(|d| d.get_temp(query_id())).unwrap_or_default();
+    let w = ui.available_width();
+    let (row, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+    let field = Rect::from_min_max(pos2(row.min.x + 12.0, row.min.y + 8.0), pos2(row.max.x - 12.0, row.max.y - 4.0));
+    let r = widgets::search_box(ui, field, Id::unique("more_shapes_search"), &mut query, tr("Search shapes"));
+    a11y::text(&r, tr("Search shapes"), &query);
+    if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        query.clear();
+    }
+    let sets = found(&query);
+    if sets.is_empty() {
+        widgets::note(ui, tr("No shapes match the search."), t.text_secondary);
+    }
+    let mut placed = None;
+    egui::ScrollArea::vertical().id_salt("more_shapes_tiles").auto_shrink(false).show(ui, |ui| {
+        for (set, shapes) in &sets {
+            if let Some(p) = set_tiles(ui, *set, shapes) {
+                placed = Some(p);
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(query_id(), query));
+    match placed {
+        Some(Pick::Click(shape)) => {
+            let at = app.to_page(app.canvas.rect.center());
+            place(app, shape, at.x, at.y);
+        }
+        Some(Pick::Drag(shape)) => ui.data_mut(|d| {
+            d.insert_temp(drag_id(), shape);
+        }),
+        None => {}
+    }
+    drag_feedback(app, ui);
+}
+
+/// What was done with a tile this frame.
+enum Pick {
+    Click(BoardShape),
+    Drag(BoardShape),
+}
+
+/// The sets with the shapes in them `query` finds: by their English names and other words
+/// ([`ShapeSet::search`]), or by the name the interface shows for them or their set.
+pub(crate) fn found(query: &str) -> Vec<(ShapeSet, Vec<BoardShape>)> {
+    let q = query.trim().to_lowercase();
+    let shown = |label: &str| !q.is_empty() && q.split_whitespace().all(|w| tr(label).to_lowercase().contains(w));
+    ShapeSet::ALL
+        .into_iter()
+        .map(|set| {
+            let shapes = set.shapes().iter().copied().filter(|b| b.matches(&q) || shown(b.label()) || shown(set.label())).collect::<Vec<_>>();
+            (set, shapes)
+        })
+        .filter(|(_, shapes)| !shapes.is_empty())
+        .collect()
+}
+
+/// A set's name and its shapes as tiles; what was done with one.
+fn set_tiles(ui: &mut Ui, set: ShapeSet, shapes: &[BoardShape]) -> Option<Pick> {
+    let t = Tokens::get(ui.ctx());
+    let w = ui.available_width();
+    let rtl = widgets::rtl(ui);
+    let (head, _) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
+    let x = widgets::flip_x(rtl, head, head.min.x + PAD);
+    let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+    ui.painter().text(pos2(x, head.center().y + 4.0), align, tr(set.label()), semibold(11.0), t.text);
+    let cols = (((w - PAD * 2.0 + GAP) / (TILE + GAP)).floor() as usize).max(1);
+    let tile_w = ((w - PAD * 2.0 - GAP * (cols - 1) as f32) / cols as f32).max(TILE);
+    let mut pick = None;
+    for row in shapes.chunks(cols) {
+        let (r, _) = ui.allocate_exact_size(vec2(w, tile_w + GAP), Sense::hover());
+        for (k, &shape) in row.iter().enumerate() {
+            let tile = Rect::from_min_size(pos2(r.min.x + PAD + k as f32 * (tile_w + GAP), r.min.y), vec2(tile_w, tile_w));
+            let tile = widgets::flip_rect(rtl, r, tile);
+            let resp = ui.interact(tile, Id::unique(("more_shape", set.id(), shape.id())), Sense::click_and_drag());
+            let name = tr(shape.label());
+            a11y::button(&resp, name);
+            a11y::ring_around(ui, tile, &resp);
+            if resp.hovered() || resp.has_focus() {
+                ui.painter().rect_filled(tile, CornerRadius::same(6), t.hover);
+            }
+            paint_choice(ui.painter(), Rect::from_center_size(tile.center(), vec2(GLYPH, GLYPH)), &Mark::Shape(shape), t.icon);
+            let resp = resp.on_hover_text(trf("{name}\nClick to place it in the middle of the view, or drag it onto the board.", &[("name", &name)]));
+            if resp.drag_started() {
+                pick = Some(Pick::Drag(shape));
+            } else if resp.clicked() {
+                pick = Some(Pick::Click(shape));
+            }
+        }
+    }
+    ui.add_space(4.0);
+    pick
+}
+
+/// Shape `shape` made at its new size, centred on page point (`x`, `y`).
+fn place(app: &mut FigApp, shape: BoardShape, x: f64, y: f64) {
+    let half = figcraft_engine::board::SHAPE / 2.0;
+    app.run("board.shape", json!({"shape": shape.id(), "x": x - half, "y": y - half}));
+}
+
+/// While a shape is dragged out: its outline under the pointer; let go over the canvas, it is
+/// placed there, and anywhere else nothing is.
+fn drag_feedback(app: &mut FigApp, ui: &mut Ui) {
+    let Some(shape) = ui.data(|d| d.get_temp::<BoardShape>(drag_id())) else { return };
+    let (pointer, released) = ui.input(|i| (i.pointer.hover_pos().or(i.pointer.latest_pos()), i.pointer.any_released()));
+    if let Some(p) = pointer {
+        ghost(ui, p, shape);
+    }
+    if released {
+        ui.data_mut(|d| d.remove::<BoardShape>(drag_id()));
+        if let Some(p) = pointer.filter(|p| app.canvas.rect.contains(*p)) {
+            let at = app.to_page(p);
+            place(app, shape, at.x, at.y);
+        }
+    }
+    ui.ctx().request_repaint();
+}
+
+/// The dragged shape's outline on the tooltip layer at `p`.
+fn ghost(ui: &Ui, p: Pos2, shape: BoardShape) {
+    let t = Tokens::get(ui.ctx());
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("more_shapes_ghost")));
+    let r = Rect::from_center_size(p, vec2(48.0, 48.0));
+    painter.rect_filled(r, CornerRadius::same(6), t.panel.gamma_multiply(0.9));
+    painter.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, t.border_strong), StrokeKind::Inside);
+    paint_choice(&painter, Rect::from_center_size(p, vec2(GLYPH, GLYPH)), &Mark::Shape(shape), t.icon);
+}

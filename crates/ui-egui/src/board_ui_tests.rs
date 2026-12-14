@@ -679,10 +679,22 @@ pub(crate) fn select(u: &mut Ui, ids: &[NodeId]) {
 }
 
 #[test]
+fn the_shapes_flyout_ends_in_more_shapes_that_opens_its_panel() {
+    let mut u = board();
+    let cells = BoardShape::ALL.len() + 2;
+    pick_option(&mut u, 3, cells - 1, cells);
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.left_tab, crate::LeftTab::Shapes);
+    assert!(!u.app.ui.left_collapsed, "the panel shows");
+    assert!(u.app.ui.tool_flyout.is_none(), "the flyout closed");
+    assert_eq!(u.app.session.tool.tool, ToolId::Move, "no tool was picked");
+}
+
+#[test]
 fn the_shapes_flyout_ends_in_a_mind_map_that_a_click_places_and_types_in() {
     let mut u = board();
-    let cells = BoardShape::ALL.len() + 1;
-    pick_option(&mut u, 3, cells - 1, cells);
+    let cells = BoardShape::ALL.len() + 2;
+    pick_option(&mut u, 3, cells - 2, cells);
     assert_eq!(u.app.session.tool.tool, ToolId::MindMap);
     assert!(u.app.ui.tool_flyout.is_none(), "the flyout closed");
     let at = u.app.canvas.rect.center();

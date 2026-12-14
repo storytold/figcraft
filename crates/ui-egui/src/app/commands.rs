@@ -285,6 +285,11 @@ impl FigApp {
                     self.ui.open_left_panel();
                     self.ui.versions = Default::default();
                 }
+                "panel.moreShapes" => {
+                    self.ui.left_tab = LeftTab::Shapes;
+                    self.ui.open_left_panel();
+                    self.ui.versions = Default::default();
+                }
                 "panel.versionHistory" => versions::open(self),
                 "view.versionCompare" => {
                     self.ui.version_compare = Some(crate::version_compare::CompareView::requested(&r.data));

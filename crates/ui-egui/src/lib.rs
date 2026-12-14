@@ -341,6 +341,8 @@ mod mirror_tests;
 #[cfg(test)]
 mod missing_fonts_tests;
 #[cfg(test)]
+mod more_shapes_panel_tests;
+#[cfg(test)]
 mod motion_animation_tests;
 #[cfg(test)]
 mod motion_audio_tests;
@@ -609,6 +611,7 @@ pub use panels::right;
 pub use panels::scale_panel;
 pub use panels::section_panel;
 pub use panels::selection_colors;
+pub use panels::shapes_panel;
 pub use panels::shortcuts_panel;
 pub use panels::typography;
 pub use panels::variable_ui;
