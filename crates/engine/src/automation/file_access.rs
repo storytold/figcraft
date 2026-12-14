@@ -1021,23 +1021,77 @@ fn dest_appeared_during_staging(parent: &cap_std::fs::Dir, file_name: &std::ffi:
     }
 }
 
+/// Outcome of publishing a staged file by hard link instead of replacing
+/// rename: linked (committed without replacing anything), appeared (a
+/// destination already sits at the name — refuse, preserving it), or
+/// rename (hard links unsupported here — the replacing rename, still
+/// probe-guarded by the caller, remains the commit).
+#[cfg(not(target_arch = "wasm32"))]
+enum LinkCommit {
+    Linked,
+    Appeared,
+    Rename,
+}
+
+/// Publish staged `tmp` onto `file_name` in `parent` by hard link (see
+/// [`LinkCommit`]); on success the staging name is removed.
+#[cfg(not(target_arch = "wasm32"))]
+fn try_link_commit(parent: &cap_std::fs::Dir, tmp: &Path, file_name: &Path) -> std::io::Result<LinkCommit> {
+    match parent.hard_link(tmp, parent, file_name) {
+        Ok(()) => {
+            let _ = parent.remove_file(tmp);
+            Ok(LinkCommit::Linked)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(LinkCommit::Appeared),
+        Err(e) if hardlink_unsupported(&e) => Ok(LinkCommit::Rename),
+        Err(e) => Err(e),
+    }
+}
+
+/// The [`try_link_commit`] counterpart for a share, where the link is by
+/// pathname (cap-std#453) and staging removal goes through the anchored
+/// parent by `tmp_name`.
+#[cfg(not(target_arch = "wasm32"))]
+fn try_link_commit_unc(parent_dir: &cap_std::fs::Dir, tmp_name: &Path, staging_path: &Path, resolved: &Path) -> Result<LinkCommit> {
+    match std::fs::hard_link(staging_path, resolved) {
+        Ok(()) => {
+            let _ = remove_anchored(parent_dir, tmp_name);
+            Ok(LinkCommit::Linked)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(LinkCommit::Appeared),
+        Err(e) if hardlink_unsupported(&e) => Ok(LinkCommit::Rename),
+        Err(e) => Err(EngineError::Other(format!("{}: {e}", resolved.display()))),
+    }
+}
+
 /// Whether a hard-link failure means the filesystem simply has no hard
-/// links (the unbacked fallback is then the previous writer's behavior):
-/// `ErrorKind::Unsupported`, plus Windows `ERROR_INVALID_FUNCTION` (1),
-/// which exFAT returns and Rust classifies as Uncategorized.
+/// links (the caller then falls back to a *copy* backup — never to an
+/// unbacked replace): `ErrorKind::Unsupported`, plus the platform
+/// "no hard links here" answers Rust misclassifies — Windows
+/// `ERROR_INVALID_FUNCTION` (1, exFAT) and Unix `EPERM` (1, VFAT/FAT32
+/// `link(2)`).
 #[cfg(not(target_arch = "wasm32"))]
 fn hardlink_unsupported(e: &std::io::Error) -> bool {
     if e.kind() == std::io::ErrorKind::Unsupported {
         return true;
     }
     // Windows `ERROR_INVALID_FUNCTION` (1) — exFAT's hard-link answer, which
-    // Rust classifies as Uncategorized. Scoped to Windows: on Unix raw
-    // error 1 is EPERM (a permission denial to refuse on, not a fallback).
+    // Rust classifies as Uncategorized.
     #[cfg(windows)]
     {
         e.raw_os_error() == Some(1)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        // Linux `EPERM` covers both real permission denials and filesystems
+        // without hard links (VFAT/FAT32 returns EPERM from link(2)). The
+        // fallback from here is a copy backup: a true permission denial
+        // surfaces when the copy is attempted and refuses there, while a
+        // hard-link-less volume keeps working — repeat exports on FAT32
+        // must not abort at the backup step.
+        e.raw_os_error() == Some(1)
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         false
     }
@@ -1062,14 +1116,17 @@ fn copy_backup(parent: &cap_std::fs::Dir, src_name: &Path, bak_name: &Path) -> s
     // (on Windows the inherited ACL may differ from the source's — no
     // ACL-carrying API is available without unsafe FFI — so a backup whose
     // readonly state cannot be matched is removed and the write refuses).
-    let restricted = match parent.metadata(src_name) {
+    // Permissions come from the opened source handle, not a by-name stat:
+    // a concurrent replacement of `src_name` must not lend its permissions
+    // to this backup.
+    let restricted = match src.metadata() {
         Ok(m) => dst.set_permissions(m.permissions()),
         Err(e) => Err(e),
     };
     let copied = restricted.and_then(|()| std::io::copy(&mut src, &mut dst)).and_then(|_| dst.flush());
     let verified = copied.and_then(|_| {
-        let src_meta = parent.metadata(src_name)?;
-        let dst_meta = parent.metadata(bak_name)?;
+        let src_meta = src.metadata()?;
+        let dst_meta = dst.metadata()?;
         if src_meta.permissions().readonly() != dst_meta.permissions().readonly() {
             Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "backup permissions do not match the destination"))
         } else {
@@ -1145,56 +1202,65 @@ fn ensure_parent_anchored(root_dir: &cap_std::fs::Dir, root: &Path, rel: &Path) 
                     }
                     break next;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => match cur.create_dir(name) {
-                    Ok(()) => match cur.open_dir(name) {
-                        Ok(next) if next.metadata(".").is_ok_and(|m| m.is_dir()) => {
-                            let Some(id) = next.try_clone().and_then(|d| same_file::Handle::from_file(d.into_std_file())).ok() else {
-                                drop(next);
-                                drop(cur);
-                                remove_created(created);
-                                return Err(refused("a created folder could not be verified"));
-                            };
-                            match cur.try_clone() {
-                                Ok(clone) => created.push((clone, name.to_os_string(), id)),
-                                Err(e) => {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Re-verify immediately before creating: `cur` may have
+                    // moved since the pre-descent check at the loop top.
+                    if !at.parent().is_some_and(|p| parent_still_at(&cur, p)) {
+                        drop(cur);
+                        remove_created(created);
+                        return Err(refused("a folder on the way changed while it was being created"));
+                    }
+                    match cur.create_dir(name) {
+                        Ok(()) => match cur.open_dir(name) {
+                            Ok(next) if next.metadata(".").is_ok_and(|m| m.is_dir()) => {
+                                let Some(id) = next.try_clone().and_then(|d| same_file::Handle::from_file(d.into_std_file())).ok() else {
                                     drop(next);
                                     drop(cur);
                                     remove_created(created);
-                                    return Err(e);
+                                    return Err(refused("a created folder could not be verified"));
+                                };
+                                match cur.try_clone() {
+                                    Ok(clone) => created.push((clone, name.to_os_string(), id)),
+                                    Err(e) => {
+                                        drop(next);
+                                        drop(cur);
+                                        remove_created(created);
+                                        return Err(e);
+                                    }
                                 }
+                                break next;
                             }
-                            break next;
-                        }
-                        // Vanished between creation and open (a concurrent
-                        // cleanup took the still-empty folder): recreate.
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempts < 4 => continue,
+                            // Vanished between creation and open (a concurrent
+                            // cleanup took the still-empty folder): recreate.
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempts < 4 => continue,
+                            Err(e) => {
+                                drop(cur);
+                                remove_created(created);
+                                return Err(e);
+                            }
+                            Ok(_) => {
+                                drop(cur);
+                                remove_created(created);
+                                return Err(refused("a folder on the way is not a folder"));
+                            }
+                        },
+                        // Another creator won the race: the folder is there, but
+                        // it is not this call's to remove on failure.
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match cur.open_dir(name) {
+                            Ok(next) if next.metadata(".").is_ok_and(|m| m.is_dir()) => break next,
+                            _ => {
+                                drop(cur);
+                                remove_created(created);
+                                return Err(refused("a folder on the way is not a folder"));
+                            }
+                        },
                         Err(e) => {
                             drop(cur);
                             remove_created(created);
                             return Err(e);
                         }
-                        Ok(_) => {
-                            drop(cur);
-                            remove_created(created);
-                            return Err(refused("a folder on the way is not a folder"));
-                        }
-                    },
-                    // Another creator won the race: the folder is there, but
-                    // it is not this call's to remove on failure.
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match cur.open_dir(name) {
-                        Ok(next) if next.metadata(".").is_ok_and(|m| m.is_dir()) => break next,
-                        _ => {
-                            drop(cur);
-                            remove_created(created);
-                            return Err(refused("a folder on the way is not a folder"));
-                        }
-                    },
-                    Err(e) => {
-                        drop(cur);
-                        remove_created(created);
-                        return Err(e);
                     }
-                },
+                }
                 Err(e) => {
                     drop(cur);
                     remove_created(created);
@@ -1363,14 +1429,35 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                         return Err(e);
                     }
                 };
-                // A destination published *during* staging (after the lookup
-                // above found none to back up) must not be erased by the
-                // replacing rename without a recovery copy: re-probe
-                // immediately before committing and refuse instead. This
-                // probe can only add refusals — it never downgrades the
-                // single-lookup decision above. The remaining gap is the
-                // rename syscall itself.
-                if backed_up.is_none() {
+                // Publish without replacing when there is no backup: where
+                // hard links work, link the staged file onto the destination
+                // name — the link fails if a destination appeared during
+                // staging, so that file is refused-but-preserved instead of
+                // erased unbacked by the replacing rename. On hard-link-less
+                // volumes the rename below remains, still guarded by the
+                // appeared-probe (which can only add refusals — it never
+                // downgrades the single-lookup decision above).
+                let linked = if backed_up.is_none() {
+                    match try_link_commit(&parent_dir, &tmp, Path::new(file_name)) {
+                        Ok(LinkCommit::Linked) => true,
+                        Ok(LinkCommit::Appeared) => {
+                            let _ = parent_dir.remove_file(&tmp);
+                            drop(parent_dir);
+                            remove_created(created);
+                            return Err(refused("the destination appeared while it was being written"));
+                        }
+                        Ok(LinkCommit::Rename) => false,
+                        Err(e) => {
+                            let _ = parent_dir.remove_file(&tmp);
+                            drop(parent_dir);
+                            remove_created(created);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    false
+                };
+                if !linked && backed_up.is_none() {
                     match dest_appeared_during_staging(&parent_dir, file_name) {
                         Ok(true) => {
                             let _ = parent_dir.remove_file(&tmp);
@@ -1387,7 +1474,8 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                         }
                     }
                 }
-                return match parent_dir.rename(&tmp, &parent_dir, file_name) {
+                let commit_result = if linked { Ok(()) } else { parent_dir.rename(&tmp, &parent_dir, file_name) };
+                return match commit_result {
                     Ok(()) => {
                         // Destination identity through the PARENT HANDLE,
                         // not the pathname: if the parent moved, the file we
@@ -1695,7 +1783,12 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
         };
         match parent_dir.open_dir(name) {
             Ok(next) if next.metadata(".").is_ok_and(|m| m.is_dir()) => parent_dir = next,
-            _ => return Err(unc_confined_refusal(root, resolved)),
+            Ok(_) => return Err(refused("a folder on the way is not a folder")),
+            // Only a genuinely missing folder gets the missing-folder
+            // refusal; permission/share/metadata failures keep their own
+            // error instead of advice that cannot help (the folder exists).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(unc_confined_refusal(root, resolved)),
+            Err(e) => return Err(io_err(resolved, e)),
         }
     }
     let parent_path = root.join(parent_rel);
@@ -1758,17 +1851,34 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
                 // backup creation above may have taken time (copy fallback),
                 // and the rename must not run against a parent that has
                 // since moved.
-                if !parent_still_at(&parent_dir, &parent_path) {
-                    if let Some((bak_name, _)) = &backed_up {
-                        let _ = remove_anchored(&parent_dir, bak_name);
+                // Publish without replacing when there is no backup: where
+                // hard links work, link the staged file onto the destination
+                // pathname — the link fails if a destination appeared during
+                // staging, so that file is refused-but-preserved instead of
+                // erased unbacked. Hard-link-less shares keep the bracketed
+                // rename below. (Paths, not handles — cap-std#453.)
+                let linked = if backed_up.is_none() {
+                    match try_link_commit_unc(&parent_dir, &tmp, &staging_path, resolved) {
+                        Ok(LinkCommit::Linked) => true,
+                        Ok(LinkCommit::Appeared) => {
+                            let _ = remove_anchored(&parent_dir, &tmp);
+                            return Err(refused("the destination appeared while it was being written"));
+                        }
+                        Ok(LinkCommit::Rename) => false,
+                        Err(e) => {
+                            let _ = remove_anchored(&parent_dir, &tmp);
+                            return Err(e);
+                        }
                     }
-                    let _ = remove_anchored(&parent_dir, &tmp);
-                    return Err(refused("the destination folder changed while it was being written"));
-                }
-                // Same appeared-during-staging guard as the local writer: a
-                // destination published after the backup lookup found none
-                // must not be erased by the replacing rename unbacked.
-                if backed_up.is_none() {
+                } else {
+                    false
+                };
+                // Appeared-during-staging guard first (same as the local
+                // writer): a destination published after the backup lookup
+                // found none must not be erased by the replacing rename
+                // unbacked. The parent re-verification below stays last,
+                // immediately before the pathname rename.
+                if !linked && backed_up.is_none() {
                     match dest_appeared_during_staging(&parent_dir, file_name) {
                         Ok(true) => {
                             let _ = remove_anchored(&parent_dir, &tmp);
@@ -1781,7 +1891,15 @@ fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolve
                         }
                     }
                 }
-                return match std::fs::rename(&staging_path, resolved) {
+                if !parent_still_at(&parent_dir, &parent_path) {
+                    if let Some((bak_name, _)) = &backed_up {
+                        let _ = remove_anchored(&parent_dir, bak_name);
+                    }
+                    let _ = remove_anchored(&parent_dir, &tmp);
+                    return Err(refused("the destination folder changed while it was being written"));
+                }
+                let commit_result = if linked { Ok(()) } else { std::fs::rename(&staging_path, resolved) };
+                return match commit_result {
                     Ok(()) => {
                         // Destination identity through the parent handle: if
                         // the parent moved, our committed file is still
@@ -2014,12 +2132,21 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
             // only when the anchored walk finds the folder still at its
             // pathname; missing folders are refused (creation cannot be
             // anchored there yet — see `is_unc_root`).
-            let still_at_path =
-                dir.open_dir(rel).is_ok_and(|opened| opened.metadata(".").is_ok_and(|m| m.is_dir()) && parent_still_at(&opened, &resolved));
-            if still_at_path {
+            // Only a genuinely missing folder gets the missing-folder
+            // refusal; permission/share/metadata failures keep their own
+            // error instead of advice that cannot help (the folder exists).
+            let opened = match dir.open_dir(rel) {
+                Ok(opened) => opened,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(unc_confined_refusal(root, path)),
+                Err(e) => return Err(EngineError::Other(format!("{}: {e}", shown(path)))),
+            };
+            if !opened.metadata(".").is_ok_and(|m| m.is_dir()) {
+                return Err(EngineError::Other(format!("automation path rejected: {} is not a folder", shown(path))));
+            }
+            if parent_still_at(&opened, &resolved) {
                 return Ok(());
             }
-            return Err(unc_confined_refusal(root, path));
+            return Err(EngineError::Other(format!("automation path rejected: {} changed while it was being created", shown(path))));
         }
         // Creation walks anchored handles component by component
         // (`ensure_parent_anchored`), so a tree that moves during creation
