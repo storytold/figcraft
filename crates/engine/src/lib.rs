@@ -31,8 +31,10 @@ pub mod proto_run;
 pub mod restore;
 mod selection;
 mod sharing;
+pub mod tab_groups;
 pub use assets::components;
 pub use assets::library;
+pub use assets::library_builtin;
 pub use assets::library_relink;
 pub use assets::library_server;
 pub use assets::library_swap;
@@ -46,6 +48,7 @@ pub use automation::inspect;
 pub use automation::params;
 pub use boards::board;
 pub use boards::board_grid;
+pub use boards::board_mermaid;
 pub use boards::board_table;
 pub use boards::board_templates;
 pub use boards::timer_music;
@@ -191,6 +194,8 @@ pub struct Session {
     pub projects: projects::Projects,
     /// Session restore: the last run's session while it is on offer, online files on their way.
     pub restore: restore::State,
+    /// The tab bar's groups of tabs (`tabGroup.*`).
+    pub tab_groups: tab_groups::TabGroups,
     /// Live agent events (comment changes), shared with the control channel's `events.poll`.
     pub events: Arc<events::EventLog>,
     /// Events recorded inside a group: (kind, document, path, data).
@@ -203,6 +208,12 @@ pub struct Session {
     pub agent: Option<String>,
     /// Where an attached AI agent last worked ([`Session::agent_presence_at`]): display only.
     pub agent_presence: Option<agent::AgentPresence>,
+    /// Whether the window's Agent tab has a model to send to, set by the app each frame
+    /// (`object.renameFromContent` asks it); headless sessions leave it at `None`.
+    pub agent_model: agent::AgentModel,
+    /// A call is acting on a file brought forward from behind the tab in front
+    /// ([`Session::bring_forward`]); the user's tab comes back when it ends.
+    pub(crate) behind_front: bool,
     /// The instance "Go to main component" came from, while the main it went to is still the
     /// selection there (`component.returnToInstance`).
     pub(crate) return_point: Option<cmd::component::ReturnPoint>,
@@ -289,6 +300,10 @@ mod board_ink_pens_tests;
 #[cfg(test)]
 mod board_link_tests;
 #[cfg(test)]
+mod board_mention_tests;
+#[cfg(test)]
+mod board_mermaid_tests;
+#[cfg(test)]
 mod board_mindmap_down_tests;
 #[cfg(test)]
 mod board_mindmap_drag_tests;
@@ -316,6 +331,8 @@ mod board_stack_tests;
 mod board_sticker_tests;
 #[cfg(test)]
 mod board_table_columns_tests;
+#[cfg(test)]
+mod board_table_csv_export_tests;
 #[cfg(test)]
 mod board_table_paste_tests;
 #[cfg(test)]
@@ -571,6 +588,8 @@ mod library_asset_counts_tests;
 #[cfg(test)]
 mod library_beacon_tests;
 #[cfg(test)]
+mod library_builtin_tests;
+#[cfg(test)]
 mod library_mode_counts_tests;
 #[cfg(test)]
 mod library_path_tests;
@@ -766,6 +785,8 @@ mod proto_run_tests;
 mod proto_tail_tests;
 #[cfg(test)]
 mod raw_tests;
+#[cfg(test)]
+mod rename_content_tests;
 #[cfg(test)]
 mod reopen_tests;
 #[cfg(test)]

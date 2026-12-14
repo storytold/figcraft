@@ -1,6 +1,7 @@
 //! What the page keeps across reloads, in the browser's local storage: your name (Preferences ▸
 //! Your name), so a reload or a later visit joins live sessions and comments as you, the keys you
-//! chose in the Keyboard shortcuts panel, and your board timer music (which loop, how loud, muted).
+//! chose in the Keyboard shortcuts panel, your board timer music (which loop, how loud, muted), and
+//! whether a spotlight takes your view along.
 
 use figcraft_engine::timer_music::TimerMusic;
 use figcraft_engine::{Prefs, Session};
@@ -55,6 +56,14 @@ impl KeptTimerMusic {
     /// The storage holds `kept` now.
     pub fn written(&mut self, kept: String) {
         self.last = kept;
+    }
+}
+
+/// Put back whether a spotlight takes your view along (`pref.followSpotlight`), kept as `"true"`
+/// or `"false"`; anything else leaves the default.
+pub fn restore_follow_spotlight(session: &mut Session, kept: Option<String>) {
+    if let Some(on) = kept.and_then(|k| k.parse::<bool>().ok()) {
+        session.prefs.follow_spotlight = on;
     }
 }
 
@@ -116,7 +125,9 @@ mod tests {
     use figcraft_engine::{Session, keymap};
     use serde_json::json;
 
-    use super::{KeptShortcuts, KeptTimerMusic, restore_name, restore_shortcuts, restore_timer_music, shortcuts, timer_music};
+    use super::{
+        KeptShortcuts, KeptTimerMusic, restore_follow_spotlight, restore_name, restore_shortcuts, restore_timer_music, shortcuts, timer_music,
+    };
 
     /// The keymap's own keys are one table for the whole process here: tests that change them take
     /// turns.
@@ -159,6 +170,21 @@ mod tests {
         let mine = kept.changed(&stale.prefs).expect("the volume changed here");
         kept.written(mine);
         assert_eq!(kept.changed(&stale.prefs), None, "written once");
+    }
+
+    /// Not following spotlights, kept by one page, is there on the next; junk leaves the default.
+    #[test]
+    fn not_following_spotlights_survives_a_reload() {
+        let mut before = Session::new();
+        before.execute("pref.followSpotlight", &json!({"on": false})).unwrap();
+        let mut after = Session::new();
+        restore_follow_spotlight(&mut after, Some(before.prefs.follow_spotlight.to_string()));
+        assert!(!after.prefs.follow_spotlight);
+        for junk in [None, Some(""), Some("off"), Some("0")] {
+            let mut fresh = Session::new();
+            restore_follow_spotlight(&mut fresh, junk.map(String::from));
+            assert!(fresh.prefs.follow_spotlight, "{junk:?}");
+        }
     }
 
     /// What one page kept, the next one restores; junk in the storage is cleaned like typing.

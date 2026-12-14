@@ -59,7 +59,7 @@ pub type Result<T> = core::result::Result<T, String>;
 pub struct Input {
     /// The manifest command the user picked.
     pub command: String,
-    /// Its parameters, with defaults filled in.
+    /// Its parameters, with defaults filled in. An API 15 code generator receives the inspected layer in `params["layer"]`.
     pub params: Value,
     /// The selected layer ids.
     pub selection: Vec<u64>,
@@ -93,10 +93,12 @@ pub struct Widget {
     pub timer: Option<String>,
 }
 
-/// A button pressed, a value changed or (API 10) a named image clicked in the plugin's panel.
+/// A panel control interaction or (API 16) a batch of editor changes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Event {
-    /// The control's name.
+    /// Editor changes coalesced into this callback (API 16): selection, page or document.
+    pub changes: Vec<String>,
+    /// The control's name (empty for editor changes).
     pub control: String,
     /// A field's new value (null for a button or an image).
     pub value: Value,
@@ -113,6 +115,14 @@ impl Input {
             params: v.get("params").cloned().unwrap_or(Value::Null),
             selection: ids(v.get("selection")),
             event: v.get("event").map(|e| Event {
+                changes: e
+                    .get("changes")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect(),
                 control: e.get("control").and_then(Value::as_str).unwrap_or_default().to_string(),
                 value: e.get("value").cloned().unwrap_or(Value::Null),
                 values: v.get("values").cloned().unwrap_or(Value::Null),
@@ -494,6 +504,8 @@ mod tests {
             .event
             .unwrap_or_default();
         assert_eq!((e.control.as_str(), &e.value, &e.values), ("go", &Value::Null, &json!({"n": 2})));
+        let changed = Input::parse(r#"{"event":{"changes":["selection","document"]},"selection":[7]}"#).unwrap_or_default();
+        assert_eq!(changed.event.unwrap_or_default().changes, ["selection", "document"]);
         let clicked = Input::parse(r#"{"api":10,"command":"panel","event":{"control":"logo","value":null},"values":{}}"#)
             .unwrap_or_default()
             .event

@@ -66,6 +66,9 @@ pub struct Tokens {
     /// The ring around the control with the keyboard (keyboard navigation): at least 3:1 against
     /// the panels and the canvas.
     pub focus: Color32,
+    /// Tab group colours, in the order of `figcraft_engine::tab_groups::COLORS`: at least 3:1
+    /// against the tab bar and the tab in front.
+    pub tab_groups: [Color32; 8],
 }
 
 /// FigCraft's brand green for solid surfaces.
@@ -340,6 +343,16 @@ impl Tokens {
             menu_hover: ACCENT,
             menu_dim: Color32::from_rgb(0x9A, 0x9A, 0x9A),
             focus: Color32::from_rgb(0x00, 0x7A, 0x56),
+            tab_groups: [
+                Color32::from_rgb(0x6E, 0x6E, 0x6E),
+                Color32::from_rgb(0x1F, 0x63, 0xD6),
+                Color32::from_rgb(0x7A, 0x3F, 0xD8),
+                Color32::from_rgb(0xC2, 0x28, 0x7A),
+                Color32::from_rgb(0xC9, 0x30, 0x2C),
+                Color32::from_rgb(0xB3, 0x54, 0x00),
+                Color32::from_rgb(0x8A, 0x6D, 0x00),
+                Color32::from_rgb(0x00, 0x87, 0x5F),
+            ],
         }
     }
 
@@ -391,6 +404,16 @@ impl Tokens {
             menu_hover: ACCENT,
             menu_dim: Color32::from_rgb(0x9A, 0x9A, 0x9A),
             focus: BRAND,
+            tab_groups: [
+                Color32::from_rgb(0xA0, 0xA0, 0xA0),
+                Color32::from_rgb(0x6E, 0xA8, 0xFF),
+                Color32::from_rgb(0xB8, 0x8C, 0xFF),
+                Color32::from_rgb(0xFF, 0x7A, 0xB8),
+                Color32::from_rgb(0xFF, 0x7A, 0x70),
+                Color32::from_rgb(0xFF, 0xA2, 0x4D),
+                Color32::from_rgb(0xF5, 0xD0, 0x4A),
+                Color32::from_rgb(0x3D, 0xDC, 0x97),
+            ],
         }
     }
 
@@ -571,6 +594,11 @@ fn visuals(t: Tokens) -> Visuals {
     v.window_shadow = egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: t.shadow };
     // The caret sits in a focused field: the focus colour, which reads on the fields.
     v.text_cursor.stroke = Stroke::new(1.0, t.focus);
+    // Every glyph starts on a whole pixel. egui otherwise draws each letter at one of four
+    // quarter-pixel offsets, so a letter's stems land on one pixel column in one place and smear
+    // over two in the next: a line of 11 px text reads ragged, worst as light text on the dark
+    // theme at 100% scale.
+    v.text_options.subpixel_binning = false;
     v
 }
 
@@ -1308,6 +1336,39 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// A letter is drawn from the same pixels wherever it falls on a line, in both themes: its stems
+    /// are as sharp at the end of a label as at the start, not smeared over two pixel columns there.
+    #[test]
+    fn a_letter_looks_the_same_wherever_it_falls_on_a_line() {
+        for t in [Tokens::light(), Tokens::dark()] {
+            let ctx = Context::default();
+            install_fonts(&ctx, false, 0);
+            apply(&ctx, t);
+            let input =
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 100.0))), ..Default::default() };
+            ctx.run_ui(input.clone(), |_| {}).textures_delta.clear();
+            // Forty letters at a size whose advance is not a whole pixel, so they fall at many
+            // fractions of a pixel along the line.
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.painter().text(egui::pos2(0.0, 0.0), egui::Align2::LEFT_TOP, "l".repeat(40), regular(11.0), Color32::WHITE);
+            });
+            out.textures_delta.clear();
+            let text: Vec<_> = out.shapes.into_iter().filter(|s| matches!(s.shape, egui::Shape::Text(_))).collect();
+            let mut glyphs = 0;
+            let mut drawn = std::collections::HashSet::new();
+            for p in ctx.tessellate(text, 1.0) {
+                let egui::epaint::Primitive::Mesh(mesh) = p.primitive else { continue };
+                for quad in mesh.vertices.chunks_exact(4) {
+                    glyphs += 1;
+                    drawn.insert((quad[0].uv.x.to_bits(), quad[0].uv.y.to_bits()));
+                }
+            }
+            let theme = if t.dark { "dark" } else { "light" };
+            assert_eq!(glyphs, 40, "{theme}: every letter is drawn");
+            assert_eq!(drawn.len(), 1, "{theme}: the same letter comes from one image in the font atlas");
+        }
     }
 
     #[test]

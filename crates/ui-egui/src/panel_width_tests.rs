@@ -1,8 +1,8 @@
 //! The side panels' widths, driven through egui headless: dragging a panel's edge sizes it within
 //! its limits, a double-click puts back the default, the widths are kept in the preferences (when
-//! the drag ends) and come back with them, the view's centre stays where it was, Minimize UI
-//! hides the panels without losing their widths, and a window at its smallest size still has a
-//! canvas.
+//! the drag ends) and come back with them, the page stays where it is on screen, Minimize UI
+//! hides the panels without losing their widths or moving the page, and a window at its smallest
+//! size still has a canvas.
 
 use std::sync::{Arc, Mutex};
 
@@ -37,6 +37,14 @@ fn ui() -> (Ui, Kept) {
 /// The x of the left panel's edge (the canvas's left) and of the right panel's (its right).
 fn edges(u: &Ui) -> (f32, f32) {
     (u.app.canvas.rect.min.x, u.app.canvas.rect.max.x)
+}
+
+/// Where the page's (0, 0) shows on screen, to the nearest point.
+fn page_on_screen(u: &Ui) -> (f64, f64) {
+    let v = &u.app.session.ds().unwrap().view;
+    let (ox, oy) = v.origin();
+    let min = u.app.canvas.rect.min;
+    ((f64::from(min.x) - ox * v.zoom).round(), (f64::from(min.y) - oy * v.zoom).round())
 }
 
 fn widths(u: &Ui) -> (f32, f32) {
@@ -103,14 +111,11 @@ fn panels_fit_the_window() {
 }
 
 #[test]
-fn dragging_an_edge_sizes_its_panel_within_its_limits_and_keeps_the_views_centre() {
+fn dragging_an_edge_sizes_its_panel_within_its_limits_and_keeps_the_page_in_place() {
     let (mut u, kept) = ui();
     assert_eq!(widths(&u), (PANEL_DEFAULT, PANEL_DEFAULT));
     let (left, right) = edges(&u);
-    let centre = {
-        let v = &u.app.session.ds().unwrap().view;
-        (v.cx, v.cy, v.zoom)
-    };
+    let (shown, zoom) = (page_on_screen(&u), u.app.session.ds().unwrap().view.zoom);
     // The left panel's edge, 60 to the right: 60 wider, and the canvas starts 60 further on.
     drag(&mut u, pos2(left, 400.0), pos2(left + 60.0, 400.0));
     assert_eq!(widths(&u), (300.0, 240.0));
@@ -119,9 +124,10 @@ fn dragging_an_edge_sizes_its_panel_within_its_limits_and_keeps_the_views_centre
     drag(&mut u, pos2(right, 400.0), pos2(right - 40.0, 400.0));
     assert_eq!(widths(&u), (300.0, 280.0));
     assert_eq!(edges(&u), (left + 60.0, right - 40.0));
-    // The view keeps its centre and zoom: the page doesn't jump, the canvas is just narrower.
+    // The page stays where it was on screen at the same zoom: the canvas just shows less of it.
+    assert_eq!(page_on_screen(&u), shown);
     let v = u.app.session.ds().unwrap().view.clone();
-    assert_eq!((v.cx, v.cy, v.zoom), centre);
+    assert_eq!(v.zoom, zoom);
     assert_eq!(v.vw, f64::from(right - left - 100.0));
     // Kept in the preferences, once per drag (not on every move).
     assert_eq!(u.app.session.prefs.panel_widths, (300.0, 280.0));
@@ -217,19 +223,166 @@ fn minimize_ui_hides_the_panels_and_keeps_their_widths() {
     u.app.run("view.panelWidths", json!({"left": 320, "right": 400}));
     u.frame(vec![]);
     let shown = edges(&u);
+    let page = page_on_screen(&u);
     u.app.run("view.toggleUi", json!({}));
     u.frame(vec![]);
     assert_eq!(edges(&u), (0.0, 1440.0), "the canvas has the window");
+    assert_eq!(page_on_screen(&u), page, "the page doesn't move with the panels");
     // No edge to drag where the panels were.
     drag(&mut u, pos2(shown.0, 400.0), pos2(shown.0 + 80.0, 400.0));
     assert_eq!(widths(&u), (320.0, 400.0));
     u.app.run("view.toggleUi", json!({}));
     u.frame(vec![]);
     assert_eq!((edges(&u), widths(&u)), (shown, (320.0, 400.0)), "back as they were");
+    assert_eq!(page_on_screen(&u), page);
     // The left sidebar alone: its edge goes with it, the right panel stays.
     u.app.run("view.leftSidebar", json!({}));
     u.frame(vec![]);
     assert_eq!(edges(&u), (56.0, shown.1));
+    assert_eq!(page_on_screen(&u), page);
+    u.app.run("view.minimize", json!({"on": true}));
+    u.frame(vec![]);
+    assert_ne!(edges(&u), (56.0, shown.1), "minimized, the canvas has more of the window");
+    assert_eq!(page_on_screen(&u), page);
+    // A resized window keeps the view's centre instead.
+    let centre = u.app.session.ds().map(|d| (d.view.cx, d.view.cy)).unwrap();
+    u.screen = vec2(1200.0, 800.0);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.ds().map(|d| (d.view.cx, d.view.cy)).unwrap(), centre);
+}
+
+/// A canvas already drawn at 1200 x 800 (the size a view starts with before it is first sized)
+/// isn't taken for a first sizing when the panels come back: the page keeps its place and zoom.
+#[test]
+fn panels_shown_beside_a_1200_by_800_canvas_keep_the_page() {
+    let (mut u, _) = ui();
+    u.app.run("view.toggleUi", json!({"on": true}));
+    u.frame(vec![]);
+    let size = u.app.canvas.rect.size();
+    u.screen += vec2(1200.0, 800.0) - size;
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert_eq!(u.app.canvas.rect.size(), vec2(1200.0, 800.0));
+    u.app.run("view.set", json!({"zoom": 2.5, "cx": 40, "cy": 30}));
+    u.frame(vec![]);
+    let (page, zoom) = (page_on_screen(&u), u.app.session.ds().unwrap().view.zoom);
+    u.app.run("view.toggleUi", json!({"on": false}));
+    u.frame(vec![]);
+    assert_ne!(u.app.canvas.rect.size(), vec2(1200.0, 800.0), "the panels take some of the window");
+    assert_eq!((page_on_screen(&u), u.app.session.ds().unwrap().view.zoom), (page, zoom));
+}
+
+/// Switching tabs leaves the other file's view where it was, even when the canvas it comes back
+/// to has the size that file was last drawn at but sits elsewhere in the window.
+#[test]
+fn switching_tabs_keeps_each_files_view() {
+    let (mut u, _) = ui();
+    let a = u.app.session.ds().unwrap().view.clone();
+    let a_size = (a.vw, a.vh);
+    u.app.run("file.new", json!({"name": "B"}));
+    u.app.run("view.toggleUi", json!({"on": true}));
+    u.frame(vec![]);
+    // B's canvas, with the interface hidden, as big as A's was with its panels.
+    let size = u.app.canvas.rect.size();
+    u.screen += vec2(a_size.0 as f32, a_size.1 as f32) - size;
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert_eq!(u.app.canvas.rect.size(), vec2(a_size.0 as f32, a_size.1 as f32));
+    u.app.run("doc.switch", json!({"index": 0}));
+    u.app.run("view.toggleUi", json!({"on": false}));
+    u.frame(vec![]);
+    let v = &u.app.session.ds().unwrap().view;
+    assert_eq!((v.cx, v.cy, v.zoom), (a.cx, a.cy, a.zoom));
+}
+
+/// A file last drawn at 1200 x 800, left for another tab while the window changes size, keeps its
+/// view when it comes back: its first sizing was over, so it isn't fitted again.
+#[test]
+fn a_tab_drawn_at_1200_by_800_is_not_fitted_again_on_its_return() {
+    let (mut u, _) = ui();
+    let size = u.app.canvas.rect.size();
+    u.screen += vec2(1200.0, 800.0) - size;
+    u.frame(vec![]);
+    assert_eq!(u.app.canvas.rect.size(), vec2(1200.0, 800.0));
+    u.app.run("view.set", json!({"zoom": 2.5, "cx": 40, "cy": 30}));
+    u.frame(vec![]);
+    let a = u.app.session.ds().unwrap().view.clone();
+    u.app.run("file.new", json!({"name": "B"}));
+    u.frame(vec![]);
+    u.screen = vec2(1440.0, 900.0);
+    u.frame(vec![]);
+    u.app.run("doc.switch", json!({"index": 0}));
+    u.frame(vec![]);
+    let v = &u.app.session.ds().unwrap().view;
+    assert_ne!(v.vw, a.vw, "sized to the bigger window");
+    assert_eq!((v.cx, v.cy, v.zoom), (a.cx, a.cy, a.zoom), "where it was left, not fitted");
+}
+
+/// A file last drawn at 1200 x 800 that moves to another window (a canvas that never drew it)
+/// keeps its view there: that it was sized goes with the file, not the window.
+#[test]
+fn a_file_moved_to_another_windows_canvas_is_not_fitted_again() {
+    let (mut u, _) = ui();
+    let size = u.app.canvas.rect.size();
+    u.screen += vec2(1200.0, 800.0) - size;
+    u.frame(vec![]);
+    assert_eq!(u.app.canvas.rect.size(), vec2(1200.0, 800.0));
+    u.app.run("view.set", json!({"zoom": 2.5, "cx": 40, "cy": 30}));
+    u.frame(vec![]);
+    let left = u.app.session.ds().unwrap().view.clone();
+    u.app.canvas = crate::canvas::CanvasState::default();
+    u.screen = vec2(1440.0, 900.0);
+    u.frame(vec![]);
+    let v = &u.app.session.ds().unwrap().view;
+    assert_ne!(v.vw, left.vw, "sized to the new canvas");
+    assert_eq!((v.cx, v.cy, v.zoom), (left.cx, left.cy, left.zoom), "where it was left, not fitted");
+}
+
+/// A recovery copy that takes over a tab (keeping the tab) is a fresh file: it is fitted when
+/// first drawn, though the canvas sized the file it replaces.
+#[test]
+fn a_recovered_copy_in_a_drawn_tab_is_fitted_when_first_drawn() {
+    let dir = std::env::temp_dir().join(format!("figcraft-ui-recover-fit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("A.figcraft").to_string_lossy().into_owned();
+    let (mut u, _) = ui();
+    // Big enough that a fit depends on the canvas's size (a fit never zooms past 100%).
+    u.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 6000, "height": 4000}));
+    u.app.run("file.save", json!({"path": path}));
+    u.app.run("view.set", json!({"zoom": 2.5, "cx": 40, "cy": 30}));
+    u.frame(vec![]);
+    let uid = u.app.session.ds().unwrap().uid;
+    u.app.run("file.recover", json!({"path": path, "file": path}));
+    assert_eq!(u.app.session.ds().unwrap().uid, uid, "the copy took over the tab");
+    u.frame(vec![]);
+    let drawn = u.app.session.ds().map(|d| (d.view.cx, d.view.cy, d.view.zoom)).unwrap();
+    u.app.run("view.zoomFit", json!({}));
+    assert_eq!(u.app.session.ds().map(|d| (d.view.cx, d.view.cy, d.view.zoom)).unwrap(), drawn, "fitted to the canvas");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Minimized with a layer selected, the next page clears the selection and the right sidebar
+/// closes: the page switched to keeps the view it was left at, not the old page's correction.
+#[test]
+fn a_page_switch_that_closes_the_right_sidebar_keeps_the_new_pages_view() {
+    let (mut u, _) = ui();
+    u.app.run("view.minimize", json!({"on": true}));
+    u.app.run("page.add", json!({}));
+    u.app.run("view.nextPage", json!({}));
+    u.frame(vec![]);
+    u.app.run("view.set", json!({"zoom": 2.5, "cx": 500, "cy": 400}));
+    u.frame(vec![]);
+    let left_at = u.app.session.ds().map(|d| (d.page, d.view.cx, d.view.cy, d.view.zoom)).unwrap();
+    u.app.run("view.prevPage", json!({}));
+    u.app.run("select.all", json!({}));
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let with_panel = u.app.canvas.rect;
+    u.app.run("view.nextPage", json!({}));
+    u.frame(vec![]);
+    u.frame(vec![]);
+    assert_ne!(u.app.canvas.rect, with_panel, "the right sidebar closed");
+    assert_eq!(u.app.session.ds().map(|d| (d.page, d.view.cx, d.view.cy, d.view.zoom)).unwrap(), left_at);
 }
 
 /// The middle of the accessible control with `role` and `label`, if one shows.

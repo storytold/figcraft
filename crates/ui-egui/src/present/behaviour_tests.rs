@@ -320,6 +320,25 @@ fn an_overlays_after_delay_counts_from_when_it_opens() {
 }
 
 #[test]
+fn frame_steps_and_history_share_the_prototypes_start() {
+    let (doc, [a, b, c, _, last]) = screens();
+    let mut p = player(doc, b);
+    assert!(p.step_frame(true, 1.0));
+    assert_eq!(p.current, c);
+    // A hotspot skips back to A. Back should return to C, not the adjacent frame.
+    assert!(act(&mut p, Action::Navigate { dest: a, preserve_scroll: false }, 2.0));
+    p.back(3.0);
+    assert_eq!(p.current, c);
+    p.restart(p.start(), 4.0);
+    p.back(5.0);
+    assert_eq!(p.current, b);
+    assert!(act(&mut p, Action::Navigate { dest: last, preserve_scroll: false }, 6.0));
+    assert!(!p.step_frame(true, 7.0));
+    p.back(8.0);
+    assert_eq!(p.current, b);
+}
+
+#[test]
 fn back_plays_the_way_in_backwards_and_restart_starts_over() {
     let (doc, [a, b, c, ..]) = screens();
     let mut p = player(doc, a);

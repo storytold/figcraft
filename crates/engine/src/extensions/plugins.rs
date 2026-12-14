@@ -6,7 +6,7 @@
 //! layers on the canvas) are in [`crate::widgets`], installing from a server's plugin directory in
 //! [`crate::plugin_directory`]. See `docs/plugins.md`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use figcraft_plugin::{Instance, Limits, PluginError, RunOutput, UiChange};
@@ -50,6 +50,18 @@ pub struct Runtime {
     pub last: Option<(String, String, Value)>,
     /// The open plugin panels, one per plugin, in the order they opened.
     pub panels: Vec<OpenPanel>,
+    /// Editor state at the start of an automatic callback, kept through outer command validation.
+    delivering: Option<PanelContext>,
+    /// A widget panel's change callback is running: it must stay in the widget's file, and the
+    /// branch commands whose effects a rolled-back group can't undo are refused.
+    pinned: bool,
+    /// Panels opened this session: each one's [`OpenPanel::serial`].
+    opened: u64,
+    /// The panels the last command's result reports (a batch's: its steps'), kept beside the
+    /// result rather than in it, so settling can tell which of them closed ([`settle_reported`]).
+    pub(crate) reported: Option<Reported>,
+    /// Serials of the panels [`Runtime::prune_panels`] closed since the outermost command began.
+    pub(crate) pruned: Vec<u64>,
     /// Where plugins installed from a directory are kept (the app sets a folder of the user's;
     /// without one, such plugins last for the session only).
     pub install_dir: Option<std::path::PathBuf>,
@@ -76,6 +88,34 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// Close API 16 panels whose opening tab, or the widget in it that opened them, is gone, once
+    /// a command or group has settled.
+    pub(crate) fn prune_panels(&mut self, docs: &[crate::DocState]) {
+        let is_open = |uid| docs.iter().any(|d| d.uid == uid);
+        let pruned = &mut self.pruned;
+        self.panels.retain_mut(|p| {
+            p.read_only_files.retain(|uid| is_open(*uid));
+            let keep = p.opening_file.is_none_or(|uid| {
+                let tab = docs.iter().find(|d| d.uid == uid);
+                tab.is_some_and(|d| p.widget.is_none_or(|w| d.document_itself().node(w).is_some()))
+            });
+            if !keep {
+                pruned.push(p.serial);
+            }
+            keep
+        });
+    }
+
+    /// Forget that change callbacks switched to tab `left`: the user navigated away from it.
+    /// Navigation between other tabs (another window's, say) keeps what it hid.
+    pub fn expire_switches(&mut self, left: u64) {
+        for p in &mut self.panels {
+            if p.switched_to.as_ref().is_some_and(|to| to.file == left) {
+                p.switched_to = None;
+            }
+        }
+    }
+
     /// Plugin `id`'s open panel.
     pub fn panel(&self, id: &str) -> Option<&OpenPanel> {
         self.panels.iter().find(|o| o.manifest.id == id)
@@ -94,27 +134,138 @@ pub struct OpenPanel {
     pub panel: Panel,
     pub values: Map<String, Value>,
     instance: Instance,
+    /// The file whose window owns this API 16 panel.
+    pub opening_file: Option<u64>,
+    observed: Option<PanelContext>,
+    /// The tab a change callback switched to, as it was then: seen too, so a switch made by a
+    /// callback wakes no panel that had caught up with the tab it left.
+    switched_to: Option<PanelContext>,
+    /// Files with a history or remote change pending, including tabs the panel hasn't seen yet.
+    pub(crate) read_only_files: HashSet<u64>,
+    /// The panel has changed editor state from an automatic callback.
+    edited_on_change: bool,
     /// API 5: the widget whose callback opened the panel; its callbacks can redraw it.
     pub widget: Option<figcraft_doc::NodeId>,
+    /// Which panel this is: a plugin's next panel (it opens one again) has another.
+    pub(crate) serial: u64,
+}
+
+/// State last seen by an API 16 panel. The weak reference identifies the copy-on-write
+/// document across edits and undo without keeping old documents alive.
+#[derive(Clone, Debug)]
+struct PanelContext {
+    file: u64,
+    page: figcraft_doc::NodeId,
+    selection: Vec<figcraft_doc::NodeId>,
+    doc: std::sync::Weak<figcraft_doc::Document>,
+}
+
+impl PanelContext {
+    fn new(ds: &crate::DocState) -> Self {
+        Self { file: ds.uid, page: ds.page, selection: ds.selection.clone(), doc: Arc::downgrade(&ds.doc) }
+    }
+
+    fn same_as(&self, other: &Self) -> bool {
+        self.file == other.file && self.page == other.page && self.doc.ptr_eq(&other.doc) && self.selection == other.selection
+    }
+
+    fn changes(&self, ds: &crate::DocState) -> impl Iterator<Item = &'static str> {
+        let switched = self.file != ds.uid;
+        [
+            (switched || self.selection != ds.selection, "selection"),
+            (switched || self.page != ds.page, "page"),
+            (switched || self.doc.as_ptr() != Arc::as_ptr(&ds.doc), "document"),
+        ]
+        .into_iter()
+        .filter_map(|(changed, kind)| changed.then_some(kind))
+    }
+}
+
+pub(crate) fn defer_panel_events(ds: &crate::DocState) -> bool {
+    ds.interaction.is_some() || ds.preview.is_some() || ds.text_preview.is_some()
+}
+
+/// Panels with editor changes waiting. A gesture's intermediate states settle together.
+pub fn pending_panel_events(s: &Session) -> Vec<String> {
+    s.plugins.panels.iter().filter(|p| p.has_pending_event(s)).map(|p| p.manifest.id.clone()).collect()
 }
 
 /// Show `panel` as plugin `m`'s one open panel (replacing any it has), keeping `instance` loaded
-/// for its callbacks. `opener` is the command that opened it, its parameters and its undo step's name.
+/// for its callbacks. `opener` is the command that opened it, its parameters and its undo step's name;
+/// `widget` the file and id of the widget that opened it.
 pub(crate) fn open_panel(
     s: &mut Session,
     m: &Manifest,
     opener: (&str, Value, String),
     panel: Panel,
     instance: Instance,
-    widget: Option<figcraft_doc::NodeId>,
+    widget: Option<(u64, figcraft_doc::NodeId)>,
 ) {
     let (command, params, label) = opener;
     let values = panel.values(&Map::new());
     close_panel(s, &m.id);
-    s.plugins.panels.push(OpenPanel { manifest: m.clone(), command: command.into(), params, label, panel, values, instance, widget });
+    // A widget's panel belongs to the widget's file, even if its callback switched tabs first.
+    let file = match widget {
+        Some((file, _)) => s.docs.iter().find(|d| d.uid == file),
+        None => s.ds().ok(),
+    };
+    let observed = file.filter(|_| m.api >= 16).map(PanelContext::new);
+    let widget = widget.map(|(_, w)| w);
+    s.plugins.panels.push(OpenPanel {
+        manifest: m.clone(),
+        command: command.into(),
+        params,
+        label,
+        panel,
+        values,
+        instance,
+        opening_file: observed.as_ref().map(|seen| seen.file),
+        observed,
+        switched_to: None,
+        read_only_files: HashSet::new(),
+        edited_on_change: false,
+        widget,
+        serial: {
+            s.plugins.opened += 1;
+            s.plugins.opened
+        },
+    });
 }
 
 impl OpenPanel {
+    pub fn has_pending_event(&self, s: &Session) -> bool {
+        s.ds().is_ok_and(|ds| self.has_pending_event_in(ds))
+    }
+
+    /// Whether open file `ds` has changes waiting for this panel, active or not.
+    pub fn has_pending_event_in(&self, ds: &crate::DocState) -> bool {
+        !defer_panel_events(ds) && self.changes(ds).next().is_some()
+    }
+
+    /// Whether the panel can be used while open file `uid` is active: an API 16 widget's panel
+    /// only in the widget's own file.
+    pub fn shows_in(&self, uid: u64) -> bool {
+        self.widget.is_none() || self.opening_file.is_none_or(|opening| opening == uid)
+    }
+
+    fn observes_file(&self, uid: u64) -> bool {
+        // A widget's node id is local to its file.
+        self.opening_file.is_some_and(|opening| self.widget.is_none() || opening == uid)
+    }
+
+    fn changes(&self, ds: &crate::DocState) -> impl Iterator<Item = &'static str> {
+        let arrived = self.switched_to.as_ref().is_some_and(|to| to.changes(ds).next().is_none());
+        self.observed.iter().filter(move |_| !arrived && self.observes_file(ds.uid)).flat_map(move |seen| seen.changes(ds))
+    }
+
+    fn observe_restored(&mut self, ds: &crate::DocState) {
+        if self.changes(ds).next().is_some() {
+            self.read_only_files.insert(ds.uid);
+        } else {
+            self.read_only_files.remove(&ds.uid);
+        }
+    }
+
     /// The panel's title: its own, else the plugin's name.
     pub fn title(&self) -> &str {
         if self.panel.title.is_empty() { &self.manifest.name } else { &self.panel.title }
@@ -161,6 +312,26 @@ const DENIED: &[&str] = &[
 /// Read-only exceptions to [`DENIED`].
 const ALLOWED: &[&str] = &["doc.list", "version.list"];
 
+/// Whether `command` with `params` would bring another tab to the front: going to a main in a
+/// library file, or returning to an instance in another file.
+fn leaves_tab(s: &Session, command: &str, params: &Value) -> bool {
+    let Ok(ds) = s.ds() else { return false };
+    match command {
+        "component.goToMain" => crate::params::targets(s, params).first().is_some_and(|&id| {
+            let main = crate::components::owning_instance(&ds.doc, id).and_then(|i| match ds.doc.node(i).map(|n| &n.kind) {
+                Some(figcraft_doc::NodeKind::Instance { component, .. }) => Some(*component),
+                _ => None,
+            });
+            main.is_some_and(|c| crate::library::library_source(&ds.doc, c).is_some())
+        }),
+        "component.returnToInstance" => s.return_to_instance_target().is_some_and(|tab| tab != ds.uid),
+        _ => false,
+    }
+}
+
+/// Commands that change a file's branches.
+const BRANCH_EDITS: [&str; 4] = ["branch.create", "branch.updateFromMain", "branch.merge", "branch.archive"];
+
 /// Why a plugin may not call `command` with `params` (before running it), if it may not. A plugin
 /// with `permissions.libraries` or `permissions.teamLibraries` may call `library.add`, whose `path`
 /// [`library_to_add`] checks; one with `permissions.teamLibraries` may call `library.check`, whose
@@ -196,7 +367,7 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
         return Some("plugins can't read files: pass the font as `data`".into());
     }
     // `path` here is a file on disk (elsewhere it is a vector path or an action's place).
-    if matches!(command, "variable.export" | "codeConnect.export" | "component.playground") && get(params, "path").is_some() {
+    if matches!(command, "variable.export" | "codeConnect.export" | "component.playground" | "motion.export") && get(params, "path").is_some() {
         return Some("plugins can't write files: leave out `path` to get the result back".into());
     }
     if command == "codeConnect.import" && get(params, "path").is_some() {
@@ -205,6 +376,9 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
     // Variables JSON may be given as a path: only objects and JSON text for plugins.
     if command == "variable.import" && get(params, "variables").and_then(Value::as_str).is_some_and(|t| !t.trim_start().starts_with('{')) {
         return Some("plugins can't read files: pass the variables JSON itself".into());
+    }
+    if command == "inspect.code" && string(params, "language").is_some_and(|l| crate::codegen::CodeLang::from_id(&l).is_none()) {
+        return Some("plugins cannot invoke another code generator".into());
     }
     // A saved version is the file's history, which plugins can't read (`version.` is denied).
     if command == "dev.compare" && get(params, "version").is_some_and(|v| !v.is_null()) {
@@ -218,7 +392,7 @@ fn refusal(m: &Manifest, command: &str, params: &Value) -> Option<String> {
     }
     // Branches live beside the document (not in its undo history or its `Arc`), so the write
     // checks below don't see them change.
-    if m.permissions.access == Access::Read && matches!(command, "branch.create" | "branch.updateFromMain" | "branch.merge" | "branch.archive") {
+    if m.permissions.access == Access::Read && BRANCH_EDITS.contains(&command) {
         return Some(format!("`{command}` changes the file's branches, and {} may only read it", m.name));
     }
     None
@@ -292,7 +466,7 @@ fn own_asset(s: &Session, m: &Manifest, name: &str) -> std::result::Result<(std:
     };
     let assets = folder.join(crate::plugin_directory::ASSETS);
     let file = assets.join(name);
-    let own = app_installed(s, p, &file);
+    let own = app_installed(s.plugins.install_dir.as_deref(), p, &file);
     let linked = |path: &std::path::Path| crate::file_access::link_metadata(path).is_ok_and(|m| m.is_symlink());
     if as_app(own, || linked(&assets) || linked(&file)) {
         return Err(format!("`{name}` is a link: {} can only use files in its own folder", m.name));
@@ -326,8 +500,8 @@ pub fn icon(s: &Session, id: &str) -> Option<PluginIcon> {
 
 /// Whether `file` of plugin `p` lies in the app's own install folder (a plugin installed from a
 /// directory), not among the files automation roots confine.
-fn app_installed(s: &Session, p: &InstalledPlugin, file: &std::path::Path) -> bool {
-    p.source.is_some() && s.plugins.install_dir.as_deref().is_some_and(|d| crate::file_access::within_app_folder(file, d))
+fn app_installed(install_dir: Option<&std::path::Path>, p: &InstalledPlugin, file: &std::path::Path) -> bool {
+    p.source.is_some() && install_dir.is_some_and(|d| crate::file_access::within_app_folder(file, d))
 }
 
 /// Run `f` past automation roots when `own` (the app's own files), else confined as usual.
@@ -410,6 +584,17 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         if let Some(why) = refusal(self.manifest, command, &params) {
             return Err(why);
         }
+        if self.s.plugins.pinned && BRANCH_EDITS.contains(&command) {
+            return Err(format!("`{command}` changes the file's branches, which a widget's change callback can't do"));
+        }
+        // Even a switch there and back would let it edit another file.
+        if self.s.plugins.pinned && command == "branch.open" {
+            return Err("`branch.open` switches tabs, which a widget's change callback can't do".into());
+        }
+        // Before it opens, fits or lists anything in the other file.
+        if self.s.plugins.pinned && leaves_tab(self.s, command, &params) {
+            return Err(format!("`{command}` would switch tabs here, which a widget's change callback can't do"));
+        }
         // An image (up to 256 MB) whose reply couldn't fit is refused before it is loaded or encoded.
         if command == "image.data" {
             let key = crate::cmd::image::data_key(self.s, &params).map_err(|e| e.to_string())?;
@@ -439,6 +624,7 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         let r = as_app(own, || {
             self.s.grouped(command, |s| {
                 let doc = s.ds()?.doc.clone();
+                let tab = s.ds()?.uid;
                 let v = match &checks {
                     Some(links) => crate::cmd::library::check_links(s, links, true)?,
                     None => s.execute(command, &params)?,
@@ -447,6 +633,10 @@ impl figcraft_plugin::Host for EngineHost<'_> {
                 s.ui_requests.truncate(ui_before);
                 if opened_ui {
                     return Err(EngineError::Disabled(command.into(), "it opens a dialog or panel, which plugins can't".into()));
+                }
+                // Not even for a visit (to a library's main, say): it could edit the file there.
+                if s.plugins.pinned && s.ds()?.uid != tab {
+                    return Err(EngineError::Disabled(command.into(), "it switches tabs, which a widget's change callback can't do".into()));
                 }
                 if read_only && !Arc::ptr_eq(&doc, &s.ds()?.doc) {
                     return Err(EngineError::Disabled(command.into(), "it changed the document, and this plugin may only read it".into()));
@@ -630,6 +820,13 @@ pub(crate) fn installed<'a>(s: &'a Session, cmd: &str, id: &str) -> Result<&'a I
     s.prefs.plugins.iter().find(|p| p.manifest.id == id).ok_or_else(|| bad(cmd, format!("no plugin `{id}` is installed")))
 }
 
+/// Recheck persisted manifests before loading a module. Preferences can be edited by hand.
+pub(crate) fn validated_install(s: &Session, cmd: &str, id: &str) -> Result<InstalledPlugin> {
+    let mut p = installed(s, cmd, id)?.clone();
+    p.manifest = Manifest::from_value(&json!(p.manifest)).map_err(|e| bad(cmd, e))?;
+    Ok(p)
+}
+
 /// Read a file of at most `max` bytes.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file(path: &std::path::Path, max: usize) -> Result<Vec<u8>> {
@@ -666,23 +863,28 @@ pub(crate) fn module_file(manifest_file: &std::path::Path, m: &Manifest) -> Resu
 /// The module of an installed plugin: from the session, else read again from disk (so a rebuilt
 /// development plugin runs its new code).
 pub(crate) fn module_of(s: &Session, p: &InstalledPlugin) -> Result<Arc<Vec<u8>>> {
-    if let Some(m) = s.plugins.modules.get(&p.manifest.id) {
-        return Ok(m.clone());
+    load_module(s.plugins.modules.get(&p.manifest.id).cloned(), s.plugins.install_dir.as_deref(), p)
+}
+
+/// Load from a snapshot of the install, including when a generator runs on a worker.
+pub(crate) fn load_module(memory: Option<Arc<Vec<u8>>>, install_dir: Option<&std::path::Path>, p: &InstalledPlugin) -> Result<Arc<Vec<u8>>> {
+    if let Some(m) = memory {
+        return Ok(m);
     }
     let Some(path) = &p.path else {
         return Err(EngineError::Other(format!("{} was imported without a manifest file: import it again", p.manifest.name)));
     };
-    module_from_disk(s, p, path)
+    module_from_disk(install_dir, p, path)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn module_from_disk(s: &Session, p: &InstalledPlugin, path: &str) -> Result<Arc<Vec<u8>>> {
+fn module_from_disk(install_dir: Option<&std::path::Path>, p: &InstalledPlugin, path: &str) -> Result<Arc<Vec<u8>>> {
     let file = std::path::Path::new(path);
-    as_app(app_installed(s, p, file), || module_file(file, &p.manifest).map(Arc::new))
+    as_app(app_installed(install_dir, p, file), || module_file(file, &p.manifest).map(Arc::new))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn module_from_disk(_: &Session, _: &InstalledPlugin, path: &str) -> Result<Arc<Vec<u8>>> {
+fn module_from_disk(_: Option<&std::path::Path>, _: &InstalledPlugin, path: &str) -> Result<Arc<Vec<u8>>> {
     Err(EngineError::Other(format!("{path}: there are no files in the browser")))
 }
 
@@ -845,9 +1047,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
 /// Run plugin `id`'s `command` with `params` as one undo step.
 pub fn run(s: &mut Session, id: &str, command: Option<&str>, params: &Value, fuel: Option<f64>) -> Result<Value> {
     let cmd = "plugin.run";
-    let mut p = installed(s, cmd, id)?.clone();
-    // Checked again: the preferences file may have been edited by hand.
-    p.manifest = Manifest::from_value(&json!(p.manifest)).map_err(|e| bad(cmd, e))?;
+    let p = validated_install(s, cmd, id)?;
     let m = &p.manifest;
     let c = m.command(command).ok_or_else(|| bad(cmd, format!("{} has no command `{}`", m.name, command.unwrap_or_default())))?;
     let params = c.resolve_params(params).map_err(|e| bad(cmd, e))?;
@@ -909,14 +1109,51 @@ pub(crate) fn call_plugin(
 }
 
 /// What `plugin.run` and `plugin.event` return.
-fn report(s: &Session, id: &str, command: &str, mut out: RunOutput) -> Value {
+fn report(s: &mut Session, id: &str, command: &str, mut out: RunOutput) -> Value {
     // Only a widget's callback can be called back later.
     if !out.timers.is_empty() {
         out.logs.push("widget_timer: ignored, only a widget's callback can ask for a timer".into());
     }
     let output = serde_json::from_str::<Value>(&out.output).unwrap_or(Value::String(out.output));
-    let panel = s.plugins.panel(id).map(OpenPanel::describe);
+    let open = s.plugins.panel(id);
+    let panel = open.map(OpenPanel::describe);
+    s.plugins.reported = open.map(|p| Reported::Panel(p.serial));
     json!({"plugin": id, "command": command, "output": output, "logs": out.logs, "calls": out.calls, "fuel": out.fuel, "panel": panel})
+}
+
+/// Which panels a command's result reports, by [`OpenPanel::serial`]: a plugin callback's one
+/// panel, or a batch's steps' (`None`: a step that reports none).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reported {
+    Panel(u64),
+    /// `command.batch`: one per step.
+    Steps(Vec<Option<Reported>>),
+    /// `command.batch` with `onError: "continue"`: one per step, whose outcome holds the result.
+    Outcomes(Vec<Option<Reported>>),
+}
+
+/// In `out`, a result that reports the panels `reported`: each panel stays as it was then,
+/// unless settling closed that very panel (one of `closed`: say its widget is gone), which then
+/// reports as `null`.
+pub(crate) fn settle_reported(out: &mut Value, reported: &Reported, closed: &[u64]) {
+    match reported {
+        Reported::Panel(serial) => {
+            if closed.contains(serial)
+                && let Some(panel) = out.get_mut("panel")
+            {
+                *panel = Value::Null;
+            }
+        }
+        Reported::Steps(steps) | Reported::Outcomes(steps) => {
+            let outcomes = matches!(reported, Reported::Outcomes(_));
+            for (result, step) in out.as_array_mut().into_iter().flatten().zip(steps) {
+                let result = if outcomes { result.get_mut("result") } else { Some(result) };
+                if let (Some(result), Some(step)) = (result, step) {
+                    settle_reported(result, step, closed);
+                }
+            }
+        }
+    }
 }
 
 /// Close plugin `id`'s panel, if it has one open.
@@ -932,34 +1169,93 @@ fn ui(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(open.map_or(Value::Null, OpenPanel::describe))
 }
 
-/// A button press or a changed value in a plugin's panel: the plugin is called back with the
-/// event and every value, as one undo step.
+/// Deliver a panel control interaction or pending editor changes, with every field's value.
 fn event(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "plugin.event";
     let id = string(p, "id").ok_or_else(|| bad(cmd, "`id` required (the plugin whose panel is open)"))?;
-    let control = string(p, "control").ok_or_else(|| bad(cmd, "`control` required (a control's name)"))?;
     let at = s.plugins.panels.iter().position(|o| o.manifest.id == id).ok_or_else(|| bad(cmd, format!("`{id}` has no panel open")))?;
     let open = s.plugins.panels.get(at).ok_or_else(|| bad(cmd, "no panel is open"))?;
+    if p.get("changes") == Some(&Value::Bool(true)) {
+        if open.manifest.api < 16 {
+            return Err(bad(cmd, "editor changes need plugin API 16"));
+        }
+        let ds = s.ds()?;
+        let changes: Vec<_> = open.changes(ds).collect();
+        if changes.is_empty() {
+            return Ok(Value::Null);
+        }
+        s.plugins.delivering = Some(PanelContext::new(ds));
+        let open = s.plugins.panels.remove(at);
+        return panel_callback(s, at, open, json!({"changes": changes}));
+    }
+    let control = string(p, "control").ok_or_else(|| bad(cmd, "`control` required (a control's name)"))?;
     let c = open
         .panel
         .control(&control)
         .filter(|c| c.is_field() || c.is_pressable(open.manifest.api))
         .ok_or_else(|| bad(cmd, format!("the panel has no control `{control}`")))?;
+    // A widget's id is local to its file: a branch's tab can hold a copy with the same one.
+    if !open.shows_in(s.ds()?.uid) {
+        return Err(bad(cmd, "the panel's widget is in another tab: go back to it first"));
+    }
     let field = c.is_field();
     let value = if field { c.coerce(get(p, "value").unwrap_or(&Value::Null)).map_err(|e| bad(cmd, e))? } else { Value::Null };
     let mut open = s.plugins.panels.remove(at);
     if field {
         open.values.insert(control.clone(), value.clone());
     }
+    panel_callback(s, at, open, json!({"control": control, "value": value}))
+}
+
+fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value) -> Result<Value> {
+    let id = open.manifest.id.clone();
     let command = open.command.clone();
-    let event = json!({"control": control, "value": value});
     let input = with_clock(
         open.manifest.api,
         json!({"api": open.manifest.api, "command": open.command, "params": open.params, "selection": s.selection(), "event": event, "values": open.values}),
     );
-    let called = match open.widget {
-        Some(w) => crate::widgets::panel_callback(s, &open.manifest, &open.label, &mut open.instance, input, w),
-        None => call_plugin(s, &open.manifest, &open.label, &mut open.instance, &input.to_string()),
+    let automatic = event.get("changes").is_some();
+    let observe_only = automatic && open.read_only_files.remove(&s.ds()?.uid);
+    let mut manifest = std::borrow::Cow::Borrowed(&open.manifest);
+    if observe_only && manifest.permissions.access != Access::Read {
+        manifest.to_mut().permissions.access = Access::Read;
+    }
+    let invoke = |s: &mut Session| match open.widget {
+        Some(w) => crate::widgets::panel_callback(s, &manifest, &open.label, &mut open.instance, input, w),
+        None => call_plugin(s, &manifest, &open.label, &mut open.instance, &input.to_string()),
+    };
+    // A widget's redraw and timers apply to the active tab: a change callback may not leave the
+    // widget's file first (its branch can hold a widget with the same id).
+    let stays = automatic && open.widget.is_some();
+    let called = if observe_only || stays {
+        // Hold live sync and history until both host commands and any widget redraw have finished.
+        let requests = s.ui_requests.len();
+        let mut usable = true;
+        let result = s.grouped(&open.label, |s| {
+            let before = PanelContext::new(s.ds()?);
+            // A widget timer would call back later with the installed manifest's permissions.
+            let timers = s.plugins.timers.clone();
+            let pinned = std::mem::replace(&mut s.plugins.pinned, stays);
+            let out = invoke(s);
+            s.plugins.pinned = pinned;
+            let out = out.map_err(|(error, keep)| {
+                usable = keep;
+                error
+            })?;
+            if observe_only && (before.changes(s.ds()?).next().is_some() || s.plugins.timers != timers) {
+                return Err(bad("plugin.event", "history and remote change notifications are read-only"));
+            }
+            if s.ds()?.uid != before.file {
+                return Err(bad("plugin.event", "a widget's change callback cannot switch tabs"));
+            }
+            Ok(out)
+        });
+        if result.is_err() {
+            s.ui_requests.truncate(requests);
+        }
+        result.map_err(|error| (error, usable))
+    } else {
+        invoke(s)
     };
     let mut out = match called {
         Ok(out) => out,
@@ -981,6 +1277,56 @@ fn event(s: &mut Session, p: &Value) -> Result<Value> {
         None => keep(s, at, open),
     }
     Ok(report(s, &id, &command, out))
+}
+
+/// Consume the attempt after normalization or rollback. A handler that edits must not wake
+/// another editing handler that already caught up. Panels still owed an event keep it.
+pub(crate) fn settle_panel_event(s: &mut Session, id: &str) {
+    let Some(before) = s.plugins.delivering.take() else { return };
+    // Settle against the file the event was delivered for, even if the callback switched tabs.
+    let Some(ds) = s.docs.iter().find(|d| d.uid == before.file).or_else(|| s.docs.get(s.active)) else { return };
+    let edited = before.changes(ds).next().is_some();
+    let switched = s.docs.get(s.active).filter(|d| d.uid != before.file).map(PanelContext::new);
+    for panel in &mut s.plugins.panels {
+        let caught_up = [&panel.observed, &panel.switched_to].into_iter().flatten().any(|seen| seen.same_as(&before));
+        if panel.manifest.id == id {
+            panel.edited_on_change |= edited;
+            panel.observed = Some(PanelContext::new(ds));
+            panel.switched_to = switched.clone();
+        } else {
+            if edited && panel.edited_on_change && caught_up {
+                panel.observed = Some(PanelContext::new(ds));
+            }
+            if caught_up && switched.is_some() {
+                panel.switched_to = switched.clone();
+            }
+        }
+    }
+}
+
+/// Deliver the restored state to every observing panel with a read-only callback.
+pub(crate) fn settle_panel_history(s: &mut Session) {
+    let Some(ds) = s.docs.get(s.active) else { return };
+    for panel in &mut s.plugins.panels {
+        panel.observe_restored(ds);
+    }
+}
+
+/// Preserve pending local changes across an equivalent server acknowledgement. Changed remote
+/// content may refresh panels but cannot start a chain of edits between collaborators.
+pub(crate) fn remote_panel_events(panels: &mut [OpenPanel], ds: &crate::DocState, old: &Arc<figcraft_doc::Document>) {
+    let mut equal = None;
+    for panel in panels.iter_mut().filter(|p| p.observes_file(ds.uid)) {
+        if *equal.get_or_insert_with(|| old == &ds.doc) {
+            for seen in [&mut panel.observed, &mut panel.switched_to].into_iter().flatten() {
+                if seen.file == ds.uid && seen.doc.as_ptr() == Arc::as_ptr(old) {
+                    seen.doc = Arc::downgrade(&ds.doc);
+                }
+            }
+        } else {
+            panel.observe_restored(ds);
+        }
+    }
 }
 
 /// Put a panel taken out for a callback back in its place among the open ones.
@@ -1048,7 +1394,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "plugin.event",
             "Use plugin panel control",
-            "{id, control, value? (a field's new value)} presses a button (with API 10, a named image too) or sets a field in the plugin's open panel; the plugin is called back as one undo step → like plugin.run",
+            "{id, control?, value?, changes?} presses a control, sets a field or delivers pending editor changes (changes: true, API 16) as one undo step → like plugin.run",
             false,
             event
         ),

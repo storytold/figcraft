@@ -428,6 +428,8 @@ pub struct Presenter {
     sections: HashMap<NodeId, NodeId>,
     /// The frame shown last, where it was placed and what it could draw into (comment pins go there).
     shown: Option<(NodeId, Place, Rect)>,
+    /// Last frame painted visibly, including an incoming screen partway through a transition.
+    visible_frame: Option<NodeId>,
     /// Controller buttons pressed (true) and let go of (false) since the last frame, in order (as
     /// key trigger names), for the next frame.
     pub pads: Vec<(String, bool)>,
@@ -569,6 +571,7 @@ impl Presenter {
             wheel: None,
             sections: HashMap::new(),
             shown: None,
+            visible_frame: None,
             pads: Vec::new(),
             key_queue: Vec::new(),
             held: Vec::new(),

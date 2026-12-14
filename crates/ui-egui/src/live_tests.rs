@@ -352,6 +352,52 @@ fn clicking_an_avatar_follows_and_escape_stops() {
     assert_eq!(h.app.session.live().follow, None);
 }
 
+/// Hiding or showing the interface moves the view's centre to keep the page in place: no move of
+/// the user's, so following a person goes on with the page where it was on screen (not fitted to
+/// their view again until they move); a pan afterwards still ends it.
+#[test]
+fn toggling_the_panels_keeps_following_a_person() {
+    let (mut h, _) = Harness::new();
+    h.frames(3);
+    h.joined();
+    let page = h.page();
+    h.send(vec![LiveEvent::Presence(1, Presence { viewport: Some((page, 1000.0, 1000.0, 600.0, 400.0)), ..Presence::default() })]);
+    h.frames(2);
+    h.app.session.execute("collab.follow", &json!({"client": 1})).unwrap();
+    h.frames(2);
+    // Where the page's (0, 0) shows, to the nearest point, and the zoom.
+    let shown = |h: &Harness| {
+        let v = &h.app.session.ds().unwrap().view;
+        let (ox, oy) = v.origin();
+        let min = h.app.canvas.rect.min;
+        ((f64::from(min.x) - ox * v.zoom).round(), (f64::from(min.y) - oy * v.zoom).round(), v.zoom)
+    };
+    let before = shown(&h);
+    for on in [true, false] {
+        let rect = h.app.canvas.rect;
+        h.app.run("view.toggleUi", json!({"on": on}));
+        h.frames(2);
+        assert_ne!(h.app.canvas.rect, rect, "the canvas changed");
+        assert_eq!(h.app.session.live().follow, Some(1), "hidden: {on}");
+        assert_eq!(shown(&h), before, "the page stays in place at its zoom (hidden: {on})");
+        // Their pointer moving, with their view where it was, leaves it in place too.
+        let still = Presence { viewport: Some((page, 1000.0, 1000.0, 600.0, 400.0)), cursor: Some((page, 1100.0, 1100.0)), ..Presence::default() };
+        h.send(vec![LiveEvent::Presence(1, still)]);
+        h.frames(2);
+        assert_eq!(h.app.session.live().follow, Some(1), "after their pointer moved (hidden: {on})");
+        assert_eq!(shown(&h), before, "their pointer moving doesn't fit their view again (hidden: {on})");
+    }
+    // When they move, their view shows again.
+    h.send(vec![LiveEvent::Presence(1, Presence { viewport: Some((page, 2000.0, 2000.0, 600.0, 400.0)), ..Presence::default() })]);
+    h.frames(2);
+    let v = h.app.session.ds().unwrap().view.clone();
+    assert_eq!((v.cx, v.cy), (2300.0, 2200.0), "their new view");
+    let cx = h.app.session.ds().unwrap().view.cx;
+    h.app.run("view.set", json!({"cx": cx + 200.0}));
+    h.frames(2);
+    assert_eq!(h.app.session.live().follow, None, "a pan ends it");
+}
+
 #[test]
 fn share_popover_and_join_dialog() {
     let (mut h, _) = Harness::new();

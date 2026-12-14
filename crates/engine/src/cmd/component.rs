@@ -385,6 +385,11 @@ impl Session {
         self.return_point.as_ref().map(|r| r.main_tab)
     }
 
+    /// The tab (its uid) "Return to instance" goes back to, while there is a way back.
+    pub(crate) fn return_to_instance_target(&self) -> Option<u64> {
+        self.return_point.as_ref().map(|r| r.tab)
+    }
+
     /// After a command that ran with the tab with uid `tab_before` in front: the way back ends
     /// when the main's tab no longer has the main alone selected on its page, the instance is
     /// gone, or the command itself brought another tab to the front. A command routed to a
@@ -459,6 +464,11 @@ fn go_to_library_main(s: &mut Session, instance: NodeId, library: &str, name: &s
     if crate::library_server::is_server_link(&path) {
         return Err(refuse(format!("the main component is in the team library \"{name}\": open its file from the server to edit it")));
     }
+    if crate::library_builtin::is_builtin_link(&path) {
+        return Err(refuse(format!(
+            "the main component is in the built-in library \"{name}\", which can't be edited: detach the instance to change it"
+        )));
+    }
     if !craft_docpath::is_local(&path) {
         return Err(refuse(format!("{path}: a library is opened only from this computer")));
     }
@@ -527,6 +537,11 @@ fn create_refusal(doc: &Document, ids: &[NodeId]) -> Option<&'static str> {
         && doc.node(*only).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. } | NodeKind::ComponentSet { .. }))
     {
         Some("the layer already is a component")
+    } else if let [only] = roots(doc, &distinct).as_slice()
+        && doc.node(*only).is_some_and(|n| n.repeat_shown().is_some())
+    {
+        // The group itself would become the component, and components draw no repeat.
+        Some("the group has a repeat: apply it or take it off first")
     } else {
         None
     }

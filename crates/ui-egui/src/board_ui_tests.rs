@@ -36,7 +36,7 @@ pub(crate) fn board() -> Ui {
 
 /// The board toolbar pill on screen.
 fn pill(u: &Ui) -> Rect {
-    crate::toolbar::pill_rect(u.app.canvas.rect, crate::toolbar::bar_width(&u.app))
+    crate::toolbar::bar_rect(&u.app, &u.ctx)
 }
 
 /// The left edge of board toolbar group `i` (button 32 wide, a 16-wide caret 2 after it on the
