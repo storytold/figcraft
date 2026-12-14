@@ -232,7 +232,8 @@ in the table. `crates/ui-egui/src/shortcut_keys_tests.rs` drives the keys a look
 
 ## Sidebar colour control audit (2026-11-09)
 
-The Page background, Fill, Stroke and Selection colors reuse `widgets::paint_field`.
+The Page background, Fill (a selected character range's too), Stroke and Selection colors reuse
+`widgets::paint_field`.
 The remaining custom controls are:
 
 | Control | Implementation | Remaining difference |
@@ -242,7 +243,6 @@ The remaining custom controls are:
 | Prototype overlay background | `panels/proto_panel.rs`, `action_fields` | Separate swatch, HEX and rounded opacity; opacity scrubs apply only on release. |
 | Prototype device background | `panels/proto_panel.rs`, `settings` | Swatch and HEX only; no opacity field or picker routing. |
 | Prototype Set variable colour value | `panels/proto_editor.rs`, `literal_field` | Swatch and HEX only; no opacity field or picker routing. |
-| Selected-text Fill | `panels/right/paints.rs`, `range_fill` | Custom combined swatch/HEX row, with picker routing but no sidebar opacity field. |
 
 Device-colour presets and Developer Mode inspection swatches are display controls, so they
 are not colour/opacity editors. Variable cells and style editing live in separate windows.
@@ -252,6 +252,7 @@ This audit records candidates for subsequent fixes; their behaviour is unchanged
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-15 | patch | The Fill row of a character range selected in a text had a swatch and a hex field but no opacity field. It is now the same paint field as a layer's Fill rows: typing or scrubbing its opacity sets the opacity of the first fill of the selected characters only (`text.style {textFills}`), keeping each paint's colour, blend mode, visibility and export setting, live while scrubbing and one undo step with the text's editing session. While the selected characters' fills differ, the swatch is empty and Mixed stands where the hex value is; the opacity field shows the opacity their first fills share, or Mixed, and a typed value goes to each of them, each keeping its own colour (`widgets::paint_field_of`). Tests: `range_fill_opacity_tests`. |
 | 2026-12-14 | patch | #3620: small interface text looked jagged at 100% scale, most of all light text on the dark theme. Each letter was drawn at one of four quarter-pixel offsets, so the same letter's stems were sharp in one place and smeared over two pixel columns in the next. Every glyph now starts on a whole pixel, so a letter looks the same wherever it falls and labels read evenly, in both themes (`theme::visuals`). Test: `theme::tests::a_letter_looks_the_same_wherever_it_falls_on_a_line`. |
 | 2026-12-13 | patch | #3624: a fill or stroke linked to a colour style took two rows in the Design panel, the style's name over the paint's own row with its hex value and opacity, so it read as two colours. The style's name now stands in the paint's row where its hex value was, as a bound colour variable's name does: a chip with the name's last part (the whole name on hover) that opens the style picker, and a Detach style button beside it with the pointer over the field or the keyboard on the chip. The row keeps its swatch, opacity, visibility, export and remove buttons and its copy menu, and each paint of a style with several has its own row; a colour variable picked from a row's chip binds that paint, while a style picked there goes on the whole list. A linked image fill keeps its Crop image button, which crops that row's image, in the place of the Detach style button (the name keeps its room; Detach style is in the row's right-click menu and the style picker). A text whose characters have a fill of their own shows that fill's value, never the layer's style or variable name, with the layer's style on its row above; a shared image fill there keeps its Crop image button and Alt text field. A styled paint with a variable bound as well shows the variable's name, with Detach style in the row's right-click menu. Motion mode keeps the style's row above the paint rows, which show the keyed colours. The swatch and the chips show a focus ring when tabbed to. Tests: `linked_style_row_tests`, `bound_paint_chip_tests`. |
 | 2026-12-11 | patch | #3574: showing or hiding the sidebars (Show/Hide UI, the left sidebar, Minimize) or resizing a panel moved the page on screen: the view kept its centre, so the page slid by half the change or by the left panel's width. The page now stays where it is and the canvas only shows more or less of it; a resized window still keeps the centre. Regression: `panel_width_tests::minimize_ui_hides_the_panels_and_keeps_their_widths`. Numbers unchanged. |

@@ -1745,13 +1745,37 @@ pub fn paint_field(
     width: f32,
     content: impl FnOnce(&mut Ui, Rect),
 ) -> (Response, Option<FieldEdit>) {
+    paint_field_of(ui, id, opacity_id, Some(paint), Some(f64::from(paint.opacity) * 100.0), width, content)
+}
+
+/// A [`paint_field`] over paints that may differ: `paint` None (no single paint) leaves the swatch
+/// empty, and `opacity` None (in %) shows "Mixed" in the opacity field, where a typed value is
+/// one for all of them and a scrub does nothing.
+pub fn paint_field_of(
+    ui: &mut Ui,
+    id: Id,
+    opacity_id: Id,
+    paint: Option<&figcraft_color::Paint>,
+    opacity: Option<f64>,
+    width: f32,
+    content: impl FnOnce(&mut Ui, Rect),
+) -> (Response, Option<FieldEdit>) {
     let t = Tokens::get(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
     ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
     let sw = Rect::from_min_size(pos2(r.min.x + 4.0, r.center().y - 8.0), vec2(16.0, 16.0));
-    paint_swatch(ui.painter(), sw, paint);
+    match paint {
+        Some(p) => paint_swatch(ui.painter(), sw, p),
+        None => {
+            ui.painter().rect_stroke(sw, CornerRadius::same(2), Stroke::new(1.0, t.border_strong), egui::StrokeKind::Inside);
+        }
+    }
     let swatch = ui.interact(sw.expand(2.0), id, Sense::click()).tip(tr("Edit colour"));
-    let value = if a11y::active(&swatch.ctx) { paint_name(paint) } else { String::new() };
+    let value = match paint {
+        _ if !a11y::active(&swatch.ctx) => String::new(),
+        Some(p) => paint_name(p),
+        None => tr("Mixed").into(),
+    };
     a11y::color(&swatch, tr("Edit colour"), &value);
     let text_r = Rect::from_min_max(pos2(sw.max.x + 8.0, r.min.y), pos2(r.max.x - 52.0, r.max.y));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_r));
@@ -1759,7 +1783,7 @@ pub fn paint_field(
     let op_r = Rect::from_min_max(pos2(r.max.x - 48.0, r.min.y), r.max);
     ui.painter().line_segment([pos2(op_r.min.x, r.min.y + 4.0), pos2(op_r.min.x, r.max.y - 4.0)], Stroke::new(1.0, t.panel));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(op_r));
-    let opacity = number_field(&mut child, opacity_id, Lead::Named(tr("Opacity")), Some(f64::from(paint.opacity) * 100.0), "%", 48.0, 1.0);
+    let opacity = number_field(&mut child, opacity_id, Lead::Named(tr("Opacity")), opacity, "%", 48.0, 1.0);
     (swatch, opacity)
 }
 

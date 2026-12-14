@@ -298,52 +298,60 @@ fn set_variable_mode(app: &mut FigApp, sel: &[NodeId], row: &crate::variable_ui:
 fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: usize, end: usize) {
     let t = Tokens::get(ui.ctx());
     widgets::section_header(ui, tr("Fill"), &[], false);
+    let target = crate::colorpicker::PickerTarget::TextRange { id, start, end };
+    let parts = range_parts(doc, id, start, end);
     // The fills over the range, if every character shares them.
-    let fills: Option<Vec<Paint>> = doc.node(id).and_then(|n| n.kind.text().map(|tx| (n, tx))).and_then(|(n, tx)| {
-        let mut it =
-            tx.spans().into_iter().filter(|(s, e, _)| *s < end && *e > start).map(|(_, _, st)| st.fills.clone().unwrap_or_else(|| n.fills.clone()));
-        let first = it.next()?;
-        it.all(|f| f == first).then_some(first)
-    });
+    let fills: Option<Vec<Paint>> = parts.first().map(|(.., f)| f.clone()).filter(|f| parts.iter().all(|(.., g)| g == f));
+    // The first paints' opacity, if they share one (in %).
+    let opacity = parts
+        .first()
+        .and_then(|(.., f)| f.first())
+        .map(|p| p.opacity)
+        .filter(|o| parts.iter().all(|(.., f)| f.first().is_some_and(|p| p.opacity == *o)));
     // The paint the row shows can be kept out of exports, as on a fill row.
-    let shown = fills.as_ref().and_then(|f| f.first()).is_some();
+    let paint = fills.as_ref().and_then(|f| f.first());
     row(ui, 32.0, |ui| {
-        let w = ui.available_width() - if shown { 56.0 } else { 28.0 };
-        let (r, _) = ui.allocate_exact_size(vec2(w, FIELD_H), Sense::hover());
-        ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
-        let sw = Rect::from_min_size(pos2(r.min.x + 4.0, r.center().y - 8.0), vec2(16.0, 16.0));
-        let text_r = Rect::from_min_max(pos2(sw.max.x + 8.0, r.min.y), pos2(r.max.x - 4.0, r.max.y));
-        match fills.as_ref().and_then(|f| f.first()) {
-            Some(p) => {
-                widgets::paint_swatch(ui.painter(), sw, p);
-                let range_swatch = ui.interact(sw.expand(2.0), Id::unique("range_swatch"), Sense::click());
-                app.picker_control(crate::colorpicker::PickerTarget::TextRange { id, start, end }, &range_swatch);
-                if let Some(c) = p.solid_color() {
-                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_r));
-                    if let Some(h) =
-                        widgets::text_field_inline(&mut child, Id::unique("range_hex"), &c.to_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0))
-                        && let Some(nc) = figcraft_color::Color::from_hex_or_name(&h)
-                    {
-                        // Only the colour changes, as `fill.set {color}` does: the paint keeps its
-                        // opacity, blend, visibility and export setting, and the list its others.
-                        let mut list = fills.clone().unwrap_or_default();
-                        if let Some(first) = list.first_mut() {
-                            first.kind = PaintKind::Solid { color: nc.with_alpha(1.0) };
-                            if nc.a < 1.0 {
-                                (first.opacity, first.color_alpha) = (nc.a, nc.a);
+        let w = ui.available_width() - if paint.is_some() { 56.0 } else { 28.0 };
+        let op = opacity.map(|o| f64::from(o) * 100.0);
+        let (swatch, e) = widgets::paint_field_of(ui, Id::unique("range_swatch"), Id::unique("range_op"), paint, op, w, |child, text_r| {
+            let y = child.max_rect().center().y;
+            match paint {
+                Some(p) => match p.solid_color() {
+                    Some(c) => {
+                        if let Some(h) =
+                            widgets::text_field_inline(child, Id::unique("range_hex"), &c.to_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0))
+                            && let Some(nc) = figcraft_color::Color::from_hex_or_name(&h)
+                        {
+                            // Only the colour changes, as `fill.set {color}` does: the paint keeps its
+                            // opacity, blend, visibility and export setting, and the list its others.
+                            let mut list = fills.clone().unwrap_or_default();
+                            if let Some(first) = list.first_mut() {
+                                first.kind = PaintKind::Solid { color: nc.with_alpha(1.0) };
+                                if nc.a < 1.0 {
+                                    (first.opacity, first.color_alpha) = (nc.a, nc.a);
+                                }
                             }
+                            app.run("text.style", json!({"id": id, "start": start, "end": end, "textFills": list}));
                         }
-                        app.run("text.style", json!({"id": id, "start": start, "end": end, "textFills": list}));
                     }
-                } else {
-                    ui.painter().text(pos2(text_r.min.x, r.center().y), Align2::LEFT_CENTER, tr("Gradient"), regular(11.0), t.text);
+                    None => {
+                        child.painter().text(pos2(text_r.min.x, y), Align2::LEFT_CENTER, paint_label(p), regular(11.0), t.text);
+                    }
+                },
+                None => {
+                    child.painter().text(pos2(text_r.min.x, y), Align2::LEFT_CENTER, tr("Mixed"), regular(11.0), t.text_secondary);
+                    // The word opens the picker too, as the swatch does.
+                    let response = child.interact(text_r, Id::unique("range_mixed"), Sense::click());
+                    app.picker_control(target.clone(), &response);
                 }
             }
-            None => {
-                ui.painter().text(pos2(text_r.min.x, r.center().y), Align2::LEFT_CENTER, tr("Mixed"), regular(11.0), t.text_secondary);
-                let response = ui.interact(r, Id::unique("range_mixed"), Sense::click());
-                app.picker_control(crate::colorpicker::PickerTarget::TextRange { id, start, end }, &response);
-            }
+        });
+        crate::home::focus_ring(ui, &t, swatch.rect, &swatch, 4);
+        app.picker_control(target.clone(), &swatch);
+        match e {
+            Some(FieldEdit::Set(v)) => set_range_opacity(app, id, start, end, v, true, true),
+            Some(FieldEdit::Scrub(v, done)) => set_range_opacity(app, id, start, end, v, done, false),
+            None => {}
         }
         if let Some(mut list) = fills.clone()
             && let Some(first) = list.first_mut()
@@ -363,6 +371,58 @@ fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: 
             app.run("text.style", json!({"id": id, "start": start, "end": end, "textFills": null}));
         }
     });
+}
+
+/// The fills each part of text `id`'s range `start..end` paints with (its own, else the layer's):
+/// one entry per stretch of characters that share them, clipped to the range.
+fn range_parts(doc: &Document, id: NodeId, start: usize, end: usize) -> Vec<(usize, usize, Vec<Paint>)> {
+    let Some(n) = doc.node(id) else { return Vec::new() };
+    let Some(tx) = n.kind.text() else { return Vec::new() };
+    let mut out: Vec<(usize, usize, Vec<Paint>)> = Vec::new();
+    for (s, e, st) in tx.spans().into_iter().filter(|(s, e, _)| *s < end && *e > start) {
+        let list = st.fills.clone().unwrap_or_else(|| n.fills.clone());
+        let (s, e) = (s.max(start), e.min(end));
+        match out.last_mut() {
+            Some(last) if last.1 == s && last.2 == list => last.1 = e,
+            _ => out.push((s, e, list)),
+        }
+    }
+    out
+}
+
+/// Set the first paint's opacity (`pct`, in %) of each part of text `id`'s range `start..end`
+/// through `text.style`, keeping its colour, blend, visibility and export setting and the list's
+/// other paints. Its parts' fills may differ, so it can take a command per part: they are one
+/// undo step. The text's editing session, open while a range is selected, takes them in as it
+/// takes the hex field's edit (the session is the step); without it they are a gesture of their
+/// own, committed when `done` (a scrub's frames go live until then). `report`: a failure shows,
+/// as a typed value's does.
+fn set_range_opacity(app: &mut FigApp, id: NodeId, start: usize, end: usize, pct: f64, done: bool, report: bool) {
+    const LABEL: &str = "Opacity";
+    let Ok(ds) = app.session.ds() else { return };
+    let own = ds.interaction.as_ref().is_none_or(|it| it.label == LABEL);
+    let opacity = (pct / 100.0).clamp(0.0, 1.0) as f32;
+    let parts = range_parts(&ds.doc, id, start, end);
+    if own && let Err(e) = app.session.begin_interaction(LABEL) {
+        if report {
+            app.failed("text.style", &e);
+        }
+        return;
+    }
+    for (s, e, mut list) in parts {
+        let Some(first) = list.first_mut() else { continue };
+        // As `fill.set {opacity}`: all of it is the paint's own then.
+        (first.opacity, first.color_alpha) = (opacity, 1.0);
+        let params = json!({"id": id, "start": s, "end": e, "textFills": list});
+        if report {
+            app.run("text.style", params);
+        } else {
+            let _ = app.session.execute("text.style", &params);
+        }
+    }
+    if own && done {
+        let _ = app.session.commit_interaction();
+    }
 }
 
 /// Draw a selected-text range fill, or the fill/stroke paint rows with add, style, reorder,
