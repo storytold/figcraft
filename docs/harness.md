@@ -372,6 +372,32 @@ Auto, a confined app (`--automation-read-root`) confines the agent's writes.
 Every command runs with `agent: "FigCraft Agent"`, so the app shows the agent's avatar and outline
 while it works and signs the comments it makes.
 
+## Developer Mode: reading without editing
+
+While the window is in Developer Mode (the Inspect tab, Shift+D), the agent can be asked about the
+design but changes nothing. A request sent then gets a read-only tool set (`figcraft_agent::readonly`)
+and a note in its instructions saying so:
+
+- the reading tools: `inspect_document`, `get_node`, `design_documents`, `design_context`,
+  `component_mappings`, `screenshot` and the skills;
+- `read_command`, which runs only reading commands: code (`inspect.code`, `inspect.componentCode`),
+  properties, the comparisons (`dev.compare` since a frame was marked ready for dev or since a saved
+  version, `version.compare` for the whole file), `version.list`, `inspect.assets`,
+  `inspect.readyForDev`, comments, variables and styles;
+- `offer_export`, which lists the assets in and under layers (export settings, icons as SVG, images
+  as PNG) as a card in the conversation with an **Export** button. Nothing is written until
+  the person clicks it; the click runs the Inspect tab's own export (a save dialog for one file, a
+  folder for several).
+
+Asking for a frame's React code gets `inspect.code`'s text as it is; asking what changed since a
+saved version gets the comparison's list. Any other tool, including one the model remembers from
+earlier in the conversation, is refused with a message saying Developer Mode only inspects, and so
+is a call made after the person switched to Developer Mode during a turn. A command-line agent gets
+the same tool list and refusals from FigCraft's endpoint; its own tools (its shell, its file edits)
+are the program's and are not FigCraft's to limit. The panel says it is in Developer Mode above the
+composer, offers reading requests on an empty conversation, and leaves out the editing asks and the
+Versions setting. Switching back to Design gives the next request the full tool set again.
+
 ## Self-review
 
 When a turn changed the canvas and **Look at the canvas after each change** is on (Connections ›

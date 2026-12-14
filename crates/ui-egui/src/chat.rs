@@ -69,6 +69,9 @@ pub enum Entry {
         #[serde(skip)]
         live: bool,
     },
+    /// Assets the agent offered to export (Developer Mode): written only when the person clicks
+    /// Export, through the Inspect tab's own export.
+    Exports(Vec<figcraft_agent::readonly::OfferedAsset>),
 }
 
 /// A layer attached to a request.
@@ -188,6 +191,8 @@ pub enum Action {
     OpenSkills,
     /// Turn the screenshot check after every answer that changed the canvas on or off.
     ToggleReview,
+    /// Export the assets the agent offered at this entry.
+    ExportAssets(usize),
 
     RemoveImage(usize),
     PasteImage,
@@ -248,6 +253,14 @@ const SUGGESTIONS: &[&str] = &[
     crate::i18n::tr_noop("Make a pricing section with three plans"),
     crate::i18n::tr_noop("Turn the selection into a component with variants"),
     crate::i18n::tr_noop("Check the selection for spacing and contrast problems"),
+];
+
+/// The prompts offered on an empty conversation in Developer Mode, where the agent only reads.
+const READ_SUGGESTIONS: &[&str] = &[
+    crate::i18n::tr_noop("Give me the React code for the selection"),
+    crate::i18n::tr_noop("What changed since the last saved version?"),
+    crate::i18n::tr_noop("Which icons and images in the selection can I export?"),
+    crate::i18n::tr_noop("Explain the spacing, colours and type of the selection"),
 ];
 
 /// The chat panel's state, kept on the window.
@@ -386,6 +399,8 @@ pub struct Chat {
     conv_key: Option<String>,
     /// The document's conversations, listed when the history menu opens.
     pub(crate) past: Vec<PastChat>,
+    /// The window is in Developer Mode: the agent reads the design and never changes it.
+    pub(crate) read_only: bool,
 }
 
 impl Chat {
@@ -471,8 +486,11 @@ impl Chat {
                 }
             }
             ChatEvent::ToolStart { name, args, .. } => {
-                let title =
-                    if name == "run_command" { args.get("command").and_then(Value::as_str).unwrap_or(name.as_str()).to_string() } else { name };
+                let title = if name == "run_command" || name == figcraft_agent::readonly::READ_TOOL {
+                    args.get("command").and_then(Value::as_str).unwrap_or(name.as_str()).to_string()
+                } else {
+                    name
+                };
                 // An empty answer placeholder before the first tool is not a message.
                 if matches!(self.entries.last(), Some(Entry::Assistant(t)) if t.trim().is_empty()) {
                     self.entries.pop();
@@ -499,6 +517,7 @@ impl Chat {
             ChatEvent::Permission { id: _, name, args, reason, reply } => {
                 self.approvals.push(Approval { reason, name, args, reply });
             }
+            ChatEvent::ExportOffer(assets) => self.entries.push(Entry::Exports(assets)),
             ChatEvent::Usage(u) => self.usage = u,
             ChatEvent::Error(e) => {
                 self.drop_empty_answer();
@@ -550,6 +569,7 @@ impl Chat {
         let worker = Worker::spawn(provider, remote, wake);
         worker.set_auto(self.auto);
         worker.set_review(self.agents.review);
+        worker.set_read_only(self.read_only);
         if let Some(path) = self.context_path() {
             let _ = worker.set_history(Some(path));
         }
@@ -580,6 +600,14 @@ impl Chat {
         self.save();
         if let Some(w) = &self.worker {
             w.set_auto(auto);
+        }
+    }
+
+    /// Developer Mode on or off: the agent's next turn reads only, or gets its full tool set back.
+    pub(crate) fn set_read_only(&mut self, on: bool) {
+        self.read_only = on;
+        if let Some(w) = &self.worker {
+            w.set_read_only(on);
         }
     }
 
@@ -1426,14 +1454,18 @@ impl Chat {
     fn suggestions(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(20.0);
-            heading(
-                ui,
-                t,
-                tr("What should we design?"),
-                tr("The agent works on this canvas: describe a screen, or select layers and ask for a change."),
-            );
+            if self.read_only {
+                heading(ui, t, tr("What do you want to know?"), tr("Ask about the selection, its code or what changed."));
+            } else {
+                heading(
+                    ui,
+                    t,
+                    tr("What should we design?"),
+                    tr("The agent works on this canvas: describe a screen, or select layers and ask for a change."),
+                );
+            }
             ui.add_space(6.0);
-            for s in SUGGESTIONS {
+            for s in if self.read_only { READ_SUGGESTIONS } else { SUGGESTIONS } {
                 let label = tr(s);
                 inset(ui, |ui| {
                     let w = ui.available_width();
@@ -1514,6 +1546,11 @@ impl Chat {
                         *action = Some(a);
                     }
                 }
+                Entry::Exports(assets) => {
+                    if exports_card(ui, t, assets) {
+                        *action = Some(Action::ExportAssets(i));
+                    }
+                }
                 Entry::Error(text) => match error_card(ui, t, text, last_user.is_some() && !self.running) {
                     Some(true) => *action = Some(Action::Retry),
                     Some(false) => *action = Some(Action::OpenSettings),
@@ -1538,6 +1575,14 @@ impl Chat {
 
     fn composer(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
         ui.add_space(6.0);
+        if self.read_only {
+            inset(ui, |ui| {
+                let text = tr("Developer Mode: the agent reads the design and gives code, but doesn't change it.");
+                let resp = ui.label(RichText::new(text).font(regular(10.0)).color(t.text_secondary));
+                a11y::label(&resp, text);
+            });
+            ui.add_space(4.0);
+        }
         if let Some(e) = &self.error {
             inset(ui, |ui| {
                 ui.label(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
@@ -1607,8 +1652,9 @@ impl Chat {
                         });
                         ui.add_space(4.0);
                     }
-                    // Requests for what is selected, and for an attached screenshot.
-                    if self.ready() && !self.running && self.draft.trim().is_empty() {
+                    // Requests for what is selected, and for an attached screenshot: all of them
+                    // edit, so Developer Mode offers none.
+                    if self.ready() && !self.running && self.draft.trim().is_empty() && !self.read_only {
                         let asks: &[&str] = if self.images.is_empty() && !layers.is_empty() { selection_asks(self.sel_kind) } else { &[] };
                         if !self.images.is_empty() || !asks.is_empty() {
                             if !self.images.is_empty() {
@@ -1633,7 +1679,13 @@ impl Chat {
                     }
                     // The tone dial for selected text, beside the Rewrite request. It shows without
                     // a model too, to say what it needs.
-                    if self.sel_kind == SelKind::Text && !layers.is_empty() && self.images.is_empty() && !self.running && self.draft.trim().is_empty() {
+                    if self.sel_kind == SelKind::Text
+                        && !layers.is_empty()
+                        && self.images.is_empty()
+                        && !self.running
+                        && self.draft.trim().is_empty()
+                        && !self.read_only
+                    {
                         let ready = self.ready();
                         if let Some(a) = tone_dial(ui, t, &mut self.tone, ready) {
                             *action = Some(a);
@@ -1752,11 +1804,14 @@ impl Chat {
                                 *action = Some(if self.running { Action::Stop } else { Action::Send });
                             }
                             ui.add_space(2.0);
-                            let v = self.agents.variants.clamp(1, 3);
-                            let resp = pill(ui, t, &format!("×{v}"), v > 1);
-                            a11y::button(&resp, &trf("Versions: {count}", &[("count", &v)]));
-                            if resp.on_hover_text(tr("How many versions of the design to build")).clicked() {
-                                *action = Some(Action::CycleVariants);
+                            // Developer Mode builds nothing, so it has no versions to choose.
+                            if !self.read_only {
+                                let v = self.agents.variants.clamp(1, 3);
+                                let resp = pill(ui, t, &format!("×{v}"), v > 1);
+                                a11y::button(&resp, &trf("Versions: {count}", &[("count", &v)]));
+                                if resp.on_hover_text(tr("How many versions of the design to build")).clicked() {
+                                    *action = Some(Action::CycleVariants);
+                                }
                             }
                             let (label, hint) = if self.auto {
                                 (tr("Auto"), tr("Everything runs without asking"))
@@ -2485,6 +2540,35 @@ fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo:
     picked
 }
 
+/// Most offered assets listed by name; the rest are counted.
+const OFFER_ROWS: usize = 8;
+
+/// The assets the agent offered to export, each with how it exports, and the Export button that
+/// writes them. `true` when it was clicked.
+fn exports_card(ui: &mut Ui, t: &Tokens, assets: &[figcraft_agent::readonly::OfferedAsset]) -> bool {
+    let title = tr("Ready to export");
+    let mut clicked = false;
+    card(ui, t, title, false, |ui| {
+        let resp = ui.label(RichText::new(title).font(semibold(11.0)).color(t.text));
+        a11y::label(&resp, title);
+        ui.add_space(2.0);
+        for a in assets.iter().take(OFFER_ROWS) {
+            let line = format!("{} · {}", a.name, a.exports.join(", "));
+            let shown = widgets::elide_font(ui, &line, ui.available_width(), regular(10.5));
+            let resp = ui.label(RichText::new(shown).font(regular(10.5)).color(t.text_secondary));
+            a11y::label(&resp, &line);
+        }
+        if assets.len() > OFFER_ROWS {
+            let more = trf("+{count} more", &[("count", &(assets.len() - OFFER_ROWS))]);
+            ui.label(RichText::new(more).font(regular(10.0)).color(t.text_tertiary));
+        }
+        ui.add_space(6.0);
+        clicked = primary_button(ui, t, tr("Export"));
+        ui.label(RichText::new(tr("Nothing is written until you export.")).font(regular(10.0)).color(t.text_tertiary));
+    });
+    clicked
+}
+
 /// The document with uid `uid`, open in the session.
 fn doc_of(session: &figcraft_engine::Session, uid: Option<u64>) -> Option<Arc<figcraft_doc::Document>> {
     let uid = uid?;
@@ -2833,6 +2917,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
 fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     let path = app.services.agent_config_path();
     app.chat.ensure_loaded(path);
+    app.chat.set_read_only(developer_mode(app));
     app.chat.sync_document(document_key(app));
     app.chat.pump();
     let was_running = app.chat.running;
@@ -2907,6 +2992,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
         Some(Action::UndoChanges(i)) => undo_changes(app, i, true),
         Some(Action::RedoChanges(i)) => undo_changes(app, i, false),
         Some(Action::ShowLayers(ids)) => show_layers(app, &ids),
+        Some(Action::ExportAssets(i)) => export_offered(app, i),
         Some(Action::NewChat) => {
             app.chat.stop_all();
             if app.chat.running {
@@ -3084,6 +3170,8 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         app.chat.retry = None;
         return;
     }
+    // Developer Mode as it is now decides the turn's tools.
+    app.chat.set_read_only(developer_mode(app));
     if app.chat.worker.is_none() && !app.chat.start_worker(ctx) {
         app.chat.retry = None;
         return;
@@ -3122,7 +3210,8 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         images: images.clone(),
         one_version: in_place,
     });
-    let variants = if in_place { 1 } else { app.chat.agents.variants.clamp(1, 3) };
+    // Developer Mode makes no versions: it changes nothing.
+    let variants = if in_place || app.chat.read_only { 1 } else { app.chat.agents.variants.clamp(1, 3) };
     let mut model_text = text.clone();
     if !hidden.trim().is_empty() {
         model_text.push_str("\n\n");
@@ -3694,6 +3783,24 @@ fn show_layers(app: &mut FigApp, ids: &[u64]) {
     }
     app.run("select.set", json!({"ids": on_page}));
     app.run("view.zoomSelection", json!({}));
+}
+
+/// The window is in Developer Mode (the Inspect tab): the agent only reads.
+fn developer_mode(app: &FigApp) -> bool {
+    app.ui.right_tab == crate::RightTab::Inspect
+}
+
+/// Export the assets the agent offered at entry `i`, as the Inspect tab's Export all does: one
+/// file through a save dialog, several into a folder the person picks.
+pub(crate) fn export_offered(app: &mut FigApp, i: usize) {
+    let Some(Entry::Exports(assets)) = app.chat.entries.get(i) else { return };
+    let Ok(doc) = app.session.doc() else { return };
+    let present: Vec<figcraft_doc::NodeId> = assets.iter().map(|a| figcraft_doc::NodeId(a.id)).filter(|id| doc.contains(*id)).collect();
+    if present.is_empty() {
+        app.chat.error = Some(tr("Those layers are no longer in this file.").to_string());
+        return;
+    }
+    crate::export_panel::export_layers(app, &present, true);
 }
 
 /// Attach a render of the selected layers.

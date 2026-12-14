@@ -1,0 +1,201 @@
+//! The agent while the window is in Developer Mode: it reads the design, gives code and compares
+//! versions, and never changes the file.
+//!
+//! The model is handed a tool set with nothing in it that edits ([`tool_definitions`]): FigCraft's
+//! reading tools, [`READ_TOOL`] (a `run_command` limited to [`READ_COMMANDS`]) and [`OFFER_TOOL`],
+//! which lists assets for the person to export with one click instead of writing them. A call to
+//! anything else is refused ([`refusal`]), so a model that remembers an editing tool from earlier in
+//! the conversation still changes nothing.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use figcraft_mcp::{Backend, ToolResult};
+
+/// Runs one of [`READ_COMMANDS`].
+pub const READ_TOOL: &str = "read_command";
+/// Offers the person an export of assets, written only when they click Export.
+pub const OFFER_TOOL: &str = "offer_export";
+
+/// FigCraft's tools that only read the file (beside [`READ_TOOL`], [`OFFER_TOOL`] and the skills).
+const READ_TOOLS: &[&str] = &["inspect_document", "get_node", "design_documents", "design_context", "component_mappings", "screenshot"];
+
+/// The commands [`READ_TOOL`] runs: inspection, code, the handoff comparisons and the asset list.
+pub const READ_COMMANDS: &[&str] = &[
+    "inspect.code",
+    "inspect.componentCode",
+    "inspect.properties",
+    "inspect.designContext",
+    "inspect.assets",
+    "inspect.readyForDev",
+    "dev.compare",
+    "version.list",
+    "version.compare",
+    "comment.list",
+    "variable.list",
+    "style.list",
+];
+
+/// What a model in Developer Mode is told, after the usual instructions.
+pub const NOTE: &str = "Developer Mode is on: the user is inspecting this file for handoff. You read it and never change it. \
+Your tools only read: you can't create, edit, select, undo or save anything, and you don't write files. If the user asks for a change, \
+say that Developer Mode only inspects and that they can switch to Design (Shift+D) to edit; the instructions above about editing don't apply.\n\
+- Code: `read_command` with `inspect.code` {id, language} (react, html, css, tailwind, vue, swiftui, compose, flutter…), or \
+`inspect.componentCode` for a component. Give the code it returns as it is, in one fenced block, without rewriting it.\n\
+- What changed: `read_command` with `dev.compare` {id, version?} for a frame or section (since it was marked ready for dev, or since \
+a saved version from `version.list`), or `version.compare` {from} for the whole file. Report the changes it lists.\n\
+- Assets: `offer_export` with the layers. It shows the user the files with an Export button; nothing is written until they click \
+it, so never say the assets were exported.";
+
+/// One asset offered for export, as the panel lists it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OfferedAsset {
+    pub id: u64,
+    pub name: String,
+    /// `export` (its own export settings), `icon` or `image`.
+    pub kind: String,
+    /// How it exports, as shown ("PNG 2x", "SVG 1x"…).
+    pub exports: Vec<String>,
+}
+
+/// The tools a model gets in Developer Mode: the reading ones of `all`, the skills, [`READ_TOOL`]
+/// and [`OFFER_TOOL`].
+pub fn tool_definitions(all: &[Value]) -> Vec<Value> {
+    let mut tools: Vec<Value> = all
+        .iter()
+        .filter(|t| t.get("name").and_then(Value::as_str).is_some_and(|n| READ_TOOLS.contains(&n) || n == crate::skills::TOOL_NAME))
+        .cloned()
+        .collect();
+    tools.push(read_definition());
+    tools.push(offer_definition());
+    tools
+}
+
+fn annotations(title: &str) -> Value {
+    json!({"title": title, "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false})
+}
+
+fn read_definition() -> Value {
+    json!({
+        "name": READ_TOOL,
+        "title": "Read with a command",
+        "description": "Run one of FigCraft's reading commands with JSON params: code for a layer (inspect.code {id, language}), a component's code (inspect.componentCode), its properties, the assets to hand over (inspect.assets), what changed (dev.compare {id, version?}, version.compare {from, to?}), the saved versions (version.list), comments, variables and styles. Returns the command's result. Nothing here changes the file.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "enum": READ_COMMANDS, "description": "The command"},
+                "params": {"type": "object", "description": "Its parameters (see the description)"}
+            },
+            "required": ["command"]
+        },
+        "annotations": annotations("Read with a command"),
+    })
+}
+
+fn offer_definition() -> Value {
+    json!({
+        "name": OFFER_TOOL,
+        "title": "Offer an export",
+        "description": "Show the user the assets in and under layers (those with export settings, icons as SVG, images as PNG) with an Export button. Nothing is written until they click it: say the files are ready to export, never that they were exported. Returns the assets listed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ids": {"type": "array", "items": {"anyOf": [{"type": "integer"}, {"type": "string"}]}, "description": "Layers (default the selection)"}
+            }
+        },
+        "annotations": annotations("Offer an export"),
+    })
+}
+
+/// Why a Developer Mode model may not run tool `name`, or `None` when it may.
+pub fn refusal(name: &str, args: &Value) -> Option<String> {
+    if name == READ_TOOL {
+        return command(args).err();
+    }
+    if READ_TOOLS.contains(&name) || name == OFFER_TOOL || name == crate::skills::TOOL_NAME {
+        return None;
+    }
+    Some(format!(
+        "Developer Mode only inspects: `{name}` would change the file or act outside it. Read with `{READ_TOOL}` instead, or ask the user to switch to Design (Shift+D) to edit"
+    ))
+}
+
+/// The command a [`READ_TOOL`] call names, when it is one it runs.
+fn command(args: &Value) -> Result<&str, String> {
+    match args.get("command").and_then(Value::as_str) {
+        Some(c) if READ_COMMANDS.contains(&c) => Ok(c),
+        Some(c) => Err(format!("Developer Mode only inspects: `{c}` isn't one of the reading commands ({})", READ_COMMANDS.join(", "))),
+        None => Err("`command` is required".into()),
+    }
+}
+
+/// Run a [`READ_TOOL`] call.
+pub fn read(b: &mut dyn Backend, args: &Value) -> ToolResult {
+    match command(args) {
+        Ok(c) => figcraft_mcp::call_tool(b, "run_command", &json!({"command": c, "params": args.get("params").cloned().unwrap_or(Value::Null)})),
+        Err(e) => ToolResult::error(e),
+    }
+}
+
+/// Run an [`OFFER_TOOL`] call: the assets `inspect.assets` lists, for the panel to offer, and what
+/// the model is told. Nothing is exported here.
+pub fn offer(b: &mut dyn Backend, args: &Value) -> (ToolResult, Vec<OfferedAsset>) {
+    let params = match args.get("ids") {
+        None | Some(Value::Null) => json!({}),
+        Some(ids @ Value::Array(_)) => json!({"ids": ids}),
+        Some(_) => return (ToolResult::error("`ids` must be an array of layer ids"), Vec::new()),
+    };
+    let listed = match b.call("engine.execute", json!({"command": "inspect.assets", "params": params})) {
+        Ok(v) => v,
+        Err(e) => return (ToolResult::error(e), Vec::new()),
+    };
+    let assets: Vec<OfferedAsset> = listed.get("assets").cloned().and_then(|a| serde_json::from_value(a).ok()).unwrap_or_default();
+    if assets.is_empty() {
+        return (ToolResult::error("no assets there: no export settings, icons or images; select the layers or pass their ids"), assets);
+    }
+    let names: Vec<Value> = assets.iter().map(|a| json!({"id": a.id, "name": a.name, "kind": a.kind, "exports": a.exports})).collect();
+    let text = json!({
+        "offered": assets.len(),
+        "assets": names,
+        "note": "Shown to the user with an Export button. Nothing is written until they click it."
+    });
+    (ToolResult::json(&text), assets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_read_only_set_holds_no_tool_that_edits() {
+        let tools = tool_definitions(&figcraft_mcp::tool_definitions());
+        let names: Vec<&str> = tools.iter().filter_map(|t| t.get("name").and_then(Value::as_str)).collect();
+        for t in &tools {
+            let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+            // The skills tool carries no annotations; it only reads instructions.
+            if name != crate::skills::TOOL_NAME {
+                assert_eq!(t.pointer("/annotations/readOnlyHint"), Some(&json!(true)), "{name} only reads");
+            }
+            assert!(!crate::session::mutating(name, &json!({})), "{name} changes nothing");
+        }
+        for editing in ["run_command", "batch", "create_node", "set_properties", "select", "undo", "export", "save_file", crate::brief::TOOL_NAME] {
+            assert!(!names.contains(&editing), "{editing} is left out");
+        }
+        assert!(names.contains(&READ_TOOL) && names.contains(&OFFER_TOOL) && names.contains(&"design_context"), "{names:?}");
+    }
+
+    #[test]
+    fn only_the_reading_commands_run() {
+        assert_eq!(refusal(READ_TOOL, &json!({"command": "inspect.code"})), None);
+        assert!(refusal(READ_TOOL, &json!({"command": "node.delete"})).is_some());
+        assert!(refusal(READ_TOOL, &json!({})).is_some());
+        assert!(refusal("run_command", &json!({"command": "inspect.code"})).is_some(), "the general command tool is refused whatever it names");
+        assert!(refusal("create_node", &json!({"type": "frame"})).is_some());
+        assert_eq!(refusal("get_node", &json!({"id": 1})), None);
+        // Every one of them exists and keeps no undo step: none of them edits.
+        for c in READ_COMMANDS {
+            let spec = figcraft_engine::cmd::find_command(c);
+            assert!(spec.is_some_and(|s| !s.history), "{c} is a reading command");
+        }
+    }
+}

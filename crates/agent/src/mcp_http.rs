@@ -40,6 +40,9 @@ pub struct Gate {
     pub edited: Arc<AtomicBool>,
     /// The skills `load_skill` answers from (a tool this endpoint adds to FigCraft's own).
     pub skills: crate::skills::SkillBook,
+    /// Developer Mode (shared with the panel): only the read-only tools are listed and run
+    /// ([`crate::readonly`]).
+    pub read_only: Arc<AtomicBool>,
 }
 
 /// A running endpoint; dropping it stops the listener.
@@ -115,6 +118,9 @@ fn handle_gated(server: &mut figcraft_mcp::Server, own: &mut Remote, gate: &Gate
             if let Some(tools) = answer.pointer_mut("/result/tools").and_then(Value::as_array_mut) {
                 tools.push(crate::skills::tool_definition());
                 tools.push(crate::brief::tool_definition());
+                if gate.read_only.load(Ordering::Relaxed) {
+                    *tools = crate::readonly::tool_definitions(tools);
+                }
             }
             return Some(answer);
         }
@@ -132,6 +138,33 @@ fn handle_gated(server: &mut figcraft_mcp::Server, own: &mut Remote, gate: &Gate
     if gate.cancel.load(Ordering::Relaxed) {
         (gate.sink)(ChatEvent::ToolEnd { id: call_id, name: name.clone(), ok: false, title: name, text: "Stopped by the user".into() });
         return refuse("Not run: the user stopped the agent".into());
+    }
+    if gate.read_only.load(Ordering::Relaxed)
+        && let Some(reason) = crate::readonly::refusal(&name, &args)
+    {
+        (gate.sink)(ChatEvent::ToolEnd {
+            id: call_id,
+            name: name.clone(),
+            ok: false,
+            title: crate::session::tool_title(&name, &args),
+            text: crate::session::summarize(&reason),
+        });
+        return refuse(format!("Not run: {reason}"));
+    }
+    if name == crate::readonly::READ_TOOL || name == crate::readonly::OFFER_TOOL {
+        let (result, assets) =
+            if name == crate::readonly::OFFER_TOOL { crate::readonly::offer(own, &args) } else { (crate::readonly::read(own, &args), Vec::new()) };
+        (gate.sink)(ChatEvent::ToolEnd {
+            id: call_id,
+            name: name.clone(),
+            ok: !result.is_error,
+            title: crate::session::tool_title(&name, &args),
+            text: crate::session::summarize(result.first_text()),
+        });
+        if !assets.is_empty() {
+            (gate.sink)(ChatEvent::ExportOffer(assets));
+        }
+        return Some(json!({"jsonrpc": "2.0", "id": id, "result": result.to_value()}));
     }
     if name == crate::brief::TOOL_NAME {
         let (text, ok) = crate::brief::call(own, &args);

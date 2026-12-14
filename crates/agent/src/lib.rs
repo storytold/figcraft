@@ -20,6 +20,7 @@ pub mod http;
 pub mod mcp_http;
 pub mod neutral;
 pub mod openai;
+pub mod readonly;
 pub mod session;
 pub mod skills;
 pub mod sse;
@@ -88,6 +89,9 @@ pub struct Worker {
     pub permission: Arc<AtomicU8>,
     /// Whether a turn that changes the canvas ends with a look at it.
     pub review: Arc<AtomicBool>,
+    /// Developer Mode: the next turn gets the read-only tool set ([`readonly`]), and a call to
+    /// anything else is refused while it is set.
+    pub read_only: Arc<AtomicBool>,
     /// The skills the model can load; the panel keeps it current.
     pub skills: skills::SkillBook,
     /// False once the thread ended (a panic included), so the panel can say so.
@@ -112,18 +116,21 @@ impl Worker {
         let cancel = Arc::new(AtomicBool::new(false));
         let permission = Arc::new(AtomicU8::new(0));
         let review = Arc::new(AtomicBool::new(true));
+        let read_only = Arc::new(AtomicBool::new(false));
         let skills: skills::SkillBook = Arc::new(std::sync::RwLock::new(skills::builtins()));
         let thread_skills = skills.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let thread_cancel = cancel.clone();
         let thread_permission = permission.clone();
         let thread_review = review.clone();
+        let thread_read_only = read_only.clone();
         let thread_alive = alive.clone();
         let handle = std::thread::Builder::new().name("figcraft-agent".into()).spawn(move || {
             let _alive = Alive(thread_alive);
             let mut agent = Agent::new(provider, backend);
             agent.permission = thread_permission;
             agent.review = thread_review;
+            agent.read_only = thread_read_only;
             agent.skills = thread_skills;
             let mut history: Option<std::path::PathBuf> = None;
             // Every event wakes the window: it is idle between frames and would otherwise show
@@ -186,7 +193,7 @@ impl Worker {
                 }
             }
         });
-        Self { commands, events, cancel, permission, review, skills, alive, handle: handle.ok() }
+        Self { commands, events, cancel, permission, review, read_only, skills, alive, handle: handle.ok() }
     }
 
     pub fn send_turn(&self, text: String, context: Option<String>) -> Result<(), String> {
@@ -217,6 +224,11 @@ impl Worker {
 
     pub fn set_review(&self, on: bool) {
         self.review.store(on, Ordering::Relaxed);
+    }
+
+    /// Developer Mode on or off: the next turn reads only, or gets the full tool set back.
+    pub fn set_read_only(&self, on: bool) {
+        self.read_only.store(on, Ordering::Relaxed);
     }
 
     /// False once the agent thread ended (a panic included).

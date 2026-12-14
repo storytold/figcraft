@@ -564,3 +564,70 @@ fn a_tone_rewrite_goes_as_one_version_whatever_the_versions_setting_says() {
     let side_by_side = versions.trim().split(':').next().unwrap_or_default();
     assert!(!body.contains(side_by_side), "no side-by-side versions for an edit in place: {body}");
 }
+
+/// The tools a chat request `body` offers the model, by name.
+fn offered_tools(body: &str) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    v["tools"].as_array().into_iter().flatten().filter_map(|t| t.pointer("/function/name").and_then(|n| n.as_str()).map(str::to_string)).collect()
+}
+
+#[test]
+fn in_developer_mode_the_agent_tab_sends_only_reading_tools_and_design_gives_them_back() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let (base, received) = stand_in(json!({"data": []})).expect("stand-in");
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
+    p.model = "m".into();
+    p.api_key = "k".into();
+    app.chat.agents.providers.push(p);
+    app.chat.agents.variants = 3;
+    let ctx = egui::Context::default();
+
+    app.ui.right_tab = crate::RightTab::Inspect;
+    crate::chat::send_in_place(&mut app, &ctx, "Give me the React code for the selection".into());
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("the request reached the model");
+    let tools = offered_tools(&body);
+    assert!(tools.iter().any(|t| t == figcraft_agent::readonly::READ_TOOL), "{tools:?}");
+    for editing in ["run_command", "batch", "create_node", "set_properties", "undo", "export", "save_file"] {
+        assert!(!tools.iter().any(|t| t == editing), "{editing} is not offered in Developer Mode: {tools:?}");
+    }
+
+    // Back in Design, the next request has every tool again.
+    app.chat.running = false;
+    app.ui.right_tab = crate::RightTab::Design;
+    crate::chat::send_in_place(&mut app, &ctx, "Make a card".into());
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("the request reached the model");
+    let tools = offered_tools(&body);
+    assert!(tools.iter().any(|t| t == "run_command") && tools.iter().any(|t| t == "create_node"), "{tools:?}");
+}
+
+/// The folder picker answers `self.0`.
+struct Folder(std::path::PathBuf);
+
+impl crate::Services for Folder {
+    fn pick_folder(&mut self, _title: &str) -> crate::DialogFuture {
+        Box::pin(std::future::ready(Some(self.0.clone())))
+    }
+}
+
+#[test]
+fn offered_assets_are_written_only_when_the_person_exports_them() {
+    let dir = std::env::temp_dir().join(format!("figcraft-agent-offer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = figcraft_engine::Session::new();
+    let mut assets = Vec::new();
+    for name in ["Logo", "Badge"] {
+        let id = node(&mut s, json!({"type": "frame", "name": name, "width": 32, "height": 32})).expect("a frame");
+        s.execute("export.add", &json!({"ids": [id]})).expect("an export setting");
+        assets.push(figcraft_agent::readonly::OfferedAsset { id, name: name.into(), kind: "export".into(), exports: vec!["PNG 1x".into()] });
+    }
+    let mut app = crate::FigApp::new(s, Box::new(Folder(dir.clone())));
+    app.chat.apply(figcraft_agent::ChatEvent::ExportOffer(assets));
+    let i = app.chat.entries.iter().position(|e| matches!(e, Entry::Exports(_))).expect("the offer is a card");
+    assert!(!dir.exists(), "nothing is written by the offer");
+
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    let written = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(written, 2, "Export writes both into the folder picked");
+    let _ = std::fs::remove_dir_all(dir);
+}
