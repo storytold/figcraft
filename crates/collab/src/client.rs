@@ -140,6 +140,28 @@ fn find_step<'a>(undo: &'a mut [Step], redo: &'a mut [Step], id: u64) -> Option<
     undo.iter_mut().chain(redo.iter_mut()).find(|s| s.id == id)
 }
 
+/// Whether a batch, which turned `with_before` into `with_after` where it was made, does nothing
+/// more when made again without a refused merge (`made`, from `before`): every layer it deletes,
+/// creates, moves or changes there ends up the same where it was made, and its document-level
+/// changes were made there too. What it leaves out (a change to a layer only the merge brought)
+/// is fine; what it adds (a layer the merge had moved out of a frame it deletes) is not.
+fn same_effect(before: &Replica, made: &Diff, with_before: &Replica, with_after: &Replica) -> bool {
+    let (vb, va, wb, wa) = (before.document(), made.replica.document(), with_before.document(), with_after.document());
+    let Ok(there) = diff(with_before, wa) else { return false };
+    if !made.changes.iter().filter(|c| c.node().is_none()).all(|c| there.changes.contains(c)) {
+        return false;
+    }
+    let Some(ids) = va.changed_ids(vb, usize::MAX) else { return false };
+    ids.into_iter().all(|id| match (vb.node(id), va.node(id)) {
+        (Some(_), None) => wa.node(id).is_none(),
+        (None, Some(n)) => wb.node(id).is_none() && wa.node(id).is_some_and(|m| m.parent == n.parent),
+        (Some(o), Some(n)) => wa
+            .node(id)
+            .is_some_and(|m| (o.parent == n.parent || m.parent == n.parent) && Prop::FIELDS.iter().all(|p| !p.differs(o, n) || !p.differs(n, m))),
+        (None, None) => true,
+    })
+}
+
 impl Client {
     /// The first message of a connection.
     pub fn hello(file: &str, token: &str, name: &str, color: &str) -> ClientMsg {
@@ -814,22 +836,33 @@ impl Client {
         }
         self.notices.push(Notice::Rejected { batch_id: p.batch_id, kind: p.kind, reason });
         if p.merge.is_some() {
-            self.without_refused_merge();
+            self.without_refused_merge(&p.changes);
         }
     }
 
     /// A merge was refused (the confirmed state is the server's): the batches made on top of it,
     /// which waited for its decision, keep what still applies without it. What built on the
-    /// merge alone (an edit to a layer it brought) is left out rather than sent to be refused; the
-    /// app keeps the design it was made in.
-    fn without_refused_merge(&mut self) {
+    /// merge alone (an edit to a layer it brought) is left out rather than sent to be refused, and
+    /// a batch that would do more without the merge than it did with it (deleting a frame the
+    /// merge had emptied, which deletes the layers still inside it here) isn't sent at all, nor
+    /// is what builds on it; the app keeps the design it was made in.
+    fn without_refused_merge(&mut self, merge: &[Change]) {
+        let mut with = self.confirmed.clone();
+        let _ = with.apply(merge, Mode::Lenient);
         let mut v = self.confirmed.clone();
         for p in self.pending.iter_mut().filter(|p| !p.sent) {
-            let before = v.clone();
+            let (with_before, before) = (with.clone(), v.clone());
+            let _ = with.apply(&p.changes, Mode::Lenient);
             let _ = v.apply(&p.changes, Mode::Lenient);
-            if let Ok(d) = diff(&before, v.document()) {
-                p.changes = d.changes;
-                v = d.replica;
+            match diff(&before, v.document()).ok().filter(|d| same_effect(&before, d, &with_before, &with)) {
+                Some(d) => {
+                    p.changes = d.changes;
+                    v = d.replica;
+                }
+                None => {
+                    p.changes.clear();
+                    v = before;
+                }
             }
         }
     }

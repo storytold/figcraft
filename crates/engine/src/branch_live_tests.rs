@@ -1688,6 +1688,38 @@ fn edits_on_top_of_a_merge_the_server_refuses_go_on_without_it_or_beside_the_fil
     assert!(s.message.as_deref().is_some_and(|m| m.contains("with the refused merge")));
 }
 
+#[test]
+fn a_frame_deleted_once_a_refused_merge_emptied_it_stays_on_main_with_its_layers() {
+    use figcraft_collab::{BranchReq, Client, ClientMsg};
+    use figcraft_doc::branch_review::{BranchReview, Decision};
+    let doc = base();
+    let (frame, rect) = frame_and_rect(&doc);
+    let (mut s, script, mut server, peer) = reviewing_guest(&doc);
+    let main = s.active;
+    let id = ok(&mut s, "branch.create", json!({}))["id"].as_str().unwrap().to_owned();
+    exchange(&mut s, &script, &mut server, peer);
+    // The branch moves the rectangle out of the frame; after the merge, the empty frame goes.
+    let page = s.ds().unwrap().doc.first_page().unwrap();
+    ok(&mut s, "node.reparent", json!({"ids":[rect],"parent":page}));
+    exchange(&mut s, &script, &mut server, peer);
+    assert_eq!(ok(&mut s, "branch.merge", json!({"id":id}))["pending"], true);
+    ok(&mut s, "doc.switch", json!({"index":main}));
+    ok(&mut s, "edit.delete", json!({"ids":[frame]}));
+    // Someone asks for changes before the merge reaches the server: it is refused.
+    let ClientMsg::Hello(h) = Client::hello("f", "", "Lee", "") else { panic!() };
+    let (lee, _) = server.join(h).unwrap();
+    for decision in [Decision::Requested, Decision::ChangesRequested] {
+        let review = BranchReview { decision, note: String::new() };
+        server.receive(lee, ClientMsg::Branch(Box::new(BranchReq::Review { id: id.clone(), reviewer: "Lee".into(), review })));
+    }
+    exchange(&mut s, &script, &mut server, peer);
+    exchange(&mut s, &script, &mut server, peer);
+    assert_eq!(server.document().node(rect).map(|n| n.parent), Some(Some(frame)), "nobody deleted the rectangle");
+    assert_eq!(s.ds().unwrap().doc.node(rect).map(|n| n.parent), Some(Some(frame)), "the file is as the server has it");
+    let beside = s.docs.iter().find(|d| d.doc.name.ends_with("(with the refused merge)")).expect("a copy beside the file");
+    assert!(beside.doc.node(frame).is_none() && beside.doc.node(rect).is_some(), "the deletion is kept there");
+}
+
 /// The rectangle's name in the file at `path`, opened anew (and then deleted).
 fn saved_name(path: &std::path::Path, rect: NodeId) -> String {
     reopen(path).doc().unwrap().node(rect).unwrap().name.clone()

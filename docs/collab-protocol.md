@@ -128,12 +128,14 @@ fit FigCraft's architecture:
   confirmation together. The server checks the revision and current decisions before applying
   the batch and closing the branch. The client sends nothing it made after the merge until the
   server decides: if the merge is refused, those batches go out without what only the merge
-  brought, and the app opens the edits that built on it beside the file as a copy.
+  brought. A batch that would do more without the merge than it did with it (deleting a frame the
+  merge had emptied) is not sent, nor what builds on it. The app opens the edits that built on it beside the file as a copy.
   Clients from before reviews (`branches` without `branch-reviews-v2`) merge in two steps, the
   main batch and then `SetState(Merged)`, which can't wait for a review. While no active branch has
   reviewers they get shared branches and merge that way, as before, and are sent no review
-  messages; a `Review` request is refused while one of them is connected with branches, saying
-  that they need to update. Once an active branch has reviewers, such clients join the main
+  messages; a `Review` request is refused while one of them is connected with branches as an
+  editor, saying that they need to update (older viewers and commenters can't merge, so they don't
+  hold reviews up). Once an active branch has reviewers, such clients join the main
   document only: they can edit main throughout a review, and the server withholds shared branches
   and ignores their branch requests. One of them whose previous main-only connection cannot be
   verified must join fresh (its queue could hold half of a two-step merge).

@@ -1619,8 +1619,9 @@ impl Server {
         let reject = |reason: &str| {
             vec![Outgoing::To(from, ServerMsg::Branch(Box::new(BranchEvent::ReviewRejected { id: id.clone(), reason: reason.to_owned() })))]
         };
-        // Someone here merges the way earlier versions do, without waiting for reviews.
-        if self.branches_capable.iter().any(|c| !self.reviews_capable.contains(c)) {
+        // An editor here merges the way earlier versions do, without waiting for reviews (an
+        // earlier viewer or commenter can't merge, so it doesn't hold reviews up).
+        if self.branches_capable.iter().any(|c| !self.reviews_capable.contains(c) && !self.limited.contains_key(c)) {
             return reject("someone in this session uses an earlier version of FigCraft without branch reviews: reviews can start once they update");
         }
         let Some(branch) = self.branches.iter_mut().find(|b| b.id == id && b.status == BranchStatus::Active) else {

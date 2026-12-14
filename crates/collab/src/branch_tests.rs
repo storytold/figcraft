@@ -1078,6 +1078,22 @@ fn an_older_editor_keeps_shared_branches_until_one_is_under_review() {
 }
 
 #[test]
+fn older_viewers_and_commenters_do_not_hold_reviews_up() {
+    use figcraft_doc::branch_review::Decision;
+    let (d, ..) = doc();
+    let mut server = Server::new(d, "tok", Limits::default());
+    let ada = join_editor(&mut server, "Ada");
+    server.receive(ada, create_req("b", "Header", server.seq(), Vec::new(), Vec::new()));
+    // They can't merge at all, so they stay connected while a review starts.
+    let (viewer, _) = join_as(&mut server, older_hello("Val"), Access::View);
+    let (commenter, _) = join_as(&mut server, older_hello("Cam"), Access::Comment);
+    let out = server.receive(ada, review_req("b", "Lee", Decision::Requested));
+    assert!(!out.iter().any(|o| matches!(o, Outgoing::To(_, ServerMsg::Branch(ev)) if matches!(**ev, BranchEvent::ReviewRejected { .. }))));
+    assert!(server.state().unwrap().reviews.get("b").is_some_and(|rows| rows.contains_key("Lee")));
+    assert!(server.peers().any(|p| p.client_id == viewer) && server.peers().any(|p| p.client_id == commenter));
+}
+
+#[test]
 fn view_and_comment_clients_cannot_mutate_shared_branches() {
     let (d, _, _, rect) = doc();
     let mut server = Server::new(d, "tok", Limits::default());
@@ -1554,6 +1570,36 @@ fn capacity_refused_branch_merge_leaves_no_checkpoint_on_snapshot_resume() {
     assert_eq!(server.document().node(frame).unwrap().name, "Smaller edit", "sent once the merge was refused");
     assert_ne!(c.document().node(rect).unwrap().name, "Branch edit");
     assert_eq!(server.state().unwrap().branches[0].status, BranchStatus::Active);
+}
+
+#[test]
+fn a_frame_deleted_once_a_refused_merge_emptied_it_keeps_its_layers_on_main() {
+    let (doc, page, frame, rect) = doc();
+    let mut server = Server::new(doc, "tok", Limits::default());
+    let (peer, out) = server.join(hello("Ada")).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!() };
+    let mut c = Client::join(welcome).unwrap();
+    server.receive(peer, create_req("b", "Draft", 0, vec![], vec![]));
+    let rev = server.state().unwrap().branches[0].rev;
+    // The merge moves the rectangle out of the frame; the frame, empty then, is deleted, and the
+    // page renamed, while the merge waits for its decision.
+    let mut doc = c.document().clone();
+    doc.reparent(rect, page, None).unwrap();
+    let Some(ClientMsg::Merge { batch_id, .. }) = c.merge_branch(&doc, "b", rev, false).unwrap() else { panic!() };
+    doc.remove(frame).unwrap();
+    assert!(c.edit(&doc).unwrap().is_none());
+    doc.node_mut(page).unwrap().name = "Renamed page".into();
+    assert!(c.edit(&doc).unwrap().is_none());
+    for out in server.refuse_batch(peer, batch_id, "Changes requested".into(), vec![]) {
+        let Outgoing::To(_, msg) = out else { continue };
+        for msg in c.receive(msg, &crate::NoRecompute).unwrap() {
+            server.receive(peer, msg);
+        }
+    }
+    // Here the frame still holds the rectangle: deleting it would delete a layer nobody deleted.
+    assert_eq!(server.document().node(rect).unwrap().parent, Some(frame));
+    assert!(server.document().node(frame).is_some());
+    assert_eq!(server.document().node(page).unwrap().name, "Renamed page", "what doesn't build on the merge goes out");
 }
 
 #[test]
