@@ -617,3 +617,24 @@ fn the_menu_bars_recent_files_keep_to_the_roots_on_the_reader_thread() {
     assert_eq!(names, ["in.figcraft"], "a file outside the roots is left out");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Asserts a file asked about again while it is being looked at (a menu opening during a check) is
+/// looked at once more, and that answer is the one kept: the earlier answer may predate the ask.
+#[test]
+fn a_file_asked_about_during_a_check_is_checked_again() {
+    let dir = std::env::temp_dir().join(format!("figcraft-recents-pending-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.figcraft");
+    std::fs::write(&file, b"x").unwrap();
+    let path = file.display().to_string();
+    let ctx = crate::framework::headless_context();
+    let mut recents = crate::home_recents::Recents::reading_in_place();
+    // Its answer is in (the file is there) but not taken in yet: the check is still pending.
+    recents.refresh(&ctx, std::slice::from_ref(&path), 0.0);
+    std::fs::remove_file(&file).unwrap();
+    recents.ask_again();
+    recents.poll(&ctx, 0.0);
+    recents.poll(&ctx, 0.0);
+    assert_eq!(recents.exists(&path), Some(false), "the second check's answer is kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -958,6 +958,9 @@ pub struct UiState {
     /// A save shortcut pressed while a panel field had the keyboard: the field lets go (which
     /// commits what was typed) and the command runs next frame for that document/window.
     pub after_field: Option<shortcuts::AfterFieldSave>,
+    /// Save or Save as chosen in a menu outside the windows, for this window's next frame
+    /// ([`shortcuts::save_from_outside`]).
+    pub save_from_outside: Option<&'static str>,
     /// The modifiers held, as of the last modifier change in the raw events: a paste event doesn't
     /// carry them.
     pub held: egui::Modifiers,
@@ -1143,6 +1146,7 @@ impl Default for UiState {
             property_row: None,
             property_copy: None,
             after_field: None,
+            save_from_outside: None,
             held: egui::Modifiers::NONE,
             next_autosave: 0.0,
             auto_save_at: None,

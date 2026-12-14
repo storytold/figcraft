@@ -1023,17 +1023,15 @@ fn the_save_shortcut_saves_from_a_field_with_what_was_typed() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// The macOS menu bar's Save, chosen while a panel field has the keyboard, reaches the window as
-/// its key ([`crate::windows::press_in_focused`]): the field commits what was typed before the
-/// file is saved, as with the key typed in the window. On macOS also when Save's key is a Control
-/// chord, which the menu bar takes too (elsewhere Control is the command key).
+/// The macOS menu bar's Save, chosen while a panel field has the keyboard, waits for the window's
+/// next frame ([`crate::shortcuts::save_from_outside`]): the field commits what was typed before
+/// the file is saved, as with the key typed in the window, whatever key Save has, or none.
 #[test]
-fn save_pressed_from_outside_the_window_saves_a_fields_typed_value() {
-    let mac = crate::shortcuts::platform() == figcraft_engine::keymap::Platform::Mac;
-    for (key, x) in [(None, 77.0), (Some("Ctrl+S"), 66.0)].into_iter().filter(|(key, _)| key.is_none() || mac) {
+fn save_chosen_outside_the_window_saves_a_fields_typed_value_whatever_its_key() {
+    for (keys, x) in [(None, 77.0), (Some(json!([])), 66.0), (Some(json!(["Alt+S"])), 55.0)] {
         let (mut u, a, _) = setup();
-        if let Some(key) = key {
-            u.app.run("pref.shortcut", json!({"id": "file.save", "keys": [key], "replace": true})).unwrap();
+        if let Some(keys) = &keys {
+            u.app.run("pref.shortcut", json!({"id": "file.save", "keys": keys, "replace": true})).unwrap();
         }
         let dir = std::env::temp_dir().join(format!("figcraft-save-from-menu-{}-{x}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1042,16 +1040,15 @@ fn save_pressed_from_outside_the_window_saves_a_fields_typed_value() {
         let (p, _) = field(&mut u, "X");
         click(&mut u, p);
         u.frame(vec![Event::Text(x.to_string())]);
-        let chord = craft_keymap::Chord::parse(crate::shortcuts::shortcut("file.save").unwrap()).unwrap();
-        crate::windows::press_in_focused(&u.app, &u.ctx, chord);
-        for _ in 0..4 {
+        crate::shortcuts::save_from_outside(&mut u.app, &u.ctx, "file.save");
+        for _ in 0..3 {
             u.frame(vec![]);
         }
         crate::control_async::finish_saves(&mut u.app);
-        assert_eq!(geom(&u, a).0, x, "{key:?}: what was typed is committed");
-        assert!(!u.app.session.ds().unwrap().is_dirty(), "{key:?}: saved");
-        assert_eq!(saved_x(&path, a), x, "{key:?}: the file on disk has the typed value");
-        if key.is_some() {
+        assert_eq!(geom(&u, a).0, x, "{keys:?}: what was typed is committed");
+        assert!(!u.app.session.ds().unwrap().is_dirty(), "{keys:?}: saved");
+        assert_eq!(saved_x(&path, a), x, "{keys:?}: the file on disk has the typed value");
+        if keys.is_some() {
             u.app.run("pref.shortcut", json!({"id": "file.save", "reset": true}));
         }
         std::fs::remove_dir_all(&dir).ok();

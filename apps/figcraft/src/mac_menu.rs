@@ -121,14 +121,9 @@ fn greyed_while_editing(it: &Item) -> bool {
 pub fn run(app: &mut FigApp, ctx: &egui::Context, command: &CommandRef) {
     let text = |key: &str| command.params.get(key).and_then(Value::as_str);
     match command.id.as_str() {
-        // While text is edited, as their key, as if typed: a panel field commits its draft before
-        // the file is saved, where running the command now would save the value from before the edit.
-        id @ ("file.save" | "file.saveAs")
-            if editing(app)
-                && let Some(chord) = key_of(id) =>
-        {
-            figcraft_ui_egui::windows::press_in_focused(app, ctx, chord);
-        }
+        // At the window's next frame, so a panel field commits its draft before the file is saved;
+        // running the command now would save the value from before the edit.
+        id @ ("file.save" | "file.saveAs") => figcraft_ui_egui::shortcuts::save_from_outside(app, ctx, id),
         PLUGIN => {
             if let (Some(plugin), Some(id)) = (text("plugin"), text("command")) {
                 figcraft_ui_egui::dialogs::plugins_ui::start(app, plugin, id);
@@ -176,15 +171,10 @@ fn level(app: &FigApp, prefix: &str) -> Vec<Node> {
     nodes
 }
 
-/// The key the keymap gives command `id`.
-fn key_of(id: &str) -> Option<Chord> {
-    figcraft_ui_egui::shortcuts::shortcut(id).and_then(|spec| Chord::parse(spec).ok())
-}
-
 fn item(app: &FigApp, id: &str, english: &str) -> Item {
     let mut it = Item::new(id, i18n::menu_item(id, english)).english(english).enabled(menus::available(id));
     // Only ⌘ and ⌃ chords show and act in the bar (craft-menu); a bare key (a tool's letter) shows in the window's menu.
-    if let Some(chord) = key_of(id) {
+    if let Some(chord) = figcraft_ui_egui::shortcuts::shortcut(id).and_then(|spec| Chord::parse(spec).ok()) {
         it = it.shortcut(chord);
     }
     if editing(app) && greyed_while_editing(&it) {

@@ -320,12 +320,34 @@ pub(crate) fn clear_field_save_marker(ctx: &Context) {
     ctx.data_mut(|d| d.remove::<(egui::Id, u64)>(marker));
 }
 
+/// Save or Save as (`command`) chosen in a menu outside the windows (the macOS menu bar), with
+/// `app` as the focused window: at its next frame a panel field there commits what was typed
+/// first, as with the save key typed in the window, whatever key the command has. With no field,
+/// the command runs then.
+pub fn save_from_outside(app: &mut FigApp, ctx: &Context, command: &str) {
+    if let Some(command) = FROM_A_FIELD.into_iter().find(|c| *c == command) {
+        app.ui.save_from_outside = Some(command);
+        ctx.request_repaint_of(crate::windows::viewport(app.windows.current));
+    }
+}
+
 /// Capture a field's save before widgets route pointer/control input. Keep its focus until its
 /// TextEdit has processed this batch, including Text delivered together with the save chord.
-pub(crate) fn prepare_field_save(app: &FigApp, ctx: &Context) -> Option<AfterFieldSave> {
+/// A save chosen outside the windows ([`save_from_outside`]) runs here when no field takes it.
+pub(crate) fn prepare_field_save(app: &mut FigApp, ctx: &Context) -> Option<AfterFieldSave> {
     if ctx.current_pass_index() > 0 {
         return None;
     }
+    let outside = app.ui.save_from_outside.take();
+    let save = field_save(app, ctx, outside);
+    if let (Some(command), None) = (outside, &save) {
+        crate::menus::invoke(app, command);
+    }
+    save
+}
+
+/// [`prepare_field_save`]'s save: the save key pressed this frame, or `outside`.
+fn field_save(app: &FigApp, ctx: &Context, outside: Option<&'static str>) -> Option<AfterFieldSave> {
     let marker = field_save_marker(ctx);
     ctx.data_mut(|d| d.remove::<(egui::Id, u64)>(marker));
     if !ctx.text_edit_focused()
@@ -339,22 +361,26 @@ pub(crate) fn prepare_field_save(app: &FigApp, ctx: &Context) -> Option<AfterFie
     }
     let editor = ctx.memory(|m| m.focused())?;
     note_platform(ctx);
-    let (command, key, modifiers) = ctx.input(|i| {
-        i.events.iter().find_map(|e| match e {
-            // ⌘ or ⌃: on macOS Save can be given a Control chord too, which the menu bar presses.
-            Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } if modifiers.command || modifiers.ctrl => {
-                lookup(keymap::Context::Canvas, *key, *physical_key, *modifiers)
-                    .filter(|b| FROM_A_FIELD.contains(&b.id))
-                    .map(|b| (b.id, *key, *modifiers))
-            }
-            _ => None,
-        })
-    })?;
+    let (command, pressed) = match outside {
+        Some(command) => (command, None),
+        None => ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } if modifiers.command => {
+                    lookup(keymap::Context::Canvas, *key, *physical_key, *modifiers)
+                        .filter(|b| FROM_A_FIELD.contains(&b.id))
+                        .map(|b| (b.id, Some((*key, *modifiers))))
+                }
+                _ => None,
+            })
+        })?,
+    };
     if !crate::menus::available(command) || (app.ui.right_tab == crate::RightTab::Inspect && !figcraft_engine::devinspect::dev_mode_allows(command)) {
         return None;
     }
     let document = app.session.ds().ok().filter(|d| app.shows(d.uid)).map(|d| d.uid)?;
-    if !ctx.input_mut(|i| i.consume_key(modifiers, key)) {
+    if let Some((key, modifiers)) = pressed
+        && !ctx.input_mut(|i| i.consume_key(modifiers, key))
+    {
         return None;
     }
     let frame = ctx.cumulative_frame_nr();

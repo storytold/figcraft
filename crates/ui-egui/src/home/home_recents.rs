@@ -514,6 +514,18 @@ impl Recents {
         }
     }
 
+    /// Recent files whose reader reads each file as it is asked to, in place, so a test orders the
+    /// replies.
+    #[cfg(test)]
+    pub(crate) fn reading_in_place() -> Recents {
+        let loader = Loader {
+            #[cfg(not(target_arch = "wasm32"))]
+            thread: None,
+            done: Vec::new(),
+        };
+        Recents { loader: Some(loader), ..Recents::default() }
+    }
+
     /// Have the reader list `recents` for the menu bar ([`Recents::menu_files`]) under this thread's
     /// file roots; a later [`Recents::poll`] takes the list in.
     pub(crate) fn list(&mut self, ctx: &egui::Context, recents: &[String]) {
