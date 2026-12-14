@@ -55,6 +55,10 @@ pub struct Runtime {
     /// A widget panel's change callback is running: it must stay in the widget's file, and the
     /// branch commands whose effects a rolled-back group can't undo are refused.
     pinned: bool,
+    /// A read-only callback for a history or remote change is running: it must stay in its tab
+    /// too, since its group can't undo what a visit to another tab leaves (the recent files, the
+    /// other tab's view).
+    observing: bool,
     /// Panels opened this session: each one's [`OpenPanel::serial`].
     opened: u64,
     /// The panels the last command's result reports (a batch's: its steps'), kept beside the
@@ -113,6 +117,17 @@ impl Runtime {
             if p.switched_to.as_ref().is_some_and(|to| to.file == left) {
                 p.switched_to = None;
             }
+        }
+    }
+
+    /// The running callback that may not leave its tab, if one is running: what to call it in a refusal.
+    fn kept_in_tab(&self) -> Option<&'static str> {
+        if self.pinned {
+            Some("a widget's change callback")
+        } else if self.observing {
+            Some("a history or remote change notification")
+        } else {
+            None
         }
     }
 
@@ -587,13 +602,16 @@ impl figcraft_plugin::Host for EngineHost<'_> {
         if self.s.plugins.pinned && BRANCH_EDITS.contains(&command) {
             return Err(format!("`{command}` changes the file's branches, which a widget's change callback can't do"));
         }
-        // Even a switch there and back would let it edit another file.
-        if self.s.plugins.pinned && command == "branch.open" {
-            return Err("`branch.open` switches tabs, which a widget's change callback can't do".into());
-        }
-        // Before it opens, fits or lists anything in the other file.
-        if self.s.plugins.pinned && leaves_tab(self.s, command, &params) {
-            return Err(format!("`{command}` would switch tabs here, which a widget's change callback can't do"));
+        let kept_in_tab = self.s.plugins.kept_in_tab();
+        if let Some(callback) = kept_in_tab {
+            // Even a switch there and back would let a widget's callback edit another file.
+            if command == "branch.open" {
+                return Err(format!("`branch.open` switches tabs, which {callback} can't do"));
+            }
+            // Before it opens, fits or lists anything in the other file.
+            if leaves_tab(self.s, command, &params) {
+                return Err(format!("`{command}` would switch tabs here, which {callback} can't do"));
+            }
         }
         // An image (up to 256 MB) whose reply couldn't fit is refused before it is loaded or encoded.
         if command == "image.data" {
@@ -635,8 +653,10 @@ impl figcraft_plugin::Host for EngineHost<'_> {
                     return Err(EngineError::Disabled(command.into(), "it opens a dialog or panel, which plugins can't".into()));
                 }
                 // Not even for a visit (to a library's main, say): it could edit the file there.
-                if s.plugins.pinned && s.ds()?.uid != tab {
-                    return Err(EngineError::Disabled(command.into(), "it switches tabs, which a widget's change callback can't do".into()));
+                if let Some(callback) = kept_in_tab
+                    && s.ds()?.uid != tab
+                {
+                    return Err(EngineError::Disabled(command.into(), format!("it switches tabs, which {callback} can't do")));
                 }
                 if read_only && !Arc::ptr_eq(&doc, &s.ds()?.doc) {
                     return Err(EngineError::Disabled(command.into(), "it changed the document, and this plugin may only read it".into()));
@@ -1236,8 +1256,10 @@ fn panel_callback(s: &mut Session, at: usize, mut open: OpenPanel, event: Value)
             // A widget timer would call back later with the installed manifest's permissions.
             let timers = s.plugins.timers.clone();
             let pinned = std::mem::replace(&mut s.plugins.pinned, stays);
+            let observing = std::mem::replace(&mut s.plugins.observing, observe_only);
             let out = invoke(s);
             s.plugins.pinned = pinned;
+            s.plugins.observing = observing;
             let out = out.map_err(|(error, keep)| {
                 usable = keep;
                 error
