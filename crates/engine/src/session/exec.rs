@@ -84,7 +84,7 @@ pub(crate) fn repeat_refusal(doc: &Document, before: &Document) -> Option<String
     let mut overflows = |after: bool, g: NodeId| {
         let d = if after { doc } else { before };
         let outermost = std::iter::successors(d.node(g), |n| n.parent.and_then(|p| d.node(p))).filter(|n| n.repeat_shown().is_some()).last();
-        outermost.is_some_and(|n| *checked.entry((after, n.id)).or_insert_with(|| copies_overflow(d, n, &[figcraft_geom::Affine::IDENTITY])))
+        outermost.is_some_and(|n| *checked.entry((after, n.id)).or_insert_with(|| copies_overflow(d, n.id)))
     };
     let groups = candidates.iter().flat_map(|i| [Some(*i), doc.node(*i).and_then(|n| n.parent)]).flatten();
     for g in groups.filter_map(|g| doc.node(g)) {
@@ -95,27 +95,35 @@ pub(crate) fn repeat_refusal(doc: &Document, before: &Document) -> Option<String
     None
 }
 
-/// Whether a copy of `n`'s layers, placed by one of `outer` (the copies of the repeats around it,
-/// in `n`'s parent's space) and then by `n`'s own drawn repeat, lands beyond the number range;
-/// the layers further in are placed in turn, repeats among them multiplying. The copies drawn
-/// together stay under `MAX_REPEAT_LOAD`, as the renderer draws them.
-fn copies_overflow(d: &Document, n: &figcraft_doc::Node, outer: &[figcraft_geom::Affine]) -> bool {
+/// Whether a copy of a layer in `top` lands beyond the number range on the page: each layer placed
+/// as the renderer draws it, from `top`'s place on the page, through each drawn repeat (copies of
+/// copies multiplying) and the layers further in. The copies drawn together stay under
+/// `MAX_REPEAT_LOAD`. Walked with a stack of its own, however deep the layers go.
+fn copies_overflow(d: &Document, top: NodeId) -> bool {
     let finite = |t: &figcraft_geom::Affine| t.as_coeffs().iter().all(|c| c.is_finite());
-    let placed: std::borrow::Cow<[figcraft_geom::Affine]> = match d.shown_repeat(n) {
-        Some(r) => {
-            let own: Vec<figcraft_geom::Affine> = r.copies(n.width, n.height).collect();
-            let placed: Vec<figcraft_geom::Affine> = outer.iter().flat_map(|o| own.iter().map(move |t| *o * *t)).collect();
-            if !placed.iter().all(finite) {
-                return true;
-            }
-            placed.into()
+    let mut stack = vec![(top, d.world_transform(top))];
+    while let Some((id, at)) = stack.pop() {
+        let Some(n) = d.node(id) else { continue };
+        let placed: Vec<figcraft_geom::Affine> = match d.shown_repeat(n) {
+            Some(r) => r.copies(n.width, n.height).map(|t| at * t).collect(),
+            None => vec![at],
+        };
+        if !placed.iter().all(finite) {
+            return true;
         }
-        None => outer.into(),
-    };
-    n.children.iter().filter_map(|c| d.node(*c)).any(|c| {
-        let inner: Vec<figcraft_geom::Affine> = placed.iter().map(|t| *t * c.transform).collect();
-        !inner.iter().all(finite) || (!c.children.is_empty() && copies_overflow(d, c, &inner))
-    })
+        for c in n.children.iter().filter_map(|c| d.node(*c)) {
+            for p in &placed {
+                let inner = *p * c.transform;
+                if !finite(&inner) {
+                    return true;
+                }
+                if !c.children.is_empty() {
+                    stack.push((c.id, inner));
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Why a repeat edit is refused in a live session whose server is older than repeats.
@@ -612,5 +620,29 @@ impl Session {
                 ds.history.group_step = Some(ds.history.undo.len());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod repeat_depth_tests {
+    use figcraft_doc::{Document, NodeKind, Repeat, RepeatKind};
+
+    /// A repeat above a long chain of frames is checked down to its last layer without running out
+    /// of stack.
+    #[test]
+    fn a_repeat_above_deeply_nested_frames_is_checked() {
+        let mut before = Document::new("deep");
+        let page = before.first_page().unwrap();
+        let g = before.create(page, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+        let mut at = g;
+        for _ in 0..100_000 {
+            at = before.create(at, NodeKind::Frame, "Inner", 0.0, 0.0, 10.0, 10.0).unwrap();
+        }
+        let mut doc = before.clone();
+        doc.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 2, offset: 4.0 }));
+        assert_eq!(super::repeat_refusal(&doc, &before), None);
+        doc.get_mut(at).unwrap().transform = figcraft_geom::Affine::translate((1e308, 0.0));
+        doc.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 2, offset: 1e308 }));
+        assert!(super::repeat_refusal(&doc, &before).is_some(), "the last layer's copy is past the range");
     }
 }

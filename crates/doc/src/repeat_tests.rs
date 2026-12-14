@@ -619,3 +619,23 @@ fn a_source_inside_a_layer_a_clear_mask_hides_is_not_copied_with_its_group() {
     assert_eq!(out.nodes().filter(|n| n.name == "Dot").count(), 1000, "every copy shows the dot");
     assert_eq!(out.nodes().filter(|n| n.name == "Holder" || n.name == "Source").count(), 2, "neither is copied");
 }
+
+/// A repeated group both tiled as a pattern and an operand of a boolean: what a clear mask hides
+/// in it isn't painted in the tiles, but still shapes the boolean's outline, as on the canvas. So
+/// every copy keeps it.
+#[test]
+fn a_layer_a_clear_mask_hides_stays_in_copies_that_shape_an_outline() {
+    let mut d = Document::new("operand and source");
+    let page = d.first_page().unwrap();
+    let bo = d.create(page, NodeKind::BooleanOp { op: crate::BoolOp::Union }, "Union", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let g = d.create(bo, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.create(g, NodeKind::Rectangle, "Dot", 0.0, 0.0, 2.0, 2.0).unwrap();
+    let mask = d.create(g, NodeKind::Rectangle, "Mask", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.opacity) = (true, 0.0);
+    d.create(g, NodeKind::Rectangle, "Hidden", 4.0, 4.0, 4.0, 4.0).unwrap();
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 2.0 }));
+    filled(&mut d, page, g);
+    let out = d.with_repeats_applied(&[page]).unwrap();
+    assert_eq!(out.nodes().filter(|n| n.name == "Hidden").count(), 3, "each copy keeps its part of the outline");
+}

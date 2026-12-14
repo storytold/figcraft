@@ -505,6 +505,14 @@ fn nested_repeats_whose_copies_together_would_reach_past_the_number_range_are_re
     let doc = s.doc().unwrap().clone();
     assert!(s.execute("node.set", &json!({"ids": [g], "props": far})).is_err(), "the layer in the frame overflows in the copy");
     assert_eq!(s.doc().unwrap().node(g), doc.node(g), "nothing changed");
+    // A group placed far off, its copies further still: beyond the range on the page.
+    let mut s = Session::new();
+    let page = s.doc().unwrap().first_page().unwrap();
+    let off = s.doc_mut().unwrap().create(page, figcraft_doc::NodeKind::Rectangle, "Off", 1e308, 0.0, 10.0, 10.0).unwrap();
+    let g = group(&mut s, &[off], json!(null));
+    let doc = s.doc().unwrap().clone();
+    assert!(s.execute("node.set", &json!({"ids": [g], "props": far})).is_err(), "the second copy is past the range on the page");
+    assert_eq!(s.doc().unwrap().node(g), doc.node(g), "nothing changed");
     // The same repeat with no repeat around it is fine.
     let lone = shape(&mut s, "shape.rectangle", (300, 300, 40, 40), json!({"fill": "#3030E0"}));
     let lone = group(&mut s, &[lone], json!(null));

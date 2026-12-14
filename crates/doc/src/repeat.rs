@@ -285,6 +285,8 @@ impl Document {
         // A layer is visited once for each way it is drawn: an operand's outline is drawn without
         // its paints, which it may still tile as a pattern's source.
         let (mut drawn, mut visited, mut hidden, mut tops) = (HashSet::new(), HashSet::new(), Vec::new(), Vec::new());
+        // The layers drawn as part of the layer they are in, in some walk (not only by themselves).
+        let mut in_place = HashSet::new();
         let mut level: Vec<NodeId> = roots.iter().filter(|r| shown(self, r, Drawn::TOP)).copied().collect();
         for depth in 0..=MAX_PATTERN_DEPTH {
             let mut next = Vec::new();
@@ -304,6 +306,7 @@ impl Document {
                     }
                     for (c, inner) in layers_drawn(self, n, at.inside(n)) {
                         if shown(self, &c, inner) {
+                            in_place.insert(c);
                             walk.push((c, inner));
                         } else {
                             hidden.push((c, true));
@@ -326,10 +329,12 @@ impl Document {
         // A layer left out where it sits (hidden, or in a fully transparent mask's run) but drawn
         // by itself as a pattern's source stays for that, and so does the way down to one inside
         // it; no copy of what it is in shows them, so the copies leave them out. A mask among
-        // them still ends its run in the copies: only its own layers are left out.
+        // them still ends its run in the copies: only its own layers are left out. One drawn where
+        // it is in another walk (an operand's outline of a group also tiled as a pattern) is
+        // copied as usual.
         let alone: HashSet<NodeId> = hidden
             .iter()
-            .filter(|(h, _)| drawn.contains(h) || keep.contains(h))
+            .filter(|(h, _)| !in_place.contains(h) && (drawn.contains(h) || keep.contains(h)))
             .filter_map(|(h, _)| self.node(*h))
             .flat_map(|n| if n.is_mask { n.children.clone() } else { vec![n.id] })
             .collect();
