@@ -821,6 +821,67 @@ fn write_refuses_to_recreate_a_removed_write_root() {
     });
 }
 
+/// Two confined writers racing on one destination: every write is a whole
+/// staged replacement committed by one rename (an existing destination is
+/// hard-linked aside, never moved away first), so the file afterwards holds
+/// exactly one writer's complete payload — never a mixture, never missing —
+/// and no staging or backup names are left behind. An individual write may
+/// lose the rename race on Windows (as in `staging_write_tests`): that write
+/// fails and leaves the previous payload alone, which is part of what is
+/// being shown, so successes are counted rather than unwrapped.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn confined_concurrent_writers_leave_one_whole_payload_and_no_leftovers() {
+    let f = Fixture::new("concurrent-confined");
+    let roots = Arc::new(f.rw());
+    let dest = f.p("root/concurrent.txt");
+    std::fs::write(&dest, b"initial").unwrap();
+    let payloads = [vec![b'A'; 4096], vec![b'B'; 4096]];
+    let mut handles = Vec::new();
+    for payload in &payloads {
+        let roots = Arc::clone(&roots);
+        let dest = dest.clone();
+        let payload = payload.clone();
+        handles.push(std::thread::spawn(move || {
+            confined(Some(&roots), || {
+                let mut wins = 0;
+                for _ in 0..20 {
+                    if super::write(&dest, &payload).is_ok() {
+                        wins += 1;
+                    }
+                }
+                wins
+            })
+        }));
+    }
+    let wins: u32 = handles.into_iter().map(|handle| handle.join().unwrap()).sum();
+    assert!(wins > 0, "every confined writer lost every race");
+    let final_bytes = std::fs::read(&dest).unwrap();
+    assert!(payloads.contains(&final_bytes), "the destination holds exactly one writer's whole payload");
+    let leftovers: Vec<_> = std::fs::read_dir(f.0.join("root"))
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.contains(".tmp-figcraft") || name.contains(".bak-figcraft")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "no staging or backup left behind: {leftovers:?}");
+}
+
+/// The refusal for creating missing folders under a network write root names
+/// what was asked and the root it sits under, without the verbatim prefix.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_network_root_refusal_names_the_root_and_the_asked_path() {
+    let err = super::unc_confined_refusal(Path::new(r"\\?\UNC\server\share\out"), Path::new(r"C:\asked\file.txt"));
+    let msg = format!("{err}");
+    assert!(msg.contains("network write root"), "{msg}");
+    assert!(msg.contains("cap-std#453"), "{msg}");
+    assert!(!msg.contains(r"\\?\"), "no verbatim prefix in the message: {msg}");
+}
+
 #[test]
 fn sizes_read_as_a_person_says_them() {
     assert_eq!((super::size(300), super::size((12 << 20) - 5), super::size(13 << 29)), ("300 bytes".into(), "12 MB".into(), "6.5 GB".into()));

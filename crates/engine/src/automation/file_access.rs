@@ -65,28 +65,33 @@ impl Eq for Roots {}
 /// is stripped, and the result (`\UNC\server\...`) is a path Windows rejects —
 /// so its directory creation, rename and removal fail on shares and can leave
 /// staging files behind (upstream cap-std#453, still open). Handle-relative
-/// opens work, but creation and rename are the two operations confinement
-/// needs anchored, and the only remaining routes to them on a share are
-/// pathname syscalls — whose race windows no surrounding identity check can
-/// close (a check and the mutation it guards are separate operations) — or
-/// direct `NtCreateFile` FFI, which the workspace `unsafe_code = forbid`
-/// rules out. Confined creation/write under a UNC root therefore fails
-/// closed ([`unc_confined_refusal`]) rather than mutating through a pathname
-/// that a concurrent change can redirect outside the root. Unconfined writes
-/// to such paths are unaffected and keep the ordinary pathname behavior.
+/// opens do work, so a confined write into an *existing* folder under a UNC
+/// root goes through [`write_anchored_unc_existing`]: the parent is walked
+/// anchored without creating anything, staging is created exclusively in that
+/// handle, an existing destination is hard-linked aside by pathname, and the
+/// single pathname rename is bracketed by parent-identity checks and a check
+/// that the destination still is the staged file (with rollback on mismatch).
+/// Creating missing parents cannot be anchored that way — the `mkdir` itself
+/// would be a pathname syscall whose race window no surrounding check closes
+/// — so a write whose
+/// parent folders are missing, and any [`create_dir_all`] of a missing folder
+/// under a UNC root, fails closed ([`unc_confined_refusal`]). Unconfined
+/// writes to such paths are unaffected and keep the ordinary pathname
+/// behavior.
 #[cfg(not(target_arch = "wasm32"))]
 fn is_unc_root(p: &Path) -> bool {
     let s = p.to_string_lossy();
     s.starts_with(r"\\?\UNC\") || (s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\"))
 }
 
-/// The refusal for a confined creation/write under a network (`UNC`) write
-/// root: see [`is_unc_root`] for why this fails closed instead of writing
-/// through a pathname.
+/// The refusal for confined creation of missing folders under a network
+/// (`UNC`) write root, and for a write whose parent folder there is missing:
+/// see [`is_unc_root`]. Writes into folders that already exist under such a
+/// root are not refused — they go through [`write_anchored_unc_existing`].
 #[cfg(not(target_arch = "wasm32"))]
 fn unc_confined_refusal(root: &Path, asked: &Path) -> EngineError {
     EngineError::Other(format!(
-        "automation path rejected: {} is under a network write root ({}); confined writes there are refused because folder creation and rename cannot be anchored to a handle on a network share yet (cap-std#453) — use a local write root",
+        "automation path rejected: {} is under a network write root ({}); creating missing folders there is refused because folder creation cannot be anchored to a handle on a network share yet (cap-std#453) — use a local write root, or write into a folder that already exists",
         shown(asked),
         shown(root)
     ))
@@ -874,17 +879,84 @@ pub fn save_native_file<Held>(
     refused.map_or_else(|| written.map_err(|e| EngineError::Other(e.to_string())), Err)
 }
 
+/// The nearest existing ancestor of `path`, canonicalized: what [`resolve`]
+/// resolved `path` from. Falls back to walking up to the nearest path that
+/// exists when `path` can't be resolved, and to `path` itself when nothing
+/// above it exists either.
+#[cfg(not(target_arch = "wasm32"))]
+fn existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok((_, existing)) = resolve(path) {
+        return existing;
+    }
+    let mut at = path;
+    loop {
+        if at.exists() {
+            return at.to_path_buf();
+        }
+        match at.parent() {
+            Some(parent) => at = parent,
+            None => return path.to_path_buf(),
+        }
+    }
+}
+
 /// Which write root `resolved` lies in (the longest match), as an index into `roots.write`
-/// (and the parallel `roots.write_dirs`).
+/// (and the parallel `roots.write_dirs`). A root qualifies only when both
+/// `resolved` and its nearest existing ancestor lie in it — the same pair
+/// [`Roots::check`] required when it authorized the path — so when a nested
+/// root was removed after startup but an outer root still covers the path,
+/// the outer root is selected instead of the missing nested one.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_root_index(roots: &Roots, resolved: &Path) -> Option<usize> {
+    let existing = existing_ancestor(resolved);
     roots
         .write
         .iter()
         .enumerate()
-        .filter(|(_, r)| resolved.starts_with(r.as_path()))
+        .filter(|(_, r)| resolved.starts_with(r.as_path()) && existing.starts_with(r.as_path()))
         .max_by_key(|(i, r)| (r.components().count(), *i))
         .map(|(i, _)| i)
+}
+
+/// The part of `rel` that does not exist yet under `root_dir` (empty when all
+/// of it is there): probing by anchored opens, so the answer names only
+/// folders a following creation through the same handle would make.
+#[cfg(not(target_arch = "wasm32"))]
+fn missing_suffix(root_dir: &cap_std::fs::Dir, rel: &Path) -> PathBuf {
+    let Ok(mut cur) = root_dir.try_clone() else {
+        return rel.to_path_buf();
+    };
+    let mut suffix = PathBuf::new();
+    let mut probing = true;
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            return rel.to_path_buf();
+        };
+        if probing {
+            match cur.open_dir(name) {
+                Ok(next) => {
+                    cur = next;
+                    continue;
+                }
+                Err(_) => probing = false,
+            }
+        }
+        suffix.push(name);
+    }
+    suffix
+}
+
+/// Remove the folders `missing_suffix` said a failed creation was about to
+/// make, deepest first, through the root handle: only empty folders go, and
+/// only under the names they were created by — a folder that moved away (or
+/// gained unrelated content) is left alone.
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_created_dirs(root_dir: &cap_std::fs::Dir, suffix: &Path) {
+    let components: Vec<_> = suffix.components().collect();
+    for depth in (1..=components.len()).rev() {
+        let prefix: PathBuf = components[..depth].iter().collect();
+        let _ = root_dir.remove_dir(&prefix);
+    }
 }
 
 /// Write `bytes` to `resolved` (already authorized, inside `root`) with every step anchored
@@ -895,9 +967,11 @@ fn write_root_index(roots: &Roots, resolved: &Path) -> Option<usize> {
 /// checks alone could not guarantee (#3559). The one thing a handle cannot show is its own
 /// pathname moving under it (a relocated parent on Unix, possibly reached back through a
 /// link), so the parent's pathname is re-verified — same folder, reached without following
-/// any link — around the rename, and a mismatch rolls back and refuses. An existing
-/// destination is moved aside first and restored on any failure, so a refused write leaves
-/// it as it was. Mirrors [`figcraft_format::write_file_atomic`]'s staging discipline.
+/// any link — before the staging file is created and again around the rename; a mismatch
+/// refuses and removes any folders this write created. An existing destination is
+/// hard-linked aside (never moved, so readers keep seeing it and the commit stays a
+/// single atomic rename) and restored atomically on failure, so a refused write leaves it
+/// as it was. Mirrors [`figcraft_format::write_file_atomic`]'s staging discipline.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
@@ -908,12 +982,28 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
     let rel = resolved.strip_prefix(root).map_err(|_| refused("resolved path is outside its write root"))?;
     let file_name = rel.file_name().ok_or_else(|| refused("the destination has no file name"))?;
     let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
-    if !parent_rel.as_os_str().is_empty() {
-        root_dir.create_dir_all(parent_rel)?;
+    // The root itself first, from inside the anchored writer: creation below
+    // must not run against a root that moved after authorization.
+    verify_root_itself(root_dir, root, root).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+    let created_suffix = missing_suffix(root_dir, parent_rel);
+    if !parent_rel.as_os_str().is_empty()
+        && let Err(e) = root_dir.create_dir_all(parent_rel)
+    {
+        remove_created_dirs(root_dir, &created_suffix);
+        return Err(e);
     }
     // The parent handle is opened from (or cloned from) the authorized root's handle:
     // the pathname is never opened again.
     let parent_dir = if parent_rel.as_os_str().is_empty() { root_dir.try_clone()? } else { root_dir.open_dir(parent_rel)? };
+    let parent_path = root.join(parent_rel);
+    // Before any bytes are staged: a handle to a folder that moved outside
+    // the tree would otherwise accept the staging file there. (A move during
+    // the fill itself is caught by the checks around the rename below, and
+    // the rollback removes the staging file through this same handle.)
+    if !parent_still_at(&parent_dir, &parent_path) {
+        remove_created_dirs(root_dir, &created_suffix);
+        return Err(refused("the destination folder changed while it was being written"));
+    }
     let mut options = cap_std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     for _ in 0..3 {
@@ -929,40 +1019,42 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 }
                 if let Err(e) = file.write_all(bytes) {
                     let _ = parent_dir.remove_file(&tmp);
+                    remove_created_dirs(root_dir, &created_suffix);
                     return Err(e);
                 }
-                // The parent handle is not a pathname: on Unix the folder can
-                // be moved while its handle is open, and a handle-relative
-                // rename would then land in the moved folder while reporting
-                // the original destination. Verify the parent still sits at
-                // its authorized pathname before the rename, and again after
-                // it — a mismatch rolls the file back to its staging name in
-                // the same handle and refuses, so a relocated parent never
-                // reports a successful export at the new location.
-                let parent_path = root.join(parent_rel);
                 if !parent_still_at(&parent_dir, &parent_path) {
                     let _ = parent_dir.remove_file(&tmp);
+                    remove_created_dirs(root_dir, &created_suffix);
                     return Err(refused("the destination folder changed while it was being written"));
                 }
                 drop(file);
                 // Preserve an existing destination until the replacement is
-                // verified: move it aside first, so a rollback after the
-                // commit rename can restore it instead of deleting the new
-                // file over a lost original (a failed write must leave the
-                // destination as it was). A destination that is a folder is
-                // never backed up — the rename onto it fails by itself.
+                // verified, without ever moving it: a hard link under a
+                // fresh, exclusively claimed backup name (link creation
+                // fails rather than overwriting, so a leftover backup can
+                // never be clobbered). The commit below stays the single
+                // atomic rename readers expect; the backup is removed only
+                // after the verified commit, and restored by one atomic
+                // rename if verification fails. Filesystems without hard
+                // links proceed unbacked (the rename still preserves the
+                // destination on every failure before the commit).
                 let backed_up: Option<PathBuf> = match parent_dir.metadata(file_name) {
                     Ok(old) if !old.is_dir() => {
-                        let mut bak = file_name.to_os_string();
-                        bak.push(format!(".bak-figcraft-{}-{}", std::process::id(), STAGING.fetch_add(1, Relaxed)));
-                        let bak = PathBuf::from(bak);
-                        match parent_dir.rename(Path::new(file_name), &parent_dir, &bak) {
-                            Ok(()) => Some(bak),
-                            Err(e) => {
-                                let _ = parent_dir.remove_file(&tmp);
-                                return Err(e);
+                        let mut bak = None;
+                        for _ in 0..16 {
+                            let mut name = file_name.to_os_string();
+                            name.push(format!(".bak-figcraft-{}-{}", std::process::id(), STAGING.fetch_add(1, Relaxed)));
+                            let candidate = PathBuf::from(name);
+                            match parent_dir.hard_link(Path::new(file_name), &parent_dir, &candidate) {
+                                Ok(()) => {
+                                    bak = Some(candidate);
+                                    break;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                                Err(_) => break,
                             }
                         }
+                        bak
                     }
                     _ => None,
                 };
@@ -973,28 +1065,49 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                                 let _ = parent_dir.remove_file(bak);
                             }
                             Ok(())
+                        } else if let Some(bak) = &backed_up {
+                            // Restore atomically (one rename replaces the
+                            // committed file with the previous one), and
+                            // surface a failed restoration with the backup
+                            // name instead of discarding it silently.
+                            match parent_dir.rename(bak, &parent_dir, Path::new(file_name)) {
+                                Ok(()) => {
+                                    remove_created_dirs(root_dir, &created_suffix);
+                                    Err(refused("the destination folder changed while it was being written"))
+                                }
+                                Err(restore) => Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    format!(
+                                        "the destination folder changed while it was being written and restoring the previous file failed ({restore}); the previous file is kept at {}",
+                                        bak.display()
+                                    ),
+                                )),
+                            }
                         } else {
                             let _ = parent_dir.rename(Path::new(file_name), &parent_dir, &tmp);
                             let _ = parent_dir.remove_file(&tmp);
-                            if let Some(bak) = &backed_up {
-                                let _ = parent_dir.rename(bak, &parent_dir, Path::new(file_name));
-                            }
+                            remove_created_dirs(root_dir, &created_suffix);
                             Err(refused("the destination folder changed while it was being written"))
                         }
                     }
                     Err(e) => {
                         if let Some(bak) = &backed_up {
-                            let _ = parent_dir.rename(bak, &parent_dir, Path::new(file_name));
+                            let _ = parent_dir.remove_file(bak);
                         }
                         let _ = parent_dir.remove_file(&tmp);
+                        remove_created_dirs(root_dir, &created_suffix);
                         Err(e)
                     }
                 };
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+            Err(e) => {
+                remove_created_dirs(root_dir, &created_suffix);
+                return Err(e);
+            }
         }
     }
+    remove_created_dirs(root_dir, &created_suffix);
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free staging name next to the file"))
 }
 
@@ -1026,6 +1139,43 @@ fn verify_root_itself(dir: &cap_std::fs::Dir, root: &Path, asked: &Path) -> Resu
     Ok(())
 }
 
+/// Remove the file `name` in the anchored `parent` directory through its
+/// handle (cap-primitives' `remove_file` builds the broken UNC path, see
+/// [`is_unc_root`]): on Windows the file is opened relative to the handle with
+/// `DELETE_ON_CLOSE` and deleted when that handle drops; the caller must have
+/// closed its own handle to the file first.
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_anchored(parent: &cap_std::fs::Dir, name: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        // FILE_FLAG_DELETE_ON_CLOSE: delete the file when the last handle closes.
+        // FILE_OPEN_REPARSE_POINT is essential beside it: without it the open
+        // follows a swapped-in link and delete-on-close would delete the link's
+        // target outside the root; with it the handle names the link itself, so
+        // closing deletes the link, never what it points at.
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_OPEN_REPARSE_POINT);
+        let file = parent.open_with(name, &options)?;
+        drop(file);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        parent.remove_file(name)
+    }
+}
+
+/// The identity of an open file, for comparing against the pathname it was
+/// renamed to: opening a second handle to the staging file we just wrote
+/// names the bytes we are about to move, whatever the pathnames then do.
+#[cfg(not(target_arch = "wasm32"))]
+fn file_identity(file: &cap_std::fs::File) -> Option<same_file::Handle> {
+    file.try_clone().ok().and_then(|f| same_file::Handle::from_file(f.into_std()).ok())
+}
+
 /// Whether the anchored directory `dir` and the pathname `at` are the same folder.
 #[cfg(not(target_arch = "wasm32"))]
 fn same_folder(dir: &cap_std::fs::Dir, at: &Path) -> bool {
@@ -1045,6 +1195,168 @@ fn parent_still_at(parent_dir: &cap_std::fs::Dir, parent_path: &Path) -> bool {
     same_folder(parent_dir, parent_path) && std::fs::canonicalize(parent_path).is_ok_and(|c| c == parent_path)
 }
 
+/// The [`write_anchored`] counterpart for a root on another computer, where
+/// cap-primitives' path-building operations (create-dir, rename, remove) are
+/// broken (see [`is_unc_root`]) but handle-relative opens work. Only writes
+/// into folders that already exist are preserved: the parent is walked
+/// anchored with no creation (a missing component is refused — creating it
+/// cannot be anchored), the parent pathname is verified before anything is
+/// staged, the staging file is created exclusively in the anchored parent
+/// handle, an existing destination is hard-linked aside by pathname under an
+/// exclusively claimed backup name, and the single pathname rename is then
+/// verified after the fact (parent still at its pathname, destination still
+/// the staged file, by identity captured from its open handle). On mismatch
+/// the previous file is restored atomically from the backup (a failed
+/// restoration is surfaced with the backup path, never discarded), or — when
+/// there is no backup — the destination is moved back to the staging name
+/// only if it still is the staged file, and the staging file is removed
+/// through the anchored handle.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_anchored_unc_existing(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static STAGING: AtomicU64 = AtomicU64::new(0);
+    fn io_err(resolved: &Path, e: std::io::Error) -> EngineError {
+        EngineError::Other(format!("{}: {e}", resolved.display()))
+    }
+    let refused = |why: &str| EngineError::Other(format!("automation path rejected: {why}"));
+    let rel = resolved.strip_prefix(root).map_err(|_| refused("resolved path is outside its write root"))?;
+    let file_name = rel.file_name().ok_or_else(|| refused("the destination has no file name"))?;
+    let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+    // Walk the parent anchored, creating nothing: a missing folder is the
+    // one case refused up front, because its creation cannot be anchored.
+    let mut parent_dir = root_dir.try_clone().map_err(|e| io_err(resolved, e))?;
+    for component in parent_rel.components() {
+        let Component::Normal(name) = component else {
+            return Err(unc_confined_refusal(root, resolved));
+        };
+        match parent_dir.open_dir(name) {
+            Ok(next) if next.metadata(".").is_ok_and(|m| m.is_dir()) => parent_dir = next,
+            _ => return Err(unc_confined_refusal(root, resolved)),
+        }
+    }
+    let parent_path = root.join(parent_rel);
+    // Before any bytes are staged: a handle to a folder that moved outside
+    // the tree would otherwise accept the staging file there. (The verbatim
+    // UNC spelling `resolved` carries is its own canonical form, as the
+    // local writer's root spelling is.)
+    if !parent_still_at(&parent_dir, &parent_path) {
+        return Err(refused("the destination folder changed while it was being written"));
+    }
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    for _ in 0..3 {
+        let mut tmp = file_name.to_os_string();
+        tmp.push(format!(".tmp-figcraft-{}-{}", std::process::id(), STAGING.fetch_add(1, Relaxed)));
+        let tmp = PathBuf::from(tmp);
+        let staging_path = parent_path.join(&tmp);
+        match parent_dir.open_with(&tmp, &options) {
+            Ok(mut file) => {
+                // The replacement keeps the destination's permissions from the start.
+                if let Ok(old) = parent_dir.metadata(file_name) {
+                    let _ = file.set_permissions(old.permissions());
+                }
+                if let Err(e) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = remove_anchored(&parent_dir, &tmp);
+                    return Err(io_err(resolved, e));
+                }
+                if !parent_still_at(&parent_dir, &parent_path) {
+                    drop(file);
+                    let _ = remove_anchored(&parent_dir, &tmp);
+                    return Err(refused("the destination folder changed while it was being written"));
+                }
+                // Identity of the bytes about to move, from the open handle:
+                // after the pathname rename, the destination must still
+                // resolve to this file inside this parent.
+                let Some(staged_id) = file_identity(&file) else {
+                    drop(file);
+                    let _ = remove_anchored(&parent_dir, &tmp);
+                    return Err(refused("the staged file could not be verified before replacing the destination"));
+                };
+                // Preserve an existing destination without moving it: a hard
+                // link (by pathname — cap-std's rename is unavailable here)
+                // under an exclusively claimed backup name, so readers keep
+                // seeing the destination until the single commit rename, and
+                // a leftover backup can never be clobbered. A filesystem
+                // without hard links proceeds unbacked.
+                let backed_up: Option<(PathBuf, PathBuf)> = match parent_dir.metadata(file_name) {
+                    Ok(old) if !old.is_dir() => {
+                        let mut bak = None;
+                        for _ in 0..16 {
+                            let mut name = file_name.to_os_string();
+                            name.push(format!(".bak-figcraft-{}-{}", std::process::id(), STAGING.fetch_add(1, Relaxed)));
+                            let bak_name = PathBuf::from(name);
+                            let bak_path = parent_path.join(&bak_name);
+                            match std::fs::hard_link(resolved, &bak_path) {
+                                Ok(()) => {
+                                    bak = Some((bak_name, bak_path));
+                                    break;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                                Err(_) => break,
+                            }
+                        }
+                        bak
+                    }
+                    _ => None,
+                };
+                drop(file);
+                return match std::fs::rename(&staging_path, resolved) {
+                    Ok(()) => {
+                        let landed = same_file::Handle::from_path(resolved).ok();
+                        if parent_still_at(&parent_dir, &parent_path) && landed.as_ref() == Some(&staged_id) {
+                            if let Some((bak_name, _)) = &backed_up {
+                                let _ = remove_anchored(&parent_dir, bak_name);
+                            }
+                            Ok(())
+                        } else if let Some((_, bak_path)) = &backed_up {
+                            // Restore atomically (one rename replaces the
+                            // committed file with the previous one), and
+                            // surface a failed restoration with the backup
+                            // path instead of discarding it silently.
+                            match std::fs::rename(bak_path, resolved) {
+                                Ok(()) => Err(refused("the destination folder changed while it was being written")),
+                                Err(restore) => {
+                                    let restore = std::io::Error::new(
+                                        std::io::ErrorKind::PermissionDenied,
+                                        format!(
+                                            "the destination folder changed while it was being written and restoring the previous file failed ({restore}); the previous file is kept at {}",
+                                            bak_path.display()
+                                        ),
+                                    );
+                                    Err(EngineError::Other(format!("{}: {restore}", resolved.display())))
+                                }
+                            }
+                        } else {
+                            // Roll back only through a pathname that still
+                            // resolves to our staged file; anything else is
+                            // not ours to move. The staging name is then
+                            // removed through the anchored handle either way.
+                            if landed.as_ref() == Some(&staged_id) {
+                                let _ = std::fs::rename(resolved, &staging_path);
+                            }
+                            let _ = remove_anchored(&parent_dir, &tmp);
+                            Err(refused("the destination folder changed while it was being written"))
+                        }
+                    }
+                    Err(e) => {
+                        if let Some((bak_name, _)) = &backed_up {
+                            let _ = remove_anchored(&parent_dir, bak_name);
+                        }
+                        let _ = remove_anchored(&parent_dir, &tmp);
+                        Err(io_err(resolved, e))
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io_err(resolved, e)),
+        }
+    }
+    Err(EngineError::Other(format!("{}: no free staging name next to the file", resolved.display())))
+}
+
 /// Write `bytes` to `path` through a uniquely named staging file and one atomic rename (see
 /// [`figcraft_format::write_file_atomic`]). Missing parent folders are created first (inside
 /// the checked destination, so confinement still decides where they may appear): an export to
@@ -1052,7 +1364,10 @@ fn parent_still_at(parent_dir: &cap_std::fs::Dir, parent_path: &Path) -> bool {
 /// The check requires the folders that already exist to reach into a write root, so a root
 /// removed after startup is refused instead of being recreated by the mkdir. Confined
 /// writes go through [`write_anchored`] (handles retained at authorization), so folder
-/// creation and the commit rename cannot be redirected by a concurrent swap.
+/// creation and the commit rename cannot be redirected by a concurrent swap. Under a
+/// network (UNC) write root, writes into folders that already exist go through
+/// [`write_anchored_unc_existing`]; a missing parent folder there is refused, because
+/// creating it cannot be anchored (see [`is_unc_root`]).
 pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     let path = path.as_ref();
     // Authorize and resolve the complete destination first (so an existing
@@ -1060,12 +1375,20 @@ pub fn write(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     // outside it), then create its resolved parent when missing.
     let resolved = allow(path, Access::Write)?;
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(roots) = current()
-        && let Some(index) = write_root_index(&roots, &resolved)
-    {
+    if let Some(roots) = current() {
+        // The root that passed authorization is the one that qualifies here
+        // (see `write_root_index`): when none qualifies any more — the root
+        // changed since `allow` — refuse instead of falling through to the
+        // unconfined pathname write below.
+        let Some(index) = write_root_index(&roots, &resolved) else {
+            return Err(EngineError::Other(format!(
+                "automation path rejected: {} is outside its write roots (the write root changed since authorization)",
+                shown(path)
+            )));
+        };
         verify_root_itself(roots.write_dirs[index].as_ref(), &roots.write[index], path)?;
         if is_unc_root(&roots.write[index]) {
-            return Err(unc_confined_refusal(&roots.write[index], path));
+            return write_anchored_unc_existing(&roots.write[index], roots.write_dirs[index].as_ref(), &resolved, bytes);
         }
         return write_anchored(&roots.write[index], roots.write_dirs[index].as_ref(), &resolved, bytes).map_err(io(path));
     }
@@ -1154,14 +1477,21 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
     let resolved = allow(path, Access::Write)?;
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(roots) = current()
-        && let Some(index) = write_root_index(&roots, &resolved)
-    {
+    if let Some(roots) = current() {
+        // The root that passed authorization is the one that qualifies here
+        // (see `write_root_index`): when none qualifies any more — the root
+        // changed since `allow` — refuse instead of falling through to the
+        // unconfined pathname creation below.
+        let Some(index) = write_root_index(&roots, &resolved) else {
+            return Err(EngineError::Other(format!(
+                "automation path rejected: {} is outside its write roots (the write root changed since authorization)",
+                shown(path)
+            )));
+        };
         // Confined: the root must still be the folder its retained handle was
         // opened for, then folders are created through that handle, so a
         // component swapped for a link while they are being made cannot
-        // redirect creation outside the root (#3559). On another computer
-        // creation cannot be anchored yet and fails closed (`is_unc_root`).
+        // redirect creation outside the root (#3559).
         let root = &roots.write[index];
         let dir = &roots.write_dirs[index];
         verify_root_itself(dir.as_ref(), root, path)?;
@@ -1172,9 +1502,31 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
             return Ok(());
         }
         if is_unc_root(root) {
+            // On another computer creation cannot be anchored, but a folder
+            // that already exists there is no creation at all: succeed only
+            // when the anchored walk finds it still at its pathname, and
+            // refuse every missing folder (`is_unc_root`).
+            let still_at_path =
+                dir.open_dir(rel).is_ok_and(|opened| opened.metadata(".").is_ok_and(|m| m.is_dir()) && parent_still_at(&opened, &resolved));
+            if still_at_path {
+                return Ok(());
+            }
             return Err(unc_confined_refusal(root, path));
         }
-        return dir.create_dir_all(rel).map_err(io(path));
+        // Post-creation check: a folder moved during creation must not read
+        // as success. The folders this call created are removed again
+        // through the root handle (deepest first, empties only).
+        let created_suffix = missing_suffix(dir, rel);
+        if let Err(e) = dir.create_dir_all(rel) {
+            remove_created_dirs(dir, &created_suffix);
+            return Err(io(path)(e));
+        }
+        let still_at_path = dir.open_dir(rel).is_ok_and(|created| parent_still_at(&created, &resolved));
+        if !still_at_path {
+            remove_created_dirs(dir, &created_suffix);
+            return Err(EngineError::Other(format!("automation path rejected: {} changed while it was being created", shown(path))));
+        }
+        return Ok(());
     }
     // Unconfined or in the browser.
     std::fs::create_dir_all(&resolved).map_err(io(path))
