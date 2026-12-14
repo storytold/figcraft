@@ -935,6 +935,13 @@ impl Builder<'_> {
         for run in Document::paint_runs_of(&nodes, reverse) {
             let Some(Some(cn)) = nodes.get(run.start) else { continue };
             if cn.is_mask && cn.visible {
+                // A shown mask (Show mask) is itself painted by the CPU child walker; the builder's
+                // `masked` only composites the clipped siblings, so a nested mask drawn this way
+                // would disappear wherever its siblings leave it exposed. Leave such a frame to the
+                // CPU.
+                if cn.show_mask {
+                    return Err(Unsupported::Mask);
+                }
                 // Everything above the mask (until the next mask) is clipped by its coverage.
                 let content = n.children.get(run.start + 1..run.end).unwrap_or(&[]);
                 self.masked(cn, content, xf, depth)?;

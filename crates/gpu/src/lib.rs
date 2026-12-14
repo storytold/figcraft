@@ -137,10 +137,14 @@ mod tests {
         };
         let (d, p, _) = canvas_scene();
         let view = View { origin: (200.0, 120.0), scale: 1.0, width: 800, height: 600 };
+        // `accelerate` asks the effects to use an installed accelerator: with the accelerator set to
+        // `None` below it still draws on the CPU, and with `Some(gpu)` it runs the glass on the GPU.
+        // Without this the two renders would both be CPU draws.
+        let opts = Options { accelerate: true, ..Default::default() };
         figcraft_render::set_accelerator(None);
-        let cpu = render_view(&d, p, &view, &Options::default()).unwrap();
+        let cpu = render_view(&d, p, &view, &opts).unwrap();
         figcraft_render::set_accelerator(Some(gpu));
-        let on_gpu = render_view(&d, p, &view, &Options::default()).unwrap();
+        let on_gpu = render_view(&d, p, &view, &opts).unwrap();
         figcraft_render::set_accelerator(None);
         assert_eq!((cpu.width(), cpu.height()), (on_gpu.width(), on_gpu.height()));
         let worst = cpu.data().iter().zip(on_gpu.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);

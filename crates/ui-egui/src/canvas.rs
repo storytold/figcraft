@@ -19,9 +19,10 @@ use crate::theme::{COMPONENT, Tokens, doc_c32, regular, semibold};
 #[cfg(not(target_arch = "wasm32"))]
 type GpuTexture = (u64, egui::TextureId, (u32, u32), wgpu::FilterMode);
 
-/// A cached eyedropper hover sample: (file uid, page, sub-pixel x, sub-pixel y, dark) and its colour.
+/// A cached eyedropper hover sample: (file uid, page, sub-pixel x, sub-pixel y, dark, doc revision,
+/// zoom bits) and its colour.
 #[cfg(not(target_arch = "wasm32"))]
-type HoverSample = ((u64, NodeId, i64, i64, bool), Color32);
+type HoverSample = ((u64, NodeId, i64, i64, bool, u64, u64), Color32);
 
 mod autopan;
 mod background;
@@ -611,10 +612,12 @@ impl FigApp {
             return Some(c);
         }
         // The one-pixel CPU render scans the document (and can run effects) on every paint, and the
-        // hover swatch is asked for each frame: cache it by page, sub-pixel position and theme, so a
-        // still pointer costs one lookup. A move, or a page/theme change, renders once more.
+        // hover swatch is asked for each frame: cache it so a still pointer costs one lookup. The
+        // key carries the document revision and zoom too — an edit under a still pointer, or a zoom
+        // anchored there, moves the sampled pixel — so the swatch never shows a colour the next
+        // click wouldn't.
         let sub = ((p.x * 64.0) as i64, (p.y * 64.0) as i64);
-        let key = (ds.uid, ds.page, sub.0, sub.1, dark_sections);
+        let key = (ds.uid, ds.page, sub.0, sub.1, dark_sections, ds.revision, ds.view.zoom.to_bits());
         if self.canvas.hover_sample.as_ref().is_some_and(|(k, _)| *k == key) {
             return self.canvas.hover_sample.as_ref().map(|(_, c)| *c);
         }
