@@ -388,6 +388,50 @@ fn a_history_notification_cannot_schedule_a_widget_timer() {
 }
 
 #[test]
+fn a_collaborator_deleting_the_widget_closes_its_panel_without_a_callback() {
+    use crate::live::{Event, Role};
+    use crate::live_tests::{info, push, serve, session};
+    use crate::widgets_tests::W;
+    use figcraft_collab::message::{ClientMsg, ServerMsg};
+    use figcraft_collab::{Client, NoRecompute, Outgoing};
+
+    let (mut s, script) = session();
+    let mut w = W::default();
+    let clicked = w.has(r#""target":"open""#);
+    let show = w.show(&panel("Watching"));
+    let render = w.render(&json!({"root": {"type": "frame", "children": [{"type": "rectangle", "target": "open"}]}}));
+    let wasm = w.build(&format!("(if {clicked} (then {show} (return (i32.const 0)))) {render}"));
+    let mut m = manifest("dial", "write", &[]);
+    m["api"] = json!(15);
+    m["widget"] = json!(true);
+    install(&mut s, m, &wasm);
+    let widget = ex(&mut s, "widget.insert", json!({"plugin": "dial", "x": 0, "y": 0}))["id"].clone();
+    let (mut server, id, welcome) = serve(s.doc().unwrap());
+    ex(&mut s, "collab.join", json!({"link": "figcraft://join?host=a:1&file=f&token=t"}));
+    push(&script, vec![Event::Welcome { info: info(Role::Guest, id), peers: vec![] }, welcome]);
+    s.live_poll();
+    ex(&mut s, "widget.click", json!({"id": widget, "target": "open"}));
+    assert!(s.plugins.panel("dial").is_some());
+
+    let ClientMsg::Hello(h) = Client::hello("f", "", "Bo", "") else { panic!() };
+    let (bo_id, outs) = server.join(h).unwrap();
+    let Some(Outgoing::To(_, welcome)) = outs.into_iter().next() else { panic!() };
+    let mut bo = Client::join(welcome).unwrap();
+    let mut d = bo.document().clone();
+    d.remove(serde_json::from_value(widget).unwrap()).unwrap();
+    let batch = bo.edit(&d).unwrap().unwrap();
+    for o in server.receive(bo_id, batch) {
+        if let Outgoing::All(m @ ServerMsg::Changes(_)) = o {
+            bo.receive(m.clone(), &NoRecompute).unwrap();
+            push(&script, vec![Event::Sync(m)]);
+        }
+    }
+    s.live_poll();
+    assert!(s.plugins.panel("dial").is_none(), "the panel closed as the deletion arrived");
+    assert!(crate::plugins::pending_panel_events(&s).is_empty(), "nothing is left to call back");
+}
+
+#[test]
 fn deleting_a_widget_closes_the_panel_it_opened() {
     use crate::widgets_tests::W;
 

@@ -40,7 +40,16 @@ pub(crate) fn module_showing(spec: &Value) -> Vec<u8> {
 /// A plugin whose first call shows panel `spec` and whose later calls run `command` with `args`
 /// (its parameters, up to 800 bytes).
 fn module_calling(spec: &Value, command: &str, args: &str) -> Vec<u8> {
+    module_cycling(spec, command, &[args])
+}
+
+/// [`module_calling`] whose later calls take each of `args` in turn (800 bytes together at most).
+fn module_cycling(spec: &Value, command: &str, args: &[&str]) -> Vec<u8> {
     let spec = spec.to_string();
+    // Padded to one length (JSON allows trailing spaces), so call `k` reads slot `k mod n`.
+    let len = args.iter().map(|a| a.len()).max().unwrap_or(0);
+    let params: String = args.iter().map(|a| format!("{a:len$}")).collect();
+    assert!(params.len() <= 800);
     let wat = format!(
         r#"(module
           (import "figcraft" "call" (func $call (param i32 i32 i32 i32) (result i32)))
@@ -56,12 +65,14 @@ fn module_calling(spec: &Value, command: &str, args: &str) -> Vec<u8> {
               (then (return (call $ui_show (i32.const 1000) (i32.const {})))))
             (drop (call $reply_read (i32.const 49158) (local.get $n)))
             (call $set_output (i32.const 49152) (i32.add (i32.const 6) (local.get $n)))
-            (call $call (i32.const 100) (i32.const {}) (i32.const 200) (i32.const {}))))"#,
+            (call $call (i32.const 100) (i32.const {})
+              (i32.add (i32.const 200) (i32.mul (i32.rem_u (i32.sub (i32.load (i32.const 0)) (i32.const 2)) (i32.const {})) (i32.const {len})))
+              (i32.const {len}))))"#,
         spec.replace('"', "\\\""),
         spec.len(),
         command.len(),
         args.len(),
-        params = args.replace('"', "\\\""),
+        params = params.replace('"', "\\\""),
     );
     wat::parse_str(&wat).unwrap()
 }
@@ -163,18 +174,28 @@ fn closing_the_opening_tab_ends_its_panel_in_a_detached_window() {
 
 #[test]
 fn panels_that_open_different_branches_settle() {
+    // Each panel opens its own branch.
+    branch_openers_settle(&[&[0], &[1]]);
+    // One panel switches to whichever branch it isn't on.
+    branch_openers_settle(&[&[0, 1]]);
+}
+
+/// Panels whose change callbacks open the branches `cycles` name in turn (by index into One and
+/// Two) go idle once they have switched tabs.
+fn branch_openers_settle(cycles: &[&[usize]]) {
     let mut u = Ui::new(Session::new());
     let source = u.app.session.ds().unwrap().uid;
     let index = |u: &Ui, uid| u.app.session.docs.iter().position(|d| d.uid == uid).unwrap();
     let (mut branches, mut tabs) = (Vec::new(), Vec::new());
     for name in ["One", "Two"] {
-        branches.push(u.app.run("branch.create", json!({"name": name})).unwrap()["id"].clone());
+        branches.push(json!({"id": u.app.run("branch.create", json!({"name": name})).unwrap()["id"]}).to_string());
         tabs.push(u.app.session.ds().unwrap().uid);
         u.app.run("doc.switch", json!({"index": index(&u, source)})).unwrap();
     }
-    for (plugin, id) in ["org.test.one", "org.test.two"].into_iter().zip(&branches) {
-        let opener = module_calling(&json!({"title": plugin, "controls": []}), "branch.open", &json!({"id": id}).to_string());
-        open_plugin(&mut u.app.session, plugin, 15, &opener);
+    for (k, cycle) in cycles.iter().enumerate() {
+        let plugin = format!("org.test.opener{k}");
+        let args: Vec<&str> = cycle.iter().map(|&b| branches[b].as_str()).collect();
+        open_plugin(&mut u.app.session, &plugin, 15, &module_cycling(&json!({"title": plugin, "controls": []}), "branch.open", &args));
     }
     u.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     let mut shown = Vec::new();
@@ -182,8 +203,8 @@ fn panels_that_open_different_branches_settle() {
         u.frame(vec![]);
         shown.push(u.app.session.ds().unwrap().uid);
     }
-    assert!(tabs.iter().all(|t| shown.contains(t)), "each panel opened its branch: {shown:?}");
-    assert!(figcraft_engine::plugins::pending_panel_events(&u.app.session).is_empty(), "the panels stop switching tabs");
+    assert!(tabs.iter().any(|t| shown.contains(t)), "a callback opened a branch: {shown:?}");
+    assert!(figcraft_engine::plugins::pending_panel_events(&u.app.session).is_empty(), "the panels stop switching tabs: {shown:?}");
     let settled = u.app.session.ds().unwrap().uid;
     u.frame(vec![]);
     assert_eq!(u.app.session.ds().unwrap().uid, settled);

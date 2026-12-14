@@ -112,6 +112,9 @@ pub struct OpenPanel {
     /// The file whose window owns this API 15 panel.
     pub opening_file: Option<u64>,
     observed: Option<PanelContext>,
+    /// The tab a change callback switched to, as it was then: seen too, so a switch made by a
+    /// callback wakes no panel that had caught up with the tab it left.
+    switched_to: Option<PanelContext>,
     /// Files with a history or remote change pending, including tabs the panel hasn't seen yet.
     read_only_files: HashSet<u64>,
     /// The panel has changed editor state from an automatic callback.
@@ -122,7 +125,7 @@ pub struct OpenPanel {
 
 /// State last seen by an API 15 panel. The weak reference identifies the copy-on-write
 /// document across edits and undo without keeping old documents alive.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct PanelContext {
     file: u64,
     page: figcraft_doc::NodeId,
@@ -184,6 +187,7 @@ pub(crate) fn open_panel(
         instance,
         opening_file: observed.as_ref().map(|seen| seen.file),
         observed,
+        switched_to: None,
         read_only_files: HashSet::new(),
         edited_on_change: false,
         widget,
@@ -206,7 +210,8 @@ impl OpenPanel {
     }
 
     fn changes(&self, ds: &crate::DocState) -> impl Iterator<Item = &'static str> {
-        self.observed.iter().filter(move |_| self.observes_file(ds.uid)).flat_map(move |seen| seen.changes(ds))
+        let arrived = self.switched_to.as_ref().is_some_and(|to| to.changes(ds).next().is_none());
+        self.observed.iter().filter(move |_| !arrived && self.observes_file(ds.uid)).flat_map(move |seen| seen.changes(ds))
     }
 
     fn observe_restored(&mut self, ds: &crate::DocState) {
@@ -1137,12 +1142,20 @@ pub(crate) fn settle_panel_event(s: &mut Session, id: &str) {
     // Settle against the file the event was delivered for, even if the callback switched tabs.
     let Some(ds) = s.docs.iter().find(|d| d.uid == before.file).or_else(|| s.docs.get(s.active)) else { return };
     let edited = before.changes(ds).next().is_some();
+    let switched = s.docs.get(s.active).filter(|d| d.uid != before.file).map(PanelContext::new);
     for panel in &mut s.plugins.panels {
+        let caught_up = [&panel.observed, &panel.switched_to].into_iter().flatten().any(|seen| seen.same_as(&before));
         if panel.manifest.id == id {
             panel.edited_on_change |= edited;
             panel.observed = Some(PanelContext::new(ds));
-        } else if edited && panel.edited_on_change && panel.observed.as_ref().is_some_and(|seen| seen.same_as(&before)) {
-            panel.observed = Some(PanelContext::new(ds));
+            panel.switched_to = switched.clone();
+        } else {
+            if edited && panel.edited_on_change && caught_up {
+                panel.observed = Some(PanelContext::new(ds));
+            }
+            if caught_up && switched.is_some() {
+                panel.switched_to = switched.clone();
+            }
         }
     }
 }
@@ -1161,11 +1174,10 @@ pub(crate) fn remote_panel_events(panels: &mut [OpenPanel], ds: &crate::DocState
     let mut equal = None;
     for panel in panels.iter_mut().filter(|p| p.observes_file(ds.uid)) {
         if *equal.get_or_insert_with(|| old == &ds.doc) {
-            if let Some(seen) = &mut panel.observed
-                && seen.file == ds.uid
-                && seen.doc.as_ptr() == Arc::as_ptr(old)
-            {
-                seen.doc = Arc::downgrade(&ds.doc);
+            for seen in [&mut panel.observed, &mut panel.switched_to].into_iter().flatten() {
+                if seen.file == ds.uid && seen.doc.as_ptr() == Arc::as_ptr(old) {
+                    seen.doc = Arc::downgrade(&ds.doc);
+                }
             }
         } else {
             panel.observe_restored(ds);
