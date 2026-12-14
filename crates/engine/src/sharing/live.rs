@@ -543,6 +543,26 @@ impl Session {
         let uid = self.docs.iter().find(|d| d.uid == uid)?.branch_of.as_ref().map_or(uid, |(main, _)| *main);
         self.live.doc_mut(uid).filter(|l| l.syncing())
     }
+
+    /// When tab `uid` is a shared branch's: the bytes, encoded as the server sends them, of the
+    /// changes its server keeps for every shared branch of the file (each one's base against the
+    /// file, its head against its base, this branch's head as the tab has it now). The server
+    /// refuses a branch edit after which they pass one message.
+    pub(crate) fn live_branch_list_bytes(&self, uid: u64) -> Option<usize> {
+        let tab = self.docs.iter().find(|d| d.uid == uid)?;
+        let (main, id) = tab.branch_of.as_ref()?;
+        let live = self.live.doc(*main).filter(|l| l.syncing() && l.branch_replicas.contains_key(id))?;
+        let file = live.client.as_ref()?.confirmed();
+        let encoded = |changes: &Vec<figcraft_collab::Change>| figcraft_collab::message::encode(changes).ok().map(|b| b.len());
+        let mut total = 0usize;
+        for (branch, sb) in &live.branch_replicas {
+            let head = if branch == id { tab.doc.as_ref() } else { sb.view.document() };
+            let base = figcraft_collab::diff_restoring(file, sb.base.document()).ok()?.changes;
+            let head = figcraft_collab::diff_restoring(&sb.base, head).ok()?.changes;
+            total = total.saturating_add(encoded(&base)?).saturating_add(encoded(&head)?);
+        }
+        Some(total)
+    }
 }
 
 impl Drop for Lives {

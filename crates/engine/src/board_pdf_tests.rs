@@ -313,6 +313,60 @@ fn noise_import(side: u32, seed: u64) -> Value {
     json!({"data": data, "name": "noise.png", "x": 0, "y": 700})
 }
 
+/// The head of branch `id` as person `s` has it, once they know the branch.
+fn branch_head(s: &Session, id: &str) -> Option<std::sync::Arc<Document>> {
+    s.docs.iter().flat_map(|d| &d.branches).find(|b| b.id == id).map(|b| b.head.clone())
+}
+
+#[test]
+fn a_pdf_on_a_branch_already_holding_pages_fits_what_the_server_keeps_of_branches() {
+    // The server keeps every shared branch's changes and sends them in one message of 17 MiB.
+    let limits = figcraft_collab::Limits { max_message_bytes: OPEN_SERVER_MESSAGE, ..Default::default() };
+    let mut room = Room::new_with_limits(board().doc().unwrap().clone(), 2, 39, limits);
+    room.settle();
+    let id = room.s(0).execute("branch.create", &json!({"name": "Scans"})).unwrap()["id"].as_str().unwrap().to_string();
+    room.settle();
+    let first = room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(2, 19)})).unwrap();
+    assert_eq!(ids(&first).len(), 2, "{first}");
+    room.settle();
+    // Two more pages fit one edit, but not beside the two the branch holds.
+    let out = room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(2, 20), "x": 0, "y": 700})).unwrap();
+    assert_eq!(ids(&out).len(), 1, "{out}");
+    assert!(out["warnings"][0].as_str().unwrap().contains("shared branches"), "{out}");
+    room.settle();
+    assert!(!room.s(0).message.as_deref().unwrap_or_default().contains("refused"), "{:?}", room.s(0).message);
+    let placed = room.s(0).doc().unwrap().images.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(placed.len(), 3);
+    let theirs = branch_head(room.s(1), &id).unwrap();
+    assert!(placed.iter().all(|k| theirs.images.contains_key(k)), "everyone has the pages");
+}
+
+#[test]
+fn pdf_pages_brought_back_unsent_still_count() {
+    let mut room = Room::new(board().doc().unwrap().clone(), 2, 40);
+    room.settle();
+    room.s(0).execute("branch.create", &json!({"name": "Scans"})).unwrap();
+    room.settle();
+    // Placed, taken back and put back again before the branch's next sync.
+    room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(1, 21)})).unwrap();
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.s(0).execute("edit.redo", &json!({})).unwrap();
+    let err = room.s(0).execute("file.import", &noise_import(1400, 22)).unwrap_err().to_string();
+    assert!(err.contains("same edit"), "{err}");
+    // A batch that takes them back and then fails puts them back as they were.
+    let batch = json!({"commands": [
+        {"command": "edit.undo", "params": {}},
+        {"command": "node.set", "params": {"id": 999_999, "props": {"name": "nobody"}}},
+    ]});
+    room.s(0).execute("command.batch", &batch).unwrap_err();
+    assert_eq!(room.s(0).doc().unwrap().images.len(), 1, "the page is back");
+    let err = room.s(0).execute("file.import", &noise_import(1400, 23)).unwrap_err().to_string();
+    assert!(err.contains("same edit"), "{err}");
+    let largest = room.largest_unsent();
+    assert!(largest > 0 && largest <= OPEN_SERVER_MESSAGE, "{largest} bytes against a public server's {OPEN_SERVER_MESSAGE}");
+    room.settle();
+}
+
 #[test]
 fn a_pdfs_pages_count_until_they_go_out_on_a_branch_and_across_tabs() {
     let mut room = Room::new(board().doc().unwrap().clone(), 2, 38);

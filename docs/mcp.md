@@ -1291,7 +1291,10 @@ one undo step and returns the ids it made:
   one message the server takes, so the pictures get at most half of it: on a server open to the
   public with its default settings (16 MB files), about 8.5 MB, and as much when the server
   hasn't said what it takes. On a shared branch's tab the edits go through the main file's
-  session, and its server sets the budget. `total` counts the pages and `warnings` says how many
+  session, and its server sets the budget; the server also keeps the changes of all the file's
+  shared branches within one message, so the pages come in only as far as the branches have room
+  left (the warning names it, and a branch with no room for a page refuses the PDF).
+  `total` counts the pages and `warnings` says how many
   were left out and why. In `file.import {files}` with a PDF among them, the pictures of all the
   files share that one budget,
   and a list that leaves a PDF no room for a page is refused. PDFs placed in one `command.batch`
@@ -1299,7 +1302,8 @@ one undo step and returns the ids it made:
   (at the end of the batch, or for a shared branch at its next sync), any later command that
   takes the pictures waiting in that file past the budget (another picture placed after the PDF,
   in that tab or after switching tabs and back) is refused, and in a batch so is the whole
-  batch. A damaged or encrypted file (with
+  batch. Pages an undo, redo or failed batch brings back before they went out count the same
+  way. A damaged or encrypted file (with
   or without a password), one whose page list names a page it lacks (or a part of the list that
   can't be read), and one with a page that
   can't be drawn whole (a picture that fails to decode, or content it names but lacks), is

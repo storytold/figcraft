@@ -90,30 +90,46 @@ fn waiting_in(s: &Session, uid: u64) -> Vec<(&str, usize)> {
     ds.doc.images.iter().filter(|(k, _)| !synced.images.contains_key(*k)).map(|(k, d)| (k.as_str(), d.bytes().map_or(0, |b| b.len()))).collect()
 }
 
+/// Room for the layers of the pages a PDF places, beside their pictures, in what the server keeps
+/// of a file's shared branches.
+const BRANCH_LIST_MARGIN: usize = 256 << 10;
+
+/// The largest message the server of tab `uid`'s live session takes ([`server_message`]).
+fn message_of(s: &Session, uid: u64) -> usize {
+    s.live_outgoing(uid).and_then(|(live, _)| live.hosting.as_ref().map(server_message)).unwrap_or(OPEN_SERVER_MESSAGE)
+}
+
+/// When tab `uid` is a shared branch's: the bytes of pictures its file's shared branches still
+/// have room for. The server keeps the changes of all of them, which it sends in one message, and
+/// refuses a branch edit that takes them past that message (pictures travel in base64, a third
+/// larger).
+fn branch_room(s: &Session, uid: u64) -> Option<usize> {
+    let kept = s.live_branch_list_bytes(uid)?;
+    Some(message_of(s, uid).saturating_sub(kept).saturating_sub(BRANCH_LIST_MARGIN) / 4 * 3)
+}
+
 /// What of [`picture_budget`] the command running may still add: the pictures waiting to go out
-/// with its edit took the rest.
+/// with its edit took the rest, and on a shared branch no more than its file's branches still have
+/// room for ([`branch_room`]).
 pub(crate) fn pictures_left(s: &Session) -> usize {
     let Some(uid) = tab(s) else { return MAX_PICTURE_BYTES };
-    budget_of(s, uid).saturating_sub(waiting_in(s, uid).iter().map(|(_, n)| n).sum())
+    let left = budget_of(s, uid).saturating_sub(waiting_in(s, uid).iter().map(|(_, n)| n).sum());
+    branch_room(s, uid).map_or(left, |room| left.min(room))
 }
 
 /// After command `id`: in every tab where a PDF's pages wait to go out with its live session's
 /// next message, refuse (and so roll back) a command that leaves more pictures waiting than that
-/// message carries, such as an image placed after the PDF before its edit was sent. The pages of
-/// a PDF stay marked until no tab holds them unsent, whichever tab the commands are in.
-pub(crate) fn check_waiting_pictures(s: &mut Session, id: &str) -> Result<()> {
-    // Pages still waiting somewhere, by session.
-    let mut still: std::collections::BTreeMap<crate::live::SessionId, (u64, std::collections::BTreeSet<String>)> = Default::default();
-    for uid in s.docs.iter().map(|d| d.uid).collect::<Vec<_>>() {
-        let Some((live, _)) = s.live_outgoing(uid).filter(|(l, _)| !l.pdf_pictures.is_empty()) else { continue };
-        let (session, marked) = (live.id, &live.pdf_pictures);
-        let waiting = waiting_in(s, uid);
-        let pages: Vec<String> = waiting.iter().filter(|(k, _)| marked.contains(*k)).map(|(k, _)| k.to_string()).collect();
-        let entry = still.entry(session).or_insert_with(|| (uid, Default::default()));
-        if pages.is_empty() {
+/// message carries, such as an image placed after the PDF before its edit was sent. A PDF's pages
+/// stay marked for the session: an undo, redo or rolled-back batch that brings them back unsent
+/// is checked like their placing was, whichever tab the commands are in.
+pub(crate) fn check_waiting_pictures(s: &Session, id: &str) -> Result<()> {
+    for ds in &s.docs {
+        let Some((live, Some(synced))) = s.live_outgoing(ds.uid).filter(|(l, _)| !l.pdf_pictures.is_empty()) else { continue };
+        // Only a tab holding a marked page unsent is weighed.
+        if !live.pdf_pictures.iter().any(|k| ds.doc.images.contains_key(k) && !synced.images.contains_key(k)) {
             continue;
         }
-        let (bytes, whole) = (waiting.iter().map(|(_, n)| n).sum::<usize>(), budget_of(s, uid));
+        let (bytes, whole) = (waiting_in(s, ds.uid).iter().map(|(_, n)| n).sum::<usize>(), budget_of(s, ds.uid));
         if bytes > whole {
             return Err(bad(
                 id,
@@ -122,13 +138,6 @@ pub(crate) fn check_waiting_pictures(s: &mut Session, id: &str) -> Result<()> {
                     megabytes(whole)
                 ),
             ));
-        }
-        entry.1.extend(pages);
-    }
-    // Pages that went out (or were rolled back) are no longer checked.
-    for (uid, pages) in still.into_values() {
-        if let Some(live) = s.live_outgoing_mut(uid) {
-            live.pdf_pictures.retain(|k| pages.contains(k));
         }
     }
     Ok(())
@@ -172,7 +181,17 @@ pub(crate) fn pdf_bytes(cmd: &str, p: &Value) -> Result<Vec<u8>> {
 pub(crate) fn place(s: &mut Session, cmd: &str, bytes: &[u8], name: &str, x: Option<f64>, y: Option<f64>, budget: usize) -> Result<Value> {
     require(s, cmd)?;
     let whole = picture_budget(s);
+    // On a shared branch whose file's branches leave less room than the budget, that room is
+    // what holds the pages back: say so.
+    let kept = tab(s).filter(|uid| branch_room(s, *uid).is_some_and(|room| room <= budget)).map(|uid| megabytes(message_of(s, uid)));
     let got = figcraft_pdf::pages::page_pictures(bytes, MAX_PAGES, budget).map_err(|e| match e {
+        figcraft_pdf::pages::PagesError::PageTooLarge(_) if kept.is_some() => bad(
+            cmd,
+            format!(
+                "this file's shared branches already fill nearly all the {} MB its server keeps of them: there is no room for a page of this PDF",
+                kept.as_deref().unwrap_or_default()
+            ),
+        ),
         // What is placed with it in the same edit took part of the budget: say so, not that the
         // page is too large.
         figcraft_pdf::pages::PagesError::PageTooLarge(_) if budget < whole => bad(
@@ -218,6 +237,8 @@ pub(crate) fn place(s: &mut Session, cmd: &str, bytes: &[u8], name: &str, x: Opt
     if got.total > ids.len() {
         let why = if ids.len() == MAX_PAGES {
             format!("a PDF places at most {MAX_PAGES}")
+        } else if let Some(kept) = &kept {
+            format!("the pictures of more would pass the {kept} MB the server keeps of this file's shared branches")
         } else {
             format!("the pictures of more would pass the {} MB placed at once", megabytes(whole))
         };
