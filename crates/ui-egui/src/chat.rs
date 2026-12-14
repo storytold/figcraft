@@ -1810,17 +1810,42 @@ impl Chat {
             .filter(|(i, _)| *i != self.agents.active)
             .map(|(i, p)| (i, format!("{} · {}", p.name, if p.model.is_empty() { tr(p.model_label()) } else { p.model.as_str() })))
             .collect();
-        crate::right::menu_popup(&resp).show(|ui| {
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                if cli && crate::right::menu_item(ui, &check_mark(current.is_empty(), tr("Default model")), "") {
+        let just_opened = resp.clicked();
+        let query_id = resp.id.with("model_query");
+        let search_id = resp.id.with("model_search");
+        crate::right::menu_popup(&resp).width(240.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            let mut query: String = ui.data(|d| d.get_temp(query_id)).unwrap_or_default();
+            if just_opened {
+                query.clear();
+            }
+            let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), widgets::FIELD_H), Sense::hover());
+            let search = widgets::search_box(ui, field, search_id, &mut query, tr("Search models"));
+            a11y::text(&search, tr("Search models"), &query);
+            if just_opened {
+                search.request_focus();
+            }
+            ui.data_mut(|d| d.insert_temp(query_id, query.clone()));
+            let query = query.trim().to_lowercase();
+            let matches = matching_models(&models, &current, &query);
+            let default_label = tr("Default model");
+            let show_default = cli && default_label.to_lowercase().contains(&query);
+            let mut scroll = egui::ScrollArea::vertical().max_height(320.0);
+            if just_opened || search.changed() {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            scroll.show(ui, |ui| {
+                if show_default && crate::right::menu_item(ui, &check_mark(current.is_empty(), default_label), "") {
                     *action = Some(Action::UseModel(String::new()));
                     ui.close();
                 }
-                for m in &models {
-                    if crate::right::menu_item(ui, &check_mark(*m == current, m), "") {
-                        *action = Some(Action::UseModel(m.clone()));
+                for m in &matches {
+                    if crate::right::menu_item(ui, &check_mark(m.as_str() == current, m), "") {
+                        *action = Some(Action::UseModel((*m).clone()));
                         ui.close();
                     }
+                }
+                if matches.is_empty() && !show_default {
+                    widgets::label(ui, tr("No models match"), t.text_tertiary);
                 }
                 if !others.is_empty() {
                     ui.separator();
@@ -2237,6 +2262,30 @@ fn send_button(ui: &mut Ui, t: &Tokens, running: bool, enabled: bool) -> bool {
         a11y::disabled(&resp);
     }
     resp.on_hover_text(name).clicked()
+}
+
+/// Filter full model ids, keeping the current model first when it matches.
+fn matching_models<'a>(models: &'a [String], current: &str, query: &str) -> Vec<&'a String> {
+    let mut matches: Vec<_> = models.iter().filter(|model| model.to_lowercase().contains(query)).collect();
+    matches.sort_by_key(|model| model.as_str() != current);
+    matches
+}
+
+#[cfg(test)]
+mod model_search_tests {
+    use super::matching_models;
+
+    #[test]
+    fn model_search_filters_provider_prefixes_and_keeps_the_selected_match_first() {
+        let models = ["openai/gpt-small", "other/model", "openai/gpt-large", "OPENAI/another"].map(String::from);
+        let names = |query: &str| {
+            matching_models(&models, "openai/gpt-large", query).into_iter().map(String::as_str).collect::<Vec<_>>()
+        };
+        assert_eq!(names("openai/"), ["openai/gpt-large", "openai/gpt-small", "OPENAI/another"]);
+        assert_eq!(names("small"), ["openai/gpt-small"]);
+        assert!(names("missing").is_empty());
+        assert_eq!(names(""), ["openai/gpt-large", "openai/gpt-small", "other/model", "OPENAI/another"]);
+    }
 }
 
 fn check_mark(on: bool, label: &str) -> String {
