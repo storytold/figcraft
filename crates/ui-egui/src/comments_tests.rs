@@ -971,7 +971,8 @@ fn drop_files(u: &mut Ui, at: Pos2, files: &[(&str, Vec<u8>)]) {
     };
     let app = &mut u.app;
     app.before_input(&u.ctx);
-    let _ = u.ctx.run_ui(input, |ui| app.ui(ui));
+    let mut out = u.ctx.run_ui(input, |ui| app.ui(ui));
+    out.textures_delta.clear();
     u.frame(vec![]);
 }
 
@@ -1032,19 +1033,51 @@ fn images_waiting_in_a_composer_stay_with_their_file_when_the_tab_changes() {
     assert!(u.app.session.docs.iter().all(|d| d.doc.comments.iter().all(|c| c.replies.is_empty())), "no reply went anywhere");
 }
 
+/// A file pick that comes back only once `.0` is set.
+struct Slow(Arc<std::sync::atomic::AtomicBool>);
+
+impl Services for Slow {
+    fn pick_open_contents(&mut self, _: &str, _: &[&str]) -> Option<crate::services::ContentsFuture> {
+        let done = self.0.clone();
+        Some(Box::pin(std::future::poll_fn(move |_| {
+            if done.load(std::sync::atomic::Ordering::SeqCst) {
+                std::task::Poll::Ready(Some(Ok(("late.png".into(), png()))))
+            } else {
+                std::task::Poll::Pending
+            }
+        })))
+    }
+}
+
+#[test]
+fn an_image_read_that_finishes_after_the_reply_went_stays_out_of_the_next_one() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut s = Session::new();
+    let id = add(&mut s, 100.0, 100.0, "Review", "Sam");
+    let released = Arc::new(AtomicBool::new(false));
+    let mut u = Ui::new(s);
+    u.app.services = Box::new(Slow(released.clone()));
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    u.app.ui.comments.show(id);
+    u.frames(2, Vec::new);
+    let button = control(&mut u, egui::accesskit::Role::Button, "Attach image or GIF").expect("reply attachment button");
+    click(&mut u, button.center());
+    // The reply goes while the image is still on its way.
+    u.app.ui.comments.reply = "Looks good".into();
+    u.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("comment_reply", id))));
+    u.frame(vec![]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    let replies = |u: &Ui| u.app.session.doc().unwrap().comment(id).unwrap().replies.clone();
+    assert_eq!(replies(&u).iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Looks good"]);
+    released.store(true, Ordering::SeqCst);
+    u.frames(3, Vec::new);
+    assert_eq!((comments(&u)["open"].as_u64(), comments(&u)["pending"].clone()), (Some(id), json!([])), "the next reply starts empty");
+    assert!(replies(&u).iter().all(|r| r.attachments.is_empty()));
+}
+
 #[test]
 fn an_image_read_that_finishes_after_a_tab_change_stays_out_of_a_thread_with_the_same_id() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    /// A file pick that comes back only once `.0` is set.
-    struct Slow(Arc<AtomicBool>);
-    impl Services for Slow {
-        fn pick_open_contents(&mut self, _: &str, _: &[&str]) -> Option<crate::services::ContentsFuture> {
-            let done = self.0.clone();
-            Some(Box::pin(std::future::poll_fn(move |_| {
-                if done.load(Ordering::SeqCst) { std::task::Poll::Ready(Some(Ok(("late.png".into(), png())))) } else { std::task::Poll::Pending }
-            })))
-        }
-    }
+    use std::sync::atomic::AtomicBool;
     let mut s = Session::new();
     let id = add(&mut s, 100.0, 100.0, "This file", "Sam");
     // The other file has a thread with the same id.

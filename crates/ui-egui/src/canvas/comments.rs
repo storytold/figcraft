@@ -147,6 +147,14 @@ impl CommentUi {
         }
     }
 
+    /// The reply went: the field starts empty, as a new composer (an image still on its way was
+    /// for the reply that went, not the next one).
+    pub fn replied(&mut self) {
+        self.reply.clear();
+        self.pending.clear();
+        self.composer += 1;
+    }
+
     /// Drop the draft (with the images attached to it), if there is one.
     pub fn discard_draft(&mut self) {
         if self.draft.take().is_some() {
@@ -1550,10 +1558,7 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
             let thread_deleted = cmd == "comment.delete" && p.get("reply").is_none();
             if app.run(cmd, p).is_some() {
                 match cmd {
-                    "comment.reply" => {
-                        app.ui.comments.reply.clear();
-                        app.ui.comments.pending.clear();
-                    }
+                    "comment.reply" => app.ui.comments.replied(),
                     "comment.edit" => {
                         app.ui.comments.editing = None;
                         app.ui.comments.mention = MentionPick::default();

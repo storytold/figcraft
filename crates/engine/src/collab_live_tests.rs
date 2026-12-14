@@ -546,6 +546,41 @@ fn offline_work_the_server_refuses_after_it_is_sent_opens_beside_the_file() {
 }
 
 #[test]
+fn a_refused_replay_learned_on_reconnecting_opens_beside_the_file() {
+    // The server takes no more layers than the file has.
+    let limits = Limits { max_nodes: base().node_count(), ..Limits::default() };
+    let mut room = Room::new_with_limits(base(), 1, 7, limits);
+    let tabs = room.s(0).docs.len();
+    room.disconnect(0);
+    room.event(0, Event::Status(Status::Failed { reason: "gone".into() }));
+    room.s(0).execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    let post = json!({"x": 0, "y": 0, "text": "See this", "attachments": [crate::live_upload_tests::gif_attachment(1 << 10)]});
+    room.s(0).execute("comment.add", &post).unwrap();
+    let local = room.s(0).doc().unwrap().clone();
+    let image = local.comments[0].first.attachments[0].image.clone();
+    room.s(0).execute("collab.reconnect", &json!({})).unwrap();
+    let resumed = room.people[0].script.lock().unwrap().resumed;
+    room.welcome_as(0, resumed);
+    // The server refuses the replay, and the connection drops before the refusal arrives.
+    room.send_up(0);
+    assert!(room.server.document().comments.is_empty(), "refused");
+    room.disconnect(0);
+    assert_eq!(room.s(0).docs.len(), tabs, "nothing is known yet");
+    // The welcome of the reconnect says so.
+    room.reconnect(0);
+    room.settle();
+    room.check();
+    let s = room.s(0);
+    assert!(s.doc().unwrap().comments.is_empty(), "the tab is the server's");
+    assert_eq!(s.docs.len(), tabs + 1, "your version opens beside it");
+    let copy = &s.docs.last().unwrap().doc;
+    assert_eq!(copy.comments, local.comments, "with the post");
+    assert_eq!(copy.images.get(&image), local.images.get(&image), "and its image");
+    assert!(copy.images.contains_key(&image));
+    assert!(s.message.as_deref().is_some_and(|m| m.contains("(offline copy)")), "{:?}", s.message);
+}
+
+#[test]
 fn the_same_thing_changed_both_ways_keeps_the_others_and_opens_your_version_beside_it() {
     let mut room = Room::new(base(), 2, 7);
     let (f, r) = frame_and_rect(room.server.document());

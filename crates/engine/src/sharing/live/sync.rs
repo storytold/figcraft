@@ -238,7 +238,6 @@ impl Session {
         let mut still_waiting = Vec::new();
         let mut out = Vec::new();
         let mut changed_main = false;
-        let mut replay_answers = Vec::new();
         let started = web_time::Instant::now();
         let mut processed = 0usize;
         while let Some(m) = waiting.next() {
@@ -294,11 +293,6 @@ impl Session {
             };
             let Some(live) = self.live.sessions.get_mut(&id) else { return };
             let Some(client) = live.client.as_mut() else { return };
-            match &m {
-                ServerMsg::Changes(acc) if acc.author == client.id() => replay_answers.push((acc.batch_id, Ok(()))),
-                ServerMsg::Reject { batch_id, reason, .. } => replay_answers.push((*batch_id, Err(reason.clone()))),
-                _ => {}
-            }
             // The server no longer knows this client (it restarted without its saved state, say):
             // it welcomed you as someone new. What you did goes on top like after any rejoin.
             if let ServerMsg::Welcome { session, client_id, .. } = &m {
@@ -344,16 +338,27 @@ impl Session {
             let Some(client) = live.client.as_mut() else { return };
             let doc = super::events::with_own_library(&self.docs, uid, client.document().clone());
             // Edits the server refused were rolled back: say why (the UI's toast).
-            let notices: Vec<String> = client.take_notices().iter().map(figcraft_collab::Notice::message).collect();
+            let notices = client.take_notices();
+            // The replay of what you changed while disconnected is answered once the client no
+            // longer waits on its batch, however the answer came: on its own, or in the welcome
+            // of a reconnect (refused then if the client rolled it back).
+            let replay = live.replay.as_ref().map(|(b, _)| *b).filter(|b| client.batch_kind(*b).is_none()).map(|b| {
+                let refused = notices.iter().find_map(|n| match n {
+                    figcraft_collab::Notice::Rejected { batch_id, reason, .. } if *batch_id == b => Some(reason.clone()),
+                    _ => None,
+                });
+                (b, refused.map_or(Ok(()), Err))
+            });
+            let notices: Vec<String> = notices.iter().map(figcraft_collab::Notice::message).collect();
             live.synced = Some(doc.clone());
             if !notices.is_empty() {
                 self.message = Some(notices.join("; "));
             }
             self.live.send(id, out);
             self.apply_remote(uid, doc);
-        }
-        for (batch, outcome) in replay_answers {
-            self.live_replay_answered(id, batch, outcome);
+            if let Some((batch, outcome)) = replay {
+                self.live_replay_answered(id, batch, outcome);
+            }
         }
     }
 
