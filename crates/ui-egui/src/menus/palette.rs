@@ -561,7 +561,13 @@ fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
         .iter()
         .filter_map(|id| doc.node(*id))
         .filter(|n| matches(&ql, &n.name, ""))
-        .map(|n| ActionRow { key: format!("component:{}", n.id.0), label: n.name.clone(), hint: tr("Component").to_string(), menu_path: None, tile: None })
+        .map(|n| ActionRow {
+            key: format!("component:{}", n.id.0),
+            label: n.name.clone(),
+            hint: tr("Component").to_string(),
+            menu_path: None,
+            tile: None,
+        })
         .collect();
     let styles: Vec<ActionRow> = figcraft_engine::library::local_styles(doc)
         .filter(|s| matches(&ql, &s.name, ""))
@@ -612,7 +618,13 @@ pub(crate) fn recent_row(app: &FigApp, key: &str, q: &str) -> Option<ActionRow> 
         if !matches(&ql, &p.manifest.name, pid) {
             return None;
         }
-        return Some(ActionRow { key: key.to_string(), label: p.manifest.name.clone(), hint: tr("Widget").to_string(), menu_path: None, tile: Some(pid.to_string()) });
+        return Some(ActionRow {
+            key: key.to_string(),
+            label: p.manifest.name.clone(),
+            hint: tr("Widget").to_string(),
+            menu_path: None,
+            tile: Some(pid.to_string()),
+        });
     }
     None
 }
