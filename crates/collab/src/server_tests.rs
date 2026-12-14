@@ -677,3 +677,43 @@ fn a_repeat_reaches_only_the_peers_that_read_it() {
     assert!(late.document().node(group).is_some_and(|n| n.repeat.is_none()));
     assert!(late.document().node(frame).is_some_and(|n| n.repeat.is_none()));
 }
+
+/// A refused batch's repair reaches a peer built before repeats in a form it reads: a repeated
+/// group its refused deletion brings back comes without its repeat, and the peer applies it.
+#[test]
+fn a_repair_for_an_older_peer_leaves_out_the_repeat() {
+    use figcraft_doc::{Repeat, RepeatKind};
+    let (mut d, page, frame) = doc();
+    let group = d.create(page, NodeKind::Group, "Ring", 200.0, 0.0, 10.0, 10.0).unwrap();
+    d.create(group, NodeKind::Rectangle, "Petal", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(group).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 8, offset: 30.0 }));
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let older = client_version().replace(" repeat", "");
+    let (_, out) = s.join(hello_of(&older)).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut old = Client::join(welcome).unwrap();
+
+    // The frame goes; meanwhile the older peer deletes the repeated group and adds a layer to the
+    // frame, so its whole batch is refused and the group has to come back.
+    let del = edit(&mut capable, |d| d.remove(frame).unwrap());
+    let mine = edit(&mut old, |d| {
+        d.remove(group).unwrap();
+        d.create(frame, NodeKind::Rectangle, "R", 0.0, 0.0, 5.0, 5.0).unwrap();
+    });
+    let out_del = s.receive(capable.id(), del);
+    let out_old = s.receive(old.id(), mine);
+    let [Outgoing::To(_, ServerMsg::Reject { fixes, .. })] = out_old.as_slice() else { panic!("{out_old:?}") };
+    let has_repeat = |c: &Change| match c {
+        Change::Set { prop, .. } => *prop == Prop::Repeat,
+        Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Repeat),
+        _ => false,
+    };
+    assert!(fixes.iter().any(|c| matches!(c, Change::Create { id, .. } if *id == group)), "the group comes back: {fixes:?}");
+    assert!(!fixes.iter().any(has_repeat), "{fixes:?}");
+    for m in for_client(&out_del, old.id()).into_iter().chain(for_client(&out_old, old.id())) {
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    assert_eq!(old.pending(), 0);
+    assert!(old.document().node(group).is_some_and(|n| n.repeat.is_none()), "back, without its repeat");
+}

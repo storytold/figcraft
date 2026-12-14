@@ -315,7 +315,7 @@ impl Document {
 /// How a layer in an export is drawn, by the layers around it: `outline` in an outline (a
 /// boolean's operand, a vector mask's layer), where its shape counts however transparent it is;
 /// `unpainted` where its paints aren't drawn (only that outline is); `void` in a fully transparent
-/// alpha or luminance mask, where nothing is drawn.
+/// alpha or luminance mask outside any outline, where nothing is drawn.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Drawn {
     outline: bool,
@@ -332,10 +332,11 @@ impl Drawn {
         let boolean = matches!(n.kind, NodeKind::BooleanOp { .. });
         let vector_mask = n.is_mask && n.mask_type == crate::MaskType::Vector;
         let clear_mask = n.is_mask && !vector_mask && !(n.opacity > 0.0 || n.opacity.is_nan());
+        // In an outline, a clear mask's layers still shape it: kept, only their paints go.
         Drawn {
             outline: self.outline || boolean || vector_mask,
-            unpainted: self.unpainted || boolean || n.outline_only(),
-            void: self.void || clear_mask,
+            unpainted: self.unpainted || boolean || n.outline_only() || clear_mask,
+            void: self.void || clear_mask && !self.outline,
         }
     }
 }

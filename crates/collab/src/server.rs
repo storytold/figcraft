@@ -725,7 +725,8 @@ impl Server {
                         self.note(Journal::Refused { client: from, batch_id });
                         // A refusal for lack of permission costs no repair: the client's confirmed copy
                         // already is the server's state, so the fixes would only repeat it.
-                        let fixes = if denied { Vec::new() } else { self.fixes(&changes).unwrap_or_default() };
+                        // Only what the client can decode (an older one reads no repeat).
+                        let fixes = if denied { Vec::new() } else { self.reads(from).keep(self.fixes(&changes).unwrap_or_default()) };
                         vec![Outgoing::To(from, ServerMsg::Reject { batch_id, reason: reason(&e), fixes })]
                     }
                 }

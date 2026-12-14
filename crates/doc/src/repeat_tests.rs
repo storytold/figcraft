@@ -389,6 +389,36 @@ fn a_masked_layer_is_picked_through_a_transparent_layer_of_a_repeated_vector_mas
     assert_eq!(d.hit_test(page, at, 0.0, None), Some(bar), "through the clear half of the second copy");
     assert!(crate::geometry::layers_at(&d, page, at, 0.0, None).iter().any(|(i, _)| *i == bar));
     assert_eq!(d.hit_test(page, Point::new(55.0, 5.0), 0.0, None), None, "in the gap");
+
+    // The right half shown, but filled only with an image painted fully transparent: its shape
+    // still opens the mask.
+    let right = d.node(mask).unwrap().children[1];
+    let n = d.get_mut(right).unwrap();
+    n.opacity = 1.0;
+    n.fills = vec![figcraft_color::Paint { opacity: 0.0, ..figcraft_color::Paint::image("img", figcraft_color::ImageScaleMode::Fill) }];
+    assert_eq!(d.hit_test(page, at, 0.0, None), Some(bar), "through the image's shape in the second copy");
+    assert!(crate::geometry::layers_at(&d, page, at, 0.0, None).iter().any(|(i, _)| *i == bar));
+    assert_eq!(d.hit_test(page, Point::new(55.0, 5.0), 0.0, None), None, "in the gap");
+}
+
+/// A clear alpha mask inside a repeated vector mask still shapes the vector mask's outline: its
+/// layers stay in every copy of the export.
+#[test]
+fn a_clear_alpha_mask_in_a_vector_mask_keeps_its_shapes() {
+    let mut d = Document::new("clear in vector");
+    let page = d.first_page().unwrap();
+    let g = d.create(page, NodeKind::Group, "G", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let mask = d.create(g, NodeKind::Group, "Mask", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let clear = d.create(mask, NodeKind::Group, "Clear", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.create(clear, NodeKind::Rectangle, "Shape", 0.0, 0.0, 20.0, 20.0).unwrap();
+    let c = d.get_mut(clear).unwrap();
+    (c.is_mask, c.opacity) = (true, 0.0);
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.mask_type) = (true, crate::MaskType::Vector);
+    d.create(g, NodeKind::Rectangle, "Masked", 0.0, 0.0, 20.0, 20.0).unwrap();
+    d.get_mut(g).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Horizontal, count: 3, offset: 4.0 }));
+    let applied = d.with_repeats_applied(&[page]).unwrap();
+    assert_eq!(applied.nodes().filter(|n| n.name == "Shape").count(), 3);
 }
 
 /// A boolean operand whose own fill tiles a repeated source, and which another layer tiles in

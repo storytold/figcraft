@@ -234,3 +234,27 @@ fn a_transparent_layer_of_a_repeated_vector_mask_still_masks() {
     let k = crate::PdfOptions::default().raster_scale;
     assert_ne!(png.at((55.0 * k) as u32, (50.0 * k) as u32), png.at((230.0 * k) as u32, (230.0 * k) as u32));
 }
+
+/// A fully transparent alpha mask inside a repeated vector mask still shapes its outline: what
+/// is masked shows there, in the PDF as in the PNG.
+#[test]
+fn a_clear_alpha_mask_in_a_repeated_vector_mask_still_masks() {
+    let (mut d, f, g) = frame_with_a_repeated_group();
+    let mask = d.create(g, NodeKind::Group, "Mask", 0.0, 0.0, 60.0, 60.0).unwrap();
+    let solid = d.create(mask, NodeKind::Rectangle, "Solid", 0.0, 0.0, 30.0, 60.0).unwrap();
+    d.get_mut(solid).unwrap().fills = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+    let clear = d.create(mask, NodeKind::Group, "Clear", 30.0, 0.0, 30.0, 60.0).unwrap();
+    let shape = d.create(clear, NodeKind::Rectangle, "Shape", 0.0, 0.0, 30.0, 60.0).unwrap();
+    d.get_mut(shape).unwrap().fills = vec![Paint::solid(Color::from_hex("000000").unwrap())];
+    let c = d.get_mut(clear).unwrap();
+    (c.is_mask, c.opacity) = (true, 0.0);
+    let m = d.get_mut(mask).unwrap();
+    (m.is_mask, m.mask_type) = (true, figcraft_doc::MaskType::Vector);
+    let masked = d.create(g, NodeKind::Rectangle, "Masked", 0.0, 0.0, 60.0, 60.0).unwrap();
+    d.get_mut(masked).unwrap().fills = vec![Paint::solid(Color::from_hex("E03030").unwrap())];
+    let (diff, png) = pdf_vs_png(&d, f);
+    assert!(diff <= 3, "{diff}");
+    // Red shows where the clear mask's shape lies in the first copy.
+    let k = crate::PdfOptions::default().raster_scale;
+    assert_ne!(png.at((55.0 * k) as u32, (50.0 * k) as u32), png.at((230.0 * k) as u32, (230.0 * k) as u32));
+}
