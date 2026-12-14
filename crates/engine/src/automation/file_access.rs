@@ -974,11 +974,14 @@ type CreatedDir = (cap_std::fs::Dir, std::ffi::OsString, same_file::Handle);
 /// folder whose tree moved away is still reachable through its parent
 /// handle chain, unlike removal by pathname from the root.
 #[cfg(not(target_arch = "wasm32"))]
-fn remove_created(created: &[CreatedDir]) {
-    for (parent, name, id) in created.iter().rev() {
-        let still_ours = parent.open_dir(name).and_then(|d| same_file::Handle::from_file(d.try_clone()?.into_std_file())).is_ok_and(|now| &now == id);
+fn remove_created(created: Vec<CreatedDir>) {
+    for (parent, name, id) in created.into_iter().rev() {
+        let still_ours = parent.open_dir(&name).and_then(|d| same_file::Handle::from_file(d.try_clone()?.into_std_file())).is_ok_and(|now| now == id);
+        // Drop the recorded identity handle before removing: on Windows a
+        // live directory handle without delete sharing blocks the removal.
+        drop(id);
         if still_ours {
-            let _ = parent.remove_dir(name);
+            let _ = parent.remove_dir(&name);
         }
     }
 }
@@ -998,42 +1001,57 @@ fn ensure_parent_anchored(root_dir: &cap_std::fs::Dir, rel: &Path) -> std::io::R
     let mut created: Vec<CreatedDir> = Vec::new();
     for component in rel.components() {
         let Component::Normal(name) = component else {
-            remove_created(&created);
+            remove_created(created);
             return Err(refused("a folder on the way is not a plain name"));
         };
         match cur.open_dir(name) {
             Ok(next) => {
                 if !next.metadata(".")?.is_dir() {
-                    remove_created(&created);
+                    remove_created(created);
                     return Err(refused("a folder on the way is not a folder"));
                 }
                 cur = next;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(e) = cur.create_dir(name) {
-                    remove_created(&created);
-                    return Err(e);
+                match cur.create_dir(name) {
+                    Ok(()) => {}
+                    // Another creator won the race: the folder is there, but
+                    // it is not this call's to remove on failure.
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match cur.open_dir(name) {
+                        Ok(next) if next.metadata(".").is_ok_and(|m| m.is_dir()) => {
+                            cur = next;
+                            continue;
+                        }
+                        _ => {
+                            remove_created(created);
+                            return Err(refused("a folder on the way is not a folder"));
+                        }
+                    },
+                    Err(e) => {
+                        remove_created(created);
+                        return Err(e);
+                    }
                 }
                 let next = match cur.open_dir(name) {
                     Ok(next) => next,
                     Err(e) => {
-                        remove_created(&created);
+                        remove_created(created);
                         return Err(e);
                     }
                 };
                 if !next.metadata(".")?.is_dir() {
-                    remove_created(&created);
+                    remove_created(created);
                     return Err(refused("a folder on the way is not a folder"));
                 }
                 let Some(id) = next.try_clone().and_then(|d| same_file::Handle::from_file(d.into_std_file())).ok() else {
-                    remove_created(&created);
+                    remove_created(created);
                     return Err(refused("a created folder could not be verified"));
                 };
                 created.push((cur.try_clone()?, name.to_os_string(), id));
                 cur = next;
             }
             Err(e) => {
-                remove_created(&created);
+                remove_created(created);
                 return Err(e);
             }
         }
@@ -1074,7 +1092,7 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
     // the fill itself is caught by the checks around the rename below, and
     // the rollback removes the staging file through this same handle.)
     if !parent_still_at(&parent_dir, &parent_path) {
-        remove_created(&created);
+        remove_created(created);
         return Err(refused("the destination folder changed while it was being written"));
     }
     let mut options = cap_std::fs::OpenOptions::new();
@@ -1092,12 +1110,12 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 }
                 if let Err(e) = file.write_all(bytes) {
                     let _ = parent_dir.remove_file(&tmp);
-                    remove_created(&created);
+                    remove_created(created);
                     return Err(e);
                 }
                 if !parent_still_at(&parent_dir, &parent_path) {
                     let _ = parent_dir.remove_file(&tmp);
-                    remove_created(&created);
+                    remove_created(created);
                     return Err(refused("the destination folder changed while it was being written"));
                 }
                 // Identity of the bytes about to move, from the open handle:
@@ -1105,7 +1123,7 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 // file — never over a concurrent writer's completed output.
                 let Some(staged_id) = file_identity(&file) else {
                     let _ = parent_dir.remove_file(&tmp);
-                    remove_created(&created);
+                    remove_created(created);
                     return Err(refused("the staged file could not be verified before replacing the destination"));
                 };
                 drop(file);
@@ -1116,16 +1134,16 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 // never be clobbered). The commit below stays the single
                 // atomic rename readers expect; the backup is removed only
                 // after the verified commit, and restored by one atomic
-                // rename if verification fails. If no backup can be made
-                // (no hard links on this filesystem, or every name taken),
-                // the write refuses instead of replacing unbacked — a
-                // rejected commit must never lose the previous file. A
-                // destination that is a folder is never backed up — the
-                // rename onto it fails by itself.
+                // rename if verification fails. If hard links are unsupported
+                // here (FAT32/exFAT), proceed unbacked exactly as the
+                // previous writer did — refusing would break every overwrite
+                // there; only backup-name exhaustion refuses, since that is
+                // transient. A destination that is a folder is never backed
+                // up — the rename onto it fails by itself.
                 let backed_up: Option<PathBuf> = match parent_dir.metadata(file_name) {
                     Ok(old) if !old.is_dir() => {
                         let mut bak = None;
-                        let mut last_err: Option<std::io::Error> = None;
+                        let mut unsupported = false;
                         for _ in 0..16 {
                             let mut name = file_name.to_os_string();
                             name.push(format!(".bak-figcraft-{}-{}", std::process::id(), STAGING.fetch_add(1, Relaxed)));
@@ -1136,25 +1154,19 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                                     break;
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                                Err(e) => {
-                                    last_err = Some(e);
+                                Err(_) => {
+                                    unsupported = true;
                                     break;
                                 }
                             }
                         }
                         match bak {
                             Some(bak) => Some(bak),
+                            None if unsupported => None,
                             None => {
                                 let _ = parent_dir.remove_file(&tmp);
-                                remove_created(&created);
-                                return Err(std::io::Error::new(
-                                    std::io::ErrorKind::PermissionDenied,
-                                    match last_err {
-                                        Some(e) => format!("could not back up the existing destination ({e}) — refusing to replace it unbacked"),
-                                        None => "every generated backup name was taken — refusing to replace the existing destination unbacked"
-                                            .to_string(),
-                                    },
-                                ));
+                                remove_created(created);
+                                return Err(refused("every generated backup name was taken — refusing to replace the existing destination unbacked"));
                             }
                         }
                     }
@@ -1162,19 +1174,27 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                 };
                 return match parent_dir.rename(&tmp, &parent_dir, file_name) {
                     Ok(()) => {
-                        if parent_still_at(&parent_dir, &parent_path) {
+                        // Destination identity through the PARENT HANDLE,
+                        // not the pathname: if the parent moved, the file we
+                        // committed is still reachable by name in this
+                        // handle, and rollback must act on it there — never
+                        // on whatever the original pathname resolves to.
+                        let mut read_opts = cap_std::fs::OpenOptions::new();
+                        read_opts.read(true);
+                        let dest_id = parent_dir.open_with(Path::new(file_name), &read_opts).ok().and_then(|f| file_identity(&f));
+                        if parent_still_at(&parent_dir, &parent_path) && dest_id.as_ref() == Some(&staged_id) {
                             if let Some(bak) = &backed_up {
                                 let _ = parent_dir.remove_file(bak);
                             }
                             Ok(())
-                        } else if same_file::Handle::from_path(resolved).is_ok_and(|now| now == staged_id) {
+                        } else if dest_id.as_ref() == Some(&staged_id) {
                             // The destination still is our staged file (the
                             // folder check failed, not a concurrent writer):
                             // roll back, restoring any backup atomically.
                             if let Some(bak) = &backed_up {
                                 match parent_dir.rename(bak, &parent_dir, Path::new(file_name)) {
                                     Ok(()) => {
-                                        remove_created(&created);
+                                        remove_created(created);
                                         Err(refused("the destination folder changed while it was being written"))
                                     }
                                     Err(restore) => Err(std::io::Error::new(
@@ -1188,7 +1208,7 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                             } else {
                                 let _ = parent_dir.rename(Path::new(file_name), &parent_dir, &tmp);
                                 let _ = parent_dir.remove_file(&tmp);
-                                remove_created(&created);
+                                remove_created(created);
                                 Err(refused("the destination folder changed while it was being written"))
                             }
                         } else {
@@ -1198,7 +1218,7 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                             if let Some(bak) = &backed_up {
                                 let _ = parent_dir.remove_file(bak);
                             }
-                            remove_created(&created);
+                            remove_created(created);
                             Err(refused("the destination was replaced by a concurrent write while it was being written"))
                         }
                     }
@@ -1207,19 +1227,19 @@ fn write_anchored(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path, byt
                             let _ = parent_dir.remove_file(bak);
                         }
                         let _ = parent_dir.remove_file(&tmp);
-                        remove_created(&created);
+                        remove_created(created);
                         Err(e)
                     }
                 };
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
-                remove_created(&created);
+                remove_created(created);
                 return Err(e);
             }
         }
     }
-    remove_created(&created);
+    remove_created(created);
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free staging name next to the file"))
 }
 
@@ -1439,9 +1459,9 @@ fn write_anchored_unc(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path,
                 // link (by pathname — cap-std's rename is unavailable here)
                 // under an exclusively claimed backup name, so readers keep
                 // seeing the destination until the single commit rename, and
-                // a leftover backup can never be clobbered. If no backup can
-                // be made, the write refuses below rather than replacing the
-                // existing destination unbacked.
+                // a leftover backup can never be clobbered. If hard links are
+                // unsupported here, proceed unbacked as the previous writer
+                // did; only backup-name exhaustion refuses below.
                 let dest_exists = parent_dir.metadata(file_name).is_ok_and(|m| !m.is_dir());
                 let mut backup_error: Option<std::io::Error> = None;
                 let backed_up: Option<(PathBuf, PathBuf)> = match parent_dir.metadata(file_name) {
@@ -1468,21 +1488,26 @@ fn write_anchored_unc(root: &Path, root_dir: &cap_std::fs::Dir, resolved: &Path,
                     }
                     _ => None,
                 };
-                if dest_exists && backed_up.is_none() {
-                    // No backup could be made: replacing would lose the
-                    // previous file on any rejected commit, so refuse here
-                    // (the destination has not been touched yet).
+                if dest_exists && backed_up.is_none() && backup_error.is_none() {
+                    // Every generated backup name was taken: replacing would
+                    // lose the previous file on any rejected commit, so
+                    // refuse here (the destination has not been touched yet).
+                    // A hard-link failure for other reasons (unsupported
+                    // filesystem) falls through unbacked, as before.
                     drop(file);
                     let _ = remove_anchored(&parent_dir, &tmp);
-                    return Err(refused(&match backup_error {
-                        Some(e) => format!("could not back up the existing destination ({e}) — refusing to replace it unbacked"),
-                        None => "every generated backup name was taken — refusing to replace the existing destination unbacked".to_string(),
-                    }));
+                    return Err(refused("every generated backup name was taken — refusing to replace the existing destination unbacked"));
                 }
                 drop(file);
                 return match std::fs::rename(&staging_path, resolved) {
                     Ok(()) => {
-                        let landed = same_file::Handle::from_path(resolved).ok();
+                        // Destination identity through the parent handle: if
+                        // the parent moved, our committed file is still
+                        // reachable by name there, and rollback must act on
+                        // it — never on the original pathname's new target.
+                        let mut read_opts = cap_std::fs::OpenOptions::new();
+                        read_opts.read(true);
+                        let landed = parent_dir.open_with(Path::new(file_name), &read_opts).ok().and_then(|f| file_identity(&f));
                         if parent_still_at(&parent_dir, &parent_path) && landed.as_ref() == Some(&staged_id) {
                             if let Some((bak_name, _)) = &backed_up {
                                 let _ = remove_anchored(&parent_dir, bak_name);
@@ -1704,7 +1729,7 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> Result<()> {
             Err(e) => return Err(io(path)(e)),
         };
         if !parent_still_at(&created_dir, &resolved) {
-            remove_created(&created);
+            remove_created(created);
             return Err(EngineError::Other(format!("automation path rejected: {} changed while it was being created", shown(path))));
         }
         return Ok(());

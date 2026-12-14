@@ -871,6 +871,32 @@ fn confined_concurrent_writers_leave_one_whole_payload_and_no_leftovers() {
 }
 
 #[test]
+fn parallel_creation_of_the_same_missing_folder_succeeds_for_both() {
+    // Two confined writers racing to create the same missing parent chain:
+    // the loser of a component `mkdir` race must observe the folder as
+    // found (not `AlreadyExists` failure) and go on to write its file.
+    let f = Fixture::new("parallel-create");
+    let roots = Arc::new(f.rw());
+    let mut handles = Vec::new();
+    for name in ["one.txt", "two.txt"] {
+        let roots = Arc::clone(&roots);
+        let dir = f.p("root/a/b/c");
+        let file = f.p(&format!("root/a/b/c/{name}"));
+        handles.push(std::thread::spawn(move || {
+            confined(Some(&roots), || {
+                super::create_dir_all(dir).expect("parallel creation succeeds for both");
+                super::write(file, name.as_bytes()).expect("the write lands");
+            });
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("writer thread finished");
+    }
+    assert_eq!(std::fs::read(f.p("root/a/b/c/one.txt")).unwrap(), b"one.txt");
+    assert_eq!(std::fs::read(f.p("root/a/b/c/two.txt")).unwrap(), b"two.txt");
+}
+
+#[test]
 fn sizes_read_as_a_person_says_them() {
     assert_eq!((super::size(300), super::size((12 << 20) - 5), super::size(13 << 29)), ("300 bytes".into(), "12 MB".into(), "6.5 GB".into()));
 }
