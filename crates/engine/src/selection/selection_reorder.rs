@@ -4,7 +4,7 @@
 //! empty, the occupied cells being the slots in reading order. Several marked layers move as one
 //! block.
 use figcraft_doc::{Document, NodeId};
-use figcraft_geom::{Point, Rect};
+use figcraft_geom::{Point, Rect, Vec2};
 
 use crate::selection_spacing::{Axis, selection_spacing, spacing_items, tracks};
 
@@ -43,6 +43,9 @@ impl Align {
         }
     }
 }
+
+/// Page-space moves, one per layer.
+pub type Offsets = Vec<(NodeId, Vec2)>;
 
 #[derive(Clone, Debug)]
 pub struct ReorderLayout {
@@ -126,6 +129,34 @@ impl ReorderLayout {
         let (columns, rows) = (aligns(h, false)?, aligns(v, true)?);
         let (cells, slots) = cells.into_iter().unzip();
         Some(Self { slots, cells, columns, rows, gap_x, gap_y })
+    }
+
+    /// Room for a copy of each `marked` layer of a row (or column) right after it: the page-space
+    /// shift of each later layer that moves, and each copy's offset from its original once that has
+    /// moved, its width (height) plus the gap, so the spacing stays even. `None` for a grid or a
+    /// marked layer outside the slots.
+    pub fn duplicate_offsets(&self, marked: &[NodeId]) -> Option<(Offsets, Offsets)> {
+        let vertical = match (self.rows.len(), self.columns.len()) {
+            (1, c) if c > 1 => false,
+            (r, 1) if r > 1 => true,
+            _ => return None,
+        };
+        if !marked.iter().all(|m| self.slots.iter().any(|(id, _)| id == m)) {
+            return None;
+        }
+        let along = |d: f64| if vertical { Vec2::new(0.0, d) } else { Vec2::new(d, 0.0) };
+        let (mut shift, mut moves, mut copies) = (0.0, Vec::new(), Vec::new());
+        for (id, b) in &self.slots {
+            if shift > 0.0 {
+                moves.push((*id, along(shift)));
+            }
+            if marked.contains(id) {
+                let step = if vertical { b.height() + self.gap_y } else { b.width() + self.gap_x };
+                copies.push((*id, along(step)));
+                shift += step;
+            }
+        }
+        Some((moves, copies))
     }
 
     /// Insertion shifts intervening items; swapping exchanges just two entries. Sizes and

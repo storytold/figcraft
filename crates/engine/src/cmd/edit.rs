@@ -155,14 +155,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "edit.duplicate",
             "Duplicate",
-            "{ids?, dx?, dy? (page offset; default: the offset of the last duplicate when ids are its copies, still selected; else top-level frames to the right with a 100 gap, everything else in place), map? (true: also return `map`, each original layer's id, descendants included, → its copy's id), mains? (\"copies\" default | \"instances\": main components and component sets inside the copied layers become instances of the originals, a set's of its default variant, and copied instances of them stay linked to the originals)}  a main component's copy is an instance of it (a variant stays a new variant in its set)",
+            "{ids?, dx?, dy? (page offset; default: the offset of the last duplicate when ids are its copies, still selected; else top-level frames to the right with a 100 gap, everything else in place), marked? (layers of ids, an evenly spaced row or column: only they are copied, each copy right after its original (below it in a column) and the later layers moved along by its size plus the gap; not with dx/dy), map? (true: also return `map`, each original layer's id, descendants included, → its copy's id), mains? (\"copies\" default | \"instances\": main components and component sets inside the copied layers become instances of the originals, a set's of its default variant, and copied instances of them stay linked to the originals)}  a main component's copy is an instance of it (a variant stays a new variant in its set)",
             true,
             duplicate
         ),
         spec!(
             "edit.duplicateAsInstances",
             "Duplicate as instances",
-            "{ids?, dx?, dy?, map?}  edit.duplicate with mains: \"instances\"",
+            "{ids?, dx?, dy?, marked?, map?}  edit.duplicate with mains: \"instances\"",
             true,
             |s, p| duplicate_as("edit.duplicateAsInstances", s, p, true)
         ),
@@ -883,12 +883,33 @@ fn duplicate_as(cmd: &str, s: &mut Session, p: &Value, as_instances: bool) -> Re
     let rename = s.prefs.rename_duplicates;
     let explicit = num(p, "dx").is_some() || num(p, "dy").is_some();
     let ds = s.ds()?;
-    let roots_now = z_sorted(&ds.doc, &roots(&ds.doc, &ids));
-    let repeat = ds.last_duplicate.as_ref().filter(|d| !explicit && d.is_selection(&roots_now)).and_then(|d| d.step(&ds.doc));
+    let marked: Vec<NodeId> = match get(p, "marked") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => {
+            a.iter().map(|v| id_of(v).ok_or_else(|| bad(cmd, "`marked`: every entry must be a node id"))).collect::<Result<_>>()?
+        }
+        Some(_) => return Err(bad(cmd, "`marked` must be an array of node ids")),
+    };
+    // Marked members of an evenly spaced row (or column) duplicate in line: each copy right after
+    // its original, the layers after it moved along to keep the gap.
+    let smart = if marked.is_empty() {
+        None
+    } else if explicit {
+        return Err(bad(cmd, "marked copies take their place in the row; leave out dx and dy"));
+    } else {
+        let layout = crate::selection_reorder::ReorderLayout::new(&ds.doc, &ids)
+            .ok_or_else(|| bad(cmd, "marked layers duplicate in a row or column with even gaps"))?;
+        Some(layout.duplicate_offsets(&marked).ok_or_else(|| bad(cmd, "marked layers must be in the selection's row or column"))?)
+    };
+    let roots_now = z_sorted(&ds.doc, &roots(&ds.doc, if smart.is_some() { &marked } else { &ids }));
+    let repeat = ds.last_duplicate.as_ref().filter(|d| !explicit && smart.is_none() && d.is_selection(&roots_now)).and_then(|d| d.step(&ds.doc));
     // The step is rigid, so its move turns with it: a move and a turn repeat round a ring (#2862).
     let repeat_move = repeat.map(|st| figcraft_geom::rotate_about(Affine::IDENTITY, Point::ORIGIN, st.angle) * Point::new(st.dx, st.dy));
     let doc = s.doc_mut()?;
     let ids = roots_now;
+    for (id, by) in smart.iter().flat_map(|(moves, _)| moves) {
+        super::arrange::move_world(doc, *id, by.x, by.y)?;
+    }
     let mut out = Vec::new();
     for i in ids.iter().copied() {
         let n = doc.get(i)?;
@@ -904,7 +925,8 @@ fn duplicate_as(cmd: &str, s: &mut Session, p: &Value, as_instances: bool) -> Re
             _ if top_frame => (w + 100.0, 0.0),
             _ => (0.0, 0.0),
         };
-        match repeat_move {
+        let in_line = smart.as_ref().and_then(|(_, copies)| copies.iter().find(|(o, _)| *o == i)).map(|(_, by)| by.to_point());
+        match repeat_move.or(in_line) {
             Some(m) => super::arrange::move_world(doc, nid, m.x, m.y)?,
             None => {
                 let nn = doc.get_mut(nid)?;
@@ -938,7 +960,8 @@ fn duplicate_as(cmd: &str, s: &mut Session, p: &Value, as_instances: bool) -> Re
     crate::library::count_inserted(doc, &out);
     crate::board::rejoin(doc, &crate::board::copied_items(doc, &map), &map, false);
     s.set_selection(out.clone());
-    s.ds_mut()?.last_duplicate = Some(Duplicated { sources: ids, copies: out.clone() });
+    // Copies placed in line have no step to repeat: another one would land on the next layer.
+    s.ds_mut()?.last_duplicate = smart.is_none().then(|| Duplicated { sources: ids, copies: out.clone() });
     if boolean(p, "map") == Some(true) {
         // JSON object keys are strings: each original layer's id → its copy's.
         let map: Map<String, Value> = map.into_iter().map(|(o, c)| (o.to_string(), json!(c))).collect();

@@ -380,3 +380,52 @@ fn rows_and_columns_with_offsets_across_them_keep_their_offsets_and_gaps() {
         assert_eq!([at(&s, ids[1]), at(&s, ids[0]), at(&s, ids[2])], [(0., 10.), (70., 0.), (140., 5.)]);
     }
 }
+
+#[test]
+fn duplicating_marked_layers_inserts_each_copy_after_its_original_and_keeps_the_gap() {
+    for vertical in [false, true] {
+        let mut s = Session::new();
+        // Along: 0, 50 and 120, sizes 40, 60 and 20, 10 apart.
+        let ids: Vec<_> = [(0., 40.), (50., 60.), (120., 20.)]
+            .into_iter()
+            .map(|(along, size)| if vertical { rect(&mut s, 0., along, 30., size, None) } else { rect(&mut s, along, 0., size, 30., None) })
+            .collect();
+        let along = |s: &Session, id| if vertical { xy(s, id).1 } else { xy(s, id).0 };
+        let page = s.ds().unwrap().page;
+        let before = s.doc().unwrap().clone();
+        let out = s.execute("edit.duplicate", &json!({"ids":ids,"marked":[ids[1]]})).unwrap();
+        let copy = NodeId(out["ids"][0].as_u64().unwrap());
+        assert_eq!(out["ids"].as_array().unwrap().len(), 1, "only the marked layer is copied");
+        assert_eq!([along(&s, ids[0]), along(&s, ids[1]), along(&s, copy), along(&s, ids[2])], [0., 50., 120., 190.]);
+        assert_eq!(if vertical { xy(&s, copy).0 } else { xy(&s, copy).1 }, 0., "the copy stays in line");
+        let children = &s.doc().unwrap().node(page).unwrap().children;
+        let pos = |id| children.iter().position(|c| *c == id).unwrap();
+        assert_eq!(pos(copy), pos(ids[1]) + 1, "the copy stacks right above its original");
+        assert_eq!(s.selection(), vec![copy]);
+        s.undo().unwrap();
+        assert_eq!(s.doc().unwrap(), &before, "one undo step");
+        // Two marked layers: the second copy makes room after the first one's.
+        let out = s.execute("edit.duplicate", &json!({"ids":ids,"marked":[ids[2],ids[0]]})).unwrap();
+        let copies: Vec<_> = out["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
+        let mut at: Vec<_> = copies.iter().chain(&ids).map(|id| along(&s, *id)).collect();
+        at.sort_by(f64::total_cmp);
+        assert_eq!(at, [0., 50., 100., 170., 200.]);
+        assert_eq!(along(&s, ids[2]), 170.);
+    }
+}
+
+#[test]
+fn duplicating_marked_layers_refuses_what_has_no_row_or_column_place() {
+    let mut s = Session::new();
+    let grid: Vec<_> = (0..4).map(|i| rect(&mut s, f64::from(i % 2) * 70., f64::from(i / 2) * 60., 50., 40., None)).collect();
+    let before = s.doc().unwrap().clone();
+    for p in [
+        json!({"ids":grid,"marked":[grid[0]]}),
+        json!({"ids":grid[..2],"marked":[grid[2]]}),
+        json!({"ids":grid[..2],"marked":[grid[0]],"dx":10}),
+        json!({"ids":grid[..2],"marked":grid[0]}),
+    ] {
+        assert!(s.execute("edit.duplicate", &p).is_err(), "{p}");
+        assert_eq!(s.doc().unwrap(), &before);
+    }
+}

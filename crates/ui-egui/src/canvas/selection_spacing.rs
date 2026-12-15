@@ -115,6 +115,18 @@ fn toggle_mark(app: &FigApp, ctx: &egui::Context, id: NodeId) {
     ctx.data_mut(|d| d.insert_temp(marks_id(), marks));
 }
 
+/// Duplicate with layers marked: their copies go right after them in the row (or column), the
+/// layers after them moved along to keep the gap. `false` with none marked, for a plain Duplicate.
+pub fn duplicate_marked(app: &mut FigApp, ctx: &egui::Context) -> bool {
+    let marked = marked(app, ctx);
+    if marked.is_empty() {
+        return false;
+    }
+    let ids = app.session.selection();
+    app.run("edit.duplicate", json!({"ids": ids, "marked": marked}));
+    true
+}
+
 #[derive(Clone)]
 enum Action {
     /// `value` is the spacing at the press. When every visible gap along the axis is the same, a
@@ -572,6 +584,20 @@ mod cache_tests {
             assert!(!Arc::ptr_eq(cached.as_ref().unwrap(), &next));
             assert_eq!(next.horizontal.as_ref().unwrap().value, None);
             assert!(Arc::ptr_eq(&next, &layout(&app, &ctx, &ids)));
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn duplicate_copies_the_marked_layer_in_line() {
+        let (mut app, ctx, ids) = setup();
+        let mut output = ctx.run_ui(Default::default(), |_| {
+            assert!(!duplicate_marked(&mut app, &ctx), "nothing marked: a plain Duplicate");
+            toggle_mark(&app, &ctx, ids[1]);
+            assert!(duplicate_marked(&mut app, &ctx));
+            let copy = app.session.selection()[0];
+            let x = |id| app.session.doc().unwrap().world_bounds(id).unwrap().x0;
+            assert_eq!([x(ids[1]), x(copy), x(ids[2])], [80.0, 160.0, 240.0]);
         });
         output.textures_delta.clear();
     }
