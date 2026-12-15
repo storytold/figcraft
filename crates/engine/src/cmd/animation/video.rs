@@ -206,8 +206,8 @@ pub struct Frames<'a> {
 
 impl<'a> Frames<'a> {
     /// `ids` (on `page`: its top-level layers, or one layer) drawn with `setting` at `scale`, else
-    /// at the setting's size of the area all frames cover; refused with the reason when nothing
-    /// they show is animated or past the budgets.
+    /// at the setting's size of the area all frames cover (with the bounding box, the first's);
+    /// refused with the reason when nothing they show is animated or past the budgets.
     pub fn new(doc: &'a Document, page: NodeId, ids: &'a [NodeId], setting: ExportSetting, scale: Option<f64>) -> Result<Self> {
         if let Some(scale) = scale
             && !(scale.is_finite() && scale > 0.0 && scale <= ExportSize::MAX_SCALE)
@@ -236,9 +236,11 @@ impl<'a> Frames<'a> {
         }
         let mut frames = Frames { doc, page, ids, setting, area: Rect::ZERO, scale: 1.0, timeline, count, width: 0, height: 0 };
         // The area grows frame by frame; at a scale given, past a budget it is refused there, before
-        // the frames left.
+        // the frames left. With the bounding box it is the layers' own boxes at the start, held
+        // still: what moves or grows past them is cut off rather than widening the video.
+        let measured = if frames.setting.include_bounding_box { count.min(1) } else { count };
         let mut area: Option<Rect> = None;
-        for i in 0..count {
+        for i in 0..measured {
             if let Some(a) = export_area(&frames.at(i), ids, &frames.setting) {
                 let grown = area.map_or(a, |b| b.union(a));
                 if let Some(scale) = scale {

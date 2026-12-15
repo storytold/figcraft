@@ -828,7 +828,8 @@ whatever FigCraft's settings say, as above.
   Each frame is drawn as a PNG export at `scale` (default 1, up to 64) draws the page's top-level
   layers, or `node`, in sRGB over white (a video has no transparency), over one area that holds
   every frame, so a layer that moves stays in the picture; with `includeBoundingBox` that area is
-  `node`'s own box, so what reaches past it is cut off. The page's audio tracks (`motion.audio`)
+  `node`'s own box at the start of the timeline, held still (in a WebM too), so what moves or
+  reaches past it, the layer itself included, is cut off. The page's audio tracks (`motion.audio`)
   are mixed into the video as AAC (48 kHz stereo) the way the preview plays them: each track's kept
   part (`trimIn` to `trimOut`) from its `start`, at its `volume`, over the timeline's duration and
   cut at its end. Each file is decoded as the timeline reaches its track, so any number of tracks

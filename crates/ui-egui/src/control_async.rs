@@ -589,7 +589,8 @@ mod video_tests {
 
     /// With the second of two distant animated frames selected, File ▸ Export… › Selected frame as
     /// MP4 / WebM video shows that frame's animation alone, cut to the frame at 1× even though its
-    /// square runs past an unclipped edge; the whole-page command still shows both frames.
+    /// square runs past an unclipped edge and the frame itself slides; the whole-page command
+    /// still shows both frames.
     #[test]
     fn a_selected_frames_video_shows_that_frame_alone() {
         use crate::export_preview_tests::{click, labelled};
@@ -618,6 +619,12 @@ mod video_tests {
         for (time, dx) in [(0.0, 0.0), (600.0, 400.0)] {
             let value = json!({"Vec2": {"x": x + dx, "y": y}});
             s.execute("motion.keyframe", &json!({"ids": [blue.0], "property": "Position", "time": time, "value": value})).unwrap();
+        }
+        // The frame itself slides its own width too: the video stays the frame's size at the start.
+        let at = s.doc().unwrap().node(second).map(figcraft_doc::anim::motion::eval::base_position).unwrap();
+        for (time, dx) in [(0.0, 0.0), (600.0, 320.0)] {
+            let value = json!({"Vec2": {"x": at.x + dx, "y": at.y}});
+            s.execute("motion.keyframe", &json!({"ids": [second.0], "property": "Position", "time": time, "value": value})).unwrap();
         }
         s.execute("select.set", &json!({"ids": [second.0]})).unwrap();
         let mut u = crate::layers_drag_tests::Ui::new(s);
