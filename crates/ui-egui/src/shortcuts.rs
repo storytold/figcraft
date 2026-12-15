@@ -934,8 +934,11 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
             }
             Event::Copy => copy_or_cut(app, ctx, false),
             Event::Cut => copy_or_cut(app, ctx, true),
+            // During a composition the chord is the IME's: neither properties nor characters paste.
             Event::Key { key, physical_key, pressed: true, modifiers: m, .. } if pastes_props(app, *key, *physical_key, *m) => {
-                app.run("edit.pasteProperties", json!({}));
+                if !composing(app) {
+                    app.run("edit.pasteProperties", json!({}));
+                }
                 skip_text = true;
             }
             // On the desktop the chord comes without a paste event: paste the clipboard's characters.
@@ -982,12 +985,9 @@ fn match_style_chord(m: Modifiers) -> bool {
 }
 
 /// Whether `key` with `m` held is Paste properties' chord (as the keymap has it, the user's own
-/// included) while properties are copied. With none copied, Alt+Cmd/Ctrl+V matches the style;
-/// during a composition the key is the IME's, as every text shortcut is.
+/// included) while properties are copied. With none copied, Alt+Cmd/Ctrl+V matches the style.
 fn pastes_props(app: &FigApp, key: Key, physical: Option<Key>, m: Modifiers) -> bool {
-    app.session.clipboard.props.is_some()
-        && !composing(app)
-        && lookup_live(app, keymap::Context::Text, key, physical, m).is_some_and(|b| b.id == "edit.pasteProperties")
+    app.session.clipboard.props.is_some() && lookup_live(app, keymap::Context::Text, key, physical, m).is_some_and(|b| b.id == "edit.pasteProperties")
 }
 
 /// Whether the text being edited has an IME composition going.

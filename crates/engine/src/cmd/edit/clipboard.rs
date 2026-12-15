@@ -1006,10 +1006,12 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
         let (a, b) = if a < b { (a, b) } else { run_around(t, a) };
         let blank = t.characters.trim().is_empty();
         let edit = s.ds()?.text_edit.clone();
-        // Tried on the file as it is first: a refusal leaves the edit, its typing and the history
-        // as they were.
+        // Tried on the file as it is first, with the typing gone to the other variants as ending the
+        // edit sends it: a refusal leaves the edit, its typing and the history as they were.
         let shown = s.ds()?.doc.clone();
-        let tried = paste_on_shown_chars(s, id, a, b, &props).and_then(|_| s.check_recorded_edit("edit.pasteProperties", shown.clone()));
+        let tried = (if blank { Ok(()) } else { mirror_typing(s, id) })
+            .and_then(|_| paste_on_shown_chars(s, id, a, b, &props))
+            .and_then(|_| s.check_recorded_edit("edit.pasteProperties", shown.clone()));
         if tried.is_err() || !blank {
             s.ds_mut()?.doc = shown;
         }
@@ -1050,6 +1052,21 @@ fn run_around(t: &figcraft_doc::TextData, caret: usize) -> (usize, usize) {
     let spans = t.spans();
     let touching: Vec<_> = spans.iter().filter(|(a, b, _)| *a <= caret && caret <= *b).collect();
     touching.iter().find(|(_, _, st)| **st == *joins).or(touching.first()).map_or((0, 0), |(a, b, _)| (*a, *b))
+}
+
+/// Send the typing in text layer `id` to the matching layers of the other variants, as ending the
+/// edit does when variants are edited together.
+fn mirror_typing(s: &mut Session, id: NodeId) -> Result<()> {
+    let ds = s.ds_mut()?;
+    if ds.view.variant_multi_edit
+        && let Some(start) = ds.interaction.as_ref().map(|it| it.doc.clone())
+    {
+        let typed = ds.doc.clone();
+        let doc = ds.doc_mut();
+        crate::components::mirror_variant_edits(doc, &start, crate::components::VariantEdit { text: Some(id), ..Default::default() });
+        crate::normalize(doc, &typed);
+    }
+    Ok(())
 }
 
 /// Give chars `a..b` of text layer `id`, in the file shown, the copied properties (`props`), and

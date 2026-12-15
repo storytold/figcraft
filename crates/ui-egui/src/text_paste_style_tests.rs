@@ -224,10 +224,14 @@ fn a_reassigned_paste_properties_shortcut_takes_over_while_editing() {
 #[test]
 fn during_a_composition_the_chord_is_the_imes() {
     let _keys = crate::shortcuts_tests::user_keys();
-    let (mut u, target) = copied_properties(4, 7);
-    textedit::preedit(&mut u.app.session, "k", None).unwrap();
-    u.frame_with(vec![props_key(), Event::Ime(egui::ImeEvent::Commit("か".into()))], PROPS_CHORD);
-    let t = text(&u, target);
-    assert!(t.characters.contains('か'), "the composition commits into the edit it began in: {:?}", t.characters);
-    assert!(t.spans().iter().all(|(_, _, st)| st.font_style != "Bold"), "no properties pasted");
+    // On the desktop the chord comes alone; in the browser with a paste event.
+    for paste in [None, Some(Event::Paste("junk".into()))] {
+        let (mut u, target) = copied_properties(4, 7);
+        textedit::preedit(&mut u.app.session, "k", None).unwrap();
+        let events = [Some(props_key()), paste, Some(Event::Ime(egui::ImeEvent::Commit("か".into())))];
+        u.frame_with(events.into_iter().flatten().collect(), PROPS_CHORD);
+        let t = text(&u, target);
+        assert_eq!(t.characters, "one か", "only the composition lands, no clipboard characters");
+        assert!(t.spans().iter().all(|(_, _, st)| st.font_style != "Bold"), "no properties pasted");
+    }
 }

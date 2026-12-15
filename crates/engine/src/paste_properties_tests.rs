@@ -392,3 +392,33 @@ fn a_refused_paste_leaves_the_edit_and_the_history() {
     assert_eq!(s.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters, "xa\nb\nc", "with its typing");
     assert_eq!((history(&s), style_at(&s, t, 0)), (steps, before), "and the history and look as they were");
 }
+
+#[test]
+fn typing_that_would_overflow_a_repeated_counterpart_refuses_the_paste() {
+    let mut s = Session::new();
+    let texts = variant_labels(&mut s);
+    // Each label in a group of its own, the other variant's repeated down in a column: one line
+    // keeps its copies in the number range, two lines would take them past it.
+    s.execute("component.multiEditVariants", &json!({"on": false})).unwrap();
+    let mut groups = Vec::new();
+    for t in &texts {
+        s.execute("node.set", &json!({"ids": [t], "props": {"lineHeight": 1e305}})).unwrap();
+        groups.push(id(s.execute("object.group", &json!({"ids": [t]})).unwrap()));
+    }
+    s.execute("node.set", &json!({"ids": [groups[1]], "props": {"repeat": {"kind": "vertical", "count": 1000}}})).unwrap();
+    s.execute("component.multiEditVariants", &json!({"on": true})).unwrap();
+    // A step to redo, which a recorded paste would clear.
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 900, "width": 10, "height": 10})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("text.edit.begin", &json!({"id": texts[0], "caret": 2})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "\nx"})).unwrap();
+    let history = |s: &Session| (s.ds().unwrap().history.undo.len(), s.ds().unwrap().history.redo.len());
+    let chars = |s: &Session, t: NodeId| s.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters.clone();
+    let steps = history(&s);
+
+    assert!(s.execute("edit.pasteProperties", &json!({})).is_err());
+    let te = s.ds().unwrap().text_edit.clone();
+    assert_eq!(te.map(|te| (te.id, te.caret)), Some((texts[0], 4)), "the edit goes on where it was");
+    assert_eq!((chars(&s, texts[0]).as_str(), chars(&s, texts[1]).as_str()), ("Go\nx", "Go"), "the typing stays in the edit");
+    assert_eq!(history(&s), steps, "and the history as it was");
+}
