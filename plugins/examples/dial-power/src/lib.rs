@@ -279,7 +279,11 @@ enum MaskFactor {
 }
 
 fn mask_factor_at(clip: &MaskClip, px: f64, py: f64) -> MaskFactor {
-    let inside = in_shape(px, py, clip.bounds, clip.ellipse);
+    // A degenerate (zero-width/height) box has no fill area: even
+    // samples exactly on the collapsed axis get zero fill coverage
+    // (the stroke-band branch below is unaffected).
+    let (_, _, w, h) = clip.bounds;
+    let inside = w > 0.0 && h > 0.0 && in_shape(px, py, clip.bounds, clip.ellipse);
     match clip.paint {
         MaskPaint::Vector => MaskFactor::Known(if inside { 1.0 } else { 0.0 }),
         MaskPaint::Factor(f) => MaskFactor::Known(if inside { f } else { 0.0 }),
@@ -1329,5 +1333,32 @@ mod tests {
         assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "the masked white layer never shows unrestricted");
         let unknown = pct_of(&out, "unknownPct");
         assert!(unknown > 0.0 && unknown < 15.0, "unknown only inside the mask's stroke band, got {unknown}");
+    }
+
+    #[test]
+    fn a_degenerate_solid_mask_reveals_nothing() {
+        // A solid zero-width mask has no fill area, so its coverage
+        // is 0 everywhere — including the samples that land exactly
+        // on the collapsed axis (the inclusive shape test would
+        // otherwise reveal a 233-sample white column).
+        let mask = |bb: Value, kind: &str| {
+            json!({
+                "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+                "maskType": kind, "fills": [solid("#000000")],
+                "absoluteBounds": bb,
+            })
+        };
+        for m in [
+            mask(json!({"x": 233, "y": 0, "width": 0, "height": 466}), "alpha"),
+            mask(json!({"x": 0, "y": 233, "width": 466, "height": 0}), "alpha"),
+            mask(json!({"x": 233, "y": 0, "width": 0, "height": 466}), "vector"),
+        ] {
+            let kind = m["maskType"].as_str().expect("maskType");
+            let mut frame = dial(m.clone());
+            frame["children"] = json!([m, layer(11, "w", solid("#FFFFFF"), full())]);
+            let out = estimate(&frame).expect("estimate");
+            assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "a degenerate {kind} mask reveals nothing");
+            assert_eq!(pct_of(&out, "unknownPct"), 0.0, "and that is known, not unknown");
+        }
     }
 }
