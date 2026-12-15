@@ -63,10 +63,10 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     let clicks = !p.view.comments || chrome.pane;
     let mut focused = None;
     if let Some(l) = layout(p, area, chrome, ctx.pixels_per_point()) {
-        // The pane only takes the keyboard while the pointer is over it. While a link notice shows
-        // the prototype takes neither keys nor the pointer (Escape there cancels the notice).
-        // Nor while a widget's field is typed in.
-        let keys = chrome.keys && p.link_notice.is_none() && p.field_edit.is_none() && !menu_open && (!chrome.pane || over);
+        // The pane only takes the keyboard while the pointer is over it or one of its hotspots has
+        // the keyboard. While a link notice shows the prototype takes neither keys nor the pointer
+        // (Escape there cancels the notice). Nor while a widget's field is typed in.
+        let keys = chrome.keys && p.link_notice.is_none() && p.field_edit.is_none() && !menu_open && (!chrome.pane || over || hotspot_focused(&ctx));
         let (root, place, clip) = l.active(p.current);
         let hot = hotspots(&l.disp, root, &place, clip);
         let mut activate = None;
@@ -263,15 +263,18 @@ fn hotspot_controls(
         let Some(n) = l.disp.node(id) else { continue };
         let Some(it) = n.interactions.iter().find(|it| it.trigger == Trigger::OnClick) else { continue };
         let resp = ui.interact(r, ui.scope_id().with(("present_hotspot", id)), Sense::focusable_noninteractive());
+        // Named as the Layers panel names it: an unnamed layer by its kind.
+        let name = if n.name.is_empty() { tr(n.kind.label()) } else { &n.name };
         if it.actions.iter().any(|a| matches!(a, Action::Navigate { .. } | Action::OpenUrl { .. })) {
-            crate::a11y::link(&resp, &n.name);
+            crate::a11y::link(&resp, name);
         } else {
-            crate::a11y::named_button(&resp, &n.name);
+            crate::a11y::named_button(&resp, name);
         }
         ui.ctx().accesskit_node_builder(resp.id, |b| b.add_action(egui::accesskit::Action::Click));
         let clicked = ui.input(|i| i.has_accesskit_action_request(resp.id, egui::accesskit::Action::Click));
         if resp.has_focus() {
             focused = Some((root, r));
+            ui.data_mut(|d| d.insert_temp(hotspot_focus_key(), resp.id));
             // The arrows stay the prototype's: they don't move the keyboard on.
             let arrows = egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false };
             ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, arrows));
@@ -285,21 +288,45 @@ fn hotspot_controls(
     (activated, focused)
 }
 
+/// Where the player keeps the hotspot control that last had the keyboard.
+fn hotspot_focus_key() -> egui::Id {
+    egui::Id::unique("present_hotspot_focus")
+}
+
+/// Whether one of the player's hotspot controls has the keyboard: the prototype keeps its keys then.
+pub(super) fn hotspot_focused(ctx: &egui::Context) -> bool {
+    let hotspot = ctx.data(|d| d.get_temp::<egui::Id>(hotspot_focus_key()));
+    hotspot.is_some() && ctx.memory(|m| m.focused()) == hotspot
+}
+
+/// Whether a control other than the canvas and the player's hotspots has the keyboard (a comment
+/// being typed, a focused button): the prototype's keys stay off then.
+pub(super) fn typing_elsewhere(ctx: &egui::Context) -> bool {
+    crate::a11y::field_focused(ctx) && !hotspot_focused(ctx)
+}
+
 /// Where each layer of `root` comes when screen readers and Tab go through it: as the Layers panel
 /// lists them, the top of the stack first, except that an auto-layout frame's layers follow its
-/// layout (top to bottom, left to right).
+/// layout (top to bottom, left to right; a grid's by the cells they take, row by row).
 fn reading_order(doc: &figcraft_doc::Document, root: NodeId) -> std::collections::HashMap<NodeId, usize> {
     let mut order = std::collections::HashMap::new();
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
         order.insert(id, order.len());
         let Some(n) = doc.node(id) else { continue };
+        let kids: Vec<NodeId> = match &n.layout {
+            Some(al) if al.mode == figcraft_doc::LayoutMode::Grid => {
+                let (cells, _) = figcraft_layout::grid_place(doc, al, &figcraft_layout::flow_children(doc, id));
+                let mut kids = n.children.clone();
+                // Layers out of the grid (absolute ones) after its cells.
+                kids.sort_by_key(|c| cells.iter().find(|g| g.id == *c).map_or((usize::MAX, 0), |g| (g.row, g.column)));
+                kids
+            }
+            Some(_) => n.children.clone(),
+            None => n.children.iter().rev().copied().collect(),
+        };
         // Pushed last to first visited.
-        if n.layout.is_some() {
-            stack.extend(n.children.iter().rev());
-        } else {
-            stack.extend(&n.children);
-        }
+        stack.extend(kids.into_iter().rev());
     }
     order
 }
