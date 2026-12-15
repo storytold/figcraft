@@ -2,13 +2,13 @@ use super::chrome::{BarAction, layer_at, paint_menu_chevron};
 use super::device::{device_body, device_glass};
 use super::draw::draw;
 use super::input::{InputMode, input};
-use super::layout::{Chrome, Layout, layout};
+use super::layout::{Chrome, Layout, hotspots, layout};
 use super::navigate::next_delay;
 use super::scroll::page_settings;
 use super::transition::lerp;
 use super::{
-    Align2, Arc, Color32, CornerRadius, Device, Icon, NodeKind, PresentScale, Presenter, Rect, Sense, Stroke, StrokeKind, Tip, Tokens, Ui, icons,
-    pos2, regular, semibold, tr, tr_noop, vec2,
+    Action, Align2, Arc, Color32, CornerRadius, Device, Icon, NodeId, NodeKind, PresentScale, Presenter, Rect, Sense, Stroke, StrokeKind, Tip,
+    Tokens, Trigger, Ui, icons, pos2, regular, semibold, tr, tr_noop, vec2,
 };
 
 /// One frame of the player in `rect`: the top bar, then the prototype (on its device) below.
@@ -59,22 +59,23 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     }
     let resp = ui.interact(area, ui.scope_id().with("present_area"), Sense::click_and_drag());
     let over = resp.contains_pointer();
+    // Not in the full presenter's comment mode, where a click places a comment.
+    let clicks = !p.view.comments || chrome.pane;
+    let mut focused = None;
     if let Some(l) = layout(p, area, chrome, ctx.pixels_per_point()) {
         // The pane only takes the keyboard while the pointer is over it. While a link notice shows
         // the prototype takes neither keys nor the pointer (Escape there cancels the notice).
         // Nor while a widget's field is typed in.
         let keys = chrome.keys && p.link_notice.is_none() && p.field_edit.is_none() && !menu_open && (!chrome.pane || over);
+        let mut activate = None;
+        if clicks {
+            (activate, focused) = hotspot_controls(p, ui, &l, area, p.link_notice.is_none() && !menu_open);
+        }
         input(
             p,
             &ctx,
             &l,
-            InputMode {
-                over_area: over && p.link_notice.is_none() && !menu_open,
-                clicks: !(p.view.comments && !chrome.pane),
-                keys_on: keys,
-                pane: chrome.pane,
-                now,
-            },
+            InputMode { over_area: over && p.link_notice.is_none() && !menu_open, clicks, keys_on: keys, pane: chrome.pane, now, activate },
         );
     } else {
         super::input::drop_pads(p);
@@ -95,6 +96,12 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
     }
     if p.view.inspect && !chrome.pane {
         inspect_hover(p, &painter, &ctx, &l, area);
+    }
+    // (Not once the activated hotspot left its screen.)
+    if let Some((root, r)) = focused
+        && l.active(p.current).0 == root
+    {
+        outline(&painter, l.active(p.current).2, r, Tokens::get(&ctx).focus);
     }
     if let Some((d, _)) = body {
         device_glass(&painter, d.name, l.screen, l.landscape);
@@ -211,17 +218,55 @@ fn inspect_hover(p: &mut Presenter, painter: &egui::Painter, ctx: &egui::Context
         && let Some(b) = l.disp.world_bounds(id)
     {
         let t = Tokens::get(ctx);
-        let mark = crate::theme::accent_over(&t, t.canvas);
-        // A layer reaching the screen's edges is outlined inside them, where the outline still shows;
-        // one too thin for that (a line along an edge) keeps its own bounds, clipped to the screen.
-        let whole = place.rect(b);
-        let inset = whole.intersect(clip.shrink(INSPECT_HALO));
-        let r = if inset.is_positive() { inset } else { whole };
-        let clipped = painter.with_clip_rect(clip);
-        // A contrasting halo outside the line keeps it visible over any colour the prototype has.
-        clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(INSPECT_HALO, crate::theme::ink_on(mark)), StrokeKind::Outside);
-        clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5, mark), StrokeKind::Outside);
+        outline(painter, clip, place.rect(b), crate::theme::accent_over(&t, t.canvas));
     }
+}
+
+/// Outlines `whole` on the screen `clip` in `mark`. A rectangle reaching the screen's edges is
+/// outlined inside them, where the outline still shows; one too thin for that (a line along an
+/// edge) keeps its own bounds, clipped to the screen.
+fn outline(painter: &egui::Painter, clip: Rect, whole: Rect, mark: Color32) {
+    let inset = whole.intersect(clip.shrink(INSPECT_HALO));
+    let r = if inset.is_positive() { inset } else { whole };
+    let clipped = painter.with_clip_rect(clip);
+    // A contrasting halo outside the line keeps it visible over any colour the prototype has.
+    clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(INSPECT_HALO, crate::theme::ink_on(mark)), StrokeKind::Outside);
+    clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5, mark), StrokeKind::Outside);
+}
+
+/// The shown screen's click hotspots (the top overlay's, else the frame's) as controls the keyboard
+/// and screen readers reach, in layer order, within the player's area: a click that navigates or
+/// opens a link is a link, any other a button, named by its layer. Hidden layers have no hotspots.
+/// Tab moves through them, and Enter or Space on the focused one, or a screen reader's click on any,
+/// activates it (`active`: the prototype takes clicks now). Returns the hotspot activated, and the
+/// screen and place of the focused one.
+fn hotspot_controls(p: &Presenter, ui: &mut Ui, l: &Layout, shown_area: Rect, active: bool) -> (Option<NodeId>, Option<(NodeId, Rect)>) {
+    let (root, place, clip) = l.active(p.current);
+    let (mut activated, mut focused) = (None, None);
+    for (id, r) in hotspots(&l.disp, root, &place, clip.intersect(shown_area)) {
+        let Some(n) = l.disp.node(id) else { continue };
+        let Some(it) = n.interactions.iter().find(|it| it.trigger == Trigger::OnClick) else { continue };
+        let resp = ui.interact(r, ui.scope_id().with(("present_hotspot", id)), Sense::focusable_noninteractive());
+        if it.actions.iter().any(|a| matches!(a, Action::Navigate { .. } | Action::OpenUrl { .. })) {
+            crate::a11y::link(&resp, &n.name);
+        } else {
+            crate::a11y::named_button(&resp, &n.name);
+        }
+        ui.ctx().accesskit_node_builder(resp.id, |b| b.add_action(egui::accesskit::Action::Click));
+        let clicked = ui.input(|i| i.has_accesskit_action_request(resp.id, egui::accesskit::Action::Click));
+        if resp.has_focus() {
+            focused = Some((root, r));
+            // The arrows stay the prototype's: they don't move the keyboard on.
+            let arrows = egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false };
+            ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, arrows));
+        }
+        let keyed =
+            || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) || i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+        if active && (clicked || (resp.has_focus() && keyed())) {
+            activated = Some(id);
+        }
+    }
+    (activated, focused)
 }
 
 /// The bar above the prototype: the flow picker and the frame's name on the left, the buttons on

@@ -424,10 +424,12 @@ pub(super) struct InputMode {
     pub keys_on: bool,
     pub pane: bool,
     pub now: f64,
+    /// A hotspot the keyboard or a screen reader activated: it plays its click.
+    pub activate: Option<NodeId>,
 }
 
 pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: InputMode) {
-    let InputMode { over_area, clicks, keys_on, pane, now } = mode;
+    let InputMode { over_area, clicks, keys_on, pane, now, activate } = mode;
     let (pos, pressed, released, down, wheel, velocity, dt, (keys, repeats), focused, keys_down) = ctx.input(|i| {
         // The keyboard repeating a held key.
         let repeats: Vec<egui::Key> = i
@@ -498,6 +500,13 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
     p.hot.clone_from(&hot);
     if keys_on {
         claim_keys(p, ctx, doc, root, &repeats, now);
+    }
+    if let Some(id) = activate
+        && let Some(&(_, r)) = hot.iter().find(|h| h.0 == id)
+        && let Some(k) = find_trigger(doc, id, |t| *t == Trigger::OnClick)
+        && p.fire(id, k, Some(r), now)
+    {
+        return;
     }
     if p.fire_waiting(root, now) {
         return;

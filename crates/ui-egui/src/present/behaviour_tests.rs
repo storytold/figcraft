@@ -662,3 +662,75 @@ fn a_nested_instance_changed_back_shows_its_variant() {
 fn a_nested_instance_whose_outer_main_is_deleted_still_changes_and_back() {
     nested_change_to_and_back(true);
 }
+
+/// Accessible prototypes: the screen's click hotspots are controls in layer order, a click that
+/// navigates (or opens a link) a link and any other a button, named by their layers. Hidden layers
+/// and other triggers aren't. Tab reaches them, Enter or Space activates the focused one, and a
+/// screen reader's click activates any.
+#[test]
+fn click_hotspots_are_links_and_buttons_the_keyboard_and_screen_readers_activate() {
+    use egui::accesskit::{Action as AxAction, ActionRequest, Node, NodeId as AxId, Role, TreeId};
+    let mut s = Session::new();
+    let (a, b) = (frame(&mut s, "A", 0.0, 400.0, 300.0), frame(&mut s, "B", 500.0, 400.0, 300.0));
+    let menu = frame(&mut s, "Menu", 1000.0, 100.0, 100.0);
+    let instant = json!({"type": "instant"});
+    let go = rect(&mut s, "Go to B", a, [20.0, 20.0, 80.0, 40.0]);
+    on(&mut s, go, json!({"type": "onClick"}), json!({"type": "navigate", "dest": b}), instant.clone(), 0);
+    let open = rect(&mut s, "Open menu", a, [20.0, 100.0, 80.0, 40.0]);
+    on(&mut s, open, json!({"type": "onClick"}), json!({"type": "openOverlay", "dest": menu}), instant.clone(), 0);
+    let hidden = rect(&mut s, "Hidden", a, [20.0, 180.0, 80.0, 40.0]);
+    on(&mut s, hidden, json!({"type": "onClick"}), json!({"type": "navigate", "dest": b}), instant.clone(), 0);
+    ex(&mut s, "object.toggleVisible", json!({"ids": [hidden]}));
+    let hover = rect(&mut s, "Hover only", a, [200.0, 20.0, 80.0, 40.0]);
+    on(&mut s, hover, json!({"type": "onHover"}), json!({"type": "navigate", "dest": b}), instant, 0);
+
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let tree = |u: &mut Harness| -> Vec<(AxId, Node)> { u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes };
+    let nodes = tree(&mut u);
+    let find = |label: &str| nodes.iter().find(|(_, n)| n.label() == Some(label));
+    let (link, l) = find("Go to B").expect("the navigation hotspot is read");
+    let (button, o) = find("Open menu").expect("the overlay opener is read");
+    assert_eq!((l.role(), o.role()), (Role::Link, Role::Button));
+    assert!(l.supports_action(AxAction::Click) && o.supports_action(AxAction::Click), "both can be clicked by a screen reader");
+    assert!(find("Hidden").is_none() && find("Hover only").is_none(), "hidden layers and other triggers aren't controls");
+    let siblings = nodes.iter().find(|(_, n)| n.children().contains(link)).map(|(_, n)| n.children().to_vec()).expect("a parent");
+    let at = |id: &AxId| siblings.iter().position(|c| c == id);
+    assert!(at(link) < at(button), "in layer order");
+    let (link, button) = (*link, *button);
+
+    // Tab reaches the link, then the button; Enter on the button opens its overlay.
+    let press = |u: &mut Harness, key: Key| {
+        let k = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        u.frame(vec![k(true), k(false)]);
+    };
+    let focus = |u: &mut Harness| u.ctx.memory(|m| m.focused());
+    let mut order = vec![];
+    // (The window's tab bar and the player's own bar come first.)
+    for _ in 0..40 {
+        if order.len() == 2 {
+            break;
+        }
+        press(&mut u, Key::Tab);
+        u.frame(vec![]);
+        if let Some(f) = focus(&mut u).map(|f| AxId::from(f.value())).filter(|f| [link, button].contains(f) && !order.contains(f)) {
+            order.push(f);
+        }
+    }
+    assert_eq!(order, [link, button], "Tab reaches both, in layer order");
+    press(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert_eq!(presenter(&u)["overlays"], json!([menu]), "Enter opens the overlay");
+    assert_eq!(screen_name(&u), "A");
+
+    // After a restart, a screen reader's click on the link follows it.
+    press(&mut u, Key::R);
+    u.frame(vec![]);
+    assert_eq!(presenter(&u)["overlays"], json!([]));
+    let link = tree(&mut u).into_iter().find(|(_, n)| n.label() == Some("Go to B")).expect("the link").0;
+    u.frame(vec![Event::AccessKitActionRequest(ActionRequest { action: AxAction::Click, target_tree: TreeId::ROOT, target_node: link, data: None })]);
+    u.frame(vec![]);
+    assert_eq!(screen_name(&u), "B", "the screen reader's click navigates");
+}
