@@ -410,11 +410,11 @@ window's), and runs only reads while either holds. Each call is checked again by
 reaches, with that window's own mode, before anything starts, also a call that waited for a later
 frame or one that runs on a worker (a save, a video export): a separate window in Developer Mode
 refuses an edit or a save queued while it was in Design. A command-line agent gets
-the same tool list and refusals from FigCraft's endpoint, and when its conversation goes on in the
-other mode, the request starts with that mode's note (Developer Mode's, or that it is off again), until a
-turn in that mode has run to its end (a stopped or failed try sends it again),
-since a resumed conversation may not be given FigCraft's instructions again; its own tools (its shell, its file edits)
-are the program's and are not FigCraft's to limit. The panel says it is in Developer Mode above the
+the same tool list and refusals from FigCraft's endpoint. Every resumed Codex request states the
+current mode because Codex gets the system prompt only when the conversation starts. Other
+command-line agents receive a reminder when the mode changes. If that turn stops or fails, the
+next request states its mode even if the person has switched back. The program controls its own
+tools, including its shell and file edits. The panel says it is in Developer Mode above the
 composer, offers reading requests on an empty conversation, and leaves out the editing asks and the
 Versions setting. Switching back to Design gives the next request the full tool set again.
 

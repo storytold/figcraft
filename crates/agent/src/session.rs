@@ -100,8 +100,7 @@ pub struct Agent {
     pub workdir: Option<PathBuf>,
     /// The command-line agent's conversation to resume, and which program it belongs to.
     cli_session: Option<(ApiKind, String)>,
-    /// Whether that conversation's last turn read only (Developer Mode): a resumed conversation
-    /// may not be given its instructions again, so a turn in the other mode says so itself.
+    /// Last known mode of the command-line conversation. An interrupted switch can leave it unknown.
     cli_read_only: Option<bool>,
     /// FigCraft's tools served to a command-line agent, started on its first turn.
     endpoint: Option<crate::mcp_http::Endpoint>,
@@ -391,21 +390,15 @@ impl Agent {
         Ok(())
     }
 
-    /// The request a command-line agent is sent for `prompt`. A `resumed` conversation may not be
-    /// given FigCraft's instructions again (some programs take them on the first turn only), so a
-    /// turn whose mode differs from the conversation's last one starts with that mode's note:
-    /// Developer Mode's when it is on now, or that it is off again.
+    /// Codex skips the system prompt on resume, so each resumed request states its mode.
+    /// Other programs get an explicit reminder when their last known mode differs.
     fn cli_request(&self, prompt: &str, resumed: bool) -> String {
-        let now = self.turn_read_only.load(Ordering::Relaxed);
-        let note = match (resumed, self.cli_read_only) {
-            (true, Some(was)) if was != now => Some(if now { crate::readonly::NOTE } else { crate::readonly::LEFT_NOTE }),
-            // Its last mode unknown: Developer Mode is said again rather than taken for granted.
-            (true, None) if now => Some(crate::readonly::NOTE),
-            _ => None,
-        };
-        match note {
-            Some(note) => format!("{note}\n\n---\n\n{prompt}"),
-            None => prompt.to_string(),
+        let read_only = self.turn_read_only.load(Ordering::Relaxed);
+        if resumed && (self.provider.kind == ApiKind::Codex || self.cli_read_only != Some(read_only)) {
+            let note = if read_only { crate::readonly::NOTE } else { crate::readonly::LEFT_NOTE };
+            format!("{note}\n\n---\n\n{prompt}")
+        } else {
+            prompt.to_string()
         }
     }
 
@@ -457,15 +450,16 @@ impl Agent {
         self.took_cli_outcome(kind, read_only, outcome, out)
     }
 
-    /// Take in what a command-line turn in mode `read_only` came to; `true` when the person
-    /// stopped it. Its mode counts as the conversation's only once the turn ran to its end: one
-    /// stopped or failed (perhaps before the program started) leaves the note for the next try.
+    /// Record the launcher's result and report whether the person stopped the turn.
     fn took_cli_outcome(&mut self, kind: ApiKind, read_only: bool, outcome: crate::cli::Outcome, out: &dyn Fn(ChatEvent)) -> Result<bool, String> {
         if let Some(s) = outcome.session {
             self.cli_session = Some((kind, s));
         }
         if !outcome.stopped && outcome.error.is_none() {
             self.cli_read_only = Some(read_only);
+        } else if self.cli_read_only != Some(read_only) {
+            // The program may have received the new mode before the turn was interrupted.
+            self.cli_read_only = None;
         }
         self.usage.input = self.usage.input.saturating_add(outcome.usage.input);
         self.usage.output = self.usage.output.saturating_add(outcome.usage.output);
@@ -1827,53 +1821,60 @@ mod tests {
 
     #[test]
     fn a_resumed_command_line_conversation_is_told_when_developer_mode_changes() {
-        let mut agent = agent_for("https://api.example.com/v1", "m");
-        agent.cli_session = Some((ApiKind::Codex, "s-1".into()));
-        // How the launcher ended a turn: it ran to its end, the person stopped it before the
-        // program started (the conversation's id comes back unchanged), or it couldn't start.
-        #[derive(Clone, Copy)]
+        use crate::readonly::{LEFT_NOTE, NOTE};
+
         enum End {
             Ran,
             Stopped,
             Failed,
         }
-        // One conversation, as `cli_pass` runs its turns: the mode each turn reads in, and
-        // whether its request starts with Developer Mode's note, with the note that it is off,
-        // or with neither.
-        let mut turn = |read_only: bool, end: End| {
-            agent.turn_read_only.store(read_only, Ordering::Relaxed);
-            let sent = agent.cli_request("next", agent.cli_session.is_some());
-            let outcome = crate::cli::Outcome {
-                session: Some("s-1".into()),
-                usage: Usage::default(),
-                stopped: matches!(end, End::Stopped),
-                error: matches!(end, End::Failed).then(|| "can't start Codex".to_string()),
-            };
-            let _ = agent.took_cli_outcome(ApiKind::Codex, read_only, outcome, &|_| {});
-            (sent.starts_with(crate::readonly::NOTE), sent.starts_with(crate::readonly::LEFT_NOTE), sent.ends_with("next"))
-        };
-        assert_eq!(turn(false, End::Ran), (false, false, true), "Design, as it started: the prompt alone");
-        assert_eq!(turn(true, End::Stopped), (true, false, true), "into Developer Mode: its note comes first");
-        assert_eq!(turn(true, End::Failed), (true, false, true), "stopped before it reached the program: sent again");
-        assert_eq!(turn(true, End::Ran), (true, false, true), "and again, until a turn ran");
-        assert_eq!(turn(true, End::Ran), (false, false, true), "still in it: not again");
-        assert_eq!(turn(false, End::Stopped), (false, true, true), "back to Design: the note no longer holds");
-        assert_eq!(turn(false, End::Ran), (false, true, true), "said again after the stopped try");
-        assert_eq!(turn(false, End::Ran), (false, false, true), "and once a turn ran, that is enough");
-
-        // A new conversation gets the mode in its instructions instead.
-        agent.turn_read_only.store(true, Ordering::Relaxed);
-        assert_eq!(agent.cli_request("first", false), "first");
-
-        // The mode is kept with a saved conversation, so reopened it is still told of a change.
         let dir = std::env::temp_dir().join(format!("figcraft-cli-mode-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("chat.context.json");
-        agent.save_history(&path).expect("saved");
-        let mut back = agent_for("https://api.example.com/v1", "m");
-        back.load_history(&path).expect("loaded");
-        back.turn_read_only.store(true, Ordering::Relaxed);
-        assert!(back.cli_request("next", true).starts_with(crate::readonly::NOTE), "it was in Design when saved");
+
+        for kind in [ApiKind::Codex, ApiKind::ClaudeCode, ApiKind::OpenCode] {
+            let mut agent = agent_for("https://api.example.com/v1", "m");
+            agent.provider.kind = kind;
+            let mut turn = |read_only: bool, note: Option<&str>, end: End| {
+                agent.turn_read_only.store(read_only, Ordering::Relaxed);
+                let request = agent.cli_request("next", agent.cli_session.is_some());
+                if let Some(note) = note {
+                    assert!(request.starts_with(note) && request.ends_with("next"), "{kind:?}: {request}");
+                } else {
+                    assert_eq!(request, "next", "{kind:?}");
+                }
+                let outcome = crate::cli::Outcome {
+                    session: Some("s-1".into()),
+                    usage: Usage::default(),
+                    stopped: matches!(end, End::Stopped),
+                    error: matches!(end, End::Failed).then(|| "could not start".to_string()),
+                };
+                let _ = agent.took_cli_outcome(kind, read_only, outcome, &|_| {});
+            };
+
+            turn(false, None, End::Ran);
+            // The program got the Developer Mode note and started answering before Stop.
+            // Switch straight back to Design in the same conversation.
+            turn(true, Some(NOTE), End::Stopped);
+            turn(false, Some(LEFT_NOTE), End::Ran);
+            turn(false, (kind == ApiKind::Codex).then_some(LEFT_NOTE), End::Ran);
+
+            // Retry in Developer Mode until a turn completes.
+            turn(true, Some(NOTE), End::Stopped);
+            turn(true, Some(NOTE), End::Failed);
+            turn(true, Some(NOTE), End::Ran);
+            turn(true, (kind == ApiKind::Codex).then_some(NOTE), End::Ran);
+            // Stop in Design and switch back to Developer Mode after reopening the chat.
+            turn(false, Some(LEFT_NOTE), End::Stopped);
+
+            agent.save_history(&path).expect("saved");
+            let mut back = agent_for("https://api.example.com/v1", "m");
+            back.provider.kind = kind;
+            back.load_history(&path).expect("loaded");
+            back.turn_read_only.store(true, Ordering::Relaxed);
+            assert!(back.cli_request("next", back.cli_session.is_some()).starts_with(NOTE), "{kind:?} resumed in Developer Mode");
+            assert_eq!(back.cli_request("first", false), "first", "new sessions get the system prompt");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
