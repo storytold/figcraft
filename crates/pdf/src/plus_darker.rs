@@ -379,6 +379,10 @@ fn draw_roots(scene: &Document, roots: &[NodeId], view: &View, under: Option<&ba
         masking: false,
         dark_sections: false,
         bounds: &bounds,
+        page_at: (view.origin.0 * view.scale, view.origin.1 * view.scale),
+        cache: None,
+        images: 0,
+        accelerate: false,
     };
     // Counting depth from the page, as the export's own walk does.
     figcraft_render::at_layer_depth(0, || {

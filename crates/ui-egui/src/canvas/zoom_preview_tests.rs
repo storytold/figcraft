@@ -96,6 +96,8 @@ pub(super) fn job(doc: &Arc<Document>, page: NodeId, uid: u64, view: View) -> Jo
         highlighter_generation: None,
         live: Default::default(),
         zoom_preview: true,
+        refine: false,
+        gpu: false,
         at: Instant::now(),
     }
 }
@@ -448,7 +450,9 @@ fn a_highlighter_render_delivered_after_escape_cannot_enter_the_page_cache() {
         }
         w.poll().expect("a finished render in the queue")
     };
-    let submit = |app: &mut crate::FigApp, w: &mut Worker| super::request_render(app, w, &ctx, 1.0, 256, None, None);
+    let submit = |app: &mut crate::FigApp, w: &mut Worker| {
+        let _ = super::request_render(app, w, &ctx, 1.0, 256, None, None, false);
+    };
     submit(&mut app, &mut worker);
     let clean = queued(&mut worker);
     let clean_seq = clean.seq;

@@ -13,7 +13,7 @@ use tiny_skia::{FillRule, FilterQuality, IntRect, Mask, MaskType, Pixmap, Pixmap
 use crate::backdrop::{self, Under};
 use crate::boolean::{PathCache, locked};
 use crate::paint::{Prepared, composite, prepare_at, ts_blend};
-use crate::{blur, grain, lod, shadow};
+use crate::{blur, grain, layers, lod, shadow};
 
 /// Shared state for one render.
 #[derive(Clone, Copy)]
@@ -43,6 +43,18 @@ pub struct Ctx<'a, 'd> {
     pub live: crate::Live,
     /// Paint bounds already worked out in this render.
     pub bounds: &'a Bounds<'d>,
+    /// Device pixels (page coordinates × scale) of the pixmap's top-left pixel: layer pixels are
+    /// anchored on the page's grid, so they don't depend on where a view or band cuts them.
+    pub page_at: (f64, f64),
+    /// The document's id when isolated layers may be kept between renders (the canvas; see
+    /// [`crate::layers`]), `None` for renders that must be independent (exports, thumbnails).
+    pub cache: Option<u64>,
+    /// [`layers::images_id`] of the document when layers may be kept (0 otherwise): an image that
+    /// arrived after a layer was drawn must not leave it reused.
+    pub images: u64,
+    /// Whether the raster effects may run on the window's GPU ([`crate::Options::accelerate`]): the
+    /// canvas with its GPU preference on, never an export.
+    pub accelerate: bool,
     /// Drawing only what a pass-through layer casts its shadows from, before it draws again onto
     /// the canvas: layers inside don't draw twice themselves (nested, the draws would double at
     /// each level).
@@ -552,7 +564,7 @@ pub fn stroke_fill(doc: &Document, n: &Node) -> Option<(Arc<BezPath>, FillRule)>
 }
 
 /// Even-odd ring paths need the even-odd rule; everything else non-zero.
-pub(crate) fn stroke_rule(n: &Node, closed: bool) -> FillRule {
+pub fn stroke_rule(n: &Node, closed: bool) -> FillRule {
     if n.stroke.sides.is_some() || (n.stroke.dashes.is_empty() && closed && n.stroke.align != StrokeAlign::Center) {
         FillRule::EvenOdd
     } else {
@@ -887,16 +899,22 @@ pub fn paint_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
     Some(figcraft_geom::transform_rect_bbox(world, local))
 }
 
+/// What node `id` paints, in page coordinates, without its effects' margin: the rectangle its
+/// isolated layer is drawn into, and what a shadow cast by that layer is cropped to.
+pub fn layer_bounds(doc: &Document, id: NodeId) -> Option<Rect> {
+    paint_bounds(doc, id)
+}
+
 /// The local → page map of a layer drawn at `xf` (local → device): the view's scale taken out.
 fn to_page(ctx: &Ctx, xf: Affine) -> Affine {
     if ctx.scale.is_finite() && ctx.scale > 0.0 { Affine::scale(1.0 / ctx.scale) * xf } else { xf }
 }
 
 /// Whether drop shadows are all that asks for a layer of `n`'s own (see [`needs_layer`]): it is
-/// opaque, blends as its parent does and has no other effect, and its shadows blend normally
-/// (or add nothing). Shadows that blend by another mode are a group among themselves first,
-/// which the layer's path makes.
-fn shadows_only(n: &Node) -> bool {
+/// Whether drop shadows are all that asks for a layer of `n`'s own (see [`needs_layer`]) and its
+/// shadows blend normally (or add nothing), so they can be cast from its outlines alone: the GPU
+/// canvas mirrors this to cast such shadows from the silhouette, exactly as the CPU does.
+pub fn shadows_only(n: &Node) -> bool {
     n.opacity >= 0.999
         && matches!(n.blend, BlendMode::Normal | BlendMode::PassThrough)
         && !n.isolates_children()
@@ -953,6 +971,36 @@ fn int_rect(r: Rect, limit: (u32, u32)) -> Option<IntRect> {
 
 /// The most a layer reaches past the view for its effects, in device pixels.
 const MAX_EFFECT_MARGIN_PX: f64 = 2048.0;
+
+/// A layer's rect in page device pixels: its paint bounds rounded out, when it's small enough to
+/// keep (see [`layers`]).
+fn whole_layer(dev: Rect) -> Option<(f64, f64, f64, f64)> {
+    let (x0, y0) = (dev.x0.floor(), dev.y0.floor());
+    let (w, h) = (dev.x1.ceil() - x0, dev.y1.ceil() - y0);
+    let fits = w >= 1.0 && h >= 1.0 && w <= 16_384.0 && h <= 16_384.0 && w * h <= layers::MAX_LAYER_PIXELS;
+    (fits && x0.is_finite() && y0.is_finite()).then_some((x0, y0, w, h))
+}
+
+/// A layer's rect in page device pixels: `(x0, y0, w, h)`.
+type LayerRect = (f64, f64, f64, f64);
+
+/// The rect of a layer to draw: `settled`, the cache key once the layer is drawn a second time
+/// unchanged, keeps the whole layer when it fits ([`whole_layer`]); else the layer is cut to the
+/// visible area of `dev` in `view`. Also returns the key to keep it under, when the whole of it is
+/// drawn (and so may be kept).
+fn layer_keep_rect(settled: Option<(u64, u64)>, dev: Rect, view: Rect) -> (LayerRect, Option<(u64, u64)>) {
+    let whole = settled.and_then(|_| whole_layer(dev));
+    let kept = settled.filter(|_| whole.is_some());
+    let rect = match whole {
+        Some(r) => r,
+        None => {
+            let vis = dev.intersect(view);
+            let (x0, y0) = (vis.x0.floor(), vis.y0.floor());
+            (x0, y0, vis.x1.ceil() - x0, vis.y1.ceil() - y0)
+        }
+    };
+    (rect, kept)
+}
 
 thread_local! {
     /// How deep the layer being drawn on this thread is. A pattern fill draws its source inside the
@@ -1052,23 +1100,32 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     // Isolated layer covering the node's paint bounds, clipped to the visible area + margin. Its
     // origin can be negative (inside the margin); the size counts from there, or a layer starting
     // above or left of the pixmap came out short by the margin (a band missing at its far edge).
+    //
+    // Layers are rasterised on the page's device pixel grid (not the pixmap's), so the ones that
+    // didn't change can be kept between frames and composited again: a drag then redraws the layers
+    // that moved, not every layer in the damaged area.
+    let page_xf = Affine::translate((ctx.page_at.0, ctx.page_at.1)) * xf;
+    let key = layers::cacheable(ctx, n).then(|| layers::key(ctx, n, page_xf));
+    // The kept entry holds this node, so its address can't be reused by another one (see
+    // [`layers::key`]).
+    let root = key.and_then(|_| ctx.doc.node_arc(id)).cloned();
+    if let (Some(key), Some(root)) = (key, &root)
+        && let Some(hit) = layers::get(key, root)
+    {
+        let at = (hit.anchor.0 - ctx.page_at.0.round() as i32, hit.anchor.1 - ctx.page_at.1.round() as i32);
+        for sh in &hit.shadows {
+            composite(pix, at, &sh.pix, sh.opacity, sh.blend);
+        }
+        composite(pix, at, &hit.pix, n.opacity.clamp(0.0, 1.0), n.blend);
+        return;
+    }
     // Drop shadows cast from the layer's outline need none of its pixels: the layer then ends
     // where the pixmap does (plus what its other effects read), however far the shadows reach.
     let cast_outline = outline_cast(ctx.doc, n, ctx.lod);
     if let Some(outlines) = &cast_outline
         && shadows_only(n)
     {
-        // Nothing else asks for a layer: the shadows go onto the pixmap and the node over them.
-        let cover = shadow::hiding_cover(ctx.doc, n);
-        let hidden = shadows_hidden(n, xf, (pw, ph));
-        for s in n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::DropShadow(s) = &e.kind { Some(s) } else { None }) {
-            if (!hidden || s.show_behind)
-                && let Some((sh, at)) = shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), 1.0)
-            {
-                composite(pix, at, &sh, 1.0, s.blend);
-            }
-        }
-        draw_content(ctx, pix, n, xf, depth, None);
+        draw_outline_shadows_only(ctx, pix, n, xf, outlines, (pw, ph), depth);
         return;
     }
     let view = match &cast_outline {
@@ -1078,9 +1135,21 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         }
         None => view,
     };
-    let vis = dev.intersect(view);
-    let (x0, y0) = (vis.x0.floor(), vis.y0.floor());
-    let (w, h) = (vis.x1.ceil() - x0, vis.y1.ceil() - y0);
+    // A layer in a blend mode of its own whose shadows blend by another mode is drawn as a group
+    // below (main's correct path); it isn't kept between frames (its shadows are part of what it
+    // draws, and the cache stores them one by one, as they lie under the layer).
+    let blended = n.blend != BlendMode::PassThrough
+        && n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.blend != BlendMode::Normal && s.color.a > 0.0));
+    // Drawn a second time unchanged, a layer is kept whole; the first sight of it (and a layer
+    // changing every frame, a drag) is cut to what this render needs, as it always was. A layer
+    // too big to keep is always cut to the view, so keeping that crop would leave the rest of it
+    // missing once the view moves over it. Only layers whose shadows come from their pixels (not
+    // their outline) and that blend as a layer can be kept.
+    let settled = key.filter(|k| root.is_some() && !blended && cast_outline.is_none() && layers::settled(*k));
+    let (whole, kept) = layer_keep_rect(settled, dev, view);
+    let (x0, y0, w, h) = whole;
+    // The kept layer's place on the page (whole device pixels: `cacheable` checked it).
+    let anchor = (x0 as i32 + ctx.page_at.0.round() as i32, y0 as i32 + ctx.page_at.1.round() as i32);
     if !(x0.is_finite() && y0.is_finite() && w >= 1.0 && h >= 1.0) {
         return;
     }
@@ -1090,7 +1159,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     // Nested layers hold their pixmaps while the ones inside them draw: within one budget.
     let Some(_held) = crate::layer_budget::Held::take(lw, lh, 1) else { return };
     let Some(mut layer) = Pixmap::new(lw, lh) else { return };
-    let lxf = Affine::translate((-f64::from(lx), -f64::from(ly))) * xf;
+    let lxf = Affine::translate((-x0, -y0)) * xf;
     let shape = node_outline(ctx.doc, n);
     // Background blur and glass: the whole backdrop under the layer (every surface below this
     // one, composited), through the shape, under the content.
@@ -1110,6 +1179,11 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     let op = n.opacity.clamp(0.0, 1.0);
     // Drawn onto the canvas after its shadows, the layer below is only what they are cast from.
     let through = !ctx.casting && blends_through(ctx.doc, n, casts || first_back.is_some());
+    // A `through` layer draws its children straight onto the backdrop after its shadows; the kept
+    // composite would instead store the isolated shadow caster and return before that, so the group
+    // could change appearance once the cache warms. Never keep such a layer (drop `kept`, so neither
+    // the shadow nor the layer is stored and the `through` path below always runs).
+    let kept = kept.filter(|_| !through);
     {
         // Inner shadows paint over the fills, under the children and strokes: cast from around the
         // outline, or around the fills' pixels where images paint their own alpha.
@@ -1118,8 +1192,8 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             for e in n.effects.iter().filter(|e| e.visible) {
                 if let EffectKind::InnerShadow(s) = &e.kind
                     && let Some(inner) = match &fills {
-                        Some(f) => shadow::inner_shadow_of(f, ctx.scale, s),
-                        None => shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, s)),
+                        Some(f) => shadow::inner_shadow_of(f, ctx.scale, s, ctx.accelerate),
+                        None => shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, s, ctx.accelerate)),
                     }
                 {
                     // Blended by its own mode with the fills under it (a linear burn darkens them).
@@ -1142,7 +1216,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let cover = layer.clone();
         for e in n.effects.iter().filter(|e| e.visible) {
             if let EffectKind::InnerShadow(s) = &e.kind
-                && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, s)
+                && let Some(sh) = shadow::inner_shadow_of(&cover, ctx.scale, s, ctx.accelerate)
             {
                 composite(&mut layer, (0, 0), &sh, 1.0, s.blend);
             }
@@ -1157,9 +1231,9 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
     // lie under it as one (two linear-burn shadows darken where they overlap, not the backdrop
     // under them). A pass-through layer's blend by their modes with the backdrop. A shadow that
     // adds nothing (fully transparent) doesn't make the others a group. Past the layer budget
-    // they lie under the layer one by one.
-    let blended = n.blend != BlendMode::PassThrough
-        && n.effects.iter().any(|e| e.visible && matches!(&e.kind, EffectKind::DropShadow(s) if s.blend != BlendMode::Normal && s.color.a > 0.0));
+    // they lie under the layer one by one. (`blended`, above, is whether they are such a group; a
+    // blended layer isn't kept between frames.)
+    let mut shadows: Vec<layers::ShadowPart> = Vec::new();
     if let Some(outlines) = &cast_outline {
         let cover = shadow::hiding_cover(ctx.doc, n);
         let shadows: Vec<_> = n
@@ -1168,7 +1242,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
             .filter(|e| e.visible)
             .filter_map(|e| match &e.kind {
                 EffectKind::DropShadow(s) => {
-                    shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), op)
+                    shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), op, ctx.accelerate)
                         .map(|sh| (sh, s.blend))
                 }
                 _ => None,
@@ -1214,11 +1288,16 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let mut group = held.as_ref().and_then(|_| Pixmap::new(lw, lh));
         for e in n.effects.iter().filter(|e| e.visible) {
             if let EffectKind::DropShadow(s) = &e.kind
-                && let Some(sh) = shadow::drop_shadow(&caster, s)
+                && let Some(sh) = shadow::drop_shadow(&caster, s, ctx.accelerate)
             {
-                match group.as_mut() {
-                    Some(g) => composite(g, (0, 0), &sh, 1.0, s.blend),
-                    None => composite(pix, (lx, ly), &sh, op, s.blend),
+                if kept.is_some() {
+                    // Kept with the layer: the next frame composites it instead of drawing it.
+                    shadows.push(layers::ShadowPart { pix: sh, opacity: op, blend: s.blend });
+                } else {
+                    match group.as_mut() {
+                        Some(g) => composite(g, (0, 0), &sh, 1.0, s.blend),
+                        None => composite(pix, (lx, ly), &sh, op, s.blend),
+                    }
                 }
             }
         }
@@ -1234,6 +1313,15 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         }
         layer_effects(ctx, &mut layer, n, id, lxf);
     }
+    if let (Some(key), Some(root)) = (kept, root) {
+        let made = Arc::new(layers::Layer { pix: layer, anchor, shadows });
+        layers::put(key, root, Arc::clone(&made));
+        for sh in &made.shadows {
+            composite(pix, (lx, ly), &sh.pix, sh.opacity, sh.blend);
+        }
+        composite(pix, (lx, ly), &made.pix, op, n.blend);
+        return;
+    }
     if through {
         // A pass-through layer whose only effects are shadows isn't a group: once its shadows lie
         // under it, what it paints blends by its own modes with the backdrop, as without them
@@ -1241,7 +1329,7 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         let inner = |p: &mut Pixmap| {
             for e in n.effects.iter().filter(|e| e.visible) {
                 if let EffectKind::InnerShadow(s) = &e.kind
-                    && let Some(inner) = shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, s))
+                    && let Some(inner) = shape.as_ref().and_then(|sh| shadow::inner_shadow(sh, lw, lh, lxf, ctx.scale, s, false))
                 {
                     composite(p, (lx, ly), &inner, 1.0, s.blend);
                 }
@@ -1252,6 +1340,24 @@ fn draw_layer(ctx: &Ctx, pix: &mut Pixmap, n: &Node, parent_xf: Affine, depth: u
         return;
     }
     composite(pix, (lx, ly), &layer, op, n.blend);
+}
+
+/// A layer whose only effects are drop shadows cast from its outline: they go onto `pix` under the
+/// node's content, and the node over them — no separate layer (see the early return in
+/// [`draw_layer`]). `pw` × `ph`: the pixmap's size.
+#[allow(clippy::too_many_arguments)]
+fn draw_outline_shadows_only(ctx: &Ctx, pix: &mut Pixmap, n: &Node, xf: Affine, outlines: &[shadow::Outline], (pw, ph): (u32, u32), depth: usize) {
+    let cover = shadow::hiding_cover(ctx.doc, n);
+    let hidden = shadows_hidden(n, xf, (pw, ph));
+    for s in n.effects.iter().filter(|e| e.visible).filter_map(|e| if let EffectKind::DropShadow(s) = &e.kind { Some(s) } else { None }) {
+        if (!hidden || s.show_behind)
+            && let Some((sh, at)) =
+                shadow::outline_drop_shadow(outlines, cover.as_deref().unwrap_or(outlines), s, xf, ctx.scale, (pw, ph), 1.0, ctx.accelerate)
+        {
+            composite(pix, at, &sh, 1.0, s.blend);
+        }
+    }
+    draw_content(ctx, pix, n, xf, depth, None);
 }
 
 /// Whether pass-through layer `n` draws straight onto the canvas after its shadows instead of as
@@ -1292,14 +1398,14 @@ fn backdrop_layer(ctx: &Ctx, pix: &Pixmap, n: &Node, sh: &shadow::Outline, at: (
     let pad = backdrop::pad(n, ctx.scale);
     let p = i32::try_from(pad).unwrap_or(0);
     let back = backdrop::backdrop(pix, ctx.under, lx.saturating_sub(p), ly.saturating_sub(p), lw + pad * 2, lh + pad * 2)?;
-    backdrop::effects(n, backdrop::EffectFrame { shape: sh, back: &back, pad, size: (lw, lh), xf: lxf, scale: ctx.scale })
+    backdrop::effects(n, backdrop::EffectFrame { shape: sh, back: &back, pad, size: (lw, lh), xf: lxf, scale: ctx.scale, accelerate: ctx.accelerate })
 }
 
 /// Node `n`'s layer blur, noise, texture and shader on its `layer`, in list order.
 fn layer_effects(ctx: &Ctx, layer: &mut Pixmap, n: &Node, id: NodeId, lxf: Affine) {
     for e in n.effects.iter().filter(|e| e.visible) {
         match &e.kind {
-            EffectKind::LayerBlur(b) => blur::apply(layer, b, (n.width, n.height), lxf, ctx.scale),
+            EffectKind::LayerBlur(b) => blur::apply(layer, b, (n.width, n.height), lxf, ctx.scale, ctx.accelerate),
             EffectKind::Noise(nz) => {
                 let (seed, at) = GrainAnchor::resolve(nz.anchor, id);
                 grain::noise(layer, nz, lxf * at, seed);

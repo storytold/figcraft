@@ -27,6 +27,17 @@ upgrade identity and the original registration inventory recorded in `install-po
 The release packaging script runs the compiled checker before signing. Packaging CI runs the
 small fixture builds without compiling the Rust application.
 
+## Shader compiler
+
+Windows packages are built without a bundled shader compiler: Direct3D 12 compiles the canvas
+effects' shaders with FXC, which is part of Windows. Microsoft's DXC is faster (FXC's optimizer can
+spend a while over the box blur before the window's first frame), but no correct package can ship
+it: its `dxil.dll` is under Microsoft's proprietary terms, a licence off the repository's
+allowlist, and `dxcompiler.dll` without the signed `dxil.dll` produces unsigned DXIL that D3D12
+rejects on an end-user machine. Builds from source may compile with any DXC they have
+(`WGPU_DX12_COMPILER`); this is Windows-only: macOS (Metal) and Linux (Vulkan/OpenGL) compile
+their shaders with the system's compiler.
+
 Never install or distribute the `NOT-INSTALLABLE.msi` fixtures as an app. Passing these checks
 does not prove real installation, elevation, legacy-version upgrades, registry writes, optional
 shortcut/menu behaviour, cancellation, rollback or uninstall. Those still require the real

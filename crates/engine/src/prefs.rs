@@ -113,6 +113,10 @@ pub struct Prefs {
     /// Reduce motion: the interface's own animations are off (the system's setting turns them off
     /// too). Prototype transitions still play.
     pub reduce_motion: bool,
+    /// Draw the canvas with the GPU rasterizer (`figcraft-gpu`) on desktop where it can, leaving
+    /// the frames it can't draw exactly to the CPU renderer. Off by default: the CPU renderer is
+    /// the reference, and a device without a usable adapter or textures large enough stays on it.
+    pub gpu_canvas: bool,
     /// The navigation bar at the window's edge (Main menu, File, Assets, Variables) hides: the
     /// canvas takes its width, and it shows over the layers panel while the pointer is at that edge.
     pub nav_bar_auto_hide: bool,
@@ -328,6 +332,7 @@ impl Default for Prefs {
             user_name: cmd::comment::DEFAULT_AUTHOR.into(),
             was_default_name: false,
             reduce_motion: false,
+            gpu_canvas: false,
             nav_bar_auto_hide: false,
             ui_scale: 1.0,
             auto_save: false,

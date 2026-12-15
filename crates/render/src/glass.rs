@@ -767,6 +767,278 @@ fn whole_shape(shape: &Outline, xf: Affine, m: u32, r: usize) -> Option<(Arc<Edg
     Some((slot.get_or_init(|| compute().map(Arc::new)).clone()?, shift))
 }
 
+/// The part of a pane's pixels that depends only on its shape, its size and the zoom — not on
+/// where it sits or what is behind it: its coverage's distance field and the normals smoothed from
+/// it. A drag moves a pane without changing any of that, so every frame after the first finds them
+/// (a render from scratch would work them out again). An accelerator keeps them as textures.
+struct PaneGeometry {
+    /// What it was worked out from, compared exactly on the way in.
+    shape: Outline,
+    key: Key,
+    /// Which geometry this is, for an accelerator keeping it as textures.
+    id: u64,
+    /// The coverage's alpha, `cw` × `ch`.
+    cw: usize,
+    ch: usize,
+    alpha: Vec<u8>,
+    dist: Vec<f32>,
+    normals: Vec<(f32, f32)>,
+    /// The inward direction the backdrop bends along at each pixel (towards the core, or along
+    /// the normal for a shape too big to work one out); `None` where it is the normal.
+    toward: Option<Vec<(f32, f32)>>,
+    /// What it takes, for the cache's budget.
+    bytes: usize,
+}
+
+/// Kept geometry, least recently used first.
+static GEOMETRY: OnceLock<Mutex<Vec<Arc<PaneGeometry>>>> = OnceLock::new();
+
+/// Keys worked out lately: a pane's geometry is kept once it is asked for again, so a resize or a
+/// zoom (a new shape every frame) doesn't fill the cache with what is never reused.
+static SEEN_GEOMETRY: OnceLock<Mutex<std::collections::VecDeque<Key>>> = OnceLock::new();
+
+/// The most keys remembered (a few panes' bands, a few frames back).
+const SEEN_MAX: usize = 64;
+
+/// What a pane's geometry is keyed by: its coverage's size, the margin and smoothing, and the grid
+/// it is rasterised on.
+type Key = (u32, u32, u32, usize, [u64; 6]);
+
+/// The most the kept geometry may take (bytes; an entry is about 12 bytes a pixel).
+const GEOMETRY_BUDGET: usize = 64 << 20;
+
+/// The transform a pane's pixels are rasterised with, bit for bit: a render that cuts the pane
+/// (a band, a patch) shifts it, while moving the pane leaves it alone.
+fn grid(xf: Affine) -> [u64; 6] {
+    xf.as_coeffs().map(f64::to_bits)
+}
+
+/// The next id for a pane's geometry (an accelerator keeps it as textures, worked out once).
+fn next_geometry_id() -> u64 {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The geometry of a pane with `cov`erage (its shape through `xf`, grown by `m` each way, smoothed
+/// over `r` pixels), from the cache when this pane was drawn before. `reach`: how far in from the
+/// edge the bend heads towards the core (the bend directions depend on it, not on the placement).
+fn geometry(shape: &Outline, xf: Affine, m: u32, r: usize, cov: &Pixmap, reach: f32) -> Arc<PaneGeometry> {
+    let (cw, ch) = (cov.width(), cov.height());
+    let key: Key = (cw, ch, m, r, grid(xf));
+    let cache = GEOMETRY.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut kept) = cache.lock()
+        && let Some(i) = kept.iter().position(|g| g.key == key && g.shape == *shape)
+    {
+        let g = kept.remove(i);
+        kept.push(g.clone());
+        return g;
+    }
+    let dist = inside_distance(cov);
+    let normals = smooth_normals(&dist, cw as usize, ch as usize, r);
+    let toward = bend_directions(&dist, cw as usize, ch as usize, reach, r);
+    let alpha: Vec<u8> = cov.data().chunks_exact(4).map(|p| p.get(3).copied().unwrap_or(0)).collect();
+    let bytes = alpha.len()
+        + dist.len() * std::mem::size_of::<f32>()
+        + normals.len() * std::mem::size_of::<(f32, f32)>()
+        + toward.len() * std::mem::size_of::<(f32, f32)>();
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let g =
+        Arc::new(PaneGeometry { shape: shape.clone(), key, id, cw: cw as usize, ch: ch as usize, alpha, dist, normals, toward: Some(toward), bytes });
+    // Kept from the second sight on: a moving pane asks for its geometry every frame, while a
+    // resize or a zoom never asks twice (keeping those would only fill memory).
+    if seen_geometry(&key)
+        && bytes <= GEOMETRY_BUDGET
+        && let Ok(mut kept) = cache.lock()
+    {
+        let mut total: usize = kept.iter().map(|g| g.bytes).sum();
+        while total.saturating_add(bytes) > GEOMETRY_BUDGET && !kept.is_empty() {
+            total = total.saturating_sub(kept.remove(0).bytes);
+        }
+        kept.push(g.clone());
+    }
+    g
+}
+
+/// Whether `key` was worked out before (remembering it for the next time).
+fn seen_geometry(key: &Key) -> bool {
+    let seen = SEEN_GEOMETRY.get_or_init(|| Mutex::new(std::collections::VecDeque::new()));
+    let Ok(mut seen) = seen.lock() else { return false };
+    if seen.contains(key) {
+        return true;
+    }
+    if seen.len() >= SEEN_MAX {
+        seen.pop_front();
+    }
+    seen.push_back(*key);
+    false
+}
+
+/// A pane's shape-only part — kept between frames by [`geometry`] — and the shader's parameters:
+/// everything but the frosted backdrop. The GPU canvas draws it from a backdrop texture; the CPU
+/// path blurs its backdrop and paints with it.
+pub struct GlassPane {
+    geometry: Arc<PaneGeometry>,
+    pub m: u32,
+    pub w: u32,
+    pub h: u32,
+    pub pad: u32,
+    /// The lens core depth and the bevel (pixels): past `depth + bevel` nothing bends.
+    pub depth: f32,
+    pub bevel: f32,
+    pub refraction: f32,
+    /// `dispersion × Glass::DISPERSION_SPREAD` (the channel split share), and `splay` (0–1).
+    pub dispersion: f32,
+    pub splay: f32,
+    pub band: f32,
+    pub reach: f32,
+    pub floor: f32,
+    pub fall: f32,
+    pub intensity: f32,
+    pub light: (f32, f32),
+    /// The layer's centre in the pane's pixel frame, which `splay` bends away from.
+    pub centre: (f32, f32),
+    /// The deviation the backdrop is blurred by before the pane refracts it (pixels).
+    pub frost_sigma: f64,
+}
+
+impl GlassPane {
+    /// The coverage's alpha, `cw` × `ch`.
+    pub fn alpha(&self) -> &[u8] {
+        &self.geometry.alpha
+    }
+    /// The distance to the outline, inside it (pixels).
+    pub fn dist(&self) -> &[f32] {
+        &self.geometry.dist
+    }
+    /// The inward normals, smoothed from the distance field.
+    pub fn normals(&self) -> &[(f32, f32)] {
+        &self.geometry.normals
+    }
+    /// The inward direction the backdrop bends along (towards the core, or along the normal for a
+    /// shape too big to work one out).
+    pub fn toward(&self) -> &[(f32, f32)] {
+        self.geometry.toward.as_deref().unwrap_or(&self.geometry.normals)
+    }
+    pub fn cw(&self) -> usize {
+        self.geometry.cw
+    }
+    pub fn ch(&self) -> usize {
+        self.geometry.ch
+    }
+    /// Which geometry this is (an accelerator keeps it as textures).
+    pub fn geometry_id(&self) -> u64 {
+        self.geometry.id
+    }
+}
+
+/// The furthest in (pixels) the rim light is worth half a level or more: where
+/// `255 × intensity × e^(−d / band)` falls to 0.5, at most [`MAX_LIGHT_PX`] (0 for no light).
+fn light_reach(band: f64, intensity: f64) -> f64 {
+    let k = 255.0 * intensity / 0.5;
+    if k > 1.0 && band.is_finite() { (band * k.ln()).min(MAX_LIGHT_PX) } else { 0.0 }
+}
+
+/// The light reaches no further in than this many pixels (a wide light on a deep pane at a high
+/// zoom would otherwise need a huge margin of coverage around every cut).
+const MAX_LIGHT_PX: f64 = 512.0;
+
+/// The shape-only part of a `w` × `h` layer's glass whose `shape` maps through `xf` (local → layer
+/// pixels), at `scale` device pixels per unit; `None` when nothing can be drawn. `rect`: the rounded
+/// rectangle the shape is, when it is one, so the CPU (and the accelerator) work its fields out in
+/// closed form — the same pixels wherever a render cuts it and whatever the coverage says.
+pub fn pane(g: &Glass, shape: &Outline, rect: Option<RoundedRect>, w: u32, h: u32, xf: Affine, scale: f64) -> Option<GlassPane> {
+    let g = g.sanitized();
+    let depth = (g.depth * scale).clamp(1.0, 1024.0);
+    let bevel = (BEVEL * scale).min(1024.0);
+    let band = (depth * (0.15 + 0.35 * g.splay)).max(1.0);
+    let reach = light_reach(band, g.light_intensity);
+    let r = (depth * 0.1).clamp(1.0, 8.0) as usize;
+    // The core the backdrop bends towards lies `reach_dim` in from the edge, so the coverage is
+    // grown by it too (its nearest pixel up to √2 further, so 1.5×; its depths exact within it and
+    // RIDGE_PX), on top of the distances the bend reads and those the normals are smoothed from.
+    let reach_dim = (depth + bevel) as f32;
+    let plain = (depth + bevel).ceil() as u32 + 4 * r as u32 + 4;
+    let m = plain + (1.5 * reach_dim).ceil() as u32 + RIDGE_PX as u32;
+    // A rounded rectangle's fields are worked out in closed form, exactly as the CPU does; any other
+    // shape uses the distance transform of its coverage.
+    let geom = match rect.and_then(|rect| AnalyticRect::new(rect, xf, bevel, f64::from(reach_dim))) {
+        Some(analytic) => {
+            let (cw, ch) = ((w + 2 * m) as usize, (h + 2 * m) as usize);
+            let mut alpha = vec![0u8; cw * ch];
+            let mut dist = vec![0.0f32; cw * ch];
+            let mut normals = vec![(0.0f32, 0.0f32); cw * ch];
+            let mut toward = vec![(0.0f32, 0.0f32); cw * ch];
+            for y in 0..ch {
+                for x in 0..cw {
+                    let i = y * cw + x;
+                    let (c, d, n, t) = analytic.at(x as i64 - i64::from(m), y as i64 - i64::from(m));
+                    if let Some(a) = alpha.get_mut(i) {
+                        *a = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                    if let Some(dd) = dist.get_mut(i) {
+                        *dd = d;
+                    }
+                    if let Some(nn) = normals.get_mut(i) {
+                        *nn = n;
+                    }
+                    if let Some(tt) = toward.get_mut(i) {
+                        *tt = t;
+                    }
+                }
+            }
+            Arc::new(PaneGeometry {
+                shape: shape.clone(),
+                key: (0, 0, m, 0, [0; 6]),
+                id: next_geometry_id(),
+                cw,
+                ch,
+                alpha,
+                dist,
+                normals,
+                toward: Some(toward),
+                bytes: cw * ch * 21,
+            })
+        }
+        None => {
+            let cov = spread_alpha(std::slice::from_ref(shape), 0.0, Affine::translate((f64::from(m), f64::from(m))) * xf, w + 2 * m, h + 2 * m)?;
+            // The distance field, normals and bend directions don't move with the pane: a drag finds
+            // the ones it worked out the frame before (see [`geometry`]).
+            geometry(shape, xf, m, r, &cov, reach_dim)
+        }
+    };
+    let ang = g.light_angle.to_radians();
+    let light = (ang.sin() as f32, -ang.cos() as f32);
+    // The centre of the layer's bounds (in the pane's pixel frame), which `splay` bends away from.
+    let centre_pt = xf * shape.0.bounding_box().center();
+    let (band, reach) = (band as f32, reach as f32);
+    // The falloff, lowered by its value at `reach` and scaled back to 1 at the edge, so the light
+    // fades out to 0 at `reach` instead of stopping there.
+    let floor = (-reach / band).exp();
+    let fall = 1.0 - floor;
+    let intensity = g.light_intensity as f32;
+    Some(GlassPane {
+        geometry: geom,
+        m,
+        w,
+        h,
+        pad: 0,
+        depth: depth as f32,
+        bevel: bevel as f32,
+        refraction: g.refraction as f32,
+        dispersion: (g.dispersion * Glass::DISPERSION_SPREAD) as f32,
+        splay: g.splay as f32,
+        band,
+        reach,
+        floor,
+        fall,
+        intensity,
+        light,
+        centre: (centre_pt.x as f32, centre_pt.y as f32),
+        frost_sigma: g.frost / 2.0 * scale,
+    })
+}
+
 /// A layer whose glass shape is a rectangle with circular corners: its size and corner radii
 /// (top-left, top-right, bottom-right, bottom-left), as [`figcraft_geom::rounded_rect`] draws them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -907,10 +1179,12 @@ impl Geometry {
 }
 
 /// The glass of a `w` × `h` layer whose `shape` maps through `xf` (local → layer pixels), from
-/// `back`, its backdrop padded by `pad` pixels each way, at `scale` device pixels per unit. `rect`:
-/// the rounded rectangle the shape is, when it is one, so its fields are worked out in closed form.
+/// `back`, its backdrop padded by `pad` pixels each way, at `scale` device pixels per unit.
+/// `rect`: the rounded rectangle the shape is, when it is one, so its fields are worked out in
+/// closed form. `accelerate` lets an installed accelerator (the canvas's GPU) paint the pane
+/// instead; the CPU path below draws the same pixels.
 pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Option<Pixmap> {
-    let EffectFrame { shape, back, pad, size: (w, h), xf, scale } = frame;
+    let EffectFrame { shape, back, pad, size: (w, h), xf, scale, accelerate } = frame;
     let g = g.sanitized();
     let depth = (g.depth * scale).clamp(1.0, 1024.0);
     let bevel = (BEVEL * scale).min(1024.0);
@@ -937,7 +1211,43 @@ pub fn glass(g: &Glass, frame: EffectFrame<'_>, rect: Option<RoundedRect>) -> Op
         }
     };
     let mut frosted = back.clone();
-    fx::blur(&mut frosted, g.frost / 2.0 * scale);
+    fx::blur(&mut frosted, g.frost / 2.0 * scale, accelerate);
+    // The canvas's GPU, when one is installed, paints the pane from the shape it keeps as
+    // textures; the CPU path below draws the same pixels. Exports never ask for it.
+    if accelerate
+        && let Some(accelerator) = fx::accelerator()
+        && let Some(mut pane) = pane(&g, shape, rect, w, h, xf, scale)
+    {
+        pane.pad = pad;
+        let paint = fx::GlassPaint {
+            alpha: pane.alpha(),
+            dist: pane.dist(),
+            normals: pane.normals(),
+            toward: pane.toward(),
+            cw: pane.cw(),
+            ch: pane.ch(),
+            m: pane.m,
+            frosted: &frosted,
+            w,
+            h,
+            pad,
+            depth: pane.depth,
+            bevel: pane.bevel,
+            refraction: pane.refraction,
+            dispersion: pane.dispersion,
+            splay: pane.splay,
+            band: pane.band,
+            reach: pane.reach,
+            floor: pane.floor,
+            fall: pane.fall,
+            intensity: pane.intensity,
+            light: pane.light,
+            geometry: pane.geometry_id(),
+        };
+        if let Some(out) = accelerator.glass(&paint) {
+            return Some(out);
+        }
+    }
     let ang = g.light_angle.to_radians();
     let light = (ang.sin() as f32, -ang.cos() as f32);
     // The centre of the layer's bounds in its own frame (see `own_frame`), which `splay` bends away

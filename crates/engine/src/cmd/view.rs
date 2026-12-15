@@ -84,6 +84,7 @@ const PREF_TOGGLES: &[(&str, PrefRead)] = &[
     ("pref.invertZoom", |p| p.invert_zoom),
     ("pref.wheelStepsFields", |p| p.wheel_steps_fields),
     ("pref.reduceMotion", |p| p.reduce_motion),
+    ("pref.gpuCanvas", |p| p.gpu_canvas),
     ("pref.autoSave", |p| p.auto_save),
     ("pref.startOnHome", |p| p.start_on_home),
     ("pref.keepUnsaved", |p| p.keep_unsaved),
@@ -632,6 +633,13 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| pref(s, p, |x| &mut x.wheel_steps_fields)
         ),
         spec!("pref.reduceMotion", "Reduce motion", "{on?}", false, |s, p| pref(s, p, |x| &mut x.reduce_motion)),
+        spec!(
+            "pref.gpuCanvas",
+            "Draw the canvas on the GPU",
+            "{on?}  desktop canvas frames the GPU rasterizer can draw exactly; other frames stay on the CPU",
+            false,
+            |s, p| pref(s, p, |x| &mut x.gpu_canvas)
+        ),
         spec!(
             "pref.uiScale",
             "Interface size",

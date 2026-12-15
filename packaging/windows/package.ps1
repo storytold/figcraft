@@ -13,6 +13,11 @@
   zip needs the Visual C++ redistributable. Signing is delegated to sign.ps1 (skipped with a
   warning when no signing secrets are set).
 
+  Shaders compile with FXC, which is part of Windows. (Microsoft's DXC is not redistributed: its
+  dxil.dll is under Microsoft's proprietary terms, a licence off the repository's allowlist. DXC is
+  only faster — FXC's optimizer can spend a while over the canvas effects' box blur before the first
+  frame — but no correct package can ship it without a merged RFC.)
+
   Needs: Rust (MSVC toolchain + the target), the Windows SDK (rc.exe, signtool.exe),
   and WiX v5: dotnet tool install --global wix --version 5.0.2
              wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2

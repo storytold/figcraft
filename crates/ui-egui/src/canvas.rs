@@ -1,4 +1,4 @@
-//! The canvas: the rendered page plus selection, hover, guides, labels and text-editing overlays.
+﻿//! The canvas: the rendered page plus selection, hover, guides, labels and text-editing overlays.
 
 use std::sync::Arc;
 
@@ -13,6 +13,16 @@ use crate::FigApp;
 use crate::i18n::{tr, trf, trn};
 use crate::render_worker::{Done, Job, Worker};
 use crate::theme::{COMPONENT, Tokens, doc_c32, regular, semibold};
+
+/// A canvas texture registered with egui: its generation, egui's id, its size and the filter it
+/// was registered with.
+#[cfg(not(target_arch = "wasm32"))]
+type GpuTexture = (u64, egui::TextureId, (u32, u32), wgpu::FilterMode);
+
+/// A cached eyedropper hover sample: (file uid, page, sub-pixel x, sub-pixel y, dark, doc revision,
+/// zoom bits) and its colour.
+#[cfg(not(target_arch = "wasm32"))]
+type HoverSample = ((u64, NodeId, i64, i64, bool, u64, u64), Color32);
 
 mod autopan;
 mod background;
@@ -71,6 +81,31 @@ pub struct CanvasState {
     shown: Option<(u64, NodeId)>,
     texture: Option<egui::TextureHandle>,
     tex_pixels: Option<Arc<egui::ColorImage>>,
+    /// The window's wgpu state, for showing the GPU canvas's texture (desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub render_state: Option<egui_wgpu::RenderState>,
+    /// The texture the GPU canvas drew the last frame into; shown instead of `texture` when set.
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_tex: Option<egui::TextureId>,
+    /// The part of that texture the frame fills (`[0, 0, 1, 1]` for a full frame; an interaction
+    /// preview fills the canvas's top-left part).
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_uv: [f32; 4],
+    /// Whether this canvas put the process-wide displayed slot on a GPU texture it shows
+    /// ([`figcraft_gpu::canvas::note_displayed`]). Only the window that noted it may clear it: the
+    /// slot is shared by every window, and a detached window (whose own canvas shows nothing on the
+    /// GPU) must not clear the main window's, or the main worker would overwrite pixels still on
+    /// screen.
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_displayed: bool,
+    /// The last eyedropper hover sample on a GPU page, by (file, page, sub-pixel x, sub-pixel y,
+    /// dark) and the colour it found: the one-pixel CPU render is cached so a still pointer doesn't
+    /// re-render the page every frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    hover_sample: Option<HoverSample>,
+    /// The textures registered with egui, by canvas buffer.
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_ids: [Option<GpuTexture>; 2],
     tex_view: Option<figcraft_render::View>,
     /// The file ([`figcraft_engine::DocState::uid`]) and page the texture shows: it is drawn only
     /// on them.
@@ -98,6 +133,11 @@ pub struct CanvasState {
     /// the texture doesn't reach, and the file and page it is of.
     surround: Option<(egui::TextureHandle, figcraft_render::View, (u64, NodeId))>,
     submitted: Option<JobKey>,
+    /// When the last render was asked for (a preview is sharpened only once nothing has been
+    /// asked for for [`crate::render_worker::GPU_REFINE_AFTER_MS`]).
+    last_submitted: Option<web_time::Instant>,
+    /// The key a sharp frame was asked for over a preview (so it is asked for once).
+    refined: Option<JobKey>,
     /// The dragged layers drawn from a texture of their own while the base render stays put
     /// ([`drag_sprite`]), and the gesture (its start document, held weakly) that can't have one.
     sprite: Option<drag_sprite::Sprite>,
@@ -218,6 +258,18 @@ impl Default for CanvasState {
             shown: None,
             texture: None,
             tex_pixels: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            render_state: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu_tex: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu_uv: [0.0, 0.0, 1.0, 1.0],
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu_displayed: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            hover_sample: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu_ids: [None, None],
             tex_view: None,
             tex_of: None,
             tex_coarse: false,
@@ -229,6 +281,8 @@ impl Default for CanvasState {
             kept: Vec::new(),
             surround: None,
             submitted: None,
+            last_submitted: None,
+            refined: None,
             sprite: None,
             sprite_declined: None,
             reflow: reflow::Reflow::default(),
@@ -349,9 +403,20 @@ impl CanvasState {
             }
             self.tex_coarse = false;
             self.sharp = None;
-            // The worker's image is of the other file or page: this texture is none of its.
+            // The worker's image is of the other file or page: this texture is none of its. The GPU
+            // canvas's texture is of the other page too — the painter prefers it over the CPU image
+            // whenever `tex_of` matches, so clear it or the previous page's GPU pixels would show.
             self.tex_frame = None;
             self.tex_skipped = false;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.gpu_tex = None;
+                self.gpu_uv = [0.0, 0.0, 1.0, 1.0];
+                if self.gpu_displayed {
+                    figcraft_gpu::canvas::clear_displayed();
+                    self.gpu_displayed = false;
+                }
+            }
             if let Some(k) = back {
                 (self.texture, self.tex_view, self.tex_of, self.tex_seq) = (Some(k.texture), Some(k.view), Some(k.of), k.seq);
             }
@@ -376,6 +441,18 @@ impl CanvasState {
         {
             self.sharp = Some((texture, view));
         }
+        // A CPU frame is the texture now: the GPU canvas's is stale.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.gpu_tex = None;
+            self.gpu_uv = [0.0, 0.0, 1.0, 1.0];
+            // The GPU buffers are not on screen any more: free them to be drawn into again — but
+            // only if this window put the shared slot on a GPU texture (another window may still).
+            if self.gpu_displayed {
+                figcraft_gpu::canvas::clear_displayed();
+                self.gpu_displayed = false;
+            }
+        }
         self.take_pixels(ctx, done.image, filter);
         self.tex_frame = (done.frame != 0 && !done.coarse).then_some(done.frame);
         self.tex_view = Some(done.view);
@@ -389,6 +466,16 @@ impl CanvasState {
     fn sharper(&self) -> Option<&(egui::TextureHandle, figcraft_render::View)> {
         let preview = self.tex_view.as_ref().filter(|_| self.tex_coarse)?;
         self.sharp.as_ref().filter(|(_, v)| v.scale > preview.scale)
+    }
+
+    /// Drop the CPU image the canvas kept (`tex_pixels`), so a GPU frame on screen is not read as
+    /// the old CPU image's pixels: the eyedropper's hover swatch, and `pixel_under`, would otherwise
+    /// give the previous frame's colours through the new view. The GPU texture stays the shown one.
+    fn clear_cpu_texture(&mut self) {
+        self.texture = None;
+        self.tex_pixels = None;
+        self.tex_skipped = false;
+        self.tex_frame = None;
     }
 
     /// Put a finished render's pixels on the texture, and on the copy kept of it
@@ -513,6 +600,45 @@ impl FigApp {
 }
 
 impl FigApp {
+    /// The colour under `p` for the eyedropper's hover swatch. On a page the GPU canvas drew there
+    /// is no CPU image kept ([`CanvasState::clear_cpu_texture`] dropped it), so sample the colour
+    /// the same way the eyedropper *picks* it — one screen pixel rendered on the CPU (see
+    /// `CanvasTool::eyedrop`) — instead of showing no swatch at all on GPU pages.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pixel_under_live(&mut self, p: Point, page_color: Color32, dark_sections: bool) -> Option<Color32> {
+        let ds = self.session.ds().ok()?;
+        let of = Some((ds.uid, ds.page));
+        if let Some(c) = self.canvas.pixel_under(p, of, page_color) {
+            return Some(c);
+        }
+        // The one-pixel CPU render scans the document (and can run effects) on every paint, and the
+        // hover swatch is asked for each frame: cache it so a still pointer costs one lookup. The
+        // key carries the document revision and zoom too — an edit under a still pointer, or a zoom
+        // anchored there, moves the sampled pixel — so the swatch never shows a colour the next
+        // click wouldn't.
+        let sub = ((p.x * 64.0) as i64, (p.y * 64.0) as i64);
+        let key = (ds.uid, ds.page, sub.0, sub.1, dark_sections, ds.revision, ds.view.zoom.to_bits());
+        if self.canvas.hover_sample.as_ref().is_some_and(|(k, _)| *k == key) {
+            return self.canvas.hover_sample.as_ref().map(|(_, c)| *c);
+        }
+        let zoom = ds.view.zoom.max(0.01);
+        let view = figcraft_render::View { origin: (p.x - 0.5 / zoom, p.y - 0.5 / zoom), scale: zoom, width: 1, height: 1 };
+        // As the canvas draws a section (the theme its tones follow) and magnified images their
+        // pixels, so the swatch shows the colour actually on screen, not one drawn under another
+        // theme.
+        let opts = figcraft_render::Options { magnified_image_pixels: true, dark_sections, ..Default::default() };
+        let pix = figcraft_render::render_view(&ds.doc, ds.page, &view, &opts)?;
+        let rgba = figcraft_render::to_rgba8(&pix);
+        let c = Color32::from_rgb(*rgba.first()?, *rgba.get(1)?, *rgba.get(2)?);
+        self.canvas.hover_sample = Some((key, c));
+        Some(c)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn pixel_under_live(&self, p: Point, page_color: Color32, _dark_sections: bool) -> Option<Color32> {
+        self.canvas.pixel_under(p, self.session.ds().ok().map(|ds| (ds.uid, ds.page)), page_color)
+    }
+
     /// Page → screen (logical points).
     pub fn to_screen(&self, x: f64, y: f64) -> Pos2 {
         let Ok(ds) = self.session.ds() else { return Pos2::ZERO };
@@ -679,7 +805,12 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     // edits and records in undo is the real document.
     let preview = app.render_preview();
     reflow::step(app, &ctx, web_time::Instant::now());
-    request_render(app, worker, &ctx, ppp, max_texture_side, dots, preview);
+    // A pointer held down is an interaction in progress: its previews are not sharpened between
+    // its steps (a full frame would cost the drag its next preview).
+    let holding = ctx.input(|i| i.pointer.any_down());
+    if let Some(wait) = request_render(app, worker, &ctx, ppp, max_texture_side, dots, preview, holding) {
+        ctx.request_repaint_after(wait);
+    }
     drag_sprite::drop_orphan(&mut app.canvas);
     // Every finished render is shown, even when a newer one is already on its way: renders finish
     // in order, and an edit every frame (a drag) would otherwise never show until it stopped.
@@ -712,7 +843,22 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     }
     let painter = ui.painter_at(rect);
     crate::theme::set_canvas_page(&ctx, bg);
-    let image = if let Some((tex, v)) = app.canvas.shown_texture(shown) {
+    // The GPU canvas's texture, when one drew the frame shown (desktop): its preview fills the
+    // canvas texture's top-left part, so sample just that.
+    #[cfg(not(target_arch = "wasm32"))]
+    let gpu = app.canvas.gpu_tex.filter(|_| app.canvas.tex_of == shown && app.canvas.tex_view.is_some());
+    #[cfg(target_arch = "wasm32")]
+    let gpu: Option<egui::TextureId> = None;
+    let image = if let Some(gpu_id) = gpu {
+        // The GPU canvas's own texture, reprojected onto the current view.
+        let v = app.canvas.tex_view.clone();
+        v.map(|v| {
+            let tl = app.to_screen(v.origin.0, v.origin.1);
+            let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0);
+            let pixel_preview = app.session.ds().ok().and_then(|ds| ds.view.pixel_preview_scale()) == Some(v.scale);
+            (gpu_id, presented_image_rect(tl, &v, zoom, ppp, pixel_preview))
+        })
+    } else if let Some((tex, v)) = app.canvas.shown_texture(shown) {
         // Re-project the last render onto the current view.
         let tl = app.to_screen(v.origin.0, v.origin.1);
         let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0);
@@ -734,6 +880,14 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     app.canvas.uncovered = background::paint(&painter, rect, bg, image.map(|(_, r)| r), surround);
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     if let Some((texture, image_rect)) = image {
+        // A GPU preview fills the canvas texture's top-left part: sample just that.
+        #[cfg(not(target_arch = "wasm32"))]
+        let uv = if gpu == Some(texture) {
+            let g = app.canvas.gpu_uv;
+            Rect::from_min_max(pos2(g[0], g[1]), pos2(g[2], g[3]))
+        } else {
+            uv
+        };
         painter.image(texture, image_rect, uv, Color32::WHITE);
         if let Some((sharp, v)) = app.canvas.sharper() {
             let zoom = app.session.ds().map(|d| d.view.zoom).unwrap_or(1.0);
@@ -797,7 +951,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
         }
         shown.show(&ctx, at, app.services.can_hide_pointer());
         if shown == crate::cursors::Shown::Drawn(crate::cursors::Glyph::Eyedropper)
-            && let Some(c) = app.canvas.pixel_under(app.to_page(at), app.session.ds().ok().map(|ds| (ds.uid, ds.page)), bg)
+            && let Some(c) = app.pixel_under_live(app.to_page(at), bg, Tokens::get(&ctx).dark)
         {
             crate::cursors::sampled_swatch(&ctx, at, c);
         }
@@ -814,11 +968,26 @@ fn accept_render(app: &mut FigApp, ctx: &egui::Context, done: Done, shown: Optio
         app.ui.render_ms = done.ms;
     }
     // A pixel preview render is magnified with hard pixel edges.
-    let filter = if app.session.ds().ok().and_then(|d| d.view.pixel_preview_scale()) == Some(done.view.scale) {
-        egui::TextureOptions::NEAREST
-    } else {
-        egui::TextureOptions::LINEAR
+    let pixel_preview = app.session.ds().ok().and_then(|d| d.view.pixel_preview_scale()) == Some(done.view.scale);
+    // The GPU canvas hands over its texture instead of an image: register it (once per size) and
+    // show it; otherwise the image goes up as egui's own texture.
+    #[cfg(target_arch = "wasm32")]
+    let drawn_on_gpu = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    let drawn_on_gpu = match done.gpu.as_ref() {
+        Some(frame) => {
+            let filter = if pixel_preview { wgpu::FilterMode::Nearest } else { wgpu::FilterMode::Linear };
+            app.canvas.gpu_tex = register_gpu_texture(app, frame, filter);
+            app.canvas.gpu_uv = frame.uv;
+            app.canvas.gpu_tex.is_some()
+        }
+        None => {
+            app.canvas.gpu_tex = None;
+            app.canvas.gpu_uv = [0.0, 0.0, 1.0, 1.0];
+            false
+        }
     };
+    let filter = if pixel_preview { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
     let latency = Some(done.at.elapsed().as_secs_f64() * 1000.0);
     if done.coarse {
         app.canvas.preview_latency_ms = latency;
@@ -841,8 +1010,57 @@ fn accept_render(app: &mut FigApp, ctx: &egui::Context, done: Done, shown: Optio
         return;
     }
     let (done_at, coarse) = (done.at, done.coarse);
-    app.canvas.take_render(ctx, done, filter);
+    if drawn_on_gpu {
+        // The GPU canvas is the texture now: bookkeeping only (no CPU image to take). Its view and
+        // request let `shows` and the reprojection treat it like any other image.
+        app.canvas.tex_view = Some(done.view);
+        app.canvas.tex_of = Some((done.uid, done.page));
+        app.canvas.tex_coarse = done.coarse;
+        app.canvas.tex_seq = done.seq;
+        app.canvas.tex_frame = None;
+        app.canvas.sharp = None;
+        // Drop the stale CPU image so the eyedropper's hover swatch (which reads `tex_pixels`) can't
+        // sample the old frame's pixels through the new view.
+        app.canvas.clear_cpu_texture();
+        // egui now samples this GPU buffer: the render thread must not draw into it until a newer
+        // frame replaces it (see `CanvasGpu::write_slot`). Record that this window owns the shared
+        // displayed slot, so only it clears it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(frame) = done.gpu.as_ref() {
+            figcraft_gpu::canvas::note_displayed(frame.slot);
+            app.canvas.gpu_displayed = true;
+        }
+    } else {
+        app.canvas.take_render(ctx, done, filter);
+    }
     drag_sprite::arrived(&mut app.canvas, done_at, coarse);
+}
+
+/// Register the GPU canvas's buffer with egui (once per buffer and generation), freeing the
+/// texture it replaces (which the canvas has already reallocated).
+#[cfg(not(target_arch = "wasm32"))]
+fn register_gpu_texture(app: &mut FigApp, frame: &figcraft_gpu::canvas::Frame, filter: wgpu::FilterMode) -> Option<egui::TextureId> {
+    let state = app.canvas.render_state.clone()?;
+    let slot = usize::from(frame.slot).min(app.canvas.gpu_ids.len().saturating_sub(1));
+    // The texture's own size, not the frame's: a preview fills part of the same canvas texture
+    // (and says which part in `frame.uv`), so registering it once per generation is enough.
+    let size = frame.texture_size;
+    if let Some((generation, id, cached, cached_filter)) = app.canvas.gpu_ids.get(slot).copied().flatten()
+        && generation == frame.generation
+        && cached == size
+        && cached_filter == filter
+    {
+        return Some(id);
+    }
+    let mut renderer = state.renderer.write();
+    if let Some((_, old, _, _)) = app.canvas.gpu_ids.get(slot).copied().flatten() {
+        renderer.free_texture(&old);
+    }
+    let id = renderer.register_native_texture(&state.device, &frame.texture, filter);
+    if let Some(slot) = app.canvas.gpu_ids.get_mut(slot) {
+        *slot = Some((frame.generation, id, size, filter));
+    }
+    Some(id)
 }
 
 /// The image's screen rect; align native-density renders to device pixels to avoid linear filtering
