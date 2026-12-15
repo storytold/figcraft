@@ -204,8 +204,8 @@ impl ReorderLayout {
     }
 
     /// Where the layers left after removing `removed` go when they close up, with the gaps kept:
-    /// along a row or a column each takes the next slot from the start; in a grid the layers of a
-    /// column that lost some move up in it, from its top, and the other columns stay as they are.
+    /// along a row or a column each takes the next slot from the start; in a grid the layers below
+    /// a deleted one move up in its column, and the rest stay as they are.
     /// `None` when a removed layer is not one of the slots.
     pub fn closed_positions(&self, removed: &[NodeId]) -> Option<Vec<(NodeId, Point)>> {
         if !removed.iter().all(|r| self.slots.iter().any(|(id, _)| id == r)) {
@@ -218,12 +218,15 @@ impl ReorderLayout {
         let mut out = Vec::new();
         for col in 0..self.columns.len() {
             // Slots are in reading order, so a column's layers come top to bottom.
-            let column: Vec<_> = self.slots.iter().zip(&self.cells).filter(|(_, (_, c))| *c == col).map(|(slot, _)| *slot).collect();
-            let shrinks = column.iter().any(|(id, _)| removed.contains(id));
-            let mut y = column.iter().map(|(_, b)| b.y0).fold(f64::INFINITY, f64::min);
-            for (id, b) in column.iter().filter(|(id, _)| !removed.contains(id)) {
-                out.push((*id, Point::new(b.x0, if shrinks { y } else { b.y0 })));
-                y += b.height() + self.gap_y;
+            // Layers above the column's first deleted one stay; those below restack from its top.
+            let mut y: Option<f64> = None;
+            for ((id, b), _) in self.slots.iter().zip(&self.cells).filter(|(_, (_, c))| *c == col) {
+                if removed.contains(id) {
+                    y = y.or(Some(b.y0));
+                    continue;
+                }
+                out.push((*id, Point::new(b.x0, y.unwrap_or(b.y0))));
+                y = y.map(|y| y + b.height() + self.gap_y);
             }
         }
         Some(out)

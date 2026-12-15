@@ -540,3 +540,18 @@ fn deleting_from_a_grid_with_unequal_rows_leaves_the_other_columns_in_place() {
     s.undo().unwrap();
     assert_eq!(s.doc().unwrap(), &before);
 }
+
+#[test]
+fn deleting_the_bottom_of_a_grid_column_leaves_the_layers_above_in_place() {
+    let mut s = Session::new();
+    let ids: Vec<_> =
+        [0., 62., 124.].into_iter().flat_map(|y| [(0., y, 30.), (62., y, 50.)]).map(|(x, y, h)| rect(&mut s, x, y, 50., h, None)).collect::<Vec<_>>();
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    let before = s.doc().unwrap().clone();
+    let kept: Vec<_> = ids.iter().copied().filter(|id| *id != ids[4]).collect();
+    let at: Vec<_> = kept.iter().map(|id| xy(&s, *id)).collect();
+    s.execute("edit.delete", &json!({"ids":[ids[4]],"closeGaps":ids})).unwrap();
+    assert_eq!(kept.iter().map(|id| xy(&s, *id)).collect::<Vec<_>>(), at, "nothing was below the deleted layer");
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap(), &before);
+}
