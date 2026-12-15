@@ -442,6 +442,25 @@ fn the_picker_closes_with_its_editor() {
     assert_eq!(u.app.ui.picker, None, "no picker for an editor that is gone");
 }
 
+/// Escape closes the picker first and leaves its editor open with the action expanded; the next
+/// Escape closes the editor.
+#[test]
+fn escape_closes_the_picker_before_its_editor() {
+    let (mut u, _, _, btn) = setup();
+    let at = swatch(&mut u, btn);
+    click(&mut u, at);
+    settle(&mut u);
+    assert_eq!(u.app.ui.picker, Some(target(&u, btn)));
+    u.frame(key(Key::Escape, Modifiers::NONE));
+    settle(&mut u);
+    assert_eq!(u.app.ui.picker, None, "the first Escape closes the picker");
+    assert_eq!(crate::proto_panel::editor(&u.ctx), Some((btn, 0)), "and leaves the editor open");
+    let expanded: Option<Vec<usize>> = u.ctx.data(|d| d.get_temp(Id::unique(("proto_open_action", btn, 0usize))));
+    assert_eq!(expanded, Some(vec![0]), "with its action expanded");
+    u.frame(key(Key::Escape, Modifiers::NONE));
+    assert_eq!(crate::proto_panel::editor(&u.ctx), None, "the second Escape closes the editor");
+}
+
 /// Both Show/Hide UI and a window too narrow for the panel hide the open interaction editor.
 #[test]
 fn the_picker_closes_when_its_editor_is_hidden() {

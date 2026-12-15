@@ -535,6 +535,15 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
     if crate::stamp_wheel::open(app) {
         return true;
     }
+    // An overlay background's picker sits on the interaction editor: Escape closes the picker
+    // first, as below for other pickers, and the editor with the next press.
+    if key == Key::Escape
+        && matches!(app.ui.picker, Some(crate::colorpicker::PickerTarget::OverlayBackground { .. }))
+        && !egui::Popup::is_any_open(ctx)
+        && crate::colorpicker::close_if_open(app)
+    {
+        return true;
+    }
     if key == Key::Escape && crate::proto_panel::close_editor(ctx) {
         // A scrub in the editor ends with it, before the next key can edit or undo.
         crate::proto_panel::finish_lost_scrub(app, ctx, true);
