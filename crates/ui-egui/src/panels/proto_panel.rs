@@ -604,9 +604,10 @@ fn gesture_open(app: &FigApp, uid: u64, label: &str) -> bool {
 }
 
 /// Run `f` (a request from outside the window: automation, an agent) apart from a prototype
-/// background gesture still held (an opacity scrub or a picker drag): an edit of its document ends
-/// the gesture first, as an undo step of its own on the page it was made on, and the rest of the
-/// drag changes nothing until it is let go. A read leaves the gesture going.
+/// background gesture still held (an opacity scrub or a picker drag): the gesture is an undo step
+/// of its own on the page it was made on before `f` runs, and when `f` changed its document (an
+/// edit, an undo) the rest of the drag changes nothing until it is let go. A read leaves the
+/// gesture going.
 pub(crate) fn apart_from_background_gesture<R>(app: &mut FigApp, ctx: &egui::Context, f: impl FnOnce(&mut FigApp) -> R) -> R {
     use crate::colorpicker::PickerTarget;
     let scrub = ctx.data(|d| d.get_temp::<(u64, NodeId)>(background_scrub_doc_id(ctx))).filter(|(uid, _)| background_scrub_open(app, *uid));
@@ -618,12 +619,27 @@ pub(crate) fn apart_from_background_gesture<R>(app: &mut FigApp, ctx: &egui::Con
         }
         _ => None,
     };
-    let Some(held) = scrub.or(picker) else { return f(app) };
-    let was = app.session.gesture_apart.replace(held);
+    let Some((uid, page)) = scrub.or(picker) else { return f(app) };
+    let depth = |app: &FigApp| app.session.undo_depth().0;
+    let from = depth(app);
+    let Some(aside) = app.session.set_gesture_aside(uid, page) else { return f(app) };
+    let to = depth(app);
+    // The gesture's step is the person's, not that of an agent's turn running now.
+    #[cfg(not(target_arch = "wasm32"))]
+    let in_front = app.session.ds().is_ok_and(|d| d.uid == uid);
+    #[cfg(not(target_arch = "wasm32"))]
+    if in_front {
+        app.chat.person_steps_below(uid, from, to);
+    }
     let r = f(app);
-    app.session.gesture_apart = was;
-    // A scrub's owner already keeps the rest of its drag out (`settings`).
-    if picker.is_some() && !gesture_open(app, held.0, "Color") {
+    if app.session.resume_gesture(aside) {
+        // Taken back: the gesture goes on as it was.
+        #[cfg(not(target_arch = "wasm32"))]
+        if in_front {
+            app.chat.person_steps_below(uid, to, from);
+        }
+    } else if picker.is_some() {
+        // A scrub whose gesture is over ignores the rest of its drag already (`settings`).
         app.ui.picker_cut = true;
     }
     r

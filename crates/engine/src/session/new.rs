@@ -30,7 +30,6 @@ impl Session {
             closed_in_group: Vec::new(),
             closed_tabs: Vec::new(),
             recent_colors: Vec::new(),
-            gesture_apart: None,
             last_command: None,
             message: None,
             libraries: library::Cache::default(),

@@ -2453,6 +2453,7 @@ fn an_outside_edit_mid_background_drag_is_its_own_undo_step() {
         ("engine.execute", json!({"command": "page.add", "params": {}, "window": 0})),
         ("ui.menu.invoke", json!({"id": "page.add", "window": 0})),
         ("engine.execute", json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}, "window": 0})),
+        ("engine.execute", json!({"command": "command.batch", "params": {"commands": [{"command": "page.add", "params": {}}]}, "window": 0})),
     ];
     for picker in [false, true] {
         for (method, params) in &routes {
@@ -2483,29 +2484,95 @@ fn an_outside_edit_mid_background_drag_is_its_own_undo_step() {
     }
 }
 
-/// A read from automation during the opacity scrub sees the live colour and leaves the scrub
-/// going: it still changes the opacity, as one undo step.
-#[test]
-fn a_read_mid_scrub_leaves_the_scrub_going() {
-    let mut u = Ui::new(Session::new());
-    let page = u.app.session.page().unwrap();
-    let background = |u: &Ui| match &u.app.session.doc().unwrap().node(page).unwrap().kind {
+/// The prototype background of the page `u` shows.
+fn shown_background(u: &Ui) -> figcraft_color::Color {
+    let doc = u.app.session.doc().unwrap();
+    match &doc.node(u.app.session.page().unwrap()).unwrap().kind {
         figcraft_doc::NodeKind::Page { prototype, .. } => prototype.background,
         _ => panic!("the page"),
-    };
-    let (before, steps) = (background(&u), undo_steps(&u));
+    }
+}
+
+/// A read from automation, or a batch that fails and changes nothing, during a prototype
+/// background drag leaves the drag going: it still changes the colour, as one undo step.
+#[test]
+fn a_read_or_failed_batch_mid_background_drag_leaves_it_going() {
+    let failed = json!({"command": "command.batch", "params": {"commands": [{"command": "page.add", "params": {}}, {"command": "no.such", "params": {}}]}, "window": 0});
+    for picker in [false, true] {
+        for read in [true, false] {
+            let mut u = Ui::new(Session::new());
+            u.app.run("proto.settings", json!({"background": "#336699"}));
+            let (before, steps, nodes) = (shown_background(&u), undo_steps(&u), u.app.session.doc().unwrap().nodes().count());
+            let from = hold_background_drag(&mut u, picker);
+            let held = shown_background(&u);
+            let why = format!("picker: {picker}, read: {read}");
+            let params = if read { json!({"command": "proto.settings", "params": {}, "window": 0}) } else { failed.clone() };
+            let reply = control_mid_drag(&mut u, "engine.execute", params, pos2(from.x - 55.0, from.y));
+            if read {
+                assert_eq!(reply.expect("the settings")["background"], json!(held.to_css_hex()), "the read sees the live colour ({why})");
+            } else {
+                assert!(reply.is_err(), "{why}");
+            }
+            finish_background_drag(&mut u, from);
+            assert_ne!(shown_background(&u), held, "the drag goes on ({why})");
+            assert_eq!(u.app.session.doc().unwrap().nodes().count(), nodes, "{why}");
+            assert_eq!(undo_steps(&u), steps + 1, "as one undo step ({why})");
+            u.app.run("edit.undo", json!({}));
+            assert_eq!(shown_background(&u), before, "{why}");
+        }
+    }
+}
+
+/// Undo from automation during a prototype background drag takes back the drag, not the edit
+/// before it, and the rest of the drag changes nothing.
+#[test]
+fn an_outside_undo_mid_background_drag_takes_back_the_drag() {
+    for picker in [false, true] {
+        let mut u = Ui::new(Session::new());
+        u.app.run("proto.settings", json!({"background": "#336699"}));
+        let rect = u.app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        // With nothing selected, the Prototype tab shows the page's settings.
+        u.app.run("select.none", json!({}));
+        let before = shown_background(&u);
+        let from = hold_background_drag(&mut u, picker);
+        let reply =
+            control_mid_drag(&mut u, "engine.execute", json!({"command": "edit.undo", "params": {}, "window": 0}), pos2(from.x - 55.0, from.y));
+        assert!(reply.is_ok(), "{reply:?}");
+        finish_background_drag(&mut u, from);
+        assert_eq!(shown_background(&u), before, "undo took back the drag and the rest changed nothing (picker: {picker})");
+        assert!(u.app.session.doc().unwrap().node(NodeId(rect)).is_some(), "the rectangle stays (picker: {picker})");
+    }
+}
+
+/// An agent's edit that arrives during a prototype background drag the person began before the
+/// turn: Undo answer takes back the agent's edit alone, and the person's colour stays.
+#[test]
+fn undo_answer_leaves_a_background_drag_held_through_the_turn() {
+    use crate::chat::Entry;
+    let mut u = Ui::new(Session::new());
+    u.app.run("proto.settings", json!({"background": "#336699"}));
+    let nodes = u.app.session.doc().unwrap().nodes().count();
     let from = hold_background_drag(&mut u, false);
-    let held = background(&u);
-    assert!(held.a < before.a, "the scrub is live");
-    let read =
-        control_mid_drag(&mut u, "engine.execute", json!({"command": "proto.settings", "params": {}, "window": 0}), pos2(from.x - 55.0, from.y));
-    assert_eq!(read.expect("the settings")["background"], json!(held.to_css_hex()), "the read sees the live colour");
-    finish_background_drag(&mut u, from);
-    let scrubbed = background(&u);
-    assert!(scrubbed.a < held.a, "the scrub goes on after the read");
-    assert_eq!(undo_steps(&u), steps + 1, "as one undo step");
-    u.app.run("edit.undo", json!({}));
-    assert_eq!(background(&u), before);
+    let held = shown_background(&u);
+    u.app.chat.begin_turn(&u.app.session);
+    let params = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}, "window": 0, "agent": figcraft_agent::AGENT_NAME});
+    // The pointer stays where it was, so the file is as the turn found it until the agent's edit.
+    let at = pos2(from.x - 50.0, from.y);
+    assert!(control_mid_drag(&mut u, "engine.execute", params, at).is_ok());
+    u.frame_with(
+        vec![Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        Modifiers::NONE,
+    );
+    u.app.chat.apply(figcraft_agent::ChatEvent::Done { stopped: false });
+    u.app.chat.finish_turn(&u.app.session);
+    let i = u.app.chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("the answer's changes");
+    let Entry::Changes { steps, .. } = u.app.chat.entries[i] else { panic!("a changes line") };
+    assert!(u.app.chat.can_undo(i), "Undo answer is offered");
+    assert_eq!(steps, 1, "the agent's edit alone");
+    for _ in 0..steps {
+        u.app.run("edit.undo", json!({"scope": "file"}));
+    }
+    assert_eq!((u.app.session.doc().unwrap().nodes().count(), shown_background(&u)), (nodes, held));
 }
 
 /// The picker's Hex field: a colour typed without alpha keeps the opacity, one with `FF` is opaque.

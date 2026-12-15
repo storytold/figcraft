@@ -1081,6 +1081,16 @@ impl Chat {
         }
     }
 
+    /// A gesture the person held since before the turn went out ended as undo steps `from..to` of
+    /// document `uid` while the turn runs (a request came in during it): when nothing came between
+    /// the turn's start and them, the steps are the person's, under the agent's, and the turn's
+    /// steps count from above them.
+    pub(crate) fn person_steps_below(&mut self, uid: u64, from: usize, to: usize) {
+        if self.running && self.document == Some(uid) && self.agent_steps == 0 && self.turn_mark == Some(from) {
+            self.turn_mark = Some(to);
+        }
+    }
+
     /// One of the agent's calls is about to run: its undo depth on the turn's document while that
     /// is in front, for [`after_agent_call`](Self::after_agent_call).
     pub(crate) fn before_agent_call(&mut self, session: &figcraft_engine::Session) -> Option<usize> {

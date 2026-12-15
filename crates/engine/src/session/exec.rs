@@ -665,22 +665,7 @@ impl Session {
             return;
         };
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
-        let changed = !Arc::ptr_eq(&ds.doc, &bdoc);
-        // An edit from outside a gesture held in this document ends the gesture first, as the
-        // step that leads to `bdoc` (on the page it was made on); this edit is the next step.
-        if changed
-            && let Some((_, gesture_page)) = self.gesture_apart.filter(|(apart, _)| *apart == uid)
-            && let Some(it) = ds.interaction.take()
-        {
-            let after = std::mem::replace(&mut ds.doc, bdoc.clone());
-            if *it.doc != *bdoc {
-                self.record(uid, Some(&it.label), it.doc, it.selection, gesture_page);
-            }
-            let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
-            ds.doc = after;
-        }
-        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
-        let edit = changed && ds.interaction.is_none();
+        let edit = !Arc::ptr_eq(&ds.doc, &bdoc) && ds.interaction.is_none();
         ds.clean_selection();
         ds.revision += 1;
         // A table cell picked with a click lasts only while the selection stays put.

@@ -6,6 +6,17 @@ use super::{
 /// Why undo and redo of a live session's file are refused inside a batch.
 const LIVE_HISTORY_IN_GROUP: &str = "in a live session, undo and redo reach collaborators at once: run them on their own, not in a batch";
 
+/// A gesture committed while a request from outside it runs ([`Session::set_gesture_aside`]).
+pub struct GestureAside {
+    uid: u64,
+    /// The gesture as it was held.
+    interaction: Interaction,
+    /// The file's undo history before the gesture's step.
+    history: crate::doc_state::History,
+    /// The document, page and history depths the commit left.
+    committed: (Arc<Document>, NodeId, usize, usize),
+}
+
 struct GroupDocCheckpoint {
     uid: u64,
     doc: Arc<Document>,
@@ -156,6 +167,40 @@ impl Session {
             ds.doc = it.doc;
         }
         Ok(())
+    }
+
+    /// Before a request from outside a gesture held in document `uid` (automation, an agent):
+    /// commit the gesture, made on `page`, as one undo step, so what the request does (a batch,
+    /// an undo) stands apart from it. Hand the result to [`Session::resume_gesture`] afterwards.
+    pub fn set_gesture_aside(&mut self, uid: u64, page: NodeId) -> Option<GestureAside> {
+        let ds = self.docs.iter().find(|d| d.uid == uid)?;
+        let (interaction, history) = (ds.interaction.clone()?, ds.history.clone());
+        self.commit_interaction_on(uid, page).ok()?;
+        let ds = self.docs.iter().find(|d| d.uid == uid)?;
+        let committed = (ds.doc.clone(), ds.page, ds.history.undo.len(), ds.history.redo.len());
+        Some(GestureAside { uid, interaction, history, committed })
+    }
+
+    /// After the request: when it left the document as the commit did (a read), the gesture goes
+    /// on. In a file of its own it is open again with its step taken back, so the rest of the drag
+    /// is still that one step; in a live session the step has gone out already, so the rest is a
+    /// step of its own. Returns whether the gesture goes on; when not, the rest of the drag should
+    /// change nothing.
+    pub fn resume_gesture(&mut self, aside: GestureAside) -> bool {
+        let live = self.live_doc(aside.uid);
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == aside.uid) else { return false };
+        let (doc, page, undo, redo) = &aside.committed;
+        let untouched = Arc::ptr_eq(&ds.doc, doc) && ds.page == *page && ds.interaction.is_none() && ds.preview.is_none();
+        if !untouched || (!live && (ds.history.undo.len(), ds.history.redo.len()) != (*undo, *redo)) {
+            return false;
+        }
+        if live {
+            ds.interaction = Some(Interaction { doc: ds.doc.clone(), selection: ds.selection.clone(), moved_by: None, ..aside.interaction });
+        } else {
+            ds.interaction = Some(aside.interaction);
+            ds.history = aside.history;
+        }
+        true
     }
 
     /// Abandon a gesture, restoring the document.

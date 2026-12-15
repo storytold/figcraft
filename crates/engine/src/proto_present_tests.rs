@@ -1,8 +1,8 @@
 //! Prototype presentation settings through the session: the device's rotation (saved in the
 //! file), the presenter's scale options and explicit variable modes set back to Auto.
 
-use figcraft_doc::NodeKind;
 use figcraft_doc::proto::{DeviceRotation, PrototypeSettings};
+use figcraft_doc::{NodeId, NodeKind};
 use serde_json::json;
 
 use crate::Session;
@@ -139,30 +139,85 @@ fn a_translucent_background_round_trips_through_proto_settings() {
     assert_eq!(settings(&s).background.to_rgba8(), stored.to_rgba8(), "{read}");
 }
 
-/// A gesture held on the prototype background stays apart from commands from outside it: a read
-/// leaves it going, an edit ends it first, and each undoes on its own.
-#[test]
-fn an_outside_edit_ends_a_held_background_gesture_as_its_own_step() {
-    let mut s = Session::new();
-    let page = s.page().unwrap();
-    let background = |s: &Session| match &s.doc().unwrap().node(page).unwrap().kind {
+fn background_of(s: &Session, page: NodeId) -> figcraft_color::Color {
+    match &s.doc().unwrap().node(page).unwrap().kind {
         NodeKind::Page { prototype, .. } => prototype.background,
         _ => panic!("not a page"),
-    };
-    let (before, steps, pages) = (background(&s), s.ds().unwrap().history.undo.len(), s.doc().unwrap().pages.len());
+    }
+}
+
+/// Hold a gesture on the prototype background of the page shown, run `command` from outside it
+/// and resume the gesture: the command's result and whether the gesture goes on.
+fn beside_held_background(s: &mut Session, command: &str, params: serde_json::Value) -> (crate::Result<serde_json::Value>, bool) {
+    let (uid, page) = (s.ds().unwrap().uid, s.page().unwrap());
     s.begin_interaction("Prototype background").unwrap();
     s.execute("proto.settings", &json!({"background": "#33669980"})).unwrap();
-    let held = background(&s);
-    s.gesture_apart = Some((s.ds().unwrap().uid, page));
-    let read = s.execute("proto.settings", &json!({})).unwrap();
-    assert_eq!(read["background"], json!(held.to_css_hex()), "a read sees the live colour");
-    assert!(s.ds().unwrap().interaction.is_some(), "and leaves the gesture going");
-    s.execute("page.add", &json!({})).unwrap();
-    s.gesture_apart = None;
-    assert!(s.ds().unwrap().interaction.is_none(), "an edit ends the gesture");
-    assert_eq!(s.ds().unwrap().history.undo.len(), steps + 2, "the gesture and the new page are separate steps");
+    let aside = s.set_gesture_aside(uid, page).expect("a gesture held");
+    let r = s.execute(command, &params);
+    (r, s.resume_gesture(aside))
+}
+
+/// A read from outside a held background gesture sees the live colour and leaves the gesture
+/// going: what follows is still its one undo step.
+#[test]
+fn a_read_beside_a_held_background_gesture_leaves_it_one_step() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let (before, steps) = (background_of(&s, page), s.ds().unwrap().history.undo.len());
+    let (read, going) = beside_held_background(&mut s, "proto.settings", json!({}));
+    assert_eq!(read.unwrap()["background"], json!("#33669980"), "the read sees the live colour");
+    assert!(going && s.ds().unwrap().interaction.is_some(), "the gesture goes on");
+    s.execute("proto.settings", &json!({"background": "#33669940"})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps + 1, "one step");
     s.undo().unwrap();
-    assert_eq!((s.doc().unwrap().pages.len(), background(&s)), (pages, held), "undo takes back the new page alone");
-    s.undo().unwrap();
-    assert_eq!(background(&s), before);
+    assert_eq!(background_of(&s, page), before);
+}
+
+/// An edit from outside a held background gesture, alone or in a batch, is a step of its own
+/// after the gesture's: undo takes it back first, then the gesture. A batch that fails leaves the
+/// gesture going, and still one step.
+#[test]
+fn an_outside_edit_beside_a_held_background_gesture_is_its_own_step() {
+    let add = json!({"command": "page.add", "params": {}});
+    let cases = [
+        ("page.add", json!({}), true),
+        ("command.batch", json!({"commands": [add.clone()]}), true),
+        ("command.batch", json!({"commands": [add, {"command": "no.such", "params": {}}]}), false),
+    ];
+    for (command, params, ok) in cases {
+        let mut s = Session::new();
+        let page = s.page().unwrap();
+        let (before, steps, pages) = (background_of(&s, page), s.ds().unwrap().history.undo.len(), s.doc().unwrap().pages.len());
+        let (r, going) = beside_held_background(&mut s, command, params.clone());
+        let held = background_of(&s, page);
+        assert_eq!(r.is_ok(), ok, "{params}");
+        assert_eq!(going, !ok, "a failed request leaves the gesture going: {params}");
+        if going {
+            s.commit_interaction().unwrap();
+        }
+        let added = usize::from(ok);
+        assert_eq!(s.doc().unwrap().pages.len(), pages + added, "{params}");
+        assert_eq!(s.ds().unwrap().history.undo.len(), steps + 1 + added, "separate steps: {params}");
+        if ok {
+            s.undo().unwrap();
+            assert_eq!((s.doc().unwrap().pages.len(), background_of(&s, page)), (pages, held), "undo takes back the edit alone: {params}");
+        }
+        s.undo().unwrap();
+        assert_eq!(background_of(&s, page), before, "then the gesture: {params}");
+    }
+}
+
+/// Undo from outside a held background gesture takes back the gesture, not the edit before it.
+#[test]
+fn an_outside_undo_beside_a_held_background_gesture_takes_back_the_gesture() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let rect = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"]).unwrap();
+    let before = background_of(&s, page);
+    let (r, going) = beside_held_background(&mut s, "edit.undo", json!({}));
+    r.unwrap();
+    assert!(!going, "the gesture is over");
+    assert_eq!(background_of(&s, page), before);
+    assert!(s.doc().unwrap().node(rect).is_some(), "the edit before the gesture stays");
 }
