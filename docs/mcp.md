@@ -2572,7 +2572,7 @@ name and the comments stay, comments on layers the version lacks staying where t
 design it replaces is first kept as an autosave unless a version of it was just saved or restored),
 `version.rename {id | index, name, description?}` (a titled autosave becomes a named version),
 `version.delete {id | index}` and
-`version.duplicate {id | index}` (opens the version as a new document tab).
+`version.duplicate {id | index}` (opens the version's design as a new document tab, without its comment threads).
 `version.compare {from, to?, show?}` compares two versions without editing anything: each side is a
 version id or index, or `"current"` (the default for `to`: the file as it is now, also while
 another version is shown). It returns `{name, from, to, changed, added, removed, modified,
