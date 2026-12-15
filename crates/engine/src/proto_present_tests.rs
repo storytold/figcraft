@@ -138,3 +138,31 @@ fn a_translucent_background_round_trips_through_proto_settings() {
     s.execute("proto.settings", &json!({"background": read["background"]})).unwrap();
     assert_eq!(settings(&s).background.to_rgba8(), stored.to_rgba8(), "{read}");
 }
+
+/// A gesture held on the prototype background stays apart from commands from outside it: a read
+/// leaves it going, an edit ends it first, and each undoes on its own.
+#[test]
+fn an_outside_edit_ends_a_held_background_gesture_as_its_own_step() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let background = |s: &Session| match &s.doc().unwrap().node(page).unwrap().kind {
+        NodeKind::Page { prototype, .. } => prototype.background,
+        _ => panic!("not a page"),
+    };
+    let (before, steps, pages) = (background(&s), s.ds().unwrap().history.undo.len(), s.doc().unwrap().pages.len());
+    s.begin_interaction("Prototype background").unwrap();
+    s.execute("proto.settings", &json!({"background": "#33669980"})).unwrap();
+    let held = background(&s);
+    s.gesture_apart = Some((s.ds().unwrap().uid, page));
+    let read = s.execute("proto.settings", &json!({})).unwrap();
+    assert_eq!(read["background"], json!(held.to_css_hex()), "a read sees the live colour");
+    assert!(s.ds().unwrap().interaction.is_some(), "and leaves the gesture going");
+    s.execute("page.add", &json!({})).unwrap();
+    s.gesture_apart = None;
+    assert!(s.ds().unwrap().interaction.is_none(), "an edit ends the gesture");
+    assert_eq!(s.ds().unwrap().history.undo.len(), steps + 2, "the gesture and the new page are separate steps");
+    s.undo().unwrap();
+    assert_eq!((s.doc().unwrap().pages.len(), background(&s)), (pages, held), "undo takes back the new page alone");
+    s.undo().unwrap();
+    assert_eq!(background(&s), before);
+}

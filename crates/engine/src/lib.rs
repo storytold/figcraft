@@ -177,6 +177,11 @@ pub struct Session {
     pub(crate) closed_tabs: Vec<String>,
     /// Recently used colours.
     pub recent_colors: Vec<figcraft_color::Color>,
+    /// A gesture held open in document `.0`, made on page `.1`, that the commands running now are
+    /// no part of (they come from automation): one that edits that document ends the gesture first,
+    /// as an undo step of its own on its page, and is a step of its own after it. A read leaves the
+    /// gesture open.
+    pub gesture_apart: Option<(u64, NodeId)>,
     /// The last undoable command executed through [`Session::execute`], excluding "Repeat".
     pub last_command: Option<(String, Value)>,
     /// Status / toast message for the UI.

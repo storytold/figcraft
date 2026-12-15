@@ -595,17 +595,38 @@ pub(crate) fn end_background_scrub(app: &mut FigApp, ctx: &egui::Context) {
 
 /// Whether document `uid` holds a background opacity scrub open.
 fn background_scrub_open(app: &FigApp, uid: u64) -> bool {
-    app.session.docs.iter().any(|d| d.uid == uid && d.interaction.as_ref().is_some_and(|it| it.label == BACKGROUND_SCRUB))
+    gesture_open(app, uid, BACKGROUND_SCRUB)
 }
 
-/// Before an automation command: a background opacity scrub still held ends now, as one undo step
-/// on the page it began on, so the command's edit doesn't join it. The rest of the drag changes
-/// nothing (its owner stays noted until the pointer is let go).
-pub(crate) fn cut_background_scrub(app: &mut FigApp, ctx: &egui::Context) {
-    let Some((uid, page)) = ctx.data(|d| d.get_temp::<(u64, NodeId)>(background_scrub_doc_id(ctx))) else { return };
-    if background_scrub_open(app, uid) {
-        let _ = app.session.commit_interaction_on(uid, page);
+/// Whether document `uid` holds a gesture called `label` open.
+fn gesture_open(app: &FigApp, uid: u64, label: &str) -> bool {
+    app.session.docs.iter().any(|d| d.uid == uid && d.interaction.as_ref().is_some_and(|it| it.label == label))
+}
+
+/// Run `f` (a request from outside the window: automation, an agent) apart from a prototype
+/// background gesture still held (an opacity scrub or a picker drag): an edit of its document ends
+/// the gesture first, as an undo step of its own on the page it was made on, and the rest of the
+/// drag changes nothing until it is let go. A read leaves the gesture going.
+pub(crate) fn apart_from_background_gesture<R>(app: &mut FigApp, ctx: &egui::Context, f: impl FnOnce(&mut FigApp) -> R) -> R {
+    use crate::colorpicker::PickerTarget;
+    let scrub = ctx.data(|d| d.get_temp::<(u64, NodeId)>(background_scrub_doc_id(ctx))).filter(|(uid, _)| background_scrub_open(app, *uid));
+    let picker = match &app.ui.picker_context {
+        Some((PickerTarget::PrototypeBackground, uid, page, _))
+            if app.ui.picker == Some(PickerTarget::PrototypeBackground) && gesture_open(app, *uid, "Color") =>
+        {
+            Some((*uid, *page))
+        }
+        _ => None,
+    };
+    let Some(held) = scrub.or(picker) else { return f(app) };
+    let was = app.session.gesture_apart.replace(held);
+    let r = f(app);
+    app.session.gesture_apart = was;
+    // A scrub's owner already keeps the rest of its drag out (`settings`).
+    if picker.is_some() && !gesture_open(app, held.0, "Color") {
+        app.ui.picker_cut = true;
     }
+    r
 }
 
 /// What "Responsive" does, on hover.

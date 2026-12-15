@@ -192,6 +192,10 @@ fn write(app: &mut FigApp, target: &PickerTarget, paint: &Paint, live: bool) {
         app.ui.picker = Some(PickerTarget::PluginField { plugin, control, pending: live.then_some(hex) });
         return;
     }
+    // The rest of a drag an outside edit ended changes nothing (`show` lets go of it on release).
+    if app.ui.picker_cut {
+        return;
+    }
     if live {
         let _ = app.session.begin_interaction("Color");
     }
@@ -1180,6 +1184,10 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     // A video preview lasts while the picker draws its controls.
     super::video_fill::begin(app);
     show_picker(app, ctx);
+    // A drag an outside edit ended is over once let go (after this frame's release was ignored).
+    if !ctx.input(|i| i.pointer.any_down()) {
+        app.ui.picker_cut = false;
+    }
     super::video_fill::end_unseen(app, ctx);
 }
 

@@ -1691,7 +1691,12 @@ pub fn handle(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Resul
     handle_method(app, ctx, method, p)
 }
 
+/// A request is no part of a gesture the user holds: what it edits is an undo step of its own.
 fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
+    crate::proto_panel::apart_from_background_gesture(app, ctx, |app| handle_request(app, ctx, method, p))
+}
+
+fn handle_request(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Result<Value, String> {
     if !DOCUMENT_METHODS.contains(&method) {
         front_only(&app.session, app.session.ds().ok().map(|d| d.uid), method, p)?;
     }
@@ -1699,7 +1704,6 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
         "engine.execute" => {
             let cmd = p.get("command").and_then(Value::as_str).ok_or("`command` required")?;
             let params = p.get("params").cloned().unwrap_or(json!({}));
-            crate::proto_panel::cut_background_scrub(app, ctx);
             if let Some(name) = host_save(app, cmd, &params, p) {
                 return app.save_download(Some(&name));
             }

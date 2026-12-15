@@ -2391,50 +2391,119 @@ fn a_prototype_background_scrub_ends_on_its_own_page_on_a_page_switch() {
     assert_eq!(history.last().map(|entry| entry.page), Some(first), "filed under the page it was made on");
 }
 
-/// An automation command that arrives mid-scrub doesn't join the background scrub's undo step:
-/// the scrub ends first, and the rest of the drag changes nothing.
-#[test]
-fn an_automation_edit_mid_scrub_is_its_own_undo_step() {
-    let mut u = Ui::new(Session::new());
-    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+/// A prototype background drag held in `u` (`picker`: in the colour picker's square, else the
+/// Background row's opacity scrub), pressed and moved left: where it started.
+fn hold_background_drag(u: &mut Ui, picker: bool) -> Pos2 {
+    let from = if picker {
+        u.app.open_picker(crate::colorpicker::PickerTarget::PrototypeBackground, None);
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        u.ctx.read_response(Id::unique("cp_sv")).expect("the picker's square").rect.center()
+    } else {
+        u.app.ui.right_tab = crate::state::RightTab::Prototype;
+        u.frame(vec![]);
+        lead(u, Id::unique("proto_bg_a"))
+    };
+    let m = Modifiers::NONE;
+    u.frame_with(
+        vec![Event::PointerMoved(from), Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: m }],
+        m,
+    );
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 5.0 * k as f32, from.y))], m);
+    }
+    from
+}
+
+/// Send `method` with `params` down the control channel and draw the frame that runs it, the
+/// pointer (still held) moved to `to`: the reply.
+fn control_mid_drag(u: &mut Ui, method: &str, params: serde_json::Value, to: Pos2) -> Result<serde_json::Value, String> {
+    let (reply, rx) = std::sync::mpsc::channel();
+    u.app.control_queue.push(crate::ControlRequest {
+        roots: None,
+        id: json!("mid-drag"),
+        method: method.into(),
+        params,
+        reply,
+        state: Default::default(),
+    });
+    u.frame_with(vec![Event::PointerMoved(to)], Modifiers::NONE);
+    rx.try_recv().expect("the control channel answered in that frame").result
+}
+
+/// Move the held pointer further left from `from` and let go.
+fn finish_background_drag(u: &mut Ui, from: Pos2) {
+    let m = Modifiers::NONE;
+    for k in 1..=5 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 55.0 - 5.0 * k as f32, from.y))], m);
+    }
+    let to = pos2(from.x - 80.0, from.y);
+    u.frame_with(vec![Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: m }], m);
     u.frame(vec![]);
+}
+
+/// An edit from automation or a menu request that arrives during a prototype background drag
+/// (the opacity scrub or the picker) doesn't join its undo step: the drag ends first, the rest of
+/// it changes nothing, and each undoes on its own.
+#[test]
+fn an_outside_edit_mid_background_drag_is_its_own_undo_step() {
+    // A new page (which goes to it) and a new layer on the page shown.
+    let routes = [
+        ("engine.execute", json!({"command": "page.add", "params": {}, "window": 0})),
+        ("ui.menu.invoke", json!({"id": "page.add", "window": 0})),
+        ("engine.execute", json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}, "window": 0})),
+    ];
+    for picker in [false, true] {
+        for (method, params) in &routes {
+            let mut u = Ui::new(Session::new());
+            u.app.run("proto.settings", json!({"background": "#336699"}));
+            let page = u.app.session.page().unwrap();
+            let background = |u: &Ui| match &u.app.session.doc().unwrap().node(page).unwrap().kind {
+                figcraft_doc::NodeKind::Page { prototype, .. } => prototype.background,
+                _ => panic!("the page"),
+            };
+            let nodes = |u: &Ui| u.app.session.doc().unwrap().nodes().count();
+            let (before, nodes_before, steps) = (background(&u), nodes(&u), undo_steps(&u));
+            let from = hold_background_drag(&mut u, picker);
+            let held = background(&u);
+            assert_ne!(held, before, "the drag is live (picker: {picker})");
+            let reply = control_mid_drag(&mut u, method, params.clone(), pos2(from.x - 55.0, from.y));
+            assert!(reply.is_ok(), "{method}: {reply:?}");
+            finish_background_drag(&mut u, from);
+            let why = format!("picker: {picker}, {method} {params}");
+            assert_eq!(background(&u), held, "the rest of the drag changes nothing ({why})");
+            assert!(nodes(&u) > nodes_before, "{why}");
+            assert_eq!(undo_steps(&u), steps + 2, "the drag and the edit are separate steps ({why})");
+            u.app.run("edit.undo", json!({}));
+            assert_eq!((nodes(&u), background(&u)), (nodes_before, held), "undo takes back the edit alone ({why})");
+            u.app.run("edit.undo", json!({}));
+            assert_eq!(background(&u), before, "{why}");
+        }
+    }
+}
+
+/// A read from automation during the opacity scrub sees the live colour and leaves the scrub
+/// going: it still changes the opacity, as one undo step.
+#[test]
+fn a_read_mid_scrub_leaves_the_scrub_going() {
+    let mut u = Ui::new(Session::new());
     let page = u.app.session.page().unwrap();
     let background = |u: &Ui| match &u.app.session.doc().unwrap().node(page).unwrap().kind {
         figcraft_doc::NodeKind::Page { prototype, .. } => prototype.background,
         _ => panic!("the page"),
     };
-    let pages = |u: &Ui| u.app.session.doc().unwrap().pages.len();
-    let (before, pages_before, steps) = (background(&u), pages(&u), undo_steps(&u));
-    let from = lead(&u, Id::unique("proto_bg_a"));
-    let m = Modifiers::NONE;
-    let press = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
-    u.frame_with(vec![Event::PointerMoved(from), press(from, true)], m);
-    for k in 1..=10 {
-        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 5.0 * k as f32, from.y))], m);
-    }
+    let (before, steps) = (background(&u), undo_steps(&u));
+    let from = hold_background_drag(&mut u, false);
+    let held = background(&u);
+    assert!(held.a < before.a, "the scrub is live");
+    let read =
+        control_mid_drag(&mut u, "engine.execute", json!({"command": "proto.settings", "params": {}, "window": 0}), pos2(from.x - 55.0, from.y));
+    assert_eq!(read.expect("the settings")["background"], json!(held.to_css_hex()), "the read sees the live colour");
+    finish_background_drag(&mut u, from);
     let scrubbed = background(&u);
-    assert!(scrubbed.a < before.a, "the scrub is live");
-    let (reply, rx) = std::sync::mpsc::channel();
-    u.app.control_queue.push(crate::ControlRequest {
-        roots: None,
-        id: json!("mid-scrub"),
-        method: "engine.execute".into(),
-        params: json!({"command": "page.add", "params": {}, "window": 0}),
-        reply,
-        state: Default::default(),
-    });
-    u.frame_with(vec![Event::PointerMoved(pos2(from.x - 55.0, from.y))], m);
-    assert!(rx.try_recv().expect("the control channel ran page.add").result.is_ok());
-    for k in 1..=5 {
-        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 55.0 - 5.0 * k as f32, from.y))], m);
-    }
-    u.frame_with(vec![press(pos2(from.x - 80.0, from.y), false)], m);
-    u.frame(vec![]);
-    assert_eq!(background(&u), scrubbed, "the rest of the drag changes nothing");
-    assert_eq!(pages(&u), pages_before + 1);
-    assert_eq!(undo_steps(&u), steps + 2, "the scrub and the new page are separate steps");
-    u.app.run("edit.undo", json!({}));
-    assert_eq!((pages(&u), background(&u)), (pages_before, scrubbed), "undo takes back the new page alone");
+    assert!(scrubbed.a < held.a, "the scrub goes on after the read");
+    assert_eq!(undo_steps(&u), steps + 1, "as one undo step");
     u.app.run("edit.undo", json!({}));
     assert_eq!(background(&u), before);
 }
