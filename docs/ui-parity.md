@@ -232,14 +232,15 @@ in the table. `crates/ui-egui/src/shortcut_keys_tests.rs` drives the keys a look
 
 ## Sidebar colour control audit (2026-11-09)
 
-The Page background, Fill (a selected character range's too), Stroke and Selection colors reuse
-`widgets::paint_field`.
+The Page background, Fill (a selected character range's too), Stroke, Selection colors and Layout
+grid colour reuse `widgets::paint_field`.
+The layout grid's swatch opens the colour picker by click or Enter (`PickerTarget::Grid`); a picker
+drag recolours the grid in one undo step (`colorpicker_grid_tests`).
 The remaining custom controls are:
 
 | Control | Implementation | Remaining difference |
 |---|---|---|
 | Effects: drop/inner shadow, noise and shader colours | `panels/right/effects.rs`, `fx_color` | Separate swatch, HEX and rounded opacity; shadow colour also supports variable binding. |
-| Layout-grid colour | `panels/right/effects.rs`, `grid_settings` | Separate painted swatch, HEX and rounded opacity; the swatch is not interactive. |
 | Prototype overlay background | `panels/proto_panel.rs`, `action_fields` | Separate swatch, HEX and rounded opacity; opacity scrubs apply only on release. |
 | Prototype device background | `panels/proto_panel.rs`, `settings` | Swatch and HEX only; no opacity field or picker routing. |
 | Prototype Set variable colour value | `panels/proto_editor.rs`, `literal_field` | Swatch and HEX only; no opacity field or picker routing. |

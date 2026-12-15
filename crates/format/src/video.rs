@@ -20,7 +20,11 @@ use craft_media::matroska::{self, MkvFile};
 use craft_video::frame::{ColorFamily, Plane, VideoFrame};
 use craft_video::{TrackDecoder, TrackDecoderOptions, VideoError};
 
+use crate::audio::{Lost, MIX_RATE, Mixer, Voice};
 use crate::movie::looks_like_webm;
+
+/// The codecs a [`Soundtrack`] is encoded as.
+pub use craft_audio::CodecId;
 
 /// The largest side of a video that plays.
 pub const MAX_SIDE: u32 = 8192;
@@ -406,7 +410,132 @@ pub fn poster(bytes: &[u8]) -> Option<Picture> {
     Player::new(Clip::new(Arc::new(bytes.to_vec()), movie, track))?.frame_at(0.0)
 }
 
-/// A WebM being written: VP9 video of frames drawn as RGBA, at a fixed frame rate.
+/// A video's sound: the timeline's audio tracks mixed to stereo at [`MIX_RATE`] and encoded, ready
+/// for a container (AAC for an MP4, Opus for a WebM).
+pub struct Soundtrack {
+    packets: Vec<craft_audio::EncodedPacket>,
+    /// AAC's AudioSpecificConfig, or Opus's `OpusHead`.
+    extradata: Vec<u8>,
+    /// Decoded samples before the first one of the timeline, which the container skips.
+    priming: u32,
+    /// Samples of the timeline the sound covers.
+    frames: u64,
+}
+
+/// A timeline's encoded sound ([`Soundtrack::encode`]), `None` when no track's file can be read,
+/// and the tracks (by their voice's index) not, or not all, in it, with why.
+pub type Encoded = (Option<Soundtrack>, Vec<(usize, Lost)>);
+
+/// Mixed and encoded a second at a time, so a long timeline's sound is never held unencoded.
+const SOUND_BLOCK: usize = MIX_RATE as usize;
+/// Samples in one Opus packet from craft-audio's encoder (20 ms at 48 kHz).
+const OPUS_PACKET: u64 = 960;
+
+impl Soundtrack {
+    /// The sound of `voices` (each track with its file) over the first `duration_ms` of the
+    /// timeline, as `codec` ([`CodecId::Aac`](craft_audio::CodecId::Aac) or
+    /// [`CodecId::Opus`](craft_audio::CodecId::Opus)), each file decoded as the timeline reaches
+    /// it; `None` when no voice's file can be read. Also the voices (by index) not, or not all, in
+    /// it, and why.
+    pub fn encode(voices: &[Voice], duration_ms: u32, codec: craft_audio::CodecId) -> Result<Encoded, String> {
+        let mut mixer = Mixer::new(voices);
+        let options = craft_audio::EncodeOptions::default();
+        let mut enc = craft_audio::PacketEncoder::new(codec, &options, MIX_RATE, 2).map_err(|e| e.to_string())?;
+        let frames = u64::from(duration_ms) * u64::from(MIX_RATE) / 1000;
+        let mut packets = Vec::new();
+        // Opus packets are whole 20 ms frames, and a WebM has no edit to cut the last one short:
+        // the sound leads with as much silence as makes the stream end on a whole packet, and the
+        // stream's pre-skip (and the track's CodecDelay) skips that silence with the encoder's own
+        // delay, so a reader plays exactly the timeline's length. An MP4's edit list cuts AAC's.
+        let lead = match codec {
+            craft_audio::CodecId::Opus => (OPUS_PACKET - (u64::from(enc.priming()) + frames) % OPUS_PACKET) % OPUS_PACKET,
+            _ => 0,
+        };
+        // Until a track's file opens, all that is mixed is silence: it is only counted, and encoded
+        // once one does (or at the end, when the timeline has sound at all), so a timeline whose
+        // files all fail to open encodes nothing.
+        let mut silent = lead;
+        let mut sounding = false;
+        let mut at = 0;
+        while at < frames {
+            let n = (frames - at).min(SOUND_BLOCK as u64) as usize;
+            let block = mixer.mix(at, n);
+            sounding |= mixer.sounding();
+            if !sounding {
+                silent += n as u64;
+            } else {
+                encode_silence(&mut enc, &mut packets, &mut silent)?;
+                packets.extend(encoded(&mut enc, &block, n)?);
+            }
+            at += n as u64;
+        }
+        // Files are only opened as the timeline reaches their tracks: when none could be, the
+        // mixed silence is no sound at all.
+        let lost = mixer.finish();
+        if lost.iter().filter(|(_, why)| matches!(why, Lost::Unreadable(_))).count() == voices.len() {
+            return Ok((None, lost));
+        }
+        encode_silence(&mut enc, &mut packets, &mut silent)?;
+        packets.extend(enc.finish().map_err(|e| e.to_string())?);
+        let priming = enc.priming() + lead as u32;
+        let mut extradata = enc.extradata();
+        if lead > 0 {
+            // `OpusHead`'s pre-skip (RFC 7845 §5.1): a little-endian u16 after the magic, version and channels.
+            let skip = u16::try_from(priming).map_err(|e| e.to_string())?;
+            extradata.get_mut(10..12).ok_or("the Opus stream header is too short")?.copy_from_slice(&skip.to_le_bytes());
+        }
+        Ok((Some(Soundtrack { packets, extradata, priming, frames }), lost))
+    }
+
+    /// Samples of the encoded stream after the timeline's last one (none for Opus, whose stream
+    /// is made to end on a whole packet).
+    pub fn padding(&self) -> u64 {
+        let coded: u64 = self.packets.iter().map(|p| u64::from(p.duration)).sum();
+        coded.saturating_sub(u64::from(self.priming) + self.frames)
+    }
+
+    /// Where packet `p` is stored, in ns from the start of the encoded stream (the priming
+    /// included, as a container's timestamps count it).
+    fn stored_ns(p: &craft_audio::EncodedPacket) -> u64 {
+        (u128::from(p.pts) * 1_000_000_000 / u128::from(MIX_RATE)) as u64
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Samples given to sound encoders on this thread, for tests that check what is encoded.
+    static ENCODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Samples given to sound encoders on this thread so far.
+#[cfg(test)]
+pub(crate) fn encoded_samples() -> u64 {
+    ENCODED.with(std::cell::Cell::get)
+}
+
+/// The packets `enc` gives for `n` samples of stereo `planes`.
+fn encoded<P: AsRef<[f32]>>(enc: &mut craft_audio::PacketEncoder, planes: &[P], n: usize) -> Result<Vec<craft_audio::EncodedPacket>, String> {
+    #[cfg(test)]
+    ENCODED.with(|e| e.set(e.get() + n as u64));
+    enc.encode(planes, n).map_err(|e| e.to_string())
+}
+
+/// Encodes `silent` samples of silence into `packets`, a block at a time, and counts them off.
+fn encode_silence(enc: &mut craft_audio::PacketEncoder, packets: &mut Vec<craft_audio::EncodedPacket>, silent: &mut u64) -> Result<(), String> {
+    if *silent == 0 {
+        return Ok(());
+    }
+    let quiet = vec![0.0f32; (*silent).min(SOUND_BLOCK as u64) as usize];
+    while *silent > 0 {
+        let n = (*silent).min(quiet.len() as u64) as usize;
+        packets.extend(encoded(enc, &[&quiet[..n], &quiet[..n]], n)?);
+        *silent -= n as u64;
+    }
+    Ok(())
+}
+
+/// A WebM being written: VP9 video of frames drawn as RGBA, at a fixed frame rate, with the
+/// timeline's sound as Opus when it has one.
 pub struct WebmWriter {
     encoder: craft_video::vp9::Vp9Encoder,
     mux: matroska::MkvWriter<std::io::Cursor<Vec<u8>>>,
@@ -416,11 +545,24 @@ pub struct WebmWriter {
     /// Nanoseconds one frame shows.
     frame_ns: u64,
     frames: u64,
+    /// The sound, and how many of its packets are written: each goes in before the first frame
+    /// that shows after it starts, so the file holds picture and sound side by side.
+    sound: Option<(Soundtrack, usize)>,
+    /// The last frame encoded (its time, whether it is a key frame, its data), written when the
+    /// next one comes or at [`finish`](Self::finish), which knows how long it shows.
+    held: Option<(i64, bool, Vec<u8>)>,
+    /// Nanoseconds a timestamp tick lasts.
+    tick_ns: u64,
 }
 
 impl WebmWriter {
     /// A video of `width` × `height` frames (at most [`MAX_SIDE`] a side) at `fps` frames a second.
     pub fn new(width: u32, height: u32, fps: u32) -> Result<WebmWriter, String> {
+        Self::with_sound(width, height, fps, None)
+    }
+
+    /// [`new`](Self::new), the video carrying `sound` (encoded as Opus) as its second track.
+    pub fn with_sound(width: u32, height: u32, fps: u32, sound: Option<Soundtrack>) -> Result<WebmWriter, String> {
         if !fits(width, height) {
             return Err(format!("a {width} × {height} video is too large; videos up to {MAX_SIDE} pixels a side can be written"));
         }
@@ -436,11 +578,58 @@ impl WebmWriter {
         spec.video_size = Some((w, h));
         // Every frame shows this long, the last one included, so the file's duration counts it.
         spec.default_duration_ns = Some(frame_ns);
+        let mut tracks = vec![spec];
         // One tick a frame: millisecond ticks would round 1/60 or 1/240 s, and a reader adding the
-        // rounded frames up would loop early or late.
-        let opts = matroska::MuxOptions { doc_type: "webm".into(), timestamp_scale: frame_ns, ..matroska::MuxOptions::default() };
-        let mux = matroska::MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![spec], opts).map_err(|e| e.to_string())?;
-        Ok(WebmWriter { encoder, mux, drawn: (width as usize, height as usize), coded: (w, h), frame_ns, frames: 0 })
+        // rounded frames up would loop early or late. Sound comes in packets of 20 ms, and its last
+        // frame shows only until the timeline ends, as little as a thousandth of a frame (a
+        // timeline is whole ms, a frame 1000/fps ms): then a frame is a thousand ticks, so the
+        // shortest last frame is still a tick long (a cluster then holds at most 30 frames).
+        let mut timestamp_scale = frame_ns;
+        if let Some(sound) = &sound {
+            // A WebM can't cut a packet short (this writer has no DiscardPadding): the stream must
+            // end with the timeline, as `Soundtrack::encode` makes an Opus one.
+            if sound.padding() > 0 {
+                return Err("the sound would play past the end of the timeline".into());
+            }
+            timestamp_scale = (frame_ns / 1000).max(1);
+            let mut opus = matroska::TrackSpec::new(matroska::TrackKind::Audio, "A_OPUS");
+            opus.codec_private = sound.extradata.clone();
+            opus.audio = Some((f64::from(MIX_RATE), 2, None));
+            opus.codec_delay_ns = u64::from(sound.priming) * 1_000_000_000 / u64::from(MIX_RATE);
+            // What a decoder plays before the point it seeks to, as the Opus mapping asks.
+            opus.seek_pre_roll_ns = 80_000_000;
+            tracks.push(opus);
+        }
+        let opts = matroska::MuxOptions { doc_type: "webm".into(), timestamp_scale, ..matroska::MuxOptions::default() };
+        let mux = matroska::MkvWriter::new(std::io::Cursor::new(Vec::new()), tracks, opts).map_err(|e| e.to_string())?;
+        let sound = sound.map(|s| (s, 0));
+        Ok(WebmWriter {
+            encoder,
+            mux,
+            drawn: (width as usize, height as usize),
+            coded: (w, h),
+            frame_ns,
+            frames: 0,
+            sound,
+            held: None,
+            tick_ns: timestamp_scale,
+        })
+    }
+
+    /// Writes the sound's packets that are stored before `until_ns` (all of them with `None`).
+    fn write_sound(&mut self, until_ns: Option<u64>) -> Result<(), String> {
+        let Some((sound, written)) = &mut self.sound else { return Ok(()) };
+        let delay = u64::from(sound.priming) * 1_000_000_000 / u64::from(MIX_RATE);
+        while let Some(p) = sound.packets.get(*written) {
+            let stored = Soundtrack::stored_ns(p);
+            if until_ns.is_some_and(|until| stored > until) {
+                break;
+            }
+            let pts = i64::try_from(stored).map_err(|e| e.to_string())? - i64::try_from(delay).map_err(|e| e.to_string())?;
+            self.mux.write_frame(1, pts, true, &p.data, None).map_err(|e| e.to_string())?;
+            *written += 1;
+        }
+        Ok(())
     }
 
     /// The picture size encoded: the size asked for, each odd side one pixel larger.
@@ -471,14 +660,32 @@ impl WebmWriter {
         let data = self.encoder.encode_yuv420(&luma, &cb, &cr);
         // A profile 0 frame header: frame marker, profile, show_existing_frame, then frame_type (0: key).
         let key = data.first().is_some_and(|b| b & 0b0000_1100 == 0);
-        let pts = i64::try_from(self.frames.saturating_mul(self.frame_ns)).map_err(|e| e.to_string())?;
-        self.mux.write_frame(0, pts, key, &data, Some(self.frame_ns)).map_err(|e| e.to_string())?;
+        let at = self.frames.saturating_mul(self.frame_ns);
+        // The frame before shows a whole frame: one follows it.
+        if let Some((pts, key, data)) = self.held.take() {
+            self.mux.write_frame(0, pts, key, &data, Some(self.frame_ns)).map_err(|e| e.to_string())?;
+        }
+        self.write_sound(Some(at))?;
+        self.held = Some((i64::try_from(at).map_err(|e| e.to_string())?, key, data));
         self.frames += 1;
         Ok(())
     }
 
-    /// The finished file.
-    pub fn finish(self) -> Result<Vec<u8>, String> {
+    /// The finished file. With sound, the last frame shows until the sound ends, at the end of the
+    /// timeline (a timeline between frame boundaries cuts it short), so picture and sound end
+    /// together and a looping player starts both over at once.
+    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+        if let Some((pts, key, data)) = self.held.take() {
+            let mut shows = self.frame_ns;
+            if let Some((sound, _)) = &self.sound {
+                let end_ns = sound.frames * 1_000_000_000 / u64::from(MIX_RATE);
+                // At least a tick, so the block keeps a duration of its own (a reader would take
+                // a frame without one for a whole frame).
+                shows = end_ns.saturating_sub(u64::try_from(pts).unwrap_or(0)).clamp(self.tick_ns, self.frame_ns);
+            }
+            self.mux.write_frame(0, pts, key, &data, Some(shows)).map_err(|e| e.to_string())?;
+        }
+        self.write_sound(None)?;
         Ok(self.mux.finish().map_err(|e| e.to_string())?.into_inner())
     }
 }
@@ -496,12 +703,19 @@ pub struct Mp4Encoder {
     fps: u32,
     frames: i64,
     conv: Ycbcr8,
+    /// The timeline's sound (AAC), written beside the pictures.
+    sound: Option<Soundtrack>,
 }
 
 #[cfg(any(test, feature = "mp4-encode"))]
 impl Mp4Encoder {
     /// An encoder of `width × height` pictures (each side 1 ..= [`MAX_SIDE`]) at `fps` frames a second.
     pub fn new(width: u32, height: u32, fps: u32) -> Result<Mp4Encoder, String> {
+        Self::with_sound(width, height, fps, None)
+    }
+
+    /// [`new`](Self::new), the video carrying `sound` (encoded as AAC) as its second track.
+    pub fn with_sound(width: u32, height: u32, fps: u32, sound: Option<Soundtrack>) -> Result<Mp4Encoder, String> {
         use craft_video::h264::{Encoder, EncoderConfig, PacketFormat};
         if !fits(width, height) {
             return Err(format!("a video is {width} × {height} pixels; it can be up to {MAX_SIDE} pixels a side"));
@@ -518,7 +732,7 @@ impl Mp4Encoder {
         cfg.bframes = 0;
         let enc = Encoder::new(cfg).map_err(|e| e.to_string())?;
         let conv = Ycbcr8::new(Matrix::Bt709, Range::Limited);
-        Ok(Mp4Encoder { enc, packets: Vec::new(), size: (width as usize, height as usize), coded, fps, frames: 0, conv })
+        Ok(Mp4Encoder { enc, packets: Vec::new(), size: (width as usize, height as usize), coded, fps, frames: 0, conv, sound })
     }
 
     /// Adds the next frame: `rgba` holds `width × height` straight RGBA pixels, row by row.
@@ -562,7 +776,7 @@ impl Mp4Encoder {
     /// rate and the last one ends there (kept within its own frame: cut short, never lengthened
     /// past it nor shortened to nothing).
     pub fn finish(mut self, millis: u64) -> Result<Vec<u8>, String> {
-        use craft_media::isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+        use craft_media::isobmff::{AvcConfig, Brand, Edit, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
         // Ticks of a frame: the track counts `fps × 1000` a second, so a millisecond is `fps` ticks.
         const FRAME: u64 = 1000;
         if self.frames == 0 {
@@ -579,11 +793,39 @@ impl Mp4Encoder {
         let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).map_err(|e| err(&e))?;
         let timescale = self.fps.checked_mul(FRAME as u32).ok_or("the frame rate is too high")?;
         let track = mux.add_track(TrackConfig::new(entry, timescale)).map_err(|e| err(&e))?;
+        // The sound plays from its first sample after the encoder's priming, for as long as the
+        // video (the movie counts milliseconds), so the padding of its last packet is not heard.
+        let sound = match &self.sound {
+            Some(sound) => {
+                let mut cfg = TrackConfig::new(SampleEntry::aac(sound.extradata.clone(), 2, MIX_RATE), MIX_RATE);
+                cfg.edits = vec![Edit { segment_duration: millis, media_time: i64::from(sound.priming), media_rate: 0x1_0000 }];
+                // AAC's pre-roll: some players take the priming from the edit only with it.
+                cfg.roll_distance = Some(-1);
+                Some((sound, mux.add_track(cfg).map_err(|e| err(&e))?))
+            }
+            None => None,
+        };
+        let mut heard = 0;
         let count = self.packets.len();
         // Without reordering, frame n is the n-th packet: shown when it is decoded, at n frames.
         for (i, p) in self.packets.iter().enumerate() {
+            // The sound that starts before this frame goes in first, so the two are side by side.
+            if let Some((sound, audio)) = sound {
+                let frame_at = u128::from(i as u64) * u128::from(MIX_RATE) / u128::from(self.fps);
+                while let Some(a) = sound.packets.get(heard).filter(|a| u128::from(a.pts) <= frame_at + u128::from(sound.priming)) {
+                    mux.write_sample(audio, WriteSample { data: &a.data, duration: a.duration, composition_offset: 0, is_sync: true })
+                        .map_err(|e| err(&e))?;
+                    heard += 1;
+                }
+            }
             let duration = if i + 1 == count { last } else { FRAME as u32 };
             mux.write_sample(track, WriteSample { data: &p.data, duration, composition_offset: 0, is_sync: p.keyframe }).map_err(|e| err(&e))?;
+        }
+        if let Some((sound, audio)) = sound {
+            for a in &sound.packets[heard..] {
+                mux.write_sample(audio, WriteSample { data: &a.data, duration: a.duration, composition_offset: 0, is_sync: true })
+                    .map_err(|e| err(&e))?;
+            }
         }
         Ok(mux.finish().map_err(|e| err(&e))?.into_inner())
     }

@@ -419,3 +419,42 @@ fn opacity_is_enabled_only_if_some_selected_characters_have_a_fill() {
     assert_eq!(paint_at(&u, t, 5).opacity, 0.5);
     assert!(crate::colorpicker::range_fills(u.app.session.doc().unwrap(), t, 6).unwrap().is_empty());
 }
+
+/// The centre of the control named `name` with `role`.
+fn control_at(u: &mut Ui, name: &str, role: Role) -> Pos2 {
+    u.frame(vec![]);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let b = nodes.iter().find_map(|(_, n)| (n.label() == Some(name) && n.role() == role).then(|| n.bounds()).flatten());
+    let b = b.unwrap_or_else(|| panic!("no {role:?} {name:?}"));
+    pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+}
+
+#[test]
+fn opening_another_page_or_the_prototype_tab_commits_the_typed_opacity() {
+    for (name, role) in [("Other", Role::ListBoxOption), ("Prototype", Role::Tab)] {
+        let mut s = Session::new();
+        let first = s.page().unwrap();
+        s.execute("page.add", &json!({"name": "Other"})).unwrap();
+        s.execute("page.select", &json!({"id": first})).unwrap();
+        let t = NodeId(s.execute("text.create", &json!({"text": "Hello world", "x": 0, "y": 0})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [t]})).unwrap();
+        figcraft_engine::textedit::begin(&mut s, t, Some(1), false).unwrap();
+        s.ds_mut().unwrap().text_edit.as_mut().unwrap().caret = 4;
+        let (mut u, t) = ui_of(s);
+        let at = control_at(&mut u, name, role);
+        let steps = u.app.session.undo_depth().0;
+        click_opacity(&mut u);
+        u.frame(vec![Event::Text("50%".into())]);
+        quick_click(&mut u, at);
+        let moved = if role == Role::Tab { u.app.ui.right_tab == crate::RightTab::Prototype } else { u.app.session.page().unwrap() != first };
+        assert!(moved, "the click opens {name}");
+        assert!((paint_at(&u, t, 1).opacity - 0.5).abs() < 1e-6, "{name}: the characters typed for: {:?}", paint_at(&u, t, 1));
+        assert_eq!(paint_at(&u, t, 4).opacity, 1.0, "{name}: only those");
+        assert_eq!(u.app.session.undo_depth().0, steps + 1, "{name}: one undo step");
+        // Undo takes back the steps of the page shown, so go back to the text's page first.
+        u.app.session.execute("page.select", &json!({"id": first})).unwrap();
+        u.app.session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(paint_at(&u, t, 1).opacity, 1.0, "{name}: undone in one step");
+        assert_eq!(u.app.session.undo_depth().0, steps, "{name}: and only that step");
+    }
+}
