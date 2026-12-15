@@ -261,14 +261,7 @@ pub(crate) fn thumbnail_pixmap_for_setting(
         figcraft_render::render_node(doc, id, scale)
     }?;
     if setting.format == figcraft_doc::ExportFormat::Jpg {
-        // Premultiplied: white under a pixel adds what its alpha leaves uncovered.
-        for [r, g, b, a] in pix.data_mut().as_chunks_mut::<4>().0.iter_mut() {
-            let under = 255 - *a;
-            *r = r.saturating_add(under);
-            *g = g.saturating_add(under);
-            *b = b.saturating_add(under);
-            *a = 255;
-        }
+        figcraft_render::flatten_over_white(&mut pix);
     }
     Some(pix)
 }

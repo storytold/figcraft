@@ -383,16 +383,25 @@ fn a_jpg_previews_on_white_and_a_png_keeps_transparency() {
     let mut s = Session::new();
     let new = |s: &mut Session, p: Value| NodeId(s.execute("node.create", &p).unwrap()["id"].as_u64().unwrap());
     let f = new(&mut s, json!({"type": "frame", "x": 0, "y": 0, "width": 200, "height": 100, "props": {"fills": []}}));
-    new(&mut s, json!({"type": "rectangle", "x": 50, "y": 25, "width": 100, "height": 50, "parent": f}));
+    let r = new(&mut s, json!({"type": "rectangle", "x": 50, "y": 25, "width": 100, "height": 50, "parent": f}));
+    s.execute("node.set", &json!({"ids": [r], "props": {"fills": [{"type": "solid", "color": "#000000"}], "opacity": 0.5}})).unwrap();
     s.execute("export.add", &json!({"ids": [f], "setting": {"format": "png"}})).unwrap();
     s.execute("export.add", &json!({"ids": [f], "setting": {"format": "jpg"}})).unwrap();
     let doc = s.doc().unwrap();
-    let corner = |i: usize| {
+    // The empty corner and the middle of the half-transparent black rectangle.
+    let pixels = |i: usize| {
         let pix = crate::assets_panel::thumbnail_pixmap_for_setting(doc, f, &doc.node(f).unwrap().exports[i], 200.0).unwrap();
-        figcraft_render::to_rgba8(&pix)[..4].to_vec()
+        let rgba = figcraft_render::to_rgba8(&pix);
+        let at = |x: u32, y: u32| rgba[((y * pix.width() + x) * 4) as usize..][..4].to_vec();
+        (at(0, 0), at(pix.width() / 2, pix.height() / 2))
     };
-    assert_eq!(corner(0)[3], 0, "the PNG's empty corner is transparent");
-    assert_eq!(corner(1), [255, 255, 255, 255], "the JPG's empty corner is white");
+    let (png_corner, png_mid) = pixels(0);
+    let (jpg_corner, jpg_mid) = pixels(1);
+    assert_eq!(png_corner[3], 0, "the PNG's empty corner is transparent");
+    assert!(png_mid[3] > 0 && png_mid[3] < 255, "the PNG keeps the rectangle translucent: {png_mid:?}");
+    assert_eq!(jpg_corner, [255, 255, 255, 255], "the JPG's empty corner is white");
+    assert_eq!(jpg_mid[3], 255, "the JPG is opaque: {jpg_mid:?}");
+    assert!(jpg_mid[..3].iter().all(|c| *c > 0 && *c < 255), "the translucent black shows grey over white: {jpg_mid:?}");
 
     s.execute("select.set", &json!({"ids": [f]})).unwrap();
     let mut u = crate::layers_drag_tests::Ui::new(s);
