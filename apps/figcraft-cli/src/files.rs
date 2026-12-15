@@ -370,9 +370,9 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
         };
         use figcraft_engine::cmd::animation::video as encode;
         let made = if video == "mp4" {
-            encode::mp4(&doc, page, &ids, t.scale, &|_, _| {})
+            encode::mp4(&doc, page, &ids, t.scale, None, &|_, _| {})
         } else {
-            encode::webm(&doc, page, &ids, ExportSetting::default(), Some(t.scale), &|_, _| {})
+            encode::webm(&doc, page, &ids, ExportSetting::default(), Some(t.scale), None, &|_, _| {})
         };
         let made = made.map_err(|e| CliError::Failed(e.to_string()))?;
         notes(out, made.warnings, t.strict, io)?;
