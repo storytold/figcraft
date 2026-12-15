@@ -399,15 +399,23 @@ pub(crate) fn commit_range_opacity(app: &mut FigApp, ui: &mut Ui) {
 /// The fills each part of text `id`'s range `start..end` paints with (its own, else the layer's):
 /// one entry per stretch of characters that share them, clipped to the range.
 fn range_parts(doc: &Document, id: NodeId, start: usize, end: usize) -> Vec<(usize, usize, Vec<Paint>)> {
-    let Some(n) = doc.node(id) else { return Vec::new() };
-    let Some(tx) = n.kind.text() else { return Vec::new() };
-    let mut out: Vec<(usize, usize, Vec<Paint>)> = Vec::new();
-    for (s, e, st) in tx.spans().into_iter().filter(|(s, e, _)| *s < end && *e > start) {
-        let list = st.fills.clone().unwrap_or_else(|| n.fills.clone());
-        let (s, e) = (s.max(start), e.min(end));
+    let layer = doc.node(id).map(|n| n.fills.clone()).unwrap_or_default();
+    merged(own_parts(doc, id, start, end).into_iter().map(|(s, e, f)| (s, e, f.unwrap_or_else(|| layer.clone()))))
+}
+
+/// As [`range_parts`], with each stretch's fills of its own (None: it takes the layer's).
+fn own_parts(doc: &Document, id: NodeId, start: usize, end: usize) -> Vec<(usize, usize, Option<Vec<Paint>>)> {
+    let Some(tx) = doc.node(id).and_then(|n| n.kind.text()) else { return Vec::new() };
+    merged(tx.spans().into_iter().filter(|(s, e, _)| *s < end && *e > start).map(|(s, e, st)| (s.max(start), e.min(end), st.fills.clone())))
+}
+
+/// Join adjacent stretches with equal values.
+fn merged<T: PartialEq>(parts: impl Iterator<Item = (usize, usize, T)>) -> Vec<(usize, usize, T)> {
+    let mut out: Vec<(usize, usize, T)> = Vec::new();
+    for (s, e, v) in parts {
         match out.last_mut() {
-            Some(last) if last.1 == s && last.2 == list => last.1 = e,
-            _ => out.push((s, e, list)),
+            Some(last) if last.1 == s && last.2 == v => last.1 = e,
+            _ => out.push((s, e, v)),
         }
     }
     out
@@ -428,6 +436,9 @@ fn set_range_opacity(app: &mut FigApp, ctx: &egui::Context, range: (NodeId, usiz
         Edit::All(FieldEdit::Scrub(v, done)) | Edit::EachScrub(v, done) => Some((v, done)),
         _ => None,
     };
+    // The document's revision as the last frame of the drag left it: another changes it meanwhile.
+    let rev_key = range_opacity_id(app, range).with("scrub_rev");
+    let untouched = ctx.data(|d| d.get_temp::<u64>(rev_key)) == Some(ds.revision);
     if let Some((value, released)) = scrub {
         let key = range_opacity_id(app, range).with("last_scrub");
         let last = ctx.data_mut(|d| {
@@ -438,17 +449,14 @@ fn set_range_opacity(app: &mut FigApp, ctx: &egui::Context, range: (NodeId, usiz
             last
         });
         // Holding still or moving within a rounding interval needs no new text.style commands.
-        if ours && last == Some(value) {
+        if ours && untouched && last == Some(value) {
             if released {
                 finish_range_opacity(app);
             }
             return;
         }
     }
-    if ours && scrub.is_some() {
-        // Each frame of a drag applies to the range as it was when the drag began.
-        let _ = app.session.cancel_interaction();
-    } else if open && !ours && !textedit::checkpoint(&mut app.session).unwrap_or(false) {
+    if open && !ours && !textedit::checkpoint(&mut app.session).unwrap_or(false) {
         let _ = app.session.commit_interaction();
     }
     if let Err(e) = app.session.begin_interaction(LABEL) {
@@ -458,26 +466,60 @@ fn set_range_opacity(app: &mut FigApp, ctx: &egui::Context, range: (NodeId, usiz
         let _ = textedit::resume(&mut app.session);
         return;
     }
-    let parts = app.session.doc().map(|d| range_parts(d, id, start, end)).unwrap_or_default();
-    for (s, e, mut list) in parts {
-        let Some(first) = list.first_mut() else { continue };
-        let current = f64::from(first.opacity) * 100.0;
-        let pct = match edit {
-            Edit::All(FieldEdit::Set(v) | FieldEdit::Scrub(v, _)) => Some(v),
-            Edit::Each(rel) => rel.apply(current),
-            Edit::EachScrub(by, _) => (by != 0.0).then_some(current + by),
-        };
+    // Each frame of a drag works from the range as the drag began, and sets only the range's
+    // fills. An edit made meanwhile by something else is kept, and kept out of this undo step: with
+    // the range put back, the drag starts from the document as it is now.
+    if ours && !untouched {
+        let before = app.session.ds().ok().and_then(|d| d.interaction.as_ref()).map(|it| it.doc.clone());
+        for (s, e, own) in before.map(|b| own_parts(&b, id, start, end)).unwrap_or_default() {
+            let _ = app.session.execute("text.style", &json!({"id": id, "start": s, "end": e, "textFills": own}));
+        }
+        if let Ok(ds) = app.session.ds_mut()
+            && let Some(it) = ds.interaction.as_mut()
+            && *it.doc != *ds.doc
+        {
+            it.doc = ds.doc.clone();
+        }
+    }
+    let Some(base) = app.session.ds().ok().and_then(|d| d.interaction.as_ref()).map(|it| it.doc.clone()) else { return };
+    let layer = base.node(id).map(|n| n.fills.clone()).unwrap_or_default();
+    for (s, e, own) in own_parts(&base, id, start, end) {
+        let mut list = own.clone().unwrap_or_else(|| layer.clone());
+        let opacity = list.first().and_then(|first| {
+            let current = f64::from(first.opacity) * 100.0;
+            let pct = match edit {
+                Edit::All(FieldEdit::Set(v) | FieldEdit::Scrub(v, _)) => Some(v),
+                Edit::Each(rel) => rel.apply(current),
+                Edit::EachScrub(by, _) => (by != 0.0).then_some(current + by),
+            };
+            pct.map(|p| (p / 100.0).clamp(0.0, 1.0) as f32).filter(|o| *o != first.opacity)
+        });
         // A span whose opacity stays keeps its fills, inherited ones too.
-        let Some(opacity) = pct.map(|p| (p / 100.0).clamp(0.0, 1.0) as f32).filter(|o| *o != first.opacity) else { continue };
-        // As `fill.set {opacity}`: all of it is the paint's own then.
-        (first.opacity, first.color_alpha) = (opacity, 1.0);
-        let params = json!({"id": id, "start": s, "end": e, "textFills": list});
+        let target = match (opacity, list.first_mut()) {
+            (Some(o), Some(first)) => {
+                // As `fill.set {opacity}`: all of it is the paint's own then.
+                (first.opacity, first.color_alpha) = (o, 1.0);
+                Some(list)
+            }
+            _ => own,
+        };
+        if app.session.doc().is_ok_and(|d| own_parts(d, id, s, e) == [(s, e, target.clone())]) {
+            continue;
+        }
+        let params = json!({"id": id, "start": s, "end": e, "textFills": target});
         if scrub.is_none() {
             app.run("text.style", params);
         } else {
             let _ = app.session.execute("text.style", &params);
         }
     }
+    let revision = app.session.ds().map(|d| d.revision).ok().filter(|_| scrub.is_some_and(|(_, released)| !released));
+    ctx.data_mut(|d| {
+        d.remove_temp::<u64>(rev_key);
+        if let Some(r) = revision {
+            d.insert_temp(rev_key, r);
+        }
+    });
     if scrub.is_none_or(|(_, released)| released) {
         finish_range_opacity(app);
     }

@@ -993,19 +993,37 @@ fn finish_number_edit(ui: &mut Ui, id: Id, text: &str, value: Option<f64>, suffi
 /// remove it from this frame's layout (another layer, page, file or tab).
 pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> Option<f64>, suffix: &str) -> Option<Edit> {
     let editor = ui.ctx().read_response(id.with("te"))?;
-    // From the events: a press released in the same frame leaves no press origin.
-    let press = ui.input(|i| {
-        i.events.iter().find_map(|e| match e {
-            egui::Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
-            _ => None,
-        })
+    // From the events: a press released in the same frame leaves no press origin. Text typed
+    // before it in this frame is the field's too, though the field won't draw to take it.
+    let (press, typed) = ui.input(|i| {
+        let at = i.events.iter().position(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }))?;
+        let egui::Event::PointerButton { pos, .. } = i.events[at] else { return None };
+        let typed = i.events[..at]
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::Text(t) | egui::Event::Paste(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        Some((pos, typed))
     })?;
     if (!editor.has_focus() && !editor.lost_focus()) || editor.rect.contains(press) {
         return None;
     }
     let value = value();
-    let (text, _) = sync_field_owner(ui, id, value);
-    finish_number_edit(ui, id, &text?, value, suffix, Empty::Text(tr("Mixed")))
+    let mut text = sync_field_owner(ui, id, value).0?;
+    if !typed.is_empty() {
+        // shortcut: only text and paste are replayed (not Backspace or caret keys) before the press; replay keys if a field needs them.
+        let chars = text.chars().count();
+        let (a, b) = egui::TextEdit::load_state(ui.ctx(), id.with("te")).and_then(|s| s.cursor.char_range()).map_or((chars, chars), |r| {
+            let (a, b) = (usize::from(r.primary.index).min(chars), usize::from(r.secondary.index).min(chars));
+            (a.min(b), a.max(b))
+        });
+        let at = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(i, _)| i);
+        let range = at(a)..at(b);
+        text.replace_range(range, &typed);
+    }
+    finish_number_edit(ui, id, &text, value, suffix, Empty::Text(tr("Mixed")))
 }
 
 /// Drop what text, number or multiline field `id` holds unsaved: a focus lost after this commits

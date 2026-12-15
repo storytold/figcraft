@@ -429,39 +429,81 @@ fn control_at(u: &mut Ui, name: &str, role: Role) -> Pos2 {
     pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
 }
 
+/// Type `before` into the range's opacity field, then in one frame type `with` and click the
+/// control named `name` with `role`; back on the text's file and page, check that characters 1..4
+/// took 50% in one undo step.
+fn type_and_navigate(name: &str, role: Role, before: &str, with: &str) {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    s.execute("page.add", &json!({"name": "Other"})).unwrap();
+    s.execute("file.new", &json!({"name": "Other file"})).unwrap();
+    s.execute("doc.switch", &json!({"index": 0})).unwrap();
+    s.execute("page.select", &json!({"id": first})).unwrap();
+    let t = NodeId(s.execute("text.create", &json!({"text": "Hello world", "x": 0, "y": 0})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    figcraft_engine::textedit::begin(&mut s, t, Some(1), false).unwrap();
+    s.ds_mut().unwrap().text_edit.as_mut().unwrap().caret = 4;
+    let (mut u, t) = ui_of(s);
+    let at = control_at(&mut u, name, role);
+    let steps = u.app.session.undo_depth().0;
+    let shown = |u: &Ui| (u.app.session.ds().unwrap().uid, u.app.session.page().unwrap(), u.app.ui.right_tab);
+    let start = shown(&u);
+    click_opacity(&mut u);
+    u.frame(vec![Event::Text(before.into())]);
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let typed = (!with.is_empty()).then(|| Event::Text(with.into()));
+    u.frame(typed.into_iter().chain([Event::PointerMoved(at), button(true), button(false)]).collect());
+    u.frame(vec![]);
+    assert_ne!(shown(&u), start, "the click opens {name}");
+    // Back to the text's file and page: undo takes back the steps of the page shown.
+    u.app.session.execute("doc.switch", &json!({"index": 0})).unwrap();
+    u.app.session.execute("page.select", &json!({"id": first})).unwrap();
+    assert!((paint_at(&u, t, 1).opacity - 0.5).abs() < 1e-6, "{name}: the characters typed for: {:?}", paint_at(&u, t, 1));
+    assert_eq!(paint_at(&u, t, 4).opacity, 1.0, "{name}: only those");
+    assert_eq!(u.app.session.undo_depth().0, steps + 1, "{name}: one undo step");
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(paint_at(&u, t, 1).opacity, 1.0, "{name}: undone in one step");
+    assert_eq!(u.app.session.undo_depth().0, steps, "{name}: and only that step");
+}
+
 #[test]
 fn opening_another_page_file_or_tab_commits_the_typed_opacity() {
     let targets = [("Other", Role::ListBoxOption), ("Prototype", Role::Tab), ("Other file", Role::Tab), ("Add new page", Role::Button)];
     for (name, role) in targets {
-        let mut s = Session::new();
-        let first = s.page().unwrap();
-        s.execute("page.add", &json!({"name": "Other"})).unwrap();
-        s.execute("file.new", &json!({"name": "Other file"})).unwrap();
-        s.execute("doc.switch", &json!({"index": 0})).unwrap();
-        s.execute("page.select", &json!({"id": first})).unwrap();
-        let t = NodeId(s.execute("text.create", &json!({"text": "Hello world", "x": 0, "y": 0})).unwrap()["id"].as_u64().unwrap());
-        s.execute("select.set", &json!({"ids": [t]})).unwrap();
-        figcraft_engine::textedit::begin(&mut s, t, Some(1), false).unwrap();
-        s.ds_mut().unwrap().text_edit.as_mut().unwrap().caret = 4;
-        let (mut u, t) = ui_of(s);
-        let at = control_at(&mut u, name, role);
-        let steps = u.app.session.undo_depth().0;
-        let shown = |u: &Ui| (u.app.session.ds().unwrap().uid, u.app.session.page().unwrap(), u.app.ui.right_tab);
-        let before = shown(&u);
-        click_opacity(&mut u);
-        u.frame(vec![Event::Text("50%".into())]);
-        quick_click(&mut u, at);
-        assert_ne!(shown(&u), before, "the click opens {name}");
-        // Back to the text's file and page: undo takes back the steps of the page shown.
-        u.app.session.execute("doc.switch", &json!({"index": 0})).unwrap();
-        u.app.session.execute("page.select", &json!({"id": first})).unwrap();
-        assert!((paint_at(&u, t, 1).opacity - 0.5).abs() < 1e-6, "{name}: the characters typed for: {:?}", paint_at(&u, t, 1));
-        assert_eq!(paint_at(&u, t, 4).opacity, 1.0, "{name}: only those");
-        assert_eq!(u.app.session.undo_depth().0, steps + 1, "{name}: one undo step");
-        u.app.session.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(paint_at(&u, t, 1).opacity, 1.0, "{name}: undone in one step");
-        assert_eq!(u.app.session.undo_depth().0, steps, "{name}: and only that step");
+        type_and_navigate(name, role, "50%", "");
     }
+}
+
+#[test]
+fn a_digit_typed_in_the_frame_of_the_click_away_is_committed_too() {
+    type_and_navigate("Other file", Role::Tab, "5", "0");
+}
+
+#[test]
+fn an_edit_made_elsewhere_during_a_scrub_stays_and_is_not_part_of_its_undo_step() {
+    let mut s = Session::new();
+    let r = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 200, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap());
+    let t = NodeId(s.execute("text.create", &json!({"text": "Hello world", "x": 0, "y": 0})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    figcraft_engine::textedit::begin(&mut s, t, Some(1), false).unwrap();
+    s.ds_mut().unwrap().text_edit.as_mut().unwrap().caret = 4;
+    let (mut u, t) = ui_of(s);
+    let name = |u: &Ui| u.app.session.doc().unwrap().node(r).unwrap().name.clone();
+    let (centre, _) = range_opacity(&mut u);
+    let from = pos2(centre.x - 22.0, centre.y);
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(from), press(true, from)]);
+    u.frame(vec![Event::PointerMoved(pos2(from.x - 10.0, from.y))]);
+    u.app.session.execute("node.set", &json!({"id": r, "props": {"name": "Renamed"}})).unwrap();
+    let to = pos2(from.x - 30.0, from.y);
+    u.frame(vec![Event::PointerMoved(to)]);
+    u.frame(vec![press(false, to)]);
+    u.frame(vec![]);
+    assert!(paint_at(&u, t, 1).opacity < 1.0, "the scrub applied");
+    assert_eq!(name(&u), "Renamed", "the rename stays through the scrub");
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(paint_at(&u, t, 1).opacity, 1.0, "undo takes back the scrub");
+    assert_eq!(name(&u), "Renamed", "and keeps the rename");
 }
 
 /// Whether character `i` of text `t` has fills of its own rather than the layer's.
