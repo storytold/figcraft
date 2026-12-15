@@ -69,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.swapMatches",
             "Review library component matches",
-            "{from, to}  → {components: [{id (local component or set), name, target (published id)}], unmatched: [names]} for instances in this file, without changing it",
+            "{from, to}  → {components: [{id (local component or set), name, target (published id), missing: [variant names placed here that `to`'s set lacks; those instances stay on `from`]}], unmatched: [names]} for instances in this file, without changing it",
             false,
             swap_matches
         ),
@@ -724,8 +724,14 @@ fn swap_matches(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.doc()?;
     let mut unmatched = Vec::new();
     let pairs = crate::library_swap::match_components(doc, &from, &lib.manifest, &mut unmatched);
-    let components: Vec<_> =
-        pairs.into_iter().map(|(id, target)| json!({"id": id, "name": doc.node(id).map(|n| &n.name), "target": target})).collect();
+    let placed = crate::library_swap::placed_mains(doc);
+    let components: Vec<_> = pairs
+        .into_iter()
+        .map(|(id, target)| {
+            let missing = crate::library_swap::missing_variants(doc, &placed, id, &lib, target);
+            json!({"id": id, "name": doc.node(id).map(|n| &n.name), "target": target, "missing": missing})
+        })
+        .collect();
     Ok(json!({"components": components, "unmatched": unmatched}))
 }
 
@@ -755,6 +761,10 @@ fn swap_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         pairs.retain(|(id, _)| selected.contains(id));
         if pairs.len() != selected.len() {
             return Err(bad(cmd, "unknown component match, check library.swapMatches"));
+        }
+        if pairs.is_empty() {
+            // Before `doc_mut`: a changed document would record an undo step for nothing.
+            return Ok(json!({"components": 0, "styles": 0, "variables": 0, "unmatched": unmatched, "dropped": [], "removed": false}));
         }
         let mut result = crate::library_swap::swap(s.doc_mut()?, &from, &lib, Some(pairs))?;
         unmatched.append(&mut result.unmatched);

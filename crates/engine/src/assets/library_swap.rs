@@ -37,14 +37,45 @@ pub struct Swapped {
 /// variant of the same name in a set, else the component itself (a set's default variant when B
 /// has a set for a plain component).
 fn b_main(doc: &Document, a_main: NodeId, a_root: NodeId, b_root: NodeId) -> Option<NodeId> {
-    let b = doc.node(b_root)?;
-    match (&b.kind, a_main == a_root) {
-        (NodeKind::ComponentSet { .. }, false) => {
-            let name = &doc.node(a_main)?.name;
-            b.children.iter().copied().find(|c| doc.node(*c).is_some_and(|n| n.name == *name && matches!(n.kind, NodeKind::Component { .. })))
-        }
+    match (&doc.node(b_root)?.kind, a_main == a_root) {
+        (NodeKind::ComponentSet { .. }, false) => variant_named(doc, b_root, &doc.node(a_main)?.name),
         _ => main_of(doc, b_root),
     }
+}
+
+/// The variant called `name` in the component set `set` of `doc`.
+fn variant_named(doc: &Document, set: NodeId, name: &str) -> Option<NodeId> {
+    let children = &doc.node(set)?.children;
+    children.iter().copied().find(|c| doc.node(*c).is_some_and(|n| n.name == name && matches!(n.kind, NodeKind::Component { .. })))
+}
+
+/// The mains the document's own instances show (not those in the library store or nested in
+/// other instances).
+pub(crate) fn placed_mains(doc: &Document) -> BTreeSet<NodeId> {
+    let store = doc.library_store();
+    doc.nodes()
+        .filter(|n| store.is_none_or(|s| doc.page_of(n.id) != Some(s)) && !inside_instance(doc, n.id))
+        .filter_map(|n| match &n.kind {
+            NodeKind::Instance { component, .. } => Some(*component),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The variants of A's set `a_root` that `placed` instances show and B's set `target` (in `to`'s
+/// snapshot) has none of the same name for: the swap leaves those instances on A.
+pub(crate) fn missing_variants(doc: &Document, placed: &BTreeSet<NodeId>, a_root: NodeId, to: &PublishedLibrary, target: NodeId) -> Vec<String> {
+    let (Some(a), Some(b)) = (doc.node(a_root), to.doc.node(target)) else { return Vec::new() };
+    if !matches!(a.kind, NodeKind::ComponentSet { .. }) || !matches!(b.kind, NodeKind::ComponentSet { .. }) {
+        return Vec::new();
+    }
+    a.children
+        .iter()
+        .filter(|c| placed.contains(c))
+        .filter_map(|c| doc.node(*c))
+        .filter(|n| variant_named(&to.doc, target, &n.name).is_none())
+        .map(|n| n.name.clone())
+        .collect()
 }
 
 /// Local style id → the library's style id, matched by name and type (the rest go to `out.unmatched`).
@@ -65,17 +96,9 @@ fn match_styles(doc: &Document, recs: &[ImportedRecord], m: &LibraryManifest, ou
 
 /// (local component root, the library's component id) by name; the rest go to `unmatched`.
 pub(crate) fn match_components(doc: &Document, from: &str, m: &LibraryManifest, unmatched: &mut Vec<String>) -> Vec<(NodeId, NodeId)> {
-    let store = doc.library_store();
     // Components: A's copies the document's own instances show (those only other copies use go
     // with them), matched by name to B's published components.
-    let shown: BTreeSet<NodeId> = doc
-        .nodes()
-        .filter(|n| store.is_none_or(|s| doc.page_of(n.id) != Some(s)) && !inside_instance(doc, n.id))
-        .filter_map(|n| match &n.kind {
-            NodeKind::Instance { component, .. } => asset_root(doc, *component),
-            _ => None,
-        })
-        .collect();
+    let shown: BTreeSet<NodeId> = placed_mains(doc).into_iter().filter_map(|c| asset_root(doc, c)).collect();
     let mut pairs = Vec::new();
     for r in doc.libraries.components.iter().filter(|r| r.library == from && shown.contains(&r.root)) {
         let name = doc.node(r.root).map(|n| n.name.clone()).unwrap_or_default();
@@ -154,9 +177,6 @@ pub(crate) fn swap(doc: &mut Document, from: &str, to: &PublishedLibrary, select
     let m = &to.manifest;
     if m.id == from {
         return Err(EngineError::Other("that is the same library".into()));
-    }
-    if selected.as_ref().is_some_and(Vec::is_empty) {
-        return Ok(Swapped::default());
     }
     // Only what the document uses counts: copies nothing uses any more go first, and are listed
     // (#2569). Those the final prune takes were in use, by what moved to B.

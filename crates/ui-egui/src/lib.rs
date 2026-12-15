@@ -290,6 +290,8 @@ mod layout_scroll_click_tests;
 mod layout_settings_tests;
 #[cfg(test)]
 mod library_beacon_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod library_swap_review_tests;
 #[cfg(test)]
 mod link_paste_tests;
 #[cfg(test)]

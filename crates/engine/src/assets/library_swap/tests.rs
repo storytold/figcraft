@@ -115,9 +115,6 @@ fn review_and_swap_only_selected_components() {
     for invalid in [json!(null), json!("Button"), json!([id, "Dot"]), json!([id, 0])] {
         assert!(s.execute("library.swap", &json!({"from": a, "to": b, "components": invalid})).is_err());
     }
-    let empty = ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": []}));
-    assert_eq!(empty["components"], 0);
-    assert_eq!(s.doc().unwrap().libraries, before.libraries);
     let r = ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": [id, "Button"]}));
     assert_eq!(r["components"], 1);
     assert_eq!(r["unmatched"], review["unmatched"]);
@@ -130,12 +127,56 @@ fn review_and_swap_only_selected_components() {
     assert_eq!(doc.node(badge).unwrap().styles.fill, before.node(badge).unwrap().styles.fill);
     assert_eq!(doc.node(dot).unwrap().bound, before.node(dot).unwrap().bound);
     assert!(doc.validate().is_empty());
+    // Nothing selected moves nothing and leaves no undo step of its own.
+    let empty = ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": []}));
+    assert_eq!((&empty["components"], &empty["styles"], &empty["variables"]), (&json!(0), &json!(0), &json!(0)));
+    assert_eq!(library_of(s.doc().unwrap(), main_of(&s, button)), Some(b.as_str()));
     s.undo().unwrap();
     let doc = s.doc().unwrap();
     assert_eq!(doc.libraries, before.libraries);
     for inst in [button, second, badge] {
         assert_eq!(library_of(doc, main_of(&s, inst)), Some(a.as_str()));
     }
+}
+
+/// A library file at `path` with a "Mode" set of the `themes` variants; returns its id.
+fn set_library(path: &str, themes: &[&str]) -> String {
+    let mut s = Session::new();
+    let variants: Vec<NodeId> = themes
+        .iter()
+        .enumerate()
+        .map(|(k, t)| {
+            let f = idv(&ex(&mut s, "frame.create", json!({"x": k * 50, "y": 0, "width": 40, "height": 40, "name": format!("Theme={t}")})));
+            idv(&ex(&mut s, "component.create", json!({"ids": [f]})))
+        })
+        .collect();
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": variants})));
+    ex(&mut s, "node.set", json!({"id": set, "props": {"name": "Mode"}}));
+    let id = ex(&mut s, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut s, "file.saveAs", json!({"path": path}));
+    id
+}
+
+/// The review names a placed variant the other library's set of the same name lacks, which the
+/// swap then leaves on the old library.
+#[test]
+fn review_flags_placed_variants_the_other_set_lacks() {
+    let dir = Scratch(std::env::temp_dir().join(format!("figcraft-libswap-variants-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let (pa, pb) = (dir.0.join("a.figcraft").to_string_lossy().into_owned(), dir.0.join("b.figcraft").to_string_lossy().into_owned());
+    let a = set_library(&pa, &["Light", "Dark"]);
+    let b = set_library(&pb, &["Light"]);
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": pa}));
+    ex(&mut s, "library.add", json!({"path": pb}));
+    let inst = idv(&ex(&mut s, "library.place", json!({"library": a, "component": "Mode", "x": 0, "y": 0})));
+    ex(&mut s, "instance.setProperties", json!({"ids": [inst], "properties": {"Theme": "Dark"}}));
+    let review = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
+    assert_eq!(review["components"][0]["name"], "Mode", "{review}");
+    assert_eq!(review["components"][0]["missing"], json!(["Theme=Dark"]), "{review}");
+    let id = review["components"][0]["id"].clone();
+    ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": [id]}));
+    assert_eq!(library_of(s.doc().unwrap(), main_of(&s, inst)), Some(a.as_str()), "Dark stays on A");
 }
 
 #[test]
