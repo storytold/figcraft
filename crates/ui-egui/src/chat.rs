@@ -244,6 +244,9 @@ type KeyTrial = (usize, Receiver<Result<Provider, String>>);
 /// A typed-in endpoint being checked: the connection, and why its model list couldn't be used.
 type CustomTrial = Receiver<Result<(Provider, Option<String>), String>>;
 
+/// What is typed on the custom endpoint card: address, key and model.
+type CustomDraft = (String, String, String);
+
 /// The installed command-line agents, as last checked.
 type CliCheck = Receiver<Vec<(ApiKind, CliStatus)>>;
 
@@ -351,10 +354,16 @@ pub struct Chat {
     trial: Option<KeyTrial>,
     /// The custom endpoint card: open, what is typed in it, and its check on the way.
     custom_open: bool,
-    custom_url: String,
-    custom_key: String,
-    custom_model: String,
+    pub(crate) custom_url: String,
+    pub(crate) custom_key: String,
+    pub(crate) custom_model: String,
     custom_trial: Option<CustomTrial>,
+    /// Counts connection checks and choices of another connection. A check's answer is used only
+    /// while this is still the number it had when the check started, so a late answer never
+    /// replaces a connection the person chose meanwhile.
+    custom_check: u64,
+    /// The number the running check started with, and what was submitted for it.
+    custom_pending: Option<(u64, CustomDraft)>,
     /// Give the card's address field the keyboard on the next frame (the card was just opened).
     focus_custom: bool,
     /// Said under the connections when a custom endpoint connected without its model list.
@@ -1271,24 +1280,15 @@ impl Chat {
 
     /// Try the endpoint typed on the custom card: list its models off the UI thread; without a list
     /// the model typed by hand is used.
-    fn try_custom(&mut self, ctx: &egui::Context) {
+    pub(crate) fn try_custom(&mut self, ctx: &egui::Context) {
         self.note = None;
-        let mut provider = match Provider::custom(&self.custom_url, &self.custom_key, &self.custom_model) {
+        let provider = match Provider::custom(&self.custom_url, &self.custom_key, &self.custom_model) {
             Ok(p) => p,
             Err(e) => {
                 self.error = Some(address_error(e).to_string());
                 return;
             }
         };
-        // An endpoint connected before keeps its tuned settings.
-        if let Some(old) = self.agents.providers.iter().find(|p| p.name == provider.name && p.kind == provider.kind) {
-            provider.context_window = old.context_window;
-            provider.max_tokens = old.max_tokens;
-            provider.vision = old.vision;
-            provider.reasoning = old.reasoning;
-            provider.price_in = old.price_in;
-            provider.price_out = old.price_out;
-        }
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -1296,17 +1296,48 @@ impl Chat {
             ctx.request_repaint();
         });
         self.error = None;
+        self.custom_check += 1;
+        let submitted = (self.custom_url.clone(), self.custom_key.clone(), self.custom_model.clone());
+        self.custom_pending = Some((self.custom_check, submitted));
         self.custom_trial = Some(rx);
+    }
+
+    /// Whether a custom endpoint check is on its way.
+    #[cfg(test)]
+    pub(crate) fn custom_check_running(&self) -> bool {
+        self.custom_trial.is_some()
+    }
+
+    /// The person chose another connection (or left the Connections screen): an answer still on
+    /// its way for the custom endpoint is dropped when it arrives.
+    pub(crate) fn drop_pending_custom_check(&mut self) {
+        self.custom_check += 1;
+        self.custom_pending = None;
+        self.custom_trial = None;
     }
 
     /// The answer to [`Chat::try_custom`]: connect, or say why not.
     fn custom_answer(&mut self, answer: Result<(Provider, Option<String>), String>) {
+        let submitted = self.custom_pending.take().map(|(_, draft)| draft);
         match answer {
-            Ok((provider, unlisted)) => {
-                self.custom_open = false;
-                self.custom_url.clear();
-                self.custom_key.clear();
-                self.custom_model.clear();
+            Ok((mut provider, unlisted)) => {
+                // Keep edits made to the card while the check was running.
+                let unchanged = submitted.is_none_or(|d| d == (self.custom_url.clone(), self.custom_key.clone(), self.custom_model.clone()));
+                if unchanged {
+                    self.custom_open = false;
+                    self.custom_url.clear();
+                    self.custom_key.clear();
+                    self.custom_model.clear();
+                }
+                // An endpoint connected before keeps its tuned settings, as they are now.
+                if let Some(old) = self.agents.providers.iter().find(|p| p.name == provider.name && p.kind == provider.kind) {
+                    provider.context_window = old.context_window;
+                    provider.max_tokens = old.max_tokens;
+                    provider.vision = old.vision;
+                    provider.reasoning = old.reasoning;
+                    provider.price_in = old.price_in;
+                    provider.price_out = old.price_out;
+                }
                 let no_model = provider.model.is_empty();
                 self.connect(provider);
                 if no_model {
@@ -1329,12 +1360,16 @@ impl Chat {
     }
 
     /// Answers that arrived from background checks.
-    fn poll(&mut self) {
+    pub(crate) fn poll(&mut self) {
         if let Some(rx) = &self.custom_trial {
             match rx.try_recv() {
                 Ok(answer) => {
                     self.custom_trial = None;
-                    self.custom_answer(answer);
+                    if self.custom_pending.as_ref().is_some_and(|(id, _)| *id == self.custom_check) {
+                        self.custom_answer(answer);
+                    } else {
+                        self.custom_pending = None;
+                    }
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => self.custom_trial = None,
@@ -2910,6 +2945,7 @@ fn address_error(e: figcraft_agent::AddressError) -> &'static str {
             tr("Type the server's address, starting with http:// or https://.")
         }
         figcraft_agent::AddressError::Credentials => tr("Put the key in the API key field, not in the address."),
+        figcraft_agent::AddressError::QueryOrFragment => tr("Leave the query (?) and the fragment (#) off the address."),
     }
 }
 
@@ -3164,6 +3200,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             app.chat.key_card = None;
             app.chat.error = None;
             app.chat.note = None;
+            app.chat.drop_pending_custom_check();
             app.chat.focus_composer = true;
         }
         Some(Action::ToggleAuto) => {
@@ -3204,6 +3241,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
                         provider.models = old.models.clone();
                     }
                 }
+                app.chat.drop_pending_custom_check();
                 app.chat.connect(provider);
                 if kind == ApiKind::OpenCode {
                     app.chat.fetch_models(ctx);
@@ -3212,19 +3250,25 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
                 app.chat.focus_composer = true;
             }
         }
-        Some(Action::ConnectKey(i)) => app.chat.try_key(i, ctx),
+        Some(Action::ConnectKey(i)) => {
+            app.chat.drop_pending_custom_check();
+            app.chat.try_key(i, ctx);
+        }
         Some(Action::ConnectCustom) => app.chat.try_custom(ctx),
         Some(Action::Use(i)) if i < app.chat.agents.providers.len() => {
+            app.chat.drop_pending_custom_check();
             app.chat.agents.active = i;
             app.chat.push_provider();
         }
         Some(Action::UseModel(m)) => {
+            app.chat.drop_pending_custom_check();
             if let Some(p) = app.chat.agents.active_mut() {
                 p.model = m;
             }
             app.chat.push_provider();
         }
         Some(Action::Remove(i)) if i < app.chat.agents.providers.len() => {
+            app.chat.drop_pending_custom_check();
             app.chat.agents.providers.remove(i);
             let len = app.chat.agents.providers.len();
             // The active connection stays the same one; a row above it moves it up.

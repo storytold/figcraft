@@ -638,3 +638,86 @@ fn a_custom_endpoint_connects_from_the_keyboard() {
     assert!(p.api_key.is_empty(), "no key was typed");
     assert!(u.app.chat.note.as_deref().is_some_and(|n| n.contains("404")), "{:?}", u.app.chat.note);
 }
+
+/// A stand-in that holds each answer until the test lets it go, so a check is still pending while
+/// the test does something else.
+fn held_server() -> Option<(String, std::sync::mpsc::Sender<()>)> {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let addr = listener.local_addr().ok()?;
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = read_request(&stream);
+            if wait.recv().is_err() {
+                break;
+            }
+            let body = r#"{"data": [{"id": "held-model"}]}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.flush();
+        }
+    });
+    Some((format!("http://{addr}/v1"), release))
+}
+
+/// Waits for the held check to answer and be polled.
+fn settle_custom_check(chat: &mut Chat, release: std::sync::mpsc::Sender<()>) {
+    let _ = release.send(());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while chat.custom_check_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        chat.poll();
+    }
+    chat.poll();
+}
+
+#[test]
+fn a_late_custom_check_does_not_replace_the_connection_chosen_meanwhile() {
+    let (base, release) = held_server().expect("stand-in");
+    let mut chat = Chat::default();
+    let mut other = figcraft_agent::Provider::new("Other", figcraft_agent::ApiKind::OpenAiCompletions, "http://127.0.0.1:9/v1");
+    other.model = "other-model".into();
+    chat.connect(other);
+    chat.custom_url = base;
+    chat.custom_model = "typed".into();
+    chat.try_custom(&egui::Context::default());
+    // The person picks the other connection while the check is on its way.
+    chat.drop_pending_custom_check();
+    settle_custom_check(&mut chat, release);
+    assert_eq!(chat.agents.active().map(|p| p.name.as_str()), Some("Other"), "the chosen connection stays active");
+    assert_eq!(chat.agents.providers.len(), 1, "the dropped check adds nothing");
+}
+
+#[test]
+fn a_custom_check_that_is_not_overtaken_connects() {
+    let (base, release) = held_server().expect("stand-in");
+    let mut chat = Chat::default();
+    chat.custom_url = base;
+    chat.try_custom(&egui::Context::default());
+    settle_custom_check(&mut chat, release);
+    assert_eq!(chat.agents.active().map(|p| p.model.as_str()), Some("held-model"));
+}
+
+#[test]
+fn a_finished_custom_check_keeps_edits_made_while_it_ran_and_the_latest_tuning() {
+    let (base, release) = held_server().expect("stand-in");
+    let mut chat = Chat::default();
+    chat.custom_url = base.clone();
+    chat.custom_model = "typed".into();
+    chat.try_custom(&egui::Context::default());
+    // The same endpoint is already connected, and its tuning changes during the wait.
+    let name = figcraft_agent::Provider::custom(&base, "", "").expect("address").name;
+    let mut old = figcraft_agent::Provider::new(&name, figcraft_agent::ApiKind::OpenAiCompletions, &base);
+    old.vision = false;
+    chat.connect(old);
+    chat.custom_url = "http://127.0.0.1:9/edited".into();
+    settle_custom_check(&mut chat, release);
+    assert_eq!(chat.custom_url, "http://127.0.0.1:9/edited", "an edit made after submitting stays");
+    let p = chat.agents.providers.iter().find(|p| p.name == name).expect("connected");
+    assert!(!p.vision, "the tuning changed during the check is kept");
+}

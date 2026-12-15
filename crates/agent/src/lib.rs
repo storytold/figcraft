@@ -295,10 +295,14 @@ pub fn sized_for_requests(provider: &Provider, system: &str) -> Provider {
 
 /// The model ids an endpoint lists (`GET {base}/models`).
 pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
+    list_models_with(&http::Http::new(), provider)
+}
+
+fn list_models_with(http: &http::Http, provider: &Provider) -> Result<Vec<String>, String> {
     if provider.kind.is_cli() {
         return cli::models(provider.kind).ok_or_else(|| format!("{} keeps its own model list", provider.kind.label()));
     }
-    let v = fetch_models(&http::Http::new(), provider)?;
+    let v = fetch_models(http, provider)?;
     let mut ids: Vec<String> = v
         .get("data")
         .and_then(Value::as_array)
@@ -315,9 +319,14 @@ pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
 /// Connect to an endpoint the person typed in ([`Provider::custom`]): ask it for its models and
 /// settle the connection with [`settle_custom`].
 pub fn try_custom(provider: Provider) -> Result<(Provider, Option<String>), String> {
-    let listed = list_models(&provider);
+    // A short question: a server that stalls answering ends the check within the deadline, and a
+    // typed model then reaches the same fallback as a missing list.
+    let listed = list_models_with(&http::Http::with_deadline(CUSTOM_CHECK_DEADLINE), &provider);
     settle_custom(provider, listed)
 }
+
+/// How long the custom endpoint check waits for the server's model list.
+const CUSTOM_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What connecting to a typed-in endpoint comes to once its model list answered. A list fills the
 /// picker and, when no model was typed, chooses one. Many compatible servers have no list, or a
@@ -490,6 +499,36 @@ mod custom_endpoint_tests {
         let listing = server("200 OK", r#"{"data": [{"id": "served-model"}]}"#);
         let (p, note) = super::try_custom(Provider::custom(&listing, "", "").unwrap()).unwrap();
         assert_eq!((p.model.as_str(), note), ("served-model", None));
+    }
+
+    /// A local server that answers with `status` and then a body that isn't text.
+    fn server_with_unreadable_body(status: &'static str) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: 4\r\nconnection: close\r\n\r\n");
+                let _ = stream.write_all(&[0xff, 0xfe, 0xfd, 0xfc]);
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[test]
+    fn a_refused_key_is_rejected_even_when_its_answer_cannot_be_read() {
+        for status in ["401 Unauthorized", "403 Forbidden"] {
+            let base = server_with_unreadable_body(status);
+            let typed = Provider::custom(&base, "wrong", "typed-model").unwrap();
+            let err = super::try_custom(typed).expect_err("a refused key never connects, typed model or not");
+            assert!(err.starts_with(&status[..3]), "{err}");
+        }
     }
 
     #[test]

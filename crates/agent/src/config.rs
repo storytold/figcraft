@@ -221,28 +221,40 @@ impl Provider {
     /// A connection to an endpoint the person types in, one that speaks the Chat Completions
     /// dialect: a model server on this computer, a company gateway or any compatible service.
     /// `url` is the API root; a pasted request address (`.../chat/completions` or `.../models`)
-    /// is cut back to it. `key` may be empty for a server that needs none, and `model` may be
-    /// empty when the server lists its models. The connection is named after the host, so one
-    /// server is one row.
+    /// is cut back to it, looking at the path only, so a host named `models` stays. `key` may be
+    /// empty for a server that needs none, and `model` may be empty when the server lists its
+    /// models. The connection is named after its scheme, host and path, so two API roots on one
+    /// host (`/api/v1` and `/api/v2`) are two connections.
     pub fn custom(url: &str, key: &str, model: &str) -> Result<Self, AddressError> {
-        let mut root = url.trim().trim_end_matches('/');
-        for tail in ["/chat/completions", "/models"] {
-            if root.len() > tail.len() && root.to_ascii_lowercase().ends_with(tail) {
-                root = root[..root.len() - tail.len()].trim_end_matches('/');
-            }
-        }
-        let lower = root.to_ascii_lowercase();
-        let Some(rest) = ["http://", "https://"].iter().find_map(|s| lower.starts_with(s).then(|| &root[s.len()..])) else {
+        let url = url.trim();
+        let lower = url.to_ascii_lowercase();
+        let Some(scheme_len) = ["http://", "https://"].iter().find(|s| lower.starts_with(**s)).map(|s| s.len()) else {
             return Err(AddressError::NotWeb);
         };
-        let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        if host.is_empty() {
+        let (scheme, rest) = url.split_at(scheme_len);
+        // A query or fragment would end up inside the paths the adapter appends.
+        if rest.contains(['?', '#']) {
+            return Err(AddressError::QueryOrFragment);
+        }
+        let authority_len = rest.find('/').unwrap_or(rest.len());
+        let (authority, mut path) = rest.split_at(authority_len);
+        if authority.is_empty() {
             return Err(AddressError::NoHost);
         }
-        if host.contains('@') {
+        if authority.contains('@') {
             return Err(AddressError::Credentials);
         }
-        let mut p = Self::new(host, ApiKind::OpenAiCompletions, root);
+        // At most one request suffix: `/models/chat/completions` is a request to the root `/models`.
+        path = path.trim_end_matches('/');
+        for tail in ["/chat/completions", "/models"] {
+            if path.len() >= tail.len() && path.to_ascii_lowercase().ends_with(tail) {
+                path = path[..path.len() - tail.len()].trim_end_matches('/');
+                break;
+            }
+        }
+        let root = format!("{scheme}{authority}{path}");
+        let name = format!("{}{authority}{path}", scheme.to_ascii_lowercase());
+        let mut p = Self::new(&name, ApiKind::OpenAiCompletions, &root);
         p.api_key = key.trim().to_string();
         p.model = model.trim().to_string();
         Ok(p)
@@ -264,6 +276,8 @@ pub enum AddressError {
     NoHost,
     /// It carries a user name or key (`https://user:key@host`), which belongs in the key field.
     Credentials,
+    /// It has a query or fragment (`?` or `#`).
+    QueryOrFragment,
 }
 
 /// A provider the person connects with an API key (or nothing, for a local server); the model is
@@ -556,11 +570,11 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_endpoint_is_cut_back_to_its_api_root_and_named_after_its_host() {
+    fn a_custom_endpoint_is_cut_back_to_its_api_root() {
         let p = Provider::custom(" http://localhost:8000/v1/chat/completions/ ", "", "qwen3").expect("a local server");
         assert_eq!(p.base_url, "http://localhost:8000/v1");
         assert_eq!(p.endpoint(), "http://localhost:8000/v1/chat/completions", "not doubled");
-        assert_eq!(p.name, "localhost:8000");
+        assert_eq!(p.name, "http://localhost:8000/v1");
         assert_eq!(p.kind, ApiKind::OpenAiCompletions);
         assert!(p.ready(), "no key is needed once a model is typed");
         let listed = Provider::custom("https://gateway.example.test/api/v1/models", " sk-x ", "").expect("a gateway");
@@ -575,6 +589,35 @@ mod tests {
         assert_eq!(Provider::custom("ftp://host/v1", "", "m").err(), Some(AddressError::NotWeb));
         assert_eq!(Provider::custom("http:///v1", "", "m").err(), Some(AddressError::NoHost));
         assert_eq!(Provider::custom("https://user:sk-secret@host.test/v1", "", "m").err(), Some(AddressError::Credentials));
+    }
+
+    #[test]
+    fn a_host_named_models_is_kept_and_only_the_path_loses_a_request_suffix() {
+        let p = Provider::custom("http://models", "", "m").expect("a host named models");
+        assert_eq!((p.base_url.as_str(), p.name.as_str()), ("http://models", "http://models"));
+        let p = Provider::custom("https://models/v1/models", "", "m").expect("a host named models with a path");
+        assert_eq!(p.base_url, "https://models/v1");
+        // One suffix only: the API root itself ends in /models.
+        let p = Provider::custom("http://localhost:8000/models/chat/completions", "", "m").expect("root /models");
+        assert_eq!(p.base_url, "http://localhost:8000/models");
+    }
+
+    #[test]
+    fn an_address_with_a_query_or_fragment_is_refused() {
+        assert_eq!(Provider::custom("http://localhost:8000/v1?key=1", "", "m").err(), Some(AddressError::QueryOrFragment));
+        assert_eq!(Provider::custom("http://localhost:8000/v1#top", "", "m").err(), Some(AddressError::QueryOrFragment));
+        assert_eq!(Provider::custom("http://localhost:8000/v1/models?x=1", "", "m").err(), Some(AddressError::QueryOrFragment));
+    }
+
+    #[test]
+    fn two_api_roots_on_one_host_are_two_connections() {
+        let v1 = Provider::custom("https://gw.example/api/v1", "", "m").expect("v1");
+        let v2 = Provider::custom("https://gw.example/api/v2", "", "m").expect("v2");
+        let plain = Provider::custom("http://gw.example/api/v1", "", "m").expect("http");
+        assert_ne!(v1.name, v2.name, "different paths");
+        assert_ne!(v1.name, plain.name, "different schemes");
+        let again = Provider::custom("HTTPS://gw.example/api/v1/chat/completions", "", "other").expect("same root");
+        assert_eq!(again.name, v1.name, "the same root, pasted as a request address, is the same connection");
     }
 
     #[test]
