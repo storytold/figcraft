@@ -1633,22 +1633,23 @@ fn folder_rename_id() -> Id {
     Id::unique("local_style_folder_rename")
 }
 
-/// The selected rows of the Local styles list (style ids) and the row a Shift+click extends from
-/// (temp data).
-fn local_selection_id() -> Id {
-    Id::new("local_style_selection")
+/// The selected rows of the Local styles list of the file `uid` (style ids, which repeat across
+/// files) and the row a Shift+click extends from (temp data).
+fn local_selection_id(uid: u64) -> Id {
+    Id::new(("local_style_selection", uid))
 }
 
 /// The Design panel's Local styles (shown with nothing selected): this file's styles by type
-/// (text, colour, effect, grid), then by folder. A click selects and edits a style; Shift+click
-/// selects a range and Cmd/Ctrl+click adds or removes one; right-click offers edit, duplicate and
-/// delete (of every selected style when the row is one of several selected); a row dragged by its
-/// grip moves (into the folder it lands in, renamed to match); right-click on a folder renames it
-/// (and the styles in it).
+/// (text, colour, effect, grid), then by folder. A click (Space or Enter on the focused row)
+/// selects and edits a style; Shift adds the range from the last row picked and Cmd/Ctrl adds or
+/// removes one row; right-click (Shift+F10) offers edit, duplicate and delete (of every selected
+/// style when the row is one of several selected); a row dragged by its grip moves (into the folder
+/// it lands in, renamed to match); right-click on a folder renames it (and the styles in it).
 pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     let t = Tokens::get(ui.ctx());
     let renaming: Option<String> = ui.data(|d| d.get_temp(folder_rename_id()));
-    let (mut selected, mut anchor): (Vec<String>, Option<String>) = ui.data(|d| d.get_temp(local_selection_id())).unwrap_or_default();
+    let sel_key = local_selection_id(app.session.ds().map_or(0, |d| d.uid));
+    let (mut selected, mut anchor): (Vec<String>, Option<String>) = ui.data(|d| d.get_temp(sel_key)).unwrap_or_default();
     let mods = ui.input(|i| i.modifiers);
     let mut order: Vec<String> = Vec::new();
     let mut clicked: Option<String> = None;
@@ -1734,7 +1735,7 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                     }
                 }
                 let many = is_selected && selected.len() > 1;
-                crate::right::context_popup(&resp).show(|ui| {
+                let closed = crate::right::row_menu(&resp, r, |ui| {
                     if crate::right::menu_item(ui, tr("Edit style"), "") {
                         edit = Some((slot, s.id.clone()));
                         ui.close();
@@ -1753,6 +1754,10 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                         ui.close();
                     }
                 });
+                // The row a menu opened from the keyboard takes the keyboard back.
+                if closed {
+                    resp.request_focus();
+                }
                 drag.row(ui, index, r, r, || leaf(&s.name).to_string());
             }
         }
@@ -1765,7 +1770,7 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     if let Some(id) = clicked {
         crate::dialogs::variables_panel::select_in(&mut selected, &mut anchor, &order, &id, mods);
     }
-    ui.data_mut(|d| d.insert_temp(local_selection_id(), (selected, anchor)));
+    ui.data_mut(|d| d.insert_temp(sel_key, (selected, anchor)));
     if let Some((cmd, q)) = run {
         app.run(cmd, q);
     }

@@ -80,7 +80,13 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             rename_folder
         ),
-        spec!("style.delete", "Delete style", "{style} | {styles [ids]} (one undo step; layers using them keep their values)", true, delete),
+        spec!(
+            "style.delete",
+            "Delete style",
+            "{style (id or name)} | {styles [ids]} (one undo step; layers using them keep their values)",
+            true,
+            delete
+        ),
         spec!("style.list", "List styles", "{type? (paint|text|effect|grid|animation)}", false, |s, p| {
             let t = string(p, "type");
             Ok(Value::Array(
@@ -778,10 +784,12 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "style.delete";
-    let keys: Vec<String> = match get(p, "styles") {
-        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
-        Some(_) => return Err(bad(cmd, "`styles` must be a list of style ids")),
-        None => vec![req_string(cmd, p, "style")?],
+    let not_list = || bad(cmd, "`styles` must be a list of style ids");
+    // `styles` names exact ids; the single `style` may also be a name.
+    let (keys, by_id): (Vec<String>, bool) = match get(p, "styles") {
+        Some(Value::Array(a)) => (a.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(not_list)).collect::<Result<_>>()?, true),
+        Some(_) => return Err(not_list()),
+        None => (vec![req_string(cmd, p, "style")?], false),
     };
     if keys.is_empty() {
         return Err(bad(cmd, "no styles to delete"));
@@ -790,7 +798,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // Every id is checked before anything changes, so a bad one deletes none.
     let mut gone = std::collections::BTreeSet::new();
     for k in &keys {
-        let sid = doc.style(k).map(|st| st.id.clone()).ok_or_else(|| bad(cmd, format!("no style `{k}`")))?;
+        let found = if by_id { doc.styles.iter().find(|st| st.id == *k) } else { doc.style(k) };
+        let sid = found.map(|st| st.id.clone()).ok_or_else(|| bad(cmd, format!("no style `{k}`")))?;
         if crate::library::is_remote_style(doc, &sid) {
             return Err(EngineError::Disabled(cmd.into(), crate::library::READ_ONLY.into()));
         }

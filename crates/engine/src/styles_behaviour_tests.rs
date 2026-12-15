@@ -220,14 +220,29 @@ fn deleting_several_styles_is_one_undo_step() {
         assert_eq!(&shown(&s, *layer, kind), was, "{kind}: values kept");
     }
     assert_eq!(link(&s, rows[1].0, "stroke").as_deref(), Some(rows[1].1.as_str()), "an unpicked style stays linked");
-    // A bad id deletes nothing.
-    assert!(s.execute("style.delete", &json!({"styles": [rows[2].1, "nope"]})).is_err());
-    assert!(s.doc().unwrap().style(&rows[2].1).is_some());
+    // A bad id or a non-string entry deletes nothing.
+    for bad in [json!("nope"), json!(null), json!(7)] {
+        assert!(s.execute("style.delete", &json!({"styles": [rows[2].1, bad]})).is_err(), "{bad}");
+        assert!(s.doc().unwrap().style(&rows[2].1).is_some(), "{bad}: the valid style stays");
+        assert_eq!(link(&s, rows[2].0, "effect").as_deref(), Some(rows[2].1.as_str()), "{bad}: its link stays");
+    }
     s.undo().unwrap();
     assert_eq!(s.doc().unwrap().styles.len(), styles_before, "both definitions back");
     for (layer, st, kind) in picked {
         assert_eq!(link(&s, *layer, kind).as_deref(), Some(st.as_str()), "{kind}: link back");
     }
+}
+
+#[test]
+fn deleting_by_id_list_never_matches_a_style_named_like_an_id() {
+    // Docs silent; pinned: the listed ids are exact, so a style renamed to another's id stays.
+    let mut s = Session::new();
+    let ids: Vec<String> =
+        ["A", "B", "C"].iter().map(|n| sid(run(&mut s, "style.create", json!({"type": "paint", "name": n, "value": ["#FF0000"]})))).collect();
+    run(&mut s, "style.update", json!({"style": ids[0], "name": ids[1]}));
+    run(&mut s, "style.delete", json!({"styles": [ids[1], ids[2]]}));
+    let left: Vec<String> = s.doc().unwrap().styles.iter().map(|st| st.id.clone()).collect();
+    assert_eq!(left, [ids[0].clone()]);
 }
 
 #[test]
