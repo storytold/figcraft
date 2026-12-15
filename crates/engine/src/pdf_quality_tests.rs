@@ -1,5 +1,5 @@
 //! PDF image quality: what a PDF export compresses its images by, in RGB and CMYK, through one-off
-//! exports and a layer's own export settings, kept in the saved file.
+//! exports and a layer's own export settings, kept in the saved file; the frames PDF keeps them.
 
 use base64::Engine as _;
 use figcraft_doc::{NodeId, PdfImageQuality};
@@ -8,26 +8,53 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::params::id_of;
 
-/// A 400 × 300 frame (selected) holding a detailed photograph (noise, a PNG) and a line of text.
-fn session() -> (Session, NodeId) {
-    session_with(image::ImageFormat::Png)
+/// The picture in the frame, as the file placed.
+#[derive(Clone, Copy, Debug)]
+enum Photo {
+    /// Detailed (noise), as a PNG.
+    Png,
+    /// Detailed, as a lossless WebP.
+    WebP,
+    /// Detailed, as a compact JPEG (quality 30, chroma at half resolution).
+    Jpeg,
+    /// Two flat colours, as a PNG.
+    Flat,
 }
 
-/// [`session`] with the photograph in `format`.
-fn session_with(format: image::ImageFormat) -> (Session, NodeId) {
+impl Photo {
+    fn bytes(self) -> Vec<u8> {
+        let mut seed = 0x2545_f491_u32;
+        let photo = image::RgbImage::from_fn(400, 300, |x, _| {
+            if matches!(self, Photo::Flat) {
+                return if x < 200 { image::Rgb([230, 40, 90]) } else { image::Rgb([20, 120, 220]) };
+            }
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let [r, g, b, _] = seed.to_le_bytes();
+            image::Rgb([r, g, b])
+        });
+        let mut file = Vec::new();
+        let mut out = std::io::Cursor::new(&mut file);
+        match self {
+            Photo::Png | Photo::Flat => photo.write_to(&mut out, image::ImageFormat::Png).unwrap(),
+            Photo::WebP => photo.write_to(&mut out, image::ImageFormat::WebP).unwrap(),
+            Photo::Jpeg => photo.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 30)).unwrap(),
+        }
+        file
+    }
+}
+
+/// A 400 × 300 frame (selected) holding a detailed photograph (a PNG) and a line of text.
+fn session() -> (Session, NodeId) {
+    session_with(Photo::Png)
+}
+
+/// [`session`] with `photo` in the frame.
+fn session_with(photo: Photo) -> (Session, NodeId) {
     let mut s = Session::new();
     let f = id_of(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 400, "height": 300, "name": "Poster"})).unwrap()["id"]).unwrap();
-    let mut seed = 0x2545_f491_u32;
-    let photo = image::RgbImage::from_fn(400, 300, |_, _| {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        let [r, g, b, _] = seed.to_le_bytes();
-        image::Rgb([r, g, b])
-    });
-    let mut file = Vec::new();
-    photo.write_to(&mut std::io::Cursor::new(&mut file), format).unwrap();
-    let data = base64::engine::general_purpose::STANDARD.encode(&file);
+    let data = base64::engine::general_purpose::STANDARD.encode(photo.bytes());
     s.execute("image.place", &json!({"data": data, "x": 0, "y": 0, "width": 400, "height": 300, "parent": f})).unwrap();
     s.execute("text.create", &json!({"text": "Selectable", "x": 20, "y": 20, "parent": f})).unwrap();
     s.set_selection(vec![f]);
@@ -67,21 +94,28 @@ fn page_and_text(pdf: &[u8]) -> (String, bool) {
 
 #[test]
 fn lower_quality_makes_smaller_files_with_the_same_pages_and_text() {
-    // A PNG and a WebP (both written into the file as compressed pixels, so their own size is no
-    // measure of the file's), and CMYK colour, which a JPEG can't carry.
-    for (format, print) in
-        [(image::ImageFormat::Png, json!({})), (image::ImageFormat::WebP, json!({})), (image::ImageFormat::Png, json!({"cmyk": true}))]
-    {
-        let (mut s, f) = session_with(format);
+    // A PNG and a WebP (written into the file as compressed pixels), a JPEG already smaller than
+    // a full-size JPEG at low quality would be, and CMYK colour, which a JPEG can't carry.
+    for (photo, print) in [(Photo::Png, json!({})), (Photo::WebP, json!({})), (Photo::Jpeg, json!({})), (Photo::Png, json!({"cmyk": true}))] {
+        let (mut s, f) = session_with(photo);
         let [low, medium, high] = ["low", "medium", "high"].map(|q| export(&mut s, f, Some(q), &print));
-        assert!(low.len() < medium.len() && medium.len() < high.len(), "{format:?} {print}: {} {} {}", low.len(), medium.len(), high.len());
-        assert_eq!(export(&mut s, f, None, &print).len(), medium.len(), "{format:?} {print}: medium is the default");
+        assert!(low.len() < medium.len() && medium.len() <= high.len(), "{photo:?} {print}: {} {} {}", low.len(), medium.len(), high.len());
+        assert!(low.len() < high.len(), "{photo:?} {print}");
+        assert_eq!(export(&mut s, f, None, &print).len(), medium.len(), "{photo:?} {print}: medium is the default");
         let page = page_and_text(&high);
-        assert!(!page.0.is_empty() && page.1, "{format:?} {print}: {page:?}");
+        assert!(!page.0.is_empty() && page.1, "{photo:?} {print}: {page:?}");
         for file in [&low, &medium] {
-            assert_eq!(page_and_text(file), page, "{format:?} {print}");
+            assert_eq!(page_and_text(file), page, "{photo:?} {print}");
         }
     }
+}
+
+#[test]
+fn lower_quality_never_makes_a_file_larger() {
+    // Flat colours compress better as pixels than as a JPEG: they stay pixels.
+    let (mut s, f) = session_with(Photo::Flat);
+    let [low, medium, high] = ["low", "medium", "high"].map(|q| export(&mut s, f, Some(q), &json!({})));
+    assert!(low.len() <= high.len() && medium.len() <= high.len(), "{} {} {}", low.len(), medium.len(), high.len());
 }
 
 #[test]
@@ -96,15 +130,15 @@ fn bad_qualities_are_refused() {
 
 #[test]
 fn an_export_setting_keeps_its_quality_through_save_and_reopen() {
-    for (name, print) in [("rgb", json!({})), ("cmyk", json!({"cmyk": true}))] {
-        reopened_batch_uses_the_saved_quality(name, &print);
+    for (name, photo, print) in [("rgb", Photo::Png, json!({})), ("jpeg", Photo::Jpeg, json!({})), ("cmyk", Photo::Png, json!({"cmyk": true}))] {
+        reopened_batch_uses_the_saved_quality(name, photo, &print);
     }
 }
 
 /// A PDF export setting with the print options in `print`, set to low quality, saved, reopened and
 /// exported in a batch.
-fn reopened_batch_uses_the_saved_quality(name: &str, print: &Value) {
-    let (mut s, f) = session();
+fn reopened_batch_uses_the_saved_quality(name: &str, photo: Photo, print: &Value) {
+    let (mut s, f) = session_with(photo);
     s.execute("export.add", &json!({"ids": [f], "setting": with(json!({"format": "pdf"}), print)})).unwrap();
     let quality = |s: &Session| s.doc().unwrap().node(f).unwrap().exports[0].pdf_quality;
     assert_eq!(quality(&s), PdfImageQuality::Medium);
@@ -131,4 +165,18 @@ fn reopened_batch_uses_the_saved_quality(name: &str, print: &Value) {
     assert_eq!(batch.len(), low.len(), "{name}: exported at its own low quality");
     assert!(batch.len() < high.len(), "{name}");
     assert_eq!(page_and_text(&batch), page_and_text(&high), "{name}");
+}
+
+#[test]
+fn the_frames_pdf_keeps_images_at_full_size() {
+    let (mut s, f) = session();
+    // Whatever the frame's own export setting says.
+    s.execute("export.add", &json!({"ids": [f], "setting": {"format": "pdf", "pdfQuality": "low"}})).unwrap();
+    let r = s.execute("file.exportFramesPdf", &json!({"outputIntent": true})).unwrap();
+    let t = String::from_utf8_lossy(&pdf(&r)).into_owned();
+    assert!(t.contains("/GTS_PDFX"), "the output intent stays");
+    assert!(t.contains("/Width 400") && t.contains("/Height 300"), "the photo keeps its 400 × 300 pixels");
+    // A low-quality export of the same frame keeps fewer.
+    let low = String::from_utf8_lossy(&export(&mut s, f, Some("low"), &json!({"outputIntent": true}))).into_owned();
+    assert!(!low.contains("/Width 400"));
 }

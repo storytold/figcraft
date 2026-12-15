@@ -20,8 +20,9 @@
 //! What is rasterised (at [`PdfOptions::raster_scale`], 2× by default):
 //! - image fills are embedded as images (the original PNG/JPEG/GIF/WebP bytes when no image
 //!   adjustments apply, else decoded pixels), placed with `figcraft_render::paint::image_transform`;
-//!   below high [`PdfOptions::image_quality`], opaque RGB images are JPEG-compressed (an original
-//!   JPEG that is smaller stays), and CMYK or transparent ones keep fewer pixels at the same size;
+//!   below high [`PdfOptions::image_quality`], an opaque RGB image becomes a JPEG (full size, else
+//!   with fewer pixels) only when that takes fewer bytes in the file than the image at high
+//!   quality, and CMYK or transparent ones keep fewer pixels at the same size;
 //! - angular and diamond gradients: an image of the paint clipped to the shape;
 //! - drop and inner shadows: images of just the shadow (the renderer's, spread offsetting the
 //!   outline), under/over the vector content;

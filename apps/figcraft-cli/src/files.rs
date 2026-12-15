@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
-use figcraft_doc::{Document, ExportFormat, ExportSetting, NodeId, NodeKind, PrintSettings, VdCompat};
+use figcraft_doc::{Document, ExportFormat, ExportSetting, NodeId, NodeKind, PdfImageQuality, PrintSettings, VdCompat};
 use figcraft_engine::{BatchScope, BatchStep, Session};
 use serde_json::{Value, json};
 
@@ -201,7 +201,8 @@ fn penpot_bytes(doc: &Document, out: &str, strict: bool, io: &mut Io) -> CliResu
     Ok(bytes)
 }
 
-/// A page as PDF: its top-level frames one page each, or (without frames) everything on one page.
+/// A page as PDF: its top-level frames one page each, or (without frames) everything on one page;
+/// images at high quality.
 fn page_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> CliResult<Vec<u8>> {
     let r = if doc.top_frames(page).iter().any(|f| doc.node(*f).is_some_and(|n| n.visible)) {
         figcraft_engine::cmd::file::frames_pdf(doc, page, print).map(|(bytes, _)| bytes)
@@ -209,7 +210,7 @@ fn page_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> CliResult<Ve
         figcraft_engine::cmd::file::export_bytes_with(
             doc,
             &children(doc, page),
-            &ExportSetting { format: ExportFormat::Pdf, print: *print, ..Default::default() },
+            &ExportSetting { format: ExportFormat::Pdf, print: *print, pdf_quality: PdfImageQuality::High, ..Default::default() },
             1.0,
         )
     };

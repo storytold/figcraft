@@ -530,7 +530,8 @@ pub(super) fn pdf_bytes(
     figcraft_pdf::export_groups(doc, groups, &opts).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// Every top-level frame of `page` (reading order) as one PDF page each, and the page count.
+/// Every top-level frame of `page` (reading order) as one PDF page each, its images at high
+/// quality, and the page count.
 pub fn frames_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> Result<(Vec<u8>, usize)> {
     let mut frames = doc.top_frames(page);
     frames.retain(|f| doc.node(*f).is_some_and(|n| n.visible));
@@ -538,7 +539,7 @@ pub fn frames_pdf(doc: &Document, page: NodeId, print: &PrintSettings) -> Result
         return Err(EngineError::Disabled("file.exportFramesPdf".into(), "the page has no visible frames".into()));
     }
     let groups: Vec<Vec<NodeId>> = frames.iter().map(|f| vec![*f]).collect();
-    Ok((pdf_bytes(&doc.for_export().in_srgb(), &groups, print, PdfImageQuality::default(), None)?, frames.len()))
+    Ok((pdf_bytes(&doc.for_export().in_srgb(), &groups, print, PdfImageQuality::High, None)?, frames.len()))
 }
 
 /// Every top-level frame of a page (reading order), one PDF page each.
