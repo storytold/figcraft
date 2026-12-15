@@ -1,6 +1,7 @@
 //! The Assets tab: components as thumbnail tiles filed in folders (their page, the frames holding
 //! them, then the slashes in their names; a folder folds away), searched by name or description,
-//! clicked to place or dragged onto the canvas to drop an instance into the frame or auto layout slot under the pointer
+//! clicked to place (for sets, preview a variant and confirm) or dragged onto the canvas to drop
+//! an instance into the frame or auto layout slot under the pointer
 //! (with Alt held, onto an instance to swap it), and styles (click to apply to the selection), for
 //! this file, for every enabled library and for the built-in ones (under a heading of their own),
 //! with a "Library updates available" banner. The
@@ -177,6 +178,7 @@ struct AssetDrag {
 
 /// What the user did in the list this frame.
 enum Act {
+    Preview(Source, NodeId),
     Place(Source, NodeId),
     Drag(AssetDrag),
     Style(Source, String),
@@ -530,7 +532,7 @@ fn tiles(ui: &mut Ui, w: f32, src: &Source, list: &[Tile], thumbs: &Thumbs, want
                 Sense::click_and_drag(),
             );
             ui.painter().rect_filled(r, CornerRadius::same(6), t.field);
-            if resp.hovered() {
+            if resp.hovered() || resp.has_focus() {
                 ui.painter().rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, COMPONENT), egui::StrokeKind::Inside);
             }
             match thumbs.map.get(&(src.clone(), item.id)).and_then(Option::as_ref) {
@@ -579,15 +581,20 @@ fn tiles(ui: &mut Ui, w: f32, src: &Source, list: &[Tile], thumbs: &Thumbs, want
             }
             // The name heads the tooltip, with the description under it.
             let heading = if item.description.is_empty() { item.name.clone() } else { format!("{}\n{}", item.name, item.description) };
-            let resp = resp.on_hover_text(trf(
-                "{name}\nDrag onto the canvas, or click to place in the middle of the view.\nHold Alt (Option) while dropping onto an instance to swap it.",
-                &[("name", &heading)],
-            ));
+            crate::a11y::named_button(&resp, &item.name);
+            let tip = if item.set {
+                tr_noop("{name}\nDrag onto the canvas, or click to preview variants.\nHold Alt (Option) while dropping onto an instance to swap it.")
+            } else {
+                tr_noop(
+                    "{name}\nDrag onto the canvas, or click to place in the middle of the view.\nHold Alt (Option) while dropping onto an instance to swap it.",
+                )
+            };
+            let resp = resp.on_hover_text(trf(tip, &[("name", &heading)]));
             if resp.drag_started() {
                 *act = Some(Act::Drag(AssetDrag { src: src.clone(), component: item.id, set: item.set }));
             }
             if resp.clicked() {
-                *act = Some(Act::Place(src.clone(), item.id));
+                *act = Some(if item.set { Act::Preview(src.clone(), item.id) } else { Act::Place(src.clone(), item.id) });
             }
         }
     }
@@ -685,6 +692,86 @@ fn render_thumbs(ui: &Ui, w: f32, thumbs: &mut Thumbs, wanted: &[(Source, NodeId
     }
 }
 
+/// Keep the choice and its image together, only for the snapshot the user inspected.
+#[derive(Clone)]
+struct Preview {
+    src: Source,
+    doc: Arc<Document>,
+    set: NodeId,
+    variant: NodeId,
+    image: Option<egui::TextureHandle>,
+}
+
+fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) {
+    let id = Id::unique("asset_preview");
+    let opening = matches!(act, Some(Act::Preview(..)));
+    let mut p = if let Some(Act::Preview(src, set)) = act {
+        let Some((_, doc)) = sources.iter().find(|(s, _)| s == src) else { return };
+        let Some(variant) = figcraft_engine::components::default_variant(doc, *set) else { return };
+        Preview { src: src.clone(), doc: doc.clone(), set: *set, variant, image: None }
+    } else {
+        let Some(p) = ui.data(|d| d.get_temp::<Preview>(id)) else { return };
+        if !sources.iter().any(|(s, doc)| *s == p.src && Arc::ptr_eq(doc, &p.doc)) {
+            ui.data_mut(|d| d.remove::<Preview>(id));
+            return;
+        }
+        p
+    };
+    let doc = &p.doc;
+    let Some(set) = doc.node(p.set) else { return };
+    let response = egui::Modal::new(id).show(ui.ctx(), |ui| {
+        let screen = ui.ctx().content_rect();
+        ui.set_width((screen.width() - 32.0).clamp(0.0, 320.0));
+        ui.add(egui::Label::new(egui::RichText::new(&set.name).strong()).truncate()).on_hover_text(&set.name);
+        let (rect, image) = ui.allocate_exact_size(vec2(ui.available_width(), (screen.height() * 0.3).min(200.0)), Sense::hover());
+        ui.painter().rect_filled(rect, CornerRadius::same(6), Tokens::get(ui.ctx()).field);
+        let previous = p.variant;
+        egui::ScrollArea::vertical().max_height((screen.height() * 0.3).min(180.0)).show(ui, |ui| {
+            for node in set.children.iter().filter_map(|id| doc.node(*id)).filter(|n| matches!(n.kind, NodeKind::Component { .. })) {
+                let choice = ui.selectable_value(&mut p.variant, node.id, &node.name);
+                if opening && node.id == previous {
+                    choice.request_focus();
+                    choice.scroll_to_me(None);
+                }
+            }
+        });
+        if opening || previous != p.variant {
+            p.image = thumbnail(ui.ctx(), doc, p.variant, rect.height() * ui.ctx().pixels_per_point());
+        }
+        if let Some(tex) = &p.image {
+            let size = tex.size_vec2();
+            let fit = (rect.width() / size.x).min(rect.height() / size.y);
+            ui.painter().image(
+                tex.id(),
+                Rect::from_center_size(rect.center(), size * fit),
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            if let Some(node) = doc.node(p.variant) {
+                crate::a11y::image(&image, &node.name);
+            }
+        } else {
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr("Preview unavailable"), regular(11.0), Tokens::get(ui.ctx()).text);
+        }
+        ui.horizontal_wrapped(|ui| {
+            let cancel = crate::widgets::button(ui, tr("Cancel"), false, true);
+            let insert = crate::widgets::button(ui, tr("Insert instance"), true, true);
+            (cancel.clicked(), insert.clicked())
+        })
+        .inner
+    });
+    let (cancel, insert) = response.inner;
+    if cancel || insert || response.should_close() {
+        ui.data_mut(|d| d.remove::<Preview>(id));
+        ui.memory_mut(|m| m.request_focus(Id::unique(("asset", &p.src, p.set.0))));
+        if insert {
+            *act = Some(Act::Place(p.src, p.variant));
+        }
+    } else {
+        ui.data_mut(|d| d.insert_temp(id, p));
+    }
+}
+
 /// Draw the Assets panel: repaint every `LIBRARY_REFRESH` while the file has libraries (so a
 /// library changed on disk shows; the app's tick reads it), switch to the libraries view when
 /// asked, otherwise cache a listing keyed by revision, query and library state, render local and
@@ -778,6 +865,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let drag = ui.data(|d| d.get_temp::<AssetDrag>(drag_id()));
     let tex = drag.as_ref().and_then(|d| thumbs.map.get(&(d.src.clone(), d.component)).cloned().flatten());
     ui.data_mut(|d| d.insert_temp(Id::unique("asset_thumbs"), thumbs));
+    preview(ui, &sources, &mut act);
     match act {
         Some(Act::Drag(d)) => ui.data_mut(|m| {
             m.insert_temp(drag_id(), d);
@@ -800,7 +888,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             }
             ui.data_mut(|d| d.insert_temp(collapsed_id, c));
         }
-        None => {}
+        Some(Act::Preview(..)) | None => {}
     }
     let libs: HashMap<String, Arc<Document>> = listing.libraries.iter().filter_map(|l| l.doc.clone().map(|d| (l.id.clone(), d))).collect();
     drag_feedback(app, ui, &doc, &libs, tex);
@@ -1498,14 +1586,63 @@ pub(crate) fn cached_thumbnails(ctx: &egui::Context) -> Vec<NodeId> {
 
 #[cfg(test)]
 mod tests {
+    use egui::accesskit::Role;
     use figcraft_engine::Session;
     use serde_json::{Value, json};
 
     use super::build_listing;
+    use crate::component_swap_default_tests::{centre, click, tree};
     use crate::layers_drag_tests::Ui;
 
     fn ok(s: &mut Session, cmd: &str, p: Value) -> Value {
         s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
+    }
+
+    #[test]
+    fn preview_a_variant_then_cancel_or_insert_and_undo() {
+        let mut s = Session::new();
+        let a = ok(&mut s, "frame.create", json!({"name": "Size=Small", "width": 40, "height": 40}))["id"].clone();
+        let b = ok(&mut s, "frame.create", json!({"name": "Size=Large", "x": 100, "width": 80, "height": 40}))["id"].clone();
+        let set = ok(&mut s, "component.createSet", json!({"ids": [a, b]}))["id"].clone();
+        ok(&mut s, "node.set", json!({"id": set, "props": {"name": "Size options"}}));
+        let second = s.doc().unwrap().nodes().find(|n| n.name == "Size=Large").unwrap().id;
+        let mut u = Ui::new(s);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        u.ctx.enable_accesskit();
+        let press = |u: &mut Ui, label: &str| {
+            u.frame(vec![]);
+            let nodes = tree(u);
+            let button = nodes.iter().find(|n| n.role() == Role::Button && n.label() == Some(label) && n.bounds().is_some()).expect(label);
+            click(u, centre(button));
+            u.frame(vec![]);
+        };
+        let before = u.app.session.ds().unwrap().doc.clone();
+        let showing = |u: &mut Ui, label: &str| tree(u).iter().any(|n| n.role() == Role::Image && n.label() == Some(label));
+        for action in ["Cancel", "Insert instance"] {
+            press(&mut u, "Size options");
+            assert!(showing(&mut u, "Size=Small"));
+            press(&mut u, "Size=Large");
+            assert!(showing(&mut u, "Size=Large"));
+            assert!(std::sync::Arc::ptr_eq(&before, &u.app.session.ds().unwrap().doc));
+            press(&mut u, action);
+            if action == "Cancel" {
+                assert!(std::sync::Arc::ptr_eq(&before, &u.app.session.ds().unwrap().doc));
+            }
+        }
+        let links: Vec<_> = u
+            .app
+            .session
+            .doc()
+            .unwrap()
+            .nodes()
+            .filter_map(|n| match n.kind {
+                figcraft_doc::NodeKind::Instance { component, .. } => Some(component),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, [second]);
+        assert!(u.app.session.undo().unwrap());
+        assert_eq!(u.app.session.doc().unwrap().nodes().count(), before.nodes().count());
     }
 
     /// A component named `name` whose description is `description`.
