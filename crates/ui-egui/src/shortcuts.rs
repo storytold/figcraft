@@ -923,13 +923,18 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
     // key, not the modifiers still held when the paste is handled, says to match the style.
     let match_style = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if match_style_chord(*m)));
     // With copied properties, Paste properties' chord pastes them onto the selected chars or the run
-    // at the caret, as on the canvas: the characters on the clipboard stay out.
-    let paste_props = events
-        .iter()
-        .any(|e| matches!(e, Event::Key { key, physical_key, pressed: true, modifiers: m, .. } if pastes_props(app, *key, *physical_key, *m)));
+    // at the caret, as on the canvas: the characters on the clipboard stay out. The browser sends
+    // the chord's key and then its paste event: the key pastes the properties, and that paste event
+    // is the chord's own.
+    let mut chord_paste = false;
+    // The desktop sends a Cmd/Ctrl+V chord as a paste event alone: the keys held say which it is.
+    let held = ctx.input(|i| i.modifiers);
     for ev in events {
         if reject_ime && matches!(ev, Event::Ime(_)) {
             continue;
+        }
+        if matches!(ev, Event::Key { pressed: true, .. }) {
+            chord_paste = false;
         }
         match ev {
             Event::Text(t) => {
@@ -938,7 +943,12 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
                 }
             }
             Event::Ime(ime) => ime_event(app, ctx, ime),
-            Event::Paste(_) if paste_props => {}
+            Event::Paste(_) if std::mem::take(&mut chord_paste) => {}
+            Event::Paste(_) if held.command && pastes_props(app, Key::V, Some(Key::V), held) => {
+                if !composing(app) {
+                    app.run("edit.pasteProperties", json!({}));
+                }
+            }
             Event::Paste(t) => paste_text(app, ctx, t, match_style),
             // An image copied in another app, while typing in a mind map node: it goes on the node.
             Event::PasteImage(_) if !paste_in_batch => {
@@ -952,6 +962,7 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
                     app.run("edit.pasteProperties", json!({}));
                 }
                 skip_text = true;
+                chord_paste = *key == Key::V && m.command;
             }
             // On the desktop the chord comes without a paste event: paste the clipboard's characters.
             Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if match_style_chord(*m) => {

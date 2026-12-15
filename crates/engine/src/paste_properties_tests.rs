@@ -396,6 +396,73 @@ fn an_image_fill_pasted_onto_chars_in_another_file_brings_its_image() {
     assert!(style_at(&s, t, 0).fills.is_none(), "the other word keeps the layer's fill");
 }
 
+#[test]
+fn a_pattern_fill_goes_on_chars_only_where_its_source_means_it() {
+    let mut s = Session::new();
+    let source = id(s.execute("text.create", &json!({"text": "Source", "x": 0, "y": 200})).unwrap());
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0})).unwrap());
+    s.execute("fill.pattern", &json!({"ids": [label], "source": source})).unwrap();
+    let pattern = s.doc().unwrap().node(label).unwrap().fills.clone();
+    let t = editing(&mut s, label, "one two", 4, 7);
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert_eq!(style_at(&s, t, 5).fills, Some(pattern), "another layer's chars take the pattern");
+    s.execute("text.edit.end", &json!({})).unwrap();
+
+    s.execute("text.edit.begin", &json!({"id": source, "caret": 0})).unwrap();
+    let before = style_at(&s, source, 0);
+    assert!(s.execute("edit.pasteProperties", &json!({})).is_err(), "the source's chars would draw themselves");
+    assert_eq!(style_at(&s, source, 0), before);
+    s.execute("text.edit.end", &json!({})).unwrap();
+
+    // In another file the source's id can name one of its own layers.
+    s.execute("file.new", &json!({})).unwrap();
+    let other = id(s.execute("text.create", &json!({"text": "Other", "x": 0, "y": 0})).unwrap());
+    s.execute("text.edit.begin", &json!({"id": other, "caret": 0})).unwrap();
+    assert!(s.execute("edit.pasteProperties", &json!({})).is_err(), "a pattern doesn't cross files");
+    assert!(style_at(&s, other, 0).fills.is_none());
+}
+
+/// Copy `props` as Copy properties would in the file in front.
+fn copied(s: &mut Session, props: Value) {
+    s.clipboard.props = Some(props);
+    s.clipboard.props_source_doc = s.ds().unwrap().uid;
+}
+
+#[test]
+fn pastes_on_a_blank_board_label_undo_one_at_a_time() {
+    let mut s = crate::board_tests::board();
+    let out = s.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap();
+    let t = crate::board_tests::id(&out, "text");
+    s.execute("text.edit.begin", &json!({"id": t})).unwrap();
+    crate::textedit::insert(&mut s, " ").unwrap();
+    copied(&mut s, json!({"fontSize": 30}));
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    copied(&mut s, json!({"fontSize": 50}));
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert_eq!(style_at(&s, t, 0).font_size, 50.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(style_at(&s, t, 0).font_size, 30.0, "the first undo brings back the first paste's look");
+}
+
+#[test]
+fn just_after_a_mention_filling_the_label_the_mention_keeps_its_look() {
+    let mut s = crate::board_tests::board();
+    let out = s.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap();
+    let t = crate::board_tests::id(&out, "text");
+    crate::textedit::begin(&mut s, t, Some(0), false).unwrap();
+    crate::textedit::insert(&mut s, "@ad").unwrap();
+    s.execute("board.mention", &json!({"name": "Ada Lovelace"})).unwrap();
+    // The space after the mention goes: the mention is all the label holds, the caret after it.
+    crate::textedit::key(&mut s, "Backspace", false, false, false).unwrap();
+    let td = s.doc().unwrap().node(t).unwrap().kind.text().unwrap().clone();
+    assert_eq!(td.mentions().len(), 1);
+    assert_eq!(s.ds().unwrap().text_edit.as_ref().map(|te| te.caret), Some(td.char_count()));
+    let mention = style_at(&s, t, 0);
+    copied(&mut s, json!({"fontSize": 40}));
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert_eq!(style_at(&s, t, 0), mention, "typing there wouldn't take the mention's look: nor does the paste");
+}
+
 /// Text "a" with `line_height`, in a group repeated 1000 times down a column.
 fn repeated_text(s: &mut Session, line_height: f64) -> NodeId {
     let t = id(s.execute("text.create", &json!({"text": "a", "x": 0, "y": 0, "props": {"lineHeight": line_height}})).unwrap());

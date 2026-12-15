@@ -235,3 +235,38 @@ fn during_a_composition_the_chord_is_the_imes() {
         assert!(t.spans().iter().all(|(_, _, st)| st.font_style != "Bold"), "no properties pasted");
     }
 }
+
+#[test]
+fn paste_properties_on_cmd_v_takes_the_desktops_paste_event() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let (mut u, target) = copied_properties(4, 7);
+    u.app.run("pref.shortcut", json!({"id": "edit.pasteProperties", "keys": ["Cmd+V"], "replace": true}));
+    let cmd = Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE };
+    // The desktop sends Cmd/Ctrl+V as a paste event alone.
+    u.frame_with(vec![Event::Paste("junk".into())], cmd);
+    let pasted = text(&u, target);
+    u.app.run("edit.undo", json!({}));
+    let undone = text(&u, target);
+    // Back to the default before asserting, so a failure leaves no other test with these keys.
+    u.app.run("pref.shortcut", json!({"id": "edit.pasteProperties", "reset": true}));
+    u.app.run("pref.shortcut", json!({"id": "edit.paste", "reset": true}));
+
+    assert_eq!(pasted.characters, "one two", "the clipboard's characters stay out");
+    assert_eq!(pasted.style_at(5).font_style, "Bold", "the word takes the copied look");
+    assert_eq!((undone.characters.as_str(), undone.style_at(5).font_style.as_str()), ("one two", "Regular"), "one undo takes it back");
+}
+
+#[test]
+fn a_paste_before_the_properties_chord_in_one_frame_still_lands() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let (mut u, target) = copied_properties(4, 7);
+    u.app.run("pref.shortcut", json!({"id": "edit.pasteProperties", "keys": ["Alt+Shift+F9"]}));
+    let held = Modifiers { alt: true, shift: true, ..Modifiers::NONE };
+    let f9 = Event::Key { key: Key::F9, physical_key: Some(Key::F9), pressed: true, repeat: false, modifiers: held };
+    u.frame_with(vec![Event::Paste("junk".into()), f9], held);
+    let t = text(&u, target);
+    u.app.run("pref.shortcut", json!({"id": "edit.pasteProperties", "reset": true}));
+
+    assert_eq!(t.characters, "one junk", "the paste lands");
+    assert_eq!(t.style_at(5).font_style, "Bold", "and then the properties");
+}

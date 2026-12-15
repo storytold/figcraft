@@ -765,18 +765,7 @@ pub(super) fn paint_paste(s: &mut Session, p: &Value, fills: bool) -> Result<Val
         return Err(EngineError::Disabled(cmd.into(), format!("the copied paint is a {what}")));
     }
     let ids = req_targets(cmd, s, p)?;
-    // A copied pattern pointing at a target or a layer inside it would make the layer pattern
-    // itself; `fill.pattern` refuses the same, and the renderer would drop the pattern. Its node id
-    // only names something in the file it was copied from, where it may be an unrelated layer.
-    if let figcraft_color::PaintKind::Pattern(pt) = &paint.kind {
-        if s.ds()?.uid != s.clipboard.paint_source_doc {
-            return Err(bad(cmd, "a pattern can't be pasted into another file"));
-        }
-        let doc = s.doc()?;
-        if ids.iter().any(|t| doc.is_ancestor(*t, NodeId(pt.source))) {
-            return Err(bad(cmd, "a layer can't be filled with itself or a layer inside it"));
-        }
-    }
+    check_copied_pattern(cmd, s.doc()?, &paint, s.ds()?.uid == s.clipboard.paint_source_doc, &ids)?;
     let images = s.clipboard.paint_images.clone();
     place_copied_image(cmd, s.doc_mut()?, &images, &mut paint)?;
     let mut q = json!({"ids": ids, "paint": serde_json::to_value(paint).map_err(|e| bad(cmd, e.to_string()))?});
@@ -796,6 +785,28 @@ pub(super) fn paint_paste(s: &mut Session, p: &Value, fills: bool) -> Result<Val
         }
     }
     Ok(out)
+}
+
+/// Refuse copied `paint` on layers `ids` when it is a pattern that can't go there. A pattern
+/// pointing at a target or a layer inside it would make the layer pattern itself; `fill.pattern`
+/// refuses the same, and the renderer would drop the pattern. Its node id only names something in
+/// the file it was copied from (`same_file`), where it may be an unrelated layer.
+pub(super) fn check_copied_pattern(
+    cmd: &str,
+    doc: &figcraft_doc::Document,
+    paint: &figcraft_color::Paint,
+    same_file: bool,
+    ids: &[NodeId],
+) -> Result<()> {
+    if let figcraft_color::PaintKind::Pattern(pt) = &paint.kind {
+        if !same_file {
+            return Err(bad(cmd, "a pattern can't be pasted into another file"));
+        }
+        if ids.iter().any(|t| doc.is_ancestor(*t, NodeId(pt.source))) {
+            return Err(bad(cmd, "a layer can't be filled with itself or a layer inside it"));
+        }
+    }
+    Ok(())
 }
 
 /// An image paint names its data by key; a copy from another file brings the data with it

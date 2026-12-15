@@ -1020,7 +1020,8 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let Some(t) = s.doc()?.get(id)?.kind.text() else { return ok() };
         let (a, b) = if a < b { (a, b) } else { run_around(t, a) };
-        let blank = t.characters.trim().is_empty();
+        // Ending the edit takes away a text with nothing typed in it, though not a board object's.
+        let blank = t.characters.trim().is_empty() && crate::board::owner_of_text(s.doc()?, id).is_none();
         let edit = s.ds()?.text_edit.clone();
         // Tried on the file as it is first, each step checked as it will be recorded: the typing
         // (gone to the other variants as ending the edit sends it) from the edit's start, then the
@@ -1040,8 +1041,8 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
             s.ds_mut()?.doc = shown;
         }
         tried?;
-        // Ending the edit would take away a text with nothing typed in it: the paste there gives
-        // what is typed next its look, in the editing's own step.
+        // A text ending the edit would take away: the paste there gives what is typed next its
+        // look, in the editing's own step.
         if blank {
             return ok();
         }
@@ -1068,14 +1069,14 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The chars of `t` in the run of one style the caret at `caret` types in. Between two runs it is
-/// the one a char typed there joins, as the text's own typing rules decide.
+/// the one a char typed there joins, as the text's own typing rules decide. None when it joins
+/// none (just after a mention, whose look typing doesn't take): the empty range at the caret.
 fn run_around(t: &figcraft_doc::TextData, caret: usize) -> (usize, usize) {
     let mut typed = t.clone();
     typed.replace_range(caret, caret, "x");
     let joins = typed.style_at(caret.min(t.char_count()));
     let spans = t.spans();
-    let touching: Vec<_> = spans.iter().filter(|(a, b, _)| *a <= caret && caret <= *b).collect();
-    touching.iter().find(|(_, _, st)| **st == *joins).or(touching.first()).map_or((0, 0), |(a, b, _)| (*a, *b))
+    spans.iter().find(|(a, b, st)| *a <= caret && caret <= *b && **st == *joins).map_or((caret, caret), |(a, b, _)| (*a, *b))
 }
 
 /// Send the typing in text layer `id` to the matching layers of the other variants, as ending the
@@ -1097,25 +1098,35 @@ fn mirror_typing(s: &mut Session, id: NodeId) -> Result<()> {
 /// normalise it. Returns the file as it was.
 fn paste_on_shown_chars(s: &mut Session, id: NodeId, a: usize, b: usize, props: &Value) -> Result<std::sync::Arc<Document>> {
     let images = s.clipboard.props_images.clone();
+    let same_file = s.ds()?.uid == s.clipboard.props_source_doc;
     let ds = s.ds_mut()?;
     let before = ds.doc.clone();
     let doc = ds.doc_mut();
-    paste_props_on_chars(doc, id, a, b, props, &images)?;
+    paste_props_on_chars(doc, id, a, b, props, &images, same_file)?;
     crate::normalize(doc, &before);
     Ok(before)
 }
 
 /// Give chars `a..b` of text layer `id` what of the copied properties (`props`) chars can hold:
 /// the font, size, line height, letter spacing, the fill as their own (with the image data it
-/// names, from `images`) and the text style link. The layer's own look (strokes, effects,
-/// opacity) is the layer's, and stays.
-fn paste_props_on_chars(doc: &mut Document, id: NodeId, a: usize, b: usize, props: &Value, images: &BTreeMap<String, ImageData>) -> Result<()> {
+/// names, from `images`; a pattern only from the same file, `same_file`) and the text style link.
+/// The layer's own look (strokes, effects, opacity) is the layer's, and stays.
+fn paste_props_on_chars(
+    doc: &mut Document,
+    id: NodeId,
+    a: usize,
+    b: usize,
+    props: &Value,
+    images: &BTreeMap<String, ImageData>,
+    same_file: bool,
+) -> Result<()> {
     const CHAR_KEYS: [&str; 6] = ["fontFamily", "fontStyle", "fontSize", "fontVariations", "lineHeight", "letterSpacing"];
     let mut m: serde_json::Map<String, Value> =
         CHAR_KEYS.iter().filter_map(|k| props.get(*k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone()))).collect();
     if let Some(f) = props.get("textFills").or_else(|| props.get("fills")) {
         let mut fills: Vec<figcraft_color::Paint> = serde_json::from_value(f.clone()).map_err(|e| bad("edit.pasteProperties", e.to_string()))?;
         for p in &mut fills {
+            super::props::check_copied_pattern("edit.pasteProperties", doc, p, same_file, &[id])?;
             super::props::place_copied_image("edit.pasteProperties", doc, images, p)?;
         }
         m.insert("textFills".into(), json!(fills));
