@@ -429,11 +429,15 @@ mod property_rows_tests;
 #[cfg(test)]
 mod proto_editor_tests;
 #[cfg(test)]
+mod proto_overlay_background_tests;
+#[cfg(test)]
 mod proto_reorder_tests;
 #[cfg(test)]
 mod proto_responsive_tests;
 #[cfg(test)]
 mod proto_variant_connect_tests;
+#[cfg(test)]
+mod range_fill_opacity_tests;
 #[cfg(test)]
 mod region_fill_rows_tests;
 #[cfg(test)]
@@ -699,6 +703,8 @@ pub struct UiState {
     pub right_width: f32,
     /// The right sidebar as drawn this frame, after fitting the window.
     pub right_panel_rect: Option<egui::Rect>,
+    /// The interaction editor beside the Prototype panel, when drawn this frame.
+    pub proto_editor_rect: Option<egui::Rect>,
     /// The layers the Design panel showed, and the pass it did, while one of its fields had the
     /// keyboard (see `design_selection`).
     pub field_selection: Option<(u64, Vec<figcraft_doc::NodeId>)>,
@@ -1010,6 +1016,7 @@ impl Default for UiState {
             left_width: PANEL_DEFAULT,
             right_width: PANEL_DEFAULT,
             right_panel_rect: None,
+            proto_editor_rect: None,
             field_selection: None,
             variant_value_edit: None,
             right_tab: RightTab::Design,

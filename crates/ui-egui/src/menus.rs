@@ -121,6 +121,8 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             app.ui.pages_focus = None;
             app.run(id, json!({}));
         }
+        // Layers marked on their smart-selection rings duplicate in line, making room in the row.
+        "edit.duplicate" if app.ui_context.clone().is_some_and(|ctx| crate::selection_spacing::duplicate_marked(app, &ctx)) => {}
         "file.open" => app.open_dialog(),
         // From the keyboard, a menu or the Actions palette, typing goes on in what was made.
         "board.nextSticky" | "board.mindMapAdd" | "board.mindMap" | "board.codeBlock" => {

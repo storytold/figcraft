@@ -232,6 +232,38 @@ pub struct Libraries {
     /// (reported like [`Self::detached`]), at most [`MAX_DETACH_COUNTS`] of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asset_counts: Vec<AssetCount>,
+    /// Which of this file's components its library offers as board stickers (in a published
+    /// snapshot: which of the published ones are).
+    #[serde(default, skip_serializing_if = "StickerMarks::is_empty")]
+    pub stickers: StickerMarks,
+}
+
+/// How a library offers its components as board stickers. In a file: the whole library, or the
+/// components on the pages marked for stickers. In a published snapshot, which keeps no pages:
+/// the whole library, or the published components that came from such pages.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StickerMarks {
+    /// Every published component is a sticker.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub library: bool,
+    /// The file's pages whose components are stickers.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub pages: BTreeSet<NodeId>,
+    /// In a published snapshot: the published components (or sets) that are stickers.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub components: BTreeSet<NodeId>,
+}
+
+impl StickerMarks {
+    pub fn is_empty(&self) -> bool {
+        !self.library && self.pages.is_empty() && self.components.is_empty()
+    }
+
+    /// Whether published component (or set) `id` of a snapshot with these marks is a sticker.
+    pub fn offers(&self, id: NodeId) -> bool {
+        self.library || self.components.contains(&id)
+    }
 }
 
 /// Most library components a document counts detaches for.
@@ -308,6 +340,7 @@ impl Libraries {
             && self.detached.is_empty()
             && self.inserted.is_empty()
             && self.asset_counts.is_empty()
+            && self.stickers.is_empty()
     }
 
     /// Serde helper: leave the field out of files that use no libraries.

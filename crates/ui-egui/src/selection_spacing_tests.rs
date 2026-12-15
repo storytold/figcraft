@@ -825,12 +825,17 @@ fn delete_while_a_marked_ring_is_held_changes_nothing() {
     let history = u.app.session.undo_depth().0;
     let first = centre(&u, ids[0]);
     shift_click(&mut u, first);
+    // Well past the double-click window, so the press below starts a ring drag.
+    u.advance_clock(10.0);
     u.frame(vec![Event::PointerMoved(first)]);
     u.button(first, true);
+    assert!(u.app.session.ds().unwrap().interaction.is_some(), "the ring drag is under way");
     key(&mut u, Key::Delete);
+    assert!(u.app.session.ds().unwrap().interaction.is_some(), "Delete leaves the gesture alone");
+    assert_eq!(u.app.session.doc().unwrap(), &before, "and deletes nothing during it");
+    key(&mut u, Key::Escape);
     u.button(first, false);
     u.frame(vec![]);
     assert_eq!(u.app.session.doc().unwrap(), &before);
     assert_eq!(u.app.session.undo_depth().0, history);
-    assert!(ids.iter().all(|id| u.app.session.doc().unwrap().contains(*id)));
 }

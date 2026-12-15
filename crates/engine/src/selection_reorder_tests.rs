@@ -429,3 +429,114 @@ fn deleting_from_a_grid_moves_the_layers_below_up_in_their_column() {
     s.undo().unwrap();
     assert_eq!(s.doc().unwrap(), &before);
 }
+
+#[test]
+fn duplicating_marked_layers_inserts_each_copy_after_its_original_and_keeps_the_gap() {
+    for vertical in [false, true] {
+        let mut s = Session::new();
+        // Along: 0, 50 and 120, sizes 40, 60 and 20, 10 apart.
+        let ids: Vec<_> = [(0., 40.), (50., 60.), (120., 20.)]
+            .into_iter()
+            .map(|(along, size)| if vertical { rect(&mut s, 0., along, 30., size, None) } else { rect(&mut s, along, 0., size, 30., None) })
+            .collect();
+        let along = |s: &Session, id| if vertical { xy(s, id).1 } else { xy(s, id).0 };
+        let page = s.ds().unwrap().page;
+        let before = s.doc().unwrap().clone();
+        // Named twice, copied once.
+        let out = s.execute("edit.duplicate", &json!({"ids":ids,"marked":[ids[1],ids[1]]})).unwrap();
+        let copy = NodeId(out["ids"][0].as_u64().unwrap());
+        assert_eq!(out["ids"].as_array().unwrap().len(), 1, "only the marked layer is copied");
+        assert_eq!([along(&s, ids[0]), along(&s, ids[1]), along(&s, copy), along(&s, ids[2])], [0., 50., 120., 190.]);
+        assert_eq!(if vertical { xy(&s, copy).0 } else { xy(&s, copy).1 }, 0., "the copy stays in line");
+        let children = &s.doc().unwrap().node(page).unwrap().children;
+        let pos = |id| children.iter().position(|c| *c == id).unwrap();
+        assert_eq!(pos(copy), pos(ids[1]) + 1, "the copy stacks right above its original");
+        assert_eq!(s.selection(), vec![copy]);
+        s.undo().unwrap();
+        assert_eq!(s.doc().unwrap(), &before, "one undo step");
+        // Two marked layers: the second copy makes room after the first one's.
+        let out = s.execute("edit.duplicate", &json!({"ids":ids,"marked":[ids[2],ids[0]]})).unwrap();
+        let copies: Vec<_> = out["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
+        let mut at: Vec<_> = copies.iter().chain(&ids).map(|id| along(&s, *id)).collect();
+        at.sort_by(f64::total_cmp);
+        assert_eq!(at, [0., 50., 100., 170., 200.]);
+        assert_eq!(along(&s, ids[2]), 170.);
+    }
+}
+
+#[test]
+fn repeating_an_in_line_duplicate_inserts_the_next_copy_after_the_last() {
+    // Middle and last layer of a row at 0, 50 and 120, widths 40, 60 and 20, 10 apart.
+    for (mark, steps) in [(1, [120., 190., 260.]), (2, [150., 180., 210.])] {
+        let mut s = Session::new();
+        let ids: Vec<_> = [(0., 40.), (50., 60.), (120., 20.)].into_iter().map(|(x, w)| rect(&mut s, x, 0., w, 30., None)).collect();
+        let x = |s: &Session| xy(s, s.selection()[0]).0;
+        // The row is the selection when `ids` is left out.
+        s.execute("select.set", &json!({"ids":ids})).unwrap();
+        s.execute("edit.duplicate", &json!({"marked":[ids[mark]]})).unwrap();
+        assert_eq!(x(&s), steps[0]);
+        for at in &steps[1..] {
+            s.execute("edit.repeat", &json!({})).unwrap();
+            assert_eq!(x(&s), *at, "each repeat goes after the last copy");
+        }
+        if mark == 1 {
+            assert_eq!(xy(&s, ids[2]).0, 330., "the last layer keeps one gap after the copies");
+        }
+        assert_eq!(s.doc().unwrap().node(s.ds().unwrap().page).unwrap().children.len(), 6, "no copy lands on another");
+        // With the copies no longer selected there is nothing to go on from: refused, unchanged.
+        s.execute("select.none", &json!({})).unwrap();
+        let before = s.doc().unwrap().clone();
+        assert!(s.execute("edit.repeat", &json!({})).is_err());
+        assert_eq!(s.doc().unwrap(), &before);
+    }
+}
+
+#[test]
+fn an_in_line_instance_of_a_set_takes_its_own_width_and_keeps_the_gap() {
+    let mut s = Session::new();
+    let variants: Vec<NodeId> = (0..2)
+        .map(|k| {
+            let f = rect(&mut s, 200. + f64::from(k) * 150., 0., 100., 40., None);
+            NodeId(s.execute("component.create", &json!({"ids":[f]})).unwrap()["id"].as_u64().unwrap())
+        })
+        .collect();
+    let set = NodeId(s.execute("component.combineVariants", &json!({"ids":variants})).unwrap()["id"].as_u64().unwrap());
+    let b = s.doc().unwrap().world_bounds(set).unwrap();
+    let left = rect(&mut s, b.x0 - 50., b.y0, 40., 30., None);
+    let right = rect(&mut s, b.x1 + 10., b.y0, 40., 30., None);
+    let out = s.execute("edit.duplicateAsInstances", &json!({"ids":[left,set,right],"marked":[set]})).unwrap();
+    let instance = NodeId(out["ids"][0].as_u64().unwrap());
+    let i = s.doc().unwrap().world_bounds(instance).unwrap();
+    assert!(i.width() < b.width(), "the default variant is narrower than its set");
+    assert_eq!(i.x0, b.x1 + 10., "one gap after the set");
+    assert_eq!(xy(&s, right).0, i.x1 + 10., "and one gap after the instance");
+}
+
+#[test]
+fn duplicating_marked_layers_refuses_what_has_no_row_or_column_place() {
+    let mut s = Session::new();
+    let grid: Vec<_> = (0..4).map(|i| rect(&mut s, f64::from(i % 2) * 70., f64::from(i / 2) * 60., 50., 40., None)).collect();
+    let before = s.doc().unwrap().clone();
+    for p in [
+        json!({"ids":grid,"marked":[grid[0]]}),
+        json!({"ids":grid[..2],"marked":[grid[2]]}),
+        json!({"ids":grid[..2],"marked":[grid[0]],"dx":10}),
+        json!({"ids":grid[..2],"marked":grid[0]}),
+    ] {
+        assert!(s.execute("edit.duplicate", &p).is_err(), "{p}");
+        assert_eq!(s.doc().unwrap(), &before);
+    }
+}
+
+#[test]
+fn deleting_from_a_grid_with_unequal_rows_leaves_the_other_columns_in_place() {
+    let mut s = Session::new();
+    let ids: Vec<_> =
+        [(0., 0., 30.), (62., 0., 30.), (0., 42., 50.), (62., 42., 50.)].into_iter().map(|(x, y, h)| rect(&mut s, x, y, 50., h, None)).collect();
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    let before = s.doc().unwrap().clone();
+    s.execute("edit.delete", &json!({"ids":[ids[0]],"closeGaps":ids})).unwrap();
+    assert_eq!([xy(&s, ids[2]), xy(&s, ids[1]), xy(&s, ids[3])], [(0., 0.), (62., 0.), (62., 42.)]);
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap(), &before);
+}

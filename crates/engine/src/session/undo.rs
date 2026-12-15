@@ -80,9 +80,53 @@ impl Session {
             return Err(EngineError::Disabled(label.to_string(), PREVIEW_READ_ONLY.into()));
         }
         if ds.interaction.is_none() {
-            ds.interaction = Some(Interaction { label: label.to_string(), doc: ds.doc.clone(), selection: ds.selection.clone(), moved_by: None });
+            ds.interaction =
+                Some(Interaction { label: label.to_string(), doc: ds.doc.clone(), selection: ds.selection.clone(), moved_by: None, settles: false });
         }
         Ok(())
+    }
+
+    /// [`begin_interaction`](Self::begin_interaction) for a gesture that steps aside for another
+    /// command's edit ([`Interaction::settles`]), and so makes its edits again each time it goes
+    /// on, with [`execute_in_gesture`](Self::execute_in_gesture).
+    pub fn begin_settling_interaction(&mut self, label: &str) -> Result<()> {
+        self.begin_interaction(label)?;
+        if let Some(it) = &mut self.ds_mut()?.interaction {
+            it.settles = true;
+        }
+        Ok(())
+    }
+
+    /// Step a settling gesture of the document shown aside for an edit of another's (a command or
+    /// a group, outside the gesture's own): the document goes back to where the gesture began, so
+    /// that edit is made there and recorded as a step of its own. What to [`resume`](Self::resume_gesture).
+    pub(crate) fn set_gesture_aside(&mut self) -> Option<(u64, String)> {
+        if self.in_gesture || self.group_depth > 0 {
+            return None;
+        }
+        let ds = self.ds_mut().ok()?;
+        let it = ds.interaction.take_if(|it| it.settles)?;
+        (ds.doc, ds.selection) = (it.doc, it.selection);
+        ds.revision += 1;
+        Some((ds.uid, it.label))
+    }
+
+    /// Start a gesture [set aside](Self::set_gesture_aside) again, from the document as the edit
+    /// left it, while its document is still the one shown.
+    pub(crate) fn resume_gesture(&mut self, aside: Option<(u64, String)>) {
+        if let Some((uid, label)) = aside
+            && self.ds().is_ok_and(|d| d.uid == uid)
+        {
+            let _ = self.begin_settling_interaction(&label);
+        }
+    }
+
+    /// Run a command as part of the open gesture: it does not end a settling one.
+    pub fn execute_in_gesture(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let outer = std::mem::replace(&mut self.in_gesture, true);
+        let r = self.execute(id, params);
+        self.in_gesture = outer;
+        r
     }
 
     /// Replace the document with `f(snapshot)` for a live preview during a gesture.
@@ -396,7 +440,11 @@ impl Session {
     /// then carries on unwinding).
     pub fn grouped<T>(&mut self, label: &str, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.ds()?;
-        self.checkpointed(Some(label), f)
+        // A group of another's (`command.batch`) is a step of its own, apart from a settling gesture.
+        let aside = self.set_gesture_aside();
+        let result = self.checkpointed(Some(label), f);
+        self.resume_gesture(aside);
+        result
     }
 
     /// Without a label, only roll back failures: leave successful steps' history to the outer group.
@@ -404,6 +452,7 @@ impl Session {
     fn checkpointed<T>(&mut self, label: Option<&str>, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let before = self.group_checkpoint(label.is_some());
         let stand_ins_mark = crate::fonts::stand_ins_mark(self);
+        let recents = crate::board::sticker_recents_mark(self);
         // A panic in `f` ends the group like a failure, then goes on to the caller's guard (#1085);
         // the stand-in error only drives the rollback and is never returned.
         let (result, panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
@@ -457,6 +506,7 @@ impl Session {
         // Stand-ins its commands changed go back with its documents when it failed; the outermost
         // one refits text in them once its step is recorded.
         crate::fonts::settle_stand_ins(self, stand_ins_mark, result.is_ok());
+        crate::board::settle_sticker_recents(self, recents, result.is_ok());
         if let Some(payload) = panic {
             std::panic::resume_unwind(payload);
         }
