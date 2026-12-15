@@ -27,6 +27,8 @@ pub(super) enum BarAction {
     /// Move the preview pane into a window of its own, or back over the canvas; move the
     /// presentation in a tab into a window of its own.
     PopOut,
+    /// Turn the pane's following on or off: the editor selects and shows each screen it reaches.
+    Follow,
 }
 
 /// A presentation in an OS window of its own beside the editor (desktop): the full presenter,
@@ -759,6 +761,8 @@ pub struct Pane {
     pub window: bool,
     /// A toast shown in its own OS window (where a key there was pressed), and the time it goes.
     pub toast: Option<(String, f64)>,
+    /// The editor selects and shows each screen the prototype reaches (the bar's Follow button).
+    pub follow: bool,
 }
 
 /// The top-level frame of the editor's first selected layer.
@@ -774,7 +778,18 @@ impl Pane {
 
     pub fn new(start: NodeId, session: &figcraft_engine::Session) -> Self {
         let (doc_uid, selected) = session.ds().map(|ds| (ds.uid, selected_frame(ds))).unwrap_or((0, None));
-        Pane { player: Presenter::new(start), doc_uid, selected, window: false, toast: None }
+        Pane { player: Presenter::new(start), doc_uid, selected, window: false, toast: None, follow: false }
+    }
+
+    /// Selects the screen the prototype shows in the editor and zooms the canvas to it (turning to
+    /// its page), as the editor's own selection would; its playback history stays.
+    fn reveal(&mut self, app: &mut FigApp) {
+        let frame = self.player.current;
+        let top = app.session.ds().is_ok_and(|ds| ds.doc.top_level_frame(frame) == Some(frame));
+        if top && app.run("select.set", json!({"ids": [frame]})).is_some() {
+            self.selected = Some(frame);
+            app.run("view.zoomSelection", json!({}));
+        }
     }
 }
 
@@ -881,6 +896,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
             pane.player.restart(f, now);
         }
     }
+    let shown = pane.player.current;
     let t = Tokens::get(ctx);
     let canvas = app.canvas.rect;
     let style = ctx.global_style();
@@ -896,6 +912,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
         view_only: false,
         pop: can_pop.then_some(windowed),
         covered_right: 0.0,
+        follow: pane.follow,
     };
     poll_pads(app, &mut pane.player, ctx);
     let mut action = None;
@@ -961,6 +978,14 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     }
     finish(app, ctx, &mut pane.player);
     link_notice(app, &mut pane.player, ctx, pane_id().with("link_notice"));
+    // Turning following on shows the screen on now; then each screen the prototype moves to,
+    // unless the editor is typing (a timed navigation doesn't take its selection away).
+    if action == Some(BarAction::Follow) {
+        pane.follow = !pane.follow;
+    }
+    if pane.follow && !typing && (pane.player.current != shown || action == Some(BarAction::Follow)) {
+        pane.reveal(app);
+    }
     match action {
         Some(BarAction::Close) => {}
         Some(BarAction::Present) => {

@@ -970,11 +970,11 @@ fn pane_bar_buttons_paint_16pt() {
     use crate::icons::Icon;
     let (d, a, ..) = device_doc();
     let mut p = player_on(d, a);
-    let pane = Chrome { pane: true, bar_h: 32.0, pad: 12.0, round: 8, keys: false, view_only: false, pop: None, covered_right: 0.0 };
+    let pane = Chrome { pane: true, bar_h: 32.0, pad: 12.0, round: 8, keys: false, view_only: false, pop: None, covered_right: 0.0, follow: false };
     let painted = painted_rects(None, |ui| {
         player(&mut p, ui, Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 500.0)), 0.0, pane);
     });
-    for icon in [Icon::Close, Icon::Play, Icon::Reset] {
+    for icon in [Icon::Close, Icon::Play, Icon::Reset, Icon::Frame] {
         assert!(paints_icon_at_button_size(&painted, icon), "{icon:?} is not 16 pt");
     }
 }
@@ -1187,4 +1187,43 @@ fn a_detail_rendering_slower_than_the_display_is_waited_for_while_a_shader_plays
     let next = ask(&mut p, 0.1).expect("a detail is asked for");
     assert!(next > first, "then the next one is asked for the time now");
     go_tx.send(()).unwrap();
+}
+
+/// With Follow on, a hotspot in the preview pane that leads to an off-screen frame selects that
+/// frame in the editor and brings it into view, keeping the way back; with it off the canvas stays.
+#[test]
+fn preview_pane_follow_selects_and_shows_the_screen_reached() {
+    let (mut u, a, b, card) = crate::present_tests::setup();
+    u.run("node.set", json!({"id": b, "props": {"x": 9000, "y": 7000}}));
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
+    u.run("proto.preview", json!({}));
+    let on_canvas = |u: &Ui| {
+        let ds = u.app.session.ds().unwrap();
+        let c = ds.doc.world_bounds(b).unwrap().center();
+        let (x, y) = ds.view.page_to_screen(c.x, c.y);
+        (0.0..ds.view.vw).contains(&x) && (0.0..ds.view.vh).contains(&y)
+    };
+    let click = |u: &mut Ui| {
+        let at = u.pane().center();
+        u.button(at, true);
+        u.button(at, false);
+        u.frames(2, Vec::new);
+    };
+    assert!(!on_canvas(&u), "B starts off-screen");
+    // Off (the default): the prototype moves on, the editor stays where it was.
+    let view = u.app.session.ds().unwrap().view.clone();
+    click(&mut u);
+    assert_eq!(u.preview()["current"], json!(b));
+    assert_eq!(u.app.session.selection(), vec![card]);
+    assert_eq!(u.app.session.ds().unwrap().view, view);
+    // On: the same connection selects B and brings it into view, and Back still leads to A.
+    let now = u.time;
+    let pane = u.app.ui.preview.as_mut().unwrap();
+    pane.player.restart(a, now);
+    pane.follow = true;
+    click(&mut u);
+    assert_eq!(u.preview()["current"], json!(b), "not restarted by the editor's new selection");
+    assert_eq!(u.preview()["history"], json!([a]));
+    assert_eq!(u.app.session.selection(), vec![b]);
+    assert!(on_canvas(&u));
 }
