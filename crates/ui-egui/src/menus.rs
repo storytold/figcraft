@@ -473,6 +473,8 @@ pub(crate) fn export_video_at(
         params["node"] = json!(node.0);
         params["nodeBox"] = json!(true);
     }
+    // A layer's name may hold `/` or other characters a file name can't.
+    let name = figcraft_engine::cmd::file::safe_file_name(&name);
     save_motion_export(app, doc, &format!("{name}.{format}"), format, params);
     app.session.put_back(forward);
 }

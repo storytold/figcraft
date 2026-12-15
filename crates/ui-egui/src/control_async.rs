@@ -727,4 +727,37 @@ mod video_tests {
         assert!(w > 2000, "the page's video spans both frames, not {w} pixels");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A save dialog that keeps the name it suggests and is cancelled.
+    struct Suggested(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+
+    impl Services for Suggested {
+        fn pick_save(&mut self, _title: &str, name: &str, _exts: &[&str]) -> DialogFuture {
+            self.0.borrow_mut().push(name.to_string());
+            Box::pin(std::future::ready(None))
+        }
+    }
+
+    /// A selected frame named with a `/` suggests a name a file can have, in both formats.
+    #[test]
+    fn a_selected_frames_video_suggests_a_file_name_without_path_separators() {
+        let mut s = Session::new();
+        let f = s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 320, "height": 180})).unwrap()["id"].clone();
+        s.execute("node.set", &json!({"ids": [f], "props": {"name": "Hero / Desktop"}})).unwrap();
+        s.execute("motion.keyframe", &json!({"ids": [f], "property": "Opacity", "time": 0, "value": {"Scalar": 0.5}})).unwrap();
+        let frame = figcraft_doc::NodeId(f.as_u64().unwrap());
+        let names = std::rc::Rc::default();
+        let mut app = FigApp::new(s, Box::new(Suggested(std::rc::Rc::clone(&names))));
+        for format in ["mp4", "webm"] {
+            crate::menus::export_motion(&mut app, format, Some(frame));
+            export_at_offered_rate(&mut app);
+            app.poll_dialog(&egui::Context::default());
+        }
+        let names = names.borrow();
+        assert_eq!(names.len(), 2, "a save dialog for each format: {names:?}");
+        for (name, ext) in names.iter().zip(["mp4", "webm"]) {
+            assert!(name.starts_with("Hero") && name.ends_with(&format!(".{ext}")), "named after the frame: {name}");
+            assert!(!name.contains(['/', '\\']), "no path separator in {name}");
+        }
+    }
 }

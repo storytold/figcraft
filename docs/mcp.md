@@ -853,7 +853,10 @@ whatever FigCraft's settings say, as above.
   then exports the current page the same way on a background thread, its toast counting the frames drawn, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
   With one animated top-level frame selected, File ▸ Export… also offers Selected frame as MP4
   video and Selected frame as WebM video, which ask the frame rate the same way: that frame alone
-  (`node`) at its designed size (`nodeBox`), at 1×.
+  (`node`) at its designed size (`nodeBox`), at 1×, saved under the frame's name (characters a
+  file name can't hold, such as `/`, become `_`). Both video codecs need even sides, so an odd
+  width or height is encoded one pixel larger, its edge repeated: a 321 × 180 frame gives a
+  322 × 180 video.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An
