@@ -49,6 +49,8 @@ enum LayerPaint {
     StrokeBand {
         weight: f64,
         ellipse: bool,
+        /// Stroke alignment: 0 centered, 1 inside, 2 outside.
+        align: u8,
     },
 }
 
@@ -134,7 +136,12 @@ fn layer_paint(node: &Value) -> LayerPaint {
                 .is_some_and(|ss| ss.iter().any(|s| s["visible"].as_bool() != Some(false) && s["opacity"].as_f64().unwrap_or(1.0) > 0.0));
             if stroked {
                 let weight = node["strokeWeight"].as_f64().filter(|w| w.is_finite() && *w > 0.0).unwrap_or(1.0);
-                LayerPaint::StrokeBand { weight, ellipse: node["type"].as_str() == Some("ELLIPSE") }
+                let align = match node["strokeAlign"].as_str().unwrap_or_default().to_ascii_lowercase().as_str() {
+                    "inside" => 1,
+                    "outside" => 2,
+                    _ => 0,
+                };
+                LayerPaint::StrokeBand { weight, ellipse: node["type"].as_str() == Some("ELLIPSE"), align }
             } else {
                 LayerPaint::Transparent
             }
@@ -143,12 +150,13 @@ fn layer_paint(node: &Value) -> LayerPaint {
     }
 }
 
-/// Whether point (`px`, `py`) lies in a stroke band: within half the
-/// stroke weight (plus one sample margin) of a rectangle's edges, or of
-/// an ellipse's rim (normalised radius near 1).
-fn in_stroke_band(px: f64, py: f64, bb: Bounds, weight: f64, ellipse: bool) -> bool {
+/// Whether point (`px`, `py`) lies in a stroke band, by alignment:
+/// centered strokes straddle the path (half weight each side, plus one
+/// sample margin), inside strokes lie within the path, outside strokes
+/// beyond it. Rectangles measure from their edges; ellipses by
+/// normalised radius from their rim (1).
+fn in_stroke_band(px: f64, py: f64, bb: Bounds, weight: f64, ellipse: bool, align: u8) -> bool {
     let (x, y, w, h) = bb;
-    let half = weight / 2.0 + STEP;
     if ellipse {
         let (rx, ry) = (w / 2.0, h / 2.0);
         if rx <= 0.0 || ry <= 0.0 {
@@ -156,10 +164,42 @@ fn in_stroke_band(px: f64, py: f64, bb: Bounds, weight: f64, ellipse: bool) -> b
         }
         let q = ((px - (x + rx)) / rx).powi(2) + ((py - (y + ry)) / ry).powi(2);
         let r = q.sqrt();
-        let t = half / rx.min(ry);
-        r >= (1.0 - t).max(0.0) && r <= 1.0 + t
+        let center_t = (weight / 2.0 + STEP) / rx.min(ry);
+        let full_t = (weight + STEP) / rx.min(ry);
+        match align {
+            1 => r >= (1.0 - full_t).max(0.0) && r <= 1.0,
+            2 => r >= 1.0 && r <= 1.0 + full_t,
+            _ => r >= (1.0 - center_t).max(0.0) && r <= 1.0 + center_t,
+        }
     } else {
-        px < x + half || px > x + w - half || py < y + half || py > y + h - half
+        let inside = (x..=x + w).contains(&px) && (y..=y + h).contains(&py);
+        let edge_dist = (px - x).min(x + w - px).min(py - y).min(y + h - py);
+        let out_dx = (x - px).max(0.0).max(px - (x + w));
+        let out_dy = (y - py).max(0.0).max(py - (y + h));
+        let out_dist = out_dx.hypot(out_dy);
+        match align {
+            1 => inside && edge_dist <= weight + STEP,
+            2 => !inside && out_dist <= weight + STEP,
+            _ => {
+                if inside {
+                    edge_dist <= weight / 2.0 + STEP
+                } else {
+                    out_dist <= weight / 2.0 + STEP
+                }
+            }
+        }
+    }
+}
+
+/// Whether point (`px`, `py`) lies inside a mask shape: a rectangle's
+/// bounds, or an ellipse's normalised disc.
+fn in_shape(px: f64, py: f64, bb: Bounds, ellipse: bool) -> bool {
+    let (x, y, w, h) = bb;
+    if ellipse {
+        let (rx, ry) = (w / 2.0, h / 2.0);
+        rx > 0.0 && ry > 0.0 && ((px - (x + rx)) / rx).powi(2) + ((py - (y + ry)) / ry).powi(2) <= 1.0
+    } else {
+        px >= x && px <= x + w && py >= y && py <= y + h
     }
 }
 
@@ -177,6 +217,15 @@ fn bounds(node: &Value) -> Option<Bounds> {
 
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
+}
+
+/// One immediate layer's contribution (in stacking order): its bounds and
+/// paint, plus the mask shape it imposes on the layers above it when it
+/// is an active mask (`isMask` and not `showMask: false`).
+struct KidPaint {
+    bounds: Option<Bounds>,
+    paint: LayerPaint,
+    mask: Option<(Bounds, bool)>,
 }
 
 /// The estimate for one frame node (pure: the tested core of the run).
@@ -200,13 +249,20 @@ fn estimate(frame: &Value) -> Result<Value> {
         LayerPaint::Unknown => Sample::Unknown,
         LayerPaint::Transparent | LayerPaint::StrokeBand { .. } => Sample::Known(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }),
     };
-    let mut kid_paints: Vec<(Option<Bounds>, LayerPaint)> = frame["children"]
+    let mut kid_paints: Vec<KidPaint> = frame["children"]
         .as_array()
         .map(|kids| {
             kids.iter()
                 .map(|k| {
                     let hidden = k["visible"].as_bool() == Some(false);
-                    (if hidden { None } else { bounds(k) }, if hidden { LayerPaint::Transparent } else { layer_paint(k) })
+                    let bb = if hidden { None } else { bounds(k) };
+                    let mask = if !hidden && k["isMask"].as_bool() == Some(true) && k["showMask"].as_bool() != Some(false) {
+                        bb.map(|b| (b, k["type"].as_str() == Some("ELLIPSE")))
+                    } else {
+                        None
+                    };
+                    let paint = if hidden || mask.is_some() { LayerPaint::Transparent } else { layer_paint(k) };
+                    KidPaint { bounds: bb, paint, mask }
                 })
                 .collect()
         })
@@ -218,8 +274,11 @@ fn estimate(frame: &Value) -> Result<Value> {
     // A stroke-only frame fill bands around the frame edge, below every
     // child: seed it as the bottom paint (not part of the base colour).
     if matches!(frame_paint, LayerPaint::StrokeBand { .. }) {
-        kid_paints.insert(0, (Some((bx, by, bw, bh)), frame_paint));
+        kid_paints.insert(0, KidPaint { bounds: Some((bx, by, bw, bh)), paint: frame_paint, mask: None });
     }
+    // The renderer applies the frame's opacity to its whole assembled
+    // contents, children included.
+    let frame_opacity = frame["opacity"].as_f64().filter(|o| o.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
 
     let mut samples: Vec<Sample> = Vec::with_capacity(total);
     for gy in 0..ny {
@@ -233,20 +292,33 @@ fn estimate(frame: &Value) -> Result<Value> {
                 continue;
             }
             let mut state = base;
-            for (bb, paint) in &kid_paints {
-                let Some((x, y, w, h)) = bb else { continue };
-                if px < *x || px > x + w || py < *y || py > y + h {
+            let mut clip: Option<(Bounds, bool)> = None;
+            for kid in &kid_paints {
+                if let Some(shape) = kid.mask {
+                    clip = Some(shape);
                     continue;
                 }
-                let eff = match paint {
-                    LayerPaint::StrokeBand { weight, ellipse } => {
-                        if in_stroke_band(px, py, (*x, *y, *w, *h), *weight, *ellipse) {
+                if let Some((cb, cell)) = clip
+                    && !in_shape(px, py, cb, cell)
+                {
+                    continue;
+                }
+                let eff = match kid.paint {
+                    LayerPaint::StrokeBand { weight, ellipse, align } => {
+                        let Some(bb) = kid.bounds else { continue };
+                        if in_stroke_band(px, py, bb, weight, ellipse, align) {
                             LayerPaint::Unknown
                         } else {
-                            LayerPaint::Transparent
+                            continue;
                         }
                     }
-                    other => *other,
+                    paint => {
+                        let Some((x, y, w, h)) = kid.bounds else { continue };
+                        if px < x || px > x + w || py < y || py > y + h {
+                            continue;
+                        }
+                        paint
+                    }
                 };
                 state = match (state, &eff) {
                     (_, LayerPaint::Transparent) => state,
@@ -257,6 +329,12 @@ fn estimate(frame: &Value) -> Result<Value> {
                     (Sample::Outside, _) => Sample::Outside,
                     (Sample::Known(d), LayerPaint::StrokeBand { .. }) => Sample::Known(d),
                 };
+            }
+            if frame_opacity <= 0.0 {
+                state = Sample::Known(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 });
+            } else if let Sample::Known(mut c) = state {
+                c.a *= frame_opacity;
+                state = Sample::Known(c);
             }
             samples.push(state);
         }
@@ -276,6 +354,9 @@ fn estimate(frame: &Value) -> Result<Value> {
         };
         dial += 1;
         known += 1;
+        // A fully transparent composite contributes black, whatever RGB
+        // the straight-alpha channels still carry.
+        let c = if c.a <= 0.0 { Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } } else { *c };
         if c.r.max(c.g).max(c.b) > 24.0 {
             nonblack += 1;
         }
@@ -289,7 +370,7 @@ fn estimate(frame: &Value) -> Result<Value> {
 
     // Worst local density over every WINDOW-sized placement, via summed-
     // area tables of the known and nonblack sample masks.
-    let mut worst = 0.0f64;
+    let mut worst: Option<f64> = None;
     if nx >= WINDOW && ny >= WINDOW {
         let stride = nx + 1;
         let mut known_sum = vec![0i32; stride * (ny + 1)];
@@ -314,18 +395,23 @@ fn estimate(frame: &Value) -> Result<Value> {
             for wx in 0..=(nx - WINDOW) {
                 let kn = rect(&known_sum, wx, wy);
                 if kn > 0 {
-                    worst = worst.max(100.0 * rect(&black_sum, wx, wy) as f64 / kn as f64);
+                    let d = 100.0 * rect(&black_sum, wx, wy) as f64 / kn as f64;
+                    worst = Some(worst.map_or(d, |w| w.max(d)));
                 }
             }
         }
     }
 
+    // Unavailable measurements report null, never a measured-looking 0:
+    // no known samples (fully unknown dial) or no fitting window (small
+    // frame) cannot be told apart from a true black dial by a bare 0.
+    let pct_opt = |n: usize, d: usize| if d == 0 { Value::Null } else { json!(round1(100.0 * n as f64 / d as f64)) };
     Ok(json!({
         "frame": frame["name"].as_str().unwrap_or_default(),
-        "nonblackPct": round1(pct(nonblack, known)),
-        "brightPct": round1(pct(bright, known)),
-        "aplLinearPct": round1(if known == 0 { 0.0 } else { 100.0 * lin_sum / known as f64 }),
-        "worst200Pct": round1(worst),
+        "nonblackPct": pct_opt(nonblack, known),
+        "brightPct": pct_opt(bright, known),
+        "aplLinearPct": if known == 0 { Value::Null } else { json!(round1(100.0 * lin_sum / known as f64)) },
+        "worst200Pct": worst.map_or(Value::Null, |w| json!(round1(w))),
         "unknownPct": round1(pct(dial - known, dial)),
         "knownSamples": known,
     }))
@@ -339,12 +425,20 @@ fn run(input: Input) -> Result<Value> {
     // estimate prices their solid fills over the frame fill.
     let frame = call(
         "node.get",
-        &json!({"id": id, "fields": ["id", "name", "type", "absoluteBounds", "fills", "strokes", "strokeWeight", "opacity", "visible", "layout"]}),
+        &json!({"id": id, "fields": ["id", "name", "type", "absoluteBounds", "fills", "strokes", "strokeWeight", "strokeAlign", "opacity", "visible", "layout", "isMask", "showMask"]}),
     )?;
     let out = estimate(&frame)?;
+    let show = |k: &str| match out[k].as_f64() {
+        Some(v) => format!("{v}%"),
+        None => "n/a".to_string(),
+    };
     notify(&format!(
-        "Dial power estimate: {}% nonblack · {}% bright · {}% APL (linear) · worst200 {}% · {}% unknown",
-        out["nonblackPct"], out["brightPct"], out["aplLinearPct"], out["worst200Pct"], out["unknownPct"]
+        "Dial power estimate: {} nonblack · {} bright · {} APL (linear) · worst200 {} · {}% unknown",
+        show("nonblackPct"),
+        show("brightPct"),
+        show("aplLinearPct"),
+        show("worst200Pct"),
+        out["unknownPct"]
     ));
     Ok(out)
 }
@@ -430,7 +524,7 @@ mod tests {
         });
         let out = estimate(&frame).expect("estimate");
         assert_eq!(pct_of(&out, "unknownPct"), 100.0);
-        assert_eq!(pct_of(&out, "nonblackPct"), 0.0);
+        assert!(out["nonblackPct"].is_null(), "no known samples: null, not a measured 0");
     }
 
     #[test]
@@ -607,5 +701,91 @@ mod tests {
         hidden["strokes"] = json!([{"type": "solid", "color": "#FFFFFF", "visible": false}]);
         let out = estimate(&dial(hidden)).expect("estimate");
         assert_eq!(pct_of(&out, "unknownPct"), 0.0, "hiding the stroke removes the band");
+    }
+
+    #[test]
+    fn frame_opacity_applies_to_the_whole_composite() {
+        // 50% frame + full white child: assembled alpha is 50%, below the
+        // bright box (A>168), though the RGB is still white.
+        let mut frame = dial(layer(10, "w", solid("#FFFFFF"), full()));
+        frame["opacity"] = json!(0.5);
+        let out = estimate(&frame).expect("estimate");
+        assert_eq!(pct_of(&out, "brightPct"), 0.0, "50% assembled alpha cannot be RRMS-bright");
+        assert!(pct_of(&out, "nonblackPct") > 99.0, "the white still shows (dimmer)");
+
+        let mut zero = dial(layer(10, "w", solid("#FFFFFF"), full()));
+        zero["opacity"] = json!(0.0);
+        let out = estimate(&zero).expect("estimate");
+        assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "a 0% frame shows nothing at all");
+        assert_eq!(pct_of(&out, "aplLinearPct"), 0.0);
+        assert_eq!(pct_of(&out, "unknownPct"), 0.0);
+    }
+
+    #[test]
+    fn masked_content_is_clipped_before_reporting() {
+        // Half-width mask, then a full-width white layer above it over a
+        // black dial: only the masked half renders white.
+        let mask = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "absoluteBounds": {"x": 0, "y": 0, "width": 233, "height": 466},
+        });
+        let mut frame = dial(mask.clone());
+        frame["children"] = json!([mask, layer(11, "w", solid("#FFFFFF"), full())]);
+        let out = estimate(&frame).expect("estimate");
+        let nb = pct_of(&out, "nonblackPct");
+        assert!((45.0..=55.0).contains(&nb), "only the masked half is white, got {nb}");
+        assert_eq!(pct_of(&out, "unknownPct"), 0.0);
+
+        frame["layout"] = json!({"mode": "none", "reverseZ": true});
+        let out = estimate(&frame).expect("estimate");
+        assert!(pct_of(&out, "nonblackPct") > 99.0, "reverseZ puts the white below the mask: unclipped");
+    }
+
+    #[test]
+    fn unavailable_measurements_are_null_not_zero() {
+        // 100x100 frame: no 200px window fits.
+        let small = json!({
+            "id": 9, "name": "SMALL", "type": "FRAME",
+            "absoluteBounds": {"x": 0, "y": 0, "width": 100, "height": 100},
+            "fills": [solid("#FFFFFF")],
+            "children": [],
+        });
+        let out = estimate(&small).expect("estimate");
+        assert!(out["worst200Pct"].is_null(), "no window fits: null, not a measured 0");
+        assert!(pct_of(&out, "nonblackPct") > 99.0);
+
+        // Fully unknown gradient dial: nothing is measurable.
+        let grad = json!({
+            "id": 9, "name": "GRAD", "type": "FRAME",
+            "absoluteBounds": {"x": 0, "y": 0, "width": 466, "height": 466},
+            "fills": [{"type": "gradientLinear"}],
+            "children": [],
+        });
+        let out = estimate(&grad).expect("estimate");
+        assert!(out["nonblackPct"].is_null() && out["brightPct"].is_null() && out["aplLinearPct"].is_null() && out["worst200Pct"].is_null());
+        assert_eq!(pct_of(&out, "unknownPct"), 100.0);
+    }
+
+    #[test]
+    fn stroke_alignment_places_the_band() {
+        // 20px outside-aligned ellipse ring on a black dial: the unknown
+        // annulus just outside the ellipse is a modest share, the center
+        // stays known black.
+        let ring = |align: &str| {
+            json!({
+                "id": 10, "name": "ring", "type": "ELLIPSE", "fills": [],
+                "strokes": [solid("#FFFFFF")], "strokeWeight": 20, "strokeAlign": align,
+                "absoluteBounds": {"x": 33, "y": 33, "width": 400, "height": 400},
+            })
+        };
+        let out = estimate(&dial(ring("outside"))).expect("estimate");
+        let unknown = pct_of(&out, "unknownPct");
+        assert!((8.0..=25.0).contains(&unknown), "outside annulus ~15%, got {unknown}");
+        assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "interior stays known black");
+
+        let out = estimate(&dial(ring("inside"))).expect("estimate");
+        let unknown = pct_of(&out, "unknownPct");
+        assert!((10.0..=30.0).contains(&unknown), "inside annulus ~15%, got {unknown}");
+        assert_eq!(pct_of(&out, "nonblackPct"), 0.0);
     }
 }

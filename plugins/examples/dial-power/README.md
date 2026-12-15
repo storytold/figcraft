@@ -25,8 +25,13 @@ order, and the report carries the team's usual measures —
   only inside its stroke band (rectangle border / ellipse rim), so a
   stroke-only ring's interior still prices the layers below it; strokes
   over solid fills are ignored. Zero-opacity paint (fill, layer or
-  stroke) paints nothing. Fills within a layer
-  composite in order; the frame's `reverseZ` stacking is honoured.
+  stroke) paints nothing. Fills within a layer composite in order (layer
+  opacity applies once, afterwards); the frame's `reverseZ` stacking is
+  honoured, and layers above a mask are clipped to the mask's shape
+  (its bounds, or its ellipse). The frame's own opacity applies to its
+  whole assembled contents, as the renderer does it. Measurements that
+  cannot be taken (no known samples, or no 200px window fits the frame)
+  report `null` / "n/a", never a measured-looking 0.
 - Coverage is the layer's axis-aligned `absoluteBounds` box, so rotated
   or round layers overestimate their area, and text prices its whole box
   (mostly transparent in reality) — treat the result as an upper-bound
