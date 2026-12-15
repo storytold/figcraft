@@ -787,7 +787,7 @@ pub fn status(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     let w = ui.available_width() - PAD * 2.0;
     row(ui, 32.0, |ui| crate::section_panel::status_dropdown(app, ui, doc, sel, w));
     if let [id] = sel {
-        let changed = doc.node(*id).is_some_and(|n| n.dev_status == DevStatus::ReadyForDev && n.dev_changed);
+        let changed = doc.node(*id).is_some_and(|n| n.has_dev_change());
         let ds = app.session.ds().ok();
         let focused = ds.and_then(figcraft_engine::DocState::focused) == Some(*id);
         // Unchanged since it was marked (or not ready for dev): compared with the newest saved version.
@@ -797,7 +797,14 @@ pub fn status(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
             if !focused && widgets::button(ui, tr("Focus view"), false, true).on_hover_text(tr("Show only this on the canvas")).clicked() {
                 app.run("dev.focus", json!({"id": id}));
             }
-            let tip = if changed { tr("What changed since it was marked ready for dev") } else { tr("What changed since a saved version") };
+            let completed = doc.node(*id).is_some_and(|n| n.dev_status == DevStatus::Completed);
+            let tip = if changed && completed {
+                tr("What changed since it was marked completed")
+            } else if changed {
+                tr("What changed since it was marked ready for dev")
+            } else {
+                tr("What changed since a saved version")
+            };
             if (changed || newest.is_some()) && widgets::button(ui, tr("Compare changes"), changed, true).on_hover_text(tip).clicked() {
                 app.run("dev.compare", json!({"id": id, "version": newest, "show": true}));
             }
@@ -1315,7 +1322,7 @@ pub fn focus_bar(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
         if let Some(b) = crate::canvas::status_badge(ui.painter(), n, ui.cursor().min + vec2(0.0, 12.0)) {
             ui.add_space(b.width());
         }
-        if n.dev_status == DevStatus::ReadyForDev && n.dev_changed && widgets::button(ui, tr("Compare changes"), true, true).clicked() {
+        if n.has_dev_change() && widgets::button(ui, tr("Compare changes"), true, true).clicked() {
             out = Some(FocusAction::Compare);
         }
         if can_step {

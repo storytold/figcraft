@@ -89,14 +89,14 @@ fn resolve_change(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = Vec::new();
     for i in ids {
         let n = doc.get_mut(i)?;
-        if n.dev_status == DevStatus::ReadyForDev && n.dev_changed {
+        if n.has_dev_change() {
             n.dev_changed = false;
             n.dev_note = reason.clone();
             out.push(i);
         }
     }
     if out.is_empty() {
-        return Err(bad(cmd, "nothing selected has changed since it was marked ready for dev"));
+        return Err(bad(cmd, "nothing selected has changed since its handoff status was set"));
     }
     Ok(json!({"ids": out}))
 }
@@ -121,7 +121,7 @@ fn compare(s: &mut Session, p: &Value) -> Result<Value> {
             let before = crate::cmd::file::read_version(ver)?;
             (crate::devcompare::compare_with(&before, doc, id), json!({"id": ver.id, "name": ver.name, "time": ver.time}))
         }
-        None if n.dev_status != DevStatus::ReadyForDev => return Err(bad(cmd, "compare a frame or section marked ready for dev, or pass `version`")),
+        None if n.dev_status.is_none() => return Err(bad(cmd, "compare a frame or section with a handoff status, or pass `version`")),
         None => (crate::devcompare::compare(doc, id), Value::Null),
     };
     let mut v = serde_json::to_value(cmp).unwrap_or(Value::Null);
