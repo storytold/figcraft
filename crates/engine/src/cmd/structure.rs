@@ -141,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("object.moveToPage", "Move to page", "{ids?, page}", true, move_to_page),
         spec!("object.setThumbnail", "Set as thumbnail", "{id?}", true, |s, p| {
-            let id = targets(s, p).first().copied().ok_or_else(|| bad("object.setThumbnail", "select a frame"))?;
+            let id = targets(s, p).first().copied().ok_or_else(|| bad("object.setThumbnail", "select a frame or section"))?;
             let doc = s.doc_mut()?;
             for n in doc.ids().collect::<Vec<_>>() {
                 if let Some(node) = doc.node(n)

@@ -82,6 +82,32 @@ fn deleting_the_chosen_frame_falls_back_to_the_remaining_page_content() {
 }
 
 #[test]
+fn a_chosen_board_section_is_the_cover_until_it_is_deleted() {
+    let mut doc = Document::new("Board");
+    doc.kind = FileKind::Board;
+    let page = doc.first_page().unwrap();
+    let section = NodeKind::Section { contents_hidden: false };
+    let first = doc.create(page, section.clone(), "First", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let second = doc.create(page, section, "Second", 300.0, 0.0, 200.0, 100.0).unwrap();
+    doc.get_mut(first).unwrap().fills = vec![Paint::solid(RED)];
+    doc.get_mut(second).unwrap().fills = vec![Paint::solid(BLUE)];
+    let mut s = Session::with_document(doc);
+    let overview = picture(s.doc().unwrap());
+    choose(&mut s, second);
+    let cover = picture(s.doc().unwrap());
+    assert!(cover.width() > cover.height(), "the cover has the second section's shape");
+    assert!(cover.pixels().any(|p| p.0 == [0, 0, 255, 255]));
+    assert!(!cover.pixels().any(|p| p.0 == [255, 0, 0, 255]), "the other section is left out");
+    let native = file_bytes(s.ds().unwrap()).unwrap();
+    let embedded = figcraft_format::thumbnail::thumbnail_png(std::io::Cursor::new(native)).unwrap();
+    assert_eq!(image::load_from_memory(&embedded).unwrap().to_rgba8(), cover, "the saved file embeds the cover");
+    s.doc_mut().unwrap().remove(second).unwrap();
+    assert_ne!(overview, cover);
+    let restored = picture(s.doc().unwrap());
+    assert!(restored.pixels().any(|p| p.0 == [255, 0, 0, 255]), "the board overview is back");
+}
+
+#[test]
 fn invalid_thumbnail_ranges_and_pages_fall_back() {
     let (mut s, _, _) = scene();
     let default = thumbnail(s.doc().unwrap()).unwrap();

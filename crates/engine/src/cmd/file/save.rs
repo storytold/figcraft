@@ -3,7 +3,7 @@ use super::load::{ext, file_stem, write};
 use super::open::remember;
 use super::*;
 
-/// Thumbnail PNG of the chosen frame, or the first page's content (file browsers / home screen).
+/// Thumbnail PNG of the chosen frame or section, or the first page's content (file browsers / home screen).
 pub fn thumbnail(doc: &Document) -> Option<Vec<u8>> {
     let render = |page, b: figcraft_geom::Rect, solo| {
         let scale = (400.0 / b.width().max(b.height()).max(1.0)).min(2.0);
@@ -20,7 +20,8 @@ pub fn thumbnail(doc: &Document) -> Option<Vec<u8>> {
     doc.ids()
         .find_map(|id| {
             let n = doc.node(id)?;
-            if !n.kind.is_frame_like() || n.plugin_data.get("figcraft.thumbnail").map(String::as_str) != Some("true") {
+            let cover = n.kind.is_frame_like() || matches!(n.kind, NodeKind::Section { .. });
+            if !cover || n.plugin_data.get("figcraft.thumbnail").map(String::as_str) != Some("true") {
                 return None;
             }
             // Hidden library-store pages are not document pages.
