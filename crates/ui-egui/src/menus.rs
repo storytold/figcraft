@@ -492,7 +492,7 @@ fn platform_hides(id: &str) -> bool {
 
 /// Whether this build runs plugins. The browser version has no plugin runtime (#2720): its main
 /// menu has no Plugins menu and the plugin commands are unavailable everywhere else.
-pub(crate) const PLUGINS_RUN: bool = !cfg!(target_arch = "wasm32");
+pub const PLUGINS_RUN: bool = !cfg!(target_arch = "wasm32");
 
 /// A command of the Plugins menu (running, managing or importing plugins).
 fn is_plugin_command(id: &str) -> bool {
@@ -570,14 +570,11 @@ fn menu_level(app: &mut FigApp, ui: &mut Ui, prefix: &str) -> bool {
 /// the menu's English label, `label` the one shown. Returns whether an item ran.
 fn recent_menu(app: &mut FigApp, ui: &mut Ui, prefix: &str, key: &str, label: &str, t: &Tokens) -> bool {
     let picked = submenu(ui, &format!("{prefix}/{key}"), label, t, |ui| {
-        let recents: Vec<&String> = crate::home_recents::listed(&app.session.prefs.recent_files).collect();
+        let recents = recent_files(app);
         let mut picked = None;
-        for p in recents.iter().copied() {
-            let path = std::path::Path::new(p);
-            let name = path.file_name().map_or_else(|| p.clone(), |f| f.to_string_lossy().into_owned());
-            let exists = path.exists();
-            if item(ui, &name, "", exists, false, t) && exists {
-                picked = Some(json!({"path": p}));
+        for r in &recents {
+            if item(ui, &r.name, "", r.exists, false, t) && r.exists {
+                picked = Some(json!({"path": r.path}));
             }
         }
         if !recents.is_empty() {
@@ -589,11 +586,82 @@ fn recent_menu(app: &mut FigApp, ui: &mut Ui, prefix: &str, key: &str, label: &s
         picked
     });
     let Some(params) = picked else { return false };
+    open_recent(app, params);
+    true
+}
+
+/// A file of File ▸ Open recent.
+pub struct RecentFile {
+    pub path: String,
+    /// Its file name, as the menu shows it.
+    pub name: String,
+    /// Whether it is still there: a gone file is greyed.
+    pub exists: bool,
+}
+
+/// The files File ▸ Open recent lists, most recent first.
+pub fn recent_files(app: &FigApp) -> Vec<RecentFile> {
+    crate::home_recents::listed(&app.session.prefs.recent_files)
+        .map(|p| {
+            let path = std::path::Path::new(p);
+            let name = path.file_name().map_or_else(|| p.clone(), |f| f.to_string_lossy().into_owned());
+            RecentFile { path: p.clone(), name, exists: path.exists() }
+        })
+        .collect()
+}
+
+/// [`recent_files`] without touching the disk, for a menu rebuilt every frame (the macOS menu
+/// bar): the files as the recent files' reader last listed them ([`poll_recent_files`],
+/// [`read_recent_files`]), and whether
+/// each is there as the Home screen's reader last found it, a file it hasn't looked at yet counting
+/// as there.
+pub fn known_recent_files(app: &FigApp) -> Vec<RecentFile> {
+    let recents = &app.ui.home_view.recents;
+    recents
+        .menu_files
+        .1
+        .iter()
+        .map(|p| {
+            let path = std::path::Path::new(p);
+            let name = path.file_name().map_or_else(|| p.clone(), |f| f.to_string_lossy().into_owned());
+            RecentFile { path: p.clone(), name, exists: recents.exists(p).unwrap_or(true) }
+        })
+        .collect()
+}
+
+/// Have the Home screen's reader list the recent files again now and look at each, on its own
+/// thread: checking them against the file roots can reach the disk too.
+pub fn read_recent_files(app: &mut FigApp, ctx: &egui::Context) {
+    let recents = &mut app.ui.home_view.recents;
+    recents.list(ctx, &app.session.prefs.recent_files);
+    recents.ask_again();
+    let time = ctx.input(|i| i.time);
+    // Until the list is the one refreshed: a list the refresh takes in has its new files asked about.
+    loop {
+        let paths = recents.menu_files.1.clone();
+        recents.refresh(ctx, &paths, time);
+        if paths == recents.menu_files.1 {
+            break;
+        }
+    }
+}
+
+/// Take in what the recent files' reader found since ([`read_recent_files`]), and have it list the
+/// recent files again when they changed.
+pub fn poll_recent_files(app: &mut FigApp, ctx: &egui::Context) {
+    if app.ui.home_view.recents.menu_files.0 != app.session.prefs.recent_files {
+        app.ui.home_view.recents.list(ctx, &app.session.prefs.recent_files);
+    }
+    let time = ctx.input(|i| i.time);
+    app.ui.home_view.recents.poll(ctx, time);
+}
+
+/// Run an Open recent item: `{"path"}` opens that file, `{"clear": true}` clears the list.
+pub fn open_recent(app: &mut FigApp, params: Value) {
     // Through the user path, so an import report shows; `file.openRecent` also drops a file that is gone.
     if app.run_user("file.openRecent", params).is_some_and(|r| r.get("index").is_some()) {
         app.ui.home = false;
     }
-    true
 }
 
 /// Open the main menu at top-level menu `top` (control channel).
@@ -616,7 +684,8 @@ fn over_menu(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.pointer.interact_pos()).and_then(|p| ctx.layer_id_at(p)).is_some_and(|l| l.order == egui::Order::Foreground)
 }
 
-const TOP_MENUS: &[&str] = &[
+/// The main menu's top-level menus, in order (the catalog's other paths, such as Tools, are not shown).
+pub const TOP_MENUS: &[&str] = &[
     tr_noop("File"),
     tr_noop("Edit"),
     tr_noop("View"),

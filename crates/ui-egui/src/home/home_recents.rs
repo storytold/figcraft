@@ -362,18 +362,25 @@ pub struct Recents {
     /// the window gets the focus back.
     checked: f64,
     focused: bool,
+    /// For the macOS menu bar, rebuilt every frame: the recent files it was worked out from and the
+    /// ones the file roots let it list. Checking the roots can reach the disk, so the reader does it
+    /// ([`Recents::list`]), again only when the recent files change or a menu opens.
+    pub(crate) menu_files: (Vec<String>, Vec<String>),
 }
 
 /// How often the dates of the recent files in view are read again (seconds).
 const RECHECK_SECS: f64 = 2.0;
 
 enum Job {
+    /// The recent files the file roots let a menu list, under the roots of the thread that asked.
+    List(Vec<String>, Option<std::sync::Arc<figcraft_engine::file_access::Roots>>),
     Stat(String),
     Preview(String, Option<u64>),
     Kind(String),
 }
 
 enum Reply {
+    List(Vec<String>, Vec<String>),
     Stat(String, Stat),
     Preview(String, Option<u64>, Preview),
     Kind(String, figcraft_doc::FileKind),
@@ -385,6 +392,10 @@ fn secs(t: std::io::Result<std::time::SystemTime>) -> Option<u64> {
 
 fn run(job: Job) -> Reply {
     match job {
+        Job::List(recents, roots) => {
+            let paths = figcraft_engine::file_access::confined(roots.as_ref(), || listed(&recents).cloned().collect());
+            Reply::List(recents, paths)
+        }
         Job::Stat(path) => {
             let meta = std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file);
             let stat = Stat {
@@ -484,13 +495,80 @@ impl Recents {
         self.drawn = pass;
         self.focused = focused;
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(RECHECK_SECS));
+        self.loader.get_or_insert_with(|| Loader::new(ctx));
+        self.poll(ctx, time);
+        // Looked up once per file: the library lists many thousands.
+        let listed: HashSet<&String> = paths.iter().collect();
+        self.files.retain(|p, _| listed.contains(p));
+        if self.selected.as_ref().is_some_and(|s| !listed.contains(s)) {
+            self.selected = None;
+        }
         let loader = self.loader.get_or_insert_with(|| Loader::new(ctx));
+        for p in paths {
+            let k = self.files.entry(p.clone()).or_default();
+            if !k.pending && !k.asked {
+                k.pending = true;
+                k.asked = true;
+                loader.submit(Job::Stat(p.clone()));
+            }
+        }
+    }
+
+    /// Recent files whose reader reads each file as it is asked to, in place, so a test orders the
+    /// replies.
+    #[cfg(test)]
+    pub(crate) fn reading_in_place() -> Recents {
+        let loader = Loader {
+            #[cfg(not(target_arch = "wasm32"))]
+            thread: None,
+            done: Vec::new(),
+        };
+        Recents { loader: Some(loader), ..Recents::default() }
+    }
+
+    /// Have the reader list `recents` for the menu bar ([`Recents::menu_files`]) under this thread's
+    /// file roots; a later [`Recents::poll`] takes the list in.
+    pub(crate) fn list(&mut self, ctx: &egui::Context, recents: &[String]) {
+        self.menu_files.0 = recents.to_vec();
+        let roots = figcraft_engine::file_access::current();
+        self.loader.get_or_insert_with(|| Loader::new(ctx)).submit(Job::List(recents.to_vec(), roots));
+    }
+
+    /// Have the next [`Recents::refresh`] ask for every file again, however recently it was asked; a
+    /// file still being looked at is asked again once that answer is in ([`Recents::poll`]).
+    pub(crate) fn ask_again(&mut self) {
+        self.files.values_mut().for_each(|k| k.asked = false);
+    }
+
+    /// Take in what the reader found since (nothing before it was first asked), asking again about
+    /// a file asked for again while it was being looked at, since that answer may predate the ask.
+    /// `time`: the input time.
+    pub(crate) fn poll(&mut self, ctx: &egui::Context, time: f64) {
+        let Some(loader) = self.loader.as_mut() else { return };
         for reply in loader.poll() {
             match reply {
+                // A list older than the one last asked for is dropped; a file it brings that wasn't looked at yet is.
+                Reply::List(recents, paths) if recents == self.menu_files.0 => {
+                    for p in &paths {
+                        let k = self.files.entry(p.clone()).or_default();
+                        if !k.pending && !k.asked {
+                            k.pending = true;
+                            k.asked = true;
+                            loader.submit(Job::Stat(p.clone()));
+                        }
+                    }
+                    self.menu_files.1 = paths;
+                }
+                Reply::List(..) => {}
                 Reply::Stat(path, stat) => {
                     if let Some(k) = self.files.get_mut(&path) {
                         k.stat = Some(stat);
-                        k.pending = false;
+                        if k.asked {
+                            k.pending = false;
+                        } else {
+                            k.asked = true;
+                            loader.submit(Job::Stat(path));
+                        }
                     }
                 }
                 Reply::Preview(path, modified, preview) => {
@@ -516,20 +594,11 @@ impl Recents {
                 }
             }
         }
-        // Looked up once per file: the library lists many thousands.
-        let listed: HashSet<&String> = paths.iter().collect();
-        self.files.retain(|p, _| listed.contains(p));
-        if self.selected.as_ref().is_some_and(|s| !listed.contains(s)) {
-            self.selected = None;
-        }
-        for p in paths {
-            let k = self.files.entry(p.clone()).or_default();
-            if !k.pending && !k.asked {
-                k.pending = true;
-                k.asked = true;
-                loader.submit(Job::Stat(p.clone()));
-            }
-        }
+    }
+
+    /// Whether `path` was found when last looked at: `None` before that.
+    pub(crate) fn exists(&self, path: &str) -> Option<bool> {
+        self.files.get(path)?.stat.map(|s| s.exists)
     }
 
     /// The picture for `path` (asking for it when the card is in view and the file has changed
@@ -658,13 +727,15 @@ pub(crate) struct Menu<'a> {
 pub fn section(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> usize {
     let searching = !query.is_empty();
     // A search reaches every recent file; the files shown without one stay known through it.
-    let paths: Vec<String> = listed(&app.session.prefs.recent_files).take(if searching { usize::MAX } else { SHOWN }).cloned().collect();
+    // Every recent file (at most `MAX_RECENT`) is kept looked at, for File ▸ Open recent too.
+    let all: Vec<String> = listed(&app.session.prefs.recent_files).cloned().collect();
+    let paths: Vec<String> = all.iter().take(if searching { usize::MAX } else { SHOWN }).cloned().collect();
     let time = ui.input(|i| i.time);
     let now = figcraft_engine::cmd::comment::now_secs();
     let reduce_motion = app.reduce_motion();
     let (view, sort) = (View::of(&app.session.prefs), Sort::of(&app.session.prefs));
     let state = &mut app.ui.home_view.recents;
-    state.refresh(ui.ctx(), &paths, time);
+    state.refresh(ui.ctx(), &all, time);
     let mut files = sorted(state.shown(&paths), sort);
     if searching {
         let docs = &app.session.docs;

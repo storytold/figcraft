@@ -911,3 +911,107 @@ fn another_window_drawing_keeps_return_to_instance() {
     app.run("component.returnToInstance", json!({}));
     assert_eq!(app.session.ds().unwrap().selection, vec![inst]);
 }
+
+/// Asserts a menu outside the windows (the macOS menu bar) that, as the focused window, shows
+/// another window's file leaves that file shown there, as a frame does.
+#[test]
+fn a_file_of_another_window_chosen_outside_a_frame_stays_shown() {
+    let mut s = Session::empty();
+    for n in ["A1", "A2", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 2})).unwrap()["window"].as_u64().unwrap();
+    frame(&ctx, &mut app, false);
+    app.session.active = 0;
+    frame(&ctx, &mut app, false);
+    let a2 = app.session.docs[1].uid;
+    assert_ne!(app.session.ds().unwrap().uid, a2);
+    app.windows.focused = w;
+    crate::windows::as_focused(&mut app, &ctx, |app| app.session.active = 1);
+    assert_eq!(app.session.ds().unwrap().uid, a2, "the main window shows A2");
+    assert_eq!(app.windows.focused, 0, "and has the focus");
+}
+
+/// Asserts the main window, with the focus, keeps the tab it showed when a menu outside the
+/// windows shows another window's file there.
+#[test]
+fn the_main_window_keeps_its_tab_when_another_windows_file_is_chosen() {
+    let mut s = Session::empty();
+    for n in ["A1", "A2", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 2})).unwrap()["window"].as_u64().unwrap();
+    frame(&ctx, &mut app, false);
+    app.session.active = 1;
+    frame(&ctx, &mut app, false);
+    let a2 = app.session.docs[1].uid;
+    assert_eq!(app.session.ds().unwrap().uid, a2);
+    app.windows.focused = 0;
+    crate::windows::as_focused(&mut app, &ctx, |app| app.session.active = 2);
+    assert_eq!(app.windows.focused, w, "B's window has the focus");
+    assert_eq!(app.session.ds().unwrap().uid, a2, "the main window still shows A2");
+}
+
+/// Asserts Full screen run as a focused other window outside its frame (the macOS menu bar)
+/// fills the screen with that window, not the main one that acts on the request.
+#[test]
+fn full_screen_from_another_window_outside_a_frame_goes_to_that_window() {
+    let mut s = Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).unwrap();
+    }
+    let ctx = crate::framework::headless_context();
+    ctx.set_embed_viewports(false);
+    let mut app = FigApp::new(s, Box::new(NoServices));
+    frame(&ctx, &mut app, false);
+    let w = crate::control::handle(&mut app, &ctx, "window.new", &json!({"index": 1})).unwrap()["window"].as_u64().unwrap();
+    frame(&ctx, &mut app, false);
+    app.windows.focused = w;
+    crate::windows::as_focused(&mut app, &ctx, |app| app.run("view.fullscreen", json!({"on": true})));
+    app.before_input(&ctx);
+    let mut out = ctx.run_ui(RawInput::default(), |ui| app.ui(ui));
+    out.textures_delta.clear();
+    let full = |id: ViewportId| {
+        out.viewport_output.get(&id).is_some_and(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Fullscreen(true))))
+    };
+    assert!(full(crate::windows::viewport(w)), "the other window fills the screen");
+    assert!(!full(ViewportId::ROOT), "the main window doesn't");
+}
+
+thread_local! {
+    /// The window and keys the last frame handed to [`crate::on_keys_held`]'s hook on this thread.
+    static HANDED: std::cell::Cell<Option<(u64, crate::KeysHeld)>> = const { std::cell::Cell::new(None) };
+}
+
+fn hand(app: &FigApp) {
+    HANDED.with(|h| h.set(Some((app.windows.current, app.ui.keys_held))));
+}
+
+/// Asserts a focused other window hands what has its keys to a menu outside the windows (the macOS
+/// menu bar) at the end of its own frame: a key the bar sorts next must not wait for the main
+/// window's next pass to go to the shortcut being recorded there.
+#[test]
+fn a_focused_other_window_hands_its_keys_on_as_its_frame_ends() {
+    crate::on_keys_held(hand);
+    let (mut desk, w) = Desk::new(false);
+    with_app(|app| {
+        crate::windows::as_window(app, w, |app| {
+            app.ui.shortcuts_panel = true;
+            app.ui.shortcut_rebind =
+                Some(crate::panels::shortcuts_panel::Rebind { id: "text.bold", recording: true, focus: true, ..Default::default() });
+        })
+    });
+    HANDED.with(|h| h.set(None));
+    desk.pass(desk.other, vec![]);
+    let (window, held) = HANDED.with(std::cell::Cell::get).expect("the other window's frame handed its keys on");
+    assert_eq!(window, w, "as the other window");
+    assert!(held.recording, "with the shortcut it records");
+}

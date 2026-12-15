@@ -457,9 +457,10 @@ pub(crate) fn requests(app: &mut FigApp, ctx: &Context) {
     for r in std::mem::take(&mut app.window_requests) {
         let n = |k: &str| r.data.get(k).and_then(Value::as_u64);
         if r.kind == "window.fullscreen" {
-            let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            let to = n("window").map_or_else(|| ctx.viewport_id(), viewport);
+            let full = ctx.input_for(to, |i| i.viewport().fullscreen.unwrap_or(false));
             let on = r.data.get("on").and_then(Value::as_bool).unwrap_or(!full);
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(on));
+            ctx.send_viewport_cmd_to(to, ViewportCommand::Fullscreen(on));
             continue;
         }
         // The main window places restored windows when its frame begins.
@@ -999,6 +1000,31 @@ pub(crate) fn as_window<R>(app: &mut FigApp, id: u64, f: impl FnOnce(&mut FigApp
     let e = enter(app, id)?;
     let r = f(app);
     adopt(app, &e);
+    leave(app, e, None);
+    Some(r)
+}
+
+/// Run `f` as the window that last had the focus, outside its frame: what a menu outside the
+/// windows (the macOS menu bar) acts on and shows. A file of another window it shows comes to the
+/// front in that window, as after a frame.
+pub fn as_focused<R>(app: &mut FigApp, ctx: &Context, f: impl FnOnce(&mut FigApp) -> R) -> Option<R> {
+    let id = if app.windows.exists(app.windows.focused) { app.windows.focused } else { 0 };
+    let files_before = app.session.docs.len();
+    if id == 0 {
+        let before = app.session.ds().ok().map(|d| d.uid);
+        let r = f(app);
+        settle(app, ctx, files_before);
+        // Another window's file went to that window: the main window keeps the tab it showed.
+        if !app.session.ds().is_ok_and(|d| app.shows(d.uid)) {
+            show_own(app, before);
+            app.observe_presentation();
+        }
+        return Some(r);
+    }
+    let e = enter(app, id)?;
+    let r = f(app);
+    adopt(app, &e);
+    settle(app, ctx, files_before);
     leave(app, e, None);
     Some(r)
 }

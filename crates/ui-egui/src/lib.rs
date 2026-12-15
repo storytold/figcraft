@@ -695,6 +695,28 @@ impl UiState {
     }
 }
 
+/// Run by the focused window at the end of each of its frames ([`on_keys_held`]).
+static KEYS_HELD_HOOK: std::sync::OnceLock<fn(&FigApp)> = std::sync::OnceLock::new();
+
+/// Have `hook` run with the focused window's state ([`UiState::keys_held`]) at the end of each of
+/// its frames: a menu outside the windows (the macOS menu bar) learns what has the keys before the
+/// next key or click reaches it, not at the main window's next pass. Set once; later calls are
+/// ignored.
+pub fn on_keys_held(hook: fn(&FigApp)) {
+    let _ = KEYS_HELD_HOOK.set(hook);
+}
+
+/// What has a window's keys, for a menu outside the windows ([`UiState::keys_held`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeysHeld {
+    /// A text field, or a text layer being edited on the canvas.
+    pub text: bool,
+    /// A dialog.
+    pub dialog: bool,
+    /// The Keyboard shortcuts panel, recording a new shortcut.
+    pub recording: bool,
+}
+
 /// UI-only state (serialisable for `ui.inspect`).
 pub struct UiState {
     /// The widths asked for the side panels (a drag of their edge; [`fit_panels`] gives what a
@@ -776,6 +798,10 @@ pub struct UiState {
     pub shortcuts_query: String,
     /// The command whose keys the panel is changing.
     pub shortcut_rebind: Option<shortcuts_panel::Rebind>,
+    /// What of this window's a menu outside the windows (the macOS menu bar) leaves the keys to,
+    /// as its last frame ended. egui keeps the focus and dialogs per viewport, and outside a frame
+    /// reads only the main one's.
+    pub keys_held: KeysHeld,
     /// An opacity digit just typed and when (a second one soon after makes an exact percentage).
     pub opacity_digit: Option<(u32, f64)>,
     pub home: bool,
@@ -966,6 +992,9 @@ pub struct UiState {
     /// A save shortcut pressed while a panel field had the keyboard: the field lets go (which
     /// commits what was typed) and the command runs next frame for that document/window.
     pub after_field: Option<shortcuts::AfterFieldSave>,
+    /// Save or Save as chosen in a menu outside the windows, for this window's next frame
+    /// ([`shortcuts::save_from_outside`]).
+    pub save_from_outside: Option<&'static str>,
     /// The modifiers held, as of the last modifier change in the raw events: a paste event doesn't
     /// carry them.
     pub held: egui::Modifiers,
@@ -1056,6 +1085,7 @@ impl Default for UiState {
             shortcuts_tab: figcraft_engine::keymap::Group::Essential,
             shortcuts_query: String::new(),
             shortcut_rebind: None,
+            keys_held: KeysHeld::default(),
             opacity_digit: None,
             home: false,
             home_view: home::Home::default(),
@@ -1153,6 +1183,7 @@ impl Default for UiState {
             property_row: None,
             property_copy: None,
             after_field: None,
+            save_from_outside: None,
             held: egui::Modifiers::NONE,
             next_autosave: 0.0,
             auto_save_at: None,
