@@ -158,7 +158,9 @@ pub fn webm(
     let timeline = frames.timeline;
     let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Opus)?;
     let encode_err = |e: String| EngineError::Other(format!("WebM export failed: {e}"));
-    let mut out = WebmWriter::with_sound(frames.width, frames.height, timeline.fps, sound).map_err(encode_err)?;
+    // The last frame ends with the timeline, sound or not: at a rate it isn't whole frames at, cut short.
+    let mut out =
+        WebmWriter::for_timeline(frames.width, frames.height, timeline.fps, sound, Some(u64::from(timeline.duration_ms))).map_err(encode_err)?;
     for i in 0..frames.count {
         out.push(&frames.render(i)?).map_err(encode_err)?;
         progress(i + 1, frames.count);

@@ -754,17 +754,18 @@ whatever FigCraft's settings say, as above.
   contentsOnly?, includeBoundingBox?, fps?, path?}` (or the `export` tool with `format: "webm"` or a
   `path` ending in `.webm`, or Motion timeline as WebM video in File ▸ Export…) draws the same
   frames as the MP4 (see Motion as video below), refused for the same reasons, and writes them as
-  a VP9 video in a WebM file, BT.709, each frame lasting 1/fps so the file's duration counts the
-  last one. The page's audio tracks are mixed in as the MP4's are, as Opus (48 kHz stereo); a
-  track left out is named in `warnings`. With sound, the last frame ends with the timeline (cut
-  short when the timeline ends between frames), so picture and sound end together.
+  a VP9 video in a WebM file, BT.709, each frame lasting 1/fps and the last ending with the
+  timeline (cut short when the timeline ends between frames), so the file lasts as long as the
+  timeline. The page's audio tracks are mixed in as the MP4's are, as Opus (48 kHz stereo); a
+  track left out is named in `warnings`. Picture and sound end together.
   A frame is drawn as a PNG export with `contentsOnly` and `includeBoundingBox` draws it, at
   `scale` (default 1), or at `size` (`2x`, `512w`, `512h`, taken over `scale` as `file.export`
   takes it, the width or height being the whole video's). Returns
   `{format, frames, fps, width, height, warnings}` (the size encoded: an odd side is one pixel
   larger than the render, its edge repeated), with `path` and `bytes`, or the file as base64
   `data` without `path`. As the MP4 does, in the desktop window it runs on a background thread
-  (the dialog's export with its toast counting the frames drawn, then what was left out).
+  (the dialog's export, after asking the frame rate, with its toast counting the frames drawn,
+  then what was left out).
 - **Motion as JSON**: `motion.export {format: "json", page?, node?, path?}` writes the page's
   timeline (or one layer's) as a JSON file for developers to rebuild the animation in code. In the
   app, File ▸ Export… lists it as Motion timeline as JSON when the page has an animation. It
@@ -842,8 +843,8 @@ whatever FigCraft's settings say, as above.
   animated, past 3600 frames, past 2 billion pixels over all frames, with a side past 8192 pixels,
   and in the browser version, which has no video encoder. In the desktop window the export runs
   on a background thread, so the window stays responsive and the call answers when the file is
-  done. File ▸ Export animation as MP4… exports
-  the current page the same way on a background thread, its toast counting the frames drawn, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
+  done. File ▸ Export animation as MP4… first asks the frame rate (the timeline's to start with),
+  then exports the current page the same way on a background thread, its toast counting the frames drawn, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An

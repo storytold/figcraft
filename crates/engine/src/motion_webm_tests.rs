@@ -132,6 +132,26 @@ fn a_video_exported_at_its_own_frame_rate_keeps_the_timelines_timing() {
     }
 }
 
+/// A silent timeline that is a whole number of frames at its own rate but not at the one chosen:
+/// both formats keep the chosen cadence and end with the timeline, the last frame cut short.
+#[test]
+fn a_silent_video_at_a_chosen_rate_ends_with_the_timeline() {
+    let (mut s, id) = moving_rectangle();
+    ex(&mut s, "motion.timeline", json!({"duration": 1500, "fps": 30}));
+    for format in ["mp4", "webm"] {
+        let out = ex(&mut s, "motion.export", json!({"node": id, "format": format, "fps": 15}));
+        let bytes = base64::engine::general_purpose::STANDARD.decode(out["data"].as_str().expect("data")).expect("base64");
+        assert_eq!((out["fps"].as_u64(), out["frames"].as_u64()), (Some(15), Some(23)), "{format}: a frame every 1/15 s, the last one cut");
+        let mut p = Player::new(Clip::open(Arc::new(bytes)).expect("a video the reader plays")).expect("a player");
+        let (secs, _) = p.clip().timing();
+        assert!((secs - 1.5).abs() < 1e-3, "{format}: ends with the timeline: {secs} s");
+        // 0.4 s in (frame 6) the rectangle is where the timeline has it then, clear of the left
+        // edge it covers at the start.
+        let start = left_red(&mut p, 0.0);
+        assert!(left_red(&mut p, 0.41) > start + 100, "{format}: the motion at its time");
+    }
+}
+
 /// A timeline that ends between two frames: the picture and the sound of both formats end
 /// together, at the timeline's end, so a looping player starts both over at once.
 #[test]
