@@ -53,6 +53,13 @@ pub enum PickerTarget {
         id: String,
         index: usize,
     },
+    /// The fixed colour a prototype set variable action gives its colour variable: the layer, its
+    /// interaction and the action's path (`[i]`, or `[i, block, j, …]` inside conditionals).
+    SetVariableValue {
+        node: NodeId,
+        interaction: usize,
+        path: Vec<usize>,
+    },
     /// The ink a drawing tool's new strokes get (`tool.ink`).
     Ink {
         tool: figcraft_engine::ToolId,
@@ -116,6 +123,10 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
             _ => None,
         },
         PickerTarget::Style { id, index } => style_paints(doc, id)?.get(*index).cloned(),
+        PickerTarget::SetVariableValue { node, interaction, path } => {
+            let slot = crate::proto_editor::Slot { node: *node, k: *interaction, path: path.clone() };
+            crate::proto_editor::set_variable_color(doc, &slot).map(|(_, c)| Paint::solid(c))
+        }
         PickerTarget::Ink { tool } => {
             let ink = app.session.tool.ink(*tool)?;
             Some(Paint::solid(ink.color.unwrap_or(figcraft_engine::tools::PENCIL_STROKE.0)))
@@ -163,6 +174,10 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
                 *slot = paint.clone();
             }
             ("style.update", json!({"style": id, "value": paints}))
+        }
+        PickerTarget::SetVariableValue { node, interaction, path } => {
+            let slot = crate::proto_editor::Slot { node: *node, k: *interaction, path: path.clone() };
+            ("proto.action.set", crate::proto_editor::set_color_params(app, &slot, paint.solid_color()?)?)
         }
         PickerTarget::Ink { tool } => {
             let c = paint.solid_color().unwrap_or(Color::BLACK);
@@ -258,6 +273,30 @@ fn finish_document(app: &mut FigApp, uid: u64) {
     app.session.active = active;
 }
 
+/// The layer's interactions as a set variable value's picker last drew them (its own value left
+/// out), and the frame it did.
+fn set_variable_seen_id() -> Id {
+    Id::unique("cp_set_variable_seen")
+}
+
+/// Whether the interactions of a set variable value's layer changed, other than in that value,
+/// since its picker drew the frame before: an undo or redo put another interaction or action where
+/// it points. The picker then closes rather than edit whatever has that place now. A picker just
+/// opened starts from what it finds.
+fn set_variable_moved(app: &FigApp, ctx: &egui::Context, target: &PickerTarget) -> bool {
+    let PickerTarget::SetVariableValue { node, interaction, path } = target else { return false };
+    let Some(mut list) = app.session.doc().ok().and_then(|d| d.node(*node)).map(|n| n.interactions.clone()) else { return true };
+    if let Some(it) = list.get_mut(*interaction) {
+        crate::proto_editor::forget_value(&mut it.actions, path);
+    }
+    let frame = ctx.cumulative_frame_nr();
+    let seen = ctx.data(|d| d.get_temp::<(PickerTarget, u64, Vec<figcraft_doc::proto::Interaction>)>(set_variable_seen_id()));
+    // Drawn this frame (another pass) or the one before: still the same opening.
+    let moved = seen.is_some_and(|(t, at, before)| t == *target && frame <= at + 1 && before != list);
+    ctx.data_mut(|d| d.insert_temp(set_variable_seen_id(), (target.clone(), frame, list)));
+    moved
+}
+
 /// The same layers, in any order.
 fn same_layers(a: &[NodeId], b: &[NodeId]) -> bool {
     a.len() == b.len() && a.iter().all(|id| b.contains(id))
@@ -305,8 +344,10 @@ fn sync_picker_target(app: &mut FigApp) -> bool {
         close_picker(app);
         return false;
     }
-    let image_owner =
-        matches!(target, PickerTarget::Paint { .. }) && current_paint(app, &target).is_some_and(|paint| matches!(paint.kind, PaintKind::Image(_)));
+    // An image-adjustment picker, and a set variable value's (whose layer and action path could
+    // resolve in another file too), belong to the document and page they were opened on.
+    let image_owner = matches!(target, PickerTarget::SetVariableValue { .. })
+        || matches!(target, PickerTarget::Paint { .. }) && current_paint(app, &target).is_some_and(|paint| matches!(paint.kind, PaintKind::Image(_)));
     app.ui.picker_context = Some((target.clone(), uid, page, image_owner));
 
     let (fills, index, ids) = match &target {
@@ -1194,6 +1235,8 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     let stale = match &target {
         PickerTarget::Paint { ids, .. } | PickerTarget::Effect { ids, .. } => !same_layers(ids, &app.session.selection()),
         PickerTarget::TextRange { id, .. } => !app.session.selection().contains(id),
+        // The interaction editor shows the selected layer's actions: another selection hides it.
+        PickerTarget::SetVariableValue { node, .. } => !app.session.selection().contains(node) || set_variable_moved(app, ctx, &target),
         PickerTarget::Ink { tool } => *tool != app.session.tool.tool,
         _ => false,
     };
@@ -1246,6 +1289,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
             PickerTarget::Effect { .. }
                 | PickerTarget::PageBackground
                 | PickerTarget::Variable { .. }
+                | PickerTarget::SetVariableValue { .. }
                 | PickerTarget::PluginField { .. }
                 | PickerTarget::Ink { .. }
         ) {
@@ -1257,6 +1301,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
             PickerTarget::Effect { .. }
                 | PickerTarget::PageBackground
                 | PickerTarget::Variable { .. }
+                | PickerTarget::SetVariableValue { .. }
                 | PickerTarget::PluginField { .. }
                 | PickerTarget::Ink { .. }
         ) {
@@ -2073,6 +2118,60 @@ mod tests {
         let c = Color::from_hex("#445566").unwrap();
         write(&mut u.app, &target, &Paint::solid(c), false);
         assert_eq!(u.app.session.recent_colors, vec![c]);
+    }
+}
+
+#[cfg(test)]
+mod set_variable_value_tests {
+    use super::*;
+    use crate::NoServices;
+    use figcraft_doc::VariableValue;
+    use figcraft_doc::proto::Action;
+    use figcraft_engine::Session;
+
+    /// A rectangle whose click sets colour variable `tint` (#0D6EFD80) to the fixed #11223344.
+    fn setup() -> (FigApp, NodeId, String) {
+        let mut s = Session::new();
+        let btn = NodeId(s.execute("shape.rectangle", &json!({"width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap());
+        s.execute("variable.createCollection", &json!({"name": "T"})).unwrap();
+        let v = s.execute("variable.create", &json!({"collection": "T", "name": "tint", "type": "color", "value": "#0D6EFD80"})).unwrap();
+        s.execute("proto.interaction.add", &json!({"id": btn, "action": {"type": "setVariable", "variable": "tint", "value": "#11223344"}})).unwrap();
+        s.execute("select.set", &json!({"ids": [btn]})).unwrap();
+        (FigApp::new(s, Box::new(NoServices)), btn, v["id"].as_str().unwrap().to_string())
+    }
+
+    /// The colour the variable has after the presenter runs the button's action.
+    fn played(app: &FigApp, btn: NodeId, var: &str) -> String {
+        let doc = app.session.doc().unwrap();
+        let Some(Action::SetVariable { variable, value, expr }) = doc.node(btn).unwrap().interactions[0].actions.first() else { panic!() };
+        let mut d = doc.clone();
+        assert!(figcraft_engine::proto_run::set_variable(&mut d, btn, variable, value, expr.as_ref()));
+        match d.variables.resolve(var, &Default::default()) {
+            Some(VariableValue::Color(c)) => c.to_css_hex(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_picker_sets_the_actions_colour_with_its_alpha_in_one_undo_step() {
+        let (mut app, btn, var) = setup();
+        let target = PickerTarget::SetVariableValue { node: btn, interaction: 0, path: vec![0] };
+        let shown = current_paint(&app, &target).unwrap();
+        assert_eq!(shown.solid_color().unwrap().to_css_hex(), "#11223344", "the action's own value, alpha as the opacity");
+        app.ui.picker = Some(target.clone());
+        let before = app.session.undo_depth().0;
+        for hex in ["#FF000080", "#00FF0040"] {
+            write(&mut app, &target, &Paint::solid(Color::from_hex(hex).unwrap()), true);
+        }
+        finish(&mut app);
+        assert_eq!(app.session.undo_depth().0, before + 1, "a drag in the picker is one undo step");
+        assert_eq!(played(&app, btn, &var), "#00FF0040", "the presenter gives the variable the chosen colour and alpha");
+        app.session.undo().unwrap();
+        assert_eq!(played(&app, btn, &var), "#11223344");
+        // An action that computes its value has no fixed colour to pick: the picker lets go.
+        let action = json!({"type": "setVariable", "variable": var, "expression": "tint"});
+        app.session.execute("proto.action.set", &json!({"ids": [btn], "index": 0, "path": [0], "action": action})).unwrap();
+        assert!(current_paint(&app, &target).is_none());
     }
 }
 

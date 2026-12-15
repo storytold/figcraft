@@ -608,6 +608,7 @@ impl FigApp {
         }
         self.end_unwanted_text_preview(&ctx);
         self.end_pen_outside_design();
+        crate::proto_editor::end_orphan_scrub(self, &ctx);
         dialogs::show(self, &ctx);
         updates_ui::show(self, ui);
         // A scrub that changed speed (the pointer moved up or down) says so at the bottom.

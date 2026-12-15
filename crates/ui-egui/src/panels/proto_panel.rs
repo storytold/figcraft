@@ -53,6 +53,12 @@ pub fn delete_selected_interaction(app: &mut FigApp, ctx: &egui::Context) -> boo
         return false;
     }
     open_editor(ctx, None);
+    // The colour picker of this interaction, or of a later one that moves into its place, closes
+    // (committing its edit) rather than go on editing whichever interaction then has its index.
+    if matches!(&app.ui.picker, Some(crate::colorpicker::PickerTarget::SetVariableValue { node: n, interaction: i, .. }) if *n == node && *i >= index)
+    {
+        crate::colorpicker::close(app);
+    }
     // Delete went to the interaction, so a later one doesn't go to the Pages list.
     app.ui.pages_focus = None;
     let ids = targets_for(app, node);
