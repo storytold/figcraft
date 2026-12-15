@@ -165,6 +165,13 @@ impl Room {
         self.route(out);
     }
 
+    /// The largest message anyone has waiting to go to the server, in bytes as the network carries it.
+    pub(crate) fn largest_unsent(&mut self) -> usize {
+        self.pump();
+        let size = |m: &ClientMsg| figcraft_collab::message::encode(m).map_or(usize::MAX, |b| b.len());
+        self.people.iter().flat_map(|p| &p.up).map(size).max().unwrap_or(0)
+    }
+
     /// The server takes everything person `i` sent so far (what it answers waits to be delivered).
     pub(crate) fn send_up(&mut self, i: usize) {
         self.pump();

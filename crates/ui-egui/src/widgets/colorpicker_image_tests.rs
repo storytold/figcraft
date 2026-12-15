@@ -113,6 +113,18 @@ fn a_file_dropped_on_the_picker_replaces_the_image_and_keeps_its_settings() {
 }
 
 #[test]
+fn a_pdf_dropped_while_the_picker_is_open_goes_to_the_canvas_not_the_image() {
+    let (mut u, id) = layer(true);
+    open_picker(&mut u, id, 1);
+    let before = top_image(&u, id, 1);
+    drop_file(&mut u, None, "deck.pdf", crate::place_queue_tests::pdf(&[(100, 100)]));
+    assert_eq!(top_image(&u, id, 1).image, before.image, "the image stays");
+    // Placed as pages, which a design file refuses for boards: no image decode error.
+    let error = u.app.ui.last_error.clone().unwrap_or_default();
+    assert!(error.contains("board"), "{error}");
+}
+
+#[test]
 fn choosing_image_shows_the_placeholder_until_a_file_arrives() {
     let (mut u, id) = layer(false);
     let target = open_picker(&mut u, id, 0);

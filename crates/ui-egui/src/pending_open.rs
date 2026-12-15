@@ -165,9 +165,11 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
                 opened(app, uid);
             }
             if canvas {
-                let right = result.as_ref().and_then(|r| r.get("id")?.as_u64()).and_then(|id| {
+                // An image places one layer; a PDF a row of pages: the next file starts past them all.
+                let right = result.as_ref().and_then(|r| {
                     let doc = &app.session.docs.iter().find(|d| Some(d.uid) == page.map(|p| p.0))?.doc;
-                    doc.world_bounds(NodeId(id)).map(|b| b.x1)
+                    let ids = r.get("id").into_iter().chain(r.get("ids").and_then(Value::as_array).into_iter().flatten());
+                    ids.filter_map(Value::as_u64).filter_map(|id| doc.world_bounds(NodeId(id))).map(|b| b.x1).reduce(f64::max)
                 });
                 next_x = right.map(|r| r + IMPORT_GAP).or(next_x);
             }

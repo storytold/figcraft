@@ -1,0 +1,266 @@
+//! A PDF's pages as pictures (`pages::page_pictures`): one per page in order, at the page's size,
+//! up to a page cap and a byte budget; damaged, encrypted and partly undrawable files refused with
+//! their reason.
+
+use super::*;
+use crate::pages::{PagesError, page_pictures};
+use figcraft_color::{Color, Paint};
+
+const NO_BUDGET: usize = usize::MAX;
+
+/// A PDF of one page per `(width, height, colour)`, exported from frames filled with the colour.
+fn pdf_of(pages: &[(f64, f64, &str)]) -> Vec<u8> {
+    let mut d = Document::new("pages");
+    let p = d.first_page().unwrap_or(NodeId(0));
+    let frames: Vec<NodeId> = pages
+        .iter()
+        .enumerate()
+        .map(|(i, (w, h, hex))| {
+            let f = d.create(p, figcraft_doc::NodeKind::Frame, "F", i as f64 * 1000.0, 0.0, *w, *h).unwrap();
+            d.get_mut(f).unwrap().fills = vec![Paint::solid(Color::from_hex(hex).unwrap())];
+            f
+        })
+        .collect();
+    export_pdf(&d, &frames, &PdfOptions::default()).unwrap()
+}
+
+/// A PDF of `objects` (numbered from 1, the first the catalog) with an xref table, and `trailer`
+/// added to its trailer dictionary.
+fn pdf_from(objects: &[Vec<u8>], trailer: &str) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n", i + 1).bytes());
+        out.extend(o);
+        out.extend(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+    for o in offsets {
+        out.extend(format!("{o:010} 00000 n \n").bytes());
+    }
+    out.extend(format!("trailer\n<</Size {}/Root 1 0 R{trailer}>>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).bytes());
+    out
+}
+
+/// The catalog, page tree and one 10 × 10 page of a one-page PDF, then `more`.
+fn one_page(page_extra: &str, more: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut objects = vec![
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        b"<</Type/Pages/Kids[3 0 R]/Count 1>>".to_vec(),
+        format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]{page_extra}>>").into_bytes(),
+    ];
+    objects.extend(more);
+    objects
+}
+
+/// The middle pixel of a PNG.
+fn middle(png: &[u8]) -> [u8; 4] {
+    let p = figcraft_render::Pixmap::decode_png(png).unwrap();
+    let c = p.pixel(p.width() / 2, p.height() / 2).unwrap();
+    [c.red(), c.green(), c.blue(), c.alpha()]
+}
+
+#[test]
+fn every_page_comes_in_order_at_its_size() {
+    let pdf = pdf_of(&[(200.0, 100.0, "ff0000"), (120.0, 300.0, "00ff00"), (50.0, 50.0, "0000ff")]);
+    let got = page_pictures(&pdf, 10, NO_BUDGET).unwrap();
+    assert_eq!(got.total, 3);
+    let sizes: Vec<(f64, f64)> = got.pages.iter().map(|p| (p.width.round(), p.height.round())).collect();
+    assert_eq!(sizes, [(200.0, 100.0), (120.0, 300.0), (50.0, 50.0)]);
+    let colours: Vec<[u8; 4]> = got.pages.iter().map(|p| middle(&p.png)).collect();
+    assert_eq!(colours, [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]);
+    // Drawn finer than one pixel a point, so a page stays sharp zoomed in.
+    let first = figcraft_render::Pixmap::decode_png(&got.pages[0].png).unwrap();
+    assert!(f64::from(first.width()) > got.pages[0].width);
+}
+
+#[test]
+fn pages_past_the_cap_are_counted_not_drawn() {
+    let pdf = pdf_of(&[(40.0, 40.0, "ff0000"), (40.0, 40.0, "00ff00"), (40.0, 40.0, "0000ff")]);
+    let got = page_pictures(&pdf, 2, NO_BUDGET).unwrap();
+    assert_eq!((got.pages.len(), got.total), (2, 3));
+    assert_eq!(middle(&got.pages[1].png), [0, 255, 0, 255]);
+}
+
+#[test]
+fn pages_stop_where_their_pictures_pass_the_budget() {
+    let pdf = pdf_of(&[(40.0, 40.0, "ff0000"), (60.0, 60.0, "00ff00"), (80.0, 80.0, "0000ff")]);
+    let all = page_pictures(&pdf, 10, NO_BUDGET).unwrap();
+    let two = all.pages[0].png.len() + all.pages[1].png.len();
+    let got = page_pictures(&pdf, 10, two).unwrap();
+    assert_eq!((got.pages.len(), got.total), (2, 3));
+    // A first page that alone passes it is refused, not placed empty-handed.
+    assert_eq!(page_pictures(&pdf, 10, all.pages[0].png.len() - 1).unwrap_err(), PagesError::PageTooLarge(1));
+}
+
+#[test]
+fn a_huge_page_is_drawn_smaller_than_its_points() {
+    let pdf = pdf_of(&[(10_000.0, 500.0, "ff0000")]);
+    let page = &page_pictures(&pdf, 1, NO_BUDGET).unwrap().pages[0];
+    let p = figcraft_render::Pixmap::decode_png(&page.png).unwrap();
+    assert!(p.width() <= crate::pages::MAX_SIDE_PX as u32 && page.width.round() == 10_000.0);
+}
+
+#[test]
+fn damaged_files_are_refused() {
+    let pdf = pdf_of(&[(40.0, 40.0, "ff0000")]);
+    // The last names an encryption dictionary but is no PDF: damaged, not encrypted.
+    for bad in [&b"not a pdf at all"[..], b"", &pdf[..pdf.len() / 3], b"%PDF-1.4 trailer <</Encrypt 4 0 R>> %%EOF"] {
+        assert_eq!(page_pictures(bad, 5, NO_BUDGET).unwrap_err(), PagesError::Damaged);
+    }
+}
+
+#[test]
+fn a_page_whose_picture_fails_to_decode_is_refused() {
+    let content = b"10 0 0 10 0 0 cm /Im0 Do";
+    let mut stream = format!("<</Length {}>>\nstream\n", content.len()).into_bytes();
+    stream.extend(content);
+    stream.extend(b"\nendstream");
+    let junk = b"not a jpeg at all, just junk bytes";
+    let mut image = format!(
+        "<</Type/XObject/Subtype/Image/Width 8/Height 8/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode/Length {}>>\nstream\n",
+        junk.len()
+    )
+    .into_bytes();
+    image.extend(junk);
+    image.extend(b"\nendstream");
+    let pdf = pdf_from(&one_page("/Resources<</XObject<</Im0 5 0 R>>>>/Contents 4 0 R", vec![stream, image]), "");
+    assert_eq!(page_pictures(&pdf, 5, NO_BUDGET).unwrap_err(), PagesError::Incomplete(1));
+}
+
+/// A content stream object drawing `content`.
+fn stream(content: &[u8]) -> Vec<u8> {
+    let mut out = format!("<</Length {}>>\nstream\n", content.len()).into_bytes();
+    out.extend(content);
+    out.extend(b"\nendstream");
+    out
+}
+
+#[test]
+fn a_page_whose_content_is_missing_is_refused_and_a_blank_one_placed() {
+    // `/Contents 4 0 R` names an object the file doesn't have.
+    let dangling = pdf_from(&one_page("/Contents 4 0 R", vec![]), "");
+    assert_eq!(page_pictures(&dangling, 5, NO_BUDGET).unwrap_err(), PagesError::Incomplete(1));
+    // Content in two streams draws whole; a page with no content entry is a blank page.
+    let red = || vec![stream(b"q"), stream(b"1 0 0 rg 0 0 10 10 re f Q")];
+    let split = pdf_from(&one_page("/Contents[4 0 R 5 0 R]", red()), "");
+    assert_eq!(middle(&page_pictures(&split, 5, NO_BUDGET).unwrap().pages[0].png), [255, 0, 0, 255]);
+    // The same with a missing stream between the two.
+    let gap = pdf_from(&one_page("/Contents[4 0 R 9 0 R 5 0 R]", red()), "");
+    assert_eq!(page_pictures(&gap, 5, NO_BUDGET).unwrap_err(), PagesError::Incomplete(1));
+    let blank = pdf_from(&one_page("", vec![]), "");
+    assert_eq!(middle(&page_pictures(&blank, 5, NO_BUDGET).unwrap().pages[0].png), [255, 255, 255, 255]);
+}
+
+#[test]
+fn a_page_tree_naming_a_missing_page_is_refused() {
+    let page = |parent: u32| format!("<</Type/Page/Parent {parent} 0 R/MediaBox[0 0 10 10]>>").into_bytes();
+    let tree = |kids: &str, count: u32| format!("<</Type/Pages/Kids[{kids}]/Count {count}>>").into_bytes();
+    let catalog = b"<</Type/Catalog/Pages 2 0 R>>".to_vec();
+    // A sound tree with a branch: both pages come in.
+    let nested = pdf_from(
+        &[catalog.clone(), tree("3 0 R", 2), [b"<</Type/Pages/Parent 2 0 R".as_slice(), b"/Kids[4 0 R 5 0 R]/Count 2>>"].concat(), page(3), page(3)],
+        "",
+    );
+    assert_eq!(page_pictures(&nested, 5, NO_BUDGET).unwrap().pages.len(), 2);
+    // `9 0 R` between the two pages names an object the file doesn't have.
+    let gap = pdf_from(&[catalog.clone(), tree("3 0 R 9 0 R 4 0 R", 3), page(2), page(2)], "");
+    assert_eq!(page_pictures(&gap, 5, NO_BUDGET).unwrap_err(), PagesError::Damaged);
+    // A branch between the two pages whose list of pages is missing, or isn't a list.
+    for branch in ["<</Type/Pages/Parent 2 0 R/Count 1>>", "<</Type/Pages/Parent 2 0 R/Kids 7/Count 1>>"] {
+        let lost = pdf_from(&[catalog.clone(), tree("3 0 R 4 0 R 5 0 R", 3), page(2), branch.as_bytes().to_vec(), page(2)], "");
+        assert_eq!(page_pictures(&lost, 5, NO_BUDGET).unwrap_err(), PagesError::Damaged, "{branch}");
+    }
+}
+
+#[test]
+fn a_catalog_naming_a_missing_page_tree_is_refused() {
+    // `9 0 R` is no object, though a page with content is in the file.
+    let mut objects = one_page("/Contents 4 0 R", vec![stream(b"1 0 0 rg 0 0 10 10 re f")]);
+    objects[0] = b"<</Type/Catalog/Pages 9 0 R>>".to_vec();
+    assert_eq!(page_pictures(&pdf_from(&objects, ""), 5, NO_BUDGET).unwrap_err(), PagesError::Damaged);
+}
+
+/// A PDF whose page tree loops beside a readable page: `kids` of the root (object 2), with page 3
+/// and branches 4 and 5 of `branch4` and `branch5`'s kids.
+fn looped_pdf(kids: &str, branch4: &str, branch5: &str) -> Vec<u8> {
+    let branch = |kids: &str| format!("<</Type/Pages/Parent 2 0 R/Kids[{kids}]/Count 1>>").into_bytes();
+    let objects = [
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        format!("<</Type/Pages/Kids[{kids}]/Count 2>>").into_bytes(),
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]>>".to_vec(),
+        branch(branch4),
+        branch(branch5),
+    ];
+    pdf_from(&objects, "")
+}
+
+#[test]
+fn a_page_tree_that_loops_is_refused() {
+    // A branch naming the root above it; two branches naming each other, one also named by the
+    // root, so a walk that skips what it has seen would miss the loop.
+    for (kids, branch4, branch5) in [("3 0 R 4 0 R", "2 0 R", ""), ("3 0 R 4 0 R 5 0 R", "5 0 R", "4 0 R")] {
+        assert_eq!(page_pictures(&looped_pdf(kids, branch4, branch5), 5, NO_BUDGET).unwrap_err(), PagesError::Damaged, "{kids}");
+    }
+    // A branch named twice without a loop is the reader's to skip, not a damaged file.
+    let twice = looped_pdf("3 0 R 4 0 R 5 0 R", "5 0 R", "3 0 R");
+    assert!(page_pictures(&twice, 5, NO_BUDGET).is_ok());
+}
+
+/// RC4 of `data` under `key`.
+fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut s: Vec<u8> = (0..=255).collect();
+    let mut j = 0usize;
+    for i in 0..256 {
+        j = (j + usize::from(s[i]) + usize::from(key[i % key.len()])) % 256;
+        s.swap(i, j);
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    data.iter()
+        .map(|b| {
+            i = (i + 1) % 256;
+            j = (j + usize::from(s[i])) % 256;
+            s.swap(i, j);
+            b ^ s[(usize::from(s[i]) + usize::from(s[j])) % 256]
+        })
+        .collect()
+}
+
+/// A one-page PDF under the standard security handler (40-bit RC4); `empty_user_password`: one a
+/// reader opens without asking, else one whose password isn't empty.
+fn encrypted(empty_user_password: bool) -> Vec<u8> {
+    use md5::Digest as _;
+    const PAD: [u8; 32] = [
+        0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E,
+        0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+    ];
+    let (owner, id) = ([0x11u8; 32], [0x33u8; 16]);
+    let user = if empty_user_password {
+        // Algorithms 2 and 4 of the standard security handler, revision 2, for the empty password.
+        let mut h = md5::Md5::new();
+        h.update(PAD);
+        h.update(owner);
+        h.update((-4i32).to_le_bytes());
+        h.update(id);
+        rc4(&h.finalize()[..5], &PAD)
+    } else {
+        vec![0x22; 32]
+    };
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02X}")).collect::<String>();
+    let dict = format!("<</Filter/Standard/V 1/R 2/O<{}>/U<{}>/P -4>>", hex(&owner), hex(&user));
+    pdf_from(&one_page("", vec![dict.into_bytes()]), &format!("/Encrypt 4 0 R/ID[<{0}><{0}>]", hex(&id)))
+}
+
+#[test]
+fn encrypted_files_are_refused_as_such_with_or_without_a_password() {
+    // The reader opens the one without a password: it is refused for its encryption, not a failure.
+    assert!(craft_pdf::open_slice(&encrypted(true), None).is_ok_and(|f| f.is_encrypted()));
+    assert!(craft_pdf::open_slice(&encrypted(false), None).is_err());
+    for empty in [false, true] {
+        let err = page_pictures(&encrypted(empty), 5, NO_BUDGET).unwrap_err();
+        assert_eq!(err, PagesError::Encrypted, "empty user password: {empty}");
+        assert!(err.to_string().contains("encrypt"));
+    }
+}

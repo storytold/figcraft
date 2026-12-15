@@ -195,6 +195,11 @@ pub struct Live {
     publish_failed: bool,
     /// The layer the join link named (`&node=`): the file opens on it when it first arrives.
     open_on: Option<NodeId>,
+    /// The pictures (by hash) of PDF pages placed in a document this session sends, kept while
+    /// one of its documents holds them unsent: until they go out, a command that leaves more
+    /// pictures waiting in that document than one message carries is refused
+    /// ([`crate::board_pdf`]).
+    pub(crate) pdf_pictures: BTreeSet<String>,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work
@@ -521,6 +526,85 @@ impl Lives {
             for m in msgs {
                 l.send(id, m);
             }
+        }
+    }
+}
+
+impl Session {
+    /// The live session that sends the edits of tab `uid` to a server, with the tab's document as
+    /// it last sent it (edits since then, which a group of commands holds, go out together in the
+    /// next message): the tab's own session, or for a shared branch's tab its main document's
+    /// session and the branch as last sent. `None` when nothing of the tab's goes to a server.
+    pub(crate) fn live_outgoing(&self, uid: u64) -> Option<(&Live, Option<Arc<Document>>)> {
+        self.live_outgoing_of(self.docs.iter().find(|d| d.uid == uid)?)
+    }
+
+    /// [`Session::live_outgoing`] of tab `tab`.
+    pub(crate) fn live_outgoing_of(&self, tab: &DocState) -> Option<(&Live, Option<Arc<Document>>)> {
+        let uid = tab.uid;
+        match &tab.branch_of {
+            Some((main, id)) => {
+                let live = self.live.doc(*main).filter(|l| l.syncing())?;
+                Some((live, live.branch_replicas.get(id).map(|b| b.synced.clone())))
+            }
+            None => self.live.doc(uid).filter(|l| l.syncing()).map(|l| (l, l.synced.clone())),
+        }
+    }
+
+    /// [`Session::live_outgoing`]'s session, to change.
+    pub(crate) fn live_outgoing_mut(&mut self, uid: u64) -> Option<&mut Live> {
+        let uid = self.docs.iter().find(|d| d.uid == uid)?.branch_of.as_ref().map_or(uid, |(main, _)| *main);
+        self.live.doc_mut(uid).filter(|l| l.syncing())
+    }
+
+    /// When tab `uid` is a shared branch's: the bytes, encoded as the server sends them, of the
+    /// changes its server keeps for every shared branch of the file (each one's base against the
+    /// file, its head against its base: an active one's as its open tab has it now, edits not yet
+    /// synced included). The server keeps merged and archived branches too (the ones it told this
+    /// client about, which have a history record here), and refuses a branch edit after which they
+    /// all pass one message.
+    pub(crate) fn live_branch_list_bytes(&self, uid: u64) -> Option<usize> {
+        let tab = self.docs.iter().find(|d| d.uid == uid)?;
+        let (main, id) = tab.branch_of.as_ref()?;
+        let live = self.live.doc(*main).filter(|l| l.syncing() && l.branch_replicas.contains_key(id))?;
+        let file = live.client.as_ref()?.confirmed();
+        let encoded = |changes: &Vec<figcraft_collab::Change>| figcraft_collab::message::encode(changes).ok().map(|b| b.len());
+        let mut total = 0usize;
+        for (branch, sb) in &live.branch_replicas {
+            let open = self.docs.iter().find(|d| d.branch_of.as_ref().is_some_and(|(m, b)| m == main && b == branch));
+            let head = open.map_or(sb.view.document(), |d| d.document_itself().as_ref());
+            let base = figcraft_collab::diff_restoring(file, sb.base.document()).ok()?.changes;
+            let head = figcraft_collab::diff_restoring(&sb.base, head).ok()?.changes;
+            total = total.saturating_add(encoded(&base)?).saturating_add(encoded(&head)?);
+        }
+        let retired = self.docs.iter().find(|d| d.uid == *main)?.branches.iter().filter(|b| {
+            b.state != figcraft_format::BranchState::Active && !live.branch_replicas.contains_key(&b.id) && live.branch_histories.contains_key(&b.id)
+        });
+        for b in retired {
+            let base = figcraft_collab::diff_restoring(file, &b.base).ok()?;
+            let head = figcraft_collab::diff_restoring(&base.replica, &b.head).ok()?.changes;
+            total = total.saturating_add(encoded(&base.changes)?).saturating_add(encoded(&head)?);
+        }
+        Some(total)
+    }
+
+    /// Whether any live session has PDF pages marked ([`Live::pdf_pictures`]).
+    pub(crate) fn live_pdf_marked(&self) -> bool {
+        self.live.sessions.values().any(|l| !l.pdf_pictures.is_empty())
+    }
+
+    /// Every live session's marked PDF pages ([`Live::pdf_pictures`]), to put back with
+    /// [`Session::restore_live_pdf_pictures`] when a command fails.
+    pub(crate) fn live_pdf_pictures(&self) -> Vec<(SessionId, BTreeSet<String>)> {
+        self.live.sessions.iter().filter(|(_, l)| !l.pdf_pictures.is_empty()).map(|(id, l)| (*id, l.pdf_pictures.clone())).collect()
+    }
+
+    /// Put the marked PDF pages back as [`Session::live_pdf_pictures`] found them: a failed command
+    /// (a batch among them) is rolled back, the pages it placed with it.
+    pub(crate) fn restore_live_pdf_pictures(&mut self, marked: Vec<(SessionId, BTreeSet<String>)>) {
+        let mut marked: BTreeMap<SessionId, BTreeSet<String>> = marked.into_iter().collect();
+        for (id, live) in &mut self.live.sessions {
+            live.pdf_pictures = marked.remove(id).unwrap_or_default();
         }
     }
 }

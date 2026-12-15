@@ -40,6 +40,8 @@ struct GroupCheckpoint {
     closed_tabs: Vec<String>,
     /// The way back to an instance: a failed group, its selection and page undone, keeps it.
     return_point: Option<cmd::component::ReturnPoint>,
+    /// PDF page hashes marked before the group, by live session.
+    pdf_pictures: Vec<(crate::live::SessionId, std::collections::BTreeSet<String>)>,
     /// Tab groups go back with the tab order.
     tab_groups: crate::tab_groups::TabGroups,
     /// And the groups online files still reconnecting go in (an ungroup clears theirs).
@@ -545,6 +547,7 @@ impl Session {
             read_only_files: self.plugins.panels.iter().map(|p| (p.serial, p.read_only_files.clone())).collect(),
             closed_tabs: self.closed_tabs.clone(),
             return_point: self.return_point.clone(),
+            pdf_pictures: self.live_pdf_pictures(),
             tab_groups: self.tab_groups.clone(),
             pending_groups: self.restore.pending_groups(),
         };
@@ -593,6 +596,7 @@ impl Session {
         self.document_selection_revision = before.document_selection_revision;
         self.closed_tabs = before.closed_tabs;
         self.return_point = before.return_point;
+        self.restore_live_pdf_pictures(before.pdf_pictures);
         self.tab_groups = before.tab_groups;
         self.restore.put_back_groups(before.pending_groups);
         if restore_last_command {

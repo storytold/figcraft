@@ -1368,6 +1368,36 @@ one undo step and returns the ids it made:
   `retrospective brainstorm weeklyPlanner flowChart kanban`. `board.template {name, x?, y?}` →
   `{name, ids}` places one (its top-left at `x`, `y`; centred in the view without them) as ordinary
   sections, stickies, shapes, connectors and text, selected, in one undo step.
+- `board.placePdf {path | data, name?, x?, y?}` → `{ids, total, warnings?}`: a PDF as its pages,
+  the way boards exported from other whiteboard tools come in. Each page is drawn over white (2
+  pixels a point, at most 4096 pixels on its longer side) and placed as an image layer at the
+  page's size, in a row from left to right in page order 40 apart, the first page's top-left at
+  `x`, `y` (the row centred in the view without them), selected, in one undo step. At most 50
+  pages, and no more than 32 MB of their pictures, come in. In a live session the edit has to fit
+  one message the server takes, so the pictures get at most half of it: on a server open to the
+  public with its default settings (16 MB files), about 8.5 MB, and as much when the server
+  hasn't said what it takes. On a shared branch's tab the edits go through the main file's
+  session, and its server sets the budget; the server also keeps the changes of all the file's
+  shared branches within one message, so the pages come in only as far as the branches have room
+  left (the warning names it, and a branch with no room for a page refuses the PDF).
+  `total` counts the pages and `warnings` says how many
+  were left out and why. In `file.import {files}` with a PDF among them, the pictures of all the
+  files share that one budget,
+  and a list that leaves a PDF no room for a page is refused. PDFs placed in one `command.batch`
+  share it the same way, as the batch's edits go out together. Until a PDF's pages have gone out
+  (at the end of the batch, or for a shared branch at its next sync), any later command that
+  takes the pictures waiting in that file past the budget (another picture placed after the PDF,
+  in that tab or after switching tabs and back) is refused, and in a batch so is the whole
+  batch. Pages an undo, redo or failed batch brings back before they went out count the same
+  way, and pages a failed command placed don't. On a shared branch, such a command is also
+  refused when it would take the file's shared branches past what the server keeps of them.
+  A damaged or encrypted file (with
+  or without a password), one whose page list names a page it lacks (or a part of the list that
+  can't be read), and one with a page that
+  can't be drawn whole (a picture that fails to decode, or content it names but lacks), is
+  refused with the reason; a file over 512 MB is refused
+  before it is read or decoded; a design file refuses it.
+  `file.import` of a `.pdf` on a board, dropping one on a board and Place image do the same.
 - `board.mermaid {source, x?, y?}` → `{direction, ids, nodes: {diagram id: layer id}, connectors}`
   (the `mermaid_to_board` tool): a Mermaid flowchart (`flowchart` or `graph`, then `TD`, `TB`, `BT`,
   `LR` or `RL`) placed as shapes with text joined by connectors, ranked along its direction (top-left

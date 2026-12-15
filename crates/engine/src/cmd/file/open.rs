@@ -402,13 +402,39 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
     let (mut x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
     let (mut ids, mut warnings) = (Vec::new(), Vec::new());
+    // A live session sends the whole edit in one message: with a PDF in the list, the pictures
+    // all the files add share one budget, and the PDFs take what the files before them left (and
+    // earlier commands of a batch, whose edits go out with these).
+    let name_of = |f: &Value| string(f, "path").or_else(|| string(f, "name")).unwrap_or_default();
+    let has_pdf = files.iter().any(|f| ext(&name_of(f)) == "pdf");
+    // Sizing what is left measures the file's shared branches: only for a list with a PDF.
+    let (whole, budget) = if has_pdf { (crate::board_pdf::picture_budget(s), crate::board_pdf::pictures_left(s)) } else { (0, 0) };
+    // The images there before: `added` is only asked with a PDF in the list.
+    let known: std::collections::BTreeSet<String> = if has_pdf { s.doc()?.images.keys().cloned().collect() } else { Default::default() };
+    let added = |s: &Session| -> Result<usize> {
+        Ok(s.doc()?.images.iter().filter(|(k, _)| !known.contains(*k)).map(|(_, d)| d.bytes().map_or(0, |b| b.len())).sum())
+    };
+    let too_much = || {
+        bad(CMD, format!("these files' pictures together pass the {} MB placed at once: place fewer at a time", crate::board_pdf::megabytes(whole)))
+    };
     for f in files {
         let mut one = f.clone();
         one["x"] = json!(x);
         one["y"] = json!(y);
-        let out = import(s, &one)?;
+        let name = name_of(f);
+        let out = if ext(&name) == "pdf" {
+            let left = budget.checked_sub(added(s)?).filter(|l| *l > 0).ok_or_else(too_much)?;
+            import_pdf(s, &one, &name, left)?
+        } else {
+            import(s, &one)?
+        };
+        if has_pdf && added(s)? > budget {
+            return Err(too_much());
+        }
         warnings.extend(out.get("warnings").and_then(Value::as_array).into_iter().flatten().cloned());
-        if let Some(id) = out.get("id").and_then(crate::params::id_of) {
+        // An image places one layer; a PDF one per page.
+        let placed = out.get("id").into_iter().chain(out.get("ids").and_then(Value::as_array).into_iter().flatten());
+        for id in placed.filter_map(crate::params::id_of) {
             ids.push(id);
             x = s.doc()?.world_bounds(id).map_or(x, |b| b.x1 + PLACE_ALL_GAP);
         }
@@ -421,12 +447,30 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// `file.import` of PDF `name`: its pages placed on the board from `x`, `y` (default the view's
+/// centre), the file refused before it is read when it's no board or larger than a PDF may be.
+fn import_pdf(s: &mut Session, p: &Value, name: &str, budget: usize) -> Result<Value> {
+    const CMD: &str = "file.import";
+    if ["target", "width"].iter().any(|k| p.get(*k).is_some()) {
+        return Err(bad(CMD, "a PDF is placed as its pages: `target` and `width` are for images"));
+    }
+    crate::board::require(s, CMD)?;
+    let bytes = crate::board_pdf::pdf_bytes(CMD, p)?;
+    let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
+    let (x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
+    crate::board_pdf::place(s, CMD, &bytes, &file_stem(name), Some(x), Some(y), budget)
+}
+
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(files) = p.get("files") {
         return import_all(s, p, files);
     }
     let path = string(p, "path");
     let variables = variables_param("file.import", p, false)?;
+    if let Some(name) = path.clone().or_else(|| string(p, "name")).filter(|n| ext(n) == "pdf") {
+        let budget = crate::board_pdf::pictures_left(s);
+        return import_pdf(s, p, &name, budget);
+    }
     let (bytes, name) = if let Some(path) = &path {
         let bytes = if ext(path) == "csv" { super::load::read_capped(path, crate::board_table::MAX_CSV_BYTES)? } else { read(path)? };
         (bytes, path.clone())

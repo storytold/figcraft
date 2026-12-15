@@ -39,7 +39,7 @@ fn command_carries_import_bytes(id: &str, params: &Value) -> bool {
         "file.import" if params.get("files").is_some() => {
             params["files"].as_array().is_some_and(|files| files.iter().any(|f| params::get(f, "data").is_some()))
         }
-        "file.import" | "image.replace" | "inspect.compare" => params::get(params, "data").is_some(),
+        "file.import" | "image.replace" | "inspect.compare" | "board.placePdf" => params::get(params, "data").is_some(),
         "command.batch" => params.get("commands").and_then(Value::as_array).is_some_and(|commands| {
             commands.iter().any(|c| {
                 c.get("command").and_then(Value::as_str).zip(c.get("params")).is_some_and(|(id, params)| command_carries_import_bytes(id, params))
@@ -322,6 +322,8 @@ impl Session {
             ds.end_preview();
         }
         let before = self.ds().ok().map(|d| (d.doc.clone(), d.selection.clone(), d.page, d.uid));
+        // A failed command doesn't leave the PDF pages it placed marked.
+        let pdf_pictures_before = self.live_pdf_pictures();
         // Cut and copy write the clipboard before a later check can refuse the command.
         let clipboard_before = self.clipboard.clone();
         // A failed command must not count a document selection made by a nested batch.
@@ -342,6 +344,8 @@ impl Session {
             .and_then(|v| self.check_preview(id, &before).map(|()| v))
             .and_then(|v| self.check_live_access(id, &before).map(|()| v))
             .and_then(|v| self.check_finite_geometry(id, &before).map(|()| v))
+            // Pictures past what the live message carries, with a PDF's pages waiting in it.
+            .and_then(|v| crate::board_pdf::check_waiting_pictures(self, id).map(|()| v))
             // Normalising is part of the command: a panic in it rolls the edit back too (#1085).
             .and_then(|mut v| {
                 guard::run(id, || {
@@ -387,6 +391,7 @@ impl Session {
                     ds.page = page;
                 }
                 self.clipboard = clipboard_before;
+                self.restore_live_pdf_pictures(pdf_pictures_before);
                 self.document_selection_revision = selection_revision_before;
             }
         }

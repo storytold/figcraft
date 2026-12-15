@@ -49,6 +49,7 @@ pub use automation::params;
 pub use boards::board;
 pub use boards::board_grid;
 pub use boards::board_mermaid;
+pub use boards::board_pdf;
 pub use boards::board_table;
 pub use boards::board_templates;
 pub use boards::timer_music;
@@ -328,6 +329,8 @@ mod board_mindmap_sides_tests;
 mod board_mindmap_tests;
 #[cfg(test)]
 mod board_more_shapes_tests;
+#[cfg(test)]
+mod board_pdf_tests;
 #[cfg(test)]
 mod board_reshape_tests;
 #[cfg(test)]
