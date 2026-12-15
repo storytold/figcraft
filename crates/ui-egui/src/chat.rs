@@ -262,6 +262,8 @@ pub(crate) struct SentRequest {
     images: Vec<figcraft_agent::neutral::Image>,
     /// It went as one version, whatever the Versions setting says (an edit in place).
     one_version: bool,
+    /// It went read-only (Developer Mode): Try again reads only too, whatever the mode then.
+    read_only: bool,
 }
 
 /// An API-key connection being tried: the preset, and the provider with its model list once the
@@ -3169,16 +3171,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
                 app.chat.focus_composer = true;
             }
         }
-        Some(Action::Retry) => {
-            if let Some(request) = app.chat.last_sent.clone() {
-                app.chat.draft = request.text.clone();
-                app.chat.retry = Some(request);
-                send(app, ctx);
-            } else if let Some(text) = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }) {
-                app.chat.draft = text;
-                send(app, ctx);
-            }
-        }
+        Some(Action::Retry) => retry(app, ctx),
         Some(Action::Unqueue(i)) if i < app.chat.queue.len() => {
             app.chat.queue.remove(i);
         }
@@ -3275,6 +3268,19 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
     }
 }
 
+/// Try again: the last request as it went (its instructions, images and mode), else the last
+/// request typed.
+pub(crate) fn retry(app: &mut FigApp, ctx: &egui::Context) {
+    if let Some(request) = app.chat.last_sent.clone() {
+        app.chat.draft = request.text.clone();
+        app.chat.retry = Some(request);
+        send(app, ctx);
+    } else if let Some(text) = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }) {
+        app.chat.draft = text;
+        send(app, ctx);
+    }
+}
+
 /// Send `text` as a request that edits the selection in place (the tone dial's rewrite): one
 /// version, whatever the Versions setting says, with the selection and its own undo as usual.
 pub(crate) fn send_in_place(app: &mut FigApp, ctx: &egui::Context, text: String) {
@@ -3299,7 +3305,8 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     // Developer Mode as it is now in the window sending the turn decides the turn's tools, holds
     // for its calls to its end, and is the agent's live mode until that window changes it.
     // A request queued in Developer Mode reads only even if the window left it meanwhile.
-    let queued_read_only = std::mem::take(&mut app.chat.queued_read_only);
+    // So does a request sent in it again with Try again.
+    let queued_read_only = std::mem::take(&mut app.chat.queued_read_only) || app.chat.retry.as_ref().is_some_and(|r| r.read_only);
     app.chat.set_read_only(developer_mode(app));
     app.chat.turn_read_only = app.chat.read_only || queued_read_only;
     app.chat.live_read_only = app.chat.read_only;
@@ -3340,6 +3347,7 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         image_names: image_names.clone(),
         images: images.clone(),
         one_version: in_place,
+        read_only: app.chat.turn_read_only,
     });
     // Developer Mode makes no versions: it changes nothing.
     let variants = if in_place || app.chat.turn_read_only { 1 } else { app.chat.agents.variants.clamp(1, 3) };
@@ -4025,10 +4033,8 @@ pub(crate) fn export_offered(app: &mut FigApp, i: usize) {
         app.chat.error = Some(tr("Open the file this list came from to export it.").to_string());
         return;
     }
-    // The roots still in the file: the export command refuses a missing id, and a deleted root
-    // adds no files, so the card, the export and the last check all walk these.
-    let doc = app.session.docs.iter().find(|d| d.uid == uid).map(|d| d.doc.clone());
-    let ids: Vec<u64> = roots.iter().copied().filter(|id| doc.as_ref().is_some_and(|d| d.contains(figcraft_doc::NodeId(*id)))).collect();
+    let roots = roots.clone();
+    let ids = live_roots(app, uid, &roots);
     let mut shown = assets.clone();
     shown.sort_by_key(|a| a.id);
     let confirmed = jobs.clone();
@@ -4041,11 +4047,16 @@ pub(crate) fn export_offered(app: &mut FigApp, i: usize) {
         [] => {}
         [(id, _, file, setting)] => {
             let (id, setting, name) = (figcraft_doc::NodeId(*id), setting.clone(), suggested_name(file).to_string());
-            crate::export_panel::save_one_if(app, &[id], &setting, &name, move |app| still_confirmed(app, i, uid, &ids, &files));
+            crate::export_panel::save_one_if(app, &[id], &setting, &name, move |app| still_confirmed(app, i, uid, &roots, &files).is_some());
         }
         _ => {
             let params = json!({"ids": ids, "assets": true});
-            crate::export_panel::export_files_if(app, params, move |app| still_confirmed(app, i, uid, &ids, &files));
+            // The roots are found again once the folder is picked: one deleted meanwhile is left out.
+            crate::export_panel::export_files_if(app, params, move |app, params| {
+                let Some(live) = still_confirmed(app, i, uid, &roots, &files) else { return false };
+                params["ids"] = json!(live);
+                true
+            });
         }
     }
 }
@@ -4067,20 +4078,28 @@ fn suggested_name(file: &str) -> &str {
 /// After the save dialog or folder picker: the offer at entry `i` still stands for `files` in file
 /// `uid`, and that file is in front: the one the person has in front, not the one the dialog put
 /// there to finish ([`FigApp::dialog_front`]). Otherwise nothing is written, and the card shows
-/// what it is now, to be confirmed again.
-fn still_confirmed(app: &mut FigApp, i: usize, uid: u64, ids: &[u64], files: &[OfferedJob]) -> bool {
-    let now = offered_now(app, uid, ids);
+/// what it is now, to be confirmed again. The card's `roots` still in the file when it holds.
+fn still_confirmed(app: &mut FigApp, i: usize, uid: u64, roots: &[u64], files: &[OfferedJob]) -> Option<Vec<u64>> {
+    let ids = live_roots(app, uid, roots);
+    let now = offered_now(app, uid, &ids);
     if app.dialog_front.or_else(|| app.session.ds().ok().map(|d| d.uid)) != Some(uid) {
         app.chat.error = Some(tr("Open the file this list came from to export it.").to_string());
-        false
+        None
     } else if now.as_ref().is_some_and(|(_, now)| now == files) {
         // Written as confirmed: an earlier "check it and click Export again" no longer applies.
         app.chat.error = None;
-        true
+        Some(ids)
     } else {
         reoffer(app, i, uid, now);
-        false
+        None
     }
+}
+
+/// The card's `roots` still in open file `uid`: the export command refuses a missing id, and a
+/// deleted root adds no files, so the card, the export and its last check all walk these.
+fn live_roots(app: &FigApp, uid: u64, roots: &[u64]) -> Vec<u64> {
+    let doc = app.session.docs.iter().find(|d| d.uid == uid).map(|d| &d.doc);
+    roots.iter().copied().filter(|id| doc.is_some_and(|d| d.contains(figcraft_doc::NodeId(*id)))).collect()
 }
 
 /// Attach a render of the selected layers.

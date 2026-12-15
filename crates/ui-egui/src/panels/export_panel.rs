@@ -512,15 +512,16 @@ pub(crate) fn export_layers(app: &mut FigApp, ids: &[NodeId], assets: bool) {
 /// Run `file.exportLayers` with `params` into a folder the user picks. No folders in the browser,
 /// and it lets a page start one download at a time: the files arrive together as one zip (#969).
 pub(crate) fn export_files(app: &mut FigApp, params: Value) {
-    export_files_if(app, params, |_| true);
+    export_files_if(app, params, |_, _| true);
 }
 
 /// [`export_files`], written only when `still` holds just before writing (after the folder is
-/// picked): what was confirmed may have changed while the picker was open.
-pub(crate) fn export_files_if(app: &mut FigApp, mut params: Value, still: impl FnOnce(&mut FigApp) -> bool + 'static) {
+/// picked): what was confirmed may have changed while the picker was open. `still` may bring the
+/// parameters up to date with the file as it is then.
+pub(crate) fn export_files_if(app: &mut FigApp, mut params: Value, still: impl FnOnce(&mut FigApp, &mut Value) -> bool + 'static) {
     let layout = params.get("layout").is_some();
     if app.services.downloads() {
-        if !still(app) {
+        if !still(app, &mut params) {
             return;
         }
         let name = format!("{}.zip", app.session.doc().map_or("Export", |d| d.name.as_str()));
@@ -533,7 +534,7 @@ pub(crate) fn export_files_if(app: &mut FigApp, mut params: Value, still: impl F
         return;
     }
     app.pick_folder(tr("Export"), move |app, dir| {
-        if !still(app) {
+        if !still(app, &mut params) {
             return;
         }
         params["dir"] = json!(dir.to_string_lossy());

@@ -601,6 +601,32 @@ fn in_developer_mode_the_agent_tab_sends_only_reading_tools_and_design_gives_the
 }
 
 #[test]
+fn try_again_on_a_developer_mode_request_still_reads_only_from_design() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let (base, received) = stand_in(json!({"data": []})).expect("stand-in");
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
+    p.model = "m".into();
+    p.api_key = "k".into();
+    app.chat.agents.providers.push(p);
+    let ctx = egui::Context::default();
+    let edits = |body: &str| offered_tools(body).iter().any(|t| t == "create_node");
+
+    app.ui.right_tab = crate::RightTab::Inspect;
+    crate::chat::send_in_place(&mut app, &ctx, "What is this?".into());
+    assert!(!edits(&received.recv_timeout(Duration::from_secs(10)).expect("the request")), "Developer Mode reads only");
+    // It failed; the person is back in Design when they try again.
+    app.chat.running = false;
+    app.ui.right_tab = crate::RightTab::Design;
+    crate::chat::retry(&mut app, &ctx);
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("the retry");
+    assert!(!edits(&body), "sent in Developer Mode, it is tried again read-only: {:?}", offered_tools(&body));
+
+    app.chat.running = false;
+    crate::chat::send_in_place(&mut app, &ctx, "Make a card".into());
+    assert!(edits(&received.recv_timeout(Duration::from_secs(10)).expect("the Design request")), "a new Design request edits");
+}
+
+#[test]
 fn a_request_queued_in_developer_mode_still_reads_only_when_it_goes_from_design() {
     let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
     let (base, received) = stand_in(json!({"data": []})).expect("stand-in");
@@ -907,6 +933,20 @@ fn a_card_with_one_layer_deleted_exports_the_rest_once_confirmed_again() {
     crate::chat::export_offered(&mut app, i);
     app.poll_dialog(&egui::Context::default());
     assert_eq!(files_in(&dir), 2, "confirmed again, both are written: {:?}", app.chat.error);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_empty_layer_deleted_while_the_folder_picker_is_open_leaves_the_confirmed_files_to_export() {
+    let (mut app, dir, mut ids) = two_assets("empty-gone").expect("a file with two assets");
+    let empty = node(&mut app.session, json!({"type": "frame", "name": "Spacer", "width": 32, "height": 32})).expect("a frame with no assets");
+    ids.push(empty);
+    let i = offer(&mut app, &ids).expect("the offer is a card");
+    crate::chat::export_offered(&mut app, i);
+    // The picker is open: the empty frame is deleted. The files are the same.
+    app.session.execute("node.delete", &json!({"ids": [empty]})).expect("deleted");
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(files_in(&dir), 2, "both confirmed files are written: {:?}", app.chat.error);
     let _ = std::fs::remove_dir_all(dir);
 }
 
