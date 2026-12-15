@@ -564,3 +564,308 @@ fn a_tone_rewrite_goes_as_one_version_whatever_the_versions_setting_says() {
     let side_by_side = versions.trim().split(':').next().unwrap_or_default();
     assert!(!body.contains(side_by_side), "no side-by-side versions for an edit in place: {body}");
 }
+
+/// A stand-in server with no model list: `GET /models` answers 404, as many local servers do.
+fn without_model_list() -> Option<String> {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let addr = listener.local_addr().ok()?;
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = read_request(&stream);
+            let body = r#"{"error": {"message": "no such route"}}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.flush();
+        }
+    });
+    Some(format!("http://{addr}/v1"))
+}
+
+/// The custom endpoint card works from the keyboard alone: Tab reaches it, Enter opens it with the
+/// keyboard in its address field, Tab moves between the fields and Enter connects; a server without
+/// a model list connects with the model typed, and the panel says why.
+#[test]
+fn a_custom_endpoint_connects_from_the_keyboard() {
+    use egui::{Event, Key, Modifiers};
+    let base = without_model_list().expect("stand-in");
+    let mut u = crate::layers_drag_tests::Ui::new(figcraft_engine::Session::new());
+    u.ctx.enable_accesskit();
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let press = |u: &mut crate::layers_drag_tests::Ui, key: Key| {
+        for pressed in [true, false] {
+            u.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+        }
+        u.frame(vec![]);
+    };
+    let focused = |u: &crate::layers_drag_tests::Ui| crate::a11y::focused_name(&u.ctx);
+    // F6 moves the keyboard into the panel, then Tab goes through it.
+    press(&mut u, Key::F6);
+    press(&mut u, Key::F6);
+    let mut seen = Vec::new();
+    while focused(&u) != "Custom endpoint" {
+        assert!(seen.len() < 200, "Tab never reached the card: {seen:?}");
+        press(&mut u, Key::Tab);
+        seen.push(focused(&u));
+    }
+    press(&mut u, Key::Enter);
+    assert_eq!(focused(&u), "Address", "the open card gives its address field the keyboard");
+    press(&mut u, Key::Enter);
+    u.frame(vec![Event::Text(base.clone())]);
+    press(&mut u, Key::Tab);
+    assert_eq!(focused(&u), "API key (optional)");
+    press(&mut u, Key::Tab);
+    assert!(focused(&u).starts_with("Model"), "{}", focused(&u));
+    press(&mut u, Key::Enter);
+    u.frame(vec![Event::Text("local-model".into())]);
+    press(&mut u, Key::Tab);
+    assert_eq!(focused(&u), "Connect");
+    press(&mut u, Key::Enter);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while u.app.chat.agents.providers.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        u.frame(vec![]);
+    }
+    let p = u.app.chat.agents.active().expect("connected");
+    assert_eq!((p.base_url.as_str(), p.model.as_str()), (base.as_str(), "local-model"));
+    assert!(p.api_key.is_empty(), "no key was typed");
+    assert!(u.app.chat.note.as_deref().is_some_and(|n| n.contains("404")), "{:?}", u.app.chat.note);
+}
+
+/// A stand-in that holds each answer until the test lets it go, so a check is still pending while
+/// the test does something else.
+fn held_server() -> Option<(String, std::sync::mpsc::Sender<()>)> {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    let addr = listener.local_addr().ok()?;
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = read_request(&stream);
+            if wait.recv().is_err() {
+                break;
+            }
+            let body = r#"{"data": [{"id": "held-model"}]}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.flush();
+        }
+    });
+    Some((format!("http://{addr}/v1"), release))
+}
+
+/// Waits for the held check to answer and be polled.
+fn settle_custom_check(chat: &mut Chat, release: std::sync::mpsc::Sender<()>) {
+    let _ = release.send(());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while chat.custom_check_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        chat.poll(&egui::Context::default());
+    }
+    chat.poll(&egui::Context::default());
+}
+
+#[test]
+fn a_late_custom_check_does_not_replace_the_connection_chosen_meanwhile() {
+    let (base, release) = held_server().expect("stand-in");
+    let mut chat = Chat::default();
+    let mut other = figcraft_agent::Provider::new("Other", figcraft_agent::ApiKind::OpenAiCompletions, "http://127.0.0.1:9/v1");
+    other.model = "other-model".into();
+    chat.connect(other);
+    chat.custom_url = base;
+    chat.custom_model = "typed".into();
+    chat.try_custom(&egui::Context::default());
+    // The person picks the other connection while the check is on its way.
+    chat.drop_pending_custom_check();
+    settle_custom_check(&mut chat, release);
+    assert_eq!(chat.agents.active().map(|p| p.name.as_str()), Some("Other"), "the chosen connection stays active");
+    assert_eq!(chat.agents.providers.len(), 1, "the dropped check adds nothing");
+}
+
+#[test]
+fn a_custom_check_that_is_not_overtaken_connects() {
+    let (base, release) = held_server().expect("stand-in");
+    let mut chat = Chat::default();
+    chat.custom_url = base;
+    chat.try_custom(&egui::Context::default());
+    settle_custom_check(&mut chat, release);
+    assert_eq!(chat.agents.active().map(|p| p.model.as_str()), Some("held-model"));
+}
+
+#[test]
+fn a_finished_custom_check_keeps_edits_made_while_it_ran_and_the_latest_tuning() {
+    let (base, release) = held_server().expect("stand-in");
+    let mut chat = Chat::default();
+    chat.custom_url = base.clone();
+    chat.custom_model = "typed".into();
+    chat.try_custom(&egui::Context::default());
+    // The same endpoint is already connected, and its tuning changes during the wait.
+    let name = figcraft_agent::Provider::custom(&base, "", "").expect("address").name;
+    let mut old = figcraft_agent::Provider::new(&name, figcraft_agent::ApiKind::OpenAiCompletions, &base);
+    old.vision = false;
+    chat.connect(old);
+    chat.custom_url = "http://127.0.0.1:9/edited".into();
+    settle_custom_check(&mut chat, release);
+    assert_eq!(chat.custom_url, "http://127.0.0.1:9/edited", "an edit made after submitting stays");
+    let p = chat.agents.providers.iter().find(|p| p.name == name).expect("connected");
+    assert!(!p.vision, "the tuning changed during the check is kept");
+}
+
+#[test]
+fn an_older_preset_check_does_not_replace_a_custom_connection_that_succeeded_later() {
+    let (base, release) = held_server().expect("stand-in");
+    let mut chat = Chat::default();
+    let preset = chat.hold_preset_check(0);
+    chat.custom_url = base.clone();
+    chat.try_custom(&egui::Context::default());
+    settle_custom_check(&mut chat, release);
+    let custom = figcraft_agent::Provider::custom(&base, "", "").expect("address").name;
+    assert_eq!(chat.agents.active().map(|p| p.name.clone()), Some(custom.clone()));
+    assert!(!chat.preset_check_running(), "the older preset check is dropped");
+    // The preset answers after the custom endpoint connected.
+    let mut other = figcraft_agent::Provider::new("Preset", figcraft_agent::ApiKind::OpenAiCompletions, "http://127.0.0.1:9/v1");
+    other.model = "preset-model".into();
+    let _ = preset.send(Ok(other));
+    chat.poll(&egui::Context::default());
+    assert_eq!(chat.agents.active().map(|p| p.name.clone()), Some(custom), "the later custom choice stays active");
+    assert_eq!(chat.agents.providers.len(), 1, "the older preset adds nothing");
+}
+
+#[test]
+fn a_preset_check_on_its_own_still_connects() {
+    let mut chat = Chat::default();
+    let preset = chat.hold_preset_check(0);
+    let mut other = figcraft_agent::Provider::new("Preset", figcraft_agent::ApiKind::OpenAiCompletions, "http://127.0.0.1:9/v1");
+    other.model = "preset-model".into();
+    preset.send(Ok(other)).expect("receiver kept");
+    chat.poll(&egui::Context::default());
+    assert_eq!(chat.agents.active().map(|p| p.name.as_str()), Some("Preset"));
+}
+
+/// Presses and releases `key`.
+fn press_key(u: &mut crate::layers_drag_tests::Ui, key: egui::Key) {
+    use egui::{Event, Modifiers};
+    for pressed in [true, false] {
+        u.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+    }
+    u.frame(vec![]);
+}
+
+/// Opens the custom endpoint card from the keyboard and types `base` as its address.
+fn open_custom_card(u: &mut crate::layers_drag_tests::Ui, base: &str) {
+    use egui::{Event, Key};
+    u.ctx.enable_accesskit();
+    u.app.ui.left_tab = crate::LeftTab::Agent;
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    press_key(u, Key::F6);
+    press_key(u, Key::F6);
+    let mut tabs = 0;
+    while crate::a11y::focused_name(&u.ctx) != "Custom endpoint" {
+        assert!(tabs < 200, "Tab never reached the card");
+        press_key(u, Key::Tab);
+        tabs += 1;
+    }
+    press_key(u, Key::Enter);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Address");
+    press_key(u, Key::Enter);
+    u.frame(vec![Event::Text(base.to_string())]);
+    // Tab commits the address and moves on.
+    press_key(u, Key::Tab);
+}
+
+#[test]
+fn a_finished_custom_check_keeps_text_still_being_typed_in_a_field() {
+    use egui::{Event, Key, Modifiers};
+    let (base, release) = held_server().expect("stand-in");
+    let mut u = crate::layers_drag_tests::Ui::new(figcraft_engine::Session::new());
+    open_custom_card(&mut u, &base);
+    u.app.chat.try_custom(&egui::Context::default());
+    assert!(u.app.chat.custom_check_running(), "the check is on its way");
+    // Back to the address (Shift+Tab from the key field), and type more without committing it.
+    for pressed in [true, false] {
+        u.frame(vec![Event::Key { key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT }]);
+    }
+    u.frame(vec![]);
+    assert_eq!(crate::a11y::focused_name(&u.ctx), "Address", "Tab goes round the card");
+    press_key(&mut u, Key::Enter);
+    u.frame(vec![Event::Text("/typed".into())]);
+    let _ = release.send(());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while u.app.chat.custom_check_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        u.frame(vec![]);
+    }
+    for _ in 0..2 {
+        u.frame(vec![]);
+    }
+    assert!(!u.app.chat.agents.providers.is_empty(), "the check connected");
+    assert_eq!(u.app.chat.custom_url, "/typed", "the text being typed is kept in the address");
+}
+
+#[test]
+fn a_successful_custom_connection_is_announced_on_the_conversation_screen() {
+    use egui::accesskit::{Live, Role};
+    let (base, _received) = stand_in(json!({"data": [{"id": "listed-model"}]})).expect("stand-in");
+    let mut u = crate::layers_drag_tests::Ui::new(figcraft_engine::Session::new());
+    open_custom_card(&mut u, &base);
+    let dir = std::env::temp_dir().join(format!("figcraft-chat-custom-{}", std::process::id()));
+    u.app.chat.keep_providers_in(dir.join("agents.json"));
+    u.app.chat.try_custom(&egui::Context::default());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while u.app.chat.agents.providers.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        u.frame(vec![]);
+    }
+    for _ in 0..2 {
+        u.frame(vec![]);
+    }
+    assert!(!u.app.chat.settings_open, "Connections closed: {}", u.app.chat.error.clone().unwrap_or_default());
+    let name = u.app.chat.agents.active().expect("connected").name.clone();
+    let said = format!("Connected to {name}");
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    assert!(
+        update.nodes.iter().any(|(_, n)| n.role() == Role::Status && n.live() == Some(Live::Polite) && n.label() == Some(said.as_str())),
+        "the connection is a live region"
+    );
+}
+
+#[test]
+fn the_ask_shortcut_drops_a_custom_check_still_on_its_way() {
+    let (base, release) = held_server().expect("stand-in");
+    let mut u = crate::layers_drag_tests::Ui::new(figcraft_engine::Session::new());
+    u.app.chat.settings_open = true;
+    u.app.chat.custom_url = base;
+    u.app.chat.custom_model = "typed".into();
+    u.app.chat.try_custom(&u.ctx.clone());
+    assert!(u.app.chat.custom_check_running(), "the check is on its way");
+    // The Ask shortcut (the canvas's context menu or the shortcut) leaves Connections.
+    crate::chat::ask(&mut u.app, None);
+    assert!(!u.app.chat.settings_open, "Connections closed");
+    let _ = release.send(());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while u.app.chat.custom_check_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        u.frame(vec![]);
+    }
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert!(
+        u.app.chat.agents.providers.is_empty(),
+        "the dropped check adds nothing: {:?}",
+        u.app.chat.agents.providers.iter().map(|p| p.name.clone()).collect::<Vec<_>>()
+    );
+}

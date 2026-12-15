@@ -145,7 +145,13 @@ impl Http {
         let response = request.call().map_err(network)?;
         let status = response.status().as_u16();
         let mut body = response.into_body();
-        let text = body.read_to_string().map_err(|e| format!("reading the answer failed: {e}"))?;
+        let text = match body.read_to_string() {
+            Ok(text) => text,
+            // The status stays in front of the error, so a refused key (401, 403) is still known
+            // when its body is cut short or isn't text.
+            Err(e) if status >= 400 => return Err(format!("{status}: reading the answer failed: {e}")),
+            Err(e) => return Err(format!("reading the answer failed: {e}")),
+        };
         if status >= 400 {
             return Err(status_message(status, &text));
         }

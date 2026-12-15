@@ -164,6 +164,8 @@ pub enum Action {
     RefreshCli,
     /// Connect the API-key preset with this index, using the key typed on its card.
     ConnectKey(usize),
+    /// Connect the endpoint typed on the custom endpoint card.
+    ConnectCustom,
     /// Make the provider with this index the one requests go to.
     Use(usize),
     /// Choose this model on the active provider.
@@ -240,6 +242,12 @@ pub(crate) struct SentRequest {
 /// An API-key connection being tried: the preset, and the provider with its model list once the
 /// endpoint answered.
 type KeyTrial = (usize, Receiver<Result<Provider, String>>);
+
+/// A typed-in endpoint being checked: the connection, and why its model list couldn't be used.
+type CustomTrial = Receiver<Result<(Provider, Option<String>), String>>;
+
+/// What is typed on the custom endpoint card: address, key and model.
+type CustomDraft = (String, String, String);
 
 /// The installed command-line agents, as last checked.
 type CliCheck = Receiver<Vec<(ApiKind, CliStatus)>>;
@@ -346,6 +354,28 @@ pub struct Chat {
     key_card: Option<usize>,
     key_draft: String,
     trial: Option<KeyTrial>,
+    /// The custom endpoint card: open, what is typed in it, and its check on the way.
+    custom_open: bool,
+    pub(crate) custom_url: String,
+    pub(crate) custom_key: String,
+    pub(crate) custom_model: String,
+    custom_trial: Option<CustomTrial>,
+    /// Counts connection checks and choices of another connection. A check's answer is used only
+    /// while this is still the number it had when the check started, so a late answer never
+    /// replaces a connection the person chose meanwhile.
+    custom_check: u64,
+    /// The number the running check started with, and what was submitted for it.
+    custom_pending: Option<(u64, CustomDraft)>,
+    /// Give the card's address field the keyboard on the next frame (the card was just opened).
+    focus_custom: bool,
+    /// The ids of the card's address, key and model fields, as last drawn, to read what is being
+    /// typed in them but not committed yet.
+    custom_fields: Option<[egui::Id; 3]>,
+    /// Said to screen readers on the conversation screen once a custom endpoint connected and the
+    /// Connections screen closed.
+    connected_said: Option<String>,
+    /// Said under the connections when a custom endpoint connected without its model list.
+    pub(crate) note: Option<String>,
     /// The installed command-line agents, and a check on its way.
     cli: Vec<(ApiKind, CliStatus)>,
     cli_check: Option<CliCheck>,
@@ -1201,6 +1231,7 @@ impl Chat {
         };
         self.agents.active = index;
         self.error = None;
+        self.note = None;
         self.push_provider();
     }
 
@@ -1258,8 +1289,150 @@ impl Chat {
         self.trial = Some((index, rx));
     }
 
+    /// Try the endpoint typed on the custom card: list its models off the UI thread; without a list
+    /// the model typed by hand is used.
+    pub(crate) fn try_custom(&mut self, ctx: &egui::Context) {
+        self.note = None;
+        let provider = match Provider::custom(&self.custom_url, &self.custom_key, &self.custom_model) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error = Some(address_error(e).to_string());
+                return;
+            }
+        };
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(figcraft_agent::try_custom(provider));
+            ctx.request_repaint();
+        });
+        self.error = None;
+        self.connected_said = None;
+        self.custom_check += 1;
+        let submitted = (self.custom_url.clone(), self.custom_key.clone(), self.custom_model.clone());
+        self.custom_pending = Some((self.custom_check, submitted));
+        self.custom_trial = Some(rx);
+    }
+
+    /// A preset key check on its way, answered by the returned sender.
+    #[cfg(test)]
+    pub(crate) fn hold_preset_check(&mut self, index: usize) -> Sender<Result<Provider, String>> {
+        let (tx, rx) = channel();
+        self.trial = Some((index, rx));
+        tx
+    }
+
+    /// Whether a preset key check is on its way.
+    #[cfg(test)]
+    pub(crate) fn preset_check_running(&self) -> bool {
+        self.trial.is_some()
+    }
+
+    /// Where providers are saved, for a test that needs saving to succeed.
+    #[cfg(test)]
+    pub(crate) fn keep_providers_in(&mut self, path: PathBuf) {
+        self.path = Some(path);
+    }
+
+    /// Whether a custom endpoint check is on its way.
+    #[cfg(test)]
+    pub(crate) fn custom_check_running(&self) -> bool {
+        self.custom_trial.is_some()
+    }
+
+    /// The person chose another connection (or left the Connections screen): an answer still on
+    /// its way for the custom endpoint is dropped when it arrives.
+    pub(crate) fn drop_pending_custom_check(&mut self) {
+        self.custom_check += 1;
+        self.custom_pending = None;
+        self.custom_trial = None;
+    }
+
+    /// Takes text typed into the card's fields but not committed yet (a field commits on Enter or
+    /// when it loses the keyboard) into the fields, and says whether any of it differs from what
+    /// was committed. Connecting can move the card to another screen, whose fields have other ids,
+    /// so the typed text is kept in the fields themselves.
+    fn take_custom_field_edits(&mut self, ctx: &egui::Context) -> bool {
+        let Some(ids) = self.custom_fields else { return false };
+        let mut edited = false;
+        for (id, value) in ids.iter().zip([&mut self.custom_url, &mut self.custom_key, &mut self.custom_model]) {
+            let Some(draft) = ctx.data(|d| d.get_temp::<String>(id.with("editing"))) else { continue };
+            let draft = draft.trim();
+            if draft != value.as_str() {
+                *value = draft.to_string();
+                edited = true;
+            }
+        }
+        edited
+    }
+
+    /// The answer to [`Chat::try_custom`]: connect, or say why not.
+    fn custom_answer(&mut self, ctx: &egui::Context, answer: Result<(Provider, Option<String>), String>) {
+        let submitted = self.custom_pending.take().map(|(_, draft)| draft);
+        match answer {
+            Ok((mut provider, unlisted)) => {
+                // This check is the latest choice: a preset key check still on its way is dropped.
+                self.trial = None;
+                // Keep edits made to the card while the check was running, typed ones included.
+                let typed = self.take_custom_field_edits(ctx);
+                let unchanged =
+                    !typed && submitted.is_none_or(|d| d == (self.custom_url.clone(), self.custom_key.clone(), self.custom_model.clone()));
+                if unchanged {
+                    self.custom_open = false;
+                    self.custom_url.clear();
+                    self.custom_key.clear();
+                    self.custom_model.clear();
+                }
+                // An endpoint connected before keeps its tuned settings, as they are now.
+                if let Some(old) = self.agents.providers.iter().find(|p| p.name == provider.name && p.kind == provider.kind) {
+                    provider.context_window = old.context_window;
+                    provider.max_tokens = old.max_tokens;
+                    provider.vision = old.vision;
+                    provider.reasoning = old.reasoning;
+                    provider.price_in = old.price_in;
+                    provider.price_out = old.price_out;
+                }
+                let no_model = provider.model.is_empty();
+                self.connect(provider);
+                if no_model {
+                    self.error = Some(tr("Connected, but the provider listed no chat model. Pick one under Advanced.").to_string());
+                } else if let Some(why) = unlisted {
+                    self.note = Some(trf("The server didn't list its models ({reason}), so the model you typed is used.", &[("reason", &why)]));
+                }
+                // Stay on the Connections screen while there is something to read there.
+                self.settings_open = self.error.is_some() || self.note.is_some();
+                if !self.settings_open {
+                    let name = self.agents.active().map_or_else(String::new, |p| p.name.clone());
+                    self.connected_said = Some(trf("Connected to {name}", &[("name", &name)]));
+                }
+            }
+            Err(e) => {
+                let friendly = friendly_error(&e);
+                self.error = Some(if friendly == e && self.custom_model.trim().is_empty() {
+                    trf("The server didn't list its models ({reason}). Type the model id and connect again.", &[("reason", &e)])
+                } else {
+                    friendly
+                });
+            }
+        }
+    }
+
     /// Answers that arrived from background checks.
-    fn poll(&mut self) {
+    pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.custom_trial {
+            match rx.try_recv() {
+                Ok(answer) => {
+                    self.custom_trial = None;
+                    if self.custom_pending.as_ref().is_some_and(|(id, _)| *id == self.custom_check) {
+                        self.custom_answer(ctx, answer);
+                    } else {
+                        self.custom_pending = None;
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.custom_trial = None,
+            }
+        }
         if let Some(rx) = &self.cli_check {
             match rx.try_recv() {
                 Ok(found) => {
@@ -1398,7 +1571,12 @@ impl Chat {
 
     /// The conversation tab: the messages above, the composer pinned below.
     pub fn ui(&mut self, ui: &mut Ui) -> Option<Action> {
-        self.poll();
+        self.poll(ui.ctx());
+        if let Some(said) = &self.connected_said {
+            // Nothing is drawn: the connection shows in the header, and this only says it.
+            let (_, live) = ui.allocate_exact_size(vec2(0.0, 0.0), Sense::hover());
+            a11y::announce(&live, said);
+        }
         let mut action = None;
         self.header(ui, &mut action);
         let t = Tokens::get(ui.ctx());
@@ -1859,7 +2037,7 @@ impl Chat {
 
     /// The Connections screen.
     fn settings_ui(&mut self, ui: &mut Ui) -> Option<Action> {
-        self.poll();
+        self.poll(ui.ctx());
         let t = Tokens::get(ui.ctx());
         let mut action = None;
         self.header(ui, &mut action);
@@ -2027,11 +2205,98 @@ impl Chat {
                 self.error = None;
             }
         }
+        ui.add_space(8.0);
+        section(ui, t, tr("Use another endpoint"));
+        caption(ui, t, tr("Any server with an OpenAI-compatible API, on this computer or online, such as a gateway or a model you run yourself."));
+        self.custom_card(ui, t, action);
         if let Some(e) = &self.error {
             ui.add_space(4.0);
             inset(ui, |ui| {
-                ui.label(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
+                let resp = ui.label(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
+                a11y::announce(&resp, e);
             });
+        }
+        if let Some(n) = &self.note {
+            ui.add_space(4.0);
+            inset(ui, |ui| {
+                let resp = ui.label(RichText::new(n.as_str()).font(regular(10.5)).color(t.text_secondary));
+                a11y::announce(&resp, n);
+            });
+        }
+    }
+
+    /// The card for an endpoint the person types in: its address, a key if it needs one, and the
+    /// model when the server doesn't list its models.
+    fn custom_card(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
+        let name = tr("Custom endpoint");
+        let open = self.custom_open;
+        let trying = self.custom_trial.is_some();
+        let clicked = card(ui, t, name, !open, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width((ui.available_width() - 84.0).max(60.0));
+                    ui.label(RichText::new(name).font(semibold(12.0)).color(t.text));
+                    ui.label(RichText::new(tr("Your own address, key and model")).font(regular(10.5)).color(t.text_secondary));
+                });
+                if !open {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("›").font(semibold(14.0)).color(t.text_tertiary));
+                    });
+                }
+            });
+            if !open {
+                return;
+            }
+            let w = ui.available_width();
+            let label = |ui: &mut Ui, text: &str| {
+                ui.add_space(6.0);
+                ui.label(RichText::new(text).font(regular(10.0)).color(t.text_secondary));
+            };
+            label(ui, tr("Address"));
+            let url_id = ui.scope_id().with("custom-url");
+            let focus_now = std::mem::take(&mut self.focus_custom);
+            if focus_now {
+                ui.memory_mut(|m| m.request_focus(url_id.with("click")));
+            }
+            if let Some(v) = widgets::text_field_named(ui, url_id, &self.custom_url, w, tr("Address")) {
+                self.custom_url = v.trim().to_string();
+            }
+            let example = trf("For example {address}", &[("address", &"http://localhost:8000/v1")]);
+            ui.label(RichText::new(example).font(regular(10.0)).color(t.text_tertiary));
+            label(ui, tr("API key (optional)"));
+            let key_id = ui.scope_id().with("custom-key");
+            if let Some(v) = widgets::secret_field_named(ui, key_id, &self.custom_key, w, tr("API key (optional)")) {
+                self.custom_key = v.trim().to_string();
+            }
+            let name = tr("Model (optional when the server lists its models)");
+            label(ui, name);
+            let model_id = ui.scope_id().with("custom-model");
+            if let Some(v) = widgets::text_field_named(ui, model_id, &self.custom_model, w, name) {
+                self.custom_model = v.trim().to_string();
+            }
+            self.custom_fields = Some([url_id, key_id, model_id]);
+            ui.add_space(6.0);
+            // A stable id: the field being edited adds a child to this card, and a button whose id
+            // moved with it would lose the keyboard that Tab just gave it.
+            let row = egui::UiBuilder::new().scope_id(ui.scope_id().with("custom-connect")).layout(Layout::right_to_left(Align::Center));
+            ui.scope_builder(row, |ui| {
+                if trying {
+                    ui.spinner();
+                    ui.label(RichText::new(tr("Checking…")).font(regular(10.5)).color(t.text_secondary));
+                } else if primary_button(ui, t, tr("Connect")) {
+                    *action = Some(Action::ConnectCustom);
+                }
+            });
+            // The card was just opened: bring all of it into view.
+            if focus_now {
+                ui.scroll_to_rect(ui.min_rect(), None);
+            }
+        });
+        if clicked && !open {
+            self.custom_open = true;
+            self.focus_custom = true;
+            self.error = None;
+            self.note = None;
         }
     }
 
@@ -2756,6 +3021,18 @@ fn fmt_price(v: f64) -> String {
 }
 
 /// What an endpoint's refusal means for the person connecting.
+/// What the custom endpoint card says about an address it can't use.
+fn address_error(e: figcraft_agent::AddressError) -> &'static str {
+    match e {
+        figcraft_agent::AddressError::NotWeb | figcraft_agent::AddressError::NoHost => {
+            tr("Type the server's address, starting with http:// or https://.")
+        }
+        figcraft_agent::AddressError::Credentials => tr("Put the key in the API key field, not in the address."),
+        figcraft_agent::AddressError::QueryOrFragment => tr("Leave the query (?) and the fragment (#) off the address."),
+        figcraft_agent::AddressError::Malformed => tr("The address has a space or another character it can't carry. Check the host, port and path."),
+    }
+}
+
 pub(crate) fn friendly_error(e: &str) -> String {
     let lower = e.to_ascii_lowercase();
     if lower.contains("401")
@@ -3013,6 +3290,8 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             app.chat.settings_open = false;
             app.chat.key_card = None;
             app.chat.error = None;
+            app.chat.note = None;
+            app.chat.drop_pending_custom_check();
             app.chat.focus_composer = true;
         }
         Some(Action::ToggleAuto) => {
@@ -3053,6 +3332,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
                         provider.models = old.models.clone();
                     }
                 }
+                app.chat.drop_pending_custom_check();
                 app.chat.connect(provider);
                 if kind == ApiKind::OpenCode {
                     app.chat.fetch_models(ctx);
@@ -3061,18 +3341,25 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
                 app.chat.focus_composer = true;
             }
         }
-        Some(Action::ConnectKey(i)) => app.chat.try_key(i, ctx),
+        Some(Action::ConnectKey(i)) => {
+            app.chat.drop_pending_custom_check();
+            app.chat.try_key(i, ctx);
+        }
+        Some(Action::ConnectCustom) => app.chat.try_custom(ctx),
         Some(Action::Use(i)) if i < app.chat.agents.providers.len() => {
+            app.chat.drop_pending_custom_check();
             app.chat.agents.active = i;
             app.chat.push_provider();
         }
         Some(Action::UseModel(m)) => {
+            app.chat.drop_pending_custom_check();
             if let Some(p) = app.chat.agents.active_mut() {
                 p.model = m;
             }
             app.chat.push_provider();
         }
         Some(Action::Remove(i)) if i < app.chat.agents.providers.len() => {
+            app.chat.drop_pending_custom_check();
             app.chat.agents.providers.remove(i);
             let len = app.chat.agents.providers.len();
             // The active connection stays the same one; a row above it moves it up.
@@ -3773,6 +4060,8 @@ pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
     app.ui.open_left_panel();
     app.chat.remember_tab(true);
     app.chat.settings_open = false;
+    // Connections is closed: a custom check still on its way must not connect behind the conversation.
+    app.chat.drop_pending_custom_check();
     app.chat.excluded.clear();
     refresh_selection(app);
     let Some(prompt) = prompt else { return };
