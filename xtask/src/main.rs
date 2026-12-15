@@ -124,6 +124,7 @@ const EXAMPLE_PLUGINS: &[&str] = &[
     "tick-ring",
     "selection-name",
     "watchface-check",
+    "dial-power",
     "aod-twin",
 ];
 
