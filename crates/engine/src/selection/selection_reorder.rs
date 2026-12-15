@@ -4,7 +4,7 @@
 //! empty, the occupied cells being the slots in reading order. Several marked layers move as one
 //! block.
 use figcraft_doc::{Document, NodeId};
-use figcraft_geom::{Point, Rect};
+use figcraft_geom::{Point, Rect, Vec2};
 
 use crate::selection_spacing::{Axis, selection_spacing, spacing_items, tracks};
 
@@ -43,6 +43,9 @@ impl Align {
         }
     }
 }
+
+/// Page-space moves, one per layer.
+pub type Offsets = Vec<(NodeId, Vec2)>;
 
 #[derive(Clone, Debug)]
 pub struct ReorderLayout {
@@ -126,6 +129,45 @@ impl ReorderLayout {
         let (columns, rows) = (aligns(h, false)?, aligns(v, true)?);
         let (cells, slots) = cells.into_iter().unzip();
         Some(Self { slots, cells, columns, rows, gap_x, gap_y })
+    }
+
+    /// Whether each of `marked` can be duplicated in line in this row or column (see
+    /// [`Self::duplicate_offsets`]), measured with copies the size of their originals.
+    pub fn fits_in_line(&self, doc: &Document, marked: &[NodeId]) -> bool {
+        let at: Vec<_> = marked.iter().filter_map(|m| Some((*m, doc.world_bounds(*m)?))).collect();
+        at.len() == marked.len() && self.duplicate_offsets(&at).is_some()
+    }
+
+    /// Room in a row (or column) for a copy of each marked layer right after it, `copies` pairing
+    /// each marked layer with its copy's page bounds: the page-space shift of each later layer that
+    /// moves, and the move of each copy (keyed by its original) from where it is to one gap after
+    /// its original. Each copy takes its own width (height) plus the gap, so the spacing stays even
+    /// whatever size the copy is. `None` for a grid or a marked layer outside the slots.
+    pub fn duplicate_offsets(&self, copies: &[(NodeId, Rect)]) -> Option<(Offsets, Offsets)> {
+        let vertical = match (self.rows.len(), self.columns.len()) {
+            (1, c) if c > 1 => false,
+            (r, 1) if r > 1 => true,
+            _ => return None,
+        };
+        if !copies.iter().all(|(m, _)| self.slots.iter().any(|(id, _)| id == m)) {
+            return None;
+        }
+        // Where a box starts along the axis, and how long it is.
+        let span = |b: &Rect| if vertical { (b.y0, b.height()) } else { (b.x0, b.width()) };
+        let gap = if vertical { self.gap_y } else { self.gap_x };
+        let along = |d: f64| if vertical { Vec2::new(0.0, d) } else { Vec2::new(d, 0.0) };
+        let (mut shift, mut moves, mut placed) = (0.0, Vec::new(), Vec::new());
+        for (id, b) in &self.slots {
+            if shift > 0.0 {
+                moves.push((*id, along(shift)));
+            }
+            if let Some((_, c)) = copies.iter().find(|(m, _)| m == id) {
+                let ((at, size), (from, copy_size)) = (span(b), span(c));
+                placed.push((*id, along(at + shift + size + gap - from)));
+                shift += copy_size + gap;
+            }
+        }
+        Some((moves, placed))
     }
 
     /// Insertion shifts intervening items; swapping exchanges just two entries. Sizes and

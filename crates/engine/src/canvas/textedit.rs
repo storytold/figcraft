@@ -194,17 +194,7 @@ pub fn end(s: &mut Session) -> Result<()> {
             it.doc = doc;
         }
     }
-    // Editing variants together: the text goes to the matching layers of the other variants, in
-    // the same undo step (cancelling the edit puts the start back, theirs included).
-    let ds = s.ds_mut()?;
-    if ds.view.variant_multi_edit
-        && let Some(start) = ds.interaction.as_ref().map(|it| it.doc.clone())
-    {
-        let typed = ds.doc.clone();
-        let doc = ds.doc_mut();
-        crate::components::mirror_variant_edits(doc, &start, crate::components::VariantEdit { text: Some(te.id), ..Default::default() });
-        crate::normalize(doc, &typed);
-    }
+    mirror_to_variants(s, te.id)?;
     s.commit_interaction()?;
     let ds = s.ds_mut()?;
     if let Some(o) = owner {
@@ -212,6 +202,52 @@ pub fn end(s: &mut Session) -> Result<()> {
     }
     ds.revision += 1;
     Ok(())
+}
+
+/// Editing variants together: the text of `id` goes to the matching layers of the other variants,
+/// in the editing session's undo step (cancelling the edit puts the start back, theirs included).
+fn mirror_to_variants(s: &mut Session, id: NodeId) -> Result<()> {
+    let ds = s.ds_mut()?;
+    if ds.view.variant_multi_edit
+        && let Some(start) = ds.interaction.as_ref().map(|it| it.doc.clone())
+    {
+        let typed = ds.doc.clone();
+        let doc = ds.doc_mut();
+        crate::components::mirror_variant_edits(doc, &start, crate::components::VariantEdit { text: Some(id), ..Default::default() });
+        crate::normalize(doc, &typed);
+    }
+    Ok(())
+}
+
+/// Close the editing session so far as one undo step, as [`end`] does (the text goes to the other
+/// variants when they are edited together), and stay in the text with its caret and selection:
+/// an edit made beside the typing (a selected range's fill opacity) is then a step of its own.
+/// [`resume`] opens the next session. A widget's editable field is left alone, as its value goes
+/// to its plugin only when editing ends: `false` then, and when nothing is being edited.
+pub fn checkpoint(s: &mut Session) -> Result<bool> {
+    let Some(te) = s.ds()?.text_edit.clone() else { return Ok(false) };
+    if is_widget_field(s) {
+        return Ok(false);
+    }
+    mirror_to_variants(s, te.id)?;
+    s.commit_interaction()?;
+    Ok(true)
+}
+
+/// Open the editing session of the text being edited again (one undo step when it ends), after
+/// [`checkpoint`] and an edit of its own; nothing while another edit is open.
+pub fn resume(s: &mut Session) -> Result<()> {
+    if s.ds()?.text_edit.is_some() && s.ds()?.interaction.is_none() {
+        s.begin_interaction("Edit text")?;
+    }
+    Ok(())
+}
+
+/// Whether the text being edited is a widget's editable field, whose value its plugin sets when
+/// editing ends (`widget.setText`).
+pub fn is_widget_field(s: &Session) -> bool {
+    let Some(te) = s.ds().ok().and_then(|d| d.text_edit.as_ref()) else { return false };
+    s.doc().is_ok_and(|d| crate::widgets::field_of(d, te.id).is_some())
 }
 
 fn range(te: &TextEdit) -> (usize, usize) {

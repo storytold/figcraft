@@ -27,14 +27,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "dev.resolveChange",
             "Resolve change",
-            "{ids?, reason?} (ready-for-dev frames and sections that changed since they were marked go back to Ready for dev; the reason is kept)",
+            "{ids?, reason?} (ready-for-dev or completed frames and sections that changed since they were marked lose the change flag and keep their status; the reason is kept)",
             true,
             resolve_change
         ),
         spec!(
             "dev.compare",
             "Compare changes",
-            "{id? (default the first selected layer), version? (a version id from version.list: compare with that saved version instead; any top-level frame or section), show? (open the compare view in the app)} → {id, name, changed, snapshot, added, removed, modified, truncated, version: {id, name, time} | null, changes: [{id, name, type, change: added|removed|changed, depth, layers, properties?: [{section, property, before, after, text}]}]}  what changed in a ready-for-dev frame or section since it was marked, or since the version (`snapshot` is false when that isn't known: a file from before snapshots were kept)",
+            "{id? (default the first selected layer), version? (a version id from version.list: compare with that saved version instead; any top-level frame or section), show? (open the compare view in the app)} → {id, name, changed, snapshot, added, removed, modified, truncated, version: {id, name, time} | null, changes: [{id, name, type, change: added|removed|changed, depth, layers, properties?: [{section, property, before, after, text}]}]}  what changed in a ready-for-dev or completed frame or section since it was marked (against the snapshot kept at its first change), or since the version (`snapshot` is false when that isn't known: a file from before snapshots were kept)",
             false,
             compare
         ),
@@ -89,14 +89,14 @@ fn resolve_change(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = Vec::new();
     for i in ids {
         let n = doc.get_mut(i)?;
-        if n.dev_status == DevStatus::ReadyForDev && n.dev_changed {
+        if n.has_dev_change() {
             n.dev_changed = false;
             n.dev_note = reason.clone();
             out.push(i);
         }
     }
     if out.is_empty() {
-        return Err(bad(cmd, "nothing selected has changed since it was marked ready for dev"));
+        return Err(bad(cmd, "nothing selected has changed since its handoff status was set"));
     }
     Ok(json!({"ids": out}))
 }
@@ -121,7 +121,7 @@ fn compare(s: &mut Session, p: &Value) -> Result<Value> {
             let before = crate::cmd::file::read_version(ver)?;
             (crate::devcompare::compare_with(&before, doc, id), json!({"id": ver.id, "name": ver.name, "time": ver.time}))
         }
-        None if n.dev_status != DevStatus::ReadyForDev => return Err(bad(cmd, "compare a frame or section marked ready for dev, or pass `version`")),
+        None if n.dev_status.is_none() => return Err(bad(cmd, "compare a frame or section with a handoff status, or pass `version`")),
         None => (crate::devcompare::compare(doc, id), Value::Null),
     };
     let mut v = serde_json::to_value(cmp).unwrap_or(Value::Null);

@@ -39,6 +39,13 @@ pub fn specs() -> Vec<CommandSpec> {
             publish_cmd
         ),
         spec!(
+            "library.setStickers",
+            "Offer as board stickers",
+            "{library? (true: every component this file's library publishes is a board sticker), pages? [page ids], stickers? (whether the components on `pages` are board stickers; default true)} → {library, pages}  marks what this file's library offers as stickers in boards' Stamp flyout (board.stickers); publish the library for files using it to see the change. With no params, says what is marked",
+            true,
+            set_stickers
+        ),
+        spec!(
             "library.list",
             "List libraries",
             "{assets? (also list each library's components, styles, variable collections and variables, and what this file can publish), documents? (also each library's guideline documents, the Markdown document layers it was published with: [{name, markdown}]; from the version this file already has when its server can't be asked)}  → enabled libraries (version, updates, errors), then the built-in ones (`builtin`: shipped with FigCraft, usable in every file without adding them; the first use enables one), and this file's published library",
@@ -387,6 +394,50 @@ fn published_json(sel: &Selection, lib: &PublishedLibrary) -> Value {
         "collections": sel.collections.len(),
         "variables": m.variables.iter().filter(|v| v.published).count(),
     })
+}
+
+/// `library.setStickers`: mark the whole library, or pages, as offering board stickers.
+fn set_stickers(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "library.setStickers";
+    let flag = |key: &str| match get(p, key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(bad(cmd, format!("`{key}` is true or false"))),
+    };
+    let (library, on) = (flag("library")?, flag("stickers")?);
+    let doc = s.doc()?;
+    let pages: Vec<NodeId> = match get(p, "pages") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| id_of(v).filter(|id| doc.pages.contains(id)).ok_or_else(|| bad(cmd, format!("{v} is not a page of this file"))))
+            .collect::<Result<_>>()?,
+        Some(_) => return Err(bad(cmd, "`pages` is a list of page ids")),
+    };
+    if on.is_some() && pages.is_empty() {
+        return Err(bad(cmd, "`stickers` says what `pages` become: name the pages"));
+    }
+    let on = on.unwrap_or(true);
+    let marks = &doc.libraries.stickers;
+    let changed = library.is_some_and(|l| l != marks.library) || pages.iter().any(|pg| marks.pages.contains(pg) != on);
+    if changed {
+        let marks = &mut s.doc_mut()?.libraries_mut().stickers;
+        if let Some(l) = library {
+            marks.library = l;
+        }
+        for pg in pages {
+            if on {
+                marks.pages.insert(pg);
+            } else {
+                marks.pages.remove(&pg);
+            }
+        }
+    }
+    let doc = s.doc()?;
+    let marks = &doc.libraries.stickers;
+    // Pages deleted since they were marked are left out.
+    let pages: Vec<NodeId> = doc.pages.iter().filter(|pg| marks.pages.contains(pg)).copied().collect();
+    Ok(json!({"library": marks.library, "pages": pages}))
 }
 
 fn publish_cmd(s: &mut Session, p: &Value) -> Result<Value> {
