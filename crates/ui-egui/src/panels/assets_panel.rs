@@ -1,6 +1,6 @@
 //! The Assets tab: components as thumbnail tiles filed in folders (their page, the frames holding
-//! them, then the slashes in their names; a folder folds away), searched, clicked to place or
-//! dragged onto the canvas to drop an instance into the frame or auto layout slot under the pointer
+//! them, then the slashes in their names; a folder folds away), searched by name or description,
+//! clicked to place or dragged onto the canvas to drop an instance into the frame or auto layout slot under the pointer
 //! (with Alt held, onto an instance to swap it), and styles (click to apply to the selection), for
 //! this file, for every enabled library and for the built-in ones (under a heading of their own),
 //! with a "Library updates available" banner. The
@@ -86,12 +86,16 @@ struct Tile {
 }
 
 impl Tile {
-    /// Asset `id` of `doc` with its folder (the folders joined).
-    fn new(doc: &Document, id: NodeId, name: &str, set: bool) -> (String, Self) {
+    /// Asset `id` of `doc` with its folder (the folders joined), when search `q` finds it in its
+    /// name or its description.
+    fn found(doc: &Document, id: NodeId, name: &str, set: bool, q: &str) -> Option<(String, Self)> {
+        let (description, docs_url) = figcraft_engine::components::component_docs(doc, id);
+        if !matches(name, q) && !matches(&description, q) {
+            return None;
+        }
         let (folders, label) = library::asset_folder(doc, id);
         let label = if label.is_empty() { name.to_string() } else { label };
-        let (description, docs_url) = figcraft_engine::components::component_docs(doc, id);
-        (folders.join(" / "), Self { id, name: name.to_string(), label, set, hidden: library::hidden_name(name), description, docs_url })
+        Some((folders.join(" / "), Self { id, name: name.to_string(), label, set, hidden: library::hidden_name(name), description, docs_url }))
     }
 }
 
@@ -281,9 +285,7 @@ fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
 fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64)) -> Listing {
     let local = library::local_components(doc)
         .into_iter()
-        .filter_map(|id| {
-            doc.node(id).filter(|n| matches(&n.name, q)).map(|n| Tile::new(doc, id, &n.name, matches!(n.kind, NodeKind::ComponentSet { .. })))
-        })
+        .filter_map(|id| doc.node(id).and_then(|n| Tile::found(doc, id, &n.name, matches!(n.kind, NodeKind::ComponentSet { .. }), q)))
         .collect();
     let local_styles = library::local_styles(doc).filter(|s| matches(&s.name, q)).map(StyleRow::of).collect();
     let mut updates = 0;
@@ -298,7 +300,7 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64))
                 sec.name = m.name.clone();
                 sec.tiles = foldered(
                     &l.id,
-                    m.components.iter().filter(|a| a.published && matches(&a.name, q)).map(|a| Tile::new(&lib.doc, a.id, &a.name, a.set)).collect(),
+                    m.components.iter().filter(|a| a.published).filter_map(|a| Tile::found(&lib.doc, a.id, &a.name, a.set, q)).collect(),
                 );
                 sec.styles =
                     lib.doc.styles.iter().filter(|s| m.style(&s.id).is_some_and(|x| x.published) && matches(&s.name, q)).map(StyleRow::of).collect();
@@ -1557,4 +1559,59 @@ pub(crate) fn cached_thumbnails(ctx: &egui::Context) -> Vec<NodeId> {
     let mut out: Vec<NodeId> = thumbs.map.keys().filter(|(s, _)| *s == Source::Local).map(|(_, id)| *id).collect();
     out.sort();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use figcraft_engine::Session;
+    use serde_json::{Value, json};
+
+    use super::build_listing;
+    use crate::layers_drag_tests::Ui;
+
+    fn ok(s: &mut Session, cmd: &str, p: Value) -> Value {
+        s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
+    }
+
+    /// A component named `name` whose description is `description`.
+    fn component(s: &mut Session, name: &str, description: &str) -> Value {
+        let f = ok(s, "frame.create", json!({"width": 40, "height": 40, "name": name}))["id"].clone();
+        let c = ok(s, "component.create", json!({"ids": [f]}))["id"].clone();
+        ok(s, "node.set", json!({"id": c, "props": {"description": description}}));
+        c
+    }
+
+    /// The names of the local and library components search `q` lists.
+    fn found(u: &Ui, q: &str) -> (Vec<String>, Vec<String>) {
+        let doc = u.app.session.doc().unwrap();
+        let l = build_listing(&u.app, doc, q, (0, q.to_string(), 0));
+        let names = |f: &[super::Folder]| f.iter().flat_map(|f| f.tiles.iter().map(|t| t.name.clone())).collect();
+        (names(&l.local), l.libraries.iter().flat_map(|s| names(&s.tiles)).collect())
+    }
+
+    #[test]
+    fn search_finds_components_by_a_keyword_only_in_their_description() {
+        let dir = std::env::temp_dir().join(format!("figcraft-asset-description-search-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
+        let mut kit = Session::new();
+        component(&mut kit, "Kit button", "Use for the Zorblax checkout flow");
+        component(&mut kit, "Kit card", "Holds a summary");
+        ok(&mut kit, "library.publish", json!({}));
+        ok(&mut kit, "file.saveAs", json!({"path": path}));
+        let mut s = Session::new();
+        let local = component(&mut s, "Local button", "Primary action, zorblax variant");
+        component(&mut s, "Local card", "Holds a summary");
+        ok(&mut s, "library.add", json!({"path": path}));
+        s.libraries.load(&path).unwrap();
+        let mut u = Ui::new(s);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(found(&u, "zorblax"), (vec!["Local button".to_string()], vec!["Kit button".to_string()]));
+        let (all_local, all_kit) = found(&u, "");
+        assert!(all_local.len() == 2 && all_kit.iter().any(|n| n == "Kit card"), "an empty search lists everything: {all_local:?} {all_kit:?}");
+
+        ok(&mut u.app.session, "node.set", json!({"id": local, "props": {"description": "Primary action"}}));
+        assert_eq!(found(&u, "zorblax"), (vec![], vec!["Kit button".to_string()]), "only the local result goes");
+    }
 }
