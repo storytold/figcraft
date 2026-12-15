@@ -171,21 +171,48 @@ pub fn read(b: &mut dyn Backend, args: &Value) -> ToolResult {
     }
 }
 
+/// An offer the panel shows: the assets, and the layers they were found in and under (the ids the
+/// agent passed, or the selection then), which the panel lists them from again before writing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Offer {
+    pub assets: Vec<OfferedAsset>,
+    pub roots: Vec<u64>,
+}
+
+/// The layers an [`OFFER_TOOL`] call names: its `ids`, else the selection in the file the call
+/// reads, so the assets and the offer's roots come from the same layers.
+fn offer_roots(b: &mut dyn Backend, args: &Value) -> Result<Vec<u64>, String> {
+    let ids = match args.get("ids") {
+        None | Some(Value::Null) => {
+            let doc = b.call("document.inspect", json!({"depth": 0}))?;
+            doc.get("selection").cloned().unwrap_or(Value::Null)
+        }
+        Some(ids @ Value::Array(_)) => ids.clone(),
+        Some(_) => return Err("`ids` must be an array of layer ids".into()),
+    };
+    let id = |v: &Value| match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.parse::<figcraft_doc::NodeId>().ok().map(|n| n.0),
+        _ => None,
+    };
+    ids.as_array().map_or(Some(Vec::new()), |a| a.iter().map(id).collect()).ok_or_else(|| "`ids` must be an array of layer ids".into())
+}
+
 /// Run an [`OFFER_TOOL`] call: the assets `inspect.assets` lists, for the panel to offer, and what
 /// the model is told. Nothing is exported here.
-pub fn offer(b: &mut dyn Backend, args: &Value) -> (ToolResult, Vec<OfferedAsset>) {
-    let params = match args.get("ids") {
-        None | Some(Value::Null) => json!({}),
-        Some(ids @ Value::Array(_)) => json!({"ids": ids}),
-        Some(_) => return (ToolResult::error("`ids` must be an array of layer ids"), Vec::new()),
+pub fn offer(b: &mut dyn Backend, args: &Value) -> (ToolResult, Offer) {
+    let roots = match offer_roots(b, args) {
+        Ok(r) if r.is_empty() => return (ToolResult::error("no layers: select the layers or pass their ids"), Offer::default()),
+        Ok(r) => r,
+        Err(e) => return (ToolResult::error(e), Offer::default()),
     };
-    let listed = match b.call("engine.execute", json!({"command": "inspect.assets", "params": params})) {
+    let listed = match b.call("engine.execute", json!({"command": "inspect.assets", "params": {"ids": roots}})) {
         Ok(v) => v,
-        Err(e) => return (ToolResult::error(e), Vec::new()),
+        Err(e) => return (ToolResult::error(e), Offer::default()),
     };
     let assets: Vec<OfferedAsset> = listed.get("assets").cloned().and_then(|a| serde_json::from_value(a).ok()).unwrap_or_default();
     if assets.is_empty() {
-        return (ToolResult::error("no assets there: no export settings, icons or images; select the layers or pass their ids"), assets);
+        return (ToolResult::error("no assets there: no export settings, icons or images; select the layers or pass their ids"), Offer::default());
     }
     let names: Vec<Value> = assets.iter().map(|a| json!({"id": a.id, "name": a.name, "kind": a.kind, "exports": a.exports})).collect();
     let text = json!({
@@ -193,7 +220,7 @@ pub fn offer(b: &mut dyn Backend, args: &Value) -> (ToolResult, Vec<OfferedAsset
         "assets": names,
         "note": "Shown to the user with an Export button. Nothing is written until they click it."
     });
-    (ToolResult::json(&text), assets)
+    (ToolResult::json(&text), Offer { assets, roots })
 }
 
 #[cfg(test)]
@@ -216,6 +243,48 @@ mod tests {
             assert!(!names.contains(&editing), "{editing} is left out");
         }
         assert!(names.contains(&READ_TOOL) && names.contains(&OFFER_TOOL) && names.contains(&"design_context"), "{names:?}");
+    }
+
+    /// The window, as far as an offer reads it: commands run on `0`, and its selection.
+    struct Window(figcraft_engine::Session);
+
+    impl Backend for Window {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            match method {
+                "engine.execute" => self.0.execute(params["command"].as_str().unwrap_or_default(), &params["params"]).map_err(|e| e.to_string()),
+                "document.inspect" => Ok(json!({"selection": self.0.selection()})),
+                m => Err(format!("{m} isn't read here")),
+            }
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "test".into()
+        }
+    }
+
+    #[test]
+    fn an_offer_keeps_the_layers_it_looked_in_not_only_the_assets_it_found() {
+        let mut s = figcraft_engine::Session::new();
+        let frame = s.execute("node.create", &json!({"type": "frame", "name": "Card", "width": 100, "height": 100})).expect("a frame")["id"]
+            .as_u64()
+            .expect("its id");
+        let child = s.execute("node.create", &json!({"type": "frame", "name": "Logo", "parent": frame, "width": 20, "height": 20})).expect("a child")
+            ["id"]
+            .as_u64()
+            .expect("its id");
+        s.execute("export.add", &json!({"ids": [child]})).expect("an export setting");
+        s.execute("select.set", &json!({"ids": [frame]})).expect("the frame selected");
+        let mut window = Window(s);
+        for args in [json!({}), json!({"ids": [frame.to_string()]})] {
+            let (result, offer) = offer(&mut window, &args);
+            assert!(!result.is_error, "{args}: {}", result.first_text());
+            assert_eq!(offer.assets.iter().map(|a| a.id).collect::<Vec<_>>(), vec![child], "{args}: the asset under the frame");
+            assert_eq!(offer.roots, vec![frame], "{args}: the frame it was found in, the selection or the id given");
+        }
+        window.0.execute("select.none", &json!({})).expect("nothing selected");
+        assert!(offer(&mut window, &json!({})).0.is_error, "nothing to look in");
     }
 
     #[test]

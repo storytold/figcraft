@@ -162,8 +162,11 @@ fn handle_gated(server: &mut figcraft_mcp::Server, own: &mut Remote, gate: &Gate
         return refuse(format!("Not run: {reason}"));
     }
     if name == crate::readonly::READ_TOOL || name == crate::readonly::OFFER_TOOL {
-        let (result, assets) =
-            if name == crate::readonly::OFFER_TOOL { crate::readonly::offer(own, &args) } else { (crate::readonly::read(own, &args), Vec::new()) };
+        let (result, offer) = if name == crate::readonly::OFFER_TOOL {
+            crate::readonly::offer(own, &args)
+        } else {
+            (crate::readonly::read(own, &args), Default::default())
+        };
         (gate.sink)(ChatEvent::ToolEnd {
             id: call_id,
             name: name.clone(),
@@ -171,8 +174,8 @@ fn handle_gated(server: &mut figcraft_mcp::Server, own: &mut Remote, gate: &Gate
             title: crate::session::tool_title(&name, &args),
             text: crate::session::summarize(result.first_text()),
         });
-        if !assets.is_empty() {
-            (gate.sink)(ChatEvent::ExportOffer(assets));
+        if !offer.assets.is_empty() {
+            (gate.sink)(ChatEvent::ExportOffer(offer));
         }
         if let Some((language, code)) = crate::readonly::shown_code(&name, &args, &result) {
             (gate.sink)(ChatEvent::Code { language, code });

@@ -82,8 +82,9 @@ pub enum Entry {
         /// setting. Export writes exactly these, or nothing ([`bind_offers`]).
         #[serde(skip)]
         jobs: Option<Vec<OfferedJob>>,
-        /// The layers the files are worked out from, in [`offer_ids`] order: those the agent
-        /// offered. Kept as they were when a refresh lists more, so the card, a refresh and the
+        /// The layers the files are worked out from, in [`offer_ids`] order: those the agent's
+        /// offer looked in (the ids it passed, or the selection then), not only the assets it
+        /// found. Kept as they were when a refresh lists more, so the card, a refresh and the
         /// export walk the same layers in the same order (and number repeated names alike).
         #[serde(skip)]
         roots: Vec<u64>,
@@ -549,9 +550,9 @@ impl Chat {
             ChatEvent::Permission { id: _, name, args, reason, reply } => {
                 self.approvals.push(Approval { reason, name, args, reply });
             }
-            ChatEvent::ExportOffer(assets) => {
-                let roots = offer_ids(&assets);
-                self.entries.push(Entry::Exports { assets, document: self.document, jobs: None, roots });
+            ChatEvent::ExportOffer(offer) => {
+                let roots = offer_ids(offer.roots);
+                self.entries.push(Entry::Exports { assets: offer.assets, document: self.document, jobs: None, roots });
             }
             ChatEvent::Code { language, code } => self.entries.push(Entry::Code { language, code }),
             ChatEvent::Usage(u) => self.usage = u,
@@ -723,8 +724,9 @@ impl Chat {
             if let Some(window) = self.window {
                 params["window"] = json!(window);
             }
+            // A window capture names it too: admission refuses one showing another file by then.
             if let Some(document) = self.document
-                && matches!(call.method.as_str(), "engine.execute" | "document.inspect" | "node.get" | "ui.render")
+                && matches!(call.method.as_str(), "engine.execute" | "document.inspect" | "node.get" | "ui.render" | "ui.screenshot")
             {
                 params["document"] = json!(document);
             }
@@ -1186,12 +1188,13 @@ impl Chat {
     }
 
     /// Whether the answer's changes at entry `i` can be undone now: the last answer with changes,
-    /// made in this run, on the document in front, with nothing done since.
+    /// made in this run, on the document in front, with nothing done since, outside Developer Mode.
     pub(crate) fn can_undo(&self, i: usize) -> bool {
         let last = self.entries.iter().rposition(|e| matches!(e, Entry::Changes { .. }));
         match self.entries.get(i) {
             Some(Entry::Changes { steps, depth, undone: false, live: true, .. }) => {
                 !self.running
+                    && !self.read_only
                     && last == Some(i)
                     && *steps > 0
                     && self.left_by(i)
@@ -1207,11 +1210,13 @@ impl Chat {
         matches!((&self.answer_doc, &self.doc_now), (Some((at, left)), Some(now)) if *at == i && Arc::ptr_eq(left, now))
     }
 
-    /// Whether the undone changes at entry `i` can come back: nothing was done since the undo.
-    fn can_redo(&self, i: usize) -> bool {
+    /// Whether the undone changes at entry `i` can come back: nothing was done since the undo, and
+    /// the window isn't in Developer Mode.
+    pub(crate) fn can_redo(&self, i: usize) -> bool {
         match self.entries.get(i) {
             Some(Entry::Changes { steps, depth, undone: true, live: true, .. }) => {
                 !self.running
+                    && !self.read_only
                     && self.left_by(i)
                     && self.history_now.is_some_and(|(uid, (d, r))| Some(uid) == self.document && d + steps == *depth && r >= *steps)
             }
@@ -1603,7 +1608,7 @@ impl Chat {
                     ui.add_space(6.0);
                 }
                 entry @ Entry::Changes { .. } => {
-                    if let Some(a) = changes_row(ui, t, entry, self.can_undo(i), self.can_redo(i), i) {
+                    if let Some(a) = changes_row(ui, t, entry, self.can_undo(i), self.can_redo(i), self.read_only, i) {
                         *action = Some(a);
                     }
                 }
@@ -2569,7 +2574,7 @@ fn layer_count(n: usize) -> String {
 }
 
 /// The line after an answer that changed the canvas: what it changed, Show, and Undo or Redo.
-fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo: bool, i: usize) -> Option<Action> {
+fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo: bool, read_only: bool, i: usize) -> Option<Action> {
     let Entry::Changes { layers, steps, undone, .. } = entry else { return None };
     let (steps, undone) = (*steps, *undone);
     let mut picked = None;
@@ -2598,6 +2603,8 @@ fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo:
                 } else if steps > 0 {
                     let hint = if can_undo {
                         tr("Undo every change this answer made")
+                    } else if read_only {
+                        tr("Developer Mode only inspects: switch to Design (Shift+D) to edit")
                     } else {
                         tr("Only the last answer can be undone here, while nothing else changed since. Use Edit > Undo for single steps.")
                     };
@@ -2633,17 +2640,18 @@ fn offered_row(ui: &mut Ui, t: &Tokens, line: &str) {
 pub(crate) fn offer_rows(assets: &[figcraft_agent::readonly::OfferedAsset], jobs: Option<&[OfferedJob]>) -> Vec<String> {
     let row = |file: &str, s: &figcraft_doc::ExportSetting| format!("{file} · {} {}", s.format.label(), s.size.label());
     match jobs {
-        Some([(_, file, s)]) => vec![row(suggested_name(file), s)],
-        Some(jobs) => jobs.iter().map(|(_, file, s)| row(file, s)).collect(),
+        Some([(_, _, file, s)]) => vec![row(suggested_name(file), s)],
+        Some(jobs) => jobs.iter().map(|(_, _, file, s)| row(file, s)).collect(),
         None => assets.iter().map(|a| format!("{} · {}", a.name, a.exports.join(", "))).collect(),
     }
 }
 
 /// The files the agent offered to export (entry `n`), each with its format and size, and the
 /// Export button that writes them: the first few at once, the rest under a header that opens to
-/// list every one. `true` when Export was clicked.
+/// list every one. `true` when Export was clicked. With no files left, it says so and offers no
+/// Export.
 fn exports_card(ui: &mut Ui, t: &Tokens, rows: &[String], n: usize) -> bool {
-    let title = tr("Ready to export");
+    let title = if rows.is_empty() { tr("Nothing to export") } else { tr("Ready to export") };
     let mut clicked = false;
     card(ui, t, title, false, |ui| {
         let resp = ui.label(RichText::new(title).font(semibold(11.0)).color(t.text));
@@ -2662,9 +2670,14 @@ fn exports_card(ui: &mut Ui, t: &Tokens, rows: &[String], n: usize) -> bool {
                 });
             });
         }
+        if rows.is_empty() {
+            return;
+        }
         ui.add_space(6.0);
         clicked = primary_button(ui, t, tr("Export"));
-        ui.label(RichText::new(tr("Nothing is written until you export.")).font(regular(10.0)).color(t.text_tertiary));
+        let notice = tr("Nothing is written until you export.");
+        let resp = ui.label(RichText::new(notice).font(regular(10.0)).color(t.text_secondary));
+        a11y::label(&resp, notice);
     });
     clicked
 }
@@ -3863,8 +3876,10 @@ pub(crate) fn tone_dial(ui: &mut Ui, t: &Tokens, tone: &mut [f64; 2], ready: boo
 }
 
 /// Undo (or redo) the canvas changes of the answer at entry `i`, all its steps at once.
-fn undo_changes(app: &mut FigApp, i: usize, undo: bool) {
+pub(crate) fn undo_changes(app: &mut FigApp, i: usize, undo: bool) {
     app.chat.finish_turn(&app.session);
+    // The window's mode now, not as the panel last drew it: Developer Mode changes nothing.
+    app.chat.set_read_only(developer_mode(app));
     if !(if undo { app.chat.can_undo(i) } else { app.chat.can_redo(i) }) {
         return;
     }
@@ -3924,8 +3939,9 @@ pub(crate) fn refuse_in_developer_mode(app: &FigApp, method: &str, p: &Value) ->
     Ok(Some(params))
 }
 
-/// One file an offered list stands for: the layer, the file name and the export setting.
-pub(crate) type OfferedJob = (u64, String, figcraft_doc::ExportSetting);
+/// One file an offered list stands for: the layer, its token (a layer remade under the same id,
+/// as undo can, is another layer), the file name and the export setting.
+pub(crate) type OfferedJob = (u64, figcraft_doc::NodeGuid, String, figcraft_doc::ExportSetting);
 
 /// An offered list (sorted by id) and the files it stands for.
 type Offered = (Vec<figcraft_agent::readonly::OfferedAsset>, Vec<OfferedJob>);
@@ -3938,7 +3954,8 @@ fn offered_now(app: &FigApp, uid: u64, ids: &[u64]) -> Option<Offered> {
     let mut assets: Vec<figcraft_agent::readonly::OfferedAsset> =
         serde_json::to_value(figcraft_engine::devinspect::assets(doc, &ids)).ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     assets.sort_by_key(|a| a.id);
-    let jobs = figcraft_engine::devinspect::asset_jobs(doc, &ids).into_iter().map(|j| (j.id.0, j.file, j.setting)).collect();
+    let guid = |id| doc.node(id).map_or(figcraft_doc::NodeGuid::ZERO, |n| n.guid);
+    let jobs = figcraft_engine::devinspect::asset_jobs(doc, &ids).into_iter().map(|j| (j.id.0, guid(j.id), j.file, j.setting)).collect();
     Some((assets, jobs))
 }
 
@@ -3965,6 +3982,13 @@ pub(crate) fn bind_offers(app: &mut FigApp) {
 fn reoffer(app: &mut FigApp, i: usize, uid: u64, now: Option<Offered>) {
     let Some((listed, files)) = now.filter(|(listed, _)| !listed.is_empty()) else {
         app.chat.error = Some(tr("Those layers are no longer in this file.").to_string());
+        // The card offers nothing to export any more.
+        if let Some(Entry::Exports { assets, document: Some(d), jobs, .. }) = app.chat.entries.get_mut(i)
+            && *d == uid
+        {
+            assets.clear();
+            *jobs = Some(Vec::new());
+        }
         return;
     };
     app.chat.error = Some(tr("The assets changed since this list was made: check it and click Export again.").to_string());
@@ -4005,7 +4029,7 @@ pub(crate) fn export_offered(app: &mut FigApp, i: usize) {
     };
     match files.as_slice() {
         [] => {}
-        [(id, file, setting)] => {
+        [(id, _, file, setting)] => {
             let (id, setting, name) = (figcraft_doc::NodeId(*id), setting.clone(), suggested_name(file).to_string());
             crate::export_panel::save_one_if(app, &[id], &setting, &name, move |app| still_confirmed(app, i, uid, &ids, &files));
         }
@@ -4018,8 +4042,7 @@ pub(crate) fn export_offered(app: &mut FigApp, i: usize) {
 
 /// The layers an offer is made of, in the one order its files are worked out in (by id): kept as
 /// the card's roots, so the card, a refresh and the export number repeated names (" 2") alike.
-fn offer_ids(assets: &[figcraft_agent::readonly::OfferedAsset]) -> Vec<u64> {
-    let mut ids: Vec<u64> = assets.iter().map(|a| a.id).collect();
+fn offer_ids(mut ids: Vec<u64>) -> Vec<u64> {
     ids.sort_unstable();
     ids.dedup();
     ids
@@ -4032,14 +4055,17 @@ fn suggested_name(file: &str) -> &str {
 }
 
 /// After the save dialog or folder picker: the offer at entry `i` still stands for `files` in file
-/// `uid`, and that file is in front. Otherwise nothing is written, and the card shows what it is
-/// now, to be confirmed again.
+/// `uid`, and that file is in front: the one the person has in front, not the one the dialog put
+/// there to finish ([`FigApp::dialog_front`]). Otherwise nothing is written, and the card shows
+/// what it is now, to be confirmed again.
 fn still_confirmed(app: &mut FigApp, i: usize, uid: u64, ids: &[u64], files: &[OfferedJob]) -> bool {
     let now = offered_now(app, uid, ids);
-    if app.session.ds().ok().map(|d| d.uid) != Some(uid) {
+    if app.dialog_front.or_else(|| app.session.ds().ok().map(|d| d.uid)) != Some(uid) {
         app.chat.error = Some(tr("Open the file this list came from to export it.").to_string());
         false
     } else if now.as_ref().is_some_and(|(_, now)| now == files) {
+        // Written as confirmed: an earlier "check it and click Export again" no longer applies.
+        app.chat.error = None;
         true
     } else {
         reoffer(app, i, uid, now);

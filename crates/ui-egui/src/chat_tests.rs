@@ -692,13 +692,13 @@ fn two_assets(tag: &str) -> Option<(crate::FigApp, std::path::PathBuf, Vec<u64>)
     Some((crate::FigApp::new(s, Box::new(Folder(dir.clone()))), dir, ids))
 }
 
-/// The agent offers the assets of `ids` in the file in front, as `offer_export` does in a turn:
-/// the card's index.
+/// The agent offers the assets in and under `ids` in the file in front, as `offer_export` does in
+/// a turn: the card's index.
 fn offer(app: &mut crate::FigApp, ids: &[u64]) -> Option<usize> {
     let listed = app.session.execute("inspect.assets", &json!({"ids": ids})).ok()?;
     let assets: Vec<figcraft_agent::readonly::OfferedAsset> = serde_json::from_value(listed["assets"].clone()).ok()?;
     app.chat.begin_turn(&app.session);
-    app.chat.apply(figcraft_agent::ChatEvent::ExportOffer(assets));
+    app.chat.apply(figcraft_agent::ChatEvent::ExportOffer(figcraft_agent::readonly::Offer { assets, roots: ids.to_vec() }));
     // As the frame that shows it does.
     crate::chat::bind_offers(app);
     app.chat.entries.iter().rposition(|e| matches!(e, Entry::Exports { .. }))
@@ -769,7 +769,151 @@ fn an_asset_added_after_the_offer_is_shown_before_anything_is_exported() {
     crate::chat::export_offered(&mut app, i);
     app.poll_dialog(&egui::Context::default());
     assert_eq!(files_in(&dir), 3, "every listed asset, the new one included");
+    assert!(app.chat.error.is_none(), "the request to click again is gone: {:?}", app.chat.error);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_offer_made_on_a_frame_without_export_settings_refreshes_when_another_child_gains_one() {
+    let dir = std::env::temp_dir().join(format!("figcraft-agent-offer-parent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = figcraft_engine::Session::new();
+    let frame = node(&mut s, json!({"type": "frame", "name": "Card", "width": 100, "height": 100})).expect("a frame");
+    let mut children = Vec::new();
+    for name in ["Logo", "Badge"] {
+        children.push(node(&mut s, json!({"type": "frame", "name": name, "parent": frame, "width": 20, "height": 20})).expect("a child"));
+    }
+    s.execute("export.add", &json!({"ids": [children[0]]})).expect("an export setting");
+    let mut app = crate::FigApp::new(s, Box::new(Folder(dir.clone())));
+    // The agent looked in the frame: one asset under it.
+    let i = offer(&mut app, &[frame]).expect("the offer is a card");
+    assert_eq!(card_rows(&app, i).len(), 1);
+
+    app.session.execute("export.add", &json!({"ids": [children[1]]})).expect("a second asset under the frame");
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    assert!(!dir.exists() || files_in(&dir) == 0, "the list changed: nothing is written");
+    assert_eq!(card_rows(&app, i).len(), 2, "the card lists both: {:?}", card_rows(&app, i));
+
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(files_in(&dir), 2, "the confirmed list is written whole");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_layer_remade_under_the_offered_id_needs_a_fresh_confirmation() {
+    let dir = std::env::temp_dir().join(format!("figcraft-agent-offer-remade-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(Folder(dir.clone())));
+    let make = |app: &mut crate::FigApp| {
+        let id = node(&mut app.session, json!({"type": "frame", "name": "Logo", "width": 32, "height": 32}))?;
+        app.session.execute("export.add", &json!({"ids": [id]})).ok()?;
+        Some(id)
+    };
+    let id = make(&mut app).expect("an asset");
+    let i = offer(&mut app, &[id]).expect("the offer is a card");
+    // Undone, and made again: the same id, name and setting, but another layer.
+    for _ in 0..2 {
+        app.session.execute("edit.undo", &json!({})).expect("undone");
+    }
+    assert_eq!(make(&mut app), Some(id), "the id is reused");
+
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(files_in(&dir), 0, "the confirmed layer is gone: nothing is written");
+    assert!(app.chat.error.is_some(), "and the panel says why");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_file_switched_to_while_the_picker_is_open_stops_the_export() {
+    // Several files (a folder picker) and one file (a save dialog).
+    for several in [true, false] {
+        let (mut app, dir, ids) = two_assets(if several { "switch-folder" } else { "switch-save" }).expect("a file with two assets");
+        let ids = if several { ids } else { ids[..1].to_vec() };
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let i = offer(&mut app, &ids).expect("the offer is a card");
+        crate::chat::export_offered(&mut app, i);
+        // The picker is open: the person brings another file to the front.
+        app.session.execute("file.new", &json!({})).expect("another file in front");
+        let front = app.session.ds().map(|d| d.uid).ok();
+        app.poll_dialog(&egui::Context::default());
+        assert_eq!(files_in(&dir), 0, "{several}: nothing is written from a file no longer in front");
+        assert!(app.chat.error.is_some(), "{several}: and the panel says why");
+        assert_eq!(app.session.ds().map(|d| d.uid).ok(), front, "{several}: the file in front stays");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_card_whose_layers_are_gone_offers_no_export() {
+    let (mut app, dir, ids) = two_assets("gone").expect("a file with two assets");
+    let i = offer(&mut app, &ids).expect("the offer is a card");
+    app.session.execute("node.delete", &json!({"ids": ids})).expect("deleted");
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(files_in(&dir), 0, "nothing is written");
+    assert!(card_rows(&app, i).is_empty(), "the card lists nothing to export: {:?}", card_rows(&app, i));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_answer_is_not_undone_or_redone_from_developer_mode() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    app.chat.begin_turn(&app.session);
+    agent_node(&mut app.chat, &mut app.session, json!({"type": "rectangle", "width": 20, "height": 20})).expect("created");
+    app.chat.apply(ChatEvent::Done { stopped: false });
+    app.chat.finish_turn(&app.session);
+    let at = app.chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("a changes line");
+
+    // Undo, then Redo: each refused in Developer Mode, and working again back in Design.
+    for undo in [true, false] {
+        let before = app.session.undo_depth();
+        app.ui.right_tab = crate::RightTab::Inspect;
+        crate::chat::undo_changes(&mut app, at, undo);
+        assert_eq!(app.session.undo_depth(), before, "{undo}: Developer Mode leaves the file and its history as they are");
+        assert!(!app.chat.can_undo(at) && !app.chat.can_redo(at), "{undo}: and offers neither");
+        app.ui.right_tab = crate::RightTab::Design;
+        crate::chat::undo_changes(&mut app, at, undo);
+        assert_ne!(app.session.undo_depth(), before, "{undo}: in Design it works");
+    }
+}
+
+#[test]
+fn a_window_capture_is_pinned_to_the_turns_file() {
+    let mut s = figcraft_engine::Session::empty();
+    for n in ["A", "B"] {
+        s.execute("file.new", &json!({"name": n})).expect("a file");
+    }
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.app.session.active = 0;
+    let (bridge, remote) = figcraft_agent::bridge::pair("Test Agent", Arc::new(|| {}));
+    u.app.chat.bridge = Some(bridge);
+    u.app.chat.begin_turn(&u.app.session);
+    let a = u.app.chat.document.expect("the turn's file");
+    // The person switches to B before the capture reaches the window.
+    u.app.session.active = 1;
+    let agent = std::thread::spawn(move || {
+        let render = remote.request("ui.render", json!({}));
+        let shot = remote.request("ui.screenshot", json!({}));
+        (render, shot)
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !agent.is_finished() && Instant::now() < deadline {
+        let calls = u.app.chat.take_bridge_calls(None, false);
+        for c in &calls {
+            assert_eq!(c.params["document"], json!(a), "{} reads the turn's file", c.method);
+        }
+        u.app.control_queue.extend(calls);
+        u.frame(vec![]);
+        u.app.chat.pump();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(agent.is_finished(), "both calls were answered");
+    let (_, shot) = agent.join().expect("the agent thread");
+    assert!(shot.is_err(), "a capture of B is not handed to A's conversation: {shot:?}");
 }
 
 /// The file names an export into `dir` wrote.

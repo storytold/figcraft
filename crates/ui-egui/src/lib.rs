@@ -1233,6 +1233,9 @@ pub struct FigApp {
     restore: restore::Restore,
     /// Native dialogs complete asynchronously so their modal event loop never re-enters winit.
     pending_dialog: Option<PendingDialog>,
+    /// While a dialog's continuation runs with its pinned file put in front: the file the person
+    /// had in front ([`FigApp::poll_dialog`]).
+    pub(crate) dialog_front: Option<u64>,
     /// The latest UI context schedules the first poll and wakes the app when a dialog completes.
     ui_context: Option<egui::Context>,
     /// The automation roots the app was started with: every frame and control request runs

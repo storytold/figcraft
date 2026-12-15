@@ -415,17 +415,21 @@ and a note in its instructions saying so:
   properties, the comparisons (`dev.compare` since a frame was marked ready for dev or since a saved
   version, `version.compare` for the whole file), `version.list`, `inspect.assets`,
   `inspect.readyForDev`, comments, variables and styles;
-- `offer_export`, which lists the assets in and under layers (export settings, icons as SVG, images
-  as PNG) as a card in the conversation with an **Export** button. The card shows the first few
+- `offer_export`, which lists the assets in and under layers (the ids it names, else the selection
+  then; export settings, icons as SVG, images as PNG) as a card in the conversation with an
+  **Export** button. The card keeps those layers, not only the assets found, so a refresh finds an
+  asset added under them later. The card shows the first few
   files, each by the whole name it will be written under with its format and size (one file: the
   name its save dialog suggests), and a header that opens to list every one.
   Nothing is written until the person clicks Export; the click writes the files the card stood
   for when it was shown (each layer, file name and setting), a save dialog for one file, a folder
-  for several. It works only while the file the list came from is in front; a card read back from
+  for several. It works only while the file the list came from is in front, also when the dialog
+  closes (switching to another file while it is open writes nothing); a card read back from
   an earlier session can't be told from another file of the same name, so the agent is asked again.
-  If the files changed since (one added under a listed frame, one gone, a new suffix or format),
-  also while the save dialog or folder picker was open, nothing is written: the card shows the list as it is now,
-  to be confirmed again.
+  If the files changed since (one added under a listed frame, one gone, a new suffix or format, or
+  a layer undone and made again under the same id), also while the save dialog or folder picker was
+  open, nothing is written: the card shows the list as it is now, to be confirmed again. When none
+  of its assets are left, the card says there is nothing to export and has no Export button.
 
 Asking for a frame's React code shows `inspect.code`'s text whole, in a code block with Copy,
 however much of it the model is sent (a tool result is clipped for the model). Asking what changed
@@ -435,7 +439,9 @@ Any other tool is refused with a message saying Developer Mode only inspects. Th
 the model remembers from earlier in the conversation, and a call made after the person switched to
 Developer Mode during a turn. A turn works in the window whose panel sends it, whichever window
 has focus, and its mode is taken from that window when it is sent and goes with it: a turn sent in Developer Mode stays read-only to its end, even if the
-person switches back to Design meanwhile. FigCraft checks every call the agent makes, whether the
+person switches back to Design meanwhile. A turn sent in Design that continues after the window
+switches to Developer Mode sends its next requests with the reading tools and the mode note.
+FigCraft checks every call the agent makes, whether the
 Agent tab is showing or not, against the mode of the window the turn works in (not the main
 window's), and runs only reads while either holds. Each call is checked again by the window it
 reaches, with that window's own mode, before anything starts, also a call that waited for a later
@@ -524,7 +530,7 @@ frame that only holds it, pages and library copies are left out.
   **Undo**. Undo walks back every undo step the answer made at once, and is offered only for the
   last answer, made in this run of the app, on the document in front, while nothing else changed
   since (otherwise its hint points to Edit › Undo). After it, **Redo** brings the changes back on
-  the same terms.
+  the same terms. Neither works in Developer Mode.
 
 ## The seams: every line this module adds to upstream files
 

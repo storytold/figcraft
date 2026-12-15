@@ -56,7 +56,7 @@ pub enum ChatEvent {
     /// The agent wants to do something outside the canvas; `reply` takes the person's answer.
     Permission { id: String, name: String, args: Value, reason: String, reply: Sender<bool> },
     /// Assets the agent offers to export (Developer Mode): written only when the person confirms.
-    ExportOffer(Vec<crate::readonly::OfferedAsset>),
+    ExportOffer(crate::readonly::Offer),
     /// Code a layer's `inspect.code` returned (Developer Mode), whole: shown as it is, however
     /// much of it the model was sent.
     Code { language: String, code: String },
@@ -91,6 +91,9 @@ pub struct Agent {
     pub read_only: Arc<AtomicBool>,
     /// The running turn started in Developer Mode (shared with a command-line agent's endpoint).
     turn_read_only: Arc<AtomicBool>,
+    /// Developer Mode for the request being made ([`Self::instructions`]): the turn started in it
+    /// or the window is in it now, read once so its budget and body agree.
+    request_read_only: bool,
     did_edit: bool,
     reviewed: bool,
     /// The panel's event stream, for tool calls a command-line agent makes over MCP (they arrive
@@ -164,6 +167,7 @@ impl Agent {
             review: Arc::new(AtomicBool::new(true)),
             read_only: Arc::new(AtomicBool::new(false)),
             turn_read_only: Arc::new(AtomicBool::new(false)),
+            request_read_only: false,
             did_edit: false,
             reviewed: false,
             sink: None,
@@ -237,6 +241,7 @@ impl Agent {
     ) -> Result<(), String> {
         let context = context.filter(|c| !c.trim().is_empty());
         self.turn_read_only.store(read_only, Ordering::Relaxed);
+        self.request_read_only = self.reading_only();
         if self.provider.kind.is_cli() {
             let prompt = context.map_or_else(|| text.to_string(), |c| format!("{c}\n\n{text}"));
             return self.run_cli_turn(&prompt, &images, out, cancel);
@@ -474,6 +479,8 @@ impl Agent {
     }
 
     fn stream(&mut self, out: &dyn Fn(ChatEvent), cancel: &Arc<AtomicBool>) -> Result<Step, String> {
+        // One mode for this request's budget, instructions and tools, as the window is now.
+        self.request_read_only = self.reading_only();
         let mut on_text = |t: &str| {
             out(ChatEvent::Text(t.to_string()));
         };
@@ -522,7 +529,7 @@ impl Agent {
             return denied(reason);
         }
         if call.name == crate::readonly::OFFER_TOOL {
-            let (result, assets) = crate::readonly::offer(&mut self.backend, &call.args);
+            let (result, offer) = crate::readonly::offer(&mut self.backend, &call.args);
             let text = crate::neutral::tool_output(&result).0;
             out(ChatEvent::ToolEnd {
                 id: call.id.clone(),
@@ -531,8 +538,8 @@ impl Agent {
                 title: tool_title(&call.name, &call.args),
                 text: summarize(&text),
             });
-            if !assets.is_empty() {
-                out(ChatEvent::ExportOffer(assets));
+            if !offer.assets.is_empty() {
+                out(ChatEvent::ExportOffer(offer));
             }
             return Block::ToolResult { id: call.id, name: call.name, ok: !result.is_error, text, images: vec![] };
         }
@@ -721,13 +728,10 @@ impl Agent {
         budget_chars(self.context_window(), self.output_limit(), self.overhead())
     }
 
-    /// The instructions and tools the running turn sends: the read-only ones in Developer Mode.
+    /// The instructions and tools the next request sends: the read-only ones while Developer Mode
+    /// holds ([`Self::reading_only`], taken once per request).
     fn instructions(&self) -> (&str, &[Value]) {
-        if self.turn_read_only.load(Ordering::Relaxed) {
-            (self.read_system.as_str(), self.read_tools.as_slice())
-        } else {
-            (self.system.as_str(), self.tools.as_slice())
-        }
+        if self.request_read_only { (self.read_system.as_str(), self.read_tools.as_slice()) } else { (self.system.as_str(), self.tools.as_slice()) }
     }
 
     /// Developer Mode holds for this call: the turn started in it, or the person turned it on since.
@@ -1793,6 +1797,35 @@ mod tests {
     }
 
     #[test]
+    fn a_mode_switch_mid_turn_reaches_the_next_request_and_a_developer_mode_turn_stays_read_only() {
+        for started_reading in [false, true] {
+            let live = Arc::new(AtomicBool::new(started_reading));
+            let switch = live.clone();
+            // The window switches mode while the first answer's tool call runs.
+            let (base, bodies) = stand_in(json!({"data": []}), move |n| {
+                if n == 1 {
+                    switch.store(!started_reading, Ordering::Relaxed);
+                    json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1",
+                        "function": {"name": crate::skills::TOOL_NAME, "arguments": "{\"name\":\"none\"}"}}]}, "finish_reason": "tool_calls"}]})
+                } else {
+                    json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]})
+                }
+            });
+            let mut agent = stand_in_agent(&base, "m");
+            agent.read_only = live;
+            let cancel = Arc::new(AtomicBool::new(false));
+            agent.run_turn("what is this?", None, &|_| {}, &cancel).expect("a turn");
+            let bodies: Vec<String> = bodies.try_iter().collect();
+            assert_eq!(bodies.len(), 2, "two requests");
+            let edits = |body: &str| offered_tools(body).iter().any(|t| mutating(t, &json!({})));
+            assert_eq!(edits(&bodies[0]), !started_reading, "the first request has the mode the turn was sent in");
+            // Started in Design: the switch reaches the next request. Started in Developer Mode: it holds.
+            assert!(!edits(&bodies[1]), "{started_reading}: the next request reads only: {:?}", offered_tools(&bodies[1]));
+            assert!(bodies[1].contains("Developer Mode is on"), "{started_reading}: and its instructions say so");
+        }
+    }
+
+    #[test]
     fn developer_mode_sends_no_tool_that_edits_and_leaving_it_gives_them_back() {
         let (base, bodies) = stand_in(json!({"data": []}), |_| json!({"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]}));
         let mut agent = stand_in_agent(&base, "m");
@@ -1932,7 +1965,7 @@ mod tests {
                 if let ChatEvent::ExportOffer(a) = e
                     && let Ok(mut o) = seen.lock()
                 {
-                    o.extend(a);
+                    o.extend(a.assets);
                 }
             };
             agent.run_turn("code, changes and the assets", None, &out, &Arc::new(AtomicBool::new(false)))
