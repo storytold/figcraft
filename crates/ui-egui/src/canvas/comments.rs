@@ -50,6 +50,9 @@ pub struct CommentUi {
     scroll_to_open: bool,
     /// The thread whose row the pointer is over in the Comments panel (its area shows).
     pub(crate) panel_hover: Option<u64>,
+    /// Where the open thread's popover was dragged to (screen), away from its pin: it then stays
+    /// open while the canvas is edited. Closing the thread brings it back beside its pin.
+    pub(crate) aside: Option<Pos2>,
 }
 
 impl Default for CommentUi {
@@ -67,6 +70,7 @@ impl Default for CommentUi {
             drag: None,
             scroll_to_open: false,
             panel_hover: None,
+            aside: None,
         }
     }
 }
@@ -81,6 +85,7 @@ impl CommentUi {
     pub fn show(&mut self, id: u64) {
         if self.open != Some(id) {
             self.reply.clear();
+            self.aside = None;
         }
         self.open = Some(id);
         self.draft = None;
@@ -91,6 +96,7 @@ impl CommentUi {
     /// Close the open thread and the draft.
     pub fn close(&mut self) {
         self.open = None;
+        self.aside = None;
         self.draft = None;
         self.editing = None;
         self.mention = MentionPick::default();
@@ -540,8 +546,9 @@ pub fn input(app: &mut FigApp, ctx: &egui::Context, pos: Pos2) -> bool {
             _ => {}
         }
     }
-    // A click elsewhere on the canvas closes an open thread (the Comment tool then starts a draft).
-    if pressed && app.ui.comments.open.is_some() {
+    // A click elsewhere on the canvas closes an open thread (the Comment tool then starts a draft),
+    // unless it was dragged aside to stay open while the design is edited.
+    if pressed && app.ui.comments.open.is_some() && app.ui.comments.aside.is_none() {
         app.ui.comments.close();
         return app.session.tool.tool != ToolId::Comment;
     }
@@ -1048,12 +1055,24 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     let mut pick = std::mem::take(&mut app.ui.comments.mention);
     let mut act: Option<Act> = None;
     let cx = ThreadCtx { c: &c, me: &me, people: &people };
-    egui::Area::new(Id::unique("comment_thread")).order(egui::Order::Foreground).fixed_pos(popover_pos(anchor, bounds)).show(ctx, |ui| {
+    let at = app.ui.comments.aside.unwrap_or_else(|| popover_pos(anchor, bounds));
+    let mut moved = Vec2::ZERO;
+    egui::Area::new(Id::unique("comment_thread")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
         popover_frame(&t).show(ui, |ui| {
             ui.set_width(POPOVER_W - 24.0);
+            // The header's free space drags the popover aside (its buttons, added later, take their
+            // own clicks).
+            let handle = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 24.0));
+            let grip = ui.interact(handle, Id::new(("comment_thread_move", id)), egui::Sense::drag());
+            if grip.dragged() {
+                moved = grip.drag_delta();
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if grip.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+            }
             // Header: resolve, more, close.
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(tr("Comment")).font(semibold(12.0)).color(t.text));
+                ui.add(egui::Label::new(egui::RichText::new(tr("Comment")).font(semibold(12.0)).color(t.text)).selectable(false));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icons::button(ui, Icon::Close, 24.0, false, tr("Close")).clicked() {
                         act = Some(Act::Close);
@@ -1101,6 +1120,11 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     app.ui.comments.reply = reply;
     app.ui.comments.editing = editing;
     app.ui.comments.mention = pick;
+    if moved != Vec2::ZERO {
+        // Kept inside `bounds` so its header stays in reach.
+        let max = (bounds.max - vec2(POPOVER_W, 32.0)).max(bounds.min);
+        app.ui.comments.aside = Some((at + moved).clamp(bounds.min, max));
+    }
     match act {
         Some(Act::Close) => app.ui.comments.close(),
         Some(Act::Edit(i, text)) => {

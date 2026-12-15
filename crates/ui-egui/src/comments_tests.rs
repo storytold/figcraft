@@ -263,6 +263,51 @@ fn shift_c_hides_the_pins_and_escape_closes_a_thread() {
     assert_eq!(comments(&u)["open"], Value::Null);
 }
 
+/// The open thread's popover on screen.
+fn popover(u: &Ui) -> egui::Rect {
+    u.ctx.memory(|m| m.area_rect(egui::Id::unique("comment_thread"))).expect("the thread is open")
+}
+
+#[test]
+fn a_thread_dragged_aside_stays_open_while_the_design_is_edited_and_reopens_at_its_pin() {
+    let mut s = Session::new();
+    let button = id(&s.execute("node.create", &json!({"type": "rectangle", "x": 100, "y": 100, "width": 120, "height": 40})).unwrap());
+    let c = add(&mut s, 150.0, 120.0, "Bigger button?", "Sam");
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 150, "cy": 120}));
+    click_pin(&mut u, 150.0, 120.0);
+    let beside = popover(&u);
+    // Drag it aside by its header.
+    let (from, to) = (beside.min + vec2(60.0, 20.0), beside.min + vec2(60.0, 320.0));
+    u.button(from, true);
+    for k in 1..=4 {
+        u.frame(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))]);
+    }
+    u.button(to, false);
+    u.frame(vec![]);
+    assert!(popover(&u).min.y > beside.min.y + 200.0, "{beside:?} -> {:?}", popover(&u));
+    // A click on the button selects it, and the thread stays open.
+    let p = u.app.to_screen(110.0, 110.0);
+    click(&mut u, p);
+    assert_eq!(u.app.session.selection(), vec![button]);
+    assert_eq!(comments(&u)["open"], c);
+    // It still takes a reply.
+    crate::comments::focus_reply(&u.ctx, c, 0);
+    u.frame(vec![Event::Text("On it".into())]);
+    key(&mut u, Key::Enter, Modifiers::NONE);
+    assert_eq!(u.app.session.doc().unwrap().comment(c).unwrap().messages().count(), 2);
+    assert!(popover(&u).min.y > beside.min.y + 200.0, "replying keeps it aside");
+    // Closed and opened again, it is back beside its pin.
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    assert_eq!(comments(&u)["open"], Value::Null);
+    click_pin(&mut u, 150.0, 120.0);
+    assert!(popover(&u).min.distance(beside.min) < 1.0, "{beside:?} vs {:?}", popover(&u));
+    // Not dragged aside, a click elsewhere closes it as before.
+    let p = u.app.to_screen(-100.0, 300.0);
+    click(&mut u, p);
+    assert_eq!(comments(&u)["open"], Value::Null);
+}
+
 #[test]
 fn arrows_step_through_the_threads_with_the_comment_tool() {
     let mut s = Session::new();
