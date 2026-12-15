@@ -486,13 +486,11 @@ fn removing_the_interaction_while_home_shows_closes_its_picker() {
     assert_eq!(set_value(&u, btn), json!("#55667788"), "the interaction that took its place is untouched");
 }
 
-/// The interaction the picker edits is replaced, while Home is shown, by one alike in all but its
-/// colour: back in the file, the picker closes rather than edit the replacement.
-#[test]
-fn replacing_the_interaction_with_a_like_one_closes_its_picker() {
+/// The interaction the picker edits is replaced, while Home is shown, by one made the same way
+/// with `value`: back in the file, the picker closes rather than edit the replacement.
+fn replace_while_home(value: &str) {
     let (mut u, btn, slot) = color_action();
     let add = |value: &str| json!({"id": btn, "action": {"type": "setVariable", "variable": "tint", "value": value}});
-    // Both made the same way, so they differ only in their colour.
     u.run("proto.interaction.remove", json!({"id": btn, "index": 0}));
     u.run("proto.interaction.add", add("#11223344"));
     crate::proto_panel::open_editor(&u.ctx, Some((btn, 0)));
@@ -505,47 +503,85 @@ fn replacing_the_interaction_with_a_like_one_closes_its_picker() {
     u.app.ui.home = true;
     u.frames(2, Vec::new);
     u.run("proto.interaction.remove", json!({"id": btn, "index": 0}));
-    u.run("proto.interaction.add", add("#55667788"));
+    u.run("proto.interaction.add", add(value));
     u.app.ui.home = false;
     u.frames(3, Vec::new);
     assert_eq!(u.app.ui.picker, None, "the picker closes once another interaction has its place");
-    assert_eq!(set_value(&u, btn), json!("#55667788"), "the replacement keeps its colour");
+    assert_eq!(set_value(&u, btn), json!(value), "the replacement keeps its colour");
+}
+
+/// A replacement alike in all but its colour.
+#[test]
+fn replacing_the_interaction_with_a_like_one_closes_its_picker() {
+    replace_while_home("#55667788");
+}
+
+/// A replacement identical to the interaction it replaces.
+#[test]
+fn replacing_the_interaction_with_an_identical_one_closes_its_picker() {
+    replace_while_home("#11223344");
+}
+
+/// Run `command` with `params` through the control channel, as an agent or script would.
+fn control(u: &mut Ui, command: &str, params: Value) {
+    let ctx = u.ctx.clone();
+    crate::control::handle(&mut u.app, &ctx, "engine.execute", &json!({"command": command, "params": params})).unwrap();
 }
 
 /// A control call that only reads, in the middle of an opacity scrub, leaves the whole drag one
-/// undo step.
+/// undo step: a read-only command, and the read form of one that can also edit.
 #[test]
 fn a_control_read_during_an_opacity_scrub_keeps_it_one_undo_step() {
-    let (mut u, btn, slot) = color_action();
-    let (scrubbed, at) = start_opacity_scrub(&mut u, btn, &slot);
-    let ctx = u.ctx.clone();
-    let call = json!({"command": "node.get", "params": {"id": btn}});
-    crate::control::handle(&mut u.app, &ctx, "engine.execute", &call).unwrap();
-    for k in 1..=3 {
-        u.frame(vec![Event::PointerMoved(at + egui::vec2(10.0 * k as f32, 0.0))]);
+    for (command, params) in [("node.get", json!({"id": "BTN"})), ("proto.settings", json!({}))] {
+        let (mut u, btn, slot) = color_action();
+        let (scrubbed, at) = start_opacity_scrub(&mut u, btn, &slot);
+        let params = if params["id"] == "BTN" { json!({"id": btn}) } else { params };
+        control(&mut u, command, params);
+        for k in 1..=3 {
+            u.frame(vec![Event::PointerMoved(at + egui::vec2(10.0 * k as f32, 0.0))]);
+        }
+        assert_ne!(set_value(&u, btn), scrubbed, "the drag goes on after {command}");
+        u.button(at + egui::vec2(30.0, 0.0), false);
+        u.frames(2, Vec::new);
+        assert!(u.app.session.undo().unwrap());
+        assert_eq!(set_value(&u, btn), json!("#11223344"), "one undo takes back the whole drag ({command})");
     }
-    assert_ne!(set_value(&u, btn), scrubbed, "the drag goes on after the read");
-    u.button(at + egui::vec2(30.0, 0.0), false);
-    u.frames(2, Vec::new);
-    assert!(u.app.session.undo().unwrap());
-    assert_eq!(set_value(&u, btn), json!("#11223344"), "one undo takes back the whole drag");
 }
 
-/// A control call during an opacity scrub (another edit of the prototype) is an undo step of its
-/// own: undoing it leaves the scrubbed opacity.
+/// A control edit during an opacity scrub (another edit of the prototype, alone or in a batch) is
+/// an undo step of its own: undoing it leaves the scrubbed opacity.
 #[test]
 fn a_control_call_during_an_opacity_scrub_is_its_own_undo_step() {
+    for batched in [false, true] {
+        let (mut u, btn, slot) = color_action();
+        let (scrubbed, at) = start_opacity_scrub(&mut u, btn, &slot);
+        let edit = json!({"ids": [btn], "index": 0, "durationMs": 500});
+        if batched {
+            control(&mut u, "command.batch", json!({"commands": [{"command": "proto.interaction.set", "params": edit}]}));
+        } else {
+            control(&mut u, "proto.interaction.set", edit);
+        }
+        u.button(at, false);
+        u.frames(2, Vec::new);
+        assert!(u.app.session.undo().unwrap());
+        assert_eq!(set_value(&u, btn), scrubbed, "the first undo takes back only the control call (batched: {batched})");
+        assert!(u.app.session.undo().unwrap());
+        assert_eq!(set_value(&u, btn), json!("#11223344"), "the next, the scrub (batched: {batched})");
+    }
+}
+
+/// An undo through the control channel in the middle of an opacity scrub takes back the scrub
+/// first, not the step before it.
+#[test]
+fn a_control_undo_during_an_opacity_scrub_takes_back_the_scrub() {
     let (mut u, btn, slot) = color_action();
-    let (scrubbed, at) = start_opacity_scrub(&mut u, btn, &slot);
-    let ctx = u.ctx.clone();
-    let call = json!({"command": "proto.interaction.set", "params": {"ids": [btn], "index": 0, "durationMs": 500}});
-    crate::control::handle(&mut u.app, &ctx, "engine.execute", &call).unwrap();
+    let name = |u: &Ui| u.app.session.doc().unwrap().node(btn).unwrap().name.clone();
+    u.run("object.rename", json!({"ids": [btn], "name": "Renamed"}));
+    let (_, at) = start_opacity_scrub(&mut u, btn, &slot);
+    control(&mut u, "edit.undo", json!({}));
+    assert_eq!(set_value(&u, btn), json!("#11223344"), "the undo takes back the opacity");
+    assert_eq!(name(&u), "Renamed", "and leaves the step before it");
     u.button(at, false);
-    u.frames(2, Vec::new);
-    assert!(u.app.session.undo().unwrap());
-    assert_eq!(set_value(&u, btn), scrubbed, "the first undo takes back only the control call");
-    assert!(u.app.session.undo().unwrap());
-    assert_eq!(set_value(&u, btn), json!("#11223344"), "the next, the scrub");
 }
 
 /// Two interactions on the layer set the colour at the same place: deleting the first while its

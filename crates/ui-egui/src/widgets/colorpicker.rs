@@ -359,40 +359,41 @@ fn finish_document(app: &mut FigApp, uid: u64) {
     app.session.active = active;
 }
 
-/// The interactions of a set variable value's layer. None when the layer is gone.
-fn set_variable_list(app: &FigApp, target: &PickerTarget) -> Option<Vec<figcraft_doc::proto::Interaction>> {
+/// A set variable value's layer as the document holds it. None when the layer is gone.
+fn set_variable_layer(app: &FigApp, target: &PickerTarget) -> Option<std::sync::Arc<figcraft_doc::Node>> {
     let PickerTarget::SetVariableValue { node, .. } = target else { return None };
-    Some(app.session.doc().ok()?.node(*node)?.interactions.clone())
+    app.session.doc().ok()?.node_arc(*node).cloned()
 }
 
-/// After the picker or a set variable colour row wrote a value: the layer's interactions as they
-/// are now are the ones an open set variable value's picker edits.
+/// After the picker or a set variable colour row wrote a value: the layer as it is now is the one
+/// an open set variable value's picker edits.
 pub(crate) fn rebase_set_variable(app: &mut FigApp) {
-    if let Some((target, _)) = app.ui.picker_interactions.take() {
-        app.ui.picker_interactions = set_variable_list(app, &target).map(|list| (target, list));
+    if let Some((target, _)) = app.ui.picker_layer.take() {
+        app.ui.picker_layer = set_variable_layer(app, &target).map(|layer| (target, layer));
     }
 }
 
-/// Tie a set variable value's picker, just opened from its swatch, to the file, page and
-/// interactions it was opened on, before a shortcut later in the frame can switch files.
+/// Tie a set variable value's picker, just opened from its swatch, to the file, page and layer it
+/// was opened on, before a shortcut later in the frame can switch files.
 pub(crate) fn bind_set_variable(app: &mut FigApp) {
     let Some(target @ PickerTarget::SetVariableValue { .. }) = app.ui.picker.clone() else { return };
     let Ok(ds) = app.session.ds() else { return };
     app.ui.picker_context = Some((target.clone(), ds.uid, ds.page, true));
-    app.ui.picker_interactions = set_variable_list(app, &target).map(|list| (target, list));
+    app.ui.picker_layer = set_variable_layer(app, &target).map(|layer| (target, layer));
 }
 
-/// Whether the interactions of a set variable value's layer changed, other than by the picker's
-/// or a colour row's own writes, since its picker opened: an undo, a redo or a removal may have put
+/// Whether a set variable value's layer was edited other than by the picker's or a colour row's
+/// own writes since its picker opened: an undo, a redo, a removal or a control call may have put
 /// another interaction or action where it points, however like the first, even while the picker
 /// was out of view. The picker then closes rather than edit whatever has that place now. A picker
 /// opened some other way starts from what it finds.
 fn set_variable_moved(app: &mut FigApp, target: &PickerTarget) -> bool {
-    let Some(list) = set_variable_list(app, target) else { return true };
-    match &app.ui.picker_interactions {
-        Some((t, before)) if t == target => *before != list,
+    let Some(layer) = set_variable_layer(app, target) else { return true };
+    match &app.ui.picker_layer {
+        // The record holds the layer, so an edit can't change it in place: it makes a new copy.
+        Some((t, before)) if t == target => !std::sync::Arc::ptr_eq(before, &layer),
         _ => {
-            app.ui.picker_interactions = Some((target.clone(), list));
+            app.ui.picker_layer = Some((target.clone(), layer));
             false
         }
     }
@@ -406,7 +407,7 @@ fn same_layers(a: &[NodeId], b: &[NodeId]) -> bool {
 fn clear_picker_ui(app: &mut FigApp) {
     app.ui.picker = None;
     app.ui.picker_context = None;
-    app.ui.picker_interactions = None;
+    app.ui.picker_layer = None;
     app.ui.picker_popover = None;
     app.ui.picker_button = None;
     app.ui.picker_button_id = None;

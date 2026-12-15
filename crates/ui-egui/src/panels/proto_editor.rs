@@ -737,6 +737,28 @@ pub fn end_scrub_step(session: &mut figcraft_engine::Session) -> bool {
     open
 }
 
+/// Run `f` (a control call) apart from an opacity scrub going on in the file in front: the scrub
+/// is settled first, so an edit, a batch or an undo `f` makes comes after the scrub's own step.
+/// When `f` changed neither the document nor its history (a read), the scrub goes on as one step.
+pub fn apart_from_scrub<T>(session: &mut figcraft_engine::Session, f: impl FnOnce(&mut figcraft_engine::Session) -> T) -> T {
+    let Some(scrub) = session.ds().ok().and_then(|d| d.interaction.clone()).filter(|i| i.label == SCRUB_LABEL) else { return f(session) };
+    let steps = |s: &figcraft_engine::Session| s.ds().map_or(0, |d| d.history.undo.len());
+    let before = steps(session);
+    let _ = session.commit_interaction();
+    let (doc, depth, after) = (session.ds().ok().map(|d| d.doc.clone()), session.undo_depth(), steps(session));
+    let r = f(session);
+    // Only the scrub's own step was added since (a shared file keeps its history elsewhere).
+    let read = after == before + 1
+        && steps(session) == after
+        && session.undo_depth() == depth
+        && session.ds().ok().zip(doc).is_some_and(|(d, doc)| std::sync::Arc::ptr_eq(&d.doc, &doc));
+    if read && let Ok(ds) = session.ds_mut() {
+        ds.history.undo.pop();
+        ds.interaction = Some(scrub);
+    }
+    r
+}
+
 /// The fixed colour the set variable action at `slot` gives its colour variable (the variable's
 /// own value until one is set), with the variable's id. None for any other action, or one that
 /// computes its value from an expression.
