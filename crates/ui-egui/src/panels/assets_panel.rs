@@ -86,17 +86,16 @@ struct Tile {
 }
 
 impl Tile {
-    /// Asset `id` of `doc` with its folder (the folders joined).
-    fn new(doc: &Document, id: NodeId, name: &str, set: bool) -> (String, Self) {
+    /// Asset `id` of `doc` with its folder (the folders joined), when search `q` finds it in its
+    /// name or its description.
+    fn found(doc: &Document, id: NodeId, name: &str, set: bool, q: &str) -> Option<(String, Self)> {
+        let (description, docs_url) = figcraft_engine::components::component_docs(doc, id);
+        if !matches(name, q) && !matches(&description, q) {
+            return None;
+        }
         let (folders, label) = library::asset_folder(doc, id);
         let label = if label.is_empty() { name.to_string() } else { label };
-        let (description, docs_url) = figcraft_engine::components::component_docs(doc, id);
-        (folders.join(" / "), Self { id, name: name.to_string(), label, set, hidden: library::hidden_name(name), description, docs_url })
-    }
-
-    /// Whether search `q` finds it: in its name or its description.
-    fn found(&self, q: &str) -> bool {
-        matches(&self.name, q) || matches(&self.description, q)
+        Some((folders.join(" / "), Self { id, name: name.to_string(), label, set, hidden: library::hidden_name(name), description, docs_url }))
     }
 }
 
@@ -286,8 +285,7 @@ fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
 fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64)) -> Listing {
     let local = library::local_components(doc)
         .into_iter()
-        .filter_map(|id| doc.node(id).map(|n| Tile::new(doc, id, &n.name, matches!(n.kind, NodeKind::ComponentSet { .. }))))
-        .filter(|(_, t)| t.found(q))
+        .filter_map(|id| doc.node(id).and_then(|n| Tile::found(doc, id, &n.name, matches!(n.kind, NodeKind::ComponentSet { .. }), q)))
         .collect();
     let local_styles = library::local_styles(doc).filter(|s| matches(&s.name, q)).map(StyleRow::of).collect();
     let mut updates = 0;
@@ -302,12 +300,7 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64))
                 sec.name = m.name.clone();
                 sec.tiles = foldered(
                     &l.id,
-                    m.components
-                        .iter()
-                        .filter(|a| a.published)
-                        .map(|a| Tile::new(&lib.doc, a.id, &a.name, a.set))
-                        .filter(|(_, t)| t.found(q))
-                        .collect(),
+                    m.components.iter().filter(|a| a.published).filter_map(|a| Tile::found(&lib.doc, a.id, &a.name, a.set, q)).collect(),
                 );
                 sec.styles =
                     lib.doc.styles.iter().filter(|s| m.style(&s.id).is_some_and(|x| x.published) && matches(&s.name, q)).map(StyleRow::of).collect();
