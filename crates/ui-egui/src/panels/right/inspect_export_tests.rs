@@ -102,15 +102,16 @@ fn inspect_exports_a_layer_with_settings_the_reopened_file_does_not_have() {
     u.run("select.set", json!({"ids": [text]}));
     assert!(at(&mut u, Role::Label, "No assets: no export settings, icons or images. Export the layer below.").is_some(), "not an asset");
     assert!(at(&mut u, Role::Label, EMPTY).is_some());
-    // A 1× and a 2× PNG; the first becomes an SVG.
-    for _ in 0..2 {
-        let add = at(&mut u, Role::Button, "Add export setting").expect("the Export section's add button");
-        click(&mut u, add);
-    }
-    let format = at(&mut u, Role::ComboBox, "PNG").expect("the first setting's format");
+    // A 1× PNG made an SVG while it is the only setting, then the next setting: a 2× PNG.
+    let add = at(&mut u, Role::Button, "Add export setting").expect("the Export section's add button");
+    click(&mut u, add);
+    let format = at(&mut u, Role::ComboBox, "PNG").expect("the setting's format");
     click(&mut u, format);
     let svg = at(&mut u, Role::MenuItem, "SVG").expect("SVG in the format menu");
     click(&mut u, svg);
+    assert!(at(&mut u, Role::ComboBox, "PNG").is_none(), "the setting is an SVG");
+    let add = at(&mut u, Role::Button, "Add export setting").expect("the Export section's add button");
+    click(&mut u, add);
     let label = format!("Export {}", name(&u.app, text));
     let export = at(&mut u, Role::Button, &label).expect("the export button");
     click(&mut u, export);
@@ -145,22 +146,89 @@ fn every_selected_layer_arrives_in_one_zip_in_the_browser() {
     }
 }
 
-#[test]
-fn a_folder_export_says_what_a_drawable_changed() {
-    let dir = folder("warnings");
-    let mut s = Session::new();
-    // A faded frame over two overlapping rectangles: its opacity goes onto each shape in a drawable.
+fn toast(app: &FigApp) -> String {
+    app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
+}
+
+/// A faded frame "Badge" over two overlapping rectangles: in a drawable its opacity goes onto each
+/// shape, which it says.
+fn badge(s: &mut Session) -> NodeId {
     let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 48, "height": 24, "name": "Badge"})).unwrap());
     for x in [0, 12] {
         s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 24, "height": 24, "parent": f})).unwrap();
     }
     s.execute("node.set", &json!({"ids": [f], "props": {"opacity": 0.5}})).unwrap();
+    f
+}
+
+fn xml() -> ExportSetting {
+    ExportSetting { format: ExportFormat::VectorDrawable, ..ExportSetting::default() }
+}
+
+#[test]
+fn a_folder_export_says_what_a_drawable_changed() {
+    let dir = folder("warnings");
+    let mut s = Session::new();
+    let f = badge(&mut s);
     let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
-    let xml = ExportSetting { format: ExportFormat::VectorDrawable, ..ExportSetting::default() };
-    export_one_off(&mut app, &[f], &[ExportSetting::default(), xml]);
+    export_one_off(&mut app, &[f], &[ExportSetting::default(), xml()]);
     app.poll_dialog(&egui::Context::default());
     assert!(dir.join("Badge.png").is_file() && dir.join("Badge.xml").is_file());
-    let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-    assert!(toast.contains("changed or left out"), "{toast}");
+    assert!(toast(&app).contains("changed or left out"), "{}", toast(&app));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_single_drawable_downloaded_in_the_browser_says_what_it_changed() {
+    let mut s = Session::new();
+    let f = badge(&mut s);
+    let got = Downloads::default();
+    let mut app = FigApp::new(s, Box::new(Browser { got: got.clone(), deliver: true }));
+    export_one_off(&mut app, &[f], &[xml()]);
+    assert_eq!(got.lock().unwrap().len(), 1);
+    assert!(toast(&app).contains("changed or left out"), "{}", toast(&app));
+}
+
+#[test]
+fn a_file_that_cannot_be_written_keeps_its_error_on_screen() {
+    let dir = folder("failed");
+    // A folder where the PNG would go: the PNG fails, the SVG is written.
+    std::fs::create_dir_all(dir.join("Badge.png")).unwrap();
+    let mut s = Session::new();
+    let f = badge(&mut s);
+    let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
+    export_one_off(&mut app, &[f], &[ExportSetting::default(), ExportSetting { format: ExportFormat::Svg, ..ExportSetting::default() }]);
+    app.poll_dialog(&egui::Context::default());
+    assert!(dir.join("Badge.svg").is_file());
+    let error = app.ui.last_error.clone().expect("the failed write's error");
+    assert_eq!(toast(&app), error, "not covered by a count of the files written");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn layers_past_the_file_limit_are_left_out_whole_and_said() {
+    // Three files a layer: the engine's limit holds 333 of 334 layers.
+    let settings = [ExportSetting::default(), ExportSetting { format: ExportFormat::Svg, ..ExportSetting::default() }, xml()];
+    let rectangles = |s: &mut Session| -> Vec<NodeId> {
+        (0..334).map(|i| id(&s.execute("shape.rectangle", &json!({"x": i * 12, "y": 0, "width": 10, "height": 10})).unwrap())).collect()
+    };
+    let left_out = "1 layer was left out: too many files for one export";
+    // In the browser: one zip, without the last layer's files.
+    let mut s = Session::new();
+    let ids = rectangles(&mut s);
+    let got = Downloads::default();
+    let mut app = FigApp::new(s, Box::new(Browser { got: got.clone(), deliver: true }));
+    export_one_off(&mut app, &ids, &settings);
+    assert_eq!(got.lock().unwrap().len(), 1, "one zip");
+    assert_eq!(toast(&app), left_out);
+    // Into a folder: every file of the first 333 layers, none of the last one's.
+    let dir = folder("limit");
+    let mut s = Session::new();
+    let ids = rectangles(&mut s);
+    let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
+    export_one_off(&mut app, &ids, &settings);
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 333 * 3);
+    assert_eq!(toast(&app), left_out);
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -559,7 +559,7 @@ pub(crate) fn save_one(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting
         if let Some(r) = app.run("file.export", params)
             && app.download(file, &r)
         {
-            app.toast(trf("Exported {name}", &[("name", &file)]));
+            app.toast(exported_one(&r, file));
         }
         return;
     }
@@ -567,13 +567,18 @@ pub(crate) fn save_one(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting
         params["path"] = json!(p.to_string_lossy());
         if let Some(r) = app.run("file.export", params) {
             let name = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-            // Android Vector Drawables say what they changed or left out.
-            app.toast(match r["warnings"].as_array().map_or(0, Vec::len) {
-                0 => trf("Exported {name}", &[("name", &name)]),
-                n => trn("Exported {name}; {n} kinds of content were changed or left out", n, &[("name", &name)]),
-            });
+            app.toast(exported_one(&r, &name));
         }
     });
+}
+
+/// What a `file.export` result `r` wrote as `name`: Android Vector Drawables say what they changed
+/// or left out.
+fn exported_one(r: &Value, name: &str) -> String {
+    match r["warnings"].as_array().map_or(0, Vec::len) {
+        0 => trf("Exported {name}", &[("name", &name)]),
+        n => trn("Exported {name}; {n} kinds of content were changed or left out", n, &[("name", &name)]),
+    }
 }
 
 /// The file name a one-off export of `ids` suggests: the first layer's name (or `fallback`) with

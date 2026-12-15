@@ -285,10 +285,15 @@ fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting]) 
     };
     let zip_name = figcraft_engine::cmd::file::safe_file_name(&format!("{zip_name}.zip"));
     // Named as exporting layers names them: unique, and a layer name's slashes make folders.
-    let jobs: Vec<(NodeId, ExportSetting, String)> = figcraft_engine::cmd::file::jobs_for(ids.iter().map(|i| (*i, settings.to_vec())), doc)
+    let mut jobs: Vec<(NodeId, ExportSetting, String)> = figcraft_engine::cmd::file::jobs_for(ids.iter().map(|i| (*i, settings.to_vec())), doc)
         .into_iter()
         .map(|j| (j.id, j.setting, j.file))
         .collect();
+    // The engine's file limit can stop part way through a layer: only whole layers export, and
+    // the toast says how many were left out.
+    let whole = jobs.len() / settings.len().max(1);
+    jobs.truncate(whole * settings.len());
+    let left_out = ids.iter().filter(|i| doc.node(**i).is_some()).count().saturating_sub(whole);
     let params = |id: NodeId, setting: &ExportSetting| {
         let mut p = crate::export_panel::setting_params(setting);
         p["ids"] = serde_json::json!([id]);
@@ -300,8 +305,11 @@ fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting]) 
         }
         return;
     }
-    // The files written, each with what its export changed or left out, for the toast.
-    let report = |files: Vec<serde_json::Value>| serde_json::json!({ "files": files });
+    // The files written, each with what its export changed or left out, and the layers the file
+    // limit left out, for the toast (as an export with a layout reports them).
+    let report = move |app: &mut FigApp, files: Vec<serde_json::Value>| {
+        crate::export_panel::exported_toast(app, &serde_json::json!({ "files": files, "skipped": left_out }), true);
+    };
     if app.services.downloads() {
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD;
@@ -313,16 +321,14 @@ fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting]) 
             files.push(serde_json::json!({ "warnings": r["warnings"] }));
         }
         match figcraft_format::zip_files(members.iter().map(|(n, b)| (*n, b.as_slice()))) {
-            Ok(zip) if app.download(&zip_name, &serde_json::json!({"data": b64.encode(&zip)})) => {
-                crate::export_panel::exported_toast(app, &report(files), false);
-            }
+            Ok(zip) if app.download(&zip_name, &serde_json::json!({"data": b64.encode(&zip)})) => report(app, files),
             Ok(_) => {}
             Err(e) => app.toast(e.to_string()),
         }
         return;
     }
     app.pick_folder(tr("Export"), move |app, dir| {
-        let mut files = Vec::new();
+        let (mut files, mut failed) = (Vec::new(), false);
         for (id, setting, file) in &jobs {
             let path = dir.join(file);
             if let Some(parent) = path.parent() {
@@ -330,13 +336,14 @@ fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting]) 
             }
             let mut p = params(*id, setting);
             p["path"] = serde_json::json!(path.to_string_lossy());
-            // A failed export says why itself.
-            if let Some(r) = app.run("file.export", p) {
-                files.push(serde_json::json!({ "warnings": r["warnings"] }));
+            match app.run("file.export", p) {
+                Some(r) => files.push(serde_json::json!({ "warnings": r["warnings"] })),
+                None => failed = true,
             }
         }
-        if !files.is_empty() {
-            crate::export_panel::exported_toast(app, &report(files), false);
+        // A failed export says why itself, and that stays on screen.
+        if !failed {
+            report(app, files);
         }
     });
 }
