@@ -34,7 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.publish",
             "Publish library",
-            "{description?, include? [component/set ids, style ids, variable collection ids or names: exactly these; refused when it leaves out one the last version offered that `exclude` doesn't name], exclude? [same; also what stops being offered]}  publishes this file's components, component sets, styles and variable collections (by default all but names starting with . or _, or what the last publish offered; variables hidden from publishing stay out unless something published uses them) as a new library version, with the file's Markdown documents as its guidelines (but those whose name starts with . or _); save the file so other files see it",
+            "{description?, include? [component/set ids, style ids, variable collection ids or names: exactly these; refused when it leaves out one the last version offered that `exclude` doesn't name], exclude? [same; also what stops being offered]}  publishes this file's components, component sets, styles and variable collections (by default all but names starting with . or _, or what the last publish offered; variables hidden from publishing stay out unless something published uses them) as a new library version, with the file's Markdown documents as its guidelines (but those whose name starts with . or _), and adds a \"Published library\" version with the description to the file's history (`historyVersion`; left out when the history is full of named versions); save the file so other files see it",
             true,
             publish_cmd
         ),
@@ -444,9 +444,15 @@ fn publish_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = s.doc()?;
     let prev = doc.published.clone();
     let (sel, description) = publish_args("library.publish", doc, p, prev.as_ref().map(|l| &l.manifest))?;
+    // This publication's own note: the manifest keeps the last one when none is given.
+    let note = description.clone().unwrap_or_default();
     let lib = publish(doc, prev.as_deref(), &sel, description, s.ds()?.uid)?;
-    let out = published_json(&sel, &lib);
+    let mut out = published_json(&sel, &lib);
     s.doc_mut()?.published = Some(Arc::new(lib));
+    // The file's history keeps the publication with its note, the design as it went out.
+    if let Some(v) = crate::cmd::file::add_version(s.ds_mut()?, "Published library", &note, false) {
+        out["historyVersion"] = v;
+    }
     Ok(out)
 }
 

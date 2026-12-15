@@ -621,7 +621,8 @@ fn library_survives_saving_with_versions() {
     // Reopened: both the version history and the library are there.
     let mut back = Session::empty();
     ex(&mut back, "file.open", json!({"path": path}));
-    assert_eq!(ex(&mut back, "version.list", json!({})).as_array().map(Vec::len), Some(1));
+    // The publication's own entry and the version saved after it.
+    assert_eq!(ex(&mut back, "version.list", json!({})).as_array().map(Vec::len), Some(2));
     assert_eq!(back.doc().unwrap().published.as_ref().map(|p| p.manifest.id.clone()), r["id"].as_str().map(str::to_string));
     // Restoring a version keeps what the file published; saved again, other files can use it.
     ex(&mut back, "version.restore", json!({"index": 0}));
@@ -632,6 +633,32 @@ fn library_survives_saving_with_versions() {
     assert_eq!(added["id"], r["id"]);
     ex(&mut user, "library.place", json!({"library": added["id"], "component": "Card", "x": 0, "y": 0}));
     healthy(&user);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn publishing_records_one_history_entry_with_its_note() {
+    let d = dir("publish-history");
+    let path = path_str(&d.join("kit.figcraft"));
+    let mut s = Session::new();
+    let k = kit(&mut s);
+    let note = "Buttons get a brand fill";
+    let r = ex(&mut s, "library.publish", json!({"description": note}));
+    assert_eq!(r["historyVersion"]["description"], note, "{r}");
+    // A refused publication (nothing changed) adds nothing.
+    assert!(s.execute("library.publish", &json!({"description": note})).is_err());
+    // Edits after publishing don't reach the recorded entry.
+    ex(&mut s, "node.set", json!({"id": k.button, "props": {"fill": "#ff0000"}}));
+    ex(&mut s, "file.saveAs", json!({"path": path}));
+    let mut back = Session::empty();
+    ex(&mut back, "file.open", json!({"path": path}));
+    let list = ex(&mut back, "version.list", json!({}));
+    let entries = list.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{list}");
+    assert_eq!(entries[0]["description"], note);
+    assert_ne!(fill(&back, k.button), "0000FF", "the file has the later edit");
+    ex(&mut back, "version.preview", json!({"id": entries[0]["id"]}));
+    assert_eq!(fill(&back, k.button), "0000FF", "the entry shows the component as published");
     let _ = std::fs::remove_dir_all(&d);
 }
 
