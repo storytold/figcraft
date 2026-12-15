@@ -1190,18 +1190,25 @@ fn a_detail_rendering_slower_than_the_display_is_waited_for_while_a_shader_plays
 }
 
 /// With Follow on, a hotspot in the preview pane that leads to an off-screen frame selects that
-/// frame in the editor and brings it into view, keeping the way back; with it off the canvas stays.
+/// frame in the editor and brings it into view beside the pane, keeping the way back; with it off
+/// the canvas stays. Turning it on from the keyboard shows the screen reached already.
 #[test]
 fn preview_pane_follow_selects_and_shows_the_screen_reached() {
+    use egui::accesskit::{Action, ActionRequest, Role, TreeId};
     let (mut u, a, b, card) = crate::present_tests::setup();
     u.run("node.set", json!({"id": b, "props": {"x": 9000, "y": 7000}}));
     u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
     u.run("proto.preview", json!({}));
-    let on_canvas = |u: &Ui| {
+    // B on screen: inside the canvas and clear of the floating pane.
+    let shown_beside_pane = |u: &Ui| {
         let ds = u.app.session.ds().unwrap();
-        let c = ds.doc.world_bounds(b).unwrap().center();
-        let (x, y) = ds.view.page_to_screen(c.x, c.y);
-        (0.0..ds.view.vw).contains(&x) && (0.0..ds.view.vh).contains(&y)
+        let r = ds.doc.world_bounds(b).unwrap();
+        let at = |x: f64, y: f64| {
+            let (sx, sy) = ds.view.page_to_screen(x, y);
+            u.app.canvas.rect.min + vec2(sx as f32, sy as f32)
+        };
+        let on_screen = Rect::from_min_max(at(r.x0, r.y0), at(r.x1, r.y1));
+        u.app.canvas.rect.contains_rect(on_screen) && !on_screen.intersects(u.pane())
     };
     let click = |u: &mut Ui| {
         let at = u.pane().center();
@@ -1209,21 +1216,50 @@ fn preview_pane_follow_selects_and_shows_the_screen_reached() {
         u.button(at, false);
         u.frames(2, Vec::new);
     };
-    assert!(!on_canvas(&u), "B starts off-screen");
     // Off (the default): the prototype moves on, the editor stays where it was.
     let view = u.app.session.ds().unwrap().view.clone();
     click(&mut u);
     assert_eq!(u.preview()["current"], json!(b));
     assert_eq!(u.app.session.selection(), vec![card]);
     assert_eq!(u.app.session.ds().unwrap().view, view);
-    // On: the same connection selects B and brings it into view, and Back still leads to A.
+    assert!(!shown_beside_pane(&u), "B starts off-screen");
+    // Turned on from the keyboard (the button keeps the focus): B, reached already, is shown.
+    u.ctx.enable_accesskit();
+    let tree = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let (follow, _) =
+        tree.nodes.iter().find(|(_, n)| n.role() == Role::Button && n.label() == Some("Follow on the canvas")).expect("the Follow button");
+    let focus = ActionRequest { action: Action::Focus, target_tree: TreeId::ROOT, target_node: *follow, data: None };
+    u.frame(vec![egui::Event::AccessKitActionRequest(focus)]);
+    let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    u.frame(vec![enter(true), enter(false)]);
+    u.frames(2, Vec::new);
+    assert!(u.app.ui.preview.as_ref().unwrap().follow);
+    assert_eq!(u.app.session.selection(), vec![b]);
+    assert!(shown_beside_pane(&u));
+    assert_eq!(u.preview()["history"], json!([a]), "playback keeps the way back");
+    // On: the same connection played again selects B and shows it beside the pane, not behind it.
     let now = u.time;
-    let pane = u.app.ui.preview.as_mut().unwrap();
-    pane.player.restart(a, now);
-    pane.follow = true;
+    u.app.ui.preview.as_mut().unwrap().player.restart(a, now);
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.session.selection(), vec![a], "the restarted screen is followed too");
     click(&mut u);
     assert_eq!(u.preview()["current"], json!(b), "not restarted by the editor's new selection");
     assert_eq!(u.preview()["history"], json!([a]));
     assert_eq!(u.app.session.selection(), vec![b]);
-    assert!(on_canvas(&u));
+    assert!(shown_beside_pane(&u));
+}
+
+/// The strip beside the floating pane is the largest one free of it, above the bottom toolbar.
+#[test]
+fn the_screen_followed_goes_in_the_largest_strip_beside_the_pane() {
+    let canvas = Rect::from_min_size(pos2(240.0, 40.0), vec2(960.0, 800.0));
+    let pane = Rect::from_min_size(pos2(860.0, 56.0), vec2(320.0, 600.0));
+    let free = super::chrome::beside_pane(canvas, pane, 60.0).unwrap();
+    let on_screen = free.translate(canvas.min.to_vec2());
+    assert!(canvas.contains_rect(on_screen) && !on_screen.intersects(pane), "{free:?}");
+    assert!(on_screen.max.y <= canvas.max.y - 60.0, "above the toolbar");
+    assert!(free.width() > canvas.width() / 2.0, "the wide side, left of the pane");
+    // A pane off the canvas leaves the whole of it; one covering it leaves no strip.
+    assert!(super::chrome::beside_pane(canvas, pane.translate(vec2(2000.0, 0.0)), 0.0).is_none());
+    assert!(super::chrome::beside_pane(canvas, canvas.expand(10.0), 0.0).is_none());
 }

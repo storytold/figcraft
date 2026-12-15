@@ -782,15 +782,64 @@ impl Pane {
     }
 
     /// Selects the screen the prototype shows in the editor and zooms the canvas to it (turning to
-    /// its page), as the editor's own selection would; its playback history stays.
-    fn reveal(&mut self, app: &mut FigApp) {
+    /// its page), as the editor's own selection would; its playback history stays. With the pane
+    /// floating over the canvas (`covered`, on screen), the screen is fitted beside it.
+    fn reveal(&mut self, app: &mut FigApp, covered: Option<Rect>) {
         let frame = self.player.current;
         let top = app.session.ds().is_ok_and(|ds| ds.doc.top_level_frame(frame) == Some(frame));
-        if top && app.run("select.set", json!({"ids": [frame]})).is_some() {
-            self.selected = Some(frame);
-            app.run("view.zoomSelection", json!({}));
+        if !top {
+            return;
         }
+        // Tried once per screen: a refusal isn't repeated every frame.
+        self.selected = Some(frame);
+        if app.run("select.set", json!({"ids": [frame]})).is_none() {
+            return;
+        }
+        // Read after the selection: it may have turned to another page, with a view of its own.
+        let fit = app.session.ds().ok().and_then(|ds| {
+            let free = beside_pane(app.canvas.rect, covered?, ds.view.bottom_inset as f32)?;
+            Some(fit_in(&ds.view, ds.doc.world_bounds(frame)?, free))
+        });
+        match fit {
+            Some((zoom, cx, cy)) => app.run("view.set", json!({"zoom": zoom, "cx": cx, "cy": cy})),
+            None => app.run("view.zoomSelection", json!({})),
+        };
     }
+}
+
+/// The narrowest strip of the canvas a revealed screen is fitted into beside the floating pane.
+const MIN_FREE: f32 = 120.0;
+
+/// The largest strip of `canvas` (above the bottom toolbar's `bottom_inset`) left, right, above or
+/// below the floating `pane`, in canvas points. `None` when the pane covers none of the canvas or
+/// leaves no strip of [`MIN_FREE`] each way.
+pub(super) fn beside_pane(canvas: Rect, pane: Rect, bottom_inset: f32) -> Option<Rect> {
+    let area = Rect::from_min_max(canvas.min, pos2(canvas.max.x, canvas.max.y - bottom_inset.max(0.0)));
+    if !area.intersects(pane) {
+        return None;
+    }
+    let strips = [
+        Rect::from_min_max(area.min, pos2(pane.min.x, area.max.y)),
+        Rect::from_min_max(pos2(pane.max.x, area.min.y), area.max),
+        Rect::from_min_max(area.min, pos2(area.max.x, pane.min.y)),
+        Rect::from_min_max(pos2(area.min.x, pane.max.y), area.max),
+    ];
+    strips
+        .into_iter()
+        .filter(|r| r.width() >= MIN_FREE && r.height() >= MIN_FREE)
+        .max_by(|a, b| a.area().total_cmp(&b.area()))
+        .map(|r| r.translate(-canvas.min.to_vec2()))
+}
+
+/// The zoom and view centre (`view.set`) that fit page rectangle `b` into `free` (canvas points)
+/// with the margin Zoom to selection keeps.
+fn fit_in(view: &figcraft_engine::ViewState, b: figcraft_geom::Rect, free: Rect) -> (f64, f64, f64) {
+    use figcraft_engine::ViewState;
+    let (w, h) = (f64::from(free.width()), f64::from(free.height()));
+    let (mx, my) = ((w / 4.0).clamp(0.0, 40.0), (h / 4.0).clamp(0.0, 40.0));
+    let zoom = ((w - mx * 2.0) / b.width().max(1e-6)).min((h - my * 2.0) / b.height().max(1e-6)).clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM);
+    let (c, at) = (b.center(), free.center());
+    (zoom, c.x - (f64::from(at.x) - view.vw / 2.0) / zoom, c.y - (f64::from(at.y) - view.vh / 2.0) / zoom)
 }
 
 /// Whether the preview can move into its own OS window: not in a one-window build (the browser).
@@ -896,11 +945,12 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
             pane.player.restart(f, now);
         }
     }
-    let shown = pane.player.current;
     let t = Tokens::get(ctx);
     let canvas = app.canvas.rect;
     let style = ctx.global_style();
     let typing = ds.text_edit.is_some() || super::player::typing_elsewhere(ctx);
+    // Text being entered, not a focused button such as the pane's own Follow.
+    let entering_text = ds.text_edit.is_some() || ctx.text_edit_focused();
     let can_pop = pops_out(ctx);
     let windowed = pane.window && can_pop;
     let chrome = Chrome {
@@ -978,13 +1028,15 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     }
     finish(app, ctx, &mut pane.player);
     link_notice(app, &mut pane.player, ctx, pane_id().with("link_notice"));
-    // Turning following on shows the screen on now; then each screen the prototype moves to,
-    // unless the editor is typing (a timed navigation doesn't take its selection away).
+    // Turning following on shows the screen on now; then each screen the prototype moves to that
+    // the editor hasn't got. Not while text is entered (a timed navigation doesn't take the
+    // selection away): the screen reached is shown once that ends.
     if action == Some(BarAction::Follow) {
         pane.follow = !pane.follow;
     }
-    if pane.follow && !typing && (pane.player.current != shown || action == Some(BarAction::Follow)) {
-        pane.reveal(app);
+    if pane.follow && !entering_text && (Some(pane.player.current) != pane.selected || action == Some(BarAction::Follow)) {
+        let covered = if windowed { None } else { ctx.memory(|m| m.area_rect(pane_id())) };
+        pane.reveal(app, covered);
     }
     match action {
         Some(BarAction::Close) => {}
