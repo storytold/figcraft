@@ -1,4 +1,4 @@
-//! Dev Mode's compare view: a frame or section as it was when it was marked ready for dev, or in
+//! Dev Mode's compare view: a frame or section as it was when it was marked ready for dev or completed, or in
 //! a saved version picked at the bottom, next to how it is now (side by side, or one over the
 //! other with a slider), the changed layers outlined, and the list of what changed
 //! (`dev.compare`). Rendered once per document version. The branch review ([`crate::branch_ui`])
@@ -40,7 +40,7 @@ pub struct CompareView {
     /// Where the overlay slider is (0 = all new, 1 = all old).
     pub split: f32,
     /// The saved version compared with (its id); `None`: the snapshot from when it was marked
-    /// ready for dev.
+    /// ready for dev or completed.
     pub version: Option<String>,
     /// The change row under the pointer (its layer is highlighted).
     hovered: Option<NodeId>,
@@ -147,9 +147,10 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let Ok(ds) = app.session.ds() else { return };
     let doc = ds.doc.clone();
     let Some(node) = doc.node(view.id) else { return };
-    let ready = node.dev_status == DevStatus::ReadyForDev;
-    // Newest first; a version deleted meanwhile falls back to the ready-for-dev snapshot (or the
-    // newest version, for a layer that isn't ready for dev).
+    let status = node.dev_status;
+    let ready = !status.is_none();
+    // Newest first; a version deleted meanwhile falls back to the handoff snapshot (or the newest
+    // version, for a layer without a handoff status).
     let versions: Vec<VersionRow> = ds.versions.iter().rev().map(|v| (v.id.clone(), v.name.clone(), v.time)).collect();
     if view.version.as_ref().is_some_and(|v| !versions.iter().any(|(id, ..)| id == v)) || (!ready && view.version.is_none()) {
         view.version = if ready { None } else { versions.first().map(|(id, ..)| id.clone()) };
@@ -206,7 +207,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                     }
                 });
             });
-            if let Some(a) = footer(ui, &t, &cache.cmp, ready, &versions, view.version.as_deref()) {
+            if let Some(a) = footer(ui, &t, &cache.cmp, status, &versions, view.version.as_deref()) {
                 action = Some(a);
             }
         });
@@ -230,7 +231,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
 }
 
 /// The images area: before and after, or a note saying why there is nothing to show.
-/// `version_name`: the saved version compared with (`None`: the ready-for-dev snapshot).
+/// `version_name`: the saved version compared with (`None`: the handoff snapshot).
 fn compared(ui: &mut Ui, r: Rect, cache: &Cached, version_name: Option<&str>, mode: Mode, split: &mut f32, hovered: Option<NodeId>) {
     let t = &Tokens::get(ui.ctx());
     let against = version_name.is_some();
@@ -241,6 +242,8 @@ fn compared(ui: &mut Ui, r: Rect, cache: &Cached, version_name: Option<&str>, mo
             tr(
                 "What this changed from isn't known: it changed before FigCraft kept a copy of ready-for-dev frames. Resolve the change (or mark it ready again) to compare from now on.",
             )
+        } else if cache.doc.node(cache.cmp.id).is_some_and(|n| n.dev_status == DevStatus::Completed) {
+            tr("Nothing changed since this was marked completed.")
         } else {
             tr("Nothing changed since this was marked ready for dev.")
         };
@@ -513,8 +516,11 @@ pub(crate) fn property_lines<'a>(ui: &mut Ui, t: &Tokens, depth: usize, lines: i
 }
 
 /// Resolve and Close, and left of them what it compares with: the snapshot from when it was
-/// marked ready for dev (`ready`) or one of the saved `versions` (`version`, the one picked).
-fn footer(ui: &mut Ui, t: &Tokens, cmp: &Comparison, ready: bool, versions: &[VersionRow], version: Option<&str>) -> Option<Action> {
+/// given its handoff `status` (none: no snapshot) or one of the saved `versions` (`version`, the
+/// one picked).
+fn footer(ui: &mut Ui, t: &Tokens, cmp: &Comparison, status: DevStatus, versions: &[VersionRow], version: Option<&str>) -> Option<Action> {
+    let completed = status == DevStatus::Completed;
+    let marked = if completed { tr("When marked completed") } else { tr("When marked ready") };
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_H + 1.0), Sense::hover());
     ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 1.0)), CornerRadius::ZERO, t.border);
     let mut out = None;
@@ -524,10 +530,10 @@ fn footer(ui: &mut Ui, t: &Tokens, cmp: &Comparison, ready: bool, versions: &[Ve
         if !versions.is_empty() {
             widgets::label(ui, tr("Compare with"), t.text_secondary);
             let picked = version.and_then(|v| versions.iter().find(|(id, ..)| id == v));
-            let label = picked.map_or_else(|| tr("When marked ready").to_string(), |(_, name, _)| name.clone());
+            let label = picked.map_or_else(|| marked.to_string(), |(_, name, _)| name.clone());
             let resp = widgets::dropdown(ui, &label, 220.0, Some(Icon::Clock));
             crate::right::menu_popup(&resp).show(|ui| {
-                if ready && crate::right::menu_check(ui, version.is_none(), tr("When marked ready"), "") {
+                if !status.is_none() && crate::right::menu_check(ui, version.is_none(), marked, "") {
                     out = Some(Action::Against(None));
                     ui.close();
                 }
@@ -543,8 +549,12 @@ fn footer(ui: &mut Ui, t: &Tokens, cmp: &Comparison, ready: bool, versions: &[Ve
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if version.is_none() {
-            let resolve = widgets::button(ui, tr("Resolve change"), true, cmp.changed)
-                .on_hover_text(tr("Back to Ready for dev: the next change compares with how it is now"));
+            let tip = if completed {
+                tr("Back to Completed: the next change compares with how it is now")
+            } else {
+                tr("Back to Ready for dev: the next change compares with how it is now")
+            };
+            let resolve = widgets::button(ui, tr("Resolve change"), true, cmp.changed).on_hover_text(tip);
             if resolve.clicked() {
                 out = Some(Action::Resolve);
             }

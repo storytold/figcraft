@@ -39,6 +39,61 @@ fn compare_view_compares_with_a_saved_version() {
     assert!(u.app.ui.dev.compare.is_some());
 }
 
+/// A reopened file holding a completed "Login" frame whose title changed from "Welcome" and a
+/// ready-for-dev "Signup" frame that changed too; with a saved version taken after the edit when
+/// `version`.
+fn changed_completed_frame(version: bool) -> (Ui, figcraft_doc::NodeId, figcraft_doc::NodeId) {
+    let mut s = Session::new();
+    let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400, "name": "Login"})).unwrap());
+    let title = id(&s.execute("text.create", &json!({"text": "Welcome", "x": 20, "y": 20, "parent": f})).unwrap());
+    let g = id(&s.execute("frame.create", &json!({"x": 400, "y": 0, "width": 300, "height": 400, "name": "Signup"})).unwrap());
+    let r = id(&s.execute("shape.rectangle", &json!({"x": 420, "y": 30, "width": 120, "height": 40, "parent": g})).unwrap());
+    s.execute("node.set", &json!({"id": f, "props": {"devStatus": "completed"}})).unwrap();
+    s.execute("node.set", &json!({"id": g, "props": {"devStatus": "readyForDev"}})).unwrap();
+    s.execute("text.set", &json!({"id": title, "characters": "Hello"})).unwrap();
+    s.execute("node.set", &json!({"id": r, "props": {"width": 160}})).unwrap();
+    let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+    *s.doc_mut().unwrap() = figcraft_format::load_bytes(&bytes).unwrap().0;
+    if version {
+        s.execute("file.saveVersion", &json!({"name": "After the edit"})).unwrap();
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    u.frame(vec![]);
+    (u, f, g)
+}
+
+#[test]
+fn a_changed_completed_frame_compares_with_its_handoff_snapshot_and_resolves() {
+    for version in [false, true] {
+        let (mut u, f, _) = changed_completed_frame(version);
+        u.run("dev.compare", json!({"id": f, "show": true}));
+        u.frames(2, Vec::new);
+        // The snapshot from before the edit, not the newest version (which already has it).
+        assert!(u.app.ui.dev.compare.is_some(), "the view stays open (saved version: {version})");
+        assert_eq!(u.app.inspect()["devCompare"]["version"], json!(null));
+        let earlier = u.run("dev.compare", json!({"id": f}));
+        assert!(earlier.to_string().contains("Welcome"), "the earlier text shows: {earlier}");
+        u.run("dev.resolveChange", json!({"ids": [f]}));
+        u.frames(2, Vec::new);
+        let n = u.app.session.doc().unwrap().node(f).cloned().unwrap();
+        assert!(n.dev_status == figcraft_doc::DevStatus::Completed && !n.dev_changed, "resolved and still completed");
+    }
+}
+
+#[test]
+fn the_changed_filter_lists_changed_frames_of_either_status() {
+    let (mut u, f, g) = changed_completed_frame(false);
+    u.app.ui.dev.filter = 1;
+    u.frame(vec![]);
+    let listed = |u: &Ui| u.app.ui.dev.ready.iter().map(|i| i.id).collect::<Vec<_>>();
+    assert_eq!(listed(&u), vec![f, g]);
+    u.run("dev.resolveChange", json!({"ids": [f]}));
+    u.frame(vec![]);
+    assert_eq!(listed(&u), vec![g], "resolved, the completed frame leaves the list");
+}
+
 #[test]
 fn dev_mode_keys_refuse_design_edits_and_say_why() {
     let mut s = Session::new();

@@ -36,7 +36,7 @@ const CALLOUT_GAP: f32 = 24.0;
 /// The status filters of the ready-for-dev list.
 const FILTERS: [(Option<DevStatus>, bool, &str); 4] = [
     (Some(DevStatus::ReadyForDev), false, tr_noop("Ready for dev")),
-    (Some(DevStatus::ReadyForDev), true, tr_noop("Changed")),
+    (None, true, tr_noop("Changed")),
     (Some(DevStatus::Completed), false, tr_noop("Completed")),
     (None, false, tr_noop("Any status")),
 ];
@@ -105,7 +105,7 @@ pub struct DevUi {
     /// The measurements kept on the current page, with their lines.
     measured: Vec<Placed>,
     measured_key: Option<(u64, u64, NodeId)>,
-    ready: Vec<DevItem>,
+    pub(crate) ready: Vec<DevItem>,
     ready_key: Option<(u64, u64, usize)>,
     /// Every ready-for-dev frame (the focus view's previous / next).
     focus_list: Vec<NodeId>,
@@ -1253,8 +1253,10 @@ pub fn ready_list(app: &mut FigApp, ui: &mut Ui) {
         let page_r = Rect::from_min_max(pos2(r.max.x - PAD - page_w, r.min.y), pos2(r.max.x - PAD, r.max.y));
         ui.painter().with_clip_rect(page_r).text(page_r.right_center(), Align2::RIGHT_CENTER, page, regular(10.0), t.text_secondary);
         let name_r = Rect::from_min_max(pos2(r.min.x + PAD + 14.0, r.min.y), pos2(page_r.min.x - 8.0, r.max.y));
-        // Room for the "Changed" badge (about 60 points) after the name.
-        let name = widgets::elide(ui, &item.name, name_r.width() - if item.changed { 64.0 } else { 0.0 });
+        // Room for the changed badge (its label, padding and gap) after the name.
+        let badge = n.filter(|_| item.changed).and_then(crate::canvas::status_label);
+        let badge_w = badge.map_or(0.0, |(label, _)| ui.painter().layout_no_wrap(label.to_string(), semibold(10.0), t.text).size().x + 16.0);
+        let name = widgets::elide(ui, &item.name, name_r.width() - badge_w);
         let name_end = ui.painter().text(name_r.left_center(), Align2::LEFT_CENTER, name, regular(11.0), t.text).max.x;
         if let Some(n) = n.filter(|_| item.changed) {
             crate::canvas::status_badge(&ui.painter().with_clip_rect(name_r), n, pos2(name_end + 6.0, r.center().y));
