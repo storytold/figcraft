@@ -232,14 +232,15 @@ in the table. `crates/ui-egui/src/shortcut_keys_tests.rs` drives the keys a look
 
 ## Sidebar colour control audit (2026-11-09)
 
-The Page background, Fill, Stroke and Selection colors reuse `widgets::paint_field`.
+The Page background, Fill, Stroke, Selection colors and Layout grid colour reuse `widgets::paint_field`.
+The layout grid's swatch opens the colour picker by click or Enter (`PickerTarget::Grid`); a picker
+drag recolours the grid in one undo step (`colorpicker_grid_tests`).
 The table lists the other colour controls the audit found: those still custom, and those
 since moved onto the shared row (their row says so).
 
 | Control | Implementation | Remaining difference |
 |---|---|---|
 | Effects: drop/inner shadow, noise and shader colours | `panels/right/effects.rs`, `fx_color` | Separate swatch, HEX and rounded opacity; shadow colour also supports variable binding. |
-| Layout-grid colour | `panels/right/effects.rs`, `grid_settings` | Separate painted swatch, HEX and rounded opacity; the swatch is not interactive. |
 | Prototype overlay background | `panels/proto_panel.rs`, `action_fields` | Separate swatch, HEX and rounded opacity; opacity scrubs apply only on release. |
 | Prototype device background | `panels/proto_panel.rs`, `settings` | Swatch and HEX only; no opacity field or picker routing. |
 | Prototype Set variable colour value | `panels/proto_editor.rs`, `set_variable_color_field` | Reuses `widgets::paint_field`: the swatch opens the colour picker for the action's value (`PickerTarget::SetVariableValue`), the opacity field keeps the alpha, and a hex without alpha keeps it too. No variable binding on the value. |

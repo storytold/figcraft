@@ -250,6 +250,8 @@ impl FigApp {
                 "document.editSource" => self.edit_document_source(),
                 #[cfg(not(target_arch = "wasm32"))]
                 "agent.renameLayers" => crate::rename_layers::start(self, &r.data),
+                #[cfg(not(target_arch = "wasm32"))]
+                "agent.generateVector" => crate::generate_vector::start(self, &r.data),
                 // A document's variable link (`document.followLink`): the engine found the variable.
                 "variable.open" => {
                     if let (Some(c), Some(id)) = (r.data["collection"].as_str(), r.data["id"].as_str()) {
@@ -285,6 +287,11 @@ impl FigApp {
                 "panel.layers" => self.ui.left_tab = LeftTab::File,
                 "panel.assets" => {
                     self.ui.left_tab = LeftTab::Assets;
+                    self.ui.open_left_panel();
+                    self.ui.versions = Default::default();
+                }
+                "panel.moreShapes" => {
+                    self.ui.left_tab = LeftTab::Shapes;
                     self.ui.open_left_panel();
                     self.ui.versions = Default::default();
                 }

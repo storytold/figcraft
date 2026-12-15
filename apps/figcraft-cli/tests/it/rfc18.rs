@@ -300,6 +300,39 @@ fn strict_refuses_to_write_what_would_leave_content_out() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// `--strict` holds both video formats to the page's sound: an audio track left out (its file is
+/// missing) fails the export before anything is written; without it the video is written with a note.
+#[test]
+fn strict_refuses_a_video_that_leaves_an_audio_track_out() {
+    let dir = workdir("strict-video");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let mut s = figcraft_engine::Session::new();
+    let id = s.execute("shape.rectangle", &serde_json::json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+    for (time, x) in [(0, 0), (200, 30)] {
+        let key = serde_json::json!({"ids": [id], "property": "Position", "time": time, "value": {"Vec2": {"x": x, "y": 0}}});
+        s.execute("motion.keyframe", &key).unwrap();
+    }
+    s.execute("motion.timeline", &serde_json::json!({"duration": 200, "fps": 10})).unwrap();
+    let mut doc = s.doc().unwrap().clone();
+    let page = doc.first_page().unwrap();
+    // A track whose sound file isn't in the document.
+    let track = figcraft_doc::anim::motion::AudioTrack::new(0, "Beat", "missing", 200);
+    figcraft_doc::anim::motion::audio_of_mut(doc.node_mut(page).unwrap()).unwrap().push(track);
+    let file = path("beat.figcraft");
+    figcraft_format::save_file(&doc, std::path::Path::new(&file), None).unwrap();
+    for format in ["mp4", "webm"] {
+        let out = path(&format!("clip.{format}"));
+        let got = invoke(["export", file.as_str(), "-o", out.as_str(), "--strict"]);
+        assert_eq!(got.code, 1, "{format}: {}", got.err);
+        assert!(got.err.starts_with("error: ") && got.err.contains("Beat"), "{format}: {}", got.err);
+        assert!(!std::path::Path::new(&out).exists(), "{format}: nothing written");
+        let got = invoke(["export", file.as_str(), "-o", out.as_str()]);
+        assert_eq!(got.code, 0, "{format}: {}", got.err);
+        assert!(got.err.contains("note:") && got.err.contains("Beat") && std::path::Path::new(&out).exists(), "{format}: {}", got.err);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// #146: a board exports as a FigJam `.jam` by `--format jam` or the extension; a board object the
 /// format doesn't map yet is noted, so `--strict` refuses it; a design file is refused.
 #[test]

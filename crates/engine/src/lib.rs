@@ -211,6 +211,9 @@ pub struct Session {
     /// Whether the window's Agent tab has a model to send to, set by the app each frame
     /// (`object.renameFromContent` asks it); headless sessions leave it at `None`.
     pub agent_model: agent::AgentModel,
+    /// Whether the window is waiting for the model's drawing for a `vector.generate`, set by the
+    /// app each frame; one is drawn at a time.
+    pub vector_generating: bool,
     /// A call is acting on a file brought forward from behind the tab in front
     /// ([`Session::bring_forward`]); the user's tab comes back when it ends.
     pub(crate) behind_front: bool,
@@ -319,6 +322,8 @@ mod board_mindmap_paste_tests;
 mod board_mindmap_sides_tests;
 #[cfg(test)]
 mod board_mindmap_tests;
+#[cfg(test)]
+mod board_more_shapes_tests;
 #[cfg(test)]
 mod board_reshape_tests;
 #[cfg(test)]
@@ -509,6 +514,8 @@ mod frame_tests;
 mod frames_behaviour_tests;
 #[cfg(test)]
 mod fx_behaviour_tests;
+#[cfg(test)]
+mod generate_vector_tests;
 #[cfg(test)]
 mod gesture_preview_tests;
 #[cfg(test)]
