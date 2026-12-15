@@ -1479,19 +1479,14 @@ pub(crate) fn detach_edited(doc: &mut Document, before: &[std::sync::Arc<Node>])
 
 /// The stored value a layer-level binding writes, comparable (`None`: the layer has no such field).
 fn bound_field(n: &Node, field: &str) -> Option<String> {
-    // What the chars show, each value with how many chars show it: a run split off for another
-    // field (a fill on one word) leaves the value as it was.
+    // The values the chars show, in order, each once where neighbours repeat it: a run split off
+    // for another field (a fill on one word) or new characters leave it as it was. A bound layer
+    // shows one value (the binding writes it to every char), so any edit of it still shows.
     let text = |f: &dyn Fn(&TextStyle) -> String| match &n.kind {
         NodeKind::Text(t) => {
-            let mut shown: Vec<(String, usize)> = Vec::new();
-            for (a, b, st) in t.spans() {
-                let v = f(st);
-                match shown.last_mut() {
-                    Some((last, count)) if *last == v => *count += b - a,
-                    _ => shown.push((v, b - a)),
-                }
-            }
-            Some(format!("{shown:?}"))
+            let mut shown: Vec<String> = t.spans().into_iter().map(|(_, _, st)| f(st)).collect();
+            shown.dedup();
+            Some(shown.join(","))
         }
         _ => None,
     };

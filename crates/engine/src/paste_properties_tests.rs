@@ -287,3 +287,17 @@ fn the_same_paste_again_is_no_undo_step() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(style_at(&s, t, 5), plain, "one undo takes the paste back");
 }
+
+#[test]
+fn longer_characters_keep_the_texts_size_variable() {
+    let mut s = Session::new();
+    s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Tokens", "name": "body", "type": "number", "value": 18})).unwrap();
+    let t = id(s.execute("text.create", &json!({"text": "Go", "x": 0, "y": 0})).unwrap());
+    s.execute("variable.bind", &json!({"ids": [t], "field": "fontSize", "variable": "body"})).unwrap();
+
+    s.execute("node.set", &json!({"ids": [t], "props": {"characters": "Go further"}})).unwrap();
+    assert!(s.doc().unwrap().node(t).unwrap().bound.contains_key("fontSize"), "new text changes no size");
+    s.execute("variable.set", &json!({"variable": "body", "value": 30})).unwrap();
+    assert_eq!((style_at(&s, t, 0).font_size, style_at(&s, t, 9).font_size), (30.0, 30.0), "the new text follows the variable");
+}
