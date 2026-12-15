@@ -143,7 +143,14 @@ pub(crate) fn finish_lost_scrub(app: &mut FigApp, ctx: &egui::Context, drawn_thi
     }
     let active = app.session.active;
     app.session.active = index;
-    let _ = app.session.commit_interaction();
+    // Edits made elsewhere since its last write (a reorder that took its row away) are a step of
+    // their own.
+    match scrub.last {
+        Some((_, after)) => split_scrub(app, after),
+        None => {
+            let _ = app.session.commit_interaction();
+        }
+    }
     app.session.active = active;
 }
 
