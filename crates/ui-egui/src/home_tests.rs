@@ -223,6 +223,38 @@ fn home_search_finds_known_files_and_opens_an_existing_tab() {
 }
 
 #[test]
+fn home_search_finds_current_text_on_other_pages_once_per_design() {
+    let mut session = Session::new();
+    session.execute("file.rename", &json!({"name": "Wireframes"})).unwrap();
+    let first = session.page().unwrap();
+    session.execute("page.add", &json!({})).unwrap();
+    let labels = ["Visit Maple Harbor", "Maple Harbor map"]
+        .map(|text| session.execute("node.create", &json!({"type": "text", "text": text})).unwrap()["id"].clone());
+    session.execute("page.select", &json!({"id": first})).unwrap();
+    session.execute("file.new", &json!({"name": "Other tab"})).unwrap();
+    let mut u = Ui::new(session);
+    u.app.ui.home = true;
+    u.app.ui.home_view.file_query = "  MAPLE harbor  ".into();
+    let s = settle(&mut u);
+    let rows: Vec<_> = texts(&s).into_iter().filter(|(name, pos, _)| name == "Wireframes" && pos.y > 90.0).collect();
+    assert_eq!(rows.len(), 1);
+    let (_, pos, size) = rows[0];
+    click(&mut u, pos + size / 2.0);
+    assert!(!u.app.ui.home);
+    assert_eq!(u.app.session.active, 0);
+    assert_eq!(u.app.session.docs.len(), 2);
+
+    for id in labels {
+        u.app.run("text.set", json!({"id": id, "characters": "Cedar Cove"})).unwrap();
+    }
+    u.app.ui.home = true;
+    u.app.ui.home_view.file_query = "maple harbor".into();
+    assert!(has_text(&shapes(&mut u), "No files or templates match your search"));
+    u.app.ui.home_view.file_query = "cedar cove".into();
+    assert!(has_text(&shapes(&mut u), "Open files"));
+}
+
+#[test]
 fn home_search_shows_a_saved_files_preview() {
     let dir = std::env::temp_dir().join(format!("figcraft-home-search-preview-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
