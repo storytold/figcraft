@@ -2114,23 +2114,29 @@ most when it can't be reached).
 - `library.swap {from, to}` (any two enabled libraries, files or team) re-points every instance,
   style and variable copied from `from` to the published asset of the same name in `to` (variants
   by name in their set, styles by name and type, variables by collection, name and type, modes by
-  name), keeping overrides; one undo step → `{components, styles, variables, unmatched: [names
+  name), keeping overrides; one undo step → `{components, styles, variables, collections (whose
+  chosen modes moved), unmatched: [names
   still from `from`, including this file's collections that extend one of its collections],
   dropped: [`from`'s copies nothing used before the swap, which it removed rather than moved: a
   component imported but not placed, or whose instances were deleted; a variable imported but not
   bound], removed (nothing of `from` was left, so it was removed)}`.
 - To keep some of `from`'s assets, review the matches first: `library.swapMatches {from, to}`
   changes nothing and answers `{components: [{id, name, target, missing}], styles: [{id, name,
-  type, target}], variables: [{id, name, target}], collections: [{id, name, target}], unmatched}`:
+  type, target}], variables: [{id, name, target}], collections: [{id, name, target, missing}],
+  unmatched}`:
   each component (or set) of `from` this file's instances show, each style of `from` its layers
   link, each variable of `from` they bind (or its own variables read) and each collection of
   `from` whose mode a layer chooses, that `to` publishes under the same name. `missing` lists the
-  variants placed here that `to`'s set of that name lacks; those instances stay on `from`. Then
+  variants placed here that `to`'s set of that name lacks; those instances stay on `from`. A
+  collection's `missing` lists the modes layers choose that `to`'s collection (or this file's copy
+  of it) lacks; those choices stay on `from`. A collection none of whose chosen modes `to` has
+  isn't listed: `unmatched` names each such mode as `mode <collection>/<mode>`. Then
   name what to move in the swap: `library.swap {from, to, components: [<Button's id>]}` moves
   only Button's instances (a unique name works too) and leaves Badge, every style link and every
   variable binding on `from`; `styles`, `variables` and `collections` take the ids the review
   gives the same way. A chosen collection moves the modes layers choose of it to `to`'s mode of
-  the same name; a chosen variable brings its collection along.
+  the same name; a chosen variable brings its collection's definition along, but layers' modes of
+  that collection stay on `from` unless the collection is chosen too.
   A list left out moves none of its kind; with all of them empty nothing moves and no undo step is
   added; an id that isn't one of the matches is refused. Without any of the four lists the swap is
   the full one above. It is one undo step either way.

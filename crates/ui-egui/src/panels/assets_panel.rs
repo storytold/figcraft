@@ -1541,7 +1541,15 @@ fn swap_review(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             any |= on != clicked;
             let missing: Vec<&str> = m["missing"].as_array().map(|v| v.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             if !missing.is_empty() {
-                hint(ui, &trf("No variant of the same name for {names}: those instances stay", &[("names", &missing.join(", "))]));
+                let names: [(&str, &dyn std::fmt::Display); 1] = [("names", &missing.join(", "))];
+                hint(
+                    ui,
+                    &if kind == "collections" {
+                        trf("No mode of the same name for {names}: layers set to them stay", &names)
+                    } else {
+                        trf("No variant of the same name for {names}: those instances stay", &names)
+                    },
+                );
             }
         }
     }
@@ -1582,7 +1590,7 @@ fn swap_review(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         return;
     }
     ui.data_mut(|d| d.remove::<SwapReview>(id));
-    let moved = ["components", "styles", "variables"].iter().map(|k| r[*k].as_u64().unwrap_or(0)).sum::<u64>();
+    let moved = ["components", "styles", "variables", "collections"].iter().map(|k| r[*k].as_u64().unwrap_or(0)).sum::<u64>();
     let missed = r["unmatched"].as_array().map_or(0, Vec::len);
     app.toast(if missed == 0 {
         trn("Swapped {n} assets", moved as usize, &[])

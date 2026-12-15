@@ -391,7 +391,8 @@ which other files use without anyone copying the library file around.
 - **Swapping.** `library.swap` (the swap button by an enabled library) moves a file's instances,
   styles and variables from one library to another's of the same names, keeping overrides. The
   button first lists the matching components, styles, variables and collections whose modes
-  layers choose (`library.swapMatches`), and names what has no match; an
+  layers choose (`library.swapMatches`), and names what has no match, including chosen modes the
+  other collection lacks; an
   unchecked one stays on the old library, and only what is checked moves. Each file keeps its own review, and
   when the matches changed since it opened, Swap shows them again instead of swapping.
 

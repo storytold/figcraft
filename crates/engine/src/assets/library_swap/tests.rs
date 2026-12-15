@@ -192,13 +192,73 @@ fn review_lists_collections_used_only_for_modes() {
         (doc.libraries.collection_import(&c).map(|r| r.library.clone()), name)
     };
 
-    ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": [button_id], "collections": [theme], "expect": review}));
+    let r = ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": [button_id], "collections": [theme], "expect": review}));
+    assert_eq!((&r["components"], &r["collections"]), (&json!(1), &json!(1)), "the collection's move is counted: {r}");
     assert_eq!(library_of(s.doc().unwrap(), main_of(&s, button)), Some(b.as_str()));
     assert_eq!(s.doc().unwrap().node(frame).unwrap().var_modes.len(), 1, "A's mode went with its collection");
     assert_eq!(mode_of(&s), (Some(b.clone()), Some("Dark".to_string())));
     s.undo().unwrap();
     assert_eq!(mode_of(&s), (Some(a.clone()), Some("Dark".to_string())));
     assert_eq!(library_of(s.doc().unwrap(), main_of(&s, button)), Some(a.as_str()));
+}
+
+/// A chosen variable moves its binding, but a layer's mode of its collection moves only when the
+/// collection is chosen too.
+#[test]
+fn an_unchosen_collection_keeps_its_modes_when_its_variable_moves() {
+    let (_dir, mut s, a, b) = two_libraries("var-not-coll", &[]);
+    let dot = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
+    ex(&mut s, "library.bindVariable", json!({"library": a, "variable": "accent", "field": "fill", "ids": [dot]}));
+    ex(&mut s, "library.setVariableMode", json!({"library": a, "collection": "Theme", "mode": "Dark", "ids": [dot]}));
+    let review = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
+    assert_eq!(review["collections"][0]["name"], "Theme", "{review}");
+    let accent = review["variables"][0]["id"].clone();
+    let r = ex(&mut s, "library.swap", json!({"from": a, "to": b, "variables": [accent], "collections": [], "expect": review}));
+    assert_eq!((&r["variables"], &r["collections"]), (&json!(1), &json!(0)), "{r}");
+    let doc = s.doc().unwrap();
+    let node = doc.node(dot).unwrap();
+    assert!(node.bound.values().all(|v| doc.libraries.variable_import(v).is_some_and(|i| i.library == b)), "the binding moved");
+    let owners: Vec<Option<String>> = node.var_modes.keys().map(|c| doc.libraries.collection_import(c).map(|i| i.library.clone())).collect();
+    assert_eq!(owners, [Some(a.clone())], "the Dark choice stays on A's Theme");
+}
+
+/// A library file at `path` with "Button" and a "Theme" collection of the `modes`; returns its id.
+fn themed_library(path: &str, modes: &[&str]) -> String {
+    let mut s = Session::new();
+    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 40, "name": "Button"})));
+    ex(&mut s, "component.create", json!({"ids": [f]}));
+    ex(&mut s, "variable.createCollection", json!({"name": "Theme", "modes": modes}));
+    ex(&mut s, "variable.create", json!({"collection": "Theme", "name": "accent", "type": "color", "value": "#0000ff"}));
+    let id = ex(&mut s, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
+    ex(&mut s, "file.saveAs", json!({"path": path}));
+    id
+}
+
+/// The review names the chosen modes the other library's collection lacks: a collection none of
+/// whose chosen modes can move isn't offered, and Button stays available.
+#[test]
+fn review_names_modes_the_other_collection_lacks() {
+    let dir = Scratch(std::env::temp_dir().join(format!("figcraft-libswap-missing-modes-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let (pa, pb) = (dir.0.join("a.figcraft").to_string_lossy().into_owned(), dir.0.join("b.figcraft").to_string_lossy().into_owned());
+    let a = themed_library(&pa, &["Light", "Dark"]);
+    let b = themed_library(&pb, &["Light"]);
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": pa}));
+    ex(&mut s, "library.add", json!({"path": pb}));
+    ex(&mut s, "library.place", json!({"library": a, "component": "Button", "x": 0, "y": 0}));
+    let frame = |s: &mut Session, y: f64| idv(&ex(s, "frame.create", json!({"x": 0, "y": y, "width": 50, "height": 50})));
+    let dark = frame(&mut s, 100.0);
+    ex(&mut s, "library.setVariableMode", json!({"library": a, "collection": "Theme", "mode": "Dark", "ids": [dark]}));
+    let review = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
+    assert_eq!(review["collections"], json!([]), "Dark can't move: {review}");
+    assert!(review["unmatched"].as_array().unwrap().contains(&json!("mode Theme/Dark")), "{review}");
+    assert_eq!(review["components"][0]["name"], "Button");
+
+    let light = frame(&mut s, 200.0);
+    ex(&mut s, "library.setVariableMode", json!({"library": a, "collection": "Theme", "mode": "Light", "ids": [light]}));
+    let review = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
+    assert_eq!(review["collections"][0]["missing"], json!(["Dark"]), "{review}");
 }
 
 /// A variant B lacks that nothing in the file shows isn't listed as left behind.
