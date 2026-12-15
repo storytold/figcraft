@@ -41,10 +41,13 @@ fn twin_name(name: &str) -> Option<String> {
 struct Child {
     id: u64,
     keep: bool,
-    /// Frame-relative top-left, when the child reported bounds: restored
-    /// onto the kept copy after pruning (an auto-layout reflow during
-    /// pinning/deletion must not move it).
+    /// The child's local transform origin (its `x`/`y` in the frame) and
+    /// local size (its `width`/`height` fields), when reported: restored
+    /// onto the kept copy after pruning. Page-bounds corners are NOT used
+    /// for this — under rotation they are not the local origin, and a
+    /// Fill-width layer's size changes as siblings are pinned/deleted.
     rel: Option<(f64, f64)>,
+    size: Option<(f64, f64)>,
 }
 
 /// What the run will do, read from the selected frame before anything is
@@ -97,14 +100,25 @@ fn plan_from(frame: &Value) -> Result<Plan> {
             let Some(id) = kid["id"].as_u64() else {
                 return Err("a layer of the selected frame has no id".into());
             };
-            let rel = kid["absoluteBounds"].as_object().and_then(|bb| {
-                let (x, y) = (bb["x"].as_f64()?, bb["y"].as_f64()?);
-                x.is_finite().then_some((x - bounds.0, y - bounds.1))
-            });
-            children.push(Child { id, keep: is_kept(kid["name"].as_str().unwrap_or_default()), rel });
+            let rel = match (kid["x"].as_f64(), kid["y"].as_f64()) {
+                (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y)),
+                _ => None,
+            };
+            let size = match (kid["width"].as_f64(), kid["height"].as_f64()) {
+                (Some(w), Some(h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => Some((w, h)),
+                _ => None,
+            };
+            children.push(Child { id, keep: is_kept(kid["name"].as_str().unwrap_or_default()), rel, size });
         }
     }
     Ok(Plan { frame_id, twin, bounds, local, auto_layout, children })
+}
+
+/// Page bounds (x, y, width, height) of a node read, when usable.
+fn page_bounds(node: &Value) -> Option<(f64, f64, f64, f64)> {
+    let b = node.get("absoluteBounds")?;
+    let (x, y, w, h) = (b["x"].as_f64()?, b["y"].as_f64()?, b["width"].as_f64()?, b["height"].as_f64()?);
+    ([x, y, w, h].iter().all(|v| v.is_finite()) && w > 0.0 && h > 0.0).then_some((x, y, w, h))
 }
 
 /// The copy of `orig` in a duplicate `map` (JSON object keys are strings).
@@ -196,10 +210,39 @@ fn execute<F: FnMut(&str, &Value) -> Result<Value>>(host: &mut F, frame: &Value)
     // intermediate drift, delete, then restore each kept copy's exact
     // frame-relative position from the source plan.
     if plan.auto_layout {
+        // Every kept copy needs a recorded local position + size to
+        // restore; refuse before touching anything if one is missing.
+        for child in &plan.children {
+            if child.keep && (child.rel.is_none() || child.size.is_none()) {
+                return Err("a kept layer has no recorded position/size to restore — refusing".into());
+            }
+        }
         host(
             "node.set",
             &json!({"ids": [copy_id], "props": {"sizingH": "fixed", "sizingV": "fixed", "width": plan.local.0, "height": plan.local.1}}),
         )?;
+        // Freezing can reflow the parent (a grid recenters the resized
+        // twin; the source can shift too): re-verify both placements
+        // after the freeze, before pinning or deleting anything.
+        let copy2 = host("node.get", &json!({"id": copy_id, "fields": ["id", "type", "absoluteBounds"]}))?;
+        let twin_ok = copy2["id"].as_u64() == Some(copy_id)
+            && copy2["type"].as_str() == Some("FRAME")
+            && page_bounds(&copy2)
+                .is_some_and(|(x, y, _, _)| (x - (plan.bounds.0 + plan.bounds.2 + 100.0)).abs() <= 1.0 && (y - plan.bounds.1).abs() <= 1.0);
+        if !twin_ok {
+            return Err("the twin moved when its size froze — refusing to change anything".into());
+        }
+        let source2 = host("node.get", &json!({"id": plan.frame_id, "fields": ["id", "type", "absoluteBounds"]}))?;
+        let source_ok = source2["id"].as_u64() == Some(plan.frame_id)
+            && page_bounds(&source2).is_some_and(|(x, y, w, h)| {
+                (x - plan.bounds.0).abs() <= 1.0
+                    && (y - plan.bounds.1).abs() <= 1.0
+                    && (w - plan.bounds.2).abs() <= 1.0
+                    && (h - plan.bounds.3).abs() <= 1.0
+            });
+        if !source_ok {
+            return Err("the source frame moved when the twin froze — refusing to change anything".into());
+        }
         for (child, copy) in plan.children.iter().zip(&expected).rev() {
             if child.keep {
                 host("node.set", &json!({"ids": [*copy], "props": {"absolute": true}}))?;
@@ -215,7 +258,8 @@ fn execute<F: FnMut(&str, &Value) -> Result<Value>>(host: &mut F, frame: &Value)
         for (child, copy) in plan.children.iter().zip(&expected) {
             if child.keep {
                 let (rx, ry) = child.rel.ok_or("a kept layer has no recorded position to restore")?;
-                host("node.set", &json!({"ids": [*copy], "props": {"absolute": true, "x": rx, "y": ry}}))?;
+                let (sw, sh) = child.size.ok_or("a kept layer has no recorded size to restore")?;
+                host("node.set", &json!({"ids": [*copy], "props": {"absolute": true, "x": rx, "y": ry, "width": sw, "height": sh}}))?;
             }
         }
     }
@@ -229,7 +273,8 @@ fn run(input: Input) -> Result<Value> {
     };
     // The plan needs the frame's immediate children with names and tokens:
     // depth 1 (the default) lists them carrying just these fields.
-    let frame = call("node.get", &json!({"id": id, "fields": ["id", "name", "type", "width", "height", "absoluteBounds", "guid", "layout"]}))?;
+    let frame =
+        call("node.get", &json!({"id": id, "fields": ["id", "name", "type", "width", "height", "x", "y", "absoluteBounds", "guid", "layout"]}))?;
     let out = execute(&mut |c, p| call(c, p), &frame)?;
     notify(&format!("Made AOD twin ({} kept, {} removed)", out["kept"].as_u64().unwrap_or(0), out["removed"].as_u64().unwrap_or(0)));
     Ok(out)
@@ -249,10 +294,10 @@ mod tests {
             "id": 9, "name": "S01_ACTIVE", "type": "FRAME", "width": 466, "height": 466,
             "absoluteBounds": {"x": 0, "y": 0, "width": 466, "height": 466}, "guid": "g-frame",
             "children": [
-                {"id": 10, "name": "bg_dial", "guid": "g-bg", "absoluteBounds": {"x": 0, "y": 0, "width": 466, "height": 466}},
-                {"id": 11, "name": "time_h", "guid": "g-time", "absoluteBounds": {"x": 100, "y": 50, "width": 80, "height": 20}},
-                {"id": 12, "name": "date_d", "guid": "g-date", "absoluteBounds": {"x": 100, "y": 380, "width": 80, "height": 20}},
-                {"id": 13, "name": "comp_grp", "guid": "g-comp", "absoluteBounds": {"x": 0, "y": 20, "width": 50, "height": 426}},
+                {"id": 10, "name": "bg_dial", "guid": "g-bg", "x": 0, "y": 0, "width": 466, "height": 466, "absoluteBounds": {"x": 0, "y": 0, "width": 466, "height": 466}},
+                {"id": 11, "name": "time_h", "guid": "g-time", "x": 100, "y": 50, "width": 80, "height": 20, "absoluteBounds": {"x": 100, "y": 50, "width": 80, "height": 20}},
+                {"id": 12, "name": "date_d", "guid": "g-date", "x": 100, "y": 380, "width": 80, "height": 20, "absoluteBounds": {"x": 100, "y": 380, "width": 80, "height": 20}},
+                {"id": 13, "name": "comp_grp", "guid": "g-comp", "x": 0, "y": 20, "width": 50, "height": 426, "absoluteBounds": {"x": 0, "y": 20, "width": 50, "height": 426}},
             ]
         })
     }
@@ -479,8 +524,21 @@ mod tests {
         assert_eq!(out["kept"].as_u64(), Some(2));
         assert_eq!(
             commands(&calls),
-            ["edit.duplicate", "node.get", "node.get", "node.set", "node.set", "node.set", "edit.delete", "node.set", "node.set", "object.rename"],
-            "verify copy + unmoved source, freeze, pin, delete, restore positions"
+            [
+                "edit.duplicate",
+                "node.get",
+                "node.get",
+                "node.set",
+                "node.get",
+                "node.get",
+                "node.set",
+                "node.set",
+                "edit.delete",
+                "node.set",
+                "node.set",
+                "object.rename"
+            ],
+            "verify, freeze, re-verify both placements, pin, delete, restore positions"
         );
         let freeze = &calls[3].1;
         assert_eq!(freeze["ids"], json!([99]), "the freeze targets the twin frame");
@@ -489,17 +547,23 @@ mod tests {
         let sets: Vec<&Value> = calls.iter().filter(|(c, _)| c == "node.set").map(|(_, p)| p).collect();
         let pinned: Vec<u64> = sets[1..3].iter().map(|p| p["ids"][0].as_u64().expect("pinned id")).collect();
         assert_eq!(pinned, [102, 101], "kept copies pinned in reverse stacking order (date before time)");
-        let restored: Vec<(u64, f64, f64)> = sets[3..]
+        let restored: Vec<(u64, f64, f64, f64, f64)> = sets[3..]
             .iter()
             .map(|p| {
                 (
                     p["ids"][0].as_u64().expect("restored id"),
                     p["props"]["x"].as_f64().expect("restored x"),
                     p["props"]["y"].as_f64().expect("restored y"),
+                    p["props"]["width"].as_f64().expect("restored width"),
+                    p["props"]["height"].as_f64().expect("restored height"),
                 )
             })
             .collect();
-        assert_eq!(restored, [(101, 100.0, 50.0), (102, 100.0, 380.0)], "kept copies restored to their source-relative spots after the delete");
+        assert_eq!(
+            restored,
+            [(101, 100.0, 50.0, 80.0, 20.0), (102, 100.0, 380.0, 80.0, 20.0)],
+            "kept copies restored to their source-local spots and sizes after the delete"
+        );
         let dup = &calls[0].1;
         assert_eq!(dup["dx"], json!(566.0), "explicit beside-the-source offset (466 + 100), never a replayed move");
         assert_eq!(dup["dy"], json!(0.0));
@@ -549,5 +613,44 @@ mod tests {
         let freeze = calls.iter().find(|(c, p)| c == "node.set" && p["ids"] == json!([99])).expect("freeze call").1.clone();
         assert_eq!(freeze["props"]["width"], json!(466.0), "local width, not the 659 bounds");
         assert_eq!(freeze["props"]["height"], json!(466.0));
+        let restores: Vec<&Value> = calls.iter().filter(|(c, p)| c == "node.set" && p["props"].get("x").is_some()).map(|(_, p)| p).collect();
+        assert_eq!(restores.len(), 2, "both kept copies restored");
+        assert_eq!(restores[0]["props"]["x"], json!(100.0), "local x from the source read, not a bounds-corner offset");
+        assert_eq!(restores[0]["props"]["y"], json!(50.0));
+        assert_eq!(restores[1]["props"]["x"], json!(100.0));
+        assert_eq!(restores[1]["props"]["y"], json!(380.0));
+    }
+
+    #[test]
+    fn a_freeze_reflow_refuses_before_delete() {
+        // Freezing the twin (Fill -> fixed 466) recenters it in its grid
+        // cell (566 -> 583): the post-freeze placement recheck refuses
+        // before pinning, deleting or renaming anything.
+        let mut frame = frame_node();
+        frame["layout"] = json!({"mode": "horizontal", "gap": 10});
+        let mut copy_reads = 0usize;
+        let mut host = |cmd: &str, params: &Value| match cmd {
+            "edit.duplicate" => Ok(dup_result()),
+            "node.get" => {
+                if params["id"] == 99 {
+                    copy_reads += 1;
+                    let mut copy = copy_node();
+                    if copy_reads > 1 {
+                        copy["absoluteBounds"] = json!({"x": 583, "y": 0, "width": 466, "height": 466});
+                    }
+                    Ok(copy)
+                } else {
+                    Ok(source_node())
+                }
+            }
+            _ => Ok(json!({})),
+        };
+        let (calls, out) = run_with(&mut host, &frame);
+        assert!(out.is_err(), "a twin moved by the freeze refuses");
+        assert_eq!(
+            commands(&calls),
+            ["edit.duplicate", "node.get", "node.get", "node.set", "node.get"],
+            "refusal right after the freeze, before pins or deletes"
+        );
     }
 }
