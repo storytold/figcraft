@@ -158,3 +158,43 @@ fn the_chord_matches_the_style_though_its_keys_are_up_by_the_paste() {
     assert_eq!(t.characters, "TargetBold");
     assert!(t.runs.is_empty(), "the destination's look");
 }
+
+/// Editing "one two" with chars `a..b` selected, the properties of a bold label copied and other
+/// characters on the system clipboard.
+fn copied_properties(a: usize, b: usize) -> (Ui, NodeId) {
+    let mut s = Session::new();
+    let label = layer(&mut s, "Label", 24.0, 0.0);
+    s.execute("node.set", &json!({"ids": [label.0], "props": {"fontStyle": "Bold"}})).unwrap();
+    s.execute("edit.copyProperties", &json!({"id": label.0})).unwrap();
+    let target = layer(&mut s, "one two", 12.0, 100.0);
+    textedit::begin(&mut s, target, Some(a), false).unwrap();
+    textedit::set_caret(&mut s, b, true).unwrap();
+    let mut u = Ui::new(s);
+    u.app.services = Box::new(Clipboard(Rc::new(RefCell::new("junk".into()))));
+    (u, target)
+}
+
+const PROPS_CHORD: Modifiers = Modifiers { alt: true, command: true, mac_cmd: true, ..Modifiers::NONE };
+
+fn props_key() -> Event {
+    Event::Key { key: Key::V, physical_key: Some(Key::V), pressed: true, repeat: false, modifiers: PROPS_CHORD }
+}
+
+#[test]
+fn alt_cmd_v_pastes_copied_properties_onto_the_selected_word() {
+    let (mut u, target) = copied_properties(4, 7);
+    u.frame_with(vec![props_key()], PROPS_CHORD);
+    let t = text(&u, target);
+    assert_eq!(t.characters, "one two", "the clipboard's characters stay out");
+    assert_eq!(t.style_at(5).font_style, "Bold");
+    assert_eq!(t.style_at(0).font_style, "Regular", "only the word changes");
+}
+
+#[test]
+fn the_browsers_paste_event_with_the_chord_pastes_properties_at_the_caret() {
+    let (mut u, target) = copied_properties(2, 2);
+    u.frame_with(vec![props_key(), Event::Paste("junk".into())], PROPS_CHORD);
+    let t = text(&u, target);
+    assert_eq!(t.characters, "one two", "the clipboard's characters stay out");
+    assert_eq!(t.style_at(0).font_style, "Bold", "the run at the caret takes the copy");
+}

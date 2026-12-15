@@ -910,6 +910,10 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
     // The browser sends Shift/Alt+Cmd/Ctrl+V's keys along with its paste event: the chord on the
     // key, not the modifiers still held when the paste is handled, says to match the style.
     let match_style = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if match_style_chord(*m)));
+    // With copied properties, Alt+Cmd/Ctrl+V pastes them onto the selected chars or the run at the
+    // caret, as on the canvas: the characters on the clipboard stay out.
+    let paste_props = app.session.clipboard.props.is_some()
+        && events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if paste_props_chord(*m)));
     for ev in events {
         if reject_ime && matches!(ev, Event::Ime(_)) {
             continue;
@@ -921,6 +925,7 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
                 }
             }
             Event::Ime(ime) => ime_event(app, ctx, ime),
+            Event::Paste(_) if paste_props => {}
             Event::Paste(t) => paste_text(app, ctx, t, match_style),
             // An image copied in another app, while typing in a mind map node: it goes on the node.
             Event::PasteImage(_) if !paste_in_batch => {
@@ -928,6 +933,10 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
             }
             Event::Copy => copy_or_cut(app, ctx, false),
             Event::Cut => copy_or_cut(app, ctx, true),
+            Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if paste_props && paste_props_chord(*m) => {
+                app.run("edit.pasteProperties", json!({}));
+                skip_text = true;
+            }
             // On the desktop the chord comes without a paste event: paste the clipboard's characters.
             Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if match_style_chord(*m) => {
                 if !paste_in_batch
@@ -969,6 +978,11 @@ fn insert_text(app: &mut FigApp, ctx: &Context, t: &str) {
 /// paste key (Shift+Insert), which keeps the copied formatting.
 fn match_style_chord(m: Modifiers) -> bool {
     m.command && (m.alt || m.shift)
+}
+
+/// Alt with Cmd/Ctrl, the Paste properties chord with V.
+fn paste_props_chord(m: Modifiers) -> bool {
+    m.command && m.alt && !m.shift
 }
 
 /// Paste `t` into the edit: with the formatting it was copied with when it's the characters

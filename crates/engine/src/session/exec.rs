@@ -593,7 +593,7 @@ impl Session {
         };
         // Styling a text's chars or paragraphs: a range given, the selected chars of the text being
         // edited (even all of them), or, while editing, the paragraphs a list, direction or wrap
-        // command acts on.
+        // command acts on, or the run at the caret Paste properties styles.
         const RANGE_COMMANDS: &[&str] = &["text.style", "style.apply", "style.detach"];
         const PARAGRAPH_COMMANDS: &[&str] = &[
             "text.bulletList",
@@ -610,7 +610,11 @@ impl Session {
         let has_range = |m: &serde_json::Map<String, Value>| m.contains_key("start") || m.contains_key("end");
         let ranged = (RANGE_COMMANDS.contains(&id) && params.as_object().is_some_and(has_range))
             || props.is_some_and(has_range)
-            || crate::textedit::selected_range(self).is_some_and(|(_, a, b)| a < b || PARAGRAPH_COMMANDS.contains(&id));
+            || crate::textedit::selected_range(self).is_some_and(|(t, a, b)| {
+                a < b
+                    || PARAGRAPH_COMMANDS.contains(&id)
+                    || (id == "edit.pasteProperties" && super::params::req_targets(id, self, &params).is_ok_and(|ids| ids == [t]))
+            });
         // Typing through the text editing commands goes over as typing on the canvas does: only the
         // typed text, of the text being edited. One that ended the editing went over as it ended.
         let text = match id.starts_with("text.edit.") {

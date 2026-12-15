@@ -855,6 +855,11 @@ pub(super) fn copy_props_of(doc: &Document, id: NodeId) -> Value {
         v["fontVariations"] = json!(t.style.variations);
         v["lineHeight"] = serde_json::to_value(t.style.line_height).unwrap_or(Value::Null);
         v["letterSpacing"] = serde_json::to_value(t.style.letter_spacing).unwrap_or(Value::Null);
+        // The fill every character shows when it isn't the layer's (all of them coloured while
+        // editing): what a paste onto chars gives them.
+        if let Some(f) = crate::cmd::lists::character_fills(n).filter(|f| *f != n.fills) {
+            v["textFills"] = json!(f);
+        }
     }
     v
 }
@@ -893,6 +898,8 @@ fn without_links(mut props: Value) -> Value {
 /// properties only to text, the corners only to a layer with corners.
 pub(crate) fn apply_copied_props(cmd: &str, doc: &mut Document, id: NodeId, props: &Value) -> Result<()> {
     let mut m = props.as_object().cloned().unwrap_or_default();
+    // The characters' own fill is for a paste onto chars; a layer takes the layer's fills.
+    m.remove("textFills");
     let n = doc.get(id)?;
     let (is_text, corners, frame) = (matches!(n.kind, NodeKind::Text(_)), n.kind.has_corner_radius(), n.kind.is_frame_like());
     let takes = |k: &str| {
@@ -978,8 +985,9 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // While text is edited, its selected chars take the copied look, or with a collapsed caret the
     // run of one style around it (the chars typing there would match).
+    let ids = req_targets("edit.pasteProperties", s, p)?;
     if let Some((id, a, b)) = crate::textedit::selected_range(s)
-        && targets(s, p) == [id]
+        && ids == [id]
     {
         let Some(t) = s.doc()?.get(id)?.kind.text() else { return ok() };
         let (a, b) = if a < b { (a, b) } else { run_around(t, a) };
@@ -999,7 +1007,6 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
         s.begin_interaction("Edit text")?;
         return pasted.and_then(|()| ok());
     }
-    let ids = req_targets("edit.pasteProperties", s, p)?;
     let doc = s.doc_mut()?;
     for i in ids {
         apply_copied_props("edit.pasteProperties", doc, i, &props)?;
@@ -1022,12 +1029,15 @@ fn paste_props_on_chars(doc: &mut Document, id: NodeId, a: usize, b: usize, prop
     const CHAR_KEYS: [&str; 6] = ["fontFamily", "fontStyle", "fontSize", "fontVariations", "lineHeight", "letterSpacing"];
     let mut m: serde_json::Map<String, Value> =
         CHAR_KEYS.iter().filter_map(|k| props.get(*k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone()))).collect();
-    if let Some(f) = props.get("fills") {
+    if let Some(f) = props.get("textFills").or_else(|| props.get("fills")) {
         m.insert("textFills".into(), f.clone());
     }
     m.insert("start".into(), json!(a));
     m.insert("end".into(), json!(b));
+    // The layer's typography variables would write their value back over the pasted chars.
+    let bound = crate::cmd::styles::bound_before(doc, &[id]);
     crate::cmd::props::apply("edit.pasteProperties", doc, id, &m)?;
+    crate::cmd::styles::detach_edited(doc, &bound);
     // A text style the file doesn't have (deleted since the copy, or another file's) isn't linked.
     if let Some(link) = props.get("textStyle") {
         let link = link.as_str().filter(|sid| doc.style(sid).is_some()).map(str::to_string);
