@@ -65,10 +65,16 @@ struct OvbgScrub {
     viewport: egui::ViewportId,
     /// That window's pass its row was last drawn in.
     pass: u64,
-    /// Its layers after its last write. None once another action took its slot: the drag ended
-    /// there, and the rest of the gesture is ignored.
-    owner: Option<crate::colorpicker::OverlayOwner>,
+    /// Its layers and its file after its last write. None once another action took its slot: the
+    /// drag ended there, and the rest of the gesture is ignored.
+    last: Option<ScrubWrite>,
 }
+
+/// The layers and the file as an opacity scrub's last write left them.
+type ScrubWrite = (crate::colorpicker::OverlayOwner, std::sync::Arc<Document>);
+
+/// The undo label of edits made elsewhere during an opacity scrub, split off it.
+const JOINED: &str = "Edit";
 
 fn ovbg_scrub_id() -> Id {
     Id::unique("proto_ovbg_scrub")
@@ -79,11 +85,33 @@ fn held_scrub(ctx: &egui::Context, document: u64, slot: &Slot) -> Option<OvbgScr
     ctx.data(|d| d.get_temp::<OvbgScrub>(ovbg_scrub_id())).filter(|s| s.document == document && s.slot == *slot && s.viewport == ctx.viewport_id())
 }
 
-/// Note the scrub of `slot` in `document` as going on, its row drawn this pass, with the layers
-/// as its last write left them (`owner`).
-fn note_scrub(ctx: &egui::Context, document: u64, slot: &Slot, owner: Option<crate::colorpicker::OverlayOwner>) {
-    let now = OvbgScrub { document, slot: slot.clone(), viewport: ctx.viewport_id(), pass: ctx.cumulative_pass_nr(), owner };
+/// Note the scrub of `slot` in `document` as going on, its row drawn this pass, with what its last
+/// write left (`last`).
+fn note_scrub(ctx: &egui::Context, document: u64, slot: &Slot, last: Option<ScrubWrite>) {
+    let now = OvbgScrub { document, slot: slot.clone(), viewport: ctx.viewport_id(), pass: ctx.cumulative_pass_nr(), last };
     ctx.data_mut(|d| d.insert_temp(ovbg_scrub_id(), now));
+}
+
+/// What the scrub at `slot` just wrote.
+fn scrub_write(app: &FigApp, slot: &Slot) -> Option<ScrubWrite> {
+    Some((crate::colorpicker::OverlayOwner::for_slot(app, slot)?, app.session.ds().ok()?.doc.clone()))
+}
+
+/// Commit the open opacity scrub as its last write left the file (`after`), then what edits made
+/// elsewhere joined its gesture since (another action moved into its slot) as a step of their own.
+fn split_scrub(app: &mut FigApp, after: std::sync::Arc<Document>) {
+    let Ok(ds) = app.session.ds_mut() else { return };
+    if ds.interaction.as_ref().is_none_or(|it| it.label != OVBG_SCRUB) {
+        return;
+    }
+    let joined = std::mem::replace(&mut ds.doc, after);
+    let _ = app.session.commit_interaction();
+    // Should the second step not open, the file still keeps the joined edits.
+    let _ = app.session.begin_interaction(JOINED);
+    if let Ok(ds) = app.session.ds_mut() {
+        ds.doc = joined;
+    }
+    let _ = app.session.commit_interaction();
 }
 
 /// Finish an overlay background opacity scrub whose row went away before the drag ended: its
@@ -1232,21 +1260,23 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
                         None => {
                             // The pointer may rest without an edit while the drag goes on.
                             if let Some(held) = held_scrub(ui.ctx(), document, slot) {
-                                note_scrub(ui.ctx(), document, slot, held.owner);
+                                note_scrub(ui.ctx(), document, slot, held.last);
                             }
                             return;
                         }
                     };
                     if let Some(done) = scrub {
                         // Another action took the slot during the drag (a reorder or a replacement
-                        // made elsewhere): the drag ends there, and the rest of it leaves the
-                        // newcomer alone.
+                        // made elsewhere): the drag ends there, as its own undo step before that
+                        // edit, and the rest of it leaves the newcomer alone.
                         if let Some(held) = held_scrub(ui.ctx(), document, slot)
-                            && (held.owner.is_none() || held.owner != crate::colorpicker::OverlayOwner::for_slot(app, slot))
+                            && held
+                                .last
+                                .as_ref()
+                                .is_none_or(|(owner, _)| Some(owner) != crate::colorpicker::OverlayOwner::for_slot(app, slot).as_ref())
                         {
-                            if held.owner.is_some() && app.session.ds().is_ok_and(|d| d.interaction.as_ref().is_some_and(|it| it.label == OVBG_SCRUB))
-                            {
-                                let _ = app.session.commit_interaction();
+                            if let Some((_, after)) = held.last {
+                                split_scrub(app, after);
                             }
                             if done {
                                 ui.ctx().data_mut(|d| d.remove::<OvbgScrub>(ovbg_scrub_id()));
@@ -1267,7 +1297,7 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
                         );
                     }
                     match scrub {
-                        Some(false) => note_scrub(ui.ctx(), document, slot, crate::colorpicker::OverlayOwner::for_slot(app, slot)),
+                        Some(false) => note_scrub(ui.ctx(), document, slot, scrub_write(app, slot)),
                         Some(true) => {
                             ui.ctx().data_mut(|d| d.remove::<OvbgScrub>(ovbg_scrub_id()));
                             let _ = app.session.commit_interaction();

@@ -564,6 +564,7 @@ fn a_reorder_during_a_held_scrub_leaves_the_newcomer_alone() {
     let second = Action::OpenOverlay { dest: a, position, close_on_outside, background: Some(red), offset, anchor };
     u.app.run("proto.action.add", json!({"id": btn, "index": 0, "action": second}));
     settle(&mut u);
+    let steps = undo_steps(&u);
     let (from, scrubbed) = start_scrub(&mut u, btn);
     u.app.run("proto.action.move", json!({"id": btn, "index": 0, "path": [0], "to": 1})).unwrap();
     for k in 6..=10 {
@@ -572,13 +573,24 @@ fn a_reorder_during_a_held_scrub_leaves_the_newcomer_alone() {
     u.frame(vec![pointer(pos2(from.x + 80.0, from.y), false)]);
     settle(&mut u);
     assert!(u.app.session.ds().unwrap().interaction.is_none(), "the scrub was finished");
-    let actions = u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions.clone();
-    let bg = |i: usize| match &actions[i] {
-        Action::OpenOverlay { background, .. } => background.map(|c| c.to_rgba8()),
-        other => panic!("{other:?}"),
+    // The two actions' backgrounds, in order.
+    let backgrounds = |u: &Ui| -> Vec<Option<[u8; 4]>> {
+        let actions = &u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions;
+        actions
+            .iter()
+            .map(|act| match act {
+                Action::OpenOverlay { background, .. } => background.map(|c| c.to_rgba8()),
+                other => panic!("{other:?}"),
+            })
+            .collect()
     };
-    assert_eq!(bg(0), Some(red.to_rgba8()), "the action moved into the slot keeps its opacity");
-    assert_eq!(bg(1), Some(dim().with_alpha(scrubbed).to_rgba8()), "the scrubbed one keeps its scrub");
+    let (red, scrubbed, dim) = (Some(red.to_rgba8()), Some(dim().with_alpha(scrubbed).to_rgba8()), Some(dim().to_rgba8()));
+    assert_eq!(backgrounds(&u), vec![red, scrubbed], "the action moved into the slot keeps its opacity, the scrubbed one its scrub");
+    assert_eq!(undo_steps(&u), steps + 2, "the scrub and the reorder");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(backgrounds(&u), vec![scrubbed, red], "the first undo restores the order and keeps the scrub");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(backgrounds(&u), vec![dim, red], "the second restores the opacity");
 }
 
 /// Delete during a drag of the picker's alpha finishes the drag first: the first undo brings the
