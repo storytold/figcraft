@@ -28,7 +28,11 @@ set at the same layout positions).
   elsewhere, is refused untouched (the run rolls back).
   In an auto-layout frame the twin's size is frozen first and the kept
   copies are marked absolute in reverse stacking order before the
-  deletions, so their positions survive the reflow.
+  deletions, and their exact frame-relative positions are restored onto
+  the kept copies afterwards, so pinning/deleting cannot drift them. The
+  source frame is reread after duplication and must not have moved —
+  inserting the copy can reflow a centered auto-layout parent, in which
+  case the run refuses and rolls back untouched.
 - Before deleting anything, the copy is reread and its children must be
   exactly the mapped duplicates; any mismatch refuses and the host rolls
   the whole run back.
