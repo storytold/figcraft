@@ -180,8 +180,9 @@ fn review_flags_placed_variants_the_other_set_lacks() {
     assert_eq!(review["components"][0]["name"], "Mode", "{review}");
     assert_eq!(review["components"][0]["missing"], json!(["Theme=Dark"]), "{review}");
     let id = review["components"][0]["id"].clone();
-    ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": [id]}));
+    let r = ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": [id]}));
     assert_eq!(library_of(s.doc().unwrap(), main_of(&s, inst)), Some(a.as_str()), "Dark stays on A");
+    assert_eq!(r["components"], 0, "{r}");
 }
 
 /// The swap reuses B's set already copied into the file, so the review checks that copy, not a
@@ -212,8 +213,28 @@ fn review_checks_the_copy_of_the_other_set_the_swap_reuses() {
     let review = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
     assert_eq!(review["components"][0]["missing"], json!(["Theme=Dark"]), "{review}");
     let id = review["components"][0]["id"].clone();
-    ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": [id]}));
+    let r = ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": [id]}));
     assert_eq!(library_of(s.doc().unwrap(), main_of(&s, inst)), Some(a.as_str()), "as the review said");
+    assert_eq!(r["components"], 0, "nothing placed moved: {r}");
+}
+
+/// A swap given the review it was confirmed with swaps nothing when the matches are no longer
+/// those, and answers the current review instead.
+#[test]
+fn swap_refuses_matches_other_than_the_reviewed_ones() {
+    let (_dir, mut s, a, b) = libraries_with_extras("expect", &[], true, &["Badge"]);
+    let button = idv(&ex(&mut s, "library.place", json!({"library": a, "component": "Button", "x": 0, "y": 0})));
+    let reviewed = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
+    let badge = idv(&ex(&mut s, "library.place", json!({"library": a, "component": "Badge", "x": 0, "y": 0})));
+    let before = s.ds().unwrap().doc.clone();
+    let r = ex(&mut s, "library.swap", json!({"from": a, "to": b, "expect": reviewed}));
+    assert_eq!(r["changed"], true, "{r}");
+    assert!(r["review"]["components"].as_array().unwrap().iter().any(|m| m["name"] == "Badge"), "{r}");
+    assert!(std::sync::Arc::ptr_eq(&s.ds().unwrap().doc, &before), "the document is untouched, no undo step");
+    let r = ex(&mut s, "library.swap", json!({"from": a, "to": b, "expect": r["review"]}));
+    assert_eq!(r["components"], 2, "{r}");
+    let doc = s.doc().unwrap();
+    assert_eq!((library_of(doc, main_of(&s, button)), library_of(doc, main_of(&s, badge))), (Some(b.as_str()), Some(b.as_str())));
 }
 
 #[test]

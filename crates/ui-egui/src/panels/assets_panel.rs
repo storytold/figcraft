@@ -1521,29 +1521,28 @@ fn swap_review(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     if cancel || crate::menus::dev_mode_refuses(app, "library.swap") {
         return;
     }
-    // Swap only what was reviewed: matches that changed since (in the file or a library) show again.
-    let Some(now) = app.run("library.swapMatches", json!({"from": review.from, "to": review.to})) else { return };
-    if now != *answer {
-        let ids: HashSet<String> = now["components"].as_array().map(|v| v.iter().map(|m| m["id"].to_string()).collect()).unwrap_or_default();
+    // `expect`: the swap checks the reviewed matches against the library it applies, and swaps
+    // nothing when they changed since (in the file or a library), answering the current ones.
+    let mut p = json!({"from": review.from, "to": review.to, "expect": *answer});
+    if !review.off.is_empty() {
+        p["components"] = matches.iter().filter(|m| !review.off.contains(&m["id"].to_string())).map(|m| m["id"].clone()).collect();
+    }
+    let Some(r) = app.run("library.swap", p) else { return };
+    if r["changed"].as_bool() == Some(true) {
+        let ids: HashSet<String> = r["review"]["components"].as_array().map(|v| v.iter().map(|m| m["id"].to_string()).collect()).unwrap_or_default();
         review.off.retain(|k| ids.contains(k));
-        review.matches = Arc::new(now);
+        review.matches = Arc::new(r["review"].clone());
         ui.data_mut(|d| d.insert_temp(id, review));
         app.toast(tr("The matches changed since the review: check them, then swap again"));
         return;
     }
-    let mut p = json!({"from": review.from, "to": review.to});
-    if !review.off.is_empty() {
-        p["components"] = matches.iter().filter(|m| !review.off.contains(&m["id"].to_string())).map(|m| m["id"].clone()).collect();
-    }
-    if let Some(r) = app.run("library.swap", p) {
-        let moved = ["components", "styles", "variables"].iter().map(|k| r[*k].as_u64().unwrap_or(0)).sum::<u64>();
-        let missed = r["unmatched"].as_array().map_or(0, Vec::len);
-        app.toast(if missed == 0 {
-            trn("Swapped {n} assets", moved as usize, &[])
-        } else {
-            trn("Swapped {n} assets; {missed} had no match and still use the old library", moved as usize, &[("missed", &missed)])
-        });
-    }
+    let moved = ["components", "styles", "variables"].iter().map(|k| r[*k].as_u64().unwrap_or(0)).sum::<u64>();
+    let missed = r["unmatched"].as_array().map_or(0, Vec::len);
+    app.toast(if missed == 0 {
+        trn("Swapped {n} assets", moved as usize, &[])
+    } else {
+        trn("Swapped {n} assets; {missed} had no match and still use the old library", moved as usize, &[("missed", &missed)])
+    });
 }
 
 /// "Added the library …" after `library.add` answered `r`.

@@ -207,7 +207,6 @@ pub(crate) fn swap(doc: &mut Document, from: &str, to: &PublishedLibrary, select
             Some(NodeKind::ComponentSet { .. }) => doc.node(*a_root).map(|n| n.children.clone()).unwrap_or_default(),
             _ => vec![*a_root],
         };
-        let before = mains.len();
         for a in a_mains {
             match b_main(doc, a, *a_root, b_root) {
                 Some(b) => {
@@ -216,18 +215,21 @@ pub(crate) fn swap(doc: &mut Document, from: &str, to: &PublishedLibrary, select
                 None => out.unmatched.push(format!("variant {}", doc.node(a).map(|n| n.name.as_str()).unwrap_or_default())),
             }
         }
-        if mains.len() > before {
-            out.components += 1;
-        }
     }
+    // Counted by the instances that move: a set whose placed variants all stay isn't swapped.
+    let mut moved: BTreeSet<NodeId> = BTreeSet::new();
     let instances: Vec<(NodeId, NodeId)> = doc
         .nodes()
         .filter(|n| outside(doc, n.id) && !inside_instance(doc, n.id))
         .filter_map(|n| match &n.kind {
-            NodeKind::Instance { component, .. } => mains.get(component).map(|b| (n.id, *b)),
+            NodeKind::Instance { component, .. } => mains.get(component).map(|b| {
+                moved.extend(asset_root(doc, *component));
+                (n.id, *b)
+            }),
             _ => None,
         })
         .collect();
+    out.components = moved.len();
     for (inst, b) in instances {
         swap_instance(doc, inst, b).map_err(EngineError::Other)?;
         // Instance swap values naming A's components name B's.

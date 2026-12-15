@@ -76,7 +76,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.swap",
             "Swap library",
-            "{from (an enabled library: id, name or path), to (another enabled library), components? [local ids from library.swapMatches or unique names]}  with components, move only those matches ([] moves nothing); otherwise re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], dropped: [names of `from`'s copies nothing used (a component imported but not placed, a variable imported but not bound): removed, not moved], removed (nothing of `from` is used any more: it was removed)}",
+            "{from (an enabled library: id, name or path), to (another enabled library), components? [local ids from library.swapMatches or unique names], expect? (library.swapMatches's answer the swap was reviewed with)}  with expect, matches that differ from it swap nothing → {changed: true, review: the current answer}; with components, move only those matches ([] moves nothing); otherwise re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], dropped: [names of `from`'s copies nothing used (a component imported but not placed, a variable imported but not bound): removed, not moved], removed (nothing of `from` is used any more: it was removed)}",
             true,
             swap_cmd
         ),
@@ -721,23 +721,34 @@ fn swap_libraries(s: &mut Session, cmd: &str, p: &Value) -> Result<(String, Arc<
 
 fn swap_matches(s: &mut Session, p: &Value) -> Result<Value> {
     let (from, lib) = swap_libraries(s, "library.swapMatches", p)?;
-    let doc = s.doc()?;
+    Ok(review(s.doc()?, &from, &lib))
+}
+
+/// `library.swapMatches`'s answer for swapping `from` to `lib` in `doc`.
+fn review(doc: &Document, from: &str, lib: &PublishedLibrary) -> Value {
     let mut unmatched = Vec::new();
-    let pairs = crate::library_swap::match_components(doc, &from, &lib.manifest, &mut unmatched);
+    let pairs = crate::library_swap::match_components(doc, from, &lib.manifest, &mut unmatched);
     let placed = crate::library_swap::placed_mains(doc);
     let components: Vec<_> = pairs
         .into_iter()
         .map(|(id, target)| {
-            let missing = crate::library_swap::missing_variants(doc, &placed, id, &lib, target);
+            let missing = crate::library_swap::missing_variants(doc, &placed, id, lib, target);
             json!({"id": id, "name": doc.node(id).map(|n| &n.name), "target": target, "missing": missing})
         })
         .collect();
-    Ok(json!({"components": components, "unmatched": unmatched}))
+    json!({"components": components, "unmatched": unmatched})
 }
 
 fn swap_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.swap";
     let (from, lib) = swap_libraries(s, cmd, p)?;
+    // Checked against the library just loaded, the one the swap applies.
+    if let Some(expect) = p.get("expect") {
+        let now = review(s.doc()?, &from, &lib);
+        if now != *expect {
+            return Ok(json!({"changed": true, "review": now}));
+        }
+    }
     let r = if let Some(selection) = p.get("components") {
         let items = selection.as_array().ok_or_else(|| bad(cmd, "`components` must be an array"))?;
         let doc = s.doc()?;

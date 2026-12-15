@@ -2127,7 +2127,10 @@ most when it can't be reached).
   `library.swap {from, to, components: [<Button's id>]}` moves only Button's instances (a unique
   name works too), leaves Badge on `from` and leaves style and variable links alone; one undo
   step. `components: []` moves nothing and adds no undo step; an id that isn't one of the
-  matches is refused. Without `components` the swap is the full one above. The libraries view's
+  matches is refused. Without `components` the swap is the full one above. Pass the review back as
+  `expect: <library.swapMatches's answer>` to swap only what was reviewed: when the matches are no
+  longer those (a component placed since, or `to` published again), nothing is swapped, no undo
+  step is added, and the answer is `{changed: true, review: <the current answer>}`. The libraries view's
   swap button opens the same review: uncheck a match, then Swap.
 - `library.relink {library? (an enabled library; all of them when omitted)}` links the frames a REST
   import made of instances of library components: each keeps its component's library key, and
