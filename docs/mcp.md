@@ -1319,6 +1319,27 @@ one undo step and returns the ids it made:
   sticks to what it lands on; it resizes, its picture with it, and turns like any layer. One undo
   step. `tool.stamp {sticker}` makes clicks place that sticker; `tool.stamp {stamp}` goes back to
   stamps.
+- Library stickers: a library file marks what it offers as stickers with
+  `library.setStickers {library?, pages?, stickers?}` → `{library, pages}` (one undo step):
+  `library: true` makes it a sticker library, every published component a sticker; `pages` (page
+  ids) are marked, or unmarked with `stickers: false`, and their published components are
+  stickers. The marks are saved with the file and published with the library (republish after a
+  change). In the app, a page's menu in the Pages list has "Offer as board stickers", and the
+  publish form "Offer every component as a board sticker". `board.stickers {query?, recents?}`
+  lists the built-in stickers, then each library's as `{component, name, library, libraryName}`;
+  `query` keeps those whose name holds it (any case), and `recents: true` lists the stickers placed
+  last instead (newest first, at most eight, kept with the preferences; a library sticker only
+  while its library is enabled). `board.sticker {component, library?, x?, y?}` →
+  `{id, name, component, library}` places one: the component is copied in and an instance of it,
+  at its own size, centred there, sticks to the object under it and moves with it as a built-in
+  sticker does. It counts as one insertion in the library's usage, and is one undo step.
+  `component` is the id or name from `board.stickers`; `library` (id, name or path) is needed only
+  when two enabled libraries have it. `tool.stamp {component, library?}` makes clicks place it.
+  In the Stamp flyout a sticker is picked with a click; one in the Recents row or a library's group
+  can also be dragged onto the board and is placed where it is let go (the six built-in cells below
+  them take clicks only). Only team libraries you added or checked (`library.check`) are asked
+  for their stickers; another is listed once it has been fetched. A recent library sticker's menu has "Show in its library", which scrolls to its
+  library's group.
 - `board.tape {x1, y1, x2, y2, pattern?: stripes|dots|grid|plain|image, path? | data?, color?}` →
   `{id}`: a see-through strip of washi tape 32 wide with torn ends, from the first point to the
   second at any angle (1 to 10000 apart); `board.setColor` recolours it. With `pattern: image`, a
@@ -1382,7 +1403,7 @@ one undo step and returns the ids it made:
   with it, and each column keeps at least 40), or which row `resizeRow` makes at least `size` tall (the line under it included; it still grows with its text, and keeps at least 41); `id` may be the table or any layer in it. `board.setColor {ids, color}` colours a cell through its text id from `cells`, or every cell through the table's id.
 - Tools for `pointer`: `tool.sticky {color?}`, `tool.shape {shape?}`, `tool.connector {style?: straight|elbow|curved}`
   (drag from one object to another), `tool.marker {color?}`, `tool.highlighter {color?}`,
-  `tool.pens {save?, tool?, use?, remove?}` (up to three saved Marker or Highlighter inks, kept with the preferences: `save: true` keeps the ink in hand in the next free slot, `save: 1`–`3` into that slot (one in use, which it replaces, or the next free one; the ink another pen keeps is refused), `tool` naming whose ink; `use: n` takes up that pen's tool and ink; `remove: n`; returns `{pens: [{slot, tool, color, weight}], active?}`), `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp? | sticker?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
+  `tool.pens {save?, tool?, use?, remove?}` (up to three saved Marker or Highlighter inks, kept with the preferences: `save: true` keeps the ink in hand in the next free slot, `save: 1`–`3` into that slot (one in use, which it replaces, or the next free one; the ink another pen keeps is refused), `tool` naming whose ink; `use: n` takes up that pen's tool and ink; `remove: n`; returns `{pens: [{slot, tool, color, weight}], active?}`), `tool.inkLasso` (draw a loop around marker and highlighter strokes to select them, Shift adding to the selection; the Move tool then takes over), `tool.eraser {mode?, size?}` (drag over strokes: `mode: stroke`, the default, takes each stroke it touches whole; `mode: point` cuts only the part under it, `size` small, medium or large; the mode and size stay for the session; returns `{tool, mode, size}`), `tool.stamp {stamp? | sticker? | component?, library?}`, `tool.mindMap` (a click places a mind map, the first node's text starting
   there, and types in it), `tool.codeBlock` (a click places a code block centred there and types in
   it); Text and Section are the usual tools.
 
