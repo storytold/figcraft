@@ -2249,6 +2249,15 @@ fn prototype_background_swatch_opens_the_picker_and_shows_its_opacity() {
     assert!(c.a < original.a, "{c:?}");
     assert_eq!(c.to_hex(), "336699");
     assert_eq!(undo_steps(&u), steps + 2);
+
+    let edge = lead(&u, Id::unique("proto_bg_a"));
+    drag(&mut u, edge, 30.0, Modifiers::NONE);
+    let scrubbed = background(&u);
+    assert!(scrubbed.a > c.a);
+    assert_eq!(scrubbed.to_hex(), c.to_hex());
+    assert_eq!(undo_steps(&u), steps + 3, "releasing the scrub commits one step");
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(background(&u), c);
 }
 
 /// A background opacity scrub cut off by Shift+E (the row gone before it is let go) is one undo

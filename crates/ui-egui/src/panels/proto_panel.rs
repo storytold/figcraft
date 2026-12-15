@@ -526,11 +526,8 @@ fn settings(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
                 }
             });
         app.picker_control(crate::colorpicker::PickerTarget::PrototypeBackground, &sw);
-        let alpha = |v: f64| bg.with_alpha((v / 100.0).clamp(0.0, 1.0) as f32);
-        match opacity {
-            Some(FieldEdit::Set(v)) => new_color = Some((alpha(v), None)),
-            Some(FieldEdit::Scrub(v, done)) => new_color = Some((alpha(v), Some(done))),
-            None => {}
+        if let Some(edit) = opacity {
+            new_color = Some(widgets::color_opacity_edit(bg, edit));
         }
     });
     if let Some((c, scrub)) = new_color {

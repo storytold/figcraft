@@ -1743,6 +1743,15 @@ pub fn typed_color(text: &str, current: figcraft_color::Color) -> Option<figcraf
     Some(if carries_alpha { c } else { c.with_alpha(current.a) })
 }
 
+/// Apply an opacity percentage to a colour and carry the scrub's release state to the caller.
+pub(crate) fn color_opacity_edit(color: figcraft_color::Color, edit: FieldEdit) -> (figcraft_color::Color, Option<bool>) {
+    let (percent, scrub_done) = match edit {
+        FieldEdit::Set(value) => (value, None),
+        FieldEdit::Scrub(value, done) => (value, Some(done)),
+    };
+    (color.with_alpha((percent / 100.0).clamp(0.0, 1.0) as f32), scrub_done)
+}
+
 /// Shared sidebar paint control: one background, a 16 pt swatch,
 /// caller-provided colour content, and a separated, scrubbable opacity field.
 /// The caller owns picker routing and commands; this widget only draws and reports edits.

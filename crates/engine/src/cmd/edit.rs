@@ -17,6 +17,7 @@ mod clipboard;
 mod css;
 pub use css::{has_design_css_prefix, looks_like_design_css};
 pub mod design_images;
+pub mod generate_vector;
 mod props;
 pub mod rename_content;
 pub mod source_renditions;
@@ -379,6 +380,7 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             rename_content::rename_from_content
         ),
+        generate_vector::spec(),
         spec!("object.toggleVisible", "Show/Hide selection", "{ids?, visible?}", true, |s, p| toggle(s, p, "visible")),
         spec!("object.toggleLock", "Lock/Unlock selection", "{ids?, locked?}", true, |s, p| toggle(s, p, "locked")),
         spec!(

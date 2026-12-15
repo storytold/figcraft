@@ -451,16 +451,31 @@ impl Soundtrack {
             craft_audio::CodecId::Opus => (OPUS_PACKET - (u64::from(enc.priming()) + frames) % OPUS_PACKET) % OPUS_PACKET,
             _ => 0,
         };
-        if lead > 0 {
-            let silence = vec![0.0f32; lead as usize];
-            packets.extend(enc.encode(&[&silence, &silence], silence.len()).map_err(|e| e.to_string())?);
-        }
+        // Until a track's file opens, all that is mixed is silence: it is only counted, and encoded
+        // once one does (or at the end, when the timeline has sound at all), so a timeline whose
+        // files all fail to open encodes nothing.
+        let mut silent = lead;
+        let mut sounding = false;
         let mut at = 0;
         while at < frames {
             let n = (frames - at).min(SOUND_BLOCK as u64) as usize;
-            packets.extend(enc.encode(&mixer.mix(at, n), n).map_err(|e| e.to_string())?);
+            let block = mixer.mix(at, n);
+            sounding |= mixer.sounding();
+            if !sounding {
+                silent += n as u64;
+            } else {
+                encode_silence(&mut enc, &mut packets, &mut silent)?;
+                packets.extend(encoded(&mut enc, &block, n)?);
+            }
             at += n as u64;
         }
+        // Files are only opened as the timeline reaches their tracks: when none could be, the
+        // mixed silence is no sound at all.
+        let lost = mixer.finish();
+        if lost.iter().filter(|(_, why)| matches!(why, Lost::Unreadable(_))).count() == voices.len() {
+            return Ok((None, lost));
+        }
+        encode_silence(&mut enc, &mut packets, &mut silent)?;
         packets.extend(enc.finish().map_err(|e| e.to_string())?);
         let priming = enc.priming() + lead as u32;
         let mut extradata = enc.extradata();
@@ -468,12 +483,6 @@ impl Soundtrack {
             // `OpusHead`'s pre-skip (RFC 7845 §5.1): a little-endian u16 after the magic, version and channels.
             let skip = u16::try_from(priming).map_err(|e| e.to_string())?;
             extradata.get_mut(10..12).ok_or("the Opus stream header is too short")?.copy_from_slice(&skip.to_le_bytes());
-        }
-        // Files are only opened as the timeline reaches their tracks: when none could be, the
-        // mixed silence is no sound at all.
-        let lost = mixer.finish();
-        if lost.iter().filter(|(_, why)| matches!(why, Lost::Unreadable(_))).count() == voices.len() {
-            return Ok((None, lost));
         }
         Ok((Some(Soundtrack { packets, extradata, priming, frames }), lost))
     }
@@ -490,6 +499,39 @@ impl Soundtrack {
     fn stored_ns(p: &craft_audio::EncodedPacket) -> u64 {
         (u128::from(p.pts) * 1_000_000_000 / u128::from(MIX_RATE)) as u64
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Samples given to sound encoders on this thread, for tests that check what is encoded.
+    static ENCODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Samples given to sound encoders on this thread so far.
+#[cfg(test)]
+pub(crate) fn encoded_samples() -> u64 {
+    ENCODED.with(std::cell::Cell::get)
+}
+
+/// The packets `enc` gives for `n` samples of stereo `planes`.
+fn encoded<P: AsRef<[f32]>>(enc: &mut craft_audio::PacketEncoder, planes: &[P], n: usize) -> Result<Vec<craft_audio::EncodedPacket>, String> {
+    #[cfg(test)]
+    ENCODED.with(|e| e.set(e.get() + n as u64));
+    enc.encode(planes, n).map_err(|e| e.to_string())
+}
+
+/// Encodes `silent` samples of silence into `packets`, a block at a time, and counts them off.
+fn encode_silence(enc: &mut craft_audio::PacketEncoder, packets: &mut Vec<craft_audio::EncodedPacket>, silent: &mut u64) -> Result<(), String> {
+    if *silent == 0 {
+        return Ok(());
+    }
+    let quiet = vec![0.0f32; (*silent).min(SOUND_BLOCK as u64) as usize];
+    while *silent > 0 {
+        let n = (*silent).min(quiet.len() as u64) as usize;
+        packets.extend(encoded(enc, &[&quiet[..n], &quiet[..n]], n)?);
+        *silent -= n as u64;
+    }
+    Ok(())
 }
 
 /// A WebM being written: VP9 video of frames drawn as RGBA, at a fixed frame rate, with the
