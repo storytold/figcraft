@@ -64,8 +64,18 @@ fn reviewing(tag: &str, placed: &[&str]) -> (Ui, std::path::PathBuf, String, Str
     u.app.ui.left_tab = crate::LeftTab::Assets;
     u.app.ui.libraries = true;
     u.frame(vec![]);
-    // Kit A's swap button, then Kit B in its menu.
-    click_named(&mut u, "Swap library", None);
+    // Kit A's swap button (both rows have one, in no set order: the one on Kit A's row), then Kit
+    // B in its menu.
+    let row = text_center(&flat(&u.frame_output(vec![]).shapes), "Kit A").y;
+    let off_row = |n: &egui::accesskit::Node| (centre(n).y - row).abs();
+    let swap = tree(&mut u)
+        .into_iter()
+        .filter(|n| n.label().is_some_and(|l| l.starts_with("Swap library")) && n.bounds().is_some())
+        .min_by(|x, y| off_row(x).total_cmp(&off_row(y)))
+        .expect("Kit A's swap button");
+    assert!(off_row(&swap) < 22.0, "on Kit A's row");
+    click(&mut u, centre(&swap));
+    u.frame(vec![]);
     click_text(&mut u, "Swap to Kit B");
     (u, dir, a, b, instances)
 }
