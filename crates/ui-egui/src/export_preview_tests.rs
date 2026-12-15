@@ -357,6 +357,72 @@ fn a_layers_export_setting_changes_its_preview_but_not_its_thumbnail() {
     assert!(!paints(&thumbnail_pixmap(doc, f, 200.0).unwrap()), "the empty frame's thumbnail stays empty");
 }
 
+/// The textures painted this frame other than the font atlas.
+fn painted_textures(u: &mut crate::layers_drag_tests::Ui) -> std::collections::HashSet<egui::TextureId> {
+    fn walk(shape: &egui::Shape, out: &mut std::collections::HashSet<egui::TextureId>) {
+        match shape {
+            egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => {
+                out.insert(m.texture_id);
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    u.frame(vec![]);
+    let mut out = std::collections::HashSet::new();
+    for c in &u.frame_output(vec![]).shapes {
+        walk(&c.shape, &mut out);
+    }
+    out
+}
+
+/// A transparent frame previews with its transparency as a PNG and on white as a JPG, as each
+/// format exports it, and switching the format redraws the preview at once.
+#[test]
+fn a_jpg_previews_on_white_and_a_png_keeps_transparency() {
+    let mut s = Session::new();
+    let new = |s: &mut Session, p: Value| NodeId(s.execute("node.create", &p).unwrap()["id"].as_u64().unwrap());
+    let f = new(&mut s, json!({"type": "frame", "x": 0, "y": 0, "width": 200, "height": 100, "props": {"fills": []}}));
+    new(&mut s, json!({"type": "rectangle", "x": 50, "y": 25, "width": 100, "height": 50, "parent": f}));
+    s.execute("export.add", &json!({"ids": [f], "setting": {"format": "png"}})).unwrap();
+    s.execute("export.add", &json!({"ids": [f], "setting": {"format": "jpg"}})).unwrap();
+    let doc = s.doc().unwrap();
+    let corner = |i: usize| {
+        let pix = crate::assets_panel::thumbnail_pixmap_for_setting(doc, f, &doc.node(f).unwrap().exports[i], 200.0).unwrap();
+        figcraft_render::to_rgba8(&pix)[..4].to_vec()
+    };
+    assert_eq!(corner(0)[3], 0, "the PNG's empty corner is transparent");
+    assert_eq!(corner(1), [255, 255, 255, 255], "the JPG's empty corner is white");
+
+    s.execute("select.set", &json!({"ids": [f]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.app.ui.export_thumb = true;
+    let before = painted_textures(&mut u);
+    u.app.run("export.update", json!({"ids": [f], "index": 0, "format": "jpg"}));
+    let after = painted_textures(&mut u);
+    assert!(after.difference(&before).next().is_some(), "the preview is drawn again for the new format ({before:?} → {after:?})");
+}
+
+/// The preview is of one asset: two selected frames with export settings show none, and both
+/// still export.
+#[test]
+fn a_multi_selection_has_no_preview_but_still_exports() {
+    let mut s = Session::new();
+    let new = |s: &mut Session, p: Value| NodeId(s.execute("node.create", &p).unwrap()["id"].as_u64().unwrap());
+    let a = new(&mut s, json!({"type": "frame", "x": 0, "y": 0, "width": 100, "height": 100}));
+    let b = new(&mut s, json!({"type": "frame", "x": 200, "y": 0, "width": 100, "height": 100}));
+    s.execute("export.add", &json!({"ids": [a, b]})).unwrap();
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    u.app.ui.export_thumb = true;
+    let shown = labelled(&mut u);
+    assert!(shown.iter().any(|(l, _)| l == "Preview"), "one frame previews: {shown:?}");
+    u.app.run("select.set", json!({"ids": [a, b]}));
+    let shown = labelled(&mut u);
+    assert!(!shown.iter().any(|(l, _)| l == "Preview"), "two frames don't: {shown:?}");
+    assert!(shown.iter().any(|(l, _)| l == "Export 2 layers"), "both still export: {shown:?}");
+}
+
 /// A JPG setting has a Quality field under it (90 unless the setting says otherwise): typing
 /// sets it, clamped to 1–100, as one undo step; it changes the file the setting exports and
 /// is saved with the file. PNG, SVG and PDF settings have no such field.
