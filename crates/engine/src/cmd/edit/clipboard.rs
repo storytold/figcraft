@@ -849,12 +849,15 @@ pub(super) fn copy_props_of(doc: &Document, id: NodeId) -> Value {
     }
     if let NodeKind::Text(t) = &n.kind {
         v["textStyle"] = json!(n.styles.text);
-        v["fontFamily"] = json!(t.style.font_family);
-        v["fontStyle"] = json!(t.style.font_style);
-        v["fontSize"] = json!(t.style.font_size);
-        v["fontVariations"] = json!(t.style.variations);
-        v["lineHeight"] = serde_json::to_value(t.style.line_height).unwrap_or(Value::Null);
-        v["letterSpacing"] = serde_json::to_value(t.style.letter_spacing).unwrap_or(Value::Null);
+        // The look its first char shows: a run over every char (the base left only under deleted
+        // ones) is what the text looks like.
+        let st = t.style_at(0);
+        v["fontFamily"] = json!(st.font_family);
+        v["fontStyle"] = json!(st.font_style);
+        v["fontSize"] = json!(st.font_size);
+        v["fontVariations"] = json!(st.variations);
+        v["lineHeight"] = serde_json::to_value(st.line_height).unwrap_or(Value::Null);
+        v["letterSpacing"] = serde_json::to_value(st.letter_spacing).unwrap_or(Value::Null);
         // The fill every character shows when it isn't the layer's (all of them coloured while
         // editing): what a paste onto chars gives them.
         if let Some(f) = crate::cmd::lists::character_fills(n).filter(|f| *f != n.fills) {
@@ -989,10 +992,22 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((id, a, b)) = crate::textedit::selected_range(s)
         && ids == [id]
     {
+        // A widget's field is its plugin's value, drawn in the widget's look: the typing stays to
+        // go to the widget when editing ends.
+        if crate::widgets::field_of(s.doc()?, id).is_some() {
+            return Err(EngineError::Disabled("edit.pasteProperties".into(), "a widget's field takes no formatting".into()));
+        }
         let Some(t) = s.doc()?.get(id)?.kind.text() else { return ok() };
         let (a, b) = if a < b { (a, b) } else { run_around(t, a) };
-        // The editing session so far is a step, and the paste one of its own; editing goes on after.
-        s.commit_interaction()?;
+        // Ending the edit would take away a text with nothing typed in it: the paste then gives
+        // what is typed next its look, in the same step as the typing.
+        let blank = t.characters.trim().is_empty();
+        let edit = s.ds()?.text_edit.clone();
+        // The typing so far ends as an edit does (a step, the other variants' text too), the
+        // paste is a step of its own, and editing goes on after with the same chars selected.
+        if !blank {
+            crate::textedit::end(s)?;
+        }
         let ds = s.ds_mut()?;
         let (before, selection, page, uid) = (ds.doc.clone(), ds.selection.clone(), ds.page, ds.uid);
         let doc = ds.doc_mut();
@@ -1001,13 +1016,16 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(()) => {
                 crate::normalize(doc, &before);
                 // A paste that changed nothing (the same look again) is no step.
-                if *doc != *before {
+                if !blank && *doc != *before {
                     s.record(uid, Some("Paste properties"), before, selection, page);
                 }
             }
             Err(_) => ds.doc = before,
         }
-        s.begin_interaction("Edit text")?;
+        if let Some(te) = edit.filter(|_| !blank) {
+            crate::textedit::begin(s, id, Some(te.anchor), false)?;
+            crate::textedit::set_caret(s, te.caret, true)?;
+        }
         return pasted.and_then(|()| ok());
     }
     let doc = s.doc_mut()?;

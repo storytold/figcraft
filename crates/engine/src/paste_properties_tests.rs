@@ -208,9 +208,9 @@ fn malformed_targets_are_refused_while_editing_text() {
     assert_eq!(s.ds().unwrap().history.undo.len(), steps, "and so is the history");
 }
 
-#[test]
-fn the_run_at_the_caret_stays_in_its_variant() {
-    let mut s = Session::new();
+/// A bold label's properties copied, and two variants' "Go" labels edited together. Returns the
+/// labels.
+fn variant_labels(s: &mut Session) -> Vec<NodeId> {
     let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 300, "props": {"fontStyle": "Bold"}})).unwrap());
     s.execute("edit.copyProperties", &json!({"id": label})).unwrap();
     let mut variants = Vec::new();
@@ -224,6 +224,13 @@ fn the_run_at_the_caret_stays_in_its_variant() {
     }
     s.execute("component.combineVariants", &json!({"ids": variants})).unwrap();
     s.execute("component.multiEditVariants", &json!({"on": true})).unwrap();
+    texts
+}
+
+#[test]
+fn the_run_at_the_caret_stays_in_its_variant() {
+    let mut s = Session::new();
+    let texts = variant_labels(&mut s);
     let plain = style_at(&s, texts[1], 0);
 
     s.execute("text.edit.begin", &json!({"id": texts[0], "caret": 1})).unwrap();
@@ -234,6 +241,39 @@ fn the_run_at_the_caret_stays_in_its_variant() {
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(style_at(&s, texts[0], 0).font_style, "Bold");
     assert_eq!(style_at(&s, texts[1], 0), plain, "through undo and redo");
+}
+
+#[test]
+fn typing_before_a_paste_reaches_the_other_variant() {
+    let mut s = Session::new();
+    let texts = variant_labels(&mut s);
+    let plain = style_at(&s, texts[1], 0);
+    let chars = |s: &Session, t: NodeId| s.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters.clone();
+
+    s.execute("text.edit.begin", &json!({"id": texts[0], "caret": 2})).unwrap();
+    s.execute("text.edit.insert", &json!({"text": "!"})).unwrap();
+    s.execute("text.edit.caret", &json!({"index": 0, "extend": true})).unwrap();
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert!(s.ds().unwrap().text_edit.is_some(), "editing goes on");
+    s.execute("text.edit.end", &json!({})).unwrap();
+    assert_eq!(chars(&s, texts[1]), chars(&s, texts[0]), "the typing went over");
+    assert_eq!(style_at(&s, texts[0], 0).font_style, "Bold");
+    assert_eq!(style_at(&s, texts[1], 0), plain, "the paste stayed in its variant");
+}
+
+#[test]
+fn a_run_over_the_whole_label_is_the_look_copied() {
+    let mut s = Session::new();
+    let label = id(s.execute("text.create", &json!({"text": "xLabel", "x": 0, "y": 0})).unwrap());
+    s.execute("node.set", &json!({"ids": [label], "props": {"fontStyle": "Bold", "start": 1, "end": 6}})).unwrap();
+    // The regular x goes: every char left is in the bold run.
+    s.execute("text.edit.begin", &json!({"id": label, "caret": 1})).unwrap();
+    s.execute("text.edit.key", &json!({"key": "Backspace"})).unwrap();
+    s.execute("text.edit.end", &json!({})).unwrap();
+    assert_eq!(style_at(&s, label, 0).font_style, "Bold");
+    let t = editing(&mut s, label, "one two", 4, 7);
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert_eq!(style_at(&s, t, 5).font_style, "Bold", "the word takes the look the label shows");
 }
 
 #[test]
