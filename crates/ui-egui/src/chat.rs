@@ -1828,7 +1828,8 @@ impl Chat {
             let query = query.trim().to_lowercase();
             let default_label = tr("Default model");
             let matches = matching_models(&models, &current, &query, cli.then_some(default_label));
-            let mut scroll = egui::ScrollArea::vertical().max_height(320.0);
+            // Keep the viewport independent of the popup's previous measured height.
+            let mut scroll = egui::ScrollArea::vertical().max_height(320.0).min_scrolled_height(320.0).auto_shrink([true, false]);
             if just_opened || search.changed() {
                 scroll = scroll.vertical_scroll_offset(0.0);
             }
