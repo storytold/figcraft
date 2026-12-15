@@ -82,15 +82,60 @@ fn two_libraries(tag: &str, extra_a: &[&str]) -> (Scratch, Session, String, Stri
 
 /// [`two_libraries`], with A made by [`library_with`] and `linked_a`.
 fn two_libraries_with(tag: &str, extra_a: &[&str], linked_a: bool) -> (Scratch, Session, String, String) {
+    libraries_with_extras(tag, extra_a, linked_a, &[])
+}
+
+fn libraries_with_extras(tag: &str, extra_a: &[&str], linked_a: bool, extra_b: &[&str]) -> (Scratch, Session, String, String) {
     let dir = Scratch(std::env::temp_dir().join(format!("figcraft-libswap-{tag}-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let (pa, pb) = (dir.0.join("a.figcraft").to_string_lossy().into_owned(), dir.0.join("b.figcraft").to_string_lossy().into_owned());
     let a = library_with(&pa, "#0000ff", extra_a, linked_a);
-    let b = library(&pb, "#00ff00", &[]);
+    let b = library(&pb, "#00ff00", extra_b);
     let mut s = Session::new();
     ex(&mut s, "library.add", json!({"path": pa}));
     ex(&mut s, "library.add", json!({"path": pb}));
     (dir, s, a, b)
+}
+
+#[test]
+fn review_and_swap_only_selected_components() {
+    let (_dir, mut s, a, b) = libraries_with_extras("review", &[], true, &["Badge"]);
+    let place = |s: &mut Session, name: &str| idv(&ex(s, "library.place", json!({"library": a, "component": name, "x": 0, "y": 0})));
+    let button = place(&mut s, "Button");
+    let second = place(&mut s, "Button");
+    let badge = place(&mut s, "Badge");
+    let dot = place(&mut s, "Dot");
+    let before = s.doc().unwrap().clone();
+    let review = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
+    let matches = review["components"].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    assert!(matches.iter().any(|m| m["name"] == "Badge"));
+    assert_eq!(review["unmatched"], json!(["component Dot"]));
+    let id = &matches.iter().find(|m| m["name"] == "Button").unwrap()["id"];
+    for invalid in [json!(null), json!("Button"), json!([id, "Dot"]), json!([id, 0])] {
+        assert!(s.execute("library.swap", &json!({"from": a, "to": b, "components": invalid})).is_err());
+    }
+    let empty = ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": []}));
+    assert_eq!(empty["components"], 0);
+    assert_eq!(s.doc().unwrap().libraries, before.libraries);
+    let r = ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": [id, "Button"]}));
+    assert_eq!(r["components"], 1);
+    assert_eq!(r["unmatched"], review["unmatched"]);
+    assert_eq!(r["removed"], false);
+    let doc = s.doc().unwrap();
+    for inst in [button, second] {
+        assert_eq!(library_of(doc, main_of(&s, inst)), Some(b.as_str()));
+    }
+    assert_eq!(library_of(doc, main_of(&s, badge)), Some(a.as_str()));
+    assert_eq!(doc.node(badge).unwrap().styles.fill, before.node(badge).unwrap().styles.fill);
+    assert_eq!(doc.node(dot).unwrap().bound, before.node(dot).unwrap().bound);
+    assert!(doc.validate().is_empty());
+    s.undo().unwrap();
+    let doc = s.doc().unwrap();
+    assert_eq!(doc.libraries, before.libraries);
+    for inst in [button, second, badge] {
+        assert_eq!(library_of(doc, main_of(&s, inst)), Some(a.as_str()));
+    }
 }
 
 #[test]

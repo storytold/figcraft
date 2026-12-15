@@ -67,9 +67,16 @@ pub fn specs() -> Vec<CommandSpec> {
             usage_cmd
         ),
         spec!(
+            "library.swapMatches",
+            "Review library component matches",
+            "{from, to}  → {components: [{id (local component or set), name, target (published id)}], unmatched: [names]} for instances in this file, without changing it",
+            false,
+            swap_matches
+        ),
+        spec!(
             "library.swap",
             "Swap library",
-            "{from (an enabled library: id, name or path), to (another enabled library)}  re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], dropped: [names of `from`'s copies nothing used (a component imported but not placed, a variable imported but not bound): removed, not moved], removed (nothing of `from` is used any more: it was removed)}",
+            "{from (an enabled library: id, name or path), to (another enabled library), components? [local ids from library.swapMatches or unique names]}  with components, move only those matches ([] moves nothing); otherwise re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], dropped: [names of `from`'s copies nothing used (a component imported but not placed, a variable imported but not bound): removed, not moved], removed (nothing of `from` is used any more: it was removed)}",
             true,
             swap_cmd
         ),
@@ -701,8 +708,7 @@ fn detach_reports(reply: Result<LibraryReply>) -> Result<Option<Vec<FileDetached
     }
 }
 
-fn swap_cmd(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "library.swap";
+fn swap_libraries(s: &mut Session, cmd: &str, p: &Value) -> Result<(String, Arc<PublishedLibrary>)> {
     let from = req_string(cmd, p, "from")?;
     let from = find_link(s.doc()?, &from).map(|l| l.id.clone()).ok_or_else(|| bad(cmd, format!("no enabled library `{from}`")))?;
     let to = req_string(cmd, p, "to")?;
@@ -710,7 +716,53 @@ fn swap_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if link.id == from {
         return Err(bad(cmd, "`from` and `to` are the same library"));
     }
-    let r = crate::library_swap::swap_library(s.doc_mut()?, &from, &lib)?;
+    Ok((from, lib))
+}
+
+fn swap_matches(s: &mut Session, p: &Value) -> Result<Value> {
+    let (from, lib) = swap_libraries(s, "library.swapMatches", p)?;
+    let doc = s.doc()?;
+    let mut unmatched = Vec::new();
+    let pairs = crate::library_swap::match_components(doc, &from, &lib.manifest, &mut unmatched);
+    let components: Vec<_> =
+        pairs.into_iter().map(|(id, target)| json!({"id": id, "name": doc.node(id).map(|n| &n.name), "target": target})).collect();
+    Ok(json!({"components": components, "unmatched": unmatched}))
+}
+
+fn swap_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "library.swap";
+    let (from, lib) = swap_libraries(s, cmd, p)?;
+    let r = if let Some(selection) = p.get("components") {
+        let items = selection.as_array().ok_or_else(|| bad(cmd, "`components` must be an array"))?;
+        let doc = s.doc()?;
+        let mut unmatched = Vec::new();
+        let mut pairs = crate::library_swap::match_components(doc, &from, &lib.manifest, &mut unmatched);
+        let mut names = std::collections::BTreeMap::new();
+        for &(id, _) in &pairs {
+            if let Some(node) = doc.node(id) {
+                names.entry(node.name.as_str()).and_modify(|entry| *entry = None).or_insert(Some(id));
+            }
+        }
+        let mut selected = BTreeSet::new();
+        for item in items {
+            let id = match item.as_str().and_then(|name| names.get(name)) {
+                Some(Some(id)) => *id,
+                Some(None) => return Err(bad(cmd, format!("ambiguous component {item}, use its id"))),
+                None => id_of(item).ok_or_else(|| bad(cmd, format!("no component match for {item}")))?,
+            };
+            selected.insert(id);
+        }
+        pairs.retain(|(id, _)| selected.contains(id));
+        if pairs.len() != selected.len() {
+            return Err(bad(cmd, "unknown component match, check library.swapMatches"));
+        }
+        let mut result = crate::library_swap::swap(s.doc_mut()?, &from, &lib, Some(pairs))?;
+        unmatched.append(&mut result.unmatched);
+        result.unmatched = unmatched;
+        result
+    } else {
+        crate::library_swap::swap_library(s.doc_mut()?, &from, &lib)?
+    };
     Ok(
         json!({"components": r.components, "styles": r.styles, "variables": r.variables, "unmatched": r.unmatched, "dropped": r.dropped, "removed": r.removed}),
     )

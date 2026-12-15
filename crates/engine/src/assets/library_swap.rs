@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::anim::motion::{ClipStyle, NodeMotion};
-use figcraft_doc::{Document, ImportedComponent, ImportedRecord, LibraryManifest, NodeId, NodeKind, PublishedLibrary, StyleKind, VariableValue};
+use figcraft_doc::{Document, ImportedRecord, LibraryManifest, NodeId, NodeKind, PublishedLibrary, StyleKind, VariableValue};
 use serde_json::Value;
 
 use crate::cmd::component::{main_of, swap_instance};
@@ -63,14 +63,25 @@ fn match_styles(doc: &Document, recs: &[ImportedRecord], m: &LibraryManifest, ou
     keys
 }
 
-/// (local component root, the library's component id) by name; the rest go to `out.unmatched`.
-fn match_components(doc: &Document, records: &[ImportedComponent], m: &LibraryManifest, out: &mut Swapped) -> Vec<(NodeId, NodeId)> {
+/// (local component root, the library's component id) by name; the rest go to `unmatched`.
+pub(crate) fn match_components(doc: &Document, from: &str, m: &LibraryManifest, unmatched: &mut Vec<String>) -> Vec<(NodeId, NodeId)> {
+    let store = doc.library_store();
+    // Components: A's copies the document's own instances show (those only other copies use go
+    // with them), matched by name to B's published components.
+    let shown: BTreeSet<NodeId> = doc
+        .nodes()
+        .filter(|n| store.is_none_or(|s| doc.page_of(n.id) != Some(s)) && !inside_instance(doc, n.id))
+        .filter_map(|n| match &n.kind {
+            NodeKind::Instance { component, .. } => asset_root(doc, *component),
+            _ => None,
+        })
+        .collect();
     let mut pairs = Vec::new();
-    for r in records {
+    for r in doc.libraries.components.iter().filter(|r| r.library == from && shown.contains(&r.root)) {
         let name = doc.node(r.root).map(|n| n.name.clone()).unwrap_or_default();
         match m.components.iter().find(|a| a.published && a.name == name) {
             Some(a) => pairs.push((r.root, a.id)),
-            None => out.unmatched.push(format!("component {name}")),
+            None => unmatched.push(format!("component {name}")),
         }
     }
     pairs
@@ -134,9 +145,18 @@ fn move_modes(
 
 /// Swap the copies of library `from` in `doc` to library `to` by names (see the module docs).
 pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Result<Swapped> {
+    swap(doc, from, to, None)
+}
+
+/// With reviewed pairs, move only those components and leave independent style and variable links alone.
+pub(crate) fn swap(doc: &mut Document, from: &str, to: &PublishedLibrary, selected: Option<Vec<(NodeId, NodeId)>>) -> Result<Swapped> {
+    let components_only = selected.is_some();
     let m = &to.manifest;
     if m.id == from {
         return Err(EngineError::Other("that is the same library".into()));
+    }
+    if selected.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(Swapped::default());
     }
     // Only what the document uses counts: copies nothing uses any more go first, and are listed
     // (#2569). Those the final prune takes were in use, by what moved to B.
@@ -148,18 +168,10 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
     let store = doc.library_store();
     let outside = |d: &Document, id: NodeId| store.is_none_or(|s| d.page_of(id) != Some(s));
 
-    // Components: A's copies the document's own instances show (those only other copies use go
-    // with them), matched by name to B's published components.
-    let shown: BTreeSet<NodeId> = doc
-        .nodes()
-        .filter(|n| outside(doc, n.id) && !inside_instance(doc, n.id))
-        .filter_map(|n| match &n.kind {
-            NodeKind::Instance { component, .. } => asset_root(doc, *component),
-            _ => None,
-        })
-        .collect();
-    let records: Vec<ImportedComponent> = doc.libraries.components.iter().filter(|r| r.library == from && shown.contains(&r.root)).cloned().collect();
-    let pairs = match_components(doc, &records, m, &mut out);
+    let pairs = match selected {
+        Some(pairs) => pairs,
+        None => match_components(doc, from, m, &mut out.unmatched),
+    };
     let keys: Vec<NodeId> = pairs.iter().map(|(_, k)| *k).collect();
     let map = if keys.is_empty() { BTreeMap::new() } else { import(doc, to, &keys, false)? };
     // A's mains (each variant) and roots → B's.
@@ -204,6 +216,10 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
                 }
             }
         }
+    }
+
+    if components_only {
+        return finish_swap(doc, from, out);
     }
 
     // Styles the document's own layers link to: by name and type.
@@ -321,6 +337,10 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
         }
     }
 
+    finish_swap(doc, from, out)
+}
+
+fn finish_swap(doc: &mut Document, from: &str, mut out: Swapped) -> Result<Swapped> {
     // A's copies nothing uses any more go; A goes too once nothing of it is left.
     prune(doc, from)?;
     let libs = &doc.libraries;
