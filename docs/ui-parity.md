@@ -232,7 +232,8 @@ in the table. `crates/ui-egui/src/shortcut_keys_tests.rs` drives the keys a look
 
 ## Sidebar colour control audit (2026-11-09)
 
-The Page background, Fill, Stroke, Selection colors and Layout grid colour reuse `widgets::paint_field`.
+The Page background, Fill (a selected character range's too), Stroke, Selection colors and Layout
+grid colour reuse `widgets::paint_field`.
 The layout grid's swatch opens the colour picker by click or Enter (`PickerTarget::Grid`); a picker
 drag recolours the grid in one undo step (`colorpicker_grid_tests`).
 The remaining custom controls are:
@@ -243,7 +244,6 @@ The remaining custom controls are:
 | Prototype overlay background | `panels/proto_panel.rs`, `action_fields` | Separate swatch, HEX and rounded opacity; the swatch opens the colour picker (`PickerTarget::OverlayBackground`) and opacity scrubs apply live as one undo step. |
 | Prototype device background | `panels/proto_panel.rs`, `settings` | Swatch and HEX only; no opacity field or picker routing. |
 | Prototype Set variable colour value | `panels/proto_editor.rs`, `literal_field` | Swatch and HEX only; no opacity field or picker routing. |
-| Selected-text Fill | `panels/right/paints.rs`, `range_fill` | Custom combined swatch/HEX row, with picker routing but no sidebar opacity field. |
 
 Device-colour presets and Developer Mode inspection swatches are display controls, so they
 are not colour/opacity editors. Variable cells and style editing live in separate windows.

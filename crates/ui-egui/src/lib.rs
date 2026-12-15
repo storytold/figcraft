@@ -437,6 +437,8 @@ mod proto_responsive_tests;
 #[cfg(test)]
 mod proto_variant_connect_tests;
 #[cfg(test)]
+mod range_fill_opacity_tests;
+#[cfg(test)]
 mod region_fill_rows_tests;
 #[cfg(test)]
 mod region_video_fill_tests;
