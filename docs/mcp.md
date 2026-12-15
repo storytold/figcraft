@@ -2129,8 +2129,11 @@ most when it can't be reached).
   `from` whose mode a layer chooses, that `to` publishes under the same name. `missing` lists the
   variants placed here that `to`'s set of that name lacks; those instances stay on `from`. A
   collection's `missing` lists the modes layers choose that `to`'s collection (or this file's copy
-  of it) lacks; those choices stay on `from`. A collection none of whose chosen modes `to` has
-  isn't listed: `unmatched` names each such mode as `mode <collection>/<mode>`. Then
+  of it) lacks; those choices stay on `from`. A collection none of whose chosen modes `to` has,
+  or that `to` doesn't publish, isn't listed: `unmatched` names each such mode as
+  `mode <collection>/<mode>`, and the swap's answer names them, and a moved collection's missing
+  modes, the same way. A layer that already chooses a mode of `to`'s collection keeps it, so its
+  mode of `from`'s neither counts toward a listing nor moves. Then
   name what to move in the swap: `library.swap {from, to, components: [<Button's id>]}` moves
   only Button's instances (a unique name works too) and leaves Badge, every style link and every
   variable binding on `from`; `styles`, `variables` and `collections` take the ids the review

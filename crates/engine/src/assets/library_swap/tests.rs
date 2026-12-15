@@ -227,38 +227,86 @@ fn themed_library(path: &str, modes: &[&str]) -> String {
     let mut s = Session::new();
     let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 40, "name": "Button"})));
     ex(&mut s, "component.create", json!({"ids": [f]}));
-    ex(&mut s, "variable.createCollection", json!({"name": "Theme", "modes": modes}));
-    ex(&mut s, "variable.create", json!({"collection": "Theme", "name": "accent", "type": "color", "value": "#0000ff"}));
+    if !modes.is_empty() {
+        ex(&mut s, "variable.createCollection", json!({"name": "Theme", "modes": modes}));
+        ex(&mut s, "variable.create", json!({"collection": "Theme", "name": "accent", "type": "color", "value": "#0000ff"}));
+    }
     let id = ex(&mut s, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
     ex(&mut s, "file.saveAs", json!({"path": path}));
     id
 }
 
-/// The review names the chosen modes the other library's collection lacks: a collection none of
-/// whose chosen modes can move isn't offered, and Button stays available.
-#[test]
-fn review_names_modes_the_other_collection_lacks() {
-    let dir = Scratch(std::env::temp_dir().join(format!("figcraft-libswap-missing-modes-{}", std::process::id())));
+/// Libraries A (Theme with Light and Dark) and B (Theme with `b_modes`, none without), both added
+/// to a session that places A's Button and sets a frame to A's Dark.
+fn dark_frame_and_libraries(tag: &str, b_modes: &[&str]) -> (Scratch, Session, String, String) {
+    let dir = Scratch(std::env::temp_dir().join(format!("figcraft-libswap-{tag}-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let (pa, pb) = (dir.0.join("a.figcraft").to_string_lossy().into_owned(), dir.0.join("b.figcraft").to_string_lossy().into_owned());
     let a = themed_library(&pa, &["Light", "Dark"]);
-    let b = themed_library(&pb, &["Light"]);
+    let b = themed_library(&pb, b_modes);
     let mut s = Session::new();
     ex(&mut s, "library.add", json!({"path": pa}));
     ex(&mut s, "library.add", json!({"path": pb}));
     ex(&mut s, "library.place", json!({"library": a, "component": "Button", "x": 0, "y": 0}));
-    let frame = |s: &mut Session, y: f64| idv(&ex(s, "frame.create", json!({"x": 0, "y": y, "width": 50, "height": 50})));
-    let dark = frame(&mut s, 100.0);
+    let dark = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 100, "width": 50, "height": 50})));
     ex(&mut s, "library.setVariableMode", json!({"library": a, "collection": "Theme", "mode": "Dark", "ids": [dark]}));
+    (dir, s, a, b)
+}
+
+fn names_dark(v: &Value) -> bool {
+    v["unmatched"].as_array().unwrap().contains(&json!("mode Theme/Dark"))
+}
+
+/// The review names the chosen modes the other library's collection lacks: a collection none of
+/// whose chosen modes can move isn't offered, and Button stays available. A swap names them too.
+#[test]
+fn review_names_modes_the_other_collection_lacks() {
+    let (_dir, mut s, a, b) = dark_frame_and_libraries("missing-modes", &["Light"]);
     let review = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
     assert_eq!(review["collections"], json!([]), "Dark can't move: {review}");
-    assert!(review["unmatched"].as_array().unwrap().contains(&json!("mode Theme/Dark")), "{review}");
+    assert!(names_dark(&review), "{review}");
     assert_eq!(review["components"][0]["name"], "Button");
 
-    let light = frame(&mut s, 200.0);
+    let light = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 200, "width": 50, "height": 50})));
     ex(&mut s, "library.setVariableMode", json!({"library": a, "collection": "Theme", "mode": "Light", "ids": [light]}));
     let review = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
     assert_eq!(review["collections"][0]["missing"], json!(["Dark"]), "{review}");
+    let pick =
+        json!({"from": a, "to": b, "components": [review["components"][0]["id"]], "collections": [review["collections"][0]["id"]], "expect": review});
+    let r = ex(&mut s, "library.swap", pick);
+    assert_eq!((&r["components"], &r["collections"]), (&json!(1), &json!(1)), "{r}");
+    assert!(names_dark(&r), "the swap names Dark as staying: {r}");
+}
+
+/// With no collection of that name in B, the chosen modes are named as staying, in the review and
+/// in the swap, and Button still moves.
+#[test]
+fn modes_of_a_collection_the_other_library_lacks_are_named() {
+    let (_dir, mut s, a, b) = dark_frame_and_libraries("no-collection", &[]);
+    let review = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
+    assert_eq!(review["collections"], json!([]), "{review}");
+    assert!(names_dark(&review), "{review}");
+    let pick = json!({"from": a, "to": b, "components": [review["components"][0]["id"]], "expect": review});
+    let r = ex(&mut s, "library.swap", pick);
+    assert_eq!(r["components"], 1, "{r}");
+    assert!(names_dark(&r), "{r}");
+}
+
+/// A layer's own mode of B's collection wins over A's moved onto it, so A's isn't offered or
+/// counted as moved; with A's variable still read, both choices stay as they were.
+#[test]
+fn a_mode_already_chosen_of_the_other_collection_is_not_counted_as_moved() {
+    let (_dir, mut s, a, b) = two_libraries_with("conflict", &[], true);
+    let frame = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    ex(&mut s, "library.bindVariable", json!({"library": a, "variable": "glow", "field": "fill", "ids": [frame]}));
+    ex(&mut s, "library.setVariableMode", json!({"library": a, "collection": "Theme", "mode": "Dark", "ids": [frame]}));
+    ex(&mut s, "library.setVariableMode", json!({"library": b, "collection": "Theme", "mode": "Light", "ids": [frame]}));
+    let before = s.doc().unwrap().node(frame).unwrap().var_modes.clone();
+    let review = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
+    assert_eq!(review["collections"], json!([]), "{review}");
+    let r = ex(&mut s, "library.swap", json!({"from": a, "to": b}));
+    assert_eq!(r["collections"], 0, "{r}");
+    assert_eq!(s.doc().unwrap().node(frame).unwrap().var_modes, before, "both choices kept");
 }
 
 /// A variant B lacks that nothing in the file shows isn't listed as left behind.

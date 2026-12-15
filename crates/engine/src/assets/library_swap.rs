@@ -196,18 +196,18 @@ fn copies_of(doc: &Document, from: &str) -> Vec<(String, String)> {
 /// A layer's explicit modes after a swap: a mode of A's collection becomes B's mode of the same
 /// name (`colls`: A's collection → B's, and A's mode ids → B's), and stays as well while that
 /// collection still has a variable on A (`still_a`). A mode the layer already chose of B's
-/// collection wins over one moved from A's.
+/// collection wins over one moved from A's. Also answers A's collections whose mode B's took.
 fn move_modes(
     old: BTreeMap<String, String>,
     colls: &BTreeMap<String, (String, BTreeMap<String, String>)>,
     still_a: &BTreeSet<String>,
-) -> BTreeMap<String, String> {
+) -> (BTreeMap<String, String>, Vec<String>) {
     let mut out = BTreeMap::new();
     let mut moved = Vec::new();
     for (c, mode) in old {
         match colls.get(&c).and_then(|(b, modes)| modes.get(&mode).map(|bm| (b.clone(), bm.clone()))) {
-            Some(to) => {
-                moved.push(to);
+            Some((b, bm)) => {
+                moved.push((c.clone(), b, bm));
                 if still_a.contains(&c) {
                     out.insert(c, mode);
                 }
@@ -217,10 +217,14 @@ fn move_modes(
             }
         }
     }
-    for (c, mode) in moved {
-        out.entry(c).or_insert(mode);
+    let mut applied = Vec::new();
+    for (a, c, mode) in moved {
+        if let std::collections::btree_map::Entry::Vacant(e) = out.entry(c) {
+            e.insert(mode);
+            applied.push(a);
+        }
     }
-    out
+    (out, applied)
 }
 
 /// Swap the copies of library `from` in `doc` to library `to` by names (see the module docs).
@@ -240,47 +244,79 @@ pub(crate) struct Selection {
 }
 
 /// A's collection id → B's: the collections of A whose modes the document's own layers choose,
-/// matched by name, with at least one of those modes in B's (the rest go to `unmatched`, by mode).
-/// A chosen mode moves with its collection (to B's mode of the same name).
+/// matched by name, with at least one of those modes able to move to B's. A chosen mode that
+/// can't move (B publishes no collection of that name, or none of its modes do) goes to
+/// `unmatched`; one only on layers that already choose a mode of B's copy isn't listed, as
+/// [`move_modes`] keeps that choice. A chosen mode moves with its collection (to B's mode of the
+/// same name).
 pub(crate) fn match_collections(doc: &Document, from: &str, to: &PublishedLibrary, unmatched: &mut Vec<String>) -> BTreeMap<String, String> {
     let moded: BTreeSet<&String> = doc.nodes().filter(|n| outside(doc, n.id)).flat_map(|n| n.var_modes.keys()).collect();
     let mut keys = BTreeMap::new();
     for r in doc.libraries.collections.iter().filter(|r| r.library == from && moded.contains(&r.local)) {
         let Some(name) = doc.variables.collection_by_id(&r.local).map(|c| &c.name) else { continue };
-        let Some(b) = published_collection(to, name) else { continue };
+        let Some(b) = published_collection(to, name) else {
+            unmatched.extend(chosen_modes(doc, &r.local, None).iter().map(|m| mode_name(name, m)));
+            continue;
+        };
         let missing = missing_modes(doc, to, &r.local, &b);
-        if missing.len() < chosen_modes(doc, &r.local).len() {
+        if missing.len() < chosen_modes(doc, &r.local, b_copy(doc, to, &b)).len() {
             keys.insert(r.local.clone(), b);
         } else {
-            unmatched.extend(missing.iter().map(|m| format!("mode {name}/{m}")));
+            unmatched.extend(missing.iter().map(|m| mode_name(name, m)));
         }
     }
     keys
 }
 
-/// How many of A's collections have a mode the document's own layers choose that `colls` moves
-/// to B's.
-fn moved_collections(doc: &Document, colls: &BTreeMap<String, (String, BTreeMap<String, String>)>) -> usize {
-    let moves = |c: &String, m: &String| colls.get(c).is_some_and(|(_, modes)| modes.contains_key(m));
-    let own = doc.nodes().filter(|n| outside(doc, n.id));
-    own.flat_map(|n| n.var_modes.iter()).filter(|(c, m)| moves(c, m)).map(|(c, _)| c).collect::<BTreeSet<_>>().len()
+fn mode_name(collection: &str, mode: &str) -> String {
+    format!("mode {collection}/{mode}")
 }
 
-/// The names of the modes of A's collection `a` that the document's own layers choose.
-fn chosen_modes(doc: &Document, a: &str) -> BTreeSet<String> {
+/// The id of the copy of `to`'s collection `key` already in `doc`, which the swap reuses.
+fn b_copy<'a>(doc: &'a Document, to: &PublishedLibrary, key: &str) -> Option<&'a str> {
+    doc.libraries.collections.iter().find(|r| r.library == to.manifest.id && r.key == key).map(|r| r.local.as_str())
+}
+
+/// The names of the modes of A's collection `a` that the document's own layers choose, leaving
+/// out layers that already choose a mode of B's copy `b`: theirs is kept.
+fn chosen_modes(doc: &Document, a: &str, b: Option<&str>) -> BTreeSet<String> {
     let Some(coll) = doc.variables.collection_by_id(a) else { return BTreeSet::new() };
-    let ids: BTreeSet<&String> = doc.nodes().filter(|n| outside(doc, n.id)).filter_map(|n| n.var_modes.get(a)).collect();
+    let ids: BTreeSet<&String> =
+        doc.nodes().filter(|n| outside(doc, n.id) && b.is_none_or(|b| !n.var_modes.contains_key(b))).filter_map(|n| n.var_modes.get(a)).collect();
     coll.modes.iter().filter(|m| ids.contains(&m.id)).map(|m| m.name.clone()).collect()
 }
 
-/// The modes of A's collection `a` the document's own layers choose that B's collection `key`
-/// has none of the same name for: those choices stay on A. B's collection is the copy already in
-/// `doc` when there is one, as the swap reuses it, else the one in `to`'s snapshot.
+/// The modes of A's collection `a` the document's own layers choose (see [`chosen_modes`]) that
+/// B's collection `key` has none of the same name for: those choices stay on A. B's collection is
+/// the copy already in `doc` when there is one, as the swap reuses it, else the one in `to`'s
+/// snapshot.
 pub(crate) fn missing_modes(doc: &Document, to: &PublishedLibrary, a: &str, key: &str) -> Vec<String> {
-    let copy = doc.libraries.collections.iter().find(|r| r.library == to.manifest.id && r.key == key);
-    let b = copy.and_then(|r| doc.variables.collection_by_id(&r.local)).or_else(|| to.doc.variables.collection_by_id(key));
+    let copy = b_copy(doc, to, key);
+    let b = copy.and_then(|c| doc.variables.collection_by_id(c)).or_else(|| to.doc.variables.collection_by_id(key));
     let names: BTreeSet<&str> = b.map(|b| b.modes.iter().map(|m| m.name.as_str()).collect()).unwrap_or_default();
-    chosen_modes(doc, a).into_iter().filter(|m| !names.contains(m.as_str())).collect()
+    chosen_modes(doc, a, copy).into_iter().filter(|m| !names.contains(m.as_str())).collect()
+}
+
+/// The modes `keys` (A's collections the swap moves → B's) leave on A, as `unmatched` names.
+fn modes_left(doc: &Document, to: &PublishedLibrary, keys: &BTreeMap<String, String>) -> Vec<String> {
+    let name = |a: &str| doc.variables.collection_by_id(a).map(|c| c.name.clone()).unwrap_or_default();
+    keys.iter().flat_map(|(a, b)| missing_modes(doc, to, a, b).into_iter().map(move |m| mode_name(&name(a), &m))).collect()
+}
+
+/// Re-point every layer's explicit modes (see [`move_modes`]); the number of A's collections a mode
+/// of which the document's own layers now choose of B's.
+fn move_layer_modes(doc: &mut Document, colls: &BTreeMap<String, (String, BTreeMap<String, String>)>, still_a: &BTreeSet<String>) -> usize {
+    let ids: Vec<(NodeId, bool)> = doc.nodes().map(|n| (n.id, outside(doc, n.id))).collect();
+    let mut applied = BTreeSet::new();
+    for (id, own) in ids {
+        let Ok(n) = doc.get_mut(id) else { continue };
+        let (modes, moved) = move_modes(std::mem::take(&mut n.var_modes), colls, still_a);
+        n.var_modes = modes;
+        if own {
+            applied.extend(moved);
+        }
+    }
+    applied.len()
 }
 
 /// With a reviewed selection, move only what it names; without, every match.
@@ -296,6 +332,10 @@ pub(crate) fn swap(doc: &mut Document, from: &str, to: &PublishedLibrary, select
     let mut out = Swapped::default();
     let kept: BTreeSet<String> = copies_of(doc, from).into_iter().map(|(id, _)| id).collect();
     out.dropped = before.into_iter().filter(|(id, _)| !kept.contains(id)).map(|(_, name)| name).collect();
+    // Chosen modes that stay on A, named before the layers change.
+    let mut coll_matches = match_collections(doc, from, to, &mut out.unmatched);
+    coll_matches.retain(|a, _| selected.as_ref().is_none_or(|s| s.collections.contains(a)));
+    out.unmatched.extend(modes_left(doc, to, &coll_matches));
     let (pairs, picked) = match selected {
         Some(Selection { components, styles, variables, collections }) => (components, Some((styles, variables, collections))),
         None => (match_components(doc, from, m, &mut out.unmatched), None),
@@ -415,7 +455,6 @@ pub(crate) fn swap(doc: &mut Document, from: &str, to: &PublishedLibrary, select
         .collect();
     let anims = animation_styles(doc, &styles);
     let ids: Vec<NodeId> = doc.nodes().map(|n| n.id).collect();
-    out.collections = moved_collections(doc, &colls);
     for id in ids {
         let Ok(n) = doc.get_mut(id) else { continue };
         for r in [&mut n.styles.fill, &mut n.styles.stroke, &mut n.styles.effect, &mut n.styles.grid, &mut n.styles.text] {
@@ -437,8 +476,8 @@ pub(crate) fn swap(doc: &mut Document, from: &str, to: &PublishedLibrary, select
             |s| Some(styles.get(s).cloned().unwrap_or_else(|| s.to_string())),
             |v| Some(vars.get(v).cloned().unwrap_or_else(|| v.to_string())),
         );
-        n.var_modes = move_modes(std::mem::take(&mut n.var_modes), &colls, &still_a);
     }
+    out.collections = move_layer_modes(doc, &colls, &still_a);
     for v in doc.variables.variables.iter_mut().filter(|v| !remote.contains(&v.id)) {
         for r in v.values.values_mut().flat_map(VariableValue::references_mut) {
             if let Some(b) = vars.get(r.as_str()) {

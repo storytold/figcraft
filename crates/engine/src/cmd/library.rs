@@ -805,11 +805,14 @@ fn swap_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         if pairs.len() != selected.len() {
             return Err(bad(cmd, "unknown component match, check library.swapMatches"));
         }
-        let styles = picked(cmd, p, "styles", &crate::library_swap::match_styles(doc, &from, &lib.manifest, &mut Vec::new()))?;
-        let variables = picked(cmd, p, "variables", &crate::library_swap::match_variables(doc, &from, &lib, &mut Vec::new()))?;
-        let collections = picked(cmd, p, "collections", &crate::library_swap::match_collections(doc, &from, &lib, &mut Vec::new()))?;
+        // What else stays, for a swap that moves nothing; one that moves names it itself.
+        let mut rest = Vec::new();
+        let styles = picked(cmd, p, "styles", &crate::library_swap::match_styles(doc, &from, &lib.manifest, &mut rest))?;
+        let variables = picked(cmd, p, "variables", &crate::library_swap::match_variables(doc, &from, &lib, &mut rest))?;
+        let collections = picked(cmd, p, "collections", &crate::library_swap::match_collections(doc, &from, &lib, &mut rest))?;
         if pairs.is_empty() && styles.is_empty() && variables.is_empty() && collections.is_empty() {
             // Before `doc_mut`: a changed document would record an undo step for nothing.
+            unmatched.append(&mut rest);
             return Ok(
                 json!({"components": 0, "styles": 0, "variables": 0, "collections": 0, "unmatched": unmatched, "dropped": [], "removed": false}),
             );
