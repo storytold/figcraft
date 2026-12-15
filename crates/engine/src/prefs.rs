@@ -220,6 +220,10 @@ pub struct Prefs {
     /// The saved pens for board ink (`tool.pens`), at most [`crate::board::MAX_PENS`].
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board::read_pens")]
     pub ink_pens: Vec<crate::board::InkPen>,
+    /// The stickers placed last (the Stamp flyout's Recents), newest first, at most
+    /// [`crate::board::MAX_RECENT_STICKERS`].
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::board::read_sticker_recents")]
+    pub sticker_recents: Vec<crate::board::StickerRef>,
     /// The music this computer plays while a board's timer runs (`board.timerMusic`).
     #[serde(deserialize_with = "crate::timer_music::read")]
     pub timer_music: crate::timer_music::TimerMusic,
@@ -359,6 +363,7 @@ impl Default for Prefs {
             design_review_ignored: BTreeMap::new(),
             board_grid: Default::default(),
             ink_pens: Vec::new(),
+            sticker_recents: Vec::new(),
             timer_music: Default::default(),
             recent_actions: Vec::new(),
             team_libraries: Vec::new(),

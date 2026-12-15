@@ -59,6 +59,7 @@ pub mod proto_canvas;
 pub mod render_worker;
 pub(crate) mod selection_spacing;
 pub mod stamp_wheel;
+pub(crate) mod sticker_picker;
 pub mod variant_add;
 pub mod widget_bar;
 

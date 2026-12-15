@@ -222,6 +222,25 @@ fn snapshots_are_saved_and_old_files_open() {
 }
 
 #[test]
+fn completed_frames_keep_their_status_and_show_a_reopened_change_until_resolved() {
+    let mut s = Session::new();
+    let sc = screen(&mut s);
+    ex(&mut s, "node.set", json!({"id": sc.frame, "props": {"devStatus": "completed"}}));
+    ex(&mut s, "text.set", json!({"id": sc.title, "characters": "Hello"}));
+    let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+    let (back, _) = figcraft_format::load_bytes(&bytes).unwrap();
+    let n = back.node(sc.frame).unwrap();
+    assert_eq!(n.dev_status, DevStatus::Completed, "the status stays");
+    assert!(n.has_dev_change(), "and shows as changed");
+    let c = compare(&back, sc.frame);
+    assert!(c.snapshot && texts(&c, sc.title).iter().any(|t| t.contains("Welcome")), "the earlier text shows: {c:?}");
+    ex(&mut s, "dev.resolveChange", json!({"ids": [sc.frame]}));
+    let n = node(&s, sc.frame);
+    assert!(n.dev_status == DevStatus::Completed && !n.dev_changed, "resolving keeps it completed, unchanged");
+    assert!(s.doc().unwrap().dev_snapshots.is_empty());
+}
+
+#[test]
 fn damaged_snapshots_are_ignored() {
     let mut s = Session::new();
     let sc = screen(&mut s);

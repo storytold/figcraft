@@ -858,7 +858,7 @@ pub(super) fn copy_props_of(doc: &Document, id: NodeId) -> Value {
             (&o.font_family, &o.font_style, o.font_size, &o.variations, o.line_height, o.letter_spacing)
                 == (&first.font_family, &first.font_style, first.font_size, &first.variations, first.line_height, first.letter_spacing)
         };
-        let st = if t.spans().iter().all(|(_, _, o)| same(*o)) { first } else { &t.style };
+        let st = if t.spans().iter().all(|(_, _, o)| same(o)) { first } else { &t.style };
         v["fontFamily"] = json!(st.font_family);
         v["fontStyle"] = json!(st.font_style);
         v["fontSize"] = json!(st.font_size);

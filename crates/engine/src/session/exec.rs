@@ -229,6 +229,7 @@ impl Session {
     /// as it was.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let mark = crate::fonts::stand_ins_mark(self);
+        let recents = board::sticker_recents_mark(self);
         let file = self.docs.get(self.active).map(|d| d.uid);
         if self.at_outermost() {
             self.plugins.pruned.clear();
@@ -239,6 +240,7 @@ impl Session {
         let mut result = self.execute_one(id, params);
         self.exec_depth -= 1;
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
+        board::settle_sticker_recents(self, recents, result.is_ok());
         if self.at_outermost() {
             self.plugins.prune_panels(&self.docs);
             // A callback whose widget is gone (it deleted it) reports its panel closed. Inside a
@@ -286,6 +288,16 @@ impl Session {
         if settles_click(spec.history, id) {
             self.settle_click()?;
         }
+        // An edit of another's during a settling gesture is made on the document as the gesture
+        // found it and kept as an undo step of its own; the gesture starts again after it. (A
+        // group such as `command.batch` does the same as it begins: [`Session::grouped`].)
+        let aside = if spec.history && self.exec_depth == 1 { self.set_gesture_aside() } else { None };
+        let result = self.execute_edit(spec, id, params);
+        self.resume_gesture(aside);
+        result
+    }
+
+    fn execute_edit(&mut self, spec: &CommandSpec, id: &str, params: &Value) -> Result<Value> {
         board::refuse_on_board(self, id)?;
         // Revert replaces the document's uid: refuse before ending previews or syncing branches.
         if id == "file.revert" && self.live().doc_uid.is_some() {
