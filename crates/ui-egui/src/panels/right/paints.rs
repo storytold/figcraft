@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use figcraft_doc::geom::CornerStyle;
 
 use super::menu::{blend_menu, context_popup, menu_check, menu_item, menu_popup, preview_blend, row, row_context_menu, row_target};
@@ -436,57 +438,49 @@ fn set_range_opacity(app: &mut FigApp, ctx: &egui::Context, range: (NodeId, usiz
         Edit::All(FieldEdit::Scrub(v, done)) | Edit::EachScrub(v, done) => Some((v, done)),
         _ => None,
     };
-    // The document's revision as the last frame of the drag left it: another changes it meanwhile.
-    let rev_key = range_opacity_id(app, range).with("scrub_rev");
-    let untouched = ctx.data(|d| d.get_temp::<u64>(rev_key)) == Some(ds.revision);
-    if let Some((value, released)) = scrub {
-        let key = range_opacity_id(app, range).with("last_scrub");
-        let last = ctx.data_mut(|d| {
-            let last = d.remove_temp::<f64>(key);
+    let start_key = range_opacity_id(app, range).with("scrub_start");
+    // A drag's first frame: it keeps a mark until released, and its step is open while it lasts.
+    let first_frame = scrub.is_some_and(|(_, released)| {
+        let key = range_opacity_id(app, range).with("scrub_on");
+        ctx.data_mut(|d| {
+            let first = d.remove_temp::<bool>(key).is_none() || !ours;
             if !released {
-                d.insert_temp(key, value);
+                d.insert_temp(key, true);
             }
-            last
-        });
-        // Holding still or moving within a rounding interval needs no new text.style commands.
-        if ours && untouched && last == Some(value) {
-            if released {
-                finish_range_opacity(app);
-            }
-            return;
-        }
-    }
+            first
+        })
+    });
     if open && !ours && !textedit::checkpoint(&mut app.session).unwrap_or(false) {
         let _ = app.session.commit_interaction();
     }
-    if let Err(e) = app.session.begin_interaction(LABEL) {
+    // Another command's edit during a drag is made as if before it, in a step of its own.
+    let begun = if scrub.is_some() { app.session.begin_settling_interaction(LABEL) } else { app.session.begin_interaction(LABEL) };
+    if let Err(e) = begun {
         if scrub.is_none() {
             app.failed("text.style", &e);
         }
         let _ = textedit::resume(&mut app.session);
         return;
     }
-    // Each frame of a drag works from the range as the drag began, and sets only the range's
-    // fills. An edit made meanwhile by something else is kept, and kept out of this undo step: with
-    // the range put back, the drag starts from the document as it is now.
-    if ours && !untouched {
-        let before = app.session.ds().ok().and_then(|d| d.interaction.as_ref()).map(|it| it.doc.clone());
-        for (s, e, own) in before.map(|b| own_parts(&b, id, start, end)).unwrap_or_default() {
-            let _ = app.session.execute("text.style", &json!({"id": id, "start": s, "end": e, "textFills": own}));
-        }
-        if let Ok(ds) = app.session.ds_mut()
-            && let Some(it) = ds.interaction.as_mut()
-            && *it.doc != *ds.doc
-        {
-            it.doc = ds.doc.clone();
-        }
-    }
+    // Each frame of a drag sets the range's fills from the step's start, and a relative drag's
+    // delta goes to each part's opacity as the drag began.
     let Some(base) = app.session.ds().ok().and_then(|d| d.interaction.as_ref()).map(|it| it.doc.clone()) else { return };
+    let began = ctx.data_mut(|d| {
+        if first_frame || scrub.is_none() {
+            d.remove_temp::<Arc<Document>>(start_key);
+        }
+        if first_frame && scrub.is_some_and(|(_, released)| !released) {
+            d.insert_temp(start_key, base.clone());
+        }
+        d.get_temp::<Arc<Document>>(start_key)
+    });
+    let began = began.as_deref().map_or_else(Vec::new, |d| range_parts(d, id, start, end));
     let layer = base.node(id).map(|n| n.fills.clone()).unwrap_or_default();
     for (s, e, own) in own_parts(&base, id, start, end) {
         let mut list = own.clone().unwrap_or_else(|| layer.clone());
+        let at_start = began.iter().find(|(a, b, _)| *a <= s && s < *b).and_then(|(.., f)| f.first()).map(|p| p.opacity);
         let opacity = list.first().and_then(|first| {
-            let current = f64::from(first.opacity) * 100.0;
+            let current = f64::from(at_start.unwrap_or(first.opacity)) * 100.0;
             let pct = match edit {
                 Edit::All(FieldEdit::Set(v) | FieldEdit::Scrub(v, _)) => Some(v),
                 Edit::Each(rel) => rel.apply(current),
@@ -510,23 +504,23 @@ fn set_range_opacity(app: &mut FigApp, ctx: &egui::Context, range: (NodeId, usiz
         if scrub.is_none() {
             app.run("text.style", params);
         } else {
-            let _ = app.session.execute("text.style", &params);
+            let _ = app.session.execute_in_gesture("text.style", &params);
         }
     }
-    let revision = app.session.ds().map(|d| d.revision).ok().filter(|_| scrub.is_some_and(|(_, released)| !released));
-    ctx.data_mut(|d| {
-        d.remove_temp::<u64>(rev_key);
-        if let Some(r) = revision {
-            d.insert_temp(rev_key, r);
-        }
-    });
     if scrub.is_none_or(|(_, released)| released) {
-        finish_range_opacity(app);
+        ctx.data_mut(|d| d.remove_temp::<Arc<Document>>(start_key));
+        finish_range_opacity(app, range);
     }
 }
 
-fn finish_range_opacity(app: &mut FigApp) {
-    let _ = app.session.commit_interaction();
+/// End the step; a drag that left the range's fills as they were (its parts may be split) is none.
+fn finish_range_opacity(app: &mut FigApp, (id, start, end): (NodeId, usize, usize)) {
+    let unchanged = app.session.ds().ok().is_some_and(|ds| {
+        ds.interaction
+            .as_ref()
+            .is_some_and(|it| it.selection == ds.selection && own_parts(&it.doc, id, start, end) == own_parts(&ds.doc, id, start, end))
+    });
+    let _ = if unchanged { app.session.cancel_interaction() } else { app.session.commit_interaction() };
     let _ = figcraft_engine::textedit::resume(&mut app.session);
 }
 

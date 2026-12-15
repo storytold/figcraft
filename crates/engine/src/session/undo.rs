@@ -80,9 +80,29 @@ impl Session {
             return Err(EngineError::Disabled(label.to_string(), PREVIEW_READ_ONLY.into()));
         }
         if ds.interaction.is_none() {
-            ds.interaction = Some(Interaction { label: label.to_string(), doc: ds.doc.clone(), selection: ds.selection.clone(), moved_by: None });
+            ds.interaction =
+                Some(Interaction { label: label.to_string(), doc: ds.doc.clone(), selection: ds.selection.clone(), moved_by: None, settles: false });
         }
         Ok(())
+    }
+
+    /// [`begin_interaction`](Self::begin_interaction) for a gesture that steps aside for another
+    /// command's edit ([`Interaction::settles`]), and so makes its edits again each time it goes
+    /// on, with [`execute_in_gesture`](Self::execute_in_gesture).
+    pub fn begin_settling_interaction(&mut self, label: &str) -> Result<()> {
+        self.begin_interaction(label)?;
+        if let Some(it) = &mut self.ds_mut()?.interaction {
+            it.settles = true;
+        }
+        Ok(())
+    }
+
+    /// Run a command as part of the open gesture: it does not end a settling one.
+    pub fn execute_in_gesture(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let outer = std::mem::replace(&mut self.in_gesture, true);
+        let r = self.execute(id, params);
+        self.in_gesture = outer;
+        r
     }
 
     /// Replace the document with `f(snapshot)` for a live preview during a gesture.

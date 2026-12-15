@@ -429,10 +429,10 @@ fn control_at(u: &mut Ui, name: &str, role: Role) -> Pos2 {
     pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
 }
 
-/// Type `before` into the range's opacity field, then in one frame type `with` and click the
+/// Type `before` into the range's opacity field, then in one frame deliver `with` and click the
 /// control named `name` with `role`; back on the text's file and page, check that characters 1..4
 /// took 50% in one undo step.
-fn type_and_navigate(name: &str, role: Role, before: &str, with: &str) {
+fn type_and_navigate(name: &str, role: Role, before: &str, with: Vec<Event>) {
     let mut s = Session::new();
     let first = s.page().unwrap();
     s.execute("page.add", &json!({"name": "Other"})).unwrap();
@@ -451,8 +451,7 @@ fn type_and_navigate(name: &str, role: Role, before: &str, with: &str) {
     click_opacity(&mut u);
     u.frame(vec![Event::Text(before.into())]);
     let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-    let typed = (!with.is_empty()).then(|| Event::Text(with.into()));
-    u.frame(typed.into_iter().chain([Event::PointerMoved(at), button(true), button(false)]).collect());
+    u.frame(with.into_iter().chain([Event::PointerMoved(at), button(true), button(false)]).collect());
     u.frame(vec![]);
     assert_ne!(shown(&u), start, "the click opens {name}");
     // Back to the text's file and page: undo takes back the steps of the page shown.
@@ -470,17 +469,33 @@ fn type_and_navigate(name: &str, role: Role, before: &str, with: &str) {
 fn opening_another_page_file_or_tab_commits_the_typed_opacity() {
     let targets = [("Other", Role::ListBoxOption), ("Prototype", Role::Tab), ("Other file", Role::Tab), ("Add new page", Role::Button)];
     for (name, role) in targets {
-        type_and_navigate(name, role, "50%", "");
+        type_and_navigate(name, role, "50%", vec![]);
     }
 }
 
 #[test]
-fn a_digit_typed_in_the_frame_of_the_click_away_is_committed_too() {
-    type_and_navigate("Other file", Role::Tab, "5", "0");
+fn typing_in_the_frame_of_the_click_away_is_committed_too() {
+    type_and_navigate("Other file", Role::Tab, "5", vec![Event::Text("0".into())]);
+    // A correction: 55, Backspace, 0.
+    let backspace = Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    type_and_navigate("Other file", Role::Tab, "55", vec![backspace, Event::Text("0".into())]);
 }
 
 #[test]
-fn an_edit_made_elsewhere_during_a_scrub_stays_and_is_not_part_of_its_undo_step() {
+fn replaying_typing_edits_at_the_caret_and_selection() {
+    let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let text = |t: &str| Event::Text(t.into());
+    let replay = |s: &str, cursor, events: &[Event]| crate::widgets::replay_typing(s.into(), cursor, events);
+    assert_eq!(replay("55%", None, &[key(Key::Backspace, Modifiers::NONE), key(Key::Backspace, Modifiers::NONE), text("0")]).unwrap(), "50");
+    assert_eq!(replay("75%", Some((0, 3)), &[text("2")]).unwrap(), "2", "typing replaces the selection");
+    assert_eq!(replay("5%", Some((2, 2)), &[key(Key::Home, Modifiers::NONE), key(Key::Delete, Modifiers::NONE), text("8")]).unwrap(), "8%");
+    let all = key(Key::A, Modifiers::COMMAND);
+    assert_eq!(replay("12", Some((1, 1)), &[key(Key::ArrowLeft, Modifiers::NONE), text("3"), all, text("9")]).unwrap(), "9");
+    assert_eq!(replay("12", None, &[text("3"), key(Key::Escape, Modifiers::NONE)]), None, "Escape drops the edit");
+}
+
+#[test]
+fn edits_made_elsewhere_during_a_scrub_stay_with_undo_steps_of_their_own() {
     let mut s = Session::new();
     let r = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 200, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap());
     let t = NodeId(s.execute("text.create", &json!({"text": "Hello world", "x": 0, "y": 0})).unwrap()["id"].as_u64().unwrap());
@@ -489,21 +504,35 @@ fn an_edit_made_elsewhere_during_a_scrub_stays_and_is_not_part_of_its_undo_step(
     s.ds_mut().unwrap().text_edit.as_mut().unwrap().caret = 4;
     let (mut u, t) = ui_of(s);
     let name = |u: &Ui| u.app.session.doc().unwrap().node(r).unwrap().name.clone();
+    let red = |p: &Paint| matches!(p.kind, figcraft_color::PaintKind::Solid { color } if (color.r, color.g, color.b) == (1.0, 0.0, 0.0));
     let (centre, _) = range_opacity(&mut u);
     let from = pos2(centre.x - 22.0, centre.y);
     let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
     u.frame(vec![Event::PointerMoved(from), press(true, from)]);
     u.frame(vec![Event::PointerMoved(pos2(from.x - 10.0, from.y))]);
+    assert!(paint_at(&u, t, 1).opacity < 1.0, "the scrub is live");
+    // The range's colour and another layer's name change while the pointer is down.
+    let colour = json!({"id": t, "start": 1, "end": 4, "textFills": [{"type": "solid", "color": "#FF0000"}]});
+    u.app.session.execute("text.style", &colour).unwrap();
     u.app.session.execute("node.set", &json!({"id": r, "props": {"name": "Renamed"}})).unwrap();
     let to = pos2(from.x - 30.0, from.y);
     u.frame(vec![Event::PointerMoved(to)]);
     u.frame(vec![press(false, to)]);
     u.frame(vec![]);
-    assert!(paint_at(&u, t, 1).opacity < 1.0, "the scrub applied");
+    let p = paint_at(&u, t, 1);
+    assert!(p.opacity < 1.0 && red(&p), "the scrub and the colour both stay: {p:?}");
     assert_eq!(name(&u), "Renamed", "the rename stays through the scrub");
+    assert_eq!(u.app.session.undo_labels(3)[0], "Opacity", "the scrub is the latest step");
+
     u.app.session.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(paint_at(&u, t, 1).opacity, 1.0, "undo takes back the scrub");
+    let p = paint_at(&u, t, 1);
+    assert!(p.opacity == 1.0 && red(&p), "undo takes back the whole scrub and keeps the colour: {p:?}");
     assert_eq!(name(&u), "Renamed", "and keeps the rename");
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_ne!(name(&u), "Renamed", "the rename is a step of its own");
+    assert!(red(&paint_at(&u, t, 1)));
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert!(!red(&paint_at(&u, t, 1)), "and so is the colour");
 }
 
 /// Whether character `i` of text `t` has fills of its own rather than the layer's.

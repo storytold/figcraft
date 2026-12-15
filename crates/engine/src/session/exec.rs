@@ -286,6 +286,28 @@ impl Session {
         if settles_click(spec.history, id) {
             self.settle_click()?;
         }
+        // An edit of another's during a settling gesture is made on the document as the gesture
+        // found it and kept as an undo step of its own; the gesture starts again after it.
+        let mut set_aside = None;
+        if spec.history
+            && !self.in_gesture
+            && self.exec_depth == 1
+            && self.group_depth == 0
+            && let Ok(ds) = self.ds_mut()
+            && let Some(it) = ds.interaction.take_if(|it| it.settles)
+        {
+            (ds.doc, ds.selection) = (it.doc, it.selection);
+            ds.revision += 1;
+            set_aside = Some(it.label);
+        }
+        let result = self.execute_edit(spec, id, params);
+        if let Some(label) = set_aside {
+            let _ = self.begin_settling_interaction(&label);
+        }
+        result
+    }
+
+    fn execute_edit(&mut self, spec: &CommandSpec, id: &str, params: &Value) -> Result<Value> {
         board::refuse_on_board(self, id)?;
         // Revert replaces the document's uid: refuse before ending previews or syncing branches.
         if id == "file.revert" && self.live().doc_uid.is_some() {

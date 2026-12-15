@@ -993,37 +993,81 @@ fn finish_number_edit(ui: &mut Ui, id: Id, text: &str, value: Option<f64>, suffi
 /// remove it from this frame's layout (another layer, page, file or tab).
 pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> Option<f64>, suffix: &str) -> Option<Edit> {
     let editor = ui.ctx().read_response(id.with("te"))?;
-    // From the events: a press released in the same frame leaves no press origin. Text typed
+    // From the events: a press released in the same frame leaves no press origin. What is typed
     // before it in this frame is the field's too, though the field won't draw to take it.
-    let (press, typed) = ui.input(|i| {
+    let (press, before) = ui.input(|i| {
         let at = i.events.iter().position(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }))?;
         let egui::Event::PointerButton { pos, .. } = i.events[at] else { return None };
-        let typed = i.events[..at]
-            .iter()
-            .filter_map(|e| match e {
-                egui::Event::Text(t) | egui::Event::Paste(t) => Some(t.as_str()),
-                _ => None,
-            })
-            .collect::<String>();
-        Some((pos, typed))
+        Some((pos, i.events[..at].to_vec()))
     })?;
     if (!editor.has_focus() && !editor.lost_focus()) || editor.rect.contains(press) {
         return None;
     }
     let value = value();
-    let mut text = sync_field_owner(ui, id, value).0?;
-    if !typed.is_empty() {
-        // shortcut: only text and paste are replayed (not Backspace or caret keys) before the press; replay keys if a field needs them.
-        let chars = text.chars().count();
-        let (a, b) = egui::TextEdit::load_state(ui.ctx(), id.with("te")).and_then(|s| s.cursor.char_range()).map_or((chars, chars), |r| {
-            let (a, b) = (usize::from(r.primary.index).min(chars), usize::from(r.secondary.index).min(chars));
-            (a.min(b), a.max(b))
-        });
-        let at = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(i, _)| i);
-        let range = at(a)..at(b);
-        text.replace_range(range, &typed);
-    }
+    let text = sync_field_owner(ui, id, value).0?;
+    let cursor = egui::TextEdit::load_state(ui.ctx(), id.with("te")).and_then(|s| s.cursor.char_range());
+    let Some(text) = replay_typing(text, cursor.map(|r| (r.secondary.index.into(), r.primary.index.into())), &before) else {
+        // Escape before the press drops the edit, as in the field.
+        clear_field_editor(ui, id);
+        return None;
+    };
     finish_number_edit(ui, id, &text, value, suffix, Empty::Text(tr("Mixed")))
+}
+
+/// Apply the typing in `events` to a one-line field's `text` with its selection `(anchor, caret)`
+/// (in characters; None: the caret at the end): text, paste, Backspace, Delete, Left, Right, Home,
+/// End and Select all, by character. None: Escape cancelled the edit.
+// shortcut: word-wise moves and deletes go by character, and Up/Down steps are not replayed; replay those if a field's click-away needs them.
+pub(crate) fn replay_typing(text: String, cursor: Option<(usize, usize)>, events: &[egui::Event]) -> Option<String> {
+    let mut chars: Vec<char> = text.chars().collect();
+    let (mut anchor, mut caret) = cursor.unwrap_or((chars.len(), chars.len()));
+    (anchor, caret) = (anchor.min(chars.len()), caret.min(chars.len()));
+    for e in events {
+        let (lo, hi) = (anchor.min(caret), anchor.max(caret));
+        // Typing replaces the selection; the caret follows what it put in.
+        let put = |chars: &mut Vec<char>, by: &str| {
+            chars.splice(lo..hi, by.chars());
+            lo + by.chars().count()
+        };
+        match e {
+            egui::Event::Text(t) | egui::Event::Paste(t) => caret = put(&mut chars, t),
+            egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                let len = chars.len();
+                let to = match key {
+                    egui::Key::Escape => return None,
+                    egui::Key::Backspace if lo == hi && lo > 0 => {
+                        chars.remove(lo - 1);
+                        lo - 1
+                    }
+                    egui::Key::Delete if lo == hi && lo < len => {
+                        chars.remove(lo);
+                        lo
+                    }
+                    egui::Key::Backspace | egui::Key::Delete => put(&mut chars, ""),
+                    egui::Key::A if modifiers.command => {
+                        (anchor, caret) = (0, len);
+                        continue;
+                    }
+                    egui::Key::ArrowLeft if lo != hi && !modifiers.shift => lo,
+                    egui::Key::ArrowRight if lo != hi && !modifiers.shift => hi,
+                    egui::Key::ArrowLeft => caret.saturating_sub(1),
+                    egui::Key::ArrowRight => (caret + 1).min(len),
+                    egui::Key::Home => 0,
+                    egui::Key::End => len,
+                    _ => continue,
+                };
+                let moving = matches!(key, egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::Home | egui::Key::End);
+                caret = to;
+                if !(moving && modifiers.shift) {
+                    anchor = to;
+                }
+                continue;
+            }
+            _ => continue,
+        }
+        anchor = caret;
+    }
+    Some(chars.into_iter().collect())
 }
 
 /// Drop what text, number or multiline field `id` holds unsaved: a focus lost after this commits
