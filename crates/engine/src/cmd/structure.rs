@@ -266,7 +266,17 @@ pub(crate) fn group(s: &mut Session, ids: &[NodeId], name: &str) -> Result<NodeI
 fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
     let ids = req_targets(cmd, s, p)?;
     let doc = s.doc_mut()?;
-    let ids = z_sorted(doc, &roots(doc, &ids));
+    let ids = roots(doc, &ids);
+    let parent_of = |i: &NodeId| doc.node(*i).and_then(|n| n.parent);
+    let siblings = ids.first().map(parent_of).is_some_and(|p| ids.iter().all(|i| parent_of(i) == p));
+    let ids = if siblings {
+        // Siblings stack in their parent's order: no need to walk the whole page.
+        let mut ids = ids;
+        ids.sort_by_key(|i| doc.index_in_parent(*i));
+        ids
+    } else {
+        z_sorted(doc, &ids)
+    };
     let top = *ids.last().ok_or_else(|| bad(cmd, "nothing selected"))?;
     let parent = doc.get(top)?.parent.ok_or_else(|| bad(cmd, "can't group a page"))?;
     // Sections sit on the page or in sections, never in frames or groups.
@@ -1093,9 +1103,17 @@ fn layout_add(s: &mut Session, p: &Value) -> Result<Value> {
                 None => by_parent.push((parent, vec![i])),
             }
         }
+        // Number the new frames from one scan of the document rather than one per frame.
+        let first = doc.next_name("Frame");
+        let number = first.strip_prefix("Frame ").and_then(|k| k.parse::<u64>().ok());
         let mut made = Vec::with_capacity(by_parent.len());
-        for (_, siblings) in by_parent {
-            let r = wrap(s, &json!({"ids": siblings}), "layout.add", Wrap::Frame)?;
+        for (k, (_, siblings)) in by_parent.into_iter().enumerate() {
+            let mut p = json!({"ids": siblings});
+            // Past the largest number, `wrap` names the frame itself.
+            if let Some(n) = number.and_then(|n| n.checked_add(k as u64)) {
+                p["name"] = json!(format!("Frame {n}"));
+            }
+            let r = wrap(s, &p, "layout.add", Wrap::Frame)?;
             let fid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("wrap failed".into()))?;
             let f = s.doc_mut()?.get_mut(fid)?;
             f.fills.clear();
