@@ -44,6 +44,10 @@ struct Child {
     /// Text layers keep their auto resize modes: the restore must not
     /// write explicit dimensions onto them (the host would fix their size).
     is_text: bool,
+    /// A text layer whose width or height sizing is `fill`: pinning it
+    /// absolute during pruning would resize it (and fixing its size
+    /// would break its mode), so an auto-layout twin refuses it upfront.
+    text_fill_sizing: bool,
     /// The child's local transform origin (its `x`/`y` in the frame) and
     /// local size (its `width`/`height` fields), when reported: restored
     /// onto the kept copy after pruning. Page-bounds corners are NOT used
@@ -113,14 +117,16 @@ fn plan_from(frame: &Value) -> Result<Plan> {
                 (Some(w), Some(h)) if w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0 => Some((w, h)),
                 _ => None,
             };
-            children.push(Child {
-                id,
-                keep: is_kept(kid["name"].as_str().unwrap_or_default()),
-                is_text: kid["type"].as_str() == Some("TEXT"),
-                rel,
-                size,
-            });
+            let is_text = kid["type"].as_str() == Some("TEXT");
+            let text_fill_sizing = is_text
+                && ["horizontal", "vertical"].iter().any(|axis| kid["sizing"][*axis].as_str().is_some_and(|s| s.eq_ignore_ascii_case("fill")));
+            children.push(Child { id, keep: is_kept(kid["name"].as_str().unwrap_or_default()), is_text, text_fill_sizing, rel, size });
         }
+    }
+    if auto_layout && children.iter().any(|c| c.keep && c.text_fill_sizing) {
+        return Err(
+            "a kept time/date text layer is fill-sized: twinning this auto-layout frame would resize it — set it to a fixed or hug size first".into(),
+        );
     }
     Ok(Plan { frame_id, twin, bounds, local, auto_layout, children })
 }
@@ -292,8 +298,10 @@ fn run(input: Input) -> Result<Value> {
     };
     // The plan needs the frame's immediate children with names and tokens:
     // depth 1 (the default) lists them carrying just these fields.
-    let frame =
-        call("node.get", &json!({"id": id, "fields": ["id", "name", "type", "width", "height", "x", "y", "absoluteBounds", "guid", "layout"]}))?;
+    let frame = call(
+        "node.get",
+        &json!({"id": id, "fields": ["id", "name", "type", "width", "height", "x", "y", "absoluteBounds", "guid", "layout", "sizing"]}),
+    )?;
     let out = execute(&mut |c, p| call(c, p), &frame)?;
     notify(&format!("Made AOD twin ({} kept, {} removed)", out["kept"].as_u64().unwrap_or(0), out["removed"].as_u64().unwrap_or(0)));
     Ok(out)
@@ -724,5 +732,22 @@ mod tests {
             calls.iter().find(|(c, p)| c == "node.set" && p["ids"] == json!([104]) && p["props"].get("x").is_some()).expect("line restore").1.clone();
         assert_eq!(line_restore["props"]["height"], json!(0.0), "the line keeps its zero height");
         assert_eq!(line_restore["props"]["y"], json!(200.0));
+    }
+
+    #[test]
+    fn a_fill_sized_kept_text_layer_refuses_in_auto_layout() {
+        // Two fill-width texts at 233px each: pinning the second expands
+        // the first to full width, and writing dimensions back would fix
+        // their resize modes. Refuse before any host call instead.
+        let mut frame = frame_node();
+        frame["layout"] = json!({"mode": "horizontal", "gap": 0});
+        frame["children"][1]["type"] = json!("TEXT");
+        frame["children"][1]["sizing"] = json!({"horizontal": "fill", "vertical": "hug"});
+        frame["children"][2]["type"] = json!("TEXT");
+        frame["children"][2]["sizing"] = json!({"horizontal": "fill", "vertical": "hug"});
+        let mut host = |_cmd: &str, _params: &Value| Ok(json!({}));
+        let (calls, out) = run_with(&mut host, &frame);
+        assert!(out.is_err(), "fill-sized kept text refuses");
+        assert!(calls.is_empty(), "refused before duplication");
     }
 }

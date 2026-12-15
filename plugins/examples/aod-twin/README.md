@@ -21,6 +21,9 @@ set at the same layout positions).
 - Only immediate children are classified. A `time_*`/`date_*` group keeps
   its whole subtree; any other group is deleted with its subtree in the
   copy. Nested time/date layers inside a non-prefixed group go with it.
+  In an auto-layout frame, a kept text layer whose width or height is
+  fill-sized makes the run refuse before duplicating (pinning/restoring
+  would resize it or fix its mode) — set it to fixed or hug size first.
 - Placement is explicit (the copy goes one frame-width + 100 right of the
   source at the same page y), never a replayed duplicate offset, and the
   copy's reread bounds must match that spot — a dial nested in an
