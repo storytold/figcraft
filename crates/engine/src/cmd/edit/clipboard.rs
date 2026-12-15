@@ -238,6 +238,7 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
     // still pastes afterwards.
     let props = s.clipboard.props.take();
     let props_source_doc = s.clipboard.props_source_doc;
+    let props_images = std::mem::take(&mut s.clipboard.props_images);
     let paint = s.clipboard.paint.take();
     let stroke = s.clipboard.stroke.take();
     let paint_images = std::mem::take(&mut s.clipboard.paint_images);
@@ -250,6 +251,7 @@ pub(super) fn paste_design_layers(s: &mut Session, p: &Value) -> Result<Value> {
         images,
         props,
         props_source_doc,
+        props_images,
         paint,
         stroke,
         paint_images,
@@ -874,8 +876,22 @@ pub(super) fn copy_props_of(doc: &Document, id: NodeId) -> Value {
 
 pub(super) fn copy_props(s: &mut Session, p: &Value) -> Result<Value> {
     let id = targets(s, p).first().copied().ok_or_else(|| bad("edit.copyProperties", "select one layer"))?;
-    let v = copy_props_of(s.doc()?, id);
+    let doc = s.doc()?;
+    let v = copy_props_of(doc, id);
+    // The images its paints show go along, for a paste into another file (one whose data can't be
+    // read stays named by its key only).
+    let mut images = BTreeMap::new();
+    for p in doc.node(id).into_iter().flat_map(layer_paints) {
+        if let figcraft_color::PaintKind::Image(img) = &p.kind {
+            for key in img.assets() {
+                if let Some(d) = doc.images.get(key).and_then(|d| d.materialize()) {
+                    images.insert(key.to_owned(), d);
+                }
+            }
+        }
+    }
     s.clipboard.props = Some(v.clone());
+    s.clipboard.props_images = images;
     s.clipboard.props_source_doc = s.ds()?.uid;
     Ok(v)
 }
@@ -1006,12 +1022,20 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
         let (a, b) = if a < b { (a, b) } else { run_around(t, a) };
         let blank = t.characters.trim().is_empty();
         let edit = s.ds()?.text_edit.clone();
-        // Tried on the file as it is first, with the typing gone to the other variants as ending the
-        // edit sends it: a refusal leaves the edit, its typing and the history as they were.
+        // Tried on the file as it is first, each step checked as it will be recorded: the typing
+        // (gone to the other variants as ending the edit sends it) from the edit's start, then the
+        // paste from the typing. A refusal leaves the edit, its typing and the history as they were.
         let shown = s.ds()?.doc.clone();
-        let tried = (if blank { Ok(()) } else { mirror_typing(s, id) })
-            .and_then(|_| paste_on_shown_chars(s, id, a, b, &props))
-            .and_then(|_| s.check_recorded_edit("edit.pasteProperties", shown.clone()));
+        let start = s.ds()?.interaction.as_ref().map_or_else(|| shown.clone(), |it| it.doc.clone());
+        let tried = (|| {
+            if !blank {
+                mirror_typing(s, id)?;
+                s.check_recorded_edit("edit.pasteProperties", start)?;
+            }
+            let typed = s.ds()?.doc.clone();
+            paste_on_shown_chars(s, id, a, b, &props)?;
+            s.check_recorded_edit("edit.pasteProperties", typed)
+        })();
         if tried.is_err() || !blank {
             s.ds_mut()?.doc = shown;
         }
@@ -1072,23 +1096,29 @@ fn mirror_typing(s: &mut Session, id: NodeId) -> Result<()> {
 /// Give chars `a..b` of text layer `id`, in the file shown, the copied properties (`props`), and
 /// normalise it. Returns the file as it was.
 fn paste_on_shown_chars(s: &mut Session, id: NodeId, a: usize, b: usize, props: &Value) -> Result<std::sync::Arc<Document>> {
+    let images = s.clipboard.props_images.clone();
     let ds = s.ds_mut()?;
     let before = ds.doc.clone();
     let doc = ds.doc_mut();
-    paste_props_on_chars(doc, id, a, b, props)?;
+    paste_props_on_chars(doc, id, a, b, props, &images)?;
     crate::normalize(doc, &before);
     Ok(before)
 }
 
 /// Give chars `a..b` of text layer `id` what of the copied properties (`props`) chars can hold:
-/// the font, size, line height, letter spacing, the fill as their own and the text style link.
-/// The layer's own look (strokes, effects, opacity) is the layer's, and stays.
-fn paste_props_on_chars(doc: &mut Document, id: NodeId, a: usize, b: usize, props: &Value) -> Result<()> {
+/// the font, size, line height, letter spacing, the fill as their own (with the image data it
+/// names, from `images`) and the text style link. The layer's own look (strokes, effects,
+/// opacity) is the layer's, and stays.
+fn paste_props_on_chars(doc: &mut Document, id: NodeId, a: usize, b: usize, props: &Value, images: &BTreeMap<String, ImageData>) -> Result<()> {
     const CHAR_KEYS: [&str; 6] = ["fontFamily", "fontStyle", "fontSize", "fontVariations", "lineHeight", "letterSpacing"];
     let mut m: serde_json::Map<String, Value> =
         CHAR_KEYS.iter().filter_map(|k| props.get(*k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone()))).collect();
     if let Some(f) = props.get("textFills").or_else(|| props.get("fills")) {
-        m.insert("textFills".into(), f.clone());
+        let mut fills: Vec<figcraft_color::Paint> = serde_json::from_value(f.clone()).map_err(|e| bad("edit.pasteProperties", e.to_string()))?;
+        for p in &mut fills {
+            super::props::place_copied_image("edit.pasteProperties", doc, images, p)?;
+        }
+        m.insert("textFills".into(), json!(fills));
     }
     m.insert("start".into(), json!(a));
     m.insert("end".into(), json!(b));

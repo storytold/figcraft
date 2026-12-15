@@ -372,53 +372,101 @@ fn at_the_start_of_a_run_the_paste_takes_the_run_typing_joins() {
 }
 
 #[test]
-fn a_refused_paste_leaves_the_edit_and_the_history() {
+fn an_image_fill_pasted_onto_chars_in_another_file_brings_its_image() {
     let mut s = Session::new();
-    let t = id(s.execute("text.create", &json!({"text": "a\nb\nc", "x": 0, "y": 0})).unwrap());
-    // A step to redo, which a recorded paste would clear.
-    s.execute("shape.rectangle", &json!({"x": 0, "y": 300, "width": 10, "height": 10})).unwrap();
-    s.execute("edit.undo", &json!({})).unwrap();
-    // A line height that takes the text's height past the number range.
-    s.clipboard.props = Some(json!({"lineHeight": 1e308}));
-    s.clipboard.props_source_doc = s.ds().unwrap().uid;
-    s.execute("text.edit.begin", &json!({"id": t, "caret": 0})).unwrap();
-    s.execute("text.edit.insert", &json!({"text": "x"})).unwrap();
-    let history = |s: &Session| (s.ds().unwrap().history.undo.len(), s.ds().unwrap().history.redo.len());
-    let (steps, before) = (history(&s), style_at(&s, t, 0));
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0})).unwrap());
+    let data = figcraft_doc::ImageData::new(std::sync::Arc::new(vec![1, 2, 3]), 2, 2);
+    {
+        let doc = s.doc_mut().unwrap();
+        doc.images.insert("pic".into(), data.clone());
+        doc.get_mut(label).unwrap().fills = vec![figcraft_color::Paint::image("pic", figcraft_color::ImageScaleMode::Fill)];
+    }
+    s.execute("edit.copyProperties", &json!({"id": label})).unwrap();
+    s.execute("file.new", &json!({})).unwrap();
+    let t = id(s.execute("text.create", &json!({"text": "one two", "x": 0, "y": 0})).unwrap());
+    s.execute("text.edit.begin", &json!({"id": t, "caret": 4})).unwrap();
+    s.execute("text.edit.caret", &json!({"index": 7, "extend": true})).unwrap();
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    let fills = style_at(&s, t, 5).fills.unwrap_or_default();
+    let key = match fills.first().map(|p| &p.kind) {
+        Some(figcraft_color::PaintKind::Image(img)) => img.image.clone(),
+        other => panic!("the word takes the image fill: {other:?}"),
+    };
+    assert_eq!(s.doc().unwrap().images.get(&key), Some(&data), "its image is in this file");
+    assert!(style_at(&s, t, 0).fills.is_none(), "the other word keeps the layer's fill");
+}
 
-    assert!(s.execute("edit.pasteProperties", &json!({})).is_err());
+/// Text "a" with `line_height`, in a group repeated 1000 times down a column.
+fn repeated_text(s: &mut Session, line_height: f64) -> NodeId {
+    let t = id(s.execute("text.create", &json!({"text": "a", "x": 0, "y": 0, "props": {"lineHeight": line_height}})).unwrap());
+    let g = id(s.execute("object.group", &json!({"ids": [t]})).unwrap());
+    s.execute("node.set", &json!({"ids": [g], "props": {"repeat": {"kind": "vertical", "count": 1000}}})).unwrap();
+    t
+}
+
+/// A step to redo (which a recorded paste would clear), `props` copied, and text `t` edited with
+/// `typed` typed on the canvas at its end.
+fn typed_with_redo(s: &mut Session, t: NodeId, typed: &str, props: Value) {
+    s.execute("shape.rectangle", &json!({"x": -900, "y": -900, "width": 10, "height": 10})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.clipboard.props = Some(props);
+    s.clipboard.props_source_doc = s.ds().unwrap().uid;
+    let end = s.doc().unwrap().node(t).unwrap().kind.text().unwrap().char_count();
+    s.execute("text.edit.begin", &json!({"id": t, "caret": end})).unwrap();
+    crate::textedit::insert(s, typed).unwrap();
+}
+
+/// Paste properties is refused for a repeat, and the edit of `t` goes on where it was with its
+/// typing (`t` shows `chars`), the history and the file as they were.
+fn assert_refused(s: &mut Session, t: NodeId, chars: &str) {
+    let history = |s: &Session| (s.ds().unwrap().history.undo.len(), s.ds().unwrap().history.redo.len());
+    let (steps, edit, doc) = (history(s), s.ds().unwrap().text_edit.clone(), s.doc().unwrap().clone());
+    let refused = s.execute("edit.pasteProperties", &json!({}));
+    assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("repeat")), "refused for the repeat: {refused:?}");
     let te = s.ds().unwrap().text_edit.clone();
-    assert_eq!(te.map(|te| (te.id, te.caret)), Some((t, 1)), "the edit goes on where it was");
-    assert_eq!(s.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters, "xa\nb\nc", "with its typing");
-    assert_eq!((history(&s), style_at(&s, t, 0)), (steps, before), "and the history and look as they were");
+    assert_eq!(te.map(|te| (te.id, te.caret, te.anchor)), edit.map(|te| (te.id, te.caret, te.anchor)), "the edit goes on where it was");
+    assert_eq!(s.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters, chars, "with its typing");
+    assert_eq!((history(s), s.doc().unwrap()), (steps, &doc), "and the history and the file as they were");
+}
+
+#[test]
+fn a_paste_taking_a_repeat_past_the_number_range_is_refused() {
+    let mut s = Session::new();
+    // One line of either height keeps the copies in range; the pasted one takes them past it.
+    let t = repeated_text(&mut s, 1e303);
+    typed_with_redo(&mut s, t, "x", json!({"lineHeight": 1e306}));
+    assert_refused(&mut s, t, "ax");
+}
+
+#[test]
+fn typing_that_takes_a_repeat_past_the_range_refuses_the_paste_that_would_bring_it_back() {
+    let mut s = Session::new();
+    // One tall line keeps the copies in range, two take them past it, and the pasted line height
+    // would bring them back: undoing the paste would bring back what the typing did.
+    let t = repeated_text(&mut s, 1e305);
+    typed_with_redo(&mut s, t, "\nx", json!({"lineHeight": 10}));
+    assert_refused(&mut s, t, "a\nx");
 }
 
 #[test]
 fn typing_that_would_overflow_a_repeated_counterpart_refuses_the_paste() {
     let mut s = Session::new();
     let texts = variant_labels(&mut s);
-    // Each label in a group of its own, the other variant's repeated down in a column: one line
-    // keeps its copies in the number range, two lines would take them past it.
+    // Each label in a group of the same name, the other variant's repeated down in a column: one
+    // line keeps its copies in the number range, two lines would take them past it.
     s.execute("component.multiEditVariants", &json!({"on": false})).unwrap();
     let mut groups = Vec::new();
     for t in &texts {
         s.execute("node.set", &json!({"ids": [t], "props": {"lineHeight": 1e305}})).unwrap();
-        groups.push(id(s.execute("object.group", &json!({"ids": [t]})).unwrap()));
+        let g = id(s.execute("object.group", &json!({"ids": [t]})).unwrap());
+        s.execute("node.set", &json!({"ids": [g], "props": {"name": "Box"}})).unwrap();
+        groups.push(g);
     }
     s.execute("node.set", &json!({"ids": [groups[1]], "props": {"repeat": {"kind": "vertical", "count": 1000}}})).unwrap();
     s.execute("component.multiEditVariants", &json!({"on": true})).unwrap();
-    // A step to redo, which a recorded paste would clear.
-    s.execute("shape.rectangle", &json!({"x": 0, "y": 900, "width": 10, "height": 10})).unwrap();
-    s.execute("edit.undo", &json!({})).unwrap();
-    s.execute("text.edit.begin", &json!({"id": texts[0], "caret": 2})).unwrap();
-    s.execute("text.edit.insert", &json!({"text": "\nx"})).unwrap();
-    let history = |s: &Session| (s.ds().unwrap().history.undo.len(), s.ds().unwrap().history.redo.len());
-    let chars = |s: &Session, t: NodeId| s.doc().unwrap().node(t).unwrap().kind.text().unwrap().characters.clone();
-    let steps = history(&s);
-
-    assert!(s.execute("edit.pasteProperties", &json!({})).is_err());
-    let te = s.ds().unwrap().text_edit.clone();
-    assert_eq!(te.map(|te| (te.id, te.caret)), Some((texts[0], 4)), "the edit goes on where it was");
-    assert_eq!((chars(&s, texts[0]).as_str(), chars(&s, texts[1]).as_str()), ("Go\nx", "Go"), "the typing stays in the edit");
-    assert_eq!(history(&s), steps, "and the history as it was");
+    let props = s.clipboard.props.clone().unwrap();
+    typed_with_redo(&mut s, texts[0], "\nx", props);
+    let other = |s: &Session| s.doc().unwrap().node(texts[1]).unwrap().kind.text().unwrap().characters.clone();
+    assert_eq!(other(&s), "Go", "the typing goes over when the edit ends");
+    assert_refused(&mut s, texts[0], "Go\nx");
 }
