@@ -348,12 +348,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "version.duplicate",
             "Duplicate version",
-            "{id | index}  open the version as a new document; returns its tab `index`",
+            "{id | index}  open the version as a new document without its comments; returns its tab `index`",
             false,
             |s, p| {
                 let ds = s.ds()?;
                 let v = ds.versions.get(version_index("version.duplicate", ds, p)?).ok_or_else(|| bad("version.duplicate", "no such version"))?;
                 let mut doc = (*read_version(v)?).clone();
+                // The copy carries the design, not the source file's review threads.
+                doc.comments.clear();
                 doc.name = format!("{} ({})", ds.doc.name, v.name);
                 doc.take_dirty();
                 s.docs.push(DocState::new(doc, None));
