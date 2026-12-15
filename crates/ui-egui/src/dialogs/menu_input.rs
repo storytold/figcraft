@@ -7,7 +7,11 @@ pub enum MenuInput {
     Offset(f64),
     /// How much Simplify vector simplifies, 0 (least) to 100 (most); see [`simplify_tolerance`].
     Simplify(f64),
-    MoveToPage { doc: u64, page: figcraft_doc::NodeId, ids: Vec<figcraft_doc::NodeId> },
+    MoveToPage {
+        doc: u64,
+        page: figcraft_doc::NodeId,
+        ids: Vec<figcraft_doc::NodeId>,
+    },
     /// The frame Motion keys the selected frame's layers towards (`motion.fromStates`).
     MotionFromStates,
     /// What to export `page`'s timeline (at `fps`) in the file `doc` (a document uid) as a GIF
