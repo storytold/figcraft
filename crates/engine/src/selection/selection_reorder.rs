@@ -158,26 +158,40 @@ impl ReorderLayout {
             rest.splice(at..at, block);
             order = rest;
         }
-        self.place(&order)
+        self.place(&order, &self.cells, false)
     }
 
-    /// Where the layers left after removing `removed` go when they close up: each, in visual
-    /// order, takes the next cell from the start, with the gaps kept. `None` when a removed layer
-    /// is not one of the slots.
+    /// Where the layers left after removing `removed` go when they close up, with the gaps kept:
+    /// along a row or a column each takes the next slot from the start; in a grid each stays in
+    /// its column and moves up into that column's free cells. `None` when a removed layer is not
+    /// one of the slots.
     pub fn closed_positions(&self, removed: &[NodeId]) -> Option<Vec<(NodeId, Point)>> {
         if !removed.iter().all(|r| self.slots.iter().any(|(id, _)| id == r)) {
             return None;
         }
-        let order: Vec<_> = self.slots.iter().filter(|(id, _)| !removed.contains(id)).copied().collect();
-        self.place(&order)
+        let kept = |(id, _): &&(NodeId, Rect)| !removed.contains(id);
+        let order: Vec<_> = self.slots.iter().filter(kept).copied().collect();
+        if self.rows.len() == 1 || self.columns.len() == 1 {
+            return self.place(&order, &self.cells, false);
+        }
+        // A column's survivors take its occupied rows from the top, in their order.
+        let mut cells = Vec::with_capacity(order.len());
+        for (id, _) in &order {
+            let (_, col) = *self.slots.iter().zip(&self.cells).find(|((i, _), _)| i == id)?.1;
+            let column = self.slots.iter().zip(&self.cells).filter(|(_, (_, c))| *c == col);
+            let rank = column.clone().filter(|(slot, _)| kept(slot)).position(|((i, _), _)| i == id)?;
+            cells.push((column.map(|(_, (r, _))| *r).nth(rank)?, col));
+        }
+        self.place(&order, &cells, true)
     }
 
-    /// The positions of `order`, laid out in the first `order.len()` cells.
-    fn place(&self, order: &[(NodeId, Rect)]) -> Option<Vec<(NodeId, Point)>> {
+    /// The positions of `order` laid out in `cells` (one each, in order); with `keep_x` every
+    /// layer keeps its X, as it stays in its column.
+    fn place(&self, order: &[(NodeId, Rect)], cells: &[(usize, usize)], keep_x: bool) -> Option<Vec<(NodeId, Point)>> {
         // Each layer fills the next occupied cell; a track is as long as its longest layer.
         let mut widths = vec![0.0_f64; self.columns.len()];
         let mut heights = vec![0.0_f64; self.rows.len()];
-        for ((_, b), (row, col)) in order.iter().zip(&self.cells) {
+        for ((_, b), (row, col)) in order.iter().zip(cells) {
             let w = widths.get_mut(*col)?;
             *w = w.max(b.width());
             let h = heights.get_mut(*row)?;
@@ -199,9 +213,13 @@ impl ReorderLayout {
         let ys = starts(&heights, y0, self.gap_y);
         order
             .iter()
-            .zip(&self.cells)
+            .zip(cells)
             .map(|((id, b), (row, col))| {
-                let x = if self.columns.len() == 1 { b.x0 } else { self.columns.get(*col)?.place(*xs.get(*col)?, *widths.get(*col)?, b.width()) };
+                let x = if keep_x || self.columns.len() == 1 {
+                    b.x0
+                } else {
+                    self.columns.get(*col)?.place(*xs.get(*col)?, *widths.get(*col)?, b.width())
+                };
                 let y = if self.rows.len() == 1 { b.y0 } else { self.rows.get(*row)?.place(*ys.get(*row)?, *heights.get(*row)?, b.height()) };
                 Some((*id, Point::new(x, y)))
             })

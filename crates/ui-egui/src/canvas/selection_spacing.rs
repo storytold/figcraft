@@ -116,8 +116,12 @@ fn toggle_mark(app: &FigApp, ctx: &egui::Context, id: NodeId) {
 }
 
 /// Delete with layers of the smart selection marked removes only those, and the rest close the
-/// gaps; `false` when no ring is marked (or shown), so Delete goes on as usual.
+/// gaps; `false` when no ring is marked (or shown), so Delete goes on as usual. During a spacing
+/// or reorder drag Delete does nothing: the gesture's rollback would bring the layers back.
 pub fn delete_marked(app: &mut FigApp, ctx: &egui::Context) -> bool {
+    if ctx.data(|d| d.get_temp::<Drag>(drag_id())).is_some() {
+        return true;
+    }
     let marked = marked(app, ctx);
     let ids = app.session.selection();
     if marked.is_empty() || !available(app) || reorder_layout(app, ctx, &ids).is_none() {

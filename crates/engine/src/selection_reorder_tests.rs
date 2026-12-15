@@ -417,3 +417,15 @@ fn closing_gaps_refuses_layers_outside_the_selection_or_uneven_gaps() {
     assert!(s.execute("edit.delete", &json!({"ids":[ids[1]],"closeGaps":"no"})).is_err());
     assert_eq!(s.doc().unwrap(), &before);
 }
+
+#[test]
+fn deleting_from_a_grid_moves_the_layers_below_up_in_their_column() {
+    let mut s = Session::new();
+    let ids: Vec<_> = [(0., 0.), (62., 0.), (0., 62.), (62., 62.)].into_iter().map(|(x, y)| rect(&mut s, x, y, 50., 50., None)).collect();
+    s.execute("select.set", &json!({"ids":ids})).unwrap();
+    let before = s.doc().unwrap().clone();
+    s.execute("edit.delete", &json!({"ids":[ids[0]],"closeGaps":ids})).unwrap();
+    assert_eq!([xy(&s, ids[1]), xy(&s, ids[2]), xy(&s, ids[3])], [(62., 0.), (0., 0.), (62., 62.)]);
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap(), &before);
+}

@@ -817,3 +817,20 @@ fn delete_removes_only_the_marked_layers_and_the_rest_close_up_in_one_undo_step(
         assert!(ids.iter().all(|id| !u.app.session.doc().unwrap().contains(*id)));
     }
 }
+
+#[test]
+fn delete_while_a_marked_ring_is_held_changes_nothing() {
+    let (mut u, ids) = line(false);
+    let before = u.app.session.doc().unwrap().clone();
+    let history = u.app.session.undo_depth().0;
+    let first = centre(&u, ids[0]);
+    shift_click(&mut u, first);
+    u.frame(vec![Event::PointerMoved(first)]);
+    u.button(first, true);
+    key(&mut u, Key::Delete);
+    u.button(first, false);
+    u.frame(vec![]);
+    assert_eq!(u.app.session.doc().unwrap(), &before);
+    assert_eq!(u.app.session.undo_depth().0, history);
+    assert!(ids.iter().all(|id| u.app.session.doc().unwrap().contains(*id)));
+}
