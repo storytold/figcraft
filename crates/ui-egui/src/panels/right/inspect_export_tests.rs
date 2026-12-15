@@ -349,6 +349,27 @@ fn a_name_near_the_file_name_limit_still_exports() {
 }
 
 #[test]
+fn a_path_past_260_characters_still_exports_and_keeps_what_is_there() {
+    // Each folder of the layer's name fits, the whole path doesn't fit in the old 260 limit.
+    let dir = folder("long-path");
+    let deep = ["d".repeat(60).as_str(); 6].join("/");
+    let mut s = Session::new();
+    let f = badge(&mut s);
+    s.execute("node.set", &json!({"ids": [f], "props": {"name": format!("{deep}/Badge")}})).unwrap();
+    let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
+    export_one_off(&mut app, &[f], &png_and_svg(), MAX_ZIP_BYTES);
+    app.poll_dialog(&egui::Context::default());
+    let svg = dir.join(&deep).join("Badge.svg");
+    assert!(svg.as_os_str().len() > 300, "{}", svg.display());
+    assert_eq!(app.ui.last_error, None);
+    assert_png_and_svg(&mut app, &dir, f);
+    // A file there already, at that length, is kept.
+    assert_eq!(super::write_new(&svg, b"<svg/>").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&svg).unwrap(), exported(&mut app, f, "svg"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_long_layer_name_keeps_the_zip_extension() {
     let mut s = Session::new();
     let f = badge(&mut s);

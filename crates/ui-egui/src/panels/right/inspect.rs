@@ -398,11 +398,15 @@ fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting], 
 fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+    // The folder's full form (`\\?\…` on Windows): the rename below hands paths to the system as
+    // they are, and only that form reaches past the 260-character limit there.
+    let dir = std::fs::canonicalize(dir)?;
     // Removed when dropped, on every early return below and when publishing fails.
-    let mut staging = tempfile::Builder::new().prefix(".figcraft-").suffix(".part").tempfile_in(dir)?;
+    let mut staging = tempfile::Builder::new().prefix(".figcraft-").suffix(".part").tempfile_in(&dir)?;
     staging.write_all(bytes)?;
     staging.as_file().sync_all()?;
-    staging.persist_noclobber(path).map(drop).map_err(|e| e.error)
+    staging.persist_noclobber(dir.join(name)).map(drop).map_err(|e| e.error)
 }
 
 /// The browser has no folders to write to (its exports download).
