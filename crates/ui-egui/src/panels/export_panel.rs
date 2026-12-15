@@ -481,6 +481,7 @@ pub(crate) fn wide_button(ui: &mut Ui, label: &str) -> bool {
     row(ui, 40.0, |ui| {
         let w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(vec2(w, FIELD_H), Sense::click());
+        crate::a11y::button(&resp, label);
         if resp.hovered() {
             ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
         }
@@ -536,7 +537,7 @@ pub(crate) fn export_files(app: &mut FigApp, mut params: Value) {
 
 /// What a `file.exportLayers` result `r` wrote. With a `layout`, the layers the engine's file
 /// limit left out come first; Android Vector Drawables say what they changed or left out.
-fn exported_toast(app: &mut FigApp, r: &Value, layout: bool) {
+pub(crate) fn exported_toast(app: &mut FigApp, r: &Value, layout: bool) {
     let files = r["files"].as_array().map_or(&[][..], Vec::as_slice);
     let left_out = if layout { r["skipped"].as_u64().unwrap_or(0) as usize } else { 0 };
     let changed = files.iter().any(|f| f["warnings"].as_array().is_some_and(|w| !w.is_empty()));
