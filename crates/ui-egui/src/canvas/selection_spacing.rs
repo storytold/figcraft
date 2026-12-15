@@ -120,9 +120,11 @@ fn toggle_mark(app: &FigApp, ctx: &egui::Context, id: NodeId) {
 /// have no place in line (a grid, or gaps made uneven since), for a plain Duplicate.
 pub fn duplicate_marked(app: &mut FigApp, ctx: &egui::Context) -> bool {
     let marked = marked(app, ctx);
+    if marked.is_empty() {
+        return false;
+    }
     let ids = app.session.selection();
-    let in_line = app.session.doc().is_ok_and(|d| ReorderLayout::new(d, &ids).is_some_and(|l| l.duplicate_offsets(&marked).is_some()));
-    if marked.is_empty() || !in_line {
+    if !app.session.doc().is_ok_and(|d| ReorderLayout::new(d, &ids).is_some_and(|l| l.fits_in_line(d, &marked))) {
         return false;
     }
     app.run("edit.duplicate", json!({"ids": ids, "marked": marked}));

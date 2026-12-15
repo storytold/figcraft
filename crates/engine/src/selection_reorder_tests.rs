@@ -422,7 +422,9 @@ fn repeating_an_in_line_duplicate_inserts_the_next_copy_after_the_last() {
         let mut s = Session::new();
         let ids: Vec<_> = [(0., 40.), (50., 60.), (120., 20.)].into_iter().map(|(x, w)| rect(&mut s, x, 0., w, 30., None)).collect();
         let x = |s: &Session| xy(s, s.selection()[0]).0;
-        s.execute("edit.duplicate", &json!({"ids":ids,"marked":[ids[mark]]})).unwrap();
+        // The row is the selection when `ids` is left out.
+        s.execute("select.set", &json!({"ids":ids})).unwrap();
+        s.execute("edit.duplicate", &json!({"marked":[ids[mark]]})).unwrap();
         assert_eq!(x(&s), steps[0]);
         for at in &steps[1..] {
             s.execute("edit.repeat", &json!({})).unwrap();
@@ -432,7 +434,33 @@ fn repeating_an_in_line_duplicate_inserts_the_next_copy_after_the_last() {
             assert_eq!(xy(&s, ids[2]).0, 330., "the last layer keeps one gap after the copies");
         }
         assert_eq!(s.doc().unwrap().node(s.ds().unwrap().page).unwrap().children.len(), 6, "no copy lands on another");
+        // With the copies no longer selected there is nothing to go on from: refused, unchanged.
+        s.execute("select.none", &json!({})).unwrap();
+        let before = s.doc().unwrap().clone();
+        assert!(s.execute("edit.repeat", &json!({})).is_err());
+        assert_eq!(s.doc().unwrap(), &before);
     }
+}
+
+#[test]
+fn an_in_line_instance_of_a_set_takes_its_own_width_and_keeps_the_gap() {
+    let mut s = Session::new();
+    let variants: Vec<NodeId> = (0..2)
+        .map(|k| {
+            let f = rect(&mut s, 200. + f64::from(k) * 150., 0., 100., 40., None);
+            NodeId(s.execute("component.create", &json!({"ids":[f]})).unwrap()["id"].as_u64().unwrap())
+        })
+        .collect();
+    let set = NodeId(s.execute("component.combineVariants", &json!({"ids":variants})).unwrap()["id"].as_u64().unwrap());
+    let b = s.doc().unwrap().world_bounds(set).unwrap();
+    let left = rect(&mut s, b.x0 - 50., b.y0, 40., 30., None);
+    let right = rect(&mut s, b.x1 + 10., b.y0, 40., 30., None);
+    let out = s.execute("edit.duplicateAsInstances", &json!({"ids":[left,set,right],"marked":[set]})).unwrap();
+    let instance = NodeId(out["ids"][0].as_u64().unwrap());
+    let i = s.doc().unwrap().world_bounds(instance).unwrap();
+    assert!(i.width() < b.width(), "the default variant is narrower than its set");
+    assert_eq!(i.x0, b.x1 + 10., "one gap after the set");
+    assert_eq!(xy(&s, right).0, i.x1 + 10., "and one gap after the instance");
 }
 
 #[test]

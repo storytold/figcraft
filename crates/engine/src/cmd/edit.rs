@@ -639,32 +639,33 @@ pub fn specs() -> Vec<CommandSpec> {
                 return Err(EngineError::Disabled("edit.repeat".into(), "nothing to repeat".into()));
             };
             let spec = crate::find_command(&id).ok_or_else(|| EngineError::UnknownCommand(id.clone()))?;
-            let Some(next) = in_line_repeat(s, &id, &p) else { return (spec.run)(s, &p) };
-            let out = (spec.run)(s, &next)?;
-            // The row grew: the next repeat goes on from it.
-            s.last_command = Some((id, next));
-            Ok(out)
+            match in_line_repeat(s, &id, &p)? {
+                Some(next) => (spec.run)(s, &next),
+                None => (spec.run)(s, &p),
+            }
         }),
     ]
 }
 
-/// Repeating an in-line duplicate (`marked`) inserts the next copies after the ones it selected:
-/// they are marked now, in the row they joined, rather than the stale originals marked again.
-fn in_line_repeat(s: &Session, id: &str, p: &Value) -> Option<Value> {
+/// Repeating an in-line duplicate (`marked`) inserts the next copies after the last ones, in the
+/// row they joined, rather than marking the stale originals again. It needs those copies still
+/// selected and their row whole; otherwise it is refused and nothing changes.
+fn in_line_repeat(s: &Session, id: &str, p: &Value) -> Result<Option<Value>> {
     let in_line =
         matches!(id, "edit.duplicate" | "edit.duplicateAsInstances") && get(p, "marked").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-    let doc = s.doc().ok().filter(|_| in_line)?;
-    let selection = s.selection();
-    let mut row: Vec<NodeId> = targets_param(p).into_iter().filter(|i| doc.contains(*i)).collect();
-    for i in &selection {
-        if !row.contains(i) {
-            row.push(*i);
-        }
+    if !in_line {
+        return Ok(None);
     }
+    let ds = s.ds()?;
+    let last = ds
+        .last_duplicate
+        .as_ref()
+        .filter(|d| !d.row.is_empty() && d.is_selection(&ds.selection) && d.row.iter().all(|i| ds.doc.contains(*i)))
+        .ok_or_else(|| EngineError::Disabled("edit.repeat".into(), "select the copies the last in-line duplicate made to repeat it".into()))?;
     let mut next = p.clone();
-    next["ids"] = json!(row);
-    next["marked"] = json!(selection);
-    Some(next)
+    next["ids"] = json!(last.row);
+    next["marked"] = json!(last.copies);
+    Ok(Some(next))
 }
 
 fn targets_param(p: &Value) -> Vec<NodeId> {
@@ -767,6 +768,9 @@ pub(crate) fn report_orphaned_instances(result: &mut Value, before: &Document, a
 pub struct Duplicated {
     pub sources: Vec<NodeId>,
     pub copies: Vec<NodeId>,
+    /// After an in-line duplicate (`marked`), its row with the copies in it; empty otherwise. Repeat
+    /// inserts the next copies after these, and there is no step: one would land on the next layer.
+    pub row: Vec<NodeId>,
 }
 
 impl Duplicated {
@@ -781,6 +785,9 @@ impl Duplicated {
     /// unless they all agree, or when a flip differs). A turn is not counted as a move, whether each
     /// copy turned about its own centre or the copies turned together about their shared centre.
     fn step(&self, doc: &Document) -> Option<Step> {
+        if !self.row.is_empty() {
+            return None;
+        }
         let free = self
             .copies
             .iter()
@@ -925,17 +932,18 @@ fn duplicate_as(cmd: &str, s: &mut Session, p: &Value, as_instances: bool) -> Re
     } else {
         let layout = crate::selection_reorder::ReorderLayout::new(&ds.doc, &ids)
             .ok_or_else(|| bad(cmd, "marked layers duplicate in a row or column with even gaps"))?;
-        Some(layout.duplicate_offsets(&marked).ok_or_else(|| bad(cmd, "marked layers must be in the selection's row or column"))?)
+        if !layout.fits_in_line(&ds.doc, &marked) {
+            return Err(bad(cmd, "marked layers must be in the selection's row or column"));
+        }
+        Some(layout)
     };
     let roots_now = z_sorted(&ds.doc, &roots(&ds.doc, if smart.is_some() { &marked } else { &ids }));
     let repeat = ds.last_duplicate.as_ref().filter(|d| !explicit && smart.is_none() && d.is_selection(&roots_now)).and_then(|d| d.step(&ds.doc));
     // The step is rigid, so its move turns with it: a move and a turn repeat round a ring (#2862).
     let repeat_move = repeat.map(|st| figcraft_geom::rotate_about(Affine::IDENTITY, Point::ORIGIN, st.angle) * Point::new(st.dx, st.dy));
     let doc = s.doc_mut()?;
+    let row = ids;
     let ids = roots_now;
-    for (id, by) in smart.iter().flat_map(|(moves, _)| moves) {
-        super::arrange::move_world(doc, *id, by.x, by.y)?;
-    }
     let mut out = Vec::new();
     for i in ids.iter().copied() {
         let n = doc.get(i)?;
@@ -951,9 +959,10 @@ fn duplicate_as(cmd: &str, s: &mut Session, p: &Value, as_instances: bool) -> Re
             _ if top_frame => (w + 100.0, 0.0),
             _ => (0.0, 0.0),
         };
-        let in_line = smart.as_ref().and_then(|(_, copies)| copies.iter().find(|(o, _)| *o == i)).map(|(_, by)| by.to_point());
-        match repeat_move.or(in_line) {
+        match repeat_move {
             Some(m) => super::arrange::move_world(doc, nid, m.x, m.y)?,
+            // Placed in line below, once the copy's final size is known.
+            None if smart.is_some() => {}
             None => {
                 let nn = doc.get_mut(nid)?;
                 nn.transform = Affine::translate((dx, dy)) * nn.transform;
@@ -983,11 +992,26 @@ fn duplicate_as(cmd: &str, s: &mut Session, p: &Value, as_instances: bool) -> Re
         }
         map.retain(|_, c| doc.contains(*c));
     }
+    // Each copy takes its own size in the row: an instance of a set's default variant may be
+    // smaller than the set it was copied from.
+    let mut in_line = Vec::new();
+    if let Some(layout) = &smart {
+        let at = ids.iter().zip(&out).map(|(o, c)| doc.world_bounds(*c).map(|b| (*o, b))).collect::<Option<Vec<_>>>();
+        let (moves, placed) = at.as_deref().and_then(|at| layout.duplicate_offsets(at)).ok_or_else(|| bad(cmd, "a copy has no place in the row"))?;
+        for (id, by) in &moves {
+            super::arrange::move_world(doc, *id, by.x, by.y)?;
+        }
+        for (o, c) in ids.iter().zip(&out) {
+            if let Some((_, by)) = placed.iter().find(|(p, _)| p == o) {
+                super::arrange::move_world(doc, *c, by.x, by.y)?;
+            }
+        }
+        in_line = row.into_iter().chain(out.iter().copied()).collect();
+    }
     crate::library::count_inserted(doc, &out);
     crate::board::rejoin(doc, &crate::board::copied_items(doc, &map), &map, false);
     s.set_selection(out.clone());
-    // Copies placed in line have no step to repeat: another one would land on the next layer.
-    s.ds_mut()?.last_duplicate = smart.is_none().then(|| Duplicated { sources: ids, copies: out.clone() });
+    s.ds_mut()?.last_duplicate = Some(Duplicated { sources: ids, copies: out.clone(), row: in_line });
     if boolean(p, "map") == Some(true) {
         // JSON object keys are strings: each original layer's id → its copy's.
         let map: Map<String, Value> = map.into_iter().map(|(o, c)| (o.to_string(), json!(c))).collect();
