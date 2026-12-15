@@ -1,7 +1,7 @@
 //! What the page keeps across reloads, in the browser's local storage: your name (Preferences ▸
 //! Your name), so a reload or a later visit joins live sessions and comments as you, the keys you
-//! chose in the Keyboard shortcuts panel, your board timer music (which loop, how loud, muted), and
-//! whether a spotlight takes your view along.
+//! chose in the Keyboard shortcuts panel, your board timer music (which loop, how loud, muted), the
+//! board stickers you used last, and whether a spotlight takes your view along.
 
 use figcraft_engine::timer_music::TimerMusic;
 use figcraft_engine::{Prefs, Session};
@@ -50,6 +50,47 @@ impl KeptTimerMusic {
     /// What to write now: `None` when nothing changed here.
     pub fn changed(&self, prefs: &Prefs) -> Option<String> {
         let now = timer_music(&prefs.timer_music);
+        (now != self.last).then_some(now)
+    }
+
+    /// The storage holds `kept` now.
+    pub fn written(&mut self, kept: String) {
+        self.last = kept;
+    }
+}
+
+/// The stickers used last as the page keeps them: a JSON list, newest first.
+pub fn sticker_recents(prefs: &Prefs) -> String {
+    json!(prefs.sticker_recents).to_string()
+}
+
+/// Put back the stickers used last the page kept, read as the preferences file reads them (the
+/// page's storage is anyone's to change): unreadable entries are left out, and at most eight kept.
+/// A library sticker shows in Recents again once its library is enabled.
+pub fn restore_sticker_recents(session: &mut Session, kept: Option<String>) {
+    let Some(list) = kept.and_then(|k| serde_json::from_str::<Value>(&k).ok()) else { return };
+    match serde_json::from_value::<Prefs>(json!({"sticker_recents": list})) {
+        Ok(read) => session.prefs.sticker_recents = read.sticker_recents,
+        Err(e) => log::warn!("the kept stickers weren't used: {e}"),
+    }
+}
+
+/// The stickers used last that this page last read from the storage or wrote to it. A save writes
+/// them only when they changed here, so a page left open since another tab placed a sticker
+/// doesn't put its older list back when it keeps some other preference.
+pub struct KeptStickerRecents {
+    last: String,
+}
+
+impl KeptStickerRecents {
+    /// What the page has once it put back the kept stickers.
+    pub fn new(prefs: &Prefs) -> Self {
+        Self { last: sticker_recents(prefs) }
+    }
+
+    /// What to write now: `None` when nothing changed here.
+    pub fn changed(&self, prefs: &Prefs) -> Option<String> {
+        let now = sticker_recents(prefs);
         (now != self.last).then_some(now)
     }
 
@@ -126,7 +167,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        KeptShortcuts, KeptTimerMusic, restore_follow_spotlight, restore_name, restore_shortcuts, restore_timer_music, shortcuts, timer_music,
+        KeptShortcuts, KeptStickerRecents, KeptTimerMusic, restore_follow_spotlight, restore_name, restore_shortcuts, restore_sticker_recents,
+        restore_timer_music, shortcuts, timer_music,
     };
 
     /// The keymap's own keys are one table for the whole process here: tests that change them take
@@ -170,6 +212,40 @@ mod tests {
         let mine = kept.changed(&stale.prefs).expect("the volume changed here");
         kept.written(mine);
         assert_eq!(kept.changed(&stale.prefs), None, "written once");
+    }
+
+    /// The stickers used last, kept by one page, are the next page's. A library one comes back
+    /// too and shows in Recents once its library is enabled; junk in the storage is left out.
+    #[test]
+    fn the_stickers_used_last_survive_a_reload() {
+        let mut before = Session::new();
+        before.execute("file.newBoard", &json!({})).unwrap();
+        before.execute("board.sticker", &json!({"name": "sun"})).unwrap();
+        before.execute("board.sticker", &json!({"name": "rocket"})).unwrap();
+        let mut kept = KeptStickerRecents::new(&Session::new().prefs);
+        let written = kept.changed(&before.prefs).expect("placing them changed the list");
+        kept.written(written.clone());
+        assert_eq!(kept.changed(&before.prefs), None, "written once");
+        let mut after = Session::new();
+        restore_sticker_recents(&mut after, Some(written));
+        assert_eq!(after.prefs.sticker_recents, before.prefs.sticker_recents);
+        assert!(!after.prefs_unsaved, "read back, nothing new to keep");
+        assert_eq!(KeptStickerRecents::new(&after.prefs).changed(&after.prefs), None);
+        // A library sticker whose library isn't enabled stays kept, and isn't offered.
+        let mut fresh = Session::new();
+        restore_sticker_recents(&mut fresh, Some(json!([{"library": "gone", "component": 7}]).to_string()));
+        assert_eq!(fresh.prefs.sticker_recents.len(), 1);
+        fresh.execute("file.newBoard", &json!({})).unwrap();
+        assert_eq!(fresh.execute("board.stickers", &json!({"recents": true})).unwrap(), json!([]));
+        let many: Vec<_> = (0..20).map(|i| json!({"library": "x", "component": i})).collect();
+        let mut long = Session::new();
+        restore_sticker_recents(&mut long, Some(json!(many).to_string()));
+        assert_eq!(long.prefs.sticker_recents.len(), figcraft_engine::board::MAX_RECENT_STICKERS);
+        for junk in ["", "loud", "{}", "[1, \"sun\", {\"sticker\": \"skull\"}]"] {
+            let mut fresh = Session::new();
+            restore_sticker_recents(&mut fresh, Some(junk.into()));
+            assert!(fresh.prefs.sticker_recents.is_empty(), "{junk}");
+        }
     }
 
     /// Not following spotlights, kept by one page, is there on the next; junk leaves the default.

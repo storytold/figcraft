@@ -662,3 +662,169 @@ fn a_nested_instance_changed_back_shows_its_variant() {
 fn a_nested_instance_whose_outer_main_is_deleted_still_changes_and_back() {
     nested_change_to_and_back(true);
 }
+
+fn press(u: &mut Harness, key: Key) {
+    let k = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    u.frame(vec![k(true), k(false)]);
+}
+
+/// The AccessKit tree the next frame writes.
+fn ax_tree(u: &mut Harness) -> Vec<(egui::accesskit::NodeId, egui::accesskit::Node)> {
+    u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes
+}
+
+/// The controls `labels` name, and the order the screen reader reads them in: as children of the
+/// player's part of the tree.
+fn read_order(u: &mut Harness, labels: &[&str]) -> (Vec<egui::accesskit::NodeId>, Vec<String>) {
+    let nodes = ax_tree(u);
+    let find = |label: &&str| nodes.iter().find(|(_, n)| n.label() == Some(*label)).unwrap_or_else(|| panic!("{label:?} is read")).0;
+    let controls: Vec<_> = labels.iter().map(find).collect();
+    let label_of = |id: &egui::accesskit::NodeId| nodes.iter().find(|(n, _)| n == id).and_then(|(_, n)| n.label()).unwrap_or_default().to_string();
+    let siblings = nodes.iter().find(|(_, n)| n.children().contains(&controls[0])).map(|(_, n)| n.children().to_vec()).expect("a parent");
+    (controls, siblings.iter().map(label_of).filter(|l| labels.contains(&l.as_str())).collect())
+}
+
+fn focused_node(u: &Harness) -> Option<egui::accesskit::NodeId> {
+    u.ctx.memory(|m| m.focused()).map(|f| egui::accesskit::NodeId::from(f.value()))
+}
+
+/// Tab until each of `controls` had the keyboard, and the order they had it in (the window's tab
+/// bar and the player's own bar come first).
+fn tab_through(u: &mut Harness, controls: &[egui::accesskit::NodeId]) -> Vec<egui::accesskit::NodeId> {
+    let mut order = vec![];
+    for _ in 0..50 {
+        if order.len() == controls.len() {
+            break;
+        }
+        press(u, Key::Tab);
+        u.frame(vec![]);
+        if let Some(f) = focused_node(u).filter(|f| controls.contains(f) && !order.contains(f)) {
+            order.push(f);
+        }
+    }
+    order
+}
+
+/// Accessible prototypes: the screen's click hotspots are controls in layer order (as the Layers
+/// panel lists them, top first, and an auto-layout frame's in its layout order; a fixed layer where
+/// the designer put it, not where the player raises it), a click that navigates (or opens a link) a
+/// link and any other a button, named by their layers. Hidden layers and other triggers aren't.
+/// Tab reaches them, Enter or Space activates the focused one, and a screen reader's click
+/// activates any. The prototype keeps its keys while one has the keyboard.
+#[test]
+fn click_hotspots_are_links_and_buttons_the_keyboard_and_screen_readers_activate() {
+    use egui::accesskit::{Action as AxAction, ActionRequest, Role, TreeId};
+    let mut s = Session::new();
+    let (a, b) = (frame(&mut s, "A", 0.0, 400.0, 300.0), frame(&mut s, "B", 500.0, 400.0, 300.0));
+    let menu = frame(&mut s, "Menu", 1000.0, 100.0, 100.0);
+    let instant = json!({"type": "instant"});
+    // Arrow down is the prototype's; arrow right steps to the next frame (B).
+    on(&mut s, a, json!({"type": "keyPress", "key": "ArrowDown"}), json!({"type": "navigate", "dest": menu}), instant.clone(), 0);
+    let click = |s: &mut Session, layer: NodeId, action: Value| on(s, layer, json!({"type": "onClick"}), action, instant.clone(), 0);
+    let go = rect(&mut s, "Go to B", a, [20.0, 20.0, 80.0, 40.0]);
+    click(&mut s, go, json!({"type": "navigate", "dest": b}));
+    let open = rect(&mut s, "Open menu", a, [20.0, 100.0, 80.0, 40.0]);
+    click(&mut s, open, json!({"type": "openOverlay", "dest": menu}));
+    let pinned = rect(&mut s, "Pinned", a, [20.0, 240.0, 80.0, 40.0]);
+    click(&mut s, pinned, json!({"type": "back"}));
+    ex(&mut s, "node.set", json!({"id": pinned, "props": {"scrollPosition": "fixed"}}));
+    let list = id(&ex(&mut s, "frame.create", json!({"x": 200, "y": 100, "width": 150, "height": 100, "parent": a, "name": "List"})));
+    for (name, y) in [("First", 10.0), ("Second", 50.0)] {
+        let item = rect(&mut s, name, list, [10.0, y, 80.0, 30.0]);
+        click(&mut s, item, json!({"type": "navigate", "dest": b}));
+    }
+    ex(&mut s, "layout.add", json!({"ids": [list], "direction": "vertical"}));
+    let hidden = rect(&mut s, "Hidden", a, [120.0, 20.0, 60.0, 40.0]);
+    click(&mut s, hidden, json!({"type": "navigate", "dest": b}));
+    ex(&mut s, "object.toggleVisible", json!({"ids": [hidden]}));
+    let hover = rect(&mut s, "Hover only", a, [200.0, 20.0, 80.0, 40.0]);
+    on(&mut s, hover, json!({"type": "onHover"}), json!({"type": "navigate", "dest": b}), instant.clone(), 0);
+    // Brought from the bottom of the stack to its top: first in the Layers panel.
+    ex(&mut s, "arrange.front", json!({"ids": [go]}));
+    let expected = ["Go to B", "First", "Second", "Pinned", "Open menu"];
+
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let nodes = ax_tree(&mut u);
+    let find = |label: &str| nodes.iter().find(|(_, n)| n.label() == Some(label)).map(|(_, n)| n);
+    let l = find("Go to B").expect("the navigation hotspot is read");
+    let o = find("Open menu").expect("the overlay opener is read");
+    assert_eq!((l.role(), o.role()), (Role::Link, Role::Button));
+    assert!(l.supports_action(AxAction::Click) && o.supports_action(AxAction::Click), "both can be clicked by a screen reader");
+    assert!(find("Hidden").is_none() && find("Hover only").is_none(), "hidden layers and other triggers aren't controls");
+    let (controls, read) = read_order(&mut u, &expected);
+    assert_eq!(read, expected, "read in layer order");
+    assert_eq!(tab_through(&mut u, &controls), controls, "Tab reaches them all, in layer order");
+
+    // With a hotspot holding the keyboard, the prototype's arrow key plays, and so does stepping
+    // with an arrow it doesn't use; R restarts.
+    press(&mut u, Key::ArrowDown);
+    u.frame(vec![]);
+    assert_eq!(screen_name(&u), "Menu", "the prototype's arrow key plays");
+    press(&mut u, Key::R);
+    u.frame(vec![]);
+    assert_eq!(screen_name(&u), "A");
+    tab_through(&mut u, &controls[..1]);
+    assert_eq!(focused_node(&u), Some(controls[0]));
+    press(&mut u, Key::ArrowRight);
+    u.frame(vec![]);
+    assert_eq!(screen_name(&u), "B", "an arrow the prototype doesn't use steps to the next frame");
+    press(&mut u, Key::R);
+    u.frame(vec![]);
+    assert_eq!(screen_name(&u), "A", "R restarts");
+
+    // Enter on the last, the overlay opener, opens its overlay.
+    let opener = controls[controls.len() - 1];
+    tab_through(&mut u, &[opener]);
+    assert_eq!(focused_node(&u), Some(opener));
+    press(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert_eq!(presenter(&u)["overlays"], json!([menu]), "Enter opens the overlay");
+    assert_eq!(screen_name(&u), "A");
+
+    // After a restart, a screen reader's click on the link follows it.
+    press(&mut u, Key::R);
+    u.frame(vec![]);
+    assert_eq!(presenter(&u)["overlays"], json!([]));
+    let link = ax_tree(&mut u).into_iter().find(|(_, n)| n.label() == Some("Go to B")).expect("the link").0;
+    u.frame(vec![Event::AccessKitActionRequest(ActionRequest { action: AxAction::Click, target_tree: TreeId::ROOT, target_node: link, data: None })]);
+    u.frame(vec![]);
+    assert_eq!(screen_name(&u), "B", "the screen reader's click navigates");
+}
+
+/// A grid's hotspots are read and tabbed through by the cells they take, row by row, whatever
+/// their order in the layer list; a layer without a name is named by its kind.
+#[test]
+fn grid_hotspots_follow_their_cells_and_unnamed_ones_are_named_by_kind() {
+    let mut s = Session::new();
+    let (a, b) = (frame(&mut s, "A", 0.0, 400.0, 300.0), frame(&mut s, "B", 500.0, 400.0, 300.0));
+    let click = |s: &mut Session, layer: NodeId| {
+        on(s, layer, json!({"type": "onClick"}), json!({"type": "navigate", "dest": b}), json!({"type": "instant"}), 0);
+    };
+    let grid = id(&ex(&mut s, "frame.create", json!({"x": 20, "y": 20, "width": 300, "height": 100, "parent": a, "name": "Grid"})));
+    let right = rect(&mut s, "Right", grid, [10.0, 10.0, 80.0, 40.0]);
+    let left = rect(&mut s, "Left", grid, [150.0, 10.0, 80.0, 40.0]);
+    ex(&mut s, "layout.add", json!({"ids": [grid], "direction": "grid"}));
+    ex(&mut s, "node.set", json!({"id": grid, "props": {"gridColumns": 2, "gridRows": 1}}));
+    for (layer, column) in [(right, 1), (left, 0)] {
+        click(&mut s, layer);
+        ex(&mut s, "node.set", json!({"id": layer, "props": {"gridColumn": column, "gridRow": 0}}));
+    }
+    assert_eq!(s.doc().unwrap().node(grid).unwrap().children, [right, left], "listed against their cells");
+    // Above the grid in the stack: read first.
+    let unnamed = rect(&mut s, "Unnamed", a, [20.0, 200.0, 80.0, 40.0]);
+    click(&mut s, unnamed);
+    ex(&mut s, "node.set", json!({"id": unnamed, "props": {"name": ""}}));
+    assert_eq!(s.doc().unwrap().node(unnamed).unwrap().name, "");
+
+    let mut u = Harness::new(s);
+    u.run("proto.present", json!({"start": a}));
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let expected = ["Rectangle", "Left", "Right"];
+    let (controls, read) = read_order(&mut u, &expected);
+    assert_eq!(read, expected, "the unnamed layer is named by its kind; the grid's by their cells");
+    assert_eq!(tab_through(&mut u, &controls), controls, "Tab follows the same order");
+}

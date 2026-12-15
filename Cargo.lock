@@ -3275,6 +3275,7 @@ dependencies = [
  "figcraft-collab-net",
  "figcraft-doc",
  "figcraft-engine",
+ "figcraft-format",
  "figcraft-geom",
  "figcraft-render",
  "image",
@@ -3538,9 +3539,9 @@ dependencies = [
 
 [[package]]
 name = "fmv-macos-events"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90642cf66dde7f205dc8b42dfe57b47d0f3a29f571b832742883ef512e23fe55"
+checksum = "8386efe5eb0d78f7e11475fb41c683b3f38dc367d2e104097f18c7c9dec553b2"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

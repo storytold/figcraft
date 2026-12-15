@@ -177,6 +177,10 @@ pub struct Interaction {
     /// their outlines, box and everything else that doesn't depend on where they are can follow
     /// by shifting what was worked out from `doc` (#1571). `None` for any other change.
     pub moved_by: Option<(f64, f64)>,
+    /// Another command that edits while the gesture is open is made on `doc`, as an undo step of
+    /// its own, and the gesture starts again after it: the gesture's edits so far are dropped for
+    /// it to make again ([`Session::begin_settling_interaction`](crate::Session::begin_settling_interaction)).
+    pub settles: bool,
 }
 
 /// The text being edited on the canvas.
@@ -274,7 +278,8 @@ pub struct DocState {
     /// [`Self::open_page`]; not saved).
     pub(crate) page_views: BTreeMap<NodeId, (f64, f64, f64)>,
     /// The canvas fits the page's content when it first gets its size. Off when the view was
-    /// restored from where the file was left ([`Session::restore_view`]).
+    /// restored from where the file was left ([`Session::restore_view`]), and once a canvas has
+    /// sized it (in any window: it goes with the file).
     pub fit_when_sized: bool,
     /// When it does, the canvas fits the selection rather than the page: a join link named a layer
     /// to open on (`&node=`), selected before the canvas had its size.

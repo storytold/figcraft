@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::edit::{roots, z_sorted};
 use super::{CommandSpec, ok};
 
+pub(crate) mod repeat;
 mod suggest;
 use crate::params::{f64_of, get, id_of, num_or, req_id, req_index, req_num, req_targets, string, targets};
 use crate::{EngineError, Result, Session, bad, spec};
@@ -23,6 +24,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("object.ungroup", "Ungroup selection", "{ids?}", true, ungroup),
         spec!("object.frameSelection", "Frame selection", "{ids?, name?}", true, |s, p| wrap(s, p, "object.frameSelection", Wrap::Frame)),
         spec!("object.removeFrame", "Remove frame", "{ids?}", true, ungroup),
+        spec!(
+            "object.applyRepeat",
+            "Apply repeat",
+            "{ids?} (each repeated group gets real copies of its layers in place of its repeat, as they were drawn; groups without a repeat are left alone)",
+            true,
+            repeat::apply
+        ),
         spec!(
             "object.convertToGroup",
             "Convert to group",
@@ -258,7 +266,17 @@ pub(crate) fn group(s: &mut Session, ids: &[NodeId], name: &str) -> Result<NodeI
 fn wrap(s: &mut Session, p: &Value, cmd: &str, w: Wrap) -> Result<Value> {
     let ids = req_targets(cmd, s, p)?;
     let doc = s.doc_mut()?;
-    let ids = z_sorted(doc, &roots(doc, &ids));
+    let ids = roots(doc, &ids);
+    let parent_of = |i: &NodeId| doc.node(*i).and_then(|n| n.parent);
+    let siblings = ids.first().map(parent_of).is_some_and(|p| ids.iter().all(|i| parent_of(i) == p));
+    let ids = if siblings {
+        // Siblings stack in their parent's order: no need to walk the whole page.
+        let mut ids = ids;
+        ids.sort_by_key(|i| doc.index_in_parent(*i));
+        ids
+    } else {
+        z_sorted(doc, &ids)
+    };
     let top = *ids.last().ok_or_else(|| bad(cmd, "nothing selected"))?;
     let parent = doc.get(top)?.parent.ok_or_else(|| bad(cmd, "can't group a page"))?;
     // Sections sit on the page or in sections, never in frames or groups.
@@ -342,6 +360,8 @@ fn convert(s: &mut Session, p: &Value, cmd: &'static str, to_frame: bool) -> Res
                 return refuse("is inside an instance: edit its main component, or detach the instance");
             }
             (NodeKind::Frame, false) if n.children.is_empty() => return refuse("is empty: a group needs layers"),
+            // A frame doesn't repeat: its copies would go.
+            (NodeKind::Group, true) if n.repeat_shown().is_some() => return refuse("has a repeat: apply it or take it off first"),
             (NodeKind::Frame, false) | (NodeKind::Group, true) => todo.push(i),
             (NodeKind::Frame | NodeKind::Group, _) => {}
             _ => return refuse("is neither a frame nor a group"),
@@ -429,6 +449,10 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let Some(parent) = n.parent else { continue };
+        // Its copies exist only through the repeat: dropping the group silently would lose them.
+        if n.repeat_shown().is_some() {
+            return Err(bad("object.ungroup", format!("\"{}\" has a repeat: apply it or take it off first", n.name)));
+        }
         let idx = doc.index_in_parent(g).unwrap_or(0);
         let kids = n.children.clone();
         // Ungrouping a group keeps its opacity on the children (multiplied).
@@ -496,6 +520,20 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = req_targets("vector.flatten", s, p)?;
     let doc = s.doc_mut()?;
     let ids = z_sorted(doc, &roots(doc, &ids));
+    // The copies of a repeat aren't layers to trace: flattening would keep only the originals.
+    // Hidden layers aren't traced (`collect_flatten_parts`), so a repeat among them loses nothing.
+    let mut traced = ids.clone();
+    let mut repeated = None;
+    while let Some(n) = traced.pop().and_then(|i| doc.node(i)) {
+        if doc.shown_repeat(n).is_some() {
+            repeated = Some(n);
+            break;
+        }
+        traced.extend(n.children.iter().filter(|c| doc.node(**c).is_some_and(|c| c.visible)));
+    }
+    if let Some(n) = repeated {
+        return Err(bad("vector.flatten", format!("\"{}\" has a repeat: apply it or take it off first", n.name)));
+    }
     let top = *ids.last().ok_or_else(|| bad("vector.flatten", "nothing selected"))?;
     let parent = doc.get(top)?.parent.ok_or_else(|| bad("vector.flatten", "can't flatten a page"))?;
     let index = doc.index_in_parent(top).map(|i| i + 1);
@@ -1055,13 +1093,34 @@ fn layout_add(s: &mut Session, p: &Value) -> Result<Value> {
         }
         ids
     } else {
-        // Wrap non-frames in a new frame without a fill, then add auto layout to it.
-        let r = wrap(s, &json!({"ids": ids}), "layout.add", Wrap::Frame)?;
-        let fid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("wrap failed".into()))?;
-        let f = s.doc_mut()?.get_mut(fid)?;
-        f.fills.clear();
-        f.clip = false;
-        vec![fid]
+        // Wrap the selected layers of each parent in a new frame of their own, without a fill,
+        // then add auto layout to each: siblings stay together, every parent keeps its own.
+        let mut by_parent: Vec<(Option<NodeId>, Vec<NodeId>)> = Vec::new();
+        for i in roots(doc, &ids) {
+            let parent = doc.node(i).and_then(|n| n.parent);
+            match by_parent.iter_mut().find(|(p, _)| *p == parent) {
+                Some((_, siblings)) => siblings.push(i),
+                None => by_parent.push((parent, vec![i])),
+            }
+        }
+        // Number the new frames from one scan of the document rather than one per frame.
+        let first = doc.next_name("Frame");
+        let number = first.strip_prefix("Frame ").and_then(|k| k.parse::<u64>().ok());
+        let mut made = Vec::with_capacity(by_parent.len());
+        for (k, (_, siblings)) in by_parent.into_iter().enumerate() {
+            let mut p = json!({"ids": siblings});
+            // Past the largest number, `wrap` names the frame itself.
+            if let Some(n) = number.and_then(|n| n.checked_add(k as u64)) {
+                p["name"] = json!(format!("Frame {n}"));
+            }
+            let r = wrap(s, &p, "layout.add", Wrap::Frame)?;
+            let fid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("wrap failed".into()))?;
+            let f = s.doc_mut()?.get_mut(fid)?;
+            f.fills.clear();
+            f.clip = false;
+            made.push(fid);
+        }
+        made
     };
     let doc = s.doc_mut()?;
     for f in &targets {

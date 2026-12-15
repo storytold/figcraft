@@ -1066,10 +1066,11 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
     let key = p.get("key").and_then(Value::as_str).ok_or("`key` required")?;
     let m = figcraft_engine::keymap::Mods { shift: b(p, "shift"), alt: b(p, "alt"), cmd: b(p, "cmd"), ctrl: b(p, "ctrl") };
     let platform = crate::shortcuts::platform();
-    use figcraft_engine::keymap::{Context, lookup, normalize};
+    use figcraft_engine::keymap::{Context, lookup_where, normalize};
     // Text editing keys go to the editor (after the shortcuts live while editing).
     if app.session.ds().map(|d| d.text_edit.is_some()).unwrap_or(false) {
-        if let Some(bd) = lookup(platform, Context::Text, key, m).filter(|bd| (m.cmd || m.alt || m.ctrl) && crate::shortcuts::applies(app, bd)) {
+        if let Some(bd) = lookup_where(platform, Context::Text, key, m, |bd| crate::shortcuts::applies(app, bd)).filter(|_| m.cmd || m.alt || m.ctrl)
+        {
             crate::menus::invoke(app, bd.id);
             return Ok(json!({"command": bd.id}));
         }
@@ -1093,7 +1094,7 @@ fn ui_key(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<Value, String> {
         let r = crate::comments::step(app, ctx, if matches!(key, "ArrowUp" | "Up") { -1 } else { 1 });
         return Ok(json!({"comment": r.and_then(|v| v.get("id").cloned())}));
     }
-    if let Some(bd) = lookup(platform, Context::Canvas, key, m).filter(|bd| crate::shortcuts::applies(app, bd)) {
+    if let Some(bd) = lookup_where(platform, Context::Canvas, key, m, |bd| crate::shortcuts::applies(app, bd)) {
         crate::shortcuts::run_binding(app, bd.id);
         return Ok(json!({"command": bd.id}));
     }
@@ -1278,6 +1279,7 @@ fn ui_set_view(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), String>
             "agent" => crate::LeftTab::Agent,
             #[cfg(not(target_arch = "wasm32"))]
             "icons" => crate::LeftTab::Icons,
+            "shapes" => crate::LeftTab::Shapes,
             _ => crate::LeftTab::File,
         };
     }
@@ -1480,12 +1482,13 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
         app.ui.expanded.clear();
     }
     // The interaction editor popover in the Prototype panel: [layer id, index]; null closes it.
+    let viewport = crate::windows::viewport(app.windows.current);
     match p.get("protoEditor") {
-        Some(Value::Null) => crate::proto_panel::open_editor(ctx, None),
+        Some(Value::Null) => crate::proto_panel::open_editor_in(ctx, viewport, None),
         Some(Value::Array(a)) => {
             let id = a.first().and_then(Value::as_u64).ok_or("protoEditor: [layer id, interaction index]")?;
             let k = a.get(1).and_then(Value::as_u64).unwrap_or(0) as usize;
-            crate::proto_panel::open_editor(ctx, Some((figcraft_doc::NodeId(id), k)));
+            crate::proto_panel::open_editor_in(ctx, viewport, Some((figcraft_doc::NodeId(id), k)));
         }
         _ => {}
     }

@@ -29,7 +29,12 @@ fn signals(out: &[Outgoing], to: u32) -> Vec<(u32, Signal)> {
 /// What a client of this version hears about itself after its welcome: signals may be sent, and
 /// high-fives too.
 fn readies(id: u32) -> Vec<(u32, Signal)> {
-    vec![(id, Signal::ready()), (id, Signal::ready_for(Signal::NODE_GUID)), (id, Signal::ready_for(Signal::HIGH_FIVE))]
+    vec![
+        (id, Signal::ready()),
+        (id, Signal::ready_for(Signal::NODE_GUID)),
+        (id, Signal::ready_for(Signal::REPEAT)),
+        (id, Signal::ready_for(Signal::HIGH_FIVE)),
+    ]
 }
 
 #[test]

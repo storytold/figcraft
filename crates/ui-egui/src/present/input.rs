@@ -1,6 +1,6 @@
 use super::actions::find_trigger;
 use super::chrome::layer_at;
-use super::layout::{Layout, Place, hotspots};
+use super::layout::{Layout, Place};
 use super::navigate::next_delay;
 use super::scroll::{COAST_MIN, DECAY_DRAG, DECAY_WHEEL, RUBBER_PTS, clamp_scroll, page_settings, rubber_band, scrollers_at, units_per_point};
 use super::transition::{direction_vec, lerp};
@@ -424,10 +424,14 @@ pub(super) struct InputMode {
     pub keys_on: bool,
     pub pane: bool,
     pub now: f64,
+    /// A hotspot the keyboard or a screen reader activated: it plays its click.
+    pub activate: Option<NodeId>,
+    /// The active screen's [`super::layout::hotspots`].
+    pub hot: Vec<(NodeId, Rect)>,
 }
 
 pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: InputMode) {
-    let InputMode { over_area, clicks, keys_on, pane, now } = mode;
+    let InputMode { over_area, clicks, keys_on, pane, now, activate, hot } = mode;
     let (pos, pressed, released, down, wheel, velocity, dt, (keys, repeats), focused, keys_down) = ctx.input(|i| {
         // The keyboard repeating a held key.
         let repeats: Vec<egui::Key> = i
@@ -492,12 +496,18 @@ pub(super) fn input(p: &mut Presenter, ctx: &egui::Context, l: &Layout, mode: In
     let pos = pos.filter(|_| over_area || p.press.is_some());
     release_drag_scroll(p, l, down, velocity, now);
     // The active layer: the top overlay, else the frame.
-    let (root, place, clip) = l.active(p.current);
+    let (root, place, _) = l.active(p.current);
     let doc = &l.disp;
-    let hot = hotspots(doc, root, &place, clip);
     p.hot.clone_from(&hot);
     if keys_on {
         claim_keys(p, ctx, doc, root, &repeats, now);
+    }
+    if let Some(id) = activate
+        && let Some(&(_, r)) = hot.iter().find(|h| h.0 == id)
+        && let Some(k) = find_trigger(doc, id, |t| *t == Trigger::OnClick)
+        && p.fire(id, k, Some(r), now)
+    {
+        return;
     }
     if p.fire_waiting(root, now) {
         return;

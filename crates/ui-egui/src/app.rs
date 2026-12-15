@@ -163,7 +163,8 @@ impl FigApp {
         self.ui.dark = dark;
         // New files take the theme's page colour (existing pages keep theirs).
         self.session.set_ui_dark(dark);
-        theme::apply_with(ctx, if dark { theme::Tokens::dark() } else { theme::Tokens::light() }, self.reduce_motion());
+        let tokens = if dark { theme::Tokens::dark() } else { theme::Tokens::light() };
+        theme::apply_with(ctx, tokens.with_accent(theme::accent_color(&self.session.prefs.accent)), self.reduce_motion());
         if self.worker.is_none() {
             self.worker = Some(render_worker::Worker::new(ctx.clone()));
         }
@@ -257,6 +258,7 @@ impl FigApp {
         // The Comments panel says again which row the pointer is over, if it shows at all.
         self.ui.comments.panel_hover = None;
         self.frame(ui);
+        crate::board_mention::forget_closed(self);
         windows::quit_key(&ctx);
         windows::settle(self, &ctx, files);
         if self.session.prefs != prefs {
@@ -319,6 +321,8 @@ impl FigApp {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
+        crate::chat::publish_model(self);
+        #[cfg(not(target_arch = "wasm32"))]
         crate::chat::shortcut(self, &ctx);
         // A field that had the keyboard when the frame began keeps its keys from the shortcuts
         // even if it lets go during the frame (Enter commits it), or as it began (egui drops the
@@ -330,12 +334,19 @@ impl FigApp {
         let paste = shortcuts::paste_events(self, &ctx);
         // A dialog that closed acts first, in the window it was opened from.
         self.poll_dialog(&ctx);
+        // A GIF made for a download takes a step a frame.
+        crate::menus::poll_gif_export(self);
         #[cfg(not(target_arch = "wasm32"))]
         crate::design_paste::poll(self);
+        // An overlay background scrub whose row went away last frame is its own undo step before
+        // this frame's requests and keys edit or undo.
+        crate::proto_panel::finish_lost_scrub(self, &ctx, false);
         // Control requests run first so their results reflect this frame.
         crate::control::drain(self, &ctx);
         windows::requests(self, &ctx);
         selection_spacing::sync(self, &ctx);
+        // Before any click handler can change the file, page, selection or tab under it.
+        crate::right::paints::commit_range_opacity(self, ui);
         let doc_uid = self.session.ds().ok().map(|d| d.uid);
         let cur_sel = self.session.selection().to_vec();
         widgets::update_selection_snapshot(&ctx, doc_uid, cur_sel);
@@ -501,12 +512,14 @@ impl FigApp {
                         LeftTab::Plugins => i18n::tr("Plugins"),
                         LeftTab::Agent => i18n::tr("Agent"),
                         LeftTab::Icons => i18n::tr("Icons"),
+                        LeftTab::Shapes => i18n::tr("More shapes"),
                     };
                     a11y::region(&mut self.ui.nav, ui, a11y::Region::Layers, egui::accesskit::Role::Pane, label);
                     self.above_toolbar(ui, bar, layers::left_panel)
                 });
         }
         self.ui.right_panel_rect = None;
+        self.ui.proto_editor_rect = None;
         self.ui.variant_preview.clear();
         // Set again only by a Design panel that draws the button, so another tab's press dismisses.
         self.ui.layout_settings_button = None;
@@ -592,6 +605,9 @@ impl FigApp {
             live::dialog_keys(self, &ctx);
             super::shortcuts_panel::keys(self, &ctx);
             dialogs::keys(self, &ctx);
+            // The editor may have closed under a scrub this frame (a press on the canvas), or the
+            // interface been hidden: the panels drew its row this frame if it still shows.
+            crate::proto_panel::finish_lost_scrub(self, &ctx, true);
             shortcuts::handle_input(self, &ctx, typing, paste, ime_input, field_save);
             menus::popups(self, &ctx);
             variable_ui::picker(self, &ctx);
