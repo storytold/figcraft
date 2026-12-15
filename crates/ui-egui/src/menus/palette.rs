@@ -423,7 +423,9 @@ fn command_row(id: &str, label: String, menu: Option<&str>) -> ActionRow {
         key: format!("command:{id}"),
         label,
         hint: crate::shortcuts::shortcut(id).map(pretty_shortcut).unwrap_or_default(),
-        menu_path: menu.map(|path| path.split('/').map(tr).collect::<Vec<_>>().join(" ▸ ")),
+        menu_path: menu
+            .filter(|path| super::TOP_MENUS.contains(&path.split('/').next().unwrap_or(path)))
+            .map(|path| path.split('/').map(tr).collect::<Vec<_>>().join(" ▸ ")),
         tile: None,
     }
 }
@@ -504,6 +506,15 @@ fn same_label(label: &str) -> String {
     label.trim().trim_end_matches(['…', '.']).trim_end().to_lowercase()
 }
 
+/// The actual Plugins menu location for a manifest's command.
+fn plugin_menu_path(name: &str, commands: usize) -> String {
+    if commands == 1 { tr("Plugins").to_string() } else { format!("{} ▸ {name}", tr("Plugins")) }
+}
+
+fn widget_menu_path() -> String {
+    format!("{} ▸ {}", tr("Plugins"), tr("Widgets"))
+}
+
 /// Installed plugins' commands, filtered by the query.
 fn plugin_rows(app: &FigApp, q: &str) -> Vec<ActionRow> {
     let ql = q.to_lowercase();
@@ -519,7 +530,7 @@ fn plugin_rows(app: &FigApp, q: &str) -> Vec<ActionRow> {
                 key: format!("plugin:{}/{}", m.id, c.id),
                 label,
                 hint: if c.params.is_empty() { tr("Plugin").to_string() } else { c.label.clone() },
-                menu_path: None,
+                menu_path: Some(plugin_menu_path(&m.name, m.commands.len())),
                 tile: Some(m.id.clone()),
             });
         }
@@ -547,7 +558,7 @@ fn widget_rows(app: &FigApp, q: &str) -> Vec<ActionRow> {
             key: format!("widget:{}", p.manifest.id),
             label: p.manifest.name.clone(),
             hint: tr("Widget").to_string(),
-            menu_path: None,
+            menu_path: Some(widget_menu_path()),
             tile: Some(p.manifest.id.clone()),
         })
         .collect()
@@ -611,7 +622,13 @@ pub(crate) fn recent_row(app: &FigApp, key: &str, q: &str) -> Option<ActionRow> 
         if !matches(&ql, &label, pid) {
             return None;
         }
-        return Some(ActionRow { key: key.to_string(), label, hint: tr("Plugin").to_string(), menu_path: None, tile: Some(pid.to_string()) });
+        return Some(ActionRow {
+            key: key.to_string(),
+            label,
+            hint: tr("Plugin").to_string(),
+            menu_path: Some(plugin_menu_path(&p.manifest.name, p.manifest.commands.len())),
+            tile: Some(pid.to_string()),
+        });
     }
     if let Some(pid) = key.strip_prefix("widget:") {
         let p = app.session.prefs.plugins.iter().find(|p| p.manifest.id == pid && p.manifest.widget)?;
@@ -622,7 +639,7 @@ pub(crate) fn recent_row(app: &FigApp, key: &str, q: &str) -> Option<ActionRow> 
             key: key.to_string(),
             label: p.manifest.name.clone(),
             hint: tr("Widget").to_string(),
-            menu_path: None,
+            menu_path: Some(widget_menu_path()),
             tile: Some(pid.to_string()),
         });
     }
