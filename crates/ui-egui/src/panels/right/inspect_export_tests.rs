@@ -10,7 +10,7 @@ use figcraft_doc::{ExportFormat, ExportSetting, ExportSize, NodeId};
 use figcraft_engine::Session;
 use serde_json::json;
 
-use super::export_one_off;
+use super::{MAX_ZIP_BYTES, export_one_off};
 use crate::plugins_browse_tests::{centre, click};
 use crate::present_tests::{Ui, id};
 use crate::variables_export_ui_tests::{Browser, Downloads};
@@ -134,7 +134,7 @@ fn every_selected_layer_arrives_in_one_zip_in_the_browser() {
     s.ds_mut().unwrap().mark_saved();
     let got = Downloads::default();
     let mut app = FigApp::new(s, Box::new(Browser { got: got.clone(), deliver: true }));
-    export_one_off(&mut app, &ids, &png_and_svg());
+    export_one_off(&mut app, &ids, &png_and_svg(), MAX_ZIP_BYTES);
     let got = got.lock().unwrap();
     let [(_, zip)] = got.as_slice() else { panic!("one download, got {}", got.len()) };
     // A zip stores its members' names as written.
@@ -165,13 +165,17 @@ fn xml() -> ExportSetting {
     ExportSetting { format: ExportFormat::VectorDrawable, ..ExportSetting::default() }
 }
 
+fn svg() -> ExportSetting {
+    ExportSetting { format: ExportFormat::Svg, ..ExportSetting::default() }
+}
+
 #[test]
 fn a_folder_export_says_what_a_drawable_changed() {
     let dir = folder("warnings");
     let mut s = Session::new();
     let f = badge(&mut s);
     let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
-    export_one_off(&mut app, &[f], &[ExportSetting::default(), xml()]);
+    export_one_off(&mut app, &[f], &[ExportSetting::default(), xml()], MAX_ZIP_BYTES);
     app.poll_dialog(&egui::Context::default());
     assert!(dir.join("Badge.png").is_file() && dir.join("Badge.xml").is_file());
     assert!(toast(&app).contains("changed or left out"), "{}", toast(&app));
@@ -184,7 +188,7 @@ fn a_single_drawable_downloaded_in_the_browser_says_what_it_changed() {
     let f = badge(&mut s);
     let got = Downloads::default();
     let mut app = FigApp::new(s, Box::new(Browser { got: got.clone(), deliver: true }));
-    export_one_off(&mut app, &[f], &[xml()]);
+    export_one_off(&mut app, &[f], &[xml()], MAX_ZIP_BYTES);
     assert_eq!(got.lock().unwrap().len(), 1);
     assert!(toast(&app).contains("changed or left out"), "{}", toast(&app));
 }
@@ -197,7 +201,7 @@ fn a_file_that_cannot_be_written_keeps_its_error_on_screen() {
     let mut s = Session::new();
     let f = badge(&mut s);
     let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
-    export_one_off(&mut app, &[f], &[ExportSetting::default(), ExportSetting { format: ExportFormat::Svg, ..ExportSetting::default() }]);
+    export_one_off(&mut app, &[f], &[ExportSetting::default(), svg()], MAX_ZIP_BYTES);
     app.poll_dialog(&egui::Context::default());
     assert!(dir.join("Badge.svg").is_file());
     let error = app.ui.last_error.clone().expect("the failed write's error");
@@ -206,29 +210,58 @@ fn a_file_that_cannot_be_written_keeps_its_error_on_screen() {
 }
 
 #[test]
-fn layers_past_the_file_limit_are_left_out_whole_and_said() {
-    // Three files a layer: the engine's limit holds 333 of 334 layers.
-    let settings = [ExportSetting::default(), ExportSetting { format: ExportFormat::Svg, ..ExportSetting::default() }, xml()];
-    let rectangles = |s: &mut Session| -> Vec<NodeId> {
-        (0..334).map(|i| id(&s.execute("shape.rectangle", &json!({"x": i * 12, "y": 0, "width": 10, "height": 10})).unwrap())).collect()
+fn a_batch_past_the_file_limit_is_refused_before_anything_is_written() {
+    const TOO_MANY: &str = "Too many files for one export: select fewer layers or remove settings";
+    let rectangles = |s: &mut Session, n: usize| -> Vec<NodeId> {
+        (0..n).map(|i| id(&s.execute("shape.rectangle", &json!({"x": i * 12, "y": 0, "width": 10, "height": 10})).unwrap())).collect()
     };
-    let left_out = "1 layer was left out: too many files for one export";
-    // In the browser: one zip, without the last layer's files.
+    // Three files a layer for 334 layers; and one layer with more settings than files allowed.
+    let three = vec![ExportSetting::default(), svg(), xml()];
+    for (layers, settings) in [(334, three), (1, vec![ExportSetting::default(); 1001])] {
+        // In the browser: no download.
+        let mut s = Session::new();
+        let ids = rectangles(&mut s, layers);
+        let got = Downloads::default();
+        let mut app = FigApp::new(s, Box::new(Browser { got: got.clone(), deliver: true }));
+        export_one_off(&mut app, &ids, &settings, MAX_ZIP_BYTES);
+        assert!(got.lock().unwrap().is_empty(), "{layers} layers: no download");
+        assert_eq!(toast(&app), TOO_MANY);
+        // On the desktop: no folder asked for, no file written.
+        let dir = folder("limit");
+        let mut s = Session::new();
+        let ids = rectangles(&mut s, layers);
+        let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
+        export_one_off(&mut app, &ids, &settings, MAX_ZIP_BYTES);
+        app.poll_dialog(&egui::Context::default());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{layers} layers: nothing written");
+        assert_eq!(toast(&app), TOO_MANY);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_browser_zip_past_its_byte_budget_is_refused_before_it_is_built() {
     let mut s = Session::new();
-    let ids = rectangles(&mut s);
+    let f = badge(&mut s);
     let got = Downloads::default();
     let mut app = FigApp::new(s, Box::new(Browser { got: got.clone(), deliver: true }));
-    export_one_off(&mut app, &ids, &settings);
-    assert_eq!(got.lock().unwrap().len(), 1, "one zip");
-    assert_eq!(toast(&app), left_out);
-    // Into a folder: every file of the first 333 layers, none of the last one's.
-    let dir = folder("limit");
+    // A budget smaller than the files.
+    export_one_off(&mut app, &[f], &[ExportSetting::default(), svg()], 16);
+    assert!(got.lock().unwrap().is_empty(), "no download");
+    assert_eq!(toast(&app), "The files are too large for one zip: select fewer layers or remove settings");
+}
+
+#[test]
+fn the_export_button_is_named_with_the_whole_layer_name() {
     let mut s = Session::new();
-    let ids = rectangles(&mut s);
-    let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
-    export_one_off(&mut app, &ids, &settings);
-    app.poll_dialog(&egui::Context::default());
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 333 * 3);
-    assert_eq!(toast(&app), left_out);
-    let _ = std::fs::remove_dir_all(dir);
+    let text = text_layer(&mut s, "Hero");
+    s.execute("node.set", &json!({"ids": [text], "props": {"name": "Hero  Large"}})).unwrap();
+    let mut u = Ui::new(s);
+    u.size = vec2(1440.0, 3000.0);
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    u.run("select.set", json!({"ids": [text]}));
+    let add = at(&mut u, Role::Button, "Add export setting").expect("the Export section's add button");
+    click(&mut u, add);
+    // Two spaces in a name are not a shortcut.
+    assert!(at(&mut u, Role::Button, "Export Hero  Large").is_some());
 }

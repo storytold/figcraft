@@ -481,7 +481,8 @@ pub(crate) fn wide_button(ui: &mut Ui, label: &str) -> bool {
     row(ui, 40.0, |ui| {
         let w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(vec2(w, FIELD_H), Sense::click());
-        crate::a11y::button(&resp, label);
+        // Named as written: a layer name's double space is not a shortcut.
+        crate::a11y::named_button(&resp, label);
         if resp.hovered() {
             ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
         }

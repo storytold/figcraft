@@ -236,9 +236,13 @@ fn inspect_export(app: &mut FigApp, ui: &mut Ui, doc: &Document, uid: u64, sel: 
     all.0.retain(|(u, _), v| !v.is_empty() && app.session.docs.iter().any(|d| d.uid == *u));
     ui.data_mut(|d| d.insert_temp(store, all));
     if export {
-        export_one_off(app, sel, &settings);
+        export_one_off(app, sel, &settings, MAX_ZIP_BYTES);
     }
 }
+
+/// The most a browser export's files may add up to: they, the zip and its download copy are in
+/// memory together. The same budget as the engine's zipped layer exports.
+const MAX_ZIP_BYTES: usize = 256 << 20;
 
 /// One one-off export setting: its size (raster formats only), format and remove. Returns whether
 /// remove was clicked.
@@ -276,8 +280,9 @@ fn one_off_row(ui: &mut Ui, i: usize, e: &mut ExportSetting) -> bool {
 /// Export each layer of `ids` once per setting in `settings` through `file.export`, leaving their
 /// own export settings as they are: one file through a save dialog, several into a folder the user
 /// picks (in the browser, which has no folders, as one zip download). Says what an export changed
-/// or left out (Android Vector Drawables), as exporting layers does.
-fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting]) {
+/// or left out (Android Vector Drawables), as exporting layers does. A batch past the engine's file
+/// limit, or a zip past `zip_limit` bytes, is refused with how to split it.
+fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting], zip_limit: usize) {
     let Ok(doc) = app.session.doc() else { return };
     let zip_name = match ids {
         [id] => doc.node(*id).map_or("Export", |n| n.name.as_str()),
@@ -285,15 +290,15 @@ fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting]) 
     };
     let zip_name = figcraft_engine::cmd::file::safe_file_name(&format!("{zip_name}.zip"));
     // Named as exporting layers names them: unique, and a layer name's slashes make folders.
-    let mut jobs: Vec<(NodeId, ExportSetting, String)> = figcraft_engine::cmd::file::jobs_for(ids.iter().map(|i| (*i, settings.to_vec())), doc)
+    let jobs: Vec<(NodeId, ExportSetting, String)> = figcraft_engine::cmd::file::jobs_for(ids.iter().map(|i| (*i, settings.to_vec())), doc)
         .into_iter()
         .map(|j| (j.id, j.setting, j.file))
         .collect();
-    // The engine's file limit can stop part way through a layer: only whole layers export, and
-    // the toast says how many were left out.
-    let whole = jobs.len() / settings.len().max(1);
-    jobs.truncate(whole * settings.len());
-    let left_out = ids.iter().filter(|i| doc.node(**i).is_some()).count().saturating_sub(whole);
+    // The engine's file limit stops short of what was asked for: nothing is written.
+    if jobs.len() < ids.iter().filter(|i| doc.node(**i).is_some()).count() * settings.len() {
+        app.toast(tr("Too many files for one export: select fewer layers or remove settings"));
+        return;
+    }
     let params = |id: NodeId, setting: &ExportSetting| {
         let mut p = crate::export_panel::setting_params(setting);
         p["ids"] = serde_json::json!([id]);
@@ -305,18 +310,22 @@ fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting]) 
         }
         return;
     }
-    // The files written, each with what its export changed or left out, and the layers the file
-    // limit left out, for the toast (as an export with a layout reports them).
-    let report = move |app: &mut FigApp, files: Vec<serde_json::Value>| {
-        crate::export_panel::exported_toast(app, &serde_json::json!({ "files": files, "skipped": left_out }), true);
+    // The files written, each with what its export changed or left out, for the toast.
+    let report = |app: &mut FigApp, files: Vec<serde_json::Value>| {
+        crate::export_panel::exported_toast(app, &serde_json::json!({ "files": files }), false);
     };
     if app.services.downloads() {
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD;
-        let (mut members, mut files) = (Vec::new(), Vec::new());
+        let (mut members, mut files, mut total) = (Vec::new(), Vec::new(), 0usize);
         for (id, setting, file) in &jobs {
             let Some(r) = app.run("file.export", params(*id, setting)) else { return };
             let Some(bytes) = r["data"].as_str().and_then(|d| b64.decode(d).ok()) else { return };
+            // Checked as each file arrives, before the zip is built.
+            total = total.saturating_add(bytes.len());
+            if total > zip_limit {
+                return app.toast(tr("The files are too large for one zip: select fewer layers or remove settings"));
+            }
             members.push((file.as_str(), bytes));
             files.push(serde_json::json!({ "warnings": r["warnings"] }));
         }
