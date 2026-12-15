@@ -89,6 +89,49 @@ fn a_trimmed_audio_track_plays_in_the_video_where_it_sits_on_the_timeline() {
     }
 }
 
+/// Both formats exported at a rate other than the timeline's play for the timeline's length with
+/// the motion where the timeline has it, and the document keeps its own rate.
+#[test]
+fn a_video_exported_at_its_own_frame_rate_keeps_the_timelines_timing() {
+    let (mut s, id) = moving_rectangle();
+    ex(&mut s, "motion.timeline", json!({"duration": 2000, "fps": 30}));
+    // The mean x of the dark (rectangle) pixels `secs` into the video.
+    let dark_x = |p: &mut Player, secs: f64| {
+        let pic = p.frame_at(secs).expect("a frame");
+        let xs: Vec<f64> = pic.rgba.chunks_exact(4).enumerate().filter(|(_, px)| px[0] < 128).map(|(i, _)| (i % pic.width as usize) as f64).collect();
+        assert!(!xs.is_empty(), "the rectangle is in the frame at {secs} s");
+        xs.iter().sum::<f64>() / xs.len() as f64
+    };
+    for format in ["mp4", "webm"] {
+        let play = |out: &Value| {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(out["data"].as_str().expect("data")).expect("base64");
+            Player::new(Clip::open(Arc::new(bytes)).expect("a video the reader plays")).expect("a player")
+        };
+        // Exported at half the timeline's rate, then again at its own.
+        let (half, own) = (
+            ex(&mut s, "motion.export", json!({"node": id, "format": format, "fps": 15})),
+            ex(&mut s, "motion.export", json!({"node": id, "format": format})),
+        );
+        assert_eq!((half["fps"].as_u64(), own["fps"].as_u64()), (Some(15), Some(30)), "{format}: the rate chosen, then the timeline's");
+        assert!(half["frames"].as_u64() < own["frames"].as_u64(), "{format}: fewer frames at the lower rate");
+        let (mut half, mut own) = (play(&half), play(&own));
+        for (p, rate) in [(&half, 15.0), (&own, 30.0)] {
+            let (secs, frame) = p.clip().timing();
+            assert!((secs - 2.0).abs() < 1e-3 && (frame * rate - 1.0).abs() < 1e-3, "{format} at {rate} fps: plays 2 s, {frame} s a frame: {secs} s");
+        }
+        // The motion is where the timeline has it at the same time, whichever the rate.
+        let (start, at) = (dark_x(&mut half, 0.01), dark_x(&mut half, 0.41));
+        assert!(at > start + 30.0, "{format}: the rectangle has moved right: {start} → {at}");
+        assert!((at - dark_x(&mut own, 0.41)).abs() < 2.0, "{format}: in the same place at both rates");
+    }
+    let page = s.ds().expect("doc").page;
+    assert_eq!(s.doc().expect("doc").timelines[&page].fps, 30, "the document keeps its own rate");
+    for fps in [json!(0), json!(241), json!(2.5), json!("fast"), json!(true)] {
+        let err = s.execute("motion.export", &json!({"node": id, "format": "mp4", "fps": fps})).expect_err("not a video rate");
+        assert!(err.to_string().contains("`fps`"), "{fps}: {err}");
+    }
+}
+
 /// A timeline that ends between two frames: the picture and the sound of both formats end
 /// together, at the timeline's end, so a looping player starts both over at once.
 #[test]

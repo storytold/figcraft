@@ -751,7 +751,7 @@ whatever FigCraft's settings say, as above.
   stroke tracks are left out, each named in `warnings`; when nothing else is animated, `layers` is
   0 and nothing is written. Without `path` the CSS comes back as `text`.
 - **Motion as WebM video**: `motion.export {format: "webm", page?, node?, scale? | size?,
-  contentsOnly?, includeBoundingBox?, path?}` (or the `export` tool with `format: "webm"` or a
+  contentsOnly?, includeBoundingBox?, fps?, path?}` (or the `export` tool with `format: "webm"` or a
   `path` ending in `.webm`, or Motion timeline as WebM video in File ▸ Export…) draws the same
   frames as the MP4 (see Motion as video below), refused for the same reasons, and writes them as
   a VP9 video in a WebM file, BT.709, each frame lasting 1/fps so the file's duration counts the
@@ -822,9 +822,12 @@ whatever FigCraft's settings say, as above.
     in px, Scale and Size multiply (a factor per axis), Rotation adds degrees and Opacity
     multiplies the opacity (`from` and `to` are numbers for those two). `mode` (`in`, `out`,
     `custom`) says how the clip was set up: in ends at the layer as it is, out starts there.
-- **Motion as video**: `motion.export {format: "mp4", page?, node?, path?, scale?}` renders the
-  page's timeline as an H.264 MP4: one frame per frame of the timeline at its frame rate, for its
-  duration (a looping timeline plays once), every track and clip evaluated at that frame's time.
+- **Motion as video**: `motion.export {format: "mp4", page?, node?, path?, scale?, fps?}` renders the
+  page's timeline as an H.264 MP4: one frame every 1/fps for its duration (a looping timeline
+  plays once), every track and clip evaluated at that frame's time. `fps` (a whole number from 1
+  to 240) picks the video's frame rate, else it is the timeline's; the document's timeline keeps
+  its own, so a 2-second timeline at 30 fps exported at 15 fps is 30 frames over the same 2
+  seconds.
   Each frame is drawn as a PNG export at `scale` (default 1, up to 64) draws the page's top-level
   layers, or `node`, in sRGB over white (a video has no transparency), over one area that holds
   every frame, so a layer that moves stays in the picture. The page's audio tracks (`motion.audio`)
@@ -835,7 +838,7 @@ whatever FigCraft's settings say, as above.
   stops being readable partway, or ends before its trim does, stops there, and one whose trim starts past its file's end is
   silent; each is named in `warnings`. A page without audio has no sound track. It
   answers `{format, frames, fps, duration (ms), width, height}` (and `warnings` when a track was
-  left out or cut) with `path` and `bytes`, or base64 `data` without `path`. Refused with the reason, before anything is drawn: when nothing there is
+  left out or cut) with `path` and `bytes`, or base64 `data` without `path`. Refused with the reason, before anything is drawn: when `fps` isn't a whole number from 1 to 240, when nothing there is
   animated, past 3600 frames, past 2 billion pixels over all frames, with a side past 8192 pixels,
   and in the browser version, which has no video encoder. In the desktop window the export runs
   on a background thread, so the window stays responsive and the call answers when the file is
