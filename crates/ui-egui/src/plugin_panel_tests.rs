@@ -134,7 +134,7 @@ fn repainting_a_detached_file_does_not_notify_another_windows_panel() {
 }
 
 /// One frame of detached window `win`.
-fn draw_window(u: &mut Ui, win: u64) {
+pub(crate) fn draw_window(u: &mut Ui, win: u64) {
     let vp = crate::windows::viewport(win);
     let mut input = egui::RawInput { viewport_id: vp, ..Default::default() };
     input.viewports.insert(vp, egui::ViewportInfo::default());

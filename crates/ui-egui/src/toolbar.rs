@@ -952,7 +952,7 @@ fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, anchor: Rect, bottom
             use crate::canvas::sticker_picker::Pick;
             let part = Rect::from_min_size(rect.min + vec2(pad, pad), vec2(size.x - 2.0 * pad, top));
             match s.show(app, ui, part, rect, cols, builtin) {
-                Some(Pick::Choose(params)) => chosen = Some((tool, params)),
+                Some(Pick::Choose(params)) => chosen = Some((format!("tool.{}", tool.id()), params)),
                 Some(Pick::Drop(params)) => dropped = Some(params),
                 None => {}
             }
@@ -968,15 +968,18 @@ fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, anchor: Rect, bottom
             }
             crate::board_bar::paint_choice(ui.painter(), r.shrink(5.0), &c.mark, t.menu_text);
             if resp.clicked() {
-                chosen = Some((c.tool.unwrap_or(tool), c.params.clone()));
+                chosen = Some(match c.run {
+                    Some(cmd) => (cmd.to_string(), c.params.clone()),
+                    None => (format!("tool.{}", c.tool.unwrap_or(tool).id()), c.params.clone()),
+                });
             }
         }
     });
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.ui.tool_flyout = None;
     }
-    if let Some((tool, params)) = chosen {
-        app.run(&format!("tool.{}", tool.id()), params);
+    if let Some((cmd, params)) = chosen {
+        app.run(&cmd, params);
         app.ui.tool_flyout = None;
     }
     // A sticker dragged out of the flyout is placed where it was let go.

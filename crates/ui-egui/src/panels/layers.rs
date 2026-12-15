@@ -124,6 +124,10 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     // Icon libraries are downloaded, so the browser build has none.
     #[cfg(not(target_arch = "wasm32"))]
     items.insert(2, (Icon::Star, tr("Icons"), Some(LeftTab::Icons)));
+    // More shapes, on boards: their shape sets.
+    if app.session.doc().is_ok_and(figcraft_engine::board::is_board) {
+        items.push((Icon::Polygon, tr("Shapes"), Some(LeftTab::Shapes)));
+    }
     if crate::dialogs::plugins_ui::any_docked(app) {
         items.push((Icon::Actions, tr("Plugins"), Some(LeftTab::Plugins)));
     }
@@ -196,6 +200,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
         // Reached only in the browser build, where the tab has no conversation.
         LeftTab::Agent => Some(tr("Agent")),
         LeftTab::Icons => Some(tr("Icons")),
+        LeftTab::Shapes => Some(tr("More shapes")),
         LeftTab::File => None,
     } {
         ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, title, semibold(13.0), t.text);
@@ -249,6 +254,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
         LeftTab::Icons => {}
         LeftTab::Assets => crate::assets_panel::show(app, ui),
         LeftTab::Plugins => crate::dialogs::plugins_ui::docked(app, ui),
+        LeftTab::Shapes => crate::shapes_panel::show(app, ui),
     }
 }
 

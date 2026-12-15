@@ -458,6 +458,11 @@ fn deeply_nested_frames_are_summed_up_in_requests_a_model_can_answer() {
 /// A stand-in OpenAI-compatible endpoint that answers every request with `answer` and hands the
 /// request bodies over.
 fn stand_in(answer: String) -> Option<(String, std::sync::mpsc::Receiver<String>)> {
+    stand_in_ending(answer, "stop")
+}
+
+/// [`stand_in`], saying every answer ended for `finish` (`finish_reason`: "length" is cut off).
+fn stand_in_ending(answer: String, finish: &'static str) -> Option<(String, std::sync::mpsc::Receiver<String>)> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let addr = listener.local_addr().ok()?;
     let (bodies, received) = std::sync::mpsc::channel();
@@ -471,7 +476,7 @@ fn stand_in(answer: String) -> Option<(String, std::sync::mpsc::Receiver<String>
                 continue;
             }
             let _ = bodies.send(String::from_utf8_lossy(&body).into_owned());
-            answer_text(&mut stream, &answer);
+            answer_streamed(&mut stream, &answer, finish);
         }
     });
     Some((format!("http://{addr}/v1"), received))
@@ -485,12 +490,8 @@ fn answer_json(stream: &mut std::net::TcpStream, body: &Value) {
     let _ = stream.flush();
 }
 
-/// Answer a stand-in's chat request with `text`, streamed as an OpenAI-compatible endpoint does.
-fn answer_text(stream: &mut std::net::TcpStream, text: &str) {
-    answer_streamed(stream, text, "stop");
-}
-
-/// [`answer_text`], saying why the answer ended (`finish_reason`).
+/// Answer a stand-in's chat request with `text`, streamed as an OpenAI-compatible endpoint does,
+/// saying why the answer ended (`finish_reason`).
 fn answer_streamed(stream: &mut std::net::TcpStream, text: &str, finish: &str) {
     use std::io::Write;
     let chunk = json!({"choices": [{"delta": {"content": text}, "finish_reason": finish}]});
@@ -850,8 +851,13 @@ fn a_rename_names_the_selection_in_one_step_and_leaves_the_composer_alone() {
 }
 
 /// Connect `app` to a stand-in model that answers every request with `answer`.
-fn connect(app: &mut crate::FigApp, answer: String) -> Option<std::sync::mpsc::Receiver<String>> {
-    let (base, received) = stand_in(answer)?;
+pub(crate) fn connect(app: &mut crate::FigApp, answer: String) -> Option<std::sync::mpsc::Receiver<String>> {
+    connect_ending(app, answer, "stop")
+}
+
+/// [`connect`] to a stand-in whose answers end for `finish` ("length": cut off at its limit).
+pub(crate) fn connect_ending(app: &mut crate::FigApp, answer: String, finish: &'static str) -> Option<std::sync::mpsc::Receiver<String>> {
+    let (base, received) = stand_in_ending(answer, finish)?;
     let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
     p.model = "m".into();
     p.api_key = "k".into();

@@ -1,6 +1,8 @@
 //! The colour picker popover: paint type, saturation/brightness square, hue and alpha sliders,
 //! hex and RGB fields, gradient stops, image and pattern fills and document colours.
 
+use std::sync::Arc;
+
 use egui::{Align2, Color32, CornerRadius, Id, Mesh, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_color::{
     BlendMode, Color, ColorStop, Gradient, GradientKind, Hsb, ImageFilters, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternAlign, PatternPaint,
@@ -37,6 +39,19 @@ pub enum PickerTarget {
         /// A duo noise's second colour.
         secondary: bool,
     },
+    /// The colour of layout grid `index` of the layers, made with [`grid_target`].
+    Grid {
+        ids: Vec<NodeId>,
+        index: usize,
+        /// The list's other grids, in order, when it was opened: while the layers' list differs
+        /// from them (an undo reordered it), `index` may be another grid, and the picker closes.
+        others: Vec<figcraft_doc::LayoutGrid>,
+        /// Each layer's grid variable bindings (`layoutGrids/<i>/<field>`) when it was opened: a
+        /// reorder moves them too, so equal grids moved back show here.
+        bound: Vec<Vec<(String, figcraft_doc::VariableId)>>,
+        /// The document the layers are in (node ids repeat across open files).
+        document: u64,
+    },
     /// The fill of a character range of a text layer being edited.
     TextRange {
         id: NodeId,
@@ -57,6 +72,14 @@ pub enum PickerTarget {
     Ink {
         tool: figcraft_engine::ToolId,
     },
+    /// The background behind an Open overlay action's overlay: the action at `slot` of a layer's
+    /// interaction, written with `proto.action.set` as the panel's hex field does. It belongs to
+    /// `document` (its uid) and the interaction editor open on that interaction.
+    OverlayBackground {
+        slot: crate::proto_editor::Slot,
+        document: u64,
+        owner: OverlayOwner,
+    },
     /// A colour field of a plugin's panel or parameters form. A drag only shows `pending`; the
     /// plugin hears of the colour when the drag ends.
     PluginField {
@@ -66,12 +89,89 @@ pub enum PickerTarget {
     },
 }
 
+/// Snapshots of every layer an edit of an action slot writes to (the layers edited together), as
+/// the last accepted edit left them. Interactions have no persistent id, so a change to a list can
+/// put a different interaction or action in the same slot, even an equal one. Holding a snapshot
+/// makes any edit of its layer copy it, so the same snapshots mean no edit since; any other edit
+/// of those layers dismisses the picker.
+#[derive(Clone, Debug)]
+pub struct OverlayOwner(Vec<Arc<figcraft_doc::Node>>);
+
+impl OverlayOwner {
+    pub(crate) fn for_slot(app: &FigApp, slot: &crate::proto_editor::Slot) -> Option<Self> {
+        let doc = app.session.doc().ok()?;
+        crate::proto_panel::targets_for(app, slot.node).into_iter().map(|id| doc.node_arc(id).cloned()).collect::<Option<_>>().map(Self)
+    }
+}
+
+impl PartialEq for OverlayOwner {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+}
+
 /// The paints of colour style `id`.
 fn style_paints(doc: &figcraft_doc::Document, id: &str) -> Option<Vec<Paint>> {
     match &doc.style(id)?.kind {
         figcraft_doc::StyleKind::Paint { paints } => Some(paints.clone()),
         _ => None,
     }
+}
+
+/// The picker of grid `index` of `ids` in the active document, whose shared grid list is `list`.
+pub fn grid_target(app: &FigApp, ids: Vec<NodeId>, list: &[figcraft_doc::LayoutGrid], index: usize) -> PickerTarget {
+    let others = list.iter().enumerate().filter(|(k, _)| *k != index).map(|(_, g)| g.clone()).collect();
+    let (bound, document) = app.session.ds().map_or((Vec::new(), 0), |ds| (grid_bindings(&ds.doc, &ids), ds.uid));
+    PickerTarget::Grid { ids, index, others, bound, document }
+}
+
+/// Whether the open picker is grid `index` of `ids` in the active document (so its swatch
+/// refreshes the anchor without building a new target).
+pub(crate) fn is_grid_picker(app: &FigApp, ids: &[NodeId], index: usize) -> bool {
+    let uid = app.session.ds().map(|ds| ds.uid).ok();
+    matches!(&app.ui.picker, Some(PickerTarget::Grid { ids: i, index: k, document, .. }) if *k == index && i == ids && Some(*document) == uid)
+}
+
+/// Each of `ids`' layout grid variable bindings.
+fn grid_bindings(doc: &figcraft_doc::Document, ids: &[NodeId]) -> Vec<Vec<(String, figcraft_doc::VariableId)>> {
+    let prefix = format!("{}/", figcraft_engine::cmd::lists::BoundList::Grids.prefix());
+    ids.iter()
+        .map(|id| {
+            doc.node(*id)
+                .map_or_else(Vec::new, |n| n.bound.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| (k.clone(), v.clone())).collect())
+        })
+        .collect()
+}
+
+/// The grid list a [`PickerTarget::Grid`]'s layers share, while it, their grid bindings and the
+/// active document are still the ones it was opened on.
+fn grid_list(app: &FigApp, target: &PickerTarget) -> Option<Vec<figcraft_doc::LayoutGrid>> {
+    let PickerTarget::Grid { ids, index, others, bound, document } = target else { return None };
+    let ds = app.session.ds().ok().filter(|ds| ds.uid == *document)?;
+    let doc = &ds.doc;
+    let list = &doc.node(*ids.first()?)?.grids;
+    let same = ids.iter().all(|id| doc.node(*id).is_some_and(|n| n.grids == *list));
+    let unchanged =
+        *index < list.len() && list.len() == others.len() + 1 && list.iter().enumerate().filter(|(k, _)| k != index).map(|(_, g)| g).eq(others);
+    (same && unchanged && grid_bindings(doc, ids) == *bound).then(|| list.clone())
+}
+
+/// Keep an open grid picker on its grid after the panel moved or removed grids: `to` maps its old
+/// index to the new one (`None`: its grid went, and the picker closes, as it does in another file).
+pub(crate) fn follow_grid(app: &mut FigApp, to: impl FnOnce(usize) -> Option<usize>) {
+    let Some(PickerTarget::Grid { ids, index, document, .. }) = &app.ui.picker else { return };
+    let (ids, index, document) = (ids.clone(), *index, *document);
+    let list = app.session.ds().ok().filter(|ds| ds.uid == document).and_then(|ds| Some(ds.doc.node(*ids.first()?)?.grids.clone()));
+    let Some((new_index, list)) = to(index).zip(list) else {
+        close_picker(app);
+        return;
+    };
+    if new_index != index {
+        // The swatch's widget ID includes its grid index. Let the new row supply its anchor.
+        app.ui.picker_button_id = None;
+        app.ui.picker_button = None;
+    }
+    app.ui.picker = Some(grid_target(app, ids, &list, new_index));
 }
 
 /// The fills a text range paints with (its own, else the layer's).
@@ -106,6 +206,7 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
             list.get(*index).cloned()
         }
         PickerTarget::Effect { ids, index, secondary } => doc.node(*ids.first()?)?.effects.get(*index)?.color(*secondary).map(Paint::solid),
+        PickerTarget::Grid { index, .. } => Some(Paint::solid(grid_list(app, target)?.get(*index)?.color)),
         PickerTarget::TextRange { id, start, .. } => range_fills(doc, *id, *start)?.into_iter().next(),
         PickerTarget::Variable { id, mode } => match doc.variables.get_by_id(id)?.values.get(mode)? {
             figcraft_doc::VariableValue::Color(c) => {
@@ -120,6 +221,10 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
             let ink = app.session.tool.ink(*tool)?;
             Some(Paint::solid(ink.color.unwrap_or(figcraft_engine::tools::PENCIL_STROKE.0)))
         }
+        PickerTarget::OverlayBackground { slot, document, owner } => match owned_overlay(app, slot, *document, owner)? {
+            figcraft_doc::proto::Action::OpenOverlay { background, .. } => background.map(Paint::solid),
+            _ => None,
+        },
         PickerTarget::PluginField { plugin, control, pending } => {
             let hex = match pending {
                 Some(hex) => hex.clone(),
@@ -152,6 +257,13 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
             }
             ("effect.set", json!({"ids": ids, "index": index, "effect": e}))
         }
+        // The grid list the layers share, still the one the picker was opened on, with grid
+        // `index` in the new colour.
+        PickerTarget::Grid { ids, index, .. } => {
+            let mut grids = grid_list(app, target)?;
+            grids.get_mut(*index)?.color = paint.solid_color().unwrap_or(Color::BLACK);
+            ("node.set", json!({"ids": ids, "props": {"grids": grids}}))
+        }
         PickerTarget::TextRange { id, start, end } => ("text.style", json!({"id": id, "start": start, "end": end, "textFills": [paint]})),
         PickerTarget::Variable { id, mode } => {
             let c = paint.solid_color().unwrap_or(Color::BLACK);
@@ -168,7 +280,27 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
             let c = paint.solid_color().unwrap_or(Color::BLACK);
             ("tool.ink", json!({"tool": tool.id(), "color": c.to_css_hex()}))
         }
+        PickerTarget::OverlayBackground { slot, document, owner } => {
+            let mut action = owned_overlay(app, slot, *document, owner)?.clone();
+            let figcraft_doc::proto::Action::OpenOverlay { background: Some(bg), .. } = &mut action else { return None };
+            *bg = paint.solid_color().unwrap_or(*bg);
+            crate::proto_editor::set_action_command(app, slot, &action)
+        }
     })
+}
+
+/// The action at the picker's slot while it still belongs to the same file and interaction.
+fn owned_overlay<'a>(
+    app: &FigApp,
+    slot: &crate::proto_editor::Slot,
+    document: u64,
+    owner: &'a OverlayOwner,
+) -> Option<&'a figcraft_doc::proto::Action> {
+    if app.session.ds().ok()?.uid != document || OverlayOwner::for_slot(app, slot)? != *owner {
+        return None;
+    }
+    let node = owner.0.iter().find(|n| n.id == slot.node)?;
+    figcraft_engine::cmd::proto_actions::action_at(&node.interactions.get(slot.k)?.actions, &slot.path)
 }
 
 /// Write `paint` to the target. `live` edits are part of an ongoing drag.
@@ -182,12 +314,28 @@ fn write(app: &mut FigApp, target: &PickerTarget, paint: &Paint, live: bool) {
         app.ui.picker = Some(PickerTarget::PluginField { plugin, control, pending: live.then_some(hex) });
         return;
     }
+    // Multiple picker controls can write in one frame. Read the owner from the open picker so
+    // each write is checked against the last successful one, including earlier writes this frame.
+    let write_target = if let PickerTarget::OverlayBackground { slot, document, .. } = target {
+        let Some(open @ PickerTarget::OverlayBackground { slot: own_slot, document: own_doc, .. }) = &app.ui.picker else { return };
+        if slot != own_slot || document != own_doc {
+            return;
+        }
+        open
+    } else {
+        target
+    };
+    let Some((cmd, params)) = paint_command(app, write_target, paint) else { return };
     if live {
         let _ = app.session.begin_interaction("Color");
     }
-    let Some((cmd, params)) = paint_command(app, target, paint) else { return };
     if let Err(e) = app.session.execute(cmd, &params) {
         app.toast(e.to_string());
+    } else if let PickerTarget::OverlayBackground { slot, .. } = target
+        && let Some(result) = OverlayOwner::for_slot(app, slot)
+        && let Some(PickerTarget::OverlayBackground { owner, .. }) = &mut app.ui.picker
+    {
+        *owner = result;
     }
     // Drag previews (`live`) are not choices: a drag records only the colour it ends on. Not "an
     // interaction is open": editing text holds one, and its colour clicks are choices.
@@ -220,6 +368,12 @@ fn finish(app: &mut FigApp) {
 /// Finish the picker's edit. `record`: the colour it ends on is a choice for the recent colours
 /// (not when the picker was only closed because its layers went away or changed).
 fn finish_with(app: &mut FigApp, record: bool) {
+    if let Some(PickerTarget::Grid { document, .. }) = app.ui.picker
+        && !app.session.ds().is_ok_and(|ds| ds.uid == document)
+    {
+        finish_document(app, document);
+        return;
+    }
     if let Some(PickerTarget::PluginField { plugin, control, pending: Some(hex) }) = app.ui.picker.clone() {
         crate::plugins_ui::set_field(app, &plugin, &control, &hex);
         app.ui.picker = Some(PickerTarget::PluginField { plugin, control, pending: None });
@@ -243,7 +397,7 @@ fn finish_with(app: &mut FigApp, record: bool) {
     }
 }
 
-/// Finish an image picker interaction in its owning document after the active tab changed.
+/// Finish a colour interaction in its owning document after the active tab changed.
 fn finish_document(app: &mut FigApp, uid: u64) {
     if let Some(PickerTarget::PluginField { plugin, control, pending: Some(hex) }) = app.ui.picker.clone() {
         crate::plugins_ui::set_field(app, &plugin, &control, &hex);
@@ -1192,8 +1346,25 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     // rather than keep editing layers that are no longer selected. Image-adjustment paints are
     // retargeted first (`sync_picker_target`), and the same layers in another order stay open.
     let stale = match &target {
-        PickerTarget::Paint { ids, .. } | PickerTarget::Effect { ids, .. } => !same_layers(ids, &app.session.selection()),
+        PickerTarget::Paint { ids, .. } | PickerTarget::Effect { ids, .. } | PickerTarget::Grid { ids, .. } => {
+            !same_layers(ids, &app.session.selection())
+        }
         PickerTarget::TextRange { id, .. } => !app.session.selection().contains(id),
+        // An overlay background's picker belongs to its file and the interaction editor it was
+        // opened from: another tab, or that editor closed or out of view (the interface hidden),
+        // dismisses it. A colour drag held open in the file it came from is committed there.
+        // An edit of its layer made elsewhere: `current_paint` finds none.
+        PickerTarget::OverlayBackground { slot, document, .. } => {
+            let Some(ds) = app.session.ds().ok().filter(|d| d.uid == *document) else {
+                finish_document(app, *document);
+                clear_picker_ui(app);
+                return;
+            };
+            ds.view.ui_hidden
+                || app.ui.proto_editor_rect.is_none()
+                || !ds.selection.contains(&slot.node)
+                || crate::proto_panel::editor(ctx) != Some((slot.node, slot.k))
+        }
         PickerTarget::Ink { tool } => *tool != app.session.tool.tool,
         _ => false,
     };
@@ -1214,7 +1385,19 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         PickerTarget::PluginField { plugin, .. } => crate::plugins_ui::field_window(app, ctx, plugin).map(|r| pos2(r.min.x - 248.0, r.min.y)),
         _ => None,
     };
-    let open = beside.map(Open::At).unwrap_or_else(|| beside_design_panel(app, screen, app.ui.picker_button.map_or(140.0, |r| r.min.y)));
+    let top = app.ui.picker_button.map_or(140.0, |r| r.min.y);
+    // An overlay background is edited in the interaction editor, which sits beside the Design
+    // panel: the picker goes beside that editor rather than over it.
+    let editor = match &target {
+        PickerTarget::OverlayBackground { .. } => app.ui.proto_editor_rect,
+        _ => None,
+    };
+    let open = match (beside, editor) {
+        (Some(p), _) => Open::At(p),
+        (None, Some(r)) if app.ui.mirrored => Open::AnchorMirrored(pos2(r.max.x + 8.0, top)),
+        (None, Some(r)) => Open::Anchor(pos2(r.min.x - 8.0, top)),
+        (None, None) => beside_design_panel(app, screen, top),
+    };
     // The colour picker's own header — title 16 in, the X 8 in from the right — is the shared
     // popover's chrome now; the picker keeps its body. Its area id is [`window_id`], the one the
     // style picker looks up to tell a press in here from one outside.
@@ -1234,7 +1417,10 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     // Only the opening control is held out: any other sidebar or canvas press dismisses it.
     let mut held: Vec<Rect> = app.ui.picker_button.into_iter().collect();
     held.extend(crate::variable_ui::picker_rect(ctx));
-    let closed = pop.show(ctx, open, Hold { rects: &held, escape: false }, |ui| {
+    // A dropdown open as the picker draws takes this Escape: it closes itself in the body, which
+    // would otherwise leave the popover seeing none open and closing as well.
+    let escape = egui::Popup::is_any_open(ctx);
+    let closed = pop.show(ctx, open, Hold { rects: &held, escape }, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         // The eyedropper's colour goes to this picker's paint (a stroke, an effect, a gradient stop...).
         if let Some(c) = app.session.tool.picked.take() {
@@ -1244,10 +1430,12 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         if !matches!(
             target,
             PickerTarget::Effect { .. }
+                | PickerTarget::Grid { .. }
                 | PickerTarget::PageBackground
                 | PickerTarget::Variable { .. }
                 | PickerTarget::PluginField { .. }
                 | PickerTarget::Ink { .. }
+                | PickerTarget::OverlayBackground { .. }
         ) {
             paint_type_row(ui, app, &target, &mut paint);
         }
@@ -1255,10 +1443,12 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         if !matches!(
             target,
             PickerTarget::Effect { .. }
+                | PickerTarget::Grid { .. }
                 | PickerTarget::PageBackground
                 | PickerTarget::Variable { .. }
                 | PickerTarget::PluginField { .. }
                 | PickerTarget::Ink { .. }
+                | PickerTarget::OverlayBackground { .. }
         ) {
             blend_row(ui, app, &target, &mut paint);
         }
@@ -2083,3 +2273,7 @@ mod image_tests;
 #[cfg(test)]
 #[path = "colorpicker_retarget_tests.rs"]
 mod retarget_tests;
+
+#[cfg(test)]
+#[path = "colorpicker_grid_tests.rs"]
+mod grid_tests;
