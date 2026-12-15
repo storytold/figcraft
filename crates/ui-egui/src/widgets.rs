@@ -1006,7 +1006,9 @@ pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> O
     let value = value();
     let text = sync_field_owner(ui, id, value).0?;
     let cursor = egui::TextEdit::load_state(ui.ctx(), id.with("te")).and_then(|s| s.cursor.char_range());
-    let Some(text) = replay_typing(text, cursor.map(|r| (r.secondary.index.into(), r.primary.index.into())), &before) else {
+    let ctx = ui.ctx().clone();
+    let replayed = replay_typing(text, cursor.map(|r| (r.secondary.index.into(), r.primary.index.into())), &before, |t| ctx.copy_text(t));
+    let Some(text) = replayed else {
         // Escape before the press drops the edit, as in the field.
         clear_field_editor(ui, id);
         return None;
@@ -1015,10 +1017,11 @@ pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> O
 }
 
 /// Apply the typing in `events` to a one-line field's `text` with its selection `(anchor, caret)`
-/// (in characters; None: the caret at the end): text, paste, Backspace, Delete, Left, Right, Home,
-/// End and Select all, by character. None: Escape cancelled the edit.
+/// (in characters; None: the caret at the end): text, paste, cut and copy (their text goes to
+/// `copy`), Backspace, Delete, Left, Right, Home, End and Select all, by character. None: Escape
+/// cancelled the edit.
 // shortcut: word-wise moves and deletes go by character, and Up/Down steps are not replayed; replay those if a field's click-away needs them.
-pub(crate) fn replay_typing(text: String, cursor: Option<(usize, usize)>, events: &[egui::Event]) -> Option<String> {
+pub(crate) fn replay_typing(text: String, cursor: Option<(usize, usize)>, events: &[egui::Event], mut copy: impl FnMut(String)) -> Option<String> {
     let mut chars: Vec<char> = text.chars().collect();
     let (mut anchor, mut caret) = cursor.unwrap_or((chars.len(), chars.len()));
     (anchor, caret) = (anchor.min(chars.len()), caret.min(chars.len()));
@@ -1031,6 +1034,15 @@ pub(crate) fn replay_typing(text: String, cursor: Option<(usize, usize)>, events
         };
         match e {
             egui::Event::Text(t) | egui::Event::Paste(t) => caret = put(&mut chars, t),
+            egui::Event::Cut | egui::Event::Copy => {
+                if lo < hi {
+                    copy(chars[lo..hi].iter().collect());
+                }
+                if matches!(e, egui::Event::Copy) {
+                    continue;
+                }
+                caret = put(&mut chars, "");
+            }
             egui::Event::Key { key, pressed: true, modifiers, .. } => {
                 let len = chars.len();
                 let to = match key {

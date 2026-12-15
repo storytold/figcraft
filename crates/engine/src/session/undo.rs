@@ -97,6 +97,30 @@ impl Session {
         Ok(())
     }
 
+    /// Step a settling gesture of the document shown aside for an edit of another's (a command or
+    /// a group, outside the gesture's own): the document goes back to where the gesture began, so
+    /// that edit is made there and recorded as a step of its own. What to [`resume`](Self::resume_gesture).
+    pub(crate) fn set_gesture_aside(&mut self) -> Option<(u64, String)> {
+        if self.in_gesture || self.group_depth > 0 {
+            return None;
+        }
+        let ds = self.ds_mut().ok()?;
+        let it = ds.interaction.take_if(|it| it.settles)?;
+        (ds.doc, ds.selection) = (it.doc, it.selection);
+        ds.revision += 1;
+        Some((ds.uid, it.label))
+    }
+
+    /// Start a gesture [set aside](Self::set_gesture_aside) again, from the document as the edit
+    /// left it, while its document is still the one shown.
+    pub(crate) fn resume_gesture(&mut self, aside: Option<(u64, String)>) {
+        if let Some((uid, label)) = aside
+            && self.ds().is_ok_and(|d| d.uid == uid)
+        {
+            let _ = self.begin_settling_interaction(&label);
+        }
+    }
+
     /// Run a command as part of the open gesture: it does not end a settling one.
     pub fn execute_in_gesture(&mut self, id: &str, params: &Value) -> Result<Value> {
         let outer = std::mem::replace(&mut self.in_gesture, true);
@@ -416,7 +440,11 @@ impl Session {
     /// then carries on unwinding).
     pub fn grouped<T>(&mut self, label: &str, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.ds()?;
-        self.checkpointed(Some(label), f)
+        // A group of another's (`command.batch`) is a step of its own, apart from a settling gesture.
+        let aside = self.set_gesture_aside();
+        let result = self.checkpointed(Some(label), f);
+        self.resume_gesture(aside);
+        result
     }
 
     /// Without a label, only roll back failures: leave successful steps' history to the outer group.

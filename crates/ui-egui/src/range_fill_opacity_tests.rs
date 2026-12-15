@@ -477,15 +477,20 @@ fn opening_another_page_file_or_tab_commits_the_typed_opacity() {
 fn typing_in_the_frame_of_the_click_away_is_committed_too() {
     type_and_navigate("Other file", Role::Tab, "5", vec![Event::Text("0".into())]);
     // A correction: 55, Backspace, 0.
-    let backspace = Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
-    type_and_navigate("Other file", Role::Tab, "55", vec![backspace, Event::Text("0".into())]);
+    let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    type_and_navigate("Other file", Role::Tab, "55", vec![key(Key::Backspace, Modifiers::NONE), Event::Text("0".into())]);
+    // 550: the first digit selected and cut.
+    type_and_navigate("Other file", Role::Tab, "550", vec![key(Key::Home, Modifiers::NONE), key(Key::ArrowRight, Modifiers::SHIFT), Event::Cut]);
 }
 
 #[test]
 fn replaying_typing_edits_at_the_caret_and_selection() {
     let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
     let text = |t: &str| Event::Text(t.into());
-    let replay = |s: &str, cursor, events: &[Event]| crate::widgets::replay_typing(s.into(), cursor, events);
+    let replay = |s: &str, cursor, events: &[Event]| crate::widgets::replay_typing(s.into(), cursor, events, |_| ());
+    let mut copied = Vec::new();
+    let cut = crate::widgets::replay_typing("550".into(), Some((3, 1)), &[Event::Copy, Event::Cut], |t| copied.push(t));
+    assert_eq!((cut.unwrap(), copied), ("5".to_string(), vec!["50".to_string(), "50".to_string()]), "cut and copy take the selection");
     assert_eq!(replay("55%", None, &[key(Key::Backspace, Modifiers::NONE), key(Key::Backspace, Modifiers::NONE), text("0")]).unwrap(), "50");
     assert_eq!(replay("75%", Some((0, 3)), &[text("2")]).unwrap(), "2", "typing replaces the selection");
     assert_eq!(replay("5%", Some((2, 2)), &[key(Key::Home, Modifiers::NONE), key(Key::Delete, Modifiers::NONE), text("8")]).unwrap(), "8%");
@@ -496,6 +501,13 @@ fn replaying_typing_edits_at_the_caret_and_selection() {
 
 #[test]
 fn edits_made_elsewhere_during_a_scrub_stay_with_undo_steps_of_their_own() {
+    for batched in [false, true] {
+        edits_made_elsewhere_during_a_scrub(batched);
+    }
+}
+
+/// Recolour the range and rename another layer mid-drag, each as a command or both in a batch.
+fn edits_made_elsewhere_during_a_scrub(batched: bool) {
     let mut s = Session::new();
     let r = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 200, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap());
     let t = NodeId(s.execute("text.create", &json!({"text": "Hello world", "x": 0, "y": 0})).unwrap()["id"].as_u64().unwrap());
@@ -513,26 +525,35 @@ fn edits_made_elsewhere_during_a_scrub_stay_with_undo_steps_of_their_own() {
     assert!(paint_at(&u, t, 1).opacity < 1.0, "the scrub is live");
     // The range's colour and another layer's name change while the pointer is down.
     let colour = json!({"id": t, "start": 1, "end": 4, "textFills": [{"type": "solid", "color": "#FF0000"}]});
-    u.app.session.execute("text.style", &colour).unwrap();
-    u.app.session.execute("node.set", &json!({"id": r, "props": {"name": "Renamed"}})).unwrap();
+    let rename = json!({"id": r, "props": {"name": "Renamed"}});
+    if batched {
+        let commands = json!([{"command": "text.style", "params": colour}, {"command": "node.set", "params": rename}]);
+        u.app.session.execute("command.batch", &json!({"commands": commands})).unwrap();
+    } else {
+        u.app.session.execute("text.style", &colour).unwrap();
+        u.app.session.execute("node.set", &rename).unwrap();
+    }
     let to = pos2(from.x - 30.0, from.y);
     u.frame(vec![Event::PointerMoved(to)]);
     u.frame(vec![press(false, to)]);
     u.frame(vec![]);
     let p = paint_at(&u, t, 1);
-    assert!(p.opacity < 1.0 && red(&p), "the scrub and the colour both stay: {p:?}");
-    assert_eq!(name(&u), "Renamed", "the rename stays through the scrub");
-    assert_eq!(u.app.session.undo_labels(3)[0], "Opacity", "the scrub is the latest step");
+    assert!(p.opacity < 1.0 && red(&p), "batched: {batched}: the scrub and the colour both stay: {p:?}");
+    assert_eq!(name(&u), "Renamed", "batched: {batched}: the rename stays through the scrub");
+    assert_eq!(u.app.session.undo_labels(3)[0], "Opacity", "batched: {batched}: the scrub is the latest step");
 
     u.app.session.execute("edit.undo", &json!({})).unwrap();
     let p = paint_at(&u, t, 1);
-    assert!(p.opacity == 1.0 && red(&p), "undo takes back the whole scrub and keeps the colour: {p:?}");
-    assert_eq!(name(&u), "Renamed", "and keeps the rename");
+    assert!(p.opacity == 1.0 && red(&p), "batched: {batched}: undo takes back the whole scrub and keeps the colour: {p:?}");
+    assert_eq!(name(&u), "Renamed", "batched: {batched}: and keeps the rename");
     u.app.session.execute("edit.undo", &json!({})).unwrap();
-    assert_ne!(name(&u), "Renamed", "the rename is a step of its own");
-    assert!(red(&paint_at(&u, t, 1)));
-    u.app.session.execute("edit.undo", &json!({})).unwrap();
-    assert!(!red(&paint_at(&u, t, 1)), "and so is the colour");
+    assert_ne!(name(&u), "Renamed", "batched: {batched}: the rename has a step");
+    // A batch is one step: the colour went with the rename.
+    assert_eq!(red(&paint_at(&u, t, 1)), !batched);
+    if !batched {
+        u.app.session.execute("edit.undo", &json!({})).unwrap();
+        assert!(!red(&paint_at(&u, t, 1)), "and so has the colour");
+    }
 }
 
 /// Whether character `i` of text `t` has fills of its own rather than the layer's.

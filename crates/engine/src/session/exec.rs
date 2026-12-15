@@ -287,23 +287,11 @@ impl Session {
             self.settle_click()?;
         }
         // An edit of another's during a settling gesture is made on the document as the gesture
-        // found it and kept as an undo step of its own; the gesture starts again after it.
-        let mut set_aside = None;
-        if spec.history
-            && !self.in_gesture
-            && self.exec_depth == 1
-            && self.group_depth == 0
-            && let Ok(ds) = self.ds_mut()
-            && let Some(it) = ds.interaction.take_if(|it| it.settles)
-        {
-            (ds.doc, ds.selection) = (it.doc, it.selection);
-            ds.revision += 1;
-            set_aside = Some(it.label);
-        }
+        // found it and kept as an undo step of its own; the gesture starts again after it. (A
+        // group such as `command.batch` does the same as it begins: [`Session::grouped`].)
+        let aside = if spec.history && self.exec_depth == 1 { self.set_gesture_aside() } else { None };
         let result = self.execute_edit(spec, id, params);
-        if let Some(label) = set_aside {
-            let _ = self.begin_settling_interaction(&label);
-        }
+        self.resume_gesture(aside);
         result
     }
 
