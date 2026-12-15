@@ -658,8 +658,8 @@ fn set_variable_fields(app: &mut FigApp, ui: &mut Ui, cx: &Cx, slot: &Slot, vari
 fn set_variable_color_field(app: &mut FigApp, ui: &mut Ui, slot: &Slot, c: Color, w: f32) {
     // The new colour and, from a scrub, whether the scrub is over.
     let mut new: Option<(Color, Option<bool>)> = None;
-    let Ok(ds) = app.session.ds() else { return };
-    let id = |what| color_field_id(ds.uid, slot, what);
+    let Ok(uid) = app.session.ds().map(|ds| ds.uid) else { return };
+    let id = |what| color_field_id(uid, slot, what);
     let (swatch, opacity) = widgets::paint_field(ui, id("proto_set_swatch"), id("proto_set_opacity"), &Paint::solid(c), w, |child, text_r| {
         if let Some(h) =
             widgets::text_field_inline_named(child, id("proto_set_value"), &c.to_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0), tr("Hex"))
@@ -674,9 +674,31 @@ fn set_variable_color_field(app: &mut FigApp, ui: &mut Ui, slot: &Slot, c: Color
         crate::colorpicker::bind_set_variable(app);
     }
     let alpha = |v: f64| c.with_alpha((v / 100.0).clamp(0.0, 1.0) as f32);
+    // This press's scrub: Some(true) while it writes, Some(false) once its undo step was ended
+    // under it (an undo, a command, an edit from elsewhere). The rest of that drag is then dropped,
+    // so its release doesn't write the dragged value back over what took its place.
+    let drag_id = id("proto_set_opacity").with("drag");
+    let drag = ui.ctx().data(|d| d.get_temp::<bool>(drag_id));
+    let scrubbing = app.session.ds().ok().and_then(|d| d.interaction.as_ref()).is_some_and(|i| i.label == SCRUB_LABEL);
     match opacity {
         Some(FieldEdit::Set(v)) => new = Some((alpha(v), None)),
-        Some(FieldEdit::Scrub(v, done)) => new = Some((alpha(v), Some(done))),
+        Some(FieldEdit::Scrub(v, done)) => {
+            let cut = drag == Some(false) || drag == Some(true) && !scrubbing;
+            ui.ctx().data_mut(|d| {
+                if done {
+                    d.remove_temp::<bool>(drag_id);
+                } else {
+                    d.insert_temp(drag_id, !cut);
+                }
+            });
+            if !cut {
+                new = Some((alpha(v), Some(done)));
+            }
+        }
+        // A press whose release the field never saw.
+        None if drag.is_some() && !ui.input(|i| i.pointer.any_down()) => {
+            ui.ctx().data_mut(|d| d.remove_temp::<bool>(drag_id));
+        }
         None => {}
     }
     let Some((n, scrub)) = new else { return };
@@ -727,8 +749,8 @@ pub fn end_orphan_scrub(app: &mut FigApp, ctx: &egui::Context) {
 
 /// Close the undo step an opacity scrub of a set variable colour holds open in the file in front,
 /// if one is: a command that interrupts the scrub (a shortcut, an arrow nudge, Delete removing the
-/// interaction, a control call) is then a step of its own, and a scrub that goes on starts another.
-/// True when one was open.
+/// interaction, an undo) is then a step of its own, and the rest of that drag is dropped. True
+/// when one was open.
 pub fn end_scrub_step(session: &mut figcraft_engine::Session) -> bool {
     let open = session.ds().ok().and_then(|d| d.interaction.as_ref()).is_some_and(|i| i.label == SCRUB_LABEL);
     if open {
@@ -737,25 +759,39 @@ pub fn end_scrub_step(session: &mut figcraft_engine::Session) -> bool {
     open
 }
 
-/// Run `f` (a control call) apart from an opacity scrub going on in the file in front: the scrub
-/// is settled first, so an edit, a batch or an undo `f` makes comes after the scrub's own step.
-/// When `f` changed neither the document nor its history (a read), the scrub goes on as one step.
-pub fn apart_from_scrub<T>(session: &mut figcraft_engine::Session, f: impl FnOnce(&mut figcraft_engine::Session) -> T) -> T {
-    let Some(scrub) = session.ds().ok().and_then(|d| d.interaction.clone()).filter(|i| i.label == SCRUB_LABEL) else { return f(session) };
-    let steps = |s: &figcraft_engine::Session| s.ds().map_or(0, |d| d.history.undo.len());
-    let before = steps(session);
-    let _ = session.commit_interaction();
-    let (doc, depth, after) = (session.ds().ok().map(|d| d.doc.clone()), session.undo_depth(), steps(session));
-    let r = f(session);
-    // Only the scrub's own step was added since (a shared file keeps its history elsewhere).
-    let read = after == before + 1
-        && steps(session) == after
-        && session.undo_depth() == depth
-        && session.ds().ok().zip(doc).is_some_and(|(d, doc)| std::sync::Arc::ptr_eq(&d.doc, &doc));
-    if read && let Ok(ds) = session.ds_mut() {
-        ds.history.undo.pop();
-        ds.interaction = Some(scrub);
+/// Run `f`, control call `cmd`, apart from an opacity scrub going on in the file in front. An undo
+/// or redo comes after the scrub's step: the scrub is settled first. Anything else runs inside the
+/// scrub, so a read leaves it one step; an edit it made (alone or in a batch) is then split off
+/// as a step of its own after the scrub's.
+pub fn apart_from_scrub<T>(session: &mut figcraft_engine::Session, cmd: &str, f: impl FnOnce(&mut figcraft_engine::Session) -> T) -> T {
+    let open = |d: &figcraft_engine::DocState| d.interaction.as_ref().is_some_and(|i| i.label == SCRUB_LABEL);
+    let Some((uid, before)) = session.ds().ok().filter(|d| open(d)).map(|d| (d.uid, d.doc.clone())) else { return f(session) };
+    if matches!(cmd, "edit.undo" | "edit.redo") {
+        end_scrub_step(session);
+        return f(session);
     }
+    let r = f(session);
+    let Some(index) = session.docs.iter().position(|d| d.uid == uid) else { return r };
+    let ds = &session.docs[index];
+    if !open(ds) || std::sync::Arc::ptr_eq(&ds.doc, &before) {
+        return r;
+    }
+    // The call edited the file: the scrub's step ends where the call began, the call's own after it.
+    let (after, shown) = (ds.doc.clone(), session.active);
+    session.active = index;
+    if let Ok(ds) = session.ds_mut() {
+        ds.doc = before;
+    }
+    let _ = session.commit_interaction();
+    let label = figcraft_engine::find_command(cmd).map_or(cmd, |c| c.label);
+    let began = session.begin_interaction(label).is_ok();
+    if let Ok(ds) = session.ds_mut() {
+        ds.doc = after;
+    }
+    if began {
+        let _ = session.commit_interaction();
+    }
+    session.active = shown;
     r
 }
 

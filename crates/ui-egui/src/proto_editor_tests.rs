@@ -529,11 +529,19 @@ fn control(u: &mut Ui, command: &str, params: Value) {
 }
 
 /// A control call that only reads, in the middle of an opacity scrub, leaves the whole drag one
-/// undo step: a read-only command, and the read form of one that can also edit.
+/// undo step: a read-only command, the read form of one that can also edit, and a read in a file
+/// whose undo history is full.
 #[test]
 fn a_control_read_during_an_opacity_scrub_keeps_it_one_undo_step() {
-    for (command, params) in [("node.get", json!({"id": "BTN"})), ("proto.settings", json!({}))] {
+    for (command, params, full) in
+        [("node.get", json!({"id": "BTN"}), false), ("proto.settings", json!({}), false), ("node.get", json!({"id": "BTN"}), true)]
+    {
         let (mut u, btn, slot) = color_action();
+        if full {
+            u.run("object.rename", json!({"ids": [btn], "name": "Renamed"}));
+            let history = &mut u.app.session.ds_mut().unwrap().history;
+            history.limit = history.undo.len();
+        }
         let (scrubbed, at) = start_opacity_scrub(&mut u, btn, &slot);
         let params = if params["id"] == "BTN" { json!({"id": btn}) } else { params };
         control(&mut u, command, params);
@@ -581,7 +589,72 @@ fn a_control_undo_during_an_opacity_scrub_takes_back_the_scrub() {
     control(&mut u, "edit.undo", json!({}));
     assert_eq!(set_value(&u, btn), json!("#11223344"), "the undo takes back the opacity");
     assert_eq!(name(&u), "Renamed", "and leaves the step before it");
-    u.button(at, false);
+    // The rest of the drag is dropped: its release doesn't write the dragged opacity back.
+    u.frame(vec![Event::PointerMoved(at + egui::vec2(10.0, 0.0))]);
+    u.button(at + egui::vec2(10.0, 0.0), false);
+    u.frames(2, Vec::new);
+    assert_eq!(set_value(&u, btn), json!("#11223344"), "the release leaves the undone opacity");
+    assert!(u.app.session.undo_depth().1 > 0, "and the step to redo");
+}
+
+/// A control edit replaces the colour action in the middle of an opacity scrub: the rest of the
+/// drag leaves the replacement's colour alone.
+#[test]
+fn replacing_the_action_during_an_opacity_scrub_leaves_the_replacement_alone() {
+    let (mut u, btn, slot) = color_action();
+    let (_, at) = start_opacity_scrub(&mut u, btn, &slot);
+    let action = json!({"type": "setVariable", "variable": "tint", "value": "#55667788"});
+    control(&mut u, "proto.action.set", json!({"ids": [btn], "index": 0, "path": [0], "action": action}));
+    for k in 1..=3 {
+        u.frame(vec![Event::PointerMoved(at + egui::vec2(10.0 * k as f32, 0.0))]);
+    }
+    u.button(at + egui::vec2(30.0, 0.0), false);
+    u.frames(2, Vec::new);
+    assert_eq!(set_value(&u, btn), json!("#55667788"), "the replacement keeps its alpha");
+}
+
+/// A file shared live keeps its undo history with the session: a read through the control channel
+/// in the middle of an opacity scrub still leaves the drag one undo step there.
+#[test]
+fn a_control_read_during_an_opacity_scrub_in_a_shared_file_keeps_it_one_undo_step() {
+    let (mut h, btn) = crate::live_tests::Harness::new();
+    let ex = |h: &mut crate::live_tests::Harness, c: &str, p: Value| h.app.session.execute(c, &p).unwrap();
+    ex(&mut h, "variable.createCollection", json!({"name": "State"}));
+    ex(&mut h, "variable.create", json!({"collection": "State", "name": "tint", "type": "color", "value": "#0D6EFD"}));
+    ex(&mut h, "proto.interaction.add", json!({"id": btn, "action": {"type": "setVariable", "variable": "tint", "value": "#11223344"}}));
+    h.joined();
+    h.sync();
+    ex(&mut h, "select.set", json!({"ids": [btn]}));
+    h.app.ui.right_tab = crate::RightTab::Prototype;
+    crate::proto_panel::open_editor(&h.ctx, Some((btn, 0)));
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("proto_open_action", btn, 0usize)), vec![0usize]));
+    h.frames(3);
+    let value = |h: &crate::live_tests::Harness| match &h.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions[0] {
+        Action::SetVariable { value, .. } => value.clone(),
+        a => panic!("{a:?}"),
+    };
+    let slot = Slot { node: btn, k: 0, path: vec![0] };
+    let lead = crate::proto_editor::color_field_id(h.app.session.ds().unwrap().uid, &slot, "proto_set_opacity").with("lead");
+    let at = h.ctx.read_response(lead).expect("the opacity field shows").rect.center();
+    let button = |pressed, p| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.frame(vec![Event::PointerMoved(at)]);
+    h.frame(vec![Event::PointerMoved(at), button(true, at)]);
+    for k in 1..=4 {
+        h.frame(vec![Event::PointerMoved(at + egui::vec2(10.0 * k as f32, 0.0))]);
+    }
+    let scrubbed = value(&h);
+    assert_ne!(scrubbed, json!("#11223344"), "the scrub changes the alpha");
+    let ctx = h.ctx.clone();
+    crate::control::handle(&mut h.app, &ctx, "engine.execute", &json!({"command": "node.get", "params": {"id": btn}})).unwrap();
+    for k in 5..=7 {
+        h.frame(vec![Event::PointerMoved(at + egui::vec2(10.0 * k as f32, 0.0))]);
+    }
+    assert_ne!(value(&h), scrubbed, "the drag goes on after the read");
+    let end = at + egui::vec2(70.0, 0.0);
+    h.frame(vec![Event::PointerMoved(end), button(false, end)]);
+    h.frames(2);
+    assert!(h.app.session.undo().unwrap());
+    assert_eq!(value(&h), json!("#11223344"), "one undo takes back the whole drag");
 }
 
 /// Two interactions on the layer set the colour at the same place: deleting the first while its
