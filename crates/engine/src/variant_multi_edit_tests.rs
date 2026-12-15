@@ -1411,3 +1411,30 @@ fn a_style_set_as_a_property_replaces_the_counterparts_whole_paint() {
     ex(&mut s, "node.set", json!({"ids": [bg_s], "props": {"fillStyle": null}}));
     assert_eq!(node(&s, bg_l).styles.fill, None, "unlinking reaches it too");
 }
+
+/// A checkpoint while typing in one variant (an edit made beside the typing, such as a selected
+/// range's fill opacity) sends the text to the other variants as ending the edit does, in a step
+/// of its own, and the editing goes on with the same selection.
+#[test]
+fn a_checkpoint_sends_the_typing_to_the_other_variants_in_a_step_of_its_own() {
+    use crate::canvas::textedit;
+    let mut s = Session::new();
+    let [small, large, _] = set(&mut s);
+    let (label_s, label_l) = (layer(&s, small, "Label"), layer(&s, large, "Label"));
+    ex(&mut s, "component.multiEditVariants", json!({"on": true}));
+    textedit::begin(&mut s, label_s, Some(1), false).unwrap();
+    textedit::insert(&mut s, "!").unwrap();
+    let steps = s.undo_depth().0;
+    assert!(textedit::checkpoint(&mut s).unwrap());
+    assert_eq!(text(&s, label_l).characters, "S!", "the typing reached the other variant");
+    assert_eq!(s.undo_depth().0, steps + 1, "a step of its own");
+    let te = s.ds().unwrap().text_edit.clone().expect("still editing");
+    assert_eq!((te.id, te.anchor, te.caret), (label_s, 2, 2));
+    textedit::resume(&mut s).unwrap();
+    textedit::insert(&mut s, "?").unwrap();
+    textedit::end(&mut s).unwrap();
+    assert_eq!(text(&s, label_l).characters, "S!?", "what was typed after it goes over too");
+    assert_eq!(s.undo_depth().0, steps + 2);
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!((text(&s, label_s).characters, text(&s, label_l).characters), ("S!".into(), "S!".into()), "one step back");
+}

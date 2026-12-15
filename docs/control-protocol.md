@@ -250,7 +250,7 @@ layout (including grid `columnTracks` / `rowTracks`), sizing, `minWidth` / `maxW
 `minHeight` / `maxHeight`, `absolute`, constraints (children of plain frames and absolute
 children), `gridCell` (a grid auto layout child's column, row and spans), clip, text properties,
 component/instance links, overrides, `slot` (a slot layer's property name), boundVariables, interactions, exports,
-`devStatus` (handoff status), `devChanged` (changed since it was marked ready for dev),
+`devStatus` (handoff status), `devChanged` (changed since it was marked ready for dev or completed),
 `textAlignVertical`, `textCase`, `paragraphSpacing`, `paragraphIndent`, `features` (OpenType
 toggles), `startCap` and `endCap` (when not none), `variableModes` (a frame's collection → mode),
 `propertyReferences` (which component property controls a field), `exposedInstance`,
@@ -466,7 +466,7 @@ message index of the open thread to edit, 0 for the first; `null` stops), `prese
 the presenter shows the presented frame's comments, also Shift+C there). Developer Mode: `devCompare` (a
 frame or section id opens the Compare changes view, like `dev.compare {id, show:
 true}`; `null` closes it) with `devCompareVersion` (a version id to compare with; `null`: when it
-was marked ready for dev), `devCompareMode` (`sideBySide|overlay`) and `devCompareSplit` (the
+was marked ready for dev or completed), `devCompareMode` (`sideBySide|overlay`) and `devCompareSplit` (the
 overlay slider, 0–1), `annotationFilter` (`all`, `none` for uncategorised, or a category id or name:
 the annotations the canvas shows). `versionCompare` (`{from?, to?}`, version ids, left out or `null` for the current file, opens the window comparing two versions, like `version.compare {from, to, show: true}`; `null` closes it) with `versionCompareMode` (`sideBySide|overlay`). `resetFrameStats` (true: start `framesDrawn`,
 `frameTimes` and `repaintCauses` over). `notices` (true opens the tab bar's notifications list,
