@@ -54,6 +54,7 @@ pub struct Job {
     webm: bool,
     setting: ExportSetting,
     scale: Option<f64>,
+    fps: Option<u32>,
     path: Option<PathBuf>,
 }
 
@@ -68,7 +69,8 @@ impl Job {
         let (setting, sized) =
             if webm { (export_setting(p, "png")?, p.get("size").is_some_and(|v| !v.is_null())) } else { (ExportSetting::default(), false) };
         let scale = (!sized).then(|| num(p, "scale").unwrap_or(1.0));
-        Ok(Job { doc: Arc::clone(&s.ds()?.doc), page, ids, webm, setting, scale, path: string(p, "path").map(PathBuf::from) })
+        let fps = super::export_fps(CMD, p, TimelineSettings::MAX_FPS)?;
+        Ok(Job { doc: Arc::clone(&s.ds()?.doc), page, ids, webm, setting, scale, fps, path: string(p, "path").map(PathBuf::from) })
     }
 
     /// The job, writing its video to `path`.
@@ -82,9 +84,9 @@ impl Job {
     pub fn run(self, progress: &dyn Fn(u32, u32)) -> Result<Value> {
         let (doc, page, ids) = (&self.doc, self.page, &self.ids);
         let v = if self.webm {
-            webm(doc, page, ids, self.setting, self.scale, progress)?
+            webm(doc, page, ids, self.setting, self.scale, self.fps, progress)?
         } else {
-            mp4(doc, page, ids, self.scale.unwrap_or(1.0), progress)?
+            mp4(doc, page, ids, self.scale.unwrap_or(1.0), self.fps, progress)?
         };
         let mut r = json!({"format": if self.webm { "webm" } else { "mp4" }, "frames": v.frames, "fps": v.fps, "width": v.width, "height": v.height});
         if self.webm {
@@ -122,10 +124,11 @@ fn deliver(path: Option<PathBuf>, bytes: &[u8], mut r: Value) -> Result<Value> {
 }
 
 /// `ids` (on `page`: its top-level layers, or one layer) as an MP4 of the page's timeline at
-/// `scale`; refused with the reason when nothing they show is animated or past the budgets.
-/// `progress` hears (frames drawn, frames in all) after each frame.
-pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], scale: f64, progress: &dyn Fn(u32, u32)) -> Result<Video> {
-    let frames = Frames::new(doc, page, ids, ExportSetting::default(), Some(scale))?;
+/// `scale` and `fps` frames a second (else the timeline's rate); refused with the reason when
+/// nothing they show is animated or past the budgets. `progress` hears (frames drawn, frames in
+/// all) after each frame.
+pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], scale: f64, fps: Option<u32>, progress: &dyn Fn(u32, u32)) -> Result<Video> {
+    let frames = Frames::new(doc, page, ids, ExportSetting::default(), Some(scale), fps)?;
     let timeline = frames.timeline;
     let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Aac)?;
     let mut video = Mp4Encoder::with_sound(frames.width, frames.height, timeline.fps, sound).map_err(EngineError::Other)?;
@@ -138,15 +141,26 @@ pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], scale: f64, progress: &
     Ok(Video { bytes, frames: frames.count, fps: timeline.fps, duration_ms: timeline.duration_ms, width, height, warnings })
 }
 
-/// `ids` (on `page`) drawn with `setting` as a VP9 WebM of the page's timeline at `scale`, else at
-/// the setting's size of the area the frames cover, with the page's sound as Opus; refused as
-/// [`mp4`] is. `progress` hears (frames drawn, frames in all) after each frame.
-pub fn webm(doc: &Document, page: NodeId, ids: &[NodeId], setting: ExportSetting, scale: Option<f64>, progress: &dyn Fn(u32, u32)) -> Result<Video> {
-    let frames = Frames::new(doc, page, ids, setting, scale)?;
+/// `ids` (on `page`) drawn with `setting` as a VP9 WebM of the page's timeline at `fps` frames a
+/// second (else the timeline's rate) and `scale`, else at the setting's size of the area the
+/// frames cover, with the page's sound as Opus; refused as [`mp4`] is. `progress` hears (frames
+/// drawn, frames in all) after each frame.
+pub fn webm(
+    doc: &Document,
+    page: NodeId,
+    ids: &[NodeId],
+    setting: ExportSetting,
+    scale: Option<f64>,
+    fps: Option<u32>,
+    progress: &dyn Fn(u32, u32),
+) -> Result<Video> {
+    let frames = Frames::new(doc, page, ids, setting, scale, fps)?;
     let timeline = frames.timeline;
     let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Opus)?;
     let encode_err = |e: String| EngineError::Other(format!("WebM export failed: {e}"));
-    let mut out = WebmWriter::with_sound(frames.width, frames.height, timeline.fps, sound).map_err(encode_err)?;
+    // The last frame ends with the timeline, sound or not: at a rate it isn't whole frames at, cut short.
+    let mut out =
+        WebmWriter::for_timeline(frames.width, frames.height, timeline.fps, sound, Some(u64::from(timeline.duration_ms))).map_err(encode_err)?;
     for i in 0..frames.count {
         out.push(&frames.render(i)?).map_err(encode_err)?;
         progress(i + 1, frames.count);
@@ -187,8 +201,8 @@ fn soundtrack(doc: &Document, page: NodeId, duration_ms: u32, codec: CodecId) ->
     Ok((sound, warnings))
 }
 
-/// The frames of a video export: `ids` through the page's timeline, one per frame of its rate,
-/// all over one area.
+/// The frames of a video export: `ids` through the page's timeline, one per frame of the video's
+/// rate, all over one area.
 pub struct Frames<'a> {
     doc: &'a Document,
     page: NodeId,
@@ -196,6 +210,7 @@ pub struct Frames<'a> {
     setting: ExportSetting,
     area: Rect,
     scale: f64,
+    /// The page's timeline at the video's rate: its own, or the one the export chose.
     pub timeline: TimelineSettings,
     /// How many, and their size in pixels.
     pub count: u32,
@@ -205,9 +220,10 @@ pub struct Frames<'a> {
 
 impl<'a> Frames<'a> {
     /// `ids` (on `page`: its top-level layers, or one layer) drawn with `setting` at `scale`, else
-    /// at the setting's size of the area all frames cover; refused with the reason when nothing
-    /// they show is animated or past the budgets.
-    pub fn new(doc: &'a Document, page: NodeId, ids: &'a [NodeId], setting: ExportSetting, scale: Option<f64>) -> Result<Self> {
+    /// at the setting's size of the area all frames cover, `fps` frames a second (else the
+    /// timeline's rate); refused with the reason when nothing they show is animated or past the
+    /// budgets.
+    pub fn new(doc: &'a Document, page: NodeId, ids: &'a [NodeId], setting: ExportSetting, scale: Option<f64>, fps: Option<u32>) -> Result<Self> {
         if let Some(scale) = scale
             && !(scale.is_finite() && scale > 0.0 && scale <= ExportSize::MAX_SCALE)
         {
@@ -222,7 +238,9 @@ impl<'a> Frames<'a> {
             };
             return Err(bad(CMD, format!("{what}: add keyframes or an animation clip on the timeline first")));
         }
-        let timeline = doc.timelines.get(&page).copied().unwrap_or_default();
+        let mut timeline = doc.timelines.get(&page).copied().unwrap_or_default();
+        // A rate chosen for the video samples the same timeline more or less often; the document keeps its own.
+        timeline.fps = fps.unwrap_or(timeline.fps);
         let count = timeline.frame_count();
         if count > MAX_FRAMES {
             return Err(bad(

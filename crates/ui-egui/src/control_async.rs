@@ -141,15 +141,10 @@ fn finish(app: &mut FigApp, done: DoneSave) {
     }
 }
 
-/// Export the current page's Motion timeline as a video in `format` (`mp4` or `webm`) to `path` on
-/// a worker thread, from a snapshot of the document: the window stays responsive, the toast counts
-/// the frames drawn, and says where the file went (and what it left out) or why it failed.
-pub(crate) fn spawn_video_export(app: &mut FigApp, path: PathBuf, format: &str) {
-    spawn_motion_export(app, path, json!({"format": format}));
-}
-
-/// Export the Motion timeline as `params` asks `motion.export` (a video, or a GIF of the page and
-/// rate it names) to `path` on a worker thread, as [`spawn_video_export`] does.
+/// Export the Motion timeline as `params` asks `motion.export` (a video, or a GIF, of the page and
+/// rate it names) to `path` on a worker thread, from a snapshot of the document: the window stays
+/// responsive, the toast counts the frames drawn, and says where the file went (and what it left
+/// out) or why it failed.
 pub(crate) fn spawn_motion_export(app: &mut FigApp, path: PathBuf, params: Value) {
     if let Some(v) = &app.async_control.video {
         app.toast(if v.gif { tr("A GIF is already being exported") } else { tr("A video is already being exported") });
@@ -431,6 +426,62 @@ mod video_tests {
         app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
     }
 
+    /// Answers the frame rate a video export asks with the rate it offers.
+    fn export_at_offered_rate(app: &mut FigApp) {
+        let Some(crate::dialogs::MenuInput::VideoExport { doc, page, format, fps }) = app.ui.menu_input.take() else {
+            panic!("the export asks for the frame rate")
+        };
+        crate::menus::export_video_at(app, doc, page, format, fps);
+    }
+
+    /// The desktop video export asks the frame rate, the timeline's to start with: a two-second,
+    /// 30 fps timeline exported at 15 fps typed into the dialog's field plays two seconds at 15
+    /// frames a second in both formats; reopened, the dialog offers 30 again and exports at it, the
+    /// timeline left as it was.
+    #[test]
+    fn the_desktop_video_export_takes_the_frame_rate_chosen() {
+        let dir = std::env::temp_dir().join(format!("figcraft-video-rate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new();
+        let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+        for (time, x) in [(0, 0), (500, 80)] {
+            s.execute("motion.keyframe", &json!({"ids": [r], "property": "Position", "time": time, "value": {"Vec2": {"x": x, "y": 0}}})).unwrap();
+        }
+        s.execute("motion.timeline", &json!({"duration": 2000, "fps": 30})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.ctx.enable_accesskit();
+        let field = "Frames per second";
+        for format in ["mp4", "webm"] {
+            for (typed, rate) in [(Some("15"), 15u32), (None, 30)] {
+                let out = dir.join(format!("{rate}.{format}"));
+                u.app.services = Box::new(SaveTo(out.clone()));
+                crate::menus::export_motion(&mut u.app, format);
+                // The window is laid out on its first frame and drawn from the next.
+                u.frame(vec![]);
+                assert_eq!(crate::field_tests::field(&mut u, field).1, "30", "{format}: the timeline's rate to start with");
+                if let Some(typed) = typed {
+                    crate::field_tests::type_into(&mut u, field, typed, egui::Key::Enter);
+                    assert_eq!(crate::field_tests::field(&mut u, field).1, typed, "{format}: the rate typed is kept");
+                }
+                crate::missing_fonts_tests::click_button(&mut u, "Export video");
+                for _ in 0..3 {
+                    u.frame(vec![]);
+                }
+                super::finish_video(&mut u.app);
+                assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+                let bytes = std::fs::read(&out).expect("the video, where the save dialog said");
+                let (secs, frame) = figcraft_format::video::Clip::open(std::sync::Arc::new(bytes)).expect("a video the reader plays").timing();
+                assert!(
+                    (secs - 2.0).abs() < 1e-3 && (frame * f64::from(rate) - 1.0).abs() < 1e-3,
+                    "{format} at {rate} fps: {secs} s, {frame} s a frame"
+                );
+            }
+        }
+        let ds = u.app.session.ds().unwrap();
+        assert_eq!(ds.doc.timelines[&ds.page].fps, 30, "the timeline keeps its own rate");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An agent's `motion.export {format: "mp4" | "webm"}` runs on a worker and answers the command's
     /// result; a request confined to one folder can't write outside it.
     #[test]
@@ -535,11 +586,12 @@ mod video_tests {
         }
         let mut app = FigApp::new(s, Box::new(SaveTo(out.clone())));
         crate::menus::invoke(&mut app, "motion.export");
+        export_at_offered_rate(&mut app);
         app.poll_dialog(&egui::Context::default());
         assert!(app.async_control.video.is_some(), "running on its worker");
         assert!(toast(&app).starts_with("Exporting video"), "{}", toast(&app));
         // A second export waits for the first.
-        super::spawn_video_export(&mut app, dir.join("other.mp4"), "mp4");
+        super::spawn_motion_export(&mut app, dir.join("other.mp4"), json!({"format": "mp4"}));
         assert_eq!(toast(&app), "A video is already being exported");
         super::finish_video(&mut app);
         assert_eq!(toast(&app), "Exported slide.mp4");
@@ -564,6 +616,7 @@ mod video_tests {
         s.execute("motion.audio", &json!({"data": wav})).unwrap();
         let mut app = FigApp::new(s, Box::new(SaveTo(out.clone())));
         crate::menus::export_motion(&mut app, "webm");
+        export_at_offered_rate(&mut app);
         app.poll_dialog(&egui::Context::default());
         assert!(app.async_control.video.is_some(), "running on its worker");
         super::finish_video(&mut app);

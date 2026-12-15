@@ -465,18 +465,21 @@ fn recents(app: &mut FigApp, ui: &mut Ui, t: &Tokens) {
     crate::home_recents::section(app, ui, t, "");
 }
 
-/// The Open files list: the documents whose name or path has `query` (lower case; all for ""), a
-/// row each; choosing one shows its tab. How many are listed.
+/// List each open file matching by name, path or design text across all pages once.
+/// Choosing a row shows its tab. Returns how many were listed.
 fn open_files(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> usize {
-    let hit = |d: &&figcraft_engine::DocState| file_matches(&d.doc.name, d.path.as_deref().unwrap_or_default(), query);
-    let count = app.session.docs.iter().filter(hit).count();
-    if count == 0 {
-        return 0;
-    }
-    subheading(ui, t, tr("Open files"));
+    let mut count = 0;
     let mut switch = None;
-    for (i, d) in app.session.docs.iter().enumerate().filter(|(_, d)| hit(d)) {
+    for (i, d) in app.session.docs.iter().enumerate() {
         let detail = d.path.as_deref().unwrap_or_default();
+        let matches = query.is_empty() || file_matches(&d.doc.name, detail, query) || (d.doc.kind.is_design() && page_text_matches(&d.doc, query));
+        if !matches {
+            continue;
+        }
+        if count == 0 {
+            subheading(ui, t, tr("Open files"));
+        }
+        count += 1;
         let row = FileRow {
             mark: Some((icons::file_mark(d.doc.kind), crate::theme::accent_over(t, t.panel))),
             name: &d.doc.name,
@@ -494,6 +497,16 @@ fn open_files(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> usize {
         app.ui.home = false;
     }
     count
+}
+
+/// Whether a text layer on one of `doc`'s pages has `query` (lower case). The library store holds
+/// imported components that are on no canvas, so it is left out.
+fn page_text_matches(doc: &figcraft_doc::Document, query: &str) -> bool {
+    doc.pages
+        .iter()
+        .flat_map(|p| doc.subtree(*p))
+        .filter_map(|id| doc.node(id)?.kind.text())
+        .any(|text| text.characters.to_lowercase().contains(query))
 }
 
 /// The file joined from the home screen (a code, or one of your online files) opened in a tab of

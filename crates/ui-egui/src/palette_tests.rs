@@ -343,8 +343,11 @@ fn the_assets_search_places_an_enabled_librarys_component() {
     let placed = instances(&u);
     assert_eq!(placed.len(), 1, "Enter places one instance");
     let doc = u.app.session.doc().unwrap();
-    let Some(NodeKind::Instance { component, .. }) = doc.node(placed[0]).map(|n| &n.kind) else { unreachable!() };
-    assert!(doc.is_remote(*component), "linked to the library's component");
+    let main = doc.node(placed[0]).and_then(|n| match n.kind {
+        NodeKind::Instance { component, .. } => Some(component),
+        _ => None,
+    });
+    assert!(main.is_some_and(|c| doc.is_remote(c)), "linked to the library's component");
     u.app.session.execute("edit.undo", &json!({})).unwrap();
     assert!(instances(&u).is_empty(), "undo removes it");
 
