@@ -204,6 +204,9 @@ fn import(s: &mut Session, prompt: &str, svg: &str, size: f64, stroke: Option<f6
         if shapes == 0 {
             return Err(bad(CMD, "the SVG draws no shapes"));
         }
+        if stroke.is_some() && drawn.iter().all(|n| n.strokes.is_empty()) {
+            return Err(bad(CMD, "the SVG has no strokes to adjust. Try again with a drawing that uses strokes or omit `stroke`."));
+        }
         let side = doc.get(id).map(|n| n.width.max(n.height))?;
         if side > 0.0 {
             crate::cmd::arrange::scale_node(doc, id, size / side)?;
@@ -236,7 +239,7 @@ pub(crate) fn spec() -> CommandSpec {
     crate::spec!(
         CMD,
         "Generate vector",
-        "{prompt (what to draw, such as \"a settings gear\"; at most 1000 characters), size? (px of its longer side, above 0 to 4096; default 24), stroke? (px: every stroke this wide; default: as drawn, scaled with it), svg? (the drawing as SVG markup: imported as given, no model is asked), parent? (a page, or a frame on any page, to put it in; default: the one selected frame, else the current page), x?, y? (its middle in the parent's space; default: the middle of the frame, else of the view)}  the AI model connected in the Agent tab draws the description as SVG; it is imported as a frame of editable vector layers (strokes stay strokes with their weight, caps and joins), sized and placed as one undo step and selected (when on the page shown). Without svg the window asks the model and places the drawing where the command was run (that frame, or that page), whatever is selected or shown when it answers → {sent}; refused when no model is connected, it is connected through a command-line agent (which runs with tools of its own setup) or a vector is already being drawn. With svg → {id, page, shapes (the drawn layers made: paths as vectors, circles and rectangles as those shapes), notes (what the importer couldn't keep)}; refused with the importer's reason when it can't read the markup (an unclosed <svg> included) or the markup is past its limits, and refused when it draws no shapes or holds text or images, which have no editable points",
+        "{prompt (what to draw, such as \"a settings gear\"; at most 1000 characters), size? (px of its longer side, above 0 to 4096; default 24), stroke? (px: every stroke this wide, requires at least one editable stroke; default: as drawn, scaled with it), svg? (the drawing as SVG markup: imported as given, no model is asked), parent? (a page, or a frame on any page, to put it in; default: the one selected frame, else the current page), x?, y? (its middle in the parent's space; default: the middle of the frame, else of the view)}  the AI model connected in the Agent tab draws the description as SVG; it is imported as a frame of editable vector layers (strokes stay strokes with their weight, caps and joins), sized and placed as one undo step and selected (when on the page shown). Without svg the window asks the model and places the drawing where the command was run (that frame, or that page), whatever is selected or shown when it answers → {sent}; refused when no model is connected, it is connected through a command-line agent (which runs with tools of its own setup) or a vector is already being drawn. With svg → {id, page, shapes (the drawn layers made: paths as vectors, circles and rectangles as those shapes), notes (what the importer couldn't keep)}; refused with the importer's reason when it can't read the markup (an unclosed <svg> included) or the markup is past its limits, and refused when it draws no shapes or holds text or images, which have no editable points",
         false,
         generate
     )
