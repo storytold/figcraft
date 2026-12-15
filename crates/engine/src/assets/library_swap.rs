@@ -233,6 +233,23 @@ pub(crate) struct Selection {
     pub components: Vec<(NodeId, NodeId)>,
     pub styles: BTreeSet<String>,
     pub variables: BTreeSet<String>,
+    /// A's collections whose modes the document's layers choose (see [`match_collections`]).
+    pub collections: BTreeSet<String>,
+}
+
+/// A's collection id → B's: the collections of A whose modes the document's own layers choose,
+/// matched by name. A chosen mode moves with its collection (to B's mode of the same name).
+pub(crate) fn match_collections(doc: &Document, from: &str, to: &PublishedLibrary) -> BTreeMap<String, String> {
+    let moded: BTreeSet<&String> = doc.nodes().filter(|n| outside(doc, n.id)).flat_map(|n| n.var_modes.keys()).collect();
+    doc.libraries
+        .collections
+        .iter()
+        .filter(|r| r.library == from && moded.contains(&r.local))
+        .filter_map(|r| {
+            let name = &doc.variables.collection_by_id(&r.local)?.name;
+            published_collection(to, name).map(|c| (r.local.clone(), c))
+        })
+        .collect()
 }
 
 /// With a reviewed selection, move only what it names; without, every match.
@@ -249,7 +266,7 @@ pub(crate) fn swap(doc: &mut Document, from: &str, to: &PublishedLibrary, select
     let kept: BTreeSet<String> = copies_of(doc, from).into_iter().map(|(id, _)| id).collect();
     out.dropped = before.into_iter().filter(|(id, _)| !kept.contains(id)).map(|(_, name)| name).collect();
     let (pairs, picked) = match selected {
-        Some(Selection { components, styles, variables }) => (components, Some((styles, variables))),
+        Some(Selection { components, styles, variables, collections }) => (components, Some((styles, variables, collections))),
         None => (match_components(doc, from, m, &mut out.unmatched), None),
     };
     // A variant B lacks is listed only when an instance shows it: the rest of the set moves.
@@ -305,7 +322,7 @@ pub(crate) fn swap(doc: &mut Document, from: &str, to: &PublishedLibrary, select
 
     // Styles the document's own layers link to: by name and type.
     let mut style_keys = match_styles(doc, from, m, &mut out.unmatched);
-    if let Some((styles, _)) = &picked {
+    if let Some((styles, ..)) = &picked {
         style_keys.retain(|a, _| styles.contains(a));
     }
     let imported = import_styles(doc, to, &style_keys.values().cloned().collect(), false);
@@ -316,11 +333,13 @@ pub(crate) fn swap(doc: &mut Document, from: &str, to: &PublishedLibrary, select
     let coll_name = |d: &Document, id: &str| d.variables.collection_by_id(id).map(|c| c.name.clone()).unwrap_or_default();
     let remote: BTreeSet<String> = doc.libraries.variables.iter().map(|r| r.local.clone()).collect();
     let mut var_keys = match_variables(doc, from, to, &mut out.unmatched);
-    // Reviewed: only the chosen variables, and the collections they are in.
+    // Reviewed: only the chosen variables, the collections they are in, and the collections
+    // chosen for their modes.
     let mut chosen_colls: Option<BTreeSet<String>> = None;
-    if let Some((_, variables)) = &picked {
+    if let Some((_, variables, collections)) = &picked {
         var_keys.retain(|a, _| variables.contains(a));
-        chosen_colls = Some(var_keys.keys().filter_map(|v| doc.variables.get_by_id(v).map(|v| v.collection.clone())).collect());
+        let of_vars = var_keys.keys().filter_map(|v| doc.variables.get_by_id(v).map(|v| v.collection.clone()));
+        chosen_colls = Some(of_vars.chain(collections.iter().cloned()).collect());
     }
     let coll_keys: BTreeMap<String, String> = doc
         .libraries

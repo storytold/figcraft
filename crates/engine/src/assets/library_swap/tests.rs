@@ -174,6 +174,33 @@ fn review_lists_styles_and_variables_and_swaps_only_the_chosen_ones() {
     assert_eq!(style_lib(s.doc().unwrap(), rect), Some(b.clone()));
 }
 
+/// A collection the file uses only for a frame's mode is a review choice of its own: chosen, the
+/// frame's Dark moves to B's Theme with Button, and one undo puts both back.
+#[test]
+fn review_lists_collections_used_only_for_modes() {
+    let (_dir, mut s, a, b) = two_libraries("modes-only", &[]);
+    let button = idv(&ex(&mut s, "library.place", json!({"library": a, "component": "Button", "x": 0, "y": 0})));
+    let frame = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 200, "width": 100, "height": 100})));
+    ex(&mut s, "library.setVariableMode", json!({"library": a, "collection": "Theme", "mode": "Dark", "ids": [frame]}));
+    let review = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
+    assert_eq!((review["variables"].as_array().map(Vec::len), &review["collections"][0]["name"]), (Some(0), &json!("Theme")), "{review}");
+    let (button_id, theme) = (review["components"][0]["id"].clone(), review["collections"][0]["id"].clone());
+    let mode_of = |s: &Session| {
+        let doc = s.doc().unwrap();
+        let (c, m) = doc.node(frame).unwrap().var_modes.iter().next().map(|(c, m)| (c.clone(), m.clone())).unwrap();
+        let name = doc.variables.collection_by_id(&c).and_then(|x| x.mode_by_id(&m)).map(|x| x.name.clone());
+        (doc.libraries.collection_import(&c).map(|r| r.library.clone()), name)
+    };
+
+    ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": [button_id], "collections": [theme], "expect": review}));
+    assert_eq!(library_of(s.doc().unwrap(), main_of(&s, button)), Some(b.as_str()));
+    assert_eq!(s.doc().unwrap().node(frame).unwrap().var_modes.len(), 1, "A's mode went with its collection");
+    assert_eq!(mode_of(&s), (Some(b.clone()), Some("Dark".to_string())));
+    s.undo().unwrap();
+    assert_eq!(mode_of(&s), (Some(a.clone()), Some("Dark".to_string())));
+    assert_eq!(library_of(s.doc().unwrap(), main_of(&s, button)), Some(a.as_str()));
+}
+
 /// A variant B lacks that nothing in the file shows isn't listed as left behind.
 #[test]
 fn swap_lists_only_placed_variants_as_unmatched() {

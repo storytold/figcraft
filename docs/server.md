@@ -390,7 +390,8 @@ which other files use without anyone copying the library file around.
   (nothing comes of it) and Show usage says it doesn't count them.
 - **Swapping.** `library.swap` (the swap button by an enabled library) moves a file's instances,
   styles and variables from one library to another's of the same names, keeping overrides. The
-  button first lists the matching components, styles and variables (`library.swapMatches`); an
+  button first lists the matching components, styles, variables and collections whose modes
+  layers choose (`library.swapMatches`), and names what has no match; an
   unchecked one stays on the old library, and only what is checked moves. Each file keeps its own review, and
   when the matches changed since it opened, Swap shows them again instead of swapping.
 

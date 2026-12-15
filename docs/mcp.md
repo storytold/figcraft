@@ -2121,15 +2121,18 @@ most when it can't be reached).
   bound], removed (nothing of `from` was left, so it was removed)}`.
 - To keep some of `from`'s assets, review the matches first: `library.swapMatches {from, to}`
   changes nothing and answers `{components: [{id, name, target, missing}], styles: [{id, name,
-  type, target}], variables: [{id, name, target}], unmatched}`: each component (or set) of `from`
-  this file's instances show, each style of `from` its layers link and each variable of `from` they
-  bind (or its own variables read), that `to` publishes under the same name. `missing` lists the
+  type, target}], variables: [{id, name, target}], collections: [{id, name, target}], unmatched}`:
+  each component (or set) of `from` this file's instances show, each style of `from` its layers
+  link, each variable of `from` they bind (or its own variables read) and each collection of
+  `from` whose mode a layer chooses, that `to` publishes under the same name. `missing` lists the
   variants placed here that `to`'s set of that name lacks; those instances stay on `from`. Then
   name what to move in the swap: `library.swap {from, to, components: [<Button's id>]}` moves
   only Button's instances (a unique name works too) and leaves Badge, every style link and every
-  variable binding on `from`; `styles` and `variables` take the ids the review gives the same way.
+  variable binding on `from`; `styles`, `variables` and `collections` take the ids the review
+  gives the same way. A chosen collection moves the modes layers choose of it to `to`'s mode of
+  the same name; a chosen variable brings its collection along.
   A list left out moves none of its kind; with all of them empty nothing moves and no undo step is
-  added; an id that isn't one of the matches is refused. Without any of the three lists the swap is
+  added; an id that isn't one of the matches is refused. Without any of the four lists the swap is
   the full one above. It is one undo step either way.
 - Pass the review back as `expect: <library.swapMatches's answer>` to swap only what was
   reviewed. The swap compares it with the answer it gets now, from the same copy of `to` it

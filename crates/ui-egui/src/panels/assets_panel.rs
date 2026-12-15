@@ -1478,7 +1478,27 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
 }
 
 /// What a swap review lists, by `library.swapMatches`'s key, under these headings.
-const SWAP_KINDS: [(&str, &str); 3] = [("components", tr_noop("Components")), ("styles", tr_noop("Styles")), ("variables", tr_noop("Variables"))];
+const SWAP_KINDS: [(&str, &str); 4] = [
+    ("components", tr_noop("Components")),
+    ("styles", tr_noop("Styles")),
+    ("variables", tr_noop("Variables")),
+    ("collections", tr_noop("Variable collections")),
+];
+
+/// A review row's label: a style's carries its type, as a paint and a text style may share a name.
+pub(crate) fn swap_label(kind: &str, row: &Value) -> String {
+    let name = row["name"].as_str().unwrap_or_default();
+    let style_type = match row["type"].as_str() {
+        _ if kind != "styles" => return name.to_string(),
+        Some("paint") => tr("Color"),
+        Some("text") => tr("Text"),
+        Some("effect") => tr("Effects"),
+        Some("grid") => tr("Layout grid"),
+        Some("animation") => tr("Animation"),
+        _ => return name.to_string(),
+    };
+    trf("{name} ({type})", &[("name", &name), ("type", &style_type)])
+}
 
 /// The `kind` rows of a `library.swapMatches` answer.
 fn swap_rows<'a>(answer: &'a Value, kind: &str) -> &'a [Value] {
@@ -1512,7 +1532,7 @@ fn swap_review(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             let key = swap_key(kind, m);
             let on = !review.off.contains(&key);
             let mut clicked = false;
-            start_row(ui, |ui| clicked = crate::widgets::checkbox(ui, on, m["name"].as_str().unwrap_or_default()));
+            start_row(ui, |ui| clicked = crate::widgets::checkbox(ui, on, &swap_label(kind, m)));
             if clicked && on {
                 review.off.insert(key);
             } else if clicked {
@@ -1525,8 +1545,9 @@ fn swap_review(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             }
         }
     }
-    if answer["unmatched"].as_array().is_some_and(|u| !u.is_empty()) {
-        hint(ui, tr("Some assets have no match and stay on the old library"));
+    let unmatched: Vec<&str> = answer["unmatched"].as_array().map(|v| v.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if !unmatched.is_empty() {
+        hint(ui, &trf("No match, these stay on the old library: {names}", &[("names", &unmatched.join(", "))]));
     }
     let (mut cancel, mut confirm) = (false, false);
     start_row(ui, |ui| {

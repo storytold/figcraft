@@ -69,14 +69,14 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.swapMatches",
             "Review library swap matches",
-            "{from, to}  → {components: [{id (local component or set), name, target (published id), missing: [variant names placed here that `to`'s set lacks; those instances stay on `from`]}], styles: [{id (local style), name, type, target}], variables: [{id (local variable), name (collection/variable), target}], unmatched: [names]} for what this file uses of `from`, without changing it",
+            "{from, to}  → {components: [{id (local component or set), name, target (published id), missing: [variant names placed here that `to`'s set lacks; those instances stay on `from`]}], styles: [{id (local style), name, type, target}], variables: [{id (local variable), name (collection/variable), target}], collections: [{id (local collection whose modes layers choose), name, target}], unmatched: [names]} for what this file uses of `from`, without changing it",
             false,
             swap_matches
         ),
         spec!(
             "library.swap",
             "Swap library",
-            "{from (an enabled library: id, name or path), to (another enabled library), components? [local ids from library.swapMatches or unique names], styles? [local style ids from library.swapMatches], variables? [local variable ids from library.swapMatches], expect? (library.swapMatches's answer the swap was reviewed with)}  with expect, matches that differ from it swap nothing → {changed: true, review: the current answer}; with any of components, styles or variables, move only the matches those name (an omitted list moves none of its kind; all empty moves nothing); otherwise re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], dropped: [names of `from`'s copies nothing used (a component imported but not placed, a variable imported but not bound): removed, not moved], removed (nothing of `from` is used any more: it was removed)}",
+            "{from (an enabled library: id, name or path), to (another enabled library), components? [local ids from library.swapMatches or unique names], styles? [local style ids from library.swapMatches], variables? [local variable ids from library.swapMatches], collections? [local collection ids from library.swapMatches: their chosen modes move], expect? (library.swapMatches's answer the swap was reviewed with)}  with expect, matches that differ from it swap nothing → {changed: true, review: the current answer}; with any of components, styles, variables or collections, move only the matches those name (an omitted list moves none of its kind; all empty moves nothing); otherwise re-points every component instance, style and variable copied from `from` to the published one of the same name in `to` (instances keep their overrides) → {components, styles, variables, unmatched: [names still from `from`], dropped: [names of `from`'s copies nothing used (a component imported but not placed, a variable imported but not bound): removed, not moved], removed (nothing of `from` is used any more: it was removed)}",
             true,
             swap_cmd
         ),
@@ -747,7 +747,11 @@ fn review(doc: &Document, from: &str, lib: &PublishedLibrary) -> Value {
         .into_iter()
         .map(|(id, target)| json!({"name": crate::library_swap::variable_name(doc, &id), "id": id, "target": target}))
         .collect();
-    json!({"components": components, "styles": styles, "variables": variables, "unmatched": unmatched})
+    let collections: Vec<_> = crate::library_swap::match_collections(doc, from, lib)
+        .into_iter()
+        .map(|(id, target)| json!({"name": doc.variables.collection_by_id(&id).map(|c| &c.name), "id": id, "target": target}))
+        .collect();
+    json!({"components": components, "styles": styles, "variables": variables, "collections": collections, "unmatched": unmatched})
 }
 
 /// The `key` ids (strings) of `p` the swap may move: each one of `matched`'s.
@@ -770,7 +774,7 @@ fn swap_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(json!({"changed": true, "review": now}));
         }
     }
-    let r = if ["components", "styles", "variables"].iter().any(|k| p.get(*k).is_some()) {
+    let r = if ["components", "styles", "variables", "collections"].iter().any(|k| p.get(*k).is_some()) {
         let none = Vec::new();
         let items = match p.get("components") {
             Some(c) => c.as_array().ok_or_else(|| bad(cmd, "`components` must be an array"))?,
@@ -800,11 +804,12 @@ fn swap_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let styles = picked(cmd, p, "styles", &crate::library_swap::match_styles(doc, &from, &lib.manifest, &mut Vec::new()))?;
         let variables = picked(cmd, p, "variables", &crate::library_swap::match_variables(doc, &from, &lib, &mut Vec::new()))?;
-        if pairs.is_empty() && styles.is_empty() && variables.is_empty() {
+        let collections = picked(cmd, p, "collections", &crate::library_swap::match_collections(doc, &from, &lib))?;
+        if pairs.is_empty() && styles.is_empty() && variables.is_empty() && collections.is_empty() {
             // Before `doc_mut`: a changed document would record an undo step for nothing.
             return Ok(json!({"components": 0, "styles": 0, "variables": 0, "unmatched": unmatched, "dropped": [], "removed": false}));
         }
-        let selection = crate::library_swap::Selection { components: pairs, styles, variables };
+        let selection = crate::library_swap::Selection { components: pairs, styles, variables, collections };
         let mut result = crate::library_swap::swap(s.doc_mut()?, &from, &lib, Some(selection))?;
         unmatched.append(&mut result.unmatched);
         result.unmatched = unmatched;

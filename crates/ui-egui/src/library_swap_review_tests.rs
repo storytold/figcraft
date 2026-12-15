@@ -17,6 +17,8 @@ fn library(name: &str, path: &std::path::Path) -> String {
     let mut s = Session::new();
     s.execute("file.rename", &json!({"name": name})).unwrap();
     s.execute("style.create", &json!({"type": "paint", "name": "Brand", "value": "#0d99ff"})).unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Theme", "modes": ["Light", "Dark"]})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Theme", "name": "accent", "type": "color", "value": "#0d99ff"})).unwrap();
     for (k, c) in ["Button", "Badge"].iter().enumerate() {
         let f = id(s.execute("frame.create", &json!({"x": k * 120, "y": 0, "width": 100, "height": 40, "name": c})).unwrap());
         s.execute("component.create", &json!({"ids": [f]})).unwrap();
@@ -139,6 +141,35 @@ fn an_unchecked_style_stays_on_the_old_library() {
     assert_eq!(lib_of(doc, placed[0]), Some(b), "Button moved");
     let style = doc.node(rect).unwrap().styles.fill.clone().unwrap();
     assert_eq!(doc.libraries.style_import(&style).map(|r| r.library.clone()), Some(a), "the unchecked style stayed");
+}
+
+/// A collection the file uses only for a frame's mode has a row of its own: with every row
+/// checked, the frame's mode moves to the other library's collection along with Button.
+#[test]
+fn a_collection_used_only_for_a_mode_moves_with_everything_checked() {
+    let (mut u, dir, a, b, placed) = reviewing("modes", &["Button"]);
+    let frame = id(u.app.session.execute("frame.create", &json!({"x": 0, "y": 200, "width": 100, "height": 100})).unwrap());
+    u.app.session.execute("library.setVariableMode", &json!({"library": a, "collection": "Theme", "mode": "Dark", "ids": [frame]})).unwrap();
+    u.frame(vec![]);
+    // The review opened before the frame chose the mode: Swap shows the collection first.
+    click_text(&mut u, "Swap");
+    assert!(crate::live_tests::has_text(&flat(&u.frame_output(vec![]).shapes), "Theme"), "the collection's row");
+    click_text(&mut u, "Swap");
+    let _ = std::fs::remove_dir_all(&dir);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(lib_of(doc, placed[0]), Some(b.clone()), "Button moved");
+    let modes = &doc.node(frame).unwrap().var_modes;
+    let owners: Vec<Option<String>> = modes.keys().map(|c| doc.libraries.collection_import(c).map(|r| r.library.clone())).collect();
+    assert_eq!(owners, [Some(b)], "the frame's mode moved");
+}
+
+/// A paint and a text style of the same name read differently in the review.
+#[test]
+fn same_named_styles_are_told_apart_by_type() {
+    let label = |t: &str| crate::panels::assets_panel::swap_label("styles", &json!({"name": "Brand", "type": t}));
+    assert_ne!(label("paint"), label("text"));
+    assert!(label("paint").starts_with("Brand"), "{}", label("paint"));
+    assert_eq!(crate::panels::assets_panel::swap_label("components", &json!({"name": "Brand"})), "Brand");
 }
 
 /// A swap that fails (the other library can't be read) keeps the review and what was unchecked,
