@@ -783,39 +783,63 @@ impl Pane {
 
     /// Selects the screen the prototype shows in the editor and zooms the canvas to it (turning to
     /// its page), as the editor's own selection would; its playback history stays. With the pane
-    /// floating over the canvas (`covered`, on screen), the screen is fitted beside it.
+    /// floating over the canvas (`covered`, on screen), the screen is fitted beside it. Dev Mode's
+    /// Focus view on another frame of its page moves to it, or ends where it can't show it.
     fn reveal(&mut self, app: &mut FigApp, covered: Option<Rect>) {
         let frame = self.player.current;
-        let top = app.session.ds().is_ok_and(|ds| ds.doc.top_level_frame(frame) == Some(frame));
-        if !top {
+        let Ok(ds) = app.session.ds() else { return };
+        if ds.doc.top_level_frame(frame) != Some(frame) {
             return;
         }
+        let refocus = ds
+            .focus
+            .filter(|f| *f != frame && ds.doc.page_of(*f) == ds.doc.page_of(frame))
+            .map(|_| figcraft_engine::devinspect::has_status(&ds.doc, frame));
         // Tried once per screen: a refusal isn't repeated every frame.
         self.selected = Some(frame);
-        if app.run("select.set", json!({"ids": [frame]})).is_none() {
-            return;
+        if refocus == Some(true) {
+            if app.run("dev.focus", json!({"id": frame})).is_none() {
+                return;
+            }
+        } else {
+            if refocus == Some(false) {
+                app.run("dev.unfocus", json!({}));
+            }
+            if app.run("select.set", json!({"ids": [frame]})).is_none() {
+                return;
+            }
         }
         // Read after the selection: it may have turned to another page, with a view of its own.
         let fit = app.session.ds().ok().and_then(|ds| {
-            let free = beside_pane(app.canvas.rect, covered?, ds.view.bottom_inset as f32)?;
-            Some(fit_in(&ds.view, ds.doc.world_bounds(frame)?, free))
+            let b = ds.doc.world_bounds(frame)?;
+            let top = if ds.focused().is_some() { FOCUS_BAR_H } else { 0.0 };
+            let free = beside_pane(app.canvas.rect, covered?, top, ds.view.bottom_inset as f32, b)?;
+            Some(fit_in(&ds.view, b, free))
         });
         match fit {
             Some((zoom, cx, cy)) => app.run("view.set", json!({"zoom": zoom, "cx": cx, "cy": cy})),
+            // Focus view has placed the frame below its bar already.
+            None if refocus == Some(true) => None,
             None => app.run("view.zoomSelection", json!({})),
         };
     }
 }
 
-/// The narrowest strip of the canvas a revealed screen is fitted into beside the floating pane.
-const MIN_FREE: f32 = 120.0;
+/// The height Focus view's bar takes at the top of the canvas (`dev.focus` fits below it).
+const FOCUS_BAR_H: f32 = 56.0;
 
-/// The largest strip of `canvas` (above the bottom toolbar's `bottom_inset`) left, right, above or
-/// below the floating `pane`, in canvas points. `None` when the pane covers none of the canvas or
-/// leaves no strip of [`MIN_FREE`] each way.
-pub(super) fn beside_pane(canvas: Rect, pane: Rect, bottom_inset: f32) -> Option<Rect> {
-    let area = Rect::from_min_max(canvas.min, pos2(canvas.max.x, canvas.max.y - bottom_inset.max(0.0)));
-    if !area.intersects(pane) {
+/// Whether `a` and `b` share some area (touching edges don't).
+pub(super) fn overlaps(a: Rect, b: Rect) -> bool {
+    let o = a.intersect(b);
+    o.width() > 0.0 && o.height() > 0.0
+}
+
+/// The strip of `canvas` left, right, above or below the floating `pane` that shows page rectangle
+/// `b` largest, in canvas points, clear of `top` and `bottom` points at the canvas's top and bottom
+/// (Focus view's bar, the bottom toolbar). `None` when the pane covers none of that area or all of it.
+pub(super) fn beside_pane(canvas: Rect, pane: Rect, top: f32, bottom: f32, b: figcraft_geom::Rect) -> Option<Rect> {
+    let area = Rect::from_min_max(pos2(canvas.min.x, canvas.min.y + top.max(0.0)), pos2(canvas.max.x, canvas.max.y - bottom.max(0.0)));
+    if !overlaps(area, pane) {
         return None;
     }
     let strips = [
@@ -826,18 +850,23 @@ pub(super) fn beside_pane(canvas: Rect, pane: Rect, bottom_inset: f32) -> Option
     ];
     strips
         .into_iter()
-        .filter(|r| r.width() >= MIN_FREE && r.height() >= MIN_FREE)
-        .max_by(|a, b| a.area().total_cmp(&b.area()))
+        .filter(|r| r.width() > 0.0 && r.height() > 0.0)
+        .max_by(|x, y| fit_zoom(*x, b).total_cmp(&fit_zoom(*y, b)))
         .map(|r| r.translate(-canvas.min.to_vec2()))
 }
 
-/// The zoom and view centre (`view.set`) that fit page rectangle `b` into `free` (canvas points)
-/// with the margin Zoom to selection keeps.
-fn fit_in(view: &figcraft_engine::ViewState, b: figcraft_geom::Rect, free: Rect) -> (f64, f64, f64) {
-    use figcraft_engine::ViewState;
+/// The zoom that fits page rectangle `b` into `free` with the margin Zoom to selection keeps (a
+/// quarter of a side where that is less than 40 points), before the zoom limits.
+fn fit_zoom(free: Rect, b: figcraft_geom::Rect) -> f64 {
     let (w, h) = (f64::from(free.width()), f64::from(free.height()));
     let (mx, my) = ((w / 4.0).clamp(0.0, 40.0), (h / 4.0).clamp(0.0, 40.0));
-    let zoom = ((w - mx * 2.0) / b.width().max(1e-6)).min((h - my * 2.0) / b.height().max(1e-6)).clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM);
+    ((w - mx * 2.0) / b.width().max(1e-6)).min((h - my * 2.0) / b.height().max(1e-6))
+}
+
+/// The zoom and view centre (`view.set`) that fit page rectangle `b` into `free` (canvas points).
+pub(super) fn fit_in(view: &figcraft_engine::ViewState, b: figcraft_geom::Rect, free: Rect) -> (f64, f64, f64) {
+    use figcraft_engine::ViewState;
+    let zoom = fit_zoom(free, b).clamp(ViewState::MIN_ZOOM, ViewState::MAX_ZOOM);
     let (c, at) = (b.center(), free.center());
     (zoom, c.x - (f64::from(at.x) - view.vw / 2.0) / zoom, c.y - (f64::from(at.y) - view.vh / 2.0) / zoom)
 }

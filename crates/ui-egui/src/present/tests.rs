@@ -1208,7 +1208,7 @@ fn preview_pane_follow_selects_and_shows_the_screen_reached() {
             u.app.canvas.rect.min + vec2(sx as f32, sy as f32)
         };
         let on_screen = Rect::from_min_max(at(r.x0, r.y0), at(r.x1, r.y1));
-        u.app.canvas.rect.contains_rect(on_screen) && !on_screen.intersects(u.pane())
+        u.app.canvas.rect.contains_rect(on_screen) && !super::chrome::overlaps(on_screen, u.pane())
     };
     let click = |u: &mut Ui| {
         let at = u.pane().center();
@@ -1249,17 +1249,60 @@ fn preview_pane_follow_selects_and_shows_the_screen_reached() {
     assert!(shown_beside_pane(&u));
 }
 
-/// The strip beside the floating pane is the largest one free of it, above the bottom toolbar.
+/// Where page rectangle `b` lands on screen when followed beside `pane` on `canvas`, with `top` and
+/// `bottom` kept clear.
+fn followed_on_screen(canvas: Rect, pane: Rect, top: f32, bottom: f32, b: figcraft_geom::Rect) -> Option<Rect> {
+    use super::chrome::{beside_pane, fit_in};
+    let free = beside_pane(canvas, pane, top, bottom, b)?;
+    let mut view = figcraft_engine::ViewState { vw: f64::from(canvas.width()), vh: f64::from(canvas.height()), ..Default::default() };
+    (view.zoom, view.cx, view.cy) = fit_in(&view, b, free);
+    let at = |x: f64, y: f64| {
+        let (sx, sy) = view.page_to_screen(x, y);
+        canvas.min + vec2(sx as f32, sy as f32)
+    };
+    Some(Rect::from_min_max(at(b.x0, b.y0), at(b.x1, b.y1)))
+}
+
+/// The screen followed goes in the strip beside the floating pane that shows it largest, clear of
+/// the pane, Focus view's bar and the bottom toolbar, also where that strip is narrow.
 #[test]
-fn the_screen_followed_goes_in_the_largest_strip_beside_the_pane() {
+fn the_screen_followed_is_fitted_beside_the_pane() {
+    use super::chrome::{beside_pane, overlaps};
+    let phone = figcraft_geom::Rect::new(9000.0, 7000.0, 9393.0, 7852.0);
+    // A wide canvas: the free side left of the pane, whose edge it shares.
     let canvas = Rect::from_min_size(pos2(240.0, 40.0), vec2(960.0, 800.0));
     let pane = Rect::from_min_size(pos2(860.0, 56.0), vec2(320.0, 600.0));
-    let free = super::chrome::beside_pane(canvas, pane, 60.0).unwrap();
-    let on_screen = free.translate(canvas.min.to_vec2());
-    assert!(canvas.contains_rect(on_screen) && !on_screen.intersects(pane), "{free:?}");
-    assert!(on_screen.max.y <= canvas.max.y - 60.0, "above the toolbar");
-    assert!(free.width() > canvas.width() / 2.0, "the wide side, left of the pane");
+    let shown = followed_on_screen(canvas, pane, 56.0, 60.0, phone).unwrap();
+    assert!(canvas.contains_rect(shown) && !overlaps(shown, pane), "{shown:?}");
+    assert!(shown.min.y >= canvas.min.y + 56.0 && shown.max.y <= canvas.max.y - 60.0, "clear of the bars: {shown:?}");
+    assert!(shown.max.x <= pane.min.x, "left of the pane: {shown:?}");
+    // A compact canvas with the pane in the middle over its whole height: 90 points each side still
+    // show a narrow screen, uncovered.
+    let compact = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 700.0));
+    let middle = Rect::from_center_size(compact.center(), vec2(320.0, 720.0));
+    let narrow = figcraft_geom::Rect::new(9000.0, 7000.0, 9060.0, 7400.0);
+    let shown = followed_on_screen(compact, middle, 0.0, 0.0, narrow).unwrap();
+    assert!(compact.contains_rect(shown) && !overlaps(shown, middle), "{shown:?}");
     // A pane off the canvas leaves the whole of it; one covering it leaves no strip.
-    assert!(super::chrome::beside_pane(canvas, pane.translate(vec2(2000.0, 0.0)), 0.0).is_none());
-    assert!(super::chrome::beside_pane(canvas, canvas.expand(10.0), 0.0).is_none());
+    assert!(beside_pane(canvas, pane.translate(vec2(2000.0, 0.0)), 0.0, 0.0, phone).is_none());
+    assert!(beside_pane(canvas, canvas.expand(10.0), 0.0, 0.0, phone).is_none());
+}
+
+/// Following a screen while Dev Mode's Focus view shows another frame of the page moves the focus
+/// to the screen reached, so the canvas draws it.
+#[test]
+fn preview_pane_follow_moves_the_focus_view_to_the_screen_reached() {
+    let (mut u, a, b, _) = crate::present_tests::setup();
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
+    u.run("dev.focus", json!({"id": a}));
+    u.run("proto.preview", json!({"start": a}));
+    u.app.ui.preview.as_mut().unwrap().follow = true;
+    u.frames(2, Vec::new);
+    let at = u.pane().center();
+    u.button(at, true);
+    u.button(at, false);
+    u.frames(2, Vec::new);
+    assert_eq!(u.preview()["current"], json!(b));
+    let ds = u.app.session.ds().unwrap();
+    assert_eq!((ds.focused(), ds.selection.clone()), (Some(b), vec![b]));
 }
