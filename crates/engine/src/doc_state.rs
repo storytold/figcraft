@@ -252,6 +252,8 @@ pub struct DocState {
     checkpoint: Option<Arc<Document>>,
     /// Dev Mode focus view: the frame or section shown alone on the canvas (see [`Self::focused`]).
     pub focus: Option<NodeId>,
+    /// Canvas position before entering focus view, kept across steps.
+    pub(crate) focus_entry: Option<crate::PageView>,
     /// The ruler guide clicked last: its page or frame and index (see [`Self::selected_guide`]).
     pub guide: Option<(NodeId, usize)>,
     /// The selection's rotation origin, when moved or shown (see [`rotation_origin`]; not saved).
@@ -344,6 +346,7 @@ impl DocState {
             preview: None,
             text_preview: None,
             focus: None,
+            focus_entry: None,
             guide: None,
             rotation_origin: None,
             view_from_prefs: false,
