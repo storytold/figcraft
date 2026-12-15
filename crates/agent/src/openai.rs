@@ -97,7 +97,11 @@ fn data_url(image: &crate::neutral::Image) -> String {
 }
 
 fn headers(provider: &Provider, session: &str) -> Vec<(&'static str, String)> {
-    let mut h = vec![("authorization", format!("Bearer {}", provider.api_key.trim())), ("accept", "text/event-stream".to_string())];
+    let mut h = vec![("accept", "text/event-stream".to_string())];
+    // A server without a key gets no Authorization header at all: some refuse an empty "Bearer".
+    if !provider.api_key.trim().is_empty() {
+        h.insert(0, ("authorization", format!("Bearer {}", provider.api_key.trim())));
+    }
     // OpenCode Zen/Go asks for one stable id per conversation, to route it to the same upstream
     // and keep its prompt cache warm.
     if provider.base_url.contains("opencode.ai") {
@@ -416,6 +420,15 @@ mod tests {
         let h = headers(&provider(), "abc");
         assert!(h.iter().any(|(k, v)| *k == "x-opencode-session" && v == "abc"));
         assert!(h.iter().any(|(k, v)| *k == "authorization" && v == "Bearer sk-test"));
+    }
+
+    #[test]
+    fn without_a_key_no_authorization_header_is_sent() {
+        let mut p = provider();
+        p.api_key = "  ".into();
+        let h = headers(&p, "abc");
+        assert!(h.iter().all(|(k, _)| !k.eq_ignore_ascii_case("authorization")), "{h:?}");
+        assert!(h.iter().any(|(k, _)| *k == "accept"));
     }
 
     #[test]

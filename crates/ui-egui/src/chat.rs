@@ -3007,6 +3007,7 @@ fn address_error(e: figcraft_agent::AddressError) -> &'static str {
         }
         figcraft_agent::AddressError::Credentials => tr("Put the key in the API key field, not in the address."),
         figcraft_agent::AddressError::QueryOrFragment => tr("Leave the query (?) and the fragment (#) off the address."),
+        figcraft_agent::AddressError::Malformed => tr("The address has a space or another character it can't carry. Check the host, port and path."),
     }
 }
 
@@ -4030,6 +4031,8 @@ pub fn ask(app: &mut FigApp, prompt: Option<&str>) {
     app.ui.open_left_panel();
     app.chat.remember_tab(true);
     app.chat.settings_open = false;
+    // Connections is closed: a custom check still on its way must not connect behind the conversation.
+    app.chat.drop_pending_custom_check();
     app.chat.excluded.clear();
     refresh_selection(app);
     let Some(prompt) = prompt else { return };

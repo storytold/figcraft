@@ -501,7 +501,9 @@ mod custom_endpoint_tests {
         assert_eq!((p.model.as_str(), note), ("served-model", None));
     }
 
-    /// A local server that answers with `status` and then a body that isn't text.
+    /// A local server that answers with the given status, announces a longer body than it sends and
+    /// hangs up, so reading the answer fails (a body of bad UTF-8 is read without error: ureq replaces
+    /// the bytes).
     fn server_with_unreadable_body(status: &'static str) -> String {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -514,8 +516,10 @@ mod custom_endpoint_tests {
                 while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
                     line.clear();
                 }
-                let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: 4\r\nconnection: close\r\n\r\n");
-                let _ = stream.write_all(&[0xff, 0xfe, 0xfd, 0xfc]);
+                let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: 4096\r\nconnection: close\r\n\r\n");
+                let _ = stream.write_all(b"{\"error\"");
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Both);
             }
         });
         format!("http://{addr}/v1")
@@ -528,6 +532,7 @@ mod custom_endpoint_tests {
             let typed = Provider::custom(&base, "wrong", "typed-model").unwrap();
             let err = super::try_custom(typed).expect_err("a refused key never connects, typed model or not");
             assert!(err.starts_with(&status[..3]), "{err}");
+            assert!(err.contains("reading the answer failed"), "the answer itself could not be read: {err}");
         }
     }
 

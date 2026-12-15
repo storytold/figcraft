@@ -244,6 +244,9 @@ impl Provider {
         if authority.contains('@') {
             return Err(AddressError::Credentials);
         }
+        if !valid_authority(authority) {
+            return Err(AddressError::Malformed);
+        }
         // At most one request suffix: `/models/chat/completions` is a request to the root `/models`.
         path = path.trim_end_matches('/');
         for tail in ["/chat/completions", "/models"] {
@@ -253,6 +256,11 @@ impl Provider {
             }
         }
         let root = format!("{scheme}{authority}{path}");
+        // What the HTTP client would refuse later (a space in the path, say) is refused now, before
+        // the address is saved.
+        if root.parse::<ureq::http::Uri>().is_err() {
+            return Err(AddressError::Malformed);
+        }
         let name = format!("{}{authority}{path}", scheme.to_ascii_lowercase());
         let mut p = Self::new(&name, ApiKind::OpenAiCompletions, &root);
         p.api_key = key.trim().to_string();
@@ -278,6 +286,34 @@ pub enum AddressError {
     Credentials,
     /// It has a query or fragment (`?` or `#`).
     QueryOrFragment,
+    /// The host, the port or the path has a character an address can't carry (a space, say).
+    Malformed,
+}
+
+/// Whether the authority (the part after the scheme, up to the path) is a host name, an IPv4
+/// address or a bracketed IPv6 address, with an optional all-digit port.
+fn valid_authority(authority: &str) -> bool {
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((v6, after)) => {
+                let ok = !v6.is_empty() && v6.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
+                (if ok { "v6" } else { "" }, after.strip_prefix(':').or(if after.is_empty() { Some("") } else { None }))
+            }
+            None => ("", None),
+        },
+        None => match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, Some("")),
+        },
+    };
+    let host_ok = host == "v6" || (!host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')));
+    let has_port = authority.rsplit_once(':').is_some_and(|(_, p)| !p.contains(']')) || authority.ends_with(':');
+    let port_ok = match port {
+        Some("") => !has_port,
+        Some(p) => p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()),
+        None => false,
+    };
+    host_ok && port_ok
 }
 
 /// A provider the person connects with an API key (or nothing, for a local server); the model is
@@ -600,6 +636,33 @@ mod tests {
         // One suffix only: the API root itself ends in /models.
         let p = Provider::custom("http://localhost:8000/models/chat/completions", "", "m").expect("root /models");
         assert_eq!(p.base_url, "http://localhost:8000/models");
+    }
+
+    #[test]
+    fn an_address_with_a_space_or_stray_character_in_its_host_is_refused() {
+        for bad in [
+            "http://local host:8000/v1",
+            "https://gw .example/v1",
+            "http://host:80 80/v1",
+            "http://host:port/v1",
+            "http://host:/v1",
+            "http://[::1/v1",
+            "http://ho\"st/v1",
+        ] {
+            assert_eq!(Provider::custom(bad, "", "typed-model").err(), Some(AddressError::Malformed), "{bad}");
+        }
+        assert_eq!(Provider::custom("http://localhost:8000/my path/v1", "", "m").err(), Some(AddressError::Malformed), "a space in the path");
+        for good in [
+            "http://localhost:8000/v1",
+            "https://gw.example.test/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:8000/v1",
+            "http://[::1]/v1",
+            "http://my_host-1.local/v1",
+            "http://models",
+        ] {
+            assert!(Provider::custom(good, "", "m").is_ok(), "{good}");
+        }
     }
 
     #[test]

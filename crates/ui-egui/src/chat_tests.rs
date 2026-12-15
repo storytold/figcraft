@@ -841,3 +841,31 @@ fn a_successful_custom_connection_is_announced_on_the_conversation_screen() {
         "the connection is a live region"
     );
 }
+
+#[test]
+fn the_ask_shortcut_drops_a_custom_check_still_on_its_way() {
+    let (base, release) = held_server().expect("stand-in");
+    let mut u = crate::layers_drag_tests::Ui::new(figcraft_engine::Session::new());
+    u.app.chat.settings_open = true;
+    u.app.chat.custom_url = base;
+    u.app.chat.custom_model = "typed".into();
+    u.app.chat.try_custom(&u.ctx.clone());
+    assert!(u.app.chat.custom_check_running(), "the check is on its way");
+    // The Ask shortcut (the canvas's context menu or the shortcut) leaves Connections.
+    crate::chat::ask(&mut u.app, None);
+    assert!(!u.app.chat.settings_open, "Connections closed");
+    let _ = release.send(());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while u.app.chat.custom_check_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        u.frame(vec![]);
+    }
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    assert!(
+        u.app.chat.agents.providers.is_empty(),
+        "the dropped check adds nothing: {:?}",
+        u.app.chat.agents.providers.iter().map(|p| p.name.clone()).collect::<Vec<_>>()
+    );
+}
