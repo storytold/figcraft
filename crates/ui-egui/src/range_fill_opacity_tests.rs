@@ -39,20 +39,25 @@ fn paint_at(u: &Ui, t: NodeId, i: usize) -> Paint {
     crate::colorpicker::range_fills(u.app.session.doc().unwrap(), t, i).unwrap().remove(0)
 }
 
-/// The Fill row's opacity field: its centre and what it shows. It is the Opacity field on the
-/// row of the Fill swatch (the layer's own Opacity field is above it).
-fn range_opacity(u: &mut Ui) -> (Pos2, String) {
+/// Find a control on the same row as the Fill swatch. The layer has its own Opacity field above it.
+fn fill_row_control(u: &mut Ui, name: &str) -> (Pos2, egui::accesskit::Node) {
     u.frame(vec![]);
     let out = u.frame_output(vec![]);
     let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
     let centre = |n: &egui::accesskit::Node| n.bounds().map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
     let swatch = nodes.iter().find_map(|(_, n)| (n.label() == Some("Edit colour")).then(|| centre(n)).flatten()).expect("the Fill swatch");
     nodes
-        .iter()
+        .into_iter()
         .map(|(_, n)| n)
-        .filter(|n| n.role() == Role::SpinButton && n.label() == Some("Opacity"))
-        .find_map(|n| centre(n).filter(|p| (p.y - swatch.y).abs() < 4.0).map(|p| (p, n.value().unwrap_or_default().to_string())))
-        .expect("an opacity field on the Fill row")
+        .filter(|n| n.label() == Some(name))
+        .find_map(|n| centre(&n).filter(|p| (p.y - swatch.y).abs() < 4.0).map(|p| (p, n)))
+        .unwrap_or_else(|| panic!("no {name:?} on the Fill row"))
+}
+
+fn range_opacity(u: &mut Ui) -> (Pos2, String) {
+    let (p, n) = fill_row_control(u, "Opacity");
+    assert_eq!(n.role(), Role::SpinButton);
+    (p, n.value().unwrap_or_default().to_string())
 }
 
 fn key(u: &mut Ui, key: Key, modifiers: Modifiers) {
@@ -171,10 +176,8 @@ fn a_range_over_fills_that_differ_shows_mixed_and_a_typed_opacity_keeps_each_col
     assert_eq!(range_opacity(&mut u).1, "50%");
 }
 
-/// "lo wo" over first paints at 25% and 60%: an arrow key steps and a scrub moves each from its
-/// own opacity, each one undo step.
-#[test]
-fn a_mixed_opacity_steps_and_scrubs_each_part_from_its_own_value() {
+/// "lo wo" selected over first paints at 25% and 60%.
+fn edited_mixed_opacity() -> (Ui, NodeId) {
     let (mut u, t) = edited_text(3, 8);
     for (start, end, opacity) in [(0, 5, 0.25), (5, 11, 0.6)] {
         let paint = json!({"type": "solid", "color": "#FF0000", "opacity": opacity});
@@ -184,6 +187,12 @@ fn a_mixed_opacity_steps_and_scrubs_each_part_from_its_own_value() {
     figcraft_engine::textedit::end(&mut u.app.session).unwrap();
     figcraft_engine::textedit::begin(&mut u.app.session, t, Some(3), false).unwrap();
     u.app.session.ds_mut().unwrap().text_edit.as_mut().unwrap().caret = 8;
+    (u, t)
+}
+
+#[test]
+fn a_mixed_opacity_steps_and_scrubs_each_part_from_its_own_value() {
+    let (mut u, t) = edited_mixed_opacity();
     let opacities = |u: &Ui| (paint_at(u, t, 3).opacity, paint_at(u, t, 6).opacity);
     let (low, high) = opacities(&u);
     let steps = u.app.session.undo_depth().0;
@@ -306,4 +315,107 @@ fn fifty_percent_draws_only_the_selected_glyphs_half_transparent_on_the_canvas_a
         // (Their antialiased edges blend with white too, so only their solid ink tells them.)
         assert!(count(false, &solid) > 0, "{name}: the other glyphs stay solid");
     }
+}
+
+/// Deliver the press and release together, then let egui finish dispatching the click.
+fn quick_click(u: &mut Ui, at: Pos2) {
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(at), button(true), button(false)]);
+    u.frame(vec![]);
+}
+
+#[test]
+fn clicking_another_layer_commits_opacity_to_the_original_range() {
+    for held in [false, true] {
+        let mut s = Session::new();
+        let b = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 200, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap());
+        let t = NodeId(s.execute("text.create", &json!({"text": "Hello world", "x": 0, "y": 0})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [t]})).unwrap();
+        figcraft_engine::textedit::begin(&mut s, t, Some(0), false).unwrap();
+        s.ds_mut().unwrap().text_edit.as_mut().unwrap().caret = 5;
+        let (mut u, t) = ui_of(s);
+        let b_fill = u.app.session.doc().unwrap().node(b).unwrap().fills.clone();
+        let steps = u.app.session.undo_depth().0;
+        let row = u.row_at(b);
+        click_opacity(&mut u);
+        u.frame(vec![Event::Text("50%".into())]);
+        if held {
+            u.button(row, true);
+            u.frame(vec![]);
+            u.button(row, false);
+            u.frame(vec![]);
+        } else {
+            quick_click(&mut u, row);
+        }
+        assert_eq!(u.app.session.selection(), vec![b], "the click selects the other layer (held: {held})");
+        assert!((paint_at(&u, t, 0).opacity - 0.5).abs() < 1e-6, "the characters typed for (held: {held}): {:?}", paint_at(&u, t, 0));
+        assert_eq!(paint_at(&u, t, 6).opacity, 1.0, "only those (held: {held})");
+        assert_eq!(u.app.session.doc().unwrap().node(b).unwrap().fills, b_fill, "the layer clicked keeps its fill (held: {held})");
+        assert_eq!(u.app.session.undo_depth().0, steps + 1);
+        u.app.session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(paint_at(&u, t, 0).opacity, 1.0, "one undo step (held: {held})");
+    }
+}
+
+#[test]
+fn clearing_the_layer_selection_commits_the_typed_opacity() {
+    let (mut u, t) = edited_text(1, 4);
+    let below_rows = u.ctx.read_response(egui::Id::unique("layers_empty_space")).unwrap().interact_rect.center();
+    click_opacity(&mut u);
+    u.frame(vec![Event::Text("50%".into())]);
+    quick_click(&mut u, below_rows);
+    assert!(u.app.session.selection().is_empty());
+    assert_eq!(paint_at(&u, t, 1).opacity, 0.5);
+    assert_eq!(paint_at(&u, t, 4).opacity, 1.0);
+}
+
+#[test]
+fn clicking_hide_from_exports_keeps_the_typed_opacity() {
+    let (mut u, t) = edited_text(6, 11);
+    let (at, _) = fill_row_control(&mut u, "Hide from exports");
+    click_opacity(&mut u);
+    u.frame(vec![Event::Text("50%".into())]);
+    quick_click(&mut u, at);
+    let p = paint_at(&u, t, 7);
+    assert!((p.opacity - 0.5).abs() < 1e-6, "the opacity typed stays: {p:?}");
+    assert!(!p.show_in_export, "and the characters are kept out of exports: {p:?}");
+}
+
+#[test]
+fn a_mixed_scrub_only_restyles_when_the_rounded_delta_changes() {
+    let (mut u, t) = edited_mixed_opacity();
+    let steps = u.app.session.undo_depth().0;
+    let (centre, _) = range_opacity(&mut u);
+    let from = pos2(centre.x - 22.0, centre.y);
+    let to = pos2(from.x - 30.0, from.y);
+    let press = |pressed, pos| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(from), press(true, from)]);
+    for k in 1..=6 {
+        u.frame(vec![Event::PointerMoved(pos2(from.x - 5.0 * k as f32, from.y))]);
+    }
+    let moved = u.app.session.ds().unwrap().doc.clone();
+    assert!(paint_at(&u, t, 3).opacity < 0.25, "the scrub went live");
+    let near = pos2(to.x + 0.1, to.y);
+    for events in [vec![], vec![Event::PointerMoved(near)], vec![press(false, near)]] {
+        u.frame(events);
+        assert!(std::sync::Arc::ptr_eq(&moved, &u.app.session.ds().unwrap().doc), "the same rounded delta restyles nothing");
+    }
+    u.frame(vec![]);
+    assert!(paint_at(&u, t, 3).opacity < 0.25 && paint_at(&u, t, 6).opacity < 0.6);
+    assert_eq!(u.app.session.undo_depth().0, steps + 1, "one undo step");
+    assert!(u.app.session.ds().unwrap().text_edit.is_some(), "the text is still edited");
+}
+
+#[test]
+fn opacity_is_enabled_only_if_some_selected_characters_have_a_fill() {
+    let (mut u, t) = edited_text(6, 11);
+    u.app.session.execute("text.style", &json!({"id": t, "start": 6, "end": 11, "textFills": []})).unwrap();
+    assert!(fill_row_control(&mut u, "Opacity").1.is_disabled());
+
+    // Include one character that inherits the layer's paint.
+    u.app.session.ds_mut().unwrap().text_edit.as_mut().unwrap().anchor = 5;
+    assert!(!fill_row_control(&mut u, "Opacity").1.is_disabled());
+    type_opacity(&mut u, "50%");
+    assert_eq!(paint_at(&u, t, 5).opacity, 0.5);
+    assert!(crate::colorpicker::range_fills(u.app.session.doc().unwrap(), t, 6).unwrap().is_empty());
 }

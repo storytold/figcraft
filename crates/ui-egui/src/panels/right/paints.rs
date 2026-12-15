@@ -302,21 +302,22 @@ fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: 
     let parts = range_parts(doc, id, start, end);
     // The fills over the range, if every character shares them.
     let fills: Option<Vec<Paint>> = parts.first().map(|(.., f)| f.clone()).filter(|f| parts.iter().all(|(.., g)| g == f));
-    // The first paints' opacity, if they share one (in %).
-    let opacity = parts
-        .first()
-        .and_then(|(.., f)| f.first())
-        .map(|p| p.opacity)
-        .filter(|o| parts.iter().all(|(.., f)| f.first().is_some_and(|p| p.opacity == *o)));
+    let shown = shared_opacity(&parts);
+    let opacity_id = range_opacity_id(app, (id, start, end));
     // The paint the row shows can be kept out of exports, as on a fill row.
     let paint = fills.as_ref().and_then(|f| f.first());
     row(ui, 32.0, |ui| {
         let w = ui.available_width() - if paint.is_some() { 56.0 } else { 28.0 };
-        // A widget's field takes its value from its plugin when editing ends, which would leave an
-        // opacity set meanwhile out: the field shows the opacity without taking edits.
-        let off = figcraft_engine::textedit::is_widget_field(&app.session).then(|| tr("Not available in a widget's field"));
-        let op = (opacity.map(|o| f64::from(o) * 100.0), off);
-        let (swatch, e) = widgets::paint_field_of(ui, Id::unique("range_swatch"), Id::unique("range_op"), paint, op, w, |child, text_r| {
+        // A widget's plugin owns its field until editing ends.
+        let off = if figcraft_engine::textedit::is_widget_field(&app.session) {
+            Some(tr("Not available in a widget's field"))
+        } else if parts.iter().all(|(.., f)| f.is_empty()) {
+            Some(tr("The selected characters have no fill"))
+        } else {
+            None
+        };
+        let op = (shown, off);
+        let (swatch, e) = widgets::paint_field_of(ui, Id::unique("range_swatch"), opacity_id, paint, op, w, |child, text_r| {
             let y = child.max_rect().center().y;
             match paint {
                 Some(p) => match p.solid_color() {
@@ -351,28 +352,20 @@ fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: 
         });
         crate::home::focus_ring(ui, &t, swatch.rect, &swatch, 4);
         app.picker_control(target.clone(), &swatch);
-        // The opacity in %: one value for every part of the range, or (while the field shows
-        // Mixed) an edit of each part's own.
-        let range = (id, start, end);
-        match e {
-            Some(Edit::All(FieldEdit::Set(v))) => set_range_opacity(app, range, |_| Some(v), false, true, true),
-            Some(Edit::All(FieldEdit::Scrub(v, done))) => set_range_opacity(app, range, |_| Some(v), false, done, false),
-            Some(Edit::Each(rel)) => set_range_opacity(app, range, |cur| rel.apply(cur), false, true, true),
-            // A scrub moves each part from where it was when the drag began: its frames so far
-            // are taken back first.
-            Some(Edit::EachScrub(by, done)) => set_range_opacity(app, range, |cur| (by != 0.0).then_some(cur + by), true, done, false),
-            None => {}
+        if let Some(e) = e {
+            set_range_opacity(app, ui.ctx(), (id, start, end), e);
         }
-        if let Some(mut list) = fills.clone()
-            && let Some(first) = list.first_mut()
-        {
+        if let Some(first) = paint {
             let label = tr("Hide from exports");
             let hidden = !first.show_in_export;
             let r = icons::button(ui, Icon::Export, 24.0, hidden, label);
             crate::a11y::toggle(&r, label, hidden);
-            if r.clicked() {
-                // The whole list goes back, so the paints keep everything else they have.
-                first.show_in_export = hidden;
+            // The paints match across this range. Read them after the opacity field commits on click-away.
+            if r.clicked()
+                && let Some(mut list) = app.session.doc().ok().and_then(|d| crate::colorpicker::range_fills(d, id, start))
+                && let Some(first) = list.first_mut()
+            {
+                first.show_in_export = !first.show_in_export;
                 app.run("text.style", json!({"id": id, "start": start, "end": end, "textFills": list}));
             }
         }
@@ -381,6 +374,25 @@ fn range_fill(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, start: 
             app.run("text.style", json!({"id": id, "start": start, "end": end, "textFills": null}));
         }
     });
+}
+
+fn range_opacity_id(app: &FigApp, range: (NodeId, usize, usize)) -> Id {
+    Id::unique(("range_op", app.session.ds().ok().map(|d| d.uid), range))
+}
+
+/// The shared opacity of the first paints of the range, as a percentage.
+fn shared_opacity(parts: &[(usize, usize, Vec<Paint>)]) -> Option<f64> {
+    let opacity = parts.first()?.2.first()?.opacity;
+    parts.iter().all(|(.., f)| f.first().is_some_and(|p| p.opacity == opacity)).then_some(f64::from(opacity) * 100.0)
+}
+
+/// A layer click removes the range row before its editor can handle focus loss.
+pub(crate) fn commit_range_opacity(app: &mut FigApp, ui: &mut Ui) {
+    let Some(range @ (id, start, end)) = figcraft_engine::textedit::selected_range(&app.session).filter(|(_, a, b)| a < b) else { return };
+    let value = || shared_opacity(&range_parts(app.session.doc().ok()?, id, start, end));
+    if let Some(edit) = widgets::commit_number_draft(ui, range_opacity_id(app, range), value, "%") {
+        set_range_opacity(app, ui.ctx(), range, edit);
+    }
 }
 
 /// The fills each part of text `id`'s range `start..end` paints with (its own, else the layer's):
@@ -400,17 +412,9 @@ fn range_parts(doc: &Document, id: NodeId, start: usize, end: usize) -> Vec<(usi
     out
 }
 
-/// Set the first paint's opacity of each part of the characters `start..end` of text `id`
-/// (`range`) to `to(its own, in %)` (None: that part stays) through `text.style`, keeping its
-/// colour, blend, visibility and export setting and the list's other paints. Its parts' fills may
-/// differ, so it can take a command per part: they are one undo step of their own, committed when
-/// `done` (a scrub's frames go live until then; `restart`: the frames so far are taken back
-/// first). The text's editing session, open while a range is selected, is closed there
-/// ([`figcraft_engine::textedit::checkpoint`]): what was typed before is a step of its own, and
-/// editing goes on in a new session with the characters still selected, so Undo takes back the
-/// latest edit only. A widget's field, whose session can't be cut, takes none. `report`: a failure
-/// shows, as a typed value's does.
-fn set_range_opacity(app: &mut FigApp, range: (NodeId, usize, usize), to: impl Fn(f64) -> Option<f64>, restart: bool, done: bool, report: bool) {
+/// Apply a percentage to each span's first paint. All spans and live scrub frames share an undo
+/// step, separate from the typing on either side of the edit.
+fn set_range_opacity(app: &mut FigApp, ctx: &egui::Context, range: (NodeId, usize, usize), edit: Edit) {
     use figcraft_engine::textedit;
     const LABEL: &str = "Opacity";
     let (id, start, end) = range;
@@ -419,13 +423,35 @@ fn set_range_opacity(app: &mut FigApp, range: (NodeId, usize, usize), to: impl F
     }
     let Ok(ds) = app.session.ds() else { return };
     let (open, ours) = (ds.interaction.is_some(), ds.interaction.as_ref().is_some_and(|it| it.label == LABEL));
-    if ours && restart {
+    let scrub = match edit {
+        Edit::All(FieldEdit::Scrub(v, done)) | Edit::EachScrub(v, done) => Some((v, done)),
+        _ => None,
+    };
+    if let Some((value, released)) = scrub {
+        let key = range_opacity_id(app, range).with("last_scrub");
+        let last = ctx.data_mut(|d| {
+            let last = d.remove_temp::<f64>(key);
+            if !released {
+                d.insert_temp(key, value);
+            }
+            last
+        });
+        // Holding still or moving within a rounding interval needs no new text.style commands.
+        if ours && last == Some(value) {
+            if released {
+                finish_range_opacity(app);
+            }
+            return;
+        }
+    }
+    if ours && matches!(edit, Edit::EachScrub(..)) {
+        // Each span takes the delta from its opacity at the start of the drag.
         let _ = app.session.cancel_interaction();
     } else if open && !ours && !textedit::checkpoint(&mut app.session).unwrap_or(false) {
         let _ = app.session.commit_interaction();
     }
     if let Err(e) = app.session.begin_interaction(LABEL) {
-        if report {
+        if scrub.is_none() {
             app.failed("text.style", &e);
         }
         let _ = textedit::resume(&mut app.session);
@@ -434,20 +460,30 @@ fn set_range_opacity(app: &mut FigApp, range: (NodeId, usize, usize), to: impl F
     let parts = app.session.doc().map(|d| range_parts(d, id, start, end)).unwrap_or_default();
     for (s, e, mut list) in parts {
         let Some(first) = list.first_mut() else { continue };
-        let Some(pct) = to(f64::from(first.opacity) * 100.0) else { continue };
+        let current = f64::from(first.opacity) * 100.0;
+        let pct = match edit {
+            Edit::All(FieldEdit::Set(v) | FieldEdit::Scrub(v, _)) => Some(v),
+            Edit::Each(rel) => rel.apply(current),
+            Edit::EachScrub(by, _) => (by != 0.0).then_some(current + by),
+        };
+        let Some(pct) = pct else { continue };
         // As `fill.set {opacity}`: all of it is the paint's own then.
         (first.opacity, first.color_alpha) = ((pct / 100.0).clamp(0.0, 1.0) as f32, 1.0);
         let params = json!({"id": id, "start": s, "end": e, "textFills": list});
-        if report {
+        if scrub.is_none() {
             app.run("text.style", params);
         } else {
             let _ = app.session.execute("text.style", &params);
         }
     }
-    if done {
-        let _ = app.session.commit_interaction();
-        let _ = textedit::resume(&mut app.session);
+    if scrub.is_none_or(|(_, released)| released) {
+        finish_range_opacity(app);
     }
+}
+
+fn finish_range_opacity(app: &mut FigApp) {
+    let _ = app.session.commit_interaction();
+    let _ = figcraft_engine::textedit::resume(&mut app.session);
 }
 
 /// Draw a selected-text range fill, or the fill/stroke paint rows with add, style, reorder,

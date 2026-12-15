@@ -1696,7 +1696,11 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
         // Empty space below clears selection.
         let rest = Rect::from_x_y_ranges(band.x_range(), (top + total)..=(top + total.max(viewport.max.y)));
         // A click target for the pointer only (no stop for the keyboard).
-        if rest.height() > 0.0 && ui.interact(rest, Id::unique("layers_empty_space"), Sense::CLICK).clicked() {
+        let clear = rest.height() > 0.0 && ui.interact(rest, Id::unique("layers_empty_space"), Sense::CLICK).clicked();
+        if clear || clicked.is_some() {
+            crate::right::paints::commit_range_opacity(app, ui);
+        }
+        if clear {
             app.run("select.none", json!({}));
         }
     });

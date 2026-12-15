@@ -742,22 +742,6 @@ fn number_field_impl(
     };
     // A relative edit of no single value goes to each layer's own.
     let set = |v: f64| Edit::All(FieldEdit::Set(v));
-    let typed = |text: &str| {
-        // A field where 0 is its automatic value takes the word for Auto as input too: the
-        // placeholder's own text (so it is what the field shows, in the UI's language) or the
-        // English word.
-        if let Empty::Auto = empty {
-            let t = text.trim();
-            if t == empty.text() || t.eq_ignore_ascii_case("auto") {
-                return Some(set(0.0));
-            }
-        }
-        match (parse(text, suffix == "%")?, value) {
-            (Typed::Value(v), _) => Some(set(v)),
-            (Typed::Rel(r), Some(cur)) => r.apply(cur).map(set),
-            (Typed::Rel(r), None) => Some(Edit::Each(r)),
-        }
-    };
     // With the keyboard on the field (Tab) and nothing typed yet, the arrows step it as it is.
     if editing.is_none()
         && on_field
@@ -834,7 +818,7 @@ fn number_field_impl(
                 && let Some(by) = arrow_step(ui)
             {
                 // From what is typed (arithmetic too); no single value: each layer's own steps.
-                match typed(&text) {
+                match typed_number(&text, value, suffix, empty) {
                     Some(Edit::All(FieldEdit::Set(v))) => {
                         let nv = stepped(v, 1.0, by);
                         text = fmt_num_local(nv);
@@ -857,19 +841,9 @@ fn number_field_impl(
                 a11y::spend_escape(ui);
                 clear_field_editor(ui, id);
             } else if r.lost_focus() || enter {
-                // Enter, Tab or a click elsewhere commits what was typed (a field left as it was
-                // commits nothing: no undo step, and a rounded display isn't written back).
-                let kept: String = ui.data(|d| d.get_temp(kept_id)).unwrap_or_default();
-                // An edit begun with Cmd/Ctrl commits the value even retyped as it was: the other
-                // sides are to take it ([`edit_began_with_command`]).
-                let for_all = ui.data(|d| d.get_temp::<bool>(id.with("cmdstart"))).unwrap_or(false);
-                let edited = ui.data(|d| d.get_temp::<bool>(id.with("edited"))).unwrap_or(false);
-                if (text != kept || (for_all && edited))
-                    && let Some(e) = typed(&text)
-                {
+                if let Some(e) = finish_number_edit(ui, id, &text, value, suffix, empty) {
                     out = Some(e);
                 }
-                clear_field_editor(ui, id);
             } else if !r.ctx.memory(|m| m.has_focus(r.id)) && !started {
                 clear_field_editor(ui, id);
             } else {
@@ -990,6 +964,40 @@ pub fn code_field(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize) -> 
 /// What multiline field `id` holds while it has focus (its text not yet committed).
 pub fn multiline_draft(ui: &Ui, id: Id) -> Option<String> {
     ui.memory(|m| m.has_focus(id.with("te"))).then(|| ui.data(|d| d.get_temp(id.with("editing")))).flatten()
+}
+
+fn typed_number(text: &str, value: Option<f64>, suffix: &str, empty: Empty<'_>) -> Option<Edit> {
+    let set = |v: f64| Edit::All(FieldEdit::Set(v));
+    if matches!(empty, Empty::Auto) && (text.trim() == empty.text() || text.trim().eq_ignore_ascii_case("auto")) {
+        return Some(set(0.0));
+    }
+    match (parse(text, suffix == "%")?, value) {
+        (Typed::Value(v), _) => Some(set(v)),
+        (Typed::Rel(r), Some(cur)) => r.apply(cur).map(set),
+        (Typed::Rel(r), None) => Some(Edit::Each(r)),
+    }
+}
+
+fn finish_number_edit(ui: &mut Ui, id: Id, text: &str, value: Option<f64>, suffix: &str, empty: Empty<'_>) -> Option<Edit> {
+    // An unchanged (possibly rounded) display is never written back. A Cmd/Ctrl-begun edit
+    // retyped as it was still applies the value to the other sides of a padding field.
+    let changed = ui.data(|d| {
+        text != d.get_temp::<String>(id.with("kept")).unwrap_or_default()
+            || (d.get_temp::<bool>(id.with("cmdstart")) == Some(true) && d.get_temp::<bool>(id.with("edited")) == Some(true))
+    });
+    clear_field_editor(ui, id);
+    changed.then(|| typed_number(text, value, suffix, empty)).flatten()
+}
+
+/// Commit the focused number field before a click removes it from the next panel's layout.
+pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> Option<f64>, suffix: &str) -> Option<Edit> {
+    let editor = ui.ctx().read_response(id.with("te"))?;
+    if !editor.has_focus() && !editor.lost_focus() {
+        return None;
+    }
+    let value = value();
+    let (text, _) = sync_field_owner(ui, id, value);
+    finish_number_edit(ui, id, &text?, value, suffix, Empty::Text(tr("Mixed")))
 }
 
 /// Drop what text, number or multiline field `id` holds unsaved: a focus lost after this commits
