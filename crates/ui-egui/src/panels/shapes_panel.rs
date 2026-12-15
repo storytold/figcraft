@@ -160,13 +160,16 @@ type Finger = (egui::TouchDeviceId, egui::TouchId);
 /// after it (as the browser does, which can leave the start for the next frame). While a finger is
 /// held, other fingers (and the presses the browser makes for them) don't take it over; it is let
 /// go with its touch's end or cancel, or a press with no finger on the screen (the mouse's).
-fn pressing_finger(events: &[egui::Event], mut held: Option<Finger>, down: bool, touching: bool) -> Option<Finger> {
+fn pressing_finger(events: &[egui::Event], mut held: Option<Finger>, down: bool, touching: bool, fresh: bool) -> Option<Finger> {
     use egui::{Event, PointerButton, TouchPhase};
     for e in events {
         match e {
             Event::Touch { device_id, id, phase, .. } => {
                 let this = Some((*device_id, *id));
                 match phase {
+                    // A browser cancel leaves the primary button down. Keep the finger for
+                    // `gesture` to cancel the drag if that press also started it this frame.
+                    TouchPhase::Cancel if fresh => {}
                     TouchPhase::End | TouchPhase::Cancel if held == this => held = None,
                     TouchPhase::Start if held.is_none() && down => held = this,
                     _ => {}
@@ -239,7 +242,7 @@ fn drag_feedback(app: &mut FigApp, ui: &mut Ui, fresh: bool) {
     // the drag begins).
     let held = ui.data(|d| d.get_temp::<Finger>(finger_id()));
     if shape.is_none() || (fresh && held.is_none()) {
-        match ui.input(|i| pressing_finger(&i.events, held, i.pointer.primary_down(), i.any_touches())) {
+        match ui.input(|i| pressing_finger(&i.events, held, i.pointer.primary_down(), i.any_touches(), fresh)) {
             Some(f) => ui.data_mut(|d| {
                 d.insert_temp(finger_id(), f);
             }),

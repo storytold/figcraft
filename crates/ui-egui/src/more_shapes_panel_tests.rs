@@ -159,20 +159,28 @@ fn dragging(u: &Ui) -> bool {
     u.ctx.data(|d| d.get_temp::<BoardShape>(crate::panels::shapes_panel::drag_id())).is_some()
 }
 
-/// A browser touch cancelled in the frame its move begins the drag ends the drag there.
+/// A browser cancel ends a drag in the frame its move starts it, whether the press came in
+/// that frame or an earlier one.
 #[test]
 fn a_browser_touch_cancelled_as_its_drag_begins_ends_it() {
-    let mut u = panel();
-    let tile = find(&mut u, "Server").expect("the server tile");
-    let spot = u.app.canvas.rect.center();
-    web_touch(&mut u, 7, egui::TouchPhase::Start, tile, tile);
-    u.frame(vec![]);
-    let mut events = web_events(7, egui::TouchPhase::Move, spot, spot);
-    events.extend(web_events(7, egui::TouchPhase::Cancel, spot, spot));
-    u.frame(events);
-    assert!(!dragging(&u), "the cancel ended the drag at once");
-    u.frame(vec![]);
-    assert!(!dragging(&u) && shapes(&u).is_empty(), "nothing is dragged or placed");
+    for press_in_same_frame in [false, true] {
+        let mut u = panel();
+        let tile = find(&mut u, "Server").expect("the server tile");
+        let spot = u.app.canvas.rect.center();
+        let mut events = web_events(7, egui::TouchPhase::Start, tile, tile);
+        if !press_in_same_frame {
+            u.frame(std::mem::take(&mut events));
+            u.frame(vec![]);
+        }
+        events.extend(web_events(7, egui::TouchPhase::Move, spot, spot));
+        events.extend(web_events(7, egui::TouchPhase::Cancel, spot, spot));
+        u.frame(events);
+        assert!(!dragging(&u), "the cancel ended the drag at once");
+        u.frame(vec![]);
+        u.frame(vec![]);
+        assert!(!dragging(&u), "the cancelled drag stayed cleared");
+        assert!(shapes(&u).is_empty(), "the cancelled drag placed nothing");
+    }
 }
 
 /// In the browser's order, a second finger down before the drag goes and lifted first neither
