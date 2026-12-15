@@ -53,16 +53,23 @@ pub fn dispatch_allows(method: &str, params: &Value) -> bool {
     }
 }
 
-/// The code an `inspect.code` call made through [`READ_TOOL`] returned, whole, and its language:
-/// the conversation shows it as it is, however much of it the model is sent.
+/// What a [`READ_TOOL`] call returned that the conversation shows whole, however much of it the
+/// model is sent, and its language: the code `inspect.code` made, or the changes a comparison
+/// (`dev.compare`, `version.compare`) listed, as JSON.
 pub fn shown_code(name: &str, args: &Value, result: &ToolResult) -> Option<(String, String)> {
-    if name != READ_TOOL || result.is_error || args.get("command").and_then(Value::as_str) != Some("inspect.code") {
+    if name != READ_TOOL || result.is_error {
         return None;
     }
     let v: Value = serde_json::from_str(result.first_text()).ok()?;
-    let code = v.get("code").and_then(Value::as_str)?.to_string();
-    let language = v.get("language").and_then(Value::as_str).unwrap_or_default().to_string();
-    Some((language, code))
+    match args.get("command").and_then(Value::as_str)? {
+        "inspect.code" => {
+            let code = v.get("code").and_then(Value::as_str)?.to_string();
+            let language = v.get("language").and_then(Value::as_str).unwrap_or_default().to_string();
+            Some((language, code))
+        }
+        "dev.compare" | "version.compare" => Some(("json".into(), serde_json::to_string_pretty(&v).ok()?)),
+        _ => None,
+    }
 }
 
 /// What a model in Developer Mode is told, after the usual instructions.
@@ -73,7 +80,8 @@ say that Developer Mode only inspects and that they can switch to Design (Shift+
 `inspect.componentCode` for a component. The user sees what `inspect.code` returns whole, in a block of its own with a Copy button: \
 don't repeat or rewrite it; say briefly what it is and anything worth knowing about it.\n\
 - What changed: `read_command` with `dev.compare` {id, version?} for a frame or section (since it was marked ready for dev, or since \
-a saved version from `version.list`), or `version.compare` {from} for the whole file. Report the changes it lists.\n\
+a saved version from `version.list`), or `version.compare` {from} for the whole file. The user sees the full result in a block of its \
+own, even when yours is shortened: report the changes that matter rather than repeating every entry.\n\
 - Assets: `offer_export` with the layers. It shows the user the files with an Export button; nothing is written until they click \
 it, so never say the assets were exported.";
 
@@ -285,6 +293,20 @@ mod tests {
         }
         window.0.execute("select.none", &json!({})).expect("nothing selected");
         assert!(offer(&mut window, &json!({})).0.is_error, "nothing to look in");
+    }
+
+    #[test]
+    fn a_comparison_too_long_for_the_model_is_shown_whole() {
+        let changes: Vec<Value> = (0..5_000).map(|i| json!({"layer": format!("Layer {i}"), "change": "width 100 → 120"})).collect();
+        let result = ToolResult::json(&json!({"changes": changes}));
+        let sent = crate::neutral::clip(result.first_text(), crate::session::TOOL_TEXT_MAX);
+        assert!(!sent.contains("\"Layer 2500\""), "the model gets it shortened");
+        for command in ["dev.compare", "version.compare"] {
+            let (language, shown) = shown_code(READ_TOOL, &json!({"command": command}), &result).expect("shown");
+            assert_eq!(language, "json");
+            assert!(shown.contains("\"Layer 2500\"") && shown.contains("\"Layer 4999\""), "{command}: every change reaches the conversation");
+        }
+        assert!(shown_code(READ_TOOL, &json!({"command": "inspect.properties"}), &result).is_none(), "other reads stay a tool line");
     }
 
     #[test]

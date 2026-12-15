@@ -32,7 +32,7 @@ const OUTPUT_CAP: u32 = 32_768;
 /// its pixels, about 1,600 tokens at most, however many bytes its encoding takes.
 const IMAGE_CHARS: usize = 1_600 * CHARS_PER_TOKEN;
 /// Tool output longer than this is clipped before the model sees it.
-const TOOL_TEXT_MAX: usize = 60_000;
+pub(crate) const TOOL_TEXT_MAX: usize = 60_000;
 /// Characters of request the panel sizes what it attaches to, so a request also fits a model with
 /// a small context window; a request longer than its model's budget is refused.
 pub const MIN_REQUEST: usize = 60_000;

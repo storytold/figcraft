@@ -223,7 +223,8 @@ offers a few example requests, or the connection choices when nothing is connect
   under `agent-chats/cli/attachments/`.
 - **Messages.** *Copy* under an answer, *Edit* under the last request (it goes back in the box),
   *Try again* on a failed turn. A request typed while the agent works is queued above the composer
-  (removable) and sent when the turn ends; a failed turn holds the queue.
+  (removable) and sent when the turn ends; a failed turn holds the queue. A request queued in
+  Developer Mode is sent read-only, even if the window is back in Design by then.
 - **History.** The clock in the header lists this file's chats; *New chat* keeps the last one there.
   Each chat is `<slug>[-<time>].ui.json` / `.context.json`, and `<slug>.current` names the one
   shown. *Delete this chat* removes its files.
@@ -433,7 +434,8 @@ and a note in its instructions saying so:
 
 Asking for a frame's React code shows `inspect.code`'s text whole, in a code block with Copy,
 however much of it the model is sent (a tool result is clipped for the model). Asking what changed
-since a saved version gets the comparison's list.
+since a saved version gets the comparison's list: the result of `dev.compare` or `version.compare`
+is shown whole too, as JSON in a block with Copy, while the model sums it up.
 
 Any other tool is refused with a message saying Developer Mode only inspects. That includes one
 the model remembers from earlier in the conversation, and a call made after the person switched to

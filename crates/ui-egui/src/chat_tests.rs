@@ -139,7 +139,7 @@ fn a_new_chat_keeps_the_last_one_in_the_history_and_it_opens_again() {
     assert!(chat.entries.is_empty(), "the new chat starts empty");
     chat.entries.push(Entry::User("second request".into()));
     chat.save_entries();
-    chat.queue.push("typed while it worked".into());
+    chat.queue.push(("typed while it worked".into(), false));
     chat.list_conversations();
     let titles: Vec<&str> = chat.past.iter().map(|p| p.title.as_str()).collect();
     assert!(titles.contains(&"first request") && titles.contains(&"second request"), "{titles:?}");
@@ -149,7 +149,7 @@ fn a_new_chat_keeps_the_last_one_in_the_history_and_it_opens_again() {
     assert!(matches!(chat.entries.first(), Some(Entry::User(t)) if t == "first request"), "the old chat comes back");
     assert!(chat.queue.is_empty(), "the queued request waits for its own chat");
     chat.switch_conversation(second);
-    assert_eq!(chat.queue, ["typed while it worked"], "and is there again when that chat opens");
+    assert_eq!(chat.queue, [("typed while it worked".to_string(), false)], "and is there again when that chat opens");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -601,6 +601,49 @@ fn in_developer_mode_the_agent_tab_sends_only_reading_tools_and_design_gives_the
 }
 
 #[test]
+fn a_request_queued_in_developer_mode_still_reads_only_when_it_goes_from_design() {
+    let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    let (base, received) = stand_in(json!({"data": []})).expect("stand-in");
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
+    p.model = "m".into();
+    p.api_key = "k".into();
+    app.chat.ensure_loaded(None);
+    app.chat.agents.providers.push(p);
+    let ctx = crate::framework::headless_context();
+    let draw = |app: &mut crate::FigApp| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::chat::panel(app, ui));
+        out.textures_delta.clear();
+    };
+    let edits = |body: &str| offered_tools(body).iter().any(|t| t == "create_node");
+    draw(&mut app);
+
+    app.ui.right_tab = crate::RightTab::Inspect;
+    crate::chat::send_in_place(&mut app, &ctx, "What is this?".into());
+    assert!(!edits(&received.recv_timeout(Duration::from_secs(10)).expect("the first request")), "Developer Mode reads only");
+    crate::chat::send_in_place(&mut app, &ctx, "And its code?".into());
+    assert_eq!(app.chat.queue.len(), 1, "typed while the agent works: queued");
+
+    // The window goes back to Design before the queued request leaves.
+    app.ui.right_tab = crate::RightTab::Design;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !app.chat.queue.is_empty() && Instant::now() < deadline {
+        draw(&mut app);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("the queued request");
+    assert!(!edits(&body), "typed in Developer Mode, it still reads only: {:?}", offered_tools(&body));
+
+    // A request typed in Design gets the editing tools.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.chat.running && Instant::now() < deadline {
+        draw(&mut app);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    crate::chat::send_in_place(&mut app, &ctx, "Make a card".into());
+    assert!(edits(&received.recv_timeout(Duration::from_secs(10)).expect("the Design request")), "Design edits");
+}
+
+#[test]
 fn a_turn_sent_from_a_separate_window_works_in_that_window_and_its_mode_whichever_has_focus() {
     let mut s = figcraft_engine::Session::empty();
     for n in ["A", "B"] {
@@ -845,6 +888,26 @@ fn a_file_switched_to_while_the_picker_is_open_stops_the_export() {
         assert_eq!(app.session.ds().map(|d| d.uid).ok(), front, "{several}: the file in front stays");
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+#[test]
+fn a_card_with_one_layer_deleted_exports_the_rest_once_confirmed_again() {
+    let (mut app, dir, mut ids) = two_assets("one-gone").expect("a file with two assets");
+    let third = node(&mut app.session, json!({"type": "frame", "name": "Mark", "width": 32, "height": 32})).expect("a third frame");
+    app.session.execute("export.add", &json!({"ids": [third]})).expect("an export setting");
+    ids.push(third);
+    let i = offer(&mut app, &ids).expect("the offer is a card");
+    app.session.execute("node.delete", &json!({"ids": [ids[0]]})).expect("one deleted");
+
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(files_in(&dir), 0, "the list changed: nothing is written");
+    assert_eq!(card_rows(&app, i).len(), 2, "the card lists the two left: {:?}", card_rows(&app, i));
+
+    crate::chat::export_offered(&mut app, i);
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(files_in(&dir), 2, "confirmed again, both are written: {:?}", app.chat.error);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

@@ -401,13 +401,16 @@ pub struct Chat {
     /// A vector generated from a description, waiting for the model's drawing
     /// ([`crate::generate_vector`]).
     pub(crate) vector_job: Option<crate::generate_vector::Job>,
-    /// Requests typed while the agent was working, sent in turn when it finishes.
-    pub queue: Vec<String>,
+    /// Requests typed while the agent was working, sent in turn when it finishes, each with
+    /// whether it was typed in Developer Mode (it then reads only, whatever the mode when it goes).
+    pub queue: Vec<(String, bool)>,
     /// Queued requests of other conversations (by conversation key), kept until that conversation
     /// is on screen again, with whether its last turn failed.
-    parked: std::collections::HashMap<String, (Vec<String>, bool)>,
+    parked: std::collections::HashMap<String, (Vec<(String, bool)>, bool)>,
     /// The last turn ended in an error: queued requests wait for the person.
     pub(crate) turn_failed: bool,
+    /// The request being sent came off the queue, typed in Developer Mode ([`Self::queue`]).
+    queued_read_only: bool,
     /// New chat was asked for while a turn was running: it opens once that turn is over.
     pending_new_chat: bool,
     /// The last request sent, for Try again.
@@ -1660,7 +1663,7 @@ impl Chat {
             });
             ui.add_space(4.0);
         }
-        for (i, q) in self.queue.iter().enumerate() {
+        for (i, (q, _)) in self.queue.iter().enumerate() {
             inset(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr("Queued")).font(semibold(10.0)).color(t.text_secondary));
@@ -3057,7 +3060,9 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     // The next queued request goes once the turn is over (not after a failure: the person may want
     // to fix the connection first), and only into the file and conversation it was typed in.
     if !app.chat.running && !app.chat.turn_failed && !app.chat.queue.is_empty() && document_key(app) == app.chat.doc_key {
-        app.chat.draft = app.chat.queue.remove(0);
+        let (text, read_only) = app.chat.queue.remove(0);
+        app.chat.draft = text;
+        app.chat.queued_read_only = read_only;
         send(app, ctx);
     }
     refresh_selection(app);
@@ -3286,15 +3291,17 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     }
     if app.chat.running {
         // Typed while the agent works: it goes when the turn is over.
-        app.chat.queue.push(text);
+        app.chat.queue.push((text, developer_mode(app)));
         app.chat.draft.clear();
         app.chat.retry = None;
         return;
     }
     // Developer Mode as it is now in the window sending the turn decides the turn's tools, holds
     // for its calls to its end, and is the agent's live mode until that window changes it.
+    // A request queued in Developer Mode reads only even if the window left it meanwhile.
+    let queued_read_only = std::mem::take(&mut app.chat.queued_read_only);
     app.chat.set_read_only(developer_mode(app));
-    app.chat.turn_read_only = app.chat.read_only;
+    app.chat.turn_read_only = app.chat.read_only || queued_read_only;
     app.chat.live_read_only = app.chat.read_only;
     if app.chat.worker.is_none() && !app.chat.start_worker(ctx) {
         app.chat.retry = None;
@@ -3335,7 +3342,7 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         one_version: in_place,
     });
     // Developer Mode makes no versions: it changes nothing.
-    let variants = if in_place || app.chat.read_only { 1 } else { app.chat.agents.variants.clamp(1, 3) };
+    let variants = if in_place || app.chat.turn_read_only { 1 } else { app.chat.agents.variants.clamp(1, 3) };
     let mut model_text = text.clone();
     if !hidden.trim().is_empty() {
         model_text.push_str("\n\n");
@@ -4018,7 +4025,10 @@ pub(crate) fn export_offered(app: &mut FigApp, i: usize) {
         app.chat.error = Some(tr("Open the file this list came from to export it.").to_string());
         return;
     }
-    let ids = roots.clone();
+    // The roots still in the file: the export command refuses a missing id, and a deleted root
+    // adds no files, so the card, the export and the last check all walk these.
+    let doc = app.session.docs.iter().find(|d| d.uid == uid).map(|d| d.doc.clone());
+    let ids: Vec<u64> = roots.iter().copied().filter(|id| doc.as_ref().is_some_and(|d| d.contains(figcraft_doc::NodeId(*id)))).collect();
     let mut shown = assets.clone();
     shown.sort_by_key(|a| a.id);
     let confirmed = jobs.clone();
