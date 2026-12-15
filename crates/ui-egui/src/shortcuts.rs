@@ -910,10 +910,11 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
     // The browser sends Shift/Alt+Cmd/Ctrl+V's keys along with its paste event: the chord on the
     // key, not the modifiers still held when the paste is handled, says to match the style.
     let match_style = events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if match_style_chord(*m)));
-    // With copied properties, Alt+Cmd/Ctrl+V pastes them onto the selected chars or the run at the
-    // caret, as on the canvas: the characters on the clipboard stay out.
-    let paste_props = app.session.clipboard.props.is_some()
-        && events.iter().any(|e| matches!(e, Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if paste_props_chord(*m)));
+    // With copied properties, Paste properties' chord pastes them onto the selected chars or the run
+    // at the caret, as on the canvas: the characters on the clipboard stay out.
+    let paste_props = events
+        .iter()
+        .any(|e| matches!(e, Event::Key { key, physical_key, pressed: true, modifiers: m, .. } if pastes_props(app, *key, *physical_key, *m)));
     for ev in events {
         if reject_ime && matches!(ev, Event::Ime(_)) {
             continue;
@@ -933,7 +934,7 @@ fn text_keys(app: &mut FigApp, ctx: &Context, events: &[Event], ime_input: Optio
             }
             Event::Copy => copy_or_cut(app, ctx, false),
             Event::Cut => copy_or_cut(app, ctx, true),
-            Event::Key { key: Key::V, pressed: true, modifiers: m, .. } if paste_props && paste_props_chord(*m) => {
+            Event::Key { key, physical_key, pressed: true, modifiers: m, .. } if pastes_props(app, *key, *physical_key, *m) => {
                 app.run("edit.pasteProperties", json!({}));
                 skip_text = true;
             }
@@ -980,9 +981,10 @@ fn match_style_chord(m: Modifiers) -> bool {
     m.command && (m.alt || m.shift)
 }
 
-/// Alt with Cmd/Ctrl, the Paste properties chord with V.
-fn paste_props_chord(m: Modifiers) -> bool {
-    m.command && m.alt && !m.shift
+/// Whether `key` with `m` held is Paste properties' chord (as the keymap has it, the user's own
+/// included) while properties are copied. With none copied, Alt+Cmd/Ctrl+V matches the style.
+fn pastes_props(app: &FigApp, key: Key, physical: Option<Key>, m: Modifiers) -> bool {
+    app.session.clipboard.props.is_some() && lookup_live(app, keymap::Context::Text, key, physical, m).is_some_and(|b| b.id == "edit.pasteProperties")
 }
 
 /// Paste `t` into the edit: with the formatting it was copied with when it's the characters

@@ -235,3 +235,55 @@ fn the_run_at_the_caret_stays_in_its_variant() {
     assert_eq!(style_at(&s, texts[0], 0).font_style, "Bold");
     assert_eq!(style_at(&s, texts[1], 0), plain, "through undo and redo");
 }
+
+#[test]
+fn a_fill_on_one_word_keeps_the_texts_size_variable() {
+    let mut s = Session::new();
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0, "props": {"fontSize": 18}})).unwrap());
+    s.execute("node.set", &json!({"ids": [label], "props": {"fills": [{"type": "solid", "color": "#FF0000"}]}})).unwrap();
+    s.execute("variable.createCollection", &json!({"name": "Tokens"})).unwrap();
+    s.execute("variable.create", &json!({"collection": "Tokens", "name": "body", "type": "number", "value": 18})).unwrap();
+    let t = id(s.execute("text.create", &json!({"text": "one two three", "x": 0, "y": 100})).unwrap());
+    s.execute("variable.bind", &json!({"ids": [t], "field": "fontSize", "variable": "body"})).unwrap();
+    s.execute("edit.copyProperties", &json!({"id": label})).unwrap();
+    s.execute("text.edit.begin", &json!({"id": t, "caret": 4})).unwrap();
+    s.execute("text.edit.caret", &json!({"index": 7, "extend": true})).unwrap();
+
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert_ne!(style_at(&s, t, 5).fills, style_at(&s, t, 0).fills, "the word takes the label's fill");
+    s.execute("text.edit.end", &json!({})).unwrap();
+    s.execute("variable.set", &json!({"variable": "body", "value": 30})).unwrap();
+    let sizes: Vec<f64> = [0, 5, 10].iter().map(|i| style_at(&s, t, *i).font_size).collect();
+    assert_eq!(sizes, [30.0; 3], "every char still follows the variable");
+}
+
+#[test]
+fn an_unlinked_copy_on_the_only_run_unlinks_the_layer() {
+    let mut s = Session::new();
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0})).unwrap());
+    let st = s.execute("style.create", &json!({"type": "text", "name": "Body", "value": {"fontSize": 20}})).unwrap()["id"].clone();
+    let t = id(s.execute("text.create", &json!({"text": "Linked", "x": 0, "y": 100})).unwrap());
+    s.execute("style.apply", &json!({"ids": [t], "style": st})).unwrap();
+    let linked = s.doc().unwrap().node(t).unwrap().styles.text.clone();
+    assert!(linked.is_some());
+    s.execute("edit.copyProperties", &json!({"id": label})).unwrap();
+    s.execute("text.edit.begin", &json!({"id": t, "caret": 3})).unwrap();
+
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    let n = s.doc().unwrap().node(t).unwrap();
+    assert!(n.styles.text.is_none() && style_at(&s, t, 0).style_id.is_none(), "no shared style is left: {:?}", n.styles.text);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().node(t).unwrap().styles.text, linked, "undo gives the link back");
+}
+
+#[test]
+fn the_same_paste_again_is_no_undo_step() {
+    let mut s = Session::new();
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0, "props": {"fontStyle": "Bold"}})).unwrap());
+    let t = editing(&mut s, label, "one two", 4, 7);
+    let plain = style_at(&s, t, 5);
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(style_at(&s, t, 5), plain, "one undo takes the paste back");
+}

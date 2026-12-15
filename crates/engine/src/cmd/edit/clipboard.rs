@@ -1000,7 +1000,10 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
         match pasted {
             Ok(()) => {
                 crate::normalize(doc, &before);
-                s.record(uid, Some("Paste properties"), before, selection, page);
+                // A paste that changed nothing (the same look again) is no step.
+                if *doc != *before {
+                    s.record(uid, Some("Paste properties"), before, selection, page);
+                }
             }
             Err(_) => ds.doc = before,
         }
@@ -1041,8 +1044,17 @@ fn paste_props_on_chars(doc: &mut Document, id: NodeId, a: usize, b: usize, prop
     // A text style the file doesn't have (deleted since the copy, or another file's) isn't linked.
     if let Some(link) = props.get("textStyle") {
         let link = link.as_str().filter(|sid| doc.style(sid).is_some()).map(str::to_string);
-        if let NodeKind::Text(t) = &mut doc.get_mut(id)?.kind {
+        let n = doc.get_mut(id)?;
+        if let NodeKind::Text(t) = &mut n.kind {
+            // A layer linked as a whole with no link on its chars (imported) links them first, so
+            // the chars outside the paste keep the style.
+            if let Some(sid) = n.styles.text.clone().filter(|_| t.text_style_link() == Some(None)) {
+                let len = t.char_count();
+                t.restyle(0, len, |st| st.style_id = Some(sid.clone()));
+            }
             t.restyle(a, b, |st| st.style_id = link.clone());
+            // The layer's link is the one all its chars share, as normalising keeps it.
+            n.styles.text = t.text_style_link().flatten().map(str::to_string);
         }
     }
     Ok(())

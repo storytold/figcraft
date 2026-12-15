@@ -182,6 +182,7 @@ fn props_key() -> Event {
 
 #[test]
 fn alt_cmd_v_pastes_copied_properties_onto_the_selected_word() {
+    let _keys = crate::shortcuts_tests::user_keys();
     let (mut u, target) = copied_properties(4, 7);
     u.frame_with(vec![props_key()], PROPS_CHORD);
     let t = text(&u, target);
@@ -192,9 +193,30 @@ fn alt_cmd_v_pastes_copied_properties_onto_the_selected_word() {
 
 #[test]
 fn the_browsers_paste_event_with_the_chord_pastes_properties_at_the_caret() {
+    let _keys = crate::shortcuts_tests::user_keys();
     let (mut u, target) = copied_properties(2, 2);
     u.frame_with(vec![props_key(), Event::Paste("junk".into())], PROPS_CHORD);
     let t = text(&u, target);
     assert_eq!(t.characters, "one two", "the clipboard's characters stay out");
     assert_eq!(t.style_at(0).font_style, "Bold", "the run at the caret takes the copy");
+}
+
+#[test]
+fn a_reassigned_paste_properties_shortcut_takes_over_while_editing() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let (mut u, target) = copied_properties(4, 7);
+    u.app.run("pref.shortcut", json!({"id": "edit.pasteProperties", "keys": ["Alt+Shift+F9"]}));
+    u.frame_with(vec![props_key()], PROPS_CHORD);
+    let old_chord = text(&u, target);
+    let held = Modifiers { alt: true, shift: true, ..Modifiers::NONE };
+    let f9 = Event::Key { key: Key::F9, physical_key: Some(Key::F9), pressed: true, repeat: false, modifiers: held };
+    u.frame_with(vec![f9], held);
+    let new_chord = text(&u, target);
+    // Back to the default before asserting, so a failure leaves no other test with these keys.
+    u.app.run("pref.shortcut", json!({"id": "edit.pasteProperties", "reset": true}));
+
+    assert_eq!(old_chord.characters, "one junk", "the old chord pastes the characters, matching the style");
+    assert_eq!(old_chord.style_at(5).font_style, "Regular");
+    assert_eq!(new_chord.characters, "one junk", "the new chord pastes no characters");
+    assert_eq!(new_chord.style_at(5).font_style, "Bold", "and gives the run at the caret the copied look");
 }
