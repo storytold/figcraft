@@ -435,8 +435,9 @@ mod video_tests {
     }
 
     /// The desktop video export asks the frame rate, the timeline's to start with: a two-second,
-    /// 30 fps timeline exported at 15 fps plays two seconds at 15 frames a second in both formats,
-    /// and then at the rate offered at 30, the timeline left as it was.
+    /// 30 fps timeline exported at 15 fps typed into the dialog's field plays two seconds at 15
+    /// frames a second in both formats; reopened, the dialog offers 30 again and exports at it, the
+    /// timeline left as it was.
     #[test]
     fn the_desktop_video_export_takes_the_frame_rate_chosen() {
         let dir = std::env::temp_dir().join(format!("figcraft-video-rate-{}", std::process::id()));
@@ -448,17 +449,19 @@ mod video_tests {
         }
         s.execute("motion.timeline", &json!({"duration": 2000, "fps": 30})).unwrap();
         let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.ctx.enable_accesskit();
+        let field = "Frames per second";
         for format in ["mp4", "webm"] {
-            for (chosen, rate) in [(Some(15), 15u32), (None, 30)] {
+            for (typed, rate) in [(Some("15"), 15u32), (None, 30)] {
                 let out = dir.join(format!("{rate}.{format}"));
                 u.app.services = Box::new(SaveTo(out.clone()));
                 crate::menus::export_motion(&mut u.app, format);
-                let Some(crate::dialogs::MenuInput::VideoExport { fps, .. }) = &mut u.app.ui.menu_input else {
-                    panic!("{format}: the export asks for the frame rate")
-                };
-                assert_eq!(*fps, 30, "{format}: the timeline's rate to start with");
-                if let Some(chosen) = chosen {
-                    *fps = chosen;
+                // The window is laid out on its first frame and drawn from the next.
+                u.frame(vec![]);
+                assert_eq!(crate::field_tests::field(&mut u, field).1, "30", "{format}: the timeline's rate to start with");
+                if let Some(typed) = typed {
+                    crate::field_tests::type_into(&mut u, field, typed, egui::Key::Enter);
+                    assert_eq!(crate::field_tests::field(&mut u, field).1, typed, "{format}: the rate typed is kept");
                 }
                 crate::missing_fonts_tests::click_button(&mut u, "Export video");
                 for _ in 0..3 {

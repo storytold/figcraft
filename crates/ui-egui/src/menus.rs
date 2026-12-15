@@ -442,6 +442,7 @@ pub(crate) fn export_motion(app: &mut FigApp, format: &'static str) {
 /// frames a second, leaving the timeline's own rate as it is: through a save dialog, rendered and
 /// encoded off the UI thread, since a long animation would freeze the window. The file and page
 /// are fixed when the export starts, as [`export_motion_gif_at`] fixes them.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn export_video_at(app: &mut FigApp, doc: u64, page: figcraft_doc::NodeId, format: &'static str, fps: u32) {
     let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
         app.toast(tr("The file to export was closed"));
@@ -454,6 +455,7 @@ pub(crate) fn export_video_at(app: &mut FigApp, doc: u64, page: figcraft_doc::No
 
 /// `motion.export` with `params` of the file `doc`, saved as `file` (an `ext` file) where a save
 /// dialog says and drawn off the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
 fn save_motion_export(app: &mut FigApp, doc: u64, file: &str, ext: &'static str, params: Value) {
     app.pick_save(tr("Export"), file, &[ext], move |app, path| {
         // The dialog brings the file back in front only in a window that shows it: its tab

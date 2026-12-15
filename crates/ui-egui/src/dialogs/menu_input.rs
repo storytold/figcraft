@@ -22,7 +22,8 @@ pub enum MenuInput {
     },
     /// The frame rate to export `page`'s timeline in the file `doc` (a document uid) at as a
     /// `format` (`mp4`, `webm`) video (`motion.export {format, page, fps}`): the timeline's own to
-    /// start with, which the export leaves as it is.
+    /// start with, which the export leaves as it is. The browser version has no video encoder.
+    #[cfg(not(target_arch = "wasm32"))]
     VideoExport {
         doc: u64,
         page: figcraft_doc::NodeId,
@@ -89,13 +90,16 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
         MenuInput::MoveToPage => i18n::command("object.moveToPage", "Move to page"),
         MenuInput::MotionFromStates => i18n::command("motion.fromStates", "Keyframes from two states"),
         MenuInput::GifExport { .. } => tr("Export as GIF").into(),
+        #[cfg(not(target_arch = "wasm32"))]
         MenuInput::VideoExport { format: "webm", .. } => tr("Export as WebM video").into(),
+        #[cfg(not(target_arch = "wasm32"))]
         MenuInput::VideoExport { .. } => tr("Export as MP4 video").into(),
     };
     let mut open = true;
     let mut action: Option<(&str, serde_json::Value)> = None;
     type GifAt = (u64, figcraft_doc::NodeId, Option<figcraft_doc::NodeId>, Option<u32>);
     let mut gif_at: Option<GifAt> = None;
+    #[cfg(not(target_arch = "wasm32"))]
     let mut video_at: Option<(u64, figcraft_doc::NodeId, &'static str, u32)> = None;
     window(&title, ctx).open(&mut open).show(ctx, |ui| {
         ui.set_width(320.0);
@@ -223,12 +227,14 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                     }
                 });
             }
+            #[cfg(not(target_arch = "wasm32"))]
             MenuInput::VideoExport { doc, page, format, fps } => {
                 ui.horizontal(|ui| {
-                    crate::widgets::label(ui, tr("Frames per second"), t.text_secondary);
+                    let name = tr("Frames per second");
+                    crate::widgets::label(ui, name, t.text_secondary);
                     let id = egui::Id::unique("menu_input_video_fps");
                     if let Some(crate::widgets::FieldEdit::Set(v) | crate::widgets::FieldEdit::Scrub(v, _)) =
-                        crate::widgets::number_field(ui, id, crate::widgets::Lead::None, Some(f64::from(*fps)), "", 56.0, 1.0)
+                        crate::widgets::number_field(ui, id, crate::widgets::Lead::Named(name), Some(f64::from(*fps)), "", 56.0, 1.0)
                         && v.is_finite()
                     {
                         // The rates `motion.export` takes: whole frames, up to a timeline's fastest.
@@ -241,9 +247,12 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
             }
         }
     });
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some((doc, page, format, fps)) = video_at {
         crate::menus::export_video_at(app, doc, page, format, fps);
-    } else if let Some((doc, page, node, rate)) = gif_at {
+        return;
+    }
+    if let Some((doc, page, node, rate)) = gif_at {
         crate::menus::export_motion_gif_at(app, doc, page, node, rate);
     } else if let Some((id, params)) = action {
         let from_states = id == "motion.fromStates";
