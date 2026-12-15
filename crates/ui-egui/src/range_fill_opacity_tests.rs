@@ -430,11 +430,14 @@ fn control_at(u: &mut Ui, name: &str, role: Role) -> Pos2 {
 }
 
 #[test]
-fn opening_another_page_or_the_prototype_tab_commits_the_typed_opacity() {
-    for (name, role) in [("Other", Role::ListBoxOption), ("Prototype", Role::Tab)] {
+fn opening_another_page_file_or_tab_commits_the_typed_opacity() {
+    let targets = [("Other", Role::ListBoxOption), ("Prototype", Role::Tab), ("Other file", Role::Tab), ("Add new page", Role::Button)];
+    for (name, role) in targets {
         let mut s = Session::new();
         let first = s.page().unwrap();
         s.execute("page.add", &json!({"name": "Other"})).unwrap();
+        s.execute("file.new", &json!({"name": "Other file"})).unwrap();
+        s.execute("doc.switch", &json!({"index": 0})).unwrap();
         s.execute("page.select", &json!({"id": first})).unwrap();
         let t = NodeId(s.execute("text.create", &json!({"text": "Hello world", "x": 0, "y": 0})).unwrap()["id"].as_u64().unwrap());
         s.execute("select.set", &json!({"ids": [t]})).unwrap();
@@ -443,18 +446,51 @@ fn opening_another_page_or_the_prototype_tab_commits_the_typed_opacity() {
         let (mut u, t) = ui_of(s);
         let at = control_at(&mut u, name, role);
         let steps = u.app.session.undo_depth().0;
+        let shown = |u: &Ui| (u.app.session.ds().unwrap().uid, u.app.session.page().unwrap(), u.app.ui.right_tab);
+        let before = shown(&u);
         click_opacity(&mut u);
         u.frame(vec![Event::Text("50%".into())]);
         quick_click(&mut u, at);
-        let moved = if role == Role::Tab { u.app.ui.right_tab == crate::RightTab::Prototype } else { u.app.session.page().unwrap() != first };
-        assert!(moved, "the click opens {name}");
+        assert_ne!(shown(&u), before, "the click opens {name}");
+        // Back to the text's file and page: undo takes back the steps of the page shown.
+        u.app.session.execute("doc.switch", &json!({"index": 0})).unwrap();
+        u.app.session.execute("page.select", &json!({"id": first})).unwrap();
         assert!((paint_at(&u, t, 1).opacity - 0.5).abs() < 1e-6, "{name}: the characters typed for: {:?}", paint_at(&u, t, 1));
         assert_eq!(paint_at(&u, t, 4).opacity, 1.0, "{name}: only those");
         assert_eq!(u.app.session.undo_depth().0, steps + 1, "{name}: one undo step");
-        // Undo takes back the steps of the page shown, so go back to the text's page first.
-        u.app.session.execute("page.select", &json!({"id": first})).unwrap();
         u.app.session.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(paint_at(&u, t, 1).opacity, 1.0, "{name}: undone in one step");
         assert_eq!(u.app.session.undo_depth().0, steps, "{name}: and only that step");
     }
+}
+
+/// Whether character `i` of text `t` has fills of its own rather than the layer's.
+fn own_fills(u: &Ui, t: NodeId, i: usize) -> bool {
+    let doc = u.app.session.doc().unwrap();
+    doc.node(t).unwrap().kind.text().unwrap().spans().into_iter().any(|(s, e, st)| s <= i && i < e && st.fills.is_some())
+}
+
+#[test]
+fn a_scrub_that_leaves_the_opacity_as_it_was_keeps_the_layers_fill_and_adds_no_step() {
+    // " world" inherits the layer's fill at 100%.
+    let (mut u, t) = edited_text(6, 11);
+    let steps = u.app.session.undo_depth().0;
+    let seen = scrub_opacity(&mut u, t, 7, 40.0);
+    assert!(seen.iter().all(|o| *o == 1.0), "up from 100% stays: {seen:?}");
+    assert!(!own_fills(&u, t, 7), "the characters keep the layer's fill");
+    assert_eq!(u.app.session.undo_depth().0, steps);
+
+    // Down and back to where the drag began.
+    let (centre, _) = range_opacity(&mut u);
+    let from = pos2(centre.x - 22.0, centre.y);
+    let press = |pressed| Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(from), press(true)]);
+    for dx in [-10.0, -30.0, -10.0, 0.0] {
+        u.frame(vec![Event::PointerMoved(pos2(from.x + dx, from.y))]);
+    }
+    assert!(!own_fills(&u, t, 7) && paint_at(&u, t, 7).opacity == 1.0, "back at the start, the range is as it was");
+    u.frame(vec![press(false)]);
+    u.frame(vec![]);
+    assert!(!own_fills(&u, t, 7), "the characters keep the layer's fill");
+    assert_eq!(u.app.session.undo_depth().0, steps, "no undo step");
 }

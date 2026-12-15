@@ -386,7 +386,8 @@ fn shared_opacity(parts: &[(usize, usize, Vec<Paint>)]) -> Option<f64> {
     parts.iter().all(|(.., f)| f.first().is_some_and(|p| p.opacity == opacity)).then_some(f64::from(opacity) * 100.0)
 }
 
-/// A layer click removes the range row before its editor can handle focus loss.
+/// Commit the range's typed opacity on a press elsewhere, once a frame before any panel draws: a
+/// click on another layer, page, file or tab removes the row before its editor sees focus loss.
 pub(crate) fn commit_range_opacity(app: &mut FigApp, ui: &mut Ui) {
     let Some(range @ (id, start, end)) = figcraft_engine::textedit::selected_range(&app.session).filter(|(_, a, b)| a < b) else { return };
     let value = || shared_opacity(&range_parts(app.session.doc().ok()?, id, start, end));
@@ -444,8 +445,8 @@ fn set_range_opacity(app: &mut FigApp, ctx: &egui::Context, range: (NodeId, usiz
             return;
         }
     }
-    if ours && matches!(edit, Edit::EachScrub(..)) {
-        // Each span takes the delta from its opacity at the start of the drag.
+    if ours && scrub.is_some() {
+        // Each frame of a drag applies to the range as it was when the drag began.
         let _ = app.session.cancel_interaction();
     } else if open && !ours && !textedit::checkpoint(&mut app.session).unwrap_or(false) {
         let _ = app.session.commit_interaction();
@@ -466,9 +467,10 @@ fn set_range_opacity(app: &mut FigApp, ctx: &egui::Context, range: (NodeId, usiz
             Edit::Each(rel) => rel.apply(current),
             Edit::EachScrub(by, _) => (by != 0.0).then_some(current + by),
         };
-        let Some(pct) = pct else { continue };
+        // A span whose opacity stays keeps its fills, inherited ones too.
+        let Some(opacity) = pct.map(|p| (p / 100.0).clamp(0.0, 1.0) as f32).filter(|o| *o != first.opacity) else { continue };
         // As `fill.set {opacity}`: all of it is the paint's own then.
-        (first.opacity, first.color_alpha) = ((pct / 100.0).clamp(0.0, 1.0) as f32, 1.0);
+        (first.opacity, first.color_alpha) = (opacity, 1.0);
         let params = json!({"id": id, "start": s, "end": e, "textFills": list});
         if scrub.is_none() {
             app.run("text.style", params);

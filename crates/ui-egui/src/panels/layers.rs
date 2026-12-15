@@ -641,7 +641,6 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
     if let Some(p) = select
         && p != cur
     {
-        crate::right::paints::commit_range_opacity(app, ui);
         app.run("page.select", json!({"id": p}));
     }
     // `inner_rect` is the room the list was given; a short list shrinks to its rows.
@@ -1703,11 +1702,7 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
         // Empty space below clears selection.
         let rest = Rect::from_x_y_ranges(band.x_range(), (top + total)..=(top + total.max(viewport.max.y)));
         // A click target for the pointer only (no stop for the keyboard).
-        let clear = rest.height() > 0.0 && ui.interact(rest, Id::unique("layers_empty_space"), Sense::CLICK).clicked();
-        if clear || clicked.is_some() {
-            crate::right::paints::commit_range_opacity(app, ui);
-        }
-        if clear {
+        if rest.height() > 0.0 && ui.interact(rest, Id::unique("layers_empty_space"), Sense::CLICK).clicked() {
             app.run("select.none", json!({}));
         }
     });

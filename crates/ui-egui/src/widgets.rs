@@ -989,10 +989,18 @@ fn finish_number_edit(ui: &mut Ui, id: Id, text: &str, value: Option<f64>, suffi
     changed.then(|| typed_number(text, value, suffix, empty)).flatten()
 }
 
-/// Commit the focused number field before a click removes it from the next panel's layout.
+/// Commit the focused number field when a press lands outside it, before the click's handler can
+/// remove it from this frame's layout (another layer, page, file or tab).
 pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> Option<f64>, suffix: &str) -> Option<Edit> {
     let editor = ui.ctx().read_response(id.with("te"))?;
-    if !editor.has_focus() && !editor.lost_focus() {
+    // From the events: a press released in the same frame leaves no press origin.
+    let press = ui.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
+            _ => None,
+        })
+    })?;
+    if (!editor.has_focus() && !editor.lost_focus()) || editor.rect.contains(press) {
         return None;
     }
     let value = value();
