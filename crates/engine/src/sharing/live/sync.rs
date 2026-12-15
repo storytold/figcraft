@@ -53,6 +53,11 @@ impl Session {
         if live.hold > 0 || busy(ds) || live.synced.as_ref().is_some_and(|s| Arc::ptr_eq(s, &ds.doc)) {
             return None;
         }
+        if live.aside.is_some() {
+            self.live_sync_aside(uid);
+        }
+        let ds = self.docs.iter().find(|d| d.uid == uid)?;
+        let live = self.live.doc(uid)?;
         let (id, doc, synced) = (live.id, ds.doc.clone(), live.synced.clone());
         if self.live_read_only(uid).is_some() && !self.live_comment_edit(uid, &doc) {
             // Nothing goes out: what changed outside a command is put back.
@@ -83,6 +88,29 @@ impl Session {
         }
     }
 
+    /// Put `aside` in place of the gesture set aside on session document `uid` ([`Live::aside`]),
+    /// returning what was there. `None` when `uid` isn't one, and then nothing is put.
+    pub(crate) fn live_swap_aside(
+        &mut self,
+        uid: u64,
+        aside: Option<(String, NodeId, Arc<figcraft_doc::Document>)>,
+    ) -> Option<Option<(String, NodeId, Arc<figcraft_doc::Document>)>> {
+        self.live.doc_mut(uid).filter(|l| l.syncing()).map(|l| std::mem::replace(&mut l.aside, aside))
+    }
+
+    /// Sync the gesture set aside on document `uid` (if one waits) as a step of its own: the
+    /// document as the gesture left it, whatever came after it.
+    pub(crate) fn live_sync_aside(&mut self, uid: u64) {
+        let Some((label, page, gesture)) = self.live.doc_mut(uid).and_then(|l| l.aside.take()) else { return };
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        let now = std::mem::replace(&mut ds.doc, gesture);
+        self.live_edit(uid, Some(&label));
+        self.live_note_step_page(uid, page);
+        if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
+            ds.doc = now;
+        }
+    }
+
     /// A group of commands on document `uid` starts (`on`) or ends: in between its edits don't
     /// sync on their own.
     pub(crate) fn live_hold(&mut self, uid: u64, on: bool) {
@@ -96,6 +124,10 @@ impl Session {
     /// newest one that belongs to the page shown, taken back on its own when your steps on other
     /// pages came after it (#3421). Returns whether there was a step to take back.
     pub(crate) fn live_travel_page(&mut self, back: bool, page_only: bool) -> bool {
+        // A gesture set aside is the step to take back first.
+        if let Some(uid) = self.tab() {
+            self.live_sync_aside(uid);
+        }
         if !page_only {
             return self.live_travel_at(back, None);
         }

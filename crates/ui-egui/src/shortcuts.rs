@@ -603,7 +603,12 @@ fn key_event(app: &mut FigApp, key: Key, physical: Option<Key>, m: Modifiers, re
             return true;
         }
         if !repeat || matches!(b.id, "edit.undo" | "edit.redo" | "view.zoomIn" | "view.zoomOut") {
-            if matches!(b.id, "edit.undo" | "edit.redo") && crate::selection_spacing::cancel(app, ctx) {
+            if matches!(b.id, "edit.undo" | "edit.redo") {
+                if crate::selection_spacing::cancel(app, ctx) {
+                    return true;
+                }
+                // A prototype background drag held is the step Undo takes back first.
+                crate::proto_panel::apart_from_background_gesture(app, ctx, |app| run_binding(app, b.id));
                 return true;
             }
             run_binding(app, b.id);

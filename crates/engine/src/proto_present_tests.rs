@@ -140,9 +140,72 @@ fn a_translucent_background_round_trips_through_proto_settings() {
 }
 
 fn background_of(s: &Session, page: NodeId) -> figcraft_color::Color {
-    match &s.doc().unwrap().node(page).unwrap().kind {
+    page_background(s.doc().unwrap(), page)
+}
+
+fn page_background(doc: &figcraft_doc::Document, page: NodeId) -> figcraft_color::Color {
+    match &doc.node(page).unwrap().kind {
         NodeKind::Page { prototype, .. } => prototype.background,
         _ => panic!("not a page"),
+    }
+}
+
+/// In a live session, a read from outside a held background gesture sends nothing: the others
+/// see the colour once the drag ends, and one undo takes the whole drag back, for everyone.
+#[test]
+fn live_a_read_beside_a_held_background_gesture_sends_nothing_and_leaves_it_one_step() {
+    let mut room = crate::collab_live_tests::Room::new(Session::new().doc().unwrap().clone(), 2, 7);
+    room.settle();
+    let p = room.s(0);
+    let page = p.page().unwrap();
+    let (before, depth) = (background_of(p, page), p.undo_depth().0);
+    let (read, going) = beside_held_background(p, "proto.settings", json!({}));
+    assert_eq!(read.unwrap()["background"], json!("#33669980"), "the read sees the live colour");
+    assert!(going, "the gesture goes on");
+    room.settle();
+    assert_eq!(page_background(&room.server.document(), page), before, "nothing went out");
+    let p = room.s(0);
+    p.execute("proto.settings", &json!({"background": "#33669940"})).unwrap();
+    p.commit_interaction().unwrap();
+    assert_eq!(p.undo_depth().0, depth + 1, "the drag is one step");
+    room.settle();
+    assert_eq!(page_background(&room.server.document(), page).to_css_hex(), "#33669940");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    assert_eq!(page_background(&room.server.document(), page), before, "one undo takes the drag back");
+    assert_eq!(background_of(room.s(1), page), before, "for everyone");
+}
+
+/// In a live session, an edit or an undo from outside a held background gesture: the gesture
+/// goes out as its own step first, so the edit undoes alone and the undo takes back the drag.
+#[test]
+fn live_an_edit_or_undo_beside_a_held_background_gesture_keeps_the_gesture_its_own_step() {
+    for undo in [false, true] {
+        let mut s = Session::new();
+        let rect = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"]).unwrap();
+        let mut room = crate::collab_live_tests::Room::new(s.doc().unwrap().clone(), 1, 9);
+        room.settle();
+        let p = room.s(0);
+        // The rectangle made in the session, an undo step of the person's.
+        p.execute("node.set", &json!({"id": rect, "props": {"name": "Mine"}})).unwrap();
+        let page = p.page().unwrap();
+        let (before, pages) = (background_of(p, page), p.doc().unwrap().pages.len());
+        let (command, params) = if undo { ("edit.undo", json!({})) } else { ("page.add", json!({})) };
+        let (r, going) = beside_held_background(p, command, params);
+        r.unwrap();
+        assert!(!going, "the gesture is over (undo: {undo})");
+        if undo {
+            assert_eq!(background_of(p, page), before, "undo took back the drag");
+            assert_eq!(p.doc().unwrap().node(rect).unwrap().name, "Mine", "and left the edit before it");
+        } else {
+            let held = background_of(p, page);
+            p.execute("edit.undo", &json!({"scope": "file"})).unwrap();
+            assert_eq!((p.doc().unwrap().pages.len(), background_of(p, page)), (pages, held), "undo takes back the new page alone");
+            p.execute("edit.undo", &json!({"scope": "file"})).unwrap();
+            assert_eq!(background_of(p, page), before, "then the drag");
+        }
+        room.settle();
+        assert_eq!(page_background(&room.server.document(), page), before, "undo: {undo}");
     }
 }
 

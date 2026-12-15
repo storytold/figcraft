@@ -2544,6 +2544,28 @@ fn an_outside_undo_mid_background_drag_takes_back_the_drag() {
     }
 }
 
+/// Cmd/Ctrl+Z pressed during a prototype background drag takes back the drag, not the edit before
+/// it, and the rest of the drag changes nothing.
+#[test]
+fn the_undo_key_mid_background_drag_takes_back_the_drag() {
+    for picker in [false, true] {
+        let mut u = Ui::new(Session::new());
+        u.app.run("proto.settings", json!({"background": "#336699"}));
+        let rect = u.app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        u.app.run("select.none", json!({}));
+        let before = shown_background(&u);
+        let from = hold_background_drag(&mut u, picker);
+        assert_ne!(shown_background(&u), before, "the drag is live (picker: {picker})");
+        let m = Modifiers::COMMAND;
+        let z = |pressed| Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed, repeat: false, modifiers: m };
+        u.frame_with(vec![z(true), z(false)], m);
+        u.frame(vec![]);
+        finish_background_drag(&mut u, from);
+        assert_eq!(shown_background(&u), before, "undo took back the drag and the rest changed nothing (picker: {picker})");
+        assert!(u.app.session.doc().unwrap().node(NodeId(rect)).is_some(), "the rectangle stays (picker: {picker})");
+    }
+}
+
 /// An agent's edit that arrives during a prototype background drag the person began before the
 /// turn: Undo answer takes back the agent's edit alone, and the person's colour stays.
 #[test]

@@ -172,35 +172,54 @@ impl Session {
     /// Before a request from outside a gesture held in document `uid` (automation, an agent):
     /// commit the gesture, made on `page`, as one undo step, so what the request does (a batch,
     /// an undo) stands apart from it. Hand the result to [`Session::resume_gesture`] afterwards.
+    /// In a live session the step syncs only before what the request changes does.
     pub fn set_gesture_aside(&mut self, uid: u64, page: NodeId) -> Option<GestureAside> {
         let ds = self.docs.iter().find(|d| d.uid == uid)?;
         let (interaction, history) = (ds.interaction.clone()?, ds.history.clone());
-        self.commit_interaction_on(uid, page).ok()?;
+        if self.live_doc(uid) {
+            // [`Session::live_sync_aside`] sends it when an edit after it goes out.
+            let doc = ds.doc.clone();
+            self.live_swap_aside(uid, Some((interaction.label.clone(), page, doc)))?;
+            self.docs.iter_mut().find(|d| d.uid == uid)?.interaction = None;
+        } else {
+            self.commit_interaction_on(uid, page).ok()?;
+        }
         let ds = self.docs.iter().find(|d| d.uid == uid)?;
         let committed = (ds.doc.clone(), ds.page, ds.history.undo.len(), ds.history.redo.len());
         Some(GestureAside { uid, interaction, history, committed })
     }
 
-    /// After the request: when it left the document as the commit did (a read), the gesture goes
-    /// on. In a file of its own it is open again with its step taken back, so the rest of the drag
-    /// is still that one step; in a live session the step has gone out already, so the rest is a
-    /// step of its own. Returns whether the gesture goes on; when not, the rest of the drag should
-    /// change nothing.
+    /// After the request: when it left the document as it found it (a read, a failed batch), the
+    /// gesture is open again with nothing recorded, so the rest of the drag is still its one undo
+    /// step. Returns whether the gesture goes on; when not, it is a step of its own and the rest
+    /// of the drag should change nothing.
     pub fn resume_gesture(&mut self, aside: GestureAside) -> bool {
-        let live = self.live_doc(aside.uid);
-        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == aside.uid) else { return false };
-        let (doc, page, undo, redo) = &aside.committed;
-        let untouched = Arc::ptr_eq(&ds.doc, doc) && ds.page == *page && ds.interaction.is_none() && ds.preview.is_none();
-        if !untouched || (!live && (ds.history.undo.len(), ds.history.redo.len()) != (*undo, *redo)) {
+        // In a live session the gesture goes on only while it waits: nothing of it went out.
+        let waiting = self.live_swap_aside(aside.uid, None);
+        if waiting.as_ref().is_some_and(Option::is_none) {
             return false;
         }
-        if live {
-            ds.interaction = Some(Interaction { doc: ds.doc.clone(), selection: ds.selection.clone(), moved_by: None, ..aside.interaction });
-        } else {
+        let live = waiting.is_some();
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == aside.uid) else { return false };
+        let (doc, page, undo, redo) = &aside.committed;
+        let untouched = Arc::ptr_eq(&ds.doc, doc)
+            && ds.page == *page
+            && ds.interaction.is_none()
+            && ds.preview.is_none()
+            && (live || (ds.history.undo.len(), ds.history.redo.len()) == (*undo, *redo));
+        if untouched {
             ds.interaction = Some(aside.interaction);
-            ds.history = aside.history;
+            if !live {
+                ds.history = aside.history;
+            }
+            return true;
         }
-        true
+        // Changed without syncing yet: the gesture goes out as its own step now.
+        if let Some(waiting) = waiting {
+            self.live_swap_aside(aside.uid, waiting);
+            self.live_sync_aside(aside.uid);
+        }
+        false
     }
 
     /// Abandon a gesture, restoring the document.

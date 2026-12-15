@@ -620,26 +620,28 @@ pub(crate) fn apart_from_background_gesture<R>(app: &mut FigApp, ctx: &egui::Con
         _ => None,
     };
     let Some((uid, page)) = scrub.or(picker) else { return f(app) };
-    let depth = |app: &FigApp| app.session.undo_depth().0;
-    let from = depth(app);
-    let Some(aside) = app.session.set_gesture_aside(uid, page) else { return f(app) };
-    let to = depth(app);
-    // The gesture's step is the person's, not that of an agent's turn running now.
     #[cfg(not(target_arch = "wasm32"))]
-    let in_front = app.session.ds().is_ok_and(|d| d.uid == uid);
+    let from = app.session.undo_depth().0;
+    let Some(aside) = app.session.set_gesture_aside(uid, page) else { return f(app) };
+    // The gesture's step is the person's, not that of an agent's turn running now: committed
+    // here in a file of its own, sent with the request's first edit in a live session.
+    #[cfg(not(target_arch = "wasm32"))]
+    let (to, in_front, live, agent_steps) =
+        (app.session.undo_depth().0, app.session.ds().is_ok_and(|d| d.uid == uid), app.session.live_doc(uid), app.chat.agent_steps());
     #[cfg(not(target_arch = "wasm32"))]
     if in_front {
         app.chat.person_steps_below(uid, from, to);
     }
     let r = f(app);
-    if app.session.resume_gesture(aside) {
-        // Taken back: the gesture goes on as it was.
-        #[cfg(not(target_arch = "wasm32"))]
-        if in_front {
-            app.chat.person_steps_below(uid, to, from);
-        }
-    } else if picker.is_some() {
-        // A scrub whose gesture is over ignores the rest of its drag already (`settings`).
+    let goes_on = app.session.resume_gesture(aside);
+    #[cfg(not(target_arch = "wasm32"))]
+    if in_front && goes_on {
+        app.chat.person_steps_below(uid, to, from);
+    } else if in_front && live {
+        app.chat.person_step_inside(uid, from, agent_steps);
+    }
+    // A scrub whose gesture is over ignores the rest of its drag already (`settings`).
+    if !goes_on && picker.is_some() {
         app.ui.picker_cut = true;
     }
     r
