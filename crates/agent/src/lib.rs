@@ -280,6 +280,15 @@ pub const CUT_SHORT: &str = "the model's answer was cut off at its length limit"
 /// before anything is sent; an answer the model stopped at its length limit is [`CUT_SHORT`], so
 /// the caller can ask for less at once. Setting `cancel` stops it.
 pub fn complete(provider: &Provider, system: &str, prompt: &str, cancel: &Arc<AtomicBool>) -> Result<String, String> {
+    match complete_partial(provider, system, prompt, cancel)? {
+        (_, true) => Err(CUT_SHORT.to_string()),
+        (text, false) => Ok(text),
+    }
+}
+
+/// [`complete`], keeping an answer the model stopped at its length limit: the text it gave, and
+/// whether it was cut off there, for a caller that can say what is wrong with the part it got.
+pub fn complete_partial(provider: &Provider, system: &str, prompt: &str, cancel: &Arc<AtomicBool>) -> Result<(String, bool), String> {
     if !answers_without_tools(provider.kind) {
         return Err(format!(
             "{} runs with the tools of its own setup, so it isn't sent this request; connect a model with an API key in the Agent tab",
@@ -296,10 +305,8 @@ pub fn complete(provider: &Provider, system: &str, prompt: &str, cancel: &Arc<At
         anthropic::stream(&http, provider, system, &messages, &[], "figcraft-one-request", &mut on_text, cancel)?
     };
     // OpenAI-compatible endpoints say "length", the Messages API "max_tokens".
-    if matches!(step.stop.as_str(), "length" | "max_tokens") {
-        return Err(CUT_SHORT.to_string());
-    }
-    Ok(if step.text.is_empty() { text } else { step.text })
+    let cut = matches!(step.stop.as_str(), "length" | "max_tokens");
+    Ok((if step.text.is_empty() { text } else { step.text }, cut))
 }
 
 /// `provider` sized for requests on their own ([`complete`]) with the instructions `system`, as

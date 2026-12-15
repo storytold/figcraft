@@ -339,3 +339,63 @@ fn an_encoded_video_shows_its_frames_in_order_and_ends_at_its_length() {
     let greys: Vec<u8> = [0.0, 0.1, 0.2, 0.3, 0.42].iter().map(|t| grey(&player.frame_at(*t).unwrap())).collect();
     assert!(greys.windows(2).all(|w| w[0] < w[1]), "{greys:?}");
 }
+
+/// One `track` of a `wav` file in a soundtrack over `ms` of the timeline, as `codec`.
+fn soundtrack(wav: &[u8], track: figcraft_doc::anim::motion::AudioTrack, ms: u32, codec: crate::video::CodecId) -> crate::video::Encoded {
+    let voices = [crate::audio::Voice { track, bytes: Arc::new(wav.to_vec()) }];
+    crate::video::Soundtrack::encode(&voices, ms, codec).unwrap()
+}
+
+/// Files that all fail to open give no sound, and none is encoded for them, however long the
+/// timeline: only a file that opens has the silence before it encoded.
+#[test]
+fn a_timeline_whose_files_all_fail_to_open_encodes_no_sound() {
+    use crate::audio::Lost;
+    use crate::video::{CodecId, Soundtrack, encoded_samples};
+    use figcraft_doc::anim::motion::AudioTrack;
+    let track = |start_ms| AudioTrack { start_ms, ..AudioTrack::new(0, "Tune", "abc", 1000) };
+    for codec in [CodecId::Aac, CodecId::Opus] {
+        let before = encoded_samples();
+        let (sound, lost) = soundtrack(b"not a sound file", track(2000), 10_000, codec);
+        assert!(sound.is_none() && matches!(lost.as_slice(), [(0, Lost::Unreadable(_))]), "{codec:?}: {lost:?}");
+        let (sound, lost) = Soundtrack::encode(&[], 10_000, codec).unwrap();
+        assert!(sound.is_none() && lost.is_empty(), "{codec:?}: no tracks, no sound");
+        assert_eq!(encoded_samples(), before, "{codec:?}: nothing encoded");
+        // A file that opens late on the timeline: the whole timeline is encoded after all.
+        let (sound, _) = soundtrack(&crate::audio::test_wav(500, 8000), track(2000), 10_000, codec);
+        assert!(sound.is_some());
+        assert!(encoded_samples() - before >= u64::from(crate::audio::MIX_RATE) * 10, "{codec:?}: the silence before the track too");
+    }
+}
+
+/// A track that starts seconds into the timeline, after the silence before it was held back
+/// until its file opened: both formats carry the sound at its place, for the timeline's length.
+#[test]
+fn a_track_late_on_the_timeline_plays_at_its_place_in_both_formats() {
+    use crate::video::{CodecId, Mp4Encoder, WebmWriter};
+    use figcraft_doc::anim::motion::AudioTrack;
+    let wav = crate::audio::test_wav(500, 8000);
+    let track = AudioTrack { start_ms: 1500, ..AudioTrack::new(0, "Tune", "abc", 500) };
+    let ms = 2500;
+    let frame = [90u8, 90, 90, 255].repeat(16);
+    let (sound, lost) = soundtrack(&wav, track.clone(), ms, CodecId::Aac);
+    assert!(lost.is_empty(), "{lost:?}");
+    let mut mp4 = Mp4Encoder::with_sound(4, 4, 10, sound).unwrap();
+    let (sound, _) = soundtrack(&wav, track, ms, CodecId::Opus);
+    let mut webm = WebmWriter::with_sound(4, 4, 10, sound).unwrap();
+    for _ in 0..25 {
+        mp4.push(&frame).unwrap();
+        webm.push(&frame).unwrap();
+    }
+    for (format, bytes) in [("mp4", mp4.finish(u64::from(ms)).unwrap()), ("webm", webm.finish().unwrap())] {
+        let sound = crate::audio::decode(&bytes, usize::MAX, &std::sync::atomic::AtomicBool::new(false)).expect("the video's sound");
+        assert_eq!(sound.frames.len(), sound.rate as usize * ms as usize / 1000, "{format}: the sound lasts as long as the timeline");
+        let loudest = |from: u32, to: u32| {
+            let at = |ms: u32| sound.rate as usize * ms as usize / 1000;
+            sound.frames[at(from)..at(to)].iter().fold(0.0f32, |m, [l, r]| m.max(l.abs()).max(r.abs()))
+        };
+        let (before, during, after) = (loudest(0, 1400), loudest(1600, 1900), loudest(2100, 2500));
+        assert!(during > 0.2, "{format}: the tone plays while the track does: {during}");
+        assert!(before < during / 10.0 && after < during / 10.0, "{format}: quiet before and after it: {before} {during} {after}");
+    }
+}

@@ -263,7 +263,7 @@ fn every_shape_places_and_changes_with_undo() {
     let mut s = board();
     let err = s.execute("board.shape", &json!({"shape": "blob", "x": 0, "y": 0})).unwrap_err().to_string();
     assert!(err.contains("internalStorage"), "the error lists every shape: {err}");
-    for b in BoardShape::ALL {
+    for b in BoardShape::every() {
         let r = s.execute("board.shape", &json!({"shape": b.id(), "x": 0, "y": 0, "text": "Step"})).unwrap();
         let sh = id(&r, "id");
         let n = node(&s, sh);
