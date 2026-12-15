@@ -283,7 +283,7 @@ fn end_drag(ui: &Ui) {
 
 /// Whether screen point `p` is on the board: on the canvas, with no toolbar, bar over the
 /// selection or other floating layer in front of it there.
-fn on_board(app: &FigApp, ctx: &egui::Context, p: Pos2) -> bool {
+pub(crate) fn on_board(app: &FigApp, ctx: &egui::Context, p: Pos2) -> bool {
     let canvas = crate::a11y::canvas_id(ctx).and_then(|id| ctx.read_response(id)).map(|r| r.layer_id);
     app.canvas.rect.contains(p) && canvas.is_some() && ctx.layer_id_at(p) == canvas && !crate::toolbar::bar_rect(app, ctx).contains(p)
 }

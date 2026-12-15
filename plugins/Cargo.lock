@@ -3,7 +3,21 @@
 version = 4
 
 [[package]]
+name = "aod-twin"
+version = "0.1.0"
+dependencies = [
+ "figcraft-plugin-sdk",
+]
+
+[[package]]
 name = "counter"
+version = "0.1.0"
+dependencies = [
+ "figcraft-plugin-sdk",
+]
+
+[[package]]
+name = "dial-power"
 version = "0.1.0"
 dependencies = [
  "figcraft-plugin-sdk",

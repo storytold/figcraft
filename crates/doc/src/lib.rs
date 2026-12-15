@@ -1458,12 +1458,9 @@ impl Document {
         for k in gone {
             self.nodes.remove(&k);
         }
-        // Snapshots of layers that are gone or no longer changed since marked ready for dev, or that
-        // don't start with their layer, are dropped.
-        self.dev_snapshots.retain(|k, snap| {
-            self.nodes.get(k).is_some_and(|n| n.dev_status == DevStatus::ReadyForDev && n.dev_changed)
-                && snap.nodes.first().is_some_and(|n| n.id == *k)
-        });
+        // Snapshots of layers that are gone or no longer changed since their handoff status was set,
+        // or that don't start with their layer, are dropped.
+        self.dev_snapshots.retain(|k, snap| self.nodes.get(k).is_some_and(|n| n.has_dev_change()) && snap.nodes.first().is_some_and(|n| n.id == *k));
         let store = self.libraries.store.filter(|s| self.nodes.get(s).is_some_and(|n| n.is_page()));
         if store != self.libraries.store {
             Arc::make_mut(&mut self.libraries).store = store;

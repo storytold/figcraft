@@ -601,6 +601,15 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                     }
                     ui.close();
                 }
+                // Its components are offered as stickers on boards that use this file as a
+                // library.
+                let stickers = app.session.doc().is_ok_and(|d| d.libraries.stickers.pages.contains(&id));
+                if !divider && crate::right::menu_check(ui, stickers, tr("Offer as board stickers"), "") {
+                    if !crate::menus::dev_mode_refuses(app, "library.setStickers") {
+                        app.run("library.setStickers", json!({"pages": [id], "stickers": !stickers}));
+                    }
+                    ui.close();
+                }
                 if ui.button(tr("Delete page")).clicked() {
                     if !crate::menus::dev_mode_refuses(app, "page.delete") {
                         delete_page(app, id);

@@ -731,8 +731,8 @@ pub struct Node {
     /// Handoff status of a frame or section (shown as a badge next to its name).
     #[serde(default, skip_serializing_if = "DevStatus::is_none")]
     pub dev_status: DevStatus,
-    /// Ready for dev, but its contents changed since it was marked (shown as "Changed" until the
-    /// change is resolved or the layer is marked again).
+    /// Ready for dev or completed, but its contents changed since it was marked (shown as changed
+    /// until the change is resolved or the layer is marked again).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dev_changed: bool,
     /// Why the last change to a ready-for-dev layer was made (entered when resolving it).
@@ -1141,6 +1141,11 @@ impl Node {
     /// skipped when rendering and hit testing.
     pub fn hides_contents(&self) -> bool {
         matches!(self.kind, NodeKind::Section { contents_hidden: true })
+    }
+
+    /// Marked ready for dev or completed, and its contents changed since it was marked.
+    pub fn has_dev_change(&self) -> bool {
+        !self.dev_status.is_none() && self.dev_changed
     }
 
     /// Whether `self` and `other` differ only in handoff status and whether a section's contents
