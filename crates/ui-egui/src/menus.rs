@@ -237,7 +237,11 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "text.link" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Link(String::new())),
         "vector.offset" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Offset(0.0)),
         "vector.simplify" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Simplify(crate::dialogs::SIMPLIFY_DEFAULT)),
-        "object.moveToPage" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MoveToPage),
+        "object.moveToPage" => {
+            if let Ok(ds) = app.session.ds() {
+                app.ui.menu_input = Some(crate::dialogs::MenuInput::MoveToPage { doc: ds.uid, page: ds.page, ids: app.session.selection() });
+            }
+        }
         "motion.fromStates" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MotionFromStates),
         "object.batchRename" => {
             let ids = app.session.selection();
