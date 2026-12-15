@@ -356,28 +356,39 @@ fn finish_document(app: &mut FigApp, uid: u64) {
     app.session.active = active;
 }
 
-/// The layer's interactions as a set variable value's picker last drew them (its own value left
-/// out), and the frame it did.
-fn set_variable_seen_id() -> Id {
-    Id::unique("cp_set_variable_seen")
-}
-
-/// Whether the interactions of a set variable value's layer changed, other than in that value,
-/// since its picker drew the frame before: an undo or redo put another interaction or action where
-/// it points. The picker then closes rather than edit whatever has that place now. A picker just
-/// opened starts from what it finds.
-fn set_variable_moved(app: &FigApp, ctx: &egui::Context, target: &PickerTarget) -> bool {
-    let PickerTarget::SetVariableValue { node, interaction, path } = target else { return false };
-    let Some(mut list) = app.session.doc().ok().and_then(|d| d.node(*node)).map(|n| n.interactions.clone()) else { return true };
+/// The interactions of a set variable value's layer, with that value left out. None when the
+/// layer is gone.
+fn set_variable_list(app: &FigApp, target: &PickerTarget) -> Option<Vec<figcraft_doc::proto::Interaction>> {
+    let PickerTarget::SetVariableValue { node, interaction, path } = target else { return None };
+    let mut list = app.session.doc().ok()?.node(*node)?.interactions.clone();
     if let Some(it) = list.get_mut(*interaction) {
         crate::proto_editor::forget_value(&mut it.actions, path);
     }
-    let frame = ctx.cumulative_frame_nr();
-    let seen = ctx.data(|d| d.get_temp::<(PickerTarget, u64, Vec<figcraft_doc::proto::Interaction>)>(set_variable_seen_id()));
-    // Drawn this frame (another pass) or the one before: still the same opening.
-    let moved = seen.is_some_and(|(t, at, before)| t == *target && frame <= at + 1 && before != list);
-    ctx.data_mut(|d| d.insert_temp(set_variable_seen_id(), (target.clone(), frame, list)));
-    moved
+    Some(list)
+}
+
+/// Tie a set variable value's picker, just opened from its swatch, to the file, page and
+/// interactions it was opened on, before a shortcut later in the frame can switch files.
+pub(crate) fn bind_set_variable(app: &mut FigApp) {
+    let Some(target @ PickerTarget::SetVariableValue { .. }) = app.ui.picker.clone() else { return };
+    let Ok(ds) = app.session.ds() else { return };
+    app.ui.picker_context = Some((target.clone(), ds.uid, ds.page, true));
+    app.ui.picker_interactions = set_variable_list(app, &target).map(|list| (target, list));
+}
+
+/// Whether the interactions of a set variable value's layer changed, other than in that value,
+/// since its picker opened: an undo or redo put another interaction or action where it points,
+/// even while the picker was out of view. The picker then closes rather than edit whatever has
+/// that place now. A picker opened some other way starts from what it finds.
+fn set_variable_moved(app: &mut FigApp, target: &PickerTarget) -> bool {
+    let Some(list) = set_variable_list(app, target) else { return true };
+    match &app.ui.picker_interactions {
+        Some((t, before)) if t == target => *before != list,
+        _ => {
+            app.ui.picker_interactions = Some((target.clone(), list));
+            false
+        }
+    }
 }
 
 /// The same layers, in any order.
@@ -388,6 +399,7 @@ fn same_layers(a: &[NodeId], b: &[NodeId]) -> bool {
 fn clear_picker_ui(app: &mut FigApp) {
     app.ui.picker = None;
     app.ui.picker_context = None;
+    app.ui.picker_interactions = None;
     app.ui.picker_popover = None;
     app.ui.picker_button = None;
     app.ui.picker_button_id = None;
@@ -609,7 +621,7 @@ fn model_fields(ui: &mut Ui, c: Color) -> Option<(Color, bool)> {
             }
             _ => {
                 if let Some(h) = widgets::text_field(ui, Id::unique("cp_hex"), &c.to_hex(), 101.0, "") {
-                    out = Color::from_hex_or_name(&h).map(|h| h.with_alpha(if h.a < 1.0 { h.a } else { c.a }));
+                    out = Color::from_hex_or_name(&h).map(|n| widgets::typed_color(&h, n, c.a));
                 }
             }
         }
@@ -1321,7 +1333,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         }
         PickerTarget::TextRange { id, .. } => !app.session.selection().contains(id),
         // The interaction editor shows the selected layer's actions: another selection hides it.
-        PickerTarget::SetVariableValue { node, .. } => !app.session.selection().contains(node) || set_variable_moved(app, ctx, &target),
+        PickerTarget::SetVariableValue { node, .. } => !app.session.selection().contains(node) || set_variable_moved(app, &target),
         PickerTarget::Ink { tool } => *tool != app.session.tool.tool,
         _ => false,
     };

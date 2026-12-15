@@ -661,14 +661,18 @@ fn set_variable_color_field(app: &mut FigApp, ui: &mut Ui, slot: &Slot, c: Color
     let Ok(ds) = app.session.ds() else { return };
     let id = |what| color_field_id(ds.uid, slot, what);
     let (swatch, opacity) = widgets::paint_field(ui, id("proto_set_swatch"), id("proto_set_opacity"), &Paint::solid(c), w, |child, text_r| {
-        if let Some(h) = widgets::text_field_inline(child, id("proto_set_value"), &c.to_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0))
+        if let Some(h) =
+            widgets::text_field_inline_named(child, id("proto_set_value"), &c.to_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0), tr("Hex"))
             && let Some(n) = Color::from_hex_or_name(&h)
         {
-            new = Some((typed_color(&h, n, c.a), None));
+            new = Some((widgets::typed_color(&h, n, c.a), None));
         }
     });
     let target = PickerTarget::SetVariableValue { node: slot.node, interaction: slot.k, path: slot.path.clone() };
     app.picker_control(target, &swatch);
+    if swatch.clicked() {
+        crate::colorpicker::bind_set_variable(app);
+    }
     let alpha = |v: f64| c.with_alpha((v / 100.0).clamp(0.0, 1.0) as f32);
     match opacity {
         Some(FieldEdit::Set(v)) => new = Some((alpha(v), None)),
@@ -715,28 +719,21 @@ pub fn end_orphan_scrub(app: &mut FigApp, ctx: &egui::Context) {
     if ctx.data(|d| d.get_temp::<u64>(scrub_seen_id())) == Some(ctx.cumulative_frame_nr()) {
         return;
     }
-    if end_scrub_step(app) {
+    if end_scrub_step(&mut app.session) {
         ctx.data_mut(|d| d.remove_temp::<u64>(scrub_seen_id()));
     }
 }
 
-/// Close the undo step an opacity scrub of a set variable colour holds open, if one is: a command
-/// that interrupts the scrub (a shortcut, an arrow nudge, Delete removing the interaction) is then
-/// a step of its own, and a scrub that goes on starts another. True when one was open.
-pub fn end_scrub_step(app: &mut FigApp) -> bool {
-    let open = app.session.ds().ok().and_then(|d| d.interaction.as_ref()).is_some_and(|i| i.label == SCRUB_LABEL);
+/// Close the undo step an opacity scrub of a set variable colour holds open in the file in front,
+/// if one is: a command that interrupts the scrub (a shortcut, an arrow nudge, Delete removing the
+/// interaction, a control call) is then a step of its own, and a scrub that goes on starts another.
+/// True when one was open.
+pub fn end_scrub_step(session: &mut figcraft_engine::Session) -> bool {
+    let open = session.ds().ok().and_then(|d| d.interaction.as_ref()).is_some_and(|i| i.label == SCRUB_LABEL);
     if open {
-        let _ = app.session.commit_interaction();
+        let _ = session.commit_interaction();
     }
     open
-}
-
-/// The colour typed as `text` (read as `parsed`): it keeps alpha `a` unless it carries its own,
-/// as 4 or 8 hex digits (`FF000080`; `FF0000FF` asks for opaque).
-fn typed_color(text: &str, parsed: Color, a: f32) -> Color {
-    let digits = text.trim().trim_start_matches('#');
-    let carries_alpha = matches!(digits.len(), 4 | 8) && digits.chars().all(|ch| ch.is_ascii_hexdigit());
-    if carries_alpha { parsed } else { parsed.with_alpha(a) }
 }
 
 /// The fixed colour the set variable action at `slot` gives its colour variable (the variable's

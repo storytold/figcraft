@@ -49,6 +49,7 @@ impl FigApp {
         }
         self.ui.picker_popover = None;
         self.ui.picker_button_id = None;
+        self.ui.picker_interactions = None;
         self.ui.picker = Some(target);
         self.ui.picker_button = button;
     }

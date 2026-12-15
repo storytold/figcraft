@@ -231,8 +231,18 @@ fn a_set_variable_colour_opens_the_picker_and_keeps_its_alpha() {
     assert_eq!(u.app.ui.picker, None, "the next Escape closes the picker");
     assert_eq!(crate::proto_panel::editor(&u.ctx), Some((btn, 0)), "and leaves the interaction editor open");
     // Six digits typed: the colour changes, the alpha stays.
-    let hex = u.ctx.read_response(field(&u, &slot, "proto_set_value").with("click")).expect("the hex field shows").rect;
-    click(&mut u, hex.center());
+    let hex = field(&u, &slot, "proto_set_value");
+    type_into(&mut u, hex.with("click"), "FF0000");
+    assert_eq!(set_value(&u, btn), json!("#FF000044"));
+    press(&mut u, Key::Escape, Modifiers::NONE);
+    u.frames(2, Vec::new);
+    assert_eq!(crate::proto_panel::editor(&u.ctx), None, "with the picker closed, Escape closes the editor");
+}
+
+/// Click the text field whose click area is `click`, replace its text with `text` and press Enter.
+fn type_into(u: &mut Ui, click: egui::Id, text: &str) {
+    let rect = u.ctx.read_response(click).expect("the field shows").rect;
+    self::click(u, rect.center());
     let key = |k, command| Event::Key {
         key: k,
         physical_key: None,
@@ -241,13 +251,52 @@ fn a_set_variable_colour_opens_the_picker_and_keeps_its_alpha() {
         modifiers: Modifiers { command, ctrl: command, ..Default::default() },
     };
     u.frame(vec![key(Key::A, true)]);
-    u.frame(vec![Event::Text("FF0000".into())]);
+    u.frame(vec![Event::Text(text.into())]);
     u.frame(vec![key(Key::Enter, false)]);
     u.frames(2, Vec::new);
-    assert_eq!(set_value(&u, btn), json!("#FF000044"));
-    press(&mut u, Key::Escape, Modifiers::NONE);
+}
+
+/// The screen reader name of widget `id`.
+fn a11y_name(u: &mut Ui, id: egui::Id) -> Option<String> {
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    nodes.iter().find(|(at, _)| *at == id.accesskit_id()).and_then(|(_, n)| n.label().map(str::to_owned))
+}
+
+/// The set variable colour's hex field is named as a hex field for screen readers, shown and while
+/// edited.
+#[test]
+fn the_set_variable_hex_field_is_named_as_a_hex_field() {
+    let (mut u, _, slot) = color_action();
+    u.ctx.enable_accesskit();
     u.frames(2, Vec::new);
-    assert_eq!(crate::proto_panel::editor(&u.ctx), None, "with the picker closed, Escape closes the editor");
+    let hex = field(&u, &slot, "proto_set_value");
+    assert_eq!(a11y_name(&mut u, hex.with("click")).as_deref(), Some(crate::i18n::tr("Hex")), "shown");
+    let rect = u.ctx.read_response(hex.with("click")).expect("the hex field shows").rect;
+    click(&mut u, rect.center());
+    u.frame(vec![]);
+    assert!(u.ctx.memory(|m| m.has_focus(hex.with("te"))), "a click starts the edit");
+    assert_eq!(a11y_name(&mut u, hex.with("te")).as_deref(), Some(crate::i18n::tr("Hex")), "edited");
+}
+
+/// The picker's own Hex field: eight digits ending in FF ask for an opaque colour, six keep the
+/// alpha the value had.
+#[test]
+fn the_pickers_hex_field_takes_an_explicit_opaque_alpha() {
+    let (mut u, btn, slot) = color_action();
+    let swatch = u.ctx.read_response(field(&u, &slot, "proto_set_swatch")).expect("the colour row shows a swatch").rect;
+    click(&mut u, swatch.center());
+    u.frames(2, Vec::new);
+    assert!(u.app.ui.picker.is_some());
+    let hex = egui::Id::unique("cp_hex").with("click");
+    type_into(&mut u, hex, "FF0000FF");
+    assert_eq!(set_value(&u, btn), json!("#FF0000"), "an explicit FF alpha is opaque");
+    u.run(
+        "proto.action.set",
+        json!({"ids": [btn], "index": 0, "path": [0], "action": {"type": "setVariable", "variable": "tint", "value": "#11223344"}}),
+    );
+    u.frames(2, Vec::new);
+    type_into(&mut u, hex, "00FF00");
+    assert_eq!(set_value(&u, btn), json!("#00FF0044"), "six digits keep the alpha");
 }
 
 /// Press the opacity field's label and drag right: a scrub that goes on (the button stays down).
@@ -398,6 +447,62 @@ fn an_opacity_drag_across_a_file_switch_stays_in_its_file() {
     assert_eq!(set_value(&u, btn), scrubbed);
     assert!(u.app.session.undo().unwrap());
     assert_eq!(set_value(&u, btn), original, "one undo restores the source opacity");
+}
+
+/// A click on the swatch and Ctrl+Tab to a copy of the file in the same frame: the picker belongs
+/// to the file the click was in, so it closes rather than edit the copy.
+#[test]
+fn a_swatch_click_and_a_file_switch_in_one_frame_leave_the_copy_alone() {
+    let (mut u, btn, slot) = color_action();
+    let original = set_value(&u, btn);
+    let copy_uid = duplicate_color_action(&mut u, btn);
+    let at = u.ctx.read_response(field(&u, &slot, "proto_set_swatch")).expect("the colour row shows a swatch").rect.center();
+    u.button(at, true);
+    let tab = |pressed| Event::Key { key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Modifiers::CTRL };
+    let release = Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() };
+    u.frame(vec![Event::PointerMoved(at), release, tab(true), tab(false)]);
+    assert_eq!(u.app.session.ds().unwrap().uid, copy_uid, "Ctrl+Tab opens the copy");
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.ui.picker, None, "the picker closes with its file out of view");
+    assert_eq!(set_value(&u, btn), original, "the copy keeps its value");
+}
+
+/// The picker stays open while Home is shown, and the interaction it edits is removed meanwhile:
+/// back in the file, the picker closes rather than edit the interaction that took its place.
+#[test]
+fn removing_the_interaction_while_home_shows_closes_its_picker() {
+    let (mut u, btn, slot) = color_action();
+    u.run("proto.interaction.add", json!({"id": btn, "action": {"type": "setVariable", "variable": "tint", "value": "#55667788"}}));
+    u.frames(2, Vec::new);
+    let swatch = u.ctx.read_response(field(&u, &slot, "proto_set_swatch")).expect("the colour row shows a swatch").rect;
+    click(&mut u, swatch.center());
+    u.frames(2, Vec::new);
+    assert!(u.app.ui.picker.is_some());
+    u.app.ui.home = true;
+    u.frames(2, Vec::new);
+    u.run("proto.interaction.remove", json!({"id": btn, "index": 0}));
+    u.frames(2, Vec::new);
+    u.app.ui.home = false;
+    u.frames(3, Vec::new);
+    assert_eq!(u.app.ui.picker, None, "the picker closes once another interaction has its place");
+    assert_eq!(set_value(&u, btn), json!("#55667788"), "the interaction that took its place is untouched");
+}
+
+/// A control call during an opacity scrub (another edit of the prototype) is an undo step of its
+/// own: undoing it leaves the scrubbed opacity.
+#[test]
+fn a_control_call_during_an_opacity_scrub_is_its_own_undo_step() {
+    let (mut u, btn, slot) = color_action();
+    let (scrubbed, at) = start_opacity_scrub(&mut u, btn, &slot);
+    let ctx = u.ctx.clone();
+    let call = json!({"command": "proto.interaction.set", "params": {"ids": [btn], "index": 0, "durationMs": 500}});
+    crate::control::handle(&mut u.app, &ctx, "engine.execute", &call).unwrap();
+    u.button(at, false);
+    u.frames(2, Vec::new);
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(set_value(&u, btn), scrubbed, "the first undo takes back only the control call");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(set_value(&u, btn), json!("#11223344"), "the next, the scrub");
 }
 
 /// Two interactions on the layer set the colour at the same place: deleting the first while its
