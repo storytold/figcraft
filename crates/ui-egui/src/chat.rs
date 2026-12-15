@@ -895,7 +895,11 @@ impl Chat {
     pub fn save_entries(&self) {
         let Some(key) = self.conv() else { return };
         let Some(path) = self.entries_path(&key) else { return };
-        let start = self.entries.len().saturating_sub(200);
+        let mut start = self.entries.len().saturating_sub(200);
+        // A request kept keeps its Developer Mode mark (just before it), so its retry reads only.
+        if start > 0 && matches!(self.entries[start - 1], Entry::ReadOnly) {
+            start -= 1;
+        }
         let file = EntriesFile { version: 1, entries: self.entries[start..].to_vec() };
         if let Ok(bytes) = serde_json::to_vec(&file) {
             let _ = figcraft_agent::config::write_private(&path, &bytes);

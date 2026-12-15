@@ -651,6 +651,51 @@ fn try_again_on_a_developer_mode_request_still_reads_only_from_design() {
 }
 
 #[test]
+fn a_developer_mode_request_at_the_saved_history_cutoff_is_retried_read_only() {
+    let dir = std::env::temp_dir().join(format!("figcraft-chat-cutoff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (base, received) = stand_in(json!({"data": []})).expect("stand-in");
+    let mut p = figcraft_agent::Provider::new("Stand-in", figcraft_agent::ApiKind::OpenAiCompletions, &base);
+    p.model = "m".into();
+    p.api_key = "k".into();
+    let ctx = egui::Context::default();
+    let app_with_history = || {
+        let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+        app.chat.agents.providers.push(p.clone());
+        app.chat.chats_dir = Some(dir.clone());
+        app.chat.doc_key = Some(crate::chat::slug("/work/handoff.figcraft"));
+        app
+    };
+    let ask = "What is this?";
+
+    let mut app = app_with_history();
+    app.ui.right_tab = crate::RightTab::Inspect;
+    crate::chat::send_in_place(&mut app, &ctx, ask.into());
+    received.recv_timeout(Duration::from_secs(10)).expect("the request");
+    app.chat.running = false;
+    app.chat.entries.push(Entry::Error("the connection dropped".into()));
+    // Enough after it that the saved history starts at the request, its mark just outside.
+    let at = app.chat.entries.iter().rposition(|e| matches!(e, Entry::User(_))).expect("the request");
+    while app.chat.entries.len() < at + 200 {
+        app.chat.entries.push(Entry::Note("later".into()));
+    }
+    assert!(matches!(app.chat.entries[at - 1], Entry::ReadOnly), "marked as sent in Developer Mode");
+    app.chat.save_entries();
+
+    // Opened again in Design.
+    let mut reopened = app_with_history();
+    reopened.chat.entries = reopened.chat.load_entries();
+    let failed = reopened.chat.entries.iter().position(|e| matches!(e, Entry::Error(_))).expect("the error is kept");
+    crate::chat::retry(&mut reopened, &ctx, failed);
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("the retry");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let last = v["messages"].as_array().and_then(|m| m.iter().rev().find(|m| m["role"] == "user")).map(|m| m["content"].to_string());
+    assert!(last.is_some_and(|t| t.contains(ask)), "the request that failed is sent again");
+    assert!(!offered_tools(&body).iter().any(|t| t == "create_node"), "read-only: {:?}", offered_tools(&body));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_request_queued_in_developer_mode_still_reads_only_when_it_goes_from_design() {
     let mut app = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
     let (base, received) = stand_in(json!({"data": []})).expect("stand-in");
