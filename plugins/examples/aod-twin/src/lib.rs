@@ -41,6 +41,9 @@ fn twin_name(name: &str) -> Option<String> {
 struct Child {
     id: u64,
     keep: bool,
+    /// Text layers keep their auto resize modes: the restore must not
+    /// write explicit dimensions onto them (the host would fix their size).
+    is_text: bool,
     /// The child's local transform origin (its `x`/`y` in the frame) and
     /// local size (its `width`/`height` fields), when reported: restored
     /// onto the kept copy after pruning. Page-bounds corners are NOT used
@@ -104,11 +107,19 @@ fn plan_from(frame: &Value) -> Result<Plan> {
                 (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y)),
                 _ => None,
             };
+            // Zero is a real local dimension (line layers have height 0
+            // with a visible stroke): only missing/non-finite is absent.
             let size = match (kid["width"].as_f64(), kid["height"].as_f64()) {
-                (Some(w), Some(h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => Some((w, h)),
+                (Some(w), Some(h)) if w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0 => Some((w, h)),
                 _ => None,
             };
-            children.push(Child { id, keep: is_kept(kid["name"].as_str().unwrap_or_default()), rel, size });
+            children.push(Child {
+                id,
+                keep: is_kept(kid["name"].as_str().unwrap_or_default()),
+                is_text: kid["type"].as_str() == Some("TEXT"),
+                rel,
+                size,
+            });
         }
     }
     Ok(Plan { frame_id, twin, bounds, local, auto_layout, children })
@@ -210,10 +221,11 @@ fn execute<F: FnMut(&str, &Value) -> Result<Value>>(host: &mut F, frame: &Value)
     // intermediate drift, delete, then restore each kept copy's exact
     // frame-relative position from the source plan.
     if plan.auto_layout {
-        // Every kept copy needs a recorded local position + size to
-        // restore; refuse before touching anything if one is missing.
+        // Every kept copy needs a recorded local position (and, unless it
+        // is text keeping its resize modes, size) to restore; refuse
+        // before touching anything if one is missing.
         for child in &plan.children {
-            if child.keep && (child.rel.is_none() || child.size.is_none()) {
+            if child.keep && (child.rel.is_none() || (!child.is_text && child.size.is_none())) {
                 return Err("a kept layer has no recorded position/size to restore — refusing".into());
             }
         }
@@ -258,8 +270,15 @@ fn execute<F: FnMut(&str, &Value) -> Result<Value>>(host: &mut F, frame: &Value)
         for (child, copy) in plan.children.iter().zip(&expected) {
             if child.keep {
                 let (rx, ry) = child.rel.ok_or("a kept layer has no recorded position to restore")?;
-                let (sw, sh) = child.size.ok_or("a kept layer has no recorded size to restore")?;
-                host("node.set", &json!({"ids": [*copy], "props": {"absolute": true, "x": rx, "y": ry, "width": sw, "height": sh}}))?;
+                // Text keeps its resize modes: restoring explicit
+                // dimensions would fix an auto-sized label's size.
+                let props = if child.is_text {
+                    json!({"absolute": true, "x": rx, "y": ry})
+                } else {
+                    let (sw, sh) = child.size.ok_or("a kept layer has no recorded size to restore")?;
+                    json!({"absolute": true, "x": rx, "y": ry, "width": sw, "height": sh})
+                };
+                host("node.set", &json!({"ids": [*copy], "props": props}))?;
             }
         }
     }
@@ -652,5 +671,58 @@ mod tests {
             ["edit.duplicate", "node.get", "node.get", "node.set", "node.get"],
             "refusal right after the freeze, before pins or deletes"
         );
+    }
+
+    #[test]
+    fn text_kept_copies_restore_position_without_dimensions() {
+        let mut frame = frame_node();
+        frame["layout"] = json!({"mode": "horizontal", "gap": 10});
+        frame["children"][1]["type"] = json!("TEXT");
+        let mut host = |cmd: &str, params: &Value| match cmd {
+            "edit.duplicate" => Ok(dup_result()),
+            "node.get" => Ok(if params["id"] == 99 { copy_node() } else { source_node() }),
+            _ => Ok(json!({})),
+        };
+        let (calls, out) = run_with(&mut host, &frame);
+        let out = out.expect("an auto-layout frame with a text layer twins");
+        assert_eq!(out["kept"].as_u64(), Some(2));
+        let restores: Vec<&Value> = calls.iter().filter(|(c, p)| c == "node.set" && p["props"].get("x").is_some()).map(|(_, p)| p).collect();
+        assert_eq!(restores.len(), 2);
+        let text_restore = restores.iter().find(|p| p["ids"] == json!([101])).expect("text restore");
+        assert!(
+            text_restore["props"].get("width").is_none() && text_restore["props"].get("height").is_none(),
+            "text keeps its resize modes: no explicit dimensions"
+        );
+        assert_eq!(text_restore["props"]["x"], json!(100.0));
+        let rect_restore = restores.iter().find(|p| p["ids"] == json!([102])).expect("rect restore");
+        assert_eq!(rect_restore["props"]["width"], json!(80.0), "non-text restore still writes its size");
+    }
+
+    #[test]
+    fn a_zero_height_line_layer_keeps_and_restores() {
+        let mut frame = frame_node();
+        frame["layout"] = json!({"mode": "horizontal", "gap": 10});
+        frame["children"]
+            .as_array_mut()
+            .expect("children")
+            .push(json!({"id": 14, "name": "time_separator", "type": "RECTANGLE", "x": 100, "y": 200, "width": 80, "height": 0, "absoluteBounds": {"x": 100, "y": 200, "width": 80, "height": 0}}));
+        let mut host = |cmd: &str, params: &Value| match cmd {
+            "edit.duplicate" => Ok(json!({"ids": [99], "map": {"9": 99, "10": 100, "11": 101, "12": 102, "13": 103, "14": 104}})),
+            "node.get" => Ok(if params["id"] == 99 {
+                let mut copy = copy_node();
+                copy["children"].as_array_mut().expect("kids").push(json!({"id": 104}));
+                copy
+            } else {
+                source_node()
+            }),
+            _ => Ok(json!({})),
+        };
+        let (calls, out) = run_with(&mut host, &frame);
+        let out = out.expect("a zero-height kept line does not roll the twin back");
+        assert_eq!(out["kept"].as_u64(), Some(3));
+        let line_restore =
+            calls.iter().find(|(c, p)| c == "node.set" && p["ids"] == json!([104]) && p["props"].get("x").is_some()).expect("line restore").1.clone();
+        assert_eq!(line_restore["props"]["height"], json!(0.0), "the line keeps its zero height");
+        assert_eq!(line_restore["props"]["y"], json!(200.0));
     }
 }
