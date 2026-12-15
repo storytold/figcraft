@@ -597,6 +597,70 @@ fn a_control_undo_during_an_opacity_scrub_takes_back_the_scrub() {
     assert!(u.app.session.undo_depth().1 > 0, "and the step to redo");
 }
 
+/// Control calls that end the gesture or travel in the history, in the middle of an opacity scrub
+/// after a rename: a version preview and back, and a batch that undoes and then fails. One undo
+/// after the release still takes back just the opacity, and the rename stays.
+#[test]
+fn a_control_call_that_ends_an_opacity_scrub_keeps_its_undo_step() {
+    for preview in [true, false] {
+        let (mut u, btn, slot) = color_action();
+        u.run("file.saveVersion", json!({"name": "Before"}));
+        u.run("object.rename", json!({"ids": [btn], "name": "Renamed"}));
+        let (scrubbed, at) = start_opacity_scrub(&mut u, btn, &slot);
+        let ctx = u.ctx.clone();
+        let mut call = |command: &str, params: Value| {
+            let _ = crate::control::handle(&mut u.app, &ctx, "engine.execute", &json!({"command": command, "params": params}));
+        };
+        if preview {
+            call("version.preview", json!({"index": 0}));
+            call("version.exitPreview", json!({}));
+        } else {
+            let fails = json!({"command": "node.set", "params": {"ids": [999_999], "props": {"name": "x"}}});
+            call("command.batch", json!({"commands": [{"command": "edit.undo"}, fails]}));
+        }
+        u.button(at, false);
+        u.frames(2, Vec::new);
+        assert_eq!(set_value(&u, btn), scrubbed, "the scrubbed opacity stays (preview: {preview})");
+        assert!(u.app.session.undo().unwrap());
+        assert_eq!(set_value(&u, btn), json!("#11223344"), "one undo takes back the opacity (preview: {preview})");
+        assert_eq!(u.app.session.doc().unwrap().node(btn).unwrap().name, "Renamed", "and keeps the rename (preview: {preview})");
+    }
+}
+
+/// Save As in the middle of an opacity scrub adds no undo step of its own: one undo takes back
+/// the opacity.
+#[test]
+fn save_as_during_an_opacity_scrub_adds_no_undo_step() {
+    let (mut u, btn, slot) = color_action();
+    let dir = std::env::temp_dir().join(format!("figcraft-scrub-save-as-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let depth = u.app.session.undo_depth().0;
+    let (_, at) = start_opacity_scrub(&mut u, btn, &slot);
+    control(&mut u, "file.saveAs", json!({"path": dir.join("saved.figcraft").to_string_lossy()}));
+    u.button(at, false);
+    u.frames(2, Vec::new);
+    assert_eq!(u.app.session.undo_depth().0, depth + 1, "the scrub is the only new step");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(set_value(&u, btn), json!("#11223344"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A control deletion in the middle of an opacity scrub is its own step, taken back with the
+/// selection it began on; the next undo takes back the opacity.
+#[test]
+fn a_control_deletion_during_an_opacity_scrub_restores_its_selection() {
+    let (mut u, btn, slot) = color_action();
+    let (scrubbed, at) = start_opacity_scrub(&mut u, btn, &slot);
+    control(&mut u, "edit.delete", json!({"ids": [btn]}));
+    u.button(at, false);
+    u.frames(2, Vec::new);
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(u.app.session.selection(), vec![btn], "the deleted layer comes back selected");
+    assert_eq!(set_value(&u, btn), scrubbed);
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(set_value(&u, btn), json!("#11223344"));
+}
+
 /// A control edit replaces the colour action in the middle of an opacity scrub: the rest of the
 /// drag leaves the replacement's colour alone.
 #[test]

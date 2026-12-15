@@ -759,40 +759,57 @@ pub fn end_scrub_step(session: &mut figcraft_engine::Session) -> bool {
     open
 }
 
-/// Run `f`, control call `cmd`, apart from an opacity scrub going on in the file in front. An undo
-/// or redo comes after the scrub's step: the scrub is settled first. Anything else runs inside the
-/// scrub, so a read leaves it one step; an edit it made (alone or in a batch) is then split off
-/// as a step of its own after the scrub's.
-pub fn apart_from_scrub<T>(session: &mut figcraft_engine::Session, cmd: &str, f: impl FnOnce(&mut figcraft_engine::Session) -> T) -> T {
+/// Run `f`, control call `cmd` with `params`, apart from an opacity scrub going on in the file in
+/// front. The engine records the call as it records any: an edit is a step of its own (with the
+/// selection and page it began on), a save or a read is none. A read leaves the scrub open and one
+/// step; after anything else the scrub is the step before the call's, as if it had ended first.
+/// The scrub is settled first for history travel (undo, redo, a version preview, also in a batch),
+/// and in a file shared live, whose undo steps the session keeps, for a call that may edit.
+pub fn apart_from_scrub<T>(
+    session: &mut figcraft_engine::Session,
+    cmd: &str,
+    params: &Value,
+    f: impl FnOnce(&mut figcraft_engine::Session) -> T,
+) -> T {
+    use std::sync::Arc;
     let open = |d: &figcraft_engine::DocState| d.interaction.as_ref().is_some_and(|i| i.label == SCRUB_LABEL);
-    let Some((uid, before)) = session.ds().ok().filter(|d| open(d)).map(|d| (d.uid, d.doc.clone())) else { return f(session) };
-    if matches!(cmd, "edit.undo" | "edit.redo") {
+    let Some((uid, page)) = session.ds().ok().filter(|d| open(d)).map(|d| (d.uid, d.page)) else { return f(session) };
+    if any_step(cmd, params, &|c| matches!(c, "edit.undo" | "edit.redo") || c.starts_with("version."))
+        || session.live_doc(uid) && any_step(cmd, params, &|c| c.starts_with("file.") || figcraft_engine::find_command(c).is_none_or(|s| s.history))
+    {
         end_scrub_step(session);
         return f(session);
     }
+    let Ok(ds) = session.ds_mut() else { return f(session) };
+    let Some(scrub) = ds.interaction.take() else { return f(session) };
+    let (mid, known): (Arc<_>, Vec<_>) = (ds.doc.clone(), ds.history.undo.iter().map(|h| h.doc.clone()).collect());
     let r = f(session);
-    let Some(index) = session.docs.iter().position(|d| d.uid == uid) else { return r };
-    let ds = &session.docs[index];
-    if !open(ds) || std::sync::Arc::ptr_eq(&ds.doc, &before) {
+    let Some(ds) = session.docs.iter_mut().find(|d| d.uid == uid) else { return r };
+    // The steps the call added, at the end of the history.
+    let added = ds.history.undo.iter().position(|h| !known.iter().any(|k| Arc::ptr_eq(k, &h.doc)));
+    if added.is_none() && Arc::ptr_eq(&ds.doc, &mid) && ds.interaction.is_none() && ds.preview.is_none() {
+        ds.interaction = Some(scrub);
         return r;
     }
-    // The call edited the file: the scrub's step ends where the call began, the call's own after it.
-    let (after, shown) = (ds.doc.clone(), session.active);
-    session.active = index;
-    if let Ok(ds) = session.ds_mut() {
-        ds.doc = before;
+    if *scrub.doc != *mid {
+        let footprint = Arc::new(figcraft_engine::Footprint::of(&scrub.doc, &mid, page, page));
+        let step = figcraft_engine::HistoryEntry { label: SCRUB_LABEL.into(), doc: scrub.doc, selection: scrub.selection, page, footprint };
+        ds.history.undo.insert(added.unwrap_or(ds.history.undo.len()), step);
+        if ds.history.undo.len() > ds.history.limit.max(1) {
+            ds.history.undo.remove(0);
+        }
+        ds.history.redo.clear();
     }
-    let _ = session.commit_interaction();
-    let label = figcraft_engine::find_command(cmd).map_or(cmd, |c| c.label);
-    let began = session.begin_interaction(label).is_ok();
-    if let Ok(ds) = session.ds_mut() {
-        ds.doc = after;
-    }
-    if began {
-        let _ = session.commit_interaction();
-    }
-    session.active = shown;
     r
+}
+
+/// Whether `cmd` (with `params`), or a step of it when it is a batch, is one `is` picks.
+fn any_step(cmd: &str, params: &Value, is: &dyn Fn(&str) -> bool) -> bool {
+    is(cmd)
+        || cmd == "command.batch"
+            && params["commands"].as_array().is_some_and(|steps| {
+                steps.iter().any(|s| s["command"].as_str().is_some_and(|c| any_step(c, s.get("params").unwrap_or(&Value::Null), is)))
+            })
 }
 
 /// The fixed colour the set variable action at `slot` gives its colour variable (the variable's
