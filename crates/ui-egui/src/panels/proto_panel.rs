@@ -124,9 +124,13 @@ pub fn delete_selected_interaction(app: &mut FigApp, ctx: &egui::Context) -> boo
     }
     let viewport = crate::windows::viewport(app.windows.current);
     let Some((node, index)) = editor_in(ctx, viewport) else { return false };
-    let Ok(ds) = app.session.ds() else { return false };
+    if app.session.ds().is_err() {
+        return false;
+    }
     open_editor_in(ctx, viewport, None);
-    if ds.doc.node(node).and_then(|n| n.interactions.get(index)).is_none() {
+    // A scrub held in the editor is its own undo step, before the delete.
+    finish_lost_scrub(app, ctx, true);
+    if app.session.doc().ok().and_then(|d| d.node(node)).and_then(|n| n.interactions.get(index)).is_none() {
         return false;
     }
     // Delete went to the interaction, so a later one doesn't go to the Pages list.

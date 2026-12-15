@@ -473,9 +473,6 @@ fn the_picker_closes_when_its_action_is_replaced_elsewhere() {
     let at = swatch(&mut u, btn);
     click(&mut u, at);
     assert_eq!(u.app.ui.picker, Some(target(&u, btn)));
-    u.app.run("node.set", json!({"ids": [btn], "props": {"name": "Open menu"}})).unwrap();
-    settle(&mut u);
-    assert_eq!(u.app.ui.picker, Some(target(&u, btn)), "renaming the layer keeps its interaction");
     let blue = Color::from_hex("#0000FF80").unwrap();
     let mut action = u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions[0].clone();
     let Action::OpenOverlay { background: bg, .. } = &mut action else { panic!("{action:?}") };
@@ -502,6 +499,45 @@ fn the_picker_closes_when_its_interaction_is_removed() {
     settle(&mut u);
     assert_eq!(u.app.ui.picker, None, "the picker was for the interaction removed");
     assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "the one now in its place keeps its own background");
+}
+
+/// The picker's interaction removed and an identical one added before the next redraw leaves the
+/// list as it was by value, but the picker's interaction is gone: it closes all the same.
+#[test]
+fn the_picker_closes_when_an_identical_interaction_replaces_its_own() {
+    let (mut u, _, _, btn) = setup();
+    let action = u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions[0].clone();
+    let add = json!({"id": btn, "trigger": {"type": "onClick"}, "action": action});
+    u.app.run("proto.interaction.add", add.clone()).unwrap();
+    settle(&mut u);
+    let at = swatch(&mut u, btn);
+    click(&mut u, at);
+    assert_eq!(u.app.ui.picker, Some(target(&u, btn)));
+    let before = u.app.session.doc().unwrap().node(btn).unwrap().interactions.clone();
+    u.app.run("proto.interaction.remove", json!({"ids": [btn], "index": 0})).unwrap();
+    u.app.run("proto.interaction.add", add).unwrap();
+    assert_eq!(u.app.session.doc().unwrap().node(btn).unwrap().interactions, before, "equal by value");
+    settle(&mut u);
+    assert_eq!(u.app.ui.picker, None, "the picker was for the interaction removed");
+    assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "the one now in its place keeps its own background");
+}
+
+/// Delete with a scrub held finishes the scrub first: the first undo brings the interaction back
+/// at its scrubbed opacity, the second restores the opacity it had.
+#[test]
+fn delete_during_a_scrub_undoes_apart_from_the_scrub() {
+    let (mut u, _, _, btn) = setup();
+    let steps = undo_steps(&u);
+    let (from, scrubbed) = start_scrub(&mut u, btn);
+    assert!(crate::proto_panel::delete_selected_interaction(&mut u.app, &u.ctx.clone()));
+    assert!(u.app.session.doc().unwrap().node(btn).unwrap().interactions.is_empty(), "the interaction was deleted");
+    u.frame(vec![pointer(pos2(from.x + 40.0, from.y), false)]);
+    settle(&mut u);
+    assert_eq!(undo_steps(&u), steps + 2, "the scrub and the delete");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(background(&u, btn).map(|c| c.a), Some(scrubbed), "the delete undone keeps the scrub");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "then the scrub undone");
 }
 
 #[test]

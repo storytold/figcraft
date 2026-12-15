@@ -547,10 +547,10 @@ mod video_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// File ▸ Export… › Motion timeline as WebM video writes the video on a worker too, and the
-    /// toast says what it left out: the timeline's sound.
+    /// File ▸ Export… › Motion timeline as WebM video writes the video on a worker too, with the
+    /// timeline's sound in it and nothing left out.
     #[test]
-    fn the_export_dialogs_webm_runs_off_the_ui_thread_and_counts_the_sound_left_out() {
+    fn the_export_dialogs_webm_runs_off_the_ui_thread_with_the_timelines_sound() {
         use base64::Engine as _;
         let dir = std::env::temp_dir().join(format!("figcraft-webm-ui-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -567,8 +567,11 @@ mod video_tests {
         app.poll_dialog(&egui::Context::default());
         assert!(app.async_control.video.is_some(), "running on its worker");
         super::finish_video(&mut app);
-        assert!(toast(&app).starts_with("Exported slide.webm;"), "the sound left out is counted: {}", toast(&app));
-        assert!(figcraft_format::video::size(&std::fs::read(&out).unwrap()).is_some(), "a video the reader plays");
+        assert_eq!(toast(&app), "Exported slide.webm", "nothing left out");
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(figcraft_format::video::size(&bytes).is_some(), "a video the reader plays");
+        let go = std::sync::atomic::AtomicBool::new(false);
+        assert!(figcraft_format::audio::decode(&bytes, usize::MAX, &go).is_ok_and(|s| !s.frames.is_empty()), "with its sound");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
