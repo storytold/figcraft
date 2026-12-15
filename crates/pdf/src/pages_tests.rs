@@ -139,26 +139,72 @@ fn a_page_drawing_a_picture_the_file_lacks_is_refused() {
     }
 }
 
+/// A form object drawing `body`, with `resources` (`/Resources<<…>>`, or none).
+fn form(resources: &str, body: &str) -> Vec<u8> {
+    let mut out = format!("<</Type/XObject/Subtype/Form/BBox[0 0 10 10]{resources}/Length {}>>\nstream\n", body.len()).into_bytes();
+    out.extend(body.as_bytes());
+    out.extend(b"\nendstream");
+    out
+}
+
+/// A 1 × 1 grey picture object.
+fn grey() -> Vec<u8> {
+    b"<</Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace/DeviceGray/BitsPerComponent 8/Length 1>>\nstream\n\x80\nendstream".to_vec()
+}
+
 #[test]
 fn a_form_drawing_a_picture_the_file_lacks_is_refused() {
     // The page draws form 5, which draws `/Im0` from its own resources: object 6, or 9, which the
     // file doesn't have.
-    let form = |image: u32| {
-        let body = b"/Im0 Do";
-        let mut out =
-            format!("<</Type/XObject/Subtype/Form/BBox[0 0 10 10]/Resources<</XObject<</Im0 {image} 0 R>>>>/Length {}>>\nstream\n", body.len())
-                .into_bytes();
-        out.extend(body);
-        out.extend(b"\nendstream");
-        out
-    };
-    let grey =
-        b"<</Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace/DeviceGray/BitsPerComponent 8/Length 1>>\nstream\n\x80\nendstream".to_vec();
+    let draws_form = || stream(b"10 0 0 10 0 0 cm /Fm0 Do");
     let page = "/Resources<</XObject<</Fm0 5 0 R>>>>/Contents 4 0 R";
-    let found = pdf_from(&one_page(page, vec![stream(b"10 0 0 10 0 0 cm /Fm0 Do"), form(6), grey.clone()]), "");
+    let own = |image: u32| form(&format!("/Resources<</XObject<</Im0 {image} 0 R>>>>"), "/Im0 Do");
+    let found = pdf_from(&one_page(page, vec![draws_form(), own(6), grey()]), "");
     assert!(page_pictures(&found, 5, NO_BUDGET).is_ok());
-    let lost = pdf_from(&one_page(page, vec![stream(b"10 0 0 10 0 0 cm /Fm0 Do"), form(9), grey]), "");
+    let lost = pdf_from(&one_page(page, vec![draws_form(), own(9), grey()]), "");
     assert_eq!(page_pictures(&lost, 5, NO_BUDGET).unwrap_err(), PagesError::Incomplete(1));
+    // Resources of its own, empty, take the place of the page's: the page's `/Im0` isn't the form's.
+    let page_has_it = "/Resources<</XObject<</Fm0 5 0 R/Im0 6 0 R>>>>/Contents 4 0 R";
+    let empty = pdf_from(&one_page(page_has_it, vec![draws_form(), form("/Resources<<>>", "/Im0 Do"), grey()]), "");
+    assert_eq!(page_pictures(&empty, 5, NO_BUDGET).unwrap_err(), PagesError::Incomplete(1));
+    let inherits = pdf_from(&one_page(page_has_it, vec![draws_form(), form("", "/Im0 Do"), grey()]), "");
+    assert!(page_pictures(&inherits, 5, NO_BUDGET).is_ok());
+}
+
+#[test]
+fn a_shared_form_is_checked_with_each_page_that_draws_it() {
+    // Form 5 has no resources of its own: it draws the `/Im0` of the page drawing it, and the
+    // second page has none (or, for the sound file, has one too).
+    let tree = |second: &str| {
+        vec![
+            b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+            b"<</Type/Pages/Kids[3 0 R 7 0 R]/Count 2>>".to_vec(),
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]/Resources<</XObject<</Fm0 5 0 R/Im0 6 0 R>>>>/Contents 4 0 R>>".to_vec(),
+            stream(b"10 0 0 10 0 0 cm /Fm0 Do"),
+            form("", "/Im0 Do"),
+            grey(),
+            format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]/Resources<</XObject<</Fm0 5 0 R{second}>>>>/Contents 4 0 R>>").into_bytes(),
+        ]
+    };
+    assert_eq!(page_pictures(&pdf_from(&tree(""), ""), 5, NO_BUDGET).unwrap_err(), PagesError::Incomplete(2));
+    assert_eq!(page_pictures(&pdf_from(&tree("/Im0 6 0 R"), ""), 5, NO_BUDGET).unwrap().pages.len(), 2);
+}
+
+#[test]
+fn forms_nested_past_what_is_checked_are_refused() {
+    // The page draws form 5, which draws form 6, and so on, `n` forms deep.
+    let nested = |n: u32| {
+        let mut objects = one_page("/Resources<</XObject<</F 5 0 R>>>>/Contents 4 0 R", vec![stream(b"/F Do")]);
+        for k in 5..5 + n {
+            let (resources, body) =
+                if k + 1 < 5 + n { (format!("/Resources<</XObject<</F {} 0 R>>>>", k + 1), "/F Do") } else { (String::new(), "") };
+            objects.push(form(&resources, body));
+        }
+        pdf_from(&objects, "")
+    };
+    let deepest = crate::pages::MAX_FORM_DEPTH as u32;
+    assert!(page_pictures(&nested(deepest), 5, NO_BUDGET).is_ok());
+    assert_eq!(page_pictures(&nested(deepest + 1), 5, NO_BUDGET).unwrap_err(), PagesError::FormsTooDeep);
 }
 
 #[test]

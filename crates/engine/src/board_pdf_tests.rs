@@ -143,24 +143,31 @@ fn damaged_files_and_design_files_are_refused_and_change_nothing() {
     }
     assert_eq!(s.doc().unwrap().subtree(s.page().unwrap()).len(), before);
     // Beside a page that reads: a page tree with a branch leading back to its root, a catalog
-    // naming a page tree the file lacks, and a second page drawing a picture the file lacks.
-    let page = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]/Contents 5 0 R>>";
+    // naming a page tree the file lacks, a second page drawing a picture the file lacks, and a
+    // second page drawing a form whose picture only the first page's resources hold.
+    let page = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]/Resources<</XObject<</Fm0 7 0 R/Im0 8 0 R>>>>/Contents 5 0 R>>";
     let content = "<</Length 23>>\nstream\n1 0 0 rg 0 0 10 10 re f\nendstream";
     let looped = "<</Type/Pages/Parent 2 0 R/Kids[2 0 R]/Count 1>>";
     let blank_scan = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]/Resources<</XObject<</Im0 9 0 R>>>>/Contents 6 0 R>>";
+    let shares_form = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]/Resources<</XObject<</Fm0 7 0 R>>>>/Contents 6 0 R>>";
     let draws = "<</Length 7>>\nstream\n/Im0 Do\nendstream";
-    for (catalog, fourth) in [("2 0 R", looped), ("9 0 R", looped), ("2 0 R", blank_scan)] {
+    let draws_form = "<</Length 7>>\nstream\n/Fm0 Do\nendstream";
+    let form = "<</Type/XObject/Subtype/Form/BBox[0 0 10 10]/Length 7>>\nstream\n/Im0 Do\nendstream";
+    let grey = "<</Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace/DeviceGray/BitsPerComponent 8/Length 1>>\nstream\nA\nendstream";
+    for (catalog, fourth, sixth) in
+        [("2 0 R", looped, draws), ("9 0 R", looped, draws), ("2 0 R", blank_scan, draws), ("2 0 R", shares_form, draws_form)]
+    {
         let catalog = format!("<</Type/Catalog/Pages {catalog}>>");
-        let objects = [catalog.as_str(), "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>", page, fourth, content, draws];
+        let objects = [catalog.as_str(), "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>", page, fourth, content, sixth, form, grey];
         let mut damaged = String::from("%PDF-1.4\n");
         let mut offsets = Vec::new();
         for (i, o) in objects.iter().enumerate() {
             offsets.push(damaged.len());
             damaged += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
         }
-        let xref = damaged.len();
-        damaged += &format!("xref\n0 7\n0000000000 65535 f \n{}", offsets.iter().map(|o| format!("{o:010} 00000 n \n")).collect::<String>());
-        damaged += &format!("trailer\n<</Size 7/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n");
+        let (xref, size) = (damaged.len(), objects.len() + 1);
+        damaged += &format!("xref\n0 {size}\n0000000000 65535 f \n{}", offsets.iter().map(|o| format!("{o:010} 00000 n \n")).collect::<String>());
+        damaged += &format!("trailer\n<</Size {size}/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n");
         let err = s.execute("board.placePdf", &json!({"data": base64::engine::general_purpose::STANDARD.encode(damaged)})).unwrap_err().to_string();
         assert!(err.contains("damaged"), "{catalog} {fourth}: {err}");
         assert_eq!(s.doc().unwrap().subtree(s.page().unwrap()).len(), before);

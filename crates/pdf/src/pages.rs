@@ -13,8 +13,9 @@ pub const MAX_INPUT_BYTES: usize = craft_pdf::MAX_INPUT_BYTES;
 /// The most bytes of drawing instructions, decoded, read to check a PDF's pages: a file whose
 /// compressed content unpacks past it is refused rather than held.
 pub const MAX_CONTENT_BYTES: usize = 256 << 20;
-/// How many forms deep, each drawn inside the one before, the check follows.
-const MAX_FORM_DEPTH: usize = 16;
+/// How many forms deep, each drawn inside the one before, the check follows: a file nesting them
+/// deeper is refused.
+pub(crate) const MAX_FORM_DEPTH: usize = 16;
 
 /// One page: its picture (PNG) and its size in points.
 #[derive(Debug)]
@@ -50,6 +51,8 @@ pub enum PagesError {
     PageTooLarge(usize),
     #[error("this PDF's pages hold more drawing instructions than can be read: at most {} MB", MAX_CONTENT_BYTES >> 20)]
     TooMuchContent,
+    #[error("this PDF draws drawings inside drawings more than {MAX_FORM_DEPTH} deep, past what can be checked")]
+    FormsTooDeep,
 }
 
 /// Whether every content stream page `dict` names is there: one the reader can't find would draw
@@ -70,7 +73,7 @@ fn contents_found(dict: &craft_pdf::syntax::object::Dict) -> bool {
 struct Drawn {
     /// Bytes of decoded drawing instructions still to read.
     left: usize,
-    /// Forms already read (each once).
+    /// Forms with resources of their own already read (each once).
     forms: std::collections::HashSet<craft_pdf::syntax::object::ObjectIdentifier>,
 }
 
@@ -106,8 +109,10 @@ impl Drawn {
         Ok(Some(bytes))
     }
 
-    /// Whether every object `content` draws is found in `scopes` (its own resources first), and
-    /// all that the forms among them draw too, at most [`MAX_FORM_DEPTH`] forms deep.
+    /// Whether every object `content` draws is found in `scopes` (nearest first), and all that
+    /// the forms among them draw too. A form with resources of its own draws from those alone, as
+    /// the renderer does; one without draws from the scopes it is drawn in, so it is read again
+    /// in each. Forms more than [`MAX_FORM_DEPTH`] deep are refused, not left unread.
     fn content(&mut self, content: &[u8], scopes: &[craft_pdf::syntax::object::Dict], depth: usize) -> Result<bool, PagesError> {
         use craft_pdf::syntax::content::{TypedIter, ops::TypedInstruction};
         use craft_pdf::syntax::object::{Dict, Name, Stream};
@@ -115,13 +120,22 @@ impl Drawn {
         while let Some(op) = ops.next() {
             let TypedInstruction::XObject(x) = op else { continue };
             let Some(object) = scopes.iter().find_map(|d| d.get::<Stream>(x.0.as_ref())) else { return Ok(false) };
-            let form = object.dict().get::<Name>(b"Subtype").as_deref() == Some(b"Form".as_slice());
-            if !form || depth >= MAX_FORM_DEPTH || !self.forms.insert(object.obj_id()) {
+            if object.dict().get::<Name>(b"Subtype").as_deref() != Some(b"Form".as_slice()) {
                 continue;
             }
+            let own = object.dict().get::<Dict>(b"Resources");
+            // A form with its own resources reads the same wherever it is drawn: once is enough.
+            if own.is_some() && !self.forms.insert(object.obj_id()) {
+                continue;
+            }
+            if depth >= MAX_FORM_DEPTH {
+                return Err(PagesError::FormsTooDeep);
+            }
             let Some(bytes) = self.decode(&object)? else { return Ok(false) };
-            let own = object.dict().get::<Dict>(b"Resources").and_then(|r| r.get::<Dict>(b"XObject"));
-            let inner: Vec<Dict> = own.into_iter().chain(scopes.iter().cloned()).collect();
+            let inner: Vec<Dict> = match own {
+                Some(r) => r.get::<Dict>(b"XObject").into_iter().collect(),
+                None => scopes.to_vec(),
+            };
             if !self.content(&bytes, &inner, depth + 1)? {
                 return Ok(false);
             }
