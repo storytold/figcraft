@@ -673,13 +673,19 @@ fn a_refused_publication_changes_neither_library_nor_history() {
         (versions, ds.document_itself().published.is_some(), ds.is_dirty(), ds.preview.is_some(), ds.changed_since_checkpoint())
     };
     let note = json!({"description": "Refused note"});
-    // A version shown is read-only.
+    // A version shown is read-only, also to a repeated publication.
     let mut s = Session::new();
     kit(&mut s);
     ex(&mut s, "file.saveVersion", json!({"name": "Mine"}));
     ex(&mut s, "version.preview", json!({"index": 0}));
     let before = state(&s);
     assert!(s.execute("library.publish", &note).is_err());
+    assert_eq!(state(&s), before);
+    ex(&mut s, "version.exitPreview", json!({}));
+    ex(&mut s, "library.publish", note.clone());
+    ex(&mut s, "version.preview", json!({"index": 0}));
+    let before = state(&s);
+    assert!(s.execute("edit.repeat", &json!({})).is_err());
     assert_eq!(state(&s), before);
     // A batch whose second publication is refused (nothing changed) takes the first back too.
     let mut s = Session::new();
@@ -693,6 +699,9 @@ fn a_refused_publication_changes_neither_library_nor_history() {
     let preview = json!({"command": "version.preview", "params": {"index": 0}});
     let edit = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}});
     assert!(s.execute("command.batch", &json!({"commands": [step, preview, edit]})).is_err());
+    assert_eq!(state(&s), before);
+    // Its steps succeed, but the batch is refused: it leaves a version shown in place of an edit.
+    assert!(s.execute("command.batch", &json!({"commands": [step, preview]})).is_err());
     assert_eq!(state(&s), before);
     // Normalising the publication fails: the history goes back with the library.
     crate::derived::PANIC.with(|p| p.set(true));
@@ -710,6 +719,29 @@ fn a_refused_publication_changes_neither_library_nor_history() {
     let e = s.execute("library.publish", &note).unwrap_err();
     assert!(e.to_string().contains("full"), "{e}");
     assert_eq!(state(&s), before);
+}
+
+/// On a branch, a refused batch of publications leaves the branch's history in the main file
+/// as it was too (the next step copies the branch tab's history there): saved, it has none.
+#[test]
+fn a_refused_publication_on_a_branch_leaves_the_branch_history() {
+    let d = dir("publish-branch");
+    let path = path_str(&d.join("kit.figcraft"));
+    let mut s = Session::new();
+    kit(&mut s);
+    let id = ex(&mut s, "branch.create", json!({"name": "Explore"}))["id"].clone();
+    let names = |s: &mut Session| ex(s, "version.list", json!({})).as_array().unwrap().iter().map(|v| v["name"].clone()).collect::<Vec<_>>();
+    let before = names(&mut s);
+    let step = json!({"command": "library.publish", "params": {"description": "Branch note"}});
+    assert!(s.execute("command.batch", &json!({"commands": [step, step]})).is_err());
+    assert_eq!(names(&mut s), before);
+    ex(&mut s, "doc.switch", json!({"index": 0}));
+    ex(&mut s, "file.saveAs", json!({"path": path}));
+    let mut back = Session::empty();
+    ex(&mut back, "file.open", json!({"path": path}));
+    ex(&mut back, "branch.open", json!({"id": id}));
+    assert_eq!(names(&mut back), before);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]

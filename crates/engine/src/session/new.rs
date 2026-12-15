@@ -42,6 +42,7 @@ impl Session {
             tab_groups: crate::tab_groups::TabGroups::default(),
             events: Arc::new(events::EventLog::default()),
             pending_events: Vec::new(),
+            version_rollback: Vec::new(),
             save_gates: Vec::new(),
             agent: None,
             agent_presence: None,

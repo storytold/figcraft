@@ -202,6 +202,8 @@ pub struct Session {
     pub events: Arc<events::EventLog>,
     /// Events recorded inside a group: (kind, document, path, data).
     pending_events: Vec<(String, String, Option<String>, Value)>,
+    /// Version histories as they were before a command of the current call added to them.
+    version_rollback: Vec<session::undo::VersionRollback>,
     /// Each background save still to replace a tab's file (the tab's uid): reverting or closing
     /// the tab shuts its gate, so the file keeps what the tab went back to (`cmd::file::cancel_saves`).
     pub(crate) save_gates: Vec<(u64, std::sync::Weak<std::sync::Mutex<bool>>)>,

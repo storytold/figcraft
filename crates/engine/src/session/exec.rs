@@ -170,10 +170,6 @@ const LIVE_NO_REPEATS: &str = "this file's server is older than repeats and coul
 /// version state they moved.
 const REINSTATES: &[&str] = &["edit.undo", "edit.redo", "command.batch", "version.preview", "version.exitPreview", "version.restore"];
 
-/// Edits that also add a version to the file's history: a refusal after they ran (a check, a
-/// failed normalisation) puts the history back with the document.
-const RECORDS_VERSION: &[&str] = &["library.publish"];
-
 /// Whether command `id` (`history`: it edits the document) keeps a waiting vector edit click's
 /// point first (`Session::settle_click`): an edit, a file command, a version command (a preview
 /// shows another document and drops the open edit) or a change of edit mode. Queries and view
@@ -246,6 +242,8 @@ impl Session {
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
         board::settle_sticker_recents(self, recents, result.is_ok());
         if self.at_outermost() {
+            // Nothing around the command can refuse it now.
+            self.version_rollback.clear();
             self.plugins.prune_panels(&self.docs);
             // A callback whose widget is gone (it deleted it) reports its panel closed. Inside a
             // caller's own group, the caller settles the results ([`Session::batch_results`]).
@@ -326,7 +324,8 @@ impl Session {
             ds.end_preview();
         }
         let before = self.ds().ok().map(|d| (d.doc.clone(), d.selection.clone(), d.page, d.uid));
-        let versions_before = self.ds().ok().filter(|_| RECORDS_VERSION.contains(&id)).map(crate::DocState::version_state);
+        // Version histories the command (or a step of it) adds to: a refusal puts them back.
+        let versions_mark = self.version_rollback.len();
         // Cut and copy write the clipboard before a later check can refuse the command.
         let clipboard_before = self.clipboard.clone();
         // A failed command must not count a document selection made by a nested batch.
@@ -390,10 +389,8 @@ impl Session {
                     ds.doc = doc;
                     ds.selection = sel;
                     ds.page = page;
-                    if let Some(v) = versions_before {
-                        ds.restore_version_state(v);
-                    }
                 }
+                self.roll_back_versions(versions_mark);
                 self.clipboard = clipboard_before;
                 self.document_selection_revision = selection_revision_before;
             }

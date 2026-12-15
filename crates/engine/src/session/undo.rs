@@ -19,8 +19,17 @@ struct GroupDocCheckpoint {
     group_step: Option<usize>,
     /// A rolled-back `image.syncEdits` must leave its saves to be taken in again.
     image_edits: Vec<cmd::image::ImageEdit>,
-    /// Versions a failed group added (a library publication's), or one it showed, never happened either.
-    versions: crate::doc_state::VersionState,
+}
+
+/// A tab's version history before a command added to it (a library publication's entry), kept
+/// until the outermost command ends: any command or group around the change that fails puts it
+/// back ([`Session::keep_versions`]).
+pub(crate) struct VersionRollback {
+    uid: u64,
+    state: crate::doc_state::VersionState,
+    /// On a branch tab: the main file's tab, the branch, its versions there and the main file's
+    /// unsaved-history flag (the next command's branch sync copies the tab's versions in).
+    branch: Option<(u64, String, Vec<figcraft_format::Version>, bool)>,
 }
 
 struct GroupCheckpoint {
@@ -455,6 +464,7 @@ impl Session {
         let before = self.group_checkpoint(label.is_some());
         let stand_ins_mark = crate::fonts::stand_ins_mark(self);
         let recents = crate::board::sticker_recents_mark(self);
+        let versions_mark = self.version_rollback.len();
         // A panic in `f` ends the group like a failure, then goes on to the caller's guard (#1085);
         // the stand-in error only drives the rollback and is never returned.
         let (result, panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
@@ -469,6 +479,8 @@ impl Session {
 
         if result.is_err() {
             self.restore_group_checkpoint(before, label.is_none());
+            // After the tabs the group closed are back.
+            self.roll_back_versions(versions_mark);
         } else {
             let mut changed = Vec::new();
             let stand_ins = crate::fonts::changed_stand_ins(self);
@@ -501,6 +513,7 @@ impl Session {
             // A rollback can also drop tabs opened inside the group, so check every panel's owner.
             if self.at_outermost() {
                 self.plugins.prune_panels(&self.docs);
+                self.version_rollback.clear();
             }
             self.closed_in_group.clear();
             self.flush_pending_events();
@@ -513,6 +526,37 @@ impl Session {
             std::panic::resume_unwind(payload);
         }
         result
+    }
+
+    /// Keep the active tab's version history as it is, before a command adds a version to it.
+    pub(crate) fn keep_versions(&mut self) -> Result<()> {
+        let ds = self.ds()?;
+        let branch = ds.branch_of.clone().and_then(|(main, id)| {
+            let m = self.docs.iter().find(|d| d.uid == main)?;
+            let versions = m.branches.iter().find(|b| b.id == id)?.versions.clone();
+            Some((main, id, versions, m.versions_changed))
+        });
+        let kept = VersionRollback { uid: ds.uid, state: ds.version_state(), branch };
+        self.version_rollback.push(kept);
+        Ok(())
+    }
+
+    /// Put back the version histories kept since `mark`, newest first (a command or group failed).
+    pub(crate) fn roll_back_versions(&mut self, mark: usize) {
+        while self.version_rollback.len() > mark {
+            let Some(kept) = self.version_rollback.pop() else { break };
+            if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == kept.uid) {
+                ds.restore_version_state(kept.state);
+            }
+            if let Some((main, id, versions, changed)) = kept.branch
+                && let Some(m) = self.docs.iter_mut().find(|d| d.uid == main)
+            {
+                if let Some(b) = m.branches_mut().iter_mut().find(|b| b.id == id) {
+                    b.versions = versions;
+                }
+                m.versions_changed = changed;
+            }
+        }
     }
 
     /// `own_step`: the group becomes an undo step of its own (it has a label), so its edits don't
@@ -533,7 +577,6 @@ impl Session {
                 limit: ds.history.limit,
                 group_step: ds.history.group_step,
                 image_edits: ds.image_edits.clone(),
-                versions: ds.version_state(),
             })
             .collect();
         let before = GroupCheckpoint {
@@ -585,7 +628,6 @@ impl Session {
                 ds.history.limit = saved.limit;
                 ds.history.group_step = saved.group_step;
                 ds.image_edits = saved.image_edits;
-                ds.restore_version_state(saved.versions);
                 cmd::image::forget_own_writes(ds);
             }
         }

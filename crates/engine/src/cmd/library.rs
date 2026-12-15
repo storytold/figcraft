@@ -451,7 +451,8 @@ fn publish_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = published_json(&sel, &lib);
     s.doc_mut()?.published = Some(Arc::new(lib));
     // The file's history keeps the publication with its note, the design as it went out. A
-    // refusal after this (a version shown, a file only viewed) puts it back (`RECORDS_VERSION`).
+    // refusal after this, of this command or one around it, puts the history back.
+    s.keep_versions()?;
     let v = crate::cmd::file::add_version(s.ds_mut()?, "Published library", &note, false).ok_or_else(|| crate::cmd::file::history_full(CMD))?;
     out["historyVersion"] = v;
     Ok(out)
