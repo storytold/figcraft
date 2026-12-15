@@ -67,15 +67,17 @@ pub(super) fn player(p: &mut Presenter, ui: &mut Ui, rect: Rect, now: f64, chrom
         // the prototype takes neither keys nor the pointer (Escape there cancels the notice).
         // Nor while a widget's field is typed in.
         let keys = chrome.keys && p.link_notice.is_none() && p.field_edit.is_none() && !menu_open && (!chrome.pane || over);
+        let (root, place, clip) = l.active(p.current);
+        let hot = hotspots(&l.disp, root, &place, clip);
         let mut activate = None;
         if clicks {
-            (activate, focused) = hotspot_controls(p, ui, &l, area, p.link_notice.is_none() && !menu_open);
+            (activate, focused) = hotspot_controls(p, ui, &l, &hot, area, p.link_notice.is_none() && !menu_open);
         }
         input(
             p,
             &ctx,
             &l,
-            InputMode { over_area: over && p.link_notice.is_none() && !menu_open, clicks, keys_on: keys, pane: chrome.pane, now, activate },
+            InputMode { over_area: over && p.link_notice.is_none() && !menu_open, clicks, keys_on: keys, pane: chrome.pane, now, activate, hot },
         );
     } else {
         super::input::drop_pads(p);
@@ -234,16 +236,30 @@ fn outline(painter: &egui::Painter, clip: Rect, whole: Rect, mark: Color32) {
     clipped.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5, mark), StrokeKind::Outside);
 }
 
-/// The shown screen's click hotspots (the top overlay's, else the frame's) as controls the keyboard
-/// and screen readers reach, in layer order, within the player's area: a click that navigates or
-/// opens a link is a link, any other a button, named by its layer. Hidden layers have no hotspots.
-/// Tab moves through them, and Enter or Space on the focused one, or a screen reader's click on any,
-/// activates it (`active`: the prototype takes clicks now). Returns the hotspot activated, and the
-/// screen and place of the focused one.
-fn hotspot_controls(p: &Presenter, ui: &mut Ui, l: &Layout, shown_area: Rect, active: bool) -> (Option<NodeId>, Option<(NodeId, Rect)>) {
-    let (root, place, clip) = l.active(p.current);
+/// The shown screen's click hotspots (`hot`: the top overlay's, else the frame's) as controls the
+/// keyboard and screen readers reach, in [`reading_order`], within the player's area: a click that
+/// navigates or opens a link is a link, any other a button, named by its layer. Hidden layers have
+/// no hotspots. Tab moves through them, and Enter or Space on the focused one, or a screen reader's
+/// click on any, activates it (`active`: the prototype takes clicks now). Returns the hotspot
+/// activated, and the screen and place of the focused one.
+fn hotspot_controls(
+    p: &Presenter,
+    ui: &mut Ui,
+    l: &Layout,
+    hot: &[(NodeId, Rect)],
+    shown_area: Rect,
+    active: bool,
+) -> (Option<NodeId>, Option<(NodeId, Rect)>) {
     let (mut activated, mut focused) = (None, None);
-    for (id, r) in hotspots(&l.disp, root, &place, clip.intersect(shown_area)) {
+    if hot.is_empty() {
+        return (activated, focused);
+    }
+    let root = l.active(p.current).0;
+    // The order the designer gave the layers, before the player raised fixed ones.
+    let order = reading_order(p.design.as_ref().unwrap_or(&l.disp), root);
+    let mut controls: Vec<(NodeId, Rect)> = hot.iter().map(|&(id, r)| (id, r.intersect(shown_area))).filter(|(_, r)| r.is_positive()).collect();
+    controls.sort_by_key(|(id, _)| order.get(id).copied().unwrap_or(usize::MAX));
+    for (id, r) in controls {
         let Some(n) = l.disp.node(id) else { continue };
         let Some(it) = n.interactions.iter().find(|it| it.trigger == Trigger::OnClick) else { continue };
         let resp = ui.interact(r, ui.scope_id().with(("present_hotspot", id)), Sense::focusable_noninteractive());
@@ -267,6 +283,25 @@ fn hotspot_controls(p: &Presenter, ui: &mut Ui, l: &Layout, shown_area: Rect, ac
         }
     }
     (activated, focused)
+}
+
+/// Where each layer of `root` comes when screen readers and Tab go through it: as the Layers panel
+/// lists them, the top of the stack first, except that an auto-layout frame's layers follow its
+/// layout (top to bottom, left to right).
+fn reading_order(doc: &figcraft_doc::Document, root: NodeId) -> std::collections::HashMap<NodeId, usize> {
+    let mut order = std::collections::HashMap::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        order.insert(id, order.len());
+        let Some(n) = doc.node(id) else { continue };
+        // Pushed last to first visited.
+        if n.layout.is_some() {
+            stack.extend(n.children.iter().rev());
+        } else {
+            stack.extend(&n.children);
+        }
+    }
+    order
 }
 
 /// The bar above the prototype: the flow picker and the frame's name on the left, the buttons on

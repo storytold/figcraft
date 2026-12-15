@@ -663,10 +663,12 @@ fn a_nested_instance_whose_outer_main_is_deleted_still_changes_and_back() {
     nested_change_to_and_back(true);
 }
 
-/// Accessible prototypes: the screen's click hotspots are controls in layer order, a click that
-/// navigates (or opens a link) a link and any other a button, named by their layers. Hidden layers
-/// and other triggers aren't. Tab reaches them, Enter or Space activates the focused one, and a
-/// screen reader's click activates any.
+/// Accessible prototypes: the screen's click hotspots are controls in layer order (as the Layers
+/// panel lists them, top first, and an auto-layout frame's in its layout order; a fixed layer where
+/// the designer put it, not where the player raises it), a click that navigates (or opens a link) a
+/// link and any other a button, named by their layers. Hidden layers and other triggers aren't.
+/// Tab reaches them, Enter or Space activates the focused one, and a screen reader's click
+/// activates any.
 #[test]
 fn click_hotspots_are_links_and_buttons_the_keyboard_and_screen_readers_activate() {
     use egui::accesskit::{Action as AxAction, ActionRequest, Node, NodeId as AxId, Role, TreeId};
@@ -674,15 +676,28 @@ fn click_hotspots_are_links_and_buttons_the_keyboard_and_screen_readers_activate
     let (a, b) = (frame(&mut s, "A", 0.0, 400.0, 300.0), frame(&mut s, "B", 500.0, 400.0, 300.0));
     let menu = frame(&mut s, "Menu", 1000.0, 100.0, 100.0);
     let instant = json!({"type": "instant"});
+    let click = |s: &mut Session, layer: NodeId, action: Value| on(s, layer, json!({"type": "onClick"}), action, instant.clone(), 0);
     let go = rect(&mut s, "Go to B", a, [20.0, 20.0, 80.0, 40.0]);
-    on(&mut s, go, json!({"type": "onClick"}), json!({"type": "navigate", "dest": b}), instant.clone(), 0);
+    click(&mut s, go, json!({"type": "navigate", "dest": b}));
     let open = rect(&mut s, "Open menu", a, [20.0, 100.0, 80.0, 40.0]);
-    on(&mut s, open, json!({"type": "onClick"}), json!({"type": "openOverlay", "dest": menu}), instant.clone(), 0);
-    let hidden = rect(&mut s, "Hidden", a, [20.0, 180.0, 80.0, 40.0]);
-    on(&mut s, hidden, json!({"type": "onClick"}), json!({"type": "navigate", "dest": b}), instant.clone(), 0);
+    click(&mut s, open, json!({"type": "openOverlay", "dest": menu}));
+    let pinned = rect(&mut s, "Pinned", a, [20.0, 240.0, 80.0, 40.0]);
+    click(&mut s, pinned, json!({"type": "back"}));
+    ex(&mut s, "node.set", json!({"id": pinned, "props": {"scrollPosition": "fixed"}}));
+    let list = id(&ex(&mut s, "frame.create", json!({"x": 200, "y": 100, "width": 150, "height": 100, "parent": a, "name": "List"})));
+    for (name, y) in [("First", 10.0), ("Second", 50.0)] {
+        let item = rect(&mut s, name, list, [10.0, y, 80.0, 30.0]);
+        click(&mut s, item, json!({"type": "navigate", "dest": b}));
+    }
+    ex(&mut s, "layout.add", json!({"ids": [list], "direction": "vertical"}));
+    let hidden = rect(&mut s, "Hidden", a, [120.0, 20.0, 60.0, 40.0]);
+    click(&mut s, hidden, json!({"type": "navigate", "dest": b}));
     ex(&mut s, "object.toggleVisible", json!({"ids": [hidden]}));
     let hover = rect(&mut s, "Hover only", a, [200.0, 20.0, 80.0, 40.0]);
-    on(&mut s, hover, json!({"type": "onHover"}), json!({"type": "navigate", "dest": b}), instant, 0);
+    on(&mut s, hover, json!({"type": "onHover"}), json!({"type": "navigate", "dest": b}), instant.clone(), 0);
+    // Brought from the bottom of the stack to its top: first in the Layers panel.
+    ex(&mut s, "arrange.front", json!({"ids": [go]}));
+    let expected = ["Go to B", "First", "Second", "Pinned", "Open menu"];
 
     let mut u = Harness::new(s);
     u.run("proto.present", json!({"start": a}));
@@ -692,16 +707,17 @@ fn click_hotspots_are_links_and_buttons_the_keyboard_and_screen_readers_activate
     let nodes = tree(&mut u);
     let find = |label: &str| nodes.iter().find(|(_, n)| n.label() == Some(label));
     let (link, l) = find("Go to B").expect("the navigation hotspot is read");
-    let (button, o) = find("Open menu").expect("the overlay opener is read");
+    let (_, o) = find("Open menu").expect("the overlay opener is read");
     assert_eq!((l.role(), o.role()), (Role::Link, Role::Button));
     assert!(l.supports_action(AxAction::Click) && o.supports_action(AxAction::Click), "both can be clicked by a screen reader");
     assert!(find("Hidden").is_none() && find("Hover only").is_none(), "hidden layers and other triggers aren't controls");
+    let label_of = |id: &AxId| nodes.iter().find(|(n, _)| n == id).and_then(|(_, n)| n.label()).unwrap_or_default().to_string();
     let siblings = nodes.iter().find(|(_, n)| n.children().contains(link)).map(|(_, n)| n.children().to_vec()).expect("a parent");
-    let at = |id: &AxId| siblings.iter().position(|c| c == id);
-    assert!(at(link) < at(button), "in layer order");
-    let (link, button) = (*link, *button);
+    let read: Vec<String> = siblings.iter().map(label_of).filter(|l| expected.contains(&l.as_str())).collect();
+    assert_eq!(read, expected, "read in layer order");
+    let controls: Vec<AxId> = expected.iter().map(|l| find(l).expect("a control").0).collect();
 
-    // Tab reaches the link, then the button; Enter on the button opens its overlay.
+    // Tab reaches them in the same order; Enter on the last, the overlay opener, opens its overlay.
     let press = |u: &mut Harness, key: Key| {
         let k = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
         u.frame(vec![k(true), k(false)]);
@@ -709,17 +725,17 @@ fn click_hotspots_are_links_and_buttons_the_keyboard_and_screen_readers_activate
     let focus = |u: &mut Harness| u.ctx.memory(|m| m.focused());
     let mut order = vec![];
     // (The window's tab bar and the player's own bar come first.)
-    for _ in 0..40 {
-        if order.len() == 2 {
+    for _ in 0..50 {
+        if order.len() == controls.len() {
             break;
         }
         press(&mut u, Key::Tab);
         u.frame(vec![]);
-        if let Some(f) = focus(&mut u).map(|f| AxId::from(f.value())).filter(|f| [link, button].contains(f) && !order.contains(f)) {
+        if let Some(f) = focus(&mut u).map(|f| AxId::from(f.value())).filter(|f| controls.contains(f) && !order.contains(f)) {
             order.push(f);
         }
     }
-    assert_eq!(order, [link, button], "Tab reaches both, in layer order");
+    assert_eq!(order, controls, "Tab reaches them all, in layer order");
     press(&mut u, Key::Enter);
     u.frame(vec![]);
     assert_eq!(presenter(&u)["overlays"], json!([menu]), "Enter opens the overlay");
