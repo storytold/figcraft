@@ -117,6 +117,26 @@ fn greyed_while_editing(it: &Item) -> bool {
     text_key(&it.command.id).is_some_and(|key| it.shortcut != Chord::parse(key).ok())
 }
 
+/// `it` while text is edited. Edit's text commands are greyed without their own text key
+/// ([`greyed_while_editing`]). Any other item loses a key a text field reads (Save given ⌘A):
+/// craft-menu would send a click on it to the text as that key, so Save would select the text;
+/// without it the click runs the item, and the key, no longer the item's, goes to the field.
+fn while_editing(it: Item) -> Item {
+    if greyed_while_editing(&it) {
+        return it.enabled(false);
+    }
+    let mut it = it;
+    if text_key(&it.command.id).is_none() && it.shortcut.as_ref().is_some_and(text_editing_chord) {
+        it.shortcut = None;
+    }
+    it
+}
+
+/// A key a text field reads itself (⌘A, ⌘Z, ⌘C, ⌘←, …), which craft-menu gives the field while it is edited.
+fn text_editing_chord(chord: &Chord) -> bool {
+    craft_keymap::text_editing_chords(craft_keymap::Platform::Mac).contains(chord)
+}
+
 /// Run a chosen item.
 pub fn run(app: &mut FigApp, ctx: &egui::Context, command: &CommandRef) {
     let text = |key: &str| command.params.get(key).and_then(Value::as_str);
@@ -177,8 +197,8 @@ fn item(app: &FigApp, id: &str, english: &str) -> Item {
     if let Some(chord) = figcraft_ui_egui::shortcuts::shortcut(id).and_then(|spec| Chord::parse(spec).ok()) {
         it = it.shortcut(chord);
     }
-    if editing(app) && greyed_while_editing(&it) {
-        it = it.enabled(false);
+    if editing(app) {
+        it = while_editing(it);
     }
     if let Some(on) = figcraft_engine::cmd::view::checked(&app.session, id) {
         it = it.check(on);
@@ -297,6 +317,39 @@ mod tests {
         assert!(cut(Some("Cmd+U")), "a key a text field doesn't read: greyed");
         assert!(cut(Some("Cmd+Z")), "another text command's key would undo: greyed");
         assert!(!super::greyed_while_editing(&Item::new("edit.duplicate", "Duplicate")), "not a text command");
+    }
+
+    /// While text is edited, a click on an item bound to a key a text field reads (Save given ⌘A)
+    /// runs the item, through craft-menu's dispatch, instead of pressing that key in the field.
+    /// Edit's own text commands still go to the field as their key.
+    #[test]
+    fn a_click_runs_an_item_bound_to_a_text_key_while_editing() {
+        use craft_menu::{Backend, Chord, Dispatch, Event, Gate, Item, NativeMenu};
+        #[derive(Default)]
+        struct Fake(std::rc::Rc<std::cell::RefCell<Option<Dispatch>>>);
+        impl Backend for Fake {
+            fn sync(&mut self, _: &MenuBar) {}
+            fn drain(&mut self) -> Vec<Event> {
+                Vec::new()
+            }
+            fn attach(&mut self, dispatch: Dispatch) {
+                *self.0.borrow_mut() = Some(dispatch);
+            }
+        }
+        let fake = Fake::default();
+        let dispatch = fake.0.clone();
+        let mut menu = NativeMenu::new(Box::new(fake));
+        menu.set_gate(Gate::default().text_editing(true));
+        let dispatch = dispatch.borrow().clone().expect("attached");
+        let click = |id: &str, key: &str| {
+            let it = super::while_editing(Item::new(id, id).shortcut(Chord::parse(key).expect("a chord")));
+            dispatch.chosen(&it.command, it.shortcut.as_ref(), it.layout_shortcut, false, craft_keymap::Mods::default(), None)
+        };
+        for key in ["Cmd+A", "Cmd+Z", "Cmd+C", "Cmd+Left"] {
+            assert!(matches!(click("file.save", key), Event::Click(c) if c.id == "file.save"), "Save on {key} saves");
+        }
+        assert!(matches!(click("file.save", "Cmd+S"), Event::Click(_)), "Save on its own key saves");
+        assert!(matches!(click("select.all", "Cmd+A"), Event::Tap(_)), "Select All selects the field's text");
     }
 
     /// Preferences… shows ⌘, while the keymap gives it that key, and no key once the person removed it:
