@@ -422,6 +422,22 @@ fn a_pattern_fill_goes_on_chars_only_where_its_source_means_it() {
     assert!(style_at(&s, other, 0).fills.is_none());
 }
 
+#[test]
+fn a_pattern_whose_source_was_deleted_is_refused() {
+    let mut s = Session::new();
+    let source = id(s.execute("shape.rectangle", &json!({"x": 0, "y": 300, "width": 10, "height": 10})).unwrap());
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0})).unwrap());
+    s.execute("fill.pattern", &json!({"ids": [label], "source": source})).unwrap();
+    let t = editing(&mut s, label, "one two", 4, 7);
+    s.execute("text.edit.end", &json!({})).unwrap();
+    s.execute("edit.delete", &json!({"ids": [source]})).unwrap();
+    s.execute("text.edit.begin", &json!({"id": t, "caret": 4})).unwrap();
+    s.execute("text.edit.caret", &json!({"index": 7, "extend": true})).unwrap();
+    let before = style_at(&s, t, 5);
+    assert!(s.execute("edit.pasteProperties", &json!({})).is_err(), "nothing would be drawn");
+    assert_eq!(style_at(&s, t, 5), before, "the word keeps its fill");
+}
+
 /// Copy `props` as Copy properties would in the file in front.
 fn copied(s: &mut Session, props: Value) {
     s.clipboard.props = Some(props);
@@ -435,6 +451,36 @@ fn pastes_on_a_blank_board_label_undo_one_at_a_time() {
     let t = crate::board_tests::id(&out, "text");
     s.execute("text.edit.begin", &json!({"id": t})).unwrap();
     crate::textedit::insert(&mut s, " ").unwrap();
+    copied(&mut s, json!({"fontSize": 30}));
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    copied(&mut s, json!({"fontSize": 50}));
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert_eq!(style_at(&s, t, 0).font_size, 50.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(style_at(&s, t, 0).font_size, 30.0, "the first undo brings back the first paste's look");
+}
+
+#[test]
+fn pastes_on_an_emptied_label_a_slot_keeps_undo_one_at_a_time() {
+    use crate::components::tests::{copy_of, ex, idv, kids};
+    let mut s = Session::new();
+    let (c, _, content, _) = crate::slot_tests::slot_card(&mut s);
+    ex(&mut s, "component.editProperty", json!({"id": c, "name": "Content", "minItems": 1}));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": c, "x": 400, "y": 0})));
+    let slot = copy_of(&s, i, content);
+    // A text drawn in the slot, then the slot's default content taken out: the text is all it holds.
+    let b = s.doc().unwrap().world_bounds(slot).unwrap();
+    s.set_tool(crate::tools::ToolId::Text);
+    for kind in [crate::tools::PointerKind::Down, crate::tools::PointerKind::Up] {
+        s.pointer(&crate::tools::PointerEvent::at(kind, b.x1 - 30.0, b.center().y, 1.0)).unwrap();
+    }
+    crate::textedit::insert(&mut s, "Hi").unwrap();
+    crate::textedit::end(&mut s).unwrap();
+    ex(&mut s, "edit.delete", json!({"ids": [kids(&s, slot)[0]]}));
+    let t = kids(&s, slot)[0];
+    // Emptied, as the slot's minimum keeps it when the edit ends.
+    crate::textedit::begin(&mut s, t, None, false).unwrap();
+    crate::textedit::key(&mut s, "Backspace", false, false, false).unwrap();
     copied(&mut s, json!({"fontSize": 30}));
     s.execute("edit.pasteProperties", &json!({})).unwrap();
     copied(&mut s, json!({"fontSize": 50}));

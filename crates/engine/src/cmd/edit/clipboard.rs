@@ -1020,9 +1020,11 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let Some(t) = s.doc()?.get(id)?.kind.text() else { return ok() };
         let (a, b) = if a < b { (a, b) } else { run_around(t, a) };
-        // Ending the edit takes away a text with nothing typed in it, though not a board object's.
-        let blank = t.characters.trim().is_empty() && crate::board::owner_of_text(s.doc()?, id).is_none();
-        let edit = s.ds()?.text_edit.clone();
+        // A text made for this edit with nothing typed in it yet goes when the edit ends (a board
+        // object's stays): it is no step of its own.
+        let blank = t.characters.trim().is_empty()
+            && s.ds()?.text_edit.as_ref().is_some_and(|te| te.created)
+            && crate::board::owner_of_text(s.doc()?, id).is_none();
         // Tried on the file as it is first, each step checked as it will be recorded: the typing
         // (gone to the other variants as ending the edit sends it) from the edit's start, then the
         // paste from the typing. A refusal leaves the edit, its typing and the history as they were.
@@ -1041,24 +1043,28 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
             s.ds_mut()?.doc = shown;
         }
         tried?;
-        // A text ending the edit would take away: the paste there gives what is typed next its
-        // look, in the editing's own step.
+        // There the paste gives what is typed next its look, in the editing's own step.
         if blank {
             return ok();
         }
-        // The typing so far ends as an edit does (a step, the other variants' text too), the
-        // paste is a step of its own, and editing goes on after with the same chars selected.
-        crate::textedit::end(s)?;
-        let (selection, page, uid) = s.ds().map(|ds| (ds.selection.clone(), ds.page, ds.uid))?;
-        let before = paste_on_shown_chars(s, id, a, b, &props)?;
+        // The typing so far is a step (the other variants' text too, as ending the edit makes it),
+        // the paste is a step of its own, and editing goes on with the same chars selected.
+        crate::textedit::checkpoint(s)?;
+        let ds = s.ds_mut()?;
+        // Its making is a step now: emptied later, the text goes in a step of its own.
+        if let Some(te) = ds.text_edit.as_mut() {
+            te.created = false;
+        }
+        let (selection, page, uid) = (ds.selection.clone(), ds.page, ds.uid);
+        let pasted = paste_on_shown_chars(s, id, a, b, &props);
         // A paste that changed nothing (the same look again) is no step.
-        if *s.doc()? != *before {
-            s.record(uid, Some("Paste properties"), before, selection, page);
+        if let Ok(before) = &pasted
+            && *s.doc()? != **before
+        {
+            s.record(uid, Some("Paste properties"), before.clone(), selection, page);
         }
-        if let Some(te) = edit {
-            crate::textedit::begin(s, id, Some(te.anchor), false)?;
-            crate::textedit::set_caret(s, te.caret, true)?;
-        }
+        crate::textedit::resume(s)?;
+        pasted?;
         return ok();
     }
     let doc = s.doc_mut()?;

@@ -802,6 +802,10 @@ pub(super) fn check_copied_pattern(
         if !same_file {
             return Err(bad(cmd, "a pattern can't be pasted into another file"));
         }
+        // Deleted since the copy: nothing would be drawn.
+        if doc.node(NodeId(pt.source)).is_none_or(|n| n.is_page()) {
+            return Err(bad(cmd, "the copied pattern's source layer is gone"));
+        }
         if ids.iter().any(|t| doc.is_ancestor(*t, NodeId(pt.source))) {
             return Err(bad(cmd, "a layer can't be filled with itself or a layer inside it"));
         }
