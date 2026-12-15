@@ -196,6 +196,8 @@ offers a few example requests, or the connection choices when nothing is connect
   panel) and press Enter for vector edit mode. It is sized so its longer side is `size` (24 px by default; strokes scale with it,
   or are all `stroke` px wide when that is given), placed in the middle of the one selected frame
   (put inside it), else in the middle of the view, selected, and recorded as one undo step. The
+  drawing must contain at least one editable stroke when you specify `stroke`. If the drawing
+  has none, the command asks you to try again. Filled details can appear alongside strokes. The
   place, page included, is taken when the command runs: selecting another frame or going to
   another page while the model draws doesn't move it (it is selected only when it lands on the
   page shown), and a frame deleted meanwhile leaves the drawing in the middle of that frame's
