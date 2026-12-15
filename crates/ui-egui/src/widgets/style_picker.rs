@@ -1633,13 +1633,25 @@ fn folder_rename_id() -> Id {
     Id::unique("local_style_folder_rename")
 }
 
+/// The selected rows of the Local styles list (style ids) and the row a Shift+click extends from
+/// (temp data).
+fn local_selection_id() -> Id {
+    Id::new("local_style_selection")
+}
+
 /// The Design panel's Local styles (shown with nothing selected): this file's styles by type
-/// (text, colour, effect, grid), then by folder. A click edits a style; right-click offers edit,
-/// duplicate and delete; a row dragged by its grip moves (into the folder it lands in, renamed to
-/// match); right-click on a folder renames it (and the styles in it).
+/// (text, colour, effect, grid), then by folder. A click selects and edits a style; Shift+click
+/// selects a range and Cmd/Ctrl+click adds or removes one; right-click offers edit, duplicate and
+/// delete (of every selected style when the row is one of several selected); a row dragged by its
+/// grip moves (into the folder it lands in, renamed to match); right-click on a folder renames it
+/// (and the styles in it).
 pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     let t = Tokens::get(ui.ctx());
     let renaming: Option<String> = ui.data(|d| d.get_temp(folder_rename_id()));
+    let (mut selected, mut anchor): (Vec<String>, Option<String>) = ui.data(|d| d.get_temp(local_selection_id())).unwrap_or_default();
+    let mods = ui.input(|i| i.modifiers);
+    let mut order: Vec<String> = Vec::new();
+    let mut clicked: Option<String> = None;
     let mut run: Option<(&'static str, Value)> = None;
     let mut edit: Option<(StyleSlot, String)> = None;
     for slot in [StyleSlot::Text, StyleSlot::Fill, StyleSlot::Effect, StyleSlot::Grid] {
@@ -1684,7 +1696,11 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                 shown.push(s);
                 let w = ui.available_width();
                 let (r, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
-                if resp.hovered() {
+                let is_selected = selected.contains(&s.id);
+                order.push(s.id.clone());
+                if is_selected {
+                    ui.painter().rect_filled(r, CornerRadius::ZERO, t.selected_row);
+                } else if resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::ZERO, t.hover);
                 }
                 let x = r.min.x + widgets::PAD + indent;
@@ -1710,9 +1726,14 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                 crate::bidi::paint_name(ui.painter(), pos2(x + 24.0, r.center().y), leaf(&s.name), regular(11.0), t.text, name_w);
                 let tip = if s.description.is_empty() { s.name.clone() } else { format!("{}\n{}", s.name, s.description) };
                 let resp = resp.tip(tip);
+                crate::a11y::list_item(&resp, leaf(&s.name), is_selected);
                 if resp.clicked() {
-                    edit = Some((slot, s.id.clone()));
+                    clicked = Some(s.id.clone());
+                    if !mods.shift && !mods.command {
+                        edit = Some((slot, s.id.clone()));
+                    }
                 }
+                let many = is_selected && selected.len() > 1;
                 crate::right::context_popup(&resp).show(|ui| {
                     if crate::right::menu_item(ui, tr("Edit style"), "") {
                         edit = Some((slot, s.id.clone()));
@@ -1722,7 +1743,12 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                         run = Some(("style.duplicate", json!({"style": s.id})));
                         ui.close();
                     }
-                    if crate::right::menu_item(ui, tr("Delete"), "") {
+                    if many {
+                        if crate::right::menu_item(ui, &trn("Delete {n} styles", selected.len(), &[]), "") {
+                            run = Some(("style.delete", json!({"styles": selected})));
+                            ui.close();
+                        }
+                    } else if crate::right::menu_item(ui, tr("Delete"), "") {
                         run = Some(("style.delete", json!({"style": s.id})));
                         ui.close();
                     }
@@ -1734,6 +1760,12 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
             run = Some(("style.move", q));
         }
     }
+    // Styles deleted (or no longer local) leave the selection.
+    selected.retain(|x| order.contains(x));
+    if let Some(id) = clicked {
+        crate::dialogs::variables_panel::select_in(&mut selected, &mut anchor, &order, &id, mods);
+    }
+    ui.data_mut(|d| d.insert_temp(local_selection_id(), (selected, anchor)));
     if let Some((cmd, q)) = run {
         app.run(cmd, q);
     }

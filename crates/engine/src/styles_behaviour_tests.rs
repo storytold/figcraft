@@ -204,6 +204,33 @@ fn deleting_a_used_style_keeps_the_values() {
 }
 
 #[test]
+fn deleting_several_styles_is_one_undo_step() {
+    // Documented: several local styles, adjacent or not, can be deleted together; their layers keep
+    // what they show. Docs silent on undo; pinned: one step brings every style and link back.
+    let mut s = Session::new();
+    let rows = styled(&mut s);
+    // The paint style on the rectangle and the text style on the text: not adjacent in the list.
+    let picked = [&rows[0], &rows[4]];
+    let before: Vec<String> = picked.iter().map(|(l, _, k)| shown(&s, *l, k)).collect();
+    let styles_before = s.doc().unwrap().styles.len();
+    run(&mut s, "style.delete", json!({"styles": [picked[0].1, picked[1].1]}));
+    for ((layer, st, kind), was) in picked.iter().zip(&before) {
+        assert!(s.doc().unwrap().style(st).is_none(), "{kind}: definition gone");
+        assert_eq!(link(&s, *layer, kind), None, "{kind}: unlinked");
+        assert_eq!(&shown(&s, *layer, kind), was, "{kind}: values kept");
+    }
+    assert_eq!(link(&s, rows[1].0, "stroke").as_deref(), Some(rows[1].1.as_str()), "an unpicked style stays linked");
+    // A bad id deletes nothing.
+    assert!(s.execute("style.delete", &json!({"styles": [rows[2].1, "nope"]})).is_err());
+    assert!(s.doc().unwrap().style(&rows[2].1).is_some());
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap().styles.len(), styles_before, "both definitions back");
+    for (layer, st, kind) in picked {
+        assert_eq!(link(&s, *layer, kind).as_deref(), Some(st.as_str()), "{kind}: link back");
+    }
+}
+
+#[test]
 fn editing_a_styled_property_detaches_that_style_only() {
     // Docs silent on direct edits (the panel shows the style until it's detached); pinned: a value
     // of the layer's own is no longer the style's, so that link goes and later style edits don't

@@ -80,39 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             rename_folder
         ),
-        spec!("style.delete", "Delete style", "{style}", true, |s, p| {
-            let id = req_string("style.delete", p, "style")?;
-            let doc = s.doc_mut()?;
-            let sid = doc.style(&id).map(|st| st.id.clone()).ok_or_else(|| bad("style.delete", "no such style"))?;
-            if crate::library::is_remote_style(doc, &sid) {
-                return Err(EngineError::Disabled("style.delete".into(), crate::library::READ_ONLY.into()));
-            }
-            doc.styles.retain(|st| st.id != sid);
-            // Nodes (and text chars) keep their values but lose the link.
-            for nid in doc.ids().collect::<Vec<_>>() {
-                if let Some(n) = doc.node(nid)
-                    && ([&n.styles.fill, &n.styles.stroke, &n.styles.effect, &n.styles.grid, &n.styles.text]
-                        .iter()
-                        .any(|r| r.as_deref() == Some(sid.as_str()))
-                        || n.kind.text().is_some_and(|t| t.links_text_style(&sid))
-                        || n.linked_regions().any(|(_, r)| r.fill_style.as_deref() == Some(sid.as_str()))
-                        || n.motion.clip_styles().any(|x| *x == sid))
-                {
-                    let n = doc.get_mut(nid)?;
-                    n.map_region_links(|x| (x != sid).then(|| x.to_string()), |v| Some(v.to_string()));
-                    n.motion.map_clip_styles(|x| (x != sid).then(|| x.to_string()));
-                    for r in [&mut n.styles.fill, &mut n.styles.stroke, &mut n.styles.effect, &mut n.styles.grid, &mut n.styles.text] {
-                        if r.as_deref() == Some(sid.as_str()) {
-                            *r = None;
-                        }
-                    }
-                    if let NodeKind::Text(t) = &mut n.kind {
-                        t.map_text_styles(|x| (x != sid).then(|| x.to_string()));
-                    }
-                }
-            }
-            ok()
-        }),
+        spec!("style.delete", "Delete style", "{style} | {styles [ids]} (one undo step; layers using them keep their values)", true, delete),
         spec!("style.list", "List styles", "{type? (paint|text|effect|grid|animation)}", false, |s, p| {
             let t = string(p, "type");
             Ok(Value::Array(
@@ -806,6 +774,52 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let id = copy.id.clone();
     doc.styles.insert(idx + 1, copy);
     Ok(json!({"id": id}))
+}
+
+fn delete(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "style.delete";
+    let keys: Vec<String> = match get(p, "styles") {
+        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        Some(_) => return Err(bad(cmd, "`styles` must be a list of style ids")),
+        None => vec![req_string(cmd, p, "style")?],
+    };
+    if keys.is_empty() {
+        return Err(bad(cmd, "no styles to delete"));
+    }
+    let doc = s.doc_mut()?;
+    // Every id is checked before anything changes, so a bad one deletes none.
+    let mut gone = std::collections::BTreeSet::new();
+    for k in &keys {
+        let sid = doc.style(k).map(|st| st.id.clone()).ok_or_else(|| bad(cmd, format!("no style `{k}`")))?;
+        if crate::library::is_remote_style(doc, &sid) {
+            return Err(EngineError::Disabled(cmd.into(), crate::library::READ_ONLY.into()));
+        }
+        gone.insert(sid);
+    }
+    doc.styles.retain(|st| !gone.contains(&st.id));
+    let links = |x: &str| gone.contains(x);
+    // Nodes (and text chars) keep their values but lose the link.
+    for nid in doc.ids().collect::<Vec<_>>() {
+        if let Some(n) = doc.node(nid)
+            && ([&n.styles.fill, &n.styles.stroke, &n.styles.effect, &n.styles.grid, &n.styles.text].iter().any(|r| r.as_deref().is_some_and(links))
+                || n.kind.text().is_some_and(|t| gone.iter().any(|g| t.links_text_style(g)))
+                || n.linked_regions().any(|(_, r)| r.fill_style.as_deref().is_some_and(links))
+                || n.motion.clip_styles().any(|x| links(x)))
+        {
+            let n = doc.get_mut(nid)?;
+            n.map_region_links(|x| (!links(x)).then(|| x.to_string()), |v| Some(v.to_string()));
+            n.motion.map_clip_styles(|x| (!links(x)).then(|| x.to_string()));
+            for r in [&mut n.styles.fill, &mut n.styles.stroke, &mut n.styles.effect, &mut n.styles.grid, &mut n.styles.text] {
+                if r.as_deref().is_some_and(links) {
+                    *r = None;
+                }
+            }
+            if let NodeKind::Text(t) = &mut n.kind {
+                t.map_text_styles(|x| (!links(x)).then(|| x.to_string()));
+            }
+        }
+    }
+    ok()
 }
 
 /// `name` moved into `folder` ("" = none): its last part under the folder.
