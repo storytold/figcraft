@@ -139,6 +139,48 @@ fn a_page_drawing_a_picture_the_file_lacks_is_refused() {
     }
 }
 
+#[test]
+fn a_form_drawing_a_picture_the_file_lacks_is_refused() {
+    // The page draws form 5, which draws `/Im0` from its own resources: object 6, or 9, which the
+    // file doesn't have.
+    let form = |image: u32| {
+        let body = b"/Im0 Do";
+        let mut out =
+            format!("<</Type/XObject/Subtype/Form/BBox[0 0 10 10]/Resources<</XObject<</Im0 {image} 0 R>>>>/Length {}>>\nstream\n", body.len())
+                .into_bytes();
+        out.extend(body);
+        out.extend(b"\nendstream");
+        out
+    };
+    let grey =
+        b"<</Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace/DeviceGray/BitsPerComponent 8/Length 1>>\nstream\n\x80\nendstream".to_vec();
+    let page = "/Resources<</XObject<</Fm0 5 0 R>>>>/Contents 4 0 R";
+    let found = pdf_from(&one_page(page, vec![stream(b"10 0 0 10 0 0 cm /Fm0 Do"), form(6), grey.clone()]), "");
+    assert!(page_pictures(&found, 5, NO_BUDGET).is_ok());
+    let lost = pdf_from(&one_page(page, vec![stream(b"10 0 0 10 0 0 cm /Fm0 Do"), form(9), grey]), "");
+    assert_eq!(page_pictures(&lost, 5, NO_BUDGET).unwrap_err(), PagesError::Incomplete(1));
+}
+
+#[test]
+fn content_that_unpacks_past_the_budget_is_refused() {
+    use std::io::Write as _;
+    // Three pages of 400 KB of drawing instructions each, a few hundred bytes compressed.
+    let ops = b"q Q\n".repeat(100_000);
+    let mut packed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    packed.write_all(&ops).unwrap();
+    let packed = packed.finish().unwrap();
+    let mut content = format!("<</Filter/FlateDecode/Length {}>>\nstream\n", packed.len()).into_bytes();
+    content.extend(&packed);
+    content.extend(b"\nendstream");
+    let page = |c: u32| format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]/Contents {c} 0 R>>").into_bytes();
+    let objects = [b"<</Type/Catalog/Pages 2 0 R>>".to_vec(), b"<</Type/Pages/Kids[3 0 R 4 0 R 5 0 R]/Count 3>>".to_vec(), page(6), page(7), page(8)];
+    let pdf = pdf_from(&[&objects[..], &[content.clone(), content.clone(), content]].concat(), "");
+    assert!(pdf.len() < ops.len() / 10, "compressed: {}", pdf.len());
+    let read = |budget: usize| crate::pages::pictures_within(&pdf, 5, NO_BUDGET, budget);
+    assert_eq!(read(1 << 20).unwrap_err(), PagesError::TooMuchContent);
+    assert_eq!(read(2 << 20).unwrap().pages.len(), 3);
+}
+
 /// A content stream object drawing `content`.
 fn stream(content: &[u8]) -> Vec<u8> {
     let mut out = format!("<</Length {}>>\nstream\n", content.len()).into_bytes();

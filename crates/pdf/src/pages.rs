@@ -10,6 +10,11 @@ pub const SCALE: f32 = 2.0;
 pub const MAX_SIDE_PX: f32 = 4096.0;
 /// The largest PDF read, in bytes: the reader's own limit.
 pub const MAX_INPUT_BYTES: usize = craft_pdf::MAX_INPUT_BYTES;
+/// The most bytes of drawing instructions, decoded, read to check a PDF's pages: a file whose
+/// compressed content unpacks past it is refused rather than held.
+pub const MAX_CONTENT_BYTES: usize = 256 << 20;
+/// How many forms deep, each drawn inside the one before, the check follows.
+const MAX_FORM_DEPTH: usize = 16;
 
 /// One page: its picture (PNG) and its size in points.
 #[derive(Debug)]
@@ -43,6 +48,8 @@ pub enum PagesError {
     Incomplete(usize),
     #[error("page {0} of this PDF makes too large a picture to place")]
     PageTooLarge(usize),
+    #[error("this PDF's pages hold more drawing instructions than can be read: at most {} MB", MAX_CONTENT_BYTES >> 20)]
+    TooMuchContent,
 }
 
 /// Whether every content stream page `dict` names is there: one the reader can't find would draw
@@ -57,20 +64,70 @@ fn contents_found(dict: &craft_pdf::syntax::object::Dict) -> bool {
     dict.get::<Array>(CONTENTS).is_some_and(|a| a.iter::<Stream>().count() == a.raw_iter().count())
 }
 
-/// Whether every picture (or other object) the content of `page` draws is there: the renderer
-/// leaves out one it can't find, so a scanned page would come in blank.
-// shortcut: objects drawn inside a drawn object aren't followed; walk them if such files turn up.
-fn drawn_objects_found(page: &craft_pdf::syntax::page::Page) -> bool {
-    use craft_pdf::syntax::content::ops::TypedInstruction;
-    let mut ops = page.typed_operations();
-    while let Some(op) = ops.next() {
-        if let TypedInstruction::XObject(x) = op
-            && page.resources().get_x_object(x.0).is_none()
-        {
-            return false;
+/// Checks that every picture or form the pages draw is there: the renderer leaves out one it can't
+/// find, so a scanned page would come in blank. Each content stream is decoded, read and dropped
+/// in turn, within `left` bytes for the whole file.
+struct Drawn {
+    /// Bytes of decoded drawing instructions still to read.
+    left: usize,
+    /// Forms already read (each once).
+    forms: std::collections::HashSet<craft_pdf::syntax::object::ObjectIdentifier>,
+}
+
+impl Drawn {
+    /// Whether all that `page` draws, forms within forms included, is there.
+    fn page(&mut self, page: &craft_pdf::syntax::page::Page) -> Result<bool, PagesError> {
+        use craft_pdf::syntax::object::{Array, Stream};
+        let mut scopes = Vec::new();
+        let mut resources = Some(page.resources());
+        while let Some(r) = resources {
+            scopes.push(r.x_objects.clone());
+            resources = r.parent();
         }
+        let raw = page.raw();
+        let streams: Vec<Stream> = match raw.get::<Stream>(b"Contents") {
+            Some(s) => vec![s],
+            None => raw.get::<Array>(b"Contents").map(|a| a.iter::<Stream>().collect()).unwrap_or_default(),
+        };
+        // The streams are one content, which may break between them.
+        let mut content = Vec::new();
+        for s in &streams {
+            let Some(bytes) = self.decode(s)? else { return Ok(false) };
+            content.extend_from_slice(&bytes);
+            content.push(b'\n');
+        }
+        self.content(&content, &scopes, 0)
     }
-    true
+
+    /// `stream` decoded, counted against what is left (`None` when it can't be decoded).
+    fn decode<'a>(&mut self, stream: &'a craft_pdf::syntax::object::Stream) -> Result<Option<std::borrow::Cow<'a, [u8]>>, PagesError> {
+        let Ok(bytes) = stream.decoded() else { return Ok(None) };
+        self.left = self.left.checked_sub(bytes.len()).ok_or(PagesError::TooMuchContent)?;
+        Ok(Some(bytes))
+    }
+
+    /// Whether every object `content` draws is found in `scopes` (its own resources first), and
+    /// all that the forms among them draw too, at most [`MAX_FORM_DEPTH`] forms deep.
+    fn content(&mut self, content: &[u8], scopes: &[craft_pdf::syntax::object::Dict], depth: usize) -> Result<bool, PagesError> {
+        use craft_pdf::syntax::content::{TypedIter, ops::TypedInstruction};
+        use craft_pdf::syntax::object::{Dict, Name, Stream};
+        let mut ops = TypedIter::new(content);
+        while let Some(op) = ops.next() {
+            let TypedInstruction::XObject(x) = op else { continue };
+            let Some(object) = scopes.iter().find_map(|d| d.get::<Stream>(x.0.as_ref())) else { return Ok(false) };
+            let form = object.dict().get::<Name>(b"Subtype").as_deref() == Some(b"Form".as_slice());
+            if !form || depth >= MAX_FORM_DEPTH || !self.forms.insert(object.obj_id()) {
+                continue;
+            }
+            let Some(bytes) = self.decode(&object)? else { return Ok(false) };
+            let own = object.dict().get::<Dict>(b"Resources").and_then(|r| r.get::<Dict>(b"XObject"));
+            let inner: Vec<Dict> = own.into_iter().chain(scopes.iter().cloned()).collect();
+            if !self.content(&bytes, &inner, depth + 1)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Whether every `/Kids` entry of the page tree `xref` holds is there, and the tree has no loop:
@@ -129,6 +186,11 @@ fn kids_found(xref: &craft_pdf::syntax::xref::XRef) -> bool {
 /// The first pages of PDF `bytes` as pictures, in order: at most `max_pages` of them, and no more
 /// than fit in `max_bytes` of PNG together (a first page that alone doesn't fit is refused).
 pub fn page_pictures(bytes: &[u8], max_pages: usize, max_bytes: usize) -> Result<PdfPages, PagesError> {
+    pictures_within(bytes, max_pages, max_bytes, MAX_CONTENT_BYTES)
+}
+
+/// [`page_pictures`], reading at most `max_content` bytes of drawing instructions to check them.
+pub(crate) fn pictures_within(bytes: &[u8], max_pages: usize, max_bytes: usize, max_content: usize) -> Result<PdfPages, PagesError> {
     use craft_pdf::OpenError;
     use craft_pdf::syntax::LoadPdfError;
     let file = craft_pdf::open_slice(bytes, None).map_err(|e| match e {
@@ -149,6 +211,7 @@ pub fn page_pictures(bytes: &[u8], max_pages: usize, max_bytes: usize) -> Result
         return Err(PagesError::Damaged);
     }
     let cache = RenderCache::new();
+    let mut drawn = Drawn { left: max_content, forms: std::collections::HashSet::new() };
     let (mut out, mut used) = (Vec::with_capacity(pages.len().min(max_pages)), 0usize);
     for (i, page) in pages.iter().take(max_pages).enumerate() {
         let n = i + 1;
@@ -156,7 +219,7 @@ pub fn page_pictures(bytes: &[u8], max_pages: usize, max_bytes: usize) -> Result
         if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
             return Err(PagesError::Page(n));
         }
-        if !contents_found(page.raw()) || !drawn_objects_found(page) {
+        if !contents_found(page.raw()) || !drawn.page(page)? {
             return Err(PagesError::Incomplete(n));
         }
         let scale = SCALE.min(MAX_SIDE_PX / w.max(h));

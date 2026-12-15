@@ -322,8 +322,10 @@ impl Session {
         let before = self.ds().ok().map(|d| (d.doc.clone(), d.selection.clone(), d.page, d.uid));
         // A failed command doesn't leave the PDF pages it placed marked.
         let pdf_pictures_before = self.live_pdf_pictures();
-        // An undo or redo refused after it moved its step (a check below) keeps the step to retry.
-        let history_before = if matches!(id, "edit.undo" | "edit.redo") { self.ds().ok().map(|d| (d.uid, d.history.clone())) } else { None };
+        // An undo or redo refused for the PDF pages it brings back (only possible while some are
+        // marked) keeps the step it moved, to retry.
+        let history_before =
+            if matches!(id, "edit.undo" | "edit.redo") && self.live_pdf_marked() { self.ds().ok().map(|d| (d.uid, d.history.clone())) } else { None };
         // Cut and copy write the clipboard before a later check can refuse the command.
         let clipboard_before = self.clipboard.clone();
         // A failed command must not count a document selection made by a nested batch.

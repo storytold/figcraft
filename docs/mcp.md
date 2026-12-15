@@ -1369,8 +1369,9 @@ one undo step and returns the ids it made:
   A damaged or encrypted file (with
   or without a password), one whose page list names a page it lacks (or a part of the list that
   can't be read), and one with a page that
-  can't be drawn whole (a picture that fails to decode, or content it names but lacks), is
-  refused with the reason; a file over 512 MB is refused
+  can't be drawn whole (a picture that fails to decode, or content or a picture it names, itself
+  or in a form it draws, but lacks), is refused with the reason, and so is one whose pages unpack
+  to more than 256 MB of drawing instructions; a file over 512 MB is refused
   before it is read or decoded; a design file refuses it.
   `file.import` of a `.pdf` on a board, dropping one on a board and Place image do the same.
 - `board.mermaid {source, x?, y?}` → `{direction, ids, nodes: {diagram id: layer id}, connectors}`
