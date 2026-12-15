@@ -89,22 +89,24 @@ pub enum PickerTarget {
     },
 }
 
-/// The layer snapshot after the picker's last accepted edit. Interactions have no persistent id,
-/// so a change to the list can put a different interaction or action in the same slot, even an
-/// equal one. Holding the snapshot makes any edit of the layer copy it, so the same snapshot means
-/// no edit since; any other edit of the layer dismisses the picker.
+/// Snapshots of every layer an edit of an action slot writes to (the layers edited together), as
+/// the last accepted edit left them. Interactions have no persistent id, so a change to a list can
+/// put a different interaction or action in the same slot, even an equal one. Holding a snapshot
+/// makes any edit of its layer copy it, so the same snapshots mean no edit since; any other edit
+/// of those layers dismisses the picker.
 #[derive(Clone, Debug)]
-pub struct OverlayOwner(Arc<figcraft_doc::Node>);
+pub struct OverlayOwner(Vec<Arc<figcraft_doc::Node>>);
 
 impl OverlayOwner {
-    pub(crate) fn for_node(doc: &figcraft_doc::Document, id: NodeId) -> Option<Self> {
-        doc.node_arc(id).cloned().map(Self)
+    pub(crate) fn for_slot(app: &FigApp, slot: &crate::proto_editor::Slot) -> Option<Self> {
+        let doc = app.session.doc().ok()?;
+        crate::proto_panel::targets_for(app, slot.node).into_iter().map(|id| doc.node_arc(id).cloned()).collect::<Option<_>>().map(Self)
     }
 }
 
 impl PartialEq for OverlayOwner {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| Arc::ptr_eq(a, b))
     }
 }
 
@@ -294,11 +296,11 @@ fn owned_overlay<'a>(
     document: u64,
     owner: &'a OverlayOwner,
 ) -> Option<&'a figcraft_doc::proto::Action> {
-    let ds = app.session.ds().ok()?;
-    if ds.uid != document || OverlayOwner::for_node(&ds.doc, slot.node)? != *owner {
+    if app.session.ds().ok()?.uid != document || OverlayOwner::for_slot(app, slot)? != *owner {
         return None;
     }
-    figcraft_engine::cmd::proto_actions::action_at(&owner.0.interactions.get(slot.k)?.actions, &slot.path)
+    let node = owner.0.iter().find(|n| n.id == slot.node)?;
+    figcraft_engine::cmd::proto_actions::action_at(&node.interactions.get(slot.k)?.actions, &slot.path)
 }
 
 /// Write `paint` to the target. `live` edits are part of an ongoing drag.
@@ -330,8 +332,8 @@ fn write(app: &mut FigApp, target: &PickerTarget, paint: &Paint, live: bool) {
     if let Err(e) = app.session.execute(cmd, &params) {
         app.toast(e.to_string());
     } else if let PickerTarget::OverlayBackground { slot, .. } = target
+        && let Some(result) = OverlayOwner::for_slot(app, slot)
         && let Some(PickerTarget::OverlayBackground { owner, .. }) = &mut app.ui.picker
-        && let Some(result) = app.session.doc().ok().and_then(|doc| OverlayOwner::for_node(doc, slot.node))
     {
         *owner = result;
     }

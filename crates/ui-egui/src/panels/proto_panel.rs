@@ -65,22 +65,25 @@ struct OvbgScrub {
     viewport: egui::ViewportId,
     /// That window's pass its row was last drawn in.
     pass: u64,
+    /// Its layers after its last write. None once another action took its slot: the drag ended
+    /// there, and the rest of the gesture is ignored.
+    owner: Option<crate::colorpicker::OverlayOwner>,
 }
 
 fn ovbg_scrub_id() -> Id {
     Id::unique("proto_ovbg_scrub")
 }
 
-/// Note the scrub of `slot` in `document` as started, or (`keep`) its row as drawn this pass while
-/// it goes on (the pointer may rest without an edit).
-fn note_scrub(ctx: &egui::Context, document: u64, slot: &Slot, keep: bool) {
-    let now = OvbgScrub { document, slot: slot.clone(), viewport: ctx.viewport_id(), pass: ctx.cumulative_pass_nr() };
-    ctx.data_mut(|d| {
-        let same = d.get_temp::<OvbgScrub>(ovbg_scrub_id()).is_some_and(|s| s.document == document && s.slot == *slot && s.viewport == now.viewport);
-        if !keep || same {
-            d.insert_temp(ovbg_scrub_id(), now);
-        }
-    });
+/// The scrub of `slot` in `document` held in this window.
+fn held_scrub(ctx: &egui::Context, document: u64, slot: &Slot) -> Option<OvbgScrub> {
+    ctx.data(|d| d.get_temp::<OvbgScrub>(ovbg_scrub_id())).filter(|s| s.document == document && s.slot == *slot && s.viewport == ctx.viewport_id())
+}
+
+/// Note the scrub of `slot` in `document` as going on, its row drawn this pass, with the layers
+/// as its last write left them (`owner`).
+fn note_scrub(ctx: &egui::Context, document: u64, slot: &Slot, owner: Option<crate::colorpicker::OverlayOwner>) {
+    let now = OvbgScrub { document, slot: slot.clone(), viewport: ctx.viewport_id(), pass: ctx.cumulative_pass_nr(), owner };
+    ctx.data_mut(|d| d.insert_temp(ovbg_scrub_id(), now));
 }
 
 /// Finish an overlay background opacity scrub whose row went away before the drag ended: its
@@ -128,8 +131,13 @@ pub fn delete_selected_interaction(app: &mut FigApp, ctx: &egui::Context) -> boo
         return false;
     }
     open_editor_in(ctx, viewport, None);
-    // A scrub held in the editor is its own undo step, before the delete.
+    // A scrub held in the editor is its own undo step, before the delete; so is a drag in the
+    // picker of an overlay background, which closes with the editor.
     finish_lost_scrub(app, ctx, true);
+    let uid = app.session.ds().map_or(0, |d| d.uid);
+    if matches!(&app.ui.picker, Some(crate::colorpicker::PickerTarget::OverlayBackground { document, .. }) if *document == uid) {
+        crate::colorpicker::close(app);
+    }
     if app.session.doc().ok().and_then(|d| d.node(node)).and_then(|n| n.interactions.get(index)).is_none() {
         return false;
     }
@@ -1204,7 +1212,7 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
                 row(ui, 32.0, |ui| {
                     let sw = widgets::swatch(ui, &Paint::solid(bg), 16.0);
                     let document = app.session.ds().map_or(0, |d| d.uid);
-                    if let Some(owner) = crate::colorpicker::OverlayOwner::for_node(doc, slot.node) {
+                    if let Some(owner) = crate::colorpicker::OverlayOwner::for_slot(app, slot) {
                         let target = crate::colorpicker::PickerTarget::OverlayBackground { slot: slot.clone(), document, owner };
                         app.picker_control(target, &sw);
                     }
@@ -1222,18 +1230,33 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
                         Some(FieldEdit::Set(v)) => (v, None),
                         Some(FieldEdit::Scrub(v, done)) => (v, Some(done)),
                         None => {
-                            note_scrub(ui.ctx(), document, slot, true);
+                            // The pointer may rest without an edit while the drag goes on.
+                            if let Some(held) = held_scrub(ui.ctx(), document, slot) {
+                                note_scrub(ui.ctx(), document, slot, held.owner);
+                            }
                             return;
                         }
                     };
-                    // A scrub shows on the overlay's backdrop as it moves and undoes as one step.
-                    if scrub.is_some() {
+                    if let Some(done) = scrub {
+                        // Another action took the slot during the drag (a reorder or a replacement
+                        // made elsewhere): the drag ends there, and the rest of it leaves the
+                        // newcomer alone.
+                        if let Some(held) = held_scrub(ui.ctx(), document, slot)
+                            && (held.owner.is_none() || held.owner != crate::colorpicker::OverlayOwner::for_slot(app, slot))
+                        {
+                            if held.owner.is_some() && app.session.ds().is_ok_and(|d| d.interaction.as_ref().is_some_and(|it| it.label == OVBG_SCRUB))
+                            {
+                                let _ = app.session.commit_interaction();
+                            }
+                            if done {
+                                ui.ctx().data_mut(|d| d.remove::<OvbgScrub>(ovbg_scrub_id()));
+                            } else {
+                                note_scrub(ui.ctx(), document, slot, None);
+                            }
+                            return;
+                        }
+                        // A scrub shows on the overlay's backdrop as it moves and undoes as one step.
                         let _ = app.session.begin_interaction(OVBG_SCRUB);
-                    }
-                    match scrub {
-                        Some(false) => note_scrub(ui.ctx(), document, slot, false),
-                        Some(true) => ui.ctx().data_mut(|d| d.remove::<OvbgScrub>(ovbg_scrub_id())),
-                        None => {}
                     }
                     if v.is_finite() {
                         let a = v.clamp(0.0, 100.0) as f32 / 100.0;
@@ -1243,8 +1266,13 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
                             Action::OpenOverlay { dest, position, close_on_outside, background: Some(bg.with_alpha(a)), offset, anchor },
                         );
                     }
-                    if scrub == Some(true) {
-                        let _ = app.session.commit_interaction();
+                    match scrub {
+                        Some(false) => note_scrub(ui.ctx(), document, slot, crate::colorpicker::OverlayOwner::for_slot(app, slot)),
+                        Some(true) => {
+                            ui.ctx().data_mut(|d| d.remove::<OvbgScrub>(ovbg_scrub_id()));
+                            let _ = app.session.commit_interaction();
+                        }
+                        None => {}
                     }
                 });
             }

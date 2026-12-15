@@ -64,11 +64,10 @@ fn build(s: &mut Session) -> (NodeId, NodeId, NodeId) {
 
 /// The picker on the button's overlay background in the open file.
 fn target(u: &Ui, btn: NodeId) -> PickerTarget {
-    let doc = u.app.session.doc().unwrap();
     PickerTarget::OverlayBackground {
         slot: slot(btn),
         document: u.app.session.ds().unwrap().uid,
-        owner: crate::colorpicker::OverlayOwner::for_node(doc, btn).unwrap(),
+        owner: crate::colorpicker::OverlayOwner::for_slot(&u.app, &slot(btn)).unwrap(),
     }
 }
 
@@ -520,6 +519,93 @@ fn the_picker_closes_when_an_identical_interaction_replaces_its_own() {
     settle(&mut u);
     assert_eq!(u.app.ui.picker, None, "the picker was for the interaction removed");
     assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "the one now in its place keeps its own background");
+}
+
+/// With two layers edited together, the picker writes to both: an identical interaction replacing
+/// the picker's own on the second layer closes it too.
+#[test]
+fn the_picker_closes_when_another_selected_layers_interaction_is_replaced() {
+    let (mut u, a, _, btn) = setup();
+    let action = u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions[0].clone();
+    let add = |id: NodeId| json!({"id": id, "trigger": {"type": "onClick"}, "action": action});
+    let other = id(u.app.run("shape.rectangle", json!({"x": 200, "y": 20, "width": 120, "height": 40, "parent": a})).unwrap());
+    for (id, n) in [(btn, 1), (other, 2)] {
+        for _ in 0..n {
+            u.app.run("proto.interaction.add", add(id)).unwrap();
+        }
+    }
+    u.app.run("select.set", json!({"ids": [btn, other]})).unwrap();
+    settle(&mut u);
+    let at = swatch(&mut u, btn);
+    click(&mut u, at);
+    assert_eq!(u.app.ui.picker, Some(target(&u, btn)));
+    u.app.run("proto.interaction.remove", json!({"ids": [other], "index": 0})).unwrap();
+    u.app.run("proto.interaction.add", add(other)).unwrap();
+    settle(&mut u);
+    assert_eq!(u.app.ui.picker, None, "the picker was for the interaction removed");
+    let backgrounds: Vec<_> = u.app.session.doc().unwrap().node(other).unwrap().interactions.iter().map(|i| i.actions[0].clone()).collect();
+    assert!(
+        backgrounds.iter().all(|act| matches!(act, Action::OpenOverlay { background: Some(c), .. } if c.to_rgba8() == dim().to_rgba8())),
+        "the second layer's interactions keep their backgrounds"
+    );
+}
+
+/// Another action moved into the slot during a held opacity scrub ends the scrub there: the rest
+/// of the drag leaves the newcomer's opacity alone, and the scrubbed action keeps what it got.
+#[test]
+fn a_reorder_during_a_held_scrub_leaves_the_newcomer_alone() {
+    let (mut u, a, _, btn) = setup();
+    let red = Color::from_hex("#FF000080").unwrap();
+    let Action::OpenOverlay { position, close_on_outside, offset, anchor, .. } =
+        u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions[0].clone()
+    else {
+        panic!("not an Open overlay action")
+    };
+    let second = Action::OpenOverlay { dest: a, position, close_on_outside, background: Some(red), offset, anchor };
+    u.app.run("proto.action.add", json!({"id": btn, "index": 0, "action": second}));
+    settle(&mut u);
+    let (from, scrubbed) = start_scrub(&mut u, btn);
+    u.app.run("proto.action.move", json!({"id": btn, "index": 0, "path": [0], "to": 1})).unwrap();
+    for k in 6..=10 {
+        u.frame(vec![Event::PointerMoved(pos2(from.x + 8.0 * k as f32, from.y))]);
+    }
+    u.frame(vec![pointer(pos2(from.x + 80.0, from.y), false)]);
+    settle(&mut u);
+    assert!(u.app.session.ds().unwrap().interaction.is_none(), "the scrub was finished");
+    let actions = u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions.clone();
+    let bg = |i: usize| match &actions[i] {
+        Action::OpenOverlay { background, .. } => background.map(|c| c.to_rgba8()),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(bg(0), Some(red.to_rgba8()), "the action moved into the slot keeps its opacity");
+    assert_eq!(bg(1), Some(dim().with_alpha(scrubbed).to_rgba8()), "the scrubbed one keeps its scrub");
+}
+
+/// Delete during a drag of the picker's alpha finishes the drag first: the first undo brings the
+/// interaction back at the dragged opacity, the second restores the opacity it had.
+#[test]
+fn delete_during_a_picker_drag_undoes_apart_from_the_drag() {
+    let (mut u, _, _, btn) = setup();
+    let steps = undo_steps(&u);
+    let at = swatch(&mut u, btn);
+    click(&mut u, at);
+    settle(&mut u);
+    let from = rect_of(&u, Id::unique("cp_a").with("lead")).center();
+    u.frame(vec![Event::PointerMoved(from), pointer(from, true)]);
+    for k in 1..=5 {
+        u.frame(vec![Event::PointerMoved(pos2(from.x + 6.0 * k as f32, from.y))]);
+    }
+    let dragged = background(&u, btn).expect("a background").a;
+    assert!(dragged > dim().a, "the drag applied: {dragged}");
+    assert!(crate::proto_panel::delete_selected_interaction(&mut u.app, &u.ctx.clone()));
+    assert!(u.app.session.doc().unwrap().node(btn).unwrap().interactions.is_empty(), "the interaction was deleted");
+    u.frame(vec![pointer(pos2(from.x + 30.0, from.y), false)]);
+    settle(&mut u);
+    assert_eq!(undo_steps(&u), steps + 2, "the drag and the delete");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(background(&u, btn).map(|c| c.a), Some(dragged), "the delete undone keeps the drag");
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "then the drag undone");
 }
 
 /// Delete with a scrub held finishes the scrub first: the first undo brings the interaction back
