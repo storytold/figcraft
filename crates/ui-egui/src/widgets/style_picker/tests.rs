@@ -1118,6 +1118,55 @@ fn local_styles_select_by_pointer_and_keyboard_and_delete_together() {
     assert_eq!(linked(&u), 2);
 }
 
+/// Tab (Shift+Tab with `back`) until the control named `name` has the keyboard.
+fn tab_to(u: &mut crate::layers_drag_tests::Ui, name: &str, back: bool) {
+    for _ in 0..200 {
+        if crate::a11y::focused_name(&u.ctx) == name {
+            return;
+        }
+        press_with(u, egui::Key::Tab, if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE });
+    }
+    panic!("Tab never reaches {name:?}");
+}
+
+#[test]
+fn local_styles_select_and_delete_by_keyboard_alone_with_windows_chords() {
+    use egui::{Key, Modifiers};
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let (mut u, layers) = three_local_styles();
+    let linked = |u: &crate::layers_drag_tests::Ui| {
+        let doc = u.app.session.doc().unwrap();
+        layers.iter().filter(|l| doc.node(**l).unwrap().styles.fill.is_some()).count()
+    };
+    let canvas_modes = |u: &crate::layers_drag_tests::Ui| (u.app.ui.key_box.is_some(), u.app.ui.pick.is_some());
+    // F6 to the Design panel, then Tab between the rows.
+    press_with(&mut u, Key::F6, Modifiers::NONE);
+    tab_to(&mut u, "A", false);
+    press_with(&mut u, Key::Space, ctrl);
+    tab_to(&mut u, "C", false);
+    press_with(&mut u, Key::Space, Modifiers::SHIFT);
+    assert_eq!(local_selected(&mut u), ["A", "B", "C"], "Shift+Space takes the range, B between");
+    tab_to(&mut u, "B", true);
+    press_with(&mut u, Key::Space, ctrl);
+    assert_eq!(local_selected(&mut u), ["A", "C"], "Ctrl+Space leaves B out");
+    assert_eq!(canvas_modes(&u), (false, false), "Ctrl+Space on a row starts no canvas selection");
+    // Shift+F10 opens the row's menu; Tab to Delete and Enter deletes the pair.
+    tab_to(&mut u, "C", false);
+    press_with(&mut u, Key::F10, Modifiers::SHIFT);
+    tab_to(&mut u, "Delete 2 styles", false);
+    press_with(&mut u, Key::Enter, Modifiers::NONE);
+    let left: Vec<String> = u.app.session.doc().unwrap().styles.iter().map(|s| s.name.clone()).collect();
+    assert_eq!(left, ["B"]);
+    assert_eq!(linked(&u), 0);
+    assert_eq!(canvas_modes(&u), (false, false), "Enter in the menu starts nothing on the canvas");
+    // Escape gives the keyboard to the canvas; one Ctrl+Z brings back both styles and links.
+    press_with(&mut u, Key::Escape, Modifiers::NONE);
+    press_with(&mut u, Key::Z, ctrl);
+    assert_eq!(u.app.session.doc().unwrap().styles.len(), 3);
+    assert_eq!(linked(&u), 2);
+    assert_eq!(canvas_modes(&u), (false, false));
+}
+
 #[test]
 fn another_files_local_styles_start_unselected() {
     let (mut u, _) = three_local_styles();

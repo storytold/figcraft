@@ -1639,6 +1639,12 @@ fn local_selection_id(uid: u64) -> Id {
     Id::new(("local_style_selection", uid))
 }
 
+/// A keyboard click on a Local styles row or its menu (Space or Enter, any modifier held) ends
+/// there: no shortcut takes the chord too (Ctrl+Space starts the selection box on Windows).
+fn take_activation_keys(ui: &Ui) {
+    ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Space | egui::Key::Enter, pressed: true, .. })));
+}
+
 /// The Design panel's Local styles (shown with nothing selected): this file's styles by type
 /// (text, colour, effect, grid), then by folder. A click (Space or Enter on the focused row)
 /// selects and edits a style; Shift adds the range from the last row picked and Cmd/Ctrl adds or
@@ -1729,6 +1735,7 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                 let resp = resp.tip(tip);
                 crate::a11y::list_item(&resp, leaf(&s.name), is_selected);
                 if resp.clicked() {
+                    take_activation_keys(ui);
                     clicked = Some(s.id.clone());
                     if !mods.shift && !mods.command {
                         edit = Some((slot, s.id.clone()));
@@ -1756,6 +1763,7 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                 });
                 // The row a menu opened from the keyboard takes the keyboard back.
                 if closed {
+                    take_activation_keys(ui);
                     resp.request_focus();
                 }
                 drag.row(ui, index, r, r, || leaf(&s.name).to_string());
