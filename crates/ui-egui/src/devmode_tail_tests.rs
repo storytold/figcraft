@@ -45,7 +45,7 @@ fn compare_view_compares_with_a_saved_version() {
 fn changed_completed_frame(version: bool) -> (Ui, figcraft_doc::NodeId, figcraft_doc::NodeId) {
     let mut s = Session::new();
     let f = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 300, "height": 400, "name": "Login"})).unwrap());
-    let title = id(&s.execute("text.create", &json!({"text": "Welcome", "x": 20, "y": 20, "parent": f})).unwrap());
+    let title = id(&s.execute("text.create", &json!({"text": "Welcome", "x": 20, "y": 20, "parent": f, "props": {"name": "Login title"}})).unwrap());
     let g = id(&s.execute("frame.create", &json!({"x": 400, "y": 0, "width": 300, "height": 400, "name": "Signup"})).unwrap());
     let r = id(&s.execute("shape.rectangle", &json!({"x": 420, "y": 30, "width": 120, "height": 40, "parent": g})).unwrap());
     s.execute("node.set", &json!({"id": f, "props": {"devStatus": "completed"}})).unwrap();
@@ -97,16 +97,22 @@ fn a_changed_completed_frame_compares_with_its_handoff_snapshot_and_resolves() {
         let (mut u, f, _) = changed_completed_frame(version);
         u.ctx.enable_accesskit();
         u.run("select.set", json!({"ids": [f]}));
+        assert!(painted(&mut u).contains("Completed, changed"), "the Inspector shows the change (saved version: {version})");
         click_button(&mut u, "Compare changes");
         u.frames(2, Vec::new);
         // The snapshot from before the edit, not the newest version (which already has it).
         assert!(u.app.ui.dev.compare.is_some(), "the view opens (saved version: {version})");
         assert_eq!(u.app.inspect()["devCompare"]["version"], json!(null));
-        assert!(painted(&mut u).contains("Welcome"), "the view shows the earlier text (saved version: {version})");
+        assert!(painted(&mut u).contains("text “Welcome” → “Hello”"), "the view shows the text diff (saved version: {version})");
         click_button(&mut u, "Resolve change");
         u.frames(2, Vec::new);
         let n = u.app.session.doc().unwrap().node(f).cloned().unwrap();
         assert!(n.dev_status == figcraft_doc::DevStatus::Completed && !n.dev_changed, "resolved and still completed");
+        let shown = painted(&mut u);
+        assert!(
+            shown.contains("Completed") && !shown.contains("Completed, changed"),
+            "the Inspector shows plain Completed (saved version: {version})"
+        );
     }
 }
 
