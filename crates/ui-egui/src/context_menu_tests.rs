@@ -400,6 +400,8 @@ fn the_context_menu_moves_selected_layers_to_another_page() {
     s.execute("page.select", &json!({"id": source})).unwrap();
     let a = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 60})).unwrap());
     let b = id(&s.execute("frame.create", &json!({"x": 150, "y": 0, "width": 100, "height": 60})).unwrap());
+    let c = id(&s.execute("frame.create", &json!({"x": 300, "y": 0, "width": 100, "height": 60})).unwrap());
+    let source = s.page().unwrap();
     s.set_selection(vec![a, b]);
     let mut u = Ui::new(s);
     u.frame(vec![]);
@@ -408,7 +410,8 @@ fn the_context_menu_moves_selected_layers_to_another_page() {
     let at = text_center(&flat(&u.frame_output(vec![]).shapes), "Move to page");
     u.button(at, true);
     u.button(at, false);
-    assert_eq!(u.app.ui.menu_input, Some(crate::dialogs::MenuInput::MoveToPage));
+    assert!(matches!(&u.app.ui.menu_input, Some(crate::dialogs::MenuInput::MoveToPage { ids, .. }) if ids == &[a, b]));
+    u.app.session.set_selection(vec![c]);
     u.app.ui.pages_open = false;
     u.frame(vec![]);
     u.frame(vec![]);
@@ -419,6 +422,7 @@ fn the_context_menu_moves_selected_layers_to_another_page() {
     for layer in [a, b] {
         assert_eq!(doc.node(layer).unwrap().parent, Some(destination));
     }
+    assert_eq!(doc.node(c).unwrap().parent, Some(source));
 }
 
 #[test]
