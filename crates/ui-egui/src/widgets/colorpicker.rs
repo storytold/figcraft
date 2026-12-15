@@ -131,7 +131,16 @@ pub(crate) fn follow_grid(app: &mut FigApp, to: impl FnOnce(usize) -> Option<usi
     let Some(PickerTarget::Grid { ids, index, document, .. }) = &app.ui.picker else { return };
     let (ids, index, document) = (ids.clone(), *index, *document);
     let list = app.session.ds().ok().filter(|ds| ds.uid == document).and_then(|ds| Some(ds.doc.node(*ids.first()?)?.grids.clone()));
-    app.ui.picker = to(index).zip(list).map(|(k, list)| grid_target(app, ids, &list, k));
+    let Some((new_index, list)) = to(index).zip(list) else {
+        close_picker(app);
+        return;
+    };
+    if new_index != index {
+        // The swatch's widget ID includes its grid index. Let the new row supply its anchor.
+        app.ui.picker_button_id = None;
+        app.ui.picker_button = None;
+    }
+    app.ui.picker = Some(grid_target(app, ids, &list, new_index));
 }
 
 /// The fills a text range paints with (its own, else the layer's).
@@ -288,6 +297,12 @@ fn finish(app: &mut FigApp) {
 /// Finish the picker's edit. `record`: the colour it ends on is a choice for the recent colours
 /// (not when the picker was only closed because its layers went away or changed).
 fn finish_with(app: &mut FigApp, record: bool) {
+    if let Some(PickerTarget::Grid { document, .. }) = app.ui.picker
+        && !app.session.ds().is_ok_and(|ds| ds.uid == document)
+    {
+        finish_document(app, document);
+        return;
+    }
     if let Some(PickerTarget::PluginField { plugin, control, pending: Some(hex) }) = app.ui.picker.clone() {
         crate::plugins_ui::set_field(app, &plugin, &control, &hex);
         app.ui.picker = Some(PickerTarget::PluginField { plugin, control, pending: None });
@@ -311,7 +326,7 @@ fn finish_with(app: &mut FigApp, record: bool) {
     }
 }
 
-/// Finish an image picker interaction in its owning document after the active tab changed.
+/// Finish a colour interaction in its owning document after the active tab changed.
 fn finish_document(app: &mut FigApp, uid: u64) {
     if let Some(PickerTarget::PluginField { plugin, control, pending: Some(hex) }) = app.ui.picker.clone() {
         crate::plugins_ui::set_field(app, &plugin, &control, &hex);

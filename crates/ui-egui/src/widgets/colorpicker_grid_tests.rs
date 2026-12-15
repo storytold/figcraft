@@ -44,21 +44,25 @@ fn in_view(u: &mut Ui, id: Id) -> egui::Pos2 {
         if u.ctx.read_response(id).expect("the widget").rect.max.y < 860.0 {
             break;
         }
-        let wheel = Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            source: egui::MouseWheelSource::Unknown,
-            delta: egui::vec2(0.0, -100.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Modifiers::NONE,
-        };
-        u.frame(vec![Event::PointerMoved(egui::pos2(1300.0, 500.0)), wheel]);
-        for _ in 0..30 {
-            u.frame(vec![]);
-        }
+        scroll_panel(u, -100.0);
     }
     let at = u.ctx.read_response(id).expect("the widget").rect.center();
     assert!(at.y < 860.0, "the widget is in view: {at:?}");
     at
+}
+
+fn scroll_panel(u: &mut Ui, delta: f32) {
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Unknown,
+        delta: egui::vec2(0.0, delta),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    };
+    u.frame(vec![Event::PointerMoved(egui::pos2(1300.0, 500.0)), wheel]);
+    for _ in 0..30 {
+        u.frame(vec![]);
+    }
 }
 
 /// The label of the AccessKit node of widget `id`.
@@ -117,7 +121,7 @@ fn the_hex_field_drops_its_draft_when_the_colour_changes_under_it() {
 }
 
 #[test]
-fn switching_to_a_tab_with_the_same_frame_and_grids_closes_the_picker() {
+fn switching_tabs_mid_drag_commits_the_grid_colour_in_its_own_file() {
     let mut s = Session::new();
     let frame = |s: &mut Session| -> NodeId {
         let f =
@@ -136,17 +140,27 @@ fn switching_to_a_tab_with_the_same_frame_and_grids_closes_the_picker() {
     let mut u = Ui::new(s);
     let t = target(&u, f, 1);
     u.app.ui.picker = Some(t.clone());
-    u.frame(vec![]);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
     assert_eq!(u.app.ui.picker, Some(t.clone()), "the picker opens in the first file");
-    // The other tab: the same frame id, grids and selection.
-    u.app.session.active = 1;
-    let other = grids(&u, f);
-    assert!(current_paint(&u.app, &t).is_none(), "the picker reads nothing in another file");
-    write(&mut u.app, &t, &Paint::solid(Color::from_hex("#00FF00").unwrap()), false);
-    assert_eq!(grids(&u, f), other, "nor writes there");
-    u.frame(vec![]);
-    u.frame(vec![]);
-    assert!(u.app.ui.picker.is_none(), "it closes");
+    let before = grids(&u, f);
+    let steps = u.app.session.undo_depth().0;
+    drag_control(&mut u, "cp_alpha", (0.9, 0.5), (0.3, 0.5), |u| {
+        assert_ne!(grids(u, f)[1].color, before[1].color, "the drag has changed the colour");
+        u.app.run("doc.nextTab", json!({})).unwrap();
+        // The other tab has the same frame id, grids and selection.
+        assert!(current_paint(&u.app, &t).is_none(), "the picker reads nothing in another file");
+        write(&mut u.app, &t, &Paint::solid(Color::from_hex("#00FF00").unwrap()), false);
+        u.frame(vec![]);
+        assert!(u.app.ui.picker.is_none(), "the picker closes before the drag is released");
+    });
+    assert_eq!(u.app.session.active, 1);
+    assert_eq!(grids(&u, f), before, "the second file keeps its grids");
+    u.app.run("doc.previousTab", json!({})).unwrap();
+    assert_eq!(u.app.session.undo_depth().0, steps + 1, "the interrupted drag adds one undo step");
+    u.app.session.undo().unwrap();
+    assert_eq!(grids(&u, f), before, "one undo restores the first file's grids");
 }
 
 #[test]
@@ -180,9 +194,37 @@ fn the_grid_swatch_opens_the_picker_by_click_and_by_keyboard() {
     assert_eq!(u.app.ui.picker, Some(target), "Enter on the focused swatch opens the picker");
 }
 
+#[test]
+fn removing_an_earlier_grid_by_keyboard_keeps_the_picker_anchored_to_its_swatch() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+
+    let (mut u, f) = framed();
+    let row = in_view(&mut u, crate::list_drag::grip_id("grids", 0));
+    let at = u.ctx.read_response(swatch()).unwrap().rect.center();
+    u.button(at, true);
+    u.button(at, false);
+    assert_eq!(u.app.ui.picker, Some(target(&u, f, 1)));
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    let (remove, _) = nodes
+        .into_iter()
+        .find(|(_, n)| n.label() == Some(tr("Remove")) && n.bounds().is_some_and(|b| (b.y0..b.y1).contains(&f64::from(row.y))))
+        .expect("the earlier grid's Remove button");
+    u.frame(vec![Event::AccessKitActionRequest(ActionRequest { action: Action::Focus, target_tree: TreeId::ROOT, target_node: remove, data: None })]);
+    press(&mut u, Key::Enter);
+    assert_eq!(grids(&u, f).len(), 1);
+    assert_eq!(u.app.ui.picker, Some(target(&u, f, 0)));
+
+    let surviving = Id::unique(("grid_swatch", 0));
+    let before = u.ctx.read_response(surviving).unwrap().rect;
+    scroll_panel(&mut u, 24.0);
+    let after = u.ctx.read_response(surviving).unwrap().rect;
+    assert_ne!(after, before, "the swatch moved with the panel");
+    assert_eq!(u.app.ui.picker_button, Some(after), "the picker followed its surviving swatch");
+}
+
 /// Drag from `from` to `to` (fractions of picker control `id`'s rect) and let go; `during` sees
 /// the harness mid-drag.
-fn drag_control(u: &mut Ui, id: &str, from: (f32, f32), to: (f32, f32), during: impl FnOnce(&Ui)) {
+fn drag_control(u: &mut Ui, id: &str, from: (f32, f32), to: (f32, f32), during: impl FnOnce(&mut Ui)) {
     let r = u.ctx.read_response(Id::unique(id)).unwrap_or_else(|| panic!("no picker control {id}")).rect;
     let at = |(x, y): (f32, f32)| r.min + egui::vec2(x * r.width(), y * r.height());
     u.drag_to(at(from), at(to));
