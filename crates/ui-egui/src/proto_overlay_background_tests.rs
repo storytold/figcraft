@@ -442,8 +442,8 @@ fn the_picker_closes_with_its_editor() {
     assert_eq!(u.app.ui.picker, None, "no picker for an editor that is gone");
 }
 
-/// Escape closes the picker first and leaves its editor open with the action expanded; the next
-/// Escape closes the editor.
+/// Escape closes one of the picker's dropdowns first, then the picker, leaving its editor open with
+/// the action expanded; the next Escape closes the editor.
 #[test]
 fn escape_closes_the_picker_before_its_editor() {
     let (mut u, _, _, btn) = setup();
@@ -451,6 +451,22 @@ fn escape_closes_the_picker_before_its_editor() {
     click(&mut u, at);
     settle(&mut u);
     assert_eq!(u.app.ui.picker, Some(target(&u, btn)));
+    // The colour model dropdown, its value the model it shows.
+    let out = u.frame_output(vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let b = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.role() == Role::ComboBox && n.value() == Some("Hex"))
+        .and_then(|n| n.bounds())
+        .expect("the colour model dropdown");
+    click(&mut u, pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
+    assert!(egui::Popup::is_any_open(&u.ctx), "the dropdown is open");
+    u.frame(key(Key::Escape, Modifiers::NONE));
+    settle(&mut u);
+    assert!(!egui::Popup::is_any_open(&u.ctx), "the first Escape closes the dropdown");
+    assert_eq!(u.app.ui.picker, Some(target(&u, btn)), "and leaves the picker open");
+    assert_eq!(crate::proto_panel::editor(&u.ctx), Some((btn, 0)), "and its editor");
     u.frame(key(Key::Escape, Modifiers::NONE));
     settle(&mut u);
     assert_eq!(u.app.ui.picker, None, "the first Escape closes the picker");

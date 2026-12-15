@@ -1417,7 +1417,10 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     // Only the opening control is held out: any other sidebar or canvas press dismisses it.
     let mut held: Vec<Rect> = app.ui.picker_button.into_iter().collect();
     held.extend(crate::variable_ui::picker_rect(ctx));
-    let closed = pop.show(ctx, open, Hold { rects: &held, escape: false }, |ui| {
+    // A dropdown open as the picker draws takes this Escape: it closes itself in the body, which
+    // would otherwise leave the popover seeing none open and closing as well.
+    let escape = egui::Popup::is_any_open(ctx);
+    let closed = pop.show(ctx, open, Hold { rects: &held, escape }, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         // The eyedropper's colour goes to this picker's paint (a stroke, an effect, a gradient stop...).
         if let Some(c) = app.session.tool.picked.take() {
