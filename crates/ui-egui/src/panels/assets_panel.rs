@@ -244,6 +244,7 @@ pub(crate) fn thumbnail_pixmap(doc: &Document, id: NodeId, px: f32) -> Option<fi
 
 /// The pixels a thumbnail shows as `setting` exports `id`: a slice, a layer with "Ignore
 /// overlapping layers" off, or a layer with "Include bounding box" on renders the exported area.
+/// A JPG has no alpha, so its pixels are flattened over white as its export is.
 pub(crate) fn thumbnail_pixmap_for_setting(
     doc: &Document,
     id: NodeId,
@@ -257,11 +258,16 @@ pub(crate) fn thumbnail_pixmap_for_setting(
         return None;
     }
     let scale = (f64::from(px) / side).min(2.0);
-    if is_slice || !setting.contents_only || setting.include_bounding_box {
+    let mut pix = if is_slice || !setting.contents_only || setting.include_bounding_box {
         let layers = figcraft_engine::cmd::file::drawn_layers(doc, &[id], setting);
-        return figcraft_render::render_area(doc, &layers, b, scale);
+        figcraft_render::render_area(doc, &layers, b, scale)
+    } else {
+        figcraft_render::render_node(doc, id, scale)
+    }?;
+    if setting.format == figcraft_doc::ExportFormat::Jpg {
+        figcraft_render::flatten_over_white(&mut pix);
     }
-    figcraft_render::render_node(doc, id, scale)
+    Some(pix)
 }
 
 fn matches(name: &str, q: &str) -> bool {

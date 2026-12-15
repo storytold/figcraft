@@ -486,13 +486,7 @@ fn encode_file(doc: &Document, ids: &[NodeId], setting: &ExportSetting, scale: f
             // JPG has no alpha: the render is flattened over white in the document's profile
             // before the conversion, so translucent pixels match what the document shows.
             if setting.format == ExportFormat::Jpg && !conversion.is_identity() {
-                for [r, g, b, a] in pix.data_mut().as_chunks_mut::<4>().0.iter_mut() {
-                    let under = 255 - *a;
-                    *r = r.saturating_add(under);
-                    *g = g.saturating_add(under);
-                    *b = b.saturating_add(under);
-                    *a = 255;
-                }
+                figcraft_render::flatten_over_white(&mut pix);
             }
             conversion.apply_pixels(pix.data_mut());
             let bytes = figcraft_render::encode_export_with(&pix, setting.format, profile, setting.quality());
