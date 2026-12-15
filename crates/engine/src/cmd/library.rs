@@ -449,12 +449,9 @@ fn publish_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let note = description.clone().unwrap_or_default();
     let lib = publish(doc, prev.as_deref(), &sel, description, s.ds()?.uid)?;
     let mut out = published_json(&sel, &lib);
-    let before = s.ds()?.doc.clone();
     s.doc_mut()?.published = Some(Arc::new(lib));
-    // The engine's checks (a version shown, a file only viewed) refuse before the history changes;
-    // a refusal rolls the document back.
-    s.check_grouped_edit(CMD, before)?;
-    // The file's history keeps the publication with its note, the design as it went out.
+    // The file's history keeps the publication with its note, the design as it went out. A
+    // refusal after this (a version shown, a file only viewed) puts it back (`RECORDS_VERSION`).
     let v = crate::cmd::file::add_version(s.ds_mut()?, "Published library", &note, false).ok_or_else(|| crate::cmd::file::history_full(CMD))?;
     out["historyVersion"] = v;
     Ok(out)

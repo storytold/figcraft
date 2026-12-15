@@ -663,12 +663,14 @@ fn publishing_records_one_history_entry_with_its_note() {
 }
 
 /// A publication refused at any point leaves the library, the history and the unsaved state as
-/// they were: from a version shown, in a batch a later step aborts, with a history full of named versions.
+/// they were: from a version shown, in a batch a later step aborts, when normalising fails, with a
+/// history full of named versions.
 #[test]
 fn a_refused_publication_changes_neither_library_nor_history() {
     let state = |s: &Session| {
         let ds = s.ds().unwrap();
-        (ds.versions.iter().map(|v| v.id.clone()).collect::<Vec<_>>(), ds.document_itself().published.is_some(), ds.is_dirty())
+        let versions = ds.versions.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
+        (versions, ds.document_itself().published.is_some(), ds.is_dirty(), ds.preview.is_some(), ds.changed_since_checkpoint())
     };
     let note = json!({"description": "Refused note"});
     // A version shown is read-only.
@@ -685,6 +687,18 @@ fn a_refused_publication_changes_neither_library_nor_history() {
     let before = state(&s);
     let step = json!({"command": "library.publish", "params": note});
     assert!(s.execute("command.batch", &json!({"commands": [step, step]})).is_err());
+    assert_eq!(state(&s), before);
+    // A batch that shows the new entry, then fails on an edit (a version shown is read-only),
+    // leaves the file itself shown, without the publication.
+    let preview = json!({"command": "version.preview", "params": {"index": 0}});
+    let edit = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}});
+    assert!(s.execute("command.batch", &json!({"commands": [step, preview, edit]})).is_err());
+    assert_eq!(state(&s), before);
+    // Normalising the publication fails: the history goes back with the library.
+    crate::derived::PANIC.with(|p| p.set(true));
+    let r = s.execute("library.publish", &note);
+    crate::derived::PANIC.with(|p| p.set(false));
+    assert!(matches!(r, Err(EngineError::Internal { .. })), "{r:?}");
     assert_eq!(state(&s), before);
     // No room for the entry: no publication either.
     let mut s = Session::new();

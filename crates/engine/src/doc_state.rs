@@ -249,7 +249,7 @@ pub struct DocState {
     pub text_preview: Option<Arc<Document>>,
     /// The document as of the last version saved or restored (none yet): autosaves, restores and
     /// merges only add a checkpoint for changes since.
-    pub(crate) checkpoint: Option<Arc<Document>>,
+    checkpoint: Option<Arc<Document>>,
     /// Dev Mode focus view: the frame or section shown alone on the canvas (see [`Self::focused`]).
     pub focus: Option<NodeId>,
     /// The ruler guide clicked last: its page or frame and index (see [`Self::selected_guide`]).
@@ -299,6 +299,15 @@ pub struct VersionPreview {
     pub(crate) doc: Arc<Document>,
     pub(crate) selection: Vec<NodeId>,
     pub(crate) page: NodeId,
+}
+
+/// A tab's version history, its unsaved flag and checkpoint, and the version shown
+/// ([`DocState::version_state`]).
+pub(crate) struct VersionState {
+    versions: Vec<figcraft_format::Version>,
+    changed: bool,
+    checkpoint: Option<Arc<Document>>,
+    preview: Option<VersionPreview>,
 }
 
 /// Why edits are refused while a version is shown.
@@ -496,6 +505,21 @@ impl DocState {
     /// Note that a version of the current document was just saved (or restored).
     pub(crate) fn mark_checkpoint(&mut self) {
         self.checkpoint = Some(self.doc.clone());
+    }
+
+    /// The version history as it is, with the version shown, for a refused edit to put back.
+    pub(crate) fn version_state(&self) -> VersionState {
+        VersionState {
+            versions: self.versions.clone(),
+            changed: self.versions_changed,
+            checkpoint: self.checkpoint.clone(),
+            preview: self.preview.clone(),
+        }
+    }
+
+    /// Put back a [`version_state`](Self::version_state) (the document goes back on its own).
+    pub(crate) fn restore_version_state(&mut self, s: VersionState) {
+        (self.versions, self.versions_changed, self.checkpoint, self.preview) = (s.versions, s.changed, s.checkpoint, s.preview);
     }
 
     /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).
