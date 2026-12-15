@@ -130,6 +130,15 @@ fn a_page_whose_picture_fails_to_decode_is_refused() {
     assert_eq!(page_pictures(&pdf, 5, NO_BUDGET).unwrap_err(), PagesError::Incomplete(1));
 }
 
+#[test]
+fn a_page_drawing_a_picture_the_file_lacks_is_refused() {
+    // `/Im0` names object 5, which the file doesn't have; the second page names no `/Im0` at all.
+    for resources in ["/Resources<</XObject<</Im0 5 0 R>>>>", "/Resources<<>>"] {
+        let pdf = pdf_from(&one_page(&format!("{resources}/Contents 4 0 R"), vec![stream(b"10 0 0 10 0 0 cm /Im0 Do")]), "");
+        assert_eq!(page_pictures(&pdf, 5, NO_BUDGET).unwrap_err(), PagesError::Incomplete(1), "{resources}");
+    }
+}
+
 /// A content stream object drawing `content`.
 fn stream(content: &[u8]) -> Vec<u8> {
     let mut out = format!("<</Length {}>>\nstream\n", content.len()).into_bytes();

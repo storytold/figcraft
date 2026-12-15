@@ -57,6 +57,22 @@ fn contents_found(dict: &craft_pdf::syntax::object::Dict) -> bool {
     dict.get::<Array>(CONTENTS).is_some_and(|a| a.iter::<Stream>().count() == a.raw_iter().count())
 }
 
+/// Whether every picture (or other object) the content of `page` draws is there: the renderer
+/// leaves out one it can't find, so a scanned page would come in blank.
+// shortcut: objects drawn inside a drawn object aren't followed; walk them if such files turn up.
+fn drawn_objects_found(page: &craft_pdf::syntax::page::Page) -> bool {
+    use craft_pdf::syntax::content::ops::TypedInstruction;
+    let mut ops = page.typed_operations();
+    while let Some(op) = ops.next() {
+        if let TypedInstruction::XObject(x) = op
+            && page.resources().get_x_object(x.0).is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether every `/Kids` entry of the page tree `xref` holds is there, and the tree has no loop:
 /// the reader leaves out an entry it can't find, and skips one leading back to a node above it, so
 /// the file would place fewer pages than it has with no word of it. Walks the tree from the
@@ -140,7 +156,7 @@ pub fn page_pictures(bytes: &[u8], max_pages: usize, max_bytes: usize) -> Result
         if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
             return Err(PagesError::Page(n));
         }
-        if !contents_found(page.raw()) {
+        if !contents_found(page.raw()) || !drawn_objects_found(page) {
             return Err(PagesError::Incomplete(n));
         }
         let scale = SCALE.min(MAX_SIDE_PX / w.max(h));

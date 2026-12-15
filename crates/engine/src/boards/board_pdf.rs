@@ -137,12 +137,16 @@ pub(crate) fn check_waiting_pictures(s: &Session, id: &str) -> Result<()> {
     }
     for ds in &s.docs {
         let Some((live, Some(synced))) = s.live_outgoing_of(ds).filter(|(l, _)| !l.pdf_pictures.is_empty()) else { continue };
-        // Only a tab holding a marked page unsent is weighed.
-        let images = &ds.document_itself().images;
-        if !live.pdf_pictures.iter().any(|k| images.contains_key(k) && !synced.images.contains_key(k)) {
+        // A tab with nothing unsent has no pictures waiting.
+        if std::sync::Arc::ptr_eq(&synced, ds.document_itself()) {
             continue;
         }
-        let (bytes, whole) = (waiting_of(s, ds).iter().map(|(_, n)| n).sum::<usize>(), budget_of(s, ds.uid));
+        // Only a tab holding a marked page unsent is weighed.
+        let waiting = waiting_of(s, ds);
+        if !waiting.iter().any(|(k, _)| live.pdf_pictures.contains(*k)) {
+            continue;
+        }
+        let (bytes, whole) = (waiting.iter().map(|(_, n)| n).sum::<usize>(), budget_of(s, ds.uid));
         if bytes > whole {
             return Err(bad(
                 id,
@@ -255,7 +259,7 @@ pub(crate) fn place(s: &mut Session, cmd: &str, bytes: &[u8], name: &str, x: Opt
     // Commands after it, until its pages go out, are checked against what is left
     // (`check_waiting_pictures`).
     if let Some(live) = tab(s).and_then(|uid| s.live_outgoing_mut(uid)) {
-        live.pdf_pictures.extend(hashes);
+        std::sync::Arc::make_mut(&mut live.pdf_pictures).extend(hashes);
     }
     let mut out = json!({"ids": ids, "total": got.total});
     if got.total > ids.len() {

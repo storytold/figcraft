@@ -198,8 +198,8 @@ pub struct Live {
     /// The pictures (by hash) of PDF pages placed in a document this session sends, kept while
     /// one of its documents holds them unsent: until they go out, a command that leaves more
     /// pictures waiting in that document than one message carries is refused
-    /// ([`crate::board_pdf`]).
-    pub(crate) pdf_pictures: BTreeSet<String>,
+    /// ([`crate::board_pdf`]). Shared, so the copy kept before each command for a rollback is cheap.
+    pub(crate) pdf_pictures: Arc<BTreeSet<String>>,
 }
 
 /// What's kept of a session you joined once it can't go on by itself. The tab stays yours to work
@@ -595,14 +595,14 @@ impl Session {
 
     /// Every live session's marked PDF pages ([`Live::pdf_pictures`]), to put back with
     /// [`Session::restore_live_pdf_pictures`] when a command fails.
-    pub(crate) fn live_pdf_pictures(&self) -> Vec<(SessionId, BTreeSet<String>)> {
+    pub(crate) fn live_pdf_pictures(&self) -> Vec<(SessionId, Arc<BTreeSet<String>>)> {
         self.live.sessions.iter().filter(|(_, l)| !l.pdf_pictures.is_empty()).map(|(id, l)| (*id, l.pdf_pictures.clone())).collect()
     }
 
     /// Put the marked PDF pages back as [`Session::live_pdf_pictures`] found them: a failed command
     /// (a batch among them) is rolled back, the pages it placed with it.
-    pub(crate) fn restore_live_pdf_pictures(&mut self, marked: Vec<(SessionId, BTreeSet<String>)>) {
-        let mut marked: BTreeMap<SessionId, BTreeSet<String>> = marked.into_iter().collect();
+    pub(crate) fn restore_live_pdf_pictures(&mut self, marked: Vec<(SessionId, Arc<BTreeSet<String>>)>) {
+        let mut marked: BTreeMap<SessionId, Arc<BTreeSet<String>>> = marked.into_iter().collect();
         for (id, live) in &mut self.live.sessions {
             live.pdf_pictures = marked.remove(id).unwrap_or_default();
         }

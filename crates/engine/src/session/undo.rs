@@ -41,7 +41,7 @@ struct GroupCheckpoint {
     /// The way back to an instance: a failed group, its selection and page undone, keeps it.
     return_point: Option<cmd::component::ReturnPoint>,
     /// PDF page hashes marked before the group, by live session.
-    pdf_pictures: Vec<(crate::live::SessionId, std::collections::BTreeSet<String>)>,
+    pdf_pictures: Vec<(crate::live::SessionId, std::sync::Arc<std::collections::BTreeSet<String>>)>,
     /// Tab groups go back with the tab order.
     tab_groups: crate::tab_groups::TabGroups,
     /// And the groups online files still reconnecting go in (an ungroup clears theirs).

@@ -142,12 +142,16 @@ fn damaged_files_and_design_files_are_refused_and_change_nothing() {
         assert!(err.contains("damaged"), "{err}");
     }
     assert_eq!(s.doc().unwrap().subtree(s.page().unwrap()).len(), before);
-    // Beside a page that reads: a page tree with a branch leading back to its root, and a catalog
-    // naming a page tree the file lacks.
+    // Beside a page that reads: a page tree with a branch leading back to its root, a catalog
+    // naming a page tree the file lacks, and a second page drawing a picture the file lacks.
     let page = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]/Contents 5 0 R>>";
     let content = "<</Length 23>>\nstream\n1 0 0 rg 0 0 10 10 re f\nendstream";
-    for catalog in ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Catalog/Pages 9 0 R>>"] {
-        let objects = [catalog, "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>", page, "<</Type/Pages/Parent 2 0 R/Kids[2 0 R]/Count 1>>", content];
+    let looped = "<</Type/Pages/Parent 2 0 R/Kids[2 0 R]/Count 1>>";
+    let blank_scan = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]/Resources<</XObject<</Im0 9 0 R>>>>/Contents 6 0 R>>";
+    let draws = "<</Length 7>>\nstream\n/Im0 Do\nendstream";
+    for (catalog, fourth) in [("2 0 R", looped), ("9 0 R", looped), ("2 0 R", blank_scan)] {
+        let catalog = format!("<</Type/Catalog/Pages {catalog}>>");
+        let objects = [catalog.as_str(), "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>", page, fourth, content, draws];
         let mut damaged = String::from("%PDF-1.4\n");
         let mut offsets = Vec::new();
         for (i, o) in objects.iter().enumerate() {
@@ -155,10 +159,10 @@ fn damaged_files_and_design_files_are_refused_and_change_nothing() {
             damaged += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
         }
         let xref = damaged.len();
-        damaged += &format!("xref\n0 6\n0000000000 65535 f \n{}", offsets.iter().map(|o| format!("{o:010} 00000 n \n")).collect::<String>());
-        damaged += &format!("trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n");
+        damaged += &format!("xref\n0 7\n0000000000 65535 f \n{}", offsets.iter().map(|o| format!("{o:010} 00000 n \n")).collect::<String>());
+        damaged += &format!("trailer\n<</Size 7/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n");
         let err = s.execute("board.placePdf", &json!({"data": base64::engine::general_purpose::STANDARD.encode(damaged)})).unwrap_err().to_string();
-        assert!(err.contains("damaged"), "{catalog}: {err}");
+        assert!(err.contains("damaged"), "{catalog} {fourth}: {err}");
         assert_eq!(s.doc().unwrap().subtree(s.page().unwrap()).len(), before);
     }
     let mut design = Session::new();
@@ -534,6 +538,39 @@ fn pdf_pages_brought_back_unsent_still_count() {
     let largest = room.largest_unsent();
     assert!(largest > 0 && largest <= OPEN_SERVER_MESSAGE, "{largest} bytes against a public server's {OPEN_SERVER_MESSAGE}");
     room.settle();
+}
+
+#[test]
+fn a_redo_refused_for_unsent_pages_keeps_its_step_to_retry() {
+    let mut room = Room::new(board().doc().unwrap().clone(), 2, 45);
+    room.settle();
+    let id = room.s(0).execute("branch.create", &json!({"name": "Scans"})).unwrap()["id"].as_str().unwrap().to_string();
+    room.settle();
+    // Two edits that each went out, three pages in all: more than one edit carries.
+    room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(2, 51)})).unwrap();
+    room.settle();
+    room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(1, 52), "x": 0, "y": 700})).unwrap();
+    room.settle();
+    for _ in 0..2 {
+        room.s(0).execute("edit.undo", &json!({})).unwrap();
+    }
+    room.settle();
+    // Both back before the next sync: the second is refused and stays to redo.
+    room.s(0).execute("edit.redo", &json!({})).unwrap();
+    let depths = |s: &Session| (s.ds().unwrap().history.undo.len(), s.ds().unwrap().history.redo.len());
+    let before = depths(room.s(0));
+    let err = room.s(0).execute("edit.redo", &json!({})).unwrap_err().to_string();
+    assert!(err.contains("same edit"), "{err}");
+    assert_eq!(depths(room.s(0)), before);
+    assert_eq!(room.s(0).doc().unwrap().images.len(), 2);
+    // Once the first is sent, it goes again.
+    room.settle();
+    room.s(0).execute("edit.redo", &json!({})).unwrap();
+    room.settle();
+    let mine = branch_head(room.s(0), &id).unwrap();
+    assert_eq!(mine.images.len(), 3);
+    let theirs = branch_head(room.s(1), &id).unwrap();
+    assert!(mine.images.keys().eq(theirs.images.keys()), "everyone has the pages");
 }
 
 #[test]
