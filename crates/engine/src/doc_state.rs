@@ -249,7 +249,7 @@ pub struct DocState {
     pub text_preview: Option<Arc<Document>>,
     /// The document as of the last version saved or restored (none yet): autosaves, restores and
     /// merges only add a checkpoint for changes since.
-    checkpoint: Option<Arc<Document>>,
+    pub(crate) checkpoint: Option<Arc<Document>>,
     /// Dev Mode focus view: the frame or section shown alone on the canvas (see [`Self::focused`]).
     pub focus: Option<NodeId>,
     /// The ruler guide clicked last: its page or frame and index (see [`Self::selected_guide`]).

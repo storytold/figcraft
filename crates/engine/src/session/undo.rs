@@ -19,6 +19,10 @@ struct GroupDocCheckpoint {
     group_step: Option<usize>,
     /// A rolled-back `image.syncEdits` must leave its saves to be taken in again.
     image_edits: Vec<cmd::image::ImageEdit>,
+    /// Versions a failed group added (a library publication's) never happened either.
+    versions: Vec<figcraft_format::Version>,
+    versions_changed: bool,
+    checkpoint: Option<Arc<Document>>,
 }
 
 struct GroupCheckpoint {
@@ -531,6 +535,9 @@ impl Session {
                 limit: ds.history.limit,
                 group_step: ds.history.group_step,
                 image_edits: ds.image_edits.clone(),
+                versions: ds.versions.clone(),
+                versions_changed: ds.versions_changed,
+                checkpoint: ds.checkpoint.clone(),
             })
             .collect();
         let before = GroupCheckpoint {
@@ -582,6 +589,7 @@ impl Session {
                 ds.history.limit = saved.limit;
                 ds.history.group_step = saved.group_step;
                 ds.image_edits = saved.image_edits;
+                (ds.versions, ds.versions_changed, ds.checkpoint) = (saved.versions, saved.versions_changed, saved.checkpoint);
                 cmd::image::forget_own_writes(ds);
             }
         }

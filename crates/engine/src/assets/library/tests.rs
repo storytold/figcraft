@@ -662,6 +662,42 @@ fn publishing_records_one_history_entry_with_its_note() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A publication refused at any point leaves the library, the history and the unsaved state as
+/// they were: from a version shown, in a batch a later step aborts, with a history full of named versions.
+#[test]
+fn a_refused_publication_changes_neither_library_nor_history() {
+    let state = |s: &Session| {
+        let ds = s.ds().unwrap();
+        (ds.versions.iter().map(|v| v.id.clone()).collect::<Vec<_>>(), ds.document_itself().published.is_some(), ds.is_dirty())
+    };
+    let note = json!({"description": "Refused note"});
+    // A version shown is read-only.
+    let mut s = Session::new();
+    kit(&mut s);
+    ex(&mut s, "file.saveVersion", json!({"name": "Mine"}));
+    ex(&mut s, "version.preview", json!({"index": 0}));
+    let before = state(&s);
+    assert!(s.execute("library.publish", &note).is_err());
+    assert_eq!(state(&s), before);
+    // A batch whose second publication is refused (nothing changed) takes the first back too.
+    let mut s = Session::new();
+    kit(&mut s);
+    let before = state(&s);
+    let step = json!({"command": "library.publish", "params": note});
+    assert!(s.execute("command.batch", &json!({"commands": [step, step]})).is_err());
+    assert_eq!(state(&s), before);
+    // No room for the entry: no publication either.
+    let mut s = Session::new();
+    kit(&mut s);
+    for _ in 0..figcraft_format::MAX_VERSIONS {
+        ex(&mut s, "file.saveVersion", json!({}));
+    }
+    let before = state(&s);
+    let e = s.execute("library.publish", &note).unwrap_err();
+    assert!(e.to_string().contains("full"), "{e}");
+    assert_eq!(state(&s), before);
+}
+
 #[test]
 fn a_file_stamp_from_the_moment_it_was_read_does_not_prove_it_unchanged() {
     use std::time::{Duration, SystemTime};

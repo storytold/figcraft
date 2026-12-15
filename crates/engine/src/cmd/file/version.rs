@@ -121,25 +121,23 @@ pub(crate) fn unique_id(taken: impl Fn(&str) -> bool) -> String {
     }
 }
 
+/// Why `cmd` can't add a named version: the history is full.
+pub(crate) fn history_full(cmd: &str) -> EngineError {
+    EngineError::Disabled(cmd.into(), format!("the version history is full ({} versions): delete old versions first", figcraft_format::MAX_VERSIONS))
+}
+
 /// `file.saveVersion`; on a branch tab the version goes into the branch's own history.
 pub(super) fn save_version(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "file.saveVersion";
     let ds = s.ds_mut()?;
     if ds.versions.len() >= figcraft_format::MAX_VERSIONS {
-        return Err(EngineError::Disabled(
-            "file.saveVersion".into(),
-            format!("the version history is full ({} versions): delete old versions first", figcraft_format::MAX_VERSIONS),
-        ));
+        return Err(history_full(CMD));
     }
     let name =
         string(p, "name").map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Version {}", ds.versions.len() + 1));
     let description = string(p, "description").unwrap_or_default();
     // The version opens on the page shown when it was saved.
-    add_version(ds, &name, description.trim(), false).ok_or_else(|| {
-        EngineError::Disabled(
-            "file.saveVersion".into(),
-            format!("the version history is full ({} versions): delete old versions first", figcraft_format::MAX_VERSIONS),
-        )
-    })
+    add_version(ds, &name, description.trim(), false).ok_or_else(|| history_full(CMD))
 }
 
 /// One side of `version.compare`: the version `p[key]` names (an id or an index), or the current
