@@ -54,11 +54,11 @@ pub use link::web_address;
 pub use mention::{board_reads, count_board_read, mention_people, mention_people_with, takes_mentions};
 pub(crate) use pens::read as read_pens;
 pub use pens::{InkPen, MAX_PENS, active_pen};
-pub(crate) use sticker::read_recents as read_sticker_recents;
 pub use sticker::{
     LibrarySticker, MAX_RECENT_STICKERS, StickerLibrary, StickerRef, library_stickers, matching_stickers, recent_stickers, specs as sticker_specs,
     sticker_libraries, sticker_matches,
 };
+pub(crate) use sticker::{read_recents as read_sticker_recents, recents_mark as sticker_recents_mark, settle_recents as settle_sticker_recents};
 pub use tape::{TAPE_OPACITY, specs as tape_specs};
 
 /// Whether the selection `sel` is one code block (only its width is kept) or one strip of washi

@@ -143,7 +143,8 @@ pub fn recent_stickers(recents: &[StickerRef], libraries: &[StickerLibrary]) -> 
         .collect()
 }
 
-/// Put `used` first among the stickers used last, kept with the preferences.
+/// Put `used` first among the stickers used last; kept with the preferences once the command (and
+/// any batch around it) succeeds ([`settle_recents`]).
 fn remember(s: &mut Session, used: StickerRef) {
     let recents = &mut s.prefs.sticker_recents;
     if recents.first() == Some(&used) {
@@ -152,7 +153,24 @@ fn remember(s: &mut Session, used: StickerRef) {
     recents.retain(|r| *r != used);
     recents.insert(0, used);
     recents.truncate(MAX_RECENT_STICKERS);
-    s.prefs_unsaved = true;
+}
+
+/// The stickers used last as a command or group about to run finds them. Pass it to
+/// [`settle_recents`].
+pub(crate) fn recents_mark(s: &Session) -> Vec<StickerRef> {
+    s.prefs.sticker_recents.clone()
+}
+
+/// End a command or group (`ok`: it succeeded) for the stickers used last, `mark` being
+/// [`recents_mark`] from its start. One that failed puts them back, as its documents are put back
+/// (a placement refused after it was made, a batch with a later step refused). Once the outermost
+/// one has succeeded with them changed, the preferences are saved.
+pub(crate) fn settle_recents(s: &mut Session, mark: Vec<StickerRef>, ok: bool) {
+    if !ok {
+        s.prefs.sticker_recents = mark;
+    } else if s.at_outermost() && s.prefs.sticker_recents != mark {
+        s.prefs_unsaved = true;
+    }
 }
 
 /// Reads the stickers used last: unreadable entries are left out and at most
@@ -215,7 +233,6 @@ fn sticker_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     // Everything is checked before anything is placed or copied in.
     let view = &s.ds()?.view;
     let (x, y) = (coord(cmd, p, "x", view.cx)?, coord(cmd, p, "y", view.cy)?);
-    let before = s.ds()?.doc.clone();
     let (r, used) = match (get(p, "name"), get(p, "component")) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `name` or `component`, not both")),
         (None, Some(_)) => {
@@ -229,9 +246,6 @@ fn sticker_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => return Err(bad(cmd, "`name` is a sticker id from board.stickers")),
     };
-    // Recents keep only a sticker that stays placed: the edit's checks (a version shown read-only,
-    // live access) refuse it first, which rolls the file back but not the preferences.
-    s.check_grouped_edit(cmd, before)?;
     remember(s, used);
     Ok(r)
 }
@@ -341,12 +355,24 @@ pub(super) fn tool_sticker(s: &mut Session, p: &Value) -> Result<Option<StickerR
 }
 
 /// The sticker the Stamp tool places now. A library sticker the active file doesn't enable (another
-/// board came to the front, or its library was removed) is let go, so the tool places stamps again
+/// board came to the front, or its library was removed), or one its library no longer offers as
+/// the library was last read (republished without it), is let go, so the tool places stamps again
 /// instead of failing at every click.
 pub(super) fn picked_sticker(s: &mut Session) -> Option<StickerRef> {
-    if let Some(StickerRef::Library { library, .. }) = &s.tool.board.sticker
-        && !s.doc().is_ok_and(|d| d.libraries.enabled.iter().any(|l| l.id == *library))
-    {
+    let gone = match &s.tool.board.sticker {
+        Some(StickerRef::Library { library, component }) => {
+            let path = s.doc().ok().and_then(|d| d.libraries.enabled.iter().find(|l| l.id == *library)).map(|l| l.path.as_str());
+            // A library not read yet can't say; the command placing the sticker reads it.
+            path.is_none_or(|p| {
+                s.libraries
+                    .cached(p)
+                    .and_then(|r| r.ok())
+                    .is_some_and(|lib| lib.manifest.id != *library || !library_stickers(lib).iter().any(|k| k.component == *component))
+            })
+        }
+        _ => false,
+    };
+    if gone {
         s.tool.board.sticker = None;
     }
     s.tool.board.sticker.clone()

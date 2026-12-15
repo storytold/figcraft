@@ -229,6 +229,7 @@ impl Session {
     /// as it was.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let mark = crate::fonts::stand_ins_mark(self);
+        let recents = board::sticker_recents_mark(self);
         let file = self.docs.get(self.active).map(|d| d.uid);
         if self.at_outermost() {
             self.plugins.pruned.clear();
@@ -239,6 +240,7 @@ impl Session {
         let mut result = self.execute_one(id, params);
         self.exec_depth -= 1;
         crate::fonts::settle_stand_ins(self, mark, result.is_ok());
+        board::settle_sticker_recents(self, recents, result.is_ok());
         if self.at_outermost() {
             self.plugins.prune_panels(&self.docs);
             // A callback whose widget is gone (it deleted it) reports its panel closed. Inside a

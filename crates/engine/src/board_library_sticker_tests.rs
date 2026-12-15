@@ -240,10 +240,11 @@ fn the_stamp_tool_lets_go_of_a_library_sticker_the_file_no_longer_offers() {
     assert!(s.execute("board.sticker", &json!({"component": "Heart"})).is_err());
 }
 
-/// A placement refused after it was made (a version shown read-only) leaves the stickers used last
-/// as they were.
+/// A placement refused after it was made (a version shown read-only), or taken back with a batch
+/// whose later step is refused, leaves the stickers used last as they were, with nothing to save.
 #[test]
 fn a_refused_placement_isnt_remembered() {
+    let placed = |s: &Session| s.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::Sticker { .. }))).count();
     let mut s = board();
     s.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap();
     s.execute("file.saveVersion", &json!({"name": "Mine"})).unwrap();
@@ -251,7 +252,38 @@ fn a_refused_placement_isnt_remembered() {
     s.prefs_unsaved = false;
     assert!(s.execute("board.sticker", &json!({"name": "sun"})).is_err(), "a version shown is read-only");
     assert!(s.prefs.sticker_recents.is_empty() && !s.prefs_unsaved);
-    assert!(s.doc().unwrap().nodes().all(|n| !matches!(n.board, Some(BoardItem::Sticker { .. }))), "rolled back");
+    assert_eq!(placed(&s), 0, "rolled back");
+    s.execute("version.exitPreview", &json!({})).unwrap();
+    s.prefs_unsaved = false;
+    let step = |name: &str| json!({"command": "board.sticker", "params": {"name": name}});
+    assert!(s.execute("command.batch", &json!({"commands": [step("sun"), step("skull")]})).is_err());
+    assert!(s.prefs.sticker_recents.is_empty() && !s.prefs_unsaved, "the batch took the placement back");
+    assert_eq!(placed(&s), 0);
+    // A batch that succeeds keeps them, and they are saved.
+    s.execute("command.batch", &json!({"commands": [step("sun"), step("rocket")]})).unwrap();
+    assert_eq!(s.prefs.sticker_recents, [figcraft_doc::Sticker::Rocket.into(), figcraft_doc::Sticker::Sun.into()]);
+    assert!(s.prefs_unsaved);
+}
+
+/// A picked library sticker its library no longer offers, as the library was last read, is let
+/// go: clicks place stamps again.
+#[test]
+fn the_stamp_tool_lets_go_of_a_sticker_its_library_withdrew() {
+    let (mut a, first) = library_session("Kit", &["Heart"], &[], Marked::Page);
+    a.execute("library.publish", &json!({})).unwrap();
+    let path = path_of("Withdrawn");
+    a.execute("file.save", &json!({"path": path})).unwrap();
+    let (mut s, _) = board_with(&path);
+    s.execute("tool.stamp", &json!({"component": "Heart"})).unwrap();
+    // Republished without its sticker page, and read again.
+    a.execute("library.setStickers", &json!({"pages": [first], "stickers": false})).unwrap();
+    a.execute("library.publish", &json!({})).unwrap();
+    a.execute("file.save", &json!({"path": path})).unwrap();
+    assert!(!names(&s.execute("board.stickers", &json!({})).unwrap()).contains(&"Heart".to_string()));
+    s.pointer(&PointerEvent::at(PointerKind::Down, 100.0, 100.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, 100.0, 100.0, 1.0)).unwrap();
+    assert_eq!(s.tool.board.sticker, None);
+    assert_eq!(s.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::Stamp { .. }))).count(), 1);
 }
 
 #[test]
