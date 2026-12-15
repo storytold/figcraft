@@ -42,6 +42,14 @@ enum LayerPaint {
     Solid(Rgba),
     Unknown,
     Transparent,
+    /// A visible stroke on an otherwise transparent layer: unpriceable
+    /// only inside the stroke band (a rectangle's border band, or an
+    /// ellipse's elliptical band), transparent elsewhere — the interior
+    /// of a stroke-only ring still shows whatever is below it.
+    StrokeBand {
+        weight: f64,
+        ellipse: bool,
+    },
 }
 
 /// One sample's compositing state: outside the dial, unpriceable, or a
@@ -80,17 +88,26 @@ fn over(dst: Rgba, src: Rgba) -> Rgba {
 /// below it unknown unless a later opaque solid covers it completely.
 fn layer_paint(node: &Value) -> LayerPaint {
     let layer_opacity = node["opacity"].as_f64().filter(|o| o.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
+    if layer_opacity <= 0.0 {
+        return LayerPaint::Transparent;
+    }
+    // Fills composite among themselves first (each at its own opacity);
+    // the layer opacity applies afterwards to the composited result —
+    // multiplying per-fill would double-count it in multi-fill stacks.
     let mut acc = Sample::Known(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 });
     if let Some(fills) = node["fills"].as_array() {
         for fill in fills {
             if fill["visible"].as_bool() == Some(false) {
                 continue;
             }
+            let fo = fill["opacity"].as_f64().filter(|o| o.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
+            if fo <= 0.0 {
+                continue;
+            }
             if fill["type"].as_str() == Some("solid") {
                 match fill["color"].as_str().and_then(parse_hex) {
                     Some(mut c) => {
-                        let fo = fill["opacity"].as_f64().filter(|o| o.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
-                        c.a *= fo * layer_opacity;
+                        c.a *= fo;
                         acc = match acc {
                             Sample::Known(d) => Sample::Known(over(d, c)),
                             // An opaque solid hides whatever is below.
@@ -107,12 +124,42 @@ fn layer_paint(node: &Value) -> LayerPaint {
     }
     match acc {
         Sample::Unknown => LayerPaint::Unknown,
-        Sample::Known(c) if c.a > 0.0 => LayerPaint::Solid(c),
+        Sample::Known(mut c) if c.a > 0.0 => {
+            c.a *= layer_opacity;
+            LayerPaint::Solid(c)
+        }
         Sample::Known(_) => {
-            let stroked = node["strokes"].as_array().is_some_and(|ss| ss.iter().any(|s| s["visible"].as_bool() != Some(false)));
-            if stroked { LayerPaint::Unknown } else { LayerPaint::Transparent }
+            let stroked = node["strokes"]
+                .as_array()
+                .is_some_and(|ss| ss.iter().any(|s| s["visible"].as_bool() != Some(false) && s["opacity"].as_f64().unwrap_or(1.0) > 0.0));
+            if stroked {
+                let weight = node["strokeWeight"].as_f64().filter(|w| w.is_finite() && *w > 0.0).unwrap_or(1.0);
+                LayerPaint::StrokeBand { weight, ellipse: node["type"].as_str() == Some("ELLIPSE") }
+            } else {
+                LayerPaint::Transparent
+            }
         }
         Sample::Outside => LayerPaint::Transparent,
+    }
+}
+
+/// Whether point (`px`, `py`) lies in a stroke band: within half the
+/// stroke weight (plus one sample margin) of a rectangle's edges, or of
+/// an ellipse's rim (normalised radius near 1).
+fn in_stroke_band(px: f64, py: f64, bb: Bounds, weight: f64, ellipse: bool) -> bool {
+    let (x, y, w, h) = bb;
+    let half = weight / 2.0 + STEP;
+    if ellipse {
+        let (rx, ry) = (w / 2.0, h / 2.0);
+        if rx <= 0.0 || ry <= 0.0 {
+            return false;
+        }
+        let q = ((px - (x + rx)) / rx).powi(2) + ((py - (y + ry)) / ry).powi(2);
+        let r = q.sqrt();
+        let t = half / rx.min(ry);
+        r >= (1.0 - t).max(0.0) && r <= 1.0 + t
+    } else {
+        px < x + half || px > x + w - half || py < y + half || py > y + h - half
     }
 }
 
@@ -147,10 +194,11 @@ fn estimate(frame: &Value) -> Result<Value> {
     let center = (bx + bw / 2.0, by + bh / 2.0);
     let radius = bw.min(bh) / 2.0;
     let r2 = radius * radius;
-    let base = match layer_paint(frame) {
+    let frame_paint = layer_paint(frame);
+    let base = match frame_paint {
         LayerPaint::Solid(c) => Sample::Known(over(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, c)),
         LayerPaint::Unknown => Sample::Unknown,
-        LayerPaint::Transparent => Sample::Known(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }),
+        LayerPaint::Transparent | LayerPaint::StrokeBand { .. } => Sample::Known(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }),
     };
     let mut kid_paints: Vec<(Option<Bounds>, LayerPaint)> = frame["children"]
         .as_array()
@@ -166,6 +214,11 @@ fn estimate(frame: &Value) -> Result<Value> {
     // Canvas stacking follows the frame's reverseZ when set.
     if frame["layout"]["reverseZ"].as_bool() == Some(true) {
         kid_paints.reverse();
+    }
+    // A stroke-only frame fill bands around the frame edge, below every
+    // child: seed it as the bottom paint (not part of the base colour).
+    if matches!(frame_paint, LayerPaint::StrokeBand { .. }) {
+        kid_paints.insert(0, (Some((bx, by, bw, bh)), frame_paint));
     }
 
     let mut samples: Vec<Sample> = Vec::with_capacity(total);
@@ -185,13 +238,24 @@ fn estimate(frame: &Value) -> Result<Value> {
                 if px < *x || px > x + w || py < *y || py > y + h {
                     continue;
                 }
-                state = match (state, paint) {
+                let eff = match paint {
+                    LayerPaint::StrokeBand { weight, ellipse } => {
+                        if in_stroke_band(px, py, (*x, *y, *w, *h), *weight, *ellipse) {
+                            LayerPaint::Unknown
+                        } else {
+                            LayerPaint::Transparent
+                        }
+                    }
+                    other => *other,
+                };
+                state = match (state, &eff) {
                     (_, LayerPaint::Transparent) => state,
                     (Sample::Unknown, LayerPaint::Solid(c)) if c.a >= 1.0 => Sample::Known(*c),
                     (Sample::Unknown, _) => Sample::Unknown,
                     (Sample::Known(d), LayerPaint::Solid(c)) => Sample::Known(over(d, *c)),
                     (Sample::Known(_), LayerPaint::Unknown) => Sample::Unknown,
                     (Sample::Outside, _) => Sample::Outside,
+                    (Sample::Known(d), LayerPaint::StrokeBand { .. }) => Sample::Known(d),
                 };
             }
             samples.push(state);
@@ -273,8 +337,10 @@ fn run(input: Input) -> Result<Value> {
     };
     // Depth 1 lists the immediate layers carrying just these fields; the
     // estimate prices their solid fills over the frame fill.
-    let frame =
-        call("node.get", &json!({"id": id, "fields": ["id", "name", "type", "absoluteBounds", "fills", "strokes", "opacity", "visible", "layout"]}))?;
+    let frame = call(
+        "node.get",
+        &json!({"id": id, "fields": ["id", "name", "type", "absoluteBounds", "fills", "strokes", "strokeWeight", "opacity", "visible", "layout"]}),
+    )?;
     let out = estimate(&frame)?;
     notify(&format!(
         "Dial power estimate: {}% nonblack · {}% bright · {}% APL (linear) · worst200 {}% · {}% unknown",
@@ -423,7 +489,9 @@ mod tests {
             "strokes": [solid("#FFFFFF")], "absoluteBounds": full(),
         });
         let out = estimate(&dial(ring)).expect("estimate");
-        assert!(pct_of(&out, "unknownPct") > 90.0, "the stroke-only ring is unpriceable: {}", pct_of(&out, "unknownPct"));
+        let unknown = pct_of(&out, "unknownPct");
+        assert!(unknown > 0.0 && unknown < 10.0, "only the border band is unpriceable, got {unknown}");
+        assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "the interior is the black frame");
 
         let mut hidden = json!({
             "id": 10, "name": "ring", "type": "RECTANGLE", "fills": [],
@@ -490,5 +558,54 @@ mod tests {
         let mut bare = dial(layer(10, "x", solid("#FFFFFF"), full()));
         bare.as_object_mut().expect("object").remove("absoluteBounds");
         assert!(estimate(&bare).is_err());
+    }
+
+    #[test]
+    fn layer_opacity_applies_after_its_fills_composite() {
+        // White under 50% black (fills composite to grey 127), whole layer
+        // at 50% over the black frame renders ~64: APL ~4.7%, not ~11.6%
+        // from multiplying opacity into each fill first.
+        let mut stack = layer(10, "stack", solid("#FFFFFF"), full());
+        stack["fills"] = json!([solid("#FFFFFF"), {"type": "solid", "color": "#000000", "opacity": 0.5}]);
+        stack["opacity"] = json!(0.5);
+        let out = estimate(&dial(stack)).expect("estimate");
+        let apl = pct_of(&out, "aplLinearPct");
+        assert!((3.0..=7.0).contains(&apl), "APL of rendered ~64 grey should be ~4.7, got {apl}");
+    }
+
+    #[test]
+    fn zero_opacity_paint_is_transparent_not_unknown() {
+        let grad = layer(10, "grad", json!({"type": "gradientLinear", "opacity": 0.0}), full());
+        let out = estimate(&dial(grad)).expect("estimate");
+        assert_eq!(pct_of(&out, "unknownPct"), 0.0, "a 0-opacity gradient shows nothing");
+
+        let mut ghost_grad = layer(10, "grad", json!({"type": "gradientLinear"}), full());
+        ghost_grad["opacity"] = json!(0.0);
+        let out = estimate(&dial(ghost_grad)).expect("estimate");
+        assert_eq!(pct_of(&out, "unknownPct"), 0.0, "a 0-opacity layer shows nothing");
+
+        let ring = json!({
+            "id": 10, "name": "ring", "type": "RECTANGLE", "fills": [],
+            "strokes": [{"type": "solid", "color": "#FFFFFF", "opacity": 0.0}], "absoluteBounds": full(),
+        });
+        let out = estimate(&dial(ring)).expect("estimate");
+        assert_eq!(pct_of(&out, "unknownPct"), 0.0, "a 0-opacity stroke paints nothing");
+    }
+
+    #[test]
+    fn a_stroke_only_ellipse_bands_only_its_rim() {
+        let ring = json!({
+            "id": 10, "name": "ring", "type": "ELLIPSE", "fills": [],
+            "strokes": [solid("#FFFFFF")], "strokeWeight": 1.5, "absoluteBounds": full(),
+        });
+        let out = estimate(&dial(ring.clone())).expect("estimate");
+        let unknown = pct_of(&out, "unknownPct");
+        assert!(unknown > 0.0 && unknown < 25.0, "only the rim band is unknown, got {unknown}");
+        assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "the interior is the black frame");
+
+        let mut hidden = ring;
+        hidden["strokes"] = json!([{"type": "solid", "color": "#FFFFFF", "visible": false}]);
+        let out = estimate(&dial(hidden)).expect("estimate");
+        assert_eq!(pct_of(&out, "unknownPct"), 0.0, "hiding the stroke removes the band");
     }
 }
