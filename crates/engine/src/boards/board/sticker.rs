@@ -92,15 +92,19 @@ pub fn library_stickers(lib: &PublishedLibrary) -> Vec<LibrarySticker> {
         .collect()
 }
 
-/// The active file's enabled libraries that have stickers, with all their stickers, in the order
-/// the file enabled them. Libraries that can't be read now are left out. With `fetch`, a library
-/// is read (a team library not fetched yet is asked for); without it only the libraries already
-/// read are looked at (the Stamp flyout, every frame: the app re-reads them now and then).
-pub fn sticker_libraries(s: &mut Session, fetch: bool) -> Vec<StickerLibrary> {
-    let links: Vec<LibraryLink> = s.doc().map(|d| d.libraries.enabled.clone()).unwrap_or_default();
+/// The active file's enabled libraries that have stickers (only library `only` when given, by its
+/// id), with all their stickers, in the order the file enabled them. Libraries that can't be read
+/// now are left out. With `fetch`, a library is read (a team library not fetched yet is asked for,
+/// when you added or checked it: [`Session::library_allowed`]); without it only the libraries
+/// already read are looked at (the Stamp flyout, every frame: the app re-reads them now and then).
+pub fn sticker_libraries(s: &mut Session, fetch: bool, only: Option<&str>) -> Vec<StickerLibrary> {
+    let links: Vec<LibraryLink> =
+        s.doc().map(|d| d.libraries.enabled.iter().filter(|l| only.is_none_or(|o| l.id == o)).cloned().collect()).unwrap_or_default();
     let mut out = Vec::new();
     for l in links {
-        let lib = if fetch { s.load_library(&l.path).ok() } else { s.libraries.cached(&l.path).and_then(|r| r.ok()).cloned() };
+        // A file names its team libraries itself: one you never added or checked isn't asked (#1097).
+        let ask = fetch && (!crate::library_server::is_server_link(&l.path) || s.library_allowed(&l.path));
+        let lib = if ask { s.load_library(&l.path).ok() } else { s.libraries.cached(&l.path).and_then(|r| r.ok()).cloned() };
         let Some(lib) = lib.filter(|lib| lib.manifest.id == l.id) else { continue };
         let stickers = library_stickers(&lib);
         if !stickers.is_empty() {
@@ -190,9 +194,8 @@ fn library_sticker_of(s: &mut Session, cmd: &str, p: &Value) -> Result<(String, 
         ),
         Some(_) => return Err(bad(cmd, "`library` is an enabled library's id, name or path")),
     };
-    let libraries = sticker_libraries(s, true);
     let mut found = Vec::new();
-    for l in libraries.into_iter().filter(|l| only.as_ref().is_none_or(|o| *o == l.id)) {
+    for l in sticker_libraries(s, true, only.as_deref()) {
         // An id names the component; a name is looked up only when no id matches in that library.
         let hit = l.stickers.iter().find(|k| Some(k.component) == by_id).or_else(|| l.stickers.iter().find(|k| Some(k.name.as_str()) == by_name));
         if let Some(k) = hit.cloned() {
@@ -301,7 +304,7 @@ fn stickers_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             json!({"component": component, "name": name, "library": library, "libraryName": library_name(library)})
         }
     };
-    let libraries = sticker_libraries(s, true);
+    let libraries = sticker_libraries(s, true, None);
     if recents {
         let list = recent_stickers(&s.prefs.sticker_recents, &libraries);
         return Ok(Value::Array(list.iter().filter(|(_, n)| sticker_matches(n, &query)).map(|(r, n)| entry(r, n)).collect()));

@@ -1323,8 +1323,10 @@ one undo step and returns the ids it made:
   sticker does. It counts as one insertion in the library's usage, and is one undo step.
   `component` is the id or name from `board.stickers`; `library` (id, name or path) is needed only
   when two enabled libraries have it. `tool.stamp {component, library?}` makes clicks place it.
-  In the Stamp flyout a sticker is picked with a click, or dragged onto the board and placed where
-  it is let go; a recent library sticker's menu has "Show in its library", which scrolls to its
+  In the Stamp flyout a sticker is picked with a click; one in the Recents row or a library's group
+  can also be dragged onto the board and is placed where it is let go (the six built-in cells below
+  them take clicks only). Only team libraries you added or checked (`library.check`) are asked
+  for their stickers; another is listed once it has been fetched. A recent library sticker's menu has "Show in its library", which scrolls to its
   library's group.
 - `board.tape {x1, y1, x2, y2, pattern?: stripes|dots|grid|plain|image, path? | data?, color?}` →
   `{id}`: a see-through strip of washi tape 32 wide with torn ends, from the first point to the

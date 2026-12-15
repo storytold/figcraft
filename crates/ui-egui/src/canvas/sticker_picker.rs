@@ -74,7 +74,7 @@ impl Stickers {
         let query: String = ctx.data(|d| d.get_temp(query_id())).unwrap_or_default();
         // Only the libraries read already (the app re-reads them now and then): no file is looked
         // at while drawing.
-        let all = figcraft_engine::board::sticker_libraries(&mut app.session, false);
+        let all = figcraft_engine::board::sticker_libraries(&mut app.session, false, None);
         let libraries = figcraft_engine::board::matching_stickers(&all, &query);
         let recents =
             if query.trim().is_empty() { figcraft_engine::board::recent_stickers(&app.session.prefs.sticker_recents, &all) } else { Vec::new() };

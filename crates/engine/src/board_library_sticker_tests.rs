@@ -4,12 +4,16 @@
 //! instance stuck to the object under it, counted as an insertion, and the stickers used last are
 //! kept with the preferences.
 
-use figcraft_doc::{BoardItem, NodeId, NodeKind};
+use std::sync::{Arc, Mutex};
+
+use figcraft_collab::message::{ClientMsg, LibraryReply, LibraryReq};
+use figcraft_doc::{BoardItem, LibraryLink, NodeId, NodeKind};
 use figcraft_geom::Point;
 use serde_json::{Value, json};
 
 use crate::board::StickerRef;
 use crate::board_tests::{board, id, node};
+use crate::live::{Event, HostOptions, LiveLink, NetRequest, Presence, SessionInfo};
 use crate::tools::{PointerEvent, PointerKind, ToolId};
 use crate::{Prefs, Session};
 
@@ -93,7 +97,7 @@ fn with_no_sticker_library_enabled_only_the_built_in_stickers_show() {
     let path = library_file("Stickers", &["Heart sticker", "Card"], &[], Marked::Nothing);
     s.execute("library.add", &json!({"path": path})).unwrap();
     assert_eq!(names(&s.execute("board.stickers", &json!({})).unwrap()), built_in);
-    assert!(crate::board::sticker_libraries(&mut s, false).is_empty());
+    assert!(crate::board::sticker_libraries(&mut s, false, None).is_empty());
     assert!(s.execute("board.sticker", &json!({"component": "Heart sticker"})).is_err(), "not a sticker");
 }
 
@@ -144,7 +148,7 @@ fn every_component_of_a_sticker_library_is_a_sticker() {
     let (mut s, _) = board_with(&path);
     let listed = names(&s.execute("board.stickers", &json!({})).unwrap());
     assert!(listed.contains(&"Party hat".to_string()) && listed.contains(&"Balloon".to_string()), "{listed:?}");
-    let groups = crate::board::matching_stickers(&crate::board::sticker_libraries(&mut s, false), "ball");
+    let groups = crate::board::matching_stickers(&crate::board::sticker_libraries(&mut s, false, None), "ball");
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].stickers.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["Balloon"]);
     s.execute("board.sticker", &json!({"component": "Party hat", "x": 0, "y": 0})).unwrap();
@@ -235,6 +239,71 @@ fn the_stickers_used_last_are_kept_with_the_preferences() {
     let read: Prefs = serde_json::from_value(json!({"sticker_recents": junk})).unwrap();
     assert_eq!(read.sticker_recents.len(), crate::board::MAX_RECENT_STICKERS);
     assert!(read.sticker_recents.iter().all(|r| matches!(r, StickerRef::Library { .. })));
+}
+
+/// Every server a session would reach.
+struct Wire(Arc<Mutex<Vec<String>>>);
+
+impl Wire {
+    fn note(&self, what: &str) {
+        self.0.lock().unwrap().push(what.into());
+    }
+}
+
+impl LiveLink for Wire {
+    fn host(&mut self, _: u64, _: HostOptions) -> Result<SessionInfo, String> {
+        self.note("host");
+        Err("no".into())
+    }
+    fn join(&mut self, _: u64, _: &str, _: &str) -> Result<(), String> {
+        self.note("join");
+        Err("no".into())
+    }
+    fn leave(&mut self, _: u64) {}
+    fn presence(&mut self, _: u64, _: &Presence) {}
+    fn send(&mut self, _: u64, _: ClientMsg) {
+        self.note("send");
+    }
+    fn poll(&mut self) -> Vec<(u64, Event)> {
+        Vec::new()
+    }
+    fn library(&mut self, link: &str, _: LibraryReq) -> Result<LibraryReply, String> {
+        self.note(link);
+        Ok(LibraryReply::Empty)
+    }
+    fn library_background(&mut self, jobs: Vec<(String, LibraryReq)>) -> bool {
+        jobs.iter().for_each(|(link, _)| self.note(link));
+        true
+    }
+    fn background(&mut self, _: u64, _: NetRequest) -> bool {
+        self.note("background");
+        false
+    }
+}
+
+/// A board shared by someone else may name a team library on any server: listing, picking and
+/// placing a sticker of another library doesn't contact it until you add or check it (#1097).
+#[test]
+fn stickers_ask_no_team_library_you_never_added_or_checked() {
+    const TEAM: &str = "ws://elsewhere.example:9/?file=f&token=secret";
+    let path = library_file("Kit", &["Heart"], &[], Marked::Page);
+    let (mut s, lib) = board_with(&path);
+    let team = LibraryLink { id: "team".into(), name: "Team kit".into(), path: TEAM.into(), version: 1, ..Default::default() };
+    s.doc_mut().unwrap().libraries_mut().enabled.insert(0, team);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    s.live.install(Box::new(Wire(sent.clone())));
+    assert!(names(&s.execute("board.stickers", &json!({})).unwrap()).contains(&"Heart".to_string()));
+    s.execute("board.stickers", &json!({"recents": true, "query": "he"})).unwrap();
+    s.execute("tool.stamp", &json!({"component": "Heart", "library": lib})).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Down, 100.0, 100.0, 1.0)).unwrap();
+    s.pointer(&PointerEvent::at(PointerKind::Up, 100.0, 100.0, 1.0)).unwrap();
+    s.execute("board.sticker", &json!({"component": "Heart"})).unwrap();
+    assert_eq!(library_stickers(&s).len(), 2);
+    assert!(sent.lock().unwrap().is_empty(), "no server was asked: {:?}", sent.lock().unwrap());
+    // Once you check it, it is asked like any team library you use.
+    s.allow_library(TEAM);
+    s.execute("board.stickers", &json!({})).unwrap();
+    assert_eq!(*sent.lock().unwrap(), [TEAM.to_string()]);
 }
 
 #[test]
