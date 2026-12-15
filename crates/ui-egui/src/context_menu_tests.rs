@@ -390,3 +390,56 @@ fn the_inspect_header_copies_the_selected_layers_link() {
     assert_eq!(rect.link().parse::<figcraft_doc::NodeId>(), Ok(rect));
     assert_eq!(u.app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Link copied"));
 }
+
+#[test]
+fn the_context_menu_moves_selected_layers_to_another_page() {
+    let mut s = Session::new();
+    let source = s.page().unwrap();
+    let destination = id(&s.execute("page.add", &json!({})).unwrap());
+    s.execute("page.rename", &json!({"id": destination, "name": "Destination page"})).unwrap();
+    s.execute("page.select", &json!({"id": source})).unwrap();
+    let a = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 60})).unwrap());
+    let b = id(&s.execute("frame.create", &json!({"x": 150, "y": 0, "width": 100, "height": 60})).unwrap());
+    let c = id(&s.execute("frame.create", &json!({"x": 300, "y": 0, "width": 100, "height": 60})).unwrap());
+    let source = s.page().unwrap();
+    s.set_selection(vec![a, b]);
+    let mut u = Ui::new(s);
+    u.frame(vec![]);
+    u.app.ui.context_menu = Some((Pos2::new(700.0, 300.0), vec![a, b]));
+    u.frame(vec![]);
+    let at = text_center(&flat(&u.frame_output(vec![]).shapes), "Move to page");
+    u.button(at, true);
+    u.button(at, false);
+    assert!(matches!(&u.app.ui.menu_input, Some(crate::dialogs::MenuInput::MoveToPage { ids, .. }) if ids == &[a, b]));
+    u.app.session.set_selection(vec![c]);
+    u.app.ui.pages_open = false;
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let at = text_center(&flat(&u.frame_output(vec![]).shapes), "Destination page");
+    u.button(at, true);
+    u.button(at, false);
+    let doc = u.app.session.doc().unwrap();
+    for layer in [a, b] {
+        assert_eq!(doc.node(layer).unwrap().parent, Some(destination));
+    }
+    assert_eq!(doc.node(c).unwrap().parent, Some(source));
+}
+
+#[test]
+fn copy_as_opens_with_a_move_to_page_destination() {
+    let mut s = Session::new();
+    s.execute("page.add", &json!({})).unwrap();
+    let f = id(&s.execute("frame.create", &json!({"width": 300, "height": 200})).unwrap());
+    let mut u = Ui::new(s);
+    u.frame(vec![]);
+    u.app.ui.context_menu = Some((Pos2::new(700.0, 300.0), vec![f]));
+    // The menu measures its rows before it switches to scrolling.
+    u.frame(vec![]);
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(has_text(&shapes, "Move to page"));
+    let at = text_center(&shapes, "Copy as");
+    u.button(at, true);
+    u.button(at, false);
+    assert!(has_text(&flat(&u.frame_output(vec![]).shapes), "Copy as CSS"));
+}

@@ -237,7 +237,11 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "text.link" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Link(String::new())),
         "vector.offset" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Offset(0.0)),
         "vector.simplify" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Simplify(crate::dialogs::SIMPLIFY_DEFAULT)),
-        "object.moveToPage" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MoveToPage),
+        "object.moveToPage" => {
+            if let Ok(ds) = app.session.ds() {
+                app.ui.menu_input = Some(crate::dialogs::MenuInput::MoveToPage { doc: ds.uid, page: ds.page, ids: app.session.selection() });
+            }
+        }
         "motion.fromStates" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MotionFromStates),
         // The description is typed in the Agent tab's composer.
         #[cfg(not(target_arch = "wasm32"))]
@@ -774,6 +778,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                 });
                 let crop = images && sel.len() == 1;
                 let copy_link = i18n::command("edit.copyLink", "Copy link to selection");
+                let move_to_page = i18n::command("object.moveToPage", "Move to page");
                 let mut entries: Vec<(&str, &str)> = if has_sel {
                     vec![
                         (tr("Copy"), "edit.copy"),
@@ -821,6 +826,12 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                         (tr("Pixel grid"), "view.pixelGrid"),
                     ]
                 };
+                if has_sel
+                    && app.session.ds().is_ok_and(|ds| ds.doc.pages.iter().any(|&p| p != ds.page && !ds.doc.is_divider(p)))
+                    && let Some(at) = entries.iter().position(|e| e.1 == "arrange.back")
+                {
+                    entries.insert(at + 1, (&move_to_page, "object.moveToPage"));
+                }
                 if let Some(label) = section_toggle
                     && let Some(at) = entries.iter().position(|e| e.1 == "object.toggleLock")
                 {

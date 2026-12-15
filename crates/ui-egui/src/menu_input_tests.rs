@@ -36,11 +36,13 @@ fn preference_actions_open_preferences_without_changing_values() {
 #[test]
 fn menu_entries_collect_required_arguments_before_running() {
     let mut ui = Ui::new(Session::new());
+    let ds = ui.app.session.ds().unwrap();
+    let move_to_page = MenuInput::MoveToPage { doc: ds.uid, page: ds.page, ids: ui.app.session.selection() };
     for (id, expected) in [
         ("text.link", MenuInput::Link(String::new())),
         ("vector.offset", MenuInput::Offset(0.0)),
         ("vector.simplify", MenuInput::Simplify(SIMPLIFY_DEFAULT)),
-        ("object.moveToPage", MenuInput::MoveToPage),
+        ("object.moveToPage", move_to_page),
         ("motion.fromStates", MenuInput::MotionFromStates),
     ] {
         ui.app.ui.menu_input = None;

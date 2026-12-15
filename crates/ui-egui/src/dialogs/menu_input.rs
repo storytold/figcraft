@@ -7,7 +7,11 @@ pub enum MenuInput {
     Offset(f64),
     /// How much Simplify vector simplifies, 0 (least) to 100 (most); see [`simplify_tolerance`].
     Simplify(f64),
-    MoveToPage,
+    MoveToPage {
+        doc: u64,
+        page: figcraft_doc::NodeId,
+        ids: Vec<figcraft_doc::NodeId>,
+    },
     /// The frame Motion keys the selected frame's layers towards (`motion.fromStates`).
     MotionFromStates,
     /// What to export `page`'s timeline (at `fps`) in the file `doc` (a document uid) as a GIF
@@ -72,12 +76,17 @@ fn states_keyed(app: &mut FigApp, out: &serde_json::Value) {
 /// command so the same validation and undo behaviour apply as for programmatic callers.
 pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
     let Some(mut input) = app.ui.menu_input.take() else { return };
+    if let MenuInput::MoveToPage { doc, page, .. } = &input
+        && !app.session.ds().is_ok_and(|ds| ds.uid == *doc && ds.page == *page)
+    {
+        return;
+    }
     let t = Tokens::get(ctx);
     let title = match &input {
         MenuInput::Link(_) => i18n::command("text.link", "Create link"),
         MenuInput::Offset(_) => i18n::command("vector.offset", "Offset path"),
         MenuInput::Simplify(_) => i18n::command("vector.simplify", "Simplify vector"),
-        MenuInput::MoveToPage => i18n::command("object.moveToPage", "Move to page"),
+        MenuInput::MoveToPage { .. } => i18n::command("object.moveToPage", "Move to page"),
         MenuInput::MotionFromStates => i18n::command("motion.fromStates", "Keyframes from two states"),
         MenuInput::GifExport { .. } => tr("Export as GIF").into(),
     };
@@ -128,7 +137,7 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                     }
                 });
             }
-            MenuInput::MoveToPage => {
+            MenuInput::MoveToPage { ids, .. } => super::scrolling_body(ui, |ui| {
                 let mut choices = 0;
                 if let Ok(ds) = app.session.ds() {
                     for &page in &ds.doc.pages {
@@ -138,7 +147,7 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                         if let Some(node) = ds.doc.node(page)
                             && crate::widgets::button(ui, &node.name, false, true).clicked()
                         {
-                            action = Some(("object.moveToPage", json!({"page": page})));
+                            action = Some(("object.moveToPage", json!({"ids": ids, "page": page})));
                         }
                         choices += 1;
                     }
@@ -146,7 +155,7 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                 if choices == 0 {
                     crate::widgets::label(ui, tr("No other pages"), t.text_secondary);
                 }
-            }
+            }),
             MenuInput::MotionFromStates => match (state_frame(app), app.session.ds()) {
                 (Some(from), Ok(ds)) => {
                     crate::widgets::label(ui, tr("Animate the selected frame's layers to the frame:"), t.text_secondary);
@@ -215,7 +224,9 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
     });
     if let Some((doc, page, node, rate)) = gif_at {
         crate::menus::export_motion_gif_at(app, doc, page, node, rate);
-    } else if let Some((id, params)) = action {
+    } else if let Some((id, params)) = action
+        && !crate::menus::dev_mode_refuses(app, id)
+    {
         let from_states = id == "motion.fromStates";
         if let Some(out) = app.run(id, params)
             && from_states
