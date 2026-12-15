@@ -121,7 +121,7 @@ pub fn matching_stickers(libraries: &[StickerLibrary], query: &str) -> Vec<Stick
         .iter()
         .filter_map(|l| {
             let stickers: Vec<LibrarySticker> = l.stickers.iter().filter(|k| sticker_matches(&k.name, query)).cloned().collect();
-            (!stickers.is_empty()).then(|| StickerLibrary { stickers, ..l.clone() })
+            (!stickers.is_empty()).then(|| StickerLibrary { id: l.id.clone(), name: l.name.clone(), library: l.library.clone(), stickers })
         })
         .collect()
 }

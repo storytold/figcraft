@@ -222,8 +222,10 @@ mod tests {
         before.execute("file.newBoard", &json!({})).unwrap();
         before.execute("board.sticker", &json!({"name": "sun"})).unwrap();
         before.execute("board.sticker", &json!({"name": "rocket"})).unwrap();
-        let kept = KeptStickerRecents::new(&Session::new().prefs);
+        let mut kept = KeptStickerRecents::new(&Session::new().prefs);
         let written = kept.changed(&before.prefs).expect("placing them changed the list");
+        kept.written(written.clone());
+        assert_eq!(kept.changed(&before.prefs), None, "written once");
         let mut after = Session::new();
         restore_sticker_recents(&mut after, Some(written));
         assert_eq!(after.prefs.sticker_recents, before.prefs.sticker_recents);
