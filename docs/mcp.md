@@ -755,7 +755,9 @@ whatever FigCraft's settings say, as above.
   `path` ending in `.webm`, or Motion timeline as WebM video in File ▸ Export…) draws the same
   frames as the MP4 (see Motion as video below), refused for the same reasons, and writes them as
   a VP9 video in a WebM file, BT.709, each frame lasting 1/fps so the file's duration counts the
-  last one. It holds pictures only: the page's audio tracks are left out, and `warnings` says so.
+  last one. The page's audio tracks are mixed in as the MP4's are, as Opus (48 kHz stereo); a
+  track left out is named in `warnings`. With sound, the last frame ends with the timeline (cut
+  short when the timeline ends between frames), so picture and sound end together.
   A frame is drawn as a PNG export with `contentsOnly` and `includeBoundingBox` draws it, at
   `scale` (default 1), or at `size` (`2x`, `512w`, `512h`, taken over `scale` as `file.export`
   takes it, the width or height being the whole video's). Returns
@@ -825,9 +827,15 @@ whatever FigCraft's settings say, as above.
   duration (a looping timeline plays once), every track and clip evaluated at that frame's time.
   Each frame is drawn as a PNG export at `scale` (default 1, up to 64) draws the page's top-level
   layers, or `node`, in sRGB over white (a video has no transparency), over one area that holds
-  every frame, so a layer that moves stays in the picture. It answers
-  `{format, frames, fps, duration (ms), width, height}` with `path` and `bytes`, or base64 `data`
-  without `path`. Refused with the reason, before anything is drawn: when nothing there is
+  every frame, so a layer that moves stays in the picture. The page's audio tracks (`motion.audio`)
+  are mixed into the video as AAC (48 kHz stereo) the way the preview plays them: each track's kept
+  part (`trimIn` to `trimOut`) from its `start`, at its `volume`, over the timeline's duration and
+  cut at its end. Each file is decoded as the timeline reaches its track, so any number of tracks
+  of any length fit. A track whose file is missing or can't be read is left out, one whose file
+  stops being readable partway, or ends before its trim does, stops there, and one whose trim starts past its file's end is
+  silent; each is named in `warnings`. A page without audio has no sound track. It
+  answers `{format, frames, fps, duration (ms), width, height}` (and `warnings` when a track was
+  left out or cut) with `path` and `bytes`, or base64 `data` without `path`. Refused with the reason, before anything is drawn: when nothing there is
   animated, past 3600 frames, past 2 billion pixels over all frames, with a side past 8192 pixels,
   and in the browser version, which has no video encoder. In the desktop window the export runs
   on a background thread, so the window stays responsive and the call answers when the file is
@@ -1999,7 +2007,8 @@ playhead with it. Elsewhere they keep their place and timing but are silent, and
 add sound files either) or "Silent: no sound output" (no output device, or it stopped). A file
 that can't be decoded says "Can't be played", as does one that doesn't fit in the memory the preview
 keeps for decoded sound (256 MiB, about 11 minutes of 48 kHz sound across a page's tracks); it
-plays once deleting other tracks makes room. Sound isn't part of any export yet.
+plays once deleting other tracks makes room. The MP4 and WebM exports carry the tracks' sound,
+mixed the same way (see Motion as video and Motion as WebM video above); the desktop builds only.
 
 `motion.audio {path | data, name?, page?, start?}` adds a track (`data` is base64; `page` is the
 current page when left out; `start` in ms), `motion.audioUpdate {id, page?, start?, trimIn?,
