@@ -115,6 +115,18 @@ fn toggle_mark(app: &FigApp, ctx: &egui::Context, id: NodeId) {
     ctx.data_mut(|d| d.insert_temp(marks_id(), marks));
 }
 
+/// Delete with layers of the smart selection marked removes only those, and the rest close the
+/// gaps; `false` when no ring is marked (or shown), so Delete goes on as usual.
+pub fn delete_marked(app: &mut FigApp, ctx: &egui::Context) -> bool {
+    let marked = marked(app, ctx);
+    let ids = app.session.selection();
+    if marked.is_empty() || !available(app) || reorder_layout(app, ctx, &ids).is_none() {
+        return false;
+    }
+    app.run("edit.delete", json!({"ids": marked, "closeGaps": ids}));
+    true
+}
+
 #[derive(Clone)]
 enum Action {
     /// `value` is the spacing at the press. When every visible gap along the axis is the same, a

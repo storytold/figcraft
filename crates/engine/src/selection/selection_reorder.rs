@@ -158,6 +158,22 @@ impl ReorderLayout {
             rest.splice(at..at, block);
             order = rest;
         }
+        self.place(&order)
+    }
+
+    /// Where the layers left after removing `removed` go when they close up: each, in visual
+    /// order, takes the next cell from the start, with the gaps kept. `None` when a removed layer
+    /// is not one of the slots.
+    pub fn closed_positions(&self, removed: &[NodeId]) -> Option<Vec<(NodeId, Point)>> {
+        if !removed.iter().all(|r| self.slots.iter().any(|(id, _)| id == r)) {
+            return None;
+        }
+        let order: Vec<_> = self.slots.iter().filter(|(id, _)| !removed.contains(id)).copied().collect();
+        self.place(&order)
+    }
+
+    /// The positions of `order`, laid out in the first `order.len()` cells.
+    fn place(&self, order: &[(NodeId, Rect)]) -> Option<Vec<(NodeId, Point)>> {
         // Each layer fills the next occupied cell; a track is as long as its longest layer.
         let mut widths = vec![0.0_f64; self.columns.len()];
         let mut heights = vec![0.0_f64; self.rows.len()];

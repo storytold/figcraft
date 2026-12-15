@@ -380,3 +380,40 @@ fn rows_and_columns_with_offsets_across_them_keep_their_offsets_and_gaps() {
         assert_eq!([at(&s, ids[1]), at(&s, ids[0]), at(&s, ids[2])], [(0., 10.), (70., 0.), (140., 5.)]);
     }
 }
+
+#[test]
+fn deleting_marked_layers_closes_the_gaps_and_one_undo_restores_all() {
+    for vertical in [false, true] {
+        let mut s = Session::new();
+        let mut ids = vec![];
+        for at in [0., 62., 124., 186., 248.] {
+            ids.push(if vertical { rect(&mut s, 0., at, 50., 50., None) } else { rect(&mut s, at, 0., 50., 50., None) });
+        }
+        s.execute("select.set", &json!({"ids":ids})).unwrap();
+        let before = s.doc().unwrap().clone();
+        let at = |s: &Session, id| if vertical { xy(s, id).1 } else { xy(s, id).0 };
+        let r = s.execute("edit.delete", &json!({"ids":[ids[3],ids[1]],"closeGaps":ids})).unwrap();
+        assert_eq!(r["deleted"].as_array().unwrap().len(), 2);
+        let doc = s.doc().unwrap();
+        assert!(!doc.contains(ids[1]) && !doc.contains(ids[3]));
+        let left = [ids[0], ids[2], ids[4]];
+        // In order, with the 12 px gaps of the selection.
+        assert_eq!(left.map(|id| at(&s, id)), [0., 62., 124.]);
+        assert_eq!(s.selection(), left);
+        s.undo().unwrap();
+        assert_eq!(s.doc().unwrap(), &before);
+    }
+}
+
+#[test]
+fn closing_gaps_refuses_layers_outside_the_selection_or_uneven_gaps() {
+    let mut s = Session::new();
+    let ids: Vec<_> = [0., 62., 124.].into_iter().map(|x| rect(&mut s, x, 0., 50., 50., None)).collect();
+    let other = rect(&mut s, 0., 300., 50., 50., None);
+    let far = rect(&mut s, 250., 0., 50., 50., None);
+    let before = s.doc().unwrap().clone();
+    assert!(s.execute("edit.delete", &json!({"ids":[other],"closeGaps":ids})).is_err());
+    assert!(s.execute("edit.delete", &json!({"ids":[ids[1]],"closeGaps":[ids[0],ids[1],ids[2],far]})).is_err());
+    assert!(s.execute("edit.delete", &json!({"ids":[ids[1]],"closeGaps":"no"})).is_err());
+    assert_eq!(s.doc().unwrap(), &before);
+}
