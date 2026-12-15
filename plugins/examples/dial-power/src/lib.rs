@@ -286,6 +286,51 @@ fn mask_factor_at(clip: &MaskClip, px: f64, py: f64) -> MaskFactor {
     }
 }
 
+/// One paint over a sample state (see [`estimate`]): transparent
+/// changes nothing, an opaque solid replaces an unknown sample, any
+/// other solid composites over a known one, unknown paint makes the
+/// sample unknown.
+fn composite_over(state: Sample, eff: LayerPaint) -> Sample {
+    match (state, &eff) {
+        (_, LayerPaint::Transparent) => state,
+        (Sample::Unknown, LayerPaint::Solid(c)) if c.a >= 1.0 => Sample::Known(*c),
+        (Sample::Unknown, _) => Sample::Unknown,
+        (Sample::Known(d), LayerPaint::Solid(c)) => Sample::Known(over(d, *c)),
+        (Sample::Known(_), LayerPaint::Unknown) => Sample::Unknown,
+        (Sample::Outside, _) => Sample::Outside,
+        (Sample::Known(d), LayerPaint::StrokeBand { .. }) => Sample::Known(d),
+    }
+}
+
+/// A paint run's composited result (over transparent black) applied
+/// to the sample below the run. The renderer masks the composited
+/// layer once (`draw_masked`), so coverage scales the run's alpha
+/// here — never each child in turn. An unmasked run applies at full
+/// strength; a run that paints nothing, or is masked to nothing,
+/// leaves the sample below untouched.
+fn apply_run(state: Sample, run: Sample, factor: Option<MaskFactor>) -> Sample {
+    if let Sample::Known(c) = run
+        && c.a <= 0.0
+    {
+        return state;
+    }
+    match factor {
+        None => match run {
+            Sample::Known(c) => composite_over(state, LayerPaint::Solid(c)),
+            _ => Sample::Unknown,
+        },
+        Some(MaskFactor::Known(f)) if f <= 0.0 => state,
+        Some(MaskFactor::Known(f)) => match run {
+            Sample::Known(mut c) => {
+                c.a = (c.a * f).clamp(0.0, 1.0);
+                composite_over(state, LayerPaint::Solid(c))
+            }
+            _ => Sample::Unknown,
+        },
+        Some(MaskFactor::Unknown) => Sample::Unknown,
+    }
+}
+
 /// The coverage paint of mask node `node`, from its own paint ignoring
 /// `showMask` (an unshown mask still masks with its full paint; the
 /// host emits `maskType` only on mask layers, `alpha` by default).
@@ -296,7 +341,13 @@ fn mask_paint(node: &Value, paint: LayerPaint) -> MaskPaint {
     }
     let factor = |c: Rgba| {
         let f = if luminance { c.a * (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255.0 } else { c.a };
-        MaskPaint::Factor(f.clamp(0.0, 1.0))
+        // The renderer's mask is 8-bit, so coverage steps by 1/255
+        // (tiny-skia rounds alpha, ceils luminance): that keeps an
+        // opaque white luminance mask at exactly full coverage (the
+        // unrounded weights sum to 0.9999999999999999, which would
+        // fail the opaque-replacement check above).
+        let steps = f.clamp(0.0, 1.0) * 255.0;
+        MaskPaint::Factor((if luminance { steps.ceil() } else { steps.round() }) / 255.0)
     };
     match paint {
         LayerPaint::Solid(c) => factor(c),
@@ -417,25 +468,21 @@ fn estimate(frame: &Value) -> Result<Value> {
             }
             for (rs, re) in &runs {
                 let mut clip: Option<MaskClip> = None;
+                // The run's own composite, over transparent black: the
+                // mask (when the run has one) scales this result once,
+                // in `apply_run` below — as `draw_masked` does.
+                let mut run_state = Sample::Known(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 });
                 for kid in &kid_paints[*rs..*re] {
                     let own_mask = kid.mask.is_some();
                     if let Some(m) = kid.mask {
                         clip = Some(m);
                     }
                     // The mask's own (shown) paint draws beneath its
-                    // content, gated only by its shape; layers above it
-                    // are scaled by the mask's coverage at this sample.
-                    let factor = if own_mask {
-                        if let Some(c) = clip
-                            && !in_shape(px, py, c.bounds, c.ellipse)
-                        {
-                            continue;
-                        }
-                        None
-                    } else {
-                        clip.map(|c| mask_factor_at(&c, px, py))
-                    };
-                    if matches!(factor, Some(MaskFactor::Known(f)) if f <= 0.0) {
+                    // content, gated only by its shape and unscaled.
+                    if own_mask
+                        && let Some(c) = clip
+                        && !in_shape(px, py, c.bounds, c.ellipse)
+                    {
                         continue;
                     }
                     let eff = match kid.paint {
@@ -455,36 +502,14 @@ fn estimate(frame: &Value) -> Result<Value> {
                             paint
                         }
                     };
-                    // Coverage scales a solid's alpha (a 0 factor was
-                    // skipped above, 1 leaves the paint untouched); an
-                    // unknown factor makes any contribution unpriceable.
-                    let eff = match factor {
-                        None | Some(MaskFactor::Known(1.0)) => eff,
-                        Some(MaskFactor::Known(f)) => match eff {
-                            LayerPaint::Solid(mut c) => {
-                                c.a = (c.a * f).clamp(0.0, 1.0);
-                                LayerPaint::Solid(c)
-                            }
-                            other => other,
-                        },
-                        Some(MaskFactor::Unknown) => {
-                            if matches!(eff, LayerPaint::Transparent) {
-                                eff
-                            } else {
-                                LayerPaint::Unknown
-                            }
-                        }
-                    };
-                    state = match (state, &eff) {
-                        (_, LayerPaint::Transparent) => state,
-                        (Sample::Unknown, LayerPaint::Solid(c)) if c.a >= 1.0 => Sample::Known(*c),
-                        (Sample::Unknown, _) => Sample::Unknown,
-                        (Sample::Known(d), LayerPaint::Solid(c)) => Sample::Known(over(d, *c)),
-                        (Sample::Known(_), LayerPaint::Unknown) => Sample::Unknown,
-                        (Sample::Outside, _) => Sample::Outside,
-                        (Sample::Known(d), LayerPaint::StrokeBand { .. }) => Sample::Known(d),
-                    };
+                    if own_mask {
+                        state = composite_over(state, eff);
+                    } else {
+                        run_state = composite_over(run_state, eff);
+                    }
                 }
+                let factor = clip.map(|c| mask_factor_at(&c, px, py));
+                state = apply_run(state, run_state, factor);
             }
             if frame_opacity <= 0.0 {
                 state = Sample::Known(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 });
@@ -1127,6 +1152,67 @@ mod tests {
         });
         let out = estimate(&masked_white(group)).expect("estimate");
         assert_eq!(pct_of(&out, "unknownPct"), 100.0, "a group mask's coverage is unpriceable here");
+        assert!(out["nonblackPct"].is_null());
+    }
+
+    #[test]
+    fn mask_coverage_applies_once_to_the_composited_run() {
+        // The renderer composites the masked run into one layer and
+        // masks that result once: two overlapping opaque white
+        // children under a 50% alpha mask render at 50% white over
+        // black (~127), not 75% from scaling each child in turn.
+        let mask = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "opacity": 0.5, "fills": [solid("#000000")],
+            "absoluteBounds": full(),
+        });
+        let mut frame = dial(mask.clone());
+        frame["children"] = json!([mask.clone(), layer(11, "w1", solid("#FFFFFF"), full()), layer(12, "w2", solid("#FFFFFF"), full()),]);
+        let out = estimate(&frame).expect("estimate");
+        assert!(pct_of(&out, "nonblackPct") > 99.0, "the composited white layer shows at half coverage");
+        assert_eq!(pct_of(&out, "brightPct"), 0.0, "~127 grey is below the bright box");
+        let apl = pct_of(&out, "aplLinearPct");
+        assert!((15.0..=30.0).contains(&apl), "APL of one 50% application ~21, got {apl}");
+
+        // An opaque black child over white, masked at 50% over black:
+        // the composited layer is black, so nothing shows — per-child
+        // scaling would leave visible grey behind.
+        frame["children"] = json!([mask, layer(11, "w", solid("#FFFFFF"), full()), layer(12, "b", solid("#000000"), full())]);
+        let out = estimate(&frame).expect("estimate");
+        assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "the black top of the masked layer hides everything");
+        assert_eq!(pct_of(&out, "aplLinearPct"), 0.0);
+    }
+
+    #[test]
+    fn an_opaque_white_luminance_mask_keeps_full_coverage() {
+        // Opaque white luminance is full coverage (the renderer's
+        // 8-bit mask reads 255): opaque white content under it
+        // replaces an unknown gradient frame instead of staying
+        // unpriceable at coverage 0.9999999999999999.
+        let mask = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "maskType": "luminance", "fills": [solid("#FFFFFF")],
+            "absoluteBounds": full(),
+        });
+        let mut frame = masked_white(mask);
+        frame["fills"] = json!([{"type": "gradientLinear"}]);
+        let out = estimate(&frame).expect("estimate");
+        assert_eq!(pct_of(&out, "unknownPct"), 0.0, "full coverage replaces the unknown frame");
+        assert!(pct_of(&out, "nonblackPct") > 99.0);
+        assert!(pct_of(&out, "brightPct") > 99.0);
+
+        // At partial coverage the same stack stays unknown: a 50%
+        // alpha mask over white content on a gradient cannot price
+        // what the gradient contributes.
+        let half = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "opacity": 0.5, "fills": [solid("#000000")],
+            "absoluteBounds": full(),
+        });
+        let mut frame = masked_white(half);
+        frame["fills"] = json!([{"type": "gradientLinear"}]);
+        let out = estimate(&frame).expect("estimate");
+        assert_eq!(pct_of(&out, "unknownPct"), 100.0, "partial coverage cannot replace the gradient");
         assert!(out["nonblackPct"].is_null());
     }
 }

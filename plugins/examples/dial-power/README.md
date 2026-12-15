@@ -28,9 +28,11 @@ order, and the report carries the team's usual measures —
   stroke) paints nothing. Fills within a layer composite in order (layer
   opacity applies once, afterwards); the frame's `reverseZ` stacking is
   honoured at paint-run granularity (a mask and the layers above it form
-  one run; `reverseZ` reverses runs), and layers above a mask are
-  scaled by the mask's coverage at each sample, as the renderer applies
-  it: a **vector** mask counts its shape (bounds, or ellipse) fully
+  one run; `reverseZ` reverses runs), and the layers above a mask
+  composite into one layer whose result is then scaled **once** by the
+  mask's coverage at each sample, as the renderer applies it (in its
+  8-bit mask steps, so an opaque white luminance mask is full
+  coverage): a **vector** mask counts its shape (bounds, or ellipse) fully
   whatever its paint or opacity; an **alpha** mask (the default)
   scales by its painted alpha (composited fill alpha × layer opacity);
   a **luminance** mask scales by that alpha times its painted
