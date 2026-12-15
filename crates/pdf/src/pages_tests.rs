@@ -175,6 +175,32 @@ fn a_page_tree_naming_a_missing_page_is_refused() {
     }
 }
 
+/// A PDF whose page tree loops beside a readable page: `kids` of the root (object 2), with page 3
+/// and branches 4 and 5 of `branch4` and `branch5`'s kids.
+fn looped_pdf(kids: &str, branch4: &str, branch5: &str) -> Vec<u8> {
+    let branch = |kids: &str| format!("<</Type/Pages/Parent 2 0 R/Kids[{kids}]/Count 1>>").into_bytes();
+    let objects = [
+        b"<</Type/Catalog/Pages 2 0 R>>".to_vec(),
+        format!("<</Type/Pages/Kids[{kids}]/Count 2>>").into_bytes(),
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]>>".to_vec(),
+        branch(branch4),
+        branch(branch5),
+    ];
+    pdf_from(&objects, "")
+}
+
+#[test]
+fn a_page_tree_that_loops_is_refused() {
+    // A branch naming the root above it; two branches naming each other, one also named by the
+    // root, so a walk that skips what it has seen would miss the loop.
+    for (kids, branch4, branch5) in [("3 0 R 4 0 R", "2 0 R", ""), ("3 0 R 4 0 R 5 0 R", "5 0 R", "4 0 R")] {
+        assert_eq!(page_pictures(&looped_pdf(kids, branch4, branch5), 5, NO_BUDGET).unwrap_err(), PagesError::Damaged, "{kids}");
+    }
+    // A branch named twice without a loop is the reader's to skip, not a damaged file.
+    let twice = looped_pdf("3 0 R 4 0 R 5 0 R", "5 0 R", "3 0 R");
+    assert!(page_pictures(&twice, 5, NO_BUDGET).is_ok());
+}
+
 /// RC4 of `data` under `key`.
 fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut s: Vec<u8> = (0..=255).collect();

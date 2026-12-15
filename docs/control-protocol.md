@@ -180,6 +180,8 @@ as the user (the name from Preferences).
 With `"onError": "continue"` in its params, `command.batch` rolls back only the steps that fail,
 runs the rest and returns one `{step, command, ok, result}` or `{step, command, ok, error}` object
 per step; the request succeeds even when some steps fail (see [MCP server](mcp.md)).
+In a live session's file, `edit.undo` and `edit.redo` are refused inside a batch: they reach
+collaborators at once, so a batch that failed later could not take them back.
 
 `file.refresh {automatic?}` reloads externally changed native files that have no local edits, gestures,
 text/version previews, live session or open branch tabs. It keeps tab identity, view, and any
@@ -271,8 +273,10 @@ structure. `characters` is cut after 120 characters (Unicode scalars), with ASCI
 only when longer. When `visible` is selected (by either option), every node has an explicit
 boolean; without options the output stays sparse. `outline: true` with `fields` is an error;
 `outline: false` with `fields` is allowed. Document metadata is unchanged. Through
-`engine.execute`, the engine command `node.get` takes the same options but no `depth`; it always
-returns one level of children.
+`engine.execute` (and from a plug-in), the engine command `node.get` takes the same options,
+`depth` included (default 1, at most 64); a negative or fractional `depth` is an error. `depth: 0`
+returns the layer alone, with `childCount` in place of its children, so a reply stays small
+however many children the layer has.
 
 ```json
 {"id":5,"method":"document.inspect","params":{"depth":6,"outline":true}}
@@ -342,8 +346,8 @@ popover has Local network chosen and Advanced open (`local`, `advanced`), and wh
 document can't be edited now (`readOnly`: the "View only", "Can comment" or "Publishing" reason, else null); the
 session itself is `engine.execute {command: "collab.peers"}` (sharing with a join code, hosting,
 joining and publishing are `collab.share`, `collab.host`, `collab.join` and `collab.publish`, opening invite links `collab.registerLinks`,
-see [mcp.md](mcp.md#live-sessions)). The app also joins the invite link it
-was started with (`figcraft "figcraft://join?…"`). `online` is the home screen's Online section:
+see [mcp.md](mcp.md#live-sessions)). An invite link the app was
+started with (`figcraft "figcraft://join?…"`) only opens the Join dialog, and the person confirms the join. `online` is the home screen's Online section:
 whether it shows (`open`), your online files as its rows read (`files: [{file, name, detail,
 shared, state, hasOwnerToken}]`; never a token or a link of yours), whether the servers are being
 asked (`checking`), how many couldn't say (`problems`), and the file whose removal is being
@@ -418,7 +422,7 @@ Invoke a menu item exactly like clicking it (this may open a dialog). Returns `{
 
 ### `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeFolder?, homeProjectsKind?, homeProjectsFilter?, homeProjectsView?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, mainMenu?, focusRegion?, colorPicker?, variables?, layerFilter?, collapseLayers?, exportPreview?, preview?, previewWindow?, presentScroll?, colorProfileDialog?, stylePicker?, stylePickerEdit?, stylePickerView?, iconGallery?, protoEditor?, contextMenu?, contextSelectLayer?, commentOpen?, commentDraft?, commentFilter?, commentSort?, commentSearch?, commentReply?, commentEdit?, presentComments?, devCompare?, devCompareMode?, devCompareSplit?, annotationFilter?, resetFrameStats?, pluginsWindow?, pluginsTab?, pluginConfirm?, pluginForm?, devCompareVersion?, versionCompare?, versionCompareMode?, notices?}`
 
-Switch panels and modes: `rightTab` `design|prototype|inspect`, `leftTab` `file|assets|plugins`, `theme`,
+Switch panels and modes: `rightTab` `design|prototype|inspect`, `leftTab` `file|assets|plugins|shapes` (`shapes`: the More shapes panel of a board), `theme`,
 `home` (bool), `homeSection` (`recents`, `online`, `templates`, or the project library's `projects`, `folders`, `favorites` or `folder`: which section the home screen shows, as `ui.inspect` reports it; opening
 `online` asks each server once what became of your online files), `homeFolder` (a project library folder id: its page shows),
 `homeProjectsKind` (`all|folders|design|board`), `homeProjectsFilter` (text: the library page's own filter) and `homeProjectsView`
@@ -552,9 +556,10 @@ again at the next start (see [ui-parity.md](ui-parity.md)); `figcraft --fresh`, 
 Shift as the app starts (Windows, macOS, X11), starts without them. `ui.inspect` reports it as `session`:
 
 - `saved`: the session kept now, `{windows: [{rect, scale, maximized, fullscreen, monitor, tabs: [{path}
-  | {server, file}, page, view: [cx, cy, zoom]], front, leftTab, rightTab, leftCollapsed,
-  panelWidths}]}`, the main window first. Tabs are saved files and your online files (their
-  server and id, never a token); documents never saved aren't in it.
+  | {server, file}, page, view: [cx, cy, zoom], group?], front, leftTab, rightTab, leftCollapsed,
+  panelWidths, groups?: [{name, color, folded}]}]}`, the main window first. Tabs are saved files and your online files (their
+  server and id, never a token); documents never saved aren't in it. A tab's `group` is its tab
+  group's place in its window's `groups`.
   `rect` and `monitor` are in the points of the screen the window was on, and `scale` is that
   screen's pixels a point, so a window comes back at the same place and size in pixels on a
   screen of another scale than the main window's. A session kept without `scale` is read in
@@ -582,6 +587,22 @@ the tab's place, on the page and at the view it was left at. When the server sti
 reached, the tab stays and says why. Closing the tab forgets it and calls off a retry on its way.
 Saved files that are gone are different: they are skipped and named in `missing`, as are online
 files no longer recorded on this computer or removed from their server.
+
+### Tab groups
+
+Tabs can be gathered in named, coloured groups that fold away behind their header in the tab bar.
+A group's tabs stay side by side; a tab that closes leaves its group, and a group with no tabs left
+is gone. Groups come back with the session. Tabs are named by their place among the open
+documents (as `doc.list` lists them):
+
+- `tabGroup.create {tabs, name?, color?, folded?}` → the group `{id, name, color, folded, tabs}`;
+  `color` is one of gray, blue, purple, pink, red, orange, yellow and green.
+- `tabGroup.add {group, tabs}`, `tabGroup.remove {tabs}` move tabs into a group and out of theirs.
+- `tabGroup.set {group, name?, color?, folded?, toggleFolded?}` names, colours, folds or unfolds it.
+- `tabGroup.ungroup {group}` ends the group; its tabs stay open.
+- `tabGroup.list {}` → `{groups}`.
+- `file.moveTab {from, to, group?}` moves a tab into a group (its id) or out of one (`null`); without
+  `group` it joins the group of the tabs either side of it.
 
 ## Example session (shell)
 

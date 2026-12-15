@@ -140,13 +140,12 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
         // comes with no position: the file then lands in the middle of the view, not at 0, 0.
         let pt = app.to_page(hover_pos.unwrap_or_else(|| app.canvas.rect.center()));
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped.png".into());
-        let picture = std::path::Path::new(&name)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| crate::colorpicker::IMAGE_FILES.contains(&e.to_ascii_lowercase().as_str()));
-        // A PDF places as its pages: it leaves the picker's image well to a picture after it.
-        let pdf = std::path::Path::new(&name).extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-        let (command, mut params) = match (if pdf { None } else { well.take() }, node.filter(|_| picture)) {
+        let ext = std::path::Path::new(&name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+        let picture = crate::colorpicker::IMAGE_FILES.contains(&ext.as_str());
+        // A CSV becomes a table, never a picker's image; a PDF places as its pages and leaves the
+        // well to a picture after it.
+        let to_well = if ext == "csv" || ext == "pdf" { None } else { well.take() };
+        let (command, mut params) = match (to_well, node.filter(|_| picture)) {
             (Some(params), _) => ("image.replace", params),
             (None, Some(n)) => {
                 node = None;
@@ -384,7 +383,10 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     if resp.hovered() {
         zoom_or_scroll(app, pos, zoom_delta, scroll, mods.shift);
     }
-    if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere) || crate::stamp_wheel::open(app) {
+    if zoom_tool(app, ui, resp, pos, mods, editing_text || typing_elsewhere)
+        || crate::stamp_wheel::open(app)
+        || crate::stamp_wheel::streaming(app, &ctx)
+    {
         return true;
     }
     // Middle-button (or side-button) / space panning.

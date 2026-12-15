@@ -118,6 +118,25 @@ fn damaged_files_and_design_files_are_refused_and_change_nothing() {
         assert!(err.contains("damaged"), "{err}");
     }
     assert_eq!(s.doc().unwrap().subtree(s.page().unwrap()).len(), before);
+    // A page tree with a branch leading back to its root, beside a page that reads.
+    let objects = [
+        "<</Type/Catalog/Pages 2 0 R>>",
+        "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>",
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]>>",
+        "<</Type/Pages/Parent 2 0 R/Kids[2 0 R]/Count 1>>",
+    ];
+    let mut looped = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    for (i, o) in objects.iter().enumerate() {
+        offsets.push(looped.len());
+        looped += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
+    }
+    let xref = looped.len();
+    looped += &format!("xref\n0 5\n0000000000 65535 f \n{}", offsets.iter().map(|o| format!("{o:010} 00000 n \n")).collect::<String>());
+    looped += &format!("trailer\n<</Size 5/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n");
+    let err = s.execute("board.placePdf", &json!({"data": base64::engine::general_purpose::STANDARD.encode(looped)})).unwrap_err().to_string();
+    assert!(err.contains("damaged"), "{err}");
+    assert_eq!(s.doc().unwrap().subtree(s.page().unwrap()).len(), before);
     let mut design = Session::new();
     design.execute("file.new", &json!({})).unwrap();
     let err = design.execute("board.placePdf", &json!({"data": pdf(&[(40.0, 40.0)])})).unwrap_err();
@@ -404,6 +423,33 @@ fn branches_showing_an_older_version_still_count_their_pages() {
         let theirs = branch_head(room.s(1), id).unwrap();
         assert!(mine.images.keys().eq(theirs.images.keys()), "everyone has the pages");
     }
+}
+
+#[test]
+fn archived_branches_still_count_their_pages() {
+    let limits = figcraft_collab::Limits { max_message_bytes: OPEN_SERVER_MESSAGE, ..Default::default() };
+    let mut room = Room::new_with_limits(board().doc().unwrap().clone(), 2, 47, limits);
+    room.settle();
+    let first = room.s(0).execute("branch.create", &json!({"name": "Scans"})).unwrap()["id"].as_str().unwrap().to_string();
+    room.settle();
+    let out = room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(2, 49)})).unwrap();
+    assert_eq!(ids(&out).len(), 2, "{out}");
+    room.settle();
+    // The server keeps the archived branch's pages.
+    room.s(0).execute("branch.archive", &json!({"id": first})).unwrap();
+    room.settle();
+    let second = room.s(0).execute("branch.create", &json!({"name": "More scans"})).unwrap()["id"].as_str().unwrap().to_string();
+    room.settle();
+    // Two pages fit one edit, but not beside the two the archived branch holds.
+    let out = room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(2, 50), "x": 0, "y": 700})).unwrap();
+    assert_eq!(ids(&out).len(), 1, "{out}");
+    assert!(out["warnings"][0].as_str().unwrap().contains("shared branches"), "{out}");
+    room.settle();
+    assert!(!room.s(0).message.as_deref().unwrap_or_default().contains("refused"), "{:?}", room.s(0).message);
+    let mine = branch_head(room.s(0), &second).unwrap();
+    assert_eq!(mine.images.len(), 1);
+    let theirs = branch_head(room.s(1), &second).unwrap();
+    assert!(mine.images.keys().eq(theirs.images.keys()), "everyone has the page");
 }
 
 #[test]

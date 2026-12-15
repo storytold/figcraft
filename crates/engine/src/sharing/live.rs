@@ -85,8 +85,11 @@ pub use types::{
 
 /// The view a follow last applied, and the canvas size it was fitted to: any other view means the
 /// user moved; another size (the canvas got its first size, or the window was resized) fits it again.
+/// `from` is the peer's viewport it showed: until that changes, news from the session (a cursor,
+/// a selection) leaves the view as it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FollowedView {
+    from: (NodeId, f64, f64, f64, f64),
     page: NodeId,
     cx: f64,
     cy: f64,
@@ -158,6 +161,10 @@ pub struct Live {
     /// a client replaced by a welcome inherits it for the same connection (and a signal that
     /// lands before its welcome isn't lost).
     pub server_reads_guid: bool,
+    /// The host reads groups' repeats (it said so with `ready_for(repeat)`), kept as
+    /// [`server_reads_guid`](Self::server_reads_guid) is: until then a repeat edit couldn't reach
+    /// it, so the app refuses one.
+    pub server_reads_repeat: bool,
     /// The hands raised for high-fives, yours among them (under your client id).
     pub hands: Hands,
     /// The branches of the session's file made or last updated from main in this session: every
@@ -546,8 +553,10 @@ impl Session {
 
     /// When tab `uid` is a shared branch's: the bytes, encoded as the server sends them, of the
     /// changes its server keeps for every shared branch of the file (each one's base against the
-    /// file, its head against its base: as the branch's open tab has it now, edits not yet synced
-    /// included). The server refuses a branch edit after which they pass one message.
+    /// file, its head against its base: an active one's as its open tab has it now, edits not yet
+    /// synced included). The server keeps merged and archived branches too (the ones it told this
+    /// client about, which have a history record here), and refuses a branch edit after which they
+    /// all pass one message.
     pub(crate) fn live_branch_list_bytes(&self, uid: u64) -> Option<usize> {
         let tab = self.docs.iter().find(|d| d.uid == uid)?;
         let (main, id) = tab.branch_of.as_ref()?;
@@ -561,6 +570,14 @@ impl Session {
             let base = figcraft_collab::diff_restoring(file, sb.base.document()).ok()?.changes;
             let head = figcraft_collab::diff_restoring(&sb.base, head).ok()?.changes;
             total = total.saturating_add(encoded(&base)?).saturating_add(encoded(&head)?);
+        }
+        let retired = self.docs.iter().find(|d| d.uid == *main)?.branches.iter().filter(|b| {
+            b.state != figcraft_format::BranchState::Active && !live.branch_replicas.contains_key(&b.id) && live.branch_histories.contains_key(&b.id)
+        });
+        for b in retired {
+            let base = figcraft_collab::diff_restoring(file, &b.base).ok()?;
+            let head = figcraft_collab::diff_restoring(&base.replica, &b.head).ok()?.changes;
+            total = total.saturating_add(encoded(&base.changes)?).saturating_add(encoded(&head)?);
         }
         Some(total)
     }

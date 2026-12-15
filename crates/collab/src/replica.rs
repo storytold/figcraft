@@ -46,6 +46,9 @@ pub struct Applied {
     /// nodes moved into, or created inside, a subtree this same batch then deletes (a pre-batch
     /// walk of the delete roots would miss both).
     pub deleted_guids: std::collections::BTreeMap<NodeId, figcraft_doc::NodeGuid>,
+    /// The repeat of each deleted group that had one, captured likewise: a restoration from a peer
+    /// that doesn't read repeats arrives without it, and the server puts it back.
+    pub deleted_repeats: std::collections::BTreeMap<NodeId, Box<figcraft_doc::Repeat>>,
     /// Changes skipped in [`Mode::Lenient`].
     pub skipped: usize,
 }
@@ -327,6 +330,9 @@ impl Replica {
                 for g in &gone {
                     if let Some(n) = self.doc.node(*g) {
                         out.deleted_guids.insert(*g, n.guid);
+                        if let Some(r) = &n.repeat {
+                            out.deleted_repeats.insert(*g, r.clone());
+                        }
                     }
                 }
                 self.doc.remove(*id).map_err(doc_err)?;

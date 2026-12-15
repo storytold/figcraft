@@ -239,6 +239,67 @@ impl Drop for Worker {
     }
 }
 
+/// Whether a connection of this kind can be sent a request with no tools at all ([`complete`]):
+/// only the HTTP endpoints, which are sent no tool definitions. A command-line agent can't be
+/// vouched for: each merges the person's own configuration into what FigCraft hands it (OpenCode's
+/// agents and MCP servers, Claude Code's hooks, Codex's shell and MCP servers), so what it may run
+/// is not FigCraft's to decide.
+pub fn answers_without_tools(kind: ApiKind) -> bool {
+    !kind.is_cli()
+}
+
+/// What [`complete`] answers when the model stopped at its answer length: the endpoint's own
+/// limit where none was asked for (an endpoint that reports no output limit isn't sent one).
+pub const CUT_SHORT: &str = "the model's answer was cut off at its length limit";
+
+/// One request on its own, outside any conversation and with no tools: the model's whole answer to
+/// `prompt`. A connection that can't be held to no tools ([`answers_without_tools`]) is refused
+/// before anything is sent; an answer the model stopped at its length limit is [`CUT_SHORT`], so
+/// the caller can ask for less at once. Setting `cancel` stops it.
+pub fn complete(provider: &Provider, system: &str, prompt: &str, cancel: &Arc<AtomicBool>) -> Result<String, String> {
+    match complete_partial(provider, system, prompt, cancel)? {
+        (_, true) => Err(CUT_SHORT.to_string()),
+        (text, false) => Ok(text),
+    }
+}
+
+/// [`complete`], keeping an answer the model stopped at its length limit: the text it gave, and
+/// whether it was cut off there, for a caller that can say what is wrong with the part it got.
+pub fn complete_partial(provider: &Provider, system: &str, prompt: &str, cancel: &Arc<AtomicBool>) -> Result<(String, bool), String> {
+    if !answers_without_tools(provider.kind) {
+        return Err(format!(
+            "{} runs with the tools of its own setup, so it isn't sent this request; connect a model with an API key in the Agent tab",
+            provider.kind.label()
+        ));
+    }
+    let http = http::Http::new();
+    let messages = [neutral::Message::user_text(prompt)];
+    let mut text = String::new();
+    let mut on_text = |t: &str| text.push_str(t);
+    let step = if provider.kind == ApiKind::OpenAiCompletions {
+        openai::stream(&http, provider, system, &messages, &[], "figcraft-one-request", &mut on_text, cancel)?
+    } else {
+        anthropic::stream(&http, provider, system, &messages, &[], "figcraft-one-request", &mut on_text, cancel)?
+    };
+    // OpenAI-compatible endpoints say "length", the Messages API "max_tokens".
+    let cut = matches!(step.stop.as_str(), "length" | "max_tokens");
+    Ok((if step.text.is_empty() { text } else { step.text }, cut))
+}
+
+/// `provider` sized for requests on their own ([`complete`]) with the instructions `system`, as
+/// the Agent tab sizes its own: the context window and output limit its endpoint reports for the
+/// model, else the connection's, the output limit kept to half of what the window leaves. The
+/// endpoint is asked once, within the Agent's deadline; one that doesn't answer leaves the
+/// connection's limits in use.
+pub fn sized_for_requests(provider: &Provider, system: &str) -> Provider {
+    let reported = if answers_without_tools(provider.kind) {
+        model_limits(&http::Http::with_deadline(session::LIMITS_DEADLINE), provider).unwrap_or_default()
+    } else {
+        ModelLimits::default()
+    };
+    session::sized(provider, reported, system.len())
+}
+
 /// The model ids an endpoint lists (`GET {base}/models`).
 pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
     if provider.kind.is_cli() {
@@ -316,6 +377,24 @@ fn history_present(path: &std::path::Path) -> bool {
         Err(e) => {
             log::warn!("can't check the saved conversation: {}", e.kind());
             false
+        }
+    }
+}
+
+#[cfg(test)]
+mod complete_tests {
+    use super::{ApiKind, Provider, complete};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_command_line_agent_is_never_started_for_a_request_without_tools() {
+        // Each merges the person's own setup (MCP servers, agents, hooks, a shell) into its run:
+        // refused before the program is looked for, so it can't run even where it is installed.
+        for kind in [ApiKind::ClaudeCode, ApiKind::Codex, ApiKind::OpenCode] {
+            let provider = Provider::new("Agent", kind, "");
+            let err = complete(&provider, "rules", "name these", &Arc::new(AtomicBool::new(false))).unwrap_err();
+            assert!(err.contains("tools of its own setup"), "{kind:?}: {err}");
         }
     }
 }

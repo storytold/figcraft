@@ -57,28 +57,52 @@ fn contents_found(dict: &craft_pdf::syntax::object::Dict) -> bool {
     dict.get::<Array>(CONTENTS).is_some_and(|a| a.iter::<Stream>().count() == a.raw_iter().count())
 }
 
-/// Whether every `/Kids` entry of the page tree `xref` holds is there: the reader leaves out one
-/// it can't find, so the file would place fewer pages than it has with no word of it. Walks the
-/// tree from the catalog as the reader does, each object once (an entry named twice, or a loop,
-/// is the reader's to skip). A tree the catalog doesn't lead to is left to the reader.
+/// Whether every `/Kids` entry of the page tree `xref` holds is there, and the tree has no loop:
+/// the reader leaves out an entry it can't find, and skips one leading back to a node above it, so
+/// the file would place fewer pages than it has with no word of it. Walks the tree from the
+/// catalog as the reader does, depth first, each branch once (a branch named twice elsewhere is
+/// the reader's to skip). A tree the catalog doesn't lead to is left to the reader.
 fn kids_found(xref: &craft_pdf::syntax::xref::XRef) -> bool {
     use craft_pdf::syntax::object::{Array, Dict, MaybeRef, Name};
+    enum Step<'a, Id> {
+        Enter(Option<Id>, Dict<'a>),
+        Leave(Id),
+    }
     let Some(root) = xref.get::<Dict>(xref.root_id()).and_then(|c| c.get::<Dict>(b"Pages")) else { return true };
-    let mut seen = std::collections::HashSet::new();
-    seen.extend(root.obj_id());
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    // The branches entered: `true` while their pages are still being walked (above the one at
+    // hand), `false` once done.
+    let mut open = std::collections::HashMap::new();
+    let mut stack = vec![Step::Enter(root.obj_id(), root)];
+    while let Some(step) = stack.pop() {
+        let node = match step {
+            Step::Leave(id) => {
+                open.insert(id, false);
+                continue;
+            }
+            Step::Enter(id, node) => {
+                if let Some(id) = id {
+                    match open.insert(id, true) {
+                        Some(true) => return false,
+                        Some(false) => {
+                            open.insert(id, false);
+                            continue;
+                        }
+                        None => stack.push(Step::Leave(id)),
+                    }
+                }
+                node
+            }
+        };
         // A page-tree node whose list of pages is missing or unreadable loses that branch.
         let Some(kids) = node.get::<Array>(b"Kids") else { return false };
         for kid in kids.raw_iter() {
-            let dict = match kid {
-                MaybeRef::Ref(r) if !seen.insert(r.into()) => continue,
-                MaybeRef::Ref(r) => xref.get::<Dict>(r.into()),
-                MaybeRef::NotRef(o) => o.into_dict(),
+            let (id, dict) = match kid {
+                MaybeRef::Ref(r) => (Some(r.into()), xref.get::<Dict>(r.into())),
+                MaybeRef::NotRef(o) => (None, o.into_dict()),
             };
             let Some(dict) = dict else { return false };
             if dict.get::<Name>(b"Type").as_deref() == Some(b"Pages".as_slice()) {
-                stack.push(dict);
+                stack.push(Step::Enter(id, dict));
             }
         }
     }

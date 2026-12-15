@@ -141,7 +141,8 @@ fn dynamic_labels() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = figcraft_engine::ToolId::ALL.iter().map(|t| t.label()).collect();
     v.extend(figcraft_engine::vectoredit::VTool::ALL.iter().map(|t| t.label()));
     // Board shapes, stamps and code languages (the board tools' flyouts and the contextual bar).
-    v.extend(figcraft_doc::BoardShape::ALL.iter().map(|b| b.label()));
+    v.extend(figcraft_doc::BoardShape::every().map(|b| b.label()));
+    v.extend(figcraft_doc::ShapeSet::ALL.iter().map(|s| s.label()));
     v.extend(figcraft_doc::Stamp::ALL.iter().map(|b| b.label()));
     v.extend(figcraft_doc::Sticker::ALL.iter().map(|k| k.label()));
     v.extend(figcraft_doc::TapePattern::ALL.iter().chain([&figcraft_doc::TapePattern::Image]).map(|t| t.label()));

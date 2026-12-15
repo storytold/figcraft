@@ -17,7 +17,9 @@ mod clipboard;
 mod css;
 pub use css::{has_design_css_prefix, looks_like_design_css};
 pub mod design_images;
+pub mod generate_vector;
 mod props;
+pub mod rename_content;
 pub mod source_renditions;
 pub(crate) use props::font_warnings;
 pub(crate) use props::{edit_region_fills, fill_regions};
@@ -43,7 +45,7 @@ use props::{
 };
 use select::{
     hide_others, layers_at, nudge, nudge_size, opacity_keys, select_all, select_area, select_children, select_inverse, select_matching,
-    select_parent, select_same, select_sibling, toggle, unlock_all,
+    select_matching_variants, select_parent, select_same, select_sibling, toggle, unlock_all,
 };
 pub use select::{matching_layers, opacity_from_digits};
 
@@ -297,6 +299,13 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("select.next", "Select next sibling", "{}", false, |s, _| select_sibling(s, 1)),
         spec!("select.previous", "Select previous sibling", "{}", false, |s, _| select_sibling(s, -1)),
         spec!("select.matching", "Select matching layers", "{}", false, select_matching),
+        spec!(
+            "select.matchingVariants",
+            "Select matching layers in all variants",
+            "{} → {selection}  the selected layers inside variants and their matches in the set's other variants (as select.matching); refused unless the first selected layer is inside a variant",
+            false,
+            select_matching_variants
+        ),
         spec!("select.sameFill", "Select same fill", "{}", false, |s, _| select_same(s, |a, b| a.fills == b.fills && !a.fills.is_empty())),
         spec!("select.sameStroke", "Select same stroke", "{}", false, |s, _| select_same(s, |a, b| a.strokes == b.strokes
             && a.stroke == b.stroke
@@ -354,10 +363,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 return ok();
             }
             let name = req_string("object.rename", p, "name")?;
-            let doc = s.doc_mut()?;
-            for i in ids {
-                doc.get_mut(i)?.name = name.clone();
-            }
+            rename_content::rename(s.doc_mut()?, &ids, &name)?;
             ok()
         }),
         spec!(
@@ -367,6 +373,14 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             batch_rename
         ),
+        spec!(
+            "object.renameFromContent",
+            "Rename layers",
+            "{ids?, list? (only describe the layers), names? ({id: name} or [{id, name}]: apply them, as one undo step, to the layers of ids (or the selection) the rule lets change; others are skipped)} the AI model connected in the Agent tab names the layers and all their descendants from their content; only default names (Frame 12, Rectangle 3) change: names given by hand (object.rename, object.batchRename, node.set), text named after its words and instances stay; refused when no model is connected or it is connected through a command-line agent (which runs with tools of its own setup), and for more than 5000 layers or 1000 to rename",
+            false,
+            rename_content::rename_from_content
+        ),
+        generate_vector::spec(),
         spec!("object.toggleVisible", "Show/Hide selection", "{ids?, visible?}", true, |s, p| toggle(s, p, "visible")),
         spec!("object.toggleLock", "Lock/Unlock selection", "{ids?, locked?}", true, |s, p| toggle(s, p, "locked")),
         spec!(
@@ -408,11 +422,19 @@ pub fn specs() -> Vec<CommandSpec> {
             ok()
         }),
         spec!("node.set", "Set properties", super::props::KEYS, true, set),
-        spec!("node.get", "Get layer", "{id, fields?: [node keys], outline?: bool (not with fields)}", false, |s, p| {
-            let i = req_id("node.get", p, "id")?;
-            let options = crate::inspect::InspectOptions::parse(p).map_err(|e| bad("node.get", e))?;
-            Ok(crate::inspect::node_json_with_options(s.doc()?, i, 1, &options))
-        }),
+        spec!(
+            "node.get",
+            "Get layer",
+            "{id, depth? (levels of children; default 1, at most 64; 0: the layer alone, with childCount), fields?: [node keys], outline?: bool (not with fields)}",
+            false,
+            |s, p| {
+                let i = req_id("node.get", p, "id")?;
+                // The control channel's `node.get` caps its depth the same way.
+                let depth = opt_index("node.get", p, "depth")?.unwrap_or(1).min(64);
+                let options = crate::inspect::InspectOptions::parse(p).map_err(|e| bad("node.get", e))?;
+                Ok(crate::inspect::node_json_with_options(s.doc()?, i, depth, &options))
+            }
+        ),
         spec!(
             "node.find",
             "Find layers",

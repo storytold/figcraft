@@ -117,7 +117,7 @@ fn encode(doc: &Document, pix: &figcraft_render::Pixmap, e: &str) -> CliResult<V
 /// `--strict` has something to hold it to.
 pub(crate) fn export_reports_losses(format: Option<&str>, out: &str) -> bool {
     let format = format.map_or_else(|| ext(out), str::to_ascii_lowercase);
-    matches!(format.as_str(), "fig" | "jam" | "penpot" | "xml" | "webm")
+    matches!(format.as_str(), "fig" | "jam" | "penpot" | "xml" | "mp4" | "webm")
 }
 
 /// Whether `export` to `out` (in `format`, else by its extension) writes Android Vector Drawables.
@@ -628,7 +628,8 @@ pub fn run_script(script: &str, input: Option<&str>, out: Option<&str>, strict: 
         errln!(io, "the script's document changes were rolled back");
         return Ok(1);
     }
-    for (i, (step, v)) in steps.iter().zip(scope.results()).enumerate() {
+    // A plugin panel the script's end closed (its widget is gone) reports as closed.
+    for (i, (step, v)) in steps.iter().zip(s.batch_results(scope)).enumerate() {
         outln!(io, "{}", json!({"step": i, "command": step.command, "ok": true, "result": v}));
     }
     if let Some(out) = out {
@@ -713,7 +714,7 @@ mod tests {
         let file = dir.join("doc.figcraft");
         let mut doc = s.doc().unwrap().clone();
         let page = doc.first_page().unwrap();
-        // A sound on the timeline, which the video leaves out.
+        // A sound on the timeline whose file is missing, which the video leaves out.
         let track = figcraft_doc::anim::motion::AudioTrack::new(0, "Beat", "beat", 200);
         figcraft_doc::anim::motion::audio_of_mut(doc.node_mut(page).unwrap()).unwrap().push(track);
         write_doc(&doc, page, file.to_str().unwrap(), false, io!()).unwrap();
@@ -869,6 +870,52 @@ mod tests {
         };
         assert_eq!(export(file.to_str().unwrap(), out.to_str().unwrap(), &t, io!()).unwrap(), 0);
         assert!(figcraft_format::video::size(&std::fs::read(&out).unwrap()).is_some(), "a video the reader plays");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `export --format mp4` and `--format webm` carry the page's trimmed audio track, heard from
+    /// where it starts on the timeline.
+    #[test]
+    fn a_video_export_carries_a_trimmed_audio_track_where_it_starts() {
+        let dir = temp_dir("video-sound");
+        let wav = dir.join("tone.wav");
+        // A second of silence, then a second of tone: a trim from 1 s plays the tone, the file's start silence.
+        std::fs::write(&wav, figcraft_format::audio::test_wav_after(1000, 1000, 8000)).unwrap();
+        let mut s = Session::new();
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+        for (time, x) in [(0, 0), (400, 40)] {
+            s.execute("motion.keyframe", &json!({"ids": [id], "property": "Position", "time": time, "value": {"Vec2": {"x": x, "y": 0}}})).unwrap();
+        }
+        let track = s.execute("motion.audio", &json!({"path": wav.to_string_lossy()})).unwrap()["id"].clone();
+        // 100 ms of the file, from 1 s into it, from 200 ms on a 400 ms timeline.
+        s.execute("motion.audioUpdate", &json!({"id": track, "start": 200, "trimIn": 1000, "trimOut": 1100})).unwrap();
+        s.execute("motion.timeline", &json!({"duration": 400, "fps": 10})).unwrap();
+        let file = dir.join("doc.figcraft");
+        let doc = s.doc().unwrap();
+        write_doc(doc, doc.first_page().unwrap(), file.to_str().unwrap(), false, io!()).unwrap();
+        let loudest = |sound: &figcraft_format::audio::Sound, from: f64, to: f64| {
+            let at = |ms: f64| ((ms * f64::from(sound.rate) / 1000.0) as usize).min(sound.frames.len());
+            sound.frames[at(from)..at(to)].iter().fold(0.0f32, |m, [l, r]| m.max(l.abs()).max(r.abs()))
+        };
+        for format in ["mp4", "webm"] {
+            let out = dir.join(format!("clip.{format}"));
+            let t = Target {
+                format: None,
+                scale: 1.0,
+                page: None,
+                node: None,
+                print: PrintSettings::default(),
+                vd_compat: VdCompat::default(),
+                strict: false,
+                layout: None,
+            };
+            assert_eq!(export(file.to_str().unwrap(), out.to_str().unwrap(), &t, io!()).unwrap(), 0);
+            let go = std::sync::atomic::AtomicBool::new(false);
+            let sound = figcraft_format::audio::decode(&std::fs::read(&out).unwrap(), usize::MAX, &go).expect("the video's sound");
+            let (before, during, after) = (loudest(&sound, 0.0, 180.0), loudest(&sound, 220.0, 280.0), loudest(&sound, 320.0, 400.0));
+            assert!(during > 0.2, "{format}: the tone plays where the track sits: {during}");
+            assert!(before < during / 10.0 && after < during / 10.0, "{format}: quiet around it: {before} {during} {after}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -142,6 +142,33 @@ pub(super) fn select_matching(s: &mut Session, _p: &Value) -> Result<Value> {
     Ok(json!({"selection": ids}))
 }
 
+/// What `select.matchingVariants` selects: each layer of `sel` inside a variant and its matches in
+/// the set's other variants ([`crate::components::variant_counterparts`]).
+pub fn variant_matching_layers(doc: &Document, sel: &[NodeId]) -> Vec<NodeId> {
+    let mut ids: Vec<NodeId> = Vec::new();
+    for i in sel.iter().copied().filter(|i| crate::components::in_variant(doc, *i)) {
+        for m in std::iter::once(i).chain(crate::components::variant_counterparts(doc, i)) {
+            if !ids.contains(&m) {
+                ids.push(m);
+            }
+        }
+    }
+    ids
+}
+
+/// `select.matchingVariants` (Q in a design file): the selected layers inside variants and their
+/// matches in the set's other variants; refused unless the first selected layer is inside a variant.
+pub(super) fn select_matching_variants(s: &mut Session, _p: &Value) -> Result<Value> {
+    let sel = s.selection();
+    let doc = s.doc()?;
+    if !sel.first().is_some_and(|i| crate::components::in_variant(doc, *i)) {
+        return Err(EngineError::Disabled("select.matchingVariants".into(), "select a layer inside a variant".into()));
+    }
+    let ids = variant_matching_layers(doc, &sel);
+    s.set_selection(ids.clone());
+    Ok(json!({"selection": ids}))
+}
+
 pub(super) fn select_same(s: &mut Session, same: impl Fn(&Node, &Node) -> bool) -> Result<Value> {
     let doc = s.doc()?;
     let sel = s.selection();

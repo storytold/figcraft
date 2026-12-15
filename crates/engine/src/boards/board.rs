@@ -30,6 +30,7 @@ mod ink;
 mod ink_shape;
 mod items;
 mod link;
+mod mention;
 mod mindmap;
 mod pens;
 mod reshape;
@@ -45,11 +46,12 @@ pub use connectors::{END_HANDLE_PX, selected_connector_ends};
 use connectors::{connector_cmd, reattach};
 pub use derived::{cuts_text, route};
 pub(crate) use derived::{refit_after_layout, settle_routes, settle_stamps, settle_text, shape_widths};
-pub use emote::{EMOTE_SECS, Emote, EmoteBurst};
+pub use emote::{EMOTE_GAP, EMOTE_SECS, Emote, EmoteBurst};
 pub(crate) use emote::{record as record_emote, session_emote_cmd};
 pub(crate) use figcraft_doc::stamp_target;
 pub(crate) use ink_shape::{InkHold, preview_points};
 pub use link::web_address;
+pub use mention::{board_reads, count_board_read, mention_people, mention_people_with, takes_mentions};
 pub(crate) use pens::read as read_pens;
 pub use pens::{InkPen, MAX_PENS, active_pen};
 pub use sticker::specs as sticker_specs;
@@ -103,9 +105,9 @@ pub fn sticky_or_shape_at(doc: &Document, page: NodeId, p: Point, except: Option
     }
     find(doc, page, p, except, 0)
 }
-pub use edit::label_of;
 pub(crate) use edit::{copied_items, copy_map, rejoin};
 use edit::{fit_shapes, label_cmd, set_color, set_style};
+pub use edit::{label_of, label_size};
 pub use items::{CONNECTED_GAP, connected_place};
 pub use items::{STICKY_TEXT_SIZE, edit_text, owner_of_text, text_of};
 use items::{add_connected, ink_cmd, next_sticky, shape_cmd, stamp_cmd, sticky_cmd};
@@ -131,7 +133,7 @@ const STICKY_PAD: f64 = 16.0;
 /// The room between a sticky and the next one made beside it.
 const STICKY_GAP: f64 = 24.0;
 /// A new shape's size.
-const SHAPE: f64 = 160.0;
+pub const SHAPE: f64 = 160.0;
 /// Text on board objects, and the author line under a sticky's note.
 pub(crate) const INK: Color = Color::from_rgb8_const(0x1E, 0x1E, 0x1E);
 const AUTHOR_INK: Color = Color::from_rgb8_const(0x5C, 0x5A, 0x55);
@@ -278,9 +280,28 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.shape",
             "Shape with text",
-            "{shape: rectangle|roundedRectangle|ellipse|diamond|triangle|triangleDown|parallelogramRight|parallelogramLeft|trapezoid|pentagon|hexagon|octagon|star|plus|arrowLeft|arrowRight|chevron|speechBubble|database|document|predefinedProcess|manualInput|internalStorage, x, y, width?, height? (default 160), text?, color?, parent?} → {id, text}",
+            "{shape? (a kind board.shapes lists: rectangle|roundedRectangle|ellipse|diamond|…|database|queue|…|server|cloud|user|…; default the Shapes tool's), x, y (its top-left in the parent), width?, height? (default 160), text?, color?, parent?} → {id, text}",
             true,
             shape_cmd
+        ),
+        spec!(
+            "board.shapes",
+            "List shapes",
+            "{query? (words each part of a shape's name, another word for it or its set's name, any case; default every shape)} → [{set, name, shapes: [{id, name}]}]  the sets of shapes with text (basic, flowchart, architecture, uml, journey), each with the kinds board.shape takes; sets with nothing found are left out",
+            false,
+            shapes_cmd
+        ),
+        spec!(
+            "board.moreShapes",
+            "More shapes",
+            "{}  opens the More shapes panel beside the board (the app); a minimized interface (view.minimize) shows its sidebars again so the panel can show",
+            false,
+            |s, _| {
+                require(s, "board.moreShapes")?;
+                s.ds_mut()?.view.ui_minimized = false;
+                s.request_ui("panel.moreShapes", json!({}));
+                Ok(json!({}))
+            }
         ),
         spec!(
             "board.connector",
@@ -431,6 +452,27 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("board.label", "Connector label", "{id (a connector; default the selection), text (empty removes it)} → {id, label}", true, label_cmd),
         spec!(
+            "board.mention",
+            "Mention someone",
+            "{name (who: a name from board.people, or any name; a leading @ is fine), id? (a sticky, shape, text, mind map node or connector; default the text being typed in, else the selection)} → {id (the object), text (its text layer), name}  `@name` as a mention, bold and blue: while typing, in place of the selection or the @ typed before the caret, then a space; otherwise at the end of the object's text (a connector without a label gets one). Not in code blocks. Edited to read anything else, it is plain text again",
+            true,
+            mention::mention_cmd
+        ),
+        spec!(
+            "board.mentions",
+            "List mentions",
+            "{page? (a page id, or \"all\"; default the current page)} → {mentions: [{id (the sticky, shape, text, mind map node or connector), text (its text layer), page, name, start, end (chars of the text)}]}",
+            false,
+            mention::mentions_cmd
+        ),
+        spec!(
+            "board.people",
+            "People to mention",
+            "{} → {people (the people of the live session, everyone in the comments and every name already @mentioned in comments or board text, once each in any case), you}  the names typing @ in board text offers",
+            false,
+            mention::people_cmd
+        ),
+        spec!(
             "board.stamp",
             "Stamp",
             "{x, y (its centre on the page), stamp: thumbsUp|heart|plusOne|star|question|check} → {id}  a badge with your name on hover",
@@ -447,7 +489,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.emote",
             "Emote",
-            "{kind: heart|thumbsUp|laugh|fire|clap, x, y (on the page)} → {kind, x, y, shared (others in the live session see it too)}  a reaction that floats up and fades at the point for about a second and a half; not in the file and not an undo step",
+            "{kind: heart|thumbsUp|laugh|fire|clap, x, y (on the page)} → {kind, x, y, shared (others in the live session see it too), played (false within 0.15 s of your last one: nothing plays), retryIn? (then: seconds until one would)}  a reaction that floats up and fades at the point for about a second and a half; not in the file and not an undo step",
             false,
             emote::emote_cmd
         ),
@@ -674,9 +716,23 @@ fn set_ink(s: &mut Session, tool: ToolId, color: Option<Option<Color>>, weight: 
     }
 }
 
+/// `board.shapes`: the shape sets with the kinds in them a search finds.
+fn shapes_cmd(_: &mut Session, p: &Value) -> Result<Value> {
+    let query = match get(p, "query") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(q)) => q.chars().take(256).collect(),
+        Some(_) => return Err(bad("board.shapes", "`query` is text")),
+    };
+    let sets = figcraft_doc::ShapeSet::search(&query).into_iter().map(|(set, shapes)| {
+        let shapes: Vec<Value> = shapes.into_iter().map(|b| json!({"id": b.id(), "name": b.label()})).collect();
+        json!({"set": set.id(), "name": set.label(), "shapes": shapes})
+    });
+    Ok(Value::Array(sets.collect()))
+}
+
 fn shape_of(cmd: &str, v: &str) -> Result<BoardShape> {
     BoardShape::from_id(v).ok_or_else(|| {
-        let known: Vec<&str> = BoardShape::ALL.iter().map(|b| b.id()).collect();
+        let known: Vec<&str> = BoardShape::every().map(|b| b.id()).collect();
         bad(cmd, format!("unknown shape `{v}` ({})", known.join("|")))
     })
 }

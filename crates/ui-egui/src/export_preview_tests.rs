@@ -152,6 +152,86 @@ fn the_export_dialog_has_an_xml_preset() {
     assert!(nodes.iter().any(|(l, _)| l == "XML"), "no XML preset in {nodes:?}");
 }
 
+/// The files a test platform was handed: each one's name and bytes.
+type Handed = std::rc::Rc<std::cell::RefCell<Vec<(String, Vec<u8>)>>>;
+
+/// A platform that saves by downloads, keeping each file it is handed.
+struct Downloads(Handed);
+
+impl crate::Services for Downloads {
+    fn downloads(&self) -> bool {
+        true
+    }
+    fn download(&mut self, name: &str, bytes: &[u8]) -> bool {
+        self.0.borrow_mut().push((name.to_string(), bytes.to_vec()));
+        true
+    }
+}
+
+/// On a board in a short window, File > Export scrolls down to the CSV row, which a screen reader
+/// finds by its label, and a click on it exports the selected sticky as CSV.
+#[test]
+fn the_csv_row_is_reachable_in_a_short_window() {
+    let mut s = Session::new();
+    s.execute("file.newBoard", &json!({})).unwrap();
+    s.execute("board.sticky", &json!({"x": 0, "y": 0, "text": "Idea"})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    let files = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    u.app.services = Box::new(Downloads(files.clone()));
+    u.screen = egui::vec2(1280.0, 360.0);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    crate::menus::invoke(&mut u.app, "file.export");
+    let label = "Stickies or table as CSV";
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, u.screen);
+    let rect = |b: egui::accesskit::Rect| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
+    // The CSV row, and the dialog's scroll bar: the part of the dialog that shows in the window.
+    let row = |u: &mut crate::layers_drag_tests::Ui| {
+        u.frame(vec![]);
+        let out = u.frame_output(vec![]);
+        let nodes: Vec<_> = out.platform_output.accesskit_update.expect("an AccessKit update").nodes.into_iter().map(|(_, n)| n).collect();
+        let r = rect(nodes.iter().find(|n| n.label() == Some(label)).and_then(|n| n.bounds()).expect("the CSV row is a named control"));
+        let bar = nodes
+            .iter()
+            .filter(|n| n.role() == egui::accesskit::Role::ScrollBar)
+            .filter_map(|n| n.bounds().map(rect))
+            .find(|b| b.min.x >= r.min.x - 1.0 && b.max.x <= r.max.x + 1.0)
+            .expect("the dialog scrolls in a short window");
+        (r, bar)
+    };
+    let (mut r, mut bar) = row(&mut u);
+    assert!(!screen.contains_rect(r), "the dialog is taller than this window, so the row starts below it");
+    // The board's own floating bars may cover the lower part of the dialog: the row is reached once
+    // it is in the upper half of what shows, where the wheel turns (over the scroll bar's top).
+    let reached = |r: egui::Rect, bar: egui::Rect| r.min.y >= bar.min.y && r.max.y <= bar.center().y;
+    for _ in 0..60 {
+        if reached(r, bar) {
+            break;
+        }
+        let at = egui::pos2(bar.center().x, bar.min.y + 8.0);
+        u.frame(vec![egui::Event::PointerMoved(at)]);
+        u.frame(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Unknown,
+                delta: egui::vec2(0.0, -60.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Default::default(),
+            },
+        ]);
+        (r, bar) = row(&mut u);
+    }
+    assert!(reached(r, bar) && screen.contains_rect(r), "scrolling brings the CSV row into view ({r:?}, dialog body {bar:?})");
+    click(&mut u, r.center());
+    assert!(!u.app.ui.export_preview, "the click chose an export, which closes the dialog");
+    let files = files.borrow();
+    let [(name, bytes)] = files.as_slice() else { panic!("one file is handed over, not {}", files.len()) };
+    assert!(name.ends_with(".csv"), "{name}");
+    let text = String::from_utf8_lossy(bytes);
+    assert!(text.starts_with("Text,Color,Author,Stamps\r\n") && text.contains("Idea"), "{text:?}");
+}
+
 /// On a page with an animation, File > Export offers its timeline as JSON and, on the desktop,
 /// as a WebM video.
 #[test]

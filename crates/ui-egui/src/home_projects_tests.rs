@@ -516,3 +516,42 @@ fn inspection_names_no_file_outside_the_automation_roots() {
     assert_eq!(v["favorites"], serde_json::json!(["NORTHWIND BUILDERS"]), "the folder, not the file");
     assert_eq!(v["files"], serde_json::json!([]));
 }
+
+#[test]
+fn a_folder_lit_for_a_drop_shows_with_an_accent_the_colour_of_the_panel() {
+    // The light panel's own colour as the accent: the drop cue must still stand out on the folder.
+    let mut l = lib("drop_cue");
+    l.u.app.session.prefs.theme = "light".into();
+    settle(&mut l.u);
+    let panel = crate::theme::Tokens::get(&l.u.ctx).panel;
+    let hex = format!("#{:02X}{:02X}{:02X}", panel.r(), panel.g(), panel.b());
+    l.u.app.session.execute("pref.accentColor", &serde_json::json!({"color": hex})).unwrap();
+    // The Favorites page: the Social Media folder's card, and the post file to drag onto it.
+    l.u.app.session.projects.set_favorite(&Favorite::Folder(l.social.clone()), true, 6).unwrap();
+    l.u.app.session.projects.set_favorite(&Favorite::File(l.post.clone()), true, 7).unwrap();
+    l.u.app.ui.home_view.section = crate::home::Section::Favorites;
+    let s = settle(&mut l.u);
+    assert!(has_text(&s, "Social Media") && has_text(&s, "post"), "{:?}", texts(&s).iter().map(|t| &t.0).collect::<Vec<_>>());
+    let (from, to) = (last_center(&s, "post"), last_center(&s, "Social Media"));
+    l.u.drag_to(from, to);
+    let s = shapes(&mut l.u);
+    let t = crate::theme::Tokens::get(&l.u.ctx);
+    assert!(!t.dark && t.accent == panel, "the accent is the panel's colour");
+    let cues: Vec<egui::Color32> = s
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Rect(r) if r.stroke.width == 2.0 && r.rect.contains(to) => Some(r.stroke.color),
+            _ => None,
+        })
+        .collect();
+    assert!(!cues.is_empty(), "the folder under the dragged file is lit");
+    for cue in cues {
+        for ground in [t.panel, t.hover, t.field] {
+            let ratio = contrast(cue, ground);
+            assert!(ratio >= 3.0, "the drop cue {cue:?} on {ground:?} is {ratio:.2}:1");
+        }
+    }
+    l.u.button(to, false);
+    settle(&mut l.u);
+    assert_eq!(l.u.app.session.projects.file(&l.post).unwrap().folder.as_deref(), Some(l.social.as_str()), "and takes the drop");
+}

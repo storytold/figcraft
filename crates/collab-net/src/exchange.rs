@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use figcraft_collab::message::{
     self, Admin, AdminReply, ClientMsg, HostInfo, LibraryReply, LibraryReq, Manage, OpenHosting, OpenLibrary, OpenPlugins, PROTOCOL, PluginReads,
-    PluginReply, PluginReq, ServerMsg,
+    PluginReply, PluginReq, ServerMsg, ServerReads,
 };
 use figcraft_engine::live::{Event, NetReply, NetRequest, Shared, Status};
 
@@ -31,9 +31,10 @@ pub(crate) struct Exchange {
     answers: Answers,
     /// The server let the connection in (its first answer came).
     ready: bool,
-    /// The server's ready answer said it reads layer tokens (`ReadyGuid`): a deferred publish
-    /// upload may then carry token properties instead of stripping them.
-    guid_capable: bool,
+    /// What the server's ready answer said it reads beyond the protocol (`ReadyGuid`,
+    /// `ReadyWith`): a deferred publish upload carries token properties only to a server that
+    /// reads them, and a repeat only to one that reads repeats.
+    reads: ServerReads,
     /// A publish upload to build once the server let this connection in (and said whether it
     /// reads tokens): the document snapshot is only built then, with the answer known.
     upload: Option<(String, Arc<figcraft_doc::Document>)>,
@@ -110,7 +111,7 @@ impl Exchange {
             requests,
             answers: Answers::default(),
             ready: false,
-            guid_capable: false,
+            reads: ServerReads::default(),
             upload: None,
             asked: false,
             plugin_lists: PluginReads::Plain,
@@ -152,7 +153,11 @@ impl Exchange {
                 AdminReply::Ready => self.ready = true,
                 AdminReply::ReadyGuid => {
                     self.ready = true;
-                    self.guid_capable = true;
+                    self.reads = ServerReads { node_guid: true, repeat: false };
+                }
+                AdminReply::ReadyWith(words) => {
+                    self.ready = true;
+                    self.reads = ServerReads::of(&words);
                 }
                 other => return Err(format!("the server answered {other:?} instead of letting this connection manage files")),
             },
@@ -162,7 +167,12 @@ impl Exchange {
             }
             ServerMsg::HostingGuid(info) if !self.ready && matches!(self.open, ClientMsg::OpenHosting(_)) => {
                 self.ready = true;
-                self.guid_capable = true;
+                self.reads = ServerReads { node_guid: true, repeat: false };
+                self.answers.hosting = Some(*info);
+            }
+            ServerMsg::HostingWith(info, words) if !self.ready && matches!(self.open, ClientMsg::OpenHosting(_)) => {
+                self.ready = true;
+                self.reads = ServerReads::of(&words);
                 self.answers.hosting = Some(*info);
             }
             ServerMsg::Library(r) if self.asked => self.answers.library = Some(*r),
@@ -183,11 +193,12 @@ impl Exchange {
         }
         self.asked = false;
         // A deferred publish upload is built now that the ready answer is known: token
-        // properties ride along only when the server proved it reads them (ReadyGuid).
+        // properties ride along only when the server proved it reads them (ReadyGuid, ReadyWith),
+        // and a repeat goes only to a server that reads repeats.
         if self.ready
             && let Some((name, doc)) = self.upload.take()
         {
-            let upload = requests::upload(&name, &doc, self.guid_capable)?;
+            let upload = requests::upload(&name, &doc, self.reads)?;
             self.requests.push_front(ClientMsg::Admin(upload));
         }
         let mut next = self.requests.pop_front();

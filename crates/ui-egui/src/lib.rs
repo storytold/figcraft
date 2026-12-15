@@ -30,6 +30,8 @@ mod control_async;
 mod design_paste;
 pub mod dialogs;
 pub mod framework;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod generate_vector;
 pub mod home;
 pub mod i18n;
 pub mod icons;
@@ -41,6 +43,8 @@ mod packed;
 pub mod pending_open;
 pub mod popover;
 pub mod present;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod rename_layers;
 pub mod restore;
 pub mod shortcuts;
 pub mod tabs;
@@ -51,6 +55,8 @@ pub mod view_only;
 pub mod widgets;
 pub mod windows;
 
+#[cfg(test)]
+mod accent_preferences_tests;
 #[cfg(test)]
 mod agent_roots_tests;
 #[cfg(test)]
@@ -65,6 +71,8 @@ mod board_connect_tests;
 mod board_fit_tests;
 #[cfg(test)]
 mod board_line_tests;
+#[cfg(test)]
+mod board_mention_ui_tests;
 #[cfg(test)]
 mod board_mind_layout_ui_tests;
 #[cfg(test)]
@@ -95,12 +103,18 @@ mod emoji_font_tests;
 mod eraser_bar_tests;
 #[cfg(test)]
 mod find_results_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod generate_vector_tests;
 #[cfg(test)]
 mod image_double_click_tests;
 #[cfg(test)]
 mod ink_bar_pens_tests;
 #[cfg(test)]
+mod point_accent_tests;
+#[cfg(test)]
 mod publish_withdraw_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod rename_layers_tests;
 #[cfg(test)]
 mod scrollbar_tests;
 #[cfg(test)]
@@ -116,6 +130,8 @@ mod a11y_tests;
 mod async_dialog_tests;
 #[cfg(test)]
 mod blend_preview_tests;
+#[cfg(test)]
+mod board_reading_order_tests;
 #[cfg(test)]
 mod bool_menu_icon_tests;
 #[cfg(test)]
@@ -277,6 +293,8 @@ mod library_beacon_tests;
 #[cfg(test)]
 mod link_paste_tests;
 #[cfg(test)]
+mod linked_style_row_tests;
+#[cfg(test)]
 mod live_chat_tests;
 #[cfg(test)]
 mod live_docs_tests;
@@ -326,6 +344,8 @@ mod mind_paste_tests;
 mod mirror_tests;
 #[cfg(test)]
 mod missing_fonts_tests;
+#[cfg(test)]
+mod more_shapes_panel_tests;
 #[cfg(test)]
 mod motion_animation_tests;
 #[cfg(test)]
@@ -455,6 +475,8 @@ mod style_props_tests;
 #[cfg(test)]
 mod tab_copy_id_tests;
 #[cfg(test)]
+mod tab_groups_tests;
+#[cfg(test)]
 mod table_paste_tests;
 #[cfg(test)]
 mod text_enter_tests;
@@ -542,6 +564,7 @@ pub use canvas::board_bar;
 pub use canvas::board_connect;
 pub use canvas::board_facilitate;
 pub use canvas::board_fit;
+pub use canvas::board_mention;
 pub use canvas::comments;
 pub use canvas::cursors;
 pub use canvas::frame_add;
@@ -592,6 +615,7 @@ pub use panels::right;
 pub use panels::scale_panel;
 pub use panels::section_panel;
 pub use panels::selection_colors;
+pub use panels::shapes_panel;
 pub use panels::shortcuts_panel;
 pub use panels::typography;
 pub use panels::variable_ui;
@@ -733,6 +757,8 @@ pub struct UiState {
     pub agent_settings: bool,
     /// A menu command that needs a value before the engine can run it.
     pub menu_input: Option<dialogs::MenuInput>,
+    /// The GIF being made a step a frame for a browser download (`menus::poll_gif_export`).
+    pub gif_export: Option<menus::GifDownload>,
     /// File ▸ Rename: the file name in the left panel starts its inline rename on the next frame.
     pub rename_file: bool,
     /// What the interface size drew last frame and whether the window held it back. Set by
@@ -905,6 +931,8 @@ pub struct UiState {
     /// on the right, the Design panel on the left, popovers beside it on its right.
     pub mirrored: bool,
     pub comments: comments::CommentUi,
+    /// The @mention picker while typing in board text.
+    pub board_mention: board_mention::BoardMentionPick,
     pub versions: versions::VersionUi,
     /// The branch review dialog, while open.
     pub branch_review: Option<branch_ui::ReviewView>,
@@ -1014,6 +1042,7 @@ impl Default for UiState {
             preferences: false,
             agent_settings: false,
             menu_input: None,
+            gif_export: None,
             rename_file: false,
             ui_scale: ui_scale::plan(1.0, None, None),
             shortcuts_panel: false,
@@ -1105,6 +1134,7 @@ impl Default for UiState {
             narrow: false,
             mirrored: false,
             comments: comments::CommentUi::default(),
+            board_mention: board_mention::BoardMentionPick::default(),
             versions: versions::VersionUi::default(),
             branch_review: None,
             version_compare: None,

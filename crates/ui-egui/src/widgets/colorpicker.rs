@@ -37,6 +37,19 @@ pub enum PickerTarget {
         /// A duo noise's second colour.
         secondary: bool,
     },
+    /// The colour of layout grid `index` of the layers, made with [`grid_target`].
+    Grid {
+        ids: Vec<NodeId>,
+        index: usize,
+        /// The list's other grids, in order, when it was opened: while the layers' list differs
+        /// from them (an undo reordered it), `index` may be another grid, and the picker closes.
+        others: Vec<figcraft_doc::LayoutGrid>,
+        /// Each layer's grid variable bindings (`layoutGrids/<i>/<field>`) when it was opened: a
+        /// reorder moves them too, so equal grids moved back show here.
+        bound: Vec<Vec<(String, figcraft_doc::VariableId)>>,
+        /// The document the layers are in (node ids repeat across open files).
+        document: u64,
+    },
     /// The fill of a character range of a text layer being edited.
     TextRange {
         id: NodeId,
@@ -74,6 +87,62 @@ fn style_paints(doc: &figcraft_doc::Document, id: &str) -> Option<Vec<Paint>> {
     }
 }
 
+/// The picker of grid `index` of `ids` in the active document, whose shared grid list is `list`.
+pub fn grid_target(app: &FigApp, ids: Vec<NodeId>, list: &[figcraft_doc::LayoutGrid], index: usize) -> PickerTarget {
+    let others = list.iter().enumerate().filter(|(k, _)| *k != index).map(|(_, g)| g.clone()).collect();
+    let (bound, document) = app.session.ds().map_or((Vec::new(), 0), |ds| (grid_bindings(&ds.doc, &ids), ds.uid));
+    PickerTarget::Grid { ids, index, others, bound, document }
+}
+
+/// Whether the open picker is grid `index` of `ids` in the active document (so its swatch
+/// refreshes the anchor without building a new target).
+pub(crate) fn is_grid_picker(app: &FigApp, ids: &[NodeId], index: usize) -> bool {
+    let uid = app.session.ds().map(|ds| ds.uid).ok();
+    matches!(&app.ui.picker, Some(PickerTarget::Grid { ids: i, index: k, document, .. }) if *k == index && i == ids && Some(*document) == uid)
+}
+
+/// Each of `ids`' layout grid variable bindings.
+fn grid_bindings(doc: &figcraft_doc::Document, ids: &[NodeId]) -> Vec<Vec<(String, figcraft_doc::VariableId)>> {
+    let prefix = format!("{}/", figcraft_engine::cmd::lists::BoundList::Grids.prefix());
+    ids.iter()
+        .map(|id| {
+            doc.node(*id)
+                .map_or_else(Vec::new, |n| n.bound.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| (k.clone(), v.clone())).collect())
+        })
+        .collect()
+}
+
+/// The grid list a [`PickerTarget::Grid`]'s layers share, while it, their grid bindings and the
+/// active document are still the ones it was opened on.
+fn grid_list(app: &FigApp, target: &PickerTarget) -> Option<Vec<figcraft_doc::LayoutGrid>> {
+    let PickerTarget::Grid { ids, index, others, bound, document } = target else { return None };
+    let ds = app.session.ds().ok().filter(|ds| ds.uid == *document)?;
+    let doc = &ds.doc;
+    let list = &doc.node(*ids.first()?)?.grids;
+    let same = ids.iter().all(|id| doc.node(*id).is_some_and(|n| n.grids == *list));
+    let unchanged =
+        *index < list.len() && list.len() == others.len() + 1 && list.iter().enumerate().filter(|(k, _)| k != index).map(|(_, g)| g).eq(others);
+    (same && unchanged && grid_bindings(doc, ids) == *bound).then(|| list.clone())
+}
+
+/// Keep an open grid picker on its grid after the panel moved or removed grids: `to` maps its old
+/// index to the new one (`None`: its grid went, and the picker closes, as it does in another file).
+pub(crate) fn follow_grid(app: &mut FigApp, to: impl FnOnce(usize) -> Option<usize>) {
+    let Some(PickerTarget::Grid { ids, index, document, .. }) = &app.ui.picker else { return };
+    let (ids, index, document) = (ids.clone(), *index, *document);
+    let list = app.session.ds().ok().filter(|ds| ds.uid == document).and_then(|ds| Some(ds.doc.node(*ids.first()?)?.grids.clone()));
+    let Some((new_index, list)) = to(index).zip(list) else {
+        close_picker(app);
+        return;
+    };
+    if new_index != index {
+        // The swatch's widget ID includes its grid index. Let the new row supply its anchor.
+        app.ui.picker_button_id = None;
+        app.ui.picker_button = None;
+    }
+    app.ui.picker = Some(grid_target(app, ids, &list, new_index));
+}
+
 /// The fills a text range paints with (its own, else the layer's).
 pub fn range_fills(doc: &figcraft_doc::Document, id: NodeId, start: usize) -> Option<Vec<Paint>> {
     let n = doc.node(id)?;
@@ -106,6 +175,7 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
             list.get(*index).cloned()
         }
         PickerTarget::Effect { ids, index, secondary } => doc.node(*ids.first()?)?.effects.get(*index)?.color(*secondary).map(Paint::solid),
+        PickerTarget::Grid { index, .. } => Some(Paint::solid(grid_list(app, target)?.get(*index)?.color)),
         PickerTarget::TextRange { id, start, .. } => range_fills(doc, *id, *start)?.into_iter().next(),
         PickerTarget::Variable { id, mode } => match doc.variables.get_by_id(id)?.values.get(mode)? {
             figcraft_doc::VariableValue::Color(c) => {
@@ -151,6 +221,13 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
                 *c = paint.solid_color().unwrap_or(Color::BLACK);
             }
             ("effect.set", json!({"ids": ids, "index": index, "effect": e}))
+        }
+        // The grid list the layers share, still the one the picker was opened on, with grid
+        // `index` in the new colour.
+        PickerTarget::Grid { ids, index, .. } => {
+            let mut grids = grid_list(app, target)?;
+            grids.get_mut(*index)?.color = paint.solid_color().unwrap_or(Color::BLACK);
+            ("node.set", json!({"ids": ids, "props": {"grids": grids}}))
         }
         PickerTarget::TextRange { id, start, end } => ("text.style", json!({"id": id, "start": start, "end": end, "textFills": [paint]})),
         PickerTarget::Variable { id, mode } => {
@@ -220,6 +297,12 @@ fn finish(app: &mut FigApp) {
 /// Finish the picker's edit. `record`: the colour it ends on is a choice for the recent colours
 /// (not when the picker was only closed because its layers went away or changed).
 fn finish_with(app: &mut FigApp, record: bool) {
+    if let Some(PickerTarget::Grid { document, .. }) = app.ui.picker
+        && !app.session.ds().is_ok_and(|ds| ds.uid == document)
+    {
+        finish_document(app, document);
+        return;
+    }
     if let Some(PickerTarget::PluginField { plugin, control, pending: Some(hex) }) = app.ui.picker.clone() {
         crate::plugins_ui::set_field(app, &plugin, &control, &hex);
         app.ui.picker = Some(PickerTarget::PluginField { plugin, control, pending: None });
@@ -243,7 +326,7 @@ fn finish_with(app: &mut FigApp, record: bool) {
     }
 }
 
-/// Finish an image picker interaction in its owning document after the active tab changed.
+/// Finish a colour interaction in its owning document after the active tab changed.
 fn finish_document(app: &mut FigApp, uid: u64) {
     if let Some(PickerTarget::PluginField { plugin, control, pending: Some(hex) }) = app.ui.picker.clone() {
         crate::plugins_ui::set_field(app, &plugin, &control, &hex);
@@ -1053,7 +1136,7 @@ fn gradient_controls(
         ui.painter().rect_stroke(
             r,
             CornerRadius::same(3),
-            Stroke::new(if i == sel { 2.0 } else { 1.0 }, if i == sel { crate::theme::ACCENT } else { Color32::WHITE }),
+            Stroke::new(if i == sel { 2.0 } else { 1.0 }, if i == sel { crate::theme::accent_over(t, t.panel) } else { Color32::WHITE }),
             StrokeKind::Outside,
         );
         if resp.clicked() || resp.drag_started() {
@@ -1192,7 +1275,9 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     // rather than keep editing layers that are no longer selected. Image-adjustment paints are
     // retargeted first (`sync_picker_target`), and the same layers in another order stay open.
     let stale = match &target {
-        PickerTarget::Paint { ids, .. } | PickerTarget::Effect { ids, .. } => !same_layers(ids, &app.session.selection()),
+        PickerTarget::Paint { ids, .. } | PickerTarget::Effect { ids, .. } | PickerTarget::Grid { ids, .. } => {
+            !same_layers(ids, &app.session.selection())
+        }
         PickerTarget::TextRange { id, .. } => !app.session.selection().contains(id),
         PickerTarget::Ink { tool } => *tool != app.session.tool.tool,
         _ => false,
@@ -1244,6 +1329,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         if !matches!(
             target,
             PickerTarget::Effect { .. }
+                | PickerTarget::Grid { .. }
                 | PickerTarget::PageBackground
                 | PickerTarget::Variable { .. }
                 | PickerTarget::PluginField { .. }
@@ -1255,6 +1341,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         if !matches!(
             target,
             PickerTarget::Effect { .. }
+                | PickerTarget::Grid { .. }
                 | PickerTarget::PageBackground
                 | PickerTarget::Variable { .. }
                 | PickerTarget::PluginField { .. }
@@ -2083,3 +2170,7 @@ mod image_tests;
 #[cfg(test)]
 #[path = "colorpicker_retarget_tests.rs"]
 mod retarget_tests;
+
+#[cfg(test)]
+#[path = "colorpicker_grid_tests.rs"]
+mod grid_tests;

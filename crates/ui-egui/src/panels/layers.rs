@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::a11y::{self, Region, RowInfo, Tip};
 use crate::i18n::{tr, trf, trn};
 use crate::icons::{self, Icon};
-use crate::theme::{ACCENT, Tokens, regular, semibold};
+use crate::theme::{Tokens, regular, semibold};
 use crate::{FigApp, LeftTab};
 
 pub const ROW: f32 = 32.0;
@@ -124,6 +124,10 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     // Icon libraries are downloaded, so the browser build has none.
     #[cfg(not(target_arch = "wasm32"))]
     items.insert(2, (Icon::Star, tr("Icons"), Some(LeftTab::Icons)));
+    // More shapes, on boards: their shape sets.
+    if app.session.doc().is_ok_and(figcraft_engine::board::is_board) {
+        items.push((Icon::Polygon, tr("Shapes"), Some(LeftTab::Shapes)));
+    }
     if crate::dialogs::plugins_ui::any_docked(app) {
         items.push((Icon::Actions, tr("Plugins"), Some(LeftTab::Plugins)));
     }
@@ -196,6 +200,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
         // Reached only in the browser build, where the tab has no conversation.
         LeftTab::Agent => Some(tr("Agent")),
         LeftTab::Icons => Some(tr("Icons")),
+        LeftTab::Shapes => Some(tr("More shapes")),
         LeftTab::File => None,
     } {
         ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, title, semibold(13.0), t.text);
@@ -249,6 +254,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
         LeftTab::Icons => {}
         LeftTab::Assets => crate::assets_panel::show(app, ui),
         LeftTab::Plugins => crate::dialogs::plugins_ui::docked(app, ui),
+        LeftTab::Shapes => crate::shapes_panel::show(app, ui),
     }
 }
 
@@ -530,7 +536,12 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 // The gap between rows counts too.
                 && pointer.is_some_and(|p| resp.interact_rect.expand2(vec2(0.0, 3.0)).contains(p))
             {
-                ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(
+                    r,
+                    CornerRadius::same(5),
+                    Stroke::new(2.0, crate::theme::accent_over(&t, t.panel)),
+                    egui::StrokeKind::Inside,
+                );
                 if ui.input(|i| i.pointer.any_released()) {
                     move_to = Some((id, name.clone()));
                 }
@@ -672,7 +683,7 @@ fn pages_edge(app: &mut FigApp, ui: &mut Ui, shown: f32) {
     if active {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    let (width, colour) = if active { (2.0, ACCENT) } else { (1.0, t.border) };
+    let (width, colour) = if active { (2.0, crate::theme::accent_over(&t, t.panel)) } else { (1.0, t.border) };
     ui.painter().line_segment([line.left_center(), line.right_center()], Stroke::new(width, colour));
     let asked = if resp.double_clicked() {
         Some(None)
@@ -1131,7 +1142,15 @@ fn drop_zone(ui: &mut Ui, p: egui::Pos2, rects: [Rect; 2], x0: f32, id: NodeId, 
     }
     .clamp(clip.min.y + 1.0, (clip.max.y - 1.0).max(clip.min.y + 1.0));
     if zone == 0 {
-        ui.painter().rect_stroke(rr, CornerRadius::same(5), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rr,
+            CornerRadius::same(5),
+            Stroke::new(2.0, {
+                let t = Tokens::get(ui.ctx());
+                crate::theme::accent_over(&t, t.panel)
+            }),
+            egui::StrokeKind::Inside,
+        );
         // Holding over a collapsed group or frame opens it, to drop deeper inside.
         if collapsed {
             open = hold_opens(ui, id);
@@ -1403,7 +1422,12 @@ fn paint_row_bg(ui: &Ui, t: &Tokens, rr: Rect, state: [bool; 3], hovered: bool) 
     if selected {
         ui.painter().rect_filled(rr, CornerRadius::same(5), if is_comp { t.component_row } else { t.selected_row });
     } else if !in_selected && hovered {
-        ui.painter().rect_stroke(rr, CornerRadius::same(5), Stroke::new(1.0, if is_comp { t.component } else { ACCENT }), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rr,
+            CornerRadius::same(5),
+            Stroke::new(1.0, if is_comp { t.component } else { crate::theme::accent_over(t, t.panel) }),
+            egui::StrokeKind::Inside,
+        );
     }
 }
 

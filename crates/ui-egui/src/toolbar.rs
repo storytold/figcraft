@@ -462,7 +462,7 @@ fn actions_button(app: &mut FigApp, ui: &mut Ui, x: f32, cy: f32, row: Row, t: &
     // The Actions button reads on while its panel is open; clicking it again closes it.
     let open = app.ui.palette.is_some();
     if open {
-        ui.painter().rect_filled(r, CornerRadius::same(5), t.accent);
+        crate::theme::accent_box(ui.painter(), t, r, CornerRadius::same(5), t.accent);
     } else if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
     }
@@ -804,14 +804,11 @@ pub(crate) fn tool_cell(ui: &mut Ui, t: &Tokens, r: Rect, id: impl egui::AsIdSal
         ui.label(tip);
     });
     a11y::toggle(&resp, tip, active);
-    let bg = if active {
-        t.accent
+    if active {
+        crate::theme::accent_box(ui.painter(), t, r, CornerRadius::same(5), t.accent);
     } else if resp.hovered() {
-        t.hover
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(r, CornerRadius::same(5), bg);
+        ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
+    }
     icons::paint(ui.painter(), glyph_rect(r), icon, if active { t.accent_on } else { t.icon });
     resp
 }
@@ -921,7 +918,7 @@ const DONE_W: f32 = 56.0;
 fn done_button(ui: &mut Ui, t: &Tokens, at: egui::Pos2, row: Row, tip: &str) -> bool {
     let done = row.place(Rect::from_min_size(pos2(at.x + DIVIDER + GAP, at.y - 14.0), vec2(DONE_W, 28.0)));
     let resp = ui.interact(done, ui.scope_id().with("tool_done"), Sense::click()).tip(tip);
-    ui.painter().rect_filled(done, CornerRadius::same(6), if resp.hovered() { t.accent_hover } else { t.accent });
+    crate::theme::accent_box(ui.painter(), t, done, CornerRadius::same(6), if resp.hovered() { t.accent_hover } else { t.accent });
     ui.painter().text(done.center(), Align2::CENTER_CENTER, tr("Done"), crate::theme::semibold(11.5), t.accent_on);
     resp.clicked()
 }
@@ -954,15 +951,18 @@ fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, anchor: Rect, bottom
             }
             crate::board_bar::paint_choice(ui.painter(), r.shrink(5.0), &c.mark, t.menu_text);
             if resp.clicked() {
-                chosen = Some((c.tool.unwrap_or(tool), c.params.clone()));
+                chosen = Some(match c.run {
+                    Some(cmd) => (cmd.to_string(), c.params.clone()),
+                    None => (format!("tool.{}", c.tool.unwrap_or(tool).id()), c.params.clone()),
+                });
             }
         }
     });
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.ui.tool_flyout = None;
     }
-    if let Some((tool, params)) = chosen {
-        app.run(&format!("tool.{}", tool.id()), params);
+    if let Some((cmd, params)) = chosen {
+        app.run(&cmd, params);
         app.ui.tool_flyout = None;
     }
 }

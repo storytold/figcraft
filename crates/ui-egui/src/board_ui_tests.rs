@@ -64,7 +64,7 @@ fn bar_shown(ctx: &egui::Context) -> bool {
 }
 
 /// The bar over the selection, when it shows.
-fn bar(u: &Ui) -> Option<Rect> {
+pub(crate) fn bar(u: &Ui) -> Option<Rect> {
     bar_shown(&u.ctx).then(|| u.ctx.memory(|m| m.area_rect(egui::Id::unique("board_bar")))).flatten()
 }
 
@@ -679,10 +679,37 @@ pub(crate) fn select(u: &mut Ui, ids: &[NodeId]) {
 }
 
 #[test]
+fn the_shapes_flyout_ends_in_more_shapes_that_opens_its_panel() {
+    let mut u = board();
+    let cells = BoardShape::ALL.len() + 2;
+    pick_option(&mut u, 3, cells - 1, cells);
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.left_tab, crate::LeftTab::Shapes);
+    assert!(!u.app.ui.left_collapsed, "the panel shows");
+    assert!(u.app.ui.tool_flyout.is_none(), "the flyout closed");
+    assert_eq!(u.app.session.tool.tool, ToolId::Move, "no tool was picked");
+}
+
+/// With the interface minimized, the toolbar's More shapes still opens a panel that shows.
+#[test]
+fn more_shapes_from_the_minimized_toolbar_shows_its_panel() {
+    let mut u = board();
+    u.ctx.enable_accesskit();
+    u.app.run("view.minimize", serde_json::json!({"on": true}));
+    u.frame(vec![]);
+    assert!(crate::more_shapes_panel_tests::find(&mut u, "Search shapes").is_none(), "minimized, no panel shows");
+    let cells = BoardShape::ALL.len() + 2;
+    pick_option(&mut u, 3, cells - 1, cells);
+    u.frame(vec![]);
+    assert!(!u.app.session.ds().unwrap().view.ui_minimized, "the sidebars show again");
+    assert!(crate::more_shapes_panel_tests::find(&mut u, "Search shapes").is_some(), "the panel shows");
+}
+
+#[test]
 fn the_shapes_flyout_ends_in_a_mind_map_that_a_click_places_and_types_in() {
     let mut u = board();
-    let cells = BoardShape::ALL.len() + 1;
-    pick_option(&mut u, 3, cells - 1, cells);
+    let cells = BoardShape::ALL.len() + 2;
+    pick_option(&mut u, 3, cells - 2, cells);
     assert_eq!(u.app.session.tool.tool, ToolId::MindMap);
     assert!(u.app.ui.tool_flyout.is_none(), "the flyout closed");
     let at = u.app.canvas.rect.center();

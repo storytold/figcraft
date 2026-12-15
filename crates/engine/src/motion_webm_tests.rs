@@ -54,16 +54,76 @@ fn a_moving_rectangle_exports_as_a_webm_of_every_frame() {
     assert!(end > start + 100, "the left edge changes from the rectangle to the background: {start} → {end}");
 }
 
+/// The loudest sample of `sound` between `from` and `to` ms.
+fn loudest(sound: &figcraft_format::audio::Sound, from: f64, to: f64) -> f32 {
+    let at = |ms: f64| (ms * f64::from(sound.rate) / 1000.0) as usize;
+    sound.frames[at(from).min(sound.frames.len())..at(to).min(sound.frames.len())].iter().fold(0.0f32, |m, [l, r]| m.max(l.abs()).max(r.abs()))
+}
+
+/// Both video formats carry a trimmed track's sound where it plays on the timeline, and only there.
 #[test]
-fn a_timeline_with_audio_exports_its_pictures_and_warns_the_sound_is_left_out() {
+fn a_trimmed_audio_track_plays_in_the_video_where_it_sits_on_the_timeline() {
     let (mut s, id) = moving_rectangle();
-    let silent = ex(&mut s, "motion.export", json!({"node": id, "format": "webm"}));
-    assert!(silent["warnings"].as_array().is_some_and(Vec::is_empty), "{silent}");
-    let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(300, 8000));
+    let silent = ex(&mut s, "motion.export", json!({"node": id, "format": "mp4"}));
+    assert!(silent.get("warnings").is_none(), "a page without audio answers as it did: {silent}");
+    // Half a second of silence, then the tone: a trim from 500 ms plays the tone, the file's start silence.
+    let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav_after(500, 1500, 8000));
+    let track = ex(&mut s, "motion.audio", json!({"data": wav}))["id"].clone();
+    // 200 ms of the file, from 500 ms into it, plays from 200 ms on the 500 ms timeline.
+    ex(&mut s, "motion.audioUpdate", json!({"id": track, "start": 200, "trimIn": 500, "trimOut": 700}));
+    // Adding the file lengthened the timeline to hold it; back to half a second.
+    ex(&mut s, "motion.timeline", json!({"duration": 500, "fps": 10}));
+    for format in ["mp4", "webm"] {
+        let out = ex(&mut s, "motion.export", json!({"node": id, "format": format}));
+        assert!(out.get("warnings").and_then(Value::as_array).is_none_or(Vec::is_empty), "nothing left out: {out}");
+        let bytes = base64::engine::general_purpose::STANDARD.decode(out["data"].as_str().expect("data")).expect("base64");
+        let mut p = Player::new(Clip::open(Arc::new(bytes.clone())).expect("a video the reader plays")).expect("a player");
+        assert!(p.frame_at(0.0).is_some(), "{format}: the pictures still play");
+        let sound = figcraft_format::audio::decode(&bytes, usize::MAX, &std::sync::atomic::AtomicBool::new(false)).expect("the video's sound");
+        // Not a sample past the timeline's end: the encoder's priming and padding are both cut.
+        let timeline = sound.rate as usize / 2;
+        assert_eq!(sound.frames.len(), timeline, "{format}: the sound lasts exactly as long as the timeline (at {} Hz)", sound.rate);
+        let (before, during, after) = (loudest(&sound, 0.0, 150.0), loudest(&sound, 250.0, 350.0), loudest(&sound, 450.0, 500.0));
+        assert!(during > 0.2, "{format}: the tone plays while the track does: {during}");
+        assert!(before < during / 10.0 && after < during / 10.0, "{format}: quiet before and after it: {before} {during} {after}");
+    }
+}
+
+/// A timeline that ends between two frames: the picture and the sound of both formats end
+/// together, at the timeline's end, so a looping player starts both over at once.
+#[test]
+fn picture_and_sound_end_together_between_frame_boundaries() {
+    let (mut s, id) = moving_rectangle();
+    let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(1000, 8000));
     ex(&mut s, "motion.audio", json!({"data": wav}));
+    // 380 ms at 24 frames a second: ten frames, the last cut short. 317 ms at 60: twenty frames,
+    // the last a third of a millisecond, which must keep a duration of its own (a frame without one
+    // reads as a whole frame long).
+    for (ms, fps) in [(380u32, 24), (317, 60)] {
+        ex(&mut s, "motion.timeline", json!({"duration": ms, "fps": fps}));
+        for format in ["mp4", "webm"] {
+            let out = ex(&mut s, "motion.export", json!({"node": id, "format": format}));
+            let bytes = base64::engine::general_purpose::STANDARD.decode(out["data"].as_str().expect("data")).expect("base64");
+            let (picture, _) = Clip::open(Arc::new(bytes.clone())).expect("a video the reader plays").timing();
+            let end = f64::from(ms) / 1000.0;
+            assert!((picture - end).abs() < 0.001, "{format} at {fps} fps: the picture ends with the timeline: {picture} s, not {end} s");
+            let go = std::sync::atomic::AtomicBool::new(false);
+            let sound = figcraft_format::audio::decode(&bytes, usize::MAX, &go).expect("the video's sound");
+            assert_eq!(sound.frames.len(), sound.rate as usize * ms as usize / 1000, "{format} at {fps} fps: the sound ends with it too");
+        }
+    }
+}
+
+#[test]
+fn a_track_whose_file_cant_be_read_is_left_out_and_named() {
+    let (mut s, id) = moving_rectangle();
+    let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(300, 8000));
+    let added = ex(&mut s, "motion.audio", json!({"data": wav, "name": "Tune.wav"}));
+    // The file goes missing from the document (a hand-edited file, say).
+    s.doc_mut().expect("doc").images.remove(added["source"].as_str().expect("source"));
     let out = ex(&mut s, "motion.export", json!({"node": id, "format": "webm"}));
     assert!(out["data"].as_str().is_some_and(|d| !d.is_empty()), "the video is still written");
-    assert!(out["warnings"].to_string().contains("audio"), "the result says the sound isn't in it: {out}");
+    assert!(out["warnings"].to_string().contains("Tune.wav"), "the result names the track left out: {out}");
 }
 
 #[test]
