@@ -64,22 +64,60 @@ fn changed_completed_frame(version: bool) -> (Ui, figcraft_doc::NodeId, figcraft
     (u, f, g)
 }
 
+/// Clicks the button labelled `label` (from the AccessKit tree).
+fn click_button(u: &mut Ui, label: &str) {
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("accesskit is on").nodes;
+    let b = nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.starts_with(label)))
+        .and_then(|(_, n)| n.bounds())
+        .unwrap_or_else(|| panic!("no {label} button"));
+    let at = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+    u.button(at, true);
+    u.button(at, false);
+}
+
+/// Every text painted in one frame.
+fn painted(u: &mut Ui) -> String {
+    fn texts(s: &egui::Shape, out: &mut String) {
+        match s {
+            egui::Shape::Text(t) => out.push_str(&t.galley.job.text),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    u.frame_output(vec![]).shapes.iter().for_each(|c| texts(&c.shape, &mut out));
+    out
+}
+
 #[test]
 fn a_changed_completed_frame_compares_with_its_handoff_snapshot_and_resolves() {
     for version in [false, true] {
         let (mut u, f, _) = changed_completed_frame(version);
-        u.run("dev.compare", json!({"id": f, "show": true}));
+        u.ctx.enable_accesskit();
+        u.run("select.set", json!({"ids": [f]}));
+        click_button(&mut u, "Compare changes");
         u.frames(2, Vec::new);
         // The snapshot from before the edit, not the newest version (which already has it).
-        assert!(u.app.ui.dev.compare.is_some(), "the view stays open (saved version: {version})");
+        assert!(u.app.ui.dev.compare.is_some(), "the view opens (saved version: {version})");
         assert_eq!(u.app.inspect()["devCompare"]["version"], json!(null));
-        let earlier = u.run("dev.compare", json!({"id": f}));
-        assert!(earlier.to_string().contains("Welcome"), "the earlier text shows: {earlier}");
-        u.run("dev.resolveChange", json!({"ids": [f]}));
+        assert!(painted(&mut u).contains("Welcome"), "the view shows the earlier text (saved version: {version})");
+        click_button(&mut u, "Resolve change");
         u.frames(2, Vec::new);
         let n = u.app.session.doc().unwrap().node(f).cloned().unwrap();
         assert!(n.dev_status == figcraft_doc::DevStatus::Completed && !n.dev_changed, "resolved and still completed");
     }
+}
+
+#[test]
+fn resolving_a_mixed_selection_keeps_each_status() {
+    let (mut u, f, g) = changed_completed_frame(false);
+    u.run("dev.resolveChange", json!({"ids": [f, g]}));
+    let doc = u.app.session.doc().unwrap();
+    let status = |id| doc.node(id).map(|n| (n.dev_status, n.dev_changed));
+    assert_eq!(status(f), Some((figcraft_doc::DevStatus::Completed, false)));
+    assert_eq!(status(g), Some((figcraft_doc::DevStatus::ReadyForDev, false)));
 }
 
 #[test]

@@ -127,8 +127,11 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                 draft = text;
                 ui.data_mut(|d| d.insert_temp(draft_id, draft.clone()));
             }
-            let completed = common(doc, sel, |n| n.dev_status) == Some(DevStatus::Completed);
-            let tip = if completed { tr("Back to Completed") } else { tr("Back to Ready for dev") };
+            let tip = match common(doc, sel, |n| n.dev_status) {
+                Some(DevStatus::Completed) => tr("Back to Completed"),
+                Some(DevStatus::ReadyForDev) => tr("Back to Ready for dev"),
+                _ => tr("Clear the change indicator"),
+            };
             let button = widgets::button(ui, tr("Resolve"), true, true).on_hover_text(tip);
             if enter || button.clicked() {
                 let reason = draft.trim();
