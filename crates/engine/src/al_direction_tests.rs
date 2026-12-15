@@ -95,6 +95,39 @@ fn a_row_of_tall_blocks_flows_horizontally() {
 }
 
 #[test]
+fn siblings_selected_in_two_frames_each_get_their_own_layout_in_their_own_direction() {
+    let mut s = Session::new();
+    let screen = |s: &mut Session, x: f64| id(&s.execute("frame.create", &json!({"x": x, "y": 0, "width": 400, "height": 400})).unwrap());
+    let (a, b) = (screen(&mut s, 0.0), screen(&mut s, 600.0));
+    let row = vec![rect(&mut s, Some(a), 20.0, 20.0, 60.0, 40.0), rect(&mut s, Some(a), 100.0, 20.0, 60.0, 40.0)];
+    let column = vec![rect(&mut s, Some(b), 620.0, 20.0, 60.0, 40.0), rect(&mut s, Some(b), 620.0, 80.0, 60.0, 40.0)];
+    let before = s.doc().unwrap().clone();
+    let all: Vec<NodeId> = row.iter().chain(&column).copied().collect();
+    let r = s.execute("layout.add", &json!({"ids": all})).unwrap();
+    let made: Vec<NodeId> = r["ids"].as_array().unwrap().iter().filter_map(id_of).collect();
+    assert_eq!(made.len(), 2, "one layout frame per screen");
+
+    let check = |doc: &figcraft_doc::Document| {
+        for (screen, pair, mode) in [(a, &row, LayoutMode::Horizontal), (b, &column, LayoutMode::Vertical)] {
+            let f = *made.iter().find(|f| doc.node(**f).unwrap().parent == Some(screen)).expect("a layout frame in each screen");
+            let n = doc.node(f).unwrap();
+            assert_eq!(n.children, *pair);
+            assert_eq!(n.layout.as_ref().unwrap().mode, mode);
+        }
+    };
+    check(s.doc().unwrap());
+    let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
+    check(&figcraft_format::load_bytes(&bytes).unwrap().0);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let doc = s.doc().unwrap();
+    for screen in [a, b] {
+        assert_eq!(doc.node(screen).unwrap().children, before.node(screen).unwrap().children);
+    }
+    assert!(made.iter().all(|f| doc.node(*f).is_none()), "one undo takes both layout frames away");
+}
+
+#[test]
 fn the_layers_order_in_the_tree_does_not_change_the_direction() {
     // Two layers share a top edge and two share a left edge: sorting by one edge alone left the
     // result to the order the layers were made in.

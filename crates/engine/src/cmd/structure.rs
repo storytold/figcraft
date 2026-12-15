@@ -1083,13 +1083,26 @@ fn layout_add(s: &mut Session, p: &Value) -> Result<Value> {
         }
         ids
     } else {
-        // Wrap non-frames in a new frame without a fill, then add auto layout to it.
-        let r = wrap(s, &json!({"ids": ids}), "layout.add", Wrap::Frame)?;
-        let fid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("wrap failed".into()))?;
-        let f = s.doc_mut()?.get_mut(fid)?;
-        f.fills.clear();
-        f.clip = false;
-        vec![fid]
+        // Wrap the selected layers of each parent in a new frame of their own, without a fill,
+        // then add auto layout to each: siblings stay together, every parent keeps its own.
+        let mut by_parent: Vec<(Option<NodeId>, Vec<NodeId>)> = Vec::new();
+        for i in roots(doc, &ids) {
+            let parent = doc.node(i).and_then(|n| n.parent);
+            match by_parent.iter_mut().find(|(p, _)| *p == parent) {
+                Some((_, siblings)) => siblings.push(i),
+                None => by_parent.push((parent, vec![i])),
+            }
+        }
+        let mut made = Vec::with_capacity(by_parent.len());
+        for (_, siblings) in by_parent {
+            let r = wrap(s, &json!({"ids": siblings}), "layout.add", Wrap::Frame)?;
+            let fid = id_of(&r["id"]).ok_or_else(|| EngineError::Other("wrap failed".into()))?;
+            let f = s.doc_mut()?.get_mut(fid)?;
+            f.fills.clear();
+            f.clip = false;
+            made.push(fid);
+        }
+        made
     };
     let doc = s.doc_mut()?;
     for f in &targets {
