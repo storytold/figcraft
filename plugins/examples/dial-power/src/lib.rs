@@ -96,6 +96,20 @@ fn layer_paint(node: &Value) -> LayerPaint {
     // Fills composite among themselves first (each at its own opacity);
     // the layer opacity applies afterwards to the composited result —
     // multiplying per-fill would double-count it in multi-fill stacks.
+    match fill_composite(node) {
+        LayerPaint::Solid(mut c) => {
+            c.a *= layer_opacity;
+            LayerPaint::Solid(c)
+        }
+        other => other,
+    }
+}
+
+/// A node's own fills/strokes composited, before its layer opacity: the
+/// frame's fill uses this directly (the frame opacity is applied once to
+/// the whole assembled sample stack in [`estimate`], so counting it here
+/// too would square it).
+fn fill_composite(node: &Value) -> LayerPaint {
     let mut acc = Sample::Known(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 });
     if let Some(fills) = node["fills"].as_array() {
         for fill in fills {
@@ -126,10 +140,7 @@ fn layer_paint(node: &Value) -> LayerPaint {
     }
     match acc {
         Sample::Unknown => LayerPaint::Unknown,
-        Sample::Known(mut c) if c.a > 0.0 => {
-            c.a *= layer_opacity;
-            LayerPaint::Solid(c)
-        }
+        Sample::Known(c) if c.a > 0.0 => LayerPaint::Solid(c),
         Sample::Known(_) => {
             let stroked = node["strokes"]
                 .as_array()
@@ -225,7 +236,12 @@ fn round1(v: f64) -> f64 {
 struct KidPaint {
     bounds: Option<Bounds>,
     paint: LayerPaint,
+    /// Clip shape this layer imposes on the layers above it in its paint
+    /// run (an active mask: `isMask` and visible — `showMask` only
+    /// controls whether the mask itself also paints, not clipping).
     mask: Option<(Bounds, bool)>,
+    /// Raw `isMask` flag (any visibility): ends the previous paint run.
+    mask_flag: bool,
 }
 
 /// The estimate for one frame node (pure: the tested core of the run).
@@ -243,38 +259,48 @@ fn estimate(frame: &Value) -> Result<Value> {
     let center = (bx + bw / 2.0, by + bh / 2.0);
     let radius = bw.min(bh) / 2.0;
     let r2 = radius * radius;
-    let frame_paint = layer_paint(frame);
+    let frame_paint = fill_composite(frame);
     let base = match frame_paint {
         LayerPaint::Solid(c) => Sample::Known(over(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, c)),
         LayerPaint::Unknown => Sample::Unknown,
         LayerPaint::Transparent | LayerPaint::StrokeBand { .. } => Sample::Known(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }),
     };
-    let mut kid_paints: Vec<KidPaint> = frame["children"]
+    let kid_paints: Vec<KidPaint> = frame["children"]
         .as_array()
         .map(|kids| {
             kids.iter()
                 .map(|k| {
                     let hidden = k["visible"].as_bool() == Some(false);
                     let bb = if hidden { None } else { bounds(k) };
-                    let mask = if !hidden && k["isMask"].as_bool() == Some(true) && k["showMask"].as_bool() != Some(false) {
-                        bb.map(|b| (b, k["type"].as_str() == Some("ELLIPSE")))
-                    } else {
-                        None
-                    };
-                    let paint = if hidden || mask.is_some() { LayerPaint::Transparent } else { layer_paint(k) };
-                    KidPaint { bounds: bb, paint, mask }
+                    let mask_flag = k["isMask"].as_bool() == Some(true);
+                    let mask = if !hidden && mask_flag { bb.map(|b| (b, k["type"].as_str() == Some("ELLIPSE"))) } else { None };
+                    // A shown mask also paints (beneath its content); an
+                    // unshown one only clips.
+                    let paint = if hidden || (mask_flag && k["showMask"].as_bool() != Some(true)) { LayerPaint::Transparent } else { layer_paint(k) };
+                    KidPaint { bounds: bb, paint, mask, mask_flag }
                 })
                 .collect()
         })
         .unwrap_or_default();
-    // Canvas stacking follows the frame's reverseZ when set.
-    if frame["layout"]["reverseZ"].as_bool() == Some(true) {
-        kid_paints.reverse();
-    }
-    // A stroke-only frame fill bands around the frame edge, below every
-    // child: seed it as the bottom paint (not part of the base colour).
-    if matches!(frame_paint, LayerPaint::StrokeBand { .. }) {
-        kid_paints.insert(0, KidPaint { bounds: Some((bx, by, bw, bh)), paint: frame_paint, mask: None });
+    // Paint runs (Document::paint_runs_of): a visible mask starts a run
+    // extending over the following non-mask layers; reverseZ reverses
+    // the run order, not the layers inside a run.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut i = 0;
+        while i < kid_paints.len() {
+            let mut j = i + 1;
+            if kid_paints[i].mask.is_some() {
+                while j < kid_paints.len() && !kid_paints[j].mask_flag {
+                    j += 1;
+                }
+            }
+            runs.push((i, j));
+            i = j;
+        }
+        if frame["layout"]["reverseZ"].as_bool() == Some(true) {
+            runs.reverse();
+        }
     }
     // The renderer applies the frame's opacity to its whole assembled
     // contents, children included.
@@ -292,43 +318,51 @@ fn estimate(frame: &Value) -> Result<Value> {
                 continue;
             }
             let mut state = base;
-            let mut clip: Option<(Bounds, bool)> = None;
-            for kid in &kid_paints {
-                if let Some(shape) = kid.mask {
-                    clip = Some(shape);
-                    continue;
-                }
-                if let Some((cb, cell)) = clip
-                    && !in_shape(px, py, cb, cell)
-                {
-                    continue;
-                }
-                let eff = match kid.paint {
-                    LayerPaint::StrokeBand { weight, ellipse, align } => {
-                        let Some(bb) = kid.bounds else { continue };
-                        if in_stroke_band(px, py, bb, weight, ellipse, align) {
-                            LayerPaint::Unknown
-                        } else {
-                            continue;
-                        }
+            // A stroke-only frame fill bands around the frame edge,
+            // below every child run.
+            if let LayerPaint::StrokeBand { weight, ellipse, align } = frame_paint
+                && in_stroke_band(px, py, (bx, by, bw, bh), weight, ellipse, align)
+            {
+                state = Sample::Unknown;
+            }
+            for (rs, re) in &runs {
+                let mut clip: Option<(Bounds, bool)> = None;
+                for kid in &kid_paints[*rs..*re] {
+                    if let Some(shape) = kid.mask {
+                        clip = Some(shape);
                     }
-                    paint => {
-                        let Some((x, y, w, h)) = kid.bounds else { continue };
-                        if px < x || px > x + w || py < y || py > y + h {
-                            continue;
-                        }
-                        paint
+                    if let Some((cb, cell)) = clip
+                        && !in_shape(px, py, cb, cell)
+                    {
+                        continue;
                     }
-                };
-                state = match (state, &eff) {
-                    (_, LayerPaint::Transparent) => state,
-                    (Sample::Unknown, LayerPaint::Solid(c)) if c.a >= 1.0 => Sample::Known(*c),
-                    (Sample::Unknown, _) => Sample::Unknown,
-                    (Sample::Known(d), LayerPaint::Solid(c)) => Sample::Known(over(d, *c)),
-                    (Sample::Known(_), LayerPaint::Unknown) => Sample::Unknown,
-                    (Sample::Outside, _) => Sample::Outside,
-                    (Sample::Known(d), LayerPaint::StrokeBand { .. }) => Sample::Known(d),
-                };
+                    let eff = match kid.paint {
+                        LayerPaint::StrokeBand { weight, ellipse, align } => {
+                            let Some(bb) = kid.bounds else { continue };
+                            if in_stroke_band(px, py, bb, weight, ellipse, align) {
+                                LayerPaint::Unknown
+                            } else {
+                                continue;
+                            }
+                        }
+                        paint => {
+                            let Some((x, y, w, h)) = kid.bounds else { continue };
+                            if px < x || px > x + w || py < y || py > y + h {
+                                continue;
+                            }
+                            paint
+                        }
+                    };
+                    state = match (state, &eff) {
+                        (_, LayerPaint::Transparent) => state,
+                        (Sample::Unknown, LayerPaint::Solid(c)) if c.a >= 1.0 => Sample::Known(*c),
+                        (Sample::Unknown, _) => Sample::Unknown,
+                        (Sample::Known(d), LayerPaint::Solid(c)) => Sample::Known(over(d, *c)),
+                        (Sample::Known(_), LayerPaint::Unknown) => Sample::Unknown,
+                        (Sample::Outside, _) => Sample::Outside,
+                        (Sample::Known(d), LayerPaint::StrokeBand { .. }) => Sample::Known(d),
+                    };
+                }
             }
             if frame_opacity <= 0.0 {
                 state = Sample::Known(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 });
@@ -738,7 +772,8 @@ mod tests {
 
         frame["layout"] = json!({"mode": "none", "reverseZ": true});
         let out = estimate(&frame).expect("estimate");
-        assert!(pct_of(&out, "nonblackPct") > 99.0, "reverseZ puts the white below the mask: unclipped");
+        let nb = pct_of(&out, "nonblackPct");
+        assert!((45.0..=55.0).contains(&nb), "one mask run reversed is itself: still half masked, got {nb}");
     }
 
     #[test]
@@ -787,5 +822,57 @@ mod tests {
         let unknown = pct_of(&out, "unknownPct");
         assert!((10.0..=30.0).contains(&unknown), "inside annulus ~15%, got {unknown}");
         assert_eq!(pct_of(&out, "nonblackPct"), 0.0);
+    }
+
+    #[test]
+    fn frame_opacity_applies_once_to_its_own_fill() {
+        // 80%-opacity frame, opaque white fill, no children: assembled
+        // alpha is 0.8 everywhere (204 > 168, RRMS-bright) — not 0.64
+        // from applying frame opacity to the fill and then again to
+        // the composite.
+        let frame = json!({
+            "id": 9, "name": "FADED", "type": "FRAME", "opacity": 0.8,
+            "absoluteBounds": {"x": 0, "y": 0, "width": 466, "height": 466},
+            "fills": [solid("#FFFFFF")],
+            "children": [],
+        });
+        let out = estimate(&frame).expect("estimate");
+        assert!(pct_of(&out, "brightPct") > 99.0, "alpha 204 stays in the bright box: {}", pct_of(&out, "brightPct"));
+    }
+
+    #[test]
+    fn reverse_z_reverses_runs_not_layers() {
+        // Runs: [black], [mask, white]. Normal: white clipped to the
+        // mask's left half over black = ~50% nonblack. reverseZ paints
+        // the mask run first (white left half), then the black run over
+        // everything = 0%. Per-layer reversal would wrongly give ~50%.
+        let mask = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "absoluteBounds": {"x": 0, "y": 0, "width": 233, "height": 466},
+        });
+        let mut frame = dial(layer(9, "black", solid("#000000"), full()));
+        frame["children"] = json!([layer(10, "black", solid("#000000"), full()), mask, layer(11, "white", solid("#FFFFFF"), full()),]);
+        let out = estimate(&frame).expect("estimate");
+        let nb = pct_of(&out, "nonblackPct");
+        assert!((45.0..=55.0).contains(&nb), "normal: masked half white, got {nb}");
+        frame["layout"] = json!({"mode": "none", "reverseZ": true});
+        let out = estimate(&frame).expect("estimate");
+        assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "reversed runs put the black run last, over everything");
+    }
+
+    #[test]
+    fn a_shown_mask_paints_beneath_its_content() {
+        let shown = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true, "showMask": true,
+            "fills": [solid("#FF0000")],
+            "absoluteBounds": full(),
+        });
+        let out = estimate(&dial(shown.clone())).expect("estimate");
+        assert!(pct_of(&out, "nonblackPct") > 99.0, "a shown mask paints its own fill");
+
+        let mut unshown = shown;
+        unshown["showMask"] = json!(false);
+        let out = estimate(&dial(unshown)).expect("estimate");
+        assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "an unshown mask paints nothing (but still clips)");
     }
 }
