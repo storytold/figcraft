@@ -557,7 +557,7 @@ impl Session {
         let mut total = 0usize;
         for (branch, sb) in &live.branch_replicas {
             let open = self.docs.iter().find(|d| d.branch_of.as_ref().is_some_and(|(m, b)| m == main && b == branch));
-            let head = open.map_or(sb.view.document(), |d| d.doc.as_ref());
+            let head = open.map_or(sb.view.document(), |d| d.document_itself().as_ref());
             let base = figcraft_collab::diff_restoring(file, sb.base.document()).ok()?.changes;
             let head = figcraft_collab::diff_restoring(&sb.base, head).ok()?.changes;
             total = total.saturating_add(encoded(&base)?).saturating_add(encoded(&head)?);

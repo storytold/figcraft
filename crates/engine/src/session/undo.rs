@@ -34,6 +34,8 @@ struct GroupCheckpoint {
     closed_tabs: Vec<String>,
     /// The way back to an instance: a failed group, its selection and page undone, keeps it.
     return_point: Option<cmd::component::ReturnPoint>,
+    /// PDF page hashes marked before the group, by live session.
+    pdf_pictures: Vec<(crate::live::SessionId, std::collections::BTreeSet<String>)>,
 }
 
 impl Session {
@@ -442,6 +444,7 @@ impl Session {
             widget_timers: self.plugins.timers.clone(),
             closed_tabs: self.closed_tabs.clone(),
             return_point: self.return_point.clone(),
+            pdf_pictures: self.live_pdf_pictures(),
         };
         // The steps inside are dropped again below, so they mustn't push the oldest ones out.
         for ds in &mut self.docs {
@@ -488,6 +491,7 @@ impl Session {
         self.document_selection_revision = before.document_selection_revision;
         self.closed_tabs = before.closed_tabs;
         self.return_point = before.return_point;
+        self.restore_live_pdf_pictures(before.pdf_pictures);
         if restore_last_command {
             self.last_command = before.last_command;
         }

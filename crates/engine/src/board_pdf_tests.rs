@@ -7,6 +7,7 @@ use figcraft_color::{Color, Paint, PaintKind};
 use figcraft_doc::{Document, NodeId, NodeKind};
 use serde_json::{Value, json};
 
+use crate::batch::BatchStep;
 use crate::board_tests::board;
 use crate::collab_live_tests::Room;
 use crate::params::id_of;
@@ -365,26 +366,78 @@ fn a_picture_after_a_pdf_on_a_branch_holding_pages_stays_within_what_the_server_
 }
 
 #[test]
+fn branches_showing_an_older_version_still_count_their_pages() {
+    let limits = figcraft_collab::Limits { max_message_bytes: OPEN_SERVER_MESSAGE, ..Default::default() };
+    let mut room = Room::new_with_limits(board().doc().unwrap().clone(), 2, 43, limits);
+    room.settle();
+    let main = room.s(0).active;
+    let first = room.s(0).execute("branch.create", &json!({"name": "Scans"})).unwrap();
+    room.settle();
+    let out = room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(2, 29)})).unwrap();
+    assert_eq!(ids(&out).len(), 2, "{out}");
+    room.settle();
+    // The first branch's tab shows the version from before its pages.
+    room.s(0).execute("version.preview", &json!({"index": 0})).unwrap();
+    assert!(room.s(0).doc().unwrap().images.is_empty(), "the older version shows");
+    room.s(0).execute("doc.switch", &json!({"index": main})).unwrap();
+    let second = room.s(0).execute("branch.create", &json!({"name": "More scans"})).unwrap();
+    room.settle();
+    // Two pages fit one edit, but not beside the two the first branch holds.
+    let out = room.s(0).execute("board.placePdf", &json!({"data": heavy_pdf(2, 30), "x": 0, "y": 700})).unwrap();
+    assert_eq!(ids(&out).len(), 1, "{out}");
+    assert!(out["warnings"][0].as_str().unwrap().contains("shared branches"), "{out}");
+    // While the second tab previews its empty version, its unsent page still limits an ordinary
+    // image import on the first branch.
+    room.s(0).execute("version.preview", &json!({"index": 0})).unwrap();
+    room.s(0).execute("doc.switch", &json!({"index": first["index"]})).unwrap();
+    room.s(0).execute("version.exitPreview", &json!({})).unwrap();
+    let err = room.s(0).execute("file.import", &noise_import(1120, 33)).unwrap_err().to_string();
+    assert!(err.contains("shared branches"), "{err}");
+    room.s(0).execute("doc.switch", &json!({"index": second["index"]})).unwrap();
+    room.s(0).execute("version.exitPreview", &json!({})).unwrap();
+    room.settle();
+    assert!(!room.s(0).message.as_deref().unwrap_or_default().contains("refused"), "{:?}", room.s(0).message);
+    for (branch, pages) in [(first, 2), (second, 1)] {
+        let id = branch["id"].as_str().unwrap();
+        let mine = branch_head(room.s(0), id).unwrap();
+        assert_eq!(mine.images.len(), pages);
+        let theirs = branch_head(room.s(1), id).unwrap();
+        assert!(mine.images.keys().eq(theirs.images.keys()), "everyone has the pages");
+    }
+}
+
+#[test]
+fn a_failed_session_batch_leaves_no_pdf_pages_marked() {
+    check_rolled_back_pages(|s, steps| s.batch("Place scans", &steps).unwrap_err());
+}
+
+#[test]
 fn a_failed_batch_leaves_no_pdf_pages_marked() {
+    check_rolled_back_pages(|s, steps| {
+        let commands = steps.map(|step| json!({"command": step.command, "params": step.params}));
+        s.execute("command.batch", &json!({"commands": commands})).unwrap_err()
+    });
+}
+
+fn check_rolled_back_pages(run_batch: impl FnOnce(&mut Session, [BatchStep; 2]) -> EngineError) {
     let pdf = heavy_pdf(1, 27);
     // The page's picture, placed off line.
     let mut off = board();
     off.execute("board.placePdf", &json!({"data": pdf})).unwrap();
     let page = off.doc().unwrap().images.values().next().and_then(|d| d.bytes()).unwrap().to_vec();
     let mut room = Room::new(board().doc().unwrap().clone(), 2, 42);
-    let batch = json!({"commands": [
-        {"command": "board.placePdf", "params": {"data": pdf}},
-        {"command": "node.set", "params": {"id": 999_999, "props": {"name": "nobody"}}},
-    ]});
-    room.s(0).execute("command.batch", &batch).unwrap_err();
+    let steps = [BatchStep::new("board.placePdf", json!({"data": pdf})), BatchStep::new("missing.command", json!({}))];
+    let err = run_batch(room.s(0), steps);
+    assert!(matches!(err, EngineError::UnknownCommand(_)), "{err}");
+    assert!(room.s(0).doc().unwrap().images.is_empty(), "nothing placed");
     // The same picture placed as an ordinary one, with another past what a PDF's pages may
     // take beside it: ordinary pictures are not held to it.
     let same = json!({"data": base64::engine::general_purpose::STANDARD.encode(page), "name": "scan.png", "x": 0, "y": 0});
     let batch = json!({"commands": [{"command": "file.import", "params": same}, {"command": "file.import", "params": noise_import(1400, 28)}]});
     room.s(0).execute("command.batch", &batch).unwrap();
-    assert_eq!(room.s(0).doc().unwrap().images.len(), 2);
     room.settle();
     room.check();
+    assert_eq!(room.s(1).doc().unwrap().images.len(), 2, "both ordinary pictures synced");
 }
 
 #[test]

@@ -87,7 +87,8 @@ pub(crate) fn picture_budget(s: &Session) -> usize {
 /// next sync, go out together).
 fn waiting_in(s: &Session, uid: u64) -> Vec<(&str, usize)> {
     let (Some((_, Some(synced))), Some(ds)) = (s.live_outgoing(uid), s.docs.iter().find(|d| d.uid == uid)) else { return Vec::new() };
-    ds.doc.images.iter().filter(|(k, _)| !synced.images.contains_key(*k)).map(|(k, d)| (k.as_str(), d.bytes().map_or(0, |b| b.len()))).collect()
+    let images = &ds.document_itself().images;
+    images.iter().filter(|(k, _)| !synced.images.contains_key(*k)).map(|(k, d)| (k.as_str(), d.bytes().map_or(0, |b| b.len()))).collect()
 }
 
 /// Room for the layers of the pages a PDF places, beside their pictures, in what the server keeps
@@ -129,7 +130,8 @@ pub(crate) fn check_waiting_pictures(s: &Session, id: &str) -> Result<()> {
     for ds in &s.docs {
         let Some((live, Some(synced))) = s.live_outgoing(ds.uid).filter(|(l, _)| !l.pdf_pictures.is_empty()) else { continue };
         // Only a tab holding a marked page unsent is weighed.
-        if !live.pdf_pictures.iter().any(|k| ds.doc.images.contains_key(k) && !synced.images.contains_key(k)) {
+        let images = &ds.document_itself().images;
+        if !live.pdf_pictures.iter().any(|k| images.contains_key(k) && !synced.images.contains_key(k)) {
             continue;
         }
         let (bytes, whole) = (waiting_in(s, ds.uid).iter().map(|(_, n)| n).sum::<usize>(), budget_of(s, ds.uid));
