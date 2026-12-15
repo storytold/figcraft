@@ -366,6 +366,12 @@ pub struct Chat {
     custom_pending: Option<(u64, CustomDraft)>,
     /// Give the card's address field the keyboard on the next frame (the card was just opened).
     focus_custom: bool,
+    /// The ids of the card's address, key and model fields, as last drawn, to read what is being
+    /// typed in them but not committed yet.
+    custom_fields: Option<[egui::Id; 3]>,
+    /// Said to screen readers on the conversation screen once a custom endpoint connected and the
+    /// Connections screen closed.
+    connected_said: Option<String>,
     /// Said under the connections when a custom endpoint connected without its model list.
     pub(crate) note: Option<String>,
     /// The installed command-line agents, and a check on its way.
@@ -1296,10 +1302,31 @@ impl Chat {
             ctx.request_repaint();
         });
         self.error = None;
+        self.connected_said = None;
         self.custom_check += 1;
         let submitted = (self.custom_url.clone(), self.custom_key.clone(), self.custom_model.clone());
         self.custom_pending = Some((self.custom_check, submitted));
         self.custom_trial = Some(rx);
+    }
+
+    /// A preset key check on its way, answered by the returned sender.
+    #[cfg(test)]
+    pub(crate) fn hold_preset_check(&mut self, index: usize) -> Sender<Result<Provider, String>> {
+        let (tx, rx) = channel();
+        self.trial = Some((index, rx));
+        tx
+    }
+
+    /// Whether a preset key check is on its way.
+    #[cfg(test)]
+    pub(crate) fn preset_check_running(&self) -> bool {
+        self.trial.is_some()
+    }
+
+    /// Where providers are saved, for a test that needs saving to succeed.
+    #[cfg(test)]
+    pub(crate) fn keep_providers_in(&mut self, path: PathBuf) {
+        self.path = Some(path);
     }
 
     /// Whether a custom endpoint check is on its way.
@@ -1316,13 +1343,35 @@ impl Chat {
         self.custom_trial = None;
     }
 
+    /// Takes text typed into the card's fields but not committed yet (a field commits on Enter or
+    /// when it loses the keyboard) into the fields, and says whether any of it differs from what
+    /// was committed. Connecting can move the card to another screen, whose fields have other ids,
+    /// so the typed text is kept in the fields themselves.
+    fn take_custom_field_edits(&mut self, ctx: &egui::Context) -> bool {
+        let Some(ids) = self.custom_fields else { return false };
+        let mut edited = false;
+        for (id, value) in ids.iter().zip([&mut self.custom_url, &mut self.custom_key, &mut self.custom_model]) {
+            let Some(draft) = ctx.data(|d| d.get_temp::<String>(id.with("editing"))) else { continue };
+            let draft = draft.trim();
+            if draft != value.as_str() {
+                *value = draft.to_string();
+                edited = true;
+            }
+        }
+        edited
+    }
+
     /// The answer to [`Chat::try_custom`]: connect, or say why not.
-    fn custom_answer(&mut self, answer: Result<(Provider, Option<String>), String>) {
+    fn custom_answer(&mut self, ctx: &egui::Context, answer: Result<(Provider, Option<String>), String>) {
         let submitted = self.custom_pending.take().map(|(_, draft)| draft);
         match answer {
             Ok((mut provider, unlisted)) => {
-                // Keep edits made to the card while the check was running.
-                let unchanged = submitted.is_none_or(|d| d == (self.custom_url.clone(), self.custom_key.clone(), self.custom_model.clone()));
+                // This check is the latest choice: a preset key check still on its way is dropped.
+                self.trial = None;
+                // Keep edits made to the card while the check was running, typed ones included.
+                let typed = self.take_custom_field_edits(ctx);
+                let unchanged =
+                    !typed && submitted.is_none_or(|d| d == (self.custom_url.clone(), self.custom_key.clone(), self.custom_model.clone()));
                 if unchanged {
                     self.custom_open = false;
                     self.custom_url.clear();
@@ -1347,6 +1396,10 @@ impl Chat {
                 }
                 // Stay on the Connections screen while there is something to read there.
                 self.settings_open = self.error.is_some() || self.note.is_some();
+                if !self.settings_open {
+                    let name = self.agents.active().map_or_else(String::new, |p| p.name.clone());
+                    self.connected_said = Some(trf("Connected to {name}", &[("name", &name)]));
+                }
             }
             Err(e) => {
                 let friendly = friendly_error(&e);
@@ -1360,13 +1413,13 @@ impl Chat {
     }
 
     /// Answers that arrived from background checks.
-    pub(crate) fn poll(&mut self) {
+    pub(crate) fn poll(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.custom_trial {
             match rx.try_recv() {
                 Ok(answer) => {
                     self.custom_trial = None;
                     if self.custom_pending.as_ref().is_some_and(|(id, _)| *id == self.custom_check) {
-                        self.custom_answer(answer);
+                        self.custom_answer(ctx, answer);
                     } else {
                         self.custom_pending = None;
                     }
@@ -1513,7 +1566,12 @@ impl Chat {
 
     /// The conversation tab: the messages above, the composer pinned below.
     pub fn ui(&mut self, ui: &mut Ui) -> Option<Action> {
-        self.poll();
+        self.poll(ui.ctx());
+        if let Some(said) = &self.connected_said {
+            // Nothing is drawn: the connection shows in the header, and this only says it.
+            let (_, live) = ui.allocate_exact_size(vec2(0.0, 0.0), Sense::hover());
+            a11y::announce(&live, said);
+        }
         let mut action = None;
         self.header(ui, &mut action);
         let t = Tokens::get(ui.ctx());
@@ -1962,7 +2020,7 @@ impl Chat {
 
     /// The Connections screen.
     fn settings_ui(&mut self, ui: &mut Ui) -> Option<Action> {
-        self.poll();
+        self.poll(ui.ctx());
         let t = Tokens::get(ui.ctx());
         let mut action = None;
         self.header(ui, &mut action);
@@ -2189,14 +2247,17 @@ impl Chat {
             let example = trf("For example {address}", &[("address", &"http://localhost:8000/v1")]);
             ui.label(RichText::new(example).font(regular(10.0)).color(t.text_tertiary));
             label(ui, tr("API key (optional)"));
-            if let Some(v) = widgets::secret_field_named(ui, ui.scope_id().with("custom-key"), &self.custom_key, w, tr("API key (optional)")) {
+            let key_id = ui.scope_id().with("custom-key");
+            if let Some(v) = widgets::secret_field_named(ui, key_id, &self.custom_key, w, tr("API key (optional)")) {
                 self.custom_key = v.trim().to_string();
             }
             let name = tr("Model (optional when the server lists its models)");
             label(ui, name);
-            if let Some(v) = widgets::text_field_named(ui, ui.scope_id().with("custom-model"), &self.custom_model, w, name) {
+            let model_id = ui.scope_id().with("custom-model");
+            if let Some(v) = widgets::text_field_named(ui, model_id, &self.custom_model, w, name) {
                 self.custom_model = v.trim().to_string();
             }
+            self.custom_fields = Some([url_id, key_id, model_id]);
             ui.add_space(6.0);
             // A stable id: the field being edited adds a child to this card, and a button whose id
             // moved with it would lose the keyboard that Tab just gave it.
