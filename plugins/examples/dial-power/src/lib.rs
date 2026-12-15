@@ -340,14 +340,28 @@ fn mask_paint(node: &Value, paint: LayerPaint) -> MaskPaint {
         return MaskPaint::Vector;
     }
     let factor = |c: Rgba| {
-        let f = if luminance { c.a * (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255.0 } else { c.a };
-        // The renderer's mask is 8-bit, so coverage steps by 1/255
-        // (tiny-skia rounds alpha, ceils luminance): that keeps an
-        // opaque white luminance mask at exactly full coverage (the
-        // unrounded weights sum to 0.9999999999999999, which would
-        // fail the opaque-replacement check above).
-        let steps = f.clamp(0.0, 1.0) * 255.0;
-        MaskPaint::Factor((if luminance { steps.ceil() } else { steps.round() }) / 255.0)
+        // Simulate the renderer's 8-bit premultiplied mask pixel
+        // (tiny-skia stores colour bytes rounded, then takes the
+        // alpha byte for alpha masks and `ceil(luma * alpha * 255)`
+        // — demultiplied, so the alpha cancels — for luminance
+        // masks). Quantizing the float coverage directly would
+        // overstate partial coverage: white at 99.7% fill opacity
+        // stores 254, not 255, and at 66% it stores 168, not 169.
+        // It also keeps opaque white at exactly 255 (the luminance
+        // weights sum to 0.9999999999999999 unrounded).
+        let a = c.a.clamp(0.0, 1.0);
+        let alpha_byte = (a * 255.0).round();
+        let f = if luminance {
+            if alpha_byte <= 0.0 {
+                0.0
+            } else {
+                let premult = |v: f64| (v.clamp(0.0, 255.0) * a).round();
+                (0.2126 * premult(c.r) + 0.7152 * premult(c.g) + 0.0722 * premult(c.b)).ceil().clamp(0.0, 255.0) / 255.0
+            }
+        } else {
+            alpha_byte / 255.0
+        };
+        MaskPaint::Factor(f)
     };
     match paint {
         LayerPaint::Solid(c) => factor(c),
@@ -1214,5 +1228,35 @@ mod tests {
         let out = estimate(&frame).expect("estimate");
         assert_eq!(pct_of(&out, "unknownPct"), 100.0, "partial coverage cannot replace the gradient");
         assert!(out["nonblackPct"].is_null());
+    }
+
+    #[test]
+    fn partial_luminance_coverage_uses_the_premultiplied_byte() {
+        // The renderer stores the mask as an 8-bit premultiplied
+        // pixel first: a white luminance mask at 99.7% fill opacity
+        // stores 254 (not 255), so its coverage is partial and
+        // opaque white content cannot replace a gradient frame.
+        let near_white = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "maskType": "luminance", "fills": [{"type": "solid", "color": "#FFFFFF", "opacity": 0.997}],
+            "absoluteBounds": full(),
+        });
+        let mut frame = masked_white(near_white);
+        frame["fills"] = json!([{"type": "gradientLinear"}]);
+        let out = estimate(&frame).expect("estimate");
+        assert_eq!(pct_of(&out, "unknownPct"), 100.0, "254/255 coverage cannot replace the gradient");
+        assert!(out["nonblackPct"].is_null());
+
+        // At 66% fill opacity the stored byte is 168: white content
+        // renders at grey 168 over black, just below the bright box
+        // (169 would classify the whole dial bright).
+        let dim = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "maskType": "luminance", "fills": [{"type": "solid", "color": "#FFFFFF", "opacity": 0.66}],
+            "absoluteBounds": full(),
+        });
+        let out = estimate(&masked_white(dim)).expect("estimate");
+        assert!(pct_of(&out, "nonblackPct") > 99.0, "grey 168 is nonblack");
+        assert_eq!(pct_of(&out, "brightPct"), 0.0, "grey 168 is not above the bright threshold");
     }
 }
