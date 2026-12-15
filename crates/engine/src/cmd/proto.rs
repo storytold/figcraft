@@ -71,7 +71,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let name = start_flow(doc, page, start, string(p, "name"))?;
             Ok(json!({"name": name, "start": start}))
         }),
-        spec!("proto.flow.rename", "Rename flow", "{start, name?, description?}", true, |s, p| {
+        spec!("proto.flow.rename", "Rename flow", "{start, name?, description?, formatted?: the description is Markdown}", true, |s, p| {
             let cmd = "proto.flow.rename";
             let start = req_id(cmd, p, "start")?;
             let name = string(p, "name").map(|n| n.trim().to_string());
@@ -87,6 +87,9 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             if let Some(d) = desc {
                 f.description = d;
+            }
+            if let Some(on) = boolean(p, "formatted") {
+                f.formatted = on;
             }
             ok()
         }),
@@ -376,7 +379,7 @@ pub(super) fn start_flow(doc: &mut Document, page: NodeId, start: NodeId, name: 
         }
         format!("Flow {k}")
     });
-    flows.push(Flow { name: name.clone(), start, description: String::new() });
+    flows.push(Flow { name: name.clone(), start, description: String::new(), formatted: false });
     Ok(name)
 }
 
@@ -974,6 +977,12 @@ mod tests {
         let flows = page_flows(&s);
         assert_eq!(flows.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Flow 1", "Checkout"]);
         assert_eq!(flows[1].description, "Pay");
+        assert!(!flows[1].formatted, "a description is plain text unless asked");
+        s.execute("proto.flow.rename", &json!({"start": b, "description": "**Pay**", "formatted": true})).unwrap();
+        assert!(page_flows(&s)[1].formatted);
+        // Renaming alone keeps the description's mode.
+        s.execute("proto.flow.rename", &json!({"start": b, "name": "Pay"})).unwrap();
+        assert!(page_flows(&s)[1].formatted);
         assert!(s.execute("proto.flow.rename", &json!({"start": b, "name": "  "})).is_err());
         assert!(s.execute("proto.flow.rename", &json!({"start": 4242, "name": "x"})).is_err());
         // Only top-level frames start flows.

@@ -1,8 +1,10 @@
-//! A flow's description, written in Markdown: `**bold**`, `*italics*`, numbered and bulleted
-//! lists and `[links](https://…)`, drawn formatted where the presentation lists its flows so
-//! participant instructions stay readable. A description with no marks reads as it is written.
+//! A flow's description. One marked formatted ([`Flow::formatted`]) is Markdown: `**bold**`,
+//! `*italics*`, numbered and bulleted lists and `[links](https://…)`, drawn formatted where the
+//! presentation lists its flows so participant instructions stay readable. Any other shows exactly
+//! as written, as every description did before it could be formatted.
 
-use egui::{Color32, FontId, RichText, Ui};
+use egui::{Color32, FontId, RichText, TextWrapMode, Ui};
+use figcraft_doc::proto::Flow;
 use figcraft_doc::{MdBlock, MdInline, MdStyle, md_blocks, md_inline};
 
 use crate::theme::{Tokens, regular, semibold};
@@ -49,9 +51,10 @@ fn lines(src: &str) -> Vec<Line> {
     out
 }
 
-/// Whether a description's link opens: only a secure web address does.
+/// Whether a description's link opens: only a secure web address that a document's links may open
+/// ([`figcraft_engine::doc_urls::openable`]: it names a host, no control characters) does.
 fn https(url: &str) -> bool {
-    url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) && url.len() > 8
+    url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) && figcraft_engine::doc_urls::openable(url)
 }
 
 /// `inline` cut where its styles start and end.
@@ -78,19 +81,28 @@ fn runs(inline: &MdInline) -> Vec<Run> {
         .collect()
 }
 
-/// Description `src` as plain text, its lines (list markers kept) joined by `sep`: for a tooltip,
-/// or a one-line summary.
-pub(crate) fn flow_description_plain(src: &str, sep: &str) -> String {
+/// Flow `f`'s description as plain text, its lines (list markers kept) joined by `sep`: for a
+/// tooltip, or a one-line summary.
+pub(crate) fn flow_description_plain(f: &Flow, sep: &str) -> String {
+    if !f.formatted {
+        return f.description.trim().replace('\n', sep);
+    }
     let line = |l: &Line| if l.marker.is_empty() { l.inline.text.clone() } else { format!("{} {}", l.marker, l.inline.text) };
-    lines(src).iter().map(line).collect::<Vec<_>>().join("\n").replace('\n', sep)
+    lines(&f.description).iter().map(line).collect::<Vec<_>>().join("\n").replace('\n', sep)
 }
 
-/// Draw description `src` formatted, wrapped to the width `ui` has, in `size` and `color`.
-/// Returns the link the viewer clicked or pressed, to open through the link notice.
-pub(super) fn flow_description(ui: &mut Ui, src: &str, size: f32, color: Color32) -> Option<String> {
+/// Draw flow `f`'s description, wrapped to the width `ui` has, in `size` and `color`. Returns the
+/// link the viewer clicked or pressed, to open through the link notice.
+pub(super) fn flow_description(ui: &mut Ui, f: &Flow, size: f32, color: Color32) -> Option<String> {
+    // Menus keep their text on one line; instructions wrap to the menu's width.
+    ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+    if !f.formatted {
+        ui.label(RichText::new(f.description.trim()).font(regular(size)).color(color));
+        return None;
+    }
     let link_color = Tokens::get(ui.ctx()).accent_text;
     let mut clicked = None;
-    for line in lines(src) {
+    for line in lines(&f.description) {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.add_space(f32::from(line.level) * size * 1.5);
@@ -133,17 +145,26 @@ pub(super) fn flow_description(ui: &mut Ui, src: &str, size: f32, color: Color32
 mod tests {
     use super::*;
 
+    fn flow(description: &str, formatted: bool) -> Flow {
+        Flow { name: "Flow 1".into(), start: figcraft_doc::NodeId(1), description: description.into(), formatted }
+    }
+
     #[test]
-    fn a_plain_description_reads_as_written() {
-        assert_eq!(flow_description_plain("Sign up for the beta", "\n"), "Sign up for the beta");
-        // Lines the author typed stay lines.
-        assert_eq!(flow_description_plain("Start here.\nThen check out.", "\n"), "Start here.\nThen check out.");
+    fn a_plain_description_reads_exactly_as_written() {
+        let src = "# Checkout\n\nPay with *any* card: [x](https://e.org)";
+        assert_eq!(flow_description_plain(&flow(src, false), "\n"), src);
+        assert_eq!(flow_description_plain(&flow("Start here.\nThen pay.", false), " "), "Start here. Then pay.");
+    }
+
+    #[test]
+    fn a_formatted_description_keeps_the_lines_typed() {
+        assert_eq!(flow_description_plain(&flow("Start here.\nThen check out.", true), "\n"), "Start here.\nThen check out.");
     }
 
     #[test]
     fn numbered_steps_keep_their_numbers_and_bold_its_emphasis() {
         let src = "1. Open **Settings**\n2. Read [the guide](https://example.com/guide)";
-        assert_eq!(flow_description_plain(src, "\n"), "1. Open Settings\n2. Read the guide");
+        assert_eq!(flow_description_plain(&flow(src, true), "\n"), "1. Open Settings\n2. Read the guide");
         let ls = lines(src);
         let first = runs(&ls[0].inline);
         assert!(first.iter().any(|r| r.text == "Settings" && r.strong));
@@ -154,12 +175,20 @@ mod tests {
 
     #[test]
     fn only_secure_web_links_open() {
-        for src in ["[x](http://example.com)", "[x](javascript:alert(1))", "[x](file:///etc/passwd)", "[x](https://)", "[x](figcraft://node/1:2)"] {
+        for src in [
+            "[x](http://example.com)",
+            "[x](javascript:alert(1))",
+            "[x](file:///etc/passwd)",
+            "[x](https://)",
+            "[x](https:///guide)",
+            "[x](figcraft://node/1:2)",
+        ] {
             let ls = lines(src);
             assert!(runs(&ls[0].inline).iter().all(|r| r.link.is_none()), "{src}");
         }
-        let ls = lines("[x](HTTPS://example.com)");
-        assert!(runs(&ls[0].inline).iter().any(|r| r.link.is_some()));
+        let ls = lines("[x](HTTPS://example.com) [y](https://example.com/Guide_(beta))");
+        let links: Vec<_> = runs(&ls[0].inline).into_iter().filter_map(|r| r.link).collect();
+        assert_eq!(links, ["HTTPS://example.com", "https://example.com/Guide_(beta)"]);
     }
 
     #[test]

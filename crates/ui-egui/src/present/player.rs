@@ -450,8 +450,7 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
     let playing = flows.iter().find(|f| f.start == p.start);
     if !flows.is_empty() {
         let label = playing.map_or(tr("Flows"), |f| f.name.as_str()).to_owned();
-        let tip =
-            playing.map(|f| super::flow_description_plain(&f.description, "\n")).filter(|d| !d.is_empty()).unwrap_or_else(|| tr("Flows").to_string());
+        let tip = playing.map(|f| super::flow_description_plain(f, "\n")).filter(|d| !d.is_empty()).unwrap_or_else(|| tr("Flows").to_string());
         let galley = left.layout_no_wrap(label, semibold(11.5), text);
         let fr = Rect::from_min_size(pos2(lx, bar.center().y - 12.0), vec2(galley.size().x + 30.0, 24.0));
         let resp = ui.interact(fr.intersect(left.clip_rect()), ui.scope_id().with("pflows"), Sense::click()).tip(tip);
@@ -470,7 +469,7 @@ fn top_bar(p: &mut Presenter, ui: &mut Ui, bar: Rect, now: f64, chrome: Chrome) 
                 if !f.description.trim().is_empty() {
                     let link = egui::Frame::NONE
                         .inner_margin(egui::Margin { left: 26, right: 8, top: 0, bottom: 4 })
-                        .show(ui, |ui| super::flow_text::flow_description(ui, &f.description, 10.5, t.text_secondary))
+                        .show(ui, |ui| super::flow_text::flow_description(ui, f, 10.5, t.text_secondary))
                         .inner;
                     if let Some(url) = link {
                         // The viewer's own click: it opens as the prototype's own links do.

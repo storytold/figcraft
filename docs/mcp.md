@@ -2007,9 +2007,11 @@ in `inspect_ui` (`presenter`, `preview`: screen, scroll, `scale`, `zoom`, `pan`,
 `ui.set {presentScroll: [x, y]}` scrolls its screen (see [control-protocol.md](control-protocol.md)).
 The presenter's Options menu offers Responsive next to the size options (without a device) or
 Responsive / Fixed size (on one), the same `proto.settings {responsive}`; its flow picker lists each
-flow with its description. A description (`proto.flow.rename {description}`) is Markdown: its
+flow with its description. A description marked formatted (`proto.flow.rename {description,
+formatted: true}`, as the Prototype panel's description field writes it) is Markdown: its
 `**bold**`, `*italics*`, numbered and bulleted lists and `[links](https://…)` show formatted in the
-picker, and only an `https` link opens (through the same notice as a prototype's own links).
+picker, and only an `https` link to a host opens (through the same notice as a prototype's own
+links). Any other description, such as one from an older file, shows exactly as written.
 
 ### Motion audio
 

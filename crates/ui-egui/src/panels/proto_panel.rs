@@ -558,8 +558,8 @@ fn flows_overview(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
     }
     for f in &flows {
         flow_row(app, ui, f);
-        // Its description under it, on one line without its marks (in full on hover).
-        let d = crate::present::flow_description_plain(&f.description, " ");
+        // Its description under it, on one line (without its marks when formatted; in full on hover).
+        let d = crate::present::flow_description_plain(f, " ");
         let d = d.as_str();
         if !d.is_empty() {
             let w = ui.available_width();
@@ -721,9 +721,10 @@ fn flow_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId, fra
     }
     if let Some(f) = mine {
         flow_row(app, ui, &f);
-        // Several lines, for step-by-step instructions; formatted where the flow is presented.
+        // Several lines, for step-by-step instructions; one written here is Markdown, formatted
+        // where the flow is presented (one from an older file shows as written until edited).
         if let Some(d) = widgets::multiline_field(ui, Id::unique(("flow_desc", frame)), &f.description, tr("Add a description"), 2) {
-            app.run("proto.flow.rename", json!({"start": frame, "description": d}));
+            app.run("proto.flow.rename", json!({"start": frame, "description": d, "formatted": true}));
         }
         widgets::note(ui, tr("Use **bold**, *italics*, 1. numbered lists and [links](https://…)"), Tokens::get(ui.ctx()).text_secondary);
     }

@@ -354,8 +354,9 @@ fn inline_into(c: &[char], depth: usize, text: &mut Vec<char>, spans: &mut Vec<(
             && ch == '['
             && let Some(close) = closers.find(c, i + 1, ']', 1)
             && c.get(close + 1) == Some(&'(')
-            && let Some(end) = closers.find(c, close + 2, ')', 1)
+            && let Some(first) = closers.find(c, close + 2, ')', 1)
         {
+            let end = balanced_end(c, close + 2).unwrap_or(first);
             let dest: String = c.get(close + 2..end).unwrap_or(&[]).iter().collect();
             let url = dest.split_whitespace().next().unwrap_or("").trim_start_matches('<').trim_end_matches('>').to_string();
             let start = text.len();
@@ -393,6 +394,30 @@ fn inline_into(c: &[char], depth: usize, text: &mut Vec<char>, spans: &mut Vec<(
         text.push(ch);
         i += 1;
     }
+}
+
+/// The longest link address looked through for parentheses that pair up, so text with many
+/// unclosed links is not scanned again for each.
+const MAX_DEST: usize = 2048;
+
+/// Where a link address starting at `from` ends when the parentheses inside it pair up
+/// (`https://example.com/Guide_(beta)`): the `)` that closes the link. None when a space comes
+/// first (a title follows) or they don't pair up within [`MAX_DEST`] characters.
+fn balanced_end(c: &[char], from: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut j = from;
+    while j < c.len().min(from + MAX_DEST) {
+        match c.get(j)? {
+            '\\' => j += 1,
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some(j),
+            ')' => depth -= 1,
+            ch if ch.is_whitespace() => return None,
+            _ => {}
+        }
+        j += 1;
+    }
+    None
 }
 
 /// Where the first closing mark of each kind (its char and run length) at or after a point is,

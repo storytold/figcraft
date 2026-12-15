@@ -663,4 +663,7 @@ mod overlay_anchor_tests;
 mod tests;
 
 #[cfg(test)]
+mod flow_picker_tests;
+
+#[cfg(test)]
 mod touch_tests;
