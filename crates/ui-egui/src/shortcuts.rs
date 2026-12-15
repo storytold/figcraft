@@ -982,9 +982,17 @@ fn match_style_chord(m: Modifiers) -> bool {
 }
 
 /// Whether `key` with `m` held is Paste properties' chord (as the keymap has it, the user's own
-/// included) while properties are copied. With none copied, Alt+Cmd/Ctrl+V matches the style.
+/// included) while properties are copied. With none copied, Alt+Cmd/Ctrl+V matches the style;
+/// during a composition the key is the IME's, as every text shortcut is.
 fn pastes_props(app: &FigApp, key: Key, physical: Option<Key>, m: Modifiers) -> bool {
-    app.session.clipboard.props.is_some() && lookup_live(app, keymap::Context::Text, key, physical, m).is_some_and(|b| b.id == "edit.pasteProperties")
+    app.session.clipboard.props.is_some()
+        && !composing(app)
+        && lookup_live(app, keymap::Context::Text, key, physical, m).is_some_and(|b| b.id == "edit.pasteProperties")
+}
+
+/// Whether the text being edited has an IME composition going.
+fn composing(app: &FigApp) -> bool {
+    app.session.ds().is_ok_and(|d| d.text_edit.as_ref().is_some_and(|te| te.preedit.is_some()))
 }
 
 /// Paste `t` into the edit: with the formatting it was copied with when it's the characters
@@ -1076,7 +1084,7 @@ fn copy_or_cut(app: &mut FigApp, ctx: &Context, cut: bool) {
 /// swallowed (a shortcut that changed committed text/selection is also an application edit).
 fn text_key_event(app: &mut FigApp, ctx: &Context, key: Key, physical: Option<Key>, m: Modifiers) -> bool {
     // Keys during a composition are the IME's (Enter picks a candidate, Escape cancels).
-    if app.session.ds().is_ok_and(|d| d.text_edit.as_ref().is_some_and(|te| te.preedit.is_some())) {
+    if composing(app) {
         return false;
     }
     if m.command || m.alt || m.ctrl {

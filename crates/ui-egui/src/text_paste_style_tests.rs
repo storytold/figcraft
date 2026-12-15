@@ -220,3 +220,14 @@ fn a_reassigned_paste_properties_shortcut_takes_over_while_editing() {
     assert_eq!(new_chord.characters, "one junk", "the new chord pastes no characters");
     assert_eq!(new_chord.style_at(5).font_style, "Bold", "and gives the run at the caret the copied look");
 }
+
+#[test]
+fn during_a_composition_the_chord_is_the_imes() {
+    let _keys = crate::shortcuts_tests::user_keys();
+    let (mut u, target) = copied_properties(4, 7);
+    textedit::preedit(&mut u.app.session, "k", None).unwrap();
+    u.frame_with(vec![props_key(), Event::Ime(egui::ImeEvent::Commit("か".into()))], PROPS_CHORD);
+    let t = text(&u, target);
+    assert!(t.characters.contains('か'), "the composition commits into the edit it began in: {:?}", t.characters);
+    assert!(t.spans().iter().all(|(_, _, st)| st.font_style != "Bold"), "no properties pasted");
+}

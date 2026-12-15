@@ -849,9 +849,14 @@ pub(super) fn copy_props_of(doc: &Document, id: NodeId) -> Value {
     }
     if let NodeKind::Text(t) = &n.kind {
         v["textStyle"] = json!(n.styles.text);
-        // The look its first char shows: a run over every char (the base left only under deleted
-        // ones) is what the text looks like.
-        let st = t.style_at(0);
+        // The look its chars show when they all show one (a run over every char, the base left
+        // only under deleted ones), else the layer's own.
+        let first = t.style_at(0);
+        let same = |o: &figcraft_doc::TextStyle| {
+            (&o.font_family, &o.font_style, o.font_size, &o.variations, o.line_height, o.letter_spacing)
+                == (&first.font_family, &first.font_style, first.font_size, &first.variations, first.line_height, first.letter_spacing)
+        };
+        let st = if t.spans().iter().all(|(_, _, o)| same(*o)) { first } else { &t.style };
         v["fontFamily"] = json!(st.font_family);
         v["fontStyle"] = json!(st.font_style);
         v["fontSize"] = json!(st.font_size);
@@ -999,34 +1004,35 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let Some(t) = s.doc()?.get(id)?.kind.text() else { return ok() };
         let (a, b) = if a < b { (a, b) } else { run_around(t, a) };
-        // Ending the edit would take away a text with nothing typed in it: the paste then gives
-        // what is typed next its look, in the same step as the typing.
         let blank = t.characters.trim().is_empty();
         let edit = s.ds()?.text_edit.clone();
+        // Tried on the file as it is first: a refusal leaves the edit, its typing and the history
+        // as they were.
+        let shown = s.ds()?.doc.clone();
+        let tried = paste_on_shown_chars(s, id, a, b, &props).and_then(|_| s.check_recorded_edit("edit.pasteProperties", shown.clone()));
+        if tried.is_err() || !blank {
+            s.ds_mut()?.doc = shown;
+        }
+        tried?;
+        // Ending the edit would take away a text with nothing typed in it: the paste there gives
+        // what is typed next its look, in the editing's own step.
+        if blank {
+            return ok();
+        }
         // The typing so far ends as an edit does (a step, the other variants' text too), the
         // paste is a step of its own, and editing goes on after with the same chars selected.
-        if !blank {
-            crate::textedit::end(s)?;
+        crate::textedit::end(s)?;
+        let (selection, page, uid) = s.ds().map(|ds| (ds.selection.clone(), ds.page, ds.uid))?;
+        let before = paste_on_shown_chars(s, id, a, b, &props)?;
+        // A paste that changed nothing (the same look again) is no step.
+        if *s.doc()? != *before {
+            s.record(uid, Some("Paste properties"), before, selection, page);
         }
-        let ds = s.ds_mut()?;
-        let (before, selection, page, uid) = (ds.doc.clone(), ds.selection.clone(), ds.page, ds.uid);
-        let doc = ds.doc_mut();
-        let pasted = paste_props_on_chars(doc, id, a, b, &props);
-        match pasted {
-            Ok(()) => {
-                crate::normalize(doc, &before);
-                // A paste that changed nothing (the same look again) is no step.
-                if !blank && *doc != *before {
-                    s.record(uid, Some("Paste properties"), before, selection, page);
-                }
-            }
-            Err(_) => ds.doc = before,
-        }
-        if let Some(te) = edit.filter(|_| !blank) {
+        if let Some(te) = edit {
             crate::textedit::begin(s, id, Some(te.anchor), false)?;
             crate::textedit::set_caret(s, te.caret, true)?;
         }
-        return pasted.and_then(|()| ok());
+        return ok();
     }
     let doc = s.doc_mut()?;
     for i in ids {
@@ -1035,12 +1041,26 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
-/// The chars of `t` in the run of one style the caret at `caret` types in: the run of the char
-/// before it, or of the first char at the start.
+/// The chars of `t` in the run of one style the caret at `caret` types in. Between two runs it is
+/// the one a char typed there joins, as the text's own typing rules decide.
 fn run_around(t: &figcraft_doc::TextData, caret: usize) -> (usize, usize) {
-    let at = caret.saturating_sub(1);
+    let mut typed = t.clone();
+    typed.replace_range(caret, caret, "x");
+    let joins = typed.style_at(caret.min(t.char_count()));
     let spans = t.spans();
-    spans.iter().find(|(a, b, _)| *a <= at && at < *b).or(spans.last()).map_or((0, 0), |(a, b, _)| (*a, *b))
+    let touching: Vec<_> = spans.iter().filter(|(a, b, _)| *a <= caret && caret <= *b).collect();
+    touching.iter().find(|(_, _, st)| **st == *joins).or(touching.first()).map_or((0, 0), |(a, b, _)| (*a, *b))
+}
+
+/// Give chars `a..b` of text layer `id`, in the file shown, the copied properties (`props`), and
+/// normalise it. Returns the file as it was.
+fn paste_on_shown_chars(s: &mut Session, id: NodeId, a: usize, b: usize, props: &Value) -> Result<std::sync::Arc<Document>> {
+    let ds = s.ds_mut()?;
+    let before = ds.doc.clone();
+    let doc = ds.doc_mut();
+    paste_props_on_chars(doc, id, a, b, props)?;
+    crate::normalize(doc, &before);
+    Ok(before)
 }
 
 /// Give chars `a..b` of text layer `id` what of the copied properties (`props`) chars can hold:
