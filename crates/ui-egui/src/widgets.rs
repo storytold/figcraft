@@ -742,22 +742,6 @@ fn number_field_impl(
     };
     // A relative edit of no single value goes to each layer's own.
     let set = |v: f64| Edit::All(FieldEdit::Set(v));
-    let typed = |text: &str| {
-        // A field where 0 is its automatic value takes the word for Auto as input too: the
-        // placeholder's own text (so it is what the field shows, in the UI's language) or the
-        // English word.
-        if let Empty::Auto = empty {
-            let t = text.trim();
-            if t == empty.text() || t.eq_ignore_ascii_case("auto") {
-                return Some(set(0.0));
-            }
-        }
-        match (parse(text, suffix == "%")?, value) {
-            (Typed::Value(v), _) => Some(set(v)),
-            (Typed::Rel(r), Some(cur)) => r.apply(cur).map(set),
-            (Typed::Rel(r), None) => Some(Edit::Each(r)),
-        }
-    };
     // With the keyboard on the field (Tab) and nothing typed yet, the arrows step it as it is.
     if editing.is_none()
         && on_field
@@ -834,7 +818,7 @@ fn number_field_impl(
                 && let Some(by) = arrow_step(ui)
             {
                 // From what is typed (arithmetic too); no single value: each layer's own steps.
-                match typed(&text) {
+                match typed_number(&text, value, suffix, empty) {
                     Some(Edit::All(FieldEdit::Set(v))) => {
                         let nv = stepped(v, 1.0, by);
                         text = fmt_num_local(nv);
@@ -857,19 +841,9 @@ fn number_field_impl(
                 a11y::spend_escape(ui);
                 clear_field_editor(ui, id);
             } else if r.lost_focus() || enter {
-                // Enter, Tab or a click elsewhere commits what was typed (a field left as it was
-                // commits nothing: no undo step, and a rounded display isn't written back).
-                let kept: String = ui.data(|d| d.get_temp(kept_id)).unwrap_or_default();
-                // An edit begun with Cmd/Ctrl commits the value even retyped as it was: the other
-                // sides are to take it ([`edit_began_with_command`]).
-                let for_all = ui.data(|d| d.get_temp::<bool>(id.with("cmdstart"))).unwrap_or(false);
-                let edited = ui.data(|d| d.get_temp::<bool>(id.with("edited"))).unwrap_or(false);
-                if (text != kept || (for_all && edited))
-                    && let Some(e) = typed(&text)
-                {
+                if let Some(e) = finish_number_edit(ui, id, &text, value, suffix, empty) {
                     out = Some(e);
                 }
-                clear_field_editor(ui, id);
             } else if !r.ctx.memory(|m| m.has_focus(r.id)) && !started {
                 clear_field_editor(ui, id);
             } else {
@@ -990,6 +964,122 @@ pub fn code_field(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize) -> 
 /// What multiline field `id` holds while it has focus (its text not yet committed).
 pub fn multiline_draft(ui: &Ui, id: Id) -> Option<String> {
     ui.memory(|m| m.has_focus(id.with("te"))).then(|| ui.data(|d| d.get_temp(id.with("editing")))).flatten()
+}
+
+fn typed_number(text: &str, value: Option<f64>, suffix: &str, empty: Empty<'_>) -> Option<Edit> {
+    let set = |v: f64| Edit::All(FieldEdit::Set(v));
+    if matches!(empty, Empty::Auto) && (text.trim() == empty.text() || text.trim().eq_ignore_ascii_case("auto")) {
+        return Some(set(0.0));
+    }
+    match (parse(text, suffix == "%")?, value) {
+        (Typed::Value(v), _) => Some(set(v)),
+        (Typed::Rel(r), Some(cur)) => r.apply(cur).map(set),
+        (Typed::Rel(r), None) => Some(Edit::Each(r)),
+    }
+}
+
+fn finish_number_edit(ui: &mut Ui, id: Id, text: &str, value: Option<f64>, suffix: &str, empty: Empty<'_>) -> Option<Edit> {
+    // An unchanged (possibly rounded) display is never written back. A Cmd/Ctrl-begun edit
+    // retyped as it was still applies the value to the other sides of a padding field.
+    let changed = ui.data(|d| {
+        text != d.get_temp::<String>(id.with("kept")).unwrap_or_default()
+            || (d.get_temp::<bool>(id.with("cmdstart")) == Some(true) && d.get_temp::<bool>(id.with("edited")) == Some(true))
+    });
+    clear_field_editor(ui, id);
+    changed.then(|| typed_number(text, value, suffix, empty)).flatten()
+}
+
+/// Commit the focused number field when a press lands outside it, before the click's handler can
+/// remove it from this frame's layout (another layer, page, file or tab).
+pub(crate) fn commit_number_draft(ui: &mut Ui, id: Id, value: impl FnOnce() -> Option<f64>, suffix: &str) -> Option<Edit> {
+    let editor = ui.ctx().read_response(id.with("te"))?;
+    // From the events: a press released in the same frame leaves no press origin. What is typed
+    // before it in this frame is the field's too, though the field won't draw to take it.
+    let (press, before) = ui.input(|i| {
+        let at = i.events.iter().position(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }))?;
+        let egui::Event::PointerButton { pos, .. } = i.events[at] else { return None };
+        Some((pos, i.events[..at].to_vec()))
+    })?;
+    if (!editor.has_focus() && !editor.lost_focus()) || editor.rect.contains(press) {
+        return None;
+    }
+    let value = value();
+    let text = sync_field_owner(ui, id, value).0?;
+    let cursor = egui::TextEdit::load_state(ui.ctx(), id.with("te")).and_then(|s| s.cursor.char_range());
+    let ctx = ui.ctx().clone();
+    let replayed = replay_typing(text, cursor.map(|r| (r.secondary.index.into(), r.primary.index.into())), &before, |t| ctx.copy_text(t));
+    let Some(text) = replayed else {
+        // Escape before the press drops the edit, as in the field.
+        clear_field_editor(ui, id);
+        return None;
+    };
+    finish_number_edit(ui, id, &text, value, suffix, Empty::Text(tr("Mixed")))
+}
+
+/// Apply the typing in `events` to a one-line field's `text` with its selection `(anchor, caret)`
+/// (in characters; None: the caret at the end): text, paste, cut and copy (their text goes to
+/// `copy`), Backspace, Delete, Left, Right, Home, End and Select all, by character. None: Escape
+/// cancelled the edit.
+// shortcut: word-wise moves and deletes go by character, and Up/Down steps are not replayed; replay those if a field's click-away needs them.
+pub(crate) fn replay_typing(text: String, cursor: Option<(usize, usize)>, events: &[egui::Event], mut copy: impl FnMut(String)) -> Option<String> {
+    let mut chars: Vec<char> = text.chars().collect();
+    let (mut anchor, mut caret) = cursor.unwrap_or((chars.len(), chars.len()));
+    (anchor, caret) = (anchor.min(chars.len()), caret.min(chars.len()));
+    for e in events {
+        let (lo, hi) = (anchor.min(caret), anchor.max(caret));
+        // Typing replaces the selection; the caret follows what it put in.
+        let put = |chars: &mut Vec<char>, by: &str| {
+            chars.splice(lo..hi, by.chars());
+            lo + by.chars().count()
+        };
+        match e {
+            egui::Event::Text(t) | egui::Event::Paste(t) => caret = put(&mut chars, t),
+            egui::Event::Cut | egui::Event::Copy => {
+                if lo < hi {
+                    copy(chars[lo..hi].iter().collect());
+                }
+                if matches!(e, egui::Event::Copy) {
+                    continue;
+                }
+                caret = put(&mut chars, "");
+            }
+            egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                let len = chars.len();
+                let to = match key {
+                    egui::Key::Escape => return None,
+                    egui::Key::Backspace if lo == hi && lo > 0 => {
+                        chars.remove(lo - 1);
+                        lo - 1
+                    }
+                    egui::Key::Delete if lo == hi && lo < len => {
+                        chars.remove(lo);
+                        lo
+                    }
+                    egui::Key::Backspace | egui::Key::Delete => put(&mut chars, ""),
+                    egui::Key::A if modifiers.command => {
+                        (anchor, caret) = (0, len);
+                        continue;
+                    }
+                    egui::Key::ArrowLeft if lo != hi && !modifiers.shift => lo,
+                    egui::Key::ArrowRight if lo != hi && !modifiers.shift => hi,
+                    egui::Key::ArrowLeft => caret.saturating_sub(1),
+                    egui::Key::ArrowRight => (caret + 1).min(len),
+                    egui::Key::Home => 0,
+                    egui::Key::End => len,
+                    _ => continue,
+                };
+                let moving = matches!(key, egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::Home | egui::Key::End);
+                caret = to;
+                if !(moving && modifiers.shift) {
+                    anchor = to;
+                }
+                continue;
+            }
+            _ => continue,
+        }
+        anchor = caret;
+    }
+    Some(chars.into_iter().collect())
 }
 
 /// Drop what text, number or multiline field `id` holds unsaved: a focus lost after this commits
@@ -1745,13 +1835,40 @@ pub fn paint_field(
     width: f32,
     content: impl FnOnce(&mut Ui, Rect),
 ) -> (Response, Option<FieldEdit>) {
+    let (swatch, opacity) = paint_field_of(ui, id, opacity_id, Some(paint), (Some(f64::from(paint.opacity) * 100.0), None), width, content);
+    (swatch, opacity.and_then(Edit::settled))
+}
+
+/// A [`paint_field`] over paints that may differ: `paint` None (no single paint) leaves the swatch
+/// empty. `opacity` is the opacity field's value in % (None shows "Mixed", whose relative edits,
+/// an arrow key's step, a scrub or `+10`, come back for each paint to make from its own value
+/// ([`number_field_mixed`]); a typed value is one for all of them) and, when it can't be edited
+/// there, why: the field is then disabled and says so on hover.
+pub fn paint_field_of(
+    ui: &mut Ui,
+    id: Id,
+    opacity_id: Id,
+    paint: Option<&figcraft_color::Paint>,
+    opacity: (Option<f64>, Option<&str>),
+    width: f32,
+    content: impl FnOnce(&mut Ui, Rect),
+) -> (Response, Option<Edit>) {
     let t = Tokens::get(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
     ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
     let sw = Rect::from_min_size(pos2(r.min.x + 4.0, r.center().y - 8.0), vec2(16.0, 16.0));
-    paint_swatch(ui.painter(), sw, paint);
+    match paint {
+        Some(p) => paint_swatch(ui.painter(), sw, p),
+        None => {
+            ui.painter().rect_stroke(sw, CornerRadius::same(2), Stroke::new(1.0, t.border_strong), egui::StrokeKind::Inside);
+        }
+    }
     let swatch = ui.interact(sw.expand(2.0), id, Sense::click()).tip(tr("Edit colour"));
-    let value = if a11y::active(&swatch.ctx) { paint_name(paint) } else { String::new() };
+    let value = match paint {
+        _ if !a11y::active(&swatch.ctx) => String::new(),
+        Some(p) => paint_name(p),
+        None => tr("Mixed").into(),
+    };
     a11y::color(&swatch, tr("Edit colour"), &value);
     let text_r = Rect::from_min_max(pos2(sw.max.x + 8.0, r.min.y), pos2(r.max.x - 52.0, r.max.y));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_r));
@@ -1759,8 +1876,12 @@ pub fn paint_field(
     let op_r = Rect::from_min_max(pos2(r.max.x - 48.0, r.min.y), r.max);
     ui.painter().line_segment([pos2(op_r.min.x, r.min.y + 4.0), pos2(op_r.min.x, r.max.y - 4.0)], Stroke::new(1.0, t.panel));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(op_r));
-    let opacity = number_field(&mut child, opacity_id, Lead::Named(tr("Opacity")), Some(f64::from(paint.opacity) * 100.0), "%", 48.0, 1.0);
-    (swatch, opacity)
+    let (value, off) = opacity;
+    let field = child.add_enabled_ui(off.is_none(), |ui| number_field_mixed(ui, opacity_id, Lead::Named(tr("Opacity")), value, "%", 48.0, 1.0));
+    if let Some(why) = off {
+        field.response.on_disabled_hover_text(why);
+    }
+    (swatch, field.inner.filter(|_| off.is_none()))
 }
 
 /// A paint swatch (with checkerboard under transparent colours).
