@@ -3183,6 +3183,7 @@ dependencies = [
  "craft-font-catalog",
  "craft-font-store",
  "craft-heif",
+ "craft-image-codecs",
  "craft-raw",
  "deunicode",
  "figcraft-collab",

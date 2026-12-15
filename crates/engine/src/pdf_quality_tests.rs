@@ -15,16 +15,17 @@ enum Photo {
     Png,
     /// Detailed, as a lossless WebP.
     WebP,
-    /// Detailed, as a compact JPEG (quality 30, chroma at half resolution).
+    /// Detailed, as an optimized JPEG: quality 30, chroma at half resolution (4:2:0), smaller than
+    /// the full-size JPEG low quality tries first.
     Jpeg,
     /// Two flat colours, as a PNG.
     Flat,
 }
 
 impl Photo {
-    fn bytes(self) -> Vec<u8> {
+    fn pixels(self) -> image::RgbImage {
         let mut seed = 0x2545_f491_u32;
-        let photo = image::RgbImage::from_fn(400, 300, |x, _| {
+        image::RgbImage::from_fn(400, 300, |x, _| {
             if matches!(self, Photo::Flat) {
                 return if x < 200 { image::Rgb([230, 40, 90]) } else { image::Rgb([20, 120, 220]) };
             }
@@ -33,16 +34,55 @@ impl Photo {
             seed ^= seed << 5;
             let [r, g, b, _] = seed.to_le_bytes();
             image::Rgb([r, g, b])
-        });
+        })
+    }
+
+    fn bytes(self) -> Vec<u8> {
+        let photo = self.pixels();
         let mut file = Vec::new();
         let mut out = std::io::Cursor::new(&mut file);
         match self {
             Photo::Png | Photo::Flat => photo.write_to(&mut out, image::ImageFormat::Png).unwrap(),
             Photo::WebP => photo.write_to(&mut out, image::ImageFormat::WebP).unwrap(),
-            Photo::Jpeg => photo.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 30)).unwrap(),
+            // The `image` encoder keeps full chroma; this one halves it.
+            Photo::Jpeg => {
+                let img = craft_image_codecs::Image::from_u8(400, 300, craft_image_codecs::ChannelLayout::Rgb, photo.into_raw()).unwrap();
+                let opts = craft_image_codecs::EncodeOptions { jpeg_quality: 30, jpeg_chroma_subsampling: true, ..Default::default() };
+                return craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &opts).unwrap();
+            }
         }
         file
     }
+}
+
+/// The luma sampling factors of a JPEG's frame header (0x22: chroma at half resolution both ways).
+fn luma_sampling(jpeg: &[u8]) -> Option<u8> {
+    let mut at = 2;
+    loop {
+        let marker = *jpeg.get(at + 1)?;
+        if matches!(marker, 0xC0..=0xC2) {
+            return jpeg.get(at + 11).copied();
+        }
+        at += 2 + usize::from(u16::from_be_bytes([*jpeg.get(at + 2)?, *jpeg.get(at + 3)?]));
+    }
+}
+
+/// The full-size JPEG a low-quality export tries first for `photo`'s pixels.
+fn low_jpeg(photo: &image::RgbImage) -> Vec<u8> {
+    let mut p = figcraft_render::Pixmap::new(photo.width(), photo.height()).unwrap();
+    for (px, rgb) in p.data_mut().chunks_exact_mut(4).zip(photo.pixels()) {
+        let [r, g, b] = rgb.0;
+        px.copy_from_slice(&[r, g, b, 255]);
+    }
+    figcraft_render::encode_jpeg(&p, figcraft_doc::color::Color::WHITE, 40).unwrap()
+}
+
+#[test]
+fn the_optimized_jpeg_is_compact_and_four_two_zero() {
+    let jpeg = Photo::Jpeg.bytes();
+    assert_eq!(luma_sampling(&jpeg), Some(0x22), "4:2:0");
+    let candidate = low_jpeg(&Photo::Jpeg.pixels());
+    assert!(jpeg.len() < candidate.len(), "smaller than the full-size candidate: {} {}", jpeg.len(), candidate.len());
 }
 
 /// A 400 × 300 frame (selected) holding a detailed photograph (a PNG) and a line of text.

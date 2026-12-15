@@ -411,7 +411,8 @@ pub fn export(file: &str, out: &str, t: &Target, io: &mut Io) -> CliResult<i32> 
     }
     // The bytes and what an Android Vector Drawable changed or left out, like the .fig notes.
     let bytes_of = |ids: &[NodeId]| {
-        let setting = ExportSetting { format: fmt, print: *print, vd_compat: t.vd_compat, ..Default::default() };
+        // The CLI has no image quality option: PDFs keep their images as they are.
+        let setting = ExportSetting { format: fmt, print: *print, vd_compat: t.vd_compat, pdf_quality: PdfImageQuality::High, ..Default::default() };
         figcraft_engine::cmd::file::export_file(&doc, ids, &setting, scale).map_err(|e| CliError::Failed(e.to_string()))
     };
     if single {
