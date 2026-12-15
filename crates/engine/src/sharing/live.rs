@@ -536,7 +536,13 @@ impl Session {
     /// next message): the tab's own session, or for a shared branch's tab its main document's
     /// session and the branch as last sent. `None` when nothing of the tab's goes to a server.
     pub(crate) fn live_outgoing(&self, uid: u64) -> Option<(&Live, Option<Arc<Document>>)> {
-        match &self.docs.iter().find(|d| d.uid == uid)?.branch_of {
+        self.live_outgoing_of(self.docs.iter().find(|d| d.uid == uid)?)
+    }
+
+    /// [`Session::live_outgoing`] of tab `tab`.
+    pub(crate) fn live_outgoing_of(&self, tab: &DocState) -> Option<(&Live, Option<Arc<Document>>)> {
+        let uid = tab.uid;
+        match &tab.branch_of {
             Some((main, id)) => {
                 let live = self.live.doc(*main).filter(|l| l.syncing())?;
                 Some((live, live.branch_replicas.get(id).map(|b| b.synced.clone())))
@@ -580,6 +586,11 @@ impl Session {
             total = total.saturating_add(encoded(&base.changes)?).saturating_add(encoded(&head)?);
         }
         Some(total)
+    }
+
+    /// Whether any live session has PDF pages marked ([`Live::pdf_pictures`]).
+    pub(crate) fn live_pdf_marked(&self) -> bool {
+        self.live.sessions.values().any(|l| !l.pdf_pictures.is_empty())
     }
 
     /// Every live session's marked PDF pages ([`Live::pdf_pictures`]), to put back with

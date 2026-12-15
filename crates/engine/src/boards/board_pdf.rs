@@ -86,7 +86,12 @@ pub(crate) fn picture_budget(s: &Session) -> usize {
 /// out with its next message (a `command.batch`'s edits, and a shared branch's edits until the
 /// next sync, go out together).
 fn waiting_in(s: &Session, uid: u64) -> Vec<(&str, usize)> {
-    let (Some((_, Some(synced))), Some(ds)) = (s.live_outgoing(uid), s.docs.iter().find(|d| d.uid == uid)) else { return Vec::new() };
+    s.docs.iter().find(|d| d.uid == uid).map_or_else(Vec::new, |ds| waiting_of(s, ds))
+}
+
+/// [`waiting_in`] tab `ds`.
+fn waiting_of<'a>(s: &Session, ds: &'a crate::DocState) -> Vec<(&'a str, usize)> {
+    let Some((_, Some(synced))) = s.live_outgoing_of(ds) else { return Vec::new() };
     let images = &ds.document_itself().images;
     images.iter().filter(|(k, _)| !synced.images.contains_key(*k)).map(|(k, d)| (k.as_str(), d.bytes().map_or(0, |b| b.len()))).collect()
 }
@@ -127,14 +132,17 @@ pub(crate) fn pictures_left(s: &Session) -> usize {
 /// stay marked for the session: an undo, redo or rolled-back batch that brings them back unsent
 /// is checked like their placing was, whichever tab the commands are in.
 pub(crate) fn check_waiting_pictures(s: &Session, id: &str) -> Result<()> {
+    if !s.live_pdf_marked() {
+        return Ok(());
+    }
     for ds in &s.docs {
-        let Some((live, Some(synced))) = s.live_outgoing(ds.uid).filter(|(l, _)| !l.pdf_pictures.is_empty()) else { continue };
+        let Some((live, Some(synced))) = s.live_outgoing_of(ds).filter(|(l, _)| !l.pdf_pictures.is_empty()) else { continue };
         // Only a tab holding a marked page unsent is weighed.
         let images = &ds.document_itself().images;
         if !live.pdf_pictures.iter().any(|k| images.contains_key(k) && !synced.images.contains_key(k)) {
             continue;
         }
-        let (bytes, whole) = (waiting_in(s, ds.uid).iter().map(|(_, n)| n).sum::<usize>(), budget_of(s, ds.uid));
+        let (bytes, whole) = (waiting_of(s, ds).iter().map(|(_, n)| n).sum::<usize>(), budget_of(s, ds.uid));
         if bytes > whole {
             return Err(bad(
                 id,

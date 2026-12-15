@@ -175,6 +175,14 @@ fn a_page_tree_naming_a_missing_page_is_refused() {
     }
 }
 
+#[test]
+fn a_catalog_naming_a_missing_page_tree_is_refused() {
+    // `9 0 R` is no object, though a page with content is in the file.
+    let mut objects = one_page("/Contents 4 0 R", vec![stream(b"1 0 0 rg 0 0 10 10 re f")]);
+    objects[0] = b"<</Type/Catalog/Pages 9 0 R>>".to_vec();
+    assert_eq!(page_pictures(&pdf_from(&objects, ""), 5, NO_BUDGET).unwrap_err(), PagesError::Damaged);
+}
+
 /// A PDF whose page tree loops beside a readable page: `kids` of the root (object 2), with page 3
 /// and branches 4 and 5 of `branch4` and `branch5`'s kids.
 fn looped_pdf(kids: &str, branch4: &str, branch5: &str) -> Vec<u8> {

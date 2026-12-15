@@ -61,14 +61,15 @@ fn contents_found(dict: &craft_pdf::syntax::object::Dict) -> bool {
 /// the reader leaves out an entry it can't find, and skips one leading back to a node above it, so
 /// the file would place fewer pages than it has with no word of it. Walks the tree from the
 /// catalog as the reader does, depth first, each branch once (a branch named twice elsewhere is
-/// the reader's to skip). A tree the catalog doesn't lead to is left to the reader.
+/// the reader's to skip). A catalog that leads to no tree fails too: the reader would gather pages
+/// by scanning the file, in an order and number nothing vouches for.
 fn kids_found(xref: &craft_pdf::syntax::xref::XRef) -> bool {
     use craft_pdf::syntax::object::{Array, Dict, MaybeRef, Name};
     enum Step<'a, Id> {
         Enter(Option<Id>, Dict<'a>),
         Leave(Id),
     }
-    let Some(root) = xref.get::<Dict>(xref.root_id()).and_then(|c| c.get::<Dict>(b"Pages")) else { return true };
+    let Some(root) = xref.get::<Dict>(xref.root_id()).and_then(|c| c.get::<Dict>(b"Pages")) else { return false };
     // The branches entered: `true` while their pages are still being walked (above the one at
     // hand), `false` once done.
     let mut open = std::collections::HashMap::new();

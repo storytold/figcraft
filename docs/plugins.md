@@ -560,7 +560,8 @@ it can handle):
   `permissions.libraries` names, from its own folder, and the team libraries its
   `permissions.teamLibraries` names), `library.check` (except for those team libraries),
   `library.publishToServer` (it uploads the document), `libraries.*`,
-  `image.place` with a `path` (pass the image as base64 `data` instead), `variable.export`,
+  `image.place` with a `path` (pass the image as base64 `data` instead), `board.placePdf` with a
+  `path` (pass the PDF as `data`), `variable.export`,
   `codeConnect.export` and `component.playground` with a `path` (leave it out to get the result
   back), `codeConnect.import` with a `path` and `variable.import` with a file path instead of JSON,
   `window.*` (new windows open files), `view.theme*`;

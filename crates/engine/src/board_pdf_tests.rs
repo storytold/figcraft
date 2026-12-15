@@ -96,6 +96,30 @@ fn an_imported_or_dropped_pdf_places_its_pages_where_it_lands() {
 }
 
 #[test]
+fn a_plugin_places_a_pdf_it_passes_but_reads_no_file() {
+    use crate::plugins_tests::{OnRefusal, install, manifest, run_err, script};
+    let mut s = board();
+    let data = pdf(&[(40.0, 40.0)]);
+    let file = std::env::temp_dir().join(format!("figcraft-plugin-pdf-{}.pdf", std::process::id()));
+    std::fs::write(&file, base64::engine::general_purpose::STANDARD.decode(&data).unwrap()).unwrap();
+    let before = s.doc().unwrap().clone();
+    let reader = script(&[("board.placePdf", json!({"path": file.to_string_lossy()}))], OnRefusal::Fail, "");
+    install(&mut s, manifest("org.test.pdf", "write", &["board.placePdf"]), &reader);
+    let err = run_err(&mut s, "org.test.pdf");
+    let _ = std::fs::remove_file(&file);
+    assert!(err.contains("plugins can't read files"), "{err}");
+    assert_eq!(s.doc().unwrap().node(s.page().unwrap()).unwrap().children, before.node(before.first_page().unwrap()).unwrap().children);
+    // Passed as data, the same PDF places.
+    install(
+        &mut s,
+        manifest("org.test.pdf", "write", &["board.placePdf"]),
+        &script(&[("board.placePdf", json!({"data": data}))], OnRefusal::Fail, ""),
+    );
+    s.execute("plugin.run", &json!({"id": "org.test.pdf"})).unwrap();
+    assert_eq!(s.doc().unwrap().images.len(), 1);
+}
+
+#[test]
 fn pages_past_the_cap_are_left_out_with_a_note() {
     let mut s = board();
     let n = crate::board_pdf::MAX_PAGES + 2;
@@ -118,25 +142,25 @@ fn damaged_files_and_design_files_are_refused_and_change_nothing() {
         assert!(err.contains("damaged"), "{err}");
     }
     assert_eq!(s.doc().unwrap().subtree(s.page().unwrap()).len(), before);
-    // A page tree with a branch leading back to its root, beside a page that reads.
-    let objects = [
-        "<</Type/Catalog/Pages 2 0 R>>",
-        "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>",
-        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]>>",
-        "<</Type/Pages/Parent 2 0 R/Kids[2 0 R]/Count 1>>",
-    ];
-    let mut looped = String::from("%PDF-1.4\n");
-    let mut offsets = Vec::new();
-    for (i, o) in objects.iter().enumerate() {
-        offsets.push(looped.len());
-        looped += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
+    // Beside a page that reads: a page tree with a branch leading back to its root, and a catalog
+    // naming a page tree the file lacks.
+    let page = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 10 10]/Contents 5 0 R>>";
+    let content = "<</Length 23>>\nstream\n1 0 0 rg 0 0 10 10 re f\nendstream";
+    for catalog in ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Catalog/Pages 9 0 R>>"] {
+        let objects = [catalog, "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>", page, "<</Type/Pages/Parent 2 0 R/Kids[2 0 R]/Count 1>>", content];
+        let mut damaged = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(damaged.len());
+            damaged += &format!("{} 0 obj\n{o}\nendobj\n", i + 1);
+        }
+        let xref = damaged.len();
+        damaged += &format!("xref\n0 6\n0000000000 65535 f \n{}", offsets.iter().map(|o| format!("{o:010} 00000 n \n")).collect::<String>());
+        damaged += &format!("trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n");
+        let err = s.execute("board.placePdf", &json!({"data": base64::engine::general_purpose::STANDARD.encode(damaged)})).unwrap_err().to_string();
+        assert!(err.contains("damaged"), "{catalog}: {err}");
+        assert_eq!(s.doc().unwrap().subtree(s.page().unwrap()).len(), before);
     }
-    let xref = looped.len();
-    looped += &format!("xref\n0 5\n0000000000 65535 f \n{}", offsets.iter().map(|o| format!("{o:010} 00000 n \n")).collect::<String>());
-    looped += &format!("trailer\n<</Size 5/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n");
-    let err = s.execute("board.placePdf", &json!({"data": base64::engine::general_purpose::STANDARD.encode(looped)})).unwrap_err().to_string();
-    assert!(err.contains("damaged"), "{err}");
-    assert_eq!(s.doc().unwrap().subtree(s.page().unwrap()).len(), before);
     let mut design = Session::new();
     design.execute("file.new", &json!({})).unwrap();
     let err = design.execute("board.placePdf", &json!({"data": pdf(&[(40.0, 40.0)])})).unwrap_err();
