@@ -12,7 +12,8 @@
 //! Paint that cannot be priced (gradients, images, visible strokes on
 //! otherwise transparent layers) is tracked as *unknown* through the
 //! whole stack: an opaque solid above it makes the sample known again, a
-//! translucent one does not.
+//! translucent one does not. Layers above a mask are scaled by the
+//! mask's coverage (see [`mask_paint`]), not clipped at full strength.
 
 use figcraft_plugin_sdk::{Input, Result, Value, call, entry, json, notify};
 
@@ -230,16 +231,100 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+/// How an active mask scales the layers above it in its paint run,
+/// following the renderer (`mask_pixels` + tiny-skia's `Mask`):
+/// a vector mask counts its outline fully (paint and opacity aside),
+/// an alpha mask scales by its painted alpha (fill alpha composited,
+/// then layer opacity), a luminance mask by that alpha times the
+/// painted colour's luminance (`0.2126R + 0.7152G + 0.0722B` on the
+/// straight colour). Unpriceable mask paint (a gradient fill) has no
+/// single factor; a stroke-only mask paints only in its stroke band.
+#[derive(Clone, Copy)]
+enum MaskPaint {
+    Vector,
+    Factor(f64),
+    Unknown,
+    StrokeBand { weight: f64, align: u8 },
+}
+
+/// An active mask's clip shape and coverage paint: `ellipse` is the
+/// shape (and stroke-band) geometry, `bounds` its box.
+#[derive(Clone, Copy)]
+struct MaskClip {
+    bounds: Bounds,
+    ellipse: bool,
+    paint: MaskPaint,
+}
+
+/// The coverage a mask applies at one sample: a known scale in
+/// `0..=1`, or unpriceable (the mask's own paint varies there).
+#[derive(Clone, Copy)]
+enum MaskFactor {
+    Known(f64),
+    Unknown,
+}
+
+fn mask_factor_at(clip: &MaskClip, px: f64, py: f64) -> MaskFactor {
+    let inside = in_shape(px, py, clip.bounds, clip.ellipse);
+    match clip.paint {
+        MaskPaint::Vector => MaskFactor::Known(if inside { 1.0 } else { 0.0 }),
+        MaskPaint::Factor(f) => MaskFactor::Known(if inside { f } else { 0.0 }),
+        MaskPaint::Unknown => {
+            if inside {
+                MaskFactor::Unknown
+            } else {
+                MaskFactor::Known(0.0)
+            }
+        }
+        MaskPaint::StrokeBand { weight, align } => {
+            if in_stroke_band(px, py, clip.bounds, weight, clip.ellipse, align) {
+                MaskFactor::Unknown
+            } else {
+                MaskFactor::Known(0.0)
+            }
+        }
+    }
+}
+
+/// The coverage paint of mask node `node`, from its own paint ignoring
+/// `showMask` (an unshown mask still masks with its full paint; the
+/// host emits `maskType` only on mask layers, `alpha` by default).
+fn mask_paint(node: &Value, paint: LayerPaint) -> MaskPaint {
+    let luminance = node["maskType"].as_str().unwrap_or_default().eq_ignore_ascii_case("luminance");
+    if node["maskType"].as_str().unwrap_or_default().eq_ignore_ascii_case("vector") {
+        return MaskPaint::Vector;
+    }
+    let factor = |c: Rgba| {
+        let f = if luminance { c.a * (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255.0 } else { c.a };
+        MaskPaint::Factor(f.clamp(0.0, 1.0))
+    };
+    match paint {
+        LayerPaint::Solid(c) => factor(c),
+        // No paint of its own hides everything — unless the node is a
+        // container, whose painted alpha comes from descendants this
+        // estimator does not fetch, so its coverage is unknown instead.
+        LayerPaint::Transparent => {
+            if matches!(node["type"].as_str(), Some("GROUP") | Some("FRAME")) {
+                MaskPaint::Unknown
+            } else {
+                MaskPaint::Factor(0.0)
+            }
+        }
+        LayerPaint::Unknown => MaskPaint::Unknown,
+        LayerPaint::StrokeBand { weight, align, .. } => MaskPaint::StrokeBand { weight, align },
+    }
+}
+
 /// One immediate layer's contribution (in stacking order): its bounds and
-/// paint, plus the mask shape it imposes on the layers above it when it
-/// is an active mask (`isMask` and not `showMask: false`).
+/// paint, plus the mask coverage it imposes on the layers above it when
+/// it is an active mask.
 struct KidPaint {
     bounds: Option<Bounds>,
     paint: LayerPaint,
-    /// Clip shape this layer imposes on the layers above it in its paint
+    /// Coverage this layer imposes on the layers above it in its paint
     /// run (an active mask: `isMask` and visible — `showMask` only
-    /// controls whether the mask itself also paints, not clipping).
-    mask: Option<(Bounds, bool)>,
+    /// controls whether the mask itself also paints, not its coverage).
+    mask: Option<MaskClip>,
     /// Raw `isMask` flag (any visibility): ends the previous paint run.
     mask_flag: bool,
 }
@@ -273,10 +358,15 @@ fn estimate(frame: &Value) -> Result<Value> {
                     let hidden = k["visible"].as_bool() == Some(false);
                     let bb = if hidden { None } else { bounds(k) };
                     let mask_flag = k["isMask"].as_bool() == Some(true);
-                    let mask = if !hidden && mask_flag { bb.map(|b| (b, k["type"].as_str() == Some("ELLIPSE"))) } else { None };
+                    let own_paint = if hidden { LayerPaint::Transparent } else { layer_paint(k) };
+                    let mask = if !hidden && mask_flag {
+                        bb.map(|b| MaskClip { bounds: b, ellipse: k["type"].as_str() == Some("ELLIPSE"), paint: mask_paint(k, own_paint) })
+                    } else {
+                        None
+                    };
                     // A shown mask also paints (beneath its content); an
-                    // unshown one only clips.
-                    let paint = if hidden || (mask_flag && k["showMask"].as_bool() != Some(true)) { LayerPaint::Transparent } else { layer_paint(k) };
+                    // unshown one only masks.
+                    let paint = if hidden || (mask_flag && k["showMask"].as_bool() != Some(true)) { LayerPaint::Transparent } else { own_paint };
                     KidPaint { bounds: bb, paint, mask, mask_flag }
                 })
                 .collect()
@@ -326,14 +416,26 @@ fn estimate(frame: &Value) -> Result<Value> {
                 state = Sample::Unknown;
             }
             for (rs, re) in &runs {
-                let mut clip: Option<(Bounds, bool)> = None;
+                let mut clip: Option<MaskClip> = None;
                 for kid in &kid_paints[*rs..*re] {
-                    if let Some(shape) = kid.mask {
-                        clip = Some(shape);
+                    let own_mask = kid.mask.is_some();
+                    if let Some(m) = kid.mask {
+                        clip = Some(m);
                     }
-                    if let Some((cb, cell)) = clip
-                        && !in_shape(px, py, cb, cell)
-                    {
+                    // The mask's own (shown) paint draws beneath its
+                    // content, gated only by its shape; layers above it
+                    // are scaled by the mask's coverage at this sample.
+                    let factor = if own_mask {
+                        if let Some(c) = clip
+                            && !in_shape(px, py, c.bounds, c.ellipse)
+                        {
+                            continue;
+                        }
+                        None
+                    } else {
+                        clip.map(|c| mask_factor_at(&c, px, py))
+                    };
+                    if matches!(factor, Some(MaskFactor::Known(f)) if f <= 0.0) {
                         continue;
                     }
                     let eff = match kid.paint {
@@ -351,6 +453,26 @@ fn estimate(frame: &Value) -> Result<Value> {
                                 continue;
                             }
                             paint
+                        }
+                    };
+                    // Coverage scales a solid's alpha (a 0 factor was
+                    // skipped above, 1 leaves the paint untouched); an
+                    // unknown factor makes any contribution unpriceable.
+                    let eff = match factor {
+                        None | Some(MaskFactor::Known(1.0)) => eff,
+                        Some(MaskFactor::Known(f)) => match eff {
+                            LayerPaint::Solid(mut c) => {
+                                c.a = (c.a * f).clamp(0.0, 1.0);
+                                LayerPaint::Solid(c)
+                            }
+                            other => other,
+                        },
+                        Some(MaskFactor::Unknown) => {
+                            if matches!(eff, LayerPaint::Transparent) {
+                                eff
+                            } else {
+                                LayerPaint::Unknown
+                            }
                         }
                     };
                     state = match (state, &eff) {
@@ -459,7 +581,7 @@ fn run(input: Input) -> Result<Value> {
     // estimate prices their solid fills over the frame fill.
     let frame = call(
         "node.get",
-        &json!({"id": id, "fields": ["id", "name", "type", "absoluteBounds", "fills", "strokes", "strokeWeight", "strokeAlign", "opacity", "visible", "layout", "isMask", "showMask"]}),
+        &json!({"id": id, "fields": ["id", "name", "type", "absoluteBounds", "fills", "strokes", "strokeWeight", "strokeAlign", "opacity", "visible", "layout", "isMask", "maskType", "showMask"]}),
     )?;
     let out = estimate(&frame)?;
     let show = |k: &str| match out[k].as_f64() {
@@ -757,10 +879,11 @@ mod tests {
 
     #[test]
     fn masked_content_is_clipped_before_reporting() {
-        // Half-width mask, then a full-width white layer above it over a
-        // black dial: only the masked half renders white.
+        // Half-width opaque mask, then a full-width white layer above it
+        // over a black dial: only the masked half renders white.
         let mask = json!({
             "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "fills": [solid("#000000")],
             "absoluteBounds": {"x": 0, "y": 0, "width": 233, "height": 466},
         });
         let mut frame = dial(mask.clone());
@@ -848,6 +971,7 @@ mod tests {
         // everything = 0%. Per-layer reversal would wrongly give ~50%.
         let mask = json!({
             "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "fills": [solid("#000000")],
             "absoluteBounds": {"x": 0, "y": 0, "width": 233, "height": 466},
         });
         let mut frame = dial(layer(9, "black", solid("#000000"), full()));
@@ -874,5 +998,135 @@ mod tests {
         unshown["showMask"] = json!(false);
         let out = estimate(&dial(unshown)).expect("estimate");
         assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "an unshown mask paints nothing (but still clips)");
+    }
+
+    /// A dial of [mask, full white content] over the black frame.
+    fn masked_white(mask: Value) -> Value {
+        let mut frame = dial(layer(11, "w", solid("#FFFFFF"), full()));
+        frame["children"] = json!([mask, layer(11, "w", solid("#FFFFFF"), full())]);
+        frame
+    }
+
+    #[test]
+    fn a_black_luminance_mask_hides_white_content() {
+        // The renderer scales masked content by the mask's luminance
+        // (and painted alpha): a full black luminance mask hides the
+        // white layer entirely, a white one lets it all through.
+        let black = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "maskType": "luminance", "fills": [solid("#000000")],
+            "absoluteBounds": full(),
+        });
+        let out = estimate(&masked_white(black)).expect("estimate");
+        assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "black luminance hides white content");
+        assert_eq!(pct_of(&out, "brightPct"), 0.0);
+        assert_eq!(pct_of(&out, "aplLinearPct"), 0.0);
+        assert_eq!(pct_of(&out, "unknownPct"), 0.0);
+
+        let white = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "maskType": "luminance", "fills": [solid("#FFFFFF")],
+            "absoluteBounds": full(),
+        });
+        let out = estimate(&masked_white(white)).expect("estimate");
+        assert!(pct_of(&out, "nonblackPct") > 99.0, "white luminance shows white content");
+        assert!(pct_of(&out, "brightPct") > 99.0);
+    }
+
+    #[test]
+    fn a_mid_grey_luminance_mask_half_shows_white_content() {
+        // #808080 luminance is ~0.5 coverage: white over black renders
+        // mid-grey (~128): nonblack, well below the bright box, APL of
+        // a half-covered white.
+        let mask = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "maskType": "luminance", "fills": [solid("#808080")],
+            "absoluteBounds": full(),
+        });
+        let out = estimate(&masked_white(mask)).expect("estimate");
+        assert!(pct_of(&out, "nonblackPct") > 99.0, "half-shown white is still nonblack");
+        assert_eq!(pct_of(&out, "brightPct"), 0.0, "but far below the bright box");
+        let apl = pct_of(&out, "aplLinearPct");
+        assert!((15.0..=30.0).contains(&apl), "APL of ~half coverage should be ~21, got {apl}");
+    }
+
+    #[test]
+    fn an_alpha_mask_scales_by_its_painted_alpha() {
+        // Default alpha mask at 50% layer opacity: white content renders
+        // at half coverage over black (~127), whatever the mask colour.
+        let mask = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "opacity": 0.5, "fills": [solid("#000000")],
+            "absoluteBounds": full(),
+        });
+        let out = estimate(&masked_white(mask)).expect("estimate");
+        assert!(pct_of(&out, "nonblackPct") > 99.0, "half-shown white is nonblack");
+        assert_eq!(pct_of(&out, "brightPct"), 0.0, "half alpha is below the bright box");
+        let apl = pct_of(&out, "aplLinearPct");
+        assert!((15.0..=30.0).contains(&apl), "APL of 50% white over black ~21, got {apl}");
+
+        // A fully transparent fill paints no alpha at all: the content
+        // above it is hidden, mask rectangle notwithstanding.
+        let clear = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "fills": [solid("#00000000")],
+            "absoluteBounds": full(),
+        });
+        let out = estimate(&masked_white(clear)).expect("estimate");
+        assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "a transparent alpha mask hides its content");
+        assert_eq!(pct_of(&out, "unknownPct"), 0.0, "and that is known, not unknown");
+    }
+
+    #[test]
+    fn an_empty_default_mask_hides_its_content() {
+        // A mask with no paint (the host default is an alpha mask)
+        // renders alpha 0 everywhere, so nothing above it shows.
+        let mask = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "absoluteBounds": full(),
+        });
+        let out = estimate(&masked_white(mask)).expect("estimate");
+        assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "an empty alpha mask hides its content");
+        assert_eq!(pct_of(&out, "unknownPct"), 0.0);
+    }
+
+    #[test]
+    fn a_vector_mask_uses_its_outline_regardless_of_paint() {
+        // Vector masks count their outline fully: neither a transparent
+        // fill nor 0% layer opacity weakens them — only the shape clips.
+        let mask = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "maskType": "vector", "opacity": 0.0, "fills": [solid("#00000000")],
+            "absoluteBounds": {"x": 0, "y": 0, "width": 233, "height": 466},
+        });
+        let out = estimate(&masked_white(mask)).expect("estimate");
+        let nb = pct_of(&out, "nonblackPct");
+        assert!((45.0..=55.0).contains(&nb), "the outline alone clips to the left half, got {nb}");
+        assert_eq!(pct_of(&out, "unknownPct"), 0.0);
+    }
+
+    #[test]
+    fn an_unpriceable_mask_paint_makes_its_content_unknown() {
+        // A gradient alpha mask's coverage varies per point in a way the
+        // estimator cannot price: covered samples report unknown, not
+        // the white content showing through at full strength.
+        let mask = json!({
+            "id": 10, "name": "mask", "type": "RECTANGLE", "isMask": true,
+            "fills": [{"type": "gradientLinear"}],
+            "absoluteBounds": full(),
+        });
+        let out = estimate(&masked_white(mask)).expect("estimate");
+        assert_eq!(pct_of(&out, "unknownPct"), 100.0, "every covered sample is unpriceable");
+        assert!(out["nonblackPct"].is_null(), "no known samples: null, not a measured 0");
+
+        // A group mask paints through its descendants, which the
+        // estimator does not fetch: unknown, never a confident 0.
+        let group = json!({
+            "id": 10, "name": "mask", "type": "GROUP", "isMask": true,
+            "absoluteBounds": full(),
+        });
+        let out = estimate(&masked_white(group)).expect("estimate");
+        assert_eq!(pct_of(&out, "unknownPct"), 100.0, "a group mask's coverage is unpriceable here");
+        assert!(out["nonblackPct"].is_null());
     }
 }
