@@ -314,6 +314,11 @@ pub fn input(app: &mut FigApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
         overlay_ghost::end(app, &ctx);
         return false;
     }
+    // A colour picker's eyedropper takes the press: sampling a colour for the picker (an overlay
+    // background's, edited in the interaction editor) keeps the editor and its picker open.
+    if drag.is_none() && app.session.tool.pick_only {
+        return false;
+    }
     let (pos, pressed, down, released) = ctx.input(|i| {
         (
             i.pointer.hover_pos(),

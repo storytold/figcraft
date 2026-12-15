@@ -115,6 +115,38 @@ fn toggle_mark(app: &FigApp, ctx: &egui::Context, id: NodeId) {
     ctx.data_mut(|d| d.insert_temp(marks_id(), marks));
 }
 
+/// Delete with layers of the smart selection marked removes only those, and the rest close the
+/// gaps; `false` when no ring is marked (or shown), so Delete goes on as usual. During a spacing
+/// or reorder drag Delete does nothing: the gesture's rollback would bring the layers back.
+pub fn delete_marked(app: &mut FigApp, ctx: &egui::Context) -> bool {
+    if ctx.data(|d| d.get_temp::<Drag>(drag_id())).is_some() {
+        return true;
+    }
+    let marked = marked(app, ctx);
+    let ids = app.session.selection();
+    if marked.is_empty() || !available(app) || reorder_layout(app, ctx, &ids).is_none() {
+        return false;
+    }
+    app.run("edit.delete", json!({"ids": marked, "closeGaps": ids}));
+    true
+}
+
+/// Duplicate with layers marked: their copies go right after them in the row (or column), the
+/// layers after them moved along to keep the gap. `false` with none marked, or where the marks
+/// have no place in line (a grid, or gaps made uneven since), for a plain Duplicate.
+pub fn duplicate_marked(app: &mut FigApp, ctx: &egui::Context) -> bool {
+    let marked = marked(app, ctx);
+    if marked.is_empty() {
+        return false;
+    }
+    let ids = app.session.selection();
+    if !app.session.doc().is_ok_and(|d| ReorderLayout::new(d, &ids).is_some_and(|l| l.fits_in_line(d, &marked))) {
+        return false;
+    }
+    app.run("edit.duplicate", json!({"ids": ids, "marked": marked}));
+    true
+}
+
 #[derive(Clone)]
 enum Action {
     /// `value` is the spacing at the press. When every visible gap along the axis is the same, a
@@ -572,6 +604,33 @@ mod cache_tests {
             assert!(!Arc::ptr_eq(cached.as_ref().unwrap(), &next));
             assert_eq!(next.horizontal.as_ref().unwrap().value, None);
             assert!(Arc::ptr_eq(&next, &layout(&app, &ctx, &ids)));
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn duplicate_copies_the_marked_layer_in_line() {
+        let (mut app, ctx, ids) = setup();
+        let mut output = ctx.run_ui(Default::default(), |_| {
+            assert!(!duplicate_marked(&mut app, &ctx), "nothing marked: a plain Duplicate");
+            toggle_mark(&app, &ctx, ids[1]);
+            assert!(duplicate_marked(&mut app, &ctx));
+            let copy = app.session.selection()[0];
+            let x = |id| app.session.doc().unwrap().world_bounds(id).unwrap().x0;
+            assert_eq!([x(ids[1]), x(copy), x(ids[2])], [80.0, 160.0, 240.0]);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn marks_without_a_place_in_line_leave_duplicate_as_it_was() {
+        let (mut app, ctx, ids) = setup();
+        let mut output = ctx.run_ui(Default::default(), |_| {
+            toggle_mark(&app, &ctx, ids[1]);
+            // The gaps are uneven now; the mark still stands with the same selection.
+            app.set_props(&[ids[2]], json!({"x":200}));
+            assert!(!duplicate_marked(&mut app, &ctx), "a plain Duplicate goes ahead");
+            assert_eq!(app.session.selection(), ids);
         });
         output.textures_delta.clear();
     }

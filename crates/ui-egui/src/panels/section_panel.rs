@@ -26,6 +26,7 @@ pub use figcraft_engine::devinspect::has_status;
 fn status_label(doc: &Document, ids: &[NodeId]) -> String {
     match common(doc, ids, |n| (n.dev_status, n.dev_changed)) {
         Some((DevStatus::ReadyForDev, true)) => tr("Changed"),
+        Some((DevStatus::Completed, true)) => tr("Completed, changed"),
         Some((d, _)) => tr(d.label()),
         None => tr("Mixed"),
     }
@@ -59,8 +60,8 @@ pub fn status_icon(app: &mut FigApp, ui: &mut Ui, doc: &Document, ids: &[NodeId]
         ui.painter().rect_filled(rect, CornerRadius::same(5), t.hover);
     }
     let color = match common(doc, ids, |n| (n.dev_status, n.dev_changed)) {
-        Some((DevStatus::ReadyForDev, true)) => t.warning,
         Some((DevStatus::None, _)) | None => t.icon,
+        Some((_, true)) => t.warning,
         Some(_) => t.accent_text,
     };
     icons::paint(ui.painter(), crate::widgets::icon_glyph_rect(rect), Icon::Code, color);
@@ -111,9 +112,9 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         widgets::sublabels(ui, tr("Status"), None);
         row(ui, 32.0, |ui| status_dropdown(app, ui, doc, &ids, col * 2.0 + 8.0));
     }
-    let changed = sel.iter().any(|i| doc.node(*i).is_some_and(|n| n.dev_status == DevStatus::ReadyForDev && n.dev_changed));
+    let changed = sel.iter().any(|i| doc.node(*i).is_some_and(|n| n.has_dev_change()));
     if changed {
-        // Changed since marked ready: say why to resolve it (back to Ready for dev).
+        // Changed since marked: say why to resolve it (back to its plain status).
         row(ui, 32.0, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let id = egui::Id::unique(("dev_reason", ids.first().copied()));
@@ -126,7 +127,12 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
                 draft = text;
                 ui.data_mut(|d| d.insert_temp(draft_id, draft.clone()));
             }
-            let button = widgets::button(ui, tr("Resolve"), true, true).on_hover_text(tr("Back to Ready for dev"));
+            let tip = match common(doc, sel, |n| n.dev_status) {
+                Some(DevStatus::Completed) => tr("Back to Completed"),
+                Some(DevStatus::ReadyForDev) => tr("Back to Ready for dev"),
+                _ => tr("Clear the change indicator"),
+            };
+            let button = widgets::button(ui, tr("Resolve"), true, true).on_hover_text(tip);
             if enter || button.clicked() {
                 let reason = draft.trim();
                 let params = if reason.is_empty() { json!({"ids": ids}) } else { json!({"ids": ids, "reason": reason}) };

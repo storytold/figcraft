@@ -992,7 +992,7 @@ fn a_card_with_one_layer_deleted_exports_the_rest_once_confirmed_again() {
     app.session.execute("export.add", &json!({"ids": [third]})).expect("an export setting");
     ids.push(third);
     let i = offer(&mut app, &ids).expect("the offer is a card");
-    app.session.execute("node.delete", &json!({"ids": [ids[0]]})).expect("one deleted");
+    app.session.execute("edit.delete", &json!({"ids": [ids[0]]})).expect("one deleted");
 
     crate::chat::export_offered(&mut app, i);
     app.poll_dialog(&egui::Context::default());
@@ -1013,7 +1013,7 @@ fn an_empty_layer_deleted_while_the_folder_picker_is_open_leaves_the_confirmed_f
     let i = offer(&mut app, &ids).expect("the offer is a card");
     crate::chat::export_offered(&mut app, i);
     // The picker is open: the empty frame is deleted. The files are the same.
-    app.session.execute("node.delete", &json!({"ids": [empty]})).expect("deleted");
+    app.session.execute("edit.delete", &json!({"ids": [empty]})).expect("deleted");
     app.poll_dialog(&egui::Context::default());
     assert_eq!(files_in(&dir), 2, "both confirmed files are written: {:?}", app.chat.error);
     let _ = std::fs::remove_dir_all(dir);
@@ -1036,7 +1036,7 @@ fn a_confirmed_export_leaves_a_message_shown_while_its_picker_was_open() {
 fn a_card_whose_layers_are_gone_offers_no_export() {
     let (mut app, dir, ids) = two_assets("gone").expect("a file with two assets");
     let i = offer(&mut app, &ids).expect("the offer is a card");
-    app.session.execute("node.delete", &json!({"ids": ids})).expect("deleted");
+    app.session.execute("edit.delete", &json!({"ids": ids})).expect("deleted");
     crate::chat::export_offered(&mut app, i);
     app.poll_dialog(&egui::Context::default());
     assert_eq!(files_in(&dir), 0, "nothing is written");
