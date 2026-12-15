@@ -195,6 +195,136 @@ fn inspect_assets(app: &mut FigApp, ui: &mut Ui, doc: &Document, assets: &[figcr
     ui.add_space(4.0);
 }
 
+/// The Inspect tab's one-off export settings per layer, kept for the session and never written
+/// into the file.
+#[derive(Clone, Default)]
+struct OneOffExports(std::collections::HashMap<NodeId, Vec<ExportSetting>>);
+
+/// The Export section: settings to export layer `id` with now, whether or not it has export
+/// settings of its own. The file keeps its own settings; these last for the session.
+fn inspect_export(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId) {
+    let t = Tokens::get(ui.ctx());
+    widgets::separator(ui);
+    let store = Id::unique("inspect_one_off_exports");
+    let mut all: OneOffExports = ui.data(|d| d.get_temp(store)).unwrap_or_default();
+    let list = all.0.entry(id).or_default();
+    if widgets::section_header(ui, tr("Export"), &[(Icon::Plus, tr("Add export setting"))], list.is_empty()).is_some() {
+        // A scale step up from the last, as in the Design tab; the file name says the scale itself.
+        list.push(ExportSetting { suffix: String::new(), ..ExportSetting::next_after(list.last()) });
+    }
+    if list.is_empty() {
+        widgets::note(ui, tr("Add a setting to export this layer. It isn't saved to the file."), t.text_secondary);
+    }
+    let mut remove = None;
+    for (i, e) in list.iter_mut().enumerate() {
+        if one_off_row(ui, i, e) {
+            remove = Some(i);
+        }
+    }
+    if let Some(i) = remove {
+        list.remove(i);
+    }
+    let name = doc.node(id).map_or("", |n| n.name.as_str());
+    let export = !list.is_empty() && crate::export_panel::wide_button(ui, &trf("Export {name}", &[("name", name)]));
+    let settings = list.clone();
+    all.0.retain(|_, v| !v.is_empty());
+    ui.data_mut(|d| d.insert_temp(store, all));
+    if export {
+        export_one_off(app, id, &settings);
+    }
+}
+
+/// One one-off export setting: its size (raster formats only), format and remove. Returns whether
+/// remove was clicked.
+fn one_off_row(ui: &mut Ui, i: usize, e: &mut ExportSetting) -> bool {
+    let mut remove = false;
+    row(ui, 32.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let (size_w, button, gap) = (64.0, 22.0, ui.spacing().item_spacing.x);
+        let raster = e.format.is_raster();
+        let format_w = (ui.available_width() - if raster { size_w + gap } else { 0.0 } - button - gap).max(54.0);
+        if raster
+            && let Some(size) =
+                widgets::combo_field(ui, Id::unique(("inspect_export_size", i)), &e.size.label(), size_w, &crate::export_panel::size_presets())
+                    .and_then(|s| figcraft_doc::ExportSize::parse(&s))
+        {
+            e.size = size;
+        }
+        let mut resp = widgets::dropdown(ui, e.format.label(), format_w, None);
+        if let Some(tip) = crate::export_panel::format_tip(e.format) {
+            resp = resp.on_hover_text(tip);
+        }
+        menu_popup(&resp).show(|ui| {
+            for f in ExportFormat::ALL {
+                if menu_item(ui, f.label(), "") {
+                    e.format = f;
+                    ui.close();
+                }
+            }
+        });
+        remove = icons::button(ui, Icon::Minus, button, false, tr("Remove export setting")).clicked();
+    });
+    remove
+}
+
+/// Export layer `id` once per setting in `settings` through `file.export`, leaving the layer's own
+/// export settings as they are: one file through a save dialog, several into a folder the user
+/// picks (in the browser, which has no folders, as one zip download).
+fn export_one_off(app: &mut FigApp, id: NodeId, settings: &[ExportSetting]) {
+    let Ok(doc) = app.session.doc() else { return };
+    let zip_name = figcraft_engine::cmd::file::safe_file_name(&format!("{}.zip", doc.node(id).map_or("Export", |n| n.name.as_str())));
+    // One layer's files share its folders (slashes in its name), so its file names stay unique without them.
+    let jobs: Vec<(ExportSetting, String)> = figcraft_engine::cmd::file::jobs_for([(id, settings.to_vec())], doc)
+        .into_iter()
+        .map(|j| {
+            let file = j.file.rsplit('/').next().unwrap_or(&j.file).to_string();
+            (j.setting, file)
+        })
+        .collect();
+    let params = move |setting: &ExportSetting| {
+        let mut p = crate::export_panel::setting_params(setting);
+        p["ids"] = serde_json::json!([id]);
+        p
+    };
+    if jobs.len() < 2 {
+        if let Some((setting, file)) = jobs.first() {
+            crate::export_panel::save_one(app, &[id], setting, file);
+        }
+        return;
+    }
+    if app.services.downloads() {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut files = Vec::new();
+        for (setting, file) in &jobs {
+            let Some(bytes) = app.run("file.export", params(setting)).and_then(|r| b64.decode(r["data"].as_str()?).ok()) else { return };
+            files.push((file.as_str(), bytes));
+        }
+        match figcraft_format::zip_files(files.iter().map(|(n, b)| (*n, b.as_slice()))) {
+            Ok(zip) if app.download(&zip_name, &serde_json::json!({"data": b64.encode(&zip)})) => {
+                app.toast(crate::i18n::trn("Exported {n} files", jobs.len(), &[]));
+            }
+            Ok(_) => {}
+            Err(e) => app.toast(e.to_string()),
+        }
+        return;
+    }
+    app.pick_folder(tr("Export"), move |app, dir| {
+        let done = jobs
+            .iter()
+            .filter(|(setting, file)| {
+                let mut p = params(setting);
+                p["path"] = serde_json::json!(dir.join(file).to_string_lossy());
+                app.run("file.export", p).is_some()
+            })
+            .count();
+        // A failed export said why itself.
+        if done > 0 {
+            app.toast(crate::i18n::trn("Exported {n} files", done, &[]));
+        }
+    });
+}
+
 /// The Inspect tab (Dev Mode): the handoff status, annotations, properties, assets and code of
 /// the selected layer, or the list of what's ready for dev.
 /// Write layer `id`'s Uno code and the PNG assets it refers to into a folder the user picks
@@ -284,6 +414,7 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
         inspect_section(app, ui, &s);
     }
     inspect_assets(app, ui, &doc, &figcraft_engine::devinspect::assets(&doc, &sel));
+    inspect_export(app, ui, &doc, first);
     use figcraft_engine::codegen::CodeLang;
     let lang_id = Id::unique("inspect_lang");
     let lang = ui.data(|d| d.get_temp::<usize>(lang_id)).and_then(|i| CodeLang::ALL.get(i).copied()).unwrap_or_default();
@@ -393,3 +524,7 @@ pub(super) fn inspect(app: &mut FigApp, ui: &mut Ui) {
     }
     crate::dev_mode::plugins_section(app, ui);
 }
+
+#[cfg(test)]
+#[path = "inspect_export_tests.rs"]
+mod export_tests;

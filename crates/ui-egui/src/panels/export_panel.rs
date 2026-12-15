@@ -101,9 +101,7 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
         let size_w = e.format.is_raster().then_some(52.0);
         let suffix_w = (ui.available_width() - size_w.map_or(0.0, |w| w + gap) - format_w - button * 2.0 - gap * 3.0).max(32.0);
         if let Some(size_w) = size_w {
-            let presets: Vec<String> =
-                ExportSize::SCALES.iter().map(|value| ExportSize::Scale { value: *value }.label()).chain(["512w".into(), "512h".into()]).collect();
-            if let Some(s) = widgets::combo_field(ui, Id::unique(("export_size", i)), &e.size.label(), size_w, &presets)
+            if let Some(s) = widgets::combo_field(ui, Id::unique(("export_size", i)), &e.size.label(), size_w, &size_presets())
                 && ExportSize::parse(&s) != Some(e.size)
             {
                 app.run("export.update", json!({"ids": ids, "index": i, "size": s}));
@@ -161,6 +159,11 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
         active = true;
     }
     active
+}
+
+/// The sizes an export setting's size field offers: the scales, then a width and a height.
+pub(crate) fn size_presets() -> Vec<String> {
+    ExportSize::SCALES.iter().map(|value| ExportSize::Scale { value: *value }.label()).chain(["512w".into(), "512h".into()]).collect()
 }
 
 /// A JPG setting's quality: a field from 1 to 100 (`quality`, the setting's own made safe). A typed
