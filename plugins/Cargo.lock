@@ -10,6 +10,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dial-power"
+version = "0.1.0"
+dependencies = [
+ "figcraft-plugin-sdk",
+]
+
+[[package]]
 name = "dial-slices"
 version = "0.1.0"
 dependencies = [

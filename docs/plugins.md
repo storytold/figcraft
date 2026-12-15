@@ -908,6 +908,11 @@ again from each call back.
   every `S*_ACTIVE`/`S*_AOD` frame on the page: 466×466 size, AOD twin presence, layers reaching past the r219
   bezel-safe radius (fail) or r205 content boundary (warn) from the dial centre, and `hand_*`/`idx_*`
   presence. See [Watch faces](watchfaces.md) for the full dial flow (starter, naming, checks, AOD twin).
+- **Dial power** (`dial-power`, API 4): read-only power estimate for the selected dial frame —
+  nonblack share, RRMS bright share, linear APL and worst 200×200 density, sampled over the dial
+  circle from solid fills (no PNG export; gradients/images report as an unknown share). An
+  in-canvas ranking signal for active vs AOD variants; confirm near-gate numbers through the
+  export pipeline.
 
 `cargo xtask plugins` (part of `cargo xtask wasm` and `cargo xtask ci`; it needs the
 `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`) checks, tests and

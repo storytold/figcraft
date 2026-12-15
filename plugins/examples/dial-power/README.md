@@ -1,0 +1,36 @@
+# Dial power
+
+Estimates the selected dial frame's power draw **from its layers**, with
+no PNG export: the dial circle is sampled on a 2px grid, each sample
+composites the frame fill and every covering sibling layer in stacking
+order, and the report carries the team's usual measures —
+
+- `nonblackPct`: share of known samples with `max(R,G,B) > 24` (the swarm
+  definition; Huawei's official AOD gate counts any non-`#000000` pixel
+  instead — the two differ on faint pixels, don't mix them);
+- `brightPct`: share in the RRMS bright box `R>168 ∧ G>168 ∧ B>128 ∧
+  A>168` (the export-blocking "overall luminance" gate is <50%);
+- `aplLinearPct`: gamma-2.2 linearized channel average (the Dong-model
+  proxy — a relative ranking signal between variants, never a watt claim);
+- `worst200Pct`: densest 200x200 window's nonblack share (official gate
+  <60%).
+
+## Approximations (read before quoting a number)
+
+- **Solid fills only are priced.** Gradients, images and other paints
+  count as *unknown* (reported as `unknownPct`, excluded from the other
+  denominators), and strokes are ignored.
+- Coverage is the layer's axis-aligned `absoluteBounds` box, so rotated
+  or round layers overestimate their area, and text prices its whole box
+  (mostly transparent in reality) — treat the result as an upper-bound
+  estimate for ranking variants, and confirm anything near a gate with
+  the PNG pipeline (`tools/measure_power.py`) and Theme Studio's own
+  pixel check.
+- Only immediate children composite; nested groups price as their own
+  fill over their whole box. Blend modes other than Normal are not
+  modelled (the top solid fill wins).
+- The dial is the frame's smaller side centred on the frame; samples
+  outside that circle don't count.
+
+Read-only: it changes nothing — run it on the active frame and on its
+`_AOD` twin to compare the two variants before exporting.
