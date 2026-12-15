@@ -841,6 +841,8 @@ whatever FigCraft's settings say, as above.
   on a background thread, so the window stays responsive and the call answers when the file is
   done. File ▸ Export animation as MP4… exports
   the current page the same way on a background thread, its toast counting the frames drawn, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
+  With one animated top-level frame selected, File ▸ Export… also offers Selected frame as MP4
+  video and Selected frame as WebM video: that frame alone (`node`) at its own size, at 1×.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An

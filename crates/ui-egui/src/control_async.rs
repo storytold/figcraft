@@ -142,10 +142,15 @@ fn finish(app: &mut FigApp, done: DoneSave) {
 }
 
 /// Export the current page's Motion timeline as a video in `format` (`mp4` or `webm`) to `path` on
-/// a worker thread, from a snapshot of the document: the window stays responsive, the toast counts
-/// the frames drawn, and says where the file went (and what it left out) or why it failed.
-pub(crate) fn spawn_video_export(app: &mut FigApp, path: PathBuf, format: &str) {
-    spawn_motion_export(app, path, json!({"format": format}));
+/// a worker thread, from a snapshot of the document: of `node` alone (a frame, at its own size) or
+/// else of the whole page. The window stays responsive, the toast counts the frames drawn, and says
+/// where the file went (and what it left out) or why it failed.
+pub(crate) fn spawn_video_export(app: &mut FigApp, path: PathBuf, format: &str, node: Option<figcraft_doc::NodeId>) {
+    let mut params = json!({"format": format});
+    if let Some(node) = node {
+        params["node"] = json!(node.0);
+    }
+    spawn_motion_export(app, path, params);
 }
 
 /// Export the Motion timeline as `params` asks `motion.export` (a video, or a GIF of the page and
@@ -539,7 +544,7 @@ mod video_tests {
         assert!(app.async_control.video.is_some(), "running on its worker");
         assert!(toast(&app).starts_with("Exporting video"), "{}", toast(&app));
         // A second export waits for the first.
-        super::spawn_video_export(&mut app, dir.join("other.mp4"), "mp4");
+        super::spawn_video_export(&mut app, dir.join("other.mp4"), "mp4", None);
         assert_eq!(toast(&app), "A video is already being exported");
         super::finish_video(&mut app);
         assert_eq!(toast(&app), "Exported slide.mp4");
@@ -563,7 +568,7 @@ mod video_tests {
         let wav = base64::engine::general_purpose::STANDARD.encode(figcraft_format::audio::test_wav(300, 8000));
         s.execute("motion.audio", &json!({"data": wav})).unwrap();
         let mut app = FigApp::new(s, Box::new(SaveTo(out.clone())));
-        crate::menus::export_motion(&mut app, "webm");
+        crate::menus::export_motion(&mut app, "webm", None);
         app.poll_dialog(&egui::Context::default());
         assert!(app.async_control.video.is_some(), "running on its worker");
         super::finish_video(&mut app);
@@ -572,6 +577,40 @@ mod video_tests {
         assert!(figcraft_format::video::size(&bytes).is_some(), "a video the reader plays");
         let go = std::sync::atomic::AtomicBool::new(false);
         assert!(figcraft_format::audio::decode(&bytes, usize::MAX, &go).is_ok_and(|s| !s.frames.is_empty()), "with its sound");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// File ▸ Export… › Selected frame as MP4 / WebM video shows that frame alone, at its own size,
+    /// while the page's export still holds both frames.
+    #[test]
+    fn a_selected_frames_video_shows_that_frame_alone() {
+        let dir = std::env::temp_dir().join(format!("figcraft-frame-video-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new();
+        let mut frames = vec![];
+        for x in [0, 2000] {
+            let f = s.execute("frame.create", &json!({"x": x, "y": 0, "width": 320, "height": 180})).unwrap()["id"].clone();
+            let r = s.execute("shape.rectangle", &json!({"parent": f, "x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+            for (time, value) in [(0, 1.0), (300, 0.2)] {
+                s.execute("motion.keyframe", &json!({"ids": [r], "property": "Opacity", "time": time, "value": {"Scalar": value}})).unwrap();
+            }
+            frames.push(f);
+        }
+        s.execute("select.set", &json!({"ids": [frames[1]]})).unwrap();
+        let second = figcraft_doc::NodeId(frames[1].as_u64().unwrap());
+        let size = |app: &mut FigApp, format: &'static str, node: Option<figcraft_doc::NodeId>| {
+            let out = dir.join(format!("{}-{format}.{format}", node.is_some()));
+            app.services = Box::new(SaveTo(out.clone()));
+            crate::menus::export_motion(app, format, node);
+            app.poll_dialog(&egui::Context::default());
+            super::finish_video(app);
+            figcraft_format::video::size(&std::fs::read(&out).unwrap()).expect("a video the reader plays")
+        };
+        let mut app = FigApp::new(s, Box::new(SaveTo(dir.join("unused"))));
+        for format in ["mp4", "webm"] {
+            assert_eq!(size(&mut app, format, Some(second)), (320, 180), "{format}: the selected frame at 1×");
+            assert!(size(&mut app, format, None).0 > 2000, "{format}: the page export still holds both frames");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
