@@ -22,7 +22,9 @@ order, and the report carries the team's usual measures —
   denominators) — tracked through the whole stack, so an opaque solid
   above one makes its samples known again and a translucent one doesn't.
   A visible stroke on an otherwise transparent layer counts as unknown
-  only inside its stroke band (rectangle border / ellipse rim), so a
+  only inside its stroke band (rectangle border / ellipse rim / the
+  segment of a horizontal or vertical line, whose box has a zero
+  dimension), so a
   stroke-only ring's interior still prices the layers below it; strokes
   over solid fills are ignored. Zero-opacity paint (fill, layer or
   stroke) paints nothing. Fills within a layer composite in order (layer

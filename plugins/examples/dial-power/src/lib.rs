@@ -169,6 +169,18 @@ fn fill_composite(node: &Value) -> LayerPaint {
 /// normalised radius from their rim (1).
 fn in_stroke_band(px: f64, py: f64, bb: Bounds, weight: f64, ellipse: bool, align: u8) -> bool {
     let (x, y, w, h) = bb;
+    if w == 0.0 || h == 0.0 {
+        // A degenerate box is a line segment (the host creates lines
+        // with a zero local dimension, and world bounds exclude the
+        // stroke): the stroke rides the segment itself, so the band
+        // is the distance to the segment box. Alignment has no
+        // interior to offset into; outside strokes band wider.
+        let out_dx = (x - px).max(0.0).max(px - (x + w));
+        let out_dy = (y - py).max(0.0).max(py - (y + h));
+        let inside = (x..=x + w).contains(&px) && (y..=y + h).contains(&py);
+        let dist = if inside { 0.0 } else { out_dx.hypot(out_dy) };
+        return dist <= if align == 2 { weight + STEP } else { weight / 2.0 + STEP };
+    }
     if ellipse {
         let (rx, ry) = (w / 2.0, h / 2.0);
         if rx <= 0.0 || ry <= 0.0 {
@@ -224,7 +236,9 @@ fn bounds(node: &Value) -> Option<Bounds> {
     let y = b["y"].as_f64()?;
     let w = b["width"].as_f64()?;
     let h = b["height"].as_f64()?;
-    if [x, y, w, h].iter().all(|v| v.is_finite()) && w > 0.0 && h > 0.0 { Some((x, y, w, h)) } else { None }
+    // Zero width/height is kept: lines have one (see
+    // `in_stroke_band`); the frame itself rejects degenerate boxes.
+    if [x, y, w, h].iter().all(|v| v.is_finite()) && w >= 0.0 && h >= 0.0 { Some((x, y, w, h)) } else { None }
 }
 
 fn round1(v: f64) -> f64 {
@@ -400,6 +414,9 @@ fn estimate(frame: &Value) -> Result<Value> {
         return Err("select a dial frame first".into());
     }
     let (bx, by, bw, bh) = bounds(frame).ok_or("the selected frame has no usable bounds")?;
+    if bw <= 0.0 || bh <= 0.0 {
+        return Err("the selected frame has no usable bounds".into());
+    }
     let nx = (bw / STEP).ceil() as usize;
     let ny = (bh / STEP).ceil() as usize;
     let total = nx.saturating_mul(ny);
@@ -510,6 +527,11 @@ fn estimate(frame: &Value) -> Result<Value> {
                         }
                         paint => {
                             let Some((x, y, w, h)) = kid.bounds else { continue };
+                            // A fill paints no area on a degenerate
+                            // box (stroke bands are handled above).
+                            if w == 0.0 || h == 0.0 {
+                                continue;
+                            }
                             if px < x || px > x + w || py < y || py > y + h {
                                 continue;
                             }
@@ -1258,5 +1280,54 @@ mod tests {
         let out = estimate(&masked_white(dim)).expect("estimate");
         assert!(pct_of(&out, "nonblackPct") > 99.0, "grey 168 is nonblack");
         assert_eq!(pct_of(&out, "brightPct"), 0.0, "grey 168 is not above the bright threshold");
+    }
+
+    #[test]
+    fn line_strokes_count_as_unknown_in_their_band() {
+        // Ordinary lines have a zero local dimension (the host
+        // creates them that way, and world bounds exclude the
+        // stroke): a horizontal white line's stroke band is unknown
+        // over the black frame, wider for a heavier weight.
+        let line = |bb: Value, weight: f64| {
+            json!({
+                "id": 10, "name": "line", "type": "LINE", "fills": [],
+                "strokes": [solid("#FFFFFF")], "strokeWeight": weight,
+                "absoluteBounds": bb,
+            })
+        };
+        let horizontal = estimate(&dial(line(json!({"x": 0, "y": 233, "width": 466, "height": 0}), 6.0))).expect("estimate");
+        let unknown = pct_of(&horizontal, "unknownPct");
+        assert!(unknown > 0.0 && unknown < 10.0, "the 6px line's band is a thin unknown strip, got {unknown}");
+        assert_eq!(pct_of(&horizontal, "nonblackPct"), 0.0, "the known dial stays black");
+
+        let heavy = estimate(&dial(line(json!({"x": 0, "y": 233, "width": 466, "height": 0}), 40.0))).expect("estimate");
+        assert!(pct_of(&heavy, "unknownPct") > unknown, "a heavier line bands wider");
+
+        let vertical = estimate(&dial(line(json!({"x": 233, "y": 0, "width": 0, "height": 466}), 6.0))).expect("estimate");
+        let unknown = pct_of(&vertical, "unknownPct");
+        assert!(unknown > 0.0 && unknown < 10.0, "a vertical line bands too, got {unknown}");
+
+        // A zero-height solid fill paints no area at all.
+        let flat = layer(10, "flat", solid("#FFFFFF"), json!({"x": 0, "y": 233, "width": 466, "height": 0}));
+        let out = estimate(&dial(flat)).expect("estimate");
+        assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "a degenerate solid fill shows nothing");
+    }
+
+    #[test]
+    fn a_zero_width_mask_still_masks_its_run() {
+        // A vertical line mask (zero width) must not be dropped:
+        // following layers stay masked (unknown inside the line's
+        // stroke band, hidden elsewhere) instead of painting freely.
+        let mask = json!({
+            "id": 10, "name": "mask", "type": "LINE", "isMask": true, "fills": [],
+            "strokes": [solid("#FFFFFF")], "strokeWeight": 20,
+            "absoluteBounds": {"x": 233, "y": 0, "width": 0, "height": 466},
+        });
+        let mut frame = dial(mask.clone());
+        frame["children"] = json!([mask, layer(11, "w", solid("#FFFFFF"), full())]);
+        let out = estimate(&frame).expect("estimate");
+        assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "the masked white layer never shows unrestricted");
+        let unknown = pct_of(&out, "unknownPct");
+        assert!(unknown > 0.0 && unknown < 15.0, "unknown only inside the mask's stroke band, got {unknown}");
     }
 }
