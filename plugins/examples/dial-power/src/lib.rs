@@ -2,12 +2,17 @@
 //! without exporting any PNG. The dial circle (the frame's smaller side,
 //! centred on the frame) is sampled on a 2px grid; each sample composites
 //! the frame fill and then every covering sibling layer in stacking order
-//! (last child on top), and the same definitions as the team's PNG-side
-//! measure carry over: nonblack is `max(R,G,B) > 24`, bright is the
-//! `R>168 ∧ G>168 ∧ B>128 ∧ A>168` box, and the APL proxy linearises each
-//! channel with gamma 2.2 and averages (the Dong-model stand-in — a
-//! relative ranking signal, never a watt claim; see the README for the
-//! full list of approximations).
+//! (honouring the frame's `reverseZ`), and the same definitions as the
+//! team's PNG-side measure carry over: nonblack is `max(R,G,B) > 24`,
+//! bright is the `R>168 ∧ G>168 ∧ B>128 ∧ A>168` box, and the APL proxy
+//! linearises each channel with gamma 2.2 and averages (the Dong-model
+//! stand-in — a relative ranking signal, never a watt claim; see the
+//! README for the full list of approximations).
+//!
+//! Paint that cannot be priced (gradients, images, visible strokes on
+//! otherwise transparent layers) is tracked as *unknown* through the
+//! whole stack: an opaque solid above it makes the sample known again, a
+//! translucent one does not.
 
 use figcraft_plugin_sdk::{Input, Result, Value, call, entry, json, notify};
 
@@ -15,8 +20,9 @@ use figcraft_plugin_sdk::{Input, Result, Value, call, entry, json, notify};
 const STEP: f64 = 2.0;
 /// Worst-window size in samples (200px at the 2px pitch).
 const WINDOW: usize = 100;
-/// Worst-window stride in samples (50px).
-const STRIDE: usize = 25;
+/// Sample budget: the grid buffer stays well inside the host memory
+/// limit (~1M samples); bigger frames refuse instead of allocating blind.
+const MAX_SAMPLES: usize = 1_000_000;
 
 /// A straight-alpha colour: channels 0..=255, alpha 0..=1.
 #[derive(Clone, Copy)]
@@ -27,13 +33,24 @@ struct Rgba {
     a: f64,
 }
 
-/// What a layer paints at a covered point: a solid colour (topmost visible
-/// solid fill × fill opacity × layer opacity), a non-solid paint we cannot
-/// price (`Unknown`, reported separately), or nothing (`Transparent`).
+/// What a layer paints at a covered point: a solid colour (every visible
+/// solid fill composited in order, × fill × layer opacity), an
+/// unpriceable paint (`Unknown`), or nothing (`Transparent`). A visible
+/// stroke on an otherwise transparent layer also reports `Unknown`.
+#[derive(Clone, Copy)]
 enum LayerPaint {
     Solid(Rgba),
     Unknown,
     Transparent,
+}
+
+/// One sample's compositing state: outside the dial, unpriceable, or a
+/// known colour.
+#[derive(Clone, Copy)]
+enum Sample {
+    Outside,
+    Unknown,
+    Known(Rgba),
 }
 
 /// Parses a CSS hex colour (`#RRGGBB` or `#RRGGBBAA`) to 0..=255 channels.
@@ -48,32 +65,6 @@ fn parse_hex(s: &str) -> Option<Rgba> {
     Some(Rgba { r, g, b, a })
 }
 
-/// The paint `node` shows at a covered point (see [`LayerPaint`]).
-fn layer_paint(node: &Value) -> LayerPaint {
-    let layer_opacity = node["opacity"].as_f64().filter(|o| o.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
-    let mut paint = LayerPaint::Transparent;
-    if let Some(fills) = node["fills"].as_array() {
-        for fill in fills {
-            if fill["visible"].as_bool() == Some(false) {
-                continue;
-            }
-            paint = if fill["type"].as_str() == Some("solid") {
-                match fill["color"].as_str().and_then(parse_hex) {
-                    Some(mut c) => {
-                        let fo = fill["opacity"].as_f64().filter(|o| o.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
-                        c.a *= fo * layer_opacity;
-                        LayerPaint::Solid(c)
-                    }
-                    None => LayerPaint::Unknown,
-                }
-            } else {
-                LayerPaint::Unknown
-            };
-        }
-    }
-    paint
-}
-
 /// Standard source-over for straight-alpha colours.
 fn over(dst: Rgba, src: Rgba) -> Rgba {
     let a = src.a + dst.a * (1.0 - src.a);
@@ -82,6 +73,47 @@ fn over(dst: Rgba, src: Rgba) -> Rgba {
     }
     let mix = |s: f64, d: f64| (s * src.a + d * dst.a * (1.0 - src.a)) / a;
     Rgba { r: mix(src.r, dst.r), g: mix(src.g, dst.g), b: mix(src.b, dst.b), a }
+}
+
+/// The paint `node` shows at a covered point (see [`LayerPaint`]): fills
+/// composite bottom-up in array order; a non-solid fill makes everything
+/// below it unknown unless a later opaque solid covers it completely.
+fn layer_paint(node: &Value) -> LayerPaint {
+    let layer_opacity = node["opacity"].as_f64().filter(|o| o.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
+    let mut acc = Sample::Known(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 });
+    if let Some(fills) = node["fills"].as_array() {
+        for fill in fills {
+            if fill["visible"].as_bool() == Some(false) {
+                continue;
+            }
+            if fill["type"].as_str() == Some("solid") {
+                match fill["color"].as_str().and_then(parse_hex) {
+                    Some(mut c) => {
+                        let fo = fill["opacity"].as_f64().filter(|o| o.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
+                        c.a *= fo * layer_opacity;
+                        acc = match acc {
+                            Sample::Known(d) => Sample::Known(over(d, c)),
+                            // An opaque solid hides whatever is below.
+                            _ if c.a >= 1.0 => Sample::Known(c),
+                            other => other,
+                        };
+                    }
+                    None => acc = Sample::Unknown,
+                }
+            } else {
+                acc = Sample::Unknown;
+            }
+        }
+    }
+    match acc {
+        Sample::Unknown => LayerPaint::Unknown,
+        Sample::Known(c) if c.a > 0.0 => LayerPaint::Solid(c),
+        Sample::Known(_) => {
+            let stroked = node["strokes"].as_array().is_some_and(|ss| ss.iter().any(|s| s["visible"].as_bool() != Some(false)));
+            if stroked { LayerPaint::Unknown } else { LayerPaint::Transparent }
+        }
+        Sample::Outside => LayerPaint::Transparent,
+    }
 }
 
 /// A child's axis-aligned box (`absoluteBounds`): (x, y, width, height).
@@ -106,77 +138,79 @@ fn estimate(frame: &Value) -> Result<Value> {
         return Err("select a dial frame first".into());
     }
     let (bx, by, bw, bh) = bounds(frame).ok_or("the selected frame has no usable bounds")?;
-    let center = (bx + bw / 2.0, by + bh / 2.0);
-    let radius = bw.min(bh) / 2.0;
-    let base = match layer_paint(frame) {
-        LayerPaint::Solid(c) => c,
-        // A non-solid frame fill cannot be priced; start transparent and
-        // let the layers speak (the unknown share will show it).
-        _ => Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
-    };
-    let kids: Vec<Value> = frame["children"].as_array().cloned().unwrap_or_default();
-    let kid_paints: Vec<(Option<Bounds>, LayerPaint)> = kids
-        .iter()
-        .map(|k| {
-            let hidden = k["visible"].as_bool() == Some(false);
-            (if hidden { None } else { bounds(k) }, if hidden { LayerPaint::Transparent } else { layer_paint(k) })
-        })
-        .collect();
-
     let nx = (bw / STEP).ceil() as usize;
     let ny = (bh / STEP).ceil() as usize;
-    // Per-sample composite over the grid; `None` = outside the dial or an
-    // unknown (unpriceable) top paint.
-    let mut samples: Vec<Option<Rgba>> = Vec::with_capacity(nx * ny);
+    let total = nx.saturating_mul(ny);
+    if total > MAX_SAMPLES {
+        return Err(format!("the frame is too large to estimate reliably ({bw:.0}x{bh:.0})"));
+    }
+    let center = (bx + bw / 2.0, by + bh / 2.0);
+    let radius = bw.min(bh) / 2.0;
     let r2 = radius * radius;
+    let base = match layer_paint(frame) {
+        LayerPaint::Solid(c) => Sample::Known(over(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, c)),
+        LayerPaint::Unknown => Sample::Unknown,
+        LayerPaint::Transparent => Sample::Known(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }),
+    };
+    let mut kid_paints: Vec<(Option<Bounds>, LayerPaint)> = frame["children"]
+        .as_array()
+        .map(|kids| {
+            kids.iter()
+                .map(|k| {
+                    let hidden = k["visible"].as_bool() == Some(false);
+                    (if hidden { None } else { bounds(k) }, if hidden { LayerPaint::Transparent } else { layer_paint(k) })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Canvas stacking follows the frame's reverseZ when set.
+    if frame["layout"]["reverseZ"].as_bool() == Some(true) {
+        kid_paints.reverse();
+    }
+
+    let mut samples: Vec<Sample> = Vec::with_capacity(total);
     for gy in 0..ny {
         for gx in 0..nx {
-            let px = bx + (f64::from(u32::try_from(gx).unwrap_or(0)) + 0.5) * STEP;
-            let py = by + (f64::from(u32::try_from(gy).unwrap_or(0)) + 0.5) * STEP;
+            let px = bx + (gx as f64 + 0.5) * STEP;
+            let py = by + (gy as f64 + 0.5) * STEP;
             let dx = px - center.0;
             let dy = py - center.1;
             if dx * dx + dy * dy > r2 {
-                samples.push(None);
+                samples.push(Sample::Outside);
                 continue;
             }
-            let mut color = base;
-            let mut unknown = false;
+            let mut state = base;
             for (bb, paint) in &kid_paints {
                 let Some((x, y, w, h)) = bb else { continue };
                 if px < *x || px > x + w || py < *y || py > y + h {
                     continue;
                 }
-                match paint {
-                    LayerPaint::Solid(c) => color = over(color, *c),
-                    LayerPaint::Unknown => {
-                        unknown = true;
-                        break;
-                    }
-                    LayerPaint::Transparent => {}
-                }
+                state = match (state, paint) {
+                    (_, LayerPaint::Transparent) => state,
+                    (Sample::Unknown, LayerPaint::Solid(c)) if c.a >= 1.0 => Sample::Known(*c),
+                    (Sample::Unknown, _) => Sample::Unknown,
+                    (Sample::Known(d), LayerPaint::Solid(c)) => Sample::Known(over(d, *c)),
+                    (Sample::Known(_), LayerPaint::Unknown) => Sample::Unknown,
+                    (Sample::Outside, _) => Sample::Outside,
+                };
             }
-            samples.push(if unknown { None } else { Some(color) });
+            samples.push(state);
         }
     }
 
-    let idx = |gx: usize, gy: usize| gy * nx + gx;
     let mut dial = 0usize;
     let mut known = 0usize;
     let mut nonblack = 0usize;
     let mut bright = 0usize;
     let mut lin_sum = 0.0f64;
-    for (i, s) in samples.iter().enumerate() {
-        let gx = i % nx;
-        let gy = i / nx;
-        let px = bx + (gx as f64 + 0.5) * STEP;
-        let py = by + (gy as f64 + 0.5) * STEP;
-        let dx = px - center.0;
-        let dy = py - center.1;
-        if dx * dx + dy * dy > r2 {
+    for s in &samples {
+        let Sample::Known(c) = s else {
+            if matches!(s, Sample::Unknown) {
+                dial += 1;
+            }
             continue;
-        }
+        };
         dial += 1;
-        let Some(c) = s else { continue };
         known += 1;
         if c.r.max(c.g).max(c.b) > 24.0 {
             nonblack += 1;
@@ -189,32 +223,36 @@ fn estimate(frame: &Value) -> Result<Value> {
     }
     let pct = |n: usize, d: usize| if d == 0 { 0.0 } else { 100.0 * n as f64 / d as f64 };
 
-    // Worst local density: densest WINDOW×WINDOW sample window by
-    // nonblack share of its known samples.
+    // Worst local density over every WINDOW-sized placement, via summed-
+    // area tables of the known and nonblack sample masks.
     let mut worst = 0.0f64;
     if nx >= WINDOW && ny >= WINDOW {
-        let mut wy = 0;
-        while wy + WINDOW <= ny {
-            let mut wx = 0;
-            while wx + WINDOW <= nx {
-                let mut nb = 0usize;
-                let mut kn = 0usize;
-                for yy in wy..wy + WINDOW {
-                    for xx in wx..wx + WINDOW {
-                        if let Some(c) = samples[idx(xx, yy)] {
-                            kn += 1;
-                            if c.r.max(c.g).max(c.b) > 24.0 {
-                                nb += 1;
-                            }
-                        }
-                    }
-                }
-                if kn > 0 {
-                    worst = worst.max(100.0 * nb as f64 / kn as f64);
-                }
-                wx += STRIDE;
+        let stride = nx + 1;
+        let mut known_sum = vec![0i32; stride * (ny + 1)];
+        let mut black_sum = vec![0i32; stride * (ny + 1)];
+        for gy in 0..ny {
+            for gx in 0..nx {
+                let (kn, nb) = match samples[gy * nx + gx] {
+                    Sample::Known(c) => (1, i32::from(c.r.max(c.g).max(c.b) > 24.0)),
+                    _ => (0, 0),
+                };
+                known_sum[(gy + 1) * stride + gx + 1] =
+                    kn + known_sum[gy * stride + gx + 1] + known_sum[(gy + 1) * stride + gx] - known_sum[gy * stride + gx];
+                black_sum[(gy + 1) * stride + gx + 1] =
+                    nb + black_sum[gy * stride + gx + 1] + black_sum[(gy + 1) * stride + gx] - black_sum[gy * stride + gx];
             }
-            wy += STRIDE;
+        }
+        let rect = |sat: &[i32], x0: usize, y0: usize| {
+            let (x1, y1) = (x0 + WINDOW, y0 + WINDOW);
+            sat[y1 * stride + x1] - sat[y0 * stride + x1] - sat[y1 * stride + x0] + sat[y0 * stride + x0]
+        };
+        for wy in 0..=(ny - WINDOW) {
+            for wx in 0..=(nx - WINDOW) {
+                let kn = rect(&known_sum, wx, wy);
+                if kn > 0 {
+                    worst = worst.max(100.0 * rect(&black_sum, wx, wy) as f64 / kn as f64);
+                }
+            }
         }
     }
 
@@ -235,11 +273,12 @@ fn run(input: Input) -> Result<Value> {
     };
     // Depth 1 lists the immediate layers carrying just these fields; the
     // estimate prices their solid fills over the frame fill.
-    let frame = call("node.get", &json!({"id": id, "fields": ["id", "name", "type", "absoluteBounds", "fills", "opacity", "visible"]}))?;
+    let frame =
+        call("node.get", &json!({"id": id, "fields": ["id", "name", "type", "absoluteBounds", "fills", "strokes", "opacity", "visible", "layout"]}))?;
     let out = estimate(&frame)?;
     notify(&format!(
-        "Dial power estimate: {}% nonblack · {}% APL (linear) · worst200 {}% · {}% unknown",
-        out["nonblackPct"], out["aplLinearPct"], out["worst200Pct"], out["unknownPct"]
+        "Dial power estimate: {}% nonblack · {}% bright · {}% APL (linear) · worst200 {}% · {}% unknown",
+        out["nonblackPct"], out["brightPct"], out["aplLinearPct"], out["worst200Pct"], out["unknownPct"]
     ));
     Ok(out)
 }
@@ -291,8 +330,7 @@ mod tests {
     fn an_invisible_top_layer_is_ignored() {
         let mut top = layer(11, "ghost", solid("#FFFFFF"), full());
         top["visible"] = json!(false);
-        let frame = dial(top);
-        let out = estimate(&frame).expect("estimate");
+        let out = estimate(&dial(top)).expect("estimate");
         assert_eq!(pct_of(&out, "nonblackPct"), 0.0, "the hidden white layer never shows");
     }
 
@@ -317,12 +355,131 @@ mod tests {
     }
 
     #[test]
+    fn an_uncovered_gradient_frame_is_fully_unknown() {
+        let frame = json!({
+            "id": 9, "name": "GRAD", "type": "FRAME",
+            "absoluteBounds": {"x": 0, "y": 0, "width": 466, "height": 466},
+            "fills": [{"type": "gradientLinear"}],
+            "children": [],
+        });
+        let out = estimate(&frame).expect("estimate");
+        assert_eq!(pct_of(&out, "unknownPct"), 100.0);
+        assert_eq!(pct_of(&out, "nonblackPct"), 0.0);
+    }
+
+    #[test]
+    fn an_opaque_cover_over_unknown_becomes_known() {
+        let grad = layer(10, "grad", json!({"type": "gradientLinear"}), full());
+        let cover = layer(11, "cover", solid("#FFFFFF"), full());
+        let mut frame = dial(grad.clone());
+        frame["children"] = json!([grad, cover]);
+        let out = estimate(&frame).expect("estimate");
+        assert_eq!(pct_of(&out, "unknownPct"), 0.0, "the opaque white cover prices every sample");
+        assert!(pct_of(&out, "nonblackPct") > 99.0);
+    }
+
+    #[test]
+    fn a_translucent_cover_over_unknown_stays_unknown() {
+        let grad = layer(10, "grad", json!({"type": "gradientLinear"}), full());
+        let mut veil = layer(11, "veil", solid("#000000"), full());
+        veil["opacity"] = json!(0.5);
+        let mut frame = dial(grad.clone());
+        frame["children"] = json!([grad, veil]);
+        let out = estimate(&frame).expect("estimate");
+        assert!(pct_of(&out, "unknownPct") > 90.0, "50% black over a gradient still hides it: {}", pct_of(&out, "unknownPct"));
+    }
+
+    #[test]
+    fn stacked_fills_composite_instead_of_replacing() {
+        // Opaque white under a 50% black fill renders mid-grey (127).
+        let layer = json!({
+            "id": 10, "name": "stack", "type": "RECTANGLE",
+            "fills": [solid("#FFFFFF"), {"type": "solid", "color": "#000000", "opacity": 0.5}],
+            "absoluteBounds": full(),
+        });
+        let out = estimate(&dial(layer)).expect("estimate");
+        assert!(pct_of(&out, "nonblackPct") > 99.0, "grey 127 is nonblack");
+        let apl = pct_of(&out, "aplLinearPct");
+        assert!((15.0..=30.0).contains(&apl), "APL of mid-grey ~21.7, got {apl}");
+    }
+
+    #[test]
+    fn a_zero_opacity_white_frame_fill_is_black() {
+        let frame = json!({
+            "id": 9, "name": "GHOST", "type": "FRAME",
+            "absoluteBounds": {"x": 0, "y": 0, "width": 466, "height": 466},
+            "fills": [{"type": "solid", "color": "#FFFFFF", "opacity": 0.0}],
+            "children": [],
+        });
+        let out = estimate(&frame).expect("estimate");
+        assert_eq!(pct_of(&out, "nonblackPct"), 0.0);
+        assert_eq!(pct_of(&out, "aplLinearPct"), 0.0);
+    }
+
+    #[test]
+    fn a_stroke_only_layer_counts_as_unknown() {
+        let ring = json!({
+            "id": 10, "name": "ring", "type": "RECTANGLE", "fills": [],
+            "strokes": [solid("#FFFFFF")], "absoluteBounds": full(),
+        });
+        let out = estimate(&dial(ring)).expect("estimate");
+        assert!(pct_of(&out, "unknownPct") > 90.0, "the stroke-only ring is unpriceable: {}", pct_of(&out, "unknownPct"));
+
+        let mut hidden = json!({
+            "id": 10, "name": "ring", "type": "RECTANGLE", "fills": [],
+            "strokes": [{"type": "solid", "color": "#FFFFFF", "visible": false}], "absoluteBounds": full(),
+        });
+        hidden["strokes"] = json!([{"type": "solid", "color": "#FFFFFF", "visible": false}]);
+        let out = estimate(&dial(hidden)).expect("estimate");
+        assert_eq!(pct_of(&out, "unknownPct"), 0.0, "a hidden stroke prices as transparent");
+    }
+
+    #[test]
+    fn reverse_z_flips_the_visible_top_layer() {
+        let mut frame = json!({
+            "id": 9, "name": "RZ", "type": "FRAME",
+            "absoluteBounds": {"x": 0, "y": 0, "width": 466, "height": 466},
+            "fills": [solid("#000000")],
+            "children": [
+                layer(10, "black", solid("#000000"), full()),
+                layer(11, "white", solid("#FFFFFF"), full()),
+            ],
+        });
+        let normal = estimate(&frame).expect("estimate");
+        assert!(pct_of(&normal, "nonblackPct") > 99.0, "white on top normally");
+        frame["layout"] = json!({"mode": "none", "reverseZ": true});
+        let reversed = estimate(&frame).expect("estimate");
+        assert_eq!(pct_of(&reversed, "nonblackPct"), 0.0, "black on top with reverseZ");
+    }
+
+    #[test]
     fn worst_window_finds_a_dense_corner() {
         // A 200x200 white block centred on the dial.
         let block = json!({"x": 133, "y": 133, "width": 200, "height": 200});
         let out = estimate(&dial(layer(10, "block", solid("#FFFFFF"), block))).expect("estimate");
         assert!(pct_of(&out, "worst200Pct") > 75.0, "a window over the block is dense: {}", pct_of(&out, "worst200Pct"));
         assert!(pct_of(&out, "nonblackPct") < 35.0, "overall share stays modest: {}", pct_of(&out, "nonblackPct"));
+    }
+
+    #[test]
+    fn worst_window_sees_edge_strips() {
+        // A 16px white strip on the rightmost edge, inside every stride
+        // blind spot of a strided search.
+        let strip = json!({"x": 450, "y": 0, "width": 16, "height": 466});
+        let out = estimate(&dial(layer(10, "strip", solid("#FFFFFF"), strip))).expect("estimate");
+        assert!(pct_of(&out, "nonblackPct") > 0.0, "the strip counts overall");
+        assert!(pct_of(&out, "worst200Pct") > 3.0, "and in some window: {}", pct_of(&out, "worst200Pct"));
+    }
+
+    #[test]
+    fn an_oversized_frame_refuses_instead_of_allocating() {
+        let big = json!({
+            "id": 9, "name": "BIG", "type": "FRAME",
+            "absoluteBounds": {"x": 0, "y": 0, "width": 10000, "height": 10000},
+            "fills": [solid("#000000")],
+            "children": [],
+        });
+        assert!(estimate(&big).is_err(), "10000x10000 must refuse, not allocate");
     }
 
     #[test]

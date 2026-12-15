@@ -19,7 +19,11 @@ order, and the report carries the team's usual measures —
 
 - **Solid fills only are priced.** Gradients, images and other paints
   count as *unknown* (reported as `unknownPct`, excluded from the other
-  denominators), and strokes are ignored.
+  denominators) — tracked through the whole stack, so an opaque solid
+  above one makes its samples known again and a translucent one doesn't.
+  A visible stroke on an otherwise transparent layer also counts as
+  unknown (strokes over solid fills are ignored). Fills within a layer
+  composite in order; the frame's `reverseZ` stacking is honoured.
 - Coverage is the layer's axis-aligned `absoluteBounds` box, so rotated
   or round layers overestimate their area, and text prices its whole box
   (mostly transparent in reality) — treat the result as an upper-bound
