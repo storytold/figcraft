@@ -639,9 +639,32 @@ pub fn specs() -> Vec<CommandSpec> {
                 return Err(EngineError::Disabled("edit.repeat".into(), "nothing to repeat".into()));
             };
             let spec = crate::find_command(&id).ok_or_else(|| EngineError::UnknownCommand(id.clone()))?;
-            (spec.run)(s, &p)
+            let Some(next) = in_line_repeat(s, &id, &p) else { return (spec.run)(s, &p) };
+            let out = (spec.run)(s, &next)?;
+            // The row grew: the next repeat goes on from it.
+            s.last_command = Some((id, next));
+            Ok(out)
         }),
     ]
+}
+
+/// Repeating an in-line duplicate (`marked`) inserts the next copies after the ones it selected:
+/// they are marked now, in the row they joined, rather than the stale originals marked again.
+fn in_line_repeat(s: &Session, id: &str, p: &Value) -> Option<Value> {
+    let in_line =
+        matches!(id, "edit.duplicate" | "edit.duplicateAsInstances") && get(p, "marked").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    let doc = s.doc().ok().filter(|_| in_line)?;
+    let selection = s.selection();
+    let mut row: Vec<NodeId> = targets_param(p).into_iter().filter(|i| doc.contains(*i)).collect();
+    for i in &selection {
+        if !row.contains(i) {
+            row.push(*i);
+        }
+    }
+    let mut next = p.clone();
+    next["ids"] = json!(row);
+    next["marked"] = json!(selection);
+    Some(next)
 }
 
 fn targets_param(p: &Value) -> Vec<NodeId> {
@@ -883,13 +906,16 @@ fn duplicate_as(cmd: &str, s: &mut Session, p: &Value, as_instances: bool) -> Re
     let rename = s.prefs.rename_duplicates;
     let explicit = num(p, "dx").is_some() || num(p, "dy").is_some();
     let ds = s.ds()?;
-    let marked: Vec<NodeId> = match get(p, "marked") {
+    let mut marked: Vec<NodeId> = match get(p, "marked") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(a)) => {
             a.iter().map(|v| id_of(v).ok_or_else(|| bad(cmd, "`marked`: every entry must be a node id"))).collect::<Result<_>>()?
         }
         Some(_) => return Err(bad(cmd, "`marked` must be an array of node ids")),
     };
+    // One copy per layer, however often it is named.
+    marked.sort_unstable();
+    marked.dedup();
     // Marked members of an evenly spaced row (or column) duplicate in line: each copy right after
     // its original, the layers after it moved along to keep the gap.
     let smart = if marked.is_empty() {

@@ -116,13 +116,15 @@ fn toggle_mark(app: &FigApp, ctx: &egui::Context, id: NodeId) {
 }
 
 /// Duplicate with layers marked: their copies go right after them in the row (or column), the
-/// layers after them moved along to keep the gap. `false` with none marked, for a plain Duplicate.
+/// layers after them moved along to keep the gap. `false` with none marked, or where the marks
+/// have no place in line (a grid, or gaps made uneven since), for a plain Duplicate.
 pub fn duplicate_marked(app: &mut FigApp, ctx: &egui::Context) -> bool {
     let marked = marked(app, ctx);
-    if marked.is_empty() {
+    let ids = app.session.selection();
+    let in_line = app.session.doc().is_ok_and(|d| ReorderLayout::new(d, &ids).is_some_and(|l| l.duplicate_offsets(&marked).is_some()));
+    if marked.is_empty() || !in_line {
         return false;
     }
-    let ids = app.session.selection();
     app.run("edit.duplicate", json!({"ids": ids, "marked": marked}));
     true
 }
@@ -598,6 +600,19 @@ mod cache_tests {
             let copy = app.session.selection()[0];
             let x = |id| app.session.doc().unwrap().world_bounds(id).unwrap().x0;
             assert_eq!([x(ids[1]), x(copy), x(ids[2])], [80.0, 160.0, 240.0]);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn marks_without_a_place_in_line_leave_duplicate_as_it_was() {
+        let (mut app, ctx, ids) = setup();
+        let mut output = ctx.run_ui(Default::default(), |_| {
+            toggle_mark(&app, &ctx, ids[1]);
+            // The gaps are uneven now; the mark still stands with the same selection.
+            app.set_props(&[ids[2]], json!({"x":200}));
+            assert!(!duplicate_marked(&mut app, &ctx), "a plain Duplicate goes ahead");
+            assert_eq!(app.session.selection(), ids);
         });
         output.textures_delta.clear();
     }

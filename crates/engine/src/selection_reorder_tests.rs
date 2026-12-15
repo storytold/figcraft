@@ -393,7 +393,8 @@ fn duplicating_marked_layers_inserts_each_copy_after_its_original_and_keeps_the_
         let along = |s: &Session, id| if vertical { xy(s, id).1 } else { xy(s, id).0 };
         let page = s.ds().unwrap().page;
         let before = s.doc().unwrap().clone();
-        let out = s.execute("edit.duplicate", &json!({"ids":ids,"marked":[ids[1]]})).unwrap();
+        // Named twice, copied once.
+        let out = s.execute("edit.duplicate", &json!({"ids":ids,"marked":[ids[1],ids[1]]})).unwrap();
         let copy = NodeId(out["ids"][0].as_u64().unwrap());
         assert_eq!(out["ids"].as_array().unwrap().len(), 1, "only the marked layer is copied");
         assert_eq!([along(&s, ids[0]), along(&s, ids[1]), along(&s, copy), along(&s, ids[2])], [0., 50., 120., 190.]);
@@ -411,6 +412,26 @@ fn duplicating_marked_layers_inserts_each_copy_after_its_original_and_keeps_the_
         at.sort_by(f64::total_cmp);
         assert_eq!(at, [0., 50., 100., 170., 200.]);
         assert_eq!(along(&s, ids[2]), 170.);
+    }
+}
+
+#[test]
+fn repeating_an_in_line_duplicate_inserts_the_next_copy_after_the_last() {
+    // Middle and last layer of a row at 0, 50 and 120, widths 40, 60 and 20, 10 apart.
+    for (mark, steps) in [(1, [120., 190., 260.]), (2, [150., 180., 210.])] {
+        let mut s = Session::new();
+        let ids: Vec<_> = [(0., 40.), (50., 60.), (120., 20.)].into_iter().map(|(x, w)| rect(&mut s, x, 0., w, 30., None)).collect();
+        let x = |s: &Session| xy(s, s.selection()[0]).0;
+        s.execute("edit.duplicate", &json!({"ids":ids,"marked":[ids[mark]]})).unwrap();
+        assert_eq!(x(&s), steps[0]);
+        for at in &steps[1..] {
+            s.execute("edit.repeat", &json!({})).unwrap();
+            assert_eq!(x(&s), *at, "each repeat goes after the last copy");
+        }
+        if mark == 1 {
+            assert_eq!(xy(&s, ids[2]).0, 330., "the last layer keeps one gap after the copies");
+        }
+        assert_eq!(s.doc().unwrap().node(s.ds().unwrap().page).unwrap().children.len(), 6, "no copy lands on another");
     }
 }
 
