@@ -550,9 +550,10 @@ fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
     if !components.is_empty() {
         out.push((tr("Components").to_string(), components));
     }
-    // The published components of each library the file lists (as the Assets panel does), under
-    // the library's name; one not read yet, or that now holds another library, offers none.
-    for l in figcraft_engine::library::listed_links(doc) {
+    // The published components of each library enabled for the file (a built-in one only once
+    // enabled), under the library's name; one not read yet, or that now holds another library,
+    // offers none.
+    for l in &doc.libraries.enabled {
         let Some(Ok(lib)) = app.session.libraries.cached(&l.path) else { continue };
         if lib.manifest.id != l.id {
             continue;

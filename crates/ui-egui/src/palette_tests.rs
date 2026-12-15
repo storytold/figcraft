@@ -329,7 +329,10 @@ fn the_assets_search_places_an_enabled_librarys_component() {
     assert_eq!(hits[0].0, "Kit", "under its library's name");
     let instances = |u: &Ui| -> Vec<figcraft_doc::NodeId> {
         let doc = u.app.session.doc().unwrap();
-        doc.subtree(u.app.session.page().unwrap()).into_iter().filter(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. }))).collect()
+        doc.subtree(u.app.session.page().unwrap())
+            .into_iter()
+            .filter(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. })))
+            .collect()
     };
 
     crate::menus::set_palette(&mut u.app.ui, true);
@@ -348,4 +351,20 @@ fn the_assets_search_places_an_enabled_librarys_component() {
     u.app.session.execute("library.remove", &json!({"id": added["id"]})).unwrap();
     assert!(found(&u).is_empty(), "a disabled library's components aren't offered");
     let _ = std::fs::remove_file(path);
+}
+
+/// The built-in UI kit is offered by the Assets search only while it is enabled for the file.
+#[test]
+fn the_assets_search_offers_the_built_in_kit_only_while_enabled() {
+    let mut u = Ui::new(Session::new());
+    let kit = |u: &Ui| {
+        rows(&crate::menus::palette_sections(&u.app, "button", crate::menus::PaletteTab::Assets))
+            .iter()
+            .any(|r| r.key.starts_with("library:") && r.label == "Button")
+    };
+    assert!(!kit(&u), "a kit the file hasn't enabled isn't offered");
+    let added = u.app.session.execute("library.add", &json!({"path": "builtin:ui-kit"})).unwrap();
+    assert!(kit(&u), "the enabled kit's Button is offered");
+    u.app.session.execute("library.remove", &json!({"id": added["id"]})).unwrap();
+    assert!(!kit(&u), "the disabled kit's Button isn't");
 }
