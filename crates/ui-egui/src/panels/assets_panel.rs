@@ -695,6 +695,9 @@ fn render_thumbs(ui: &Ui, w: f32, thumbs: &mut Thumbs, wanted: &[(Source, NodeId
 /// Keep the choice and its image together, only for the snapshot the user inspected.
 #[derive(Clone)]
 struct Preview {
+    /// The tile that opened it, which takes the focus back.
+    tile: (Source, NodeId),
+    /// Where `set` lives, and so what places the variant.
     src: Source,
     doc: Arc<Document>,
     set: NodeId,
@@ -702,13 +705,43 @@ struct Preview {
     image: Option<egui::TextureHandle>,
 }
 
+/// The file's own copy of library set `set`: `library.place` keeps placing from it until the
+/// library's update is accepted, so the preview shows and places that copy.
+fn imported_set(doc: &Document, src: &Source, set: NodeId) -> Option<NodeId> {
+    let Source::Library(lib) = src else { return None };
+    doc.libraries
+        .components
+        .iter()
+        .filter(|r| r.library == *lib && doc.contains(r.root))
+        .find_map(|r| r.ids.get(&set).copied().filter(|l| doc.contains(*l)))
+}
+
+/// `doc` with `id` drawn upright at its place: an instance's root takes only a translation.
+fn upright(doc: &Document, id: NodeId) -> Document {
+    let mut out = doc.clone();
+    let parent = doc.node(id).and_then(|n| n.parent).map_or(figcraft_geom::Affine::IDENTITY, |p| doc.world_transform(p));
+    let local = parent.inverse() * figcraft_geom::Affine::translate(doc.world_transform(id).translation());
+    if local.is_finite()
+        && let Some(n) = out.node_mut(id)
+    {
+        n.transform = local;
+    }
+    out
+}
+
 fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) {
     let id = Id::unique("asset_preview");
     let opening = matches!(act, Some(Act::Preview(..)));
     let mut p = if let Some(Act::Preview(src, set)) = act {
-        let Some((_, doc)) = sources.iter().find(|(s, _)| s == src) else { return };
-        let Some(variant) = figcraft_engine::components::default_variant(doc, *set) else { return };
-        Preview { src: src.clone(), doc: doc.clone(), set: *set, variant, image: None }
+        let tile = (src.clone(), *set);
+        let Some((_, file)) = sources.first() else { return };
+        let (src, set) = match imported_set(file, src, *set) {
+            Some(local) => (Source::Local, local),
+            None => (src.clone(), *set),
+        };
+        let Some((_, doc)) = sources.iter().find(|(s, _)| *s == src) else { return };
+        let Some(variant) = figcraft_engine::components::default_variant(doc, set) else { return };
+        Preview { tile, src, doc: doc.clone(), set, variant, image: None }
     } else {
         let Some(p) = ui.data(|d| d.get_temp::<Preview>(id)) else { return };
         if !sources.iter().any(|(s, doc)| *s == p.src && Arc::ptr_eq(doc, &p.doc)) {
@@ -736,7 +769,7 @@ fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) 
             }
         });
         if opening || previous != p.variant {
-            p.image = thumbnail(ui.ctx(), doc, p.variant, rect.height() * ui.ctx().pixels_per_point());
+            p.image = thumbnail(ui.ctx(), &upright(doc, p.variant), p.variant, rect.height() * ui.ctx().pixels_per_point());
         }
         if let Some(tex) = &p.image {
             let size = tex.size_vec2();
@@ -763,7 +796,7 @@ fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) 
     let (cancel, insert) = response.inner;
     if cancel || insert || response.should_close() {
         ui.data_mut(|d| d.remove::<Preview>(id));
-        ui.memory_mut(|m| m.request_focus(Id::unique(("asset", &p.src, p.set.0))));
+        ui.memory_mut(|m| m.request_focus(Id::unique(("asset", &p.tile.0, p.tile.1.0))));
         if insert {
             *act = Some(Act::Place(p.src, p.variant));
         }
@@ -1643,6 +1676,77 @@ mod tests {
         assert_eq!(links, [second]);
         assert!(u.app.session.undo().unwrap());
         assert_eq!(u.app.session.doc().unwrap().nodes().count(), before.nodes().count());
+    }
+
+    /// A library set this file already uses previews and inserts the copy `library.place` places
+    /// from while the library's update waits: a variant only the update adds isn't offered.
+    #[test]
+    fn a_library_set_with_a_pending_update_previews_its_imported_copy() {
+        let dir = std::env::temp_dir().join(format!("figcraft-asset-preview-update-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
+        let mut kit = Session::new();
+        let a = ok(&mut kit, "frame.create", json!({"name": "Size=Small", "width": 40, "height": 40}))["id"].clone();
+        let b = ok(&mut kit, "frame.create", json!({"name": "Size=Large", "x": 100, "width": 80, "height": 40}))["id"].clone();
+        let set = ok(&mut kit, "component.createSet", json!({"ids": [a, b]}))["id"].clone();
+        ok(&mut kit, "node.set", json!({"id": set, "props": {"name": "Size options"}}));
+        ok(&mut kit, "library.publish", json!({}));
+        ok(&mut kit, "file.saveAs", json!({"path": path}));
+        let mut s = Session::new();
+        let lib = ok(&mut s, "library.add", json!({"path": path}))["id"].clone();
+        s.libraries.load(&path).unwrap();
+        ok(&mut s, "library.place", json!({"library": lib, "component": set, "x": 0, "y": 0}));
+        let huge = ok(&mut kit, "component.addVariant", json!({"ids": [set]}))["id"].clone();
+        ok(&mut kit, "node.set", json!({"id": huge, "props": {"name": "Size=Huge"}}));
+        ok(&mut kit, "library.publish", json!({}));
+        ok(&mut kit, "file.save", json!({}));
+        s.libraries.load(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let large = s.doc().unwrap().nodes().find(|n| n.name == "Size=Large").unwrap().id;
+        let mut u = Ui::new(s);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        u.ctx.enable_accesskit();
+        let press = |u: &mut Ui, label: &str| {
+            u.frame(vec![]);
+            let nodes = tree(u);
+            let button = nodes.iter().find(|n| n.role() == Role::Button && n.label() == Some(label) && n.bounds().is_some()).expect(label);
+            click(u, centre(button));
+            u.frame(vec![]);
+        };
+        press(&mut u, "Size options");
+        let offered = |u: &mut Ui, label: &str| tree(u).iter().any(|n| n.label() == Some(label) && n.bounds().is_some());
+        assert!(offered(&mut u, "Size=Large"));
+        assert!(!offered(&mut u, "Size=Huge"), "the update isn't accepted, so its new variant can't be placed yet");
+        press(&mut u, "Size=Large");
+        press(&mut u, "Insert instance");
+        let placed = u
+            .app
+            .session
+            .doc()
+            .unwrap()
+            .nodes()
+            .filter(|n| matches!(n.kind, figcraft_doc::NodeKind::Instance { component, .. } if component == large))
+            .count();
+        assert_eq!(placed, 1, "one instance of the file's copy of the shown variant");
+    }
+
+    /// An instance's root is upright on the page, so a variant inside a turned frame previews upright.
+    #[test]
+    fn a_variant_in_a_turned_frame_previews_upright() {
+        let mut s = Session::new();
+        let a = ok(&mut s, "frame.create", json!({"name": "Size=Wide", "width": 80, "height": 10}))["id"].clone();
+        let b = ok(&mut s, "frame.create", json!({"name": "Size=Narrow", "y": 50, "width": 10, "height": 10}))["id"].clone();
+        let set = ok(&mut s, "component.createSet", json!({"ids": [a, b]}))["id"].clone();
+        let holder = ok(&mut s, "object.frameSelection", json!({"ids": [set]}))["id"].clone();
+        ok(&mut s, "node.set", json!({"id": holder, "props": {"rotation": 45}}));
+        let doc = s.doc().unwrap();
+        let wide = doc.nodes().find(|n| n.name == "Size=Wide").unwrap().id;
+        let shape = |d: &figcraft_doc::Document| {
+            let p = super::thumbnail_pixmap(d, wide, 64.0).unwrap();
+            p.width() as f32 / p.height() as f32
+        };
+        assert!(shape(doc) < 2.0, "turned on the page, its bounds are near square");
+        assert!(shape(&super::upright(doc, wide)) > 4.0, "upright, it is as wide as it is drawn");
     }
 
     /// A component named `name` whose description is `description`.
