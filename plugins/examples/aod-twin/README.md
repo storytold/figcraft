@@ -22,8 +22,12 @@ set at the same layout positions).
   its whole subtree; any other group is deleted with its subtree in the
   copy. Nested time/date layers inside a non-prefixed group go with it.
 - Placement is explicit (the copy goes one frame-width + 100 right of the
-  source, nested or top-level alike), never a replayed duplicate offset.
-  In an auto-layout frame the kept copies are marked absolute before the
+  source at the same page y), never a replayed duplicate offset, and the
+  copy's reread bounds must match that spot — a dial nested in an
+  auto-layout or rotated parent, where the host normalizes the copy
+  elsewhere, is refused untouched (the run rolls back).
+  In an auto-layout frame the twin's size is frozen first and the kept
+  copies are marked absolute in reverse stacking order before the
   deletions, so their positions survive the reflow.
 - Before deleting anything, the copy is reread and its children must be
   exactly the mapped duplicates; any mismatch refuses and the host rolls
