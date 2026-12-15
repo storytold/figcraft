@@ -202,17 +202,75 @@ fn a_single_drawable_downloaded_in_the_browser_says_what_it_changed() {
 #[test]
 fn a_file_that_cannot_be_written_keeps_its_error_on_screen() {
     let dir = folder("failed");
-    // A folder where the PNG would go: the PNG fails, the SVG is written.
-    std::fs::create_dir_all(dir.join("Badge.png")).unwrap();
+    // A file where the second layer's folder would go: its PNG fails, the first layer's is written.
+    std::fs::write(dir.join("Blocked"), b"").unwrap();
+    let mut s = Session::new();
+    let ids = [badge(&mut s), badge(&mut s)];
+    s.execute("node.set", &json!({"ids": [ids[1]], "props": {"name": "Blocked/Badge"}})).unwrap();
+    let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
+    export_one_off(&mut app, &ids, &[ExportSetting::default()], MAX_ZIP_BYTES);
+    app.poll_dialog(&egui::Context::default());
+    assert!(dir.join("Badge.png").is_file());
+    let error = app.ui.last_error.clone().expect("the failed write's error");
+    assert_eq!(toast(&app), error, "not covered by a count of the files written");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn files_already_in_the_folder_are_kept() {
+    let dir = folder("kept");
+    std::fs::write(dir.join("Badge.svg"), b"edited by hand").unwrap();
     let mut s = Session::new();
     let f = badge(&mut s);
     let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
     export_one_off(&mut app, &[f], &[ExportSetting::default(), svg()], MAX_ZIP_BYTES);
     app.poll_dialog(&egui::Context::default());
-    assert!(dir.join("Badge.svg").is_file());
-    let error = app.ui.last_error.clone().expect("the failed write's error");
-    assert_eq!(toast(&app), error, "not covered by a count of the files written");
+    assert_eq!(std::fs::read(dir.join("Badge.svg")).unwrap(), b"edited by hand");
+    assert!(!dir.join("Badge.png").exists(), "nothing written");
+    assert_eq!(toast(&app), "1 file with one of these names is already in that folder: pick another folder");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_file_never_stands_where_another_layers_folder_goes() {
+    for flipped in [false, true] {
+        let dir = folder("folders");
+        let mut s = Session::new();
+        let mut ids: Vec<NodeId> = ["a", "a.png/b", "Icons/Star"]
+            .iter()
+            .map(|name| {
+                let r = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap());
+                s.execute("node.set", &json!({"ids": [r], "props": {"name": name}})).unwrap();
+                r
+            })
+            .collect();
+        if flipped {
+            ids.reverse();
+        }
+        let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
+        export_one_off(&mut app, &ids, &[ExportSetting::default()], MAX_ZIP_BYTES);
+        app.poll_dialog(&egui::Context::default());
+        for file in ["a.png/b.png", "a 2.png", "Icons/Star.png"] {
+            assert!(dir.join(file).is_file(), "{file} (flipped: {flipped})");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn the_size_and_format_controls_are_named() {
+    let mut s = Session::new();
+    let text = text_layer(&mut s, "Hero");
+    let mut u = Ui::new(s);
+    u.size = vec2(1440.0, 3000.0);
+    u.app.ui.right_tab = crate::RightTab::Inspect;
+    u.run("select.set", json!({"ids": [text]}));
+    let add = at(&mut u, Role::Button, "Add export setting").expect("the Export section's add button");
+    click(&mut u, add);
+    u.ctx.enable_accesskit();
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let shows = |name: &str, value: &str| nodes.iter().any(|(_, n)| n.label() == Some(name) && n.value() == Some(value));
+    assert!(shows("Size", "1x") && shows("Format", "PNG"));
 }
 
 #[test]

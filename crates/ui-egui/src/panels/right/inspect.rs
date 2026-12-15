@@ -254,13 +254,20 @@ fn one_off_row(ui: &mut Ui, i: usize, e: &mut ExportSetting) -> bool {
         let raster = e.format.is_raster();
         let format_w = (ui.available_width() - if raster { size_w + gap } else { 0.0 } - button - gap).max(54.0);
         if raster
-            && let Some(size) =
-                widgets::combo_field(ui, Id::unique(("inspect_export_size", i)), &e.size.label(), size_w, &crate::export_panel::size_presets())
-                    .and_then(|s| figcraft_doc::ExportSize::parse(&s))
+            && let Some(size) = widgets::named_combo_field(
+                ui,
+                Id::unique(("inspect_export_size", i)),
+                tr("Size"),
+                &e.size.label(),
+                size_w,
+                &crate::export_panel::size_presets(),
+            )
+            .and_then(|s| figcraft_doc::ExportSize::parse(&s))
         {
             e.size = size;
         }
         let mut resp = widgets::dropdown(ui, e.format.label(), format_w, None);
+        a11y::combo(&resp, tr("Format"), e.format.label(), a11y::menu_open(&resp));
         if let Some(tip) = crate::export_panel::format_tip(e.format) {
             resp = resp.on_hover_text(tip);
         }
@@ -290,10 +297,11 @@ fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting], 
     };
     let zip_name = figcraft_engine::cmd::file::safe_file_name(&format!("{zip_name}.zip"));
     // Named as exporting layers names them: unique, and a layer name's slashes make folders.
-    let jobs: Vec<(NodeId, ExportSetting, String)> = figcraft_engine::cmd::file::jobs_for(ids.iter().map(|i| (*i, settings.to_vec())), doc)
+    let mut jobs: Vec<(NodeId, ExportSetting, String)> = figcraft_engine::cmd::file::jobs_for(ids.iter().map(|i| (*i, settings.to_vec())), doc)
         .into_iter()
         .map(|j| (j.id, j.setting, j.file))
         .collect();
+    clear_of_folders(jobs.iter_mut().map(|(_, _, file)| file));
     // The engine's file limit stops short of what was asked for: nothing is written.
     if jobs.len() < ids.iter().filter(|i| doc.node(**i).is_some()).count() * settings.len() {
         app.toast(tr("Too many files for one export: select fewer layers or remove settings"));
@@ -337,6 +345,11 @@ fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting], 
         return;
     }
     app.pick_folder(tr("Export"), move |app, dir| {
+        // Files already there are kept: nothing is written over them.
+        let taken = jobs.iter().filter(|(_, _, file)| std::fs::symlink_metadata(dir.join(file)).is_ok()).count();
+        if taken > 0 {
+            return app.toast(crate::i18n::trn("{n} files with these names are already in that folder: pick another folder", taken, &[]));
+        }
         let (mut files, mut failed) = (Vec::new(), false);
         for (id, setting, file) in &jobs {
             let path = dir.join(file);
@@ -355,6 +368,23 @@ fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting], 
             report(app, files);
         }
     });
+}
+
+/// Rename the `files` (paths in one folder) that would stand where another one's folder goes
+/// ("a.png" beside "a.png/b.png"), as repeats are: " 2", " 3"… before the extension.
+fn clear_of_folders<'a>(files: impl Iterator<Item = &'a mut String>) {
+    let mut files: Vec<&mut String> = files.collect();
+    let folders: std::collections::BTreeSet<String> =
+        files.iter().flat_map(|f| f.match_indices('/').map(|(i, _)| f[..i].to_lowercase()).collect::<Vec<_>>()).collect();
+    let mut used: std::collections::BTreeSet<String> = files.iter().map(|f| f.to_lowercase()).collect();
+    for f in files.iter_mut().filter(|f| folders.contains(&f.to_lowercase())) {
+        let (stem, ext) = f.rsplit_once('.').map_or((f.to_string(), String::new()), |(s, e)| (s.to_string(), format!(".{e}")));
+        let free = (2..).map(|k| format!("{stem} {k}{ext}")).find(|c| !folders.contains(&c.to_lowercase()) && !used.contains(&c.to_lowercase()));
+        if let Some(free) = free {
+            used.insert(free.to_lowercase());
+            **f = free;
+        }
+    }
 }
 
 /// The Inspect tab (Dev Mode): the handoff status, annotations, properties, assets and code of

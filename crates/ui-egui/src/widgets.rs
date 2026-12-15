@@ -1150,9 +1150,14 @@ fn multiline_in(ui: &mut Ui, id: Id, value: &str, hint: &str, rows: usize, font:
 /// An editable field with a menu of `options` behind the chevron at its right (export sizes…).
 /// Returns the typed text (on Enter / focus loss) or the option picked.
 pub fn combo_field(ui: &mut Ui, id: Id, value: &str, width: f32, options: &[String]) -> Option<String> {
+    named_combo_field(ui, id, "", value, width, options)
+}
+
+/// [`combo_field`] whose field `name` names for screen readers.
+pub fn named_combo_field(ui: &mut Ui, id: Id, name: &str, value: &str, width: f32, options: &[String]) -> Option<String> {
     let t = Tokens::get(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
-    let mut out = text_field_in(ui, id, value, rect, "", "", false);
+    let mut out = text_field_in(ui, id, value, rect, "", name, false);
     // The chevron sits on top of the field's right end.
     let chev = Rect::from_min_max(pos2(rect.max.x - 18.0, rect.min.y), rect.max);
     let resp = ui.interact(chev, id.with("menu"), Sense::click());
