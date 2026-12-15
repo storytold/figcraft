@@ -610,20 +610,44 @@ fn try_again_on_a_developer_mode_request_still_reads_only_from_design() {
     app.chat.agents.providers.push(p);
     let ctx = egui::Context::default();
     let edits = |body: &str| offered_tools(body).iter().any(|t| t == "create_node");
+    // The words of the last request in a chat request `body`.
+    let asked = |body: &str| {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let messages = v["messages"].as_array().cloned().unwrap_or_default();
+        messages.iter().rev().find(|m| m["role"] == "user").map(|m| m["content"].to_string()).unwrap_or_default()
+    };
+    let ask = "What is this?";
 
     app.ui.right_tab = crate::RightTab::Inspect;
-    crate::chat::send_in_place(&mut app, &ctx, "What is this?".into());
+    crate::chat::send_in_place(&mut app, &ctx, ask.into());
     assert!(!edits(&received.recv_timeout(Duration::from_secs(10)).expect("the request")), "Developer Mode reads only");
     // It failed; the person is back in Design when they try again.
     app.chat.running = false;
+    app.chat.entries.push(Entry::Error("the connection dropped".into()));
+    let failed = app.chat.entries.len() - 1;
     app.ui.right_tab = crate::RightTab::Design;
-    crate::chat::retry(&mut app, &ctx);
+    crate::chat::retry(&mut app, &ctx, failed);
     let body = received.recv_timeout(Duration::from_secs(10)).expect("the retry");
-    assert!(!edits(&body), "sent in Developer Mode, it is tried again read-only: {:?}", offered_tools(&body));
+    assert!(!edits(&body) && asked(&body).contains(ask), "sent in Developer Mode, it is tried again read-only: {:?}", offered_tools(&body));
 
+    // A newer request, sent in Design, is not what the older error's Try again sends.
     app.chat.running = false;
     crate::chat::send_in_place(&mut app, &ctx, "Make a card".into());
     assert!(edits(&received.recv_timeout(Duration::from_secs(10)).expect("the Design request")), "a new Design request edits");
+    app.chat.running = false;
+    crate::chat::retry(&mut app, &ctx, failed);
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("the older retry");
+    assert!(!edits(&body) && asked(&body).contains(ask), "the failed request, read-only: {}", asked(&body));
+
+    // The chat read back in a new run of the app (nothing of the sent request kept but the chat).
+    app.chat.running = false;
+    let saved = serde_json::to_string(&app.chat.entries).expect("saved");
+    let mut reopened = crate::FigApp::new(figcraft_engine::Session::new(), Box::new(crate::NoServices));
+    reopened.chat.agents.providers = app.chat.agents.providers.clone();
+    reopened.chat.entries = serde_json::from_str(&saved).expect("read back");
+    crate::chat::retry(&mut reopened, &ctx, failed);
+    let body = received.recv_timeout(Duration::from_secs(10)).expect("the retry from history");
+    assert!(!edits(&body) && asked(&body).contains(ask), "read back, it still reads only: {:?}", offered_tools(&body));
 }
 
 #[test]
@@ -947,6 +971,19 @@ fn an_empty_layer_deleted_while_the_folder_picker_is_open_leaves_the_confirmed_f
     app.session.execute("node.delete", &json!({"ids": [empty]})).expect("deleted");
     app.poll_dialog(&egui::Context::default());
     assert_eq!(files_in(&dir), 2, "both confirmed files are written: {:?}", app.chat.error);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_confirmed_export_leaves_a_message_shown_while_its_picker_was_open() {
+    let (mut app, dir, ids) = two_assets("other-message").expect("a file with two assets");
+    let i = offer(&mut app, &ids).expect("the offer is a card");
+    crate::chat::export_offered(&mut app, i);
+    // The picker is open: an attachment fails meanwhile.
+    app.chat.error = Some("Can't read photo.png".into());
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(files_in(&dir), 2, "the export goes ahead");
+    assert_eq!(app.chat.error.as_deref(), Some("Can't read photo.png"), "and the attachment's message stays");
     let _ = std::fs::remove_dir_all(dir);
 }
 

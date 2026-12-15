@@ -29,6 +29,9 @@ use crate::{FigApp, a11y, icons};
 /// One line of the conversation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Entry {
+    /// Just before a request sent in Developer Mode (not drawn): Try again sends it read-only too,
+    /// also from a conversation read back from disk.
+    ReadOnly,
     User(String),
     Assistant(String),
     Tool {
@@ -224,8 +227,8 @@ pub enum Action {
     CopyText(String),
     /// Put the last request back in the composer.
     EditLast,
-    /// Send the last request again.
-    Retry,
+    /// Send the request the error at this entry failed again.
+    Retry(usize),
     Unqueue(usize),
     OpenChat(String),
     DeleteChat(String),
@@ -262,8 +265,10 @@ pub(crate) struct SentRequest {
     images: Vec<figcraft_agent::neutral::Image>,
     /// It went as one version, whatever the Versions setting says (an edit in place).
     one_version: bool,
-    /// It went read-only (Developer Mode): Try again reads only too, whatever the mode then.
-    read_only: bool,
+    /// Its [`Entry::User`] and the conversation it is in: Try again on another request's error
+    /// doesn't send this one.
+    at: usize,
+    conv: Option<String>,
 }
 
 /// An API-key connection being tried: the preset, and the provider with its model list once the
@@ -411,8 +416,11 @@ pub struct Chat {
     parked: std::collections::HashMap<String, (Vec<(String, bool)>, bool)>,
     /// The last turn ended in an error: queued requests wait for the person.
     pub(crate) turn_failed: bool,
-    /// The request being sent came off the queue, typed in Developer Mode ([`Self::queue`]).
-    queued_read_only: bool,
+    /// The message an offered export last showed in [`Self::error`] ([`export_notice`]).
+    export_notice: Option<String>,
+    /// The request being sent was typed or first sent in Developer Mode: it came off the queue
+    /// ([`Self::queue`]) or is tried again ([`retry`]).
+    resend_read_only: bool,
     /// New chat was asked for while a turn was running: it opens once that turn is over.
     pending_new_chat: bool,
     /// The last request sent, for Try again.
@@ -1627,8 +1635,9 @@ impl Chat {
                         *action = Some(Action::CopyText(text));
                     }
                 }
-                Entry::Error(text) => match error_card(ui, t, text, last_user.is_some() && !self.running) {
-                    Some(true) => *action = Some(Action::Retry),
+                Entry::ReadOnly => {}
+                Entry::Error(text) => match error_card(ui, t, text, !self.running && request_before(&self.entries, i).is_some()) {
+                    Some(true) => *action = Some(Action::Retry(i)),
                     Some(false) => *action = Some(Action::OpenSettings),
                     None => {}
                 },
@@ -3064,7 +3073,7 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     if !app.chat.running && !app.chat.turn_failed && !app.chat.queue.is_empty() && document_key(app) == app.chat.doc_key {
         let (text, read_only) = app.chat.queue.remove(0);
         app.chat.draft = text;
-        app.chat.queued_read_only = read_only;
+        app.chat.resend_read_only = read_only;
         send(app, ctx);
     }
     refresh_selection(app);
@@ -3171,7 +3180,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
                 app.chat.focus_composer = true;
             }
         }
-        Some(Action::Retry) => retry(app, ctx),
+        Some(Action::Retry(i)) => retry(app, ctx, i),
         Some(Action::Unqueue(i)) if i < app.chat.queue.len() => {
             app.chat.queue.remove(i);
         }
@@ -3268,17 +3277,26 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
     }
 }
 
-/// Try again: the last request as it went (its instructions, images and mode), else the last
-/// request typed.
-pub(crate) fn retry(app: &mut FigApp, ctx: &egui::Context) {
-    if let Some(request) = app.chat.last_sent.clone() {
-        app.chat.draft = request.text.clone();
-        app.chat.retry = Some(request);
-        send(app, ctx);
-    } else if let Some(text) = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }) {
-        app.chat.draft = text;
-        send(app, ctx);
-    }
+/// The request entry `i` belongs to (the last one before it): its index, and whether it was sent
+/// in Developer Mode ([`Entry::ReadOnly`] just before it).
+fn request_before(entries: &[Entry], i: usize) -> Option<(usize, bool)> {
+    let at = entries.get(..i)?.iter().rposition(|e| matches!(e, Entry::User(_)))?;
+    Some((at, at > 0 && matches!(entries[at - 1], Entry::ReadOnly)))
+}
+
+/// Try again on the error at entry `i`: the request it failed, in that request's mode (read-only
+/// if it was sent in Developer Mode, whatever the mode now), as it went when this run sent it (its
+/// instructions and images), else its text.
+pub(crate) fn retry(app: &mut FigApp, ctx: &egui::Context, i: usize) {
+    let Some((at, read_only)) = request_before(&app.chat.entries, i) else { return };
+    let Some(Entry::User(text)) = app.chat.entries.get(at) else { return };
+    let text = text.clone();
+    let conv = app.chat.conv();
+    let sent = app.chat.last_sent.clone().filter(|r| r.at == at && r.conv == conv && r.text == text);
+    app.chat.draft = text;
+    app.chat.resend_read_only = read_only;
+    app.chat.retry = sent;
+    send(app, ctx);
 }
 
 /// Send `text` as a request that edits the selection in place (the tone dial's rewrite): one
@@ -3291,24 +3309,23 @@ pub(crate) fn send_in_place(app: &mut FigApp, ctx: &egui::Context, text: String)
 
 fn send(app: &mut FigApp, ctx: &egui::Context) {
     let in_place = std::mem::take(&mut app.chat.one_version);
+    // A request queued or first sent in Developer Mode reads only even if the window left it.
+    let resend_read_only = std::mem::take(&mut app.chat.resend_read_only);
     let text = app.chat.draft.trim().to_string();
     if text.is_empty() {
         return;
     }
     if app.chat.running {
         // Typed while the agent works: it goes when the turn is over.
-        app.chat.queue.push((text, developer_mode(app)));
+        app.chat.queue.push((text, developer_mode(app) || resend_read_only));
         app.chat.draft.clear();
         app.chat.retry = None;
         return;
     }
     // Developer Mode as it is now in the window sending the turn decides the turn's tools, holds
     // for its calls to its end, and is the agent's live mode until that window changes it.
-    // A request queued in Developer Mode reads only even if the window left it meanwhile.
-    // So does a request sent in it again with Try again.
-    let queued_read_only = std::mem::take(&mut app.chat.queued_read_only) || app.chat.retry.as_ref().is_some_and(|r| r.read_only);
     app.chat.set_read_only(developer_mode(app));
-    app.chat.turn_read_only = app.chat.read_only || queued_read_only;
+    app.chat.turn_read_only = app.chat.read_only || resend_read_only;
     app.chat.live_read_only = app.chat.read_only;
     if app.chat.worker.is_none() && !app.chat.start_worker(ctx) {
         app.chat.retry = None;
@@ -3347,7 +3364,9 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         image_names: image_names.clone(),
         images: images.clone(),
         one_version: in_place,
-        read_only: app.chat.turn_read_only,
+        // Set once its entry is in the conversation, below.
+        at: 0,
+        conv: app.chat.conv(),
     });
     // Developer Mode makes no versions: it changes nothing.
     let variants = if in_place || app.chat.turn_read_only { 1 } else { app.chat.agents.variants.clamp(1, 3) };
@@ -3365,7 +3384,13 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     if !layers.is_empty() || !image_names.is_empty() || !skill_names.is_empty() {
         app.chat.entries.push(Entry::Refs { layers, images: image_names, skills: skill_names });
     }
+    if app.chat.turn_read_only {
+        app.chat.entries.push(Entry::ReadOnly);
+    }
     app.chat.entries.push(Entry::User(text));
+    if let Some(sent) = &mut app.chat.last_sent {
+        sent.at = app.chat.entries.len() - 1;
+    }
     app.chat.entries.push(Entry::Assistant(String::new()));
     app.chat.running = true;
     // The turn works in the window that sends it (its panel is drawing now), whichever has focus.
@@ -3996,7 +4021,7 @@ pub(crate) fn bind_offers(app: &mut FigApp) {
 /// confirmed again, and say why nothing was written.
 fn reoffer(app: &mut FigApp, i: usize, uid: u64, now: Option<Offered>) {
     let Some((listed, files)) = now.filter(|(listed, _)| !listed.is_empty()) else {
-        app.chat.error = Some(tr("Those layers are no longer in this file.").to_string());
+        export_notice(app, tr("Those layers are no longer in this file."));
         // The card offers nothing to export any more.
         if let Some(Entry::Exports { assets, document: Some(d), jobs, .. }) = app.chat.entries.get_mut(i)
             && *d == uid
@@ -4006,7 +4031,7 @@ fn reoffer(app: &mut FigApp, i: usize, uid: u64, now: Option<Offered>) {
         }
         return;
     };
-    app.chat.error = Some(tr("The assets changed since this list was made: check it and click Export again.").to_string());
+    export_notice(app, tr("The assets changed since this list was made: check it and click Export again."));
     if let Some(Entry::Exports { assets, document: Some(d), jobs, .. }) = app.chat.entries.get_mut(i)
         && *d == uid
     {
@@ -4026,11 +4051,11 @@ fn reoffer(app: &mut FigApp, i: usize, uid: u64, now: Option<Offered>) {
 pub(crate) fn export_offered(app: &mut FigApp, i: usize) {
     let Some(Entry::Exports { assets, document, jobs, roots }) = app.chat.entries.get(i) else { return };
     let Some(uid) = *document else {
-        app.chat.error = Some(tr("This list is from an earlier session: ask again to export these assets.").to_string());
+        export_notice(app, tr("This list is from an earlier session: ask again to export these assets."));
         return;
     };
     if app.session.ds().ok().map(|d| d.uid) != Some(uid) {
-        app.chat.error = Some(tr("Open the file this list came from to export it.").to_string());
+        export_notice(app, tr("Open the file this list came from to export it."));
         return;
     }
     let roots = roots.clone();
@@ -4083,16 +4108,27 @@ fn still_confirmed(app: &mut FigApp, i: usize, uid: u64, roots: &[u64], files: &
     let ids = live_roots(app, uid, roots);
     let now = offered_now(app, uid, &ids);
     if app.dialog_front.or_else(|| app.session.ds().ok().map(|d| d.uid)) != Some(uid) {
-        app.chat.error = Some(tr("Open the file this list came from to export it.").to_string());
+        export_notice(app, tr("Open the file this list came from to export it."));
         None
     } else if now.as_ref().is_some_and(|(_, now)| now == files) {
-        // Written as confirmed: an earlier "check it and click Export again" no longer applies.
-        app.chat.error = None;
+        // Written as confirmed: an earlier "check it and click Export again" no longer applies,
+        // while another message shown since (an attachment's) stays.
+        if app.chat.error.is_some() && app.chat.error == app.chat.export_notice {
+            app.chat.error = None;
+        }
+        app.chat.export_notice = None;
         Some(ids)
     } else {
         reoffer(app, i, uid, now);
         None
     }
+}
+
+/// Say why an offered export wrote nothing, remembered as the export's own message, so a later
+/// confirmed export clears it and nothing else.
+fn export_notice(app: &mut FigApp, text: &str) {
+    app.chat.error = Some(text.to_string());
+    app.chat.export_notice = Some(text.to_string());
 }
 
 /// The card's `roots` still in open file `uid`: the export command refuses a missing id, and a
