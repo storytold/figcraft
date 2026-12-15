@@ -111,16 +111,30 @@ fn switching_pages_by_hand_ends_focus_and_forgets_its_entry() {
     let second = idv(&ex(&mut s, "page.add", json!({"name": "Settings"})));
     let b = frame(&mut s, 300.0, "Profile");
     ex(&mut s, "node.set", json!({"ids": [a, b], "props": {"devStatus": "readyForDev"}}));
-    ex(&mut s, "page.select", json!({"id": first}));
-    ex(&mut s, "dev.focus", json!({"id": a}));
-    ex(&mut s, "dev.focus", json!({"direction": "next"}));
-    ex(&mut s, "page.select", json!({"id": first}));
-    ex(&mut s, "page.select", json!({"id": second}));
-    assert_eq!(focused(&s), None);
-    let view = s.ds().unwrap().view.clone();
-    ex(&mut s, "dev.unfocus", json!({}));
-    assert_eq!(s.page().unwrap(), second);
-    assert_eq!(s.ds().unwrap().view, view);
+    for by_selection in [false, true] {
+        ex(&mut s, "page.select", json!({"id": first}));
+        ex(&mut s, "dev.focus", json!({"id": a}));
+        ex(&mut s, "dev.focus", json!({"direction": "next"}));
+        if by_selection {
+            // The Ready for dev list selects a row, switching page.
+            ex(&mut s, "select.set", json!({"ids": [a]}));
+            ex(&mut s, "select.set", json!({"ids": [b]}));
+        } else {
+            ex(&mut s, "page.select", json!({"id": first}));
+            ex(&mut s, "page.select", json!({"id": second}));
+        }
+        assert_eq!(s.page().unwrap(), second);
+        assert_eq!(focused(&s), None);
+        let view = s.ds().unwrap().view.clone();
+        ex(&mut s, "dev.unfocus", json!({}));
+        assert_eq!(s.page().unwrap(), second);
+        assert_eq!(s.ds().unwrap().view, view);
+        // The next focus starts from here, not from the forgotten entry.
+        ex(&mut s, "dev.focus", json!({"id": a}));
+        ex(&mut s, "dev.unfocus", json!({}));
+        assert_eq!(s.page().unwrap(), second);
+        assert_eq!(s.ds().unwrap().view, view);
+    }
 }
 
 #[test]

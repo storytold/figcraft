@@ -160,14 +160,15 @@ fn focus(s: &mut Session, p: &Value) -> Result<Value> {
     if !has_status(&doc, id) {
         return Err(bad(cmd, "focus on a frame at the top of a page or section, or a section"));
     }
-    // Capture before selection switches pages, but only on the first successful focus.
+    // Capture before selection switches pages (which forgets it); a step keeps the first one.
     let ds = s.ds()?;
-    let entry = ds.focused().is_none().then_some(PageView { page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom });
+    let entry = match ds.focused() {
+        Some(_) => ds.focus_entry,
+        None => Some(PageView { page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom }),
+    };
     crate::cmd::edit::select_and_page(s, vec![id])?;
     let ds = s.ds_mut()?;
-    if entry.is_some() {
-        ds.focus_entry = entry;
-    }
+    ds.focus_entry = entry;
     ds.focus = Some(id);
     if let Some(b) = ds.doc.world_bounds(id) {
         // Fitted below the focus view's bar.
