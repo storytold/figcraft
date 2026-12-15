@@ -139,6 +139,25 @@ fn an_odd_sized_export_reports_the_size_it_encoded() {
     assert!(reported.0 > 21 && reported.1 > 13, "odd sides are encoded a pixel larger: {reported:?}");
 }
 
+/// `includeBoundingBox` still holds a sliding layer's box over the whole timeline, while `nodeBox`
+/// keeps the layer's box as designed, scaled or moved, in either format.
+#[test]
+fn node_box_holds_the_designed_box_and_the_bounding_box_still_follows_the_slide() {
+    let (mut s, id) = moving_rectangle();
+    ex(&mut s, "motion.keyframe", json!({"ids": [id], "property": "Scale", "time": 0, "value": AnimValue::Vec2(Vec2::new(0.5, 0.5))}));
+    ex(&mut s, "motion.keyframe", json!({"ids": [id], "property": "Scale", "time": 500, "value": AnimValue::Vec2(Vec2::new(1.0, 1.0))}));
+    let size = |s: &mut Session, p: Value| {
+        let out = ex(s, "motion.export", p);
+        (out["width"].as_u64().expect("width"), out["height"].as_u64().expect("height"))
+    };
+    let (w, _) = size(&mut s, json!({"node": id, "format": "webm", "includeBoundingBox": true}));
+    assert!(w > 2 * 20, "the bounding box covers the whole slide: {w}");
+    for format in ["mp4", "webm"] {
+        assert_eq!(size(&mut s, json!({"node": id, "format": format, "nodeBox": true})), (20, 20), "{format}: the designed box at 1×");
+    }
+    assert!(s.execute("motion.export", &json!({"format": "webm", "nodeBox": true})).is_err(), "nodeBox names no box without a node");
+}
+
 #[test]
 fn a_webm_export_beyond_the_frame_budget_is_refused() {
     let (mut s, id) = moving_rectangle();

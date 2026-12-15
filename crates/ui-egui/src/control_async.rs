@@ -148,9 +148,9 @@ fn finish(app: &mut FigApp, done: DoneSave) {
 pub(crate) fn spawn_video_export(app: &mut FigApp, path: PathBuf, format: &str, node: Option<figcraft_doc::NodeId>) {
     let mut params = json!({"format": format});
     if let Some(node) = node {
-        // The frame's own box, not what its unclipped content paints over the timeline.
+        // The frame's box as designed, held still, not what it and its content cover over the timeline.
         params["node"] = json!(node.0);
-        params["includeBoundingBox"] = json!(true);
+        params["nodeBox"] = json!(true);
     }
     spawn_motion_export(app, path, params);
 }
@@ -588,9 +588,9 @@ mod video_tests {
     }
 
     /// With the second of two distant animated frames selected, File ▸ Export… › Selected frame as
-    /// MP4 / WebM video shows that frame's animation alone, cut to the frame at 1× even though its
-    /// square runs past an unclipped edge and the frame itself slides; the whole-page command
-    /// still shows both frames.
+    /// MP4 / WebM video shows that frame's animation alone, in the frame's designed box at 1× even
+    /// though its square runs past an unclipped edge and the frame itself grows and slides; the
+    /// whole-page command still shows both frames.
     #[test]
     fn a_selected_frames_video_shows_that_frame_alone() {
         use crate::export_preview_tests::{click, labelled};
@@ -620,12 +620,19 @@ mod video_tests {
             let value = json!({"Vec2": {"x": x + dx, "y": y}});
             s.execute("motion.keyframe", &json!({"ids": [blue.0], "property": "Position", "time": time, "value": value})).unwrap();
         }
-        // The frame itself slides its own width too: the video stays the frame's size at the start.
+        // The green frame itself grows from half its size, then slides its own width: the video
+        // stays its designed 320 × 180 throughout.
+        s.execute("node.set", &json!({"ids": [second.0], "props": {"fill": "#00ff00"}})).unwrap();
+        for (time, k) in [(0, 0.5), (300, 1.0)] {
+            let value = json!({"Vec2": {"x": k, "y": k}});
+            s.execute("motion.keyframe", &json!({"ids": [second.0], "property": "Scale", "time": time, "value": value})).unwrap();
+        }
         let at = s.doc().unwrap().node(second).map(figcraft_doc::anim::motion::eval::base_position).unwrap();
-        for (time, dx) in [(0.0, 0.0), (600.0, 320.0)] {
+        for (time, dx) in [(300.0, 0.0), (600.0, 320.0)] {
             let value = json!({"Vec2": {"x": at.x + dx, "y": at.y}});
             s.execute("motion.keyframe", &json!({"ids": [second.0], "property": "Position", "time": time, "value": value})).unwrap();
         }
+        s.execute("motion.timeline", &json!({"duration": 600, "fps": 10})).unwrap();
         s.execute("select.set", &json!({"ids": [second.0]})).unwrap();
         let mut u = crate::layers_drag_tests::Ui::new(s);
         u.screen = egui::vec2(1600.0, 2400.0);
@@ -646,11 +653,18 @@ mod video_tests {
                 Clip::open(std::sync::Arc::new(bytes)).and_then(Player::new).unwrap_or_else(|| panic!("{label}: a video the reader plays"));
             let (total, _) = player.clip().timing();
             let early = player.frame_at(0.0).expect("its first picture");
+            let grown = player.frame_at(0.3).expect("the picture once the frame has grown");
             let late = player.frame_at(total * 0.95).expect("a late picture");
-            assert_eq!((early.width, early.height), (320, 180), "{label}: the frame's own size at 1×");
-            assert!(count(&early, [false, false, true]) > 400, "{label}: the second frame's blue square shows at the start");
+            for p in [&early, &grown, &late] {
+                assert_eq!((p.width, p.height), (320, 180), "{label}: the frame's designed size at 1×");
+            }
+            let green = |p| count(p, [false, true, false]);
+            assert!(green(&early) * 2 < green(&grown), "{label}: the frame grows from half its size: {} → {}", green(&early), green(&grown));
+            assert!(green(&grown) > 320 * 180 * 3 / 4, "{label}: and then fills the video: {}", green(&grown));
+            assert!(green(&late) * 2 < green(&grown), "{label}: before it slides out of it: {}", green(&late));
+            assert!(count(&early, [false, false, true]) > 100, "{label}: the second frame's blue square shows at the start");
             assert!(count(&late, [false, false, true]) < 20, "{label}: and has slid out past the frame's edge by the end");
-            for p in [&early, &late] {
+            for p in [&early, &grown, &late] {
                 assert!(count(p, [true, false, false]) < 20, "{label}: the first frame's red square is not in it");
             }
         }

@@ -7,7 +7,7 @@
 use super::LaidOutText;
 use super::smil::{export_setting, exported};
 use crate::cmd::file::{backdrop_layers, drawn_layers, export_area};
-use crate::params::{num, string};
+use crate::params::{boolean, num, string};
 use crate::{EngineError, Result, Session, bad};
 use figcraft_doc::anim::motion::{self, TimelineSettings};
 use figcraft_doc::{Document, ExportSetting, ExportSize, NodeId};
@@ -54,6 +54,8 @@ pub struct Job {
     webm: bool,
     setting: ExportSetting,
     scale: Option<f64>,
+    /// `nodeBox`: the area every frame shows, fixed, instead of the one they all cover.
+    area: Option<Rect>,
     path: Option<PathBuf>,
 }
 
@@ -69,7 +71,16 @@ impl Job {
         let setting = export_setting(p, "png")?;
         let sized = webm && p.get("size").is_some_and(|v| !v.is_null());
         let scale = (!sized).then(|| num(p, "scale").unwrap_or(1.0));
-        Ok(Job { doc: Arc::clone(&s.ds()?.doc), page, ids, webm, setting, scale, path: string(p, "path").map(PathBuf::from) })
+        let doc = Arc::clone(&s.ds()?.doc);
+        // The node's box as designed, before the timeline moves, scales or resizes it.
+        let area = match (boolean(p, "nodeBox").unwrap_or(false), &ids[..]) {
+            (false, _) => None,
+            (true, [n]) if p.get("node").is_some_and(|v| !v.is_null()) => {
+                Some(doc.world_bounds(*n).ok_or_else(|| bad(CMD, format!("layer {} has no box to export", n.0)))?)
+            }
+            (true, _) => return Err(bad(CMD, "`nodeBox` needs a `node`")),
+        };
+        Ok(Job { doc, page, ids, webm, setting, scale, area, path: string(p, "path").map(PathBuf::from) })
     }
 
     /// The job, writing its video to `path`.
@@ -83,9 +94,9 @@ impl Job {
     pub fn run(self, progress: &dyn Fn(u32, u32)) -> Result<Value> {
         let (doc, page, ids) = (&self.doc, self.page, &self.ids);
         let v = if self.webm {
-            webm(doc, page, ids, self.setting, self.scale, progress)?
+            webm(doc, page, ids, self.setting, self.scale, self.area, progress)?
         } else {
-            mp4(doc, page, ids, self.setting, self.scale.unwrap_or(1.0), progress)?
+            mp4(doc, page, ids, self.setting, self.scale.unwrap_or(1.0), self.area, progress)?
         };
         let mut r = json!({"format": if self.webm { "webm" } else { "mp4" }, "frames": v.frames, "fps": v.fps, "width": v.width, "height": v.height});
         if self.webm {
@@ -123,10 +134,19 @@ fn deliver(path: Option<PathBuf>, bytes: &[u8], mut r: Value) -> Result<Value> {
 }
 
 /// `ids` (on `page`: its top-level layers, or one layer) drawn with `setting` as an MP4 of the
-/// page's timeline at `scale`; refused with the reason when nothing they show is animated or past
-/// the budgets. `progress` hears (frames drawn, frames in all) after each frame.
-pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], setting: ExportSetting, scale: f64, progress: &dyn Fn(u32, u32)) -> Result<Video> {
-    let frames = Frames::new(doc, page, ids, setting, Some(scale))?;
+/// page's timeline at `scale`, over `area` when given; refused with the reason when nothing they
+/// show is animated or past the budgets. `progress` hears (frames drawn, frames in all) after each
+/// frame.
+pub fn mp4(
+    doc: &Document,
+    page: NodeId,
+    ids: &[NodeId],
+    setting: ExportSetting,
+    scale: f64,
+    area: Option<Rect>,
+    progress: &dyn Fn(u32, u32),
+) -> Result<Video> {
+    let frames = Frames::new(doc, page, ids, setting, Some(scale), area)?;
     let timeline = frames.timeline;
     let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Aac)?;
     let mut video = Mp4Encoder::with_sound(frames.width, frames.height, timeline.fps, sound).map_err(EngineError::Other)?;
@@ -140,10 +160,18 @@ pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], setting: ExportSetting,
 }
 
 /// `ids` (on `page`) drawn with `setting` as a VP9 WebM of the page's timeline at `scale`, else at
-/// the setting's size of the area the frames cover, with the page's sound as Opus; refused as
-/// [`mp4`] is. `progress` hears (frames drawn, frames in all) after each frame.
-pub fn webm(doc: &Document, page: NodeId, ids: &[NodeId], setting: ExportSetting, scale: Option<f64>, progress: &dyn Fn(u32, u32)) -> Result<Video> {
-    let frames = Frames::new(doc, page, ids, setting, scale)?;
+/// the setting's size of the area the frames cover (or `area` when given), with the page's sound as
+/// Opus; refused as [`mp4`] is. `progress` hears (frames drawn, frames in all) after each frame.
+pub fn webm(
+    doc: &Document,
+    page: NodeId,
+    ids: &[NodeId],
+    setting: ExportSetting,
+    scale: Option<f64>,
+    area: Option<Rect>,
+    progress: &dyn Fn(u32, u32),
+) -> Result<Video> {
+    let frames = Frames::new(doc, page, ids, setting, scale, area)?;
     let timeline = frames.timeline;
     let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Opus)?;
     let encode_err = |e: String| EngineError::Other(format!("WebM export failed: {e}"));
@@ -206,9 +234,9 @@ pub struct Frames<'a> {
 
 impl<'a> Frames<'a> {
     /// `ids` (on `page`: its top-level layers, or one layer) drawn with `setting` at `scale`, else
-    /// at the setting's size of the area all frames cover (with the bounding box, the first's);
-    /// refused with the reason when nothing they show is animated or past the budgets.
-    pub fn new(doc: &'a Document, page: NodeId, ids: &'a [NodeId], setting: ExportSetting, scale: Option<f64>) -> Result<Self> {
+    /// at the setting's size of the area all frames cover, or of `fixed` when given; refused with
+    /// the reason when nothing they show is animated or past the budgets.
+    pub fn new(doc: &'a Document, page: NodeId, ids: &'a [NodeId], setting: ExportSetting, scale: Option<f64>, fixed: Option<Rect>) -> Result<Self> {
         if let Some(scale) = scale
             && !(scale.is_finite() && scale > 0.0 && scale <= ExportSize::MAX_SCALE)
         {
@@ -236,10 +264,9 @@ impl<'a> Frames<'a> {
         }
         let mut frames = Frames { doc, page, ids, setting, area: Rect::ZERO, scale: 1.0, timeline, count, width: 0, height: 0 };
         // The area grows frame by frame; at a scale given, past a budget it is refused there, before
-        // the frames left. With the bounding box it is the layers' own boxes at the start, held
-        // still: what moves or grows past them is cut off rather than widening the video.
-        let measured = if frames.setting.include_bounding_box { count.min(1) } else { count };
-        let mut area: Option<Rect> = None;
+        // the frames left. A fixed area isn't measured: what moves or grows past it is cut off.
+        let measured = if fixed.is_some() { 0 } else { count };
+        let mut area = fixed;
         for i in 0..measured {
             if let Some(a) = export_area(&frames.at(i), ids, &frames.setting) {
                 let grown = area.map_or(a, |b| b.union(a));
