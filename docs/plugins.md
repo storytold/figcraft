@@ -913,6 +913,10 @@ again from each call back.
   circle from solid fills (no PNG export; gradients/images report as an unknown share). An
   in-canvas ranking signal for active vs AOD variants; confirm near-gate numbers through the
   export pipeline.
+- **AOD twin** (`aod-twin`, API 4): duplicates the selected active dial frame next to it,
+  deletes the copies of every layer not named `time_*` or `date_*`, and renames the copy
+  `S*_ACTIVE` -> `S*_AOD` (appending `_AOD` otherwise), as one undo step. Kept layers are
+  unchanged copies; greying them down is the designer's next step.
 
 `cargo xtask plugins` (part of `cargo xtask wasm` and `cargo xtask ci`; it needs the
 `wasm32-unknown-unknown` target: `rustup target add wasm32-unknown-unknown`) checks, tests and

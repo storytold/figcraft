@@ -924,24 +924,41 @@ fn done_button(ui: &mut Ui, t: &Tokens, at: egui::Pos2, row: Row, tip: &str) -> 
 }
 
 /// A board tool's flyout over its button `anchor`, its bottom at `bottom`: the colours, shapes or
-/// stamps it places, in rows of up to eight, from the right in a mirrored window. A pick chooses
-/// the tool with it.
+/// stamps it places, in rows of up to eight, from the right in a mirrored window. The Stamp tool's
+/// has its sticker search, Recents and library stickers above them. A pick chooses the tool with
+/// it.
 fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, anchor: Rect, bottom: f32) {
     let t = Tokens::get(ui.ctx());
     let Some(&(tool, _)) = g.tools.first() else { return };
-    let items = crate::board_bar::choices(g.options, &app.session.tool.board, app.session.tool.tool);
+    let mut items = crate::board_bar::choices(g.options, &app.session.tool.board, app.session.tool.tool);
     let (cell, pad) = (32.0, 8.0);
     let cols = items.len().clamp(1, 8);
+    // The search filters the built-in stickers as well.
+    let stickers = (g.options == Options::Stamps).then(|| crate::canvas::sticker_picker::Stickers::read(app, ui.ctx()));
+    if let Some(s) = &stickers {
+        items.retain(|c| !matches!(c.mark, crate::board_bar::Mark::Sticker(_)) || s.shows(tr(c.label)));
+    }
+    let builtin = items.iter().filter(|c| matches!(c.mark, crate::board_bar::Mark::Sticker(_))).count();
+    let top = stickers.as_ref().map_or(0.0, |s| s.height(cols, builtin));
     let rows = items.len().div_ceil(cols);
-    let size = vec2(cols as f32 * (cell + 4.0) - 4.0 + 2.0 * pad, rows as f32 * (cell + 4.0) - 4.0 + 2.0 * pad);
+    let size = vec2(cols as f32 * (cell + 4.0) - 4.0 + 2.0 * pad, rows as f32 * (cell + 4.0) - 4.0 + 2.0 * pad + top);
     let rtl = app.ui.mirrored;
-    let mut chosen = None;
+    let (mut chosen, mut dropped) = (None, None);
     let corner = pos2(flyout_x(anchor, size.x, rtl), bottom - size.y);
     egui::Area::new(flyout_id(g.key)).fixed_pos(corner).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         ui.painter().rect_filled(rect, CornerRadius::same(crate::theme::MENU_RADIUS), t.menu);
+        if let Some(s) = &stickers {
+            use crate::canvas::sticker_picker::Pick;
+            let part = Rect::from_min_size(rect.min + vec2(pad, pad), vec2(size.x - 2.0 * pad, top));
+            match s.show(app, ui, part, cols, builtin) {
+                Some(Pick::Choose(params)) => chosen = Some((format!("tool.{}", tool.id()), params)),
+                Some(Pick::Drop(params)) => dropped = Some(params),
+                None => {}
+            }
+        }
         for (i, c) in items.iter().enumerate() {
-            let at = vec2((i % cols) as f32, (i / cols) as f32) * (cell + 4.0);
+            let at = vec2((i % cols) as f32, (i / cols) as f32) * (cell + 4.0) + vec2(0.0, top);
             let r = crate::widgets::flip_rect(rtl, rect, Rect::from_min_size(rect.min + vec2(pad, pad) + at, vec2(cell, cell)));
             let resp = ui.interact(r, ui.scope_id().with(("opt", g.key, i)), Sense::click()).on_hover_text(tr(c.label));
             a11y::menu_item(&resp, tr(c.label), "", Some(c.on));
@@ -963,6 +980,11 @@ fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, anchor: Rect, bottom
     }
     if let Some((cmd, params)) = chosen {
         app.run(&cmd, params);
+        app.ui.tool_flyout = None;
+    }
+    // A sticker dragged out of the flyout is placed where it was let go.
+    if let Some(params) = dropped {
+        app.run("board.sticker", params);
         app.ui.tool_flyout = None;
     }
 }

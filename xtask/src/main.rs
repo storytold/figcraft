@@ -125,6 +125,7 @@ const EXAMPLE_PLUGINS: &[&str] = &[
     "selection-name",
     "watchface-check",
     "dial-power",
+    "aod-twin",
 ];
 
 /// The plugin workspace: fmt, clippy and build for wasm32, host tests, then each example's manifest

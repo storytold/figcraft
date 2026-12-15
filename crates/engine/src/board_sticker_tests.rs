@@ -39,7 +39,7 @@ fn a_sticker_lands_at_the_point_larger_than_a_stamp_and_stuck_to_the_object_ther
     assert_eq!(s.undo_depth().0, steps + 1, "one undo step");
     assert_eq!(s.selection(), vec![k]);
     let n = node(&s, k);
-    assert_eq!(n.board, Some(BoardItem::Sticker { sticker: Sticker::Rocket, author: "Grace".into(), on: Some(a) }));
+    assert_eq!(n.board, Some(BoardItem::Sticker { sticker: Some(Sticker::Rocket), author: "Grace".into(), on: Some(a) }));
     assert_eq!(centre(&s, k), Point::new(60.0, 80.0));
     assert!(n.width > STAMP_SIZE && n.height > STAMP_SIZE, "larger than a stamp");
     assert!(n.children.len() > 1, "its picture's parts");
@@ -120,7 +120,7 @@ fn a_sticker_resizes_and_turns_with_its_picture_and_keeps_following() {
 fn the_stamp_tool_places_the_sticker_picked_until_a_stamp_is_picked() {
     let mut s = board();
     s.execute("tool.stamp", &json!({"sticker": "rainbow"})).unwrap();
-    assert_eq!((s.tool.tool, s.tool.board.sticker), (ToolId::Stamp, Some(Sticker::Rainbow)));
+    assert_eq!((s.tool.tool, s.tool.board.sticker.clone()), (ToolId::Stamp, Some(Sticker::Rainbow.into())));
     let steps = s.undo_depth().0;
     for x in [100.0, 400.0] {
         s.pointer(&PointerEvent::at(PointerKind::Down, x, 100.0, 1.0)).unwrap();
@@ -149,7 +149,7 @@ fn a_sticker_survives_saving_and_reloading() {
     let (doc, _) = figcraft_format::from_json(&figcraft_format::to_json(s.doc().unwrap()).unwrap().to_string()).unwrap();
     let (back, was) = (doc.node(k).unwrap(), node(&s, k));
     assert_eq!((&back.board, back.transform, back.children.len()), (&was.board, was.transform, was.children.len()));
-    assert!(matches!(back.board, Some(BoardItem::Sticker { sticker: Sticker::Idea, on: Some(o), .. }) if o == a));
+    assert!(matches!(back.board, Some(BoardItem::Sticker { sticker: Some(Sticker::Idea), on: Some(o), .. }) if o == a));
 }
 
 #[test]
@@ -165,7 +165,7 @@ fn stickers_sync_in_live_sessions() {
     room.settle();
     room.check();
     let doc = room.server.document();
-    assert!(matches!(doc.node(k).unwrap().board, Some(BoardItem::Sticker { sticker: Sticker::Smile, on: Some(o), .. }) if o == a));
+    assert!(matches!(doc.node(k).unwrap().board, Some(BoardItem::Sticker { sticker: Some(Sticker::Smile), on: Some(o), .. }) if o == a));
     assert_eq!(doc.world_bounds(k).unwrap().center(), Point::new(50.0, 350.0));
 }
 
@@ -195,7 +195,7 @@ fn stickers_refuse_bad_input_and_design_files() {
     ] {
         assert!(s.execute("tool.stamp", &p).is_err(), "{p}");
     }
-    assert_eq!(s.tool.board.sticker, Some(Sticker::Sun));
+    assert_eq!(s.tool.board.sticker, Some(Sticker::Sun.into()));
     let mut d = Session::new();
     d.execute("file.new", &json!({})).unwrap();
     assert!(d.execute("board.sticker", &json!({"name": "sun", "x": 0, "y": 0})).is_err());
