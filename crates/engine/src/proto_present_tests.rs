@@ -209,6 +209,36 @@ fn live_an_edit_or_undo_beside_a_held_background_gesture_keeps_the_gesture_its_o
     }
 }
 
+/// In a live session, a version shown from outside a held background gesture: the gesture waits
+/// through the preview and goes out as its own step after it, so one undo takes back the drag and
+/// leaves the edit before it, for everyone.
+#[test]
+fn live_a_version_preview_beside_a_held_background_gesture_keeps_the_gesture_its_own_step() {
+    let mut s = Session::new();
+    let rect = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"]).unwrap();
+    let mut room = crate::collab_live_tests::Room::new(s.doc().unwrap().clone(), 2, 11);
+    room.settle();
+    let p = room.s(0);
+    p.execute("file.saveVersion", &json!({"name": "Before"})).unwrap();
+    p.execute("node.set", &json!({"id": rect, "props": {"name": "Mine"}})).unwrap();
+    let page = p.page().unwrap();
+    let before = background_of(p, page);
+    let (r, going) = beside_held_background(p, "version.preview", json!({"index": 0}));
+    r.unwrap();
+    assert!(!going, "the gesture is over");
+    p.execute("version.exitPreview", &json!({})).unwrap();
+    assert_eq!(background_of(p, page).to_css_hex(), "#33669980", "the drag is back");
+    room.settle();
+    assert_eq!(page_background(&room.server.document(), page).to_css_hex(), "#33669980", "and went out");
+    room.s(0).execute("edit.undo", &json!({})).unwrap();
+    room.settle();
+    for i in 0..2 {
+        let p = room.s(i);
+        assert_eq!(background_of(p, page), before, "one undo takes back the drag ({i})");
+        assert_eq!(p.doc().unwrap().node(rect).unwrap().name, "Mine", "and leaves the edit before it ({i})");
+    }
+}
+
 /// Hold a gesture on the prototype background of the page shown, run `command` from outside it
 /// and resume the gesture: the command's result and whether the gesture goes on.
 fn beside_held_background(s: &mut Session, command: &str, params: serde_json::Value) -> (crate::Result<serde_json::Value>, bool) {

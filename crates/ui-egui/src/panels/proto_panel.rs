@@ -637,7 +637,7 @@ pub(crate) fn apart_from_background_gesture<R>(app: &mut FigApp, ctx: &egui::Con
     #[cfg(not(target_arch = "wasm32"))]
     if in_front && goes_on {
         app.chat.person_steps_below(uid, to, from);
-    } else if in_front && live {
+    } else if in_front && live && app.session.live_aside_stepped(uid) {
         app.chat.person_step_inside(uid, from, agent_steps);
     }
     // A scrub whose gesture is over ignores the rest of its drag already (`settings`).

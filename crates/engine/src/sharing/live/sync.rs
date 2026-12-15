@@ -95,20 +95,36 @@ impl Session {
         uid: u64,
         aside: Option<(String, NodeId, Arc<figcraft_doc::Document>)>,
     ) -> Option<Option<(String, NodeId, Arc<figcraft_doc::Document>)>> {
-        self.live.doc_mut(uid).filter(|l| l.syncing()).map(|l| std::mem::replace(&mut l.aside, aside))
+        self.live.doc_mut(uid).filter(|l| l.syncing()).map(|l| {
+            l.aside_stepped &= aside.is_none();
+            std::mem::replace(&mut l.aside, aside)
+        })
     }
 
     /// Sync the gesture set aside on document `uid` (if one waits) as a step of its own: the
-    /// document as the gesture left it, whatever came after it.
+    /// document as the gesture left it, whatever came after it. While nothing can sync (a
+    /// preview, a group) it keeps waiting.
     pub(crate) fn live_sync_aside(&mut self, uid: u64) {
-        let Some((label, page, gesture)) = self.live.doc_mut(uid).and_then(|l| l.aside.take()) else { return };
         let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        let Some(live) = self.live.doc_mut(uid).filter(|l| l.hold == 0 && !busy(ds)) else { return };
+        let Some((label, page, gesture)) = live.aside.take() else { return };
+        let steps = |live: &Live| live.client.as_ref().map(|c| c.history_len().0);
+        let before = steps(live);
         let now = std::mem::replace(&mut ds.doc, gesture);
         self.live_edit(uid, Some(&label));
         self.live_note_step_page(uid, page);
         if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) {
             ds.doc = now;
         }
+        if let Some(live) = self.live.doc_mut(uid) {
+            live.aside_stepped = steps(live) > before;
+        }
+    }
+
+    /// Whether the gesture last set aside on document `uid` ([`Session::set_gesture_aside`])
+    /// went out as an undo step of its own in its live session.
+    pub fn live_aside_stepped(&self, uid: u64) -> bool {
+        self.live.doc(uid).is_some_and(|l| l.aside_stepped)
     }
 
     /// A group of commands on document `uid` starts (`on`) or ends: in between its edits don't

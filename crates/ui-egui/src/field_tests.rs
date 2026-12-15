@@ -2394,6 +2394,11 @@ fn a_prototype_background_scrub_ends_on_its_own_page_on_a_page_switch() {
 /// A prototype background drag held in `u` (`picker`: in the colour picker's square, else the
 /// Background row's opacity scrub), pressed and moved left: where it started.
 fn hold_background_drag(u: &mut Ui, picker: bool) -> Pos2 {
+    hold_background_drag_by(u, picker, -5.0)
+}
+
+/// [`hold_background_drag`], each of its moves `dx` across.
+fn hold_background_drag_by(u: &mut Ui, picker: bool, dx: f32) -> Pos2 {
     let from = if picker {
         u.app.open_picker(crate::colorpicker::PickerTarget::PrototypeBackground, None);
         for _ in 0..3 {
@@ -2411,7 +2416,7 @@ fn hold_background_drag(u: &mut Ui, picker: bool) -> Pos2 {
         m,
     );
     for k in 1..=10 {
-        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 5.0 * k as f32, from.y))], m);
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x + dx * k as f32, from.y))], m);
     }
     from
 }
@@ -2595,6 +2600,41 @@ fn undo_answer_leaves_a_background_drag_held_through_the_turn() {
         u.app.run("edit.undo", json!({"scope": "file"}));
     }
     assert_eq!((u.app.session.doc().unwrap().nodes().count(), shown_background(&u)), (nodes, held));
+}
+
+/// In a live file, an opacity drag that changes nothing (right from 100%) during an agent's edit
+/// sends no step of its own: the agent's edit is still its answer's, and Undo answer takes it back.
+#[test]
+fn undo_answer_counts_an_agents_edit_beside_a_live_drag_that_changes_nothing() {
+    use crate::chat::Entry;
+    let (mut h, _) = crate::live_tests::Harness::new();
+    h.joined();
+    h.sync();
+    let mut u = Ui::new(Session::new());
+    std::mem::swap(&mut u.app, &mut h.app);
+    u.frame(vec![]);
+    let uid = u.app.session.ds().unwrap().uid;
+    assert!(u.app.session.live_doc(uid), "the file in front is live");
+    let (nodes, before) = (u.app.session.doc().unwrap().nodes().count(), shown_background(&u));
+    let from = hold_background_drag_by(&mut u, false, 5.0);
+    assert_eq!(shown_background(&u), before, "the drag changed nothing");
+    assert!(u.app.session.ds().unwrap().interaction.is_some(), "but is held");
+    u.app.chat.begin_turn(&u.app.session);
+    let params = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}, "window": 0, "agent": figcraft_agent::AGENT_NAME});
+    let at = pos2(from.x + 50.0, from.y);
+    assert!(control_mid_drag(&mut u, "engine.execute", params, at).is_ok());
+    u.frame_with(
+        vec![Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }],
+        Modifiers::NONE,
+    );
+    u.app.chat.apply(figcraft_agent::ChatEvent::Done { stopped: false });
+    u.app.chat.finish_turn(&u.app.session);
+    let i = u.app.chat.entries.iter().position(|e| matches!(e, Entry::Changes { .. })).expect("the answer's changes");
+    let Entry::Changes { steps, .. } = u.app.chat.entries[i] else { panic!("a changes line") };
+    assert!(u.app.chat.can_undo(i), "Undo answer is offered");
+    assert_eq!(steps, 1, "the agent's edit");
+    u.app.run("edit.undo", json!({"scope": "file"}));
+    assert_eq!((u.app.session.doc().unwrap().nodes().count(), shown_background(&u)), (nodes, before));
 }
 
 /// The picker's Hex field: a colour typed without alpha keeps the opacity, one with `FF` is opaque.
