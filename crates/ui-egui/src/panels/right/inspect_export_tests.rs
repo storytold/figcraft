@@ -332,6 +332,23 @@ fn a_file_already_there_is_never_written_over() {
 }
 
 #[test]
+fn a_name_near_the_file_name_limit_still_exports() {
+    // 240 bytes of name: the 2× PNG's file name is 247 bytes, inside the common 255-byte limit,
+    // so the staging file beside it must not carry that name too.
+    let dir = folder("long-name");
+    let mut s = Session::new();
+    let f = badge(&mut s);
+    s.execute("node.set", &json!({"ids": [f], "props": {"name": "é".repeat(120)}})).unwrap();
+    let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
+    export_one_off(&mut app, &[f], &png_and_svg(), MAX_ZIP_BYTES);
+    app.poll_dialog(&egui::Context::default());
+    assert_eq!(app.ui.last_error, None);
+    assert_png_and_svg(&mut app, &dir, f);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "only the two files, no staging file left");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_long_layer_name_keeps_the_zip_extension() {
     let mut s = Session::new();
     let f = badge(&mut s);

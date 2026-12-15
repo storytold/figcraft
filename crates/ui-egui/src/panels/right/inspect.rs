@@ -390,21 +390,25 @@ fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting], 
 }
 
 /// Write `bytes` as a new file at `path`, whole or not at all: they go into a hidden staging file
-/// beside it, which is then linked in under `path` in one step that fails (`AlreadyExists`) when
-/// a file is already there, so that file is kept. Only the staging file is ever removed.
+/// beside it (a short random name, whatever the length of `path`'s), which is then renamed to
+/// `path` in one step that fails (`AlreadyExists`) when a file is already there, so that file is
+/// kept. The rename works on file systems without hard links too (FAT32, exFAT). Only the staging
+/// file is ever removed.
+#[cfg(not(target_arch = "wasm32"))]
 fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let staging = path.with_file_name(format!(".{name}.{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    // Created new, so what is removed below is always this call's own file.
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&staging)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let published = written.and_then(|()| std::fs::hard_link(&staging, path));
-    let _ = std::fs::remove_file(&staging);
-    published
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    // Removed when dropped, on every early return below and when publishing fails.
+    let mut staging = tempfile::Builder::new().prefix(".figcraft-").suffix(".part").tempfile_in(dir)?;
+    staging.write_all(bytes)?;
+    staging.as_file().sync_all()?;
+    staging.persist_noclobber(path).map(drop).map_err(|e| e.error)
+}
+
+/// The browser has no folders to write to (its exports download).
+#[cfg(target_arch = "wasm32")]
+fn write_new(_: &std::path::Path, _: &[u8]) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no file system in the browser"))
 }
 
 /// Rename the `files` (paths in one folder) that would stand where another one's folder goes
