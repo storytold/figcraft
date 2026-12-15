@@ -148,7 +148,9 @@ fn finish(app: &mut FigApp, done: DoneSave) {
 pub(crate) fn spawn_video_export(app: &mut FigApp, path: PathBuf, format: &str, node: Option<figcraft_doc::NodeId>) {
     let mut params = json!({"format": format});
     if let Some(node) = node {
+        // The frame's own box, not what its unclipped content paints over the timeline.
         params["node"] = json!(node.0);
+        params["includeBoundingBox"] = json!(true);
     }
     spawn_motion_export(app, path, params);
 }
@@ -580,37 +582,79 @@ mod video_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// File ▸ Export… › Selected frame as MP4 / WebM video shows that frame alone, at its own size,
-    /// while the page's export still holds both frames.
+    /// How many pixels of `p` are clearly `want` (`[r, g, b]` each strong or absent).
+    fn count(p: &figcraft_format::video::Picture, want: [bool; 3]) -> usize {
+        p.rgba.chunks_exact(4).filter(|px| (0..3).all(|c| if want[c] { px[c] > 160 } else { px[c] < 90 })).count()
+    }
+
+    /// With the second of two distant animated frames selected, File ▸ Export… › Selected frame as
+    /// MP4 / WebM video shows that frame's animation alone, cut to the frame at 1× even though its
+    /// square runs past an unclipped edge; the whole-page command still shows both frames.
     #[test]
     fn a_selected_frames_video_shows_that_frame_alone() {
+        use crate::export_preview_tests::{click, labelled};
+        use figcraft_format::video::{Clip, Player};
         let dir = std::env::temp_dir().join(format!("figcraft-frame-video-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Session::new();
-        let mut frames = vec![];
-        for x in [0, 2000] {
-            let f = s.execute("frame.create", &json!({"x": x, "y": 0, "width": 320, "height": 180})).unwrap()["id"].clone();
-            let r = s.execute("shape.rectangle", &json!({"parent": f, "x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
-            for (time, value) in [(0, 1.0), (300, 0.2)] {
-                s.execute("motion.keyframe", &json!({"ids": [r], "property": "Opacity", "time": time, "value": {"Scalar": value}})).unwrap();
-            }
-            frames.push(f);
-        }
-        s.execute("select.set", &json!({"ids": [frames[1]]})).unwrap();
-        let second = figcraft_doc::NodeId(frames[1].as_u64().unwrap());
-        let size = |app: &mut FigApp, format: &'static str, node: Option<figcraft_doc::NodeId>| {
-            let out = dir.join(format!("{}-{format}.{format}", node.is_some()));
-            app.services = Box::new(SaveTo(out.clone()));
-            crate::menus::export_motion(app, format, node);
-            app.poll_dialog(&egui::Context::default());
-            super::finish_video(app);
-            figcraft_format::video::size(&std::fs::read(&out).unwrap()).expect("a video the reader plays")
+        let id = |v: serde_json::Value| figcraft_doc::NodeId(v["id"].as_u64().unwrap());
+        let frame = |s: &mut Session, x: i32| id(s.execute("frame.create", &json!({"x": x, "y": 0, "width": 320, "height": 180})).unwrap());
+        let square = |s: &mut Session, f: figcraft_doc::NodeId, fill: &str| {
+            let r = json!({"parent": f.0, "x": 20, "y": 70, "width": 40, "height": 40, "props": {"fill": fill}});
+            id(s.execute("shape.rectangle", &r).unwrap())
         };
-        let mut app = FigApp::new(s, Box::new(SaveTo(dir.join("unused"))));
-        for format in ["mp4", "webm"] {
-            assert_eq!(size(&mut app, format, Some(second)), (320, 180), "{format}: the selected frame at 1×");
-            assert!(size(&mut app, format, None).0 > 2000, "{format}: the page export still holds both frames");
+        // The first frame: a red square fading in where it stands.
+        let first = frame(&mut s, 0);
+        let red = square(&mut s, first, "#ff0000");
+        for (time, value) in [(0, 0.5), (600, 1.0)] {
+            s.execute("motion.keyframe", &json!({"ids": [red.0], "property": "Opacity", "time": time, "value": {"Scalar": value}})).unwrap();
         }
+        // The second, far away and not clipping: a blue square sliding out past its right edge.
+        let second = frame(&mut s, 2000);
+        s.execute("node.set", &json!({"ids": [second.0], "props": {"clipsContent": false}})).unwrap();
+        let blue = square(&mut s, second, "#0000ff");
+        let at = s.doc().unwrap().node(blue).map(figcraft_doc::anim::motion::eval::base_position).unwrap();
+        let (x, y) = (at.x, at.y);
+        for (time, dx) in [(0.0, 0.0), (600.0, 400.0)] {
+            let value = json!({"Vec2": {"x": x + dx, "y": y}});
+            s.execute("motion.keyframe", &json!({"ids": [blue.0], "property": "Position", "time": time, "value": value})).unwrap();
+        }
+        s.execute("select.set", &json!({"ids": [second.0]})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.screen = egui::vec2(1600.0, 2400.0);
+        u.frame(vec![]);
+        let export = |u: &mut crate::layers_drag_tests::Ui, label: &str, out: PathBuf| {
+            u.app.services = Box::new(SaveTo(out.clone()));
+            crate::menus::invoke(&mut u.app, "file.export");
+            let rows = labelled(u);
+            let at = rows.iter().find(|(l, _)| l == label).map(|r| r.1).unwrap_or_else(|| panic!("no {label} row in {rows:?}"));
+            click(u, at);
+            u.app.poll_dialog(&u.ctx.clone());
+            super::finish_video(&mut u.app);
+            std::fs::read(&out).unwrap_or_else(|e| panic!("{label}: {e}"))
+        };
+        for (label, ext) in [("Selected frame as MP4 video", "mp4"), ("Selected frame as WebM video", "webm")] {
+            let bytes = export(&mut u, label, dir.join(format!("second.{ext}")));
+            let mut player =
+                Clip::open(std::sync::Arc::new(bytes)).and_then(Player::new).unwrap_or_else(|| panic!("{label}: a video the reader plays"));
+            let (total, _) = player.clip().timing();
+            let early = player.frame_at(0.0).expect("its first picture");
+            let late = player.frame_at(total * 0.95).expect("a late picture");
+            assert_eq!((early.width, early.height), (320, 180), "{label}: the frame's own size at 1×");
+            assert!(count(&early, [false, false, true]) > 400, "{label}: the second frame's blue square shows at the start");
+            assert!(count(&late, [false, false, true]) < 20, "{label}: and has slid out past the frame's edge by the end");
+            for p in [&early, &late] {
+                assert!(count(p, [true, false, false]) < 20, "{label}: the first frame's red square is not in it");
+            }
+        }
+        // The whole-page command still exports both frames.
+        let out = dir.join("page.mp4");
+        u.app.services = Box::new(SaveTo(out.clone()));
+        crate::menus::invoke(&mut u.app, "motion.export");
+        u.app.poll_dialog(&u.ctx.clone());
+        super::finish_video(&mut u.app);
+        let (w, _) = figcraft_format::video::size(&std::fs::read(&out).unwrap()).expect("a video the reader plays");
+        assert!(w > 2000, "the page's video spans both frames, not {w} pixels");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

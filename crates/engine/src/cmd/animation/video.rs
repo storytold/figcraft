@@ -64,9 +64,10 @@ impl Job {
         crate::board::refuse_on_board(s, CMD)?;
         let (page, ids) = exported(s, p)?;
         let webm = string(p, "format").is_some_and(|f| f.trim().eq_ignore_ascii_case("webm"));
-        // A WebM reads file.export's PNG options, and as there `size` (parsed into them) wins over `scale`.
-        let (setting, sized) =
-            if webm { (export_setting(p, "png")?, p.get("size").is_some_and(|v| !v.is_null())) } else { (ExportSetting::default(), false) };
+        // Both read file.export's PNG options (`contentsOnly`, `includeBoundingBox`); in a WebM, as
+        // there, `size` (parsed into them) wins over `scale`.
+        let setting = export_setting(p, "png")?;
+        let sized = webm && p.get("size").is_some_and(|v| !v.is_null());
         let scale = (!sized).then(|| num(p, "scale").unwrap_or(1.0));
         Ok(Job { doc: Arc::clone(&s.ds()?.doc), page, ids, webm, setting, scale, path: string(p, "path").map(PathBuf::from) })
     }
@@ -84,7 +85,7 @@ impl Job {
         let v = if self.webm {
             webm(doc, page, ids, self.setting, self.scale, progress)?
         } else {
-            mp4(doc, page, ids, self.scale.unwrap_or(1.0), progress)?
+            mp4(doc, page, ids, self.setting, self.scale.unwrap_or(1.0), progress)?
         };
         let mut r = json!({"format": if self.webm { "webm" } else { "mp4" }, "frames": v.frames, "fps": v.fps, "width": v.width, "height": v.height});
         if self.webm {
@@ -121,11 +122,11 @@ fn deliver(path: Option<PathBuf>, bytes: &[u8], mut r: Value) -> Result<Value> {
     Ok(r)
 }
 
-/// `ids` (on `page`: its top-level layers, or one layer) as an MP4 of the page's timeline at
-/// `scale`; refused with the reason when nothing they show is animated or past the budgets.
-/// `progress` hears (frames drawn, frames in all) after each frame.
-pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], scale: f64, progress: &dyn Fn(u32, u32)) -> Result<Video> {
-    let frames = Frames::new(doc, page, ids, ExportSetting::default(), Some(scale))?;
+/// `ids` (on `page`: its top-level layers, or one layer) drawn with `setting` as an MP4 of the
+/// page's timeline at `scale`; refused with the reason when nothing they show is animated or past
+/// the budgets. `progress` hears (frames drawn, frames in all) after each frame.
+pub fn mp4(doc: &Document, page: NodeId, ids: &[NodeId], setting: ExportSetting, scale: f64, progress: &dyn Fn(u32, u32)) -> Result<Video> {
+    let frames = Frames::new(doc, page, ids, setting, Some(scale))?;
     let timeline = frames.timeline;
     let (sound, warnings) = soundtrack(doc, page, timeline.duration_ms, CodecId::Aac)?;
     let mut video = Mp4Encoder::with_sound(frames.width, frames.height, timeline.fps, sound).map_err(EngineError::Other)?;
