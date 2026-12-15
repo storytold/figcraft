@@ -20,17 +20,21 @@ fn is_kept(name: &str) -> bool {
     KEEP_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-/// The twin's frame name for an active frame called `name`: `_ACTIVE` swaps
-/// to `_AOD`, anything else gains `_AOD`. `None` when already an AOD name
-/// or empty — twinning a twin (or nothing) is refused, not stacked.
+/// The twin's frame name for an active frame called `name`: the dial
+/// pattern `S*_ACTIVE` (an `S`, at least one more character, `_ACTIVE`)
+/// swaps to `S*_AOD`; any other name gains `_AOD`. `None` when already an
+/// AOD name or empty — twinning a twin (or nothing) is refused, not stacked.
 fn twin_name(name: &str) -> Option<String> {
     if name.is_empty() || name.ends_with("_AOD") {
         return None;
     }
-    match name.strip_suffix("_ACTIVE") {
-        Some(base) if !base.is_empty() => Some(format!("{base}_AOD")),
-        _ => Some(format!("{name}_AOD")),
+    if let Some(base) = name.strip_suffix("_ACTIVE")
+        && base.len() > 1
+        && base.starts_with('S')
+    {
+        return Some(format!("{base}_AOD"));
     }
+    Some(format!("{name}_AOD"))
 }
 
 /// One immediate child of the selected frame, as the plan needs it.
@@ -44,6 +48,13 @@ struct Child {
 struct Plan {
     frame_id: u64,
     twin: String,
+    /// The frame's width: the twin is placed explicitly beside the source
+    /// (width + the default 100 gap), never at the duplicate-replay offset.
+    width: f64,
+    /// Whether the frame auto-layouts its children: deleting siblings in
+    /// the copy would reflow the kept layers, so they are first marked
+    /// absolute (their transforms then survive the delete).
+    auto_layout: bool,
     children: Vec<Child>,
 }
 
@@ -55,6 +66,9 @@ fn plan_from(frame: &Value) -> Result<Plan> {
     let frame_id = frame["id"].as_u64().ok_or("the selected frame has no id")?;
     let name = frame["name"].as_str().unwrap_or_default().to_string();
     let twin = twin_name(&name).ok_or("the selected frame is already an AOD twin (or unnamed)")?;
+    let width = frame["width"].as_f64().filter(|w| w.is_finite() && *w > 0.0).ok_or("the selected frame has no usable width")?;
+    let mode = frame["layout"]["mode"].as_str().unwrap_or_default();
+    let auto_layout = !mode.is_empty() && mode != "none";
     let mut children = Vec::new();
     if let Some(kids) = frame["children"].as_array() {
         for kid in kids {
@@ -64,7 +78,7 @@ fn plan_from(frame: &Value) -> Result<Plan> {
             children.push(Child { id, keep: is_kept(kid["name"].as_str().unwrap_or_default()) });
         }
     }
-    Ok(Plan { frame_id, twin, children })
+    Ok(Plan { frame_id, twin, width, auto_layout, children })
 }
 
 /// The copy of `orig` in a duplicate `map` (JSON object keys are strings).
@@ -78,11 +92,11 @@ fn mapped(map: &Value, orig: u64) -> Option<u64> {
 /// the host rolls the run back as one undo step.
 fn execute<F: FnMut(&str, &Value) -> Result<Value>>(host: &mut F, frame: &Value) -> Result<Value> {
     let plan = plan_from(frame)?;
-    let dup = host("edit.duplicate", &json!({"ids": [plan.frame_id], "map": true}))?;
+    // Explicit dx/dy (never the replayed last-duplicate offset/rotation):
+    // the twin always lands beside the source, top-level or nested alike.
+    let dup = host("edit.duplicate", &json!({"ids": [plan.frame_id], "dx": plan.width + 100.0, "dy": 0.0, "map": true}))?;
     let map = dup.get("map").ok_or("duplicate returned no id map")?;
-    let copy_id = mapped(map, plan.frame_id)
-        .or_else(|| dup["ids"].as_array().and_then(|ids| ids.first()).and_then(Value::as_u64))
-        .ok_or("duplicate returned no copy id")?;
+    let copy_id = mapped(map, plan.frame_id).ok_or("duplicate map is missing the frame itself")?;
     // Every planned child must have a copy before anything is deleted.
     let mut expected: Vec<u64> = Vec::new();
     let mut delete: Vec<u64> = Vec::new();
@@ -94,15 +108,33 @@ fn execute<F: FnMut(&str, &Value) -> Result<Value>>(host: &mut F, frame: &Value)
         }
     }
     // Verify the copy is the frame the duplicate made (its children are
-    // exactly the mapped copies) before mutating it.
+    // exactly the mapped copies) before mutating it: a null or id-less
+    // read, or any id mismatch, refuses untouched.
     let copy_node = host("node.get", &json!({"id": copy_id, "fields": ["id", "name", "type", "guid"]}))?;
-    let mut actual: Vec<u64> =
-        copy_node["children"].as_array().map(|kids| kids.iter().filter_map(|k| k["id"].as_u64()).collect()).unwrap_or_default();
+    if copy_node.is_null() || copy_node["id"].as_u64() != Some(copy_id) || copy_node["type"].as_str() != Some("FRAME") {
+        return Err("the duplicated frame did not come back as expected — refusing to change it".into());
+    }
+    let mut actual: Vec<u64> = Vec::new();
+    if let Some(kids) = copy_node["children"].as_array() {
+        for kid in kids {
+            actual.push(kid["id"].as_u64().ok_or("the duplicated frame came back with an unreadable layer")?);
+        }
+    }
     let mut want = expected.clone();
     actual.sort_unstable();
     want.sort_unstable();
     if actual != want {
         return Err("the duplicated frame did not come back as expected — refusing to change it".into());
+    }
+    // In an auto-layout frame, deleting the non-kept copies would reflow
+    // the kept ones: mark each kept copy absolute first so its transform
+    // (its dial position) survives the delete.
+    if plan.auto_layout {
+        for (child, copy) in plan.children.iter().zip(&expected) {
+            if child.keep {
+                host("node.set", &json!({"ids": [*copy], "props": {"absolute": true}}))?;
+            }
+        }
     }
     let kept = plan.children.iter().filter(|c| c.keep).count();
     let removed = delete.len();
@@ -119,7 +151,7 @@ fn run(input: Input) -> Result<Value> {
     };
     // The plan needs the frame's immediate children with names and tokens:
     // depth 1 (the default) lists them carrying just these fields.
-    let frame = call("node.get", &json!({"id": id, "fields": ["id", "name", "type", "guid"]}))?;
+    let frame = call("node.get", &json!({"id": id, "fields": ["id", "name", "type", "width", "guid", "layout"]}))?;
     let out = execute(&mut |c, p| call(c, p), &frame)?;
     notify(&format!("Made AOD twin ({} kept, {} removed)", out["kept"].as_u64().unwrap_or(0), out["removed"].as_u64().unwrap_or(0)));
     Ok(out)
@@ -136,7 +168,7 @@ mod tests {
     /// layers go, `time_`/`date_` stay.
     fn frame_node() -> Value {
         json!({
-            "id": 9, "name": "S01_ACTIVE", "type": "FRAME", "guid": "g-frame",
+            "id": 9, "name": "S01_ACTIVE", "type": "FRAME", "width": 466, "guid": "g-frame",
             "children": [
                 {"id": 10, "name": "bg_dial", "guid": "g-bg"},
                 {"id": 11, "name": "time_h", "guid": "g-time"},
@@ -204,6 +236,9 @@ mod tests {
     fn appends_aod_suffix_without_an_active_suffix() {
         assert_eq!(twin_name("Dial").as_deref(), Some("Dial_AOD"));
         assert_eq!(twin_name("S01_ACTIVE").as_deref(), Some("S01_AOD"));
+        assert_eq!(twin_name("SX_ACTIVE").as_deref(), Some("SX_AOD"), "S plus one character is the dial pattern");
+        assert_eq!(twin_name("Dial_ACTIVE").as_deref(), Some("Dial_ACTIVE_AOD"), "outside S*_ACTIVE the suffix appends");
+        assert_eq!(twin_name("S_ACTIVE").as_deref(), Some("S_ACTIVE_AOD"), "a bare S is not the pattern");
         assert_eq!(twin_name("S01_AOD"), None, "already a twin");
         assert_eq!(twin_name(""), None, "unnamed");
         assert_eq!(twin_name("_ACTIVE").as_deref(), Some("_ACTIVE_AOD"), "a bare suffix is a name, not the pattern");
@@ -250,7 +285,7 @@ mod tests {
 
     #[test]
     fn a_frame_without_children_still_twins() {
-        let frame = json!({"id": 9, "name": "S02_ACTIVE", "type": "FRAME", "guid": "g", "children": []});
+        let frame = json!({"id": 9, "name": "S02_ACTIVE", "type": "FRAME", "width": 466, "guid": "g", "children": []});
         let mut host = |cmd: &str, _params: &Value| match cmd {
             "edit.duplicate" => Ok(json!({"ids": [99], "map": {"9": 99}})),
             "node.get" => Ok(json!({"id": 99, "name": "S02_ACTIVE copy", "type": "FRAME", "guid": "g2", "children": []})),
@@ -261,5 +296,65 @@ mod tests {
         assert_eq!(out["kept"].as_u64(), Some(0));
         assert_eq!(out["removed"].as_u64(), Some(0));
         assert_eq!(commands(&calls), ["edit.duplicate", "node.get", "object.rename"], "no delete call for an empty frame");
+    }
+
+    #[test]
+    fn a_missing_root_map_entry_refuses_even_with_ids_present() {
+        let mut host = |cmd: &str, _params: &Value| match cmd {
+            "edit.duplicate" => Ok(json!({"ids": [99], "map": {"10": 100, "11": 101, "12": 102, "13": 103}})),
+            _ => Ok(json!({})),
+        };
+        let (calls, out) = run_with(&mut host, &frame_node());
+        assert!(out.is_err(), "no ids[0] fallback: the map must name the copy");
+        assert_eq!(commands(&calls), ["edit.duplicate"]);
+    }
+
+    #[test]
+    fn a_null_copy_read_refuses() {
+        let mut host = |cmd: &str, _params: &Value| match cmd {
+            "edit.duplicate" => Ok(dup_result()),
+            "node.get" => Ok(Value::Null),
+            _ => Ok(json!({})),
+        };
+        let (calls, out) = run_with(&mut host, &frame_node());
+        assert!(out.is_err(), "a null copy read is not an empty frame");
+        assert_eq!(commands(&calls), ["edit.duplicate", "node.get"]);
+    }
+
+    #[test]
+    fn a_copy_child_without_id_refuses() {
+        let mut host = |cmd: &str, _params: &Value| match cmd {
+            "edit.duplicate" => Ok(dup_result()),
+            "node.get" => Ok(json!({"id": 99, "name": "copy", "type": "FRAME", "children": [{"name": "mystery"}]})),
+            _ => Ok(json!({})),
+        };
+        let (calls, out) = run_with(&mut host, &frame_node());
+        assert!(out.is_err(), "an id-less child refuses, never discarded");
+        assert_eq!(commands(&calls), ["edit.duplicate", "node.get"]);
+    }
+
+    #[test]
+    fn auto_layout_kept_copies_are_marked_absolute_before_delete() {
+        let mut frame = frame_node();
+        frame["layout"] = json!({"mode": "horizontal", "gap": 10});
+        let mut host = |cmd: &str, _params: &Value| match cmd {
+            "edit.duplicate" => Ok(dup_result()),
+            "node.get" => Ok(copy_node()),
+            _ => Ok(json!({})),
+        };
+        let (calls, out) = run_with(&mut host, &frame);
+        let out = out.expect("an auto-layout frame still twins");
+        assert_eq!(out["kept"].as_u64(), Some(2));
+        assert_eq!(
+            commands(&calls),
+            ["edit.duplicate", "node.get", "node.set", "node.set", "edit.delete", "object.rename"],
+            "kept copies are pinned absolute before the delete can reflow them"
+        );
+        let pinned: Vec<u64> = calls.iter().filter(|(c, _)| c == "node.set").map(|(_, p)| p["ids"][0].as_u64().expect("pinned id")).collect();
+        assert_eq!(pinned, [101, 102], "only the kept copies (time/date) are pinned");
+        assert!(calls.iter().filter(|(c, _)| c == "node.set").all(|(_, p)| p["props"]["absolute"] == true));
+        let dup = &calls[0].1;
+        assert_eq!(dup["dx"], json!(566.0), "explicit beside-the-source offset (466 + 100), never a replayed move");
+        assert_eq!(dup["dy"], json!(0.0));
     }
 }

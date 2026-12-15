@@ -7,7 +7,7 @@
   "api": 4,
   "permissions": {
     "access": "write",
-    "commands": ["node.get", "edit.duplicate", "edit.delete", "object.rename"]
+    "commands": ["node.get", "node.set", "edit.duplicate", "edit.delete", "object.rename"]
   },
   "commands": [
     {
