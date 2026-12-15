@@ -12,6 +12,7 @@ use figcraft_geom::kurbo::{Ellipse, RoundedRect};
 use figcraft_geom::{BezPath, Point, Rect, Shape, Vec2};
 use serde::{Deserialize, Serialize};
 
+use crate::board_shape_sets as sets;
 use crate::{CodeLanguage, NodeId};
 
 /// What a file is for: designing screens, or a board to think together on.
@@ -344,9 +345,26 @@ pub enum BoardShape {
     MultipleDocuments,
     SummingJunction,
     Or,
+    // The further sets ([`ShapeSet`]), offered by the More shapes panel.
+    Server,
+    Cloud,
+    User,
+    Firewall,
+    Browser,
+    MobileDevice,
+    Action,
+    State,
+    FinalNode,
+    SendSignal,
+    ReceiveSignal,
+    Page,
+    PageGroup,
+    Milestone,
 }
 
 impl BoardShape {
+    /// The basic and flowchart outlines: the ones the board toolbar's shapes flyout and the
+    /// selection bar's shape menu offer. [`BoardShape::MORE`] are the further ones.
     pub const ALL: [BoardShape; 30] = [
         BoardShape::Rectangle,
         BoardShape::RoundedRectangle,
@@ -379,6 +397,29 @@ impl BoardShape {
         BoardShape::SummingJunction,
         BoardShape::Or,
     ];
+
+    /// The outlines only the More shapes panel offers (with the others, in their [`ShapeSet`]).
+    pub const MORE: [BoardShape; 14] = [
+        BoardShape::Server,
+        BoardShape::Cloud,
+        BoardShape::User,
+        BoardShape::Firewall,
+        BoardShape::Browser,
+        BoardShape::MobileDevice,
+        BoardShape::Action,
+        BoardShape::State,
+        BoardShape::FinalNode,
+        BoardShape::SendSignal,
+        BoardShape::ReceiveSignal,
+        BoardShape::Page,
+        BoardShape::PageGroup,
+        BoardShape::Milestone,
+    ];
+
+    /// Every outline: [`BoardShape::ALL`], then [`BoardShape::MORE`].
+    pub fn every() -> impl Iterator<Item = BoardShape> {
+        BoardShape::ALL.into_iter().chain(BoardShape::MORE)
+    }
 
     /// The id used in commands and saved files, and the English name shown in the UI.
     fn names(self) -> (&'static str, &'static str) {
@@ -413,6 +454,20 @@ impl BoardShape {
             BoardShape::MultipleDocuments => ("multipleDocuments", "Multiple documents"),
             BoardShape::SummingJunction => ("summingJunction", "Summing junction"),
             BoardShape::Or => ("or", "Or"),
+            BoardShape::Server => ("server", "Server"),
+            BoardShape::Cloud => ("cloud", "Cloud"),
+            BoardShape::User => ("user", "User"),
+            BoardShape::Firewall => ("firewall", "Firewall"),
+            BoardShape::Browser => ("browser", "Browser window"),
+            BoardShape::MobileDevice => ("mobileDevice", "Mobile device"),
+            BoardShape::Action => ("action", "Action"),
+            BoardShape::State => ("state", "State"),
+            BoardShape::FinalNode => ("finalNode", "Final node"),
+            BoardShape::SendSignal => ("sendSignal", "Send signal"),
+            BoardShape::ReceiveSignal => ("receiveSignal", "Receive signal"),
+            BoardShape::Page => ("page", "Web page"),
+            BoardShape::PageGroup => ("pageGroup", "Page group"),
+            BoardShape::Milestone => ("milestone", "Milestone"),
         }
     }
 
@@ -421,7 +476,7 @@ impl BoardShape {
     }
 
     pub fn from_id(s: &str) -> Option<BoardShape> {
-        BoardShape::ALL.into_iter().find(|b| b.id().eq_ignore_ascii_case(s))
+        BoardShape::every().find(|b| b.id().eq_ignore_ascii_case(s))
     }
 
     pub fn label(self) -> &'static str {
@@ -538,6 +593,22 @@ impl BoardShape {
                 p.close_path();
                 p
             }
+            BoardShape::Server => sets::server(w, h),
+            BoardShape::Cloud => sets::cloud(w, h),
+            BoardShape::User => sets::user(w, h),
+            BoardShape::Firewall => sets::firewall(w, h),
+            BoardShape::Browser => sets::browser(w, h),
+            BoardShape::MobileDevice => sets::mobile_device(w, h),
+            BoardShape::Action => RoundedRect::new(0.0, 0.0, w, h, r * 0.3).to_path(0.1),
+            BoardShape::State => with_lines(RoundedRect::new(0.0, 0.0, w, h, r * 0.16).to_path(0.1), w, h, &[[0.0, 0.28, 1.0, 0.28]]),
+            BoardShape::FinalNode => sets::final_node(w, h),
+            BoardShape::SendSignal => poly(&[(0.0, 0.0), (0.8, 0.0), (1.0, 0.5), (0.8, 1.0), (0.0, 1.0)]),
+            // The notch is drawn as lines on a full box, so its left side's middle, where a
+            // connector arrives, is on the outline.
+            BoardShape::ReceiveSignal => with_lines(Rect::new(0.0, 0.0, w, h).to_path(0.1), w, h, &[[0.0, 0.0, 0.2, 0.5], [0.2, 0.5, 0.0, 1.0]]),
+            BoardShape::Page => with_lines(Rect::new(0.0, 0.0, w, h).to_path(0.1), w, h, &[[0.0, 0.2, 1.0, 0.2]]),
+            BoardShape::PageGroup => sets::page_group(w, h),
+            BoardShape::Milestone => sets::milestone(w, h),
         }
     }
 
@@ -546,7 +617,14 @@ impl BoardShape {
     pub fn grows_both_ways(self) -> bool {
         matches!(
             self,
-            BoardShape::Ellipse | BoardShape::Diamond | BoardShape::Hexagon | BoardShape::Octagon | BoardShape::SummingJunction | BoardShape::Or
+            BoardShape::Ellipse
+                | BoardShape::Diamond
+                | BoardShape::Hexagon
+                | BoardShape::Octagon
+                | BoardShape::SummingJunction
+                | BoardShape::Or
+                | BoardShape::Cloud
+                | BoardShape::FinalNode
         )
     }
 
@@ -580,6 +658,20 @@ impl BoardShape {
             BoardShape::Folder => [0.22, 0.08, 0.08, 0.08],
             BoardShape::Shield => [0.08, 0.12, 0.3, 0.12],
             BoardShape::SummingJunction | BoardShape::Or => [0.16, 0.16, 0.16, 0.16],
+            BoardShape::Server => [0.3, 0.08, 0.08, 0.08],
+            BoardShape::Cloud => [0.4, 0.16, 0.14, 0.16],
+            BoardShape::User => [0.6, 0.12, 0.04, 0.12],
+            BoardShape::Firewall => [0.34, 0.08, 0.08, 0.08],
+            BoardShape::Browser => [0.24, 0.08, 0.08, 0.08],
+            BoardShape::MobileDevice => [0.16, 0.1, 0.18, 0.1],
+            BoardShape::Action => [0.08, 0.12, 0.08, 0.12],
+            BoardShape::State => [0.34, 0.08, 0.08, 0.08],
+            BoardShape::FinalNode => [0.28, 0.28, 0.28, 0.28],
+            BoardShape::SendSignal => [0.08, 0.22, 0.08, 0.08],
+            BoardShape::ReceiveSignal => [0.08, 0.08, 0.08, 0.22],
+            BoardShape::Page => [0.26, 0.08, 0.08, 0.08],
+            BoardShape::PageGroup => [0.16, 0.16, 0.08, 0.08],
+            BoardShape::Milestone => [0.06, 0.2, 0.46, 0.08],
         }
     }
 }
@@ -686,7 +778,7 @@ fn multiple_documents(w: f64, h: f64) -> BezPath {
 }
 
 /// The ellipse filling the box, closed so lines can follow it in the same path.
-fn circle(w: f64, h: f64) -> BezPath {
+pub(crate) fn circle(w: f64, h: f64) -> BezPath {
     let mut p = Ellipse::from_rect(Rect::new(0.0, 0.0, w, h)).to_path(0.1);
     p.close_path();
     p
@@ -694,7 +786,7 @@ fn circle(w: f64, h: f64) -> BezPath {
 
 /// `outline` with straight `lines` across it (`[x0, y0, x1, y1]` in the unit box of `w` × `h`),
 /// drawn as lines, not regions.
-fn with_lines(mut p: BezPath, w: f64, h: f64, lines: &[[f64; 4]]) -> BezPath {
+pub(crate) fn with_lines(mut p: BezPath, w: f64, h: f64, lines: &[[f64; 4]]) -> BezPath {
     for [x0, y0, x1, y1] in lines {
         p.move_to((x0 * w, y0 * h));
         p.line_to((x1 * w, y1 * h));

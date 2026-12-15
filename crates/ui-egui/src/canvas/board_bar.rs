@@ -36,6 +36,8 @@ pub(crate) struct Choice {
     pub mark: Mark,
     /// The tool the choice picks when it isn't the group's own.
     pub tool: Option<ToolId>,
+    /// The command it runs instead of picking a tool (More shapes opens its panel).
+    pub run: Option<&'static str>,
 }
 
 /// The choices a board tool's flyout offers.
@@ -43,7 +45,14 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
     match options {
         Options::Colors => BOARD_COLORS
             .iter()
-            .map(|(n, c)| Choice { label: color_label(n), params: json!({"color": n}), on: board.sticky == *c, mark: Mark::Color(*c), tool: None })
+            .map(|(n, c)| Choice {
+                label: color_label(n),
+                params: json!({"color": n}),
+                on: board.sticky == *c,
+                mark: Mark::Color(*c),
+                tool: None,
+                run: None,
+            })
             .collect(),
         Options::Shapes => BoardShape::ALL
             .iter()
@@ -53,6 +62,7 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
                 on: current != ToolId::MindMap && board.shape == *b,
                 mark: Mark::Shape(*b),
                 tool: None,
+                run: None,
             })
             .chain([Choice {
                 label: ToolId::MindMap.label(),
@@ -60,6 +70,16 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
                 on: current == ToolId::MindMap,
                 mark: Mark::Icon(Icon::MindMap),
                 tool: Some(ToolId::MindMap),
+                run: None,
+            }])
+            // The further sets, in a panel beside the board.
+            .chain([Choice {
+                label: tr_noop("More shapes"),
+                params: json!({}),
+                on: false,
+                mark: Mark::Icon(Icon::Dots),
+                tool: None,
+                run: Some("board.moreShapes"),
             }])
             .collect(),
         // The stamps, then the stickers the same tool places.
@@ -71,6 +91,7 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
                 on: board.sticker.is_none() && board.stamp == *b,
                 mark: Mark::Stamp(*b),
                 tool: None,
+                run: None,
             })
             .chain(Sticker::ALL.iter().map(|k| Choice {
                 label: k.label(),
@@ -78,6 +99,7 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
                 on: board.sticker == Some(*k),
                 mark: Mark::Sticker(*k),
                 tool: None,
+                run: None,
             }))
             .collect(),
         Options::Tapes => TapePattern::ALL
@@ -88,6 +110,7 @@ pub(crate) fn choices(options: Options, board: &BoardTool, current: ToolId) -> V
                 on: board.tape == *t,
                 mark: Mark::Tape(*t, board.tape_color),
                 tool: None,
+                run: None,
             })
             .collect(),
         Options::None => Vec::new(),

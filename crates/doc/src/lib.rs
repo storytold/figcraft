@@ -13,6 +13,7 @@ pub mod board;
 mod board_code;
 mod board_mindmap;
 mod board_route;
+mod board_shape_sets;
 mod board_sticker;
 mod board_tape;
 pub mod colors;
@@ -49,6 +50,7 @@ pub use board_mindmap::{MIND_GAP_X, MIND_GAP_Y, MIND_MAX_DEPTH, MIND_MAX_NODES, 
 pub use board_route::{
     END_GAP, MAX_RUNS, RouteEnd, attach_points, attached_sides, path_handles, reshaped, restyled, route_along, route_around, route_points,
 };
+pub use board_shape_sets::ShapeSet;
 pub use board_sticker::*;
 pub use board_tape::*;
 pub use colors::*;

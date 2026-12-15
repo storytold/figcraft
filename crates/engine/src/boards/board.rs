@@ -133,7 +133,7 @@ const STICKY_PAD: f64 = 16.0;
 /// The room between a sticky and the next one made beside it.
 const STICKY_GAP: f64 = 24.0;
 /// A new shape's size.
-const SHAPE: f64 = 160.0;
+pub const SHAPE: f64 = 160.0;
 /// Text on board objects, and the author line under a sticky's note.
 pub(crate) const INK: Color = Color::from_rgb8_const(0x1E, 0x1E, 0x1E);
 const AUTHOR_INK: Color = Color::from_rgb8_const(0x5C, 0x5A, 0x55);
@@ -280,9 +280,28 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.shape",
             "Shape with text",
-            "{shape: rectangle|roundedRectangle|ellipse|diamond|triangle|triangleDown|parallelogramRight|parallelogramLeft|trapezoid|pentagon|hexagon|octagon|star|plus|arrowLeft|arrowRight|chevron|speechBubble|database|document|predefinedProcess|manualInput|internalStorage, x, y, width?, height? (default 160), text?, color?, parent?} → {id, text}",
+            "{shape? (a kind board.shapes lists: rectangle|roundedRectangle|ellipse|diamond|…|database|queue|…|server|cloud|user|…; default the Shapes tool's), x, y (its top-left in the parent), width?, height? (default 160), text?, color?, parent?} → {id, text}",
             true,
             shape_cmd
+        ),
+        spec!(
+            "board.shapes",
+            "List shapes",
+            "{query? (words each part of a shape's name, another word for it or its set's name, any case; default every shape)} → [{set, name, shapes: [{id, name}]}]  the sets of shapes with text (basic, flowchart, architecture, uml, journey), each with the kinds board.shape takes; sets with nothing found are left out",
+            false,
+            shapes_cmd
+        ),
+        spec!(
+            "board.moreShapes",
+            "More shapes",
+            "{}  opens the More shapes panel beside the board (the app); a minimized interface (view.minimize) shows its sidebars again so the panel can show",
+            false,
+            |s, _| {
+                require(s, "board.moreShapes")?;
+                s.ds_mut()?.view.ui_minimized = false;
+                s.request_ui("panel.moreShapes", json!({}));
+                Ok(json!({}))
+            }
         ),
         spec!(
             "board.connector",
@@ -697,9 +716,23 @@ fn set_ink(s: &mut Session, tool: ToolId, color: Option<Option<Color>>, weight: 
     }
 }
 
+/// `board.shapes`: the shape sets with the kinds in them a search finds.
+fn shapes_cmd(_: &mut Session, p: &Value) -> Result<Value> {
+    let query = match get(p, "query") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(q)) => q.chars().take(256).collect(),
+        Some(_) => return Err(bad("board.shapes", "`query` is text")),
+    };
+    let sets = figcraft_doc::ShapeSet::search(&query).into_iter().map(|(set, shapes)| {
+        let shapes: Vec<Value> = shapes.into_iter().map(|b| json!({"id": b.id(), "name": b.label()})).collect();
+        json!({"set": set.id(), "name": set.label(), "shapes": shapes})
+    });
+    Ok(Value::Array(sets.collect()))
+}
+
 fn shape_of(cmd: &str, v: &str) -> Result<BoardShape> {
     BoardShape::from_id(v).ok_or_else(|| {
-        let known: Vec<&str> = BoardShape::ALL.iter().map(|b| b.id()).collect();
+        let known: Vec<&str> = BoardShape::every().map(|b| b.id()).collect();
         bad(cmd, format!("unknown shape `{v}` ({})", known.join("|")))
     })
 }

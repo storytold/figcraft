@@ -951,15 +951,18 @@ fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, anchor: Rect, bottom
             }
             crate::board_bar::paint_choice(ui.painter(), r.shrink(5.0), &c.mark, t.menu_text);
             if resp.clicked() {
-                chosen = Some((c.tool.unwrap_or(tool), c.params.clone()));
+                chosen = Some(match c.run {
+                    Some(cmd) => (cmd.to_string(), c.params.clone()),
+                    None => (format!("tool.{}", c.tool.unwrap_or(tool).id()), c.params.clone()),
+                });
             }
         }
     });
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.ui.tool_flyout = None;
     }
-    if let Some((tool, params)) = chosen {
-        app.run(&format!("tool.{}", tool.id()), params);
+    if let Some((cmd, params)) = chosen {
+        app.run(&cmd, params);
         app.ui.tool_flyout = None;
     }
 }

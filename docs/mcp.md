@@ -1250,11 +1250,23 @@ one undo step and returns the ids it made:
   build, scripts without the network and a server with automation roots refuse with a reason and leave the card as it was.
 - `board.openLink {id?}` → `{id, url}`: asks the app to open the card's page in the browser.
 - `board.shape {shape, x, y, width?, height?, text?, color?, parent?}` → `{id, text}`: a shape with centred,
-  wrapping text: `rectangle roundedRectangle ellipse diamond triangle triangleDown parallelogramRight parallelogramLeft trapezoid pentagon hexagon octagon star plus arrowLeft arrowRight chevron speechBubble database queue document multipleDocuments file folder predefinedProcess manualInput internalStorage shield summingJunction or`.
-  It grows taller to fit its text (downwards; both ways about its centre for `ellipse diamond hexagon octagon summingJunction or`)
+  wrapping text: `rectangle roundedRectangle ellipse diamond triangle triangleDown parallelogramRight parallelogramLeft trapezoid pentagon hexagon octagon star plus arrowLeft arrowRight chevron speechBubble database queue document multipleDocuments file folder predefinedProcess manualInput internalStorage shield summingJunction or`
+  (the toolbar's shapes), and the More shapes sets' `server cloud user firewall browser mobileDevice action state finalNode sendSignal receiveSignal page pageGroup milestone`.
+  It grows taller to fit its text (downwards; both ways about its centre for `ellipse diamond hexagon octagon summingJunction or cloud finalNode`)
   and shrinks back to the height it was given. A height given shorter than the text is kept, the text
   cut off with an ellipsis, and typing doesn't grow it. Text set to
   truncate (`textAutoResize`) is left as it is.
+- `board.shapes {query?}` → `[{set, name, shapes: [{id, name}]}]`: the sets of shapes with text, in order:
+  `basic`, `flowchart`, `architecture` (architecture and network: server, database, cloud, user, queue, firewall,
+  browser window, mobile device), `uml` (UML activity and state: action, decision diamond, state, final node, send
+  and receive signal) and `journey` (journey and site map: user, web page, page group, milestone, chevron, speech
+  bubble, arrow). A shape can be in more than one set. `query` keeps the shapes whose English name, other words for
+  them (`data` finds the database, `person` the user) or the name of the set being listed hold every word of it, any
+  case (a set's name finds only the shapes under it), and leaves out sets with none; every `id` is a kind
+  `board.shape` takes.
+- `board.moreShapes {}` → `{}`: opens the More shapes panel beside the board in the app; boards only. A minimized
+  interface (`view.minimize`) shows its sidebars again, so the panel shows. The panel searches the same sets; a click on a shape places it in the middle of the view, and a drag places it
+  where it is let go.
 - `board.fitShape {ids?}` → `{ids}`: shapes with text (default the selection) made shorter than their
   text fit it again and go on growing as they are typed in; anything that isn't a shape with text refuses.
 - `board.connector {from, to, fromSide?, toSide?, fromAt?, toAt?, style?: straight|elbow|curved, startCap?, endCap?, label?}`
