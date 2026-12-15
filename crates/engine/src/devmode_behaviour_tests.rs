@@ -295,9 +295,9 @@ fn ready_frames_edited_after_marking_show_as_changed_until_resolved_or_completed
     assert!(changed(&mut s).is_empty());
     let all = ex(&mut s, "inspect.readyForDev", json!({"status": "any"}));
     assert_eq!(all["items"][0]["changed"], false, "a completed frame isn't changed: {all}");
-    // Completed frames don't turn changed when edited.
+    // Completed frames turn changed when edited too.
     ex(&mut s, "node.set", json!({"id": r, "props": {"width": 80}}));
-    assert!(!s.doc().unwrap().node(a).unwrap().dev_changed);
+    assert_eq!(changed(&mut s), vec!["Login"]);
 }
 
 #[test]

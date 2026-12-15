@@ -1501,9 +1501,9 @@ Assets panel's publish form lists the documents that go along under Guidelines.
 `run_command` with `object.wrapInSection {ids?, name?}` (Wrap in new section: layers on the page or
 in a section, with some room around them), `section.toggleContents {ids?, hidden?}` (a section
 hiding its contents shows only its name and outline; its layers aren't drawn or hit, and the layers
-panel dims them), `object.resizeToFit`. A frame or section marked `devStatus: readyForDev` turns
-"Changed" (`devChanged: true` in `get_node`) when a layer in it is edited, added or removed;
-`dev.resolveChange {ids?, reason?}` returns it to Ready for dev and keeps the reason (`devNote`).
+panel dims them), `object.resizeToFit`. A frame or section marked `devStatus: readyForDev` or `completed`
+turns "Changed" (`devChanged: true` in `get_node`) when a layer in it is edited, added or removed;
+`dev.resolveChange {ids?, reason?}` clears the change, keeps its status and keeps the reason (`devNote`).
 Frames in sections are top-level frames (flows can start there; `proto.flow.add`); a "Navigate to"
 whose destination is a section shows the frame of it shown last in the presentation, else its
 first.
@@ -3225,15 +3225,15 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   (`node.set {devStatus: none|readyForDev|completed}`; other layers are refused a status).
   `inspect.readyForDev {status?: readyForDev|changed|completed|any, page?}` lists them across pages
   (or on one page) in page and layer order: `{items: [{id, name, page, status, changed}]}`
-  (`changed`: ready for dev and edited since). The Inspect tab sets the status of the selected
-  frames and, with nothing selected, lists them with a status filter (Ready for dev, Changed,
-  Completed, Any status; changed ones carry a Changed badge; click one to go to it, or its focus
+  (`changed`: ready for dev or completed, and edited since). The Inspect tab sets the status of the selected
+  frames and, with nothing selected, lists them with a status filter (Ready for dev, Changed (either
+  status), Completed, Any status; changed ones carry a Changed or Completed, changed badge; click one to go to it, or its focus
   button to open it in the focus view). In the app's Developer Mode the canvas only inspects: presses
   select (and pan, and comment), never move, resize, draw or edit text and vectors, and the menus
   and shortcuts refuse commands that edit the design (Developer Mode's own annotations, statuses, dev
   resources, measurements, code connections and comments still work); choosing a drawing tool in
   the toolbar goes back to the design, and the layers panel only selects and expands. Commands sent over MCP or the control channel aren't affected.
-- **Compare changes:** when a layer marked Ready for dev first changes (it turns "Changed"), the
+- **Compare changes:** when a layer marked Ready for dev or Completed first changes (it turns "Changed"), the
   file keeps a copy of it and everything in it as it was just before that edit (saved in the
   `.figcraft` file only while there is a change; resolving the change, marking it again, another
   status or deleting it drops the copy, so the next change compares with that state).
@@ -3247,10 +3247,11 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   the frame changed before copies were kept (an older file). `show: true` opens the compare view in
   the app: before and now side by side (or overlaid with a slider), changed layers outlined (added
   green, changed orange, removed red), the list of changes and Resolve change. With `version` (an id
-  from `version.list`) any top-level frame or section, ready for dev or not, is compared with that
-  saved version instead (a layer the version doesn't have was added as a whole); the compare view
-  picks it at the bottom (Compare with: When marked ready, or a version; a frame that isn't ready
-  for dev compares with the newest version), and `ui.set {devCompareVersion}` sets it.
+  from `version.list`) any top-level frame or section, with a status or not, is compared with that
+  saved version instead (a layer the version doesn't have was added as a whole); without it a
+  ready-for-dev or completed layer is compared with its copy. The compare view picks it at the
+  bottom (Compare with: When marked ready or When marked completed, or a version; a frame without a
+  status compares with the newest version), and `ui.set {devCompareVersion}` sets it.
 - **Focus view:** `dev.focus {id? | direction: next|previous}` → `{id, name, page, index, count}`
   shows one top-level frame or section alone on the canvas (fitted, selected, other layers neither
   drawn nor hit), switching page when needed; `direction` steps through the ready-for-dev frames

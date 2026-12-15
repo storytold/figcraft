@@ -1,13 +1,13 @@
-//! Dev Mode "Compare changes": what changed in a ready-for-dev frame or section since it was
-//! marked, or in any frame or section since a saved version. The document keeps a snapshot of a
-//! ready-for-dev layer from just before its first change ([`figcraft_doc::handoff`]); this compares
+//! Dev Mode "Compare changes": what changed in a ready-for-dev or completed frame or section since
+//! it was marked, or in any frame or section since a saved version. The document keeps a snapshot
+//! of a marked layer from just before its first change ([`figcraft_doc::handoff`]); this compares
 //! it (or the layer in the version) with the layer as it is now, layer by layer
 //! (matched by id): layers added and removed, and for the others their properties formatted the
 //! way Inspect shows them (`width 120 → 136`, `fill #FF0000 → #E03030`).
 
 use std::collections::BTreeSet;
 
-use figcraft_doc::{DevStatus, Document, MAX_SNAPSHOT_NODES, Node, NodeId, NodeKind};
+use figcraft_doc::{Document, MAX_SNAPSHOT_NODES, Node, NodeId, NodeKind};
 use serde::Serialize;
 
 use crate::devinspect::{Prop, Section, properties};
@@ -109,10 +109,10 @@ pub fn empty(doc: &Document, id: NodeId) -> Comparison {
     }
 }
 
-/// The changes to layer `id` since it was marked ready for dev (empty when it hasn't changed).
+/// The changes to layer `id` since it was marked ready for dev or completed (empty when it hasn't changed).
 pub fn compare(doc: &Document, id: NodeId) -> Comparison {
     let mut out = empty(doc, id);
-    out.changed = doc.node(id).is_some_and(|n| n.dev_status == DevStatus::ReadyForDev && n.dev_changed);
+    out.changed = doc.node(id).is_some_and(|n| n.has_dev_change());
     if !out.changed {
         return out;
     }
@@ -141,7 +141,7 @@ pub fn compare_with(before: &Document, now: &Document, id: NodeId) -> Comparison
 /// The before and after documents of layer `id` (the snapshot's copy and the document), for
 /// rendering the two side by side.
 pub fn before_doc(doc: &Document, id: NodeId) -> Option<Document> {
-    doc.node(id).filter(|n| n.dev_status == DevStatus::ReadyForDev && n.dev_changed)?;
+    doc.node(id).filter(|n| n.has_dev_change())?;
     doc.with_dev_snapshot(id)
 }
 
