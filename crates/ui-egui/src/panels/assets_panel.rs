@@ -1505,7 +1505,7 @@ fn swap_review(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     }
     let unmatched = answer["unmatched"].as_array().map_or(0, Vec::len);
     if unmatched > 0 {
-        hint(ui, &trn("{n} components have no match and stay", unmatched, &[]));
+        hint(ui, &trf("No match, these stay on the old library: {components}", &[("components", &trn("{n} components", unmatched, &[]))]));
     }
     if !review.off.is_empty() {
         hint(ui, tr("Styles and variables are swapped only with every component checked"));
