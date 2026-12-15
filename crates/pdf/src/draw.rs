@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use figcraft_color::{BlendMode, Gradient, GradientKind, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternPaint};
-use figcraft_doc::{Document, EffectKind, MaskType as DocMaskType, Node, NodeId, NodeKind, StrokeAlign};
+use figcraft_doc::{Document, EffectKind, MaskType as DocMaskType, Node, NodeId, NodeKind, PdfImageQuality, StrokeAlign};
 use figcraft_geom::{Affine, BezPath, Rect, Shape};
 
 use crate::plus_darker::{Scope, own_layer, uses_plus_darker};
@@ -224,6 +224,20 @@ fn sniff(b: &[u8]) -> Sniffed {
     } else {
         Sniffed::Other
     }
+}
+
+/// An image as a JPEG at `quality` (none at high quality, in CMYK, or with transparency: JPEG has
+/// no alpha).
+fn compressed(pm: &tiny_skia::Pixmap, quality: PdfImageQuality, ink: Ink) -> Option<Vec<u8>> {
+    let q = match quality {
+        PdfImageQuality::Low => 40,
+        PdfImageQuality::Medium => 75,
+        PdfImageQuality::High => return None,
+    };
+    if ink != Ink::Rgb || pm.pixels().iter().any(|p| p.alpha() < u8::MAX) {
+        return None;
+    }
+    figcraft_render::encode_jpeg(pm, figcraft_color::Color::WHITE, q).ok()
 }
 
 impl<'a> Exporter<'a> {
@@ -552,19 +566,27 @@ impl<'a> Exporter<'a> {
         let made = figcraft_render::images::get(hash, data, filters, self.doc.color_profile).map(|pm| {
             let (pw, ph) = (pm.width(), pm.height());
             // Unadjusted RGB images embed their original bytes (JPEG stays JPEG).
-            let original = data.filter(|_| filters.is_identity() && ink == Ink::Rgb).and_then(|d| {
-                let raw = d.bytes()?;
-                let kind = sniff(&raw);
-                let bytes = krilla::Data::from(raw);
-                match kind {
-                    Sniffed::Png => Image::from_png(bytes, true).ok(),
-                    Sniffed::Jpeg => Image::from_jpeg(bytes, true).ok(),
-                    Sniffed::Gif => Image::from_gif(bytes, true).ok(),
-                    Sniffed::Webp => Image::from_webp(bytes, true).ok(),
-                    Sniffed::Other => None,
-                }
-            });
-            let image = original.filter(|i| i.size() == (pw, ph)).unwrap_or_else(|| ink.bitmap(figcraft_render::to_rgba8(&pm), pw, ph));
+            let original = data
+                .filter(|_| filters.is_identity() && ink == Ink::Rgb)
+                .and_then(|d| {
+                    let raw = d.bytes()?;
+                    let (kind, len) = (sniff(&raw), raw.len());
+                    let bytes = krilla::Data::from(raw);
+                    let image = match kind {
+                        Sniffed::Png => Image::from_png(bytes, true).ok(),
+                        Sniffed::Jpeg => Image::from_jpeg(bytes, true).ok(),
+                        Sniffed::Gif => Image::from_gif(bytes, true).ok(),
+                        Sniffed::Webp => Image::from_webp(bytes, true).ok(),
+                        Sniffed::Other => None,
+                    };
+                    image.map(|i| (i, len))
+                })
+                .filter(|(i, _)| i.size() == (pw, ph));
+            // Below high quality a JPEG stands in, unless the original is smaller still.
+            let jpeg = compressed(&pm, self.opts.image_quality, ink)
+                .filter(|j| original.as_ref().is_none_or(|(_, len)| j.len() < *len))
+                .and_then(|j| Image::from_jpeg(krilla::Data::from(j), true).ok());
+            let image = jpeg.or(original.map(|(i, _)| i)).unwrap_or_else(|| ink.bitmap(figcraft_render::to_rgba8(&pm), pw, ph));
             (image, pw, ph)
         });
         self.images.insert(key, made.clone());

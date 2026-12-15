@@ -717,6 +717,8 @@ mod path_read_caps_tests;
 #[cfg(test)]
 mod pdf_print_tests;
 #[cfg(test)]
+mod pdf_quality_tests;
+#[cfg(test)]
 mod pen_end_tests;
 #[cfg(test)]
 mod pen_overlay_tests;
