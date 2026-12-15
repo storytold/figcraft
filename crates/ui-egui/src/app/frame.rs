@@ -93,6 +93,7 @@ impl FigApp {
             Some(
                 crate::colorpicker::PickerTarget::Paint { .. }
                     | crate::colorpicker::PickerTarget::Effect { .. }
+                    | crate::colorpicker::PickerTarget::Grid { .. }
                     | crate::colorpicker::PickerTarget::TextRange { .. }
                     | crate::colorpicker::PickerTarget::SelectionColor { .. }
             )
