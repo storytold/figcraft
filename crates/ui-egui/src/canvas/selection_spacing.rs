@@ -115,6 +115,22 @@ fn toggle_mark(app: &FigApp, ctx: &egui::Context, id: NodeId) {
     ctx.data_mut(|d| d.insert_temp(marks_id(), marks));
 }
 
+/// Delete with layers of the smart selection marked removes only those, and the rest close the
+/// gaps; `false` when no ring is marked (or shown), so Delete goes on as usual. During a spacing
+/// or reorder drag Delete does nothing: the gesture's rollback would bring the layers back.
+pub fn delete_marked(app: &mut FigApp, ctx: &egui::Context) -> bool {
+    if ctx.data(|d| d.get_temp::<Drag>(drag_id())).is_some() {
+        return true;
+    }
+    let marked = marked(app, ctx);
+    let ids = app.session.selection();
+    if marked.is_empty() || !available(app) || reorder_layout(app, ctx, &ids).is_none() {
+        return false;
+    }
+    app.run("edit.delete", json!({"ids": marked, "closeGaps": ids}));
+    true
+}
+
 /// Duplicate with layers marked: their copies go right after them in the row (or column), the
 /// layers after them moved along to keep the gap. `false` with none marked, or where the marks
 /// have no place in line (a grid, or gaps made uneven since), for a plain Duplicate.
