@@ -104,6 +104,26 @@ fn leaving_focus_restores_the_entry_view_across_pages() {
 }
 
 #[test]
+fn switching_pages_by_hand_ends_focus_and_forgets_its_entry() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    let a = frame(&mut s, 0.0, "Login");
+    let second = idv(&ex(&mut s, "page.add", json!({"name": "Settings"})));
+    let b = frame(&mut s, 300.0, "Profile");
+    ex(&mut s, "node.set", json!({"ids": [a, b], "props": {"devStatus": "readyForDev"}}));
+    ex(&mut s, "page.select", json!({"id": first}));
+    ex(&mut s, "dev.focus", json!({"id": a}));
+    ex(&mut s, "dev.focus", json!({"direction": "next"}));
+    ex(&mut s, "page.select", json!({"id": first}));
+    ex(&mut s, "page.select", json!({"id": second}));
+    assert_eq!(focused(&s), None);
+    let view = s.ds().unwrap().view.clone();
+    ex(&mut s, "dev.unfocus", json!({}));
+    assert_eq!(s.page().unwrap(), second);
+    assert_eq!(s.ds().unwrap().view, view);
+}
+
+#[test]
 fn leaving_focus_skips_a_deleted_entry_page() {
     let mut s = Session::new();
     let first = s.page().unwrap();

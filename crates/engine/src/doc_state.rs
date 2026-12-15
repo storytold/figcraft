@@ -569,11 +569,12 @@ impl DocState {
     /// Fit the current page's content (or centre on the origin when empty).
     /// Show `page` at the view it was left at in this session, or one that fits its content the
     /// first time; the page shown till now keeps its view for when it comes back. The page shown
-    /// already keeps its view.
+    /// already keeps its view. Leaving the page ends focus view and forgets where it began.
     pub fn open_page(&mut self, page: NodeId) {
         if page == self.page {
             return;
         }
+        (self.focus, self.focus_entry) = (None, None);
         self.page_views.insert(self.page, (self.view.cx, self.view.cy, self.view.zoom));
         self.page = page;
         match self.page_views.get(&page) {
