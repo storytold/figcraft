@@ -364,7 +364,7 @@ fn start_frame(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
 
 /// Start a flow at top-level frame `start` of `page`, named `name` (blank or none: the first unused
 /// "Flow N"); a flow already starting there stays as it is. Returns the flow's name.
-fn start_flow(doc: &mut Document, page: NodeId, start: NodeId, name: Option<String>) -> Result<String> {
+pub(super) fn start_flow(doc: &mut Document, page: NodeId, start: NodeId, name: Option<String>) -> Result<String> {
     let NodeKind::Page { flows, .. } = &mut doc.get_mut(page)?.kind else { return Ok(String::new()) };
     if let Some(f) = flows.iter().find(|f| f.start == start) {
         return Ok(f.name.clone());
@@ -413,17 +413,25 @@ fn connected_frames(doc: &Document, page: NodeId) -> BTreeSet<NodeId> {
     out
 }
 
-/// When `it` on layer `from` is the first wire between two screens that weren't in a prototype
-/// yet, a flow starts at the screen it leads from: the page and that frame.
-fn new_flow_start(doc: &Document, from: NodeId, it: &Interaction) -> Option<(NodeId, NodeId)> {
+/// When `actions` given to layer `from` make the first wire between two screens that weren't in a
+/// prototype yet, a flow starts at the screen it leads from: the page and that frame. Asked before
+/// the document changes, so an edit that re-points an existing wire starts nothing.
+pub(super) fn new_flow_start(doc: &Document, from: NodeId, actions: &[Action]) -> Option<(NodeId, NodeId)> {
     let src = doc.top_level_frame(from)?;
-    let to: Vec<NodeId> = screen_dests(doc, &it.actions).filter(|d| *d != src).collect();
+    let to: Vec<NodeId> = screen_dests(doc, actions).filter(|d| *d != src).collect();
     if to.is_empty() {
         return None;
     }
     let page = doc.page_of(src)?;
     let linked = connected_frames(doc, page);
     (!linked.contains(&src) && to.iter().all(|d| !linked.contains(d) && doc.page_of(*d) == Some(page))).then_some((page, src))
+}
+
+/// Start the flow [`new_flow_start`] found, in the command that made the wire so one undo takes
+/// both. Returns `{name, start}` of the flow it started.
+pub(super) fn start_first_flow(doc: &mut Document, start: Option<(NodeId, NodeId)>) -> Result<Option<Value>> {
+    let Some((page, start)) = start else { return Ok(None) };
+    Ok(Some(json!({"name": start_flow(doc, page, start, None)?, "start": start})))
 }
 
 /// Every node an action points at must exist.
@@ -579,14 +587,13 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let mut flow = None;
     for i in req_targets(cmd, s, p)? {
         super::proto_video::check_trigger(cmd, s.doc()?, i, &it.trigger)?;
-        let start = new_flow_start(s.doc()?, i, &it);
+        let start = new_flow_start(s.doc()?, i, &it.actions);
         let doc = s.doc_mut()?;
         let n = doc.get_mut(i)?;
         n.interactions.push(it.clone());
         index = n.interactions.len() - 1;
-        // The first wire between two unconnected screens starts a flow, undone with it.
-        if let Some((page, start)) = start {
-            flow = Some(json!({"name": start_flow(doc, page, start, None)?, "start": start}));
+        if let Some(f) = start_first_flow(doc, start)? {
+            flow = Some(f);
         }
     }
     let mut out = json!({"index": index});
@@ -646,9 +653,12 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         check_dests(cmd, s, &it)?;
         super::proto_video::check_trigger(cmd, s.doc()?, i, &it.trigger)?;
-        if let Some(slot) = s.doc_mut()?.get_mut(i)?.interactions.get_mut(k) {
+        let start = new_flow_start(s.doc()?, i, &it.actions);
+        let doc = s.doc_mut()?;
+        if let Some(slot) = doc.get_mut(i)?.interactions.get_mut(k) {
             *slot = it;
             hit = true;
+            start_first_flow(doc, start)?;
         }
     }
     if !hit {
@@ -910,6 +920,28 @@ mod tests {
         s.execute("proto.interaction.add", &json!({"id": button, "action": {"type": "scrollTo", "dest": d}})).unwrap();
         s.execute("proto.interaction.add", &json!({"id": e, "dest": a})).unwrap();
         assert_eq!(starts(&s), [a]);
+    }
+
+    #[test]
+    fn an_edit_that_makes_the_first_wire_starts_a_flow_undone_with_it() {
+        let mut s = Session::new();
+        let [a, b, c] = [0.0, 200.0, 400.0].map(|x| frame(&mut s, x));
+        let back = json!({"type": "back"});
+        let to = |dest: NodeId| json!({"type": "navigate", "dest": dest});
+        s.execute("proto.interaction.add", &json!({"id": a, "action": back})).unwrap();
+        assert!(page_flows(&s).is_empty(), "Back leads to no screen");
+        s.execute("proto.action.set", &json!({"id": a, "index": 0, "path": [0], "action": to(b)})).unwrap();
+        assert_eq!(page_flows(&s).iter().map(|f| f.start).collect::<Vec<_>>(), [a]);
+        assert!(s.undo().unwrap());
+        assert!(page_flows(&s).is_empty());
+        assert_eq!(s.doc().unwrap().node(a).unwrap().interactions[0].actions, [Action::Back]);
+        // Editing the whole interaction does the same; re-pointing that wire starts nothing more.
+        s.execute("proto.interaction.set", &json!({"id": a, "index": 0, "action": to(b)})).unwrap();
+        s.execute("proto.flow.remove", &json!({"start": a})).unwrap();
+        s.execute("proto.interaction.set", &json!({"id": a, "index": 0, "action": to(c)})).unwrap();
+        assert!(page_flows(&s).is_empty());
+        assert!(s.undo().unwrap() && s.undo().unwrap());
+        assert_eq!(page_flows(&s).iter().map(|f| f.start).collect::<Vec<_>>(), [a]);
     }
 
     #[test]
