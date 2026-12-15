@@ -380,12 +380,16 @@ fn start_flow(doc: &mut Document, page: NodeId, start: NodeId, name: Option<Stri
     Ok(name)
 }
 
-/// The screens `actions` lead to: where they navigate or open or swap an overlay.
-fn screen_dests(actions: &[Action]) -> impl Iterator<Item = NodeId> + '_ {
-    figcraft_doc::proto::walk(actions).filter_map(|a| match a {
-        Action::Navigate { dest, .. } | Action::OpenOverlay { dest, .. } | Action::SwapOverlay { dest } => Some(*dest),
-        _ => None,
-    })
+/// The top-level frames `actions` lead to: where they navigate or open or swap an overlay; a
+/// section leads to the frame the player opens in it.
+fn screen_dests<'a>(doc: &'a Document, actions: &'a [Action]) -> impl Iterator<Item = NodeId> + 'a {
+    figcraft_doc::proto::walk(actions)
+        .filter_map(|a| match a {
+            Action::Navigate { dest, .. } | Action::OpenOverlay { dest, .. } | Action::SwapOverlay { dest } => Some(*dest),
+            _ => None,
+        })
+        .filter_map(|d| crate::proto_run::navigate_target(doc, d, &Default::default()))
+        .filter(|f| doc.top_level_frame(*f) == Some(*f))
 }
 
 /// The top-level frames of `page` already in a prototype: a flow starts at them, or a wire leads
@@ -402,10 +406,8 @@ fn connected_frames(doc: &Document, page: NodeId) -> BTreeSet<NodeId> {
             continue;
         }
         let Some(src) = doc.top_level_frame(i) else { continue };
-        for d in n.interactions.iter().flat_map(|it| screen_dests(&it.actions)) {
-            if let Some(dst) = doc.top_level_frame(d).filter(|d| *d != src) {
-                out.extend([src, dst]);
-            }
+        for dst in n.interactions.iter().flat_map(|it| screen_dests(doc, &it.actions)).filter(|d| *d != src) {
+            out.extend([src, dst]);
         }
     }
     out
@@ -415,7 +417,7 @@ fn connected_frames(doc: &Document, page: NodeId) -> BTreeSet<NodeId> {
 /// yet, a flow starts at the screen it leads from: the page and that frame.
 fn new_flow_start(doc: &Document, from: NodeId, it: &Interaction) -> Option<(NodeId, NodeId)> {
     let src = doc.top_level_frame(from)?;
-    let to: Vec<NodeId> = screen_dests(&it.actions).filter_map(|d| doc.top_level_frame(d)).filter(|d| *d != src).collect();
+    let to: Vec<NodeId> = screen_dests(doc, &it.actions).filter(|d| *d != src).collect();
     if to.is_empty() {
         return None;
     }
@@ -908,6 +910,21 @@ mod tests {
         s.execute("proto.interaction.add", &json!({"id": button, "action": {"type": "scrollTo", "dest": d}})).unwrap();
         s.execute("proto.interaction.add", &json!({"id": e, "dest": a})).unwrap();
         assert_eq!(starts(&s), [a]);
+    }
+
+    #[test]
+    fn a_wire_to_a_section_connects_its_screen() {
+        let mut s = Session::new();
+        let [a, b, inner] = [0.0, 200.0, 1000.0].map(|x| frame(&mut s, x));
+        let r = s.execute("node.create", &json!({"type": "section", "x": 900, "y": -100, "width": 400, "height": 400})).unwrap();
+        let section = id_of(&r["id"]).unwrap();
+        s.execute("node.reparent", &json!({"ids": [inner], "parent": section})).unwrap();
+        let r = s.execute("proto.interaction.add", &json!({"id": a, "dest": section})).unwrap();
+        assert_eq!(r["flow"]["start"], json!(a), "a section leads to the screen in it");
+        // Without its flow, A is still wired: a second wire from it starts nothing.
+        s.execute("proto.flow.remove", &json!({"start": a})).unwrap();
+        let r = s.execute("proto.interaction.add", &json!({"id": a, "dest": b})).unwrap();
+        assert!(r.get("flow").is_none() && page_flows(&s).is_empty(), "{r}");
     }
 
     #[test]

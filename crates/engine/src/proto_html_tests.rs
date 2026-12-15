@@ -12,6 +12,15 @@ fn html_of(r: &Value) -> String {
     String::from_utf8(base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap()).unwrap()).unwrap()
 }
 
+/// Where the flows of the page on screen start.
+fn flow_starts(s: &Session) -> Vec<NodeId> {
+    let ds = s.ds().unwrap();
+    match &ds.doc.node(ds.page).unwrap().kind {
+        figcraft_doc::NodeKind::Page { flows, .. } => flows.iter().map(|f| f.start).collect(),
+        _ => vec![],
+    }
+}
+
 /// The `<section>` of screen `i`.
 fn screen(html: &str, i: usize) -> &str {
     let at = html.find(&format!("<section id=\"s{i}\"")).unwrap();
@@ -397,7 +406,10 @@ fn zero_size_frames_are_not_screens() {
     let a = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 100, "height": 200})));
     let empty = idv(&ex(&mut s, "frame.create", json!({"x": 200, "y": 0, "width": 0, "height": 200})));
     ex(&mut s, "proto.interaction.add", json!({"id": a, "dest": empty}));
+    // Only the flow at the screen that isn't there, so the export has to fall back.
+    ex(&mut s, "proto.flow.remove", json!({"start": a}));
     ex(&mut s, "proto.flow.add", json!({"start": empty}));
+    assert_eq!(flow_starts(&s), [empty]);
 
     let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
     assert_eq!(r["frames"], 1);
@@ -433,7 +445,10 @@ fn hidden_sections_hide_their_frames_and_unplayed_link_details_are_reported() {
         "proto.interaction.add",
         json!({"id": later, "trigger": {"type": "mouseDown"}, "delayMs": 500, "action": {"type": "navigate", "dest": b}}),
     );
+    // Only the flow in the hidden section, so the export has to fall back.
+    ex(&mut s, "proto.flow.remove", json!({"start": a}));
     ex(&mut s, "proto.flow.add", json!({"start": c}));
+    assert_eq!(flow_starts(&s), [c]);
 
     let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
     assert_eq!(r["frames"], 2, "the frame in the hidden section is not a screen");
