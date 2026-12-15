@@ -271,6 +271,42 @@ fn the_size_and_format_controls_are_named() {
     let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
     let shows = |name: &str, value: &str| nodes.iter().any(|(_, n)| n.label() == Some(name) && n.value() == Some(value));
     assert!(shows("Size", "1x") && shows("Format", "PNG"));
+    // Typing into Size: the editor that has the keyboard goes by the same name, with what is typed.
+    let size = nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some("Size")).map(centre).expect("the Size field");
+    click(&mut u, size);
+    u.frames(2, Vec::new);
+    u.frame(vec![egui::Event::Text("3x".into())]);
+    let tree = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let focused = tree.nodes.iter().find(|(id, _)| *id == tree.focus).map(|(_, n)| n).expect("the focused node");
+    assert_eq!(focused.label(), Some("Size"));
+    assert!(focused.value().is_some_and(|v| v.contains("3x")), "{:?}", focused.value());
+}
+
+#[test]
+fn a_file_already_there_is_never_written_over() {
+    let dir = folder("write-new");
+    let path = dir.join("Badge.svg");
+    std::fs::write(&path, b"edited by hand").unwrap();
+    // As a file that appears after the first look: the write leaves it as it was.
+    let e = super::write_new(&path, b"<svg/>").unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&path).unwrap(), b"edited by hand");
+    super::write_new(&dir.join("Badge.png"), b"png").unwrap();
+    assert_eq!(std::fs::read(dir.join("Badge.png")).unwrap(), b"png");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_long_layer_name_keeps_the_zip_extension() {
+    let mut s = Session::new();
+    let f = badge(&mut s);
+    s.execute("node.set", &json!({"ids": [f], "props": {"name": "x".repeat(200)}})).unwrap();
+    let got = Downloads::default();
+    let mut app = FigApp::new(s, Box::new(Browser { got: got.clone(), deliver: true }));
+    export_one_off(&mut app, &[f], &[ExportSetting::default(), svg()], MAX_ZIP_BYTES);
+    let got = got.lock().unwrap();
+    let [(name, _)] = got.as_slice() else { panic!("one download, got {}", got.len()) };
+    assert!(name.ends_with(".zip"), "{name}");
 }
 
 #[test]

@@ -295,7 +295,8 @@ fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting], 
         [id] => doc.node(*id).map_or("Export", |n| n.name.as_str()),
         _ => doc.name.as_str(),
     };
-    let zip_name = figcraft_engine::cmd::file::safe_file_name(&format!("{zip_name}.zip"));
+    // Made safe before the extension, which a long name would otherwise lose.
+    let zip_name = format!("{}.zip", figcraft_engine::cmd::file::safe_file_name(zip_name));
     // Named as exporting layers names them: unique, and a layer name's slashes make folders.
     let mut jobs: Vec<(NodeId, ExportSetting, String)> = figcraft_engine::cmd::file::jobs_for(ids.iter().map(|i| (*i, settings.to_vec())), doc)
         .into_iter()
@@ -307,67 +308,98 @@ fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting], 
         app.toast(tr("Too many files for one export: select fewer layers or remove settings"));
         return;
     }
-    let params = |id: NodeId, setting: &ExportSetting| {
-        let mut p = crate::export_panel::setting_params(setting);
-        p["ids"] = serde_json::json!([id]);
-        p
-    };
     if jobs.len() < 2 {
         if let Some((id, setting, file)) = jobs.first() {
             crate::export_panel::save_one(app, &[*id], setting, file.rsplit('/').next().unwrap_or(file));
         }
         return;
     }
+    // One file's bytes from `file.export`, and what its export changed or left out (a failed
+    // export says why itself).
+    let render = |app: &mut FigApp, id: NodeId, setting: &ExportSetting| -> Option<(Vec<u8>, serde_json::Value)> {
+        use base64::Engine as _;
+        let mut p = crate::export_panel::setting_params(setting);
+        p["ids"] = serde_json::json!([id]);
+        let r = app.run("file.export", p)?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(r["data"].as_str()?).ok()?;
+        Some((bytes, serde_json::json!({ "warnings": r["warnings"] })))
+    };
     // The files written, each with what its export changed or left out, for the toast.
     let report = |app: &mut FigApp, files: Vec<serde_json::Value>| {
         crate::export_panel::exported_toast(app, &serde_json::json!({ "files": files }), false);
     };
+    let taken_toast = |app: &mut FigApp, n: usize| {
+        app.toast(crate::i18n::trn("{n} files with these names are already in that folder: pick another folder", n, &[]));
+    };
     if app.services.downloads() {
-        use base64::Engine as _;
-        let b64 = base64::engine::general_purpose::STANDARD;
         let (mut members, mut files, mut total) = (Vec::new(), Vec::new(), 0usize);
         for (id, setting, file) in &jobs {
-            let Some(r) = app.run("file.export", params(*id, setting)) else { return };
-            let Some(bytes) = r["data"].as_str().and_then(|d| b64.decode(d).ok()) else { return };
+            let Some((bytes, warnings)) = render(app, *id, setting) else { return };
             // Checked as each file arrives, before the zip is built.
             total = total.saturating_add(bytes.len());
             if total > zip_limit {
                 return app.toast(tr("The files are too large for one zip: select fewer layers or remove settings"));
             }
             members.push((file.as_str(), bytes));
-            files.push(serde_json::json!({ "warnings": r["warnings"] }));
+            files.push(warnings);
         }
         match figcraft_format::zip_files(members.iter().map(|(n, b)| (*n, b.as_slice()))) {
-            Ok(zip) if app.download(&zip_name, &serde_json::json!({"data": b64.encode(&zip)})) => report(app, files),
-            Ok(_) => {}
+            Ok(zip) => {
+                use base64::Engine as _;
+                if app.download(&zip_name, &serde_json::json!({"data": base64::engine::general_purpose::STANDARD.encode(&zip)})) {
+                    report(app, files);
+                }
+            }
             Err(e) => app.toast(e.to_string()),
         }
         return;
     }
     app.pick_folder(tr("Export"), move |app, dir| {
-        // Files already there are kept: nothing is written over them.
+        // Files already there are kept: a first look says so before anything is written, and each
+        // file is then only ever created, never written over (one that appeared since is kept too).
         let taken = jobs.iter().filter(|(_, _, file)| std::fs::symlink_metadata(dir.join(file)).is_ok()).count();
         if taken > 0 {
-            return app.toast(crate::i18n::trn("{n} files with these names are already in that folder: pick another folder", taken, &[]));
+            return taken_toast(app, taken);
         }
-        let (mut files, mut failed) = (Vec::new(), false);
+        let (mut files, mut failed, mut taken) = (Vec::new(), false, 0);
         for (id, setting, file) in &jobs {
+            let Some((bytes, warnings)) = render(app, *id, setting) else {
+                failed = true;
+                continue;
+            };
             let path = dir.join(file);
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let mut p = params(*id, setting);
-            p["path"] = serde_json::json!(path.to_string_lossy());
-            match app.run("file.export", p) {
-                Some(r) => files.push(serde_json::json!({ "warnings": r["warnings"] })),
-                None => failed = true,
+            match write_new(&path, &bytes) {
+                Ok(()) => files.push(warnings),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => taken += 1,
+                Err(e) => {
+                    app.show_error(format!("{}: {e}", path.display()));
+                    failed = true;
+                }
             }
         }
-        // A failed export says why itself, and that stays on screen.
-        if !failed {
+        // A failure's error stays on screen; files kept say so.
+        if taken > 0 {
+            taken_toast(app, taken);
+        } else if !failed {
             report(app, files);
         }
     });
+}
+
+/// Write `bytes` as a new file at `path`. A file already there is kept: the open fails with
+/// `AlreadyExists` and nothing is written. A write that fails part way removes what it wrote.
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let written = file.write_all(bytes);
+    drop(file);
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 /// Rename the `files` (paths in one folder) that would stand where another one's folder goes

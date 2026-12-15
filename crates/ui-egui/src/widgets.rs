@@ -1209,6 +1209,9 @@ fn text_field_in(ui: &mut Ui, id: Id, value: &str, rect: Rect, placeholder: &str
     match editing {
         Some(mut text) => {
             let r = field_editor(ui, rect, id.with("te"), &mut text, "", secret);
+            // The editor that takes the keyboard goes by the field's name too (a secret by its dots).
+            let typed = if secret { std::borrow::Cow::Owned("•".repeat(text.chars().count())) } else { std::borrow::Cow::Borrowed(text.as_str()) };
+            a11y::text(&r, name, &typed);
             a11y::own_focus(&r);
             keep_focus(&r, started);
             crate::shortcuts::release_field_for_save(&r);
