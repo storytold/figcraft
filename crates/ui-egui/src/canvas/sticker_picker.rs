@@ -111,8 +111,8 @@ impl Stickers {
     }
 
     /// Draw the part in `r` (`cols` cells a row, `builtin` built-in stickers matching) of the
-    /// flyout `flyout`; the sticker picked or dropped on the board, if one was.
-    pub(crate) fn show(&self, app: &FigApp, ui: &mut Ui, r: Rect, flyout: Rect, cols: usize, builtin: usize) -> Option<Pick> {
+    /// Stamp flyout; the sticker picked or dropped on the board, if one was.
+    pub(crate) fn show(&self, app: &FigApp, ui: &mut Ui, r: Rect, cols: usize, builtin: usize) -> Option<Pick> {
         let t = Tokens::get(ui.ctx());
         let rtl = app.ui.mirrored;
         let mut picked = None;
@@ -148,7 +148,7 @@ impl Stickers {
                     StickerRef::Library { .. } => name.clone(),
                 };
                 let resp = sticker_cell(ui, cell, ("sticker_recent", i), &label, now.as_ref() == Some(k), &art, &t);
-                picked = picked.or_else(|| act(app, ui, &resp, k, &art, flyout, &t));
+                picked = picked.or_else(|| act(app, ui, &resp, k, &art, &t));
                 if let StickerRef::Library { library, .. } = k {
                     library_menu(ui, &resp, library);
                 }
@@ -189,7 +189,7 @@ impl Stickers {
                             }
                             revealing = false;
                             if picked.is_none() {
-                                picked = act(app, ui, &resp, &key, &art, flyout, &t);
+                                picked = act(app, ui, &resp, &key, &art, &t);
                             }
                         }
                     }
@@ -282,10 +282,10 @@ fn paint_art(painter: &egui::Painter, r: Rect, art: &Art, t: &Tokens) {
 }
 
 /// What sticker `k`'s cell `resp` (showing `art`) asks for: picked when clicked; while dragged with
-/// the primary button its art follows the pointer, and released over the board outside the flyout
-/// `flyout`, it is placed where the button came up. A drag Escape cancels, or one with another
-/// button, places nothing.
-fn act(app: &FigApp, ui: &Ui, resp: &Response, k: &StickerRef, art: &Art, flyout: Rect, t: &Tokens) -> Option<Pick> {
+/// the primary button its art follows the pointer, and released over the board (not the flyout, the
+/// floating toolbar or a bar over the selection: [`crate::shapes_panel::on_board`]), it is placed
+/// where the button came up. A drag Escape cancels, or one with another button, places nothing.
+fn act(app: &FigApp, ui: &Ui, resp: &Response, k: &StickerRef, art: &Art, t: &Tokens) -> Option<Pick> {
     if resp.clicked() {
         return Some(Pick::Choose(params(k)));
     }
@@ -310,7 +310,7 @@ fn act(app: &FigApp, ui: &Ui, resp: &Response, k: &StickerRef, art: &Art, flyout
         }
         None
     });
-    let p = released.filter(|p| app.canvas.rect.contains(*p) && !flyout.contains(*p))?;
+    let p = released.filter(|p| crate::shapes_panel::on_board(app, ui.ctx(), *p))?;
     let p = app.to_page(p);
     Some(Pick::Drop(drop_params(k, p.x, p.y)))
 }

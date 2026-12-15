@@ -1061,7 +1061,7 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
             form.description = Some(d);
         }
     });
-    if toggle_stickers {
+    if toggle_stickers && !crate::menus::dev_mode_refuses(app, "library.setStickers") {
         app.run("library.setStickers", json!({"library": !sticker_library}));
     }
     ui.add_space(8.0);

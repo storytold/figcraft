@@ -951,7 +951,7 @@ fn options_flyout(app: &mut FigApp, ui: &mut Ui, g: &Group, anchor: Rect, bottom
         if let Some(s) = &stickers {
             use crate::canvas::sticker_picker::Pick;
             let part = Rect::from_min_size(rect.min + vec2(pad, pad), vec2(size.x - 2.0 * pad, top));
-            match s.show(app, ui, part, rect, cols, builtin) {
+            match s.show(app, ui, part, cols, builtin) {
                 Some(Pick::Choose(params)) => chosen = Some((format!("tool.{}", tool.id()), params)),
                 Some(Pick::Drop(params)) => dropped = Some(params),
                 None => {}

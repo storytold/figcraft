@@ -215,18 +215,25 @@ fn sticker_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     // Everything is checked before anything is placed or copied in.
     let view = &s.ds()?.view;
     let (x, y) = (coord(cmd, p, "x", view.cx)?, coord(cmd, p, "y", view.cy)?);
-    match (get(p, "name"), get(p, "component")) {
-        (Some(_), Some(_)) => Err(bad(cmd, "give `name` or `component`, not both")),
+    let before = s.ds()?.doc.clone();
+    let (r, used) = match (get(p, "name"), get(p, "component")) {
+        (Some(_), Some(_)) => return Err(bad(cmd, "give `name` or `component`, not both")),
         (None, Some(_)) => {
             let (library, lib, k) = library_sticker_of(s, cmd, p)?;
-            place_library_sticker(s, (x, y), library, &lib, k)
+            let used = StickerRef::Library { library: library.clone(), component: k.component };
+            (place_library_sticker(s, (x, y), library, &lib, k)?, used)
         }
         (Some(Value::String(v)), None) => {
             let sticker = sticker_of(cmd, v)?;
-            place_builtin(s, (x, y), sticker)
+            (place_builtin(s, (x, y), sticker)?, sticker.into())
         }
-        _ => Err(bad(cmd, "`name` is a sticker id from board.stickers")),
-    }
+        _ => return Err(bad(cmd, "`name` is a sticker id from board.stickers")),
+    };
+    // Recents keep only a sticker that stays placed: the edit's checks (a version shown read-only,
+    // live access) refuse it first, which rolls the file back but not the preferences.
+    s.check_grouped_edit(cmd, before)?;
+    remember(s, used);
+    Ok(r)
 }
 
 /// Place built-in sticker `sticker` centred on `(x, y)`.
@@ -257,7 +264,6 @@ fn place_builtin(s: &mut Session, (x, y): (f64, f64), sticker: Sticker) -> Resul
         })?;
     }
     s.set_selection(vec![id]);
-    remember(s, sticker.into());
     Ok(json!({"id": id, "name": sticker.id()}))
 }
 
@@ -278,7 +284,6 @@ fn place_library_sticker(s: &mut Session, (x, y): (f64, f64), library: String, l
     n.board = Some(BoardItem::Sticker { sticker: None, author, on });
     crate::library::count_inserted(doc, &[id]);
     s.set_selection(vec![id]);
-    remember(s, StickerRef::Library { library: library.clone(), component: k.component });
     Ok(json!({"id": id, "name": k.name, "component": k.component, "library": library}))
 }
 
@@ -333,6 +338,18 @@ pub(super) fn tool_sticker(s: &mut Session, p: &Value) -> Result<Option<StickerR
         (Some(Value::String(v)), false) => sticker_of(cmd, v).map(|k| Some(k.into())),
         (Some(_), false) => Err(bad(cmd, "`sticker` is a sticker id from board.stickers")),
     }
+}
+
+/// The sticker the Stamp tool places now. A library sticker the active file doesn't enable (another
+/// board came to the front, or its library was removed) is let go, so the tool places stamps again
+/// instead of failing at every click.
+pub(super) fn picked_sticker(s: &mut Session) -> Option<StickerRef> {
+    if let Some(StickerRef::Library { library, .. }) = &s.tool.board.sticker
+        && !s.doc().is_ok_and(|d| d.libraries.enabled.iter().any(|l| l.id == *library))
+    {
+        s.tool.board.sticker = None;
+    }
+    s.tool.board.sticker.clone()
 }
 
 /// The params `board.sticker` places picked sticker `k` with, at `(x, y)`.

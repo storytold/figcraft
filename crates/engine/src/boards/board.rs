@@ -606,6 +606,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if sticker.is_some() {
                     s.tool.board.sticker = sticker;
                 }
+                sticker::picked_sticker(s);
                 Ok(r)
             }
         ),

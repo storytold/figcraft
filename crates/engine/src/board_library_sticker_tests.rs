@@ -211,6 +211,49 @@ fn the_stamp_tool_places_the_library_sticker_picked() {
     assert_eq!(s.tool.board.sticker, Some(figcraft_doc::Sticker::Sun.into()));
 }
 
+/// A library sticker picked for the Stamp tool is let go once the file in front doesn't enable its
+/// library (another board, or the library removed): clicks place stamps again instead of failing.
+#[test]
+fn the_stamp_tool_lets_go_of_a_library_sticker_the_file_no_longer_offers() {
+    let click = |s: &mut Session| {
+        s.pointer(&PointerEvent::at(PointerKind::Down, 100.0, 100.0, 1.0)).unwrap();
+        s.pointer(&PointerEvent::at(PointerKind::Up, 100.0, 100.0, 1.0)).unwrap();
+    };
+    let stamps = |s: &Session| s.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::Stamp { .. }))).count();
+    let path = library_file("Kit", &["Heart"], &[], Marked::Page);
+    // Another board, without the library, comes to the front.
+    let (mut s, _) = board_with(&path);
+    s.execute("tool.stamp", &json!({"component": "Heart"})).unwrap();
+    s.execute("file.newBoard", &json!({"name": "Other"})).unwrap();
+    s.set_tool(ToolId::Stamp);
+    click(&mut s);
+    assert_eq!((stamps(&s), s.tool.board.sticker.clone()), (1, None));
+    // The library removed from the board in front; choosing the Stamp tool again lets go too.
+    let (mut s, lib) = board_with(&path);
+    s.execute("tool.stamp", &json!({"component": "Heart"})).unwrap();
+    s.execute("library.remove", &json!({"id": lib})).unwrap();
+    s.execute("tool.stamp", &json!({})).unwrap();
+    assert_eq!(s.tool.board.sticker, None);
+    click(&mut s);
+    assert_eq!(stamps(&s), 1);
+    // A component the library doesn't have is still refused by name.
+    assert!(s.execute("board.sticker", &json!({"component": "Heart"})).is_err());
+}
+
+/// A placement refused after it was made (a version shown read-only) leaves the stickers used last
+/// as they were.
+#[test]
+fn a_refused_placement_isnt_remembered() {
+    let mut s = board();
+    s.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap();
+    s.execute("file.saveVersion", &json!({"name": "Mine"})).unwrap();
+    s.execute("version.preview", &json!({"index": 0})).unwrap();
+    s.prefs_unsaved = false;
+    assert!(s.execute("board.sticker", &json!({"name": "sun"})).is_err(), "a version shown is read-only");
+    assert!(s.prefs.sticker_recents.is_empty() && !s.prefs_unsaved);
+    assert!(s.doc().unwrap().nodes().all(|n| !matches!(n.board, Some(BoardItem::Sticker { .. }))), "rolled back");
+}
+
 #[test]
 fn the_stickers_used_last_are_kept_with_the_preferences() {
     let path = library_file("Kit", &["Heart", "Star"], &[], Marked::Page);

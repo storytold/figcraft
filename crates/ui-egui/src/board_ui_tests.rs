@@ -241,7 +241,8 @@ fn the_stamp_flyout_searches_and_picks_library_stickers() {
 
 /// A library sticker dragged out of the Stamp flyout with the primary button and released over a
 /// sticky is placed where the button came up, as one instance stuck to the sticky. Released over
-/// the flyout, dragged with the secondary button or cancelled with Escape, nothing is placed.
+/// the flyout, the toolbar or the bar over the selection, dragged with the secondary button or
+/// cancelled with Escape, nothing is placed.
 #[test]
 fn a_library_sticker_dragged_from_the_flyout_onto_a_sticky_sticks_to_it() {
     let (mut u, sticky) = board_with_sticker_library("drag");
@@ -284,6 +285,17 @@ fn a_library_sticker_dragged_from_the_flyout_onto_a_sticky_sticks_to_it() {
     let star = open(&mut u);
     drag(&mut u, PointerButton::Primary, star, on_sticky, vec![escape, release(PointerButton::Primary, on_sticky)]);
     assert!(library_stickers_placed(&u).is_empty(), "cancelled before the release in the same frame");
+    // Released over the floating toolbar, or over the bar above the selected sticky: nothing.
+    let on_toolbar = pill(&u).center();
+    let star = open(&mut u);
+    drag(&mut u, PointerButton::Primary, star, on_toolbar, vec![release(PointerButton::Primary, on_toolbar)]);
+    assert!(library_stickers_placed(&u).is_empty(), "nothing placed under the toolbar");
+    select(&mut u, &[sticky]);
+    let on_bar = bar(&u).expect("the bar over the selected sticky").center();
+    let star = open(&mut u);
+    drag(&mut u, PointerButton::Primary, star, on_bar, vec![release(PointerButton::Primary, on_bar)]);
+    assert!(library_stickers_placed(&u).is_empty(), "nothing placed under the selection bar");
+    select(&mut u, &[]);
     // Released over the sticky, the pointer moving on in the same frame: placed where it came up.
     let star = open(&mut u);
     let away = u.app.to_screen(400.0, 400.0);

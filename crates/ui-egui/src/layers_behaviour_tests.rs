@@ -726,6 +726,33 @@ fn the_page_menu_offers_a_pages_components_as_board_stickers() {
     assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
 }
 
+/// The publish form's "Offer every component as a board sticker" makes the file a sticker library,
+/// but not while it is inspected: Developer Mode edits nothing.
+#[test]
+fn the_publish_forms_sticker_library_option_edits_only_in_design() {
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "paint", "name": "Brand", "value": [{"type": "solid", "color": "#0D99FF"}]})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.left_tab = crate::LeftTab::Assets;
+    u.app.ui.libraries = true;
+    let sticker_library = |u: &Ui| u.app.session.doc().unwrap().libraries.stickers.library;
+    for (tab, want) in [(crate::RightTab::Inspect, false), (crate::RightTab::Design, true)] {
+        u.app.ui.right_tab = tab;
+        let shapes = crate::live_tests::flat(&u.frame_output(vec![]).shapes);
+        // The label's start: the checkbox row is narrower than the label.
+        let at = crate::live_tests::texts(&shapes)
+            .into_iter()
+            .find(|(t, ..)| t == "Offer every component as a board sticker")
+            .map(|(_, p, size)| p + egui::vec2(8.0, size.y / 2.0))
+            .expect("the publish form offers it");
+        u.frame(vec![Event::PointerMoved(at)]);
+        u.button(at, true);
+        u.button(at, false);
+        u.frame(vec![]);
+        assert_eq!(sticker_library(&u), want);
+    }
+}
+
 /// Right-clicks `at` in the pages list and returns the menu's "Copy link to page" item, if shown.
 fn copy_link_item(u: &mut Ui, at: Pos2) -> Option<Pos2> {
     u.frame(vec![
