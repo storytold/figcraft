@@ -301,13 +301,11 @@ pub struct VersionPreview {
     pub(crate) page: NodeId,
 }
 
-/// A tab's version history, its unsaved flag and checkpoint, and the version shown
-/// ([`DocState::version_state`]).
+/// A tab's version history with its unsaved flag and checkpoint ([`DocState::version_state`]).
 pub(crate) struct VersionState {
     versions: Vec<figcraft_format::Version>,
     changed: bool,
     checkpoint: Option<Arc<Document>>,
-    preview: Option<VersionPreview>,
 }
 
 /// Why edits are refused while a version is shown.
@@ -507,19 +505,15 @@ impl DocState {
         self.checkpoint = Some(self.doc.clone());
     }
 
-    /// The version history as it is, with the version shown, for a refused edit to put back.
+    /// The version history as it is, for a refused edit to put back.
     pub(crate) fn version_state(&self) -> VersionState {
-        VersionState {
-            versions: self.versions.clone(),
-            changed: self.versions_changed,
-            checkpoint: self.checkpoint.clone(),
-            preview: self.preview.clone(),
-        }
+        VersionState { versions: self.versions.clone(), changed: self.versions_changed, checkpoint: self.checkpoint.clone() }
     }
 
-    /// Put back a [`version_state`](Self::version_state) (the document goes back on its own).
+    /// Put back a [`version_state`](Self::version_state) (the document and the version shown go
+    /// back with the command's or group's own rollback).
     pub(crate) fn restore_version_state(&mut self, s: VersionState) {
-        (self.versions, self.versions_changed, self.checkpoint, self.preview) = (s.versions, s.changed, s.checkpoint, s.preview);
+        (self.versions, self.versions_changed, self.checkpoint) = (s.versions, s.changed, s.checkpoint);
     }
 
     /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).

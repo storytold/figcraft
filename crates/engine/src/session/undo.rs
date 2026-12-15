@@ -3,6 +3,10 @@ use super::{
     Value, cmd, components, figcraft_collab, json, normalize, textpreview,
 };
 
+/// The checks every edit goes through run on a batch's whole edit inside its group, so a refusal
+/// leaves the undo and redo history as it was (as `command.batch`, which runs them again after).
+const BATCH: &str = "command.batch";
+
 /// Why undo and redo of a live session's file are refused inside a batch.
 const LIVE_HISTORY_IN_GROUP: &str = "in a live session, undo and redo reach collaborators at once: run them on their own, not in a batch";
 
@@ -19,6 +23,8 @@ struct GroupDocCheckpoint {
     group_step: Option<usize>,
     /// A rolled-back `image.syncEdits` must leave its saves to be taken in again.
     image_edits: Vec<cmd::image::ImageEdit>,
+    /// The version shown in place of `doc` (and the document it set aside).
+    preview: Option<crate::VersionPreview>,
 }
 
 /// A tab's version history before a command added to it (a library publication's entry), kept
@@ -358,6 +364,11 @@ impl Session {
         self.ui_requests.push(UiRequest { kind: kind.to_string(), data });
     }
 
+    /// The active tab as an edit starts, for [`Session::check_edit_of`].
+    fn edit_start(&self) -> Option<(Arc<Document>, Vec<NodeId>, NodeId, u64)> {
+        self.ds().ok().map(|d| (d.doc.clone(), d.selection.clone(), d.page, d.uid))
+    }
+
     /// Run several commands as one undo step. A param value `{"$step": n}` is replaced by the `id`
     /// in the result of the earlier step `n`, and `{"$ref": "name"}` by the `id` in the result of
     /// the earlier step whose `as` is `name`; either takes a `field`, a key or slash path (`ids/0`)
@@ -366,10 +377,12 @@ impl Session {
     /// except inside a nested `command.batch` step: its references are to its own steps.
     pub fn batch(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
+        let start = self.edit_start();
         let (reported, results) = self.grouped(label, |s| {
             for step in steps {
                 s.batch_step(&mut scope, &step.command, &step.params)?;
             }
+            s.check_edit_of(BATCH, &start)?;
             Ok((scope.reported(), scope.into_results()))
         })?;
         self.plugins.reported = Some(crate::plugins::Reported::Steps(reported));
@@ -379,6 +392,7 @@ impl Session {
     /// Run every step, rolling back failed steps and returning each outcome, still as one undo step.
     pub(crate) fn batch_continue(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
+        let start = self.edit_start();
         let (outcomes, reported) = self.grouped(label, |s| {
             let mut outcomes = Vec::with_capacity(steps.len());
             for (i, step) in steps.iter().enumerate() {
@@ -396,6 +410,7 @@ impl Session {
                 };
                 outcomes.push(outcome);
             }
+            s.check_edit_of(BATCH, &start)?;
             Ok((outcomes, scope.reported()))
         })?;
         self.plugins.reported = Some(crate::plugins::Reported::Outcomes(reported));
@@ -541,6 +556,12 @@ impl Session {
         Ok(())
     }
 
+    /// A command of the current call added a version to tab `uid`'s file (to its own history or a
+    /// branch's) that a refusal around it can still take back: not one to write to disk yet.
+    pub(crate) fn versions_pending(&self, uid: u64) -> bool {
+        self.version_rollback.iter().any(|k| k.uid == uid || k.branch.as_ref().is_some_and(|b| b.0 == uid))
+    }
+
     /// Put back the version histories kept since `mark`, newest first (a command or group failed).
     pub(crate) fn roll_back_versions(&mut self, mark: usize) {
         while self.version_rollback.len() > mark {
@@ -577,6 +598,7 @@ impl Session {
                 limit: ds.history.limit,
                 group_step: ds.history.group_step,
                 image_edits: ds.image_edits.clone(),
+                preview: ds.preview.clone(),
             })
             .collect();
         let before = GroupCheckpoint {
@@ -628,6 +650,7 @@ impl Session {
                 ds.history.limit = saved.limit;
                 ds.history.group_step = saved.group_step;
                 ds.image_edits = saved.image_edits;
+                ds.preview = saved.preview;
                 cmd::image::forget_own_writes(ds);
             }
         }
