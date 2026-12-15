@@ -192,6 +192,11 @@ fn color_action() -> (Ui, NodeId, Slot) {
     (u, btn, Slot { node: btn, k: 0, path: vec![0] })
 }
 
+/// The id of `what` of the set variable colour row at `slot`, in the file shown.
+fn field(u: &Ui, slot: &Slot, what: &'static str) -> egui::Id {
+    crate::proto_editor::color_field_id(u.app.session.ds().unwrap().uid, slot, what)
+}
+
 /// The fixed value of the button's set variable action.
 fn set_value(u: &Ui, btn: NodeId) -> Value {
     match &u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions[0] {
@@ -206,7 +211,7 @@ fn set_value(u: &Ui, btn: NodeId) -> Value {
 #[test]
 fn a_set_variable_colour_opens_the_picker_and_keeps_its_alpha() {
     let (mut u, btn, slot) = color_action();
-    let swatch = u.ctx.read_response(slot.id("proto_set_swatch")).expect("the colour row shows a swatch").rect;
+    let swatch = u.ctx.read_response(field(&u, &slot, "proto_set_swatch")).expect("the colour row shows a swatch").rect;
     click(&mut u, swatch.center());
     u.frames(2, Vec::new);
     let target = crate::colorpicker::PickerTarget::SetVariableValue { node: btn, interaction: 0, path: vec![0] };
@@ -226,7 +231,7 @@ fn a_set_variable_colour_opens_the_picker_and_keeps_its_alpha() {
     assert_eq!(u.app.ui.picker, None, "the next Escape closes the picker");
     assert_eq!(crate::proto_panel::editor(&u.ctx), Some((btn, 0)), "and leaves the interaction editor open");
     // Six digits typed: the colour changes, the alpha stays.
-    let hex = u.ctx.read_response(slot.id("proto_set_value").with("click")).expect("the hex field shows").rect;
+    let hex = u.ctx.read_response(field(&u, &slot, "proto_set_value").with("click")).expect("the hex field shows").rect;
     click(&mut u, hex.center());
     let key = |k, command| Event::Key {
         key: k,
@@ -248,7 +253,7 @@ fn a_set_variable_colour_opens_the_picker_and_keeps_its_alpha() {
 /// Press the opacity field's label and drag right: a scrub that goes on (the button stays down).
 /// The value it has reached, and where the pointer is.
 fn start_opacity_scrub(u: &mut Ui, btn: NodeId, slot: &Slot) -> (Value, Pos2) {
-    let lead = u.ctx.read_response(slot.id("proto_set_opacity").with("lead")).expect("the opacity field shows").rect;
+    let lead = u.ctx.read_response(field(u, slot, "proto_set_opacity").with("lead")).expect("the opacity field shows").rect;
     let at = lead.center();
     u.frame(vec![Event::PointerMoved(at)]);
     u.button(at, true);
@@ -337,7 +342,7 @@ fn undoing_a_deletion_closes_the_picker_of_the_interaction_it_moves() {
     press(&mut u, Key::Delete, Modifiers::NONE);
     crate::proto_panel::open_editor(&u.ctx, Some((btn, 0)));
     u.frames(3, Vec::new);
-    let swatch = u.ctx.read_response(slot.id("proto_set_swatch")).expect("the colour row shows a swatch").rect;
+    let swatch = u.ctx.read_response(field(&u, &slot, "proto_set_swatch")).expect("the colour row shows a swatch").rect;
     click(&mut u, swatch.center());
     u.frames(2, Vec::new);
     assert!(u.app.ui.picker.is_some());
@@ -347,24 +352,52 @@ fn undoing_a_deletion_closes_the_picker_of_the_interaction_it_moves() {
     assert_eq!(set_value(&u, btn), json!("#11223344"), "the interaction brought back is untouched");
 }
 
+/// Select the same layer in a duplicate, then reopen the original's colour action for editing.
+fn duplicate_color_action(u: &mut Ui, btn: NodeId) -> u64 {
+    u.run("file.duplicate", json!({}));
+    u.run("select.set", json!({"ids": [btn]}));
+    let copy_uid = u.app.session.ds().unwrap().uid;
+    u.run("doc.switch", json!({"index": 0}));
+    crate::proto_panel::open_editor(&u.ctx, Some((btn, 0)));
+    u.ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("proto_open_action", btn, 0usize)), vec![0usize]));
+    u.frames(3, Vec::new);
+    copy_uid
+}
+
 /// Two copies of the file, the same layer selected in both: switching files closes the picker,
 /// which belongs to the file it was opened in, rather than edit the same place in the other.
 #[test]
 fn switching_files_closes_a_set_variable_picker() {
     let (mut u, btn, slot) = color_action();
-    u.run("file.duplicate", json!({}));
-    u.run("select.set", json!({"ids": [btn]}));
-    u.run("doc.switch", json!({"index": 0}));
-    crate::proto_panel::open_editor(&u.ctx, Some((btn, 0)));
-    u.ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("proto_open_action", btn, 0usize)), vec![0usize]));
-    u.frames(3, Vec::new);
-    let swatch = u.ctx.read_response(slot.id("proto_set_swatch")).expect("the colour row shows a swatch").rect;
+    duplicate_color_action(&mut u, btn);
+    let swatch = u.ctx.read_response(field(&u, &slot, "proto_set_swatch")).expect("the colour row shows a swatch").rect;
     click(&mut u, swatch.center());
     u.frames(2, Vec::new);
     assert!(u.app.ui.picker.is_some());
     u.run("doc.switch", json!({"index": 1}));
     u.frames(2, Vec::new);
     assert_eq!(u.app.ui.picker, None, "the picker closes with its file out of view");
+}
+
+/// Two copies of the file show the same set variable colour: switching files in the middle of an
+/// opacity drag leaves the other copy's value alone, however the drag goes on and ends.
+#[test]
+fn an_opacity_drag_across_a_file_switch_stays_in_its_file() {
+    let (mut u, btn, slot) = color_action();
+    let original = set_value(&u, btn);
+    let copy_uid = duplicate_color_action(&mut u, btn);
+    let (scrubbed, at) = start_opacity_scrub(&mut u, btn, &slot);
+    press(&mut u, Key::Tab, Modifiers::CTRL);
+    assert_eq!(u.app.session.ds().unwrap().uid, copy_uid, "Ctrl+Tab opens the copy during the drag");
+    let end = at + egui::vec2(10.0, 0.0);
+    u.frame(vec![Event::PointerMoved(end)]);
+    assert!(u.ctx.read_response(field(&u, &slot, "proto_set_opacity").with("lead")).is_some(), "the copy shows the same opacity field");
+    u.button(end, false);
+    assert_eq!(set_value(&u, btn), original, "the copy keeps its value");
+    u.run("doc.switch", json!({"index": 0}));
+    assert_eq!(set_value(&u, btn), scrubbed);
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(set_value(&u, btn), original, "one undo restores the source opacity");
 }
 
 /// Two interactions on the layer set the colour at the same place: deleting the first while its
@@ -375,7 +408,7 @@ fn deleting_an_interaction_closes_its_colour_picker() {
     let (mut u, btn, slot) = color_action();
     u.run("proto.interaction.add", json!({"id": btn, "action": {"type": "setVariable", "variable": "tint", "value": "#55667788"}}));
     u.frames(2, Vec::new);
-    let swatch = u.ctx.read_response(slot.id("proto_set_swatch")).expect("the colour row shows a swatch").rect;
+    let swatch = u.ctx.read_response(field(&u, &slot, "proto_set_swatch")).expect("the colour row shows a swatch").rect;
     click(&mut u, swatch.center());
     u.frames(2, Vec::new);
     assert!(u.app.ui.picker.is_some());

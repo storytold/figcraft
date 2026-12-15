@@ -658,14 +658,15 @@ fn set_variable_fields(app: &mut FigApp, ui: &mut Ui, cx: &Cx, slot: &Slot, vari
 fn set_variable_color_field(app: &mut FigApp, ui: &mut Ui, slot: &Slot, c: Color, w: f32) {
     // The new colour and, from a scrub, whether the scrub is over.
     let mut new: Option<(Color, Option<bool>)> = None;
-    let (swatch, opacity) =
-        widgets::paint_field(ui, slot.id("proto_set_swatch"), slot.id("proto_set_opacity"), &Paint::solid(c), w, |child, text_r| {
-            if let Some(h) = widgets::text_field_inline(child, slot.id("proto_set_value"), &c.to_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0))
-                && let Some(n) = Color::from_hex_or_name(&h)
-            {
-                new = Some((typed_color(&h, n, c.a), None));
-            }
-        });
+    let Ok(ds) = app.session.ds() else { return };
+    let id = |what| color_field_id(ds.uid, slot, what);
+    let (swatch, opacity) = widgets::paint_field(ui, id("proto_set_swatch"), id("proto_set_opacity"), &Paint::solid(c), w, |child, text_r| {
+        if let Some(h) = widgets::text_field_inline(child, id("proto_set_value"), &c.to_hex(), text_r.shrink2(vec2(0.0, 4.0)), regular(11.0))
+            && let Some(n) = Color::from_hex_or_name(&h)
+        {
+            new = Some((typed_color(&h, n, c.a), None));
+        }
+    });
     let target = PickerTarget::SetVariableValue { node: slot.node, interaction: slot.k, path: slot.path.clone() };
     app.picker_control(target, &swatch);
     let alpha = |v: f64| c.with_alpha((v / 100.0).clamp(0.0, 1.0) as f32);
@@ -691,6 +692,12 @@ fn set_variable_color_field(app: &mut FigApp, ui: &mut Ui, slot: &Slot, c: Color
             crate::typography::live(app, SCRUB_LABEL, "proto.action.set", params, done);
         }
     }
+}
+
+/// A file copy shares the action path. Keep the colour row's pointer capture and edit state
+/// with the document where the edit began.
+pub(crate) fn color_field_id(uid: u64, slot: &Slot, what: &'static str) -> Id {
+    slot.id(what).with(uid)
 }
 
 /// The undo step an opacity scrub of a set variable colour holds open until the scrub ends.
