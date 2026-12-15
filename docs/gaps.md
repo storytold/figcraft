@@ -1155,8 +1155,11 @@ No alpha blockers: the alpha gate in [`roadmap.md`](roadmap.md#alpha-gate) passe
     concurrent export): `renameat2`-style no-replace would make first publication atomic
     (it checks existence, not identity), and exchange would preserve both entries on
     rollback (it swaps whichever are present, again without checking identity) — narrowing,
-    not closing, those windows, and Linux-only with a direct `rustix` dependency and no
-    Windows or UNC equivalent;
+    not closing, those windows. No-replace first publication exists on Windows too
+    (`FILE_RENAME_INFO` without replace, and SMB2's equivalent), but neither std nor cap-std
+    exposes it, exchange-style rollback has no Windows equivalent, and on Linux it needs a
+    direct `rustix` dependency; UNC directory-relative operations remain upstream-blocked
+    (cap-std#453), SMB2's separate restrictions aside;
   - UNC pathname operations (backup, publication, commit, restore resolve absolute paths
     independently of the verified parent handle): upstream cap-std#453;
   - copied recovery backups on Windows inherit the parent folder's ACL (std carries only the
