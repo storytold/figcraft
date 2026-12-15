@@ -65,10 +65,12 @@ pub enum BoardItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<NodeId>,
     },
-    /// A sticker: a frame holding its picture's parts (vectors scaled with it), who placed it, and
+    /// A sticker: a frame holding its picture's parts (vectors scaled with it), or, with no
+    /// `sticker`, an instance of a component from an enabled sticker library; who placed it, and
     /// the object it sits on, as a stamp's (it moves with it).
     Sticker {
-        sticker: crate::Sticker,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sticker: Option<crate::Sticker>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         author: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

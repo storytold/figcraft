@@ -11,7 +11,7 @@ use figcraft_engine::Session;
 use serde_json::json;
 
 use super::{MAX_ZIP_BYTES, export_one_off};
-use crate::plugins_browse_tests::{centre, click};
+use crate::plugins_browse_tests::centre;
 use crate::present_tests::{Ui, id};
 use crate::variables_export_ui_tests::{Browser, Downloads};
 use crate::{DialogFuture, FigApp, Services};
@@ -82,6 +82,12 @@ fn at(u: &mut Ui, role: Role, text: &str) -> Option<Pos2> {
     u.frame(vec![]);
     let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
     nodes.iter().map(|(_, n)| n).find(|n| n.role() == role && (n.label() == Some(text) || n.value() == Some(text))).map(centre)
+}
+
+/// Press and release the primary button at `at`.
+fn click(u: &mut Ui, at: Pos2) {
+    u.button(at, true);
+    u.button(at, false);
 }
 
 /// What the Export section says while it has no settings.

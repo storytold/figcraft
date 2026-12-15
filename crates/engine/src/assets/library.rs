@@ -519,8 +519,17 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
         kept(&doc.libraries.variables, &|l| snap.variables.variables.iter().any(|v| v.id == l)),
         kept(&doc.libraries.collections, &|l| snap.variables.collections.iter().any(|c| c.id == l)),
     );
+    // Which published components are board stickers: the snapshot keeps no pages, so a page's mark
+    // goes on the components published from it.
+    let marks = &doc.libraries.stickers;
+    let stickers = figcraft_doc::StickerMarks {
+        library: marks.library,
+        pages: BTreeSet::new(),
+        components: components.iter().filter(|c| doc.page_of(**c).is_some_and(|p| marks.pages.contains(&p))).copied().collect(),
+    };
     let libs = snap.libraries_mut();
     (libs.styles, libs.variables, libs.collections) = from;
+    libs.stickers = stickers;
     for h in used_images(&snap) {
         if let Some(img) = doc.images.get(&h) {
             snap.images.insert(h, img.clone());
@@ -606,6 +615,7 @@ pub fn publish(doc: &Document, prev: Option<&PublishedLibrary>, sel: &Selection,
     if let Some(p) = prev
         && (LibraryManifest { version: p.manifest.version, time: p.manifest.time, ..manifest.clone() }) == p.manifest
         && texts(&p.doc) == texts(&snap)
+        && p.doc.libraries.stickers == snap.libraries.stickers
     {
         return Err(disabled(cmd, format!("no changes to publish since version {}", p.manifest.version)));
     }
@@ -1712,10 +1722,10 @@ pub fn published_main(doc: &mut Document, src: &Document, src_path: Option<&str>
 }
 
 /// Refuse edits of library copies, except by library commands (and imports of other files,
-/// which bring their copies along).
+/// which bring their copies along, and a board's library sticker, which copies its component in).
 pub fn check_read_only(cmd: &str, before: &Document, after: &Document) -> std::result::Result<(), String> {
     // Pastes from other files bring the library copies their instances use.
-    if cmd.starts_with("library.") || cmd == "file.import" || cmd.starts_with("edit.paste") {
+    if cmd.starts_with("library.") || cmd == "file.import" || cmd.starts_with("edit.paste") || cmd == "board.sticker" {
         return Ok(());
     }
     if !variables_unchanged(before, after) {
