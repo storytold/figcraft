@@ -1707,8 +1707,11 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
             let agent = p.get("agent").and_then(Value::as_str);
             let selection_before = app.session.document_selection_revision();
             let r = in_document(app, p, |s| {
-                // Not part of an opacity scrub going on in that file: an undo step of its own.
-                crate::proto_editor::end_scrub_step(s);
+                // An edit is not part of an opacity scrub going on in that file: an undo step of
+                // its own. A read leaves the scrub one step.
+                if figcraft_engine::find_command(cmd).is_some_and(|c| c.history) {
+                    crate::proto_editor::end_scrub_step(s);
+                }
                 s.execute_as(agent, cmd, &params).map_err(|e| e.to_string())
             });
             // Like clicking a tab, explicitly selecting a file moves the presenter out of the foreground.

@@ -281,6 +281,9 @@ fn write(app: &mut FigApp, target: &PickerTarget, paint: &Paint, live: bool) {
     if let Err(e) = app.session.execute(cmd, &params) {
         app.toast(e.to_string());
     }
+    if matches!(target, PickerTarget::SetVariableValue { .. }) {
+        rebase_set_variable(app);
+    }
     // Drag previews (`live`) are not choices: a drag records only the colour it ends on. Not "an
     // interaction is open": editing text holds one, and its colour clicks are choices.
     if !live && let Some(c) = paint.solid_color() {
@@ -356,15 +359,18 @@ fn finish_document(app: &mut FigApp, uid: u64) {
     app.session.active = active;
 }
 
-/// The interactions of a set variable value's layer, with that value left out. None when the
-/// layer is gone.
+/// The interactions of a set variable value's layer. None when the layer is gone.
 fn set_variable_list(app: &FigApp, target: &PickerTarget) -> Option<Vec<figcraft_doc::proto::Interaction>> {
-    let PickerTarget::SetVariableValue { node, interaction, path } = target else { return None };
-    let mut list = app.session.doc().ok()?.node(*node)?.interactions.clone();
-    if let Some(it) = list.get_mut(*interaction) {
-        crate::proto_editor::forget_value(&mut it.actions, path);
+    let PickerTarget::SetVariableValue { node, .. } = target else { return None };
+    Some(app.session.doc().ok()?.node(*node)?.interactions.clone())
+}
+
+/// After the picker or a set variable colour row wrote a value: the layer's interactions as they
+/// are now are the ones an open set variable value's picker edits.
+pub(crate) fn rebase_set_variable(app: &mut FigApp) {
+    if let Some((target, _)) = app.ui.picker_interactions.take() {
+        app.ui.picker_interactions = set_variable_list(app, &target).map(|list| (target, list));
     }
-    Some(list)
 }
 
 /// Tie a set variable value's picker, just opened from its swatch, to the file, page and
@@ -376,10 +382,11 @@ pub(crate) fn bind_set_variable(app: &mut FigApp) {
     app.ui.picker_interactions = set_variable_list(app, &target).map(|list| (target, list));
 }
 
-/// Whether the interactions of a set variable value's layer changed, other than in that value,
-/// since its picker opened: an undo or redo put another interaction or action where it points,
-/// even while the picker was out of view. The picker then closes rather than edit whatever has
-/// that place now. A picker opened some other way starts from what it finds.
+/// Whether the interactions of a set variable value's layer changed, other than by the picker's
+/// or a colour row's own writes, since its picker opened: an undo, a redo or a removal may have put
+/// another interaction or action where it points, however like the first, even while the picker
+/// was out of view. The picker then closes rather than edit whatever has that place now. A picker
+/// opened some other way starts from what it finds.
 fn set_variable_moved(app: &mut FigApp, target: &PickerTarget) -> bool {
     let Some(list) = set_variable_list(app, target) else { return true };
     match &app.ui.picker_interactions {

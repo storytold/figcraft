@@ -279,7 +279,7 @@ fn the_set_variable_hex_field_is_named_as_a_hex_field() {
 }
 
 /// The picker's own Hex field: eight digits ending in FF ask for an opaque colour, six keep the
-/// alpha the value had.
+/// alpha the value had. The picker stays open across its own edits.
 #[test]
 fn the_pickers_hex_field_takes_an_explicit_opaque_alpha() {
     let (mut u, btn, slot) = color_action();
@@ -290,13 +290,11 @@ fn the_pickers_hex_field_takes_an_explicit_opaque_alpha() {
     let hex = egui::Id::unique("cp_hex").with("click");
     type_into(&mut u, hex, "FF0000FF");
     assert_eq!(set_value(&u, btn), json!("#FF0000"), "an explicit FF alpha is opaque");
-    u.run(
-        "proto.action.set",
-        json!({"ids": [btn], "index": 0, "path": [0], "action": {"type": "setVariable", "variable": "tint", "value": "#11223344"}}),
-    );
-    u.frames(2, Vec::new);
-    type_into(&mut u, hex, "00FF00");
-    assert_eq!(set_value(&u, btn), json!("#00FF0044"), "six digits keep the alpha");
+    type_into(&mut u, hex, "00FF0080");
+    assert_eq!(set_value(&u, btn), json!("#00FF0080"));
+    type_into(&mut u, hex, "0000FF");
+    assert_eq!(set_value(&u, btn), json!("#0000FF80"), "six digits keep the alpha");
+    assert!(u.app.ui.picker.is_some(), "the picker's own edits leave it open");
 }
 
 /// Press the opacity field's label and drag right: a scrub that goes on (the button stays down).
@@ -486,6 +484,51 @@ fn removing_the_interaction_while_home_shows_closes_its_picker() {
     u.frames(3, Vec::new);
     assert_eq!(u.app.ui.picker, None, "the picker closes once another interaction has its place");
     assert_eq!(set_value(&u, btn), json!("#55667788"), "the interaction that took its place is untouched");
+}
+
+/// The interaction the picker edits is replaced, while Home is shown, by one alike in all but its
+/// colour: back in the file, the picker closes rather than edit the replacement.
+#[test]
+fn replacing_the_interaction_with_a_like_one_closes_its_picker() {
+    let (mut u, btn, slot) = color_action();
+    let add = |value: &str| json!({"id": btn, "action": {"type": "setVariable", "variable": "tint", "value": value}});
+    // Both made the same way, so they differ only in their colour.
+    u.run("proto.interaction.remove", json!({"id": btn, "index": 0}));
+    u.run("proto.interaction.add", add("#11223344"));
+    crate::proto_panel::open_editor(&u.ctx, Some((btn, 0)));
+    u.ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("proto_open_action", btn, 0usize)), vec![0usize]));
+    u.frames(3, Vec::new);
+    let swatch = u.ctx.read_response(field(&u, &slot, "proto_set_swatch")).expect("the colour row shows a swatch").rect;
+    click(&mut u, swatch.center());
+    u.frames(2, Vec::new);
+    assert!(u.app.ui.picker.is_some());
+    u.app.ui.home = true;
+    u.frames(2, Vec::new);
+    u.run("proto.interaction.remove", json!({"id": btn, "index": 0}));
+    u.run("proto.interaction.add", add("#55667788"));
+    u.app.ui.home = false;
+    u.frames(3, Vec::new);
+    assert_eq!(u.app.ui.picker, None, "the picker closes once another interaction has its place");
+    assert_eq!(set_value(&u, btn), json!("#55667788"), "the replacement keeps its colour");
+}
+
+/// A control call that only reads, in the middle of an opacity scrub, leaves the whole drag one
+/// undo step.
+#[test]
+fn a_control_read_during_an_opacity_scrub_keeps_it_one_undo_step() {
+    let (mut u, btn, slot) = color_action();
+    let (scrubbed, at) = start_opacity_scrub(&mut u, btn, &slot);
+    let ctx = u.ctx.clone();
+    let call = json!({"command": "node.get", "params": {"id": btn}});
+    crate::control::handle(&mut u.app, &ctx, "engine.execute", &call).unwrap();
+    for k in 1..=3 {
+        u.frame(vec![Event::PointerMoved(at + egui::vec2(10.0 * k as f32, 0.0))]);
+    }
+    assert_ne!(set_value(&u, btn), scrubbed, "the drag goes on after the read");
+    u.button(at + egui::vec2(30.0, 0.0), false);
+    u.frames(2, Vec::new);
+    assert!(u.app.session.undo().unwrap());
+    assert_eq!(set_value(&u, btn), json!("#11223344"), "one undo takes back the whole drag");
 }
 
 /// A control call during an opacity scrub (another edit of the prototype) is an undo step of its

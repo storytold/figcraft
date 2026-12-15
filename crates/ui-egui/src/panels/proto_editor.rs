@@ -696,6 +696,7 @@ fn set_variable_color_field(app: &mut FigApp, ui: &mut Ui, slot: &Slot, c: Color
             crate::typography::live(app, SCRUB_LABEL, "proto.action.set", params, done);
         }
     }
+    crate::colorpicker::rebase_set_variable(app);
 }
 
 /// A file copy shares the action path. Keep the colour row's pointer capture and edit state
@@ -746,22 +747,6 @@ pub fn set_variable_color(doc: &Document, slot: &Slot) -> Option<(String, Color)
     match figcraft_engine::proto_run::literal(var.kind, value).unwrap_or_else(|| start_value(&doc.variables, var)) {
         VariableValue::Color(c) => Some((var.id.clone(), c)),
         _ => None,
-    }
-}
-
-/// `actions` with the fixed value of the set variable action at `path` left out (null), so two
-/// lists can be compared apart from it.
-pub fn forget_value(actions: &mut [Action], path: &[usize]) {
-    let Some((last, rest)) = path.split_last() else { return };
-    let mut list = actions;
-    for pair in rest.chunks(2) {
-        let [a, b] = pair else { return };
-        let Some(Action::Conditional { blocks }) = std::mem::take(&mut list).get_mut(*a) else { return };
-        let Some(block) = blocks.get_mut(*b) else { return };
-        list = &mut block.actions;
-    }
-    if let Some(Action::SetVariable { value, .. }) = list.get_mut(*last) {
-        *value = Value::Null;
     }
 }
 
