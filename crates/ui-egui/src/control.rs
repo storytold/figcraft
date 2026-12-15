@@ -1699,6 +1699,7 @@ fn handle_method(app: &mut FigApp, ctx: &Context, method: &str, p: &Value) -> Re
         "engine.execute" => {
             let cmd = p.get("command").and_then(Value::as_str).ok_or("`command` required")?;
             let params = p.get("params").cloned().unwrap_or(json!({}));
+            crate::proto_panel::cut_background_scrub(app, ctx);
             if let Some(name) = host_save(app, cmd, &params, p) {
                 return app.save_download(Some(&name));
             }

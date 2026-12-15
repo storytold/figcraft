@@ -579,8 +579,7 @@ fn background_scrub_doc_id(ctx: &egui::Context) -> Id {
 pub(crate) fn end_background_scrub(app: &mut FigApp, ctx: &egui::Context) {
     let (owner_id, drawn_id, frame) = (background_scrub_doc_id(ctx), background_drawn_id(ctx), ctx.cumulative_frame_nr());
     let Some((uid, page)) = ctx.data(|d| d.get_temp::<(u64, NodeId)>(owner_id)) else { return };
-    let open = app.session.docs.iter().any(|d| d.uid == uid && d.interaction.as_ref().is_some_and(|it| it.label == BACKGROUND_SCRUB));
-    if open {
+    if background_scrub_open(app, uid) {
         let drawn = ctx.data(|d| d.get_temp::<u64>(drawn_id)) == Some(frame);
         let shown = app.session.ds().is_ok_and(|d| d.uid == uid && d.page == page);
         if shown && drawn && app.ui.right_tab == crate::RightTab::Prototype {
@@ -591,6 +590,21 @@ pub(crate) fn end_background_scrub(app: &mut FigApp, ctx: &egui::Context) {
     // The rest of a drag that was ended for it changes nothing; the next one starts afresh.
     if !ctx.input(|i| i.pointer.primary_down()) {
         ctx.data_mut(|d| d.remove::<(u64, NodeId)>(owner_id));
+    }
+}
+
+/// Whether document `uid` holds a background opacity scrub open.
+fn background_scrub_open(app: &FigApp, uid: u64) -> bool {
+    app.session.docs.iter().any(|d| d.uid == uid && d.interaction.as_ref().is_some_and(|it| it.label == BACKGROUND_SCRUB))
+}
+
+/// Before an automation command: a background opacity scrub still held ends now, as one undo step
+/// on the page it began on, so the command's edit doesn't join it. The rest of the drag changes
+/// nothing (its owner stays noted until the pointer is let go).
+pub(crate) fn cut_background_scrub(app: &mut FigApp, ctx: &egui::Context) {
+    let Some((uid, page)) = ctx.data(|d| d.get_temp::<(u64, NodeId)>(background_scrub_doc_id(ctx))) else { return };
+    if background_scrub_open(app, uid) {
+        let _ = app.session.commit_interaction_on(uid, page);
     }
 }
 

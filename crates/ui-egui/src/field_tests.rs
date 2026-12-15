@@ -2391,6 +2391,78 @@ fn a_prototype_background_scrub_ends_on_its_own_page_on_a_page_switch() {
     assert_eq!(history.last().map(|entry| entry.page), Some(first), "filed under the page it was made on");
 }
 
+/// An automation command that arrives mid-scrub doesn't join the background scrub's undo step:
+/// the scrub ends first, and the rest of the drag changes nothing.
+#[test]
+fn an_automation_edit_mid_scrub_is_its_own_undo_step() {
+    let mut u = Ui::new(Session::new());
+    u.app.ui.right_tab = crate::state::RightTab::Prototype;
+    u.frame(vec![]);
+    let page = u.app.session.page().unwrap();
+    let background = |u: &Ui| match &u.app.session.doc().unwrap().node(page).unwrap().kind {
+        figcraft_doc::NodeKind::Page { prototype, .. } => prototype.background,
+        _ => panic!("the page"),
+    };
+    let pages = |u: &Ui| u.app.session.doc().unwrap().pages.len();
+    let (before, pages_before, steps) = (background(&u), pages(&u), undo_steps(&u));
+    let from = lead(&u, Id::unique("proto_bg_a"));
+    let m = Modifiers::NONE;
+    let press = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: m };
+    u.frame_with(vec![Event::PointerMoved(from), press(from, true)], m);
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 5.0 * k as f32, from.y))], m);
+    }
+    let scrubbed = background(&u);
+    assert!(scrubbed.a < before.a, "the scrub is live");
+    let (reply, rx) = std::sync::mpsc::channel();
+    u.app.control_queue.push(crate::ControlRequest {
+        roots: None,
+        id: json!("mid-scrub"),
+        method: "engine.execute".into(),
+        params: json!({"command": "page.add", "params": {}, "window": 0}),
+        reply,
+        state: Default::default(),
+    });
+    u.frame_with(vec![Event::PointerMoved(pos2(from.x - 55.0, from.y))], m);
+    assert!(rx.try_recv().expect("the control channel ran page.add").result.is_ok());
+    for k in 1..=5 {
+        u.frame_with(vec![Event::PointerMoved(pos2(from.x - 55.0 - 5.0 * k as f32, from.y))], m);
+    }
+    u.frame_with(vec![press(pos2(from.x - 80.0, from.y), false)], m);
+    u.frame(vec![]);
+    assert_eq!(background(&u), scrubbed, "the rest of the drag changes nothing");
+    assert_eq!(pages(&u), pages_before + 1);
+    assert_eq!(undo_steps(&u), steps + 2, "the scrub and the new page are separate steps");
+    u.app.run("edit.undo", json!({}));
+    assert_eq!((pages(&u), background(&u)), (pages_before, scrubbed), "undo takes back the new page alone");
+    u.app.run("edit.undo", json!({}));
+    assert_eq!(background(&u), before);
+}
+
+/// The picker's Hex field: a colour typed without alpha keeps the opacity, one with `FF` is opaque.
+#[test]
+fn the_picker_hex_field_keeps_opacity_unless_alpha_is_typed() {
+    let mut u = Ui::new(Session::new());
+    u.app.run("proto.settings", json!({"background": "#33669980"}));
+    u.ctx.data_mut(|d| d.insert_temp(Id::unique("cp_model"), 0usize));
+    u.app.open_picker(crate::colorpicker::PickerTarget::PrototypeBackground, None);
+    for _ in 0..3 {
+        u.frame(vec![]);
+    }
+    let page = u.app.session.page().unwrap();
+    let background = |u: &Ui| match &u.app.session.doc().unwrap().node(page).unwrap().kind {
+        figcraft_doc::NodeKind::Page { prototype, .. } => prototype.background.to_css_hex(),
+        _ => panic!("the page"),
+    };
+    for (typed, want) in [("112233", "#11223380"), ("112233FF", "#112233")] {
+        let hex = u.ctx.read_response(Id::unique("cp_hex").with("click")).expect("the Hex field").rect.center();
+        click(&mut u, hex);
+        u.frame(vec![Event::Text(typed.into())]);
+        key(&mut u, Key::Enter, Modifiers::NONE);
+        assert_eq!(background(&u), want, "typed {typed}");
+    }
+}
+
 /// The shared page colour row uses the sidebar's width without hiding either field.
 #[test]
 fn page_background_colour_and_opacity_fit_a_resized_sidebar() {
