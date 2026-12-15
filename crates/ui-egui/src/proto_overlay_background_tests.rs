@@ -12,6 +12,7 @@ use serde_json::json;
 
 use crate::colorpicker::PickerTarget;
 use crate::layers_drag_tests::Ui;
+use crate::plugin_panel_tests::draw_window;
 use crate::proto_editor::Slot;
 
 fn id(v: serde_json::Value) -> NodeId {
@@ -67,7 +68,7 @@ fn target(u: &Ui, btn: NodeId) -> PickerTarget {
     PickerTarget::OverlayBackground {
         slot: slot(btn),
         document: u.app.session.ds().unwrap().uid,
-        actions: crate::colorpicker::overlay_identity(doc, &slot(btn)).expect("an Open overlay action"),
+        owner: crate::colorpicker::OverlayOwner::for_node(doc, btn).unwrap(),
     }
 }
 
@@ -161,10 +162,10 @@ fn the_swatch_opens_the_picker_and_a_picked_colour_shows_behind_the_overlay() {
     let steps = undo_steps(&u);
     let at = swatch(&mut u, btn);
     click(&mut u, at);
-    let target = target(&u, btn);
-    assert_eq!(u.app.ui.picker, Some(target.clone()), "the swatch opens the picker on this background");
+    let opened = target(&u, btn);
+    assert_eq!(u.app.ui.picker, Some(opened.clone()), "the swatch opens the picker on this background");
     settle(&mut u);
-    assert_eq!(u.app.ui.picker, Some(target), "it stays open while the layer is selected");
+    assert_eq!(u.app.ui.picker, Some(opened), "it stays open while the layer is selected");
     assert_eq!(undo_steps(&u), steps, "opening it changes nothing");
 
     // A colour typed into the picker's hex field keeps the background's alpha.
@@ -177,6 +178,7 @@ fn the_swatch_opens_the_picker_and_a_picked_colour_shows_behind_the_overlay() {
     let red = background(&u, btn).expect("still a background");
     assert_eq!(red.to_rgba8(), Color::new(1.0, 0.0, 0.0, dim().a).to_rgba8());
     assert_eq!(undo_steps(&u), steps + 1, "one undo step");
+    assert_eq!(u.app.ui.picker, Some(target(&u, btn)), "the picker stays open through its own edit");
 
     // A drag of the picker's alpha changes only the alpha, as one more step.
     let alpha = rect_of(&u, Id::unique("cp_a").with("lead")).center();
@@ -260,37 +262,62 @@ fn undo_on_the_first_frame_the_interface_is_hidden_undoes_the_scrub() {
     u.frame(vec![pointer(pos2(from.x + 40.0, from.y), false)]);
 }
 
-/// Another window's frame during a held scrub (a detached window on another file redrawing) says
-/// nothing of the scrub's row: the drag stays one undo step.
+/// A detached window on another file, its Prototype panel showing with nothing selected, redraws
+/// during a held scrub: it neither closes this window's editor nor ends the scrub, so the row goes
+/// on responding until the release and the drag stays one undo step.
 #[test]
-fn another_windows_frame_leaves_a_held_scrub_alone() {
+fn a_detached_windows_frames_leave_a_held_scrub_alone() {
     let (mut u, _, _, btn) = setup();
-    u.app.session.execute("file.new", &json!({"name": "Other"})).unwrap();
-    u.app.session.active = 0;
-    settle(&mut u);
+    let first = u.app.session.active;
+    u.ctx.set_embed_viewports(false);
+    let win = crate::windows::open(&mut u.app, &u.ctx, None, None, None).unwrap();
+    u.app.run("doc.switch", json!({"index": first})).unwrap();
+    open_editor(&mut u, btn);
     let steps = undo_steps(&u);
-    let (from, _) = start_scrub(&mut u, btn);
-    for k in 6..=10 {
-        // The other window draws its file between this one's frames.
-        u.app.session.active = 1;
-        let id = egui::ViewportId::from_hash_of("other window");
-        let mut other = egui::RawInput { viewport_id: id, ..Default::default() };
-        other.viewports.insert(id, egui::ViewportInfo::default());
-        let _ = u.ctx.run_ui(other, |ui| {
-            crate::proto_panel::finish_lost_scrub(&mut u.app, ui.ctx(), false);
-            crate::proto_panel::finish_lost_scrub(&mut u.app, ui.ctx(), true);
-        });
-        u.app.session.active = 0;
-        u.frame(vec![Event::PointerMoved(pos2(from.x + 8.0 * k as f32, from.y))]);
+    let (from, mut last) = start_scrub(&mut u, btn);
+    for k in 1..=5 {
+        draw_window(&mut u, win);
+        u.frame(vec![Event::PointerMoved(pos2(from.x + 40.0 + 4.0 * k as f32, from.y))]);
+        let now = background(&u, btn).expect("a background").a;
+        assert!(now > last, "the row goes on responding after the other window's frame: {last} then {now}");
+        last = now;
     }
-    let held = background(&u, btn).expect("a background").a;
-    u.frame(vec![pointer(pos2(from.x + 80.0, from.y), false)]);
+    assert_eq!(crate::proto_panel::editor(&u.ctx), Some((btn, 0)), "this window's editor stays open");
+    u.frame(vec![pointer(pos2(from.x + 60.0, from.y), false)]);
     settle(&mut u);
     assert!(u.app.session.ds().unwrap().interaction.is_none());
     assert_eq!(undo_steps(&u), steps + 1, "the whole drag is one undo step");
-    assert!(held > dim().a);
     assert!(u.app.session.undo().unwrap());
     assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "one undo restores it");
+}
+
+#[test]
+fn a_detached_windows_control_requests_leave_a_held_scrub_alone() {
+    let (mut u, _, _, btn) = setup();
+    let first = u.app.session.active;
+    u.ctx.set_embed_viewports(false);
+    let win = crate::windows::open(&mut u.app, &u.ctx, None, None, None).unwrap();
+    let (_, _, other) = build(&mut u.app.session);
+    u.app.run("doc.switch", json!({"index": first})).unwrap();
+    open_editor(&mut u, btn);
+    let steps = undo_steps(&u);
+    let (from, _) = start_scrub(&mut u, btn);
+
+    // Hidden-window requests run with its file and the root egui context.
+    crate::windows::as_window(&mut u.app, win, |app| {
+        let mut control = |method, params| crate::control::handle(app, &u.ctx, method, &params).unwrap();
+        control("ui.set", json!({"protoEditor": [other, 0]}));
+        control("ui.key", json!({"key": "Escape"}));
+        control("ui.set", json!({"protoEditor": [other, 0]}));
+        control("ui.menu.invoke", json!({"id": "edit.delete"}));
+        assert!(app.session.doc().unwrap().node(other).expect("only the interaction was deleted").interactions.is_empty());
+    })
+    .unwrap();
+    assert_eq!(crate::proto_panel::editor(&u.ctx), Some((btn, 0)), "the original editor stays open");
+    assert!(u.app.session.ds().unwrap().interaction.is_some(), "the original drag is still held");
+    u.frame(vec![Event::PointerMoved(pos2(from.x + 60.0, from.y))]);
+    u.frame(vec![pointer(pos2(from.x + 60.0, from.y), false)]);
+    assert_eq!(undo_steps(&u), steps + 1);
 }
 
 /// The next edit after the editor closes under a scrub gets its own undo step.
@@ -414,6 +441,67 @@ fn the_picker_closes_with_its_editor() {
     crate::proto_panel::open_editor(&u.ctx, None);
     settle(&mut u);
     assert_eq!(u.app.ui.picker, None, "no picker for an editor that is gone");
+}
+
+/// Both Show/Hide UI and a window too narrow for the panel hide the open interaction editor.
+#[test]
+fn the_picker_closes_when_its_editor_is_hidden() {
+    for hide_ui in [true, false] {
+        let (mut u, _, _, btn) = setup();
+        let at = swatch(&mut u, btn);
+        click(&mut u, at);
+        assert_eq!(u.app.ui.picker, Some(target(&u, btn)));
+        if hide_ui {
+            u.frame(key(Key::Backslash, cmd()));
+            assert!(u.app.session.ds().unwrap().view.ui_hidden);
+        } else {
+            u.screen.x = 600.0;
+            u.frame(vec![]);
+            assert!(u.app.ui.narrow && u.app.ui.right_panel_rect.is_none());
+        }
+        assert_eq!(crate::proto_panel::editor(&u.ctx), Some((btn, 0)), "the editor stays open");
+        assert_eq!(u.app.ui.picker, None, "the hidden editor's picker closes");
+        assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()));
+    }
+}
+
+/// An edit of the picker's action made elsewhere, even one that changes only its background,
+/// dismisses the picker rather than have it write over that edit.
+#[test]
+fn the_picker_closes_when_its_action_is_replaced_elsewhere() {
+    let (mut u, _, _, btn) = setup();
+    let at = swatch(&mut u, btn);
+    click(&mut u, at);
+    assert_eq!(u.app.ui.picker, Some(target(&u, btn)));
+    u.app.run("node.set", json!({"ids": [btn], "props": {"name": "Open menu"}})).unwrap();
+    settle(&mut u);
+    assert_eq!(u.app.ui.picker, Some(target(&u, btn)), "renaming the layer keeps its interaction");
+    let blue = Color::from_hex("#0000FF80").unwrap();
+    let mut action = u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions[0].clone();
+    let Action::OpenOverlay { background: bg, .. } = &mut action else { panic!("{action:?}") };
+    *bg = Some(blue);
+    u.app.run("proto.action.set", json!({"ids": [btn], "index": 0, "path": [0], "action": action})).unwrap();
+    settle(&mut u);
+    assert_eq!(u.app.ui.picker, None, "a background set elsewhere dismisses the picker");
+    assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(blue.to_rgba8()), "and is kept");
+}
+
+/// The picker's interaction removed, and another moved into its index, dismisses it rather than
+/// leave it editing the other.
+#[test]
+fn the_picker_closes_when_its_interaction_is_removed() {
+    let (mut u, _, _, btn) = setup();
+    // Even the action's background is identical in the interaction that moves into its slot.
+    let action = u.app.session.doc().unwrap().node(btn).unwrap().interactions[0].actions[0].clone();
+    u.app.run("proto.interaction.add", json!({"id": btn, "trigger": {"type": "onClick"}, "action": action})).unwrap();
+    settle(&mut u);
+    let at = swatch(&mut u, btn);
+    click(&mut u, at);
+    assert_eq!(u.app.ui.picker, Some(target(&u, btn)));
+    u.app.run("proto.interaction.remove", json!({"ids": [btn], "index": 0})).unwrap();
+    settle(&mut u);
+    assert_eq!(u.app.ui.picker, None, "the picker was for the interaction removed");
+    assert_eq!(background(&u, btn).map(|c| c.to_rgba8()), Some(dim().to_rgba8()), "the one now in its place keeps its own background");
 }
 
 #[test]

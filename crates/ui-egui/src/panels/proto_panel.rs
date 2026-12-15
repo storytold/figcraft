@@ -20,35 +20,36 @@ use crate::right::{menu_item, menu_popup, row};
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{self, FIELD_H, FieldEdit, Lead, PAD};
 
-/// The interaction whose editor popover is open: (layer, index).
-fn editor_id() -> Id {
-    Id::unique("proto_editor")
+/// The interaction whose editor popover is open in the current window: (layer, index). Each
+/// window has its own, so one window's Prototype panel doesn't close another's editor.
+fn editor_id(viewport: egui::ViewportId) -> Id {
+    Id::unique("proto_editor").with(viewport)
 }
 
 pub fn open_editor(ctx: &egui::Context, target: Option<(NodeId, usize)>) {
+    open_editor_in(ctx, ctx.viewport_id(), target);
+}
+
+/// A control request can address a hidden window from outside its frame.
+pub(crate) fn open_editor_in(ctx: &egui::Context, viewport: egui::ViewportId, target: Option<(NodeId, usize)>) {
+    let id = editor_id(viewport);
     ctx.data_mut(|d| match target {
         Some(t) => {
-            d.insert_temp(editor_id(), t);
+            d.insert_temp(id, t);
         }
         None => {
-            d.remove::<(NodeId, usize)>(editor_id());
+            d.remove::<(NodeId, usize)>(id);
         }
     });
 }
 
 pub fn editor(ctx: &egui::Context) -> Option<(NodeId, usize)> {
-    ctx.data(|d| d.get_temp(editor_id()))
+    editor_in(ctx, ctx.viewport_id())
 }
 
-/// The area the interaction editor popover is drawn in.
-fn editor_area() -> Id {
-    Id::unique("proto_editor_area")
-}
-
-/// Where the interaction editor popover was last drawn, while it is open.
-pub(crate) fn editor_rect(ctx: &egui::Context) -> Option<Rect> {
-    editor(ctx)?;
-    ctx.memory(|m| m.area_rect(editor_area()))
+fn editor_in(ctx: &egui::Context, viewport: egui::ViewportId) -> Option<(NodeId, usize)> {
+    let id = editor_id(viewport);
+    ctx.data(|d| d.get_temp(id))
 }
 
 /// The undo label of an overlay background's opacity scrub.
@@ -91,12 +92,15 @@ fn note_scrub(ctx: &egui::Context, document: u64, slot: &Slot, keep: bool) {
 /// closes the editor (`drawn_this_frame`), after the panels drew it this frame if it still shows.
 pub(crate) fn finish_lost_scrub(app: &mut FigApp, ctx: &egui::Context, drawn_this_frame: bool) {
     let Some(scrub) = ctx.data(|d| d.get_temp::<OvbgScrub>(ovbg_scrub_id())) else { return };
-    if scrub.viewport != ctx.viewport_id() {
+    if scrub.viewport != crate::windows::viewport(app.windows.current) {
         return;
     }
     let now = ctx.cumulative_pass_nr();
-    let drawn = if drawn_this_frame { scrub.pass >= now } else { scrub.pass + 1 >= now };
-    let shown = drawn && app.session.ds().is_ok_and(|d| d.uid == scrub.document) && editor(ctx) == Some((scrub.slot.node, scrub.slot.k));
+    // A shortcut addressed to this window from outside its frame can close its editor,
+    // but the other viewport's pass number says nothing about this row.
+    let drawn = ctx.viewport_id() != scrub.viewport || if drawn_this_frame { scrub.pass >= now } else { scrub.pass + 1 >= now };
+    let shown =
+        drawn && app.session.ds().is_ok_and(|d| d.uid == scrub.document) && editor_in(ctx, scrub.viewport) == Some((scrub.slot.node, scrub.slot.k));
     if shown {
         return;
     }
@@ -118,13 +122,13 @@ pub fn delete_selected_interaction(app: &mut FigApp, ctx: &egui::Context) -> boo
     if app.ui.right_tab != crate::RightTab::Prototype {
         return false;
     }
-    let Some((node, index)) = editor(ctx) else { return false };
+    let viewport = crate::windows::viewport(app.windows.current);
+    let Some((node, index)) = editor_in(ctx, viewport) else { return false };
     let Ok(ds) = app.session.ds() else { return false };
+    open_editor_in(ctx, viewport, None);
     if ds.doc.node(node).and_then(|n| n.interactions.get(index)).is_none() {
-        open_editor(ctx, None);
         return false;
     }
-    open_editor(ctx, None);
     // Delete went to the interaction, so a later one doesn't go to the Pages list.
     app.ui.pages_focus = None;
     let ids = targets_for(app, node);
@@ -134,11 +138,15 @@ pub fn delete_selected_interaction(app: &mut FigApp, ctx: &egui::Context) -> boo
 
 /// Close the interaction editor if open. Returns true if it was open.
 pub fn close_editor(ctx: &egui::Context) -> bool {
+    close_editor_in(ctx, ctx.viewport_id())
+}
+
+pub(crate) fn close_editor_in(ctx: &egui::Context, viewport: egui::ViewportId) -> bool {
     if capturing(ctx) || crate::variable_ui::picker_open(ctx) {
         return false;
     }
-    if editor(ctx).is_some() {
-        open_editor(ctx, None);
+    if editor_in(ctx, viewport).is_some() {
+        open_editor_in(ctx, viewport, None);
         true
     } else {
         false
@@ -762,7 +770,7 @@ fn editor_popover(app: &mut FigApp, ctx: &egui::Context, popover: InteractionPop
     let x = crate::popover::beside_panel(panel, width, 8.0, app.ui.mirrored);
     let pos = pos2(x, y.min(screen.max.y - 420.0).max(screen.min.y + 48.0));
     let mut close = false;
-    egui::Area::new(editor_area()).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+    let area = egui::Area::new(Id::unique("proto_editor_area")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::new()
             .fill(t.panel)
             .stroke(Stroke::new(1.0, t.border))
@@ -803,6 +811,8 @@ fn editor_popover(app: &mut FigApp, ctx: &egui::Context, popover: InteractionPop
     });
     if close {
         open_editor(ctx, None);
+    } else {
+        app.ui.proto_editor_rect = Some(area.response.rect);
     }
 }
 
@@ -1190,8 +1200,8 @@ pub(crate) fn action_fields(app: &mut FigApp, ui: &mut Ui, doc: &Document, page:
                 row(ui, 32.0, |ui| {
                     let sw = widgets::swatch(ui, &Paint::solid(bg), 16.0);
                     let document = app.session.ds().map_or(0, |d| d.uid);
-                    if let Some(actions) = crate::colorpicker::overlay_identity(doc, slot) {
-                        let target = crate::colorpicker::PickerTarget::OverlayBackground { slot: slot.clone(), document, actions };
+                    if let Some(owner) = crate::colorpicker::OverlayOwner::for_node(doc, slot.node) {
+                        let target = crate::colorpicker::PickerTarget::OverlayBackground { slot: slot.clone(), document, owner };
                         app.picker_control(target, &sw);
                     }
                     if let Some(h) = widgets::text_field(ui, slot.id("proto_ovbg"), &bg.to_hex(), 96.0, "")

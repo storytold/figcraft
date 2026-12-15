@@ -1,6 +1,8 @@
 //! The colour picker popover: paint type, saturation/brightness square, hue and alpha sliders,
 //! hex and RGB fields, gradient stops, image and pattern fills and document colours.
 
+use std::sync::Arc;
+
 use egui::{Align2, Color32, CornerRadius, Id, Mesh, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_color::{
     BlendMode, Color, ColorStop, Gradient, GradientKind, Hsb, ImageFilters, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternAlign, PatternPaint,
@@ -59,13 +61,11 @@ pub enum PickerTarget {
     },
     /// The background behind an Open overlay action's overlay: the action at `slot` of a layer's
     /// interaction, written with `proto.action.set` as the panel's hex field does. It belongs to
-    /// `document` (its uid), the interaction editor open on that interaction, and `actions` (that
-    /// interaction's actions as it was opened, as [`overlay_identity`] gives them): another action
-    /// taking that place dismisses it.
+    /// `document` (its uid) and the interaction editor open on that interaction.
     OverlayBackground {
         slot: crate::proto_editor::Slot,
         document: u64,
-        actions: Vec<figcraft_doc::proto::Action>,
+        owner: OverlayOwner,
     },
     /// A colour field of a plugin's panel or parameters form. A drag only shows `pending`; the
     /// plugin hears of the colour when the drag ends.
@@ -74,6 +74,23 @@ pub enum PickerTarget {
         control: String,
         pending: Option<String>,
     },
+}
+
+/// The layer snapshot after the picker's last accepted edit. Interactions have no persistent id,
+/// so a change to the list can put a different interaction or action in the same slot.
+#[derive(Clone, Debug)]
+pub struct OverlayOwner(Arc<figcraft_doc::Node>);
+
+impl OverlayOwner {
+    pub(crate) fn for_node(doc: &figcraft_doc::Document, id: NodeId) -> Option<Self> {
+        doc.node_arc(id).cloned().map(Self)
+    }
+}
+
+impl PartialEq for OverlayOwner {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0.interactions == other.0.interactions
+    }
 }
 
 /// The paints of colour style `id`.
@@ -130,7 +147,7 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
             let ink = app.session.tool.ink(*tool)?;
             Some(Paint::solid(ink.color.unwrap_or(figcraft_engine::tools::PENCIL_STROKE.0)))
         }
-        PickerTarget::OverlayBackground { slot, document, actions } => match owned_overlay(app, slot, *document, actions)? {
+        PickerTarget::OverlayBackground { slot, document, owner } => match owned_overlay(app, slot, *document, owner)? {
             figcraft_doc::proto::Action::OpenOverlay { background, .. } => background.map(Paint::solid),
             _ => None,
         },
@@ -182,8 +199,8 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
             let c = paint.solid_color().unwrap_or(Color::BLACK);
             ("tool.ink", json!({"tool": tool.id(), "color": c.to_css_hex()}))
         }
-        PickerTarget::OverlayBackground { slot, document, actions } => {
-            let mut action = owned_overlay(app, slot, *document, actions)?;
+        PickerTarget::OverlayBackground { slot, document, owner } => {
+            let mut action = owned_overlay(app, slot, *document, owner)?.clone();
             let figcraft_doc::proto::Action::OpenOverlay { background: Some(bg), .. } = &mut action else { return None };
             *bg = paint.solid_color().unwrap_or(*bg);
             crate::proto_editor::set_action_command(app, slot, &action)
@@ -191,48 +208,18 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
     })
 }
 
-/// What an overlay background picker holds on to: all the actions of `slot`'s interaction, with
-/// the background of the one at `slot` (the only thing the picker changes) left out. Any other
-/// change to them — that action moved, removed or replaced, even by one that differs only in its
-/// background — tells another action may now be at `slot`.
-pub(crate) fn overlay_identity(doc: &figcraft_doc::Document, slot: &crate::proto_editor::Slot) -> Option<Vec<figcraft_doc::proto::Action>> {
-    let mut actions = doc.node(slot.node)?.interactions.get(slot.k)?.actions.clone();
-    match action_at_mut(&mut actions, &slot.path)? {
-        figcraft_doc::proto::Action::OpenOverlay { background, .. } => *background = None,
-        _ => return None,
-    }
-    Some(actions)
-}
-
-/// The action `path` points to (`[action, block, action, …]`, as `action_at` reads it).
-fn action_at_mut<'a>(actions: &'a mut [figcraft_doc::proto::Action], path: &[usize]) -> Option<&'a mut figcraft_doc::proto::Action> {
-    let (last, rest) = path.split_last()?;
-    let mut list = actions;
-    for pair in rest.chunks(2) {
-        let [a, b] = pair else { return None };
-        match list.get_mut(*a)? {
-            figcraft_doc::proto::Action::Conditional { blocks } => list = &mut blocks.get_mut(*b)?.actions,
-            _ => return None,
-        }
-    }
-    list.get_mut(*last)
-}
-
-/// The action at `slot` of the open file, while that file is `document` and the actions are still
-/// the ones the picker was opened on (`identity`): not another moved, replaced or changed into its
-/// place.
-fn owned_overlay(
+/// The action at the picker's slot while it still belongs to the same file and interaction.
+fn owned_overlay<'a>(
     app: &FigApp,
     slot: &crate::proto_editor::Slot,
     document: u64,
-    identity: &[figcraft_doc::proto::Action],
-) -> Option<figcraft_doc::proto::Action> {
+    owner: &'a OverlayOwner,
+) -> Option<&'a figcraft_doc::proto::Action> {
     let ds = app.session.ds().ok()?;
-    if ds.uid != document || overlay_identity(&ds.doc, slot)?.as_slice() != identity {
+    if ds.uid != document || OverlayOwner::for_node(&ds.doc, slot.node)? != *owner {
         return None;
     }
-    let it = ds.doc.node(slot.node)?.interactions.get(slot.k)?;
-    figcraft_engine::cmd::proto_actions::action_at(&it.actions, &slot.path).cloned()
+    figcraft_engine::cmd::proto_actions::action_at(&owner.0.interactions.get(slot.k)?.actions, &slot.path)
 }
 
 /// Write `paint` to the target. `live` edits are part of an ongoing drag.
@@ -246,12 +233,28 @@ fn write(app: &mut FigApp, target: &PickerTarget, paint: &Paint, live: bool) {
         app.ui.picker = Some(PickerTarget::PluginField { plugin, control, pending: live.then_some(hex) });
         return;
     }
+    // Multiple picker controls can write in one frame. Read the owner from the open picker so
+    // each write is checked against the last successful one, including earlier writes this frame.
+    let write_target = if let PickerTarget::OverlayBackground { slot, document, .. } = target {
+        let Some(open @ PickerTarget::OverlayBackground { slot: own_slot, document: own_doc, .. }) = &app.ui.picker else { return };
+        if slot != own_slot || document != own_doc {
+            return;
+        }
+        open
+    } else {
+        target
+    };
+    let Some((cmd, params)) = paint_command(app, write_target, paint) else { return };
     if live {
         let _ = app.session.begin_interaction("Color");
     }
-    let Some((cmd, params)) = paint_command(app, target, paint) else { return };
     if let Err(e) = app.session.execute(cmd, &params) {
         app.toast(e.to_string());
+    } else if let PickerTarget::OverlayBackground { slot, .. } = target
+        && let Some(PickerTarget::OverlayBackground { owner, .. }) = &mut app.ui.picker
+        && let Some(result) = app.session.doc().ok().and_then(|doc| OverlayOwner::for_node(doc, slot.node))
+    {
+        *owner = result;
     }
     // Drag previews (`live`) are not choices: a drag records only the colour it ends on. Not "an
     // interaction is open": editing text holds one, and its colour clicks are choices.
@@ -1259,17 +1262,19 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
         PickerTarget::Paint { ids, .. } | PickerTarget::Effect { ids, .. } => !same_layers(ids, &app.session.selection()),
         PickerTarget::TextRange { id, .. } => !app.session.selection().contains(id),
         // An overlay background's picker belongs to its file and the interaction editor it was
-        // opened from: another tab, or that editor closed, dismisses it. A colour drag held open
-        // in the file it came from is committed there.
-        // Another action moved, replaced or changed into its place: `current_paint` finds none.
+        // opened from: another tab, or that editor closed or out of view (the interface hidden),
+        // dismisses it. A colour drag held open in the file it came from is committed there.
+        // A change to its layer's interactions made elsewhere: `current_paint` finds none.
         PickerTarget::OverlayBackground { slot, document, .. } => {
-            let own_file = matches!(app.session.ds(), Ok(d) if d.uid == *document);
-            if !own_file {
+            let Some(ds) = app.session.ds().ok().filter(|d| d.uid == *document) else {
                 finish_document(app, *document);
                 clear_picker_ui(app);
                 return;
-            }
-            !app.session.selection().contains(&slot.node) || crate::proto_panel::editor(ctx) != Some((slot.node, slot.k))
+            };
+            ds.view.ui_hidden
+                || app.ui.proto_editor_rect.is_none()
+                || !ds.selection.contains(&slot.node)
+                || crate::proto_panel::editor(ctx) != Some((slot.node, slot.k))
         }
         PickerTarget::Ink { tool } => *tool != app.session.tool.tool,
         _ => false,
@@ -1295,7 +1300,7 @@ fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     // An overlay background is edited in the interaction editor, which sits beside the Design
     // panel: the picker goes beside that editor rather than over it.
     let editor = match &target {
-        PickerTarget::OverlayBackground { .. } => crate::proto_panel::editor_rect(ctx),
+        PickerTarget::OverlayBackground { .. } => app.ui.proto_editor_rect,
         _ => None,
     };
     let open = match (beside, editor) {

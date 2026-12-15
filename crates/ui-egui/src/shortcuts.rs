@@ -503,7 +503,7 @@ pub fn run_binding(app: &mut FigApp, id: &str) {
     match id {
         "select.none" => {
             if let Some(ctx) = app.ui_context.clone()
-                && crate::proto_panel::close_editor(&ctx)
+                && crate::proto_panel::close_editor_in(&ctx, crate::windows::viewport(app.windows.current))
             {
                 crate::proto_panel::finish_lost_scrub(app, &ctx, true);
                 return;
