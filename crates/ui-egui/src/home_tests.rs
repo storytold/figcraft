@@ -254,6 +254,29 @@ fn home_search_finds_current_text_on_other_pages_once_per_design() {
     assert!(has_text(&shapes(&mut u), "Open files"));
 }
 
+/// Text kept only in the library store (an imported component on no canvas) doesn't find its design;
+/// once it is on a page, the design is listed once.
+#[test]
+fn home_search_skips_text_held_only_in_the_library_store() {
+    let mut session = Session::new();
+    session.execute("file.rename", &json!({"name": "Wireframes"})).unwrap();
+    session.execute("page.add", &json!({})).unwrap();
+    let second = session.page().unwrap();
+    let label = session.execute("node.create", &json!({"type": "text", "text": "Juniper Quay"})).unwrap();
+    let label = figcraft_engine::params::id_of(&label["id"]).unwrap();
+    let doc = session.doc_mut().unwrap();
+    let store = doc.ensure_library_store();
+    doc.reparent(label, store, None).unwrap();
+    let mut u = Ui::new(session);
+    u.app.ui.home = true;
+    u.app.ui.home_view.file_query = "juniper quay".into();
+    assert!(has_text(&settle(&mut u), "No files or templates match your search"));
+
+    u.app.session.doc_mut().unwrap().reparent(label, second, None).unwrap();
+    let s = shapes(&mut u);
+    assert_eq!(texts(&s).into_iter().filter(|(name, pos, _)| name == "Wireframes" && pos.y > 90.0).count(), 1);
+}
+
 #[test]
 fn home_search_shows_a_saved_files_preview() {
     let dir = std::env::temp_dir().join(format!("figcraft-home-search-preview-{}", std::process::id()));

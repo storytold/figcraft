@@ -472,9 +472,7 @@ fn open_files(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> usize {
     let mut switch = None;
     for (i, d) in app.session.docs.iter().enumerate() {
         let detail = d.path.as_deref().unwrap_or_default();
-        let matches = query.is_empty()
-            || file_matches(&d.doc.name, detail, query)
-            || (d.doc.kind.is_design() && d.doc.nodes().filter_map(|n| n.kind.text()).any(|text| text.characters.to_lowercase().contains(query)));
+        let matches = query.is_empty() || file_matches(&d.doc.name, detail, query) || (d.doc.kind.is_design() && page_text_matches(&d.doc, query));
         if !matches {
             continue;
         }
@@ -499,6 +497,16 @@ fn open_files(app: &mut FigApp, ui: &mut Ui, t: &Tokens, query: &str) -> usize {
         app.ui.home = false;
     }
     count
+}
+
+/// Whether a text layer on one of `doc`'s pages has `query` (lower case). The library store holds
+/// imported components that are on no canvas, so it is left out.
+fn page_text_matches(doc: &figcraft_doc::Document, query: &str) -> bool {
+    doc.pages
+        .iter()
+        .flat_map(|p| doc.subtree(*p))
+        .filter_map(|id| doc.node(id)?.kind.text())
+        .any(|text| text.characters.to_lowercase().contains(query))
 }
 
 /// The file joined from the home screen (a code, or one of your online files) opened in a tab of
