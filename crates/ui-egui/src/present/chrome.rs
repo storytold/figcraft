@@ -231,7 +231,7 @@ fn full(app: &mut FigApp, ui: &mut Ui, pres: &mut Presenter, host: Host) -> Opti
     let mut action = None;
     // Typing a reply to a comment keeps the keys from the prototype, and so does the link notice
     // while it shows; Shift+C shows the comments.
-    let typing = crate::a11y::field_focused(&ctx) || pres.link_notice.is_some();
+    let typing = super::player::typing_elsewhere(&ctx) || pres.link_notice.is_some();
     if !typing && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::C)) {
         action = Some(BarAction::Comments);
     }
@@ -884,7 +884,7 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let canvas = app.canvas.rect;
     let style = ctx.global_style();
-    let typing = ds.text_edit.is_some() || crate::a11y::field_focused(ctx);
+    let typing = ds.text_edit.is_some() || super::player::typing_elsewhere(ctx);
     let can_pop = pops_out(ctx);
     let windowed = pane.window && can_pop;
     let chrome = Chrome {
