@@ -208,7 +208,8 @@ fn inspect_export(app: &mut FigApp, ui: &mut Ui, doc: &Document, uid: u64, sel: 
     let t = Tokens::get(ui.ctx());
     widgets::separator(ui);
     let store = Id::unique("inspect_one_off_exports");
-    let mut all: OneOffExports = ui.data(|d| d.get_temp(store)).unwrap_or_default();
+    // Taken out while drawing and put back after, not copied each frame.
+    let mut all: OneOffExports = ui.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<OneOffExports>(store)));
     let list = all.0.entry((uid, first)).or_default();
     if widgets::section_header(ui, tr("Export"), &[(Icon::Plus, tr("Add export setting"))], list.is_empty()).is_some() {
         // A scale step up from the last, as in the Design tab; the file name says the scale itself.
@@ -230,12 +231,11 @@ fn inspect_export(app: &mut FigApp, ui: &mut Ui, doc: &Document, uid: u64, sel: 
         (1, Some(n)) => trf("Export {name}", &[("name", &n.name)]),
         (k, _) => crate::i18n::trn("Export {n} layers", k, &[]),
     };
-    let export = !list.is_empty() && crate::export_panel::wide_button(ui, &label);
-    let settings = list.clone();
+    let export = (!list.is_empty() && crate::export_panel::wide_button(ui, &label)).then(|| list.clone());
     // A closed document's settings go with it (a reopened one has a new uid).
     all.0.retain(|(u, _), v| !v.is_empty() && app.session.docs.iter().any(|d| d.uid == *u));
     ui.data_mut(|d| d.insert_temp(store, all));
-    if export {
+    if let Some(settings) = export {
         export_one_off(app, sel, &settings, MAX_ZIP_BYTES);
     }
 }
@@ -389,17 +389,22 @@ fn export_one_off(app: &mut FigApp, ids: &[NodeId], settings: &[ExportSetting], 
     });
 }
 
-/// Write `bytes` as a new file at `path`. A file already there is kept: the open fails with
-/// `AlreadyExists` and nothing is written. A write that fails part way removes what it wrote.
+/// Write `bytes` as a new file at `path`, whole or not at all: they go into a hidden staging file
+/// beside it, which is then linked in under `path` in one step that fails (`AlreadyExists`) when
+/// a file is already there, so that file is kept. Only the staging file is ever removed.
 fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-    let written = file.write_all(bytes);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let staging = path.with_file_name(format!(".{name}.{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    // Created new, so what is removed below is always this call's own file.
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&staging)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    if written.is_err() {
-        let _ = std::fs::remove_file(path);
-    }
-    written
+    let published = written.and_then(|()| std::fs::hard_link(&staging, path));
+    let _ = std::fs::remove_file(&staging);
+    published
 }
 
 /// Rename the `files` (paths in one folder) that would stand where another one's folder goes

@@ -283,6 +283,34 @@ fn the_size_and_format_controls_are_named() {
 }
 
 #[test]
+fn a_focused_key_field_stays_a_password_input() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut time = 0.0;
+    let mut frame = |events: Vec<egui::Event>| {
+        time += 1.0 / 60.0;
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
+        let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+        ctx.run_ui(input, |ui| {
+            crate::widgets::secret_field_named(ui, egui::Id::new("key"), "sk-secret", 200.0, "API key");
+        })
+        .platform_output
+        .accesskit_update
+        .expect("an AccessKit update")
+    };
+    let field = frame(vec![]).nodes.iter().map(|(_, n)| n).find(|n| n.label() == Some("API key")).map(centre).expect("the key field");
+    let press = |pressed| egui::Event::PointerButton { pos: field, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(vec![egui::Event::PointerMoved(field), press(true)]);
+    frame(vec![press(false)]);
+    frame(vec![]);
+    let tree = frame(vec![]);
+    let focused = tree.nodes.iter().find(|(id, _)| *id == tree.focus).map(|(_, n)| n).expect("the focused node");
+    assert_eq!(focused.role(), Role::PasswordInput);
+    assert_eq!(focused.label(), Some("API key"));
+    assert!(focused.value().is_none_or(|v| !v.contains("sk-secret")), "{:?}", focused.value());
+}
+
+#[test]
 fn a_file_already_there_is_never_written_over() {
     let dir = folder("write-new");
     let path = dir.join("Badge.svg");
@@ -293,6 +321,13 @@ fn a_file_already_there_is_never_written_over() {
     assert_eq!(std::fs::read(&path).unwrap(), b"edited by hand");
     super::write_new(&dir.join("Badge.png"), b"png").unwrap();
     assert_eq!(std::fs::read(dir.join("Badge.png")).unwrap(), b"png");
+    // A write that can't finish (no folder to stage in) leaves nothing at the path.
+    assert!(super::write_new(&dir.join("missing").join("Badge.png"), b"png").is_err());
+    assert!(!dir.join("missing").join("Badge.png").exists());
+    // Only the two files: no staging file is left behind, whether the write was kept out or done.
+    let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["Badge.png", "Badge.svg"]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
