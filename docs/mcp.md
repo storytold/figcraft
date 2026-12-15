@@ -2119,19 +2119,27 @@ most when it can't be reached).
   dropped: [`from`'s copies nothing used before the swap, which it removed rather than moved: a
   component imported but not placed, or whose instances were deleted; a variable imported but not
   bound], removed (nothing of `from` was left, so it was removed)}`.
-- To keep some components on `from`, review the matches first: `library.swapMatches {from, to}`
-  changes nothing and answers `{components: [{id, name, target, missing}], unmatched}`, one entry
-  per component (or set) of `from` that this file's instances show and `to` publishes under the
-  same name. `missing` lists the variants placed here that `to`'s set of that name lacks; those
-  instances stay on `from`. Then pass the ids to keep in the swap:
-  `library.swap {from, to, components: [<Button's id>]}` moves only Button's instances (a unique
-  name works too), leaves Badge on `from` and leaves style and variable links alone; one undo
-  step. `components: []` moves nothing and adds no undo step; an id that isn't one of the
-  matches is refused. Without `components` the swap is the full one above. Pass the review back as
-  `expect: <library.swapMatches's answer>` to swap only what was reviewed: when the matches are no
-  longer those (a component placed since, or `to` published again), nothing is swapped, no undo
-  step is added, and the answer is `{changed: true, review: <the current answer>}`. The libraries view's
-  swap button opens the same review: uncheck a match, then Swap.
+- To keep some of `from`'s assets, review the matches first: `library.swapMatches {from, to}`
+  changes nothing and answers `{components: [{id, name, target, missing}], styles: [{id, name,
+  type, target}], variables: [{id, name, target}], unmatched}`: each component (or set) of `from`
+  this file's instances show, each style of `from` its layers link and each variable of `from` they
+  bind (or its own variables read), that `to` publishes under the same name. `missing` lists the
+  variants placed here that `to`'s set of that name lacks; those instances stay on `from`. Then
+  name what to move in the swap: `library.swap {from, to, components: [<Button's id>]}` moves
+  only Button's instances (a unique name works too) and leaves Badge, every style link and every
+  variable binding on `from`; `styles` and `variables` take the ids the review gives the same way.
+  A list left out moves none of its kind; with all of them empty nothing moves and no undo step is
+  added; an id that isn't one of the matches is refused. Without any of the three lists the swap is
+  the full one above. It is one undo step either way.
+- Pass the review back as `expect: <library.swapMatches's answer>` to swap only what was
+  reviewed. The swap compares it with the answer it gets now, from the same copy of `to` it
+  applies, and when the answer differs it swaps nothing, adds no undo step and answers `{changed:
+  true, review: <the current answer>}`. The answer changes when a match appears or goes (the first
+  instance of Badge placed since the review, a layer newly linking a style of `from`, `to`
+  publishing Badge), or when a match's `target` or `missing` changes. It doesn't change for one
+  more instance of a component already listed, or for a publish of `to` that leaves every match
+  as it was, so those go ahead. The libraries view's swap button opens the same review: uncheck
+  what should stay, then Swap.
 - `library.relink {library? (an enabled library; all of them when omitted)}` links the frames a REST
   import made of instances of library components: each keeps its component's library key, and
   becomes an instance of the component with that key in the library (published from a REST import

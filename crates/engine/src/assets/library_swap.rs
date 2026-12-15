@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use figcraft_doc::anim::motion::{ClipStyle, NodeMotion};
-use figcraft_doc::{Document, ImportedRecord, LibraryManifest, NodeId, NodeKind, PublishedLibrary, StyleKind, VariableValue};
+use figcraft_doc::{Document, LibraryManifest, NodeId, NodeKind, PublishedLibrary, StyleKind, VariableValue};
 use serde_json::Value;
 
 use crate::cmd::component::{main_of, swap_instance};
@@ -81,17 +81,69 @@ pub(crate) fn missing_variants(doc: &Document, placed: &BTreeSet<NodeId>, a_root
         .collect()
 }
 
-/// Local style id → the library's style id, matched by name and type (the rest go to `out.unmatched`).
-fn match_styles(doc: &Document, recs: &[ImportedRecord], m: &LibraryManifest, out: &mut Swapped) -> BTreeMap<String, String> {
+/// Whether `id` is outside the library store (the document's own layers, not library copies).
+fn outside(doc: &Document, id: NodeId) -> bool {
+    doc.library_store().is_none_or(|s| doc.page_of(id) != Some(s))
+}
+
+/// A's style id → B's: the styles of A the document's own layers link to, matched by name and
+/// type (the rest go to `unmatched`).
+pub(crate) fn match_styles(doc: &Document, from: &str, m: &LibraryManifest, unmatched: &mut Vec<String>) -> BTreeMap<String, String> {
+    let linked: BTreeSet<&String> = doc.nodes().filter(|n| outside(doc, n.id)).flat_map(style_links).collect();
     let mut keys = BTreeMap::new();
-    for r in recs {
+    for r in doc.libraries.styles.iter().filter(|r| r.library == from && linked.contains(&r.local)) {
         let Some(st) = doc.style(&r.local) else { continue };
         let kind = st.kind.type_name();
         match m.styles.iter().find(|x| x.published && x.name == st.name && x.kind == kind) {
             Some(x) => {
                 keys.insert(r.local.clone(), x.id.clone());
             }
-            None => out.unmatched.push(format!("style {}", st.name)),
+            None => unmatched.push(format!("style {}", st.name)),
+        }
+    }
+    keys
+}
+
+/// The id of `to`'s published collection named `name`.
+fn published_collection(to: &PublishedLibrary, name: &str) -> Option<String> {
+    let m = &to.manifest;
+    to.doc.variables.collections.iter().find(|c| c.name == name && m.collection(&c.id).is_some_and(|x| x.published)).map(|c| c.id.clone())
+}
+
+/// `name` of variable `id` as "collection/variable".
+pub(crate) fn variable_name(doc: &Document, id: &str) -> Option<String> {
+    let v = doc.variables.get_by_id(id)?;
+    Some(format!("{}/{}", doc.variables.collection_by_id(&v.collection).map(|c| c.name.as_str()).unwrap_or_default(), v.name))
+}
+
+/// A's variable id → B's: the variables of A the document's own layers bind or its own variables
+/// alias or calculate from, matched by collection, name and type (the rest go to `unmatched`).
+pub(crate) fn match_variables(doc: &Document, from: &str, to: &PublishedLibrary, unmatched: &mut Vec<String>) -> BTreeMap<String, String> {
+    let remote: BTreeSet<&String> = doc.libraries.variables.iter().map(|r| &r.local).collect();
+    let aliases = doc
+        .variables
+        .variables
+        .iter()
+        .filter(|v| !remote.contains(&v.id))
+        .flat_map(|v| v.values.values())
+        .flat_map(|x| x.references().into_iter().cloned());
+    let used: BTreeSet<String> = doc.nodes().filter(|n| outside(doc, n.id)).flat_map(|n| n.bound_variables().cloned()).chain(aliases).collect();
+    let mut keys = BTreeMap::new();
+    for r in doc.libraries.variables.iter().filter(|r| r.library == from && used.contains(&r.local)) {
+        let Some(v) = doc.variables.get_by_id(&r.local) else { continue };
+        let cname = doc.variables.collection_by_id(&v.collection).map(|c| c.name.clone()).unwrap_or_default();
+        let found = published_collection(to, &cname).and_then(|c| {
+            to.doc
+                .variables
+                .variables
+                .iter()
+                .find(|x| x.collection == c && x.name == v.name && x.kind == v.kind && to.manifest.variable(&x.id).is_some_and(|y| y.published))
+        });
+        match found {
+            Some(x) => {
+                keys.insert(r.local.clone(), x.id.clone());
+            }
+            None => unmatched.push(format!("variable {cname}/{}", v.name)),
         }
     }
     keys
@@ -174,9 +226,17 @@ pub fn swap_library(doc: &mut Document, from: &str, to: &PublishedLibrary) -> Re
     swap(doc, from, to, None)
 }
 
-/// With reviewed pairs, move only those components and leave independent style and variable links alone.
-pub(crate) fn swap(doc: &mut Document, from: &str, to: &PublishedLibrary, selected: Option<Vec<(NodeId, NodeId)>>) -> Result<Swapped> {
-    let components_only = selected.is_some();
+/// What a reviewed swap moves: (A's component root, B's component) pairs, and A's style and
+/// variable ids. The rest of A stays.
+#[derive(Debug, Default)]
+pub(crate) struct Selection {
+    pub components: Vec<(NodeId, NodeId)>,
+    pub styles: BTreeSet<String>,
+    pub variables: BTreeSet<String>,
+}
+
+/// With a reviewed selection, move only what it names; without, every match.
+pub(crate) fn swap(doc: &mut Document, from: &str, to: &PublishedLibrary, selected: Option<Selection>) -> Result<Swapped> {
     let m = &to.manifest;
     if m.id == from {
         return Err(EngineError::Other("that is the same library".into()));
@@ -188,13 +248,12 @@ pub(crate) fn swap(doc: &mut Document, from: &str, to: &PublishedLibrary, select
     let mut out = Swapped::default();
     let kept: BTreeSet<String> = copies_of(doc, from).into_iter().map(|(id, _)| id).collect();
     out.dropped = before.into_iter().filter(|(id, _)| !kept.contains(id)).map(|(_, name)| name).collect();
-    let store = doc.library_store();
-    let outside = |d: &Document, id: NodeId| store.is_none_or(|s| d.page_of(id) != Some(s));
-
-    let pairs = match selected {
-        Some(pairs) => pairs,
-        None => match_components(doc, from, m, &mut out.unmatched),
+    let (pairs, picked) = match selected {
+        Some(Selection { components, styles, variables }) => (components, Some((styles, variables))),
+        None => (match_components(doc, from, m, &mut out.unmatched), None),
     };
+    // A variant B lacks is listed only when an instance shows it: the rest of the set moves.
+    let placed = placed_mains(doc);
     let keys: Vec<NodeId> = pairs.iter().map(|(_, k)| *k).collect();
     let map = if keys.is_empty() { BTreeMap::new() } else { import(doc, to, &keys, false)? };
     // A's mains (each variant) and roots → B's.
@@ -212,7 +271,8 @@ pub(crate) fn swap(doc: &mut Document, from: &str, to: &PublishedLibrary, select
                 Some(b) => {
                     mains.insert(a, b);
                 }
-                None => out.unmatched.push(format!("variant {}", doc.node(a).map(|n| n.name.as_str()).unwrap_or_default())),
+                None if placed.contains(&a) => out.unmatched.push(format!("variant {}", doc.node(a).map(|n| n.name.as_str()).unwrap_or_default())),
+                None => {}
             }
         }
     }
@@ -243,56 +303,31 @@ pub(crate) fn swap(doc: &mut Document, from: &str, to: &PublishedLibrary, select
         }
     }
 
-    if components_only {
-        return finish_swap(doc, from, out);
-    }
-
     // Styles the document's own layers link to: by name and type.
-    let linked: BTreeSet<String> = doc.nodes().filter(|n| outside(doc, n.id)).flat_map(|n| style_links(n).cloned()).collect();
-    let style_recs: Vec<ImportedRecord> = doc.libraries.styles.iter().filter(|r| r.library == from && linked.contains(&r.local)).cloned().collect();
-    let style_keys = match_styles(doc, &style_recs, m, &mut out);
+    let mut style_keys = match_styles(doc, from, m, &mut out.unmatched);
+    if let Some((styles, _)) = &picked {
+        style_keys.retain(|a, _| styles.contains(a));
+    }
     let imported = import_styles(doc, to, &style_keys.values().cloned().collect(), false);
     let styles: BTreeMap<String, String> = style_keys.iter().filter_map(|(a, k)| imported.get(k).map(|b| (a.clone(), b.clone()))).collect();
     out.styles = styles.len();
 
     // Variables: by collection and variable name and type; collections and modes by name.
     let coll_name = |d: &Document, id: &str| d.variables.collection_by_id(id).map(|c| c.name.clone()).unwrap_or_default();
-    // Variables the document's own layers bind or its own variables alias or calculate from.
     let remote: BTreeSet<String> = doc.libraries.variables.iter().map(|r| r.local.clone()).collect();
-    let aliases = doc
-        .variables
-        .variables
-        .iter()
-        .filter(|v| !remote.contains(&v.id))
-        .flat_map(|v| v.values.values())
-        .flat_map(|x| x.references().into_iter().cloned());
-    let used: BTreeSet<String> = doc.nodes().filter(|n| outside(doc, n.id)).flat_map(|n| n.bound_variables().cloned()).chain(aliases).collect();
-    let var_recs: Vec<ImportedRecord> = doc.libraries.variables.iter().filter(|r| r.library == from && used.contains(&r.local)).cloned().collect();
-    let lib_coll = |name: &str| to.doc.variables.collections.iter().find(|c| c.name == name && m.collection(&c.id).is_some_and(|x| x.published));
-    let mut var_keys: BTreeMap<String, String> = BTreeMap::new();
-    for r in &var_recs {
-        let Some(v) = doc.variables.get_by_id(&r.local) else { continue };
-        let cname = coll_name(doc, &v.collection);
-        let found = lib_coll(&cname).and_then(|c| {
-            to.doc
-                .variables
-                .variables
-                .iter()
-                .find(|x| x.collection == c.id && x.name == v.name && x.kind == v.kind && m.variable(&x.id).is_some_and(|y| y.published))
-        });
-        match found {
-            Some(x) => {
-                var_keys.insert(r.local.clone(), x.id.clone());
-            }
-            None => out.unmatched.push(format!("variable {cname}/{}", v.name)),
-        }
+    let mut var_keys = match_variables(doc, from, to, &mut out.unmatched);
+    // Reviewed: only the chosen variables, and the collections they are in.
+    let mut chosen_colls: Option<BTreeSet<String>> = None;
+    if let Some((_, variables)) = &picked {
+        var_keys.retain(|a, _| variables.contains(a));
+        chosen_colls = Some(var_keys.keys().filter_map(|v| doc.variables.get_by_id(v).map(|v| v.collection.clone())).collect());
     }
     let coll_keys: BTreeMap<String, String> = doc
         .libraries
         .collections
         .iter()
-        .filter(|r| r.library == from)
-        .filter_map(|r| lib_coll(&coll_name(doc, &r.local)).map(|c| (r.local.clone(), c.id.clone())))
+        .filter(|r| r.library == from && chosen_colls.as_ref().is_none_or(|c| c.contains(&r.local)))
+        .filter_map(|r| published_collection(to, &coll_name(doc, &r.local)).map(|c| (r.local.clone(), c)))
         .collect();
     let vmap = import_variables(doc, to, &var_keys.values().cloned().collect(), &coll_keys.values().cloned().collect(), false);
     let vars: BTreeMap<String, String> = var_keys.iter().filter_map(|(a, k)| vmap.variables.get(k).map(|b| (a.clone(), b.clone()))).collect();

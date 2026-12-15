@@ -1,5 +1,5 @@
-//! The libraries view's swap button opens a review of the component matches: an unchecked match
-//! stays on the old library, and the swap is one undo step.
+//! The libraries view's swap button opens a review of the matching components, styles and
+//! variables: an unchecked match stays on the old library, and the swap is one undo step.
 
 use egui::accesskit::Role;
 use figcraft_doc::{Document, NodeId, NodeKind};
@@ -11,10 +11,12 @@ use crate::component_swap_default_tests::{centre, click, id, tree};
 use crate::layers_drag_tests::Ui;
 use crate::live_tests::{flat, text_center};
 
-/// A library file "`name`" at `path` publishing "Button" and "Badge"; returns its id.
+/// A library file "`name`" at `path` publishing "Button", "Badge" and a "Brand" fill style;
+/// returns its id.
 fn library(name: &str, path: &std::path::Path) -> String {
     let mut s = Session::new();
     s.execute("file.rename", &json!({"name": name})).unwrap();
+    s.execute("style.create", &json!({"type": "paint", "name": "Brand", "value": "#0d99ff"})).unwrap();
     for (k, c) in ["Button", "Badge"].iter().enumerate() {
         let f = id(s.execute("frame.create", &json!({"x": k * 120, "y": 0, "width": 100, "height": 40, "name": c})).unwrap());
         s.execute("component.create", &json!({"ids": [f]})).unwrap();
@@ -117,4 +119,41 @@ fn matches_changed_since_the_review_are_shown_again() {
     let _ = std::fs::remove_dir_all(&dir);
     let doc = u.app.session.doc().unwrap();
     assert_eq!((lib_of(doc, placed[0]), lib_of(doc, badge)), (Some(b), Some(a)), "the reviewed choice");
+}
+
+/// The review lists the styles the file links too: Button can move while a rectangle keeps the
+/// old library's fill style.
+#[test]
+fn an_unchecked_style_stays_on_the_old_library() {
+    let (mut u, dir, a, b, placed) = reviewing("style", &["Button"]);
+    let rect = id(u.app.session.execute("shape.rectangle", &json!({"x": 0, "y": 200, "width": 10, "height": 10})).unwrap());
+    u.app.session.execute("library.applyStyle", &json!({"library": a, "style": "Brand", "ids": [rect]})).unwrap();
+    u.frame(vec![]);
+    // The review opened before the rectangle took the style: Swap shows it first.
+    click_text(&mut u, "Swap");
+    assert_eq!(lib_of(u.app.session.doc().unwrap(), placed[0]), Some(a.clone()), "nothing swapped unseen");
+    click_named(&mut u, "Brand", Some(Role::CheckBox));
+    click_text(&mut u, "Swap");
+    let _ = std::fs::remove_dir_all(&dir);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!(lib_of(doc, placed[0]), Some(b), "Button moved");
+    let style = doc.node(rect).unwrap().styles.fill.clone().unwrap();
+    assert_eq!(doc.libraries.style_import(&style).map(|r| r.library.clone()), Some(a), "the unchecked style stayed");
+}
+
+/// A swap that fails (the other library can't be read) keeps the review and what was unchecked,
+/// to swap again once the library is back.
+#[test]
+fn a_failed_swap_keeps_the_review() {
+    let (mut u, dir, a, b, placed) = reviewing("failed", &["Button", "Badge"]);
+    click_named(&mut u, "Badge", Some(Role::CheckBox));
+    let (file, away) = (dir.join("b.figcraft"), dir.join("b.away"));
+    std::fs::rename(&file, &away).unwrap();
+    click_text(&mut u, "Swap");
+    assert_eq!(lib_of(u.app.session.doc().unwrap(), placed[0]), Some(a.clone()), "nothing swapped");
+    std::fs::rename(&away, &file).unwrap();
+    click_text(&mut u, "Swap");
+    let _ = std::fs::remove_dir_all(&dir);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!((lib_of(doc, placed[0]), lib_of(doc, placed[1])), (Some(b), Some(a)), "Badge still unchecked");
 }

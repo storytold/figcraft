@@ -139,6 +139,59 @@ fn review_and_swap_only_selected_components() {
     }
 }
 
+/// The review lists the styles and variables the file links too, and each moves only when chosen:
+/// Button can move while a rectangle keeps the old library's fill style.
+#[test]
+fn review_lists_styles_and_variables_and_swaps_only_the_chosen_ones() {
+    let (_dir, mut s, a, b) = two_libraries("styles", &[]);
+    let button = idv(&ex(&mut s, "library.place", json!({"library": a, "component": "Button", "x": 0, "y": 0})));
+    let rect = idv(&ex(&mut s, "shape.rectangle", json!({"x": 0, "y": 200, "width": 10, "height": 10})));
+    ex(&mut s, "library.applyStyle", json!({"library": a, "style": "Brand", "ids": [rect]}));
+    let dot = idv(&ex(&mut s, "shape.rectangle", json!({"x": 50, "y": 200, "width": 10, "height": 10})));
+    ex(&mut s, "library.bindVariable", json!({"library": a, "variable": "accent", "field": "fill", "ids": [dot]}));
+    let review = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
+    assert_eq!(review["styles"][0]["name"], "Brand", "{review}");
+    assert_eq!(review["variables"][0]["name"], "Theme/accent", "{review}");
+    let (style, variable) = (review["styles"][0]["id"].clone(), review["variables"][0]["id"].clone());
+    let button_id = review["components"][0]["id"].clone();
+    assert!(s.execute("library.swap", &json!({"from": a, "to": b, "styles": ["nope"]})).is_err());
+
+    let r =
+        ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": [button_id], "styles": [], "variables": [variable], "expect": review}));
+    assert_eq!((&r["components"], &r["styles"], &r["variables"]), (&json!(1), &json!(0), &json!(1)), "{r}");
+    let doc = s.doc().unwrap();
+    assert_eq!(library_of(doc, main_of(&s, button)), Some(b.as_str()));
+    let style_lib = |doc: &Document, id: NodeId| {
+        doc.node(id).unwrap().styles.fill.as_ref().and_then(|st| doc.libraries.style_import(st)).map(|r| r.library.clone())
+    };
+    assert_eq!(style_lib(doc, rect), Some(a.clone()), "the unchosen style stays");
+    let bound = doc.node(dot).unwrap().bound.values().next().cloned().unwrap();
+    assert!(doc.libraries.variable_import(&bound).is_some_and(|r| r.library == b), "the chosen variable moved");
+
+    // The style alone, chosen next.
+    let r = ex(&mut s, "library.swap", json!({"from": a, "to": b, "styles": [style]}));
+    assert_eq!(r["styles"], 1, "{r}");
+    assert_eq!(style_lib(s.doc().unwrap(), rect), Some(b.clone()));
+}
+
+/// A variant B lacks that nothing in the file shows isn't listed as left behind.
+#[test]
+fn swap_lists_only_placed_variants_as_unmatched() {
+    let dir = Scratch(std::env::temp_dir().join(format!("figcraft-libswap-placed-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let (pa, pb) = (dir.0.join("a.figcraft").to_string_lossy().into_owned(), dir.0.join("b.figcraft").to_string_lossy().into_owned());
+    let a = set_library(&pa, &["Light", "Dark"]);
+    let b = set_library(&pb, &["Light"]);
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": pa}));
+    ex(&mut s, "library.add", json!({"path": pb}));
+    let inst = idv(&ex(&mut s, "library.place", json!({"library": a, "component": "Mode", "x": 0, "y": 0})));
+    ex(&mut s, "instance.setProperties", json!({"ids": [inst], "properties": {"Theme": "Light"}}));
+    let r = ex(&mut s, "library.swap", json!({"from": a, "to": b}));
+    assert_eq!((&r["components"], &r["unmatched"], &r["removed"]), (&json!(1), &json!([]), &json!(true)), "{r}");
+    assert_eq!(library_of(s.doc().unwrap(), main_of(&s, inst)), Some(b.as_str()));
+}
+
 /// A library file at `path` with a "Mode" set of the `themes` variants; returns its id.
 fn set_library(path: &str, themes: &[&str]) -> String {
     set_library_session(path, themes).1
