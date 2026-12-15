@@ -141,6 +141,11 @@ fn review_and_swap_only_selected_components() {
 
 /// A library file at `path` with a "Mode" set of the `themes` variants; returns its id.
 fn set_library(path: &str, themes: &[&str]) -> String {
+    set_library_session(path, themes).1
+}
+
+/// [`set_library`], with the library file's session to publish it again.
+fn set_library_session(path: &str, themes: &[&str]) -> (Session, String) {
     let mut s = Session::new();
     let variants: Vec<NodeId> = themes
         .iter()
@@ -154,7 +159,7 @@ fn set_library(path: &str, themes: &[&str]) -> String {
     ex(&mut s, "node.set", json!({"id": set, "props": {"name": "Mode"}}));
     let id = ex(&mut s, "library.publish", json!({}))["id"].as_str().unwrap().to_string();
     ex(&mut s, "file.saveAs", json!({"path": path}));
-    id
+    (s, id)
 }
 
 /// The review names a placed variant the other library's set of the same name lacks, which the
@@ -177,6 +182,38 @@ fn review_flags_placed_variants_the_other_set_lacks() {
     let id = review["components"][0]["id"].clone();
     ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": [id]}));
     assert_eq!(library_of(s.doc().unwrap(), main_of(&s, inst)), Some(a.as_str()), "Dark stays on A");
+}
+
+/// The swap reuses B's set already copied into the file, so the review checks that copy, not a
+/// newer publish that has the variant.
+#[test]
+fn review_checks_the_copy_of_the_other_set_the_swap_reuses() {
+    let dir = Scratch(std::env::temp_dir().join(format!("figcraft-libswap-copy-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let (pa, pb) = (dir.0.join("a.figcraft").to_string_lossy().into_owned(), dir.0.join("b.figcraft").to_string_lossy().into_owned());
+    let a = set_library(&pa, &["Light", "Dark"]);
+    let (mut lib_b, b) = set_library_session(&pb, &["Light"]);
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": pa}));
+    ex(&mut s, "library.add", json!({"path": pb}));
+    let inst = idv(&ex(&mut s, "library.place", json!({"library": a, "component": "Mode", "x": 0, "y": 0})));
+    ex(&mut s, "instance.setProperties", json!({"ids": [inst], "properties": {"Theme": "Dark"}}));
+    ex(&mut s, "library.import", json!({"library": b, "component": "Mode"}));
+    // B publishes Dark afterwards; the file keeps its Light-only copy.
+    let set = lib_b.doc().unwrap().nodes().find(|n| n.name == "Mode").unwrap().id;
+    ex(&mut lib_b, "component.addVariant", json!({"id": set, "property": "Theme", "value": "Dark"}));
+    ex(&mut lib_b, "library.publish", json!({}));
+    ex(&mut lib_b, "file.saveAs", json!({"path": pb}));
+    ex(&mut s, "library.list", json!({}));
+    let published = s.doc().unwrap().libraries.enabled.iter().find(|l| l.id == b).map(|l| l.path.clone()).unwrap();
+    let version = s.libraries.cached(&published).and_then(|r| r.ok()).map(|l| l.manifest.version);
+    assert_eq!(version, Some(2), "the newer publish is read");
+
+    let review = ex(&mut s, "library.swapMatches", json!({"from": a, "to": b}));
+    assert_eq!(review["components"][0]["missing"], json!(["Theme=Dark"]), "{review}");
+    let id = review["components"][0]["id"].clone();
+    ex(&mut s, "library.swap", json!({"from": a, "to": b, "components": [id]}));
+    assert_eq!(library_of(s.doc().unwrap(), main_of(&s, inst)), Some(a.as_str()), "as the review said");
 }
 
 #[test]

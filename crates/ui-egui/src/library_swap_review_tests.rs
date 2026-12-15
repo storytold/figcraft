@@ -47,26 +47,37 @@ fn click_text(u: &mut Ui, text: &str) {
     u.frame(vec![]);
 }
 
-#[test]
-fn an_unchecked_match_stays_on_the_old_library() {
-    let dir = std::env::temp_dir().join(format!("figcraft-swap-review-{}", std::process::id()));
+/// Libraries "Kit A" and "Kit B" (in a folder named by `tag`, to remove afterwards) enabled in a
+/// file with instances of Kit A's `placed` components, and the libraries view reviewing the swap
+/// of Kit A to Kit B. Returns the ui, the folder, both library ids and the instances.
+fn reviewing(tag: &str, placed: &[&str]) -> (Ui, std::path::PathBuf, String, String, Vec<NodeId>) {
+    let dir = std::env::temp_dir().join(format!("figcraft-swap-review-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let a = library("Kit A", &dir.join("a.figcraft"));
     let b = library("Kit B", &dir.join("b.figcraft"));
     let mut s = Session::new();
     s.execute("library.add", &json!({"path": dir.join("a.figcraft")})).unwrap();
     s.execute("library.add", &json!({"path": dir.join("b.figcraft")})).unwrap();
-    let place = |s: &mut Session, c: &str| id(s.execute("library.place", &json!({"library": a, "component": c, "x": 0, "y": 0})).unwrap());
-    let (button, badge) = (place(&mut s, "Button"), place(&mut s, "Badge"));
+    let instances = placed.iter().map(|c| place(&mut s, &a, c)).collect();
     let mut u = Ui::new(s);
     u.ctx.enable_accesskit();
     u.app.ui.left_tab = crate::LeftTab::Assets;
     u.app.ui.libraries = true;
     u.frame(vec![]);
-
-    // Kit A's swap button, then Kit B in its menu: a review, nothing swapped yet.
+    // Kit A's swap button, then Kit B in its menu.
     click_named(&mut u, "Swap library", None);
     click_text(&mut u, "Swap to Kit B");
+    (u, dir, a, b, instances)
+}
+
+fn place(s: &mut Session, library: &str, component: &str) -> NodeId {
+    id(s.execute("library.place", &json!({"library": library, "component": component, "x": 0, "y": 0})).unwrap())
+}
+
+#[test]
+fn an_unchecked_match_stays_on_the_old_library() {
+    let (mut u, dir, a, b, placed) = reviewing("unchecked", &["Button", "Badge"]);
+    let (button, badge) = (placed[0], placed[1]);
     let doc = u.app.session.doc().unwrap().clone();
     assert_eq!((lib_of(&doc, button), lib_of(&doc, badge)), (Some(a.clone()), Some(a.clone())), "the review changes nothing");
     click_named(&mut u, "Badge", Some(Role::CheckBox));
@@ -79,4 +90,21 @@ fn an_unchecked_match_stays_on_the_old_library() {
     u.app.session.undo().unwrap();
     let doc = u.app.session.doc().unwrap();
     assert_eq!(lib_of(doc, button), Some(a), "one undo brings Button back");
+}
+
+/// A match that appears after the review opened isn't swapped unseen: Swap shows the matches
+/// again, and only the next Swap moves them.
+#[test]
+fn matches_changed_since_the_review_are_shown_again() {
+    let (mut u, dir, a, b, placed) = reviewing("changed", &["Button"]);
+    let badge = place(&mut u.app.session, &a, "Badge");
+    u.frame(vec![]);
+    click_text(&mut u, "Swap");
+    let doc = u.app.session.doc().unwrap().clone();
+    assert_eq!((lib_of(&doc, placed[0]), lib_of(&doc, badge)), (Some(a.clone()), Some(a.clone())), "nothing swapped unseen");
+    click_named(&mut u, "Badge", Some(Role::CheckBox));
+    click_text(&mut u, "Swap");
+    let _ = std::fs::remove_dir_all(&dir);
+    let doc = u.app.session.doc().unwrap();
+    assert_eq!((lib_of(doc, placed[0]), lib_of(doc, badge)), (Some(b), Some(a)), "the reviewed choice");
 }

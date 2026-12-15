@@ -922,6 +922,7 @@ struct PublishForm {
 }
 
 /// A library swap under review: `library.swapMatches`'s answer and the matches unchecked (by id).
+/// Kept per file ([`swap_review_id`]), so it is only ever confirmed in the file it reviewed.
 #[derive(Clone)]
 struct SwapReview {
     from: String,
@@ -930,8 +931,9 @@ struct SwapReview {
     off: HashSet<String>,
 }
 
-fn swap_review_id() -> Id {
-    Id::unique("asset_swap_review")
+/// Where the active file's swap review is kept.
+fn swap_review_id(app: &FigApp) -> Id {
+    Id::unique(("asset_swap_review", app.session.ds().map_or(0, |d| d.uid)))
 }
 
 /// A view's header: Back to assets (true when clicked) and the view's `name`, then a separator.
@@ -1423,7 +1425,8 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         && !crate::menus::dev_mode_refuses(app, "library.swap")
         && let Some(matches) = app.run("library.swapMatches", json!({"from": from, "to": to}))
     {
-        ui.data_mut(|d| d.insert_temp(swap_review_id(), SwapReview { from, to, matches: Arc::new(matches), off: HashSet::new() }));
+        let id = swap_review_id(app);
+        ui.data_mut(|d| d.insert_temp(id, SwapReview { from, to, matches: Arc::new(matches), off: HashSet::new() }));
     }
     swap_review(app, ui, w, doc);
     // A file names its team libraries' servers: they are contacted only once you say so (#1097).
@@ -1476,7 +1479,8 @@ fn enabled_libraries(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
 /// unchecked one stays on the old library), what has no match, then Cancel or Swap. With every
 /// match checked the swap moves styles and variables too; otherwise only the checked components.
 fn swap_review(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
-    let Some(mut review) = ui.data(|d| d.get_temp::<SwapReview>(swap_review_id())) else { return };
+    let id = swap_review_id(app);
+    let Some(mut review) = ui.data(|d| d.get_temp::<SwapReview>(id)) else { return };
     let name = |lib: &str| doc.libraries.enabled.iter().find(|l| l.id == lib).map_or_else(|| lib.to_string(), |l| l.name.clone());
     ui.add_space(4.0);
     title(ui, w, &trf("Swap {from} to {to}", &[("from", &name(&review.from)), ("to", &name(&review.to))]));
@@ -1510,11 +1514,21 @@ fn swap_review(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         confirm = crate::widgets::button(ui, tr("Swap"), true, matches.is_empty() || review.off.len() < matches.len()).clicked();
     });
     if !(cancel || confirm) {
-        ui.data_mut(|d| d.insert_temp(swap_review_id(), review));
+        ui.data_mut(|d| d.insert_temp(id, review));
         return;
     }
-    ui.data_mut(|d| d.remove::<SwapReview>(swap_review_id()));
+    ui.data_mut(|d| d.remove::<SwapReview>(id));
     if cancel || crate::menus::dev_mode_refuses(app, "library.swap") {
+        return;
+    }
+    // Swap only what was reviewed: matches that changed since (in the file or a library) show again.
+    let Some(now) = app.run("library.swapMatches", json!({"from": review.from, "to": review.to})) else { return };
+    if now != *answer {
+        let ids: HashSet<String> = now["components"].as_array().map(|v| v.iter().map(|m| m["id"].to_string()).collect()).unwrap_or_default();
+        review.off.retain(|k| ids.contains(k));
+        review.matches = Arc::new(now);
+        ui.data_mut(|d| d.insert_temp(id, review));
+        app.toast(tr("The matches changed since the review: check them, then swap again"));
         return;
     }
     let mut p = json!({"from": review.from, "to": review.to});

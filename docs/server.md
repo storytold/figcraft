@@ -391,7 +391,8 @@ which other files use without anyone copying the library file around.
 - **Swapping.** `library.swap` (the swap button by an enabled library) moves a file's instances,
   styles and variables from one library to another's of the same names, keeping overrides. The
   button first lists the component matches (`library.swapMatches`); an unchecked one stays on the
-  old library, and then only the checked components move.
+  old library, and then only the checked components move. Each file keeps its own review, and
+  when the matches changed since it opened, Swap shows them again instead of swapping.
 
 The app never waits for the server: publishing, adding a library by its link and **Show usage**
 send their requests on a thread of their own, show that they're on their way (with **Cancel**) and

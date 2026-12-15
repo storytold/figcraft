@@ -62,10 +62,13 @@ pub(crate) fn placed_mains(doc: &Document) -> BTreeSet<NodeId> {
         .collect()
 }
 
-/// The variants of A's set `a_root` that `placed` instances show and B's set `target` (in `to`'s
-/// snapshot) has none of the same name for: the swap leaves those instances on A.
+/// The variants of A's set `a_root` that `placed` instances show and B's set `target` has none of
+/// the same name for: the swap leaves those instances on A. B's set is the copy already in `doc`
+/// when there is one, as the swap reuses it, else the one in `to`'s snapshot.
 pub(crate) fn missing_variants(doc: &Document, placed: &BTreeSet<NodeId>, a_root: NodeId, to: &PublishedLibrary, target: NodeId) -> Vec<String> {
-    let (Some(a), Some(b)) = (doc.node(a_root), to.doc.node(target)) else { return Vec::new() };
+    let copy = doc.libraries.components.iter().find(|r| r.library == to.manifest.id && r.key == target && doc.contains(r.root));
+    let (b_doc, b_root) = copy.map_or((to.doc.as_ref(), target), |r| (doc, r.root));
+    let (Some(a), Some(b)) = (doc.node(a_root), b_doc.node(b_root)) else { return Vec::new() };
     if !matches!(a.kind, NodeKind::ComponentSet { .. }) || !matches!(b.kind, NodeKind::ComponentSet { .. }) {
         return Vec::new();
     }
@@ -73,7 +76,7 @@ pub(crate) fn missing_variants(doc: &Document, placed: &BTreeSet<NodeId>, a_root
         .iter()
         .filter(|c| placed.contains(c))
         .filter_map(|c| doc.node(*c))
-        .filter(|n| variant_named(&to.doc, target, &n.name).is_none())
+        .filter(|n| variant_named(b_doc, b_root, &n.name).is_none())
         .map(|n| n.name.clone())
         .collect()
 }
