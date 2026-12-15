@@ -34,6 +34,8 @@ fn clicks_become_links_between_screens_and_the_rest_is_reported() {
     ex(&mut s, "proto.interaction.add", json!({"id": back, "action": {"type": "back"}}));
     ex(&mut s, "proto.interaction.add", json!({"id": bad, "action": {"type": "openUrl", "url": "javascript:alert(1)"}}));
     ex(&mut s, "proto.interaction.add", json!({"id": a, "trigger": {"type": "keyPress", "key": "Space"}, "action": {"type": "navigate", "dest": b}}));
+    // The flow starts at the second screen instead of where wiring started one.
+    ex(&mut s, "proto.flow.remove", json!({"start": a}));
     ex(&mut s, "proto.flow.add", json!({"start": b}));
 
     let r = ex(&mut s, "file.exportPrototypeHtml", json!({}));
@@ -294,6 +296,8 @@ fn hover_triggers_play_in_the_page_script() {
     ex(&mut s, "node.set", json!({"ids": [d], "props": {"overflow": "vertical"}}));
     let below = layer(&mut s, d, 40, 150, "below");
     ex(&mut s, "proto.interaction.add", json!({"id": below, "trigger": {"type": "onHover"}, "dest": a}));
+    // Without a flow the prototype starts at the first screen.
+    ex(&mut s, "proto.flow.remove", json!({"start": d}));
     let (hover, enter, tap) = (layer(&mut s, a, 0, 0, "hover"), layer(&mut s, a, 40, 0, "enter"), layer(&mut s, a, 0, 40, "tap"));
     // Above the clicking `tap`, a layer that only leaves.
     let cover = layer(&mut s, a, 10, 50, "cover");

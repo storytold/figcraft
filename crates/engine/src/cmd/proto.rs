@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.interaction.add",
             "Add interaction",
-            "{id?, trigger? {type: onClick|onHover|onPress|onDrag|mouseEnter|mouseLeave|mouseDown|mouseUp|afterDelay {ms}|keyPress {key (a key or a combination: Shift+K, Ctrl+Alt+Delete; or a controller button: Gamepad A|B|X|Y|LB|RB|LT|RT|View|Menu|LS|RS|Up|Down|Left|Right|Home)}|keyRelease {key (as keyPress; fires as it comes back up)}|afterVideoEnds|videoTime {secs} (both on a layer with a video fill; each time round when it loops)}, action {type: navigate {preserveScroll?}|back|scrollTo {offset? [x, y] (where the layer ends up from the top-left)}|openOverlay {position?, anchor? screen|triggerInside|triggerOutside (default screen; the trigger ones measure the position preset on the layer that opens the overlay: outside puts top presets above it and bottom presets below it, edges lined up), offset? [x, y] (position manual: the overlay's top-left from the top-left of the layer that opens it; without it, right below that layer), close_on_outside? (default true), background?}|swapOverlay|closeOverlay|openUrl {url, openInNewTab? (default true; false opens it in place of the prototype where the viewer's tab can go there: the web build)}|changeTo|setVariable {variable, value | expression (text, e.g. \"count + 1\")}|setVariableMode {collection, mode}|conditional {blocks [{condition? | expression? (text, e.g. \"count >= 3\"), actions}]}|video {dest (a layer with a video fill), op playPause|play|pause|muteUnmute|mute|unmute|skipForward|skipBackward|skipTo, secs? (how far a skip goes, or where skipTo goes; 0–86400)} (mute is state only: FigCraft plays videos without sound), dest?}, actions? [..], dest? (without action: a click-navigate to it), transition? {type: instant|dissolve|smartAnimate|moveIn|moveOut|push|slideIn|slideOut, direction?: left|right|top|bottom}, durationMs? | duration_ms?, easing? linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}, delayMs? | delay_ms? (mouse enter, leave, down and up: how long after the gesture the actions run; keyPress: how long the key must be held before it fires, a release sooner cancels it; keyRelease: fires only when the key was held at least this long; up to 600000)} — or {id, dest} for a click-navigate. Returns {index}",
+            "{id?, trigger? {type: onClick|onHover|onPress|onDrag|mouseEnter|mouseLeave|mouseDown|mouseUp|afterDelay {ms}|keyPress {key (a key or a combination: Shift+K, Ctrl+Alt+Delete; or a controller button: Gamepad A|B|X|Y|LB|RB|LT|RT|View|Menu|LS|RS|Up|Down|Left|Right|Home)}|keyRelease {key (as keyPress; fires as it comes back up)}|afterVideoEnds|videoTime {secs} (both on a layer with a video fill; each time round when it loops)}, action {type: navigate {preserveScroll?}|back|scrollTo {offset? [x, y] (where the layer ends up from the top-left)}|openOverlay {position?, anchor? screen|triggerInside|triggerOutside (default screen; the trigger ones measure the position preset on the layer that opens the overlay: outside puts top presets above it and bottom presets below it, edges lined up), offset? [x, y] (position manual: the overlay's top-left from the top-left of the layer that opens it; without it, right below that layer), close_on_outside? (default true), background?}|swapOverlay|closeOverlay|openUrl {url, openInNewTab? (default true; false opens it in place of the prototype where the viewer's tab can go there: the web build)}|changeTo|setVariable {variable, value | expression (text, e.g. \"count + 1\")}|setVariableMode {collection, mode}|conditional {blocks [{condition? | expression? (text, e.g. \"count >= 3\"), actions}]}|video {dest (a layer with a video fill), op playPause|play|pause|muteUnmute|mute|unmute|skipForward|skipBackward|skipTo, secs? (how far a skip goes, or where skipTo goes; 0–86400)} (mute is state only: FigCraft plays videos without sound), dest?}, actions? [..], dest? (without action: a click-navigate to it), transition? {type: instant|dissolve|smartAnimate|moveIn|moveOut|push|slideIn|slideOut, direction?: left|right|top|bottom}, durationMs? | duration_ms?, easing? linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}, delayMs? | delay_ms? (mouse enter, leave, down and up: how long after the gesture the actions run; keyPress: how long the key must be held before it fires, a release sooner cancels it; keyRelease: fires only when the key was held at least this long; up to 600000)} — or {id, dest} for a click-navigate. The first wire between two screens not yet in a prototype (no flow starts at them, no wire leads from or to them) starts a flow at the screen it leads from. Returns {index, flow? {name, start} (the flow it started)}",
             true,
             add
         ),
@@ -68,23 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             if doc.top_level_frame(start) != Some(start) {
                 return Err(bad(cmd, "a flow starts at a top-level frame"));
             }
-            let flows = match &doc.get(page)?.kind {
-                NodeKind::Page { flows, .. } => flows.clone(),
-                _ => vec![],
-            };
-            if let Some(f) = flows.iter().find(|f| f.start == start) {
-                return Ok(json!({"name": f.name, "start": start}));
-            }
-            let name = string(p, "name").filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
-                let mut k = flows.len() + 1;
-                while flows.iter().any(|f| f.name == format!("Flow {k}")) {
-                    k += 1;
-                }
-                format!("Flow {k}")
-            });
-            if let NodeKind::Page { flows, .. } = &mut doc.get_mut(page)?.kind {
-                flows.push(Flow { name: name.clone(), start, description: String::new() });
-            }
+            let name = start_flow(doc, page, start, string(p, "name"))?;
             Ok(json!({"name": name, "start": start}))
         }),
         spec!("proto.flow.rename", "Rename flow", "{start, name?, description?}", true, |s, p| {
@@ -378,6 +362,68 @@ fn start_frame(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
     })
 }
 
+/// Start a flow at top-level frame `start` of `page`, named `name` (blank or none: the first unused
+/// "Flow N"); a flow already starting there stays as it is. Returns the flow's name.
+fn start_flow(doc: &mut Document, page: NodeId, start: NodeId, name: Option<String>) -> Result<String> {
+    let NodeKind::Page { flows, .. } = &mut doc.get_mut(page)?.kind else { return Ok(String::new()) };
+    if let Some(f) = flows.iter().find(|f| f.start == start) {
+        return Ok(f.name.clone());
+    }
+    let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+        let mut k = flows.len() + 1;
+        while flows.iter().any(|f| f.name == format!("Flow {k}")) {
+            k += 1;
+        }
+        format!("Flow {k}")
+    });
+    flows.push(Flow { name: name.clone(), start, description: String::new() });
+    Ok(name)
+}
+
+/// The screens `actions` lead to: where they navigate or open or swap an overlay.
+fn screen_dests(actions: &[Action]) -> impl Iterator<Item = NodeId> + '_ {
+    figcraft_doc::proto::walk(actions).filter_map(|a| match a {
+        Action::Navigate { dest, .. } | Action::OpenOverlay { dest, .. } | Action::SwapOverlay { dest } => Some(*dest),
+        _ => None,
+    })
+}
+
+/// The top-level frames of `page` already in a prototype: a flow starts at them, or a wire leads
+/// from a layer in one to another screen, or into one.
+fn connected_frames(doc: &Document, page: NodeId) -> BTreeSet<NodeId> {
+    let mut out = BTreeSet::new();
+    let Some(pn) = doc.node(page) else { return out };
+    if let NodeKind::Page { flows, .. } = &pn.kind {
+        out.extend(flows.iter().map(|f| f.start));
+    }
+    for i in doc.subtree(page) {
+        let Some(n) = doc.node(i) else { continue };
+        if n.interactions.is_empty() {
+            continue;
+        }
+        let Some(src) = doc.top_level_frame(i) else { continue };
+        for d in n.interactions.iter().flat_map(|it| screen_dests(&it.actions)) {
+            if let Some(dst) = doc.top_level_frame(d).filter(|d| *d != src) {
+                out.extend([src, dst]);
+            }
+        }
+    }
+    out
+}
+
+/// When `it` on layer `from` is the first wire between two screens that weren't in a prototype
+/// yet, a flow starts at the screen it leads from: the page and that frame.
+fn new_flow_start(doc: &Document, from: NodeId, it: &Interaction) -> Option<(NodeId, NodeId)> {
+    let src = doc.top_level_frame(from)?;
+    let to: Vec<NodeId> = screen_dests(&it.actions).filter_map(|d| doc.top_level_frame(d)).filter(|d| *d != src).collect();
+    if to.is_empty() {
+        return None;
+    }
+    let page = doc.page_of(src)?;
+    let linked = connected_frames(doc, page);
+    (!linked.contains(&src) && to.iter().all(|d| !linked.contains(d) && doc.page_of(*d) == Some(page))).then_some((page, src))
+}
+
 /// Every node an action points at must exist.
 fn check_dests(cmd: &str, s: &Session, it: &Interaction) -> Result<()> {
     check_action_dests(cmd, s.doc()?, &it.actions)
@@ -528,13 +574,24 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     settle(&mut it);
     check_dests(cmd, s, &it)?;
     let mut index = 0;
+    let mut flow = None;
     for i in req_targets(cmd, s, p)? {
         super::proto_video::check_trigger(cmd, s.doc()?, i, &it.trigger)?;
-        let n = s.doc_mut()?.get_mut(i)?;
+        let start = new_flow_start(s.doc()?, i, &it);
+        let doc = s.doc_mut()?;
+        let n = doc.get_mut(i)?;
         n.interactions.push(it.clone());
         index = n.interactions.len() - 1;
+        // The first wire between two unconnected screens starts a flow, undone with it.
+        if let Some((page, start)) = start {
+            flow = Some(json!({"name": start_flow(doc, page, start, None)?, "start": start}));
+        }
     }
-    Ok(json!({"index": index}))
+    let mut out = json!({"index": index});
+    if let Some(f) = flow {
+        out["flow"] = f;
+    }
+    Ok(out)
 }
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
@@ -825,6 +882,32 @@ mod tests {
         let before = s.doc().unwrap().node(a).unwrap().interactions[0].clone();
         assert!(s.execute("proto.interaction.set", &json!({"id": a, "index": 0.5, "easing": "linear"})).is_err());
         assert_eq!(s.doc().unwrap().node(a).unwrap().interactions[0], before);
+    }
+
+    #[test]
+    fn wiring_two_unconnected_screens_starts_a_flow_undone_with_it() {
+        let mut s = Session::new();
+        let [a, b, c, d, e] = [0.0, 200.0, 400.0, 600.0, 800.0].map(|x| frame(&mut s, x));
+        let starts = |s: &Session| page_flows(s).iter().map(|f| f.start).collect::<Vec<_>>();
+        let r = s.execute("proto.interaction.add", &json!({"id": a, "dest": b})).unwrap();
+        assert_eq!(r["flow"]["start"], json!(a));
+        // Extending the prototype from a connected screen starts nothing.
+        let r = s.execute("proto.interaction.add", &json!({"id": b, "dest": c})).unwrap();
+        assert!(r.get("flow").is_none());
+        // A wire from a layer inside a screen counts for that screen.
+        let r = s.execute("node.create", &json!({"type": "rectangle", "parent": d, "x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
+        let button = id_of(&r["id"]).unwrap();
+        s.execute("proto.interaction.add", &json!({"id": button, "dest": e})).unwrap();
+        assert_eq!(starts(&s), [a, d]);
+        assert_ne!(page_flows(&s)[0].name, page_flows(&s)[1].name);
+        // One undo takes the wire and its flow start.
+        assert!(s.undo().unwrap());
+        assert_eq!(starts(&s), [a]);
+        assert!(s.doc().unwrap().node(button).unwrap().interactions.is_empty());
+        // A wire within one screen, or to a screen already in a flow, starts nothing.
+        s.execute("proto.interaction.add", &json!({"id": button, "action": {"type": "scrollTo", "dest": d}})).unwrap();
+        s.execute("proto.interaction.add", &json!({"id": e, "dest": a})).unwrap();
+        assert_eq!(starts(&s), [a]);
     }
 
     #[test]
