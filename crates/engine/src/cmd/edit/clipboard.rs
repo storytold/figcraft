@@ -976,10 +976,64 @@ pub(super) fn paste_props(s: &mut Session, p: &Value) -> Result<Value> {
     if s.ds()?.uid != s.clipboard.props_source_doc {
         props = without_links(props);
     }
+    // While text is edited, its selected chars take the copied look, or with a collapsed caret the
+    // run of one style around it (the chars typing there would match).
+    if let Some((id, a, b)) = crate::textedit::selected_range(s)
+        && targets(s, p) == [id]
+    {
+        let Some(t) = s.doc()?.get(id)?.kind.text() else { return ok() };
+        let (a, b) = if a < b { (a, b) } else { run_around(t, a) };
+        // The editing session so far is a step, and the paste one of its own; editing goes on after.
+        s.commit_interaction()?;
+        let ds = s.ds_mut()?;
+        let (before, selection, page, uid) = (ds.doc.clone(), ds.selection.clone(), ds.page, ds.uid);
+        let doc = ds.doc_mut();
+        let pasted = paste_props_on_chars(doc, id, a, b, &props);
+        match pasted {
+            Ok(()) => {
+                crate::normalize(doc, &before);
+                s.record(uid, Some("Paste properties"), before, selection, page);
+            }
+            Err(_) => ds.doc = before,
+        }
+        s.begin_interaction("Edit text")?;
+        return pasted.and_then(|()| ok());
+    }
     let ids = req_targets("edit.pasteProperties", s, p)?;
     let doc = s.doc_mut()?;
     for i in ids {
         apply_copied_props("edit.pasteProperties", doc, i, &props)?;
     }
     ok()
+}
+
+/// The chars of `t` in the run of one style the caret at `caret` types in: the run of the char
+/// before it, or of the first char at the start.
+fn run_around(t: &figcraft_doc::TextData, caret: usize) -> (usize, usize) {
+    let at = caret.saturating_sub(1);
+    let spans = t.spans();
+    spans.iter().find(|(a, b, _)| *a <= at && at < *b).or(spans.last()).map_or((0, 0), |(a, b, _)| (*a, *b))
+}
+
+/// Give chars `a..b` of text layer `id` what of the copied properties (`props`) chars can hold:
+/// the font, size, line height, letter spacing, the fill as their own and the text style link.
+/// The layer's own look (strokes, effects, opacity) is the layer's, and stays.
+fn paste_props_on_chars(doc: &mut Document, id: NodeId, a: usize, b: usize, props: &Value) -> Result<()> {
+    const CHAR_KEYS: [&str; 6] = ["fontFamily", "fontStyle", "fontSize", "fontVariations", "lineHeight", "letterSpacing"];
+    let mut m: serde_json::Map<String, Value> =
+        CHAR_KEYS.iter().filter_map(|k| props.get(*k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone()))).collect();
+    if let Some(f) = props.get("fills") {
+        m.insert("textFills".into(), f.clone());
+    }
+    m.insert("start".into(), json!(a));
+    m.insert("end".into(), json!(b));
+    crate::cmd::props::apply("edit.pasteProperties", doc, id, &m)?;
+    // A text style the file doesn't have (deleted since the copy, or another file's) isn't linked.
+    if let Some(link) = props.get("textStyle") {
+        let link = link.as_str().filter(|sid| doc.style(sid).is_some()).map(str::to_string);
+        if let NodeKind::Text(t) = &mut doc.get_mut(id)?.kind {
+            t.restyle(a, b, |st| st.style_id = link.clone());
+        }
+    }
+    Ok(())
 }

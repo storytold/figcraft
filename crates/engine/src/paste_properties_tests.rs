@@ -114,3 +114,34 @@ fn a_binding_on_what_the_copy_doesnt_carry_stays() {
     let nt = s.doc().unwrap().node(t).unwrap();
     assert!(before.is_some() && nt.bound.get("fontSize") == before.as_ref(), "a frame carries no font size: {:?}", nt.bound);
 }
+
+#[test]
+fn text_being_edited_takes_the_copy_on_the_selected_chars_or_the_run_at_the_caret() {
+    let mut s = Session::new();
+    let label = id(s.execute("text.create", &json!({"text": "Label", "x": 0, "y": 0})).unwrap());
+    s.execute("node.set", &json!({"ids": [label], "props": {"fontStyle": "Bold", "fontSize": 24}})).unwrap();
+    let t = id(s.execute("text.create", &json!({"text": "one two three", "x": 0, "y": 100})).unwrap());
+    s.execute("node.set", &json!({"ids": [t], "props": {"fontSize": 40, "start": 8, "end": 13}})).unwrap();
+    s.execute("edit.copyProperties", &json!({"id": label})).unwrap();
+    let look = |s: &Session, i: usize| {
+        let st = s.doc().unwrap().node(t).unwrap().kind.text().unwrap().style_at(i).clone();
+        (st.font_style, st.font_size)
+    };
+    let (plain, big) = (look(&s, 0), look(&s, 10));
+    let bold = ("Bold".to_string(), 24.0);
+
+    s.execute("text.edit.begin", &json!({"id": t, "caret": 0})).unwrap();
+    s.execute("text.edit.selectWord", &json!({"index": 5})).unwrap();
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert_eq!((look(&s, 3), look(&s, 4), look(&s, 6), look(&s, 7)), (plain.clone(), bold.clone(), bold.clone(), plain.clone()), "only the word");
+    assert_eq!(look(&s, 10), big);
+
+    s.execute("text.edit.caret", &json!({"index": 10})).unwrap();
+    s.execute("edit.pasteProperties", &json!({})).unwrap();
+    assert_eq!((look(&s, 7), look(&s, 8), look(&s, 12)), (plain.clone(), bold.clone(), bold.clone()), "only the run at the caret");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((look(&s, 5), look(&s, 10)), (bold, big), "each paste is its own step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(look(&s, 5), plain);
+}
