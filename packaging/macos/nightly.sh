@@ -20,15 +20,16 @@ while [[ $# -gt 0 ]]; do
     *) echo "unsupported nightly argument: $1" >&2; exit 2 ;;
   esac
 done
-[[ "$ARCH" == aarch64 && "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || { echo 'only native macOS aarch64 nightly packaging is supported' >&2; exit 2; }
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/../nightly-common.sh"
 . "$HERE/nightly-lib.sh"
+CPU="$(mac_nightly_cpu "$ARCH")" || mac_nightly_die 'expected --arch aarch64 or x86_64'
+[[ "$(uname -s)" == Darwin && "$(uname -m)" == "$CPU" && "$(/usr/sbin/sysctl -in sysctl.proc_translated)" != 1 ]] || mac_nightly_die 'use a native Mac matching the nightly architecture' 
 nightly_refuse_signing_env
-nightly_init macos "$ARCH" aarch64-apple-darwin
+nightly_init macos "$ARCH" "$ARCH-apple-darwin"
 # Keep in sync with LSMinimumSystemVersion in Info.plist.in (as package.sh).
 export MACOSX_DEPLOYMENT_TARGET=11.0
-OUTPUT="$DIST/figcraft-$VERSION-macos-aarch64-nightly.zip"
+OUTPUT="$DIST/figcraft-$VERSION-macos-$ARCH-nightly.zip"
 [[ ! -e "$OUTPUT" && ! -L "$OUTPUT" ]] || nightly_die 'refusing to replace an existing nightly archive'
 nightly_compile_gui
 
@@ -45,7 +46,7 @@ cp "$HERE/Info.plist.in" "$NIGHTLY_WORK/Info.plist.in"
   --output "stage/$MAC_NIGHTLY_APP/Contents/Info.plist" --version "$VERSION" --source-commit "$FIGCRAFT_BUILD_SHA")
 plutil -lint "$APP/Contents/Info.plist"
 printf 'APPL????' >"$APP/Contents/PkgInfo"
-mac_nightly_check_bundle "$NIGHTLY_WORK/stage" "$VERSION"
+mac_nightly_check_bundle "$NIGHTLY_WORK/stage" "$VERSION" "$ARCH"
 
 # No resource forks, extended attributes or ACLs: the Launcher restores none, so nothing may depend on them.
 ditto -c -k --norsrc --noextattr --noacl --keepParent "$APP" "$NIGHTLY_WORK/archive.zip"
