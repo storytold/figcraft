@@ -301,12 +301,16 @@ fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
 fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, key: ListingKey) -> Listing {
     let shows = |s: &Source| only.is_none_or(|o| o == s);
     let local = shows(&Source::Local);
-    let local_tiles = library::local_components(doc)
-        .into_iter()
-        .filter(|_| local)
-        .filter_map(|id| doc.node(id).and_then(|n| Tile::found(doc, id, &n.name, matches!(n.kind, NodeKind::ComponentSet { .. }), q)))
-        .collect();
-    let local_styles = library::local_styles(doc).filter(|s| local && matches(&s.name, q)).map(StyleRow::of).collect();
+    // Another source chosen: this file's assets aren't even walked.
+    let (local_tiles, local_styles) = if local {
+        let tiles = library::local_components(doc)
+            .into_iter()
+            .filter_map(|id| doc.node(id).and_then(|n| Tile::found(doc, id, &n.name, matches!(n.kind, NodeKind::ComponentSet { .. }), q)))
+            .collect();
+        (tiles, library::local_styles(doc).filter(|s| matches(&s.name, q)).map(StyleRow::of).collect())
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut updates = 0;
     let mut libraries = Vec::new();
     for l in library::listed_links(doc) {
@@ -409,24 +413,34 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
     filter.trim().to_lowercase()
 }
 
+/// The last `k` parts of path or link `p`, joined by `/`.
+fn ending(p: &str, k: usize) -> String {
+    let parts: Vec<&str> = p.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    parts[parts.len().saturating_sub(k)..].join("/")
+}
+
+/// The shortest ending of `p` (its file name, then its folders up to the whole path) that none of
+/// `others` ends with.
+fn distinct_ending(p: &str, others: &[String]) -> String {
+    let n = p.split(['/', '\\']).filter(|s| !s.is_empty()).count();
+    (1..n).find(|&k| others.iter().all(|o| ending(o, k) != ending(p, k))).map_or_else(|| p.to_string(), |k| ending(p, k))
+}
+
 /// The library choice under the search field: every source, this file or one listed library;
 /// returns the one chosen (None: all). A chosen library that is no longer listed falls back to all.
-/// Libraries sharing a name show their file (or team link) too.
+/// Libraries sharing a name show their file (or team link) too, with as many of its folders as
+/// tell it apart.
 fn source_row(ui: &mut Ui, doc: &Document, w: f32) -> Option<Source> {
     let id = Id::unique("asset_source_filter");
     let listed: Vec<_> = library::listed_links(doc).collect();
     let links: Vec<(Source, String)> = listed
         .iter()
         .map(|l| {
-            let name = if listed.iter().filter(|o| o.name == l.name).count() > 1 {
-                let path = std::path::Path::new(&l.path);
-                let file = match path.file_name() {
-                    Some(f) if !is_server_link(&l.path) => f.to_string_lossy().into_owned(),
-                    _ => shown_path(&l.path),
-                };
-                trf("{name} ({file})", &[("name", &l.name), ("file", &file)])
-            } else {
+            let twins: Vec<String> = listed.iter().filter(|o| o.name == l.name && o.id != l.id).map(|o| shown_path(&o.path)).collect();
+            let name = if twins.is_empty() {
                 l.name.clone()
+            } else {
+                trf("{name} ({file})", &[("name", &l.name), ("file", &distinct_ending(&shown_path(&l.path), &twins))])
             };
             (Source::Library(l.id.clone()), name)
         })
@@ -1623,10 +1637,10 @@ mod tests {
         texts(&flat(&u.frame_output(vec![]).shapes))
     }
 
-    /// The middle of the leftmost `label` in `t`.
+    /// The middle of the leftmost `label` in `t` (menu rows pad their text with spaces).
     fn centre(t: &[(String, egui::Pos2, egui::Vec2)], label: &str) -> egui::Pos2 {
         t.iter()
-            .filter(|(s, _, _)| s == label)
+            .filter(|(s, _, _)| s.trim() == label)
             .min_by(|a, b| a.1.x.total_cmp(&b.1.x))
             .map(|(_, p, size)| *p + *size / 2.0)
             .unwrap_or_else(|| panic!("{label} is not shown: {t:?}"))
@@ -1638,18 +1652,26 @@ mod tests {
         click(u, centre(&t, label));
     }
 
-    /// Through the panel: two same-named libraries both publish Badge. Choosing the second (told
-    /// apart by its file) and searching lists and inserts its Badge alone; going back to all
-    /// libraries with the search kept lists both again, and both stay enabled.
+    #[test]
+    fn same_named_files_are_told_apart_by_their_folders() {
+        let others = ["C:\\work\\one\\kit.figcraft".to_string(), "/home/a/b/two/kit.figcraft".to_string()];
+        assert_eq!(super::distinct_ending("/home/a/c/two/kit.figcraft", &others), "c/two/kit.figcraft");
+        assert_eq!(super::distinct_ending("D:\\x\\card.figcraft", &others), "card.figcraft", "the file name alone when it differs");
+    }
+
+    /// Through the panel: two libraries with the same name and file name, in different folders,
+    /// both publish Badge. Choosing the second (told apart by its folder) and searching lists and
+    /// inserts its Badge alone; going back to all libraries with the search kept lists both
+    /// again, and both stay enabled.
     #[test]
     fn a_chosen_library_alone_lists_and_inserts_its_search_matches() {
         let dir = std::env::temp_dir().join(format!("figcraft-asset-library-filter-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
         let mut s = Session::new();
         component(&mut s, "Badge", "");
         let mut ids = Vec::new();
         for kit in ["one", "two"] {
-            let path = dir.join(format!("{kit}.figcraft")).to_string_lossy().into_owned();
+            std::fs::create_dir_all(dir.join(kit)).unwrap();
+            let path = dir.join(kit).join("kit.figcraft").to_string_lossy().into_owned();
             let mut k = Session::new();
             component(&mut k, "Badge", "");
             ids.push(ok(&mut k, "library.publish", json!({}))["id"].as_str().unwrap().to_string());
@@ -1662,9 +1684,11 @@ mod tests {
         assert_ne!(ids[0], ids[1]);
         let enabled = &u.app.session.doc().unwrap().libraries.enabled;
         assert_eq!(enabled[0].name, enabled[1].name, "the libraries share a name");
-        let second_label = format!("{} (two.figcraft)", enabled[1].name);
+        let second_label = format!("{} (two/kit.figcraft)", enabled[1].name);
 
-        press(&mut u, "All libraries");
+        // Where the dropdown is (its label may later be shortened to fit).
+        let dropdown = centre(&shown(&mut u), "All libraries");
+        click(&mut u, dropdown);
         press(&mut u, &second_label);
         press(&mut u, "Search assets");
         u.frame(vec![egui::Event::Text("Badge".into())]);
@@ -1672,12 +1696,18 @@ mod tests {
         let l = listing(&u);
         assert_eq!((l.key.2.as_str(), &l.key.3), ("badge", &Some(Source::Library(ids[1].clone()))), "searching the second library");
         assert_eq!(sources(&l), (vec![ids[1].clone()], 0), "only the second library's Badge");
+        let tiles = t.iter().filter(|(s, p, _)| s == "Badge" && p.x < 320.0).count();
+        assert_eq!(tiles, 1, "one Badge tile shows: {t:?}");
         // The thumbnail, above the tile's name (the leftmost Badge: not the layer on the canvas).
+        let before = u.app.session.ds().unwrap().doc.clone();
         click(&mut u, centre(&t, "Badge") - egui::vec2(0.0, 30.0));
-        let imported = &u.app.session.doc().unwrap().libraries.components;
-        assert!(!imported.is_empty() && imported.iter().all(|c| c.library == ids[1]), "inserted from the second library");
+        let ds = u.app.session.ds().unwrap();
+        let placed = ds.selection.first().copied().filter(|i| before.node(*i).is_none()).expect("the click inserts a new layer and selects it");
+        let Some(figcraft_doc::NodeKind::Instance { component, .. }) = ds.doc.node(placed).map(|n| &n.kind) else { panic!("not an instance") };
+        let from = ds.doc.libraries.components.iter().find(|c| c.root == *component).map(|c| c.library.clone());
+        assert_eq!(from, Some(ids[1].clone()), "an instance of the second library's Badge");
 
-        press(&mut u, &second_label);
+        click(&mut u, dropdown);
         press(&mut u, "All libraries");
         u.frame(vec![]);
         let l = listing(&u);
