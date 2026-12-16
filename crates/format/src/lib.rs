@@ -53,7 +53,7 @@ pub use image_store::{DEFAULT_ENCODED_CACHE_BYTES, ZipImageStore};
 pub use images_beside::{IMAGES_BESIDE, ImagesBeside, join_images_beside, save_bytes_images_beside};
 pub use library::{is_valid_library_id, read_library, read_library_within};
 #[cfg(not(target_arch = "wasm32"))]
-pub use streaming_save::{collect_live_images, save_file_with_history};
+pub use streaming_save::{collect_live_images, save_file_with_history, save_file_with_staged_check};
 
 mod compact;
 mod density;

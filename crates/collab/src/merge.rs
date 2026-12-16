@@ -399,6 +399,30 @@ pub fn plan(base: &Document, branch: &Document, main: &Document) -> Result<Plan,
     let m = diff_restoring(&base_r, main)?;
     let mut bc: Vec<Change> = b.changes.into_iter().filter(merges).collect();
     let mut mc: Vec<Change> = m.changes.into_iter().filter(merges).collect();
+    // Independently saved copies can already contain the same creation.
+    // Applying it twice would duplicate a layer. Without an ancestor for that
+    // layer we cannot reconcile different initial values or placements.
+    let created: BTreeMap<_, _> = mc
+        .iter()
+        .filter_map(|c| match c {
+            Change::Create { id, .. } => Some((*id, c)),
+            _ => None,
+        })
+        .collect();
+    let mut shared = BTreeSet::new();
+    for c in &bc {
+        if let Change::Create { id, .. } = c
+            && let Some(other) = created.get(id)
+        {
+            if *other != c || branch.node(*id).is_none_or(|n| n.guid.is_zero()) {
+                return Err(Error::Invalid(format!("conflicting additions at layer {}", id.0)));
+            }
+            shared.insert(*id);
+        }
+    }
+    let unique = |c: &Change| !matches!(c, Change::Create { id, .. } if shared.contains(id));
+    bc.retain(unique);
+    mc.retain(unique);
     let mut conflicts = Vec::new();
     let mut lists = Vec::new();
     let mut derived = BTreeSet::new();

@@ -124,6 +124,20 @@ pub fn save_file_with_history<Held>(
     extra_stores: &[Arc<dyn ImageLoader>],
     before_replace: impl FnOnce() -> Result<Held, FormatError>,
 ) -> Result<u64, FormatError> {
+    save_file_with_staged_check(doc, path, thumbnail_png, versions, branches, extra_stores, |_| before_replace())
+}
+
+/// Like [`save_file_with_history`], with access to the completed staging
+/// archive so a caller can verify it before the atomic replacement.
+pub fn save_file_with_staged_check<Held>(
+    doc: &Document,
+    path: &Path,
+    thumbnail_png: Option<&[u8]>,
+    versions: &[Version],
+    branches: &[Branch],
+    extra_stores: &[Arc<dyn ImageLoader>],
+    before_replace: impl FnOnce(&Path) -> Result<Held, FormatError>,
+) -> Result<u64, FormatError> {
     let (tmp, file) = create_staging(path).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
     let write_result = (|| -> Result<u64, FormatError> {
         let mut z = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
@@ -135,7 +149,7 @@ pub fn save_file_with_history<Held>(
         drop(file);
         Ok(len)
     })()
-    .and_then(|len| before_replace().map(|held| (len, held)));
+    .and_then(|len| before_replace(&tmp).map(|held| (len, held)));
 
     let (written_bytes, _held) = match write_result {
         Ok(written) => written,

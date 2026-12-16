@@ -187,11 +187,16 @@ git config merge.figcraft.driver 'figcraft-cli merge-file %O %A %B'
 
 Git supplies three temporary files. On success the command replaces only ours,
 atomically, and exits 0. It merges design edits using the same rules as file
-branches, gives incoming additions fresh IDs, and regenerates the thumbnail.
+branches, renumbers incoming additions when their IDs collide, and regenerates
+the thumbnail. It checks that the completed archive reopens before replacing
+ours. Viewing different pages is harmless. Conflicting explicit opening-page
+choices require manual resolution.
 Versions and embedded branches merge by ID. Two different changes to the same
 history entry require manual resolution. The driver also stops when layer
 identities no longer match the base (for example, after a previous merge
-renumbered a layer on one side), or active embedded branches share an ID space.
+renumbered a layer on one side), when an asset appears to have moved to
+another ID while its old ID holds different content, or when active embedded
+branches share an ID space.
 
 On a conflict or unreadable input the command exits 1 and leaves all three
 inputs intact. During a Git merge, use `git checkout-index --stage=all -- path/to/design.figcraft`

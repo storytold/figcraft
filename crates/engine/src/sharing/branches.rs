@@ -34,8 +34,9 @@ use crate::{DocState, EngineError, Result, Session, bad, normalize, spec};
 
 /// Merge independently saved copies of a design. Both copies may have allocated
 /// the same ids since the fork. Move incoming additions and their references
-/// above the current side's allocation before comparing properties.
-pub fn merge_documents(base: &Document, ours: &Document, theirs: &Document) -> Result<Document> {
+/// above the ids in all three copies before comparing properties. Any
+/// embedded branches based on those additions follow the same mapping.
+pub fn merge_documents(base: &Document, ours: &Document, theirs: &Document, incoming_branches: &mut [Branch]) -> Result<Document> {
     // A later merge from a branch whose ids changed can otherwise apply an
     // edit to an unrelated layer that still occupies the old number.
     for node in base.nodes() {
@@ -43,8 +44,12 @@ pub fn merge_documents(base: &Document, ours: &Document, theirs: &Document) -> R
             return Err(EngineError::Other(format!("layer {} has changed identity", node.id.0)));
         }
     }
-    let start = ours.next_id();
-    let renamed = super::branch_ids::added(base, theirs, ours, space_of(start.0), false, Some(start)).map_err(EngineError::Other)?;
+    for side in [ours, theirs] {
+        check_asset_ids(&base.styles, &side.styles, |s| (&s.id, &s.name))?;
+        check_asset_ids(&base.variables.variables, &side.variables.variables, |v| (&v.id, &v.name))?;
+        check_asset_ids(&base.variables.collections, &side.variables.collections, |c| (&c.id, &c.name))?;
+    }
+    let renamed = super::branch_ids::independent(base, ours, theirs, incoming_branches).map_err(EngineError::Other)?;
     let incoming = renamed.as_ref().map_or(theirs, |r| &r.doc);
     let plan = merge::plan(base, incoming, ours).map_err(|e| EngineError::Other(e.to_string()))?;
     let (mut merged, touched) = plan.merge(ours, Side::Branch, &|_| None).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -54,14 +59,49 @@ pub fn merge_documents(base: &Document, ours: &Document, theirs: &Document) -> R
     // In-app branches have their own names and opening pages. Independent
     // copies share these fields. Publications live outside the merge plan too.
     merged.name = file_field("name", &base.name, &ours.name, &incoming.name)?;
-    merged.current_page = file_field("opening page", &base.current_page, &ours.current_page, &incoming.current_page)?;
-    merged.published = file_field("published library", &base.published, &ours.published, &incoming.published)?;
+    let choice = crate::cmd::page::opening_choice;
+    let opening = file_field("opening page", &choice(base), &choice(ours), &choice(incoming))?;
+    merged.current_page = opening.or_else(|| ours.current_page.filter(|id| merged.pages.contains(id))).or_else(|| merged.first_page());
+    // PublishedLibrary's PartialEq only compares manifests. Two concurrent
+    // publishes can have identical version counters and different content.
+    let publication = |doc: &Document| {
+        doc.published
+            .as_ref()
+            .map(|p| figcraft_format::to_json(&p.doc).map(|value| (p.manifest.clone(), value)))
+            .transpose()
+            .map_err(|e| EngineError::Other(e.to_string()))
+    };
+    let (original, local, remote) = (publication(base)?, publication(ours)?, publication(incoming)?);
+    if local == original {
+        merged.published = incoming.published.clone();
+    } else if remote != original && local != remote {
+        return Err(EngineError::Other("conflicting published library snapshots".into()));
+    }
     merged.mark_dirty(touched);
     normalize(&mut merged, ours);
     if let Some(problem) = merged.validate().first() {
         return Err(EngineError::Other(format!("invalid merged design: {problem}")));
     }
     Ok(merged)
+}
+
+// Assets have no layer GUID. If a prior merge moved an asset to a new
+// number while retaining another at the old number, references from the old
+// line of development are ambiguous. Never silently bind them by number.
+fn check_asset_ids<T: PartialEq>(base: &[T], side: &[T], identity: fn(&T) -> (&str, &str)) -> Result<()> {
+    let original: BTreeMap<_, _> = base.iter().map(|item| (identity(item).0, item)).collect();
+    let additions: std::collections::BTreeSet<_> =
+        side.iter().map(identity).filter(|(id, _)| !original.contains_key(id)).map(|(_, name)| name).collect();
+    for item in side {
+        let (id, _) = identity(item);
+        if let Some(previous) = original.get(id)
+            && *previous != item
+            && additions.contains(identity(previous).1)
+        {
+            return Err(EngineError::Other(format!("ambiguous asset id {id} after renumbering")));
+        }
+    }
+    Ok(())
 }
 
 fn file_field<T: PartialEq + Clone>(name: &str, base: &T, ours: &T, theirs: &T) -> Result<T> {

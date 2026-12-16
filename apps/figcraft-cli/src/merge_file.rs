@@ -5,7 +5,8 @@ use figcraft_engine::{branches, cmd::file, file_access};
 use figcraft_format::{Branch, FormatError, Loaded, Version, to_json};
 
 use crate::args::MergeFileArgs;
-use crate::{CliError, CliResult, same_file};
+use crate::{CliError, CliResult};
+use figcraft_engine::file_access::same_file;
 
 fn load(path: &str) -> CliResult<Loaded> {
     let loaded = file_access::load_native_file(path, file::MAX_DOCUMENT_FILE)
@@ -92,7 +93,7 @@ pub(super) fn run(args: &MergeFileArgs) -> CliResult<i32> {
     }
     let base = load(&args.base)?;
     let ours = load(&args.ours)?;
-    let theirs = load(&args.theirs)?;
+    let mut theirs = load(&args.theirs)?;
     // Legacy image keys need not be content hashes. The archive stores one
     // image per key, including images from versions and embedded branches.
     let images = |f: &Loaded| figcraft_format::collect_live_images(&f.doc, &f.versions, &f.branches);
@@ -102,12 +103,12 @@ pub(super) fn run(args: &MergeFileArgs) -> CliResult<i32> {
             return Err(CliError::Failed(format!("conflicting image data for {key}")));
         }
     }
+    let mut doc = branches::merge_documents(&base.doc, &ours.doc, &theirs.doc, &mut theirs.branches).map_err(|e| e.to_string())?;
     let versions = history(&base.versions, &ours.versions, &theirs.versions, |v| &v.id, |v| v.time, same_version)?;
     let branches = history(&base.branches, &ours.branches, &theirs.branches, |b| &b.id, |b| b.time, same_branch)?;
     if versions.len() > figcraft_format::MAX_VERSIONS || branches.len() > figcraft_format::MAX_BRANCHES {
         return Err(CliError::Failed("combined history exceeds the file limits".into()));
     }
-    let mut doc = branches::merge_documents(&base.doc, &ours.doc, &theirs.doc).map_err(|e| e.to_string())?;
     let mut clients = std::collections::BTreeSet::new();
     for branch in branches.iter().filter(|b| b.state == figcraft_format::BranchState::Active) {
         if !clients.insert(branch.client) || branch.base.nodes().any(|n| doc.node(n.id).is_some_and(|current| current.guid != n.guid)) {
@@ -116,6 +117,19 @@ pub(super) fn run(args: &MergeFileArgs) -> CliResult<i32> {
     }
     figcraft_engine::fonts::record(&mut doc);
     let thumbnail = file::thumbnail(&doc);
-    file_access::save_native_file(&args.ours, &doc, thumbnail.as_deref(), &versions, &branches, &[], || Ok(())).map_err(|e| e.to_string())?;
+    let dest = file_access::allow(&args.ours, file_access::Access::Write).map_err(|e| e.to_string())?;
+    // Two readable inputs can together exceed the reader's image or history
+    // budgets. Check the actual output while replacement can still be refused.
+    figcraft_format::save_file_with_staged_check(&doc, &dest, thumbnail.as_deref(), &versions, &branches, &[], |path| {
+        let check = figcraft_format::load_file_with_versions(path)?;
+        if let Some(issue) = check.issues.first() {
+            return Err(FormatError::Corrupt(format!("merged archive would need repairs: {issue}")));
+        }
+        if check.images_past_budget != 0 || check.versions.len() != versions.len() || check.branches.len() != branches.len() {
+            return Err(FormatError::Corrupt("merged archive exceeds native read limits".into()));
+        }
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
     Ok(0)
 }

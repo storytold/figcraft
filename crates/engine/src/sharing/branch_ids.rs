@@ -66,6 +66,62 @@ pub(crate) fn added(
     wanted(base, head, main, client, in_session).rename(head, main, client, start)
 }
 
+/// Git copies have no reserved client range. Keep non-colliding additions
+/// stable. A replacement must be unused even in the ancestor and incoming
+/// copy, since those ids still participate in the three-way comparison.
+pub(super) fn independent(
+    base: &Document,
+    ours: &Document,
+    theirs: &Document,
+    branches: &mut [figcraft_format::Branch],
+) -> Result<Option<Rekeyed>, String> {
+    let client = space_of(ours.next_id().0);
+    let mut collisions = wanted(base, theirs, ours, client, false);
+    // A shared creation must keep its number so the plan can coalesce it.
+    // Zero is the legacy "no identity" marker, never evidence of a match.
+    collisions.nodes.retain(|id| match (ours.node(*id), theirs.node(*id)) {
+        (Some(a), Some(b)) => a.guid.is_zero() || a.guid != b.guid,
+        _ => false,
+    });
+    collisions.styles.retain(|id| ours.styles.iter().any(|s| s.id == *id));
+    collisions.variables.retain(|id| ours.variables.get_by_id(id).is_some());
+    collisions.collections.retain(|id| ours.variables.collection_by_id(id).is_some());
+    collisions.comments.retain(|id| ours.comments.iter().any(|c| c.id == *id));
+    let docs = [base, ours, theirs].into_iter().chain(branches.iter().flat_map(|b| [b.base.as_ref(), b.head.as_ref()]));
+    let highest = docs.filter_map(|d| highest_in(d, client)).max().unwrap_or(0);
+    let start = highest.checked_add(1).map(|n| NodeId(n.max(ours.next_id().0)));
+    let mut ids = Ids::new(ours, client, start);
+    ids.give(&collisions)?;
+    let Some(last) = ids.last() else { return Ok(None) };
+    let remap = |doc: &Document| {
+        let mut copy = ids.applied(doc);
+        copy.reserve_ids(last);
+        Arc::new(copy)
+    };
+    for branch in branches {
+        // Branches created or updated after the addition share the main
+        // document's identity. Keep their saved snapshots in the same space.
+        let origin = &branch.base;
+        if !collisions.nodes.iter().any(|id| origin.contains(*id))
+            && !origin.styles.iter().any(|s| ids.styles.contains_key(&s.id))
+            && !collisions.variables.iter().any(|id| origin.variables.get_by_id(id).is_some())
+            && !collisions.collections.iter().any(|id| origin.variables.collection_by_id(id).is_some())
+            && !origin.comments.iter().any(|c| ids.comments.contains_key(&c.id))
+        {
+            continue;
+        }
+        branch.base = remap(&branch.base);
+        branch.head = remap(&branch.head);
+        for v in &mut branch.versions {
+            let snapshot = v.document().map_err(|e| e.to_string())?;
+            let mut updated = figcraft_format::Version::new(v.id.clone(), &v.name, &v.description, v.time, remap(&snapshot));
+            updated.auto = v.auto;
+            *v = updated;
+        }
+    }
+    Ok(Some(Rekeyed { doc: ids.applied(theirs), last }))
+}
+
 /// What [`added`] renames.
 fn wanted(base: &Document, head: &Document, main: &Document, client: u32, in_session: bool) -> Wanted {
     // Every number main may have handed out in the space lies below `handed`; a branch made in the
