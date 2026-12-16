@@ -889,3 +889,105 @@ fn restored_and_branch_markdown_runs_follow_the_renamed_layer() {
         assert_eq!(url, &target);
     }
 }
+
+#[test]
+fn restoring_a_component_cannot_inherit_another_publication() {
+    let base = Document::new("Components");
+    let make = |name| {
+        let mut doc = base.clone();
+        let kind = NodeKind::Component { description: String::new(), props: Default::default(), prop_order: vec![] };
+        doc.create(base.first_page().unwrap(), kind, name, 0., 0., 20., 20.).unwrap();
+        doc
+    };
+    let mut local = make("Past");
+    let v = Version::new("v1", "v1", "", 1, Arc::new(local.clone()));
+    local.remove(named(&local, "Past")).unwrap();
+    let ours = save_bytes_with_history(&local, None, &[v], &[]).unwrap();
+    let theirs = bytes(&ran(&make("Published"), &[("library.publish", serde_json::json!({}))]));
+    let (out, data) = merge(&bytes(&base), &ours, &theirs, "historic-publication");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("published library"));
+    assert_eq!(data, ours);
+    let (out, data) = merge(&bytes(&base), &theirs, &ours, "historic-publication-reverse");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let past = restored(&data);
+    assert!(past.published.as_ref().unwrap().manifest.component(named(&past, "Past")).is_none());
+    // Neither identity is live. Only the retained version and publication
+    // reveal that restoring would publish an unrelated component.
+    let mut deleted = load_bytes_with_versions(&theirs).unwrap().doc;
+    deleted.remove(named(&deleted, "Published")).unwrap();
+    let deleted = bytes(&deleted);
+    for (left, right, case) in [(&ours, &deleted, "deleted-incoming"), (&deleted, &ours, "deleted-local")] {
+        let (out, data) = merge(&bytes(&base), left, right, case);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("restoring a version"));
+        assert_eq!(&data, left);
+    }
+}
+
+#[test]
+fn unrelated_rename_merges_with_a_reused_number_after_undo() {
+    let base = Document::new("Undo");
+    let mut past = base.clone();
+    let mut live = base.clone();
+    assert_eq!(frame(&mut past, "Past"), frame(&mut live, "Live"));
+    let v = Version::new("v1", "v1", "", 1, Arc::new(past));
+    let history = save_bytes_with_history(&live, None, &[v], &[]).unwrap();
+    let mut other = base.clone();
+    other.name = "Renamed".into();
+    let rename = bytes(&other);
+    for (left, right, case) in [(&history, &rename, "undo-local"), (&rename, &history, "undo-remote")] {
+        let (out, data) = merge(&bytes(&base), left, right, case);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let doc = load_bytes_with_versions(&data).unwrap().doc;
+        assert_eq!(doc.name, "Renamed");
+        assert_eq!(named(&doc, "Live"), named(&restored(&data), "Past"));
+    }
+}
+
+#[test]
+fn higher_client_publication_keeps_its_number_after_reopening() {
+    let base = Document::new("Library");
+    let mut local = base.clone();
+    local.name = "Renamed".into();
+    let mut remote = base.clone();
+    remote.set_client_id(1);
+    frame(&mut remote, "From branch");
+    let kind = NodeKind::Component { description: String::new(), props: Default::default(), prop_order: vec![] };
+    let id = remote.create(base.first_page().unwrap(), kind, "Published", 0., 0., 20., 20.).unwrap();
+    remote.set_client_id(0);
+    remote = ran(&remote, &[("library.publish", serde_json::json!({}))]);
+    remote.remove(id).unwrap();
+    let mut merged = clean_merge(&base, &local, &remote, "higher-client");
+    assert!(merged.published.as_ref().unwrap().manifest.component(id).is_some());
+    assert!(frame(&mut merged, "Next").0 > id.0);
+}
+
+#[test]
+fn board_attachments_follow_renumbered_layers() {
+    use figcraft_doc::BoardItem;
+    use serde_json::json;
+    let base = ran(&Document::new("Start"), &[("file.newBoard", json!({"name":"Ideas"}))]);
+    let remote = ran(
+        &base,
+        &[
+            ("board.sticky", json!({"x":0,"y":0})),
+            ("board.sticker", json!({"name":"rocket","x":60,"y":80})),
+            ("board.tape", json!({"x1":300,"y1":0,"x2":500,"y2":80,"pattern":"dots"})),
+        ],
+    );
+    let mut local = base.clone();
+    while local.next_id().0 < remote.next_id().0 {
+        frame(&mut local, "Local");
+    }
+    let merged = clean_merge(&base, &local, &remote, "board-attachments");
+    let sticky = merged.nodes().find(|n| matches!(n.board, Some(BoardItem::Sticky { .. }))).unwrap();
+    let on = merged.nodes().find_map(|n| match n.board {
+        Some(BoardItem::Sticker { on, .. }) => on,
+        _ => None,
+    });
+    assert_eq!(on, Some(sticky.id));
+    let tape = merged.nodes().find(|n| matches!(n.board, Some(BoardItem::Tape { .. }))).unwrap();
+    let Some(BoardItem::Tape { outline: Some(a), print: Some(b), .. }) = tape.board else { panic!("missing tape parts") };
+    assert!(tape.children.contains(&a) && tape.children.contains(&b));
+}

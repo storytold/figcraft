@@ -90,8 +90,12 @@ pub fn merge_documents(base: &Document, local_file: &figcraft_format::Loaded, re
     merged.published = publisher.published.clone();
     // A publication names what it published by number. Check the final design
     // so that neither incoming edits nor renumbering can reuse that number.
-    if merged.published.as_deref().is_some_and(|p| claims_another(p, base, publisher, &merged)) {
-        return Err(EngineError::Other("conflicting published library: it would name the other side's layers or assets".into()));
+    if let Some(publication) = merged.published.as_deref() {
+        let components = published_layers(publication);
+        let moved = local == original && renamed.as_ref().is_some_and(|(_, ids)| ids.nodes.iter().any(|id| components.contains_key(id)));
+        if moved || different_layers(&components, base, &merged) || claims_another(publication, base, publisher, &merged) {
+            return Err(EngineError::Other("conflicting published library: it would name the other side's layers or assets".into()));
+        }
     }
     merged.mark_dirty(touched);
     normalize(&mut merged, ours);
@@ -149,16 +153,44 @@ fn record_moved_assets(merged: &mut Document, ours: &Document, theirs: &Document
     Ok(())
 }
 
+fn published_layers(publication: &PublishedLibrary) -> BTreeMap<NodeId, figcraft_doc::NodeGuid> {
+    let mut layers = BTreeMap::new();
+    for component in &publication.manifest.components {
+        for id in publication.doc.subtree(component.id) {
+            if let Some(node) = publication.doc.node(id) {
+                layers.insert(id, node.guid);
+            }
+        }
+    }
+    layers
+}
+
+fn different_layers(layers: &BTreeMap<NodeId, figcraft_doc::NodeGuid>, base: &Document, doc: &Document) -> bool {
+    layers.iter().any(|(&id, &guid)| doc.node(id).is_some_and(|n| n.guid != guid || (guid.is_zero() && !base.contains(id))))
+}
+
+/// Restoring a retained version keeps the file's current publication. Even a
+/// number missing from the live design can then name an unrelated component.
+pub fn check_published_history(base: &Document, main: &Document, versions: &[figcraft_format::Version]) -> Result<()> {
+    let Some(publication) = main.published.as_deref() else { return Ok(()) };
+    let layers = published_layers(publication);
+    if !layers.is_empty() {
+        for v in versions {
+            let doc = v.document().map_err(|e| EngineError::Other(e.to_string()))?;
+            if different_layers(&layers, base, &doc) {
+                return Err(EngineError::Other("conflicting published library: restoring a version would change component identity".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether a published id would now name a different item in the merged design.
 fn claims_another(publication: &PublishedLibrary, base: &Document, publisher: &Document, merged: &Document) -> bool {
-    let (manifest, snapshot) = (&publication.manifest, &publication.doc);
-    let layer = |id: &NodeId| {
-        merged.node(*id).is_some_and(|n| snapshot.node(*id).is_some_and(|p| n.guid != p.guid || (n.guid.is_zero() && !base.contains(*id))))
-    };
+    let manifest = &publication.manifest;
     // Assets have no GUID. Compare with the publisher's live assets after
     // remapping, which may include unpublished edits to the same asset.
-    manifest.components.iter().any(|c| snapshot.subtree(c.id).iter().any(layer))
-        || manifest.styles.iter().any(|s| base.style(&s.id).is_none() && merged.style(&s.id).is_some_and(|o| publisher.style(&s.id) != Some(o)))
+    manifest.styles.iter().any(|s| base.style(&s.id).is_none() && merged.style(&s.id).is_some_and(|o| publisher.style(&s.id) != Some(o)))
         || manifest.variables.iter().any(|v| {
             base.variables.get_by_id(&v.id).is_none()
                 && merged.variables.get_by_id(&v.id).is_some_and(|o| publisher.variables.get_by_id(&v.id) != Some(o))

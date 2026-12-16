@@ -112,6 +112,7 @@ pub(super) fn run(args: &MergeFileArgs) -> CliResult<i32> {
     if versions.len() > figcraft_format::MAX_VERSIONS || branches.len() > figcraft_format::MAX_BRANCHES {
         return Err(CliError::Failed("combined history exceeds the file limits".into()));
     }
+    branches::check_published_history(&base.doc, &doc, &versions).map_err(|e| e.to_string())?;
     branches::keep_reviewable(&mut branches, &doc).map_err(|e| e.to_string())?;
     figcraft_engine::fonts::record(&mut doc);
     let thumbnail = file::thumbnail(&doc);

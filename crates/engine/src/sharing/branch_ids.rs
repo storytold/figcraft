@@ -79,7 +79,7 @@ pub(super) fn independent(
     remote: &mut figcraft_format::Loaded,
 ) -> Result<Option<(Rekeyed, Wanted)>, String> {
     let (ours, theirs) = (&local.doc, &remote.doc);
-    let client = space_of(ours.next_id().0);
+    let client = ours.client_id();
     let mut collisions = wanted(base, theirs, ours, client, false);
     collisions.styles.retain(|id| ours.styles.iter().any(|s| s.id == *id));
     collisions.variables.retain(|id| ours.variables.get_by_id(id).is_some());
@@ -87,15 +87,16 @@ pub(super) fn independent(
     collisions.comments.retain(|id| ours.comments.iter().any(|c| c.id == *id));
     // Restoring either history keeps today's comments. Compare layer
     // identities even when neither layer is still live.
+    // A single-user allocator owns every space, including numbers from
+    // branches already merged into the main file.
+    let owns = |n: u64| client == 0 || space_of(n) == client;
     let mut highest = None;
     let mut reserve = |doc: &Document| {
-        let next = doc.next_id().0;
-        if space_of(next) == client {
-            highest = highest.max(next.checked_sub(1));
-        }
-        highest = highest.max(highest_in(doc, client));
-        if let Some(p) = &doc.published {
-            highest = highest.max(highest_in(&p.doc, client));
+        for d in std::iter::once(doc).chain(doc.published.as_deref().map(|p| p.doc.as_ref())) {
+            highest = highest.max(numbers(d).filter(|n| owns(*n)).max());
+            if owns(d.next_id().0) {
+                highest = highest.max(d.next_id().0.checked_sub(1));
+            }
         }
     };
     reserve(base);
@@ -108,32 +109,40 @@ pub(super) fn independent(
         let mut visit = |doc: &Document| {
             reserve(doc);
             for node in doc.nodes().filter(|n| !base.contains(n.id)) {
-                if layers.insert(node.id, node.guid).is_some_and(|guid| guid != node.guid) {
-                    return Err(format!("layer {} has different identities in saved snapshots", node.id.0));
+                // Undo may reuse a number within one file. It matters only
+                // when the other file also has a claim on that number.
+                let identity = layers.entry(node.id).or_insert(Some(node.guid));
+                if *identity != Some(node.guid) {
+                    *identity = None;
                 }
             }
-            Ok(())
         };
-        visit(&file.doc)?;
+        visit(&file.doc);
         for v in file.versions.iter().chain(file.branches.iter().flat_map(|b| &b.versions)) {
-            visit(&*v.document().map_err(|e| e.to_string())?)?;
+            visit(&*v.document().map_err(|e| e.to_string())?);
         }
         Ok(layers)
     };
     let local_layers = identities(local)?;
-    let incoming_layers = identities(remote)?;
-    collisions.nodes = incoming_layers
-        .into_iter()
-        .filter_map(|(id, guid)| local_layers.get(&id).filter(|other| guid.is_zero() || **other != guid).map(|_| id))
-        .collect();
+    collisions.nodes.clear();
+    for (id, incoming) in identities(remote)? {
+        let Some(local) = local_layers.get(&id) else { continue };
+        let (Some(a), Some(b)) = (local, incoming) else {
+            return Err(format!("layer {} has different identities in saved snapshots", id.0));
+        };
+        if a.is_zero() || *a != b {
+            collisions.nodes.push(id);
+        }
+    }
     let start = highest.unwrap_or(0).checked_add(1).map(NodeId);
     let (branches, versions) = (&mut remote.branches, &mut remote.versions);
     // Alike on both sides: one asset, unless something it names is renamed.
     let mut styles = take_alike(&mut collisions.styles, |id| theirs.style(id) == ours.style(id));
     let mut variables = take_alike(&mut collisions.variables, |id| theirs.variables.get_by_id(id) == ours.variables.get_by_id(id));
     let mut collections = take_alike(&mut collisions.collections, |id| theirs.variables.collection_by_id(id) == ours.variables.collection_by_id(id));
+    let allocation_space = start.filter(|_| client == 0).map_or(client, |id| space_of(id.0));
     let ids = loop {
-        let mut ids = Ids::new(ours, client, start);
+        let mut ids = Ids::new(ours, allocation_space, start);
         ids.give(&collisions)?;
         let renamed = ids.applied(theirs);
         let count = styles.len() + variables.len() + collections.len();
@@ -414,8 +423,12 @@ impl Ids {
 /// The highest number `doc` uses in client space `client` (layers, styles, variables, collections,
 /// modes, comments).
 pub(super) fn highest_in(doc: &Document, client: u32) -> Option<u64> {
+    numbers(doc).filter(|n| space_of(*n) == client).max()
+}
+
+fn numbers(doc: &Document) -> impl Iterator<Item = u64> + '_ {
     let modes = doc.variables.collections.iter().flat_map(|c| c.modes.iter().filter_map(|m| mode_number(&m.id)));
-    allocated_ids(doc).map(|(n, _)| n).chain(modes).filter(|n| space_of(*n) == client).max()
+    allocated_ids(doc).map(|(n, _)| n).chain(modes)
 }
 
 /// Numbered ids, distinguished by which document table owns them.
@@ -629,9 +642,14 @@ fn rename_in_node(n: &mut Node, map: &BTreeMap<NodeId, NodeId>, swaps: &[String]
             }
         }
         Some(BoardItem::Label { connector }) => to(connector),
-        Some(BoardItem::Stamp { on, .. }) => {
+        Some(BoardItem::Stamp { on, .. } | BoardItem::Sticker { on, .. }) => {
             if let Some(o) = on.as_mut() {
                 to(o);
+            }
+        }
+        Some(BoardItem::Tape { outline, print, .. }) => {
+            for part in [outline, print].into_iter().flatten() {
+                to(part);
             }
         }
         Some(BoardItem::MindNode { kept_hidden, .. }) => {
