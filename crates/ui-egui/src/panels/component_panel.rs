@@ -274,7 +274,7 @@ fn slot_fill(
             app.run("instance.slotInsert", json!({"id": slot, "component": c.0}));
         }
         Some(SwapTarget::Library(lib, key)) => {
-            let params = with_library_component(tr("Insert into slot"), lib, key, "instance.slotInsert", json!({"id": slot}));
+            let params = with_library_component(tr("Add content to this slot"), lib, key, "instance.slotInsert", json!({"id": slot}));
             app.run("command.batch", params);
         }
         None => {}

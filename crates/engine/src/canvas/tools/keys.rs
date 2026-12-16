@@ -170,8 +170,7 @@ impl Session {
         if let Some(f) = self.ds()?.focused()
             && (sel.is_empty() || sel == [f])
         {
-            self.ds_mut()?.focus = None;
-            return Ok(());
+            return crate::cmd::section::unfocus(self);
         }
         // Escape clears the selection whatever its nesting (measured in Figma: it never selects the
         // parent).

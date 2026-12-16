@@ -274,6 +274,8 @@ If you clone it after a first build, run `cargo clean -p figcraft-text` once so 
 
 **Start from a template.** The home screen's Templates tab has nine starter files (a mobile app, a landing page, a dashboard, a design system starter, a wireframe kit, social post sizes, presentation slides, an icon set starter with 54 line icons and a watch face starter), also under File ▸ New from template…. They are built in code from original, synthetic content, so scripts and agents can open them too: `file.newFromTemplate {template}` ([`docs/mcp.md`](docs/mcp.md#starter-templates)).
 
+**Choose a file's cover.** Select a frame, or on a board a section, and choose Object ▸ Set as thumbnail. The next save shows only that layer in the file's thumbnail and on its Home card. Delete the layer and save again to go back to the overview of the first page (`object.setThumbnail {id}`).
+
 For the web build, install [trunk](https://trunkrs.dev/) and run `cargo xtask wasm`.
 
 New contributors and AI agents: start with [`AGENTS.md`](AGENTS.md), then [`docs/`](docs/).
