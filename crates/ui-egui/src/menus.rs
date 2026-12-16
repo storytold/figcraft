@@ -826,7 +826,7 @@ pub fn popups(app: &mut FigApp, ctx: &egui::Context) {
                     .session
                     .doc()
                     .ok()
-                    .map(|doc| related_components(doc, &ids, &crate::component_panel::local_components(app, ui, doc)))
+                    .and_then(|doc| Some(related_components(doc, shared_main(doc, &ids)?, &crate::component_panel::local_components(app, ui, doc))))
                     .unwrap_or_default();
                 let swap = i18n::command("instance.swap", "Swap instance");
                 let copy_link = i18n::command("edit.copyLink", "Copy link to selection");
@@ -1010,33 +1010,39 @@ const COPY_AS: &str = "Copy as";
 /// and the marker row in the entries.
 const SWAP_RELATED: &str = "Swap related";
 
-/// The components of `comps` related to the main of instances `ids` (none unless they share one
-/// main): those beside it in its frame, or named under the same path ("Icons/…"), not the main
-/// itself. A variant's main is its set, as in the swap menus.
-fn related_components(
-    doc: &figcraft_doc::Document,
-    ids: &[figcraft_doc::NodeId],
-    comps: &[(figcraft_doc::NodeId, String)],
-) -> Vec<(figcraft_doc::NodeId, String)> {
+/// The main component the instances `ids` share (a variant's is its set, as in the swap menus), if
+/// they are all instances of one main that is in the file.
+fn shared_main(doc: &figcraft_doc::Document, ids: &[figcraft_doc::NodeId]) -> Option<figcraft_doc::NodeId> {
     let main_of = |i: &figcraft_doc::NodeId| match doc.node(*i).map(|n| &n.kind) {
         Some(figcraft_doc::NodeKind::Instance { component, .. }) => {
             Some(figcraft_engine::components::variant_set(doc, *component).unwrap_or(*component))
         }
         _ => None,
     };
-    let Some(main) = ids.first().and_then(main_of) else { return Vec::new() };
-    let Some(m) = doc.node(main).filter(|_| ids.iter().all(|i| main_of(i) == Some(main))) else { return Vec::new() };
-    // A main loose on the page has no frame: everything else on the page isn't related by that.
-    let frame = m.parent.filter(|p| doc.node(*p).is_some_and(|p| !p.is_page()));
-    fn folder(name: &str) -> Option<&str> {
-        name.rsplit_once('/').map(|(f, _)| f.trim()).filter(|f| !f.is_empty())
+    let main = ids.first().and_then(main_of)?;
+    (doc.contains(main) && ids.iter().all(|i| main_of(i) == Some(main))).then_some(main)
+}
+
+/// The components of `comps` related to `main`, not `main` itself: those in the same nearest
+/// enclosing frame (groups and sections between don't count, and a main with no frame around it
+/// has none), or named under the same slash folders ("Icons/…"), each segment trimmed as in the
+/// Assets panel.
+fn related_components(
+    doc: &figcraft_doc::Document,
+    main: figcraft_doc::NodeId,
+    comps: &[(figcraft_doc::NodeId, String)],
+) -> Vec<(figcraft_doc::NodeId, String)> {
+    let frame = |id| doc.ancestors(id).into_iter().find(|a| doc.node(*a).is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Frame)));
+    fn folders(name: &str) -> Vec<&str> {
+        let mut parts: Vec<&str> = name.split('/').map(str::trim).filter(|p| !p.is_empty()).collect();
+        parts.pop();
+        parts
     }
+    let (main_frame, main_folders) = (frame(main), doc.node(main).map(|m| folders(&m.name)).unwrap_or_default());
     comps
         .iter()
         .filter(|(c, name)| {
-            *c != main
-                && ((frame.is_some() && doc.node(*c).and_then(|n| n.parent) == frame)
-                    || (folder(&m.name).is_some() && folder(name) == folder(&m.name)))
+            *c != main && ((main_frame.is_some() && frame(*c) == main_frame) || (!main_folders.is_empty() && folders(name) == main_folders))
         })
         .cloned()
         .collect()

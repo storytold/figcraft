@@ -157,10 +157,21 @@ fn an_instances_context_menu_swaps_to_a_component_in_its_mains_frame() {
     let icons = id(&s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 200, "height": 60, "name": "Icons"})).unwrap());
     let arrow = component(&mut s, "Arrow", 10, 10, Some(icons));
     let check = component(&mut s, "Check", 50, 10, Some(icons));
+    // A group between the frame and the icon doesn't keep it apart.
+    s.execute("object.group", &json!({"ids": [check]})).unwrap();
     component(&mut s, "Toggle", 400, 0, None);
+    // Mains sharing only a section aren't related by it.
+    let sec = id(&s.execute("node.create", &json!({"type": "section", "x": 0, "y": 600, "width": 400, "height": 200, "name": "Controls"})).unwrap());
+    let slider = component(&mut s, "Slider", 20, 650, Some(sec));
+    component(&mut s, "Switch", 100, 650, Some(sec));
     let inst = id(&s.execute("instance.create", &json!({"component": arrow, "x": 0, "y": 200})).unwrap());
+    let in_section = id(&s.execute("instance.create", &json!({"component": slider, "x": 0, "y": 300})).unwrap());
     let mut u = Ui::new(s);
     u.frame(vec![]);
+    u.app.ui.context_menu = Some((Pos2::new(700.0, 300.0), vec![in_section]));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(has_text(&shapes, "Go to main component") && !has_text(&shapes, "Swap instance"), "a shared section relates nothing");
     let rows = swap_rows(&mut u, inst);
     let row = |name: &str| rows.iter().find(|r| r.0 == name).map(|r| r.1);
     assert!(row("Toggle").is_none(), "a component elsewhere on the page isn't related");
@@ -181,8 +192,10 @@ fn an_instances_context_menu_swaps_to_a_component_in_its_mains_frame() {
 #[test]
 fn an_instances_context_menu_relates_components_by_name_path() {
     let mut s = Session::new();
-    let plus = component(&mut s, "Glyph/Plus", 0, 0, None);
-    component(&mut s, "Glyph/Minus", 50, 0, None);
+    // Each name segment is trimmed, as the Assets panel files them.
+    let plus = component(&mut s, "UI / Glyph/Plus", 0, 0, None);
+    component(&mut s, "UI/Glyph/Minus", 50, 0, None);
+    component(&mut s, "UI/Buttons/Ok", 150, 0, None);
     component(&mut s, "Button", 100, 0, None);
     let inst = id(&s.execute("instance.create", &json!({"component": plus, "x": 0, "y": 200})).unwrap());
     let lone = component(&mut s, "Lone", 0, 400, None);
@@ -190,8 +203,9 @@ fn an_instances_context_menu_relates_components_by_name_path() {
     let mut u = Ui::new(s);
     u.frame(vec![]);
     let rows = swap_rows(&mut u, inst);
-    assert!(rows.iter().any(|r| r.0 == "Glyph/Minus"), "a component under the same name path is offered");
-    assert!(!rows.iter().any(|r| r.0 == "Button"), "a component loose on the page isn't");
+    assert!(rows.iter().any(|r| r.0 == "UI/Glyph/Minus"), "a component under the same name path is offered");
+    assert!(!rows.iter().any(|r| r.0 == "UI/Buttons/Ok"), "one in another folder of the path isn't");
+    assert!(!rows.iter().any(|r| r.0 == "Button"), "nor one loose on the page");
     // An instance with no related component has no Swap instance submenu.
     u.app.ui.context_menu = Some((Pos2::new(700.0, 300.0), vec![alone]));
     u.frame(vec![]);
