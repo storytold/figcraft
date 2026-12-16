@@ -67,6 +67,11 @@ pub fn can_add_variant(doc: &Document, id: NodeId) -> bool {
     }
 }
 
+/// "Property 1", "Property 2", … without the names in `taken`.
+fn free_props(taken: &BTreeSet<String>) -> impl Iterator<Item = String> + '_ {
+    (1..).map(|k| format!("Property {k}")).filter(|p| !taken.contains(p))
+}
+
 /// Split two or more slash-named components ("Chip/Small/Quiet", "Chip/Large/Bold") into the set
 /// name their first segment shares ("Chip", or `None` when they don't share one) and each one's
 /// variant name from the segments after it ("Property 1=Small, Property 2=Quiet"), its property
@@ -85,7 +90,7 @@ fn slash_variants(names: &[String], taken: &BTreeSet<String>) -> Option<(Option<
     if axes == 0 || values.iter().any(|v| v.len() != axes) || values.iter().flat_map(|v| v.iter()).any(|v| v.contains(',')) {
         return None;
     }
-    let props: Vec<String> = (1..).map(|k| format!("Property {k}")).filter(|p| !taken.contains(p)).take(axes).collect();
+    let props: Vec<String> = free_props(taken).take(axes).collect();
     let variants = values.iter().map(|v| props.iter().zip(v.iter()).map(|(p, v)| format!("{p}={v}")).collect::<Vec<_>>().join(", ")).collect();
     Some(((shared && !lead.is_empty()).then(|| lead.to_string()), variants))
 }
@@ -114,10 +119,11 @@ fn make_variant_set(cmd: &str, doc: &mut Document, ids: &[NodeId]) -> Result<Nod
             doc.get_mut(*i)?.name = name;
         }
     } else {
+        let prop = free_props(&taken).next().unwrap_or_default();
         for (k, i) in ids.iter().enumerate() {
             let node = doc.get_mut(*i)?;
             if !node.name.contains('=') {
-                node.name = format!("Property 1={}", if k == 0 { "Default".to_string() } else { format!("Variant{}", k + 1) });
+                node.name = format!("{prop}={}", if k == 0 { "Default".to_string() } else { format!("Variant{}", k + 1) });
             }
         }
     }

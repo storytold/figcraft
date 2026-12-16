@@ -231,6 +231,50 @@ fn slash_names_without_a_shared_segment_or_a_slash() {
     }
 }
 
+/// A set lacking some combinations (Small/Quiet and Large/Bold only): changing one property at a
+/// time, as the Design panel does, reaches the variant with that value in both directions.
+#[test]
+fn one_property_at_a_time_reaches_a_set_with_missing_combinations() {
+    let mut s = Session::new();
+    let a = component(&mut s, "Chip/Small/Quiet", 0.0);
+    let b = component(&mut s, "Chip/Large/Bold", 200.0);
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [a, b]})));
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 200})));
+    let main = |s: &Session| match node(s, i).kind {
+        NodeKind::Instance { component, .. } => component,
+        _ => unreachable!(),
+    };
+    assert_eq!(main(&s), a);
+    for (prop, value, to) in [("Property 1", "Large", b), ("Property 1", "Small", a), ("Property 2", "Bold", b), ("Property 2", "Quiet", a)] {
+        ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {prop: value}}));
+        assert_eq!(main(&s), to, "{prop}={value}");
+    }
+    healthy(&s);
+}
+
+/// The numbered fallback takes a free property name too: a text property already called
+/// "Property 1" stays editable, and the variants still switch.
+#[test]
+fn numbered_fallback_leaves_an_existing_property_name_alone() {
+    let mut s = Session::new();
+    let a = component(&mut s, "Chip/Small", 0.0);
+    let b = component(&mut s, "Chip/Large/Bold", 200.0);
+    let label = idv(&ex(&mut s, "text.create", json!({"text": "Chip", "x": 10, "y": 10, "parent": a, "props": {"name": "Label"}})));
+    ex(&mut s, "component.addProperty", json!({"id": a, "name": "Property 1", "type": "text", "layer": label}));
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [a, b]})));
+    let options = crate::components::variant_options(s.doc().unwrap(), set);
+    assert!(options.len() == 1 && options.iter().all(|(p, _)| p != "Property 1"), "{options:?}");
+    let (prop, values) = options[0].clone();
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 200})));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Property 1": "Buy"}}));
+    assert_eq!(crate::components::tests::chars(&s, kids(&s, i)[1]), "Buy", "the text property is set");
+    let mut props = json!({});
+    props[&prop] = json!(values[1]);
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": props}));
+    assert!(matches!(node(&s, i).kind, NodeKind::Instance { component, .. } if component == b));
+    healthy(&s);
+}
+
 /// A value every component shares is still a choice: the set is named after the first segment only.
 /// A comma in that first segment doesn't stop the rest becoming values.
 #[test]
