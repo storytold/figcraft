@@ -151,7 +151,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "file.exportFramesPdf" => export_page_file(app, id, "pdf", json!({})),
         "file.exportPrototypeHtml" => export_page_file(app, id, "html", json!({})),
         #[cfg(not(target_arch = "wasm32"))]
-        "motion.export" => export_motion(app, "mp4"),
+        "motion.export" => export_motion(app, "mp4", None),
         // The open page's animation as a GIF, like the timeline's Export button.
         "motion.exportGif" => {
             let page = app.session.page().ok();
@@ -430,30 +430,52 @@ pub(crate) fn poll_gif_export(app: &mut FigApp) {
 
 /// The page's Motion timeline in `format`: JSON at once, a video (`mp4`, `webm`) after a dialog
 /// asks its frame rate ([`crate::dialogs::MenuInput::VideoExport`], the timeline's to start with).
-pub(crate) fn export_motion(app: &mut FigApp, format: &'static str) {
+/// A video of `node` (a top-level frame) shows that frame alone, at its own size.
+pub(crate) fn export_motion(app: &mut FigApp, format: &'static str, node: Option<figcraft_doc::NodeId>) {
     #[cfg(not(target_arch = "wasm32"))]
     if format != "json" {
         let Ok(page) = app.session.page() else { return };
         let Ok(ds) = app.session.ds() else { return };
         let fps = ds.doc.timelines.get(&page).copied().unwrap_or_default().sanitized().fps;
-        app.ui.menu_input = Some(crate::dialogs::MenuInput::VideoExport { doc: ds.uid, page, format, fps });
+        app.ui.menu_input = Some(crate::dialogs::MenuInput::VideoExport { doc: ds.uid, page, format, fps, node });
         return;
     }
+    // The browser version exports no video, so there is no frame to scope.
+    #[cfg(target_arch = "wasm32")]
+    let _ = node;
     export_page_file(app, "motion.export", format, json!({"format": format}));
 }
 
 /// `page`'s Motion timeline in the file `doc` (a document uid) as a `format` video at `fps`
 /// frames a second, leaving the timeline's own rate as it is: through a save dialog, rendered and
 /// encoded off the UI thread, since a long animation would freeze the window. The file and page
-/// are fixed when the export starts, as [`export_motion_gif_at`] fixes them.
+/// are fixed when the export starts, as [`export_motion_gif_at`] fixes them. With `node` (a
+/// top-level frame) the video is that frame alone, in its box as designed, and named after it.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn export_video_at(app: &mut FigApp, doc: u64, page: figcraft_doc::NodeId, format: &'static str, fps: u32) {
+pub(crate) fn export_video_at(
+    app: &mut FigApp,
+    doc: u64,
+    page: figcraft_doc::NodeId,
+    format: &'static str,
+    fps: u32,
+    node: Option<figcraft_doc::NodeId>,
+) {
     let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
         app.toast(tr("The file to export was closed"));
         return;
     };
-    let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
-    save_motion_export(app, doc, &format!("{name}.{format}"), format, json!({"format": format, "page": page.0, "fps": fps}));
+    let file = app.session.doc().ok();
+    let name = node.and_then(|n| file?.node(n)).map(|n| n.name.clone());
+    let name = name.or_else(|| file.map(|d| d.name.clone())).unwrap_or_else(|| "Untitled".into());
+    let mut params = json!({"format": format, "page": page.0, "fps": fps});
+    if let Some(node) = node {
+        // The frame's box as designed, held still, not what it and its content cover over the timeline.
+        params["node"] = json!(node.0);
+        params["nodeBox"] = json!(true);
+    }
+    // A layer's name may hold `/` or other characters a file name can't.
+    let name = figcraft_engine::cmd::file::safe_file_name(&name);
+    save_motion_export(app, doc, &format!("{name}.{format}"), format, params);
     app.session.put_back(forward);
 }
 
