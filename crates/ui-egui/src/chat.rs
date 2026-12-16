@@ -1828,8 +1828,10 @@ impl Chat {
             let query = query.trim().to_lowercase();
             let default_label = tr("Default model");
             let matches = matching_models(&models, &current, &query, cli.then_some(default_label));
-            // Keep the viewport independent of the popup's previous measured height.
-            let mut scroll = egui::ScrollArea::vertical().max_height(320.0).min_scrolled_height(320.0).auto_shrink([true, false]);
+            // The popup offers last pass's height. Restore the full height available to the
+            // list, as combo_menu does, then let the scroll area shrink to its contents.
+            ui.set_max_height(ui.min_rect().height() + 320.0 + ui.spacing().item_spacing.y);
+            let mut scroll = egui::ScrollArea::vertical().max_height(320.0);
             if just_opened || search.changed() {
                 scroll = scroll.vertical_scroll_offset(0.0);
             }
@@ -2278,7 +2280,86 @@ fn matching_models<'a>(models: &'a [String], current: &'a str, query: &str, defa
 
 #[cfg(test)]
 mod model_search_tests {
-    use super::matching_models;
+    use super::{Chat, matching_models};
+
+    #[test]
+    fn model_picker_shrinks_and_regrows_when_clearing_search() {
+        use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, vec2};
+        use egui::accesskit::{Node, Role};
+
+        let mut chat = Chat::default();
+        let mut provider = figcraft_agent::Provider::new("Test", figcraft_agent::ApiKind::OpenAiCompletions, "https://x.test/v1");
+        provider.models = (0..40).map(|i| format!("model-{i:02}")).collect();
+        provider.model = provider.models[0].clone();
+        chat.agents.providers.push(provider);
+        chat.agents.active = 0;
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, false, 0);
+        crate::theme::apply(&ctx, crate::theme::Tokens::light());
+        ctx.enable_accesskit();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<Event>| -> Vec<Node> {
+            time += 1.0 / 60.0;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 800.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                let tokens = crate::theme::Tokens::get(ui.ctx());
+                chat.model_chip(ui, &tokens, &mut None);
+            });
+            out.platform_output.accesskit_update.map(|u| u.nodes.into_iter().map(|(_, n)| n).collect()).unwrap_or_default()
+        };
+        let mut settle = |events| {
+            frame(events);
+            let mut nodes = Vec::new();
+            for _ in 0..4 {
+                nodes = frame(vec![]);
+            }
+            nodes
+        };
+        let nodes = settle(vec![]);
+        let chip = nodes.iter().find(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("Model:"))).expect("model chip");
+        let bounds = chip.bounds().unwrap();
+        let at = Pos2::new(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+        let before: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        settle(vec![Event::PointerMoved(at), button(true)]);
+        settle(vec![button(false)]);
+        let menu_rect = || {
+            let layers: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+            layers
+                .into_iter()
+                .filter(|l| l.order == egui::Order::Foreground && !before.contains(l))
+                .filter_map(|l| ctx.memory(|m| m.area_rect(l.id)))
+                .max_by(|a, b| a.height().total_cmp(&b.height()))
+                .expect("model picker is open")
+        };
+        let open = menu_rect();
+        assert!(open.height() > 100.0, "the long list is visible: {open:?}");
+        settle(vec![Event::Text("zzzz".into())]);
+        let empty = menu_rect();
+        assert!(empty.height() < open.height() - 20.0, "no matches shrink the picker: {empty:?}");
+        let mut nodes = Vec::new();
+        for _ in 0..4 {
+            nodes = settle(vec![Event::Key {
+                key: Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        let again = menu_rect();
+        assert!((again.height() - open.height()).abs() < 1.0, "clearing the search restores the original height: {again:?}");
+        assert!(nodes.iter().any(|n| {
+            n.role() == Role::MenuItem && n.label().is_some_and(|l| l.contains("model-00")) && n.bounds().is_some_and(|b| {
+                again.contains(Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            })
+        }), "the first model is visible again");
+    }
 
     #[test]
     fn model_search_filters_provider_prefixes_and_keeps_the_selected_match_first() {
