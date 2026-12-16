@@ -643,7 +643,9 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
             }
             if resp.has_focus() {
                 cursor = out.cursor_range.map(|r| r.primary.index.0);
-                ctx.data_mut(|d| d.insert_temp(field_keys_id(), ctx.cumulative_frame_nr()));
+                // Read before `data_mut`, which holds the context's lock.
+                let frame = ctx.cumulative_frame_nr();
+                ctx.data_mut(|d| d.insert_temp(field_keys_id(), frame));
             }
             let (br, bresp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
             let ready = !text.trim().is_empty();
@@ -974,7 +976,8 @@ pub(crate) fn popover_frame(t: &Tokens) -> egui::Frame {
 /// keyboard). True when they closed.
 fn escape(app: &mut FigApp, ctx: &egui::Context) -> bool {
     // A comment field had the keyboard last frame: egui lets go of it on Escape before this runs.
-    let typing = ctx.text_edit_focused() || ctx.data(|d| d.get_temp::<u64>(field_keys_id())).is_some_and(|f| f + 1 >= ctx.cumulative_frame_nr());
+    let frame = ctx.cumulative_frame_nr();
+    let typing = ctx.text_edit_focused() || ctx.data(|d| d.get_temp::<u64>(field_keys_id())).is_some_and(|f| f + 1 >= frame);
     let designing = !typing && app.session.ds().is_ok_and(|d| d.text_edit.is_some() || d.vector_edit.is_some());
     let cu = &mut app.ui.comments;
     if (cu.open.is_none() && cu.draft.is_none())
@@ -1075,6 +1078,7 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     let aside = app.ui.comments.aside;
     let at = aside.unwrap_or_else(|| popover_pos(anchor, bounds));
     let mut moved_to: Option<Pos2> = None;
+    let mut asked = false;
     let shown = egui::Area::new(Id::unique("comment_thread"))
         .order(egui::Order::Foreground)
         .fixed_pos(at)
@@ -1123,6 +1127,7 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
                             // top right corner.
                             if aside.is_none() && crate::right::menu_item(ui, tr("Move aside"), "") {
                                 moved_to = Some(pos2(bounds.max.x - POPOVER_W - 8.0, bounds.min.y + 8.0));
+                                asked = true;
                                 ui.close();
                             }
                             if crate::right::menu_item(ui, tr("Mark as unread"), "") {
@@ -1168,7 +1173,8 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     app.ui.comments.reply = reply;
     app.ui.comments.editing = editing;
     app.ui.comments.mention = pick;
-    if let Some(p) = moved_to.filter(|p| *p != shown.min) {
+    // Move aside keeps it open even when it already shows in that corner.
+    if let Some(p) = moved_to.filter(|p| asked || *p != shown.min) {
         // Kept inside `bounds` as it is now, so what shows is where it is.
         let max = (bounds.max - shown.size()).max(bounds.min);
         app.ui.comments.aside = Some(p.clamp(bounds.min, max));

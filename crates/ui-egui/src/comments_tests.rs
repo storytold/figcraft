@@ -411,6 +411,20 @@ fn move_aside_in_the_threads_menu_moves_it_without_a_drag() {
     let p = u.app.to_screen(-200.0, 200.0);
     click(&mut u, p);
     assert_eq!(comments(&u)["open"], c);
+    // A thread that opens in that corner already: Move aside still keeps it open.
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    let corner = u.app.to_page(aside.min + vec2(-36.0, 28.0));
+    let d = add(&mut u.app.session, corner.x, corner.y, "Up here", "Sam");
+    click_pin(&mut u, corner.x, corner.y);
+    assert_eq!(comments(&u)["open"], d);
+    let there = popover(&u);
+    assert!(there.min.distance(aside.min) < 1.0, "it opens in the corner: {there:?} vs {aside:?}");
+    let more = labelled(&mut u, "More", there);
+    click(&mut u, more.center());
+    let item = labelled(&mut u, "Move aside", egui::Rect::EVERYTHING);
+    click(&mut u, item.center());
+    click(&mut u, p);
+    assert_eq!(comments(&u)["open"], d, "it stays open");
 }
 
 #[test]
