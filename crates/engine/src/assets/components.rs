@@ -291,25 +291,32 @@ pub fn variant_set(doc: &Document, component: NodeId) -> Option<NodeId> {
 }
 
 /// The description and documentation link shown for `id` (trimmed, empty when none): a component's
-/// or set's own, an instance's main component's. A variant without one takes its set's, each on
-/// its own.
+/// or set's own, an instance's main component's. A variant's link comes before its set's. A
+/// variant shows its set's description and its own, each under its layer name, set first; with
+/// only one of them (or both the same), that one unlabelled.
 pub fn component_docs(doc: &Document, id: NodeId) -> (String, String) {
     let main = match doc.node(id).map(|n| &n.kind) {
         Some(NodeKind::Instance { component, .. }) => *component,
         _ => id,
     };
-    let (mut description, mut url) = (String::new(), String::new());
+    let mut notes: Vec<(&str, &str)> = Vec::new();
+    let mut url = String::new();
     let set = doc.node(main).filter(|n| matches!(n.kind, NodeKind::Component { .. })).and_then(|_| variant_set(doc, main));
     for c in [Some(main), set].into_iter().flatten() {
         let Some(n) = doc.node(c) else { continue };
         let (NodeKind::Component { description: d, .. } | NodeKind::ComponentSet { description: d }) = &n.kind else { continue };
-        if description.is_empty() {
-            description = d.trim().to_string();
+        let d = d.trim();
+        if !d.is_empty() && notes.iter().all(|(_, o)| *o != d) {
+            notes.insert(0, (n.name.trim(), d));
         }
         if url.is_empty() {
             url = n.docs_url().trim().to_string();
         }
     }
+    let description = match notes.as_slice() {
+        [(_, d)] => d.to_string(),
+        _ => notes.iter().map(|(name, d)| format!("{name}: {d}")).collect::<Vec<_>>().join("\n\n"),
+    };
     (description, url)
 }
 
