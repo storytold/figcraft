@@ -166,6 +166,37 @@ fn a_version_preview_keeps_focus_and_its_entry_view() {
 }
 
 #[test]
+fn a_version_preview_suspends_focus_on_a_frame_it_also_holds() {
+    let mut s = Session::new();
+    let first = s.page().unwrap();
+    let a = frame(&mut s, 0.0, "Login");
+    let second = idv(&ex(&mut s, "page.add", json!({"name": "Settings"})));
+    let b = frame(&mut s, 300.0, "Profile");
+    ex(&mut s, "node.set", json!({"ids": [a, b], "props": {"devStatus": "readyForDev"}}));
+    ex(&mut s, "file.saveVersion", json!({"name": "Both frames"}));
+    ex(&mut s, "page.select", json!({"id": first}));
+    let view = &mut s.ds_mut().unwrap().view;
+    let entry = (-120.5, 480.0, 3.0);
+    (view.cx, view.cy, view.zoom) = entry;
+    ex(&mut s, "dev.focus", json!({"id": a}));
+    ex(&mut s, "dev.focus", json!({"direction": "next"}));
+    ex(&mut s, "version.preview", json!({"index": 0}));
+    ex(&mut s, "view.prevPage", json!({}));
+    ex(&mut s, "view.nextPage", json!({}));
+    assert_eq!(s.page().unwrap(), second);
+    assert_eq!(focused(&s), None, "the preview shows no focus view");
+    s.escape().unwrap();
+    ex(&mut s, "dev.unfocus", json!({}));
+    assert_eq!(s.page().unwrap(), second, "the preview stays where it was");
+    ex(&mut s, "version.exitPreview", json!({}));
+    assert_eq!(focused(&s), Some(b));
+    s.escape().unwrap();
+    assert_eq!(s.page().unwrap(), first);
+    let view = &s.ds().unwrap().view;
+    assert_eq!((view.cx, view.cy, view.zoom), entry);
+}
+
+#[test]
 fn leaving_focus_skips_a_deleted_entry_page() {
     let mut s = Session::new();
     let first = s.page().unwrap();

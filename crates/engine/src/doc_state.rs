@@ -625,9 +625,10 @@ impl DocState {
         }
     }
 
-    /// The layer the focus view shows, while it exists on the current page.
+    /// The layer the focus view shows, while it exists on the current page. A version preview
+    /// suspends it: the session belongs to the live document and comes back with it.
     pub fn focused(&self) -> Option<NodeId> {
-        self.focus.filter(|f| self.doc.page_of(*f) == Some(self.page))
+        self.focus.filter(|f| self.preview.is_none() && self.doc.page_of(*f) == Some(self.page))
     }
 
     /// Focus view ends, and forgets where it began, once its frame is gone or another page shows.
