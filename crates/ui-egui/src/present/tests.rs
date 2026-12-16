@@ -1338,3 +1338,59 @@ fn preview_pane_follow_is_set_and_read_through_automation() {
     assert_eq!(u.app.session.selection(), vec![b], "on: the screen reached is shown");
     assert_eq!(u.preview()["history"], json!([a]));
 }
+
+/// Following turned on while text is being typed shows the screen on now once the typing ends,
+/// also when it is turned on a second time meanwhile.
+#[test]
+fn preview_pane_follow_turned_on_twice_while_typing_still_shows_the_screen() {
+    let (mut u, a, _, _) = crate::present_tests::setup();
+    let note = id(&u.run("text.create", json!({"text": "Note", "x": -3000, "y": 0})));
+    u.run("proto.preview", json!({"start": a}));
+    u.run("view.set", json!({"cx": 20000, "cy": 20000}));
+    u.run("text.edit.begin", json!({"id": note}));
+    let ctx = u.ctx.clone();
+    for _ in 0..2 {
+        crate::control::handle(&mut u.app, &ctx, "ui.set", &json!({"previewFollow": true})).unwrap();
+        u.frames(2, Vec::new);
+    }
+    assert_eq!(u.app.session.selection(), vec![note], "not while typing");
+    u.run("text.edit.end", json!({}));
+    u.frames(2, Vec::new);
+    let ds = u.app.session.ds().unwrap();
+    assert_eq!(ds.selection, vec![a]);
+    let c = ds.doc.world_bounds(a).unwrap().center();
+    let (x, y) = ds.view.page_to_screen(c.x, c.y);
+    assert!((0.0..ds.view.vw).contains(&x) && (0.0..ds.view.vh).contains(&y), "A is shown: {x}, {y}");
+}
+
+/// The screen followed is fitted again once the Design panel the new selection opens has narrowed
+/// the canvas (the interface minimized, nothing selected before): it stays whole on the canvas and
+/// clear of the pane.
+#[test]
+fn preview_pane_follow_fits_the_screen_after_the_design_panel_opens() {
+    let (mut u, a, b, _) = crate::present_tests::setup();
+    // Very wide: shown largest in the strip under the pane, across the whole canvas.
+    u.run("node.set", json!({"id": b, "props": {"x": 20000, "y": 0, "width": 9000, "height": 300}}));
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
+    u.run("view.minimize", json!({"on": true}));
+    u.run("proto.preview", json!({"start": a, "follow": true}));
+    u.run("select.set", json!({"ids": []}));
+    u.frames(3, Vec::new);
+    let before = u.app.canvas.rect;
+    let at = u.pane().center();
+    u.button(at, true);
+    u.button(at, false);
+    u.frames(3, Vec::new);
+    assert_eq!(u.preview()["current"], json!(b));
+    assert_eq!(u.preview()["history"], json!([a]), "playback keeps the way back");
+    let canvas = u.app.canvas.rect;
+    assert!(canvas.width() < before.width(), "the Design panel opened: {before:?} → {canvas:?}");
+    let ds = u.app.session.ds().unwrap();
+    let r = ds.doc.world_bounds(b).unwrap();
+    let on = |x: f64, y: f64| {
+        let (sx, sy) = ds.view.page_to_screen(x, y);
+        canvas.min + vec2(sx as f32, sy as f32)
+    };
+    let shown = Rect::from_min_max(on(r.x0, r.y0), on(r.x1, r.y1));
+    assert!(canvas.contains_rect(shown) && !super::chrome::overlaps(shown, u.pane()), "{shown:?} in {canvas:?}");
+}

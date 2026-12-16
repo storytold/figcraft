@@ -766,6 +766,9 @@ pub struct Pane {
     pub follow: bool,
     /// Following was just turned on: the screen on now is shown too.
     reveal_pending: bool,
+    /// The screen just shown in the editor and the canvas it was last fitted in: fitted again
+    /// while the canvas changes around the new selection (the Design panel opening for it).
+    fitting: Option<(NodeId, Rect)>,
 }
 
 /// The top-level frame of the editor's first selected layer.
@@ -781,13 +784,14 @@ impl Pane {
 
     pub fn new(start: NodeId, session: &figcraft_engine::Session) -> Self {
         let (doc_uid, selected) = session.ds().map(|ds| (ds.uid, selected_frame(ds))).unwrap_or((0, None));
-        Pane { player: Presenter::new(start), doc_uid, selected, window: false, toast: None, follow: false, reveal_pending: false }
+        Pane { player: Presenter::new(start), doc_uid, selected, window: false, toast: None, follow: false, reveal_pending: false, fitting: None }
     }
 
     /// Turns following on or off (the bar's Follow button, `proto.preview {follow}`, `ui.set
-    /// {previewFollow}`); turned on, the screen on now is shown in the editor.
+    /// {previewFollow}`); turned on, the screen on now is shown in the editor (still, when it was
+    /// on already with that waiting).
     pub fn set_follow(&mut self, on: bool) {
-        self.reveal_pending = on && !self.follow;
+        self.reveal_pending = on && (self.reveal_pending || !self.follow);
         self.follow = on;
     }
 
@@ -798,11 +802,10 @@ impl Pane {
         state
     }
 
-    /// Selects the screen the prototype shows in the editor and zooms the canvas to it (turning to
-    /// its page), as the editor's own selection would; its playback history stays. With the pane
-    /// floating over the canvas (`covered`, on screen), the screen is fitted beside it. Dev Mode's
-    /// Focus view on another frame of its page moves to it, or ends where it can't show it.
-    fn reveal(&mut self, app: &mut FigApp, covered: Option<Rect>) {
+    /// Selects the screen the prototype shows in the editor (turning to its page), as the editor's
+    /// own selection would, and has [`Pane::fit`] bring it into view; its playback history stays.
+    /// Dev Mode's Focus view on another frame of its page moves to it, or ends where it can't show it.
+    fn reveal(&mut self, app: &mut FigApp) {
         let frame = self.player.current;
         let Ok(ds) = app.session.ds() else { return };
         if ds.doc.top_level_frame(frame) != Some(frame) {
@@ -826,17 +829,33 @@ impl Pane {
                 return;
             }
         }
+        self.fitting = Some((frame, Rect::NOTHING));
+    }
+
+    /// Zooms the canvas to the screen just revealed: beside the pane where it floats over the
+    /// canvas (`covered`, on screen), below the bar in Focus view. Called every frame after the
+    /// panels and the canvas are laid out, it fits again while the canvas changes size, and stops
+    /// once it holds still, the prototype moves on or following is turned off.
+    fn fit(&mut self, app: &mut FigApp, covered: Option<Rect>) {
+        let Some((frame, last)) = self.fitting else { return };
+        let canvas = app.canvas.rect;
+        if canvas == last || !self.follow || self.player.current != frame {
+            self.fitting = None;
+            return;
+        }
+        self.fitting = Some((frame, canvas));
         // Read after the selection: it may have turned to another page, with a view of its own.
-        let fit = app.session.ds().ok().and_then(|ds| {
-            let b = ds.doc.world_bounds(frame)?;
-            let top = if ds.focused().is_some() { FOCUS_BAR_H } else { 0.0 };
-            let free = beside_pane(app.canvas.rect, covered?, top, ds.view.bottom_inset as f32, b)?;
+        let Ok(ds) = app.session.ds() else { return };
+        let focused = ds.focused() == Some(frame);
+        let fit = ds.doc.world_bounds(frame).and_then(|b| {
+            let top = if focused { FOCUS_BAR_H } else { 0.0 };
+            let free = beside_pane(canvas, covered?, top, ds.view.bottom_inset as f32, b)?;
             Some(fit_in(&ds.view, b, free))
         });
         match fit {
             Some((zoom, cx, cy)) => app.run("view.set", json!({"zoom": zoom, "cx": cx, "cy": cy})),
-            // Focus view has placed the frame below its bar already.
-            None if refocus == Some(true) => None,
+            // Focus view places the frame below its bar.
+            None if focused => app.run("dev.focus", json!({"id": frame})),
             None => app.run("view.zoomSelection", json!({})),
         };
     }
@@ -1090,9 +1109,10 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     }
     if pane.follow && !entering_text && (Some(pane.player.current) != pane.selected || pane.reveal_pending) {
         pane.reveal_pending = false;
-        let covered = if windowed { None } else { ctx.memory(|m| m.area_rect(pane_id())) };
-        pane.reveal(app, covered);
+        pane.reveal(app);
     }
+    let covered = if windowed { None } else { ctx.memory(|m| m.area_rect(pane_id())) };
+    pane.fit(app, covered);
     match action {
         Some(BarAction::Close) => {}
         Some(BarAction::Present) => {
