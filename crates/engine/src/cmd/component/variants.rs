@@ -71,7 +71,7 @@ pub fn can_add_variant(doc: &Document, id: NodeId) -> bool {
 /// name their first segment shares ("Chip", or `None` when they don't share one) and each one's
 /// variant name from the segments after it ("Property 1=Small, Property 2=Quiet"), its property
 /// names skipping those in `taken`. `None` unless every name has a `/` and none holds `=`, or when
-/// a value would hold `,`.
+/// the names have different numbers of values or a value would hold `,`.
 fn slash_variants(names: &[String], taken: &BTreeSet<String>) -> Option<(Option<String>, Vec<String>)> {
     if names.len() < 2 || names.iter().any(|n| !n.contains('/') || n.contains('=')) {
         return None;
@@ -80,10 +80,11 @@ fn slash_variants(names: &[String], taken: &BTreeSet<String>) -> Option<(Option<
     let lead = parts.first()?.first().copied()?;
     let shared = parts.iter().all(|p| p.first() == Some(&lead));
     let values: Vec<&[&str]> = parts.iter().map(|p| if shared { p.get(1..).unwrap_or_default() } else { p.as_slice() }).collect();
-    if values.iter().flat_map(|v| v.iter()).any(|v| v.contains(',')) {
+    let axes = values.first()?.len();
+    // Uneven segment counts would leave a variant without a value some property needs.
+    if axes == 0 || values.iter().any(|v| v.len() != axes) || values.iter().flat_map(|v| v.iter()).any(|v| v.contains(',')) {
         return None;
     }
-    let axes = values.iter().map(|v| v.len()).max()?;
     let props: Vec<String> = (1..).map(|k| format!("Property {k}")).filter(|p| !taken.contains(p)).take(axes).collect();
     let variants = values.iter().map(|v| props.iter().zip(v.iter()).map(|(p, v)| format!("{p}={v}")).collect::<Vec<_>>().join(", ")).collect();
     Some(((shared && !lead.is_empty()).then(|| lead.to_string()), variants))

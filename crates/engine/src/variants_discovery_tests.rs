@@ -221,6 +221,14 @@ fn slash_names_without_a_shared_segment_or_a_slash() {
     ex(&mut s, "component.combineVariants", json!({"ids": [c, d]}));
     assert!(node(&s, d).name.starts_with("Property 1="), "{}", node(&s, d).name);
     assert!(!node(&s, c).name.contains('/'), "{}", node(&s, c).name);
+    // Uneven segment counts and a comma in a value keep the numbered defaults too.
+    for (k, pair) in [["Chip/Small", "Chip/Large/Bold"], ["Chip/Small, Compact", "Chip/Large"]].iter().enumerate() {
+        let x = 800.0 + k as f64 * 400.0;
+        let (e, f) = (component(&mut s, pair[0], x), component(&mut s, pair[1], x + 200.0));
+        ex(&mut s, "component.combineVariants", json!({"ids": [e, f]}));
+        let names = [node(&s, e).name, node(&s, f).name];
+        assert!(names.iter().all(|n| n.starts_with("Property 1=") && !n.contains(',')), "{names:?}");
+    }
 }
 
 /// A value every component shares is still a choice: the set is named after the first segment only.
