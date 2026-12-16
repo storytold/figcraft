@@ -311,18 +311,21 @@ fn a_thread_dragged_aside_stays_open_while_the_design_is_edited_and_reopens_at_i
     u.run("view.set", json!({"zoom": 1, "cx": 110, "cy": 105}));
     click_pin(&mut u, 110.0, 105.0);
     let beside = popover(&u);
-    // Drag it aside by its header; the last move comes with the release.
+    // Drag it aside by its header; the last move comes with the release and the pointer then goes,
+    // as when a finger lifts.
     let (from, to) = (beside.min + vec2(60.0, 20.0), beside.min + vec2(60.0, 320.0));
     u.button(from, true);
     for k in 1..=3 {
         u.frame(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))]);
     }
-    u.button(to, false);
+    let release = Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(to), release, Event::PointerGone]);
     u.frame(vec![]);
     let aside = popover(&u);
     assert!(aside.min.distance(beside.min + vec2(0.0, 300.0)) < 1.0, "it lands where it was dropped: {beside:?} -> {aside:?}");
-    // The button's label is edited on the canvas while the thread stays open.
-    double_click(&mut u, u.app.to_screen(104.0, 108.0));
+    // The button's label is edited on the canvas while the thread stays open: the keys go to it.
+    let p = u.app.to_screen(104.0, 108.0);
+    double_click(&mut u, p);
     assert!(u.app.session.ds().unwrap().text_edit.is_some(), "editing the label");
     u.frame(vec![Event::Text("Shop".into())]);
     assert_ne!(characters(&u, label), "Buy now", "the label changed");

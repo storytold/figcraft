@@ -619,6 +619,9 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
     }
     let frame = egui::Frame::NONE.fill(t.field).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(8, 6));
     let mut cursor = None;
+    // It takes the keyboard when it appears, or when nothing has it: never from the canvas (a
+    // design edit beside a thread moved aside), which a press there gave it.
+    let claim = ctx.read_response(id).is_none() || ctx.memory(|m| m.focused().is_none());
     frame.show(ui, |ui| {
         ui.horizontal(|ui| {
             let out = egui::TextEdit::multiline(text)
@@ -630,7 +633,7 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
                 .desired_width(ui.available_width() - 30.0)
                 .show(ui);
             let resp = out.response.response;
-            if !resp.has_focus() && !crate::a11y::field_focused(ui.ctx()) {
+            if claim && !resp.has_focus() && !crate::a11y::field_focused(ui.ctx()) {
                 resp.request_focus();
             }
             if resp.has_focus() {
@@ -1079,7 +1082,15 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
             }
             if grip.dragged() || grip.drag_stopped() {
                 let grab = ctx.data(|d| d.get_temp::<Vec2>(grip.id));
-                moved_to = grab.zip(ctx.input(|i| i.pointer.latest_pos())).map(|(g, p)| p - g);
+                // Where the button let go: a lifted finger's pointer is gone by now.
+                let release = |i: &egui::InputState| {
+                    i.events.iter().rev().find_map(|e| match e {
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+                        _ => None,
+                    })
+                };
+                let to = ctx.input(|i| if grip.drag_stopped() { release(i).or(i.pointer.latest_pos()) } else { i.pointer.latest_pos() });
+                moved_to = grab.zip(to).map(|(g, p)| p - g);
             }
             if grip.dragged() {
                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
