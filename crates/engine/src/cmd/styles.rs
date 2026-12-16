@@ -818,11 +818,18 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             // A layer in an instance that shows other values than its main's (the style resolved
             // in other modes) keeps them as overrides: unlinking alone isn't seen as an edit, and
             // the instance would be rebuilt from its main.
-            let differs = n.source.and_then(|s| doc.node(s)).map(|src| crate::components::diff_groups(src, n)).unwrap_or_default();
+            // A vector's region paints count as its fills (the `fills` override carries them).
+            let src = n.source.and_then(|s| doc.node(s));
+            let mut differs = src.map(|src| crate::components::diff_groups(src, n)).unwrap_or_default();
+            if src.is_some_and(|src| region_paints(src) != region_paints(n)) {
+                differs.push("fills");
+            }
             let text_linked =
                 n.styles.text.as_deref().is_some_and(links) || n.kind.text().is_some_and(|t| gone.iter().any(|g| t.links_text_style(g)));
+            let fill_linked =
+                n.styles.fill.as_deref().is_some_and(links) || n.linked_regions().any(|(_, r)| r.fill_style.as_deref().is_some_and(links));
             let kept: Vec<&'static str> = [
-                (n.styles.fill.as_deref().is_some_and(links), "fills"),
+                (fill_linked, "fills"),
                 (n.styles.stroke.as_deref().is_some_and(links), "strokes"),
                 (n.styles.effect.as_deref().is_some_and(links), "effects"),
                 (n.styles.grid.as_deref().is_some_and(links), "grids"),
@@ -847,6 +854,14 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     ok()
+}
+
+/// The paints of a vector's regions (none for other layers).
+fn region_paints(n: &Node) -> Vec<Option<Vec<Paint>>> {
+    match &n.kind {
+        NodeKind::Vector { network } => network.regions.iter().map(|r| r.fills.clone()).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// `name` moved into `folder` ("" = none): its last part under the folder.

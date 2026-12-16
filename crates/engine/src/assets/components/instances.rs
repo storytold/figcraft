@@ -202,6 +202,16 @@ pub(crate) fn copy_group(from: &Node, to: &mut Node, g: &str) {
         "fills" => {
             to.fills = from.fills.clone();
             to.styles.fill = from.styles.fill.clone();
+            // A vector's region paints are its fills too.
+            if let (NodeKind::Vector { network: a }, NodeKind::Vector { network: b }) = (&from.kind, &mut to.kind)
+                && a.regions.len() == b.regions.len()
+            {
+                for (x, y) in a.regions.iter().zip(b.regions.iter_mut()) {
+                    y.fills = x.fills.clone();
+                    y.fill_style = x.fill_style.clone();
+                    y.bound = x.bound.clone();
+                }
+            }
         }
         "strokes" => {
             to.strokes = from.strokes.clone();

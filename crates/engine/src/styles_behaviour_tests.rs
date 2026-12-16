@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 
 use crate::Session;
 use crate::params::id_of;
-use figcraft_doc::{ListStyle, Node, NodeId, ParagraphStyle, StyleKind, TextData};
+use figcraft_color::{Color, Paint};
+use figcraft_doc::{ListStyle, Node, NodeId, NodeKind, ParagraphStyle, Region, StyleKind, TextData};
 
 fn id(v: Value) -> NodeId {
     id_of(&v["id"]).unwrap()
@@ -243,23 +244,66 @@ fn deleting_styles_keeps_an_instance_showing_its_own_modes() {
     run(&mut s, "variable.set", json!({"variable": "surface", "mode": "Dark", "value": "#000000"}));
     let surface = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Surface", "value": ["#FFFFFF"]})));
     run(&mut s, "style.bind", json!({"style": surface, "field": "fill", "variable": "surface"}));
+    // The main: a rectangle filled with the style and a vector whose region is.
     let shape = rect(&mut s, 0.0);
-    let main = id(run(&mut s, "component.create", json!({"ids": [shape]})));
-    run(&mut s, "style.apply", json!({"ids": [main], "style": surface}));
-    let inst = id(run(&mut s, "instance.create", json!({"component": main, "x": 200, "y": 0})));
-    run(&mut s, "variable.setMode", json!({"ids": [inst], "collection": "Tokens", "mode": "Dark"}));
-    let other_layer = rect(&mut s, 400.0);
+    let vector = id(run(&mut s, "vector.create", json!({"points": [[0, 60], [30, 60], [30, 90]], "closed": true})));
+    {
+        let n = s.doc_mut().unwrap().get_mut(vector).unwrap();
+        let NodeKind::Vector { network } = &mut n.kind else { panic!("a vector") };
+        let segments = (0..network.segments.len()).collect();
+        network.regions = vec![Region { loops: vec![segments], fills: Some(vec![Paint::solid(Color::WHITE)]), ..Default::default() }];
+    }
+    run(&mut s, "style.apply", json!({"ids": [shape], "style": surface}));
+    if let NodeKind::Vector { network } = &mut s.doc_mut().unwrap().get_mut(vector).unwrap().kind {
+        network.regions[0].fill_style = Some(surface.clone());
+    }
+    let main = id(run(&mut s, "component.create", json!({"ids": [shape, vector]})));
+    // The instance goes into a frame already in the dark mode: no mode switch edits it.
+    let dark = id(run(&mut s, "node.create", json!({"type": "frame", "x": 300, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "variable.setMode", json!({"ids": [dark], "collection": "Tokens", "mode": "Dark"}));
+    let inst = id(run(&mut s, "instance.create", json!({"component": main, "parent": dark, "x": 10, "y": 10})));
+    let copy_of = |s: &Session, src: NodeId| {
+        let doc = s.doc().unwrap();
+        doc.node(inst).unwrap().children.iter().copied().find(|c| doc.node(*c).unwrap().source == Some(src)).expect("the instance's copy")
+    };
+    let (inst_shape, inst_vector) = (copy_of(&s, shape), copy_of(&s, vector));
+    let other_layer = rect(&mut s, 600.0);
     let other = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Other", "from": other_layer})));
-    let before = (hex(&s, main), hex(&s, inst), hex(&s, other_layer));
-    assert_ne!(before.0, before.1, "the instance shows the dark mode");
+    let shown = |s: &Session| (hex(s, shape), hex(s, inst_shape), region_hex(s, vector), region_hex(s, inst_vector), hex(s, other_layer));
+    let before = shown(&s);
+    assert_ne!(before.0, before.1, "the instance's rectangle shows the dark mode");
+    assert_ne!(before.2, before.3, "so does its vector's region");
+    for n in [inst_shape, inst_vector] {
+        assert!(!node(&s, n).overrides.contains("fills"), "no fill override before the delete");
+    }
     run(&mut s, "style.delete", json!({"styles": [surface, other]}));
     assert!(s.doc().unwrap().styles.is_empty());
-    assert_eq!((hex(&s, main), hex(&s, inst), hex(&s, other_layer)), before, "every layer looks the same");
-    assert!([main, inst, other_layer].iter().all(|n| link(&s, *n, "paint").is_none()), "and lost its link");
+    assert_eq!(shown(&s), before, "every layer and region looks the same");
+    assert!([shape, inst_shape, other_layer].iter().all(|n| link(&s, *n, "paint").is_none()), "the layers lost their links");
+    assert!([vector, inst_vector].iter().all(|n| region_style(&s, *n).is_none()), "the regions lost theirs");
     s.undo().unwrap();
     assert_eq!(s.doc().unwrap().styles.len(), 2);
-    for (n, st) in [(main, &surface), (inst, &surface), (other_layer, &other)] {
+    for (n, st) in [(shape, &surface), (inst_shape, &surface), (other_layer, &other)] {
         assert_eq!(link(&s, n, "paint").as_deref(), Some(st.as_str()), "{n:?}: link back");
+    }
+    for n in [vector, inst_vector] {
+        assert_eq!(region_style(&s, n).as_deref(), Some(surface.as_str()), "{n:?}: region link back");
+    }
+}
+
+/// The colour of a vector's first region.
+fn region_hex(s: &Session, n: NodeId) -> String {
+    match &node(s, n).kind {
+        NodeKind::Vector { network } => network.regions[0].fills.iter().flatten().filter_map(|p| p.solid_color()).map(|c| c.to_hex()).collect(),
+        k => panic!("not a vector: {k:?}"),
+    }
+}
+
+/// The style a vector's first region follows.
+fn region_style(s: &Session, n: NodeId) -> Option<String> {
+    match &node(s, n).kind {
+        NodeKind::Vector { network } => network.regions[0].fill_style.clone(),
+        _ => None,
     }
 }
 
