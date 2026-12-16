@@ -475,6 +475,8 @@ struct RowGeom {
     track_right: f32,
     scale: f32,
     scroll: f32,
+    /// The row's painted background: the selection tint, else the panel.
+    ground: egui::Color32,
 }
 
 /// The body: the duration edge, the layer/property/clip rows, and the playhead.
@@ -645,7 +647,7 @@ fn draw_rows(
         if let Some(bg) = bg {
             ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
         }
-        let g = RowGeom { i, y, rect, cy, eye, name_x, track_x, track_right, scale, scroll };
+        let g = RowGeom { i, y, rect, cy, eye, name_x, track_x, track_right, scale, scroll, ground: bg.unwrap_or(t.panel) };
         match &row.data {
             RowData::Layer { span } => draw_layer_row(app, ui, row, &g, &f, span, &mut acts),
             RowData::Group => {
@@ -663,8 +665,9 @@ fn draw_rows(
     // The head sits on the ruler's tick line (bottom of the header) so the axis reads against the
     // time scale instead of floating at the top of the band.
     let y0 = header_top + HEADER_H - 6.0;
-    ui.painter().line_segment([pos2(px, y0), pos2(px, body.max.y)], Stroke::new(1.0, t.accent));
-    ui.painter().circle_filled(pos2(px, y0 + 1.0), 5.5, t.accent);
+    let head = crate::theme::accent_mark(t, t.panel);
+    ui.painter().line_segment([pos2(px, y0), pos2(px, body.max.y)], Stroke::new(1.0, head));
+    ui.painter().circle_filled(pos2(px, y0 + 1.0), 5.5, head);
     acts
 }
 
@@ -697,7 +700,10 @@ fn draw_layer_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
         let x0 = x_of(*a as f64);
         let x1 = x_of(*b as f64).max(x0 + 3.0);
         let r = Rect::from_min_max(pos2(x0, cy - 11.0), pos2(x1, cy + 11.0));
-        ui.painter().rect_filled(r, CornerRadius::same(4), t.accent.gamma_multiply(0.45));
+        // A tint that shows on the panel, edged when the accent is the panel's own colour, so even a
+        // span too short for grips stays visible.
+        ui.painter().rect_filled(r, CornerRadius::same(4), crate::theme::accent_tint(t, t.panel, 0.45));
+        ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, t.accent_edge), egui::StrokeKind::Inside);
         // The grips: 4 pt in from each end, 2 wide, 14 tall, rounded.
         if x1 - x0 >= 20.0 {
             for gx in [x0 + 4.0, x1 - 6.0] {
@@ -791,8 +797,9 @@ fn draw_property_keys(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: 
     // Lit whenever the track already has a keyframe (it is animated); the diamond is solid only while
     // the playhead is parked on one.
     let has_keys = !keys.is_empty();
+    let mark = crate::theme::accent_mark(t, t.panel);
     let dcol = if has_keys {
-        t.accent
+        mark
     } else if dresp.hovered() {
         t.icon
     } else {
@@ -800,7 +807,7 @@ fn draw_property_keys(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: 
     };
     ui.painter().add(Shape::convex_polygon(
         vec![dr.center() + vec2(0.0, -3.5), dr.center() + vec2(3.5, 0.0), dr.center() + vec2(0.0, 3.5), dr.center() + vec2(-3.5, 0.0)],
-        if on_key { t.accent } else { egui::Color32::TRANSPARENT },
+        if on_key { mark } else { egui::Color32::TRANSPARENT },
         Stroke::new(1.0, dcol),
     ));
     if dresp.clicked() {
@@ -878,7 +885,8 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
         let seg_sel = seg_starts.contains(&w[0]);
         // The link between two keys is always there — only its weight and the mid-point curve badge
         // change with the selection.
-        let line = if seg_sel { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, t.accent.gamma_multiply(0.35 * alpha)) };
+        let mark = crate::theme::accent_mark(t, t.panel);
+        let line = if seg_sel { Stroke::new(2.0, mark) } else { Stroke::new(1.0, crate::theme::accent_tint(t, t.panel, 0.35).gamma_multiply(alpha)) };
         // Run from the diamonds' left/right tips, not their centres, so a hollow key's interior is not
         // crossed by the line.
         let off = KF_R.min((xb - xa) / 2.0);
@@ -888,7 +896,7 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
             let c = pos2((xa + xb) / 2.0, cy);
             let gr = Rect::from_center_size(c, vec2(16.0, 16.0));
             ui.painter().rect_filled(gr, CornerRadius::same(3), t.panel);
-            ui.painter().rect_stroke(gr, CornerRadius::same(3), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(gr, CornerRadius::same(3), Stroke::new(1.0, mark), egui::StrokeKind::Inside);
             if let Some(ease) = seg_easing(app, row.node, prop, w[0]) {
                 mini_curve(ui.painter(), c, ease, t.text);
             }
@@ -907,8 +915,9 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
         let selected = lit.contains(&time);
         // Two states: selected is a solid accent diamond; every other key is a hollow one with the same
         // accent outline — green either way, never a dim grey.
-        let fill = if selected { t.accent.gamma_multiply(alpha) } else { egui::Color32::TRANSPARENT };
-        let edge = Stroke::new(1.0, t.accent.gamma_multiply(alpha));
+        let mark = crate::theme::accent_mark(t, t.panel);
+        let fill = if selected { mark.gamma_multiply(alpha) } else { egui::Color32::TRANSPARENT };
+        let edge = Stroke::new(1.0, mark.gamma_multiply(alpha));
         ui.painter().add(Shape::convex_polygon(
             vec![c + vec2(0.0, -KF_R), c + vec2(KF_R, 0.0), c + vec2(0.0, KF_R), c + vec2(-KF_R, 0.0)],
             fill,
@@ -937,15 +946,16 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
 
 fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowFrame, id: u32, start: u32, end: u32, acts: &mut Vec<Act>) {
     let RowFrame { shift, scale, scroll, t, .. } = *f;
-    let RowGeom { i, cy, name_x, track_x, .. } = *g;
+    let RowGeom { i, cy, name_x, track_x, ground, .. } = *g;
     let name = widgets::elide(ui, &row.label, (LEFT_W - NAME_X - 30.0).max(20.0));
     ui.painter().text(pos2(name_x, cy), Align2::LEFT_CENTER, name, regular(10.0), t.text_secondary);
     let x_of = |time: f64| track_x + TIME_PAD + (time as f32) * scale - scroll;
     let a = x_of(start as f64);
     let b = x_of(end as f64).max(a + 6.0);
     let r = Rect::from_min_max(pos2(a, cy - 11.0), pos2(b, cy + 11.0));
-    ui.painter().rect_filled(r, CornerRadius::same(4), t.accent.gamma_multiply(0.36));
-    ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+    let tint = crate::theme::accent_tint(t, ground, 0.36);
+    ui.painter().rect_filled(r, CornerRadius::same(4), tint);
+    ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, crate::theme::accent_mark(t, ground)), egui::StrokeKind::Inside);
     // The grips: 4 pt in from each end, 2 wide, the 22 pt bar less 8 (14) tall, rounded.
     if b - a >= 20.0 {
         for gx in [a + 4.0, b - 6.0] {
@@ -954,7 +964,9 @@ fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowF
     }
     let kind = row.label.split(" · ").next().unwrap_or(&row.label);
     let label = widgets::elide(ui, kind, (r.width() - 14.0).max(0.0));
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, regular(9.0), t.accent_on);
+    // The label sits on the tint over the row, not on the solid accent `accent_on` is made for.
+    let ink = crate::theme::text_ink(t.accent_on, crate::theme::over(tint, ground));
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, regular(9.0), ink);
     // One hit test on the whole bar: the outer 8 pt of each end trims that end, the middle slides the
     // clip. A press records the clip as it was, and every frame recomputes it from that original plus
     // the pointer's total delta, so frames never accumulate drift and a middle drag never changes the
@@ -1022,7 +1034,7 @@ fn bar_edge(a: f32, b: f32, x: f32) -> ClipEdge {
 /// trimmed by its ends.
 fn draw_audio_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowFrame, track: &motion::AudioTrack, acts: &mut Vec<Act>) {
     let RowFrame { body, shift, scale, scroll, t, .. } = *f;
-    let RowGeom { i, y, cy, name_x, track_x, track_right, .. } = *g;
+    let RowGeom { i, y, cy, name_x, track_x, track_right, ground, .. } = *g;
     let page = row.node;
     let item = SelItem::Audio(page, track.id);
     let left = Rect::from_min_max(pos2(body.min.x, y), pos2(body.min.x + LEFT_W, y + ROW_H));
@@ -1064,7 +1076,11 @@ fn draw_audio_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
     let b = x_of(f64::from(track.end_ms())).max(a + 6.0);
     let r = Rect::from_min_max(pos2(a, cy - 11.0), pos2(b, cy + 11.0));
     let selected = app.ui.motion.selection.contains(&item);
-    ui.painter().rect_filled(r, CornerRadius::same(4), t.accent.gamma_multiply(0.18));
+    // Shades of the accent that show on the row as painted, as a clip's bar does: an accent in the
+    // timeline's own colour still leaves the bar, its waveform and its edge in sight.
+    let tint = crate::theme::accent_tint(t, ground, 0.18);
+    ui.painter().rect_filled(r, CornerRadius::same(4), tint);
+    let wave = crate::theme::accent_mark(t, crate::theme::over(tint, ground));
     if let Ok(Some(c)) = &clip {
         // One line every 2 pt across the part of the bar in view, as loud as the file is there.
         let (x0, x1) = (r.left().max(track_x), r.right().min(track_right));
@@ -1074,17 +1090,14 @@ fn draw_audio_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
             let at = f64::from((x - track_x - TIME_PAD + scroll) / scale);
             if let Some(ms) = track.source_ms(at) {
                 let h = (c.peak_at(ms) * half).max(0.5);
-                ui.painter().line_segment([pos2(x, cy - h), pos2(x, cy + h)], Stroke::new(1.0, t.accent.gamma_multiply(0.8)));
+                ui.painter().line_segment([pos2(x, cy - h), pos2(x, cy + h)], Stroke::new(1.0, wave));
             }
             x += 2.0;
         }
     }
-    ui.painter().rect_stroke(
-        r,
-        CornerRadius::same(4),
-        Stroke::new(1.0, if selected { t.accent } else { t.accent.gamma_multiply(0.5) }),
-        egui::StrokeKind::Inside,
-    );
+    // A selected track's edge is the heavier one (its row takes the selection tint too).
+    let edge = Stroke::new(if selected { 1.5 } else { 1.0 }, crate::theme::accent_mark(t, ground));
+    ui.painter().rect_stroke(r, CornerRadius::same(4), edge, egui::StrokeKind::Inside);
     let resp = ui.interact(r, ui.scope_id().with(("motion_audio", i)), Sense::click_and_drag());
     a11y::button(&resp, &row.label);
     let hit = |x: f32| bar_edge(a, b, x);

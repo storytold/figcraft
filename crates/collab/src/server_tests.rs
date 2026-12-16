@@ -19,12 +19,22 @@ fn doc() -> (Document, NodeId, NodeId) {
     (d, page, frame)
 }
 
-/// Join and return the client built from its welcome.
+/// Join and return the client built from its welcome, told what the server reads (its own
+/// signals after the welcome).
 fn join(server: &mut Server) -> Client {
     let (id, out) = server.join(hello("tok")).unwrap();
-    let Some(Outgoing::To(to, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut out = out.into_iter();
+    let Some(Outgoing::To(to, welcome)) = out.next() else { panic!("no welcome") };
     assert_eq!(to, id);
-    Client::join(welcome).unwrap()
+    let mut c = Client::join(welcome).unwrap();
+    for o in out {
+        if let Outgoing::To(to, m @ ServerMsg::Signal { .. }) = o
+            && to == id
+        {
+            c.receive(m, &NoRecompute).unwrap();
+        }
+    }
+    c
 }
 
 /// The message the server sends `to` among `out`.
@@ -625,6 +635,88 @@ fn a_client_strips_tokens_until_the_server_says_it_reads_them() {
     );
 }
 
+/// A repeat edit the server missed before a disconnect goes out whole on the reconnect: the
+/// welcome itself says the server reads repeats, so the replay right after it (before the
+/// separate `ready_for(repeat)` signal arrives) doesn't strip the repeat.
+#[test]
+fn a_repeat_edit_queued_over_a_reconnect_is_replayed_whole() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut c = join(&mut s);
+    assert!(c.server_reads_repeat());
+    let mut group = None;
+    let _lost = edit(&mut c, |d| {
+        let g = d.create(frame, NodeKind::Group, "Ring", 0.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(g).unwrap().repeat = Some(Box::new(figcraft_doc::Repeat { kind: figcraft_doc::RepeatKind::Radial, count: 8, offset: 20.0 }));
+        group = Some(g);
+    });
+    let group = group.unwrap();
+    c.disconnect();
+    s.leave(c.id());
+    let ClientMsg::Hello(h) = c.reconnect(hello("tok")) else { panic!("not a hello") };
+    let (id, out) = s.join(h).unwrap();
+    // Only the welcome, as a poll that ends before the signals after it.
+    let Some(Outgoing::To(to, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    assert_eq!(to, id);
+    for m in c.receive(welcome, &NoRecompute).unwrap() {
+        let _ = s.receive(id, m);
+    }
+    assert!(s.document().node(group).is_some_and(|n| n.repeat.as_ref().is_some_and(|r| r.count == 8)), "the server got the repeat");
+}
+
+/// Repeats are negotiated the same way: a client doesn't send a group's repeat (nor lets the app
+/// edit one, see `server_reads_repeat`) until the server says it reads them, and a server of this
+/// build says so to a client that announces repeats.
+#[test]
+fn a_client_strips_repeats_until_the_server_says_it_reads_them() {
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let old_version = client_version().replace(" repeat", "");
+    let (_, out) = s.join(hello_of(&old_version)).unwrap();
+    assert!(
+        !out.iter().any(|o| matches!(o, Outgoing::To(_, ServerMsg::Signal { signal, .. }) if signal.text == Signal::REPEAT)),
+        "no repeat announcement to a client that doesn't know them: {out:?}"
+    );
+    let welcome = out
+        .into_iter()
+        .find_map(|o| match o {
+            Outgoing::To(_, w @ ServerMsg::Welcome { .. }) => Some(w),
+            _ => None,
+        })
+        .unwrap();
+    let mut c = Client::join(welcome).unwrap();
+    let carries_repeat = |msg: &ClientMsg| match msg {
+        ClientMsg::Changes { changes, .. } => changes.iter().any(|ch| match ch {
+            Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Repeat),
+            Change::Set { prop: Prop::Repeat, .. } => true,
+            _ => false,
+        }),
+        _ => panic!("not a batch"),
+    };
+    let repeat = |count| Some(Box::new(figcraft_doc::Repeat { kind: figcraft_doc::RepeatKind::Radial, count, offset: 20.0 }));
+    let msg = edit(&mut c, |d| {
+        let g = d.create(frame, NodeKind::Group, "G", 0.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(g).unwrap().repeat = repeat(8);
+    });
+    assert!(!c.server_reads_repeat());
+    assert!(!carries_repeat(&msg), "no repeat rides before the server says it reads them: {msg:?}");
+
+    c.receive(ServerMsg::Signal { client_id: c.id(), signal: Signal::ready_for(Signal::REPEAT) }, &NoRecompute).unwrap();
+    assert!(c.server_reads_repeat());
+    let msg = edit(&mut c, |d| {
+        let g = d.create(frame, NodeKind::Group, "G2", 20.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(g).unwrap().repeat = repeat(4);
+    });
+    assert!(carries_repeat(&msg), "repeats ride along once the server said so: {msg:?}");
+
+    let (_, out) = s.join(hello_of(&client_version())).unwrap();
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Outgoing::To(_, ServerMsg::Signal { signal, .. }) if signal.kind == Signal::READY && signal.text == Signal::REPEAT)),
+        "join announces repeat: {out:?}"
+    );
+}
+
 /// A legacy peer deletes a layer and undoes the deletion: its restoration goes out tokenless
 /// (stripped for a server it believes older), but the server's tombstone rejoins the deleted
 /// layer's token before applying and relaying, so capable peers keep the identity instead of
@@ -863,4 +955,206 @@ fn plugin_data_reaches_only_the_peers_that_read_it() {
     assert!(!for_client(&out, capable.id()).iter().any(|m| matches!(m, ServerMsg::Reject { .. })), "three fit");
     assert_eq!(s.document().plugin_data["org.example.sync"].len(), 3);
     assert_eq!(s.document().plugin_data["org.example.full"].len(), 3);
+}
+
+/// A group's repeat reaches the peers that read it. One built before it gets the same batches
+/// without the repeat (still in step), and a catch-up it can decode: never a delta snapshot.
+#[test]
+fn a_repeat_reaches_only_the_peers_that_read_it() {
+    use figcraft_doc::{Repeat, RepeatKind};
+    let (d, _, frame) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let older = client_version().replace(" repeat", "");
+    assert!(!crate::message::reads_repeat(&older) && crate::message::reads_repeat(&client_version()));
+    let (_, out) = s.join(hello_of(&older)).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut old = Client::join(welcome).unwrap();
+    let is_repeat = |c: &&Change| match c {
+        Change::Set { prop, .. } => *prop == Prop::Repeat,
+        Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Repeat),
+        _ => false,
+    };
+    let rep = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 8, offset: 30.0 }));
+
+    // A new repeated group, then a repeat put on a layer that is already there.
+    let mut group = None;
+    let msg = edit(&mut capable, |d| {
+        let g = d.create(frame, NodeKind::Group, "Ring", 0.0, 0.0, 10.0, 10.0).unwrap();
+        d.get_mut(g).unwrap().repeat = rep.clone();
+        group = Some(g);
+    });
+    let group = group.unwrap();
+    for m in for_client(&s.receive(capable.id(), msg), old.id()) {
+        assert!(!accepted_changes(std::slice::from_ref(&m)).iter().any(is_repeat), "{m:?}");
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    let msg = edit(&mut capable, |d| d.get_mut(frame).unwrap().repeat = rep.clone());
+    for m in for_client(&s.receive(capable.id(), msg), old.id()) {
+        assert!(!accepted_changes(std::slice::from_ref(&m)).iter().any(is_repeat), "{m:?}");
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    assert_eq!(old.seq(), s.seq());
+    assert!(old.document().node(group).is_some_and(|n| n.repeat.is_none()), "the group arrives, without its repeat");
+    assert!(s.document().node(group).is_some_and(|n| n.repeat == rep));
+
+    // A newcomer of this build gets the repeats; an older one gets a catch-up without them,
+    // and no delta snapshot even though it announces reading those.
+    let joined = join(&mut s);
+    assert!(joined.document().node(frame).is_some_and(|n| n.repeat == rep));
+    assert!(crate::message::reads_delta_snapshot(&older));
+    let (_, out) = s.join(hello_of(&older)).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let ServerMsg::Welcome { catch_up, .. } = &welcome else { panic!("not a welcome") };
+    let base = match catch_up {
+        CatchUp::Lean { base, .. } => base.as_ref(),
+        c => c,
+    };
+    assert!(!matches!(base, CatchUp::DeltaSnapshot(_)), "{base:?}");
+    let late = Client::join(welcome).unwrap();
+    assert!(late.document().node(group).is_some_and(|n| n.repeat.is_none()));
+    assert!(late.document().node(frame).is_some_and(|n| n.repeat.is_none()));
+}
+
+/// A refused batch's repair reaches a peer built before repeats in a form it reads: a repeated
+/// group its refused deletion brings back comes without its repeat, and the peer applies it.
+#[test]
+fn a_repair_for_an_older_peer_leaves_out_the_repeat() {
+    use figcraft_doc::{Repeat, RepeatKind};
+    let (mut d, page, frame) = doc();
+    let group = d.create(page, NodeKind::Group, "Ring", 200.0, 0.0, 10.0, 10.0).unwrap();
+    d.create(group, NodeKind::Rectangle, "Petal", 0.0, 0.0, 10.0, 10.0).unwrap();
+    d.get_mut(group).unwrap().repeat = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 8, offset: 30.0 }));
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let older = client_version().replace(" repeat", "");
+    let (_, out) = s.join(hello_of(&older)).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut old = Client::join(welcome).unwrap();
+
+    // The frame goes; meanwhile the older peer deletes the repeated group and adds a layer to the
+    // frame, so its whole batch is refused and the group has to come back.
+    let del = edit(&mut capable, |d| d.remove(frame).unwrap());
+    let mine = edit(&mut old, |d| {
+        d.remove(group).unwrap();
+        d.create(frame, NodeKind::Rectangle, "R", 0.0, 0.0, 5.0, 5.0).unwrap();
+    });
+    let out_del = s.receive(capable.id(), del);
+    let out_old = s.receive(old.id(), mine);
+    let [Outgoing::To(_, ServerMsg::Reject { fixes, .. })] = out_old.as_slice() else { panic!("{out_old:?}") };
+    let has_repeat = |c: &Change| match c {
+        Change::Set { prop, .. } => *prop == Prop::Repeat,
+        Change::Create { props, .. } => props.iter().any(|(p, _)| *p == Prop::Repeat),
+        _ => false,
+    };
+    assert!(fixes.iter().any(|c| matches!(c, Change::Create { id, .. } if *id == group)), "the group comes back: {fixes:?}");
+    assert!(!fixes.iter().any(has_repeat), "{fixes:?}");
+    for m in for_client(&out_del, old.id()).into_iter().chain(for_client(&out_old, old.id())) {
+        old.receive(m, &NoRecompute).unwrap();
+    }
+    assert_eq!(old.pending(), 0);
+    assert!(old.document().node(group).is_some_and(|n| n.repeat.is_none()), "back, without its repeat");
+}
+
+/// A peer built before repeats deletes a repeated group and undoes it: its restoration can't carry
+/// the repeat, so the server gives it back from the deleted group, and the group returns repeated
+/// for everyone who reads repeats (a restart in between included).
+#[test]
+fn an_older_peers_undo_brings_a_repeated_group_back_repeated() {
+    use figcraft_doc::{Repeat, RepeatKind};
+    let (mut d, page, _) = doc();
+    let group = d.create(page, NodeKind::Group, "Ring", 200.0, 0.0, 10.0, 10.0).unwrap();
+    d.create(group, NodeKind::Rectangle, "Petal", 0.0, 0.0, 10.0, 10.0).unwrap();
+    let rep = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 8, offset: 30.0 }));
+    d.get_mut(group).unwrap().repeat = rep.clone();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let mut capable = join(&mut s);
+    let older = client_version().replace(" repeat", "");
+    let (_, out) = s.join(hello_of(&older)).unwrap();
+    let Some(Outgoing::To(_, welcome)) = out.into_iter().next() else { panic!("no welcome") };
+    let mut old = Client::join(welcome).unwrap();
+    let deliver = |c: &mut Client, out: &[Outgoing]| {
+        for m in for_client(out, c.id()) {
+            c.receive(m, &NoRecompute).unwrap();
+        }
+    };
+
+    let msg = edit(&mut old, |d| d.remove(group).unwrap());
+    let out = s.receive(old.id(), msg);
+    deliver(&mut capable, &out);
+    deliver(&mut old, &out);
+    assert!(s.document().node(group).is_none());
+    // Saved and restored meanwhile: the deleted group's repeat is kept with the session.
+    let mut s = Server::restore(s.state().unwrap(), "tok", Limits::default()).unwrap();
+    for c in [&capable, &old] {
+        let version = if c.id() == old.id() { older.clone() } else { client_version() };
+        s.join(Hello { resume: Some(c.resume()), ..hello_of(&version) }).unwrap();
+    }
+
+    let msgs = old.undo(&NoRecompute).unwrap();
+    let undo = msgs.into_iter().find(|m| matches!(m, ClientMsg::Changes { .. })).expect("the undo batch");
+    let out = s.receive(old.id(), undo);
+    assert_eq!(s.document().node(group).map(|n| n.repeat.clone()), Some(rep.clone()), "back with its repeat");
+    deliver(&mut capable, &out);
+    assert_eq!(capable.document().node(group).map(|n| n.repeat.clone()), Some(rep), "for the peers that read it too");
+}
+
+/// The shared-branch counterpart: an older peer deletes a repeated group on a branch and undoes
+/// it with a restoration that can't carry the repeat; the branch's tombstone gives it back, after
+/// a save and restore too.
+#[test]
+fn an_older_peers_branch_undo_brings_a_repeated_group_back_repeated() {
+    use crate::message::{BranchEvent, BranchReq};
+    use figcraft_doc::{Repeat, RepeatKind};
+    let (d, page, _) = doc();
+    let mut s = Server::new(d, "tok", Limits::default());
+    let capable = join(&mut s);
+    let branch = |changes: Vec<Change>| ClientMsg::Branch(Box::new(BranchReq::Edit { id: "b1".into(), changes }));
+    let create_branch = ClientMsg::Branch(Box::new(BranchReq::Create {
+        id: "b1".into(),
+        name: "B".into(),
+        time: 1_700_000_000,
+        base_seq: s.seq(),
+        base_diff: Vec::new(),
+        head_diff: Vec::new(),
+    }));
+    s.receive(capable.id(), create_branch);
+    let rep = Some(Box::new(Repeat { kind: RepeatKind::Radial, count: 8, offset: 30.0 }));
+    let group = NodeId((u64::from(capable.id()) << 32) | 500);
+    let create = |repeat: bool| {
+        let mut props =
+            vec![(Prop::Name, Json::of("Ring").unwrap()), (Prop::Width, Json::of(&10.0f64).unwrap()), (Prop::Height, Json::of(&10.0f64).unwrap())];
+        if repeat {
+            props.push((Prop::Repeat, Json::of(&rep).unwrap()));
+        }
+        Change::Create { id: group, kind: Json::of(&NodeKind::Group).unwrap(), parent: Some(page), position: "a0".into(), props }
+    };
+    s.receive(capable.id(), branch(vec![create(true)]));
+    let older = client_version().replace(" repeat", "");
+    let (old, _) = s.join(hello_of(&older)).unwrap();
+    s.receive(old, branch(vec![Change::Delete { id: group }]));
+
+    // Saved and restored meanwhile: the branch's repeat tombstone is kept with the session.
+    let mut s = Server::restore(s.state().unwrap(), "tok", Limits::default()).unwrap();
+    let capable = join(&mut s);
+    let (old, _) = s.join(hello_of(&older)).unwrap();
+
+    let out = s.receive(old, branch(vec![create(false)]));
+    let has_repeat = |changes: &[Change]| {
+        changes.iter().any(|c| matches!(c, Change::Create { id, props, .. } if *id == group && props.iter().any(|(p, v)| *p == Prop::Repeat && *v == Json::of(&rep).unwrap())))
+    };
+    let for_capable: Vec<Change> = for_client(&out, capable.id())
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMsg::Branch(ev) => match *ev {
+                BranchEvent::Edited { changes, .. } => Some(changes),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(has_repeat(&for_capable), "the branch's peers get the group back repeated: {out:?}");
+    let saved = s.state().unwrap();
+    assert!(has_repeat(&saved.branches[0].head_diff), "and so does the branch's head: {:?}", saved.branches[0].head_diff);
 }

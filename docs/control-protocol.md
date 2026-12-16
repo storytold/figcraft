@@ -180,6 +180,8 @@ as the user (the name from Preferences).
 With `"onError": "continue"` in its params, `command.batch` rolls back only the steps that fail,
 runs the rest and returns one `{step, command, ok, result}` or `{step, command, ok, error}` object
 per step; the request succeeds even when some steps fail (see [MCP server](mcp.md)).
+In a live session's file, `edit.undo` and `edit.redo` are refused inside a batch: they reach
+collaborators at once, so a batch that failed later could not take them back.
 
 `file.refresh {automatic?}` reloads externally changed native files that have no local edits, gestures,
 text/version previews, live session or open branch tabs. It keeps tab identity, view, and any
@@ -248,7 +250,7 @@ layout (including grid `columnTracks` / `rowTracks`), sizing, `minWidth` / `maxW
 `minHeight` / `maxHeight`, `absolute`, constraints (children of plain frames and absolute
 children), `gridCell` (a grid auto layout child's column, row and spans), clip, text properties,
 component/instance links, overrides, `slot` (a slot layer's property name), boundVariables, interactions, exports,
-`devStatus` (handoff status), `devChanged` (changed since it was marked ready for dev),
+`devStatus` (handoff status), `devChanged` (changed since it was marked ready for dev or completed),
 `textAlignVertical`, `textCase`, `paragraphSpacing`, `paragraphIndent`, `features` (OpenType
 toggles), `startCap` and `endCap` (when not none), `variableModes` (a frame's collection → mode),
 `propertyReferences` (which component property controls a field), `exposedInstance`,
@@ -344,8 +346,8 @@ popover has Local network chosen and Advanced open (`local`, `advanced`), and wh
 document can't be edited now (`readOnly`: the "View only", "Can comment" or "Publishing" reason, else null); the
 session itself is `engine.execute {command: "collab.peers"}` (sharing with a join code, hosting,
 joining and publishing are `collab.share`, `collab.host`, `collab.join` and `collab.publish`, opening invite links `collab.registerLinks`,
-see [mcp.md](mcp.md#live-sessions)). The app also joins the invite link it
-was started with (`figcraft "figcraft://join?…"`). `online` is the home screen's Online section:
+see [mcp.md](mcp.md#live-sessions)). An invite link the app was
+started with (`figcraft "figcraft://join?…"`) only opens the Join dialog, and the person confirms the join. `online` is the home screen's Online section:
 whether it shows (`open`), your online files as its rows read (`files: [{file, name, detail,
 shared, state, hasOwnerToken}]`; never a token or a link of yours), whether the servers are being
 asked (`checking`), how many couldn't say (`problems`), and the file whose removal is being
@@ -420,7 +422,7 @@ Invoke a menu item exactly like clicking it (this may open a dialog). Returns `{
 
 ### `ui.set {rightTab?, leftTab?, theme?, home?, homeSection?, homeSearch?, homeFolder?, homeProjectsKind?, homeProjectsFilter?, homeProjectsView?, homeRecentsView?, homeRecentsSort?, homeRecentsOrder?, palette?, mainMenu?, focusRegion?, colorPicker?, variables?, layerFilter?, collapseLayers?, exportPreview?, preview?, previewWindow?, presentScroll?, colorProfileDialog?, stylePicker?, stylePickerEdit?, stylePickerView?, iconGallery?, protoEditor?, contextMenu?, contextSelectLayer?, commentOpen?, commentDraft?, commentFilter?, commentSort?, commentSearch?, commentReply?, commentEdit?, presentComments?, devCompare?, devCompareMode?, devCompareSplit?, annotationFilter?, resetFrameStats?, pluginsWindow?, pluginsTab?, pluginConfirm?, pluginForm?, devCompareVersion?, versionCompare?, versionCompareMode?, notices?}`
 
-Switch panels and modes: `rightTab` `design|prototype|inspect`, `leftTab` `file|assets|plugins`, `theme`,
+Switch panels and modes: `rightTab` `design|prototype|inspect`, `leftTab` `file|assets|plugins|shapes` (`shapes`: the More shapes panel of a board), `theme`,
 `home` (bool), `homeSection` (`recents`, `online`, `templates`, or the project library's `projects`, `folders`, `favorites` or `folder`: which section the home screen shows, as `ui.inspect` reports it; opening
 `online` asks each server once what became of your online files), `homeFolder` (a project library folder id: its page shows),
 `homeProjectsKind` (`all|folders|design|board`), `homeProjectsFilter` (text: the library page's own filter) and `homeProjectsView`
@@ -464,7 +466,7 @@ message index of the open thread to edit, 0 for the first; `null` stops), `prese
 the presenter shows the presented frame's comments, also Shift+C there). Developer Mode: `devCompare` (a
 frame or section id opens the Compare changes view, like `dev.compare {id, show:
 true}`; `null` closes it) with `devCompareVersion` (a version id to compare with; `null`: when it
-was marked ready for dev), `devCompareMode` (`sideBySide|overlay`) and `devCompareSplit` (the
+was marked ready for dev or completed), `devCompareMode` (`sideBySide|overlay`) and `devCompareSplit` (the
 overlay slider, 0–1), `annotationFilter` (`all`, `none` for uncategorised, or a category id or name:
 the annotations the canvas shows). `versionCompare` (`{from?, to?}`, version ids, left out or `null` for the current file, opens the window comparing two versions, like `version.compare {from, to, show: true}`; `null` closes it) with `versionCompareMode` (`sideBySide|overlay`). `resetFrameStats` (true: start `framesDrawn`,
 `frameTimes` and `repaintCauses` over). `notices` (true opens the tab bar's notifications list,

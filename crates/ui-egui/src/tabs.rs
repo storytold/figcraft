@@ -829,11 +829,16 @@ fn tab_drop(
     if let Some((from, p)) = dragging
         && (rect.min.y - 12.0..=rect.max.y + 12.0).contains(&p.y)
     {
+        // Drawn on a header or across a tab's edge: it reads on the strip and on every fill a tab
+        // or a header takes.
+        let t = Tokens::get(ui.ctx());
+        let bar = |f: Color32| crate::theme::over(f, t.tab_bar);
+        let mark = crate::theme::accent_over_all(&t, &[t.tab_bar, t.tab_active, bar(t.hover), bar(t.selected_row)]);
         if let Some((_, r)) = header_at(fx(p.x)) {
             let r = crate::widgets::flip_rect(rtl, rect, r).shrink(3.0);
-            ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, mark), egui::StrokeKind::Inside);
         } else if let Some((_, at)) = drop_position(&places, from, fx(p.x)) {
-            ui.painter().line_segment([pos2(fx(at), rect.min.y + 5.0), pos2(fx(at), rect.max.y - 5.0)], Stroke::new(3.0, crate::theme::ACCENT));
+            ui.painter().line_segment([pos2(fx(at), rect.min.y + 5.0), pos2(fx(at), rect.max.y - 5.0)], Stroke::new(3.0, mark));
         }
     }
     let (from, at) = dropped?;
@@ -1158,13 +1163,20 @@ fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
     // Offsets from the tab's start edge, on screen.
     let fx = |x: f32| crate::widgets::flip_x(rtl, paint_r, x);
     let painter = ui.painter().with_clip_rect(r);
-    if active {
-        painter.rect_filled(paint_r, CornerRadius::ZERO, t.tab_active.linear_multiply(progress));
+    // The tab's fill, over the strip; its icon is drawn on that.
+    let fill = if active {
+        Some(t.tab_active)
     } else if picked {
-        painter.rect_filled(paint_r, CornerRadius::ZERO, t.selected_row.linear_multiply(progress));
+        Some(t.selected_row)
     } else if hovered || close_hovered {
-        painter.rect_filled(paint_r, CornerRadius::ZERO, t.hover.linear_multiply(progress));
+        Some(t.hover)
+    } else {
+        None
+    };
+    if let Some(fill) = fill {
+        painter.rect_filled(paint_r, CornerRadius::ZERO, fill.linear_multiply(progress));
     }
+    let ground = fill.map_or(t.tab_bar, |f| crate::theme::over(f, t.tab_bar));
     if let Some(col) = group {
         painter.line_segment(
             [pos2(paint_r.min.x, paint_r.max.y - 1.5), pos2(paint_r.max.x, paint_r.max.y - 1.5)],
@@ -1175,7 +1187,7 @@ fn paint_tab(ui: &Ui, t: &Tokens, tab: &TabPaint) {
         &painter,
         Rect::from_center_size(pos2(fx(paint_r.min.x + 17.0), paint_r.center().y), Vec2::splat(BAR_ICON)),
         if branch { Icon::Branch } else { icons::file_mark(kind) },
-        crate::theme::ACCENT.linear_multiply(progress),
+        crate::theme::accent_over(t, ground).linear_multiply(progress),
     );
     // The unsaved-changes dot follows the name on screen, whichever way the name reads: after its
     // right end, or mirrored before its left end.

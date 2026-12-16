@@ -57,7 +57,7 @@ pub const UI_COMMANDS: &[&str] = &[
 
 /// Engine commands that need parameters whose values [`invoke`] asks for in a dialog, so the
 /// Actions palette offers them though no menu lists them.
-pub const ASKED_IN_UI: &[&str] = &["motion.fromStates"];
+pub const ASKED_IN_UI: &[&str] = &["motion.fromStates", "vector.generate"];
 
 /// Dev Mode (the Inspect tab) refuses command `id` from the menus, shortcuts, clipboard, the
 /// Pages list, the layers panel, files dropped on the canvas and the Assets panel: it edits the
@@ -106,6 +106,8 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         // Edit ▸ Delete (and the Delete binding) with an interaction open in the Prototype tab
         // removes that interaction, not the layer (#767).
         "edit.delete" if app.ui_context.clone().is_some_and(|ctx| crate::proto_panel::delete_selected_interaction(app, &ctx)) => {}
+        // With rings of the smart selection marked, only those layers go and the rest close up.
+        "edit.delete" if app.ui_context.clone().is_some_and(|ctx| crate::selection_spacing::delete_marked(app, &ctx)) => {}
         // After a click in the Pages list, while the list is on screen and its file open, with no
         // layers selected, it deletes the current page (#859).
         "edit.delete" if crate::layers::pages_have_keyboard(app) && app.session.selection().is_empty() => {
@@ -119,6 +121,8 @@ pub fn invoke(app: &mut FigApp, id: &str) {
             app.ui.pages_focus = None;
             app.run(id, json!({}));
         }
+        // Layers marked on their smart-selection rings duplicate in line, making room in the row.
+        "edit.duplicate" if app.ui_context.clone().is_some_and(|ctx| crate::selection_spacing::duplicate_marked(app, &ctx)) => {}
         "file.open" => app.open_dialog(),
         // From the keyboard, a menu or the Actions palette, typing goes on in what was made.
         "board.nextSticky" | "board.mindMapAdd" | "board.mindMap" | "board.codeBlock" => {
@@ -147,7 +151,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "file.exportFramesPdf" => export_page_file(app, id, "pdf", json!({})),
         "file.exportPrototypeHtml" => export_page_file(app, id, "html", json!({})),
         #[cfg(not(target_arch = "wasm32"))]
-        "motion.export" => export_motion(app, "mp4"),
+        "motion.export" => export_motion(app, "mp4", None),
         // The open page's animation as a GIF, like the timeline's Export button.
         "motion.exportGif" => {
             let page = app.session.page().ok();
@@ -225,7 +229,7 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "edit.findReplace" => app.ui.find = Some(Default::default()),
         // The Actions palette invokes commands without parameters. These values are edited in
         // Preferences; sending an empty object would either fail or silently reset a preference.
-        "pref.language" | "pref.userName" | "pref.publishServer" | "pref.nudge" => {
+        "pref.language" | "pref.userName" | "pref.publishServer" | "pref.nudge" | "pref.accentColor" => {
             app.run("app.preferences", json!({}));
         }
         // The file name in the left panel's header turns into its editor, the name selected.
@@ -239,6 +243,9 @@ pub fn invoke(app: &mut FigApp, id: &str) {
         "vector.simplify" => app.ui.menu_input = Some(crate::dialogs::MenuInput::Simplify(crate::dialogs::SIMPLIFY_DEFAULT)),
         "object.moveToPage" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MoveToPage),
         "motion.fromStates" => app.ui.menu_input = Some(crate::dialogs::MenuInput::MotionFromStates),
+        // The description is typed in the Agent tab's composer.
+        #[cfg(not(target_arch = "wasm32"))]
+        "vector.generate" => crate::chat::describe_vector(app),
         "object.batchRename" => {
             let ids = app.session.selection();
             if !ids.is_empty() {
@@ -357,16 +364,7 @@ pub(crate) fn export_motion_gif_at(app: &mut FigApp, doc: u64, page: figcraft_do
     let file = format!("{name}.gif");
     #[cfg(not(target_arch = "wasm32"))]
     if !app.services.downloads() {
-        app.pick_save(tr("Export"), &file, &["gif"], move |app, path| {
-            // The dialog brings the file back in front only in a window that shows it: its tab
-            // may have moved to another window meanwhile, so it is found again here.
-            let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
-                app.toast(tr("The file to export was closed"));
-                return;
-            };
-            crate::control_async::spawn_motion_export(app, path, params);
-            app.session.put_back(forward);
-        });
+        save_motion_export(app, doc, &file, "gif", params);
         app.session.put_back(forward);
         return;
     }
@@ -430,18 +428,71 @@ pub(crate) fn poll_gif_export(app: &mut FigApp) {
     }
 }
 
-/// The page's Motion timeline in `format`: JSON at once, a video (`mp4`, `webm`) rendered and
-/// encoded off the UI thread, since a long animation would freeze the window.
-pub(crate) fn export_motion(app: &mut FigApp, format: &'static str) {
+/// The page's Motion timeline in `format`: JSON at once, a video (`mp4`, `webm`) after a dialog
+/// asks its frame rate ([`crate::dialogs::MenuInput::VideoExport`], the timeline's to start with).
+/// A video of `node` (a top-level frame) shows that frame alone, at its own size.
+pub(crate) fn export_motion(app: &mut FigApp, format: &'static str, node: Option<figcraft_doc::NodeId>) {
     #[cfg(not(target_arch = "wasm32"))]
     if format != "json" {
-        let name = app.session.doc().map(|d| d.name.clone()).unwrap_or_else(|_| "Untitled".into());
-        app.pick_save(tr("Export"), &format!("{name}.{format}"), &[format], move |app, path| {
-            crate::control_async::spawn_video_export(app, path, format);
-        });
+        let Ok(page) = app.session.page() else { return };
+        let Ok(ds) = app.session.ds() else { return };
+        let fps = ds.doc.timelines.get(&page).copied().unwrap_or_default().sanitized().fps;
+        app.ui.menu_input = Some(crate::dialogs::MenuInput::VideoExport { doc: ds.uid, page, format, fps, node });
         return;
     }
+    // The browser version exports no video, so there is no frame to scope.
+    #[cfg(target_arch = "wasm32")]
+    let _ = node;
     export_page_file(app, "motion.export", format, json!({"format": format}));
+}
+
+/// `page`'s Motion timeline in the file `doc` (a document uid) as a `format` video at `fps`
+/// frames a second, leaving the timeline's own rate as it is: through a save dialog, rendered and
+/// encoded off the UI thread, since a long animation would freeze the window. The file and page
+/// are fixed when the export starts, as [`export_motion_gif_at`] fixes them. With `node` (a
+/// top-level frame) the video is that frame alone, in its box as designed, and named after it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn export_video_at(
+    app: &mut FigApp,
+    doc: u64,
+    page: figcraft_doc::NodeId,
+    format: &'static str,
+    fps: u32,
+    node: Option<figcraft_doc::NodeId>,
+) {
+    let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
+        app.toast(tr("The file to export was closed"));
+        return;
+    };
+    let file = app.session.doc().ok();
+    let name = node.and_then(|n| file?.node(n)).map(|n| n.name.clone());
+    let name = name.or_else(|| file.map(|d| d.name.clone())).unwrap_or_else(|| "Untitled".into());
+    let mut params = json!({"format": format, "page": page.0, "fps": fps});
+    if let Some(node) = node {
+        // The frame's box as designed, held still, not what it and its content cover over the timeline.
+        params["node"] = json!(node.0);
+        params["nodeBox"] = json!(true);
+    }
+    // A layer's name may hold `/` or other characters a file name can't.
+    let name = figcraft_engine::cmd::file::safe_file_name(&name);
+    save_motion_export(app, doc, &format!("{name}.{format}"), format, params);
+    app.session.put_back(forward);
+}
+
+/// `motion.export` with `params` of the file `doc`, saved as `file` (an `ext` file) where a save
+/// dialog says and drawn off the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_motion_export(app: &mut FigApp, doc: u64, file: &str, ext: &'static str, params: Value) {
+    app.pick_save(tr("Export"), file, &[ext], move |app, path| {
+        // The dialog brings the file back in front only in a window that shows it: its tab
+        // may have moved to another window meanwhile, so it is found again here.
+        let Ok(forward) = app.session.bring_forward(&json!(doc)) else {
+            app.toast(tr("The file to export was closed"));
+            return;
+        };
+        crate::control_async::spawn_motion_export(app, path, params);
+        app.session.put_back(forward);
+    });
 }
 
 /// Every visible top-level frame of the page in one file (`id` writes it with `params`, `ext` names
@@ -480,9 +531,9 @@ pub fn available(id: &str) -> bool {
 }
 
 /// Commands this platform can't run, left out of its menus: the browser can neither start another
-/// app nor see the file it saves, and has no video encoder.
+/// app nor see the file it saves, has no video encoder, and has no Agent tab to draw a vector with.
 fn platform_hides(id: &str) -> bool {
-    cfg!(target_arch = "wasm32") && matches!(id, "image.editInPhotoCraft" | "motion.export")
+    cfg!(target_arch = "wasm32") && matches!(id, "image.editInPhotoCraft" | "motion.export" | "vector.generate")
 }
 
 /// Whether this build runs plugins. The browser version has no plugin runtime (#2720): its main

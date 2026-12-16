@@ -54,7 +54,11 @@ pub use link::web_address;
 pub use mention::{board_reads, count_board_read, mention_people, mention_people_with, takes_mentions};
 pub(crate) use pens::read as read_pens;
 pub use pens::{InkPen, MAX_PENS, active_pen};
-pub use sticker::specs as sticker_specs;
+pub use sticker::{
+    LibrarySticker, MAX_RECENT_STICKERS, StickerLibrary, StickerRef, library_stickers, matching_stickers, recent_stickers, specs as sticker_specs,
+    sticker_libraries, sticker_matches,
+};
+pub(crate) use sticker::{read_recents as read_sticker_recents, recents_mark as sticker_recents_mark, settle_recents as settle_sticker_recents};
 pub use tape::{TAPE_OPACITY, specs as tape_specs};
 
 /// Whether the selection `sel` is one code block (only its width is kept) or one strip of washi
@@ -133,7 +137,7 @@ const STICKY_PAD: f64 = 16.0;
 /// The room between a sticky and the next one made beside it.
 const STICKY_GAP: f64 = 24.0;
 /// A new shape's size.
-const SHAPE: f64 = 160.0;
+pub const SHAPE: f64 = 160.0;
 /// Text on board objects, and the author line under a sticky's note.
 pub(crate) const INK: Color = Color::from_rgb8_const(0x1E, 0x1E, 0x1E);
 const AUTHOR_INK: Color = Color::from_rgb8_const(0x5C, 0x5A, 0x55);
@@ -199,8 +203,9 @@ pub struct BoardTool {
     pub sticky_size: f64,
     pub shape: BoardShape,
     pub stamp: Stamp,
-    /// The sticker the Stamp tool places instead of a stamp, when one was picked.
-    pub sticker: Option<figcraft_doc::Sticker>,
+    /// The sticker the Stamp tool places instead of a stamp (built in or from a library), when one
+    /// was picked.
+    pub sticker: Option<StickerRef>,
     pub routing: Routing,
     pub marker: Color,
     pub highlighter: Color,
@@ -280,9 +285,28 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "board.shape",
             "Shape with text",
-            "{shape: rectangle|roundedRectangle|ellipse|diamond|triangle|triangleDown|parallelogramRight|parallelogramLeft|trapezoid|pentagon|hexagon|octagon|star|plus|arrowLeft|arrowRight|chevron|speechBubble|database|document|predefinedProcess|manualInput|internalStorage, x, y, width?, height? (default 160), text?, color?, parent?} → {id, text}",
+            "{shape? (a kind board.shapes lists: rectangle|roundedRectangle|ellipse|diamond|…|database|queue|…|server|cloud|user|…; default the Shapes tool's), x, y (its top-left in the parent), width?, height? (default 160), text?, color?, parent?} → {id, text}",
             true,
             shape_cmd
+        ),
+        spec!(
+            "board.shapes",
+            "List shapes",
+            "{query? (words each part of a shape's name, another word for it or its set's name, any case; default every shape)} → [{set, name, shapes: [{id, name}]}]  the sets of shapes with text (basic, flowchart, architecture, uml, journey), each with the kinds board.shape takes; sets with nothing found are left out",
+            false,
+            shapes_cmd
+        ),
+        spec!(
+            "board.moreShapes",
+            "More shapes",
+            "{}  opens the More shapes panel beside the board (the app); a minimized interface (view.minimize) shows its sidebars again so the panel can show",
+            false,
+            |s, _| {
+                require(s, "board.moreShapes")?;
+                s.ds_mut()?.view.ui_minimized = false;
+                s.request_ui("panel.moreShapes", json!({}));
+                Ok(json!({}))
+            }
         ),
         spec!(
             "board.connector",
@@ -566,12 +590,12 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "tool.stamp",
             "Stamp",
-            "{stamp? | sticker? (a sticker id from board.stickers)} (a click places the stamp, or the sticker when one was picked; picking a stamp goes back to stamps)",
+            "{stamp? | sticker? (a sticker id from board.stickers) | component?, library? (a library sticker from board.stickers, as board.sticker takes it)} (a click places the stamp, or the sticker when one was picked; picking a stamp goes back to stamps)",
             false,
             |s, p| {
                 // Everything is checked before the tool keeps a choice, so a refused call changes nothing.
                 let stamp = string(p, "stamp").map(|v| stamp_of("tool.stamp", &v)).transpose()?;
-                let sticker = sticker::tool_sticker(p)?;
+                let sticker = sticker::tool_sticker(s, p)?;
                 if stamp.is_some() && sticker.is_some() {
                     return Err(bad("tool.stamp", "give `stamp` or `sticker`, not both"));
                 }
@@ -582,6 +606,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if sticker.is_some() {
                     s.tool.board.sticker = sticker;
                 }
+                sticker::picked_sticker(s);
                 Ok(r)
             }
         ),
@@ -697,9 +722,23 @@ fn set_ink(s: &mut Session, tool: ToolId, color: Option<Option<Color>>, weight: 
     }
 }
 
+/// `board.shapes`: the shape sets with the kinds in them a search finds.
+fn shapes_cmd(_: &mut Session, p: &Value) -> Result<Value> {
+    let query = match get(p, "query") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(q)) => q.chars().take(256).collect(),
+        Some(_) => return Err(bad("board.shapes", "`query` is text")),
+    };
+    let sets = figcraft_doc::ShapeSet::search(&query).into_iter().map(|(set, shapes)| {
+        let shapes: Vec<Value> = shapes.into_iter().map(|b| json!({"id": b.id(), "name": b.label()})).collect();
+        json!({"set": set.id(), "name": set.label(), "shapes": shapes})
+    });
+    Ok(Value::Array(sets.collect()))
+}
+
 fn shape_of(cmd: &str, v: &str) -> Result<BoardShape> {
     BoardShape::from_id(v).ok_or_else(|| {
-        let known: Vec<&str> = BoardShape::ALL.iter().map(|b| b.id()).collect();
+        let known: Vec<&str> = BoardShape::every().map(|b| b.id()).collect();
         bad(cmd, format!("unknown shape `{v}` ({})", known.join("|")))
     })
 }
