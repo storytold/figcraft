@@ -21,7 +21,7 @@ pub use figcraft_collab::merge::Side;
 use figcraft_collab::merge::{self, Conflict, Key, Plan};
 use figcraft_collab::{Change, Entry, Prop, Target};
 use figcraft_doc::ids::space_of;
-use figcraft_doc::plugin_store::plugin_store_refusal;
+use figcraft_doc::plugin_store::{MAX_PLUGIN_STORES, plugin_store_refusal};
 use figcraft_doc::{Document, NodeId, PublishedLibrary};
 use figcraft_format::Branch;
 pub use figcraft_format::BranchState;
@@ -35,9 +35,16 @@ use crate::{DocState, EngineError, Result, Session, bad, normalize, spec};
 
 /// Merge independently saved copies of a design. Both copies may have allocated
 /// the same ids since the fork. Move incoming additions and their references
-/// above the ids in all three copies before comparing properties. Any
-/// embedded branches based on those additions follow the same mapping.
-pub fn merge_documents(base: &Document, ours: &Document, theirs: &Document, incoming_branches: &mut [Branch]) -> Result<Document> {
+/// above the ids in all three copies before comparing properties. Incoming
+/// embedded branches and saved versions that hold those additions follow the
+/// same mapping.
+pub fn merge_documents(
+    base: &Document,
+    ours: &Document,
+    theirs: &Document,
+    incoming_branches: &mut [Branch],
+    incoming_versions: &mut [figcraft_format::Version],
+) -> Result<Document> {
     // A later merge from a branch whose ids changed can otherwise apply an
     // edit to an unrelated layer that still occupies the old number.
     for node in base.nodes() {
@@ -48,13 +55,18 @@ pub fn merge_documents(base: &Document, ours: &Document, theirs: &Document, inco
     for side in [ours, theirs] {
         check_moved_assets(base, side)?;
     }
-    let renamed = super::branch_ids::independent(base, ours, theirs, incoming_branches).map_err(EngineError::Other)?;
+    let renamed = super::branch_ids::independent(base, ours, theirs, incoming_branches, incoming_versions).map_err(EngineError::Other)?;
     let incoming = renamed.as_ref().map_or(theirs, |(r, _)| &r.doc);
     let plan = merge::plan(base, incoming, ours).map_err(|e| EngineError::Other(e.to_string()))?;
     let (mut merged, touched) = plan.merge(ours, Side::Branch, &|_| None).map_err(|e| EngineError::Other(e.to_string()))?;
     if let Some((r, moved)) = &renamed {
         merged.reserve_ids(r.last);
         record_moved_assets(&mut merged, ours, moved)?;
+    }
+    // Past these limits a file keeps only some of its plugin data.
+    let stores = &merged.plugin_data;
+    if stores.len() > MAX_PLUGIN_STORES || stores.iter().any(|(id, data)| plugin_store_refusal(id, data).is_some()) {
+        return Err(EngineError::Other("the merged file would hold more plugin data than it can keep".into()));
     }
     // In-app branches have their own names and opening pages. Independent
     // copies share these fields. Publications live outside the merge plan too.
@@ -73,17 +85,15 @@ pub fn merge_documents(base: &Document, ours: &Document, theirs: &Document, inco
     };
     let (original, local, remote) = (publication(base)?, publication(ours)?, publication(incoming)?);
     if local == original {
-        // A publication is a snapshot under the ids it was published with: it
-        // would name whatever keeps an id here instead of what moved off it.
-        if remote != original
-            && let (Some(publication), Some((_, moved))) = (incoming.published.as_deref(), &renamed)
-            && names_moved(publication, moved)
-        {
-            return Err(EngineError::Other("conflicting published library: what it publishes has to get new ids".into()));
-        }
         merged.published = incoming.published.clone();
     } else if remote != original && local != remote {
         return Err(EngineError::Other("conflicting published library snapshots".into()));
+    }
+    // A publication names what it published by number. The other side may have
+    // given one of those numbers to something of its own.
+    let other = if local == original { ours } else { incoming };
+    if local != remote && merged.published.as_deref().is_some_and(|p| claims_another(p, base, other)) {
+        return Err(EngineError::Other("conflicting published library: it would name the other side's layers or assets".into()));
     }
     merged.mark_dirty(touched);
     normalize(&mut merged, ours);
@@ -135,33 +145,47 @@ fn record_moved_assets(merged: &mut Document, ours: &Document, moved: &super::br
             merged.plugin_data.entry(MOVED_ASSETS.into()).or_default().insert(format!("{id}@{token}"), String::new());
         }
     }
-    match merged.plugin_data.get(MOVED_ASSETS).and_then(|records| plugin_store_refusal(MOVED_ASSETS, records)) {
-        Some(why) => Err(EngineError::Other(format!("too many renumbered assets to keep track of: {why}"))),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
-/// Whether `publication` holds a layer, style, variable or collection that `moved` renumbers.
-fn names_moved(publication: &PublishedLibrary, moved: &super::branch_ids::Wanted) -> bool {
-    let manifest = &publication.manifest;
-    let layers: BTreeSet<NodeId> = moved.nodes.iter().copied().collect();
-    manifest.components.iter().any(|c| publication.doc.subtree(c.id).iter().any(|n| layers.contains(n)))
-        || manifest.styles.iter().any(|s| moved.styles.contains(&s.id))
-        || manifest.variables.iter().any(|v| moved.variables.contains(&v.id))
-        || manifest.collections.iter().any(|c| moved.collections.contains(&c.id))
+/// Whether `publication` names a layer, style, variable or collection that `other`, the side it
+/// doesn't come from, added as something else.
+fn claims_another(publication: &PublishedLibrary, base: &Document, other: &Document) -> bool {
+    let (manifest, snapshot) = (&publication.manifest, &publication.doc);
+    let layer = |id: &NodeId| {
+        !base.contains(*id) && other.node(*id).is_some_and(|n| snapshot.node(*id).is_some_and(|p| n.guid.is_zero() || n.guid != p.guid))
+    };
+    manifest.components.iter().any(|c| snapshot.subtree(c.id).iter().any(layer))
+        || manifest.styles.iter().any(|s| base.style(&s.id).is_none() && other.style(&s.id).is_some_and(|o| snapshot.style(&s.id) != Some(o)))
+        || manifest.variables.iter().any(|v| {
+            base.variables.get_by_id(&v.id).is_none()
+                && other.variables.get_by_id(&v.id).is_some_and(|o| snapshot.variables.get_by_id(&v.id) != Some(o))
+        })
+        || manifest.collections.iter().any(|c| {
+            base.variables.collection_by_id(&c.id).is_none()
+                && other.variables.collection_by_id(&c.id).is_some_and(|o| snapshot.variables.collection_by_id(&c.id) != Some(o))
+        })
 }
 
 /// Check that each active embedded branch of a Git-merged `main` can still be reviewed and merged
 /// in the app. Opening a branch hands out ids above the branch's own layers in its id space, so one
-/// whose space `main` now uses further moves to a space of its own.
+/// whose space `main` now uses further, or another branch has, moves to a space of its own. Two
+/// branches that both made ids in one space can't both stay.
 pub fn keep_reviewable(branches: &mut [Branch], main: &Document) -> Result<()> {
     let spaces = branches.iter().flat_map(|b| [b.client, b.head.highest_id_space()]);
     let mut top = spaces.chain([main.highest_id_space()]).max().unwrap_or(0);
+    let made_ids = |b: &Branch| super::branch_ids::highest_in(&b.head, b.client) > super::branch_ids::highest_in(&b.base, b.client);
     let mut clients = BTreeSet::new();
+    for branch in branches.iter().filter(|b| b.state == BranchState::Active && made_ids(b)) {
+        if !clients.insert(branch.client) {
+            return Err(EngineError::Other(format!("embedded branch {} has overlapping layer ids", branch.id)));
+        }
+    }
     for branch in branches.iter_mut().filter(|b| b.state == BranchState::Active) {
+        let shared_space = !made_ids(branch) && !clients.insert(branch.client);
         let (base, head) = (&branch.base, &branch.head);
         let refused = |why: &str| EngineError::Other(format!("embedded branch {} {why}", branch.id));
-        if !clients.insert(branch.client) || base.nodes().any(|n| main.node(n.id).is_some_and(|m| m.guid != n.guid)) {
+        if base.nodes().any(|n| main.node(n.id).is_some_and(|m| m.guid != n.guid)) {
             return Err(refused("has overlapping layer ids"));
         }
         let style = head.styles.iter().any(|s| base.style(&s.id).is_none() && main.style(&s.id).is_some_and(|m| m != s));
@@ -182,7 +206,7 @@ pub fn keep_reviewable(branches: &mut [Branch], main: &Document) -> Result<()> {
         }
         merge::plan(base, head, main).map_err(|e| refused(&format!("could not be reviewed: {e}")))?;
         let own = head.ids().filter(|n| space_of(n.0) == branch.client).map(|n| n.0).max();
-        if branch.client != 0 && super::branch_ids::highest_in(main, branch.client) > own {
+        if branch.client != 0 && (shared_space || super::branch_ids::highest_in(main, branch.client) > own) {
             top = top.checked_add(1).ok_or_else(|| refused("has no id space left"))?;
             branch.client = top;
             clients.insert(top);

@@ -92,6 +92,8 @@ pub(super) fn run(args: &MergeFileArgs) -> CliResult<i32> {
     if same_file(&args.ours, &args.base) || same_file(&args.ours, &args.theirs) {
         return Err(CliError::Usage("OURS must be separate from BASE and THEIRS".into()));
     }
+    // What OURS was when read, so a save made meanwhile isn't overwritten.
+    let read = file_access::stamp(&args.ours).map_err(|e| e.to_string())?;
     let base = load(&args.base)?;
     let ours = load(&args.ours)?;
     let mut theirs = load(&args.theirs)?;
@@ -104,7 +106,8 @@ pub(super) fn run(args: &MergeFileArgs) -> CliResult<i32> {
             return Err(CliError::Failed(format!("conflicting image data for {key}")));
         }
     }
-    let mut doc = branches::merge_documents(&base.doc, &ours.doc, &theirs.doc, &mut theirs.branches).map_err(|e| e.to_string())?;
+    let mut doc =
+        branches::merge_documents(&base.doc, &ours.doc, &theirs.doc, &mut theirs.branches, &mut theirs.versions).map_err(|e| e.to_string())?;
     let versions = history(&base.versions, &ours.versions, &theirs.versions, |v| &v.id, |v| v.time, same_version)?;
     let mut branches = history(&base.branches, &ours.branches, &theirs.branches, |b| &b.id, |b| b.time, same_branch)?;
     if versions.len() > figcraft_format::MAX_VERSIONS || branches.len() > figcraft_format::MAX_BRANCHES {
@@ -117,10 +120,19 @@ pub(super) fn run(args: &MergeFileArgs) -> CliResult<i32> {
     // Two readable inputs can together exceed the reader's image or history
     // budgets. Check the actual output while replacement can still be refused.
     figcraft_format::save_file_with_staged_check(&doc, &dest, thumbnail.as_deref(), &versions, &branches, &[], |path| {
-        check_staged(path, versions.len(), branches.len(), file::MAX_DOCUMENT_FILE)
+        check_staged(path, versions.len(), branches.len(), file::MAX_DOCUMENT_FILE)?;
+        unchanged(&args.ours, &read)
     })
     .map_err(|e| e.to_string())?;
     Ok(0)
+}
+
+/// Whether the file at `path` is still the one stamped `read`.
+fn unchanged(path: &str, read: &file_access::Stamp) -> Result<(), FormatError> {
+    match file_access::stamp(path) {
+        Ok(now) if now == *read => Ok(()),
+        _ => Err(FormatError::Io(format!("{path} changed while it was being merged"))),
+    }
 }
 
 /// Whether the staged archive at `path` reads back whole, within what opening it takes.
@@ -143,14 +155,30 @@ fn check_staged(path: &Path, versions: usize, branches: usize, max_bytes: u64) -
 mod tests {
     use super::*;
 
+    fn staged(case: &str) -> (std::path::PathBuf, u64) {
+        let path = std::env::temp_dir().join(format!("figcraft-merge-{}-{case}", std::process::id()));
+        let doc = figcraft_doc::Document::new("Staged");
+        let data = figcraft_format::save_bytes(&doc, None).unwrap();
+        std::fs::write(&path, &data).unwrap();
+        (path, data.len() as u64)
+    }
+
     #[test]
     fn a_staged_file_larger_than_the_open_limit_is_refused() {
-        let path = std::env::temp_dir().join(format!("figcraft-merge-staged-{}", std::process::id()));
-        let data = figcraft_format::save_bytes(&figcraft_doc::Document::new("Staged"), None).unwrap();
-        std::fs::write(&path, &data).unwrap();
-        let size = data.len() as u64;
+        let (path, size) = staged("size");
         assert!(check_staged(&path, 0, 0, size).is_ok());
         assert!(check_staged(&path, 0, 0, size - 1).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_file_saved_again_since_it_was_read_is_noticed() {
+        let (path, _) = staged("stale");
+        let name = path.to_str().unwrap();
+        let read = file_access::stamp(name).unwrap();
+        assert!(unchanged(name, &read).is_ok());
+        std::fs::write(&path, b"saved by someone else").unwrap();
+        assert!(unchanged(name, &read).is_err());
         std::fs::remove_file(path).unwrap();
     }
 }

@@ -69,13 +69,16 @@ pub(crate) fn added(
 /// Git copies have no reserved client range. Keep non-colliding additions
 /// stable. A replacement must be unused even in the ancestor and incoming
 /// copy, since those ids still participate in the three-way comparison, and in
-/// every saved branch version, which is renamed along with its branch.
+/// every saved branch version. An incoming branch or version that holds what is
+/// renamed is renamed with it. A style, variable or collection both sides added
+/// alike stays one.
 /// Returns theirs renamed and what was renamed (under its old ids).
 pub(super) fn independent(
     base: &Document,
     ours: &Document,
     theirs: &Document,
     branches: &mut [figcraft_format::Branch],
+    versions: &mut [figcraft_format::Version],
 ) -> Result<Option<(Rekeyed, Wanted)>, String> {
     let client = space_of(ours.next_id().0);
     let mut collisions = wanted(base, theirs, ours, client, false);
@@ -91,42 +94,77 @@ pub(super) fn independent(
     collisions.comments.retain(|id| ours.comments.iter().any(|c| c.id == *id));
     let docs = [base, ours, theirs].into_iter().chain(branches.iter().flat_map(|b| [b.base.as_ref(), b.head.as_ref()]));
     let mut highest = docs.filter_map(|d| highest_in(d, client)).max();
-    for version in branches.iter().flat_map(|b| &b.versions) {
+    for version in versions.iter().chain(branches.iter().flat_map(|b| &b.versions)) {
         let snapshot = version.document().map_err(|e| e.to_string())?;
         highest = highest.max(highest_in(&snapshot, client));
     }
     let highest = highest.unwrap_or(0);
     let start = highest.checked_add(1).map(|n| NodeId(n.max(ours.next_id().0)));
-    let mut ids = Ids::new(ours, client, start);
-    ids.give(&collisions)?;
+    // Alike on both sides: one asset, unless something it names is renamed.
+    let mut styles = take_alike(&mut collisions.styles, |id| theirs.style(id) == ours.style(id));
+    let mut variables = take_alike(&mut collisions.variables, |id| theirs.variables.get_by_id(id) == ours.variables.get_by_id(id));
+    let mut collections = take_alike(&mut collisions.collections, |id| theirs.variables.collection_by_id(id) == ours.variables.collection_by_id(id));
+    let ids = loop {
+        let mut ids = Ids::new(ours, client, start);
+        ids.give(&collisions)?;
+        let renamed = ids.applied(theirs);
+        let count = styles.len() + variables.len() + collections.len();
+        collisions.styles.extend(take_alike(&mut styles, |id| renamed.style(id) != ours.style(id)));
+        collisions.variables.extend(take_alike(&mut variables, |id| renamed.variables.get_by_id(id) != ours.variables.get_by_id(id)));
+        collisions
+            .collections
+            .extend(take_alike(&mut collections, |id| renamed.variables.collection_by_id(id) != ours.variables.collection_by_id(id)));
+        if count == styles.len() + variables.len() + collections.len() {
+            break ids;
+        }
+    };
     let Some(last) = ids.last() else { return Ok(None) };
     let remap = |doc: &Document| {
         let mut copy = ids.applied(doc);
         copy.reserve_ids(last);
         Arc::new(copy)
     };
+    let holds = |d: &Document| {
+        collisions.nodes.iter().any(|id| d.contains(*id))
+            || d.styles.iter().any(|s| ids.styles.contains_key(&s.id))
+            || collisions.variables.iter().any(|id| d.variables.get_by_id(id).is_some())
+            || collisions.collections.iter().any(|id| d.variables.collection_by_id(id).is_some())
+            || d.comments.iter().any(|c| ids.comments.contains_key(&c.id))
+    };
+    let renamed_version = |v: &figcraft_format::Version, snapshot: &Document| {
+        let mut updated = figcraft_format::Version::new(v.id.clone(), &v.name, &v.description, v.time, remap(snapshot));
+        updated.auto = v.auto;
+        updated
+    };
+    // The file's own history: restoring a version keeps today's comments, which
+    // must not land on whatever kept one of its old ids.
+    for v in versions {
+        let snapshot = v.document().map_err(|e| e.to_string())?;
+        if holds(&snapshot) {
+            *v = renamed_version(v, &snapshot);
+        }
+    }
     for branch in branches {
         // Branches created or updated after the addition share the main
         // document's identity. Keep their saved snapshots in the same space.
-        let origin = &branch.base;
-        if !collisions.nodes.iter().any(|id| origin.contains(*id))
-            && !origin.styles.iter().any(|s| ids.styles.contains_key(&s.id))
-            && !collisions.variables.iter().any(|id| origin.variables.get_by_id(id).is_some())
-            && !collisions.collections.iter().any(|id| origin.variables.collection_by_id(id).is_some())
-            && !origin.comments.iter().any(|c| ids.comments.contains_key(&c.id))
-        {
+        if !holds(&branch.base) {
             continue;
         }
         branch.base = remap(&branch.base);
         branch.head = remap(&branch.head);
         for v in &mut branch.versions {
             let snapshot = v.document().map_err(|e| e.to_string())?;
-            let mut updated = figcraft_format::Version::new(v.id.clone(), &v.name, &v.description, v.time, remap(&snapshot));
-            updated.auto = v.auto;
-            *v = updated;
+            *v = renamed_version(v, &snapshot);
         }
     }
     Ok(Some((Rekeyed { doc: ids.applied(theirs), last }, collisions)))
+}
+
+/// Move the ids `alike` picks out of `ids`.
+fn take_alike(ids: &mut Vec<String>, alike: impl Fn(&str) -> bool) -> Vec<String> {
+    let (taken, kept) = std::mem::take(ids).into_iter().partition(|id| alike(id));
+    *ids = kept;
+    taken
 }
 
 /// What [`added`] renames.

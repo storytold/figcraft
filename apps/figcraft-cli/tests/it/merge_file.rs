@@ -469,3 +469,154 @@ fn a_shared_layer_placed_differently_on_each_side_is_a_conflict() {
         assert_eq!(data, local);
     }
 }
+
+fn ran(doc: &Document, commands: &[(&str, serde_json::Value)]) -> Document {
+    let mut session = figcraft_engine::Session::with_document(doc.clone());
+    for (command, params) in commands {
+        session.execute(command, params).unwrap();
+    }
+    session.doc().unwrap().clone()
+}
+
+#[test]
+fn identical_styles_added_on_both_sides_stay_one_style() {
+    let base = Document::new("Styles");
+    let mut ours = base.clone();
+    ours.styles.push(style(1, "Same"));
+    let mut theirs = base.clone();
+    theirs.styles.push(style(1, "Same"));
+    theirs.name = "Renamed".into();
+    let mut merged = clean_merge(&base, &ours, &theirs, "identical-styles");
+    assert_eq!(merged.styles.len(), 1);
+    merged.styles[0].name = "Kept".into();
+
+    let mut next = theirs.clone();
+    let card = frame(&mut next, "Card");
+    next.node_mut(card).unwrap().styles.fill = Some("S:1".into());
+    let again = clean_merge(&theirs, &merged, &next, "identical-styles-again");
+    assert_eq!(again.styles.len(), 1);
+    assert_eq!(again.node(named(&again, "Card")).unwrap().styles.fill.as_deref(), Some("S:1"));
+}
+
+#[test]
+fn identical_variables_of_different_collections_stay_apart() {
+    let base = Document::new("Variables");
+    let side = |collection: &str| {
+        ran(
+            &base,
+            &[
+                ("variable.createCollection", serde_json::json!({"name": collection, "modes": ["Only"]})),
+                ("variable.create", serde_json::json!({"collection": collection, "name": "size", "type": "number", "value": 4})),
+            ],
+        )
+    };
+    let merged = clean_merge(&base, &side("Left"), &side("Right"), "variables");
+    let collections: std::collections::BTreeSet<_> = merged.variables.variables.iter().map(|v| v.collection.clone()).collect();
+    assert_eq!(collections.len(), 2);
+}
+
+#[test]
+fn an_incoming_version_does_not_reuse_the_id_of_a_local_layer() {
+    let base = Document::new("History");
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+    frame(&mut ours, "Local");
+    frame(&mut theirs, "Remote");
+    let version = Version::new("v1", "v1", "", 1, Arc::new(theirs.clone()));
+    let incoming = save_bytes_with_history(&theirs, None, &[version], &[]).unwrap();
+    let (output, data) = merge(&bytes(&base), &bytes(&ours), &incoming, "history-ids");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let file = load_bytes_with_versions(&data).unwrap();
+    let saved = file.versions[0].document().unwrap();
+    assert_ne!(named(&saved, "Remote"), named(&file.doc, "Local"));
+}
+
+#[test]
+fn a_publication_of_a_deleted_component_cannot_claim_the_other_sides_layer() {
+    let base = Document::new("Library");
+    let component = |name: &str| {
+        let mut doc = base.clone();
+        let page = doc.first_page().unwrap();
+        let kind = NodeKind::Component { description: String::new(), props: Default::default(), prop_order: vec![] };
+        let id = doc.create(page, kind, name, 0., 0., 20., 20.).unwrap();
+        (doc, id)
+    };
+    let (remote, id) = component("Remote");
+    let mut published = ran(&remote, &[("library.publish", serde_json::json!({}))]);
+    published.remove(id).unwrap();
+    let (local, _) = component("Local");
+    conflict(&base, &local, &published, "claims-theirs", "published library");
+    conflict(&base, &published, &local, "claims-ours", "published library");
+    // A publication that claims nothing of the other side's is kept.
+    let kept = ran(&remote, &[("library.publish", serde_json::json!({}))]);
+    let mut renamed = base.clone();
+    renamed.name = "Renamed".into();
+    assert!(clean_merge(&base, &renamed, &kept, "kept-publication").published.is_some());
+}
+
+#[test]
+fn recording_a_renumbering_never_drops_plugin_data() {
+    let mut base = Document::new("Plugins");
+    for i in 0..figcraft_doc::plugin_store::MAX_PLUGIN_STORES {
+        base.plugin_data.insert(format!("plugin-{i:03}"), [("key".to_string(), "value".to_string())].into());
+    }
+    let mut ours = base.clone();
+    ours.styles.push(style(1, "Local"));
+    let mut theirs = base.clone();
+    theirs.styles.push(style(1, "Remote"));
+    conflict(&base, &ours, &theirs, "plugins", "plugin");
+}
+
+#[test]
+fn a_shared_layer_is_kept_once_when_one_side_deletes_its_neighbour() {
+    let mut base = Document::new("Order");
+    let first = frame(&mut base, "First");
+    frame(&mut base, "Last");
+    let mut plain = base.clone();
+    let shared = frame(&mut plain, "Shared");
+    plain.reorder(shared, 1).unwrap();
+    let mut pruned = plain.clone();
+    pruned.remove(first).unwrap();
+    plain.name = "Renamed".into();
+    for (ours, theirs, case) in [(&pruned, &plain, "deleted-ours"), (&plain, &pruned, "deleted-theirs")] {
+        let merged = clean_merge(&base, ours, theirs, case);
+        let page = merged.first_page().unwrap();
+        let names: Vec<_> = merged.node(page).unwrap().children.iter().map(|c| merged.node(*c).unwrap().name.clone()).collect();
+        assert_eq!(names, ["Shared", "Last"], "{case}");
+        assert_eq!(merged.name, "Renamed");
+    }
+}
+
+#[test]
+fn two_first_branches_both_survive_and_stay_mergeable() {
+    let mut base = Document::new("Branches");
+    let left = frame(&mut base, "Left");
+    let right = frame(&mut base, "Right");
+    let side = |id: &str, layer: figcraft_doc::NodeId| {
+        let mut head = base.clone();
+        head.node_mut(layer).unwrap().name = format!("{id} edit");
+        let mut work = branch(&base, &head);
+        work.id = id.into();
+        save_bytes_with_history(&base, None, &[], &[work]).unwrap()
+    };
+    let (output, data) = merge(&bytes(&base), &side("a", left), &side("b", right), "two-branches");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut file = load_bytes_with_versions(&data).unwrap();
+    assert_eq!(file.branches.len(), 2);
+    for work in &mut file.branches {
+        let mut head = (*work.head).clone();
+        head.set_client_id(work.client);
+        let added = format!("{} layer", work.id);
+        frame(&mut head, &added);
+        work.head = Arc::new(head);
+    }
+    let mut session = figcraft_engine::Session::with_document(file.doc);
+    *session.ds_mut().unwrap().branches_mut() = file.branches;
+    for id in ["a", "b"] {
+        session.execute("branch.merge", &serde_json::json!({"id": id})).unwrap();
+    }
+    let merged = session.doc().unwrap();
+    for name in ["a edit", "b edit", "a layer", "b layer"] {
+        named(merged, name);
+    }
+}

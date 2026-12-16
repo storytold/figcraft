@@ -24,10 +24,10 @@ use figcraft_doc::{Document, Node, NodeId, NodeKind, Sizing, TextAutoResize};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::Error;
 use crate::change::{Change, DocProp, Entry, Json, Prop};
-use crate::diff::{diff_beside, diff_restoring};
+use crate::diff::{diff_beside, increasing_run};
 use crate::replica::{Mode, Positions, Replica, create_change_restoring};
+use crate::{Error, frac};
 
 /// One side of a merge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -387,26 +387,85 @@ fn touching(gone: &BTreeSet<NodeId>, changes: &[Change]) -> Vec<usize> {
     out
 }
 
-/// The layers both sides added (the same identity) at the same place: under the same parent,
-/// between the same layers of those the base had there and those both added.
-fn shared_places(base: &Document, branch: &Document, main: &Document) -> Vec<NodeId> {
+/// One position key for each layer both sides added (the same identity) at the same place: under
+/// the same parent, between the same base layers that stayed put on both, and in the same order.
+fn shared_keys(base: &Replica, branch: &Document, main: &Document) -> Result<Positions, Error> {
+    let from = base.document();
     let shared: BTreeSet<NodeId> = main
         .nodes()
-        .filter(|n| !n.guid.is_zero() && !base.contains(n.id))
+        .filter(|n| !n.guid.is_zero() && !from.contains(n.id))
         .filter(|n| branch.node(n.id).is_some_and(|b| b.guid == n.guid && b.parent == n.parent))
         .map(|n| n.id)
         .collect();
-    let neighbours = |doc: &Document, id: NodeId| {
-        let parent = doc.node(id).and_then(|n| n.parent);
-        let kids = match parent {
-            None => &doc.pages,
-            Some(p) => &doc.node(p)?.children,
+    let parents: BTreeSet<Option<NodeId>> = shared.iter().map(|id| main.node(*id).and_then(|n| n.parent)).collect();
+    let mut out = Positions::new();
+    for parent in parents {
+        // Each side's children, with the base key of those that kept their place.
+        let sides = [branch, main].map(|doc| {
+            let kids: &[NodeId] = match parent {
+                None => &doc.pages,
+                Some(p) => doc.node(p).map_or(&[], |n| &n.children),
+            };
+            let keys: Vec<Option<&str>> = kids.iter().map(|c| from.node(*c).filter(|n| n.parent == parent).map(|_| base.key(*c))).collect();
+            let kept = increasing_run(&keys);
+            kids.iter().copied().zip(keys).zip(kept).map(|((c, k), kept)| (c, k.filter(|_| kept))).collect::<Vec<_>>()
+        });
+        let [ours, theirs] = &sides;
+        let in_place: BTreeSet<NodeId> = ours.iter().filter(|(_, k)| k.is_some()).map(|(c, _)| *c).collect();
+        let stays: BTreeSet<NodeId> = theirs.iter().filter(|(c, k)| k.is_some() && in_place.contains(c)).map(|(c, _)| *c).collect();
+        // Runs of shared layers, each with the staying layers around it.
+        let runs = |side: &[(NodeId, Option<&str>)]| {
+            let (mut found, mut run, mut before) = (Vec::new(), Vec::new(), None);
+            let ids = side.iter().map(|(c, _)| *c).filter(|c| shared.contains(c) || stays.contains(c));
+            for c in ids.map(Some).chain([None]) {
+                match c {
+                    Some(c) if shared.contains(&c) => run.push(c),
+                    _ => {
+                        if !run.is_empty() {
+                            found.push((before, std::mem::take(&mut run), c));
+                        }
+                        before = c;
+                    }
+                }
+            }
+            found
         };
-        let common: Vec<NodeId> = kids.iter().copied().filter(|c| shared.contains(c) || base.node(*c).is_some_and(|n| n.parent == parent)).collect();
-        let at = common.iter().position(|c| *c == id)?;
-        Some((at.checked_sub(1).and_then(|i| common.get(i).copied()), common.get(at + 1).copied()))
-    };
-    shared.iter().copied().filter(|id| neighbours(branch, *id) == neighbours(main, *id)).collect()
+        // The highest base key before each shared layer and the lowest after it, on either side.
+        let (mut lows, mut highs) = (BTreeMap::<NodeId, &str>::new(), BTreeMap::<NodeId, &str>::new());
+        for side in &sides {
+            let mut before = None;
+            for (c, key) in side {
+                if let Some(low) = before.filter(|_| shared.contains(c)) {
+                    let at = lows.entry(*c).or_insert(low);
+                    *at = (*at).max(low);
+                }
+                before = before.max(*key);
+            }
+            let mut after: Option<&str> = None;
+            for (c, key) in side.iter().rev() {
+                if let Some(high) = after.filter(|_| shared.contains(c)) {
+                    let at = highs.entry(*c).or_insert(high);
+                    *at = (*at).min(high);
+                }
+                after = after.into_iter().chain(*key).min();
+            }
+        }
+        let theirs_runs: BTreeMap<NodeId, _> = runs(theirs).into_iter().filter_map(|r| Some((*r.1.first()?, r))).collect();
+        for found in runs(ours) {
+            if found.1.first().and_then(|c| theirs_runs.get(c)) != Some(&found) {
+                continue;
+            }
+            let run = found.1;
+            let (Some(first), Some(last)) = (run.first(), run.last()) else { continue };
+            // Between every base layer either side has around the run.
+            let (low, high) = (lows.get(first).copied(), highs.get(last).copied());
+            if low.zip(high).is_none_or(|(low, high)| low < high) {
+                let keys = frac::n_between(low, high, run.len()).map_err(|e| Error::Invalid(e.to_string()))?;
+                out.extend(run.into_iter().zip(keys));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The changes on `branch` and on `main` since `base` (the main file when the branch was made or
@@ -417,9 +476,9 @@ pub fn plan(base: &Document, branch: &Document, main: &Document) -> Result<Plan,
     // explicitly (zero included), so applying it here reproduces the layer's identity instead
     // of deriving a fresh one — a branch that never held the layer has no tombstone to rejoin
     // the token from on the server either. Derivation stays for genuinely tokenless input.
-    let m = diff_restoring(&base_r, main)?;
-    let beside = shared_places(base, branch, main).into_iter().map(|id| (id, m.replica.key(id).to_string())).collect();
+    let beside = shared_keys(&base_r, branch, main)?;
     let b = diff_beside(&base_r, branch, &beside)?;
+    let m = diff_beside(&base_r, main, &beside)?;
     let mut bc: Vec<Change> = b.changes.into_iter().filter(merges).collect();
     let mut mc: Vec<Change> = m.changes.into_iter().filter(merges).collect();
     // Independently saved copies can already contain the same creation.

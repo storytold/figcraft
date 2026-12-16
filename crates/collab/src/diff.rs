@@ -36,8 +36,8 @@ pub fn diff_restoring(from: &Replica, to: &Document) -> Result<Diff, Error> {
     diff_inner(from, to, true, &Positions::new())
 }
 
-/// [`diff_restoring`] beside another diff of `from`: layers both sides added keep the position
-/// keys the other diff gave them (`beside`), so what each side put around them sorts the same way.
+/// [`diff_restoring`] with the position keys of some added layers given (`beside`): two diffs of
+/// `from` given the same keys sort what each put around those layers the same way.
 pub(crate) fn diff_beside(from: &Replica, to: &Document, beside: &Positions) -> Result<Diff, Error> {
     diff_inner(from, to, true, beside)
 }
@@ -213,7 +213,7 @@ fn respace(kids: &[NodeId], olds: &[Option<&str>]) -> Result<Vec<(NodeId, String
 }
 
 /// Which entries form a longest strictly increasing subsequence of the present keys.
-fn increasing_run(keys: &[Option<&str>]) -> Vec<bool> {
+pub(crate) fn increasing_run(keys: &[Option<&str>]) -> Vec<bool> {
     // Patience sorting: `tails[l]` is the index ending the best run of length l + 1.
     let mut tails: Vec<usize> = Vec::new();
     let mut prev: Vec<Option<usize>> = vec![None; keys.len()];

@@ -197,9 +197,12 @@ identities no longer match the base (for example, after a previous merge
 renumbered a layer on one side). When it renumbers a style, variable or
 collection, it notes that in the file (document plugin data under
 `figcraft.merge`), and a later merge from the line whose item moved stops.
-It also stops when a publication names something that has to be renumbered,
-or an active embedded branch could no longer be reviewed; a branch that has
-added nothing in an ID space the merged file uses moves to its own space.
+A style, variable or collection both sides added alike stays one. It also
+stops when a publication would name the other side's work, when an active
+embedded branch could no longer be reviewed (a branch that has added nothing
+in an ID space already in use moves to its own), when the merged file would
+hold more plugin data than it can keep, or when ours was saved again while
+merging.
 
 On a conflict or unreadable input the command exits 1 and leaves all three
 inputs intact. During a Git merge, use `git checkout-index --stage=all -- path/to/design.figcraft`
