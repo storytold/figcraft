@@ -17,6 +17,8 @@ use crate::params::{boolean, get, id, id_of, num, req_id, req_num, req_string, r
 use crate::{EngineError, Result, Session, bad, spec};
 
 mod instance;
+#[cfg(test)]
+mod library_main_tests;
 mod props;
 mod variants;
 
@@ -203,7 +205,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "component.goToMain",
             "Go to main component",
-            "{id?}  selects the instance's main component; a library component's main is in its library file, which opens in a tab (or comes to the front) with the main selected. Returns {id} (the main in the file now shown), and `index` (the tab) when it went to a library file",
+            "{id?}  selects the instance's main component. Returns {id} and, for a library file on disk, `index` (the tab). For a team library, returns the collab.join session summary and opens the main in a new tab when the join succeeds (collab.peers reports failures)",
             false,
             |s, p| {
                 let cmd = "component.goToMain";
@@ -462,7 +464,8 @@ fn go_to_library_main(s: &mut Session, instance: NodeId, library: &str, name: &s
         .map(|l| l.path.clone())
         .ok_or_else(|| refuse(format!("the library \"{name}\" was removed from this file")))?;
     if crate::library_server::is_server_link(&path) {
-        return Err(refuse(format!("the main component is in the team library \"{name}\": open its file from the server to edit it")));
+        // Target the published main, not the imported copy in the consuming document.
+        return s.execute("collab.join", &json!({"link": format!("{path}&node={}", key.0)}));
     }
     if crate::library_builtin::is_builtin_link(&path) {
         return Err(refuse(format!(
