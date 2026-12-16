@@ -85,8 +85,11 @@ fn a_variant_shows_its_sets_guidance_and_its_own_note_each_named() {
     assert_eq!(description(&s, inst), "Only on hover", "only the variant's, unlabelled");
     ok(&mut s, "node.set", json!({"id": set, "props": {"description": " Use one per form "}}));
     let name = |id| s.doc().unwrap().node(id).unwrap().name.clone();
-    let both = format!("{}: Use one per form\n\n{}: Only on hover", name(set), name(v[1]));
+    let both = format!("Set {}: Use one per form\n\nVariant {}: Only on hover", name(set), name(v[1]));
     assert_eq!(description(&s, inst), both, "both, the set's first, each under its source");
+    // A set and its variant can share a name: the role still tells the notes apart.
+    ok(&mut s, "node.set", json!({"id": v[1], "props": {"name": "Button"}}));
+    assert_eq!(description(&s, inst), "Set Button: Use one per form\n\nVariant Button: Only on hover");
     // A variant without its own note shows the set's guidance once.
     assert_eq!(description(&s, v[0]), "Use one per form");
     ok(&mut s, "node.set", json!({"id": v[1], "props": {"description": "Use one per form"}}));

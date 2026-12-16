@@ -1118,7 +1118,8 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
             app.run("component.goToMain", json!({"id": id}));
         }
     });
-    // The main component's description and documentation link (the set's when the variant has none).
+    // The main component's description and documentation link: a variant's set's and own
+    // descriptions together, each labelled; its set's link when it has none.
     let (description, url) = figcraft_engine::components::component_docs(doc, id);
     if !(description.is_empty() && url.is_empty()) {
         docs_ui(app, ui, &description, &url);

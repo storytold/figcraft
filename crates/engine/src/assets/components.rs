@@ -292,30 +292,32 @@ pub fn variant_set(doc: &Document, component: NodeId) -> Option<NodeId> {
 
 /// The description and documentation link shown for `id` (trimmed, empty when none): a component's
 /// or set's own, an instance's main component's. A variant's link comes before its set's. A
-/// variant shows its set's description and its own, each under its layer name, set first; with
-/// only one of them (or both the same), that one unlabelled.
+/// variant shows its set's description and its own, each under its role and layer name ("Set
+/// Button: …"), set first; with only one of them (or both the same), that one unlabelled.
 pub fn component_docs(doc: &Document, id: NodeId) -> (String, String) {
     let main = match doc.node(id).map(|n| &n.kind) {
         Some(NodeKind::Instance { component, .. }) => *component,
         _ => id,
     };
-    let mut notes: Vec<(&str, &str)> = Vec::new();
+    let mut notes: Vec<(&str, &str, &str)> = Vec::new();
     let mut url = String::new();
     let set = doc.node(main).filter(|n| matches!(n.kind, NodeKind::Component { .. })).and_then(|_| variant_set(doc, main));
     for c in [Some(main), set].into_iter().flatten() {
         let Some(n) = doc.node(c) else { continue };
         let (NodeKind::Component { description: d, .. } | NodeKind::ComponentSet { description: d }) = &n.kind else { continue };
         let d = d.trim();
-        if !d.is_empty() && notes.iter().all(|(_, o)| *o != d) {
-            notes.insert(0, (n.name.trim(), d));
+        if !d.is_empty() && notes.iter().all(|(_, _, o)| *o != d) {
+            // Names can match, so the role tells the family-wide note from the variant's.
+            let role = if c == main { "Variant" } else { "Set" };
+            notes.insert(0, (role, n.name.trim(), d));
         }
         if url.is_empty() {
             url = n.docs_url().trim().to_string();
         }
     }
     let description = match notes.as_slice() {
-        [(_, d)] => d.to_string(),
-        _ => notes.iter().map(|(name, d)| format!("{name}: {d}")).collect::<Vec<_>>().join("\n\n"),
+        [(_, _, d)] => d.to_string(),
+        _ => notes.iter().map(|(role, name, d)| format!("{role} {name}: {d}")).collect::<Vec<_>>().join("\n\n"),
     };
     (description, url)
 }
