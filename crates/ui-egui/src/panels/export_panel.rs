@@ -73,7 +73,7 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
     let preview_idx_id = Id::unique("export_preview_index");
     let mut preview_idx: usize = ui.data(|d| d.get_temp(preview_idx_id)).unwrap_or(0);
     for (i, e) in list.iter().enumerate() {
-        if setting_row(app, ui, &ids, i, e, text, doc.color_profile) {
+        if setting_row(app, ui, &ids, Row { i, page: None }, e, text, doc.color_profile) {
             preview_idx = i;
         }
     }
@@ -92,11 +92,28 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
     }
 }
 
+/// Which export setting a row edits: its index, and the page whose own settings it shows (none:
+/// the selection's). Its fields' ids carry the page, so a draft typed on one page never commits to
+/// another page's setting at the same index.
+#[derive(Clone, Copy)]
+struct Row {
+    i: usize,
+    page: Option<NodeId>,
+}
+
+impl Row {
+    fn id(self, name: &str) -> Id {
+        let id = Id::unique((name, self.i));
+        self.page.map_or(id, |p| id.with(p))
+    }
+}
+
 /// One export setting: size (typed or picked; images only, SVG and PDF are vector), suffix,
 /// format, advanced options and remove; a PDF's print settings or a JPG's quality under it. `text`: every layer in
 /// `ids` is a text layer; `file`: the document's color profile. Returns whether the user
 /// interacted with this row (to focus its preview).
-fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &ExportSetting, text: bool, file: ColorProfile) -> bool {
+fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], at: Row, e: &ExportSetting, text: bool, file: ColorProfile) -> bool {
+    let i = at.i;
     let mut active = false;
     row(ui, 32.0, |ui| {
         // Tighter spacing so the advanced options and remove buttons fit beside the fields.
@@ -107,14 +124,14 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
         if let Some(size_w) = size_w {
             let presets: Vec<String> =
                 ExportSize::SCALES.iter().map(|value| ExportSize::Scale { value: *value }.label()).chain(["512w".into(), "512h".into()]).collect();
-            if let Some(s) = widgets::combo_field(ui, Id::unique(("export_size", i)), &e.size.label(), size_w, &presets)
+            if let Some(s) = widgets::combo_field(ui, at.id("export_size"), &e.size.label(), size_w, &presets)
                 && ExportSize::parse(&s) != Some(e.size)
             {
                 app.run("export.update", json!({"ids": ids, "index": i, "size": s}));
                 active = true;
             }
         }
-        if let Some(sfx) = widgets::text_field(ui, Id::unique(("export_suffix", i)), &e.suffix, suffix_w, tr("Suffix"))
+        if let Some(sfx) = widgets::text_field(ui, at.id("export_suffix"), &e.suffix, suffix_w, tr("Suffix"))
             && sfx != e.suffix
         {
             app.run("export.update", json!({"ids": ids, "index": i, "suffix": sfx}));
@@ -143,7 +160,7 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
             active = true;
         }
         egui::Popup::from_toggle_button_response(&more)
-            .id(Id::unique(("export_more", i)))
+            .id(at.id("export_more"))
             .width(216.0)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
@@ -159,9 +176,9 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
         }
     });
     if e.format == ExportFormat::Pdf {
-        print_row(app, ui, ids, i, &e.print);
+        print_row(app, ui, ids, at, &e.print);
     }
-    if e.format == ExportFormat::Jpg && quality_row(app, ui, ids, i, e.quality()) {
+    if e.format == ExportFormat::Jpg && quality_row(app, ui, ids, at, e.quality()) {
         active = true;
     }
     active
@@ -169,14 +186,15 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
 
 /// A JPG setting's quality: a field from 1 to 100 (`quality`, the setting's own made safe). A typed
 /// value or a finished scrub sets it, rounded and clamped, as one step. Returns whether it changed.
-fn quality_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, quality: u8) -> bool {
+fn quality_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], at: Row, quality: u8) -> bool {
+    let i = at.i;
     let t = Tokens::get(ui.ctx());
     let mut changed = false;
     row(ui, 26.0, |ui| {
         widgets::label(ui, tr("Quality"), t.text_secondary);
         let w = (ui.available_width() - 4.0).max(48.0);
         if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
-            widgets::number_field(ui, Id::unique(("export_quality", i)), Lead::Named(tr("Quality")), Some(f64::from(quality)), "", w, 1.0)
+            widgets::number_field(ui, at.id("export_quality"), Lead::Named(tr("Quality")), Some(f64::from(quality)), "", w, 1.0)
             && let Some(q) = clamp_quality(v)
             && q != quality
         {
@@ -262,10 +280,11 @@ fn color_profile_label(p: ExportColorProfile, file: ColorProfile) -> String {
 }
 
 /// A PDF setting's print settings: a summary row that opens them.
-fn print_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, p: &PrintSettings) {
+fn print_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], at: Row, p: &PrintSettings) {
+    let i = at.i;
     let t = Tokens::get(ui.ctx());
     row(ui, 26.0, |ui| {
-        let open_id = Id::unique(("export_print", i));
+        let open_id = at.id("export_print");
         let open = egui::Popup::is_id_open(ui.ctx(), open_id);
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_H), Sense::click());
         if resp.hovered() || open {
@@ -279,7 +298,7 @@ fn print_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, p: &PrintS
             .width(216.0)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                if let Some(next) = print_options(ui, Id::unique(("export_print_fields", i)), p) {
+                if let Some(next) = print_options(ui, at.id("export_print_fields"), p) {
                     let mut params = print_params(&next);
                     params["ids"] = json!(ids);
                     params["index"] = json!(i);
@@ -486,6 +505,7 @@ pub(crate) fn wide_button(ui: &mut Ui, label: &str) -> bool {
     row(ui, 40.0, |ui| {
         let w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(vec2(w, FIELD_H), Sense::click());
+        crate::a11y::named_button(&resp, label);
         if resp.hovered() {
             ui.painter().rect_filled(r, CornerRadius::same(5), t.hover);
         }
@@ -602,7 +622,7 @@ pub fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId)
         app.run("export.add", json!({"ids": ids}));
     }
     for (i, e) in p.exports.iter().enumerate() {
-        setting_row(app, ui, &ids, i, e, false, doc.color_profile);
+        setting_row(app, ui, &ids, Row { i, page: Some(page) }, e, false, doc.color_profile);
     }
     if p.exports.is_empty() {
         if wide_button(ui, tr("Export page as PNG")) {
@@ -711,6 +731,45 @@ mod tests {
         let shown = labelled(&mut u);
         assert!(shown.iter().any(|(l, _)| l == "B.jpg"), "page B's own setting: {shown:?}");
         assert!(!shown.iter().any(|(l, _)| l == "Page 1@2x.png"), "page A's stay with page A");
+    }
+
+    /// A suffix typed on page A and not yet committed stays with page A: switching to page B, whose
+    /// first setting has the same suffix, and pressing Enter leaves B's setting as it was.
+    #[test]
+    fn a_suffix_draft_stays_on_the_page_it_was_typed_on() {
+        let mut s = Session::new();
+        let a = s.page().unwrap();
+        ex(&mut s, "export.add", json!({"ids": [a], "setting": {"suffix": "-v"}}));
+        ex(&mut s, "page.add", json!({"name": "B"}));
+        let b = s.page().unwrap();
+        ex(&mut s, "export.add", json!({"ids": [b], "setting": {"suffix": "-v"}}));
+        ex(&mut s, "page.select", json!({"id": a}));
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        let shown = labelled(&mut u);
+        let (_, at) = shown.iter().find(|(l, _)| l == "-v").expect("page A's suffix field");
+        click(&mut u, *at);
+        u.frame(vec![egui::Event::Text("-draft".into())]);
+        u.app.run("page.select", json!({"id": b}));
+        u.frame(vec![]);
+        let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        u.frame(vec![enter(true), enter(false)]);
+        u.frame(vec![]);
+        assert_eq!(suffixes(&u.app.session, b), ["-v"], "page A's draft never reaches page B");
+    }
+
+    /// The page's Export button is a button to screen readers, named with its visible label.
+    #[test]
+    fn the_page_export_button_is_named_for_screen_readers() {
+        let (s, _, _) = reopened();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.ctx.enable_accesskit();
+        u.frame(vec![]);
+        let out = u.frame_output(vec![]);
+        let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
+        assert!(
+            nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Export Page 1")),
+            "no button named Export Page 1"
+        );
     }
 
     /// In the browser, one Android Vector Drawable setting on a page downloads one file, and the
