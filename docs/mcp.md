@@ -2054,7 +2054,7 @@ build has no file system, so there the commands that read library files return a
   autosave to make room), the publication is refused and nothing changes: delete old versions first.
   A refused batch takes its publications and their versions back; inside a batch, saving a
   `.figcraft` file (this one or a copy) after a publication is refused, so save after the batch
-  (a `.fig` export goes through).
+  (a `.fig` export goes through); so is creating, updating, merging or archiving its branches.
   Save the file (`file.save`) so other files see the new version.
 - **Enable**: `library.add {path}` / `library.remove {id}` (id, name or path) / `library.list
   {assets?}` (versions, pending updates, errors; with `assets: true` each library's components,

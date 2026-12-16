@@ -735,10 +735,11 @@ fn a_refused_publication_changes_neither_library_nor_history() {
     assert_eq!(s.docs.len(), 1);
     assert_eq!(state(&s), before);
     assert!(!path.exists());
-    // A branch made from the publication goes with it.
+    // No branch is made from a publication still pending (a live session would share it at once).
     let branches = ex(&mut s, "branch.list", json!({}));
     let branch = json!({"command": "branch.create", "params": {"name": "Explore"}});
-    assert!(s.execute("command.batch", &json!({"commands": [step, branch, invalid]})).is_err());
+    let e = s.execute("command.batch", &json!({"commands": [step, branch, invalid]})).unwrap_err();
+    assert!(e.to_string().contains("change branches after the batch"), "{e}");
     assert_eq!(ex(&mut s, "branch.list", json!({})), branches);
     assert_eq!(state(&s), before);
     // Another file, which holds nothing of the publication, saves.
