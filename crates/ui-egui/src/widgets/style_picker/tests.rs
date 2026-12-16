@@ -736,6 +736,44 @@ fn style_picker_icon_buttons_paint_16pt() {
 }
 
 #[test]
+fn fill_opens_the_linked_style_in_its_library_and_reuses_the_tab() {
+    let path = std::env::temp_dir().join(format!("figcraft-style-source-{}.figcraft", std::process::id()));
+    let mut publisher = Session::new();
+    publisher.execute("style.create", &json!({"type": "paint", "name": "Ocean", "value": "#00ffff"})).unwrap();
+    let source = publisher.doc().unwrap().style("Ocean").unwrap().id.clone();
+    publisher.execute("library.publish", &json!({})).unwrap();
+    publisher.execute("file.saveAs", &json!({"path": path})).unwrap();
+
+    let mut s = Session::new();
+    s.execute("style.create", &json!({"type": "paint", "name": "Ocean", "value": "#ff0000"})).unwrap();
+    let rect = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [rect]})).unwrap();
+    s.execute("library.add", &json!({"path": path})).unwrap();
+    let library = s.doc().unwrap().libraries.enabled[0].id.clone();
+    s.execute("library.applyStyle", &json!({"library": library, "style": source, "target": "fill", "ids": [rect]})).unwrap();
+    let mut u = crate::layers_drag_tests::Ui::new(s);
+    let follow = |u: &mut crate::layers_drag_tests::Ui, grid| {
+        u.app.ui.style_grid = grid;
+        open_for_selection(&mut u.app, StyleSlot::Fill, None);
+        let button = crate::panel_width_tests::control(u, egui::accesskit::Role::Button, "Open style in library").unwrap();
+        click(u, button);
+        assert_eq!(u.app.session.docs.len(), 2);
+        assert_eq!(u.app.session.active, 1);
+        u.app.ui.style_picker.take().and_then(|p| p.edit)
+    };
+    let edit = follow(&mut u, false).unwrap();
+    assert_eq!((&edit.id, edit.name.as_str()), (&source, "Ocean"));
+    u.app.run("style.update", json!({"style": source, "name": "Renamed"})).unwrap();
+    u.app.run("doc.switch", json!({"index": 0})).unwrap();
+    let edit = follow(&mut u, true).unwrap();
+    assert_eq!((&edit.id, edit.name.as_str()), (&source, "Renamed"));
+    u.app.run("style.delete", json!({"style": source})).unwrap();
+    u.app.run("doc.switch", json!({"index": 0})).unwrap();
+    assert!(follow(&mut u, false).is_none());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn a_reopened_files_text_styles_picker_lists_its_librarys_styles_without_the_assets_tab() {
     let dir = std::env::temp_dir().join(format!("figcraft-picker-library-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

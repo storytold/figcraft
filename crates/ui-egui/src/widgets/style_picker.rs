@@ -5,8 +5,9 @@
 //! and while the pointer is over one the canvas shows it on the selected text (or the selected
 //! chars of the text being edited). Click applies a style (a library's is copied in, linked); a
 //! local style's edit button (or a right-click) edits its name, description and values; `+`
-//! creates a style from the selection (for text, the selected chars); the detach button unlinks
-//! it. Colour slots also list colour variables to bind (this file's, then each enabled library's).
+//! creates a style from the selection (for text, the selected chars). The library button opens
+//! an applied paint style in its source file. Detach unlinks the style. Colour slots also list
+//! colour variables to bind (this file's, then each enabled library's).
 //! Opened from a Selection colors row ([`open_for_colors`]) it acts on that row's paints instead.
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
@@ -474,6 +475,11 @@ enum Act {
     /// Make a colour variable of a Selection colors row's paint and bind it there.
     CreateVariable,
     Detach,
+    OpenSource {
+        library: String,
+        style: String,
+        path: String,
+    },
     Edit(String),
     Back,
     EditPaint(String, usize),
@@ -807,6 +813,15 @@ fn listing(app: &FigApp, ui: &mut Ui, doc: &Document, p: &mut Picker, out: &mut 
     }
     if link != Some(None) && menu_icon(ui, slot_rect(), Icon::Detach, tr("Detach style"), false).clicked() {
         out.act = Some(Act::Detach);
+    }
+    if slot.paints()
+        && let Some(Key { library: Some(id), style }) = &applied
+        && let Some(source) = doc.libraries.link(id)
+        && !figcraft_engine::library_builtin::is_builtin_link(&source.path)
+        && !figcraft_engine::library_server::is_server_link(&source.path)
+        && menu_icon(ui, slot_rect(), Icon::Library, tr("Open style in library"), false).clicked()
+    {
+        out.act = Some(Act::OpenSource { library: id.clone(), style: style.clone(), path: source.path.clone() });
     }
     if slot.has_grid() {
         let (icon, tip) = if grid { (Icon::ViewList, tr("Show as list")) } else { (Icon::ViewGrid, tr("Show as grid")) };
@@ -1547,6 +1562,24 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             {
                 p.query.clear();
                 p.reveal = true;
+            }
+        }
+        Some(Act::OpenSource { library, style, path }) => {
+            // A document-supplied path must pass the library loader's local-file checks.
+            if !app.session.libraries.load(&path).is_ok_and(|lib| lib.manifest.id == library) {
+                app.toast(tr("The source library is unavailable"));
+            } else if app.run("file.open", json!({"path": path})).is_some() {
+                // An existing tab can have unpublished edits, including a rename or deletion.
+                if app.session.doc().is_ok_and(|doc| {
+                    doc.published.as_ref().is_some_and(|lib| lib.manifest.id == library)
+                        && doc.style(&style).is_some_and(|s| s.id == style && slot.holds(&s.kind))
+                        && !library::is_remote_style(doc, &style)
+                }) {
+                    open_for_selection(app, slot, Some(&style));
+                } else {
+                    app.toast(tr("The style is no longer in this library"));
+                }
+                return;
             }
         }
         Some(Act::Edit(id)) => p.edit = doc.style(&id).map(editing),
