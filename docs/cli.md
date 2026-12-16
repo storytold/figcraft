@@ -194,9 +194,12 @@ choices require manual resolution.
 Versions and embedded branches merge by ID. Two different changes to the same
 history entry require manual resolution. The driver also stops when layer
 identities no longer match the base (for example, after a previous merge
-renumbered a layer on one side), when an asset appears to have moved to
-another ID while its old ID holds different content, or when active embedded
-branches share an ID space.
+renumbered a layer on one side). When it renumbers a style, variable or
+collection, it notes that in the file (document plugin data under
+`figcraft.merge`), and a later merge from the line whose item moved stops.
+It also stops when a publication names something that has to be renumbered,
+or an active embedded branch could no longer be reviewed; a branch that has
+added nothing in an ID space the merged file uses moves to its own space.
 
 On a conflict or unreadable input the command exits 1 and leaves all three
 inputs intact. During a Git merge, use `git checkout-index --stage=all -- path/to/design.figcraft`

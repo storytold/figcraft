@@ -284,3 +284,188 @@ fn output_must_not_alias_an_input_through_a_hard_link() {
     assert_eq!(fs::read(dir.join("ours")).unwrap(), original);
     fs::remove_dir_all(dir).unwrap();
 }
+
+fn named(doc: &Document, name: &str) -> figcraft_doc::NodeId {
+    doc.nodes().find(|n| n.name == name).unwrap().id
+}
+
+fn frame(doc: &mut Document, name: &str) -> figcraft_doc::NodeId {
+    let page = doc.first_page().unwrap();
+    doc.create(page, NodeKind::Frame, name, 0., 0., 20., 20.).unwrap()
+}
+
+fn branch(base: &Document, head: &Document) -> Branch {
+    Branch {
+        id: "work".into(),
+        name: "Work".into(),
+        time: 2,
+        client: 1,
+        state: BranchState::Active,
+        base: Arc::new(base.clone()),
+        head: Arc::new(head.clone()),
+        versions: vec![],
+    }
+}
+
+#[test]
+fn a_style_added_under_the_same_name_does_not_block_editing_the_first() {
+    let mut base = Document::new("Styles");
+    base.styles = vec![style(1, "Accent")];
+    let mut ours = base.clone();
+    ours.styles[0].description = "Edited".into();
+    ours.styles.push(style(2, "Accent"));
+    let mut theirs = base.clone();
+    frame(&mut theirs, "Card");
+    let merged = clean_merge(&base, &ours, &theirs, "same-name");
+    assert_eq!(merged.style("S:1").unwrap().description, "Edited");
+    assert_eq!(merged.styles.len(), 2);
+}
+
+#[test]
+fn a_moved_style_stays_identified_after_it_is_renamed() {
+    let base = Document::new("Styles");
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+    ours.styles.push(style(1, "Local"));
+    theirs.styles.push(style(1, "Remote"));
+    let mut merged = clean_merge(&base, &ours, &theirs, "moved-first");
+    merged.styles.iter_mut().find(|s| s.name == "Remote").unwrap().name = "Renamed".into();
+
+    // The line that kept its id can still be merged again.
+    let mut local_line = ours.clone();
+    let card = frame(&mut local_line, "Local card");
+    local_line.node_mut(card).unwrap().styles.fill = Some("S:1".into());
+    let again = clean_merge(&ours, &merged, &local_line, "moved-kept-line");
+    assert_eq!(again.node(named(&again, "Local card")).unwrap().styles.fill.as_deref(), Some("S:1"));
+
+    // The line whose style moved can't: its S:1 is no longer the merged file's.
+    let mut next = theirs.clone();
+    let card = frame(&mut next, "Remote card");
+    next.node_mut(card).unwrap().styles.fill = Some("S:1".into());
+    conflict(&theirs, &merged, &next, "moved-renamed", "ambiguous asset");
+}
+
+#[test]
+fn a_saved_branch_version_keeps_every_layer_when_ids_are_replaced() {
+    let base = Document::new("Versions");
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+    frame(&mut ours, "Local");
+    frame(&mut theirs, "Remote");
+    let mut earlier = theirs.clone();
+    frame(&mut earlier, "Only in the version");
+    let mut work = branch(&theirs, &theirs);
+    work.versions = vec![Version::new("v1", "v1", "", 1, Arc::new(earlier))];
+    let incoming = save_bytes_with_history(&theirs, None, &[], &[work]).unwrap();
+    let (output, data) = merge(&bytes(&base), &bytes(&ours), &incoming, "version-ids");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let file = load_bytes_with_versions(&data).unwrap();
+    let kept = file.branches[0].versions[0].document().unwrap();
+    assert_ne!(named(&kept, "Remote"), named(&kept, "Only in the version"));
+}
+
+#[test]
+fn a_sticker_mark_follows_its_renumbered_page() {
+    let base = Document::new("Stickers");
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+    let local = ours.add_page("Local");
+    let remote = theirs.add_page("Remote");
+    assert_eq!(local, remote);
+    Arc::make_mut(&mut theirs.libraries).stickers.pages.insert(remote);
+    let merged = clean_merge(&base, &ours, &theirs, "stickers");
+    assert_eq!(merged.libraries.stickers.pages.iter().copied().collect::<Vec<_>>(), [named(&merged, "Remote")]);
+}
+
+#[test]
+fn a_publication_of_a_renumbered_component_is_not_attached_to_another() {
+    let base = Document::new("Library");
+    let side = |name: &str| {
+        let mut doc = base.clone();
+        let page = doc.first_page().unwrap();
+        doc.create(page, NodeKind::Component { description: String::new(), props: Default::default(), prop_order: vec![] }, name, 0., 0., 20., 20.)
+            .unwrap();
+        doc
+    };
+    let mut session = figcraft_engine::Session::with_document(side("Remote"));
+    session.execute("library.publish", &serde_json::json!({})).unwrap();
+    let published = session.doc().unwrap().clone();
+    conflict(&base, &side("Local"), &published, "publication", "published library");
+}
+
+#[test]
+fn an_embedded_branch_that_shares_new_ids_with_main_is_refused() {
+    let base = Document::new("Branches");
+    let in_space = |name: &str| {
+        let mut doc = base.clone();
+        doc.set_client_id(1);
+        frame(&mut doc, name);
+        doc
+    };
+    // Ours already merged a branch that made its layers in space 1.
+    let ours = in_space("Merged branch work");
+    let incoming = save_bytes_with_history(&base, None, &[], &[branch(&base, &in_space("Open branch work"))]).unwrap();
+    let local = bytes(&ours);
+    let (output, data) = merge(&bytes(&base), &local, &incoming, "branch-collision");
+    assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(data, local);
+}
+
+#[test]
+fn an_untouched_embedded_branch_moves_off_an_id_space_main_uses() {
+    let base = Document::new("Branches");
+    let mut ours = base.clone();
+    ours.set_client_id(1);
+    frame(&mut ours, "Merged branch work");
+    let incoming = save_bytes_with_history(&base, None, &[], &[branch(&base, &base)]).unwrap();
+    let (output, data) = merge(&bytes(&base), &bytes(&ours), &incoming, "branch-space");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut file = load_bytes_with_versions(&data).unwrap();
+    // What opening the branch and drawing in it does.
+    let mut head = (*file.branches[0].head).clone();
+    head.set_client_id(file.branches[0].client);
+    frame(&mut head, "New branch work");
+    file.branches[0].head = Arc::new(head);
+    let mut session = figcraft_engine::Session::with_document(file.doc);
+    *session.ds_mut().unwrap().branches_mut() = file.branches;
+    session.execute("branch.merge", &serde_json::json!({"id": "work"})).unwrap();
+    let merged = session.doc().unwrap();
+    assert_ne!(named(merged, "Merged branch work"), named(merged, "New branch work"));
+}
+
+#[test]
+fn a_shared_layer_is_kept_once_when_one_side_adds_a_neighbour() {
+    let mut base = Document::new("Order");
+    frame(&mut base, "First");
+    frame(&mut base, "Last");
+    let mut plain = base.clone();
+    let shared = frame(&mut plain, "Shared");
+    plain.reorder(shared, 1).unwrap();
+    let mut extended = plain.clone();
+    let second = frame(&mut extended, "Second");
+    extended.reorder(second, 2).unwrap();
+    plain.name = "Renamed".into();
+    for (ours, theirs, case) in [(&extended, &plain, "order-ours"), (&plain, &extended, "order-theirs")] {
+        let merged = clean_merge(&base, ours, theirs, case);
+        let page = merged.first_page().unwrap();
+        let names: Vec<_> = merged.node(page).unwrap().children.iter().map(|c| merged.node(*c).unwrap().name.clone()).collect();
+        assert_eq!(names, ["First", "Shared", "Second", "Last"], "{case}");
+        assert_eq!(merged.name, "Renamed");
+    }
+}
+
+#[test]
+fn a_shared_layer_placed_differently_on_each_side_is_a_conflict() {
+    let mut base = Document::new("Order");
+    frame(&mut base, "First");
+    let mut after = base.clone();
+    let shared = frame(&mut after, "Shared");
+    let mut before = after.clone();
+    before.reorder(shared, 0).unwrap();
+    for (ours, theirs, case) in [(&after, &before, "placed-after"), (&before, &after, "placed-before")] {
+        let local = bytes(ours);
+        let (output, data) = merge(&bytes(&base), &local, &bytes(theirs), case);
+        assert_eq!(output.status.code(), Some(1), "{case}: {}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(data, local);
+    }
+}

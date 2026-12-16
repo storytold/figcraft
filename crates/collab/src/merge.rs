@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 
 use crate::Error;
 use crate::change::{Change, DocProp, Entry, Json, Prop};
-use crate::diff::diff_restoring;
+use crate::diff::{diff_beside, diff_restoring};
 use crate::replica::{Mode, Positions, Replica, create_change_restoring};
 
 /// One side of a merge.
@@ -387,6 +387,28 @@ fn touching(gone: &BTreeSet<NodeId>, changes: &[Change]) -> Vec<usize> {
     out
 }
 
+/// The layers both sides added (the same identity) at the same place: under the same parent,
+/// between the same layers of those the base had there and those both added.
+fn shared_places(base: &Document, branch: &Document, main: &Document) -> Vec<NodeId> {
+    let shared: BTreeSet<NodeId> = main
+        .nodes()
+        .filter(|n| !n.guid.is_zero() && !base.contains(n.id))
+        .filter(|n| branch.node(n.id).is_some_and(|b| b.guid == n.guid && b.parent == n.parent))
+        .map(|n| n.id)
+        .collect();
+    let neighbours = |doc: &Document, id: NodeId| {
+        let parent = doc.node(id).and_then(|n| n.parent);
+        let kids = match parent {
+            None => &doc.pages,
+            Some(p) => &doc.node(p)?.children,
+        };
+        let common: Vec<NodeId> = kids.iter().copied().filter(|c| shared.contains(c) || base.node(*c).is_some_and(|n| n.parent == parent)).collect();
+        let at = common.iter().position(|c| *c == id)?;
+        Some((at.checked_sub(1).and_then(|i| common.get(i).copied()), common.get(at + 1).copied()))
+    };
+    shared.iter().copied().filter(|id| neighbours(branch, *id) == neighbours(main, *id)).collect()
+}
+
 /// The changes on `branch` and on `main` since `base` (the main file when the branch was made or
 /// last updated), and their conflicts.
 pub fn plan(base: &Document, branch: &Document, main: &Document) -> Result<Plan, Error> {
@@ -395,8 +417,9 @@ pub fn plan(base: &Document, branch: &Document, main: &Document) -> Result<Plan,
     // explicitly (zero included), so applying it here reproduces the layer's identity instead
     // of deriving a fresh one — a branch that never held the layer has no tombstone to rejoin
     // the token from on the server either. Derivation stays for genuinely tokenless input.
-    let b = diff_restoring(&base_r, branch)?;
     let m = diff_restoring(&base_r, main)?;
+    let beside = shared_places(base, branch, main).into_iter().map(|id| (id, m.replica.key(id).to_string())).collect();
+    let b = diff_beside(&base_r, branch, &beside)?;
     let mut bc: Vec<Change> = b.changes.into_iter().filter(merges).collect();
     let mut mc: Vec<Change> = m.changes.into_iter().filter(merges).collect();
     // Independently saved copies can already contain the same creation.

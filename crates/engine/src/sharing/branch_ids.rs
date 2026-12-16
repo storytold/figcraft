@@ -68,13 +68,15 @@ pub(crate) fn added(
 
 /// Git copies have no reserved client range. Keep non-colliding additions
 /// stable. A replacement must be unused even in the ancestor and incoming
-/// copy, since those ids still participate in the three-way comparison.
+/// copy, since those ids still participate in the three-way comparison, and in
+/// every saved branch version, which is renamed along with its branch.
+/// Returns theirs renamed and what was renamed (under its old ids).
 pub(super) fn independent(
     base: &Document,
     ours: &Document,
     theirs: &Document,
     branches: &mut [figcraft_format::Branch],
-) -> Result<Option<Rekeyed>, String> {
+) -> Result<Option<(Rekeyed, Wanted)>, String> {
     let client = space_of(ours.next_id().0);
     let mut collisions = wanted(base, theirs, ours, client, false);
     // A shared creation must keep its number so the plan can coalesce it.
@@ -88,7 +90,12 @@ pub(super) fn independent(
     collisions.collections.retain(|id| ours.variables.collection_by_id(id).is_some());
     collisions.comments.retain(|id| ours.comments.iter().any(|c| c.id == *id));
     let docs = [base, ours, theirs].into_iter().chain(branches.iter().flat_map(|b| [b.base.as_ref(), b.head.as_ref()]));
-    let highest = docs.filter_map(|d| highest_in(d, client)).max().unwrap_or(0);
+    let mut highest = docs.filter_map(|d| highest_in(d, client)).max();
+    for version in branches.iter().flat_map(|b| &b.versions) {
+        let snapshot = version.document().map_err(|e| e.to_string())?;
+        highest = highest.max(highest_in(&snapshot, client));
+    }
+    let highest = highest.unwrap_or(0);
     let start = highest.checked_add(1).map(|n| NodeId(n.max(ours.next_id().0)));
     let mut ids = Ids::new(ours, client, start);
     ids.give(&collisions)?;
@@ -119,7 +126,7 @@ pub(super) fn independent(
             *v = updated;
         }
     }
-    Ok(Some(Rekeyed { doc: ids.applied(theirs), last }))
+    Ok(Some((Rekeyed { doc: ids.applied(theirs), last }, collisions)))
 }
 
 /// What [`added`] renames.
@@ -200,11 +207,11 @@ pub(crate) fn restored(main: &Document, merged: &Document, client: u32, start: O
 
 /// What to give new ids: layers, styles, variables, collections and comment threads.
 #[derive(Default)]
-struct Wanted {
-    nodes: Vec<NodeId>,
-    styles: Vec<String>,
-    variables: Vec<String>,
-    collections: Vec<String>,
+pub(super) struct Wanted {
+    pub(super) nodes: Vec<NodeId>,
+    pub(super) styles: Vec<String>,
+    pub(super) variables: Vec<String>,
+    pub(super) collections: Vec<String>,
     comments: Vec<u64>,
 }
 
@@ -312,7 +319,7 @@ impl Ids {
 
 /// The highest number `doc` uses in client space `client` (layers, styles, variables, collections,
 /// modes, comments).
-fn highest_in(doc: &Document, client: u32) -> Option<u64> {
+pub(super) fn highest_in(doc: &Document, client: u32) -> Option<u64> {
     let nodes = doc.ids().map(|id| id.0);
     let comments = doc.comments.iter().map(|c| c.id);
     let styles = doc.styles.iter().filter_map(|s| id_number(&s.id, STYLE_ID_PREFIX));
@@ -410,6 +417,15 @@ fn rename_layers(doc: &mut Document, map: &BTreeMap<NodeId, NodeId>) {
     for c in &mut libs.components {
         to(&mut c.root);
         c.ids.values_mut().for_each(to);
+    }
+    for marked in [&mut libs.stickers.pages, &mut libs.stickers.components] {
+        *marked = std::mem::take(marked)
+            .into_iter()
+            .map(|mut id| {
+                to(&mut id);
+                id
+            })
+            .collect();
     }
     // Paint and text styles keep paints of their own: a pattern in one tiles a layer too.
     for st in &mut doc.styles {
