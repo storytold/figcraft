@@ -141,8 +141,12 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         spec!("object.moveToPage", "Move to page", "{ids?, page}", true, move_to_page),
         spec!("object.setThumbnail", "Set as thumbnail", "{id?}", true, |s, p| {
-            let id = targets(s, p).first().copied().ok_or_else(|| bad("object.setThumbnail", "select a frame or section"))?;
+            let id = targets(s, p).first().copied();
             let doc = s.doc_mut()?;
+            // Checked before the current cover is cleared, so a refused choice keeps it.
+            let id = id
+                .filter(|&id| super::file::can_be_cover(doc, id))
+                .ok_or_else(|| bad("object.setThumbnail", "select a frame, or a section on a board"))?;
             for n in doc.ids().collect::<Vec<_>>() {
                 if let Some(node) = doc.node(n)
                     && node.plugin_data.contains_key("figcraft.thumbnail")

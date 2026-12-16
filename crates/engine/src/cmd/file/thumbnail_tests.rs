@@ -108,6 +108,23 @@ fn a_chosen_board_section_is_the_cover_until_it_is_deleted() {
 }
 
 #[test]
+fn a_design_file_refuses_a_section_cover_and_keeps_its_frame() {
+    let (mut s, cover, _) = scene();
+    choose(&mut s, cover);
+    let chosen = thumbnail(s.doc().unwrap()).unwrap();
+    let doc = s.doc_mut().unwrap();
+    let page = doc.first_page().unwrap();
+    let section = doc.create(page, NodeKind::Section { contents_hidden: false }, "Section", 0.0, 0.0, 300.0, 100.0).unwrap();
+    assert!(s.execute("object.setThumbnail", &json!({"id": section})).is_err());
+    assert_eq!(thumbnail(s.doc().unwrap()).unwrap(), chosen, "the frame stays the cover");
+    let doc = s.doc_mut().unwrap();
+    doc.get_mut(cover).unwrap().plugin_data.remove("figcraft.thumbnail");
+    let default = thumbnail(doc).unwrap();
+    doc.get_mut(section).unwrap().plugin_data.insert("figcraft.thumbnail".into(), "true".into());
+    assert_eq!(thumbnail(doc).unwrap(), default, "a flagged section is no cover in a design file");
+}
+
+#[test]
 fn invalid_thumbnail_ranges_and_pages_fall_back() {
     let (mut s, _, _) = scene();
     let default = thumbnail(s.doc().unwrap()).unwrap();
