@@ -3298,7 +3298,12 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   shows one top-level frame or section alone on the canvas (fitted, selected, other layers neither
   drawn nor hit), switching page when needed; `direction` steps through the ready-for-dev frames
   across pages, wrapping around. `dev.unfocus {}` ends it, as do Escape (once the frame or nothing
-  is selected), leaving the page or deleting the frame. The app shows a bar with the frame's name
+  is selected), leaving the page or deleting the frame. `dev.unfocus`, Escape and the bar's exit
+  control return to the page, centre and zoom where focus began, even after stepping to other pages
+  (the current view stays when that page was deleted); going to another page by hand (the Pages
+  list, selecting a layer there such as a Ready for dev row, opening a comment, undo) ends focus where it is,
+  and the next focus starts from the view then. Viewing a saved version suspends focus view
+  (`dev.focus` is refused and `dev.unfocus` leaves it be); Back to current version brings it back. The app shows a bar with the frame's name
   and status, Compare changes, previous / next and exit; `inspect_ui` reports `devFocus`.
 
 ### Effects
