@@ -197,6 +197,10 @@ pub(crate) fn handle_input(
         }
         return;
     }
+    // An open modal (the Assets panel's variant preview) keeps the editor's keys off the file behind it.
+    if ctx.memory(|m| m.top_modal_layer().is_some()) {
+        return;
+    }
     let events: Vec<Event> = ctx.input(|i| i.events.clone());
     // Every frame while editing, even one without input: a frame without the IME output turns the
     // platform's IME off, which drops the composition (macOS then types plain letters).

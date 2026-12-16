@@ -987,7 +987,15 @@ fn place_refuses_content_it_was_not_given() {
     ex(&mut lib, "file.save", json!({}));
     let count = |s: &Session| s.doc().unwrap().nodes().count();
     let before = count(&s);
-    for check in [json!({"snapshot": seen}), json!({"version": 1}), json!({"version": "2"}), json!({"version": -1}), json!({"snapshot": 7})] {
+    for check in [
+        json!({"snapshot": seen}),
+        json!({"version": 1}),
+        json!({"version": "2"}),
+        json!({"version": -1}),
+        json!({"version": null}),
+        json!({"snapshot": 7}),
+        json!({"snapshot": null}),
+    ] {
         let mut p = json!({"library": lid, "component": k.button.0});
         p.as_object_mut().unwrap().extend(check.as_object().unwrap().clone());
         assert!(s.execute("library.place", &p).is_err(), "{p}");
@@ -1000,4 +1008,17 @@ fn place_refuses_content_it_was_not_given() {
     ex(&mut s, "library.place", json!({"library": lid, "component": k.button.0}));
     assert!(count(&s) > placed, "without a check it places as before");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A library snapshot's tag covers its images, which its JSON leaves out: the same document
+/// without an image it references is other content.
+#[test]
+fn a_snapshot_tag_changes_when_an_image_goes_missing() {
+    let mut with = Document::new("Kit");
+    with.images.insert("a1b2".into(), figcraft_doc::ImageData::new(Arc::new(vec![1, 2, 3]), 1, 1));
+    let tag = crate::cmd::library::snapshot_tag;
+    assert_eq!(tag(&with), tag(&with.clone()), "the same content, the same tag");
+    let mut without = with.clone();
+    without.images.clear();
+    assert_ne!(tag(&with), tag(&without));
 }

@@ -29,6 +29,9 @@ use crate::{FigApp, a11y, icons};
 /// One line of the conversation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Entry {
+    /// Just before a request sent in Developer Mode (not drawn): Try again sends it read-only too,
+    /// also from a conversation read back from disk.
+    ReadOnly,
     User(String),
     Assistant(String),
     Tool {
@@ -68,6 +71,31 @@ pub enum Entry {
         /// Made in this run of the app (undo history is not kept across launches).
         #[serde(skip)]
         live: bool,
+    },
+    /// Assets the agent offered to export (Developer Mode): written only when the person clicks
+    /// Export, through the Inspect tab's own export.
+    Exports {
+        assets: Vec<figcraft_agent::readonly::OfferedAsset>,
+        /// The open file the list was made from (its uid in this run of the app): Export works
+        /// only while that file is in front. A list read back from disk has none, so its source
+        /// can't be told from another file of the same name: it is offered afresh before export.
+        #[serde(skip)]
+        document: Option<u64>,
+        /// The files the list stands for, as the person saw it: each layer, file name and
+        /// setting. Export writes exactly these, or nothing ([`bind_offers`]).
+        #[serde(skip)]
+        jobs: Option<Vec<OfferedJob>>,
+        /// The layers the files are worked out from, in [`offer_ids`] order: those the agent's
+        /// offer looked in (the ids it passed, or the selection then), not only the assets it
+        /// found. Kept as they were when a refresh lists more, so the card, a refresh and the
+        /// export walk the same layers in the same order (and number repeated names alike).
+        #[serde(skip)]
+        roots: Vec<u64>,
+    },
+    /// Code the agent read with `inspect.code` (Developer Mode), whole, as Inspect generated it.
+    Code {
+        language: String,
+        code: String,
     },
 }
 
@@ -190,6 +218,8 @@ pub enum Action {
     OpenSkills,
     /// Turn the screenshot check after every answer that changed the canvas on or off.
     ToggleReview,
+    /// Export the assets the agent offered at this entry.
+    ExportAssets(usize),
 
     RemoveImage(usize),
     PasteImage,
@@ -197,8 +227,8 @@ pub enum Action {
     CopyText(String),
     /// Put the last request back in the composer.
     EditLast,
-    /// Send the last request again.
-    Retry,
+    /// Send the request the error at this entry failed again.
+    Retry(usize),
     Unqueue(usize),
     OpenChat(String),
     DeleteChat(String),
@@ -235,6 +265,10 @@ pub(crate) struct SentRequest {
     images: Vec<figcraft_agent::neutral::Image>,
     /// It went as one version, whatever the Versions setting says (an edit in place).
     one_version: bool,
+    /// Its [`Entry::User`] and the conversation it is in: Try again on another request's error
+    /// doesn't send this one.
+    at: usize,
+    conv: Option<String>,
 }
 
 /// An API-key connection being tried: the preset, and the provider with its model list once the
@@ -250,6 +284,14 @@ const SUGGESTIONS: &[&str] = &[
     crate::i18n::tr_noop("Make a pricing section with three plans"),
     crate::i18n::tr_noop("Turn the selection into a component with variants"),
     crate::i18n::tr_noop("Check the selection for spacing and contrast problems"),
+];
+
+/// The prompts offered on an empty conversation in Developer Mode, where the agent only reads.
+const READ_SUGGESTIONS: &[&str] = &[
+    crate::i18n::tr_noop("Give me the React code for the selection"),
+    crate::i18n::tr_noop("What changed since the last saved version?"),
+    crate::i18n::tr_noop("Which icons and images in the selection can I export?"),
+    crate::i18n::tr_noop("Explain the spacing, colours and type of the selection"),
 ];
 
 /// The chat panel's state, kept on the window.
@@ -329,7 +371,7 @@ pub struct Chat {
     composer_id: Option<egui::Id>,
     /// The window and document the conversation works in, pinned when a request is sent: a turn
     /// must not follow the person to another tab or window halfway through.
-    window: Option<u64>,
+    pub(crate) window: Option<u64>,
     pub(crate) document: Option<u64>,
     /// The conversation on screen belongs to this file (a slug of its path or name).
     pub(crate) doc_key: Option<String>,
@@ -366,13 +408,19 @@ pub struct Chat {
     /// A vector generated from a description, waiting for the model's drawing
     /// ([`crate::generate_vector`]).
     pub(crate) vector_job: Option<crate::generate_vector::Job>,
-    /// Requests typed while the agent was working, sent in turn when it finishes.
-    pub queue: Vec<String>,
+    /// Requests typed while the agent was working, sent in turn when it finishes, each with
+    /// whether it was typed in Developer Mode (it then reads only, whatever the mode when it goes).
+    pub queue: Vec<(String, bool)>,
     /// Queued requests of other conversations (by conversation key), kept until that conversation
     /// is on screen again, with whether its last turn failed.
-    parked: std::collections::HashMap<String, (Vec<String>, bool)>,
+    parked: std::collections::HashMap<String, (Vec<(String, bool)>, bool)>,
     /// The last turn ended in an error: queued requests wait for the person.
     pub(crate) turn_failed: bool,
+    /// The message an offered export last showed in [`Self::error`] ([`export_notice`]).
+    export_notice: Option<String>,
+    /// The request being sent was typed or first sent in Developer Mode: it came off the queue
+    /// ([`Self::queue`]) or is tried again ([`retry`]).
+    resend_read_only: bool,
     /// New chat was asked for while a turn was running: it opens once that turn is over.
     pending_new_chat: bool,
     /// The last request sent, for Try again.
@@ -391,6 +439,14 @@ pub struct Chat {
     conv_key: Option<String>,
     /// The document's conversations, listed when the history menu opens.
     pub(crate) past: Vec<PastChat>,
+    /// The window drawing the panel is in Developer Mode: the agent reads the design and never
+    /// changes it.
+    pub(crate) read_only: bool,
+    /// The running turn was sent in Developer Mode: its calls stay read-only to its end, whatever
+    /// the window does meanwhile.
+    pub(crate) turn_read_only: bool,
+    /// The window the turn works in is in Developer Mode now (the agent's live flag).
+    pub(crate) live_read_only: bool,
 }
 
 impl Chat {
@@ -476,8 +532,11 @@ impl Chat {
                 }
             }
             ChatEvent::ToolStart { name, args, .. } => {
-                let title =
-                    if name == "run_command" { args.get("command").and_then(Value::as_str).unwrap_or(name.as_str()).to_string() } else { name };
+                let title = if name == "run_command" || name == figcraft_agent::readonly::READ_TOOL {
+                    args.get("command").and_then(Value::as_str).unwrap_or(name.as_str()).to_string()
+                } else {
+                    name
+                };
                 // An empty answer placeholder before the first tool is not a message.
                 if matches!(self.entries.last(), Some(Entry::Assistant(t)) if t.trim().is_empty()) {
                     self.entries.pop();
@@ -504,6 +563,11 @@ impl Chat {
             ChatEvent::Permission { id: _, name, args, reason, reply } => {
                 self.approvals.push(Approval { reason, name, args, reply });
             }
+            ChatEvent::ExportOffer(offer) => {
+                let roots = offer_ids(offer.roots);
+                self.entries.push(Entry::Exports { assets: offer.assets, document: self.document, jobs: None, roots });
+            }
+            ChatEvent::Code { language, code } => self.entries.push(Entry::Code { language, code }),
             ChatEvent::Usage(u) => self.usage = u,
             ChatEvent::Error(e) => {
                 self.drop_empty_answer();
@@ -555,6 +619,7 @@ impl Chat {
         let worker = Worker::spawn(provider, remote, wake);
         worker.set_auto(self.auto);
         worker.set_review(self.agents.review);
+        worker.set_read_only(self.live_read_only);
         if let Some(path) = self.context_path() {
             let _ = worker.set_history(Some(path));
         }
@@ -586,6 +651,18 @@ impl Chat {
         if let Some(w) = &self.worker {
             w.set_auto(auto);
         }
+    }
+
+    /// The window drawing the panel is in Developer Mode or not: the panel offers reading and the
+    /// next turn sent from it reads only, or gets its full tool set back. The agent's own live flag
+    /// follows the window its turn works in instead ([`Self::take_bridge_calls`]).
+    pub(crate) fn set_read_only(&mut self, on: bool) {
+        self.read_only = on;
+    }
+
+    /// The window the turn works in (the one it was sent from), if a turn was sent.
+    pub(crate) fn turn_window(&self) -> Option<u64> {
+        self.window
     }
 
     /// Stop the turn and deny anything waiting for the person's Allow, so the agent is not left
@@ -631,19 +708,38 @@ impl Chat {
     }
 
     /// The tool calls waiting to run: each becomes a control request, exactly like one from the
-    /// control channel, so window routing, screenshots and automation roots apply.
-    pub(crate) fn take_bridge_calls(&mut self, roots: Option<Arc<figcraft_engine::file_access::Roots>>) -> Vec<ControlRequest> {
+    /// control channel, so window routing, screenshots and automation roots apply. Each carries
+    /// [`READ_ONLY_MARK`] (the turn was sent in Developer Mode), which the window it reaches checks
+    /// with its own mode just before it runs the call ([`refuse_in_developer_mode`]).
+    ///
+    /// `developer_mode`: the window the turn works in ([`Self::turn_window`]) is in Developer Mode
+    /// now. It runs every frame, the Agent tab shown or not, so it keeps the agent's live flag
+    /// current, and while that window is in Developer Mode, or the turn was sent in it, a call that
+    /// isn't a read is refused here instead of run.
+    pub(crate) fn take_bridge_calls(&mut self, roots: Option<Arc<figcraft_engine::file_access::Roots>>, developer_mode: bool) -> Vec<ControlRequest> {
+        self.live_read_only = developer_mode;
+        if let Some(w) = &self.worker {
+            w.set_read_only(developer_mode);
+        }
+        let reading = developer_mode || (self.running && self.turn_read_only);
         let mut requests = Vec::new();
         let Some(bridge) = &self.bridge else { return requests };
         while let Ok(call) = bridge.calls.try_recv() {
+            if reading && !figcraft_agent::readonly::dispatch_allows(&call.method, &call.params) {
+                let _ = call.reply.send(Err("Developer Mode only inspects: switch to Design (Shift+D) to edit".into()));
+                continue;
+            }
             let (tx, rx) = channel();
             self.pending.push((rx, call.reply));
             let mut params = call.params;
+            // The window the call reaches checks this, with its own mode, as it runs it.
+            params[READ_ONLY_MARK] = json!(self.running && self.turn_read_only);
             if let Some(window) = self.window {
                 params["window"] = json!(window);
             }
+            // A window capture names it too: admission refuses one showing another file by then.
             if let Some(document) = self.document
-                && matches!(call.method.as_str(), "engine.execute" | "document.inspect" | "node.get" | "ui.render")
+                && matches!(call.method.as_str(), "engine.execute" | "document.inspect" | "node.get" | "ui.render" | "ui.screenshot")
             {
                 params["document"] = json!(document);
             }
@@ -799,7 +895,11 @@ impl Chat {
     pub fn save_entries(&self) {
         let Some(key) = self.conv() else { return };
         let Some(path) = self.entries_path(&key) else { return };
-        let start = self.entries.len().saturating_sub(200);
+        let mut start = self.entries.len().saturating_sub(200);
+        // A request kept keeps its Developer Mode mark (just before it), so its retry reads only.
+        if start > 0 && matches!(self.entries[start - 1], Entry::ReadOnly) {
+            start -= 1;
+        }
         let file = EntriesFile { version: 1, entries: self.entries[start..].to_vec() };
         if let Ok(bytes) = serde_json::to_vec(&file) {
             let _ = figcraft_agent::config::write_private(&path, &bytes);
@@ -1105,12 +1205,13 @@ impl Chat {
     }
 
     /// Whether the answer's changes at entry `i` can be undone now: the last answer with changes,
-    /// made in this run, on the document in front, with nothing done since.
+    /// made in this run, on the document in front, with nothing done since, outside Developer Mode.
     pub(crate) fn can_undo(&self, i: usize) -> bool {
         let last = self.entries.iter().rposition(|e| matches!(e, Entry::Changes { .. }));
         match self.entries.get(i) {
             Some(Entry::Changes { steps, depth, undone: false, live: true, .. }) => {
                 !self.running
+                    && !self.read_only
                     && last == Some(i)
                     && *steps > 0
                     && self.left_by(i)
@@ -1126,11 +1227,13 @@ impl Chat {
         matches!((&self.answer_doc, &self.doc_now), (Some((at, left)), Some(now)) if *at == i && Arc::ptr_eq(left, now))
     }
 
-    /// Whether the undone changes at entry `i` can come back: nothing was done since the undo.
-    fn can_redo(&self, i: usize) -> bool {
+    /// Whether the undone changes at entry `i` can come back: nothing was done since the undo, and
+    /// the window isn't in Developer Mode.
+    pub(crate) fn can_redo(&self, i: usize) -> bool {
         match self.entries.get(i) {
             Some(Entry::Changes { steps, depth, undone: true, live: true, .. }) => {
                 !self.running
+                    && !self.read_only
                     && self.left_by(i)
                     && self.history_now.is_some_and(|(uid, (d, r))| Some(uid) == self.document && d + steps == *depth && r >= *steps)
             }
@@ -1431,15 +1534,21 @@ impl Chat {
     fn suggestions(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(20.0);
-            heading(
-                ui,
-                t,
-                tr("What should we design?"),
-                tr("The agent works on this canvas: describe a screen, or select layers and ask for a change."),
-            );
+            if self.read_only {
+                heading(ui, t, tr("What do you want to know?"), tr("Ask about the selection, its code or what changed."));
+            } else {
+                heading(
+                    ui,
+                    t,
+                    tr("What should we design?"),
+                    tr("The agent works on this canvas: describe a screen, or select layers and ask for a change."),
+                );
+            }
             ui.add_space(6.0);
-            // The last one draws an editable icon (`vector.generate`) rather than asking the agent.
-            for (s, vector) in SUGGESTIONS.iter().map(|s| (*s, false)).chain([(VECTOR_SUGGESTION, true)]) {
+            // In design mode the last one draws an editable icon (`vector.generate`) rather than asking the agent;
+            // Developer Mode leaves it out because it edits the file.
+            let (list, vector) = if self.read_only { (READ_SUGGESTIONS, None) } else { (SUGGESTIONS, Some(VECTOR_SUGGESTION)) };
+            for (s, vector) in list.iter().map(|s| (*s, false)).chain(vector.map(|v| (v, true))) {
                 let label = tr(s);
                 inset(ui, |ui| {
                     let w = ui.available_width();
@@ -1516,12 +1625,23 @@ impl Chat {
                     ui.add_space(6.0);
                 }
                 entry @ Entry::Changes { .. } => {
-                    if let Some(a) = changes_row(ui, t, entry, self.can_undo(i), self.can_redo(i), i) {
+                    if let Some(a) = changes_row(ui, t, entry, self.can_undo(i), self.can_redo(i), self.read_only, i) {
                         *action = Some(a);
                     }
                 }
-                Entry::Error(text) => match error_card(ui, t, text, last_user.is_some() && !self.running) {
-                    Some(true) => *action = Some(Action::Retry),
+                Entry::Exports { assets, jobs, .. } => {
+                    if exports_card(ui, t, &offer_rows(assets, jobs.as_deref()), i) {
+                        *action = Some(Action::ExportAssets(i));
+                    }
+                }
+                Entry::Code { language, code } => {
+                    if let Some(text) = inset(ui, |ui| code_block(ui, t, language, code, i)) {
+                        *action = Some(Action::CopyText(text));
+                    }
+                }
+                Entry::ReadOnly => {}
+                Entry::Error(text) => match error_card(ui, t, text, !self.running && request_before(&self.entries, i).is_some()) {
+                    Some(true) => *action = Some(Action::Retry(i)),
                     Some(false) => *action = Some(Action::OpenSettings),
                     None => {}
                 },
@@ -1544,13 +1664,21 @@ impl Chat {
 
     fn composer(&mut self, ui: &mut Ui, t: &Tokens, action: &mut Option<Action>) {
         ui.add_space(6.0);
+        if self.read_only {
+            inset(ui, |ui| {
+                let text = tr("Developer Mode: the agent reads the design and gives code, but doesn't change it.");
+                let resp = ui.label(RichText::new(text).font(regular(10.0)).color(t.text_secondary));
+                a11y::label(&resp, text);
+            });
+            ui.add_space(4.0);
+        }
         if let Some(e) = &self.error {
             inset(ui, |ui| {
                 ui.label(RichText::new(e.as_str()).font(regular(10.5)).color(t.danger));
             });
             ui.add_space(4.0);
         }
-        for (i, q) in self.queue.iter().enumerate() {
+        for (i, (q, _)) in self.queue.iter().enumerate() {
             inset(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr("Queued")).font(semibold(10.0)).color(t.text_secondary));
@@ -1613,8 +1741,9 @@ impl Chat {
                         });
                         ui.add_space(4.0);
                     }
-                    // Requests for what is selected, and for an attached screenshot.
-                    if self.ready() && !self.running && self.draft.trim().is_empty() {
+                    // Requests for what is selected, and for an attached screenshot: all of them
+                    // edit, so Developer Mode offers none.
+                    if self.ready() && !self.running && self.draft.trim().is_empty() && !self.read_only {
                         let asks: &[&str] = if self.images.is_empty() && !layers.is_empty() { selection_asks(self.sel_kind) } else { &[] };
                         if !self.images.is_empty() || !asks.is_empty() {
                             if !self.images.is_empty() {
@@ -1638,7 +1767,7 @@ impl Chat {
                         }
                     }
                     // A description typed: draw it as an editable icon instead of sending it.
-                    if self.ready() && !self.running && self.images.is_empty() && !self.draft.trim().is_empty() {
+                    if !self.read_only && self.ready() && !self.running && self.images.is_empty() && !self.draft.trim().is_empty() {
                         let label = tr(VECTOR_ASK);
                         let resp = pill(ui, t, label, true);
                         a11y::named_button(&resp, label);
@@ -1650,7 +1779,13 @@ impl Chat {
                     }
                     // The tone dial for selected text, beside the Rewrite request. It shows without
                     // a model too, to say what it needs.
-                    if self.sel_kind == SelKind::Text && !layers.is_empty() && self.images.is_empty() && !self.running && self.draft.trim().is_empty() {
+                    if self.sel_kind == SelKind::Text
+                        && !layers.is_empty()
+                        && self.images.is_empty()
+                        && !self.running
+                        && self.draft.trim().is_empty()
+                        && !self.read_only
+                    {
                         let ready = self.ready();
                         if let Some(a) = tone_dial(ui, t, &mut self.tone, ready) {
                             *action = Some(a);
@@ -1769,11 +1904,14 @@ impl Chat {
                                 *action = Some(if self.running { Action::Stop } else { Action::Send });
                             }
                             ui.add_space(2.0);
-                            let v = self.agents.variants.clamp(1, 3);
-                            let resp = pill(ui, t, &format!("×{v}"), v > 1);
-                            a11y::button(&resp, &trf("Versions: {count}", &[("count", &v)]));
-                            if resp.on_hover_text(tr("How many versions of the design to build")).clicked() {
-                                *action = Some(Action::CycleVariants);
+                            // Developer Mode builds nothing, so it has no versions to choose.
+                            if !self.read_only {
+                                let v = self.agents.variants.clamp(1, 3);
+                                let resp = pill(ui, t, &format!("×{v}"), v > 1);
+                                a11y::button(&resp, &trf("Versions: {count}", &[("count", &v)]));
+                                if resp.on_hover_text(tr("How many versions of the design to build")).clicked() {
+                                    *action = Some(Action::CycleVariants);
+                                }
                             }
                             let (label, hint) = if self.auto {
                                 (tr("Auto"), tr("Everything runs without asking"))
@@ -2454,7 +2592,7 @@ fn layer_count(n: usize) -> String {
 }
 
 /// The line after an answer that changed the canvas: what it changed, Show, and Undo or Redo.
-fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo: bool, i: usize) -> Option<Action> {
+fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo: bool, read_only: bool, i: usize) -> Option<Action> {
     let Entry::Changes { layers, steps, undone, .. } = entry else { return None };
     let (steps, undone) = (*steps, *undone);
     let mut picked = None;
@@ -2483,6 +2621,8 @@ fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo:
                 } else if steps > 0 {
                     let hint = if can_undo {
                         tr("Undo every change this answer made")
+                    } else if read_only {
+                        tr("Developer Mode only inspects: switch to Design (Shift+D) to edit")
                     } else {
                         tr("Only the last answer can be undone here, while nothing else changed since. Use Edit > Undo for single steps.")
                     };
@@ -2500,6 +2640,64 @@ fn changes_row(ui: &mut Ui, t: &Tokens, entry: &Entry, can_undo: bool, can_redo:
     });
     ui.add_space(8.0);
     picked
+}
+
+/// Most offered assets listed by name; the rest are counted.
+const OFFER_ROWS: usize = 8;
+
+/// One row of an offer, wrapped onto more lines rather than cut, so a long name never hides its
+/// format.
+fn offered_row(ui: &mut Ui, t: &Tokens, line: &str) {
+    let resp = ui.add(egui::Label::new(RichText::new(line).font(regular(10.5)).color(t.text_secondary)).wrap());
+    a11y::label(&resp, line);
+}
+
+/// The rows an offer card shows: each file Export writes, by the name it gets, with its format
+/// and size, once the card is tied to its files (one file: the name its save dialog suggests);
+/// until then, each asset and how it exports.
+pub(crate) fn offer_rows(assets: &[figcraft_agent::readonly::OfferedAsset], jobs: Option<&[OfferedJob]>) -> Vec<String> {
+    let row = |file: &str, s: &figcraft_doc::ExportSetting| format!("{file} · {} {}", s.format.label(), s.size.label());
+    match jobs {
+        Some([(_, _, file, s)]) => vec![row(suggested_name(file), s)],
+        Some(jobs) => jobs.iter().map(|(_, _, file, s)| row(file, s)).collect(),
+        None => assets.iter().map(|a| format!("{} · {}", a.name, a.exports.join(", "))).collect(),
+    }
+}
+
+/// The files the agent offered to export (entry `n`), each with its format and size, and the
+/// Export button that writes them: the first few at once, the rest under a header that opens to
+/// list every one. `true` when Export was clicked. With no files left, it says so and offers no
+/// Export.
+fn exports_card(ui: &mut Ui, t: &Tokens, rows: &[String], n: usize) -> bool {
+    let title = if rows.is_empty() { tr("Nothing to export") } else { tr("Ready to export") };
+    let mut clicked = false;
+    card(ui, t, title, false, |ui| {
+        let resp = ui.label(RichText::new(title).font(semibold(11.0)).color(t.text));
+        a11y::label(&resp, title);
+        ui.add_space(2.0);
+        for line in rows.iter().take(OFFER_ROWS) {
+            offered_row(ui, t, line);
+        }
+        if rows.len() > OFFER_ROWS {
+            let more = trf("+{count} more", &[("count", &(rows.len() - OFFER_ROWS))]);
+            egui::CollapsingHeader::new(RichText::new(more).font(regular(10.0)).color(t.text_secondary)).id_salt(("agent-offer", n)).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(("agent-offer-rest", n)).max_height(200.0).show(ui, |ui| {
+                    for line in &rows[OFFER_ROWS..] {
+                        offered_row(ui, t, line);
+                    }
+                });
+            });
+        }
+        if rows.is_empty() {
+            return;
+        }
+        ui.add_space(6.0);
+        clicked = primary_button(ui, t, tr("Export"));
+        let notice = tr("Nothing is written until you export.");
+        let resp = ui.label(RichText::new(notice).font(regular(10.0)).color(t.text_secondary));
+        a11y::label(&resp, notice);
+    });
+    clicked
 }
 
 /// The document with uid `uid`, open in the session.
@@ -2850,6 +3048,7 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
 fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     let path = app.services.agent_config_path();
     app.chat.ensure_loaded(path);
+    app.chat.set_read_only(developer_mode(app));
     app.chat.sync_document(document_key(app));
     app.chat.pump();
     let was_running = app.chat.running;
@@ -2861,6 +3060,7 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
             app.chat.record_step(&app.session);
         }
     }
+    bind_offers(app);
     app.chat.finish_turn(&app.session);
     if was_running && !app.chat.running {
         app.chat.save_entries();
@@ -2875,7 +3075,9 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     // The next queued request goes once the turn is over (not after a failure: the person may want
     // to fix the connection first), and only into the file and conversation it was typed in.
     if !app.chat.running && !app.chat.turn_failed && !app.chat.queue.is_empty() && document_key(app) == app.chat.doc_key {
-        app.chat.draft = app.chat.queue.remove(0);
+        let (text, read_only) = app.chat.queue.remove(0);
+        app.chat.draft = text;
+        app.chat.resend_read_only = read_only;
         send(app, ctx);
     }
     refresh_selection(app);
@@ -2924,6 +3126,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
         Some(Action::UndoChanges(i)) => undo_changes(app, i, true),
         Some(Action::RedoChanges(i)) => undo_changes(app, i, false),
         Some(Action::ShowLayers(ids)) => show_layers(app, &ids),
+        Some(Action::ExportAssets(i)) => export_offered(app, i),
         Some(Action::NewChat) => {
             app.chat.stop_all();
             if app.chat.running {
@@ -2981,16 +3184,7 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
                 app.chat.focus_composer = true;
             }
         }
-        Some(Action::Retry) => {
-            if let Some(request) = app.chat.last_sent.clone() {
-                app.chat.draft = request.text.clone();
-                app.chat.retry = Some(request);
-                send(app, ctx);
-            } else if let Some(text) = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }) {
-                app.chat.draft = text;
-                send(app, ctx);
-            }
-        }
+        Some(Action::Retry(i)) => retry(app, ctx, i),
         Some(Action::Unqueue(i)) if i < app.chat.queue.len() => {
             app.chat.queue.remove(i);
         }
@@ -3087,6 +3281,28 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
     }
 }
 
+/// The request entry `i` belongs to (the last one before it): its index, and whether it was sent
+/// in Developer Mode ([`Entry::ReadOnly`] just before it).
+fn request_before(entries: &[Entry], i: usize) -> Option<(usize, bool)> {
+    let at = entries.get(..i)?.iter().rposition(|e| matches!(e, Entry::User(_)))?;
+    Some((at, at > 0 && matches!(entries[at - 1], Entry::ReadOnly)))
+}
+
+/// Try again on the error at entry `i`: the request it failed, in that request's mode (read-only
+/// if it was sent in Developer Mode, whatever the mode now), as it went when this run sent it (its
+/// instructions and images), else its text.
+pub(crate) fn retry(app: &mut FigApp, ctx: &egui::Context, i: usize) {
+    let Some((at, read_only)) = request_before(&app.chat.entries, i) else { return };
+    let Some(Entry::User(text)) = app.chat.entries.get(at) else { return };
+    let text = text.clone();
+    let conv = app.chat.conv();
+    let sent = app.chat.last_sent.clone().filter(|r| r.at == at && r.conv == conv && r.text == text);
+    app.chat.draft = text;
+    app.chat.resend_read_only = read_only;
+    app.chat.retry = sent;
+    send(app, ctx);
+}
+
 /// Send `text` as a request that edits the selection in place (the tone dial's rewrite): one
 /// version, whatever the Versions setting says, with the selection and its own undo as usual.
 pub(crate) fn send_in_place(app: &mut FigApp, ctx: &egui::Context, text: String) {
@@ -3097,17 +3313,24 @@ pub(crate) fn send_in_place(app: &mut FigApp, ctx: &egui::Context, text: String)
 
 fn send(app: &mut FigApp, ctx: &egui::Context) {
     let in_place = std::mem::take(&mut app.chat.one_version);
+    // A request queued or first sent in Developer Mode reads only even if the window left it.
+    let resend_read_only = std::mem::take(&mut app.chat.resend_read_only);
     let text = app.chat.draft.trim().to_string();
     if text.is_empty() {
         return;
     }
     if app.chat.running {
         // Typed while the agent works: it goes when the turn is over.
-        app.chat.queue.push(text);
+        app.chat.queue.push((text, developer_mode(app) || resend_read_only));
         app.chat.draft.clear();
         app.chat.retry = None;
         return;
     }
+    // Developer Mode as it is now in the window sending the turn decides the turn's tools, holds
+    // for its calls to its end, and is the agent's live mode until that window changes it.
+    app.chat.set_read_only(developer_mode(app));
+    app.chat.turn_read_only = app.chat.read_only || resend_read_only;
+    app.chat.live_read_only = app.chat.read_only;
     if app.chat.worker.is_none() && !app.chat.start_worker(ctx) {
         app.chat.retry = None;
         return;
@@ -3145,8 +3368,12 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         image_names: image_names.clone(),
         images: images.clone(),
         one_version: in_place,
+        // Set once its entry is in the conversation, below.
+        at: 0,
+        conv: app.chat.conv(),
     });
-    let variants = if in_place { 1 } else { app.chat.agents.variants.clamp(1, 3) };
+    // Developer Mode makes no versions: it changes nothing.
+    let variants = if in_place || app.chat.turn_read_only { 1 } else { app.chat.agents.variants.clamp(1, 3) };
     let mut model_text = text.clone();
     if !hidden.trim().is_empty() {
         model_text.push_str("\n\n");
@@ -3161,12 +3388,23 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
     if !layers.is_empty() || !image_names.is_empty() || !skill_names.is_empty() {
         app.chat.entries.push(Entry::Refs { layers, images: image_names, skills: skill_names });
     }
+    if app.chat.turn_read_only {
+        app.chat.entries.push(Entry::ReadOnly);
+    }
     app.chat.entries.push(Entry::User(text));
+    if let Some(sent) = &mut app.chat.last_sent {
+        sent.at = app.chat.entries.len() - 1;
+    }
     app.chat.entries.push(Entry::Assistant(String::new()));
     app.chat.running = true;
-    app.chat.window = Some(app.windows.focused);
+    // The turn works in the window that sends it (its panel is drawing now), whichever has focus.
+    app.chat.window = Some(app.windows.current);
     app.chat.begin_turn(&app.session);
-    let sent = app.chat.worker.as_ref().map(|w| w.send_turn_with(model_text, context, images));
+    let read_only = app.chat.turn_read_only;
+    let sent = app.chat.worker.as_ref().map(|w| {
+        w.set_read_only(read_only);
+        w.send_turn_as(model_text, context, images, read_only)
+    });
     if let Some(Err(e)) = sent {
         app.chat.entries.push(Entry::Error(e));
         app.chat.running = false;
@@ -3682,8 +3920,10 @@ pub(crate) fn tone_dial(ui: &mut Ui, t: &Tokens, tone: &mut [f64; 2], ready: boo
 }
 
 /// Undo (or redo) the canvas changes of the answer at entry `i`, all its steps at once.
-fn undo_changes(app: &mut FigApp, i: usize, undo: bool) {
+pub(crate) fn undo_changes(app: &mut FigApp, i: usize, undo: bool) {
     app.chat.finish_turn(&app.session);
+    // The window's mode now, not as the panel last drew it: Developer Mode changes nothing.
+    app.chat.set_read_only(developer_mode(app));
     if !(if undo { app.chat.can_undo(i) } else { app.chat.can_redo(i) }) {
         return;
     }
@@ -3718,6 +3958,188 @@ fn show_layers(app: &mut FigApp, ids: &[u64]) {
     }
     app.run("select.set", json!({"ids": on_page}));
     app.run("view.zoomSelection", json!({}));
+}
+
+/// The window is in Developer Mode (the Inspect tab): the agent only reads.
+pub(crate) fn developer_mode(app: &FigApp) -> bool {
+    app.ui.right_tab == crate::RightTab::Inspect
+}
+
+/// The parameter an in-app agent request carries: `true` when its turn was sent in Developer Mode.
+pub(crate) const READ_ONLY_MARK: &str = "agentReadOnly";
+
+/// Check an in-app agent request in the window about to run it, whose mode may differ from the one
+/// it was queued in: a call that isn't a read is refused when its turn was sent in Developer Mode
+/// or this window is in it now. Returns the request's parameters without the mark.
+pub(crate) fn refuse_in_developer_mode(app: &FigApp, method: &str, p: &Value) -> Result<Option<Value>, String> {
+    let Some(turn) = p.get(READ_ONLY_MARK) else { return Ok(None) };
+    let mut params = p.clone();
+    if let Some(o) = params.as_object_mut() {
+        o.remove(READ_ONLY_MARK);
+    }
+    if (turn.as_bool() != Some(false) || developer_mode(app)) && !figcraft_agent::readonly::dispatch_allows(method, &params) {
+        return Err("Developer Mode only inspects: switch to Design (Shift+D) to edit".into());
+    }
+    Ok(Some(params))
+}
+
+/// One file an offered list stands for: the layer, its token (a layer remade under the same id,
+/// as undo can, is another layer), the file name and the export setting.
+pub(crate) type OfferedJob = (u64, figcraft_doc::NodeGuid, String, figcraft_doc::ExportSetting);
+
+/// An offered list (sorted by id) and the files it stands for.
+type Offered = (Vec<figcraft_agent::readonly::OfferedAsset>, Vec<OfferedJob>);
+
+/// What exporting the assets of `ids` (in [`offer_ids`] order) in open file `uid` writes now, in
+/// the card's terms. `None` when that file isn't open.
+fn offered_now(app: &FigApp, uid: u64, ids: &[u64]) -> Option<Offered> {
+    let doc = &app.session.docs.iter().find(|d| d.uid == uid)?.doc;
+    let ids: Vec<figcraft_doc::NodeId> = ids.iter().map(|id| figcraft_doc::NodeId(*id)).collect();
+    let mut assets: Vec<figcraft_agent::readonly::OfferedAsset> =
+        serde_json::to_value(figcraft_engine::devinspect::assets(doc, &ids)).ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    assets.sort_by_key(|a| a.id);
+    let guid = |id| doc.node(id).map_or(figcraft_doc::NodeGuid::ZERO, |n| n.guid);
+    let jobs = figcraft_engine::devinspect::asset_jobs(doc, &ids).into_iter().map(|j| (j.id.0, guid(j.id), j.file, j.setting)).collect();
+    Some((assets, jobs))
+}
+
+/// Tie each new offer to the files it stands for, as it is first shown: Export writes those or
+/// nothing. Runs each frame after the agent's events.
+pub(crate) fn bind_offers(app: &mut FigApp) {
+    for i in 0..app.chat.entries.len() {
+        let Some(Entry::Exports { document: Some(uid), jobs: None, roots, .. }) = app.chat.entries.get(i) else { continue };
+        let Some((listed, files)) = offered_now(app, *uid, roots) else { continue };
+        if let Some(Entry::Exports { assets, jobs, .. }) = app.chat.entries.get_mut(i) {
+            let mut shown = assets.clone();
+            shown.sort_by_key(|a| a.id);
+            // Changed between the agent's look and now: the card shows the list its files make.
+            if shown != listed {
+                *assets = listed;
+            }
+            *jobs = Some(files);
+        }
+    }
+}
+
+/// The offer at entry `i` from file `uid` no longer matches it: show the list as it is now, to be
+/// confirmed again, and say why nothing was written.
+fn reoffer(app: &mut FigApp, i: usize, uid: u64, now: Option<Offered>) {
+    let Some((listed, files)) = now.filter(|(listed, _)| !listed.is_empty()) else {
+        export_notice(app, tr("Those layers are no longer in this file."));
+        // The card offers nothing to export any more.
+        if let Some(Entry::Exports { assets, document: Some(d), jobs, .. }) = app.chat.entries.get_mut(i)
+            && *d == uid
+        {
+            assets.clear();
+            *jobs = Some(Vec::new());
+        }
+        return;
+    };
+    export_notice(app, tr("The assets changed since this list was made: check it and click Export again."));
+    if let Some(Entry::Exports { assets, document: Some(d), jobs, .. }) = app.chat.entries.get_mut(i)
+        && *d == uid
+    {
+        *assets = listed;
+        *jobs = Some(files);
+    }
+}
+
+/// Export the assets the agent offered at entry `i`, as the Inspect tab's Export all does: one
+/// file through a save dialog, several into a folder the person picks.
+///
+/// It writes exactly the files the card stood for when the person saw it (each layer, file name
+/// and setting), from the file the list was made from, or nothing: in another file, or for a list
+/// read back from an earlier session, it refuses; when the files changed since (an asset added
+/// under a listed frame, one gone, a new suffix or format), also while the folder picker was open,
+/// the card shows the list as it is now to be confirmed again.
+pub(crate) fn export_offered(app: &mut FigApp, i: usize) {
+    let Some(Entry::Exports { assets, document, jobs, roots }) = app.chat.entries.get(i) else { return };
+    let Some(uid) = *document else {
+        export_notice(app, tr("This list is from an earlier session: ask again to export these assets."));
+        return;
+    };
+    if app.session.ds().ok().map(|d| d.uid) != Some(uid) {
+        export_notice(app, tr("Open the file this list came from to export it."));
+        return;
+    }
+    let roots = roots.clone();
+    let ids = live_roots(app, uid, &roots);
+    let mut shown = assets.clone();
+    shown.sort_by_key(|a| a.id);
+    let confirmed = jobs.clone();
+    let now = offered_now(app, uid, &ids);
+    let Some(files) = confirmed.filter(|files| now.as_ref().is_some_and(|(listed, now)| *listed == shown && now == files)) else {
+        reoffer(app, i, uid, now);
+        return;
+    };
+    match files.as_slice() {
+        [] => {}
+        [(id, _, file, setting)] => {
+            let (id, setting, name) = (figcraft_doc::NodeId(*id), setting.clone(), suggested_name(file).to_string());
+            crate::export_panel::save_one_if(app, &[id], &setting, &name, move |app| still_confirmed(app, i, uid, &roots, &files).is_some());
+        }
+        _ => {
+            let params = json!({"ids": ids, "assets": true});
+            // The roots are found again once the folder is picked: one deleted meanwhile is left out.
+            crate::export_panel::export_files_if(app, params, move |app, params| {
+                let Some(live) = still_confirmed(app, i, uid, &roots, &files) else { return false };
+                params["ids"] = json!(live);
+                true
+            });
+        }
+    }
+}
+
+/// The layers an offer is made of, in the one order its files are worked out in (by id): kept as
+/// the card's roots, so the card, a refresh and the export number repeated names (" 2") alike.
+fn offer_ids(mut ids: Vec<u64>) -> Vec<u64> {
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// The name a one-file export suggests in its save dialog: the file's own name (a layer's
+/// folders apply to folders).
+fn suggested_name(file: &str) -> &str {
+    file.rsplit('/').next().unwrap_or(file)
+}
+
+/// After the save dialog or folder picker: the offer at entry `i` still stands for `files` in file
+/// `uid`, and that file is in front: the one the person has in front, not the one the dialog put
+/// there to finish ([`FigApp::dialog_front`]). Otherwise nothing is written, and the card shows
+/// what it is now, to be confirmed again. The card's `roots` still in the file when it holds.
+fn still_confirmed(app: &mut FigApp, i: usize, uid: u64, roots: &[u64], files: &[OfferedJob]) -> Option<Vec<u64>> {
+    let ids = live_roots(app, uid, roots);
+    let now = offered_now(app, uid, &ids);
+    if app.dialog_front.or_else(|| app.session.ds().ok().map(|d| d.uid)) != Some(uid) {
+        export_notice(app, tr("Open the file this list came from to export it."));
+        None
+    } else if now.as_ref().is_some_and(|(_, now)| now == files) {
+        // Written as confirmed: an earlier "check it and click Export again" no longer applies,
+        // while another message shown since (an attachment's) stays.
+        if app.chat.error.is_some() && app.chat.error == app.chat.export_notice {
+            app.chat.error = None;
+        }
+        app.chat.export_notice = None;
+        Some(ids)
+    } else {
+        reoffer(app, i, uid, now);
+        None
+    }
+}
+
+/// Say why an offered export wrote nothing, remembered as the export's own message, so a later
+/// confirmed export clears it and nothing else.
+fn export_notice(app: &mut FigApp, text: &str) {
+    app.chat.error = Some(text.to_string());
+    app.chat.export_notice = Some(text.to_string());
+}
+
+/// The card's `roots` still in open file `uid`: the export command refuses a missing id, and a
+/// deleted root adds no files, so the card, the export and its last check all walk these.
+fn live_roots(app: &FigApp, uid: u64, roots: &[u64]) -> Vec<u64> {
+    let doc = app.session.docs.iter().find(|d| d.uid == uid).map(|d| &d.doc);
+    roots.iter().copied().filter(|id| doc.is_some_and(|d| d.contains(figcraft_doc::NodeId(*id)))).collect()
 }
 
 /// Attach a render of the selected layers.

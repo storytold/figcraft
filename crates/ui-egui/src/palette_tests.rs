@@ -301,3 +301,73 @@ fn a_layer_id_or_link_selects_that_layer() {
     assert_eq!(u.app.session.page().unwrap(), first, "a page's id opens the page");
     assert_eq!(left(&u), first_view, "where it was left");
 }
+
+/// A component of a library enabled for the file is found in the Assets search, under the
+/// library's name; Enter places one instance linked to the library, undo takes it away, and once
+/// the library is disabled the search no longer offers it.
+#[test]
+fn the_assets_search_places_an_enabled_librarys_component() {
+    use figcraft_doc::NodeKind;
+    let mut lib = Session::new();
+    lib.execute("file.rename", &json!({"name": "Kit"})).unwrap();
+    let f = lib.execute("frame.create", &json!({"x": 0, "y": 0, "width": 60, "height": 60, "name": "Kit card"})).unwrap();
+    lib.execute("component.create", &json!({"ids": [f["id"]]})).unwrap();
+    lib.execute("library.publish", &json!({})).unwrap();
+    let path = std::env::temp_dir().join(format!("figcraft-ui-palette-library-{}-{:?}.figcraft", std::process::id(), std::thread::current().id()));
+    lib.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+
+    let mut u = Ui::new(Session::new());
+    let added = u.app.session.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
+    let found = |u: &Ui| -> Vec<(String, String)> {
+        crate::menus::palette_sections(&u.app, "kit card", crate::menus::PaletteTab::Assets)
+            .into_iter()
+            .flat_map(|(section, rows)| rows.into_iter().map(move |r| (section.clone(), r.key)))
+            .collect()
+    };
+    let hits = found(&u);
+    assert_eq!(hits.len(), 1, "the library's component is found: {hits:?}");
+    assert_eq!(hits[0].0, "Kit", "under its library's name");
+    let instances = |u: &Ui| -> Vec<figcraft_doc::NodeId> {
+        let doc = u.app.session.doc().unwrap();
+        doc.subtree(u.app.session.page().unwrap())
+            .into_iter()
+            .filter(|i| doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Instance { .. })))
+            .collect()
+    };
+
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.app.ui.palette_tab = crate::menus::PaletteTab::Assets;
+    u.frame(vec![]);
+    u.frame(vec![Event::Text("kit card".into())]);
+    key(&mut u, Key::Enter);
+    let placed = instances(&u);
+    assert_eq!(placed.len(), 1, "Enter places one instance");
+    let doc = u.app.session.doc().unwrap();
+    let main = doc.node(placed[0]).and_then(|n| match n.kind {
+        NodeKind::Instance { component, .. } => Some(component),
+        _ => None,
+    });
+    assert!(main.is_some_and(|c| doc.is_remote(c)), "linked to the library's component");
+    u.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert!(instances(&u).is_empty(), "undo removes it");
+
+    u.app.session.execute("library.remove", &json!({"id": added["id"]})).unwrap();
+    assert!(found(&u).is_empty(), "a disabled library's components aren't offered");
+    let _ = std::fs::remove_file(path);
+}
+
+/// The built-in UI kit is offered by the Assets search only while it is enabled for the file.
+#[test]
+fn the_assets_search_offers_the_built_in_kit_only_while_enabled() {
+    let mut u = Ui::new(Session::new());
+    let kit = |u: &Ui| {
+        rows(&crate::menus::palette_sections(&u.app, "button", crate::menus::PaletteTab::Assets))
+            .iter()
+            .any(|r| r.key.starts_with("library:") && r.label == "Button")
+    };
+    assert!(!kit(&u), "a kit the file hasn't enabled isn't offered");
+    let added = u.app.session.execute("library.add", &json!({"path": "builtin:ui-kit"})).unwrap();
+    assert!(kit(&u), "the enabled kit's Button is offered");
+    u.app.session.execute("library.remove", &json!({"id": added["id"]})).unwrap();
+    assert!(!kit(&u), "the disabled kit's Button isn't");
+}

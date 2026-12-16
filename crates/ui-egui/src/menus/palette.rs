@@ -185,7 +185,8 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
 
 /// The rows a palette tab shows for the query, by section: All has the layer the query names by
 /// its id or link ([`layer_row`]), Recents, the commands by menu,
-/// then plugins and widgets; Assets this file's components and styles; Plugins & widgets those.
+/// then plugins and widgets; Assets this file's components, its libraries' and its styles; Plugins
+/// & widgets those.
 pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(String, Vec<ActionRow>)> {
     let mut out = match tab {
         PaletteTab::All => {
@@ -237,7 +238,7 @@ fn layer_row(app: &FigApp, q: &str) -> Option<ActionRow> {
 }
 
 /// Run a palette row: `command:<id>`, `plugin:<plugin>/<command>`, `widget:<plugin>`,
-/// `component:<node>`, `style:<id>` or `layer:<node>`.
+/// `component:<node>`, `library:<node>/<library>`, `style:<id>` or `layer:<node>`.
 pub(crate) fn run_action(app: &mut FigApp, key: &str) {
     if let Some(node) = key.strip_prefix("layer:") {
         // A page opens; a layer's page opens (as Go to page does, so the page left keeps its
@@ -263,10 +264,18 @@ pub(crate) fn run_action(app: &mut FigApp, key: &str) {
     } else if let Some(plugin) = key.strip_prefix("widget:") {
         record_recent(app, key);
         app.run("widget.insert", json!({ "plugin": plugin }));
-    } else if let Some(node) = key.strip_prefix("component:") {
+    } else if let Some((node, lib)) = key
+        .strip_prefix("component:")
+        .map(|n| (n, None))
+        .or_else(|| key.strip_prefix("library:").and_then(|rest| rest.split_once('/')).map(|(n, l)| (n, Some(l))))
+    {
+        // One instance at the view's centre; a library's component comes linked to its library.
         if let Ok(n) = node.parse::<u64>() {
             let (cx, cy) = app.session.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
-            app.run("instance.place", json!({ "component": n, "x": cx, "y": cy }));
+            match lib {
+                None => app.run("instance.place", json!({ "component": n, "x": cx, "y": cy })),
+                Some(lib) => app.run("library.place", json!({ "library": lib, "component": n, "x": cx, "y": cy })),
+            };
         }
     } else if let Some(style) = key.strip_prefix("style:") {
         if app.session.selection().is_empty() {
@@ -523,7 +532,7 @@ fn widget_rows(app: &FigApp, q: &str) -> Vec<ActionRow> {
         .collect()
 }
 
-/// This file's components and styles, filtered by the query.
+/// This file's components, its libraries' components and its styles, filtered by the query.
 fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
     let ql = q.to_lowercase();
     let Ok(doc) = app.session.doc() else { return Vec::new() };
@@ -540,6 +549,25 @@ fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
     let mut out = Vec::new();
     if !components.is_empty() {
         out.push((tr("Components").to_string(), components));
+    }
+    // The published components of each library enabled for the file (a built-in one only once
+    // enabled), under the library's name; one not read yet, or that now holds another library,
+    // offers none.
+    for l in &doc.libraries.enabled {
+        let Some(Ok(lib)) = app.session.libraries.cached(&l.path) else { continue };
+        if lib.manifest.id != l.id {
+            continue;
+        }
+        let rows: Vec<ActionRow> = lib
+            .manifest
+            .components
+            .iter()
+            .filter(|a| a.published && matches(&ql, &a.name, ""))
+            .map(|a| ActionRow { key: format!("library:{}/{}", a.id.0, l.id), label: a.name.clone(), hint: tr("Component").to_string(), tile: None })
+            .collect();
+        if !rows.is_empty() {
+            out.push((lib.manifest.name.clone(), rows));
+        }
     }
     if !styles.is_empty() {
         out.push((tr("Styles").to_string(), styles));

@@ -823,7 +823,7 @@ whatever FigCraft's settings say, as above.
     in px, Scale and Size multiply (a factor per axis), Rotation adds degrees and Opacity
     multiplies the opacity (`from` and `to` are numbers for those two). `mode` (`in`, `out`,
     `custom`) says how the clip was set up: in ends at the layer as it is, out starts there.
-- **Motion as video**: `motion.export {format: "mp4", page?, node?, path?, scale?, fps?}` renders the
+- **Motion as video**: `motion.export {format: "mp4", page?, node?, path?, scale?, fps?, contentsOnly?, includeBoundingBox?, nodeBox?}` renders the
   page's timeline as an H.264 MP4: one frame every 1/fps for its duration (a looping timeline
   plays once), every track and clip evaluated at that frame's time. `fps` (a whole number from 1
   to 240) picks the video's frame rate, else it is the timeline's; the document's timeline keeps
@@ -831,7 +831,13 @@ whatever FigCraft's settings say, as above.
   seconds.
   Each frame is drawn as a PNG export at `scale` (default 1, up to 64) draws the page's top-level
   layers, or `node`, in sRGB over white (a video has no transparency), over one area that holds
-  every frame, so a layer that moves stays in the picture. The page's audio tracks (`motion.audio`)
+  every frame, so a layer that moves stays in the picture (with `includeBoundingBox`, the area its
+  own box covers over the timeline). With `nodeBox` (and `node` a layer, not a page; in a WebM
+  too) the area is instead `node`'s own box as designed, upright at its width and height however
+  it is turned on the canvas, and held still: every frame is drawn in that layer's design space,
+  so the timeline moves, turns and scales it there, and what goes past the box, the layer itself
+  included, is cut off. The
+  page's audio tracks (`motion.audio`)
   are mixed into the video as AAC (48 kHz stereo) the way the preview plays them: each track's kept
   part (`trimIn` to `trimOut`) from its `start`, at its `volume`, over the timeline's duration and
   cut at its end. Each file is decoded as the timeline reaches its track, so any number of tracks
@@ -845,6 +851,12 @@ whatever FigCraft's settings say, as above.
   on a background thread, so the window stays responsive and the call answers when the file is
   done. File ▸ Export animation as MP4… first asks the frame rate (the timeline's to start with),
   then exports the current page the same way on a background thread, its toast counting the frames drawn, and `figcraft-cli export --format mp4` does too (`docs/cli.md`).
+  With one animated top-level frame selected, File ▸ Export… also offers Selected frame as MP4
+  video and Selected frame as WebM video, which ask the frame rate the same way: that frame alone
+  (`node`) at its designed size (`nodeBox`), at 1×, saved under the frame's name (characters a
+  file name can't hold, such as `/`, become `_`). Both video codecs need even sides, so an odd
+  width or height is encoded one pixel larger, its edge repeated: a 321 × 180 frame gives a
+  322 × 180 video.
 - **Variables**: `variable.bind` refuses a variable of a type the field doesn't take (a colour on
   `width`); scopes only filter pickers. `variable.delete` / `variable.deleteCollection` unbind the
   layers using them (they keep their last value) and give aliases to them their values. An
@@ -2007,7 +2019,12 @@ in `inspect_ui` (`presenter`, `preview`: screen, scroll, `scale`, `zoom`, `pan`,
 `ui.set {presentScroll: [x, y]}` scrolls its screen (see [control-protocol.md](control-protocol.md)).
 The presenter's Options menu offers Responsive next to the size options (without a device) or
 Responsive / Fixed size (on one), the same `proto.settings {responsive}`; its flow picker lists each
-flow with its description.
+flow with its description. A description marked formatted (`proto.flow.rename {formatted: true}`,
+the Prototype panel's Format description box; a new flow starts formatted, and editing the
+description keeps its mode) is Markdown: its
+`**bold**`, `*italics*`, numbered and bulleted lists and `[links](https://…)` show formatted in the
+picker, and only an `https` link to a host opens (through the same notice as a prototype's own
+links). Any other description, such as one from an older file, shows exactly as written.
 
 ### Motion audio
 

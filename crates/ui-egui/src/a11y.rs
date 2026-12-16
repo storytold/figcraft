@@ -385,8 +385,10 @@ fn keys(app: &mut FigApp, ctx: &Context) {
     if widget.is_some() && on_background && press.is_none() {
         tabbed(&mut app.ui.nav, ctx, at_end, focused);
     }
-    // F6 / Shift+F6 (and the commands they run).
-    if let Some((id, key, m)) = binding_pressed(ctx, &[NEXT_REGION, PREVIOUS_REGION]) {
+    // F6 / Shift+F6 (and the commands they run); an open modal keeps the keyboard.
+    if !ctx.memory(|m| m.top_modal_layer().is_some())
+        && let Some((id, key, m)) = binding_pressed(ctx, &[NEXT_REGION, PREVIOUS_REGION])
+    {
         ctx.input_mut(|i| i.consume_key(m, key));
         app.ui.nav.step(if id == NEXT_REGION { 1 } else { -1 });
     }

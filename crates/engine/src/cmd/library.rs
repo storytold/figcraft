@@ -1032,13 +1032,19 @@ fn relink_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 /// What exactly library snapshot `doc` holds, as `library.place {snapshot}` takes it: a version
 /// number alone can be published twice (publish, undo, edit, publish again).
 pub fn snapshot_tag(doc: &Document) -> String {
-    figcraft_format::image_hash(&serde_json::to_vec(doc).unwrap_or_default())
+    let mut bytes = serde_json::to_vec(doc).unwrap_or_default();
+    // Images are kept apart from the document's JSON; each key is its content's hash.
+    for (hash, image) in &doc.images {
+        bytes.extend_from_slice(format!("|{hash}:{}x{}:{}", image.width, image.height, image.byte_len()).as_bytes());
+    }
+    figcraft_format::image_hash(&bytes)
 }
 
 fn place(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.place";
-    let version = get(p, "version").map(|v| v.as_u64().ok_or_else(|| bad(cmd, "`version` must be a whole number of 0 or more"))).transpose()?;
-    let snapshot = get(p, "snapshot").map(|v| v.as_str().ok_or_else(|| bad(cmd, "`snapshot` must be a string"))).transpose()?;
+    // A check that is present but null or malformed is refused, never skipped.
+    let version = p.get("version").map(|v| v.as_u64().ok_or_else(|| bad(cmd, "`version` must be a whole number of 0 or more"))).transpose()?;
+    let snapshot = p.get("snapshot").map(|v| v.as_str().ok_or_else(|| bad(cmd, "`snapshot` must be a string"))).transpose()?;
     let (link, lib, key) = component_arg(s, cmd, p)?;
     // Checked against the snapshot that is placed from, so nothing published since can slip in.
     if version.is_some_and(|v| v != lib.manifest.version) || snapshot.is_some_and(|t| t != snapshot_tag(&lib.doc)) {
