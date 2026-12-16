@@ -1206,6 +1206,31 @@ fn a_modifier_let_go_in_the_activating_frame_still_counts() {
 }
 
 #[test]
+fn a_keyboard_activation_keeps_its_modifiers_beside_a_late_pointer_release() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    use egui::{Event, Key, Modifiers};
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let (mut u, _) = three_local_styles();
+    let (a, _) = local_row(&mut u, "A");
+    click_with(&mut u, a, ctrl);
+    // A press below the rows, held past the click time, so its release is no click.
+    let (c, _) = local_row(&mut u, "C");
+    let away = c + vec2(0.0, 200.0);
+    let button = |pressed| Event::PointerButton { pos: away, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    u.frame(vec![Event::PointerMoved(away), button(true)]);
+    u.advance_clock(100.0);
+    let (_, b_node) = local_row(&mut u, "B");
+    u.frame(vec![Event::AccessKitActionRequest(ActionRequest { action: Action::Focus, target_tree: TreeId::ROOT, target_node: b_node, data: None })]);
+    u.frame(vec![]);
+    // Ctrl+Space on B, then that release without modifiers, in one frame.
+    let k = |pressed| Event::Key { key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: ctrl };
+    u.frame(vec![Event::ModifiersChanged(ctrl), k(true), k(false), Event::ModifiersChanged(Modifiers::NONE), button(false)]);
+    u.frame(vec![]);
+    assert_eq!(local_selected(&mut u), ["A", "B"], "Ctrl+Space adds B");
+    assert!(u.app.ui.style_picker.is_none(), "no editor opened");
+}
+
+#[test]
 fn another_files_local_styles_start_unselected() {
     let (mut u, _) = three_local_styles();
     for name in ["A", "C"] {

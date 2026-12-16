@@ -1645,16 +1645,18 @@ fn take_activation_keys(ui: &Ui) {
     ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Space | egui::Key::Enter, pressed: true, .. })));
 }
 
-/// The modifiers held at this frame's row activation (a Space or Enter press, a primary release),
-/// not after it: a modifier let go in the same frame still counts.
-fn activation_modifiers(ui: &Ui) -> egui::Modifiers {
+/// The modifiers held at the activation of the clicked row `resp`, not after it (a modifier let go
+/// in the same frame still counts): those of the primary release for a pointer click, else of the
+/// Space or Enter press that clicked it from the keyboard.
+fn activation_modifiers(ui: &Ui, resp: &Response) -> egui::Modifiers {
+    let pointer = resp.clicked_by(egui::PointerButton::Primary);
     ui.input(|i| {
         i.events
             .iter()
             .rev()
             .find_map(|e| match e {
-                egui::Event::Key { key: egui::Key::Space | egui::Key::Enter, pressed: true, modifiers, .. }
-                | egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, modifiers, .. } => Some(*modifiers),
+                egui::Event::Key { key: egui::Key::Space | egui::Key::Enter, pressed: true, modifiers, .. } if !pointer => Some(*modifiers),
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, modifiers, .. } if pointer => Some(*modifiers),
                 _ => None,
             })
             .unwrap_or(i.modifiers)
@@ -1672,9 +1674,8 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     let renaming: Option<String> = ui.data(|d| d.get_temp(folder_rename_id()));
     let sel_key = local_selection_id(app.session.ds().map_or(0, |d| d.uid));
     let (mut selected, mut anchor): (Vec<String>, Option<String>) = ui.data(|d| d.get_temp(sel_key)).unwrap_or_default();
-    let mods = activation_modifiers(ui);
     let mut order: Vec<String> = Vec::new();
-    let mut clicked: Option<String> = None;
+    let mut clicked: Option<(String, egui::Modifiers)> = None;
     let mut run: Option<(&'static str, Value)> = None;
     let mut edit: Option<(StyleSlot, String)> = None;
     for slot in [StyleSlot::Text, StyleSlot::Fill, StyleSlot::Effect, StyleSlot::Grid] {
@@ -1751,8 +1752,9 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
                 let resp = resp.tip(tip);
                 crate::a11y::list_item(&resp, leaf(&s.name), is_selected);
                 if resp.clicked() {
+                    let mods = activation_modifiers(ui, &resp);
                     take_activation_keys(ui);
-                    clicked = Some(s.id.clone());
+                    clicked = Some((s.id.clone(), mods));
                     if !mods.shift && !mods.command {
                         edit = Some((slot, s.id.clone()));
                     }
@@ -1791,7 +1793,7 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     }
     // Styles deleted (or no longer local) leave the selection.
     selected.retain(|x| order.contains(x));
-    if let Some(id) = clicked {
+    if let Some((id, mods)) = clicked {
         crate::dialogs::variables_panel::select_in(&mut selected, &mut anchor, &order, &id, mods);
     }
     ui.data_mut(|d| d.insert_temp(sel_key, (selected, anchor)));
