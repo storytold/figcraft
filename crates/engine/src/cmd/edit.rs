@@ -700,7 +700,7 @@ pub fn select_and_page(s: &mut Session, ids: Vec<NodeId>) -> Result<()> {
         let ds = s.ds_mut()?;
         ds.page = pg;
         // Leaving the page ends focus view (`dev.focus` keeps its entry view across its own steps).
-        (ds.focus, ds.focus_entry) = (None, None);
+        ds.end_stale_focus();
     }
     s.set_selection(ids);
     Ok(())

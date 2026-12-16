@@ -574,9 +574,9 @@ impl DocState {
         if page == self.page {
             return;
         }
-        (self.focus, self.focus_entry) = (None, None);
         self.page_views.insert(self.page, (self.view.cx, self.view.cy, self.view.zoom));
         self.page = page;
+        self.end_stale_focus();
         match self.page_views.get(&page) {
             Some(&(cx, cy, zoom)) => (self.view.cx, self.view.cy, self.view.zoom) = (cx, cy, zoom),
             None => self.zoom_to_fit(),
@@ -630,6 +630,16 @@ impl DocState {
         self.focus.filter(|f| self.doc.page_of(*f) == Some(self.page))
     }
 
+    /// Focus view ends, and forgets where it began, once its frame is gone or another page shows.
+    /// A version preview is checked against the live document and page it puts back, so browsing
+    /// the preview keeps the session.
+    pub(crate) fn end_stale_focus(&mut self) {
+        let (live, shown) = self.preview.as_ref().map_or((&self.doc, self.page), |p| (&p.doc, p.page));
+        if self.focus.is_some_and(|f| live.page_of(f) != Some(shown)) {
+            (self.focus, self.focus_entry) = (None, None);
+        }
+    }
+
     /// Drop selected ids that no longer exist or aren't on the current page.
     pub fn clean_selection(&mut self) {
         let doc = self.doc.clone();
@@ -646,12 +656,7 @@ impl DocState {
         if self.vector_edit.as_mut().is_some_and(|ve| doc.page_of(ve.id) != Some(page) || !ve.clamp_doc(&doc)) {
             self.vector_edit = None;
         }
-        // Focus view ends, and forgets where it began, once its frame is gone or another page shows.
-        // A version preview is checked against the live document it puts back.
-        let (live, shown) = self.preview.as_ref().map_or((&self.doc, self.page), |p| (&p.doc, p.page));
-        if self.focus.is_some_and(|f| live.page_of(f) != Some(shown)) {
-            (self.focus, self.focus_entry) = (None, None);
-        }
+        self.end_stale_focus();
         // A moved rotation origin lasts as long as its selection.
         if self.rotation_origin.as_ref().is_some_and(|o| o.ids != self.selection) {
             self.rotation_origin = None;

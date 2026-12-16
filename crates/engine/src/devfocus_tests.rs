@@ -143,6 +143,9 @@ fn switching_pages_by_hand_ends_focus_and_forgets_its_entry() {
 #[test]
 fn a_version_preview_keeps_focus_and_its_entry_view() {
     let mut s = Session::new();
+    let first = s.page().unwrap();
+    ex(&mut s, "page.add", json!({"name": "Settings"}));
+    ex(&mut s, "page.select", json!({"id": first}));
     ex(&mut s, "file.saveVersion", json!({"name": "Before the frame"}));
     let a = frame(&mut s, 0.0, "Login");
     ex(&mut s, "node.set", json!({"ids": [a], "props": {"devStatus": "readyForDev"}}));
@@ -151,9 +154,13 @@ fn a_version_preview_keeps_focus_and_its_entry_view() {
     (view.cx, view.cy, view.zoom) = entry;
     ex(&mut s, "dev.focus", json!({"id": a}));
     ex(&mut s, "version.preview", json!({"index": 0}));
+    // Browsing the preview's pages leaves the live focus session alone.
+    ex(&mut s, "view.nextPage", json!({}));
+    assert_ne!(s.page().unwrap(), first);
     ex(&mut s, "version.exitPreview", json!({}));
     assert_eq!(focused(&s), Some(a));
     ex(&mut s, "dev.unfocus", json!({}));
+    assert_eq!(s.page().unwrap(), first);
     let view = &s.ds().unwrap().view;
     assert_eq!((view.cx, view.cy, view.zoom), entry);
 }
