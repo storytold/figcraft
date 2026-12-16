@@ -53,6 +53,8 @@ const USAGE_ROWS: usize = 8;
 pub(super) const PAD: f32 = 16.0;
 /// The team library commands the panel runs without waiting for the server.
 const TO_SERVER: &str = "library.publishToServer";
+/// The key of the folder holding this file's components hidden from publishing.
+const HIDDEN_FOLDER: &str = "local-hidden";
 const USAGE: &str = "library.usage";
 /// The periods Show usage counts insertions and detachments over: days, the choice's label and
 /// the summary's.
@@ -149,9 +151,11 @@ struct Section {
     styles: Vec<StyleRow>,
 }
 
-/// What the panel lists; rebuilt only when the document, the search or a library changes.
+/// What the panel lists; rebuilt only when the file in front, its document, the search or a
+/// library changes.
 struct Listing {
-    key: (u64, String, u64),
+    /// The tab's uid, its revision, the search and the libraries' fingerprint.
+    key: (u64, u64, String, u64),
     local: Vec<Folder>,
     local_styles: Vec<StyleRow>,
     libraries: Vec<Section>,
@@ -166,6 +170,8 @@ struct Thumbs {
     map: HashMap<(Source, NodeId), Option<egui::TextureHandle>>,
     docs: HashMap<Source, Arc<Document>>,
     checked_at: f64,
+    /// The uid of the tab the local thumbnails were rendered for.
+    local_uid: u64,
 }
 
 /// A component being dragged out of the panel.
@@ -289,7 +295,7 @@ fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
     h.finish()
 }
 
-fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64)) -> Listing {
+fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, u64, String, u64)) -> Listing {
     let (mut visible, mut hidden) = (Vec::new(), Vec::new());
     for id in library::local_components(doc) {
         let Some(n) = doc.node(id) else { continue };
@@ -305,7 +311,8 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64))
     let mut local = foldered("", visible);
     if !hidden.is_empty() {
         hidden.sort_by_cached_key(|tile| (tile.label.to_lowercase(), tile.id));
-        local.push(Folder { key: "local-hidden".into(), name: tr("Hidden").into(), tiles: hidden });
+        // Translated when drawn: the cached listing outlives a change of interface language.
+        local.push(Folder { key: HIDDEN_FOLDER.into(), name: "Hidden".into(), tiles: hidden });
     }
     let local_styles = library::local_styles(doc).filter(|s| matches(&s.name, q)).map(StyleRow::of).collect();
     let mut updates = 0;
@@ -373,6 +380,27 @@ pub(crate) fn refresh_libraries(app: &mut FigApp, ctx: &egui::Context) {
             app.session.refresh_server_libraries();
             ctx.data_mut(|d| d.insert_temp(sid, now));
         }
+    }
+}
+
+/// Drop the publish form's choices for components that moved between Components and Hidden,
+/// every logic tick, so one hidden and restored while the form was not drawn starts again from
+/// its default instead of reviving the choice made before.
+pub(crate) fn forget_moved_publish_choices(app: &FigApp, ctx: &egui::Context) {
+    let form_id = Id::unique("asset_publish_form");
+    let Some(mut form) = ctx.data(|d| d.get_temp::<PublishForm>(form_id)) else { return };
+    let Ok(doc) = app.session.doc() else { return };
+    let before = form.picked.len();
+    form.picked.retain(|key, _| {
+        let (hidden, id) = match key.split_at_checked(1) {
+            Some(("c", id)) => (false, id),
+            Some(("h", id)) => (true, id),
+            _ => return true,
+        };
+        id.parse().ok().and_then(|id| doc.node(NodeId(id))).is_none_or(|n| library::hidden_name(&n.name) == hidden)
+    });
+    if form.picked.len() != before {
+        ctx.data_mut(|d| d.insert_temp(form_id, form));
     }
 }
 
@@ -495,7 +523,8 @@ fn folders(
     for f in list {
         if !f.name.is_empty() {
             let open = searching || !collapsed.contains(&f.key);
-            if fold_title(ui, w, &f.name, open, true) {
+            let name = if f.key == HIDDEN_FOLDER { tr("Hidden") } else { f.name.as_str() };
+            if fold_title(ui, w, name, open, true) {
                 *act = Some(Act::Toggle(f.key.clone()));
             }
             if !open {
@@ -694,7 +723,7 @@ fn render_thumbs(ui: &Ui, w: f32, thumbs: &mut Thumbs, wanted: &[(Source, NodeId
 
 /// Draw the Assets panel: repaint every `LIBRARY_REFRESH` while the file has libraries (so a
 /// library changed on disk shows; the app's tick reads it), switch to the libraries view when
-/// asked, otherwise cache a listing keyed by revision, query and library state, render local and
+/// asked, otherwise cache a listing keyed by tab, revision, query and library state, render local and
 /// enabled-library assets with reused thumbnails, and dispatch place, style, hide, toggle
 /// and drag actions.
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
@@ -712,9 +741,10 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let w = ui.available_width();
     let Ok(ds) = app.session.ds() else { return };
     let doc = ds.doc.clone();
-    let revision = ds.revision;
+    let (uid, revision) = (ds.uid, ds.revision);
     let q = search_row(app, ui, w);
-    let key = (revision, q.clone(), libraries_key(app, &doc));
+    // Two open files can share a revision, a search and libraries: the tab's uid tells them apart.
+    let key = (uid, revision, q.clone(), libraries_key(app, &doc));
     let listing_id = Id::unique("asset_listing");
     let listing = match ui.data(|d| d.get_temp::<Arc<Listing>>(listing_id)) {
         Some(l) if l.key == key => l,
@@ -728,6 +758,12 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         updates_banner(app, ui, w, listing.updates);
     }
     let mut thumbs: Thumbs = ui.data(|d| d.get_temp(Id::unique("asset_thumbs"))).unwrap_or_default();
+    if thumbs.local_uid != uid {
+        // Another file came to the front: its components may reuse the last one's node ids.
+        thumbs.local_uid = uid;
+        thumbs.map.retain(|(s, _), _| *s != Source::Local);
+        thumbs.docs.remove(&Source::Local);
+    }
     let mut sources: Vec<(Source, Arc<Document>)> = vec![(Source::Local, doc.clone())];
     sources.extend(listing.libraries.iter().filter_map(|l| l.doc.clone().map(|d| (Source::Library(l.id.clone()), d))));
     invalidate_thumbs(ui, &mut thumbs, &sources);
@@ -929,7 +965,8 @@ fn ghost(ui: &Ui, p: Pos2, set: bool, tex: Option<egui::TextureHandle>) {
     }
 }
 
-/// Publish choices the user changed (`c<id>` / `s<id>` → offered) and the description.
+/// Publish choices the user changed (`c<id>` / `h<id>` for a visible or hidden component,
+/// `s<id>`, `v<id>` → offered) and the description.
 #[derive(Clone, Default)]
 struct PublishForm {
     picked: HashMap<String, bool>,
@@ -1015,7 +1052,8 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         on
     };
     let (hidden, visible): (Vec<_>, Vec<_>) = all.components.iter().filter_map(|c| doc.node(*c)).partition(|n| library::hidden_name(&n.name));
-    // A choice made before hiding or restoring a component must not override its new default.
+    // Keyed by section: a choice made before hiding or restoring a component must not override
+    // its new default (`forget_moved_publish_choices` drops it once the component moves).
     for (heading, prefix, rows) in [(tr("Components"), "c", visible), (tr("Hidden"), "h", hidden)] {
         if rows.is_empty() {
             continue;
@@ -1514,7 +1552,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::build_listing;
+    use crate::component_swap_default_tests::click;
     use crate::layers_drag_tests::Ui;
+    use crate::live_tests::{flat, texts};
 
     fn ok(s: &mut Session, cmd: &str, p: Value) -> Value {
         s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
@@ -1531,15 +1571,13 @@ mod tests {
     /// The names of the local and library components search `q` lists.
     fn found(u: &Ui, q: &str) -> (Vec<String>, Vec<String>) {
         let doc = u.app.session.doc().unwrap();
-        let l = build_listing(&u.app, doc, q, (0, q.to_string(), 0));
+        let l = build_listing(&u.app, doc, q, (0, 0, q.to_string(), 0));
         let names = |f: &[super::Folder]| f.iter().flat_map(|f| f.tiles.iter().map(|t| t.name.clone())).collect();
         (names(&l.local), l.libraries.iter().flat_map(|s| names(&s.tiles)).collect())
     }
 
     #[test]
     fn hidden_components_share_one_section_across_pages_and_restore_individually() {
-        use crate::live_tests::{flat, text_center, texts};
-
         let dir = std::env::temp_dir().join(format!("figcraft-hidden-assets-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
@@ -1559,17 +1597,40 @@ mod tests {
         assert!(names.windows(3).any(|w| w == ["Hidden", ".Button", ".Kit/Card"]), "{names:?}");
         assert_eq!(found(&u, "card").0, [".Kit/Card"]);
 
+        let click = |u: &mut Ui, text: &str| {
+            // The leftmost: the panel's row, not a component's label on the canvas.
+            let at = texts(&flat(&u.frame_output(vec![]).shapes))
+                .into_iter()
+                .filter(|(t, ..)| t == text)
+                .min_by(|a, b| a.1.x.total_cmp(&b.1.x))
+                .map(|(_, p, size)| p + size / 2.0)
+                .expect(text);
+            u.frame(vec![egui::Event::PointerMoved(at)]);
+            u.button(at, true);
+            u.button(at, false);
+        };
+        let hide = |u: &mut Ui, id: &Value, on: bool| {
+            ok(&mut u.app.session, "component.hideWhenPublishing", json!({"ids": [id], "on": on}));
+            u.frame(vec![]);
+        };
         u.app.ui.libraries = true;
         let names = rows(&mut u);
         assert_eq!(names.iter().filter(|t| *t == "Hidden").count(), 1);
         assert!(!names.iter().any(|t| t == "Components"));
-        ok(&mut u.app.session, "component.hideWhenPublishing", json!({"ids": [button], "on": false}));
+        // Choices made in one section don't survive a trip to the other and back, made while
+        // the form is not drawn: the card's opt-in and the button's opt-out both go.
+        click(&mut u, ".Kit/Card");
+        hide(&mut u, &button, false);
+        click(&mut u, "Button");
+        u.app.ui.libraries = false;
+        for (id, there) in [(&button, true), (&card, false)] {
+            hide(&mut u, id, there);
+            hide(&mut u, id, !there);
+        }
+        u.app.ui.libraries = true;
         let names = rows(&mut u);
         assert!(names.windows(4).any(|w| w == ["Components", "Button", "Hidden", ".Kit/Card"]), "{names:?}");
-        let at = text_center(&flat(&u.frame_output(vec![]).shapes), "Publish");
-        u.frame(vec![egui::Event::PointerMoved(at)]);
-        u.button(at, true);
-        u.button(at, false);
+        click(&mut u, "Publish");
         for id in [button, card] {
             ok(&mut u.app.session, "instance.place", json!({"component": id, "x": 10, "y": 20}));
         }
@@ -1605,5 +1666,73 @@ mod tests {
 
         ok(&mut u.app.session, "node.set", json!({"id": local, "props": {"description": "Primary action"}}));
         assert_eq!(found(&u, "zorblax"), (vec![], vec!["Kit button".to_string()]), "only the local result goes");
+    }
+
+    /// The texture the panel shows for the local component `id`.
+    fn local_thumb(u: &Ui, id: figcraft_doc::NodeId) -> Option<egui::TextureId> {
+        let thumbs: super::Thumbs = u.ctx.data(|d| d.get_temp(egui::Id::unique("asset_thumbs"))).unwrap_or_default();
+        thumbs.map.get(&(super::Source::Local, id)).cloned().flatten().map(|t| t.id())
+    }
+
+    /// The revision the panel's cached listing was built for.
+    fn listed_revision(u: &Ui) -> u64 {
+        u.ctx.data(|d| d.get_temp::<std::sync::Arc<super::Listing>>(egui::Id::unique("asset_listing"))).expect("a cached listing").key.1
+    }
+
+    /// Two saved files open with equal revisions, search and libraries whose components share a
+    /// node id: each file in front lists, draws and places its own component in the first frame
+    /// after the switch.
+    #[test]
+    fn switching_files_shows_and_places_the_front_files_components() {
+        let dir = std::env::temp_dir().join(format!("figcraft-asset-tab-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ids = Vec::new();
+        let mut s = Session::new();
+        for (file, name) in [("first.figcraft", "First button"), ("second.figcraft", "Second button")] {
+            let path = dir.join(file).to_string_lossy().into_owned();
+            let mut f = Session::new();
+            ids.push(component(&mut f, name, ""));
+            ok(&mut f, "file.saveAs", json!({"path": path}));
+            ok(&mut s, "file.open", json!({"path": path}));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ids[0], ids[1], "the files reuse a node id");
+        let id = figcraft_doc::NodeId(ids[0].as_u64().unwrap());
+        let tab = |s: &Session, file: &str| s.docs.iter().position(|d| d.path.as_deref().is_some_and(|p| p.ends_with(file))).expect(file);
+        let mut u = Ui::new(s);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        u.frame(vec![]);
+        let mut last_thumb = local_thumb(&u, id);
+        for (file, shown, other) in [("first.figcraft", "First button", "Second button"), ("second.figcraft", "Second button", "First button")] {
+            let index = tab(&u.app.session, file);
+            // Opening and editing bump revisions differently: give the incoming file the revision
+            // the outgoing listing was built for, so only the file tells the two apart.
+            let revision = listed_revision(&u);
+            ok(&mut u.app.session, "doc.switch", json!({"index": index}));
+            u.app.session.docs[index].revision = revision;
+            let shapes = u.frame_output(vec![]).shapes;
+            assert_eq!(listed_revision(&u), revision, "the switch keeps the revision");
+            let panel: Vec<_> = texts(&flat(&shapes)).into_iter().filter(|(_, p, _)| p.x < 320.0).collect();
+            assert!(!panel.iter().any(|(t, _, _)| t == other), "{other} is not in front: {panel:?}");
+            // The leftmost: the tile's name, not the component's label on the canvas.
+            let tile =
+                panel.iter().filter(|(t, _, _)| t == shown).min_by(|a, b| a.1.x.total_cmp(&b.1.x)).map(|(_, p, size)| *p + *size / 2.0).expect(shown);
+            let thumb = local_thumb(&u, id);
+            assert!(thumb.is_some() && thumb != last_thumb, "{shown} draws its own thumbnail");
+            last_thumb = thumb;
+            // The thumbnail, above the name.
+            let before = u.app.session.ds().unwrap().doc.clone();
+            click(&mut u, tile - egui::vec2(0.0, 30.0));
+            let ds = u.app.session.ds().unwrap();
+            let placed = ds.selection.first().copied().filter(|i| before.node(*i).is_none()).expect("the click inserts a new layer and selects it");
+            let main = match ds.doc.node(placed).map(|n| &n.kind) {
+                Some(figcraft_doc::NodeKind::Instance { component, .. }) => *component,
+                kind => panic!("the click inserts an instance, not {kind:?}"),
+            };
+            assert_eq!(main, id);
+            assert_eq!(ds.doc.node(main).map(|n| n.name.as_str()), Some(shown), "the instance is of the front file's component");
+            // The listing catches up with the placement before the next switch.
+            u.frame(vec![]);
+        }
     }
 }

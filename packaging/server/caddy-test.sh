@@ -34,6 +34,7 @@ mkdir "$WORK/web"
 printf 'synthetic editor\n' >"$WORK/web/index.html"
 printf 'synthetic JavaScript asset\n' >"$WORK/web/figcraft-web-present.js"
 printf 'synthetic WebAssembly asset\n' >"$WORK/web/figcraft-web-present_bg.wasm"
+printf 'packed WebAssembly asset\n' >"$WORK/web/figcraft-web-present_bg.wasm.bin"
 
 # Extract the real commented block, changing only the hostname and filesystem root.
 # The admin endpoint is disabled; state directories stay inside the temporary fixture.
@@ -104,16 +105,20 @@ check() {
 for method in GET HEAD; do
     check "$method" figcraft-web-present.js 200
     check "$method" figcraft-web-present_bg.wasm 200
+    check "$method" figcraft-web-present_bg.wasm.bin 200
     check "$method" figcraft-web-later.js 404
     check "$method" figcraft-web-later_bg.wasm 404
+    check "$method" figcraft-web-later_bg.wasm.bin 404
 done
 
 # The same URLs must work immediately when deployment supplies the previously missing files.
 printf 'new JavaScript asset\n' >"$WORK/web/figcraft-web-later.js"
 printf 'new WebAssembly asset\n' >"$WORK/web/figcraft-web-later_bg.wasm"
+printf 'new packed WebAssembly asset\n' >"$WORK/web/figcraft-web-later_bg.wasm.bin"
 for method in GET HEAD; do
     check "$method" figcraft-web-later.js 200
     check "$method" figcraft-web-later_bg.wasm 200
+    check "$method" figcraft-web-later_bg.wasm.bin 200
 done
 
 # Framing: other sites may frame only the embed view (the editor itself, served at /app/embed);
