@@ -10,6 +10,8 @@ mod export_depth;
 mod fonts;
 mod generated_docs;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod merge_file;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod pdf;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod pdf_print;

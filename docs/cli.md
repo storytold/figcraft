@@ -170,6 +170,35 @@ $ figcraft-cli diff design.fig roundtrip.fig
 show what was dropped or added, not what changed inside a layer: equal counts don't prove the files
 are identical.
 
+### `merge-file <base> <ours> <theirs>`
+
+Merge two native `.figcraft` archives against their common ancestor. To use this
+as a Git merge driver, commit this line in the repository's `.gitattributes`:
+
+```gitattributes
+*.figcraft -text merge=figcraft
+```
+
+With `figcraft-cli` on PATH, run this in each clone that performs merges:
+
+```sh
+git config merge.figcraft.driver 'figcraft-cli merge-file %O %A %B'
+```
+
+Git supplies three temporary files. On success the command replaces only ours,
+atomically, and exits 0. It merges design edits using the same rules as file
+branches, gives incoming additions fresh IDs, and regenerates the thumbnail.
+Versions and embedded branches merge by ID. Two different changes to the same
+history entry require manual resolution. The driver also stops when layer
+identities no longer match the base (for example, after a previous merge
+renumbered a layer on one side), or active embedded branches share an ID space.
+
+On a conflict or unreadable input the command exits 1 and leaves all three
+inputs intact. During a Git merge, use `git checkout-index --stage=all -- path/to/design.figcraft`
+to extract the base, ours and theirs as separate temporary files. Review the
+copies in FigCraft, save the resolved design at the original path, then run
+`git add -- path/to/design.figcraft`. The driver runs only where configured.
+
 ### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4|webm] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
 
 - `<out>` is a directory: one file per top-level frame of the selected page, named

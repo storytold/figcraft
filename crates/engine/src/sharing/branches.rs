@@ -32,6 +32,48 @@ use crate::devcompare::{self, ChangeKind, LayerChange, PropChange};
 use crate::params::{get, string};
 use crate::{DocState, EngineError, Result, Session, bad, normalize, spec};
 
+/// Merge independently saved copies of a design. Both copies may have allocated
+/// the same ids since the fork. Move incoming additions and their references
+/// above the current side's allocation before comparing properties.
+pub fn merge_documents(base: &Document, ours: &Document, theirs: &Document) -> Result<Document> {
+    // A later merge from a branch whose ids changed can otherwise apply an
+    // edit to an unrelated layer that still occupies the old number.
+    for node in base.nodes() {
+        if [ours, theirs].iter().any(|doc| doc.node(node.id).is_some_and(|n| n.guid != node.guid)) {
+            return Err(EngineError::Other(format!("layer {} has changed identity", node.id.0)));
+        }
+    }
+    let start = ours.next_id();
+    let renamed = super::branch_ids::added(base, theirs, ours, space_of(start.0), false, Some(start)).map_err(EngineError::Other)?;
+    let incoming = renamed.as_ref().map_or(theirs, |r| &r.doc);
+    let plan = merge::plan(base, incoming, ours).map_err(|e| EngineError::Other(e.to_string()))?;
+    let (mut merged, touched) = plan.merge(ours, Side::Branch, &|_| None).map_err(|e| EngineError::Other(e.to_string()))?;
+    if let Some(r) = &renamed {
+        merged.reserve_ids(r.last);
+    }
+    // In-app branches have their own names and opening pages. Independent
+    // copies share these fields. Publications live outside the merge plan too.
+    merged.name = file_field("name", &base.name, &ours.name, &incoming.name)?;
+    merged.current_page = file_field("opening page", &base.current_page, &ours.current_page, &incoming.current_page)?;
+    merged.published = file_field("published library", &base.published, &ours.published, &incoming.published)?;
+    merged.mark_dirty(touched);
+    normalize(&mut merged, ours);
+    if let Some(problem) = merged.validate().first() {
+        return Err(EngineError::Other(format!("invalid merged design: {problem}")));
+    }
+    Ok(merged)
+}
+
+fn file_field<T: PartialEq + Clone>(name: &str, base: &T, ours: &T, theirs: &T) -> Result<T> {
+    if ours == base {
+        Ok(theirs.clone())
+    } else if theirs == base || ours == theirs {
+        Ok(ours.clone())
+    } else {
+        Err(EngineError::Other(format!("conflicting edits to the file's {name}")))
+    }
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         spec!(
