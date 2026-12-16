@@ -456,13 +456,24 @@ fn shared_keys(base: &Replica, branch: &Document, main: &Document) -> Result<Pos
                 continue;
             }
             let run = found.1;
-            let (Some(first), Some(last)) = (run.first(), run.last()) else { continue };
-            // Between every base layer either side has around the run.
-            let (low, high) = (lows.get(first).copied(), highs.get(last).copied());
-            if low.zip(high).is_none_or(|(low, high)| low < high) {
-                let keys = frac::n_between(low, high, run.len()).map_err(|e| Error::Invalid(e.to_string()))?;
-                out.extend(run.into_iter().zip(keys));
+            // A base sibling that survives on just one side can split a shared
+            // run. Keep its key reserved and assign each gap independently.
+            let bounds = |id: &NodeId| (lows.get(id).copied(), highs.get(id).copied());
+            let mut keys = Positions::new();
+            let mut previous = None;
+            for gap in run.chunk_by(|a, b| bounds(a) == bounds(b)) {
+                let Some(first) = gap.first() else { continue };
+                let (low, high) = bounds(first);
+                let low = low.max(previous.as_deref());
+                if low.zip(high).is_some_and(|(a, b)| a >= b) {
+                    keys.clear();
+                    break;
+                }
+                let placed = frac::n_between(low, high, gap.len()).map_err(|e| Error::Invalid(e.to_string()))?;
+                previous = placed.last().cloned();
+                keys.extend(gap.iter().copied().zip(placed));
             }
+            out.extend(keys);
         }
     }
     Ok(out)

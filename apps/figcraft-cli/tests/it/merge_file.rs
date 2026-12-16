@@ -620,3 +620,164 @@ fn two_first_branches_both_survive_and_stay_mergeable() {
         named(merged, name);
     }
 }
+
+#[test]
+fn a_version_containing_a_deleted_layer_does_not_reuse_a_local_id() {
+    let base = Document::new("History");
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+    let local = frame(&mut ours, "Local");
+    let remote = frame(&mut theirs, "Remote");
+    assert_eq!(local, remote);
+    let version = Version::new("v1", "v1", "", 1, Arc::new(theirs.clone()));
+    theirs.remove(remote).unwrap();
+    let incoming = save_bytes_with_history(&theirs, None, &[version], &[]).unwrap();
+    let (output, data) = merge(&bytes(&base), &bytes(&ours), &incoming, "historical-only");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let file = load_bytes_with_versions(&data).unwrap();
+    let saved = file.versions[0].document().unwrap();
+    assert_eq!(file.doc.node(local).unwrap().name, "Local");
+    assert_ne!(named(&saved, "Remote"), local);
+}
+
+#[test]
+fn a_new_component_never_inherits_a_deleted_publication_id() {
+    let base = Document::new("Library");
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+    let page = base.first_page().unwrap();
+    let create = |doc: &mut Document, name| {
+        let kind = NodeKind::Component { description: String::new(), props: Default::default(), prop_order: vec![] };
+        doc.create(page, kind, name, 0., 0., 20., 20.).unwrap()
+    };
+    frame(&mut ours, "Local");
+    let moved = create(&mut theirs, "Unpublished");
+    let published = create(&mut theirs, "Published");
+    let mut snapshot = theirs.clone();
+    snapshot.remove(moved).unwrap();
+    theirs.published = ran(&snapshot, &[("library.publish", serde_json::json!({}))]).published;
+    theirs.remove(published).unwrap();
+    let merged = clean_merge(&base, &ours, &theirs, "publication-id");
+    assert_ne!(named(&merged, "Unpublished"), published);
+    assert!(merged.node(published).is_none());
+    assert!(merged.published.unwrap().manifest.component(published).is_some());
+}
+
+#[test]
+fn shared_layers_keep_their_order_across_a_deleted_base_sibling() {
+    let mut base = Document::new("Order");
+    let middle = frame(&mut base, "Middle");
+    let mut ours = base.clone();
+    let first = frame(&mut ours, "First");
+    frame(&mut ours, "Last");
+    ours.reorder(first, 0).unwrap();
+    let mut theirs = ours.clone();
+    ours.remove(middle).unwrap();
+    theirs.name = "Renamed".into();
+    for (left, right, case) in [(&ours, &theirs, "prune-left"), (&theirs, &ours, "prune-right")] {
+        let merged = clean_merge(&base, left, right, case);
+        let page = merged.first_page().unwrap();
+        assert_eq!(merged.node(page).unwrap().children.as_slice(), &[named(&merged, "First"), named(&merged, "Last")]);
+    }
+}
+
+#[test]
+fn active_branches_with_disjoint_ids_in_one_client_space_both_merge() {
+    let base = Document::new("Branches");
+    let side = |id: &str, skip: bool| {
+        let mut head = base.clone();
+        head.set_client_id(1);
+        if skip {
+            let discarded = frame(&mut head, "Discarded");
+            frame(&mut head, id);
+            head.remove(discarded).unwrap();
+        } else {
+            frame(&mut head, id);
+        }
+        let mut work = branch(&base, &head);
+        work.id = id.into();
+        save_bytes_with_history(&base, None, &[], &[work]).unwrap()
+    };
+    let (output, data) = merge(&bytes(&base), &side("left", false), &side("right", true), "disjoint-branches");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut file = load_bytes_with_versions(&data).unwrap();
+    for work in &mut file.branches {
+        let mut head = (*work.head).clone();
+        head.set_client_id(work.client);
+        frame(&mut head, &format!("{} future", work.id));
+        work.head = Arc::new(head);
+    }
+    let mut session = figcraft_engine::Session::with_document(file.doc);
+    *session.ds_mut().unwrap().branches_mut() = file.branches;
+    for id in ["left", "right"] {
+        session.execute("branch.merge", &serde_json::json!({"id": id})).unwrap();
+        named(session.doc().unwrap(), id);
+        named(session.doc().unwrap(), &format!("{id} future"));
+    }
+}
+
+#[test]
+fn markdown_links_follow_layers_that_are_renumbered() {
+    let base = Document::new("Markdown");
+    let mut ours = base.clone();
+    let mut theirs = base.clone();
+    let local = frame(&mut ours, "Local");
+    let remote = frame(&mut theirs, "Remote");
+    assert_eq!(remote, local);
+    let literal = format!("[example]({})", remote.link());
+    let source = format!("**[target](<{}> \"open\")** and `{literal}`\n\n```md\n{literal}\n```", remote.link());
+    let md = frame(&mut theirs, "Document");
+    theirs.node_mut(md).unwrap().markdown = Some(source.into());
+    let merged = clean_merge(&base, &ours, &theirs, "markdown");
+    let target = named(&merged, "Remote").link();
+    let text = merged.node(named(&merged, "Document")).unwrap().markdown.as_ref().unwrap();
+    assert_eq!(text.as_str(), format!("**[target](<{target}> \"open\")** and `{literal}`\n\n```md\n{literal}\n```"));
+}
+
+#[test]
+fn ambiguous_pattern_style_lineage_stops_a_later_merge() {
+    let base = Document::new("Styles");
+    let side = |name: &str| {
+        let mut doc = base.clone();
+        let pattern = frame(&mut doc, name);
+        let mut fill = style(1, "Pattern");
+        fill.kind = figcraft_doc::StyleKind::Paint { paints: vec![figcraft_doc::color::Paint::pattern(pattern.0)] };
+        doc.styles.push(fill);
+        (doc, pattern)
+    };
+    let (ours, local) = side("Local");
+    let (theirs, _) = side("Remote");
+    let mut merged = clean_merge(&base, &ours, &theirs, "pattern-first");
+    assert_eq!(merged.styles.len(), 2);
+    merged.styles[0] = style(1, "Unrelated");
+    merged.remove(local).unwrap();
+    let mut next = theirs.clone();
+    let card = frame(&mut next, "Card");
+    next.node_mut(card).unwrap().styles.fill = Some("S:1".into());
+    conflict(&theirs, &merged, &next, "pattern-again", "ambiguous asset");
+}
+
+#[test]
+fn markdown_links_follow_variables_that_are_renumbered() {
+    let base = Document::new("Markdown");
+    let side = |name: &str| {
+        ran(
+            &base,
+            &[
+                ("variable.createCollection", serde_json::json!({"name": "Tokens", "modes": ["Default"]})),
+                ("variable.create", serde_json::json!({"collection": "Tokens", "name": name, "type": "number", "value": 4})),
+            ],
+        )
+    };
+    let ours = side("Local");
+    let mut theirs = side("Remote");
+    let remote = &theirs.variables.variables[0].id;
+    assert_eq!(remote, &ours.variables.variables[0].id);
+    let source = format!("[value]({}{remote})", figcraft_doc::MD_VARIABLE_LINK);
+    let md = frame(&mut theirs, "Document");
+    theirs.node_mut(md).unwrap().markdown = Some(source.into());
+    let merged = clean_merge(&base, &ours, &theirs, "markdown-variable");
+    let variable = merged.variables.variables.iter().find(|v| v.name == "Remote").unwrap();
+    let markdown = merged.node(named(&merged, "Document")).unwrap().markdown.as_ref().unwrap();
+    assert_eq!(markdown.as_str(), format!("[value]({}{})", figcraft_doc::MD_VARIABLE_LINK, variable.id));
+}

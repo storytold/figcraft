@@ -197,10 +197,13 @@ identities no longer match the base (for example, after a previous merge
 renumbered a layer on one side). When it renumbers a style, variable or
 collection, it notes that in the file (document plugin data under
 `figcraft.merge`), and a later merge from the line whose item moved stops.
-A style, variable or collection both sides added alike stays one. It also
-stops when a publication would name the other side's work, when an active
-embedded branch could no longer be reviewed (a branch that has added nothing
-in an ID space already in use moves to its own), when the merged file would
+A style, variable or collection both sides added alike stays one when its
+references also agree. If matching content cannot distinguish two items that
+ended up with different IDs, a later merge from either original line stops.
+Embedded branches with disjoint additions can use the same original ID space
+and get separate spaces for future edits. The driver stops when a publication
+would name the other side's work, when an active embedded branch could no
+longer be reviewed, when the merged file would
 hold more plugin data than it can keep, or when ours was saved again while
 merging.
 
@@ -209,6 +212,9 @@ inputs intact. During a Git merge, use `git checkout-index --stage=all -- path/t
 to extract the base, ours and theirs as separate temporary files. Review the
 copies in FigCraft, save the resolved design at the original path, then run
 `git add -- path/to/design.figcraft`. The driver runs only where configured.
+Direct calls should use separate copies of the input archives. Native FigCraft saves and the merge driver share a lock
+during replacement. If an interrupted save leaves the named lock file behind,
+remove it after confirming the save has stopped.
 
 ### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4|webm] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`
 

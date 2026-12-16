@@ -61,7 +61,7 @@ pub fn merge_documents(
     let (mut merged, touched) = plan.merge(ours, Side::Branch, &|_| None).map_err(|e| EngineError::Other(e.to_string()))?;
     if let Some((r, moved)) = &renamed {
         merged.reserve_ids(r.last);
-        record_moved_assets(&mut merged, ours, moved)?;
+        record_moved_assets(&mut merged, ours, theirs, moved)?;
     }
     // Past these limits a file keeps only some of its plugin data.
     let stores = &merged.plugin_data;
@@ -89,10 +89,9 @@ pub fn merge_documents(
     } else if remote != original && local != remote {
         return Err(EngineError::Other("conflicting published library snapshots".into()));
     }
-    // A publication names what it published by number. The other side may have
-    // given one of those numbers to something of its own.
-    let other = if local == original { ours } else { incoming };
-    if local != remote && merged.published.as_deref().is_some_and(|p| claims_another(p, base, other)) {
+    // A publication names what it published by number. Check the final design
+    // so that neither incoming edits nor renumbering can reuse that number.
+    if merged.published.as_deref().is_some_and(|p| claims_another(p, base, &merged)) {
         return Err(EngineError::Other("conflicting published library: it would name the other side's layers or assets".into()));
     }
     merged.mark_dirty(touched);
@@ -109,7 +108,7 @@ const MOVED_ASSETS: &str = "figcraft.merge";
 
 /// The content of the style, variable or collection `id`, as a short token.
 fn asset_token(doc: &Document, id: &str) -> Result<Option<String>> {
-    let json = if let Some(style) = doc.style(id) {
+    let json = if let Some(style) = doc.styles.iter().find(|s| s.id == id) {
         serde_json::to_vec(style)
     } else if let Some(variable) = doc.variables.get_by_id(id) {
         serde_json::to_vec(variable)
@@ -139,50 +138,56 @@ fn check_moved_assets(base: &Document, side: &Document) -> Result<()> {
     Ok(())
 }
 
-fn record_moved_assets(merged: &mut Document, ours: &Document, moved: &super::branch_ids::Wanted) -> Result<()> {
+fn record_moved_assets(merged: &mut Document, ours: &Document, theirs: &Document, moved: &super::branch_ids::Wanted) -> Result<()> {
     for id in moved.styles.iter().chain(&moved.variables).chain(&moved.collections) {
         if let Some(token) = asset_token(ours, id)? {
-            merged.plugin_data.entry(MOVED_ASSETS.into()).or_default().insert(format!("{id}@{token}"), String::new());
+            // A token shared by both original assets cannot identify which
+            // line of development a later base came from.
+            let kept = if asset_token(theirs, id)?.as_deref() == Some(&token) { "" } else { &token };
+            merged.plugin_data.entry(MOVED_ASSETS.into()).or_default().insert(format!("{id}@{kept}"), String::new());
         }
     }
     Ok(())
 }
 
-/// Whether `publication` names a layer, style, variable or collection that `other`, the side it
-/// doesn't come from, added as something else.
-fn claims_another(publication: &PublishedLibrary, base: &Document, other: &Document) -> bool {
+/// Whether a published id would now name a different item in the merged design.
+fn claims_another(publication: &PublishedLibrary, base: &Document, merged: &Document) -> bool {
     let (manifest, snapshot) = (&publication.manifest, &publication.doc);
     let layer = |id: &NodeId| {
-        !base.contains(*id) && other.node(*id).is_some_and(|n| snapshot.node(*id).is_some_and(|p| n.guid.is_zero() || n.guid != p.guid))
+        merged.node(*id).is_some_and(|n| snapshot.node(*id).is_some_and(|p| n.guid != p.guid || (n.guid.is_zero() && !base.contains(*id))))
     };
     manifest.components.iter().any(|c| snapshot.subtree(c.id).iter().any(layer))
-        || manifest.styles.iter().any(|s| base.style(&s.id).is_none() && other.style(&s.id).is_some_and(|o| snapshot.style(&s.id) != Some(o)))
+        || manifest.styles.iter().any(|s| base.style(&s.id).is_none() && merged.style(&s.id).is_some_and(|o| snapshot.style(&s.id) != Some(o)))
         || manifest.variables.iter().any(|v| {
             base.variables.get_by_id(&v.id).is_none()
-                && other.variables.get_by_id(&v.id).is_some_and(|o| snapshot.variables.get_by_id(&v.id) != Some(o))
+                && merged.variables.get_by_id(&v.id).is_some_and(|o| snapshot.variables.get_by_id(&v.id) != Some(o))
         })
         || manifest.collections.iter().any(|c| {
             base.variables.collection_by_id(&c.id).is_none()
-                && other.variables.collection_by_id(&c.id).is_some_and(|o| snapshot.variables.collection_by_id(&c.id) != Some(o))
+                && merged.variables.collection_by_id(&c.id).is_some_and(|o| snapshot.variables.collection_by_id(&c.id) != Some(o))
         })
 }
 
 /// Check that each active embedded branch of a Git-merged `main` can still be reviewed and merged
 /// in the app. Opening a branch hands out ids above the branch's own layers in its id space, so one
-/// whose space `main` now uses further, or another branch has, moves to a space of its own. Two
-/// branches that both made ids in one space can't both stay.
+/// whose space `main` now uses further, or another branch has, moves to a space of its own.
+/// Existing additions can share a space when their ids do not overlap.
 pub fn keep_reviewable(branches: &mut [Branch], main: &Document) -> Result<()> {
     let spaces = branches.iter().flat_map(|b| [b.client, b.head.highest_id_space()]);
     let mut top = spaces.chain([main.highest_id_space()]).max().unwrap_or(0);
-    let made_ids = |b: &Branch| super::branch_ids::highest_in(&b.head, b.client) > super::branch_ids::highest_in(&b.base, b.client);
-    let mut clients = BTreeSet::new();
-    for branch in branches.iter().filter(|b| b.state == BranchState::Active && made_ids(b)) {
-        if !clients.insert(branch.client) {
-            return Err(EngineError::Other(format!("embedded branch {} has overlapping layer ids", branch.id)));
+    let mut additions = BTreeSet::new();
+    let mut clients = BTreeMap::<u32, usize>::new();
+    for branch in branches.iter().filter(|b| b.state == BranchState::Active) {
+        *clients.entry(branch.client).or_default() += 1;
+        let old: BTreeSet<_> = super::branch_ids::allocated_ids(&branch.base).collect();
+        for id in super::branch_ids::allocated_ids(&branch.head).collect::<BTreeSet<_>>().difference(&old) {
+            if !additions.insert(*id) {
+                return Err(EngineError::Other(format!("embedded branch {} has overlapping layer ids", branch.id)));
+            }
         }
     }
     for branch in branches.iter_mut().filter(|b| b.state == BranchState::Active) {
-        let shared_space = !made_ids(branch) && !clients.insert(branch.client);
+        let shared_space = clients.get(&branch.client).is_some_and(|count| *count > 1);
         let (base, head) = (&branch.base, &branch.head);
         let refused = |why: &str| EngineError::Other(format!("embedded branch {} {why}", branch.id));
         if base.nodes().any(|n| main.node(n.id).is_some_and(|m| m.guid != n.guid)) {
@@ -209,7 +214,6 @@ pub fn keep_reviewable(branches: &mut [Branch], main: &Document) -> Result<()> {
         if branch.client != 0 && (shared_space || super::branch_ids::highest_in(main, branch.client) > own) {
             top = top.checked_add(1).ok_or_else(|| refused("has no id space left"))?;
             branch.client = top;
-            clients.insert(top);
         }
     }
     Ok(())

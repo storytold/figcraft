@@ -315,11 +315,60 @@ const MAX_NEST: usize = 8;
 pub fn md_inline(src: &str) -> MdInline {
     let chars: Vec<char> = src.chars().collect();
     let (mut text, mut spans) = (Vec::new(), Vec::new());
-    inline_into(&chars, 0, &mut text, &mut spans);
+    inline_into(&chars, 0, &mut text, &mut spans, &mut |_, _| {});
     MdInline { text: text.into_iter().collect(), spans }
 }
 
-fn inline_into(c: &[char], depth: usize, text: &mut Vec<char>, spans: &mut Vec<(usize, usize, MdStyle)>) {
+/// Rewrite inline link destinations while preserving the Markdown source around
+/// them. Fenced code, inline code and escaped marks keep their literal text.
+pub fn md_rewrite_links(source: &str, mut replace: impl FnMut(&str) -> Option<String>) -> Option<String> {
+    let mut edits = Vec::new();
+    let mut offset = 0;
+    let mut start = 0;
+    let mut fenced = None;
+    let mut scan = |from: usize, to: usize| {
+        let Some(block) = source.get(from..to).filter(|part| part.contains("](")) else { return };
+        let chars: Vec<char> = block.chars().collect();
+        let positions: Vec<_> = block.char_indices().map(|(i, _)| from + i).chain([to]).collect();
+        inline_into(&chars, 0, &mut Vec::new(), &mut Vec::new(), &mut |at, url| {
+            if let Some(updated) = replace(url)
+                && let (Some(&left), Some(&right)) = (positions.get(at), positions.get(at + url.chars().count()))
+            {
+                edits.push((left, right, updated));
+            }
+        });
+    };
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some((marker, width)) = fenced {
+            if trimmed.chars().count() >= width && trimmed.chars().all(|c| c == marker) {
+                fenced = None;
+                start = offset + line.len();
+            }
+        } else if let Some((marker, width, _)) = fence(line.trim_start()).filter(|_| indent(line) < 4) {
+            scan(start, offset);
+            fenced = Some((marker, width));
+        } else if trimmed.is_empty() {
+            scan(start, offset);
+            start = offset + line.len();
+        }
+        offset += line.len();
+    }
+    if fenced.is_none() {
+        scan(start, offset);
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let mut updated = source.to_string();
+    edits.sort_unstable_by_key(|(start, _, _)| *start);
+    for (start, end, link) in edits.into_iter().rev() {
+        updated.replace_range(start..end, &link);
+    }
+    Some(updated)
+}
+
+fn inline_into(c: &[char], depth: usize, text: &mut Vec<char>, spans: &mut Vec<(usize, usize, MdStyle)>, link: &mut dyn FnMut(usize, &str)) {
     let mut closers = Closers::default();
     let mut i = 0;
     while let Some(&ch) = c.get(i) {
@@ -358,11 +407,16 @@ fn inline_into(c: &[char], depth: usize, text: &mut Vec<char>, spans: &mut Vec<(
         {
             let (dest_end, end) = link_dest(c, close + 2).unwrap_or((first, first));
             let dest: String = c.get(close + 2..dest_end).unwrap_or(&[]).iter().collect();
-            let url = dest.split_whitespace().next().unwrap_or("").trim_start_matches('<').trim_end_matches('>').to_string();
+            let trimmed = dest.trim_start();
+            let address = trimmed.split_whitespace().next().unwrap_or("");
+            let url = address.trim_start_matches('<').trim_end_matches('>');
+            let url_at = close + 2 + dest.chars().count() - trimmed.chars().count() + address.chars().count()
+                - address.trim_start_matches('<').chars().count();
             let start = text.len();
-            inline_into(c.get(i + 1..close).unwrap_or(&[]), depth + 1, text, spans);
+            inline_into(c.get(i + 1..close).unwrap_or(&[]), depth + 1, text, spans, &mut |at, url| link(i + 1 + at, url));
             if text.len() > start {
-                spans.push((start, text.len(), MdStyle::Link(url)));
+                link(url_at, url);
+                spans.push((start, text.len(), MdStyle::Link(url.to_string())));
             }
             i = end + 1;
             continue;
@@ -375,7 +429,7 @@ fn inline_into(c: &[char], depth: usize, text: &mut Vec<char>, spans: &mut Vec<(
                 && (ch == '*' || !prev.is_some_and(|p| p.is_alphanumeric()));
             if let Some(j) = closers.find(c, i + run + 1, ch, run).filter(|_| opens) {
                 let start = text.len();
-                inline_into(c.get(i + run..j).unwrap_or(&[]), depth + 1, text, spans);
+                inline_into(c.get(i + run..j).unwrap_or(&[]), depth + 1, text, spans, &mut |at, url| link(i + run + at, url));
                 if text.len() > start {
                     if run != 1 {
                         spans.push((start, text.len(), MdStyle::Strong));

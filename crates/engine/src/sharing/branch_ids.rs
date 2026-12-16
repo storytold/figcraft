@@ -25,7 +25,7 @@
 //! ([`restored`]): the server takes a deleted layer back under its own id only when it saw it
 //! deleted, which it didn't when the branch was made outside the session.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use figcraft_color::PaintKind;
@@ -93,13 +93,26 @@ pub(super) fn independent(
     collisions.collections.retain(|id| ours.variables.collection_by_id(id).is_some());
     collisions.comments.retain(|id| ours.comments.iter().any(|c| c.id == *id));
     let docs = [base, ours, theirs].into_iter().chain(branches.iter().flat_map(|b| [b.base.as_ref(), b.head.as_ref()]));
-    let mut highest = docs.filter_map(|d| highest_in(d, client)).max();
+    let published = [base, ours, theirs].into_iter().filter_map(|d| d.published.as_deref()).map(|p| p.doc.as_ref());
+    let mut highest = docs.chain(published).filter_map(|d| highest_in(d, client)).max();
+    let mut layer_collisions: BTreeSet<_> = collisions.nodes.iter().copied().collect();
+    let mut historical_identities = BTreeMap::new();
     for version in versions.iter().chain(branches.iter().flat_map(|b| &b.versions)) {
         let snapshot = version.document().map_err(|e| e.to_string())?;
         highest = highest.max(highest_in(&snapshot, client));
+        for node in snapshot.nodes().filter(|n| !base.contains(n.id)) {
+            if ours.node(node.id).is_some_and(|local| node.guid.is_zero() || local.guid != node.guid) {
+                let guid = *historical_identities.entry(node.id).or_insert(node.guid);
+                if node.guid != guid || theirs.node(node.id).is_some_and(|live| live.guid != node.guid) {
+                    return Err(format!("layer {} has different identities in incoming snapshots", node.id.0));
+                }
+                layer_collisions.insert(node.id);
+            }
+        }
     }
-    let highest = highest.unwrap_or(0);
-    let start = highest.checked_add(1).map(|n| NodeId(n.max(ours.next_id().0)));
+    collisions.nodes = layer_collisions.into_iter().collect();
+    let next = [ours, theirs, base].into_iter().map(|d| d.next_id().0).filter(|n| space_of(*n) == client).max().unwrap_or(ours.next_id().0);
+    let start = highest.unwrap_or(0).checked_add(1).map(|n| NodeId(n.max(next)));
     // Alike on both sides: one asset, unless something it names is renamed.
     let mut styles = take_alike(&mut collisions.styles, |id| theirs.style(id) == ours.style(id));
     let mut variables = take_alike(&mut collisions.variables, |id| theirs.variables.get_by_id(id) == ours.variables.get_by_id(id));
@@ -147,14 +160,15 @@ pub(super) fn independent(
     for branch in branches {
         // Branches created or updated after the addition share the main
         // document's identity. Keep their saved snapshots in the same space.
-        if !holds(&branch.base) {
-            continue;
+        if holds(&branch.base) || holds(&branch.head) {
+            branch.base = remap(&branch.base);
+            branch.head = remap(&branch.head);
         }
-        branch.base = remap(&branch.base);
-        branch.head = remap(&branch.head);
         for v in &mut branch.versions {
             let snapshot = v.document().map_err(|e| e.to_string())?;
-            *v = renamed_version(v, &snapshot);
+            if holds(&snapshot) {
+                *v = renamed_version(v, &snapshot);
+            }
         }
     }
     Ok(Some((Rekeyed { doc: ids.applied(theirs), last }, collisions)))
@@ -351,6 +365,20 @@ impl Ids {
             }
         }
         rename_layers(&mut out, &self.nodes);
+        if !self.nodes.is_empty() || !self.variables.is_empty() {
+            let documents: Vec<_> = out.nodes().filter(|n| n.markdown.is_some()).map(|n| n.id).collect();
+            for id in documents {
+                let Some(node) = out.node_mut(id) else { continue };
+                let Some(source) = &node.markdown else { continue };
+                if let Some(updated) = figcraft_doc::md_rewrite_links(source, |url| match figcraft_doc::md_target(url)? {
+                    figcraft_doc::MdTarget::Layer(id) => self.nodes.get(&id).map(|new| new.link()),
+                    figcraft_doc::MdTarget::Variable(id) => self.variables.get(&id).map(|new| format!("{}{new}", figcraft_doc::MD_VARIABLE_LINK)),
+                    figcraft_doc::MdTarget::Bad => None,
+                }) {
+                    node.markdown = Some(updated.into());
+                }
+            }
+        }
         out
     }
 }
@@ -358,13 +386,23 @@ impl Ids {
 /// The highest number `doc` uses in client space `client` (layers, styles, variables, collections,
 /// modes, comments).
 pub(super) fn highest_in(doc: &Document, client: u32) -> Option<u64> {
+    let modes = doc.variables.collections.iter().flat_map(|c| c.modes.iter().filter_map(|m| mode_number(&m.id)));
+    allocated_ids(doc).map(|(n, _)| n).chain(modes).filter(|n| space_of(*n) == client).max()
+}
+
+/// Numbered ids, distinguished by which document table owns them.
+pub(super) fn allocated_ids(doc: &Document) -> impl Iterator<Item = (u64, &'static str)> + '_ {
     let nodes = doc.ids().map(|id| id.0);
     let comments = doc.comments.iter().map(|c| c.id);
     let styles = doc.styles.iter().filter_map(|s| id_number(&s.id, STYLE_ID_PREFIX));
     let vars = doc.variables.variables.iter().filter_map(|v| id_number(&v.id, VARIABLE_ID_PREFIX));
     let colls = doc.variables.collections.iter().filter_map(|c| id_number(&c.id, COLLECTION_ID_PREFIX));
-    let modes = doc.variables.collections.iter().flat_map(|c| c.modes.iter().filter_map(|m| mode_number(&m.id)));
-    nodes.chain(comments).chain(styles).chain(vars).chain(colls).chain(modes).filter(|n| space_of(*n) == client).max()
+    nodes
+        .map(|n| (n, "layer"))
+        .chain(comments.map(|n| (n, "comment")))
+        .chain(styles.map(|n| (n, "style")))
+        .chain(vars.map(|n| (n, "variable")))
+        .chain(colls.map(|n| (n, "collection")))
 }
 
 /// Rename the layers of `doc` by `map`, and every place that names a layer.
