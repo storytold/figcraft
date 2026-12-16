@@ -33,18 +33,14 @@ struct GroupDocCheckpoint {
 pub(crate) struct VersionRollback {
     uid: u64,
     state: crate::doc_state::VersionState,
-    /// On a branch tab: the branch as the main file holds it (the next command's branch sync
-    /// copies the tab's design and versions in).
-    branch: Option<BranchKept>,
-}
-
-/// A branch in its main file's tab `main`, with that file's unsaved-history flag.
-struct BranchKept {
-    main: u64,
-    id: String,
-    head: Arc<Document>,
-    versions: Vec<figcraft_format::Version>,
+    /// The tab of the file the branches belong to (the main file's, for a branch tab): its
+    /// branches, designs and histories (a branch tab's sync and new branches change them), and
+    /// its unsaved-history flag.
+    file: u64,
+    branches: Vec<figcraft_format::Branch>,
     changed: bool,
+    /// What the command published: no file holding it is written until the call ends.
+    published: Option<Arc<figcraft_doc::PublishedLibrary>>,
 }
 
 struct GroupCheckpoint {
@@ -552,23 +548,36 @@ impl Session {
         result
     }
 
-    /// Keep the active tab's version history as it is, before a command adds a version to it.
+    /// Keep the active tab's version history as it is, before a command adds a version to it for
+    /// the library it just published.
     pub(crate) fn keep_versions(&mut self) -> Result<()> {
         let ds = self.ds()?;
-        let branch = ds.branch_of.clone().and_then(|(main, id)| {
-            let m = self.docs.iter().find(|d| d.uid == main)?;
-            let b = m.branches.iter().find(|b| b.id == id)?;
-            Some(BranchKept { main, head: b.head.clone(), versions: b.versions.clone(), id, changed: m.versions_changed })
-        });
-        let kept = VersionRollback { uid: ds.uid, state: ds.version_state(), branch };
+        let main = ds.branch_of.as_ref().and_then(|(m, _)| self.docs.iter().find(|d| d.uid == *m));
+        let file = main.unwrap_or(ds);
+        let kept = VersionRollback {
+            uid: ds.uid,
+            state: ds.version_state(),
+            file: file.uid,
+            branches: file.branches.clone(),
+            changed: file.versions_changed,
+            published: ds.doc.published.clone(),
+        };
         self.version_rollback.push(kept);
         Ok(())
     }
 
-    /// A command of the current call published a library that a refusal around it can still take
-    /// back: no file is written yet (any tab may hold it, a copy of the file too).
-    pub(crate) fn versions_pending(&self) -> bool {
-        !self.version_rollback.is_empty()
+    /// Whether the file in tab `uid` holds a publication of the current call that a refusal
+    /// around it can still take back, so it isn't written yet: the file published (or holds the
+    /// branch that did), or its design, a branch of it or a branch tab of it carries the library
+    /// (a copy of the file, a branch made from it).
+    pub(crate) fn holds_pending_publication(&self, uid: u64) -> bool {
+        let pending = |doc: &Document| {
+            doc.published.as_ref().is_some_and(|p| self.version_rollback.iter().any(|k| k.published.as_ref().is_some_and(|q| Arc::ptr_eq(p, q))))
+        };
+        let of_file = |d: &DocState| d.uid == uid || d.branch_of.as_ref().is_some_and(|(m, _)| *m == uid);
+        self.version_rollback.iter().any(|k| k.uid == uid || k.file == uid)
+            || self.docs.iter().any(|d| of_file(d) && pending(d.document_itself()))
+            || self.docs.iter().find(|d| d.uid == uid).is_some_and(|d| d.branches.iter().any(|b| pending(&b.head)))
     }
 
     /// Put back the version histories kept since `mark`, newest first (a command or group failed).
@@ -578,13 +587,8 @@ impl Session {
             if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == kept.uid) {
                 ds.restore_version_state(kept.state);
             }
-            if let Some(k) = kept.branch
-                && let Some(m) = self.docs.iter_mut().find(|d| d.uid == k.main)
-            {
-                if let Some(b) = m.branches_mut().iter_mut().find(|b| b.id == k.id) {
-                    (b.head, b.versions) = (k.head, k.versions);
-                }
-                m.versions_changed = k.changed;
+            if let Some(f) = self.docs.iter_mut().find(|d| d.uid == kept.file) {
+                (f.branches, f.versions_changed) = (kept.branches, kept.changed);
             }
         }
     }

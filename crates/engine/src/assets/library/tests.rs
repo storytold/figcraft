@@ -735,6 +735,20 @@ fn a_refused_publication_changes_neither_library_nor_history() {
     assert_eq!(s.docs.len(), 1);
     assert_eq!(state(&s), before);
     assert!(!path.exists());
+    // A branch made from the publication goes with it.
+    let branches = ex(&mut s, "branch.list", json!({}));
+    let branch = json!({"command": "branch.create", "params": {"name": "Explore"}});
+    assert!(s.execute("command.batch", &json!({"commands": [step, branch, invalid]})).is_err());
+    assert_eq!(ex(&mut s, "branch.list", json!({})), branches);
+    assert_eq!(state(&s), before);
+    // Another file, which holds nothing of the publication, saves.
+    let mut t = Session::new();
+    kit(&mut t);
+    ex(&mut t, "file.new", json!({"name": "Other"}));
+    ex(&mut t, "doc.switch", json!({"index": 0}));
+    let other = json!({"command": "doc.switch", "params": {"index": 1}});
+    ex(&mut t, "command.batch", json!({"commands": [step, other, save]}));
+    assert!(path.exists());
     // An export carries no publication: it goes through.
     let fig = d.join("kit.fig");
     let export = json!({"command": "file.saveAs", "params": {"path": path_str(&fig)}});
