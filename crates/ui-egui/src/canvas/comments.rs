@@ -571,9 +571,10 @@ pub fn start_draft_on(app: &mut FigApp, x: f64, y: f64, area: Option<[f64; 2]>) 
 // ---------------------------------------------------------------------------------------------
 // Composer and thread popover.
 
-/// Where the frame number a comment field last had the keyboard on is kept.
-fn field_keys_id() -> Id {
-    Id::unique("comment_field_keys")
+/// Where the frame number a comment field last had the keyboard on is kept: per window, as each
+/// counts its own frames.
+fn field_keys_id(ctx: &egui::Context) -> Id {
+    Id::unique("comment_field_keys").with(ctx.viewport_id())
 }
 
 /// The reply field's id for a thread.
@@ -644,8 +645,8 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
             if resp.has_focus() {
                 cursor = out.cursor_range.map(|r| r.primary.index.0);
                 // Read before `data_mut`, which holds the context's lock.
-                let frame = ctx.cumulative_frame_nr();
-                ctx.data_mut(|d| d.insert_temp(field_keys_id(), frame));
+                let (key, frame) = (field_keys_id(&ctx), ctx.cumulative_frame_nr());
+                ctx.data_mut(|d| d.insert_temp(key, frame));
             }
             let (br, bresp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
             let ready = !text.trim().is_empty();
@@ -661,10 +662,10 @@ fn composer(ui: &mut Ui, id: Id, text: &mut String, hint: &str, people: &[String
         });
     });
     // The @mention picker for what's typed now (kept while nothing has the focus: a click on a
-    // name takes it from the field for a moment).
+    // name takes it from the field for a moment; gone once anything else has it, the canvas too).
     let found = cursor.and_then(|c| mention_query(text, c)).filter(|r| pick.dismissed != Some((id, r.0)));
     let names = found.map(|r| mention_matches(people, text.get(r.0 + 1..r.1).unwrap_or(""), me)).unwrap_or_default();
-    let elsewhere = cursor.is_none() && crate::a11y::field_focused(ui.ctx());
+    let elsewhere = cursor.is_none() && ctx.memory(|m| m.focused().is_some_and(|f| f != id));
     match found {
         Some(r) if !names.is_empty() => {
             if pick.field != Some(id) || pick.range.0 != r.0 {
@@ -973,12 +974,12 @@ pub(crate) fn popover_frame(t: &Tokens) -> egui::Frame {
 
 /// Escape: ends an edit, else closes the open thread or the draft (an open @mention picker takes
 /// it first, and so does a text or vector edit on the canvas while no comment field has the
-/// keyboard). True when they closed.
-fn escape(app: &mut FigApp, ctx: &egui::Context) -> bool {
+/// keyboard; only in the `editor`, whose canvas takes that Escape). True when they closed.
+fn escape(app: &mut FigApp, ctx: &egui::Context, editor: bool) -> bool {
     // A comment field had the keyboard last frame: egui lets go of it on Escape before this runs.
-    let frame = ctx.cumulative_frame_nr();
-    let typing = ctx.text_edit_focused() || ctx.data(|d| d.get_temp::<u64>(field_keys_id())).is_some_and(|f| f + 1 >= frame);
-    let designing = !typing && app.session.ds().is_ok_and(|d| d.text_edit.is_some() || d.vector_edit.is_some());
+    let (key, frame) = (field_keys_id(ctx), ctx.cumulative_frame_nr());
+    let typing = ctx.text_edit_focused() || ctx.data(|d| d.get_temp::<u64>(key)).is_some_and(|f| f + 1 >= frame);
+    let designing = editor && !typing && app.session.ds().is_ok_and(|d| d.text_edit.is_some() || d.vector_edit.is_some());
     let cu = &mut app.ui.comments;
     if (cu.open.is_none() && cu.draft.is_none())
         || cu.mention.active()
@@ -1039,7 +1040,7 @@ fn draft_composer(app: &mut FigApp, ctx: &egui::Context, at: Pos2, bounds: Rect,
 
 /// The thread popover and the draft composer, floating next to their pins on the canvas.
 pub fn popovers(app: &mut FigApp, ctx: &egui::Context) {
-    if escape(app, ctx) {
+    if escape(app, ctx, true) {
         return;
     }
     let canvas = app.canvas.rect;
@@ -1076,7 +1077,11 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     let mut act: Option<Act> = None;
     let cx = ThreadCtx { c: &c, me: &me, people: &people };
     let aside = app.ui.comments.aside;
-    let at = aside.unwrap_or_else(|| popover_pos(anchor, bounds));
+    // A moved window stays whole inside `bounds` as they are now (a panel widened since): at its
+    // last size, while the moved place is kept for when there's room again.
+    let inside = |p: Pos2, size: Vec2| p.clamp(bounds.min, (bounds.max - size).max(bounds.min));
+    let last = ctx.memory(|m| m.area_rect(Id::unique("comment_thread"))).map_or(vec2(POPOVER_W, 32.0), |r| r.size());
+    let at = aside.map_or_else(|| popover_pos(anchor, bounds), |p| inside(p, last));
     let mut moved_to: Option<Pos2> = None;
     let mut asked = false;
     let shown = egui::Area::new(Id::unique("comment_thread"))
@@ -1176,8 +1181,7 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     // Move aside keeps it open even when it already shows in that corner.
     if let Some(p) = moved_to.filter(|p| asked || *p != shown.min) {
         // Kept inside `bounds` as it is now, so what shows is where it is.
-        let max = (bounds.max - shown.size()).max(bounds.min);
-        app.ui.comments.aside = Some(p.clamp(bounds.min, max));
+        app.ui.comments.aside = Some(inside(p, shown.size()));
     }
     match act {
         Some(Act::Close) => app.ui.comments.close(),
@@ -1505,7 +1509,7 @@ fn threads(app: &mut FigApp, ui: &mut Ui, frames: Option<&[NodeId]>) -> Option<u
 /// presenter shows comments, and the open thread's popover (read and reply), kept inside `bounds`
 /// (the player, beside the comments sidebar).
 pub fn presenter(app: &mut FigApp, ctx: &egui::Context, frame: NodeId, place: crate::present::Place, clip: Rect, bounds: Rect) {
-    if escape(app, ctx) {
+    if escape(app, ctx, false) {
         return;
     }
     let bounds = popover_bounds(bounds, ctx.content_rect());

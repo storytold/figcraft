@@ -393,6 +393,73 @@ fn a_thread_dropped_at_the_canvas_bottom_moves_with_its_header_from_where_it_sho
     assert!((low.min.y - up.min.y - 40.0).abs() < 1.0, "{low:?} -> {up:?}");
 }
 
+/// A thread by Sam at page (100, 100), opened and moved aside with More › Move aside.
+fn thread_moved_aside() -> (Ui, u64) {
+    let mut s = Session::new();
+    let c = add(&mut s, 100.0, 100.0, "Hello", "Sam");
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    click_pin(&mut u, 100.0, 100.0);
+    let beside = popover(&u);
+    let more = labelled(&mut u, "More", beside);
+    click(&mut u, more.center());
+    let item = labelled(&mut u, "Move aside", egui::Rect::EVERYTHING);
+    click(&mut u, item.center());
+    (u, c)
+}
+
+#[test]
+fn a_click_on_the_canvas_dismisses_the_mention_names_of_a_thread_moved_aside() {
+    let (mut u, c) = thread_moved_aside();
+    let field = u.ctx.read_response(crate::comments::reply_id(c)).expect("the reply field shows").rect;
+    click(&mut u, field.center());
+    u.frame(vec![Event::Text("@S".into())]);
+    u.frame(vec![]);
+    assert!(u.app.ui.comments.mention.active(), "names are offered");
+    let p = u.app.to_screen(-200.0, 200.0);
+    click(&mut u, p);
+    assert!(!u.app.ui.comments.mention.active(), "the canvas took the keyboard: no names");
+    assert_eq!(comments(&u)["open"], c, "and the thread stays");
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    assert_eq!(comments(&u)["open"], Value::Null, "Escape closes it");
+}
+
+#[test]
+fn a_thread_moved_aside_stays_whole_on_a_canvas_that_narrows() {
+    let (mut u, c) = thread_moved_aside();
+    let wide = popover(&u);
+    u.size.x -= 300.0;
+    u.frames(3, Vec::new);
+    let canvas = u.app.canvas.rect;
+    let now = popover(&u);
+    assert!(canvas.max.x < wide.max.x, "the canvas narrowed past it: {canvas:?} vs {wide:?}");
+    assert!(canvas.contains_rect(now.shrink(0.5)), "{now:?} inside {canvas:?}");
+    assert_eq!(comments(&u)["open"], c);
+    // A click on the canvas still leaves it open: it is still aside.
+    let p = u.app.to_screen(-200.0, 200.0);
+    click(&mut u, p);
+    assert_eq!(comments(&u)["open"], c);
+}
+
+#[test]
+fn escape_in_the_presenter_closes_its_thread_while_the_editor_edits_text() {
+    let mut s = Session::new();
+    let f = id(&s.execute("node.create", &json!({"type": "frame", "x": 0, "y": 0, "width": 400, "height": 300})).unwrap());
+    let label = id(&s.execute("text.create", &json!({"text": "Edit me", "x": 900, "y": 900})).unwrap());
+    let c = add(&mut s, 100.0, 100.0, "On the frame", "Sam");
+    let mut u = Ui::new(s);
+    u.run("proto.present", json!({"start": f}));
+    key(&mut u, Key::C, Modifiers::SHIFT);
+    click(&mut u, presented_min() + vec2(100.0, 100.0) + vec2(14.0, -14.0));
+    assert_eq!(comments(&u)["open"], c);
+    figcraft_engine::textedit::begin(&mut u.app.session, label, Some(0), false).unwrap();
+    u.frame(vec![]);
+    // The edit is in the editor, which can't take the presenter's keys.
+    key(&mut u, Key::Escape, Modifiers::NONE);
+    assert_eq!(comments(&u)["open"], Value::Null, "Escape closed the thread");
+    assert!(u.app.ui.present.is_some(), "and not the presentation");
+}
+
 #[test]
 fn move_aside_in_the_threads_menu_moves_it_without_a_drag() {
     let mut s = Session::new();
