@@ -179,14 +179,14 @@ fn an_instances_context_menu_swaps_to_a_component_in_its_mains_frame() {
     let steps = u.app.session.ds().unwrap().history.undo.len();
     crate::component_swap_default_tests::click(&mut u, row("Check").expect("the other icon in the frame is offered"));
     let main = |u: &Ui| match u.app.session.doc().unwrap().node(inst).unwrap().kind {
-        figcraft_doc::NodeKind::Instance { component, .. } => component,
-        _ => unreachable!(),
+        figcraft_doc::NodeKind::Instance { component, .. } => Some(component),
+        _ => None,
     };
-    assert_eq!(main(&u), check, "the instance swaps to it");
+    assert_eq!(main(&u), Some(check), "the instance swaps to it");
     assert!(u.app.ui.context_menu.is_none(), "the menu closes");
     assert_eq!(u.app.session.ds().unwrap().history.undo.len(), steps + 1, "in one undo step");
     u.app.session.undo().unwrap();
-    assert_eq!(main(&u), arrow, "undo swaps it back");
+    assert_eq!(main(&u), Some(arrow), "undo swaps it back");
 }
 
 #[test]

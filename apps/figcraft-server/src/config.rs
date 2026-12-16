@@ -233,7 +233,7 @@ impl Config {
         if self.operator_contact.trim().is_empty() {
             out.push("open_publish is on but operator_contact is empty: people can't reach you about abuse; set it (and terms_url)".into());
         }
-        let behind_proxy = self.public().ok().flatten().is_some_and(|e| e.secure) || self.addr().is_ok_and(|a| a.ip().is_loopback());
+        let behind_proxy = matches!(self.public(), Ok(Some(e)) if e.secure) || self.addr().is_ok_and(|a| a.ip().is_loopback());
         if behind_proxy && self.trusted_proxy.as_deref().is_none_or(|p| p.trim().is_empty()) {
             out.push(
                 "open_publish is on without trusted_proxy: behind a reverse proxy every client counts as the proxy's address, so one person's limits stop everyone; set trusted_proxy = \"127.0.0.1\"".into(),
@@ -356,9 +356,15 @@ impl Config {
                 max_files_per_ip: self.max_files_per_ip,
                 max_bytes_per_ip: mib(self.max_mb_per_ip),
                 // `check` refused anything else before the store is made.
-                team: self.team().ok().flatten(),
+                team: self.team().unwrap_or_else(|e| {
+                    log::warn!("ignoring team_files: {e}");
+                    None
+                }),
                 team_publish: self.team_publish,
-                web: self.web().unwrap_or_default(),
+                web: self.web().unwrap_or_else(|e| {
+                    log::warn!("ignoring web_url: {e}");
+                    String::new()
+                }),
                 abuse: AbuseConfig {
                     open: self.open_publish,
                     connects_per_minute: self.connects_per_minute,
@@ -409,7 +415,14 @@ impl Config {
     /// client and for everyone and those waiting for the hub are bounded, one-shot requests leave
     /// an eighth of the connections to sessions and are dropped after 20 idle seconds.
     pub fn net(&self) -> NetLimits {
-        let base = NetLimits { max_connections: self.max_connections, trusted_proxy: self.proxy().ok().flatten(), ..NetLimits::default() };
+        let base = NetLimits {
+            max_connections: self.max_connections,
+            trusted_proxy: self.proxy().unwrap_or_else(|e| {
+                log::warn!("ignoring trusted_proxy: {e}");
+                None
+            }),
+            ..NetLimits::default()
+        };
         if !self.open_publish {
             let max = base.max_client_message.max(self.open_message());
             return NetLimits { max_client_message: max, max_queued_bytes: base.max_queued_bytes.max(max.saturating_add(1 << 20)), ..base };

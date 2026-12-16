@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::CommandSpec;
 use crate::devinspect::{dev_items, has_status};
 use crate::params::{boolean, get, req_targets, string, targets};
-use crate::{Result, Session, bad, spec};
+use crate::{PageView, Result, Session, bad, spec};
 
 /// Longest change reason kept.
 const MAX_NOTE: usize = 500;
@@ -45,8 +45,8 @@ pub fn specs() -> Vec<CommandSpec> {
             false,
             focus
         ),
-        spec!("dev.unfocus", "Exit focus view", "{} → {focused: false}", false, |s, _| {
-            s.ds_mut()?.focus = None;
+        spec!("dev.unfocus", "Exit focus view", "{} → {focused: false}  return to the page, centre and zoom where focus began", false, |s, _| {
+            unfocus(s)?;
             Ok(json!({"focused": false}))
         }),
     ]
@@ -134,6 +134,10 @@ fn compare(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn focus(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "dev.focus";
+    // A saved version on show keeps the live focus session as it is.
+    if s.ds()?.preview.is_some() {
+        return Err(crate::EngineError::Disabled(cmd.into(), crate::PREVIEW_READ_ONLY.into()));
+    }
     let doc = s.doc()?.clone();
     let ready: Vec<NodeId> = dev_items(&doc, Some(DevStatus::ReadyForDev), None).into_iter().map(|i| i.id).collect();
     let id = match string(p, "direction") {
@@ -160,8 +164,15 @@ fn focus(s: &mut Session, p: &Value) -> Result<Value> {
     if !has_status(&doc, id) {
         return Err(bad(cmd, "focus on a frame at the top of a page or section, or a section"));
     }
+    // Capture before selection switches pages (which forgets it); a step keeps the first one.
+    let ds = s.ds()?;
+    let entry = match ds.focused() {
+        Some(_) => ds.focus_entry,
+        None => Some(PageView { page: ds.page, cx: ds.view.cx, cy: ds.view.cy, zoom: ds.view.zoom }),
+    };
     crate::cmd::edit::select_and_page(s, vec![id])?;
     let ds = s.ds_mut()?;
+    ds.focus_entry = entry;
     ds.focus = Some(id);
     if let Some(b) = ds.doc.world_bounds(id) {
         // Fitted below the focus view's bar.
@@ -175,4 +186,26 @@ fn focus(s: &mut Session, p: &Value) -> Result<Value> {
     let name = doc.node(id).map(|n| n.name.clone()).unwrap_or_default();
     let index = ready.iter().position(|r| *r == id);
     Ok(json!({"id": id, "name": name, "page": doc.page_of(id), "index": index, "count": ready.len()}))
+}
+
+pub(crate) fn unfocus(s: &mut Session) -> Result<()> {
+    let ds = s.ds_mut()?;
+    // A version preview suspends focus view; the live session waits for the preview to end.
+    if ds.preview.is_some() {
+        return Ok(());
+    }
+    let active = ds.focused().is_some();
+    ds.focus = None;
+    if let Some(PageView { page, cx, cy, zoom }) = ds.focus_entry.take()
+        && active
+        && ds.doc.pages.contains(&page)
+        && !ds.doc.is_divider(page)
+    {
+        (ds.view.cx, ds.view.cy, ds.view.zoom) = (cx, cy, zoom);
+        if ds.page != page {
+            ds.page = page;
+            s.set_selection(vec![]);
+        }
+    }
+    Ok(())
 }
