@@ -3,7 +3,8 @@
 //! clicked to place or dragged onto the canvas to drop an instance into the frame or auto layout slot under the pointer
 //! (with Alt held, onto an instance to swap it), and styles (click to apply to the selection), for
 //! this file, for every enabled library and for the built-in ones (under a heading of their own),
-//! with a "Library updates available" banner. The
+//! or for the one of them chosen under the search field, with a "Library updates available"
+//! banner. The
 //! libraries view publishes this file as a library (to the file, or to its server for the team,
 //! with how other files use it), enables library files and team libraries (by a share link), and
 //! swaps one library for another. The design-system map view ([`super::design_map`]) shows which
@@ -148,9 +149,14 @@ struct Section {
     styles: Vec<StyleRow>,
 }
 
-/// What the panel lists; rebuilt only when the document, the search or a library changes.
+/// What a listing was built from: the revision, the search, the one source shown (None: all) and
+/// the libraries' fingerprint.
+type ListingKey = (u64, String, Option<Source>, u64);
+
+/// What the panel lists; rebuilt only when the document, the search, the source filter or a
+/// library changes.
 struct Listing {
-    key: (u64, String, u64),
+    key: ListingKey,
     local: Vec<Folder>,
     local_styles: Vec<StyleRow>,
     libraries: Vec<Section>,
@@ -288,20 +294,29 @@ fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
     h.finish()
 }
 
-fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64)) -> Listing {
-    let local = library::local_components(doc)
+/// What the panel lists for search `q`, from every source or, with `only`, from that one alone
+/// (the update count still covers every library).
+fn build_listing(app: &FigApp, doc: &Document, q: &str, only: Option<&Source>, key: ListingKey) -> Listing {
+    let shows = |s: &Source| only.is_none_or(|o| o == s);
+    let local = shows(&Source::Local);
+    let local_tiles = library::local_components(doc)
         .into_iter()
+        .filter(|_| local)
         .filter_map(|id| doc.node(id).and_then(|n| Tile::found(doc, id, &n.name, matches!(n.kind, NodeKind::ComponentSet { .. }), q)))
         .collect();
-    let local_styles = library::local_styles(doc).filter(|s| matches(&s.name, q)).map(StyleRow::of).collect();
+    let local_styles = library::local_styles(doc).filter(|s| local && matches(&s.name, q)).map(StyleRow::of).collect();
     let mut updates = 0;
     let mut libraries = Vec::new();
     for l in library::listed_links(doc) {
+        let shown = shows(&Source::Library(l.id.clone()));
         let builtin = is_builtin_link(&l.path);
         let mut sec = Section { id: l.id.clone(), name: l.name.clone(), builtin, doc: None, error: None, tiles: Vec::new(), styles: Vec::new() };
         match app.session.libraries.cached(&l.path) {
             Some(Ok(lib)) if lib.manifest.id == l.id => {
                 updates += library::pending(doc, lib).count();
+                if !shown {
+                    continue;
+                }
                 let m = &lib.manifest;
                 sec.name = m.name.clone();
                 sec.tiles = foldered(
@@ -316,12 +331,12 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64))
             Some(Err(e)) => sec.error = Some(e.to_string()),
             None => {}
         }
-        // While searching, libraries without a match stay out of the way.
-        if q.is_empty() || !sec.tiles.is_empty() || !sec.styles.is_empty() {
+        // While searching, libraries without a match stay out of the way, unless it is the one chosen.
+        if shown && (q.is_empty() || only.is_some() || !sec.tiles.is_empty() || !sec.styles.is_empty()) {
             libraries.push(sec);
         }
     }
-    Listing { key, local: foldered("", local), local_styles, libraries, updates }
+    Listing { key, local: foldered("", local_tiles), local_styles, libraries, updates }
 }
 
 /// Re-read enabled library files that changed on disk (throttled), every logic tick whether or not
@@ -390,6 +405,37 @@ fn search_row(app: &mut FigApp, ui: &mut Ui, w: f32) -> String {
         app.ui.design_map = true;
     }
     filter.trim().to_lowercase()
+}
+
+/// The library choice under the search field: every source, this file or one listed library;
+/// returns the one chosen (None: all). A chosen library that is no longer listed falls back to all.
+fn source_row(ui: &mut Ui, doc: &Document, w: f32) -> Option<Source> {
+    let id = Id::unique("asset_source_filter");
+    let links: Vec<(Source, &str)> = library::listed_links(doc).map(|l| (Source::Library(l.id.clone()), l.name.as_str())).collect();
+    let mut chosen: Option<Source> = ui.data(|d| d.get_temp(id)).filter(|s: &Source| *s == Source::Local || links.iter().any(|(l, _)| l == s));
+    let all = tr("All libraries");
+    let options: Vec<(Option<Source>, &str)> =
+        [(None, all), (Some(Source::Local), tr("This file"))].into_iter().chain(links.iter().map(|(s, n)| (Some(s.clone()), *n))).collect();
+    let label = options.iter().find(|(s, _)| *s == chosen).map_or(all, |(_, n)| *n).to_string();
+    start_row(ui, |ui| {
+        let resp = crate::widgets::start_dropdown(ui, &label, (w - PAD * 2.0).max(40.0), Some(Icon::Library));
+        crate::a11y::combo(&resp, tr("Library"), &label, crate::a11y::menu_open(&resp));
+        crate::right::menu_popup(&resp).show(|ui| {
+            for (s, n) in &options {
+                if crate::right::menu_check(ui, *s == chosen, n, "") {
+                    chosen = s.clone();
+                    ui.close();
+                }
+            }
+        });
+    });
+    ui.data_mut(|d| match &chosen {
+        Some(s) => d.insert_temp(id, s.clone()),
+        None => {
+            d.remove::<Source>(id);
+        }
+    });
+    chosen
 }
 
 /// "Library updates available" with a button that pulls them in.
@@ -707,12 +753,14 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let doc = ds.doc.clone();
     let revision = ds.revision;
     let q = search_row(app, ui, w);
-    let key = (revision, q.clone(), libraries_key(app, &doc));
+    let only = source_row(ui, &doc, w);
+    let local = only.as_ref().is_none_or(|s| *s == Source::Local);
+    let key = (revision, q.clone(), only.clone(), libraries_key(app, &doc));
     let listing_id = Id::unique("asset_listing");
     let listing = match ui.data(|d| d.get_temp::<Arc<Listing>>(listing_id)) {
         Some(l) if l.key == key => l,
         _ => {
-            let l = Arc::new(build_listing(app, &doc, &q, key));
+            let l = Arc::new(build_listing(app, &doc, &q, only.as_ref(), key));
             ui.data_mut(|d| d.insert_temp(listing_id, l.clone()));
             l
         }
@@ -729,26 +777,30 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let collapsed: HashSet<String> = ui.data(|d| d.get_temp(collapsed_id)).unwrap_or_default();
     let mut act = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        title(ui, w, tr("Local components"));
-        if listing.local.is_empty() {
-            if q.is_empty() {
-                let keys = crate::toolbar::pretty_shortcut(crate::shortcuts::shortcut("component.create").unwrap_or(""));
-                hint(ui, &trf("No components yet. Select layers and press {keys}.", &[("keys", &keys)]));
-            } else {
-                hint(ui, tr("No matching components"));
+        if local {
+            title(ui, w, tr("Local components"));
+            if listing.local.is_empty() {
+                if q.is_empty() {
+                    let keys = crate::toolbar::pretty_shortcut(crate::shortcuts::shortcut("component.create").unwrap_or(""));
+                    hint(ui, &trf("No components yet. Select layers and press {keys}.", &[("keys", &keys)]));
+                } else {
+                    hint(ui, tr("No matching components"));
+                }
             }
-        }
-        folders(ui, w, &Source::Local, &listing.local, !q.is_empty(), &collapsed, &thumbs, &mut wanted, &mut act);
-        crate::widgets::separator(ui);
-        ui.add_space(4.0);
-        title(ui, w, tr("Local styles"));
-        if listing.local_styles.is_empty() {
-            hint(ui, if q.is_empty() { tr("No styles yet.") } else { tr("No matching styles") });
-        }
-        style_rows(ui, w, &Source::Local, &listing.local_styles, &mut act);
-        let mut builtin_titled = false;
-        for sec in &listing.libraries {
+            folders(ui, w, &Source::Local, &listing.local, !q.is_empty(), &collapsed, &thumbs, &mut wanted, &mut act);
             crate::widgets::separator(ui);
+            ui.add_space(4.0);
+            title(ui, w, tr("Local styles"));
+            if listing.local_styles.is_empty() {
+                hint(ui, if q.is_empty() { tr("No styles yet.") } else { tr("No matching styles") });
+            }
+            style_rows(ui, w, &Source::Local, &listing.local_styles, &mut act);
+        }
+        let mut builtin_titled = false;
+        for (i, sec) in listing.libraries.iter().enumerate() {
+            if local || i > 0 {
+                crate::widgets::separator(ui);
+            }
             ui.add_space(4.0);
             if sec.builtin && !builtin_titled {
                 builtin_titled = true;
@@ -768,6 +820,9 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             if sec.doc.is_none() {
                 hint(ui, tr("Reading the library…"));
                 continue;
+            }
+            if !q.is_empty() && sec.tiles.is_empty() && sec.styles.is_empty() {
+                hint(ui, tr("No matching assets"));
             }
             let src = Source::Library(sec.id.clone());
             folders(ui, w, &src, &sec.tiles, !q.is_empty(), &collapsed, &thumbs, &mut wanted, &mut act);
@@ -1501,7 +1556,9 @@ mod tests {
     use figcraft_engine::Session;
     use serde_json::{Value, json};
 
-    use super::build_listing;
+    use figcraft_doc::NodeId;
+
+    use super::{Source, build_listing, place};
     use crate::layers_drag_tests::Ui;
 
     fn ok(s: &mut Session, cmd: &str, p: Value) -> Value {
@@ -1519,9 +1576,50 @@ mod tests {
     /// The names of the local and library components search `q` lists.
     fn found(u: &Ui, q: &str) -> (Vec<String>, Vec<String>) {
         let doc = u.app.session.doc().unwrap();
-        let l = build_listing(&u.app, doc, q, (0, q.to_string(), 0));
+        let l = build_listing(&u.app, doc, q, None, (0, q.to_string(), None, 0));
         let names = |f: &[super::Folder]| f.iter().flat_map(|f| f.tiles.iter().map(|t| t.name.clone())).collect();
         (names(&l.local), l.libraries.iter().flat_map(|s| names(&s.tiles)).collect())
+    }
+
+    /// The (library id, component) of every component search `q` lists from `only`, and the
+    /// number of local components it lists.
+    fn library_hits(u: &Ui, q: &str, only: Option<&Source>) -> (Vec<(String, NodeId)>, usize) {
+        let doc = u.app.session.doc().unwrap();
+        let l = build_listing(&u.app, doc, q, only, (0, q.to_string(), only.cloned(), 0));
+        let hits = l.libraries.iter().flat_map(|s| s.tiles.iter().flat_map(|f| f.tiles.iter().map(|t| (s.id.clone(), t.id)))).collect();
+        (hits, l.local.iter().map(|f| f.tiles.len()).sum())
+    }
+
+    #[test]
+    fn a_chosen_library_alone_lists_and_inserts_its_search_matches() {
+        let dir = std::env::temp_dir().join(format!("figcraft-asset-library-filter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new();
+        component(&mut s, "Badge", "");
+        let mut ids = Vec::new();
+        for kit in ["one", "two"] {
+            let path = dir.join(format!("{kit}.figcraft")).to_string_lossy().into_owned();
+            let mut k = Session::new();
+            component(&mut k, "Badge", "");
+            ids.push(ok(&mut k, "library.publish", json!({}))["id"].as_str().unwrap().to_string());
+            ok(&mut k, "file.saveAs", json!({"path": path}));
+            ok(&mut s, "library.add", json!({"path": path}));
+            s.libraries.load(&path).unwrap();
+        }
+        let mut u = Ui::new(s);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_ne!(ids[0], ids[1]);
+
+        let second = Source::Library(ids[1].clone());
+        let (hits, local) = library_hits(&u, "badge", Some(&second));
+        assert_eq!((hits.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(), local), (vec![ids[1].as_str()], 0), "only the second library");
+        let (all, local) = library_hits(&u, "badge", None);
+        assert!(ids.iter().all(|i| all.iter().any(|(l, _)| l == i)) && local == 1, "all libraries again: {all:?}");
+        assert_eq!(u.app.session.doc().unwrap().libraries.enabled.len(), 2, "both stay enabled");
+
+        place(&mut u.app, &second, hits[0].1, 0.0, 0.0);
+        let imported = &u.app.session.doc().unwrap().libraries.components;
+        assert!(!imported.is_empty() && imported.iter().all(|c| c.library == ids[1]), "inserted from the second library");
     }
 
     #[test]
