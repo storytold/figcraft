@@ -790,11 +790,17 @@ pub fn status(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
         let changed = doc.node(*id).is_some_and(|n| n.has_dev_change());
         let ds = app.session.ds().ok();
         let focused = ds.and_then(figcraft_engine::DocState::focused) == Some(*id);
+        let previewing = ds.is_some_and(|d| d.preview.is_some());
         // Unchanged since it was marked (or not ready for dev): compared with the newest saved version.
         let newest = ds.and_then(|d| d.versions.last()).map(|v| v.id.clone()).filter(|_| !changed);
         row(ui, 32.0, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if !focused && widgets::button(ui, tr("Focus view"), false, true).on_hover_text(tr("Show only this on the canvas")).clicked() {
+            if !focused
+                && widgets::button(ui, tr("Focus view"), false, !previewing)
+                    .on_hover_text(tr("Show only this on the canvas"))
+                    .on_disabled_hover_text(tr("Go back to the current version to use focus view"))
+                    .clicked()
+            {
                 app.run("dev.focus", json!({"id": id}));
             }
             let completed = doc.node(*id).is_some_and(|n| n.dev_status == DevStatus::Completed);
@@ -1238,6 +1244,8 @@ pub fn ready_list(app: &mut FigApp, ui: &mut Ui) {
         return;
     }
     let (mut go, mut focus) = (None, None);
+    // A saved version on show has no focus view.
+    let previewing = app.session.ds().is_ok_and(|d| d.preview.is_some());
     for item in &app.ui.dev.ready {
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
         let resp = resp.tip(trf("Go to {name}", &[("name", &item.name)]));
@@ -1263,8 +1271,8 @@ pub fn ready_list(app: &mut FigApp, ui: &mut Ui) {
         }
         // Hovered: a button to open it in the focus view, over the page name.
         let focus_r = Rect::from_center_size(pos2(r.max.x - PAD - 10.0, r.center().y), vec2(22.0, 22.0));
-        let over_focus = ui.rect_contains_pointer(focus_r);
-        if resp.hovered() || over_focus {
+        let over_focus = !previewing && ui.rect_contains_pointer(focus_r);
+        if !previewing && (resp.hovered() || over_focus) {
             ui.painter().rect_filled(
                 Rect::from_min_max(pos2(focus_r.min.x - 4.0, r.min.y + 2.0), pos2(r.max.x - 8.0, r.max.y - 2.0)),
                 CornerRadius::same(5),

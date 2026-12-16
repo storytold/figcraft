@@ -187,6 +187,7 @@ fn a_version_preview_suspends_focus_on_a_frame_it_also_holds() {
     assert_eq!(focused(&s), None, "the preview shows no focus view");
     s.escape().unwrap();
     ex(&mut s, "dev.unfocus", json!({}));
+    assert!(s.execute("dev.focus", &json!({"id": a})).is_err(), "the preview's frames don't open in focus view");
     assert_eq!(s.page().unwrap(), second, "the preview stays where it was");
     ex(&mut s, "version.exitPreview", json!({}));
     assert_eq!(focused(&s), Some(b));

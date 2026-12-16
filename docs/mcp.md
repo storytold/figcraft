@@ -3285,8 +3285,8 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   control return to the page, centre and zoom where focus began, even after stepping to other pages
   (the current view stays when that page was deleted); going to another page by hand (the Pages
   list, selecting a layer there such as a Ready for dev row, opening a comment, undo) ends focus where it is,
-  and the next focus starts from the view then. Viewing a saved version suspends focus view (and
-  `dev.unfocus` leaves it be); Back to current version brings it back. The app shows a bar with the frame's name
+  and the next focus starts from the view then. Viewing a saved version suspends focus view
+  (`dev.focus` is refused and `dev.unfocus` leaves it be); Back to current version brings it back. The app shows a bar with the frame's name
   and status, Compare changes, previous / next and exit; `inspect_ui` reports `devFocus`.
 
 ### Effects
