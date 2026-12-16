@@ -176,7 +176,12 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     }
     if let Some(key) = run {
         app.ui.palette = None;
-        run_action(app, &key);
+        // Option (macOS) or Ctrl held while confirming a component swaps the selected instance.
+        let swap =
+            ctx.input(|i| if crate::shortcuts::platform() == figcraft_engine::keymap::Platform::Mac { i.modifiers.alt } else { i.modifiers.ctrl });
+        if !(swap && swap_selected(app, &key)) {
+            run_action(app, &key);
+        }
         return;
     }
     app.ui.palette = if close { None } else { Some(q) };
@@ -284,6 +289,20 @@ pub(crate) fn run_action(app: &mut FigApp, key: &str) {
             app.run("style.apply", json!({ "style": style }));
         }
     }
+}
+
+/// Swap the one selected instance to the local component a `component:<node>` row names, in place
+/// (one undo step). False when the row is no local component or the selection no single instance:
+/// the row then runs as usual.
+fn swap_selected(app: &mut FigApp, key: &str) -> bool {
+    let Some(n) = key.strip_prefix("component:").and_then(|n| n.parse::<u64>().ok()) else { return false };
+    let Ok(doc) = app.session.doc() else { return false };
+    let &[id] = app.session.selection().as_slice() else { return false };
+    if !doc.node(id).is_some_and(|node| matches!(node.kind, figcraft_doc::NodeKind::Instance { .. })) {
+        return false;
+    }
+    app.run("instance.swap", json!({ "ids": [id.0], "component": n }));
+    true
 }
 
 /// What a command row's context menu does to the command's shortcut.
