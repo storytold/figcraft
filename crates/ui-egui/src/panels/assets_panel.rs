@@ -729,29 +729,42 @@ fn upright(doc: &Document, id: NodeId) -> Document {
     out
 }
 
-fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) {
+/// Whether `src` still holds the snapshot `shown` was previewed from: `library.place` reads the
+/// library file again, so a publication saved since the last refresh would place something unseen.
+fn still_shown(app: &mut FigApp, src: &Source, shown: &Arc<Document>) -> bool {
+    let Source::Library(lib) = src else { return true };
+    let Some(path) = app.session.doc().ok().and_then(|d| library::listed_links(d).find(|l| l.id == *lib).map(|l| l.path.clone())) else {
+        return false;
+    };
+    // A file saved moments ago is read again on every load, so the same content can come back anew.
+    app.session.load_library(&path).is_ok_and(|l| Arc::ptr_eq(&l.doc, shown) || *l.doc == **shown)
+}
+
+/// Show the variant preview; on Insert, `act` places the chosen variant and the snapshot it was
+/// chosen from is returned.
+fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) -> Option<Arc<Document>> {
     let id = Id::unique("asset_preview");
     let opening = matches!(act, Some(Act::Preview(..)));
     let mut p = if let Some(Act::Preview(src, set)) = act {
         let tile = (src.clone(), *set);
-        let Some((_, file)) = sources.first() else { return };
+        let (_, file) = sources.first()?;
         let (src, set) = match imported_set(file, src, *set) {
             Some(local) => (Source::Local, local),
             None => (src.clone(), *set),
         };
-        let Some((_, doc)) = sources.iter().find(|(s, _)| *s == src) else { return };
-        let Some(variant) = figcraft_engine::components::default_variant(doc, set) else { return };
+        let (_, doc) = sources.iter().find(|(s, _)| *s == src)?;
+        let variant = figcraft_engine::components::default_variant(doc, set)?;
         Preview { tile, src, doc: doc.clone(), set, variant, image: None }
     } else {
-        let Some(p) = ui.data(|d| d.get_temp::<Preview>(id)) else { return };
+        let p = ui.data(|d| d.get_temp::<Preview>(id))?;
         if !sources.iter().any(|(s, doc)| *s == p.src && Arc::ptr_eq(doc, &p.doc)) {
             ui.data_mut(|d| d.remove::<Preview>(id));
-            return;
+            return None;
         }
         p
     };
     let doc = &p.doc;
-    let Some(set) = doc.node(p.set) else { return };
+    let set = doc.node(p.set)?;
     let response = egui::Modal::new(id).show(ui.ctx(), |ui| {
         let screen = ui.ctx().content_rect();
         ui.set_width((screen.width() - 32.0).clamp(0.0, 320.0));
@@ -799,10 +812,12 @@ fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) 
         ui.memory_mut(|m| m.request_focus(Id::unique(("asset", &p.tile.0, p.tile.1.0))));
         if insert {
             *act = Some(Act::Place(p.src, p.variant));
+            return Some(p.doc);
         }
     } else {
         ui.data_mut(|d| d.insert_temp(id, p));
     }
+    None
 }
 
 /// Draw the Assets panel: repaint every `LIBRARY_REFRESH` while the file has libraries (so a
@@ -898,11 +913,14 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let drag = ui.data(|d| d.get_temp::<AssetDrag>(drag_id()));
     let tex = drag.as_ref().and_then(|d| thumbs.map.get(&(d.src.clone(), d.component)).cloned().flatten());
     ui.data_mut(|d| d.insert_temp(Id::unique("asset_thumbs"), thumbs));
-    preview(ui, &sources, &mut act);
+    let shown = preview(ui, &sources, &mut act);
     match act {
         Some(Act::Drag(d)) => ui.data_mut(|m| {
             m.insert_temp(drag_id(), d);
         }),
+        Some(Act::Place(src, _)) if shown.as_ref().is_some_and(|d| !still_shown(app, &src, d)) => {
+            app.toast(tr("The library changed since the preview opened. Open it again to see the latest version."));
+        }
         Some(Act::Place(src, id)) => {
             let (cx, cy) = app.session.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
             place(app, &src, id, cx, cy);
@@ -1631,24 +1649,63 @@ mod tests {
         s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
     }
 
-    #[test]
-    fn preview_a_variant_then_cancel_or_insert_and_undo() {
-        let mut s = Session::new();
-        let a = ok(&mut s, "frame.create", json!({"name": "Size=Small", "width": 40, "height": 40}))["id"].clone();
-        let b = ok(&mut s, "frame.create", json!({"name": "Size=Large", "x": 100, "width": 80, "height": 40}))["id"].clone();
-        let set = ok(&mut s, "component.createSet", json!({"ids": [a, b]}))["id"].clone();
-        ok(&mut s, "node.set", json!({"id": set, "props": {"name": "Size options"}}));
-        let second = s.doc().unwrap().nodes().find(|n| n.name == "Size=Large").unwrap().id;
+    /// The Assets tab of a window on `s`, read through its accessibility tree.
+    fn assets(s: Session) -> Ui {
         let mut u = Ui::new(s);
         u.app.ui.left_tab = crate::LeftTab::Assets;
         u.ctx.enable_accesskit();
-        let press = |u: &mut Ui, label: &str| {
-            u.frame(vec![]);
-            let nodes = tree(u);
-            let button = nodes.iter().find(|n| n.role() == Role::Button && n.label() == Some(label) && n.bounds().is_some()).expect(label);
-            click(u, centre(button));
-            u.frame(vec![]);
-        };
+        u
+    }
+
+    fn press(u: &mut Ui, label: &str) {
+        u.frame(vec![]);
+        let nodes = tree(u);
+        let button = nodes.iter().find(|n| n.role() == Role::Button && n.label() == Some(label) && n.bounds().is_some()).expect(label);
+        click(u, centre(button));
+        u.frame(vec![]);
+    }
+
+    /// The mains the instances in `u`'s file link to.
+    fn links(u: &Ui) -> Vec<figcraft_doc::NodeId> {
+        let doc = u.app.session.doc().unwrap();
+        doc.nodes()
+            .filter_map(|n| match n.kind {
+                figcraft_doc::NodeKind::Instance { component, .. } => Some(component),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A "Size options" set of "Size=Small" and "Size=Large" in `s`; its id.
+    fn size_set(s: &mut Session) -> Value {
+        let a = ok(s, "frame.create", json!({"name": "Size=Small", "width": 40, "height": 40}))["id"].clone();
+        let b = ok(s, "frame.create", json!({"name": "Size=Large", "x": 100, "width": 80, "height": 40}))["id"].clone();
+        let set = ok(s, "component.createSet", json!({"ids": [a, b]}))["id"].clone();
+        ok(s, "node.set", json!({"id": set, "props": {"name": "Size options"}}));
+        set
+    }
+
+    /// A file using the library `kit` publishes, saved to `path`; the file and the library's id.
+    fn using(kit: &mut Session, path: &str) -> (Session, Value) {
+        ok(kit, "library.publish", json!({}));
+        ok(kit, "file.saveAs", json!({"path": path}));
+        let mut s = Session::new();
+        let lib = ok(&mut s, "library.add", json!({"path": path}))["id"].clone();
+        s.libraries.load(path).unwrap();
+        (s, lib)
+    }
+
+    fn republish(kit: &mut Session) {
+        ok(kit, "library.publish", json!({}));
+        ok(kit, "file.save", json!({}));
+    }
+
+    #[test]
+    fn preview_a_variant_then_cancel_or_insert_and_undo() {
+        let mut s = Session::new();
+        size_set(&mut s);
+        let second = s.doc().unwrap().nodes().find(|n| n.name == "Size=Large").unwrap().id;
+        let mut u = assets(s);
         let before = u.app.session.ds().unwrap().doc.clone();
         let showing = |u: &mut Ui, label: &str| tree(u).iter().any(|n| n.role() == Role::Image && n.label() == Some(label));
         for action in ["Cancel", "Insert instance"] {
@@ -1662,18 +1719,7 @@ mod tests {
                 assert!(std::sync::Arc::ptr_eq(&before, &u.app.session.ds().unwrap().doc));
             }
         }
-        let links: Vec<_> = u
-            .app
-            .session
-            .doc()
-            .unwrap()
-            .nodes()
-            .filter_map(|n| match n.kind {
-                figcraft_doc::NodeKind::Instance { component, .. } => Some(component),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(links, [second]);
+        assert_eq!(links(&u), [second]);
         assert!(u.app.session.undo().unwrap());
         assert_eq!(u.app.session.doc().unwrap().nodes().count(), before.nodes().count());
     }
@@ -1686,48 +1732,47 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
         let mut kit = Session::new();
-        let a = ok(&mut kit, "frame.create", json!({"name": "Size=Small", "width": 40, "height": 40}))["id"].clone();
-        let b = ok(&mut kit, "frame.create", json!({"name": "Size=Large", "x": 100, "width": 80, "height": 40}))["id"].clone();
-        let set = ok(&mut kit, "component.createSet", json!({"ids": [a, b]}))["id"].clone();
-        ok(&mut kit, "node.set", json!({"id": set, "props": {"name": "Size options"}}));
-        ok(&mut kit, "library.publish", json!({}));
-        ok(&mut kit, "file.saveAs", json!({"path": path}));
-        let mut s = Session::new();
-        let lib = ok(&mut s, "library.add", json!({"path": path}))["id"].clone();
-        s.libraries.load(&path).unwrap();
+        let set = size_set(&mut kit);
+        let (mut s, lib) = using(&mut kit, &path);
         ok(&mut s, "library.place", json!({"library": lib, "component": set, "x": 0, "y": 0}));
         let huge = ok(&mut kit, "component.addVariant", json!({"ids": [set]}))["id"].clone();
         ok(&mut kit, "node.set", json!({"id": huge, "props": {"name": "Size=Huge"}}));
-        ok(&mut kit, "library.publish", json!({}));
-        ok(&mut kit, "file.save", json!({}));
-        s.libraries.load(&path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        republish(&mut kit);
+        let newer = s.libraries.load(&path).unwrap();
+        assert!(figcraft_engine::library::pending(s.doc().unwrap(), &newer).count() > 0, "the file sees the update waiting");
         let large = s.doc().unwrap().nodes().find(|n| n.name == "Size=Large").unwrap().id;
-        let mut u = Ui::new(s);
-        u.app.ui.left_tab = crate::LeftTab::Assets;
-        u.ctx.enable_accesskit();
-        let press = |u: &mut Ui, label: &str| {
-            u.frame(vec![]);
-            let nodes = tree(u);
-            let button = nodes.iter().find(|n| n.role() == Role::Button && n.label() == Some(label) && n.bounds().is_some()).expect(label);
-            click(u, centre(button));
-            u.frame(vec![]);
-        };
+        let mut u = assets(s);
         press(&mut u, "Size options");
         let offered = |u: &mut Ui, label: &str| tree(u).iter().any(|n| n.label() == Some(label) && n.bounds().is_some());
         assert!(offered(&mut u, "Size=Large"));
         assert!(!offered(&mut u, "Size=Huge"), "the update isn't accepted, so its new variant can't be placed yet");
         press(&mut u, "Size=Large");
         press(&mut u, "Insert instance");
-        let placed = u
-            .app
-            .session
-            .doc()
-            .unwrap()
-            .nodes()
-            .filter(|n| matches!(n.kind, figcraft_doc::NodeKind::Instance { component, .. } if component == large))
-            .count();
-        assert_eq!(placed, 1, "one instance of the file's copy of the shown variant");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(links(&u).iter().filter(|c| **c == large).count(), 1, "one instance of the file's copy of the shown variant");
+    }
+
+    /// A library published again while its preview is open places nothing the user didn't see:
+    /// Insert says so, and the preview opened again shows and places the new version.
+    #[test]
+    fn a_library_published_again_under_an_open_preview_places_nothing_unseen() {
+        let dir = std::env::temp_dir().join(format!("figcraft-asset-preview-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
+        let mut kit = Session::new();
+        let set = size_set(&mut kit);
+        let (s, _) = using(&mut kit, &path);
+        let mut u = assets(s);
+        press(&mut u, "Size options");
+        ok(&mut kit, "node.set", json!({"id": set, "props": {"name": "Sizes"}}));
+        republish(&mut kit);
+        press(&mut u, "Insert instance");
+        assert!(links(&u).is_empty(), "nothing is placed from a version the preview didn't show");
+        assert!(u.app.ui.toast.is_some(), "the user is told why");
+        press(&mut u, "Sizes");
+        press(&mut u, "Insert instance");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(links(&u).len(), 1);
     }
 
     /// An instance's root is upright on the page, so a variant inside a turned frame previews upright.
