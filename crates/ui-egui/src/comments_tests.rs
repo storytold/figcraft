@@ -334,7 +334,9 @@ fn a_thread_dragged_aside_stays_open_while_the_design_is_edited_and_reopens_at_i
     key(&mut u, Key::Escape, Modifiers::NONE);
     assert!(u.app.session.ds().unwrap().text_edit.is_none(), "the edit ended");
     assert_eq!(comments(&u)["open"], c, "and the thread is still open");
-    // A click in its Reply field, and it takes a reply.
+    // Editing the label again, a click straight into its Reply field, and it takes a reply.
+    double_click(&mut u, p);
+    assert!(u.app.session.ds().unwrap().text_edit.is_some(), "editing the label again");
     let field = u.ctx.read_response(crate::comments::reply_id(c)).expect("the reply field shows").rect;
     assert!(aside.contains(field.center()), "the field is in the moved window");
     click(&mut u, field.center());
@@ -342,9 +344,10 @@ fn a_thread_dragged_aside_stays_open_while_the_design_is_edited_and_reopens_at_i
     key(&mut u, Key::Enter, Modifiers::NONE);
     assert_eq!(u.app.session.doc().unwrap().comment(c).unwrap().messages().count(), 2);
     assert!(popover(&u).min.distance(aside.min) < 1.0, "replying keeps it aside");
-    // Closed and opened again, it is beside its pin on the label.
+    // Escape from the Reply field closes the thread, though the label's edit was left open.
     key(&mut u, Key::Escape, Modifiers::NONE);
     assert_eq!(comments(&u)["open"], Value::Null);
+    // Opened again, it is beside its pin on the label.
     let doc = u.app.session.doc().unwrap();
     let (x, y) = doc.comment(c).unwrap().position(doc);
     click_pin(&mut u, x, y);
@@ -355,6 +358,38 @@ fn a_thread_dragged_aside_stays_open_while_the_design_is_edited_and_reopens_at_i
     let p = u.app.to_screen(-100.0, 300.0);
     click(&mut u, p);
     assert_eq!(comments(&u)["open"], Value::Null);
+}
+
+/// Drag from `from` to `to` in a few steps.
+fn drag(u: &mut Ui, from: Pos2, to: Pos2) {
+    u.button(from, true);
+    for k in 1..=4 {
+        u.frame(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))]);
+    }
+    u.button(to, false);
+    u.frame(vec![]);
+}
+
+#[test]
+fn a_thread_dropped_at_the_canvas_bottom_moves_with_its_header_from_where_it_shows() {
+    let mut s = Session::new();
+    let c = add(&mut s, 100.0, 100.0, "Hello", "Sam");
+    for i in 0..6 {
+        s.execute("comment.reply", &json!({"id": c, "text": format!("A longer conversation, line {i}")})).unwrap();
+    }
+    let mut u = Ui::new(s);
+    u.run("view.set", json!({"zoom": 1, "cx": 100, "cy": 100}));
+    click_pin(&mut u, 100.0, 100.0);
+    let beside = popover(&u);
+    let grip = beside.min + vec2(60.0, 20.0);
+    drag(&mut u, grip, pos2(grip.x, u.size.y - 2.0));
+    let low = popover(&u);
+    assert!(low.min.y > beside.min.y && low.max.y <= u.app.canvas.rect.max.y + 1.0, "it stays whole on the canvas: {low:?}");
+    // A short drag up from its header, as it shows, moves it that far.
+    let grip = low.min + vec2(60.0, 20.0);
+    drag(&mut u, grip, grip - vec2(0.0, 40.0));
+    let up = popover(&u);
+    assert!((low.min.y - up.min.y - 40.0).abs() < 1.0, "{low:?} -> {up:?}");
 }
 
 #[test]
