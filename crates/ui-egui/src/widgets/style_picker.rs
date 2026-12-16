@@ -1645,6 +1645,22 @@ fn take_activation_keys(ui: &Ui) {
     ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Space | egui::Key::Enter, pressed: true, .. })));
 }
 
+/// The modifiers held at this frame's row activation (a Space or Enter press, a primary release),
+/// not after it: a modifier let go in the same frame still counts.
+fn activation_modifiers(ui: &Ui) -> egui::Modifiers {
+    ui.input(|i| {
+        i.events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                egui::Event::Key { key: egui::Key::Space | egui::Key::Enter, pressed: true, modifiers, .. }
+                | egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(i.modifiers)
+    })
+}
+
 /// The Design panel's Local styles (shown with nothing selected): this file's styles by type
 /// (text, colour, effect, grid), then by folder. A click (Space or Enter on the focused row)
 /// selects and edits a style; Shift adds the range from the last row picked and Cmd/Ctrl adds or
@@ -1656,7 +1672,7 @@ pub fn local_styles(app: &mut FigApp, ui: &mut Ui, doc: &Document) {
     let renaming: Option<String> = ui.data(|d| d.get_temp(folder_rename_id()));
     let sel_key = local_selection_id(app.session.ds().map_or(0, |d| d.uid));
     let (mut selected, mut anchor): (Vec<String>, Option<String>) = ui.data(|d| d.get_temp(sel_key)).unwrap_or_default();
-    let mods = ui.input(|i| i.modifiers);
+    let mods = activation_modifiers(ui);
     let mut order: Vec<String> = Vec::new();
     let mut clicked: Option<String> = None;
     let mut run: Option<(&'static str, Value)> = None;

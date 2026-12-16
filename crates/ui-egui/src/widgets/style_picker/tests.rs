@@ -998,14 +998,16 @@ fn the_applied_colour_style_is_checked_in_the_list_and_the_grid() {
     assert!(grid_on > grid_off + 1, "the badge carries a check: {grid_on} marks, {grid_off} after detaching");
 }
 
-/// The Local styles rows the screen reader sees: (name, selected, centre, node).
+/// The Local styles rows the screen reader sees: (name, selected, centre, node). Only list options
+/// named as a style of the file count (the Pages list's options are list options too).
 fn local_rows(u: &mut crate::layers_drag_tests::Ui) -> Vec<(String, bool, Pos2, egui::accesskit::NodeId)> {
     use egui::accesskit::Role;
     let out = u.frame_output(vec![]);
+    let styles: Vec<String> = u.app.session.doc().unwrap().styles.iter().map(|s| leaf(&s.name).to_string()).collect();
     let nodes = out.platform_output.accesskit_update.expect("an AccessKit update").nodes;
     nodes
         .iter()
-        .filter(|(_, n)| n.role() == Role::ListBoxOption)
+        .filter(|(_, n)| n.role() == Role::ListBoxOption && n.label().is_some_and(|l| styles.iter().any(|s| s == l)))
         .filter_map(|(id, n)| {
             let b = n.bounds()?;
             let centre = Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
@@ -1134,6 +1136,8 @@ fn local_styles_select_and_delete_by_keyboard_alone_with_windows_chords() {
     use egui::{Key, Modifiers};
     let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
     let (mut u, layers) = three_local_styles();
+    u.ctx.set_os(egui::os::OperatingSystem::Windows);
+    u.frame(vec![]);
     let linked = |u: &crate::layers_drag_tests::Ui| {
         let doc = u.app.session.doc().unwrap();
         layers.iter().filter(|l| doc.node(**l).unwrap().styles.fill.is_some()).count()
@@ -1165,6 +1169,40 @@ fn local_styles_select_and_delete_by_keyboard_alone_with_windows_chords() {
     assert_eq!(u.app.session.doc().unwrap().styles.len(), 3);
     assert_eq!(linked(&u), 2);
     assert_eq!(canvas_modes(&u), (false, false));
+}
+
+#[test]
+fn a_modifier_let_go_in_the_activating_frame_still_counts() {
+    use egui::{Event, Key, Modifiers};
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let (mut u, _) = three_local_styles();
+    let (a, _) = local_row(&mut u, "A");
+    click_with(&mut u, a, ctrl);
+    // Ctrl+Space on B, Ctrl let go in the same frame.
+    let (_, b_node) = local_row(&mut u, "B");
+    {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        u.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Focus,
+            target_tree: TreeId::ROOT,
+            target_node: b_node,
+            data: None,
+        })]);
+        u.frame(vec![]);
+    }
+    let k = |pressed| Event::Key { key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: ctrl };
+    u.frame(vec![Event::ModifiersChanged(ctrl), k(true), k(false), Event::ModifiersChanged(Modifiers::NONE)]);
+    u.frame(vec![]);
+    assert_eq!(local_selected(&mut u), ["A", "B"], "Ctrl+Space adds B");
+    // A Ctrl+click on C whose release comes with Ctrl let go.
+    let (c, _) = local_row(&mut u, "C");
+    u.frame(vec![Event::PointerMoved(c)]);
+    let button = |pressed| Event::PointerButton { pos: c, button: egui::PointerButton::Primary, pressed, modifiers: ctrl };
+    u.frame_with(vec![Event::PointerMoved(c), button(true)], ctrl);
+    u.frame(vec![Event::ModifiersChanged(ctrl), button(false), Event::ModifiersChanged(Modifiers::NONE)]);
+    u.frame(vec![]);
+    assert_eq!(local_selected(&mut u), ["A", "B", "C"], "the Ctrl+click adds C");
+    assert!(u.app.ui.style_picker.is_none(), "no editor opened");
 }
 
 #[test]
