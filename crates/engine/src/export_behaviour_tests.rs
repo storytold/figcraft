@@ -746,3 +746,22 @@ fn a_pages_own_export_settings_export_all_of_its_layers() {
     let png = export(&mut s, json!({"ids": [page], "scale": 2}));
     assert!(png_size(&png).0 >= 2 * 120);
 }
+
+/// An app layout exports layer assets: with nothing named or selected, a page's own SVG setting
+/// leaves an iOS layout export as it was, while the flat export writes the page's SVG too.
+#[test]
+fn a_pages_own_settings_stay_out_of_app_layout_exports() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let icon = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#FF0000", None);
+    name(&mut s, icon, "Icon");
+    ex(&mut s, "export.add", json!({"ids": [icon]}));
+    s.set_selection(Vec::new());
+    let names = |s: &mut Session, p: Value| -> Vec<String> {
+        ex(s, "file.exportLayers", p)["files"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str().map(str::to_string)).collect()
+    };
+    let ios = names(&mut s, json!({"layout": "ios"}));
+    ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "1x", "format": "svg"}}));
+    assert_eq!(names(&mut s, json!({"layout": "ios"})), ios, "the page makes no image set");
+    assert!(names(&mut s, json!({})).iter().any(|n| n == "Page 1.svg"), "the flat export writes the page's SVG");
+}

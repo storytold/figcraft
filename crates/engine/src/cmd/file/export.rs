@@ -462,11 +462,16 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.exportLayers";
     let doc = s.doc()?;
     let assets = boolean(p, "assets").unwrap_or(false);
+    let layout = super::app_layout::layout_param(cmd, p)?;
     let mut ids = export_targets(cmd, s, p)?;
     if ids.is_empty() {
-        ids = if assets { vec![s.page()?] } else { exportable_layers(doc, s.page()?) };
+        let page = s.page()?;
+        ids = if assets { vec![page] } else { exportable_layers(doc, page) };
+        // An app layout writes layer assets: the page's own settings don't make it one.
+        if layout.is_some() {
+            ids.retain(|i| *i != page);
+        }
     }
-    let layout = super::app_layout::layout_param(cmd, p)?;
     if assets && layout.is_some() {
         return Err(bad(cmd, "assets and layout don't go together: pick the layers to export with ids"));
     }

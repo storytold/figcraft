@@ -563,7 +563,7 @@ pub(crate) fn save_one(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting
         if let Some(r) = app.run("file.export", params)
             && app.download(file, &r)
         {
-            app.toast(trf("Exported {name}", &[("name", &file)]));
+            saved_toast(app, file, &r);
         }
         return;
     }
@@ -571,12 +571,17 @@ pub(crate) fn save_one(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting
         params["path"] = json!(p.to_string_lossy());
         if let Some(r) = app.run("file.export", params) {
             let name = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-            // Android Vector Drawables say what they changed or left out.
-            app.toast(match r["warnings"].as_array().map_or(0, Vec::len) {
-                0 => trf("Exported {name}", &[("name", &name)]),
-                n => trn("Exported {name}; {n} kinds of content were changed or left out", n, &[("name", &name)]),
-            });
+            saved_toast(app, &name, &r);
         }
+    });
+}
+
+/// What a `file.export` result `r` wrote as `name`: Android Vector Drawables say what they changed
+/// or left out.
+fn saved_toast(app: &mut FigApp, name: &str, r: &Value) {
+    app.toast(match r["warnings"].as_array().map_or(0, Vec::len) {
+        0 => trf("Exported {name}", &[("name", &name)]),
+        n => trn("Exported {name}; {n} kinds of content were changed or left out", n, &[("name", &name)]),
     });
 }
 
@@ -617,10 +622,10 @@ mod tests {
     use base64::Engine as _;
     use figcraft_doc::NodeId;
     use figcraft_engine::Session;
-    use figcraft_engine::cmd::file::exportable_layers;
     use serde_json::{Value, json};
 
     use super::export_layers;
+    use crate::export_preview_tests::{click, labelled};
     use crate::variables_export_ui_tests::{Browser, Downloads};
     use crate::{DialogFuture, FigApp, Services};
 
@@ -674,28 +679,58 @@ mod tests {
         assert_eq!(suffixes(&app.session, a), ["@2x", "-vector"], "undo restores the previous value");
     }
 
-    /// File > Export with nothing selected offers the current page's own settings with the layers'
-    /// ("Export N layers" exports what `exportable_layers` lists), and writes them over the page.
+    /// File > Export with nothing selected lists the current page's own files and exports them with
+    /// "Export N layers", each over all of the page's artwork; on page B it lists B's instead.
     #[test]
-    fn file_export_with_nothing_selected_writes_the_pages_settings_over_all_of_its_layers() {
+    fn file_export_with_nothing_selected_exports_the_pages_saved_settings() {
         let dir = std::env::temp_dir().join(format!("figcraft-page-export-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (s, a, b) = reopened();
+        let (s, _, b) = reopened();
         assert!(s.selection().is_empty());
-        let doc = s.doc().unwrap();
-        assert_eq!(exportable_layers(doc, b), [b], "page B offers its own settings");
-        let with_settings = exportable_layers(doc, a);
-        let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
-        export_layers(&mut app, &with_settings, false);
-        app.poll_dialog(&egui::Context::default());
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.services = Box::new(Folder(dir.clone()));
+        u.frame(vec![]);
+        crate::menus::invoke(&mut u.app, "file.export");
+        let shown = labelled(&mut u);
+        for file in ["Page 1@2x.png", "Page 1-vector.svg"] {
+            assert!(shown.iter().any(|(l, _)| l == file), "the dialog lists {file}: {shown:?}");
+        }
+        let (_, at) = shown.iter().find(|(l, _)| l.starts_with("Export 1 ")).expect("the dialog's Export N layers button");
+        click(&mut u, *at);
+        assert!(!u.app.ui.export_preview, "the click chose the saved settings, which closes the dialog");
+        u.app.poll_dialog(&u.ctx.clone());
         let png = std::fs::read(dir.join("Page 1@2x.png")).unwrap();
         let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
         assert!(width >= 2 * 110, "the 2× PNG spans both rectangles: {width} px");
         let svg = std::fs::read_to_string(dir.join("Page 1-vector.svg")).unwrap();
         assert!(svg.contains("width=\"110\""), "the SVG spans both rectangles");
-        assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Exported 2 files"));
         let _ = std::fs::remove_dir_all(dir);
+        u.app.run("page.select", json!({"id": b}));
+        crate::menus::invoke(&mut u.app, "file.export");
+        let shown = labelled(&mut u);
+        assert!(shown.iter().any(|(l, _)| l == "B.jpg"), "page B's own setting: {shown:?}");
+        assert!(!shown.iter().any(|(l, _)| l == "Page 1@2x.png"), "page A's stay with page A");
+    }
+
+    /// In the browser, one Android Vector Drawable setting on a page downloads one file, and the
+    /// toast says what the drawable changed, as a save dialog's does.
+    #[test]
+    fn a_single_download_says_what_a_drawable_changed() {
+        let mut s = Session::new();
+        let page = s.page().unwrap();
+        let f = crate::present_tests::id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 48, "height": 24})));
+        for x in [0, 12] {
+            ex(&mut s, "shape.rectangle", json!({"x": x, "y": 0, "width": 24, "height": 24, "parent": f}));
+        }
+        ex(&mut s, "node.set", json!({"ids": [f], "props": {"opacity": 0.5}}));
+        ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "1x", "format": "xml"}}));
+        let got = Downloads::default();
+        let mut app = FigApp::new(s, Box::new(Browser { got: got.clone(), deliver: true }));
+        export_layers(&mut app, &[page], false);
+        assert_eq!(got.lock().unwrap().len(), 1);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("changed or left out"), "{toast}");
     }
 
     #[test]
