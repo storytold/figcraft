@@ -835,17 +835,21 @@ impl Pane {
     /// Zooms the canvas to the screen just revealed: beside the pane where it floats over the
     /// canvas (`covered`, on screen), below the bar in Focus view. Called every frame after the
     /// panels and the canvas are laid out, it fits again while the canvas changes size, and stops
-    /// once it holds still, the prototype moves on or following is turned off.
+    /// once it holds still, the prototype moves on, following is turned off, or the editor leaves
+    /// the screen (another selection or page keeps its own view).
     fn fit(&mut self, app: &mut FigApp, covered: Option<Rect>) {
         let Some((frame, last)) = self.fitting else { return };
         let canvas = app.canvas.rect;
-        if canvas == last || !self.follow || self.player.current != frame {
+        let Ok(ds) = app.session.ds() else {
+            self.fitting = None;
+            return;
+        };
+        let shown = ds.selection == [frame] && ds.doc.page_of(frame) == Some(ds.page);
+        if canvas == last || !self.follow || self.player.current != frame || !shown {
             self.fitting = None;
             return;
         }
         self.fitting = Some((frame, canvas));
-        // Read after the selection: it may have turned to another page, with a view of its own.
-        let Ok(ds) = app.session.ds() else { return };
         let focused = ds.focused() == Some(frame);
         let fit = ds.doc.world_bounds(frame).and_then(|b| {
             let top = if focused { FOCUS_BAR_H } else { 0.0 };

@@ -1340,11 +1340,13 @@ fn preview_pane_follow_is_set_and_read_through_automation() {
 }
 
 /// Following turned on while text is being typed shows the screen on now once the typing ends,
-/// also when it is turned on a second time meanwhile.
+/// also when it is turned on a second time meanwhile. The text is in A, so the editor's frame is
+/// the one the preview shows throughout: only the waiting reveal shows it.
 #[test]
 fn preview_pane_follow_turned_on_twice_while_typing_still_shows_the_screen() {
     let (mut u, a, _, _) = crate::present_tests::setup();
-    let note = id(&u.run("text.create", json!({"text": "Note", "x": -3000, "y": 0})));
+    let note = id(&u.run("text.create", json!({"text": "Note", "x": 20, "y": 300, "parent": a})));
+    u.run("select.set", json!({"ids": [note]}));
     u.run("proto.preview", json!({"start": a}));
     u.run("view.set", json!({"cx": 20000, "cy": 20000}));
     u.run("text.edit.begin", json!({"id": note}));
@@ -1393,4 +1395,34 @@ fn preview_pane_follow_fits_the_screen_after_the_design_panel_opens() {
     };
     let shown = Rect::from_min_max(on(r.x0, r.y0), on(r.x1, r.y1));
     assert!(canvas.contains_rect(shown) && !super::chrome::overlaps(shown, u.pane()), "{shown:?} in {canvas:?}");
+}
+
+/// Another page opened right after a screen is followed keeps its own view: the fit for the screen
+/// stops when the editor leaves it, while the preview keeps the screen and the way back.
+#[test]
+fn preview_pane_follow_leaves_a_page_switched_to_where_it_is() {
+    let (mut u, a, b, _) = crate::present_tests::setup();
+    u.run("node.set", json!({"id": b, "props": {"x": 9000, "y": 7000}}));
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
+    u.run("view.minimize", json!({"on": true}));
+    u.run("proto.preview", json!({"start": a, "follow": true}));
+    u.frames(3, Vec::new);
+    let at = u.pane().center();
+    u.button(at, true);
+    u.button(at, false);
+    for _ in 0..3 {
+        if u.app.session.selection() == vec![b] {
+            break;
+        }
+        u.frame(vec![]);
+    }
+    assert_eq!(u.app.session.selection(), vec![b], "followed");
+    // Before the next layout: the new page has nothing selected, so the canvas widens.
+    u.app.run("page.add", json!({}));
+    u.frames(3, Vec::new);
+    assert_eq!(u.preview()["current"], json!(b));
+    assert_eq!(u.preview()["history"], json!([a]));
+    let ds = u.app.session.ds().unwrap();
+    let away = ds.doc.world_bounds(b).unwrap().center();
+    assert!((ds.view.cx - away.x).abs() > 1000.0, "the new page keeps its own view: {}", ds.view.cx);
 }
