@@ -999,6 +999,8 @@ so: upgrade apps and server together when the release notes say the protocol cha
 sudo systemctl restart figcraft-server
 ```
 
+With Docker or Compose, run `docker login dhi.io` first: the rebuild pulls the base images from
+`dhi.io`, so it fails without the login, also for an installation first built on the earlier bases.
 With Docker: rebuild the image, then `docker rm -f figcraft-server` and the `docker run` above
 again (the volume keeps the files); with Compose, `docker compose up -d --build` in
 `packaging/server` (it reads `.env` again).
