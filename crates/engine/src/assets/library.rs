@@ -990,7 +990,8 @@ pub struct VariableMap {
 /// Copy library variables `keys` (with every variable they alias) and collections `collections`
 /// (with those of the variables) into `doc` as linked, read-only copies. Copies the document
 /// already has are kept, or with `update` refreshed in place (same ids, so bindings, aliases and
-/// explicit modes follow) when the library has a newer version.
+/// explicit modes follow; layers set to a mode the library dropped inherit theirs again) when the
+/// library has a newer version.
 pub fn import_variables(
     doc: &mut Document,
     lib: &PublishedLibrary,
@@ -1015,6 +1016,7 @@ pub fn import_variables(
                     && let Some(slot) = doc.variables.collections.iter_mut().find(|x| x.id == r.local)
                 {
                     *slot = Collection { id: r.local.clone(), extends: None, ..c.clone() };
+                    crate::cmd::variables::clear_retired_modes(doc, &r.local);
                     set_record(&mut doc.libraries_mut().collections, ImportedRecord { version, ..r.clone() });
                 }
                 r.local

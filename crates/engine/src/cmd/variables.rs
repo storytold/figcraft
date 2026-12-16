@@ -456,12 +456,19 @@ fn remove_mode(s: &mut Session, p: &Value) -> Result<Value> {
     for v in doc.variables.variables.iter_mut().filter(|v| v.collection == cid) {
         v.values.remove(&mode);
     }
-    // Layers set to the deleted mode go back to the default.
-    let users: Vec<NodeId> = doc.nodes().filter(|n| n.var_modes.get(&cid) == Some(&mode)).map(|n| n.id).collect();
-    for id in users {
-        doc.get_mut(id)?.var_modes.remove(&cid);
-    }
+    clear_retired_modes(doc, &cid);
     ok()
+}
+
+/// Layers set to a mode collection `cid` no longer has go back to the mode they inherit.
+pub(crate) fn clear_retired_modes(doc: &mut Document, cid: &CollectionId) {
+    let Some(modes) = doc.variables.collection_by_id(cid).map(|c| c.modes.iter().map(|m| m.id.clone()).collect::<BTreeSet<_>>()) else { return };
+    let users: Vec<NodeId> = doc.nodes().filter(|n| n.var_modes.get(cid).is_some_and(|m| !modes.contains(m))).map(|n| n.id).collect();
+    for id in users {
+        if let Ok(n) = doc.get_mut(id) {
+            n.var_modes.remove(cid);
+        }
+    }
 }
 
 fn move_mode(s: &mut Session, p: &Value) -> Result<Value> {
@@ -662,6 +669,7 @@ pub fn sync_extensions(doc: &mut Document) {
             && c.modes != parent.modes
         {
             c.modes = parent.modes.clone();
+            clear_retired_modes(doc, &cid);
         }
         for p in missing {
             let id = doc.new_variable_id();
