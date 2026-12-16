@@ -815,8 +815,15 @@ impl Pane {
             .focus
             .filter(|f| *f != frame && ds.doc.page_of(*f) == ds.doc.page_of(frame))
             .map(|_| figcraft_engine::devinspect::has_status(&ds.doc, frame));
+        let elsewhere = ds.doc.page_of(frame).filter(|p| *p != ds.page);
         // Tried once per screen: a refusal isn't repeated every frame.
         self.selected = Some(frame);
+        // As the page list turns pages: the page left keeps its view for when it is back.
+        if let Some(page) = elsewhere
+            && app.run("page.select", json!({"id": page})).is_none()
+        {
+            return;
+        }
         if refocus == Some(true) {
             if app.run("dev.focus", json!({"id": frame})).is_none() {
                 return;
@@ -1117,6 +1124,11 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     }
     let covered = if windowed { None } else { ctx.memory(|m| m.area_rect(pane_id())) };
     pane.fit(app, covered);
+    // The editor drew before this changed its selection or view: once more, and until the fit
+    // holds still (a timed navigation brings no input to wake it).
+    if pane.fitting.is_some() {
+        ctx.request_repaint();
+    }
     match action {
         Some(BarAction::Close) => {}
         Some(BarAction::Present) => {

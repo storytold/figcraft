@@ -1426,3 +1426,47 @@ fn preview_pane_follow_leaves_a_page_switched_to_where_it_is() {
     let away = ds.doc.world_bounds(b).unwrap().center();
     assert!((ds.view.cx - away.x).abs() > 1000.0, "the new page keeps its own view: {}", ds.view.cx);
 }
+
+/// A timed step the prototype takes on its own, with no input, is followed on the next repaint:
+/// the frame that changes the editor asks for another one at once.
+#[test]
+fn preview_pane_follow_asks_for_a_repaint_after_a_timed_step() {
+    let (mut u, a, b, _) = crate::present_tests::setup();
+    u.run("node.set", json!({"id": b, "props": {"x": 9000, "y": 7000}}));
+    let delay = json!({"id": a, "trigger": {"type": "afterDelay", "ms": 50}, "action": {"type": "navigate", "dest": b}, "transition": {"type": "instant"}, "durationMs": 0});
+    u.run("proto.interaction.add", delay);
+    u.run("proto.preview", json!({"start": a, "follow": true}));
+    for _ in 0..60 {
+        let out = u.frame_output(Vec::new());
+        if u.app.session.selection() == vec![b] {
+            let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay);
+            assert_eq!(delay, Some(std::time::Duration::ZERO), "the editor draws B at once");
+            return;
+        }
+    }
+    panic!("B was never followed");
+}
+
+/// Following a connection to another page turns pages as the page list does: the page left keeps
+/// the view it had for when it is opened again.
+#[test]
+fn preview_pane_follow_across_pages_keeps_the_page_left_at_its_view() {
+    let (mut u, a, _, _) = crate::present_tests::setup();
+    u.run("page.add", json!({}));
+    let c = id(&u.run("node.create", json!({"type": "frame", "name": "C", "x": 0, "y": 0, "width": 393, "height": 852})));
+    u.run("page.select", json!({"index": 0}));
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": c}}));
+    u.run("proto.preview", json!({"start": a, "follow": true}));
+    u.frames(3, Vec::new);
+    u.run("view.set", json!({"cx": 1234, "cy": 567, "zoom": 0.5}));
+    let left = u.app.session.ds().unwrap().view.clone();
+    let at = u.pane().center();
+    u.button(at, true);
+    u.button(at, false);
+    u.frames(3, Vec::new);
+    assert_eq!(u.preview()["current"], json!(c));
+    assert_eq!(u.app.session.selection(), vec![c], "followed onto its page");
+    u.run("page.select", json!({"index": 0}));
+    let back = &u.app.session.ds().unwrap().view;
+    assert_eq!((back.cx, back.cy, back.zoom), (left.cx, left.cy, left.zoom));
+}
