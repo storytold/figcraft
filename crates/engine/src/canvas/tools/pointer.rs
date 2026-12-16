@@ -188,8 +188,9 @@ impl Session {
             self.settle_click()?;
         }
         // A held button sends the same move every frame: running the gesture again would only
-        // rebuild the same preview (a new document, and a canvas render, every frame).
-        if ev.kind != PointerKind::Move {
+        // rebuild the same preview (a new document, and a canvas render, every frame). The release
+        // reads the last move to tell whether it lands elsewhere (`up`).
+        if !matches!(ev.kind, PointerKind::Move | PointerKind::Up) {
             self.tool.last_move = None;
         } else if self.tool.busy() {
             // A marker or highlighter stroke that rested long enough goes on: the rest makes a shape.
