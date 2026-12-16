@@ -572,7 +572,7 @@ pub fn start_draft_on(app: &mut FigApp, x: f64, y: f64, area: Option<[f64; 2]>) 
 // Composer and thread popover.
 
 /// The reply field's id for a thread.
-fn reply_id(thread: u64) -> Id {
+pub(crate) fn reply_id(thread: u64) -> Id {
     Id::unique(("comment_reply", thread))
 }
 
@@ -961,10 +961,16 @@ pub(crate) fn popover_frame(t: &Tokens) -> egui::Frame {
 }
 
 /// Escape: ends an edit, else closes the open thread or the draft (an open @mention picker takes
-/// it first). True when they closed.
+/// it first, and so does a text or vector edit on the canvas while no comment field has the
+/// keyboard). True when they closed.
 fn escape(app: &mut FigApp, ctx: &egui::Context) -> bool {
+    let designing = !ctx.text_edit_focused() && app.session.ds().is_ok_and(|d| d.text_edit.is_some() || d.vector_edit.is_some());
     let cu = &mut app.ui.comments;
-    if (cu.open.is_none() && cu.draft.is_none()) || cu.mention.active() || !ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+    if (cu.open.is_none() && cu.draft.is_none())
+        || cu.mention.active()
+        || designing
+        || !ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+    {
         return false;
     }
     if cu.editing.take().is_some() {
@@ -1055,17 +1061,27 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     let mut pick = std::mem::take(&mut app.ui.comments.mention);
     let mut act: Option<Act> = None;
     let cx = ThreadCtx { c: &c, me: &me, people: &people };
-    let at = app.ui.comments.aside.unwrap_or_else(|| popover_pos(anchor, bounds));
-    let mut moved = Vec2::ZERO;
+    let aside = app.ui.comments.aside;
+    let at = aside.unwrap_or_else(|| popover_pos(anchor, bounds));
+    let mut moved_to: Option<Pos2> = None;
     egui::Area::new(Id::unique("comment_thread")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
         popover_frame(&t).show(ui, |ui| {
             ui.set_width(POPOVER_W - 24.0);
             // The header's free space drags the popover aside (its buttons, added later, take their
-            // own clicks).
+            // own clicks). It follows the pointer by where it was grabbed, so a move that comes
+            // with the release lands too.
             let handle = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 24.0));
             let grip = ui.interact(handle, Id::new(("comment_thread_move", id)), egui::Sense::drag());
+            if grip.drag_started()
+                && let Some(o) = ctx.input(|i| i.pointer.press_origin())
+            {
+                ctx.data_mut(|d| d.insert_temp(grip.id, o - at));
+            }
+            if grip.dragged() || grip.drag_stopped() {
+                let grab = ctx.data(|d| d.get_temp::<Vec2>(grip.id));
+                moved_to = grab.zip(ctx.input(|i| i.pointer.latest_pos())).map(|(g, p)| p - g);
+            }
             if grip.dragged() {
-                moved = grip.drag_delta();
                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
             } else if grip.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::Grab);
@@ -1079,6 +1095,12 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
                     }
                     let more = icons::button(ui, Icon::Dots, 24.0, false, tr("More"));
                     crate::right::menu_popup(&more).show(|ui| {
+                        // The keyboard's way to do what dragging the header does: to the canvas's
+                        // top right corner.
+                        if aside.is_none() && crate::right::menu_item(ui, tr("Move aside"), "") {
+                            moved_to = Some(pos2(bounds.max.x - POPOVER_W - 8.0, bounds.min.y + 8.0));
+                            ui.close();
+                        }
                         if crate::right::menu_item(ui, tr("Mark as unread"), "") {
                             act = Some(Act::MarkUnread);
                             ui.close();
@@ -1120,10 +1142,10 @@ pub fn thread(app: &mut FigApp, ctx: &egui::Context, id: u64, anchor: Pos2, boun
     app.ui.comments.reply = reply;
     app.ui.comments.editing = editing;
     app.ui.comments.mention = pick;
-    if moved != Vec2::ZERO {
+    if let Some(p) = moved_to.filter(|p| *p != at) {
         // Kept inside `bounds` so its header stays in reach.
         let max = (bounds.max - vec2(POPOVER_W, 32.0)).max(bounds.min);
-        app.ui.comments.aside = Some((at + moved).clamp(bounds.min, max));
+        app.ui.comments.aside = Some(p.clamp(bounds.min, max));
     }
     match act {
         Some(Act::Close) => app.ui.comments.close(),
