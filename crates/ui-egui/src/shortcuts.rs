@@ -197,8 +197,9 @@ pub(crate) fn handle_input(
         }
         return;
     }
-    // An open modal (the Assets panel's variant preview) keeps the editor's keys off the file behind it.
-    if ctx.memory(|m| m.top_modal_layer().is_some()) {
+    // The open variant preview keeps the editor's keys off the file behind it (its own open state:
+    // egui's modal layer is last frame's, which would drop an Undo right after Insert).
+    if crate::assets_panel::previewing(ctx) {
         return;
     }
     let events: Vec<Event> = ctx.input(|i| i.events.clone());

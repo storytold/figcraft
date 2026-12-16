@@ -1010,15 +1010,20 @@ fn place_refuses_content_it_was_not_given() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A library snapshot's tag covers its images, which its JSON leaves out: the same document
-/// without an image it references is other content.
+/// A library snapshot's tag covers its images' bytes, which its JSON leaves out: the same document
+/// without an image it references, or with other bytes of the same size under the image's key, is
+/// other content.
 #[test]
-fn a_snapshot_tag_changes_when_an_image_goes_missing() {
+fn a_snapshot_tag_changes_with_an_images_bytes() {
+    let image = |bytes: Vec<u8>| figcraft_doc::ImageData::new(Arc::new(bytes), 1, 1);
     let mut with = Document::new("Kit");
-    with.images.insert("a1b2".into(), figcraft_doc::ImageData::new(Arc::new(vec![1, 2, 3]), 1, 1));
+    with.images.insert("a1b2".into(), image(vec![1, 2, 3]));
     let tag = crate::cmd::library::snapshot_tag;
     assert_eq!(tag(&with), tag(&with.clone()), "the same content, the same tag");
     let mut without = with.clone();
     without.images.clear();
-    assert_ne!(tag(&with), tag(&without));
+    assert_ne!(tag(&with), tag(&without), "a missing image");
+    let mut swapped = with.clone();
+    swapped.images.insert("a1b2".into(), image(vec![3, 2, 1]));
+    assert_ne!(tag(&with), tag(&swapped), "other bytes under the same key, size and length");
 }

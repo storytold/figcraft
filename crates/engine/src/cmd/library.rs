@@ -1033,9 +1033,11 @@ fn relink_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 /// number alone can be published twice (publish, undo, edit, publish again).
 pub fn snapshot_tag(doc: &Document) -> String {
     let mut bytes = serde_json::to_vec(doc).unwrap_or_default();
-    // Images are kept apart from the document's JSON; each key is its content's hash.
-    for (hash, image) in &doc.images {
-        bytes.extend_from_slice(format!("|{hash}:{}x{}:{}", image.width, image.height, image.byte_len()).as_bytes());
+    // Images are kept apart from the document's JSON, and a library file's image keys aren't
+    // checked against their bytes when read: the bytes themselves count.
+    for (key, image) in &doc.images {
+        let digest = image.bytes().map_or_else(|| "missing".to_string(), |b| figcraft_format::image_hash(&b));
+        bytes.extend_from_slice(format!("|{key}:{}x{}:{digest}", image.width, image.height).as_bytes());
     }
     figcraft_format::image_hash(&bytes)
 }

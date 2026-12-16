@@ -183,6 +183,8 @@ struct AssetDrag {
 /// What the user did in the list this frame.
 enum Act {
     Preview(Source, NodeId),
+    /// What the open preview showed changed under it, which closed it.
+    Changed,
     Place(Source, NodeId),
     Drag(AssetDrag),
     Style(Source, String),
@@ -707,6 +709,8 @@ struct Preview {
     set: NodeId,
     variant: NodeId,
     image: Option<egui::TextureHandle>,
+    /// The frame it was last drawn in.
+    frame: u64,
 }
 
 /// The file's own copy of library set `set`: `library.place` keeps placing from it until the
@@ -733,6 +737,13 @@ fn upright(doc: &Document, id: NodeId) -> Document {
     out
 }
 
+/// Whether the variant preview is open (drawn this frame or the last, so one left behind by a
+/// hidden Assets tab doesn't hold the keyboard): the editor's keys stay off the file behind it.
+pub(crate) fn previewing(ctx: &egui::Context) -> bool {
+    let now = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<Preview>(Id::unique("asset_preview"))).is_some_and(|p| p.frame + 1 >= now)
+}
+
 /// Show the variant preview; on Insert, `act` places the chosen variant and the snapshot it was
 /// chosen from is returned.
 fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) -> Option<Arc<Document>> {
@@ -747,7 +758,7 @@ fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) 
         };
         let (_, doc) = sources.iter().find(|(s, _)| *s == src)?;
         let variant = figcraft_engine::components::default_variant(doc, set)?;
-        Preview { tile, src, doc: doc.clone(), set, variant, image: None }
+        Preview { tile, src, doc: doc.clone(), set, variant, image: None, frame: 0 }
     } else {
         let mut p = ui.data(|d| d.get_temp::<Preview>(id))?;
         match sources.iter().find(|(s, _)| *s == p.src) {
@@ -756,6 +767,10 @@ fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) 
             Some((_, now)) if **now == *p.doc => p.doc = now.clone(),
             _ => {
                 ui.data_mut(|d| d.remove::<Preview>(id));
+                ui.memory_mut(|m| m.request_focus(Id::unique(("asset", &p.tile.0, p.tile.1.0))));
+                if act.is_none() {
+                    *act = Some(Act::Changed);
+                }
                 return None;
             }
         }
@@ -819,6 +834,7 @@ fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) 
         }
         ui.memory_mut(|m| m.request_focus(Id::unique(("asset", &p.tile.0, p.tile.1.0))));
     } else {
+        p.frame = ui.ctx().cumulative_frame_nr();
         ui.data_mut(|d| d.insert_temp(id, p));
     }
     None
@@ -952,6 +968,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
             }
             ui.data_mut(|d| d.insert_temp(collapsed_id, c));
         }
+        Some(Act::Changed) => app.toast(tr("The components changed while the preview was open. Open it again to see them.")),
         Some(Act::Preview(..)) | None => {}
     }
     let libs: HashMap<String, Arc<Document>> = listing.libraries.iter().filter_map(|l| l.doc.clone().map(|d| (l.id.clone(), d))).collect();
@@ -1675,11 +1692,17 @@ mod tests {
         u
     }
 
-    fn press(u: &mut Ui, label: &str) {
+    /// Click the button named `label`; what it does happens in the click's last frame.
+    fn tap(u: &mut Ui, label: &str) {
         u.frame(vec![]);
         let nodes = tree(u);
         let button = nodes.iter().find(|n| n.role() == Role::Button && n.label() == Some(label) && n.bounds().is_some()).expect(label);
         click(u, centre(button));
+    }
+
+    /// [`tap`], then a frame to settle.
+    fn press(u: &mut Ui, label: &str) {
+        tap(u, label);
         u.frame(vec![]);
     }
 
@@ -1737,13 +1760,14 @@ mod tests {
             press(&mut u, "Size=Large");
             assert!(showing(&mut u, "Size=Large"));
             assert!(std::sync::Arc::ptr_eq(&before, &u.app.session.ds().unwrap().doc));
-            press(&mut u, action);
+            tap(&mut u, action);
             if action == "Cancel" {
+                u.frame(vec![]);
                 assert!(std::sync::Arc::ptr_eq(&before, &u.app.session.ds().unwrap().doc));
             }
         }
         assert_eq!(links(&u), [second]);
-        // Straight after Insert, without a click elsewhere, the Undo shortcut takes it back.
+        // In the very next frame after Insert, without a click elsewhere, Undo takes it back.
         u.frame(stroke(egui::Key::Z, egui::Modifiers::COMMAND));
         assert_eq!(u.app.session.doc().unwrap().nodes().count(), before.nodes().count());
     }
@@ -1819,6 +1843,29 @@ mod tests {
         let doc = u.app.session.doc().unwrap();
         let names: Vec<&str> = links(&u).iter().filter_map(|c| doc.node(*c)).map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["Size=Large"]);
+    }
+
+    /// A refresh that reads a new publication closes the open preview with a word why, and inserts
+    /// nothing.
+    #[test]
+    fn a_refresh_with_new_content_closes_the_preview_and_says_so() {
+        let dir = std::env::temp_dir().join(format!("figcraft-asset-preview-refresh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
+        let mut kit = Session::new();
+        let set = size_set(&mut kit);
+        let (s, _) = using(&mut kit, &path);
+        let mut u = assets(s);
+        press(&mut u, "Size options");
+        ok(&mut kit, "node.set", json!({"id": set, "props": {"name": "Sizes"}}));
+        republish(&mut kit);
+        u.app.session.libraries.load(&path).unwrap();
+        u.frame(vec![]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let toast = u.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("Open it again"), "{toast:?}");
+        assert!(!tree(&mut u).iter().any(|n| n.label() == Some("Insert instance")), "the preview closed");
+        assert!(links(&u).is_empty());
     }
 
     /// A library published again while its preview is open places nothing the user didn't see:
