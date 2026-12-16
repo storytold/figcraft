@@ -494,6 +494,7 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     // And a color profile for every PNG, JPG and WebP.
     let profile = color_profile_param(cmd, p)?;
     let mut files = Vec::with_capacity(jobs.len());
+    let (mut failed, mut first_error) = (Vec::new(), None);
     for job in &jobs {
         let setting = ExportSetting {
             print: print.unwrap_or(job.setting.print),
@@ -503,13 +504,26 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let drawn = drawn_ids(doc, &[job.id]);
         let scale = export_scale(doc, &drawn, &setting);
-        let (bytes, warnings) = export_file(doc, &drawn, &setting, scale)?;
+        // A file that can't be drawn (too large, too deep) is listed; the others still export.
+        let (bytes, warnings) = match export_file(doc, &drawn, &setting, scale) {
+            Ok(out) => out,
+            Err(e) => {
+                failed.push(json!({"name": job.file, "id": job.id, "error": e.to_string()}));
+                first_error.get_or_insert(e);
+                continue;
+            }
+        };
         let mut f = json!({"name": job.file, "id": job.id, "bytes": bytes.len()});
         if setting.format == ExportFormat::VectorDrawable {
             f["warnings"] = json!(warnings);
         }
         deliver(dir.as_deref(), zip, &mut members, &job.file, bytes, &mut f)?;
         files.push(f);
+    }
+    if files.is_empty()
+        && let Some(e) = first_error
+    {
+        return Err(e);
     }
     // Files a layout adds beside the images (an iOS image set's Contents.json).
     for (name, bytes) in &extra {
@@ -519,6 +533,9 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let with_settings: std::collections::BTreeSet<NodeId> = jobs.iter().map(|j| j.id).collect();
     let mut r = json!({"files": files, "skipped": ids.len().saturating_sub(with_settings.len())});
+    if !failed.is_empty() {
+        r["failed"] = json!(failed);
+    }
     if zip {
         let archive = figcraft_format::zip_files(members.iter().map(|(n, b)| (*n, b.as_slice()))).map_err(|e| EngineError::Other(e.to_string()))?;
         r["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&archive));

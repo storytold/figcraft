@@ -765,3 +765,28 @@ fn a_pages_own_settings_stay_out_of_app_layout_exports() {
     assert_eq!(names(&mut s, json!({"layout": "ios"})), ios, "the page makes no image set");
     assert!(names(&mut s, json!({})).iter().any(|n| n == "Page 1.svg"), "the flat export writes the page's SVG");
 }
+
+/// One file too large to draw doesn't stop the rest: a page 9,010 units wide has no 2x PNG (past
+/// the 16,384-pixel side), but its SVG and a layer's own PNG still export, and the result names
+/// the PNG in `failed` with its reason. When every file fails, it is an error.
+#[test]
+fn a_file_too_large_to_draw_leaves_the_others_to_export() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    let icon = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#FF0000", None);
+    name(&mut s, icon, "Icon");
+    rect(&mut s, 9000.0, 0.0, 10.0, 10.0, "#0000FF", None);
+    ex(&mut s, "export.add", json!({"ids": [icon], "setting": {"size": "1x", "format": "png"}}));
+    ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "2x", "format": "png"}}));
+    ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "1x", "format": "svg"}}));
+    s.set_selection(Vec::new());
+    let r = ex(&mut s, "file.exportLayers", json!({}));
+    let names: Vec<&str> = r["files"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+    assert_eq!(names, ["Page 1.svg", "Icon.png"]);
+    let failed = r["failed"].as_array().expect("the oversized PNG is listed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["name"], "Page 1@2x.png");
+    assert!(failed[0]["error"].as_str().is_some_and(|e| !e.is_empty()));
+    ex(&mut s, "export.remove", json!({"ids": [page], "index": 1}));
+    assert!(s.execute("file.exportLayers", &json!({"ids": [page]})).is_err(), "only the failing file: an error");
+}

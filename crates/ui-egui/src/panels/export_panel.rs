@@ -137,23 +137,26 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], at: Row, e: &Expor
             app.run("export.update", json!({"ids": ids, "index": i, "suffix": sfx}));
             active = true;
         }
-        let mut resp = widgets::dropdown(ui, e.format.label(), format_w, None);
-        if let Some(tip) = format_tip(e.format) {
-            resp = resp.on_hover_text(tip);
-        }
-        menu_popup(&resp).show(|ui| {
-            for f in ExportFormat::ALL {
-                let item = menu_row(ui, f.label(), "", 0.0, |_, _, _| {});
-                let item = match format_tip(f) {
-                    Some(tip) => item.on_hover_text(tip),
-                    None => item,
-                };
-                if item.clicked() {
-                    app.run("export.update", json!({"ids": ids, "index": i, "format": f.ext()}));
-                    active = true;
-                    ui.close();
-                }
+        // Scoped like the fields: a menu opened on one page doesn't stay open for another's row.
+        ui.push_id(at.id("export_format"), |ui| {
+            let mut resp = widgets::dropdown(ui, e.format.label(), format_w, None);
+            if let Some(tip) = format_tip(e.format) {
+                resp = resp.on_hover_text(tip);
             }
+            menu_popup(&resp).show(|ui| {
+                for f in ExportFormat::ALL {
+                    let item = menu_row(ui, f.label(), "", 0.0, |_, _, _| {});
+                    let item = match format_tip(f) {
+                        Some(tip) => item.on_hover_text(tip),
+                        None => item,
+                    };
+                    if item.clicked() {
+                        app.run("export.update", json!({"ids": ids, "index": i, "format": f.ext()}));
+                        active = true;
+                        ui.close();
+                    }
+                }
+            });
         });
         let more = icons::button(ui, Icon::Dots, button, false, tr("Export settings"));
         if more.clicked() {
@@ -565,7 +568,13 @@ fn exported_toast(app: &mut FigApp, r: &Value, layout: bool) {
     let files = r["files"].as_array().map_or(&[][..], Vec::as_slice);
     let left_out = if layout { r["skipped"].as_u64().unwrap_or(0) as usize } else { 0 };
     let changed = files.iter().any(|f| f["warnings"].as_array().is_some_and(|w| !w.is_empty()));
-    app.toast(if left_out > 0 {
+    // Files that couldn't be drawn (too large, say), by name, with the first one's reason.
+    let failed = r["failed"].as_array().map_or(&[][..], Vec::as_slice);
+    let names: Vec<&str> = failed.iter().filter_map(|f| f["name"].as_str()).collect();
+    app.toast(if !names.is_empty() {
+        let error = failed[0]["error"].as_str().unwrap_or_default();
+        trn("Exported {n} files; {names} couldn't be exported: {error}", files.len(), &[("names", &names.join(", ")), ("error", &error)])
+    } else if left_out > 0 {
         trn("{n} layers were left out: too many files for one export", left_out, &[])
     } else if changed {
         trn("Exported {n} files; some content was changed or left out", files.len(), &[])
@@ -755,6 +764,52 @@ mod tests {
         u.frame(vec![enter(true), enter(false)]);
         u.frame(vec![]);
         assert_eq!(suffixes(&u.app.session, b), ["-v"], "page A's draft never reaches page B");
+    }
+
+    /// A format menu opened on page A closes when page B shows instead: no choice in it can
+    /// change B's setting at the same index.
+    #[test]
+    fn a_format_menu_stays_on_the_page_it_was_opened_on() {
+        let mut s = Session::new();
+        let a = s.page().unwrap();
+        ex(&mut s, "export.add", json!({"ids": [a], "setting": {"format": "png"}}));
+        ex(&mut s, "page.add", json!({"name": "B"}));
+        let b = s.page().unwrap();
+        ex(&mut s, "export.add", json!({"ids": [b], "setting": {"format": "png"}}));
+        ex(&mut s, "page.select", json!({"id": a}));
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        let shown = labelled(&mut u);
+        let (_, at) = shown.iter().find(|(l, _)| l == "PNG").expect("page A's format dropdown");
+        click(&mut u, *at);
+        assert!(labelled(&mut u).iter().any(|(l, _)| l == "XML"), "the menu opened on page A");
+        u.app.run("page.select", json!({"id": b}));
+        let shown = labelled(&mut u);
+        if let Some((_, xml)) = shown.iter().find(|(l, _)| l == "XML") {
+            click(&mut u, *xml);
+        }
+        let doc = u.app.session.doc().unwrap();
+        assert_eq!(doc.node(b).unwrap().exports[0].format, figcraft_doc::ExportFormat::Png, "page B's format is unchanged");
+        assert!(!shown.iter().any(|(l, _)| l == "XML"), "page A's menu closed");
+    }
+
+    /// A file too large to draw is named in the toast, and the others still arrive.
+    #[test]
+    fn a_page_export_names_a_file_it_could_not_draw() {
+        let mut s = Session::new();
+        let page = s.page().unwrap();
+        for x in [0, 9000] {
+            ex(&mut s, "shape.rectangle", json!({"x": x, "y": 0, "width": 10, "height": 10}));
+        }
+        ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "2x", "format": "png"}}));
+        ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "1x", "format": "svg"}}));
+        let got = Downloads::default();
+        let mut app = FigApp::new(s, Box::new(Browser { got: got.clone(), deliver: true }));
+        export_layers(&mut app, &[page], false);
+        let got = got.lock().unwrap();
+        let [(_, bytes)] = got.as_slice() else { panic!("one zip, got {}", got.len()) };
+        assert!(bytes.windows(10).any(|w| w == b"Page 1.svg"), "the SVG still arrives");
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.starts_with("Exported 1 file; Page 1@2x.png couldn't be exported"), "{toast}");
     }
 
     /// The page's Export button is a button to screen readers, named with its visible label.
