@@ -894,6 +894,17 @@ fn a_variant_name_without_a_value_is_reported_until_renamed() {
     assert_eq!(p["properties"][0]["options"], json!(["Idle", "Busy"]), "{p}");
     ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"State": "Busy"}}));
     assert_eq!(component_of(&s, i), v[1]);
+    // Naming a property twice keeps only the last value, so Busy can't be reached either.
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"State": "Idle"}}));
+    ex(&mut s, "node.set", json!({"ids": [v[1]], "props": {"name": "State=Busy, State=Hover"}}));
+    assert_eq!(props(&mut s)["malformed"], json!([v[1].0]), "a repeated property is reported");
+    ex(&mut s, "node.set", json!({"ids": [v[1]], "props": {"name": "State=Busy"}}));
+    assert_eq!(props(&mut s)["malformed"], json!([]));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"State": "Busy"}}));
+    assert_eq!(component_of(&s, i), v[1]);
+    // Deleting the last variant property names every variant "Default": nothing to rename.
+    ex(&mut s, "component.deleteProperty", json!({"id": set, "name": "State"}));
+    assert_eq!(props(&mut s)["malformed"], json!([]), "a set without variant properties reports none");
     healthy(&s);
 }
 
