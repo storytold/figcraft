@@ -123,6 +123,55 @@ fn the_slot_menu_steps_to_a_match_and_escape_closes_it_when_empty() {
     assert_eq!(slot_content(&u, inst), ["Glyph 10"], "the second of Glyph 1, Glyph 10…");
 }
 
+#[test]
+fn the_slot_menu_fills_the_slot_from_an_enabled_librarys_unused_component() {
+    let path = std::env::temp_dir().join(format!("figcraft-slot-lib-{}-{:?}.figcraft", std::process::id(), std::thread::current().id()));
+    let file = path.with_extension("consumer.figcraft");
+    let mut kit = Session::new();
+    let f = id(kit.execute("frame.create", &json!({"x": 0, "y": 0, "width": 24, "height": 24, "name": "Badge"})).unwrap());
+    let badge = id(kit.execute("component.create", &json!({"ids": [f]})).unwrap());
+    let library = kit.execute("library.publish", &json!({})).unwrap();
+    let library = library["id"].as_str().unwrap();
+    kit.execute("file.saveAs", &json!({"path": path})).unwrap();
+
+    let (mut s, _, inst, _) = setup();
+    s.execute("library.add", &json!({"path": path})).unwrap();
+    s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+    let mut u = ui(s);
+    let combo = tree(&mut u).into_iter().find(|n| n.role() == Role::ComboBox && n.value() == Some("Empty") && n.bounds().is_some()).unwrap();
+    let before = labelled(&mut u);
+    click(&mut u, centre(&combo));
+    typed(&mut u, "badge");
+    assert!(shown(&mut u, &before, "Badge"), "the library's component, never used in this file, is offered");
+    key(&mut u, Key::Enter);
+    u.frame(vec![]);
+    assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+    assert_eq!(slot_content(&u, inst), ["Badge"], "exactly one instance fills the slot");
+
+    // Linked to the library's component, also once saved and reopened: (main, its source).
+    let linked = |s: &Session| {
+        let doc = s.doc().unwrap();
+        let slot = doc.subtree(inst).into_iter().find(|d| doc.node(*d).is_some_and(|n| n.name == "Content")).unwrap();
+        let child = doc.node(slot).unwrap().children[0];
+        let Some(NodeKind::Instance { component, .. }) = doc.node(child).map(|n| &n.kind) else { panic!("not an instance") };
+        (*component, figcraft_engine::library::library_source(doc, *component).map(|(l, k)| (l.to_string(), k)))
+    };
+    let s = &mut u.app.session;
+    let (main, source) = linked(s);
+    assert_eq!(source, Some((library.to_string(), badge)));
+    s.execute("file.saveAs", &json!({"path": file})).unwrap();
+    let mut reopened = Session::new();
+    reopened.execute("file.open", &json!({"path": file})).unwrap();
+    assert_eq!(linked(&reopened).1, Some((library.to_string(), badge)));
+
+    // One undo takes back the import and the insertion together.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(slot_content(&u, inst).is_empty());
+    assert!(!u.app.session.doc().unwrap().contains(main), "the imported component is gone too");
+    let _ = std::fs::remove_file(file);
+    let _ = std::fs::remove_file(path);
+}
+
 /// The label of the widget that has the keyboard.
 fn focused(u: &mut Ui) -> Option<String> {
     let update = u.frame_output(vec![]).platform_output.accesskit_update?;
