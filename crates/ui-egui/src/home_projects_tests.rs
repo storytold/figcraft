@@ -401,6 +401,137 @@ fn a_missing_file_offers_to_be_located_and_is_never_dropped() {
     assert!(l.u.app.session.projects.file(&l.gone).is_some(), "still known");
 }
 
+/// Preview images in the main content area (right of the sidebar).
+fn images(s: &[Shape]) -> usize {
+    s.iter()
+        .filter(|s| matches!(s, Shape::Mesh(m) if m.texture_id != egui::TextureId::default() && m.vertices.iter().any(|v| v.pos.x > 240.0)))
+        .count()
+}
+
+#[test]
+fn a_folder_card_shows_the_pictures_of_its_files() {
+    let mut l = lib("previews");
+    let s = sidebar(&mut l.u, "All folders");
+    assert_eq!(images(&s), 0, "brand has no picture yet");
+    // brand gets a picture: NORTHWIND BUILDERS' card shows it; the empty Social Media shows none.
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 40, 40, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(&l.brand, figcraft_format::save_bytes(&figcraft_doc::Document::new("File"), Some(&png)).unwrap()).unwrap();
+    let f = std::fs::File::options().write(true).open(&l.brand).unwrap();
+    f.set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+    l.u.advance_clock(10.0);
+    let s = settle(&mut l.u);
+    assert_eq!(images(&s), 1, "the folder's file's picture is on its card");
+    // In the list there are no cards to show it on.
+    l.u.app.session.prefs.home_views.insert("projects".into(), "list".into());
+    let s = settle(&mut l.u);
+    assert_eq!(images(&s), 0);
+}
+
+fn press(u: &mut Ui, key: egui::Key, modifiers: Modifiers) {
+    for pressed in [true, false] {
+        u.frame(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
+    }
+}
+
+/// Move the keyboard down the open menu to the item whose name is `name`.
+fn key_to(u: &mut Ui, name: &str) {
+    for _ in 0..12 {
+        if crate::a11y::focused_name(&u.ctx) == name {
+            return;
+        }
+        press(u, egui::Key::ArrowDown, Modifiers::NONE);
+        u.frame(vec![]);
+    }
+    panic!("no {name:?} in the menu (at {:?})", crate::a11y::focused_name(&u.ctx));
+}
+
+/// Open NORTHWIND BUILDERS' Color submenu from the keyboard alone, and pick `color`.
+fn color_by_keys(l: &mut Lib, color: &str) {
+    let card = egui::Id::unique(("home_folder_card", l.northwind.as_str()));
+    l.u.ctx.memory_mut(|m| m.request_focus(card));
+    settle(&mut l.u);
+    press(&mut l.u, egui::Key::F10, Modifiers::SHIFT);
+    settle(&mut l.u);
+    key_to(&mut l.u, "Color");
+    press(&mut l.u, egui::Key::ArrowRight, Modifiers::NONE);
+    settle(&mut l.u);
+    key_to(&mut l.u, color);
+    press(&mut l.u, egui::Key::Enter, Modifiers::NONE);
+    settle(&mut l.u);
+}
+
+#[test]
+fn a_folder_colour_is_picked_by_keyboard_kept_and_taken_away() {
+    let mut l = lib("color");
+    sidebar(&mut l.u, "All folders");
+    let ink = |l: &Lib| crate::home_projects::palette(&crate::theme::Tokens::get(&l.u.ctx));
+    assert_eq!(ink(&l).map(|c| c.0), figcraft_engine::projects::FOLDER_COLORS, "a tone for every colour the library keeps");
+    let purple = ink(&l)[4].2;
+    let edged = |s: &[Shape]| s.iter().any(|s| matches!(s, Shape::Rect(r) if r.stroke.color == purple));
+    assert!(!edged(&shapes(&mut l.u)));
+    color_by_keys(&mut l, "Purple");
+    assert_eq!(l.u.app.session.projects.folder(&l.northwind).unwrap().color.as_deref(), Some("purple"));
+    // Shown at once: the card is edged in the colour, its name stays, and what it's called says it.
+    let s = shapes(&mut l.u);
+    assert!(edged(&s), "tinted");
+    assert!(has_text(&s, "NORTHWIND BUILDERS"), "the name stays");
+    let named = crate::a11y::focused_name(&l.u.ctx);
+    assert!(named.starts_with("NORTHWIND BUILDERS") && named.contains("Purple"), "{named:?}");
+    // Kept: what was saved reads back with it after a restart.
+    let saved = l.log.lock().unwrap().saved.last().cloned().expect("saved");
+    let (back, _) = Projects::from_json(&saved.to_json()).unwrap();
+    assert_eq!(back.folder(&l.northwind).unwrap().color.as_deref(), Some("purple"));
+    // None takes it away.
+    color_by_keys(&mut l, "None");
+    assert_eq!(l.u.app.session.projects.folder(&l.northwind).unwrap().color, None);
+    assert!(!crate::a11y::focused_name(&l.u.ctx).contains("Purple"));
+    assert!(!edged(&shapes(&mut l.u)));
+}
+
+#[test]
+fn a_coloured_folder_icon_stays_legible_in_every_theme() {
+    for t in [crate::theme::Tokens::light(), crate::theme::Tokens::dark()] {
+        let on = [t.bg, t.panel, t.field, t.hover];
+        for (id, _, tone) in crate::home_projects::palette(&t) {
+            let ink = crate::home_projects::legible(tone, t.icon, &on);
+            for b in on {
+                assert!(contrast(ink, b) >= 3.0, "{id} on {b:?}: {}", contrast(ink, b));
+            }
+            // A tone that already reads is kept as it is.
+            if on.iter().all(|b| contrast(tone, *b) >= 3.0) {
+                assert_eq!(ink, tone, "{id}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_coloured_empty_folder_glyph_reads_on_its_tinted_card() {
+    for t in [crate::theme::Tokens::light(), crate::theme::Tokens::dark()] {
+        for (id, _, tone) in crate::home_projects::palette(&t) {
+            let (tile, glyph) = crate::home_projects::tile_colors(&t, tone);
+            assert_ne!(tile, t.field, "{id}: the card is tinted");
+            assert!(contrast(glyph, tile) >= 3.0, "{id} on {tile:?}: {}", contrast(glyph, tile));
+        }
+    }
+}
+
+#[test]
+fn a_folder_found_in_search_says_its_colour() {
+    let mut l = lib("search-color");
+    l.u.app.session.projects.set_folder_color(&l.northwind, Some("green")).unwrap();
+    l.u.app.ui.home_view.file_query = "northwind".into();
+    settle(&mut l.u);
+    let row = egui::Id::unique(("search_folder", l.northwind.as_str()));
+    l.u.ctx.memory_mut(|m| m.request_focus(row));
+    settle(&mut l.u);
+    let named = crate::a11y::focused_name(&l.u.ctx);
+    assert!(named.starts_with("NORTHWIND BUILDERS") && named.contains("Green"), "{named:?}");
+}
+
 #[test]
 fn a_failed_save_is_said_once_and_tried_again() {
     let mut l = lib("failing");
