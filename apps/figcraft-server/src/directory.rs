@@ -153,7 +153,7 @@ impl Directory {
             }
         }
         let index = d.dir.join(INDEX);
-        let _ = fs::remove_file(disk::temp_of(&index));
+        disk::remove_stale(&disk::temp_of(&index));
         if !index.exists() {
             return (d, problems);
         }
@@ -167,7 +167,7 @@ impl Directory {
                 }
             };
         for e in all {
-            let size = fs::metadata(d.file(&e.sha256)).map(|m| m.len()).ok();
+            let size = disk::len_of(&d.file(&e.sha256));
             if !valid_id(&e.id) || parse_version(&e.version).is_none() || !valid_sha(&e.sha256) || size != Some(e.bytes) {
                 problems.push(format!(
                     "plugin directory: skipped {} {}: its bundle is missing or damaged",
