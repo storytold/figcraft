@@ -761,8 +761,11 @@ pub struct Pane {
     pub window: bool,
     /// A toast shown in its own OS window (where a key there was pressed), and the time it goes.
     pub toast: Option<(String, f64)>,
-    /// The editor selects and shows each screen the prototype reaches (the bar's Follow button).
+    /// The editor selects and shows each screen the prototype reaches (the bar's Follow button,
+    /// [`Pane::set_follow`]).
     pub follow: bool,
+    /// Following was just turned on: the screen on now is shown too.
+    reveal_pending: bool,
 }
 
 /// The top-level frame of the editor's first selected layer.
@@ -778,7 +781,21 @@ impl Pane {
 
     pub fn new(start: NodeId, session: &figcraft_engine::Session) -> Self {
         let (doc_uid, selected) = session.ds().map(|ds| (ds.uid, selected_frame(ds))).unwrap_or((0, None));
-        Pane { player: Presenter::new(start), doc_uid, selected, window: false, toast: None, follow: false }
+        Pane { player: Presenter::new(start), doc_uid, selected, window: false, toast: None, follow: false, reveal_pending: false }
+    }
+
+    /// Turns following on or off (the bar's Follow button, `proto.preview {follow}`, `ui.set
+    /// {previewFollow}`); turned on, the screen on now is shown in the editor.
+    pub fn set_follow(&mut self, on: bool) {
+        self.reveal_pending = on && !self.follow;
+        self.follow = on;
+    }
+
+    /// The pane's state for `ui.inspect`: its player's, and whether it follows.
+    pub fn inspect(&self) -> Value {
+        let mut state = self.player.inspect();
+        state["follow"] = json!(self.follow);
+        state
     }
 
     /// Selects the screen the prototype shows in the editor and zooms the canvas to it (turning to
@@ -851,8 +868,16 @@ pub(super) fn beside_pane(canvas: Rect, pane: Rect, top: f32, bottom: f32, b: fi
     strips
         .into_iter()
         .filter(|r| r.width() > 0.0 && r.height() > 0.0)
-        .max_by(|x, y| fit_zoom(*x, b).total_cmp(&fit_zoom(*y, b)))
+        // A strip the frame fits at a supported zoom first (its margins give way to that), then
+        // the one that shows it largest.
+        .max_by(|x, y| fits(*x, b).cmp(&fits(*y, b)).then(fit_zoom(*x, b).total_cmp(&fit_zoom(*y, b))))
         .map(|r| r.translate(-canvas.min.to_vec2()))
+}
+
+/// Whether page rectangle `b` fits whole in `free` at the smallest zoom, without margins.
+fn fits(free: Rect, b: figcraft_geom::Rect) -> bool {
+    let bare = (f64::from(free.width()) / b.width().max(1e-6)).min(f64::from(free.height()) / b.height().max(1e-6));
+    bare >= figcraft_engine::ViewState::MIN_ZOOM
 }
 
 /// The zoom that fits page rectangle `b` into `free` with the margin Zoom to selection keeps (a
@@ -1061,9 +1086,10 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     // the editor hasn't got. Not while text is entered (a timed navigation doesn't take the
     // selection away): the screen reached is shown once that ends.
     if action == Some(BarAction::Follow) {
-        pane.follow = !pane.follow;
+        pane.set_follow(!pane.follow);
     }
-    if pane.follow && !entering_text && (Some(pane.player.current) != pane.selected || action == Some(BarAction::Follow)) {
+    if pane.follow && !entering_text && (Some(pane.player.current) != pane.selected || pane.reveal_pending) {
+        pane.reveal_pending = false;
         let covered = if windowed { None } else { ctx.memory(|m| m.area_rect(pane_id())) };
         pane.reveal(app, covered);
     }

@@ -1283,6 +1283,13 @@ fn the_screen_followed_is_fitted_beside_the_pane() {
     let narrow = figcraft_geom::Rect::new(9000.0, 7000.0, 9060.0, 7400.0);
     let shown = followed_on_screen(compact, middle, 0.0, 0.0, narrow).unwrap();
     assert!(compact.contains_rect(shown) && !overlaps(shown, middle), "{shown:?}");
+    // A very wide screen beside a pane at the top: the low strip under the pane holds it at the
+    // smallest zoom, the wider-looking strip left of it doesn't.
+    let short = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 640.0));
+    let top = Rect::from_min_size(pos2(176.0, 0.0), vec2(320.0, 600.0));
+    let banner = figcraft_geom::Rect::new(0.0, 0.0, 9000.0, 1950.0);
+    let shown = followed_on_screen(short, top, 0.0, 0.0, banner).unwrap();
+    assert!(short.contains_rect(shown) && !overlaps(shown, top), "{shown:?}");
     // A pane off the canvas leaves the whole of it; one covering it leaves no strip.
     assert!(beside_pane(canvas, pane.translate(vec2(2000.0, 0.0)), 0.0, 0.0, phone).is_none());
     assert!(beside_pane(canvas, canvas.expand(10.0), 0.0, 0.0, phone).is_none());
@@ -1295,8 +1302,7 @@ fn preview_pane_follow_moves_the_focus_view_to_the_screen_reached() {
     let (mut u, a, b, _) = crate::present_tests::setup();
     u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
     u.run("dev.focus", json!({"id": a}));
-    u.run("proto.preview", json!({"start": a}));
-    u.app.ui.preview.as_mut().unwrap().follow = true;
+    u.run("proto.preview", json!({"start": a, "follow": true}));
     u.frames(2, Vec::new);
     let at = u.pane().center();
     u.button(at, true);
@@ -1305,4 +1311,30 @@ fn preview_pane_follow_moves_the_focus_view_to_the_screen_reached() {
     assert_eq!(u.preview()["current"], json!(b));
     let ds = u.app.session.ds().unwrap();
     assert_eq!((ds.focused(), ds.selection.clone()), (Some(b), vec![b]));
+}
+
+/// Automation turns following on and off in the open pane (`ui.set {previewFollow}`) and reads it
+/// (`ui.inspect` → `preview.follow`); turned on, the screen on now is shown in the editor.
+#[test]
+fn preview_pane_follow_is_set_and_read_through_automation() {
+    let (mut u, a, b, _) = crate::present_tests::setup();
+    u.run("proto.interaction.add", json!({"id": a, "trigger": {"type": "onClick"}, "action": {"type": "navigate", "dest": b}}));
+    u.run("proto.preview", json!({"follow": true}));
+    assert_eq!(u.preview()["follow"], json!(true));
+    assert_eq!(u.app.session.selection(), vec![a], "opened following: the screen on now is shown");
+    let ctx = u.ctx.clone();
+    crate::control::handle(&mut u.app, &ctx, "ui.set", &json!({"previewFollow": false})).unwrap();
+    u.frames(2, Vec::new);
+    assert_eq!(u.preview()["follow"], json!(false));
+    let at = u.pane().center();
+    u.button(at, true);
+    u.button(at, false);
+    u.frames(2, Vec::new);
+    assert_eq!(u.preview()["current"], json!(b));
+    assert_eq!(u.app.session.selection(), vec![a], "off: the editor stays");
+    crate::control::handle(&mut u.app, &ctx, "ui.set", &json!({"previewFollow": true})).unwrap();
+    u.frames(2, Vec::new);
+    assert_eq!(u.preview()["follow"], json!(true));
+    assert_eq!(u.app.session.selection(), vec![b], "on: the screen reached is shown");
+    assert_eq!(u.preview()["history"], json!([a]));
 }

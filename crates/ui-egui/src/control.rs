@@ -1506,6 +1506,10 @@ fn ui_set_panels(app: &mut FigApp, ctx: &Context, p: &Value) -> Result<(), Strin
     if let Some(on) = p.get("previewWindow").and_then(Value::as_bool) {
         app.ui.preview.as_mut().ok_or("no preview is open")?.window = on;
     }
+    // The open preview pane's following: the editor selects and shows each screen it reaches.
+    if let Some(on) = p.get("previewFollow").and_then(Value::as_bool) {
+        app.ui.preview.as_mut().ok_or("no preview is open")?.set_follow(on);
+    }
     // The presentation in a window of its own: false or null closes the window, ending it.
     if matches!(p.get("presentWindow"), Some(Value::Bool(false) | Value::Null)) {
         app.ui.present_window = None;
