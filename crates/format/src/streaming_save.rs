@@ -123,12 +123,20 @@ impl ReplacementLock {
         let name = name.to_string_lossy().to_lowercase();
         let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         let lock = dest.with_file_name(format!(".figcraft-save-{hash:016x}.lock"));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
-            Ok(_) => Ok(Self(lock)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err(FormatError::Io(format!("save lock {} already exists for {}", lock.display(), dest.display())))
+        // Ordinary saves serialize. Bound the wait so a stale lock left by
+        // an interrupted process cannot hang a save indefinitely.
+        let started = std::time::Instant::now();
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+                Ok(_) => return Ok(Self(lock)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && started.elapsed() < std::time::Duration::from_secs(2) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(FormatError::Io(format!("save lock {} already exists for {}", lock.display(), dest.display())));
+                }
+                Err(e) => return Err(io_err(e)),
             }
-            Err(e) => Err(io_err(e)),
         }
     }
 }

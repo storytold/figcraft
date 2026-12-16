@@ -195,7 +195,7 @@ Versions and embedded branches merge by ID. Two different changes to the same
 history entry require manual resolution. The driver also stops when layer
 identities no longer match the base (for example, after a previous merge
 renumbered a layer on one side). When it renumbers a style, variable or
-collection, it notes that in the file (document plugin data under
+collection, it notes that in the file (the reserved, read-only document plugin store
 `figcraft.merge`), and a later merge from the line whose item moved stops.
 A style, variable or collection both sides added alike stays one when its
 references also agree. If matching content cannot distinguish two items that
@@ -213,7 +213,7 @@ to extract the base, ours and theirs as separate temporary files. Review the
 copies in FigCraft, save the resolved design at the original path, then run
 `git add -- path/to/design.figcraft`. The driver runs only where configured.
 Direct calls should use separate copies of the input archives. Native FigCraft saves and the merge driver share a lock
-during replacement. If an interrupted save leaves the named lock file behind,
+during replacement. Concurrent saves wait up to two seconds for the lock. If an interrupted save leaves the named lock file behind,
 remove it after confirming the save has stopped.
 
 ### `export <file> -o <out> [--format png|jpg|svg|webp|pdf|xml|fig|jam|penpot|mp4|webm] [--scale N] [--page NAME] [--node ID|NAME] [--bleed LENGTH] [--crop-marks] [--bleed-marks] [--cmyk] [--output-intent] [--vd-compat bestEffort|exact|ignore] [--strict] [--layout flat|flutter|ios|android]`

@@ -31,6 +31,9 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn write(s: &mut Session, p: &Value) -> Result<Value> {
     let (plugin, key) = (text(WRITE, p, "plugin")?, text(WRITE, p, "key")?);
+    if plugin == crate::branches::MOVED_ASSETS {
+        return Err(bad(WRITE, "figcraft.merge is reserved for file merge history"));
+    }
     let value = match p.get("value") {
         Some(Value::String(v)) => Some(v.as_str()),
         Some(Value::Null) => None,

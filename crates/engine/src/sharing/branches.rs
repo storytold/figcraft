@@ -38,13 +38,8 @@ use crate::{DocState, EngineError, Result, Session, bad, normalize, spec};
 /// above the ids in all three copies before comparing properties. Incoming
 /// embedded branches and saved versions that hold those additions follow the
 /// same mapping.
-pub fn merge_documents(
-    base: &Document,
-    ours: &Document,
-    theirs: &Document,
-    incoming_branches: &mut [Branch],
-    incoming_versions: &mut [figcraft_format::Version],
-) -> Result<Document> {
+pub fn merge_documents(base: &Document, local_file: &figcraft_format::Loaded, remote_file: &mut figcraft_format::Loaded) -> Result<Document> {
+    let (ours, theirs) = (&local_file.doc, &remote_file.doc);
     // A later merge from a branch whose ids changed can otherwise apply an
     // edit to an unrelated layer that still occupies the old number.
     for node in base.nodes() {
@@ -55,7 +50,8 @@ pub fn merge_documents(
     for side in [ours, theirs] {
         check_moved_assets(base, side)?;
     }
-    let renamed = super::branch_ids::independent(base, ours, theirs, incoming_branches, incoming_versions).map_err(EngineError::Other)?;
+    let renamed = super::branch_ids::independent(base, local_file, remote_file).map_err(EngineError::Other)?;
+    let theirs = &remote_file.doc;
     let incoming = renamed.as_ref().map_or(theirs, |(r, _)| &r.doc);
     let plan = merge::plan(base, incoming, ours).map_err(|e| EngineError::Other(e.to_string()))?;
     let (mut merged, touched) = plan.merge(ours, Side::Branch, &|_| None).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -84,14 +80,17 @@ pub fn merge_documents(
             .map_err(|e| EngineError::Other(e.to_string()))
     };
     let (original, local, remote) = (publication(base)?, publication(ours)?, publication(incoming)?);
-    if local == original {
-        merged.published = incoming.published.clone();
+    let publisher = if local == original {
+        incoming
     } else if remote != original && local != remote {
         return Err(EngineError::Other("conflicting published library snapshots".into()));
-    }
+    } else {
+        ours
+    };
+    merged.published = publisher.published.clone();
     // A publication names what it published by number. Check the final design
     // so that neither incoming edits nor renumbering can reuse that number.
-    if merged.published.as_deref().is_some_and(|p| claims_another(p, base, &merged)) {
+    if merged.published.as_deref().is_some_and(|p| claims_another(p, base, publisher, &merged)) {
         return Err(EngineError::Other("conflicting published library: it would name the other side's layers or assets".into()));
     }
     merged.mark_dirty(touched);
@@ -104,7 +103,7 @@ pub fn merge_documents(
 
 /// Document plugin data under which a Git merge records the style, variable and collection ids
 /// that two copies had both given out, each with what kept the id (`<id>@<content>`).
-const MOVED_ASSETS: &str = "figcraft.merge";
+pub(crate) const MOVED_ASSETS: &str = "figcraft.merge";
 
 /// The content of the style, variable or collection `id`, as a short token.
 fn asset_token(doc: &Document, id: &str) -> Result<Option<String>> {
@@ -151,20 +150,22 @@ fn record_moved_assets(merged: &mut Document, ours: &Document, theirs: &Document
 }
 
 /// Whether a published id would now name a different item in the merged design.
-fn claims_another(publication: &PublishedLibrary, base: &Document, merged: &Document) -> bool {
+fn claims_another(publication: &PublishedLibrary, base: &Document, publisher: &Document, merged: &Document) -> bool {
     let (manifest, snapshot) = (&publication.manifest, &publication.doc);
     let layer = |id: &NodeId| {
         merged.node(*id).is_some_and(|n| snapshot.node(*id).is_some_and(|p| n.guid != p.guid || (n.guid.is_zero() && !base.contains(*id))))
     };
+    // Assets have no GUID. Compare with the publisher's live assets after
+    // remapping, which may include unpublished edits to the same asset.
     manifest.components.iter().any(|c| snapshot.subtree(c.id).iter().any(layer))
-        || manifest.styles.iter().any(|s| base.style(&s.id).is_none() && merged.style(&s.id).is_some_and(|o| snapshot.style(&s.id) != Some(o)))
+        || manifest.styles.iter().any(|s| base.style(&s.id).is_none() && merged.style(&s.id).is_some_and(|o| publisher.style(&s.id) != Some(o)))
         || manifest.variables.iter().any(|v| {
             base.variables.get_by_id(&v.id).is_none()
-                && merged.variables.get_by_id(&v.id).is_some_and(|o| snapshot.variables.get_by_id(&v.id) != Some(o))
+                && merged.variables.get_by_id(&v.id).is_some_and(|o| publisher.variables.get_by_id(&v.id) != Some(o))
         })
         || manifest.collections.iter().any(|c| {
             base.variables.collection_by_id(&c.id).is_none()
-                && merged.variables.collection_by_id(&c.id).is_some_and(|o| snapshot.variables.collection_by_id(&c.id) != Some(o))
+                && merged.variables.collection_by_id(&c.id).is_some_and(|o| publisher.variables.collection_by_id(&c.id) != Some(o))
         })
 }
 

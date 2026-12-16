@@ -106,8 +106,7 @@ pub(super) fn run(args: &MergeFileArgs) -> CliResult<i32> {
             return Err(CliError::Failed(format!("conflicting image data for {key}")));
         }
     }
-    let mut doc =
-        branches::merge_documents(&base.doc, &ours.doc, &theirs.doc, &mut theirs.branches, &mut theirs.versions).map_err(|e| e.to_string())?;
+    let mut doc = branches::merge_documents(&base.doc, &ours, &mut theirs).map_err(|e| e.to_string())?;
     let versions = history(&base.versions, &ours.versions, &theirs.versions, |v| &v.id, |v| v.time, same_version)?;
     let mut branches = history(&base.branches, &ours.branches, &theirs.branches, |b| &b.id, |b| b.time, same_branch)?;
     if versions.len() > figcraft_format::MAX_VERSIONS || branches.len() > figcraft_format::MAX_BRANCHES {

@@ -317,6 +317,7 @@ pub struct PreparedNativeSave {
 #[cfg(not(target_arch = "wasm32"))]
 pub struct CompletedNativeSave {
     prepared: PreparedNativeSave,
+    generation: Option<crate::file_access::Stamp>,
     bytes: usize,
 }
 
@@ -356,7 +357,7 @@ impl PreparedNativeSave {
     /// Render the thumbnail and write the file atomically (any thread).
     pub fn write(self) -> Result<CompletedNativeSave> {
         let (doc_to_save, thumb) = self.snapshot.prepared(Some(&self.path));
-        let written = crate::file_access::save_native_file(
+        let (written, generation) = crate::file_access::save_native_stamped(
             &self.path,
             &doc_to_save,
             thumb.as_deref(),
@@ -376,7 +377,7 @@ impl PreparedNativeSave {
                 Ok(open)
             },
         )?;
-        Ok(CompletedNativeSave { prepared: self, bytes: usize::try_from(written).unwrap_or(usize::MAX) })
+        Ok(CompletedNativeSave { prepared: self, generation, bytes: usize::try_from(written).unwrap_or(usize::MAX) })
     }
 }
 
@@ -385,7 +386,7 @@ impl CompletedNativeSave {
     /// The tab is saved as of the snapshot; edits made while the file was written stay unsaved.
     /// Nothing changes when the tab was closed, saved, reverted or given another path since.
     pub fn commit(self, s: &mut Session) -> Value {
-        let Self { prepared: PreparedNativeSave { mut snapshot, path, before, .. }, bytes } = self;
+        let Self { prepared: PreparedNativeSave { mut snapshot, path, before, .. }, generation, bytes } = self;
         if let Some(ds) = snapshot.tab(s) {
             if snapshot.path.as_deref() != Some(path.as_str()) {
                 if Arc::ptr_eq(&ds.doc, &before) {
@@ -397,7 +398,7 @@ impl CompletedNativeSave {
                 ds.path = Some(path.clone());
                 snapshot.path = Some(path.clone());
             }
-            ds.note_on_disk();
+            ds.on_disk = generation;
         }
         let out = with_font_warning(&snapshot.doc, json!({"path": path, "bytes": bytes}));
         snapshot.saved_as_of(s);

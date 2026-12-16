@@ -113,6 +113,12 @@ pub struct MdInline {
 
 /// The blocks `src` reads as.
 pub fn md_blocks(src: &str) -> Vec<MdBlock> {
+    parse_blocks(src, |_, _| {})
+}
+
+/// Report each inline region by its half-open range of source lines. Code
+/// spans may cross continuation lines, but never a block or item boundary.
+fn parse_blocks(src: &str, mut inline: impl FnMut(usize, usize)) -> Vec<MdBlock> {
     let lines: Vec<&str> = src.lines().collect();
     let mut out = Vec::new();
     let mut para: Vec<&str> = Vec::new();
@@ -120,14 +126,14 @@ pub fn md_blocks(src: &str) -> Vec<MdBlock> {
     while let Some(&line) = lines.get(i) {
         i += 1;
         if line.trim().is_empty() {
-            flush(&mut para, &mut out);
+            flush(&mut para, &mut out, i - 1, &mut inline);
             continue;
         }
         // Four columns in, a line starts no block (it goes on the paragraph).
         let t = line.trim_start();
         let opens = indent(line) < 4;
         if let Some((ch, len, info)) = fence(t).filter(|_| opens) {
-            flush(&mut para, &mut out);
+            flush(&mut para, &mut out, i - 1, &mut inline);
             let mut code = Vec::new();
             while let Some(&l) = lines.get(i) {
                 i += 1;
@@ -141,18 +147,21 @@ pub fn md_blocks(src: &str) -> Vec<MdBlock> {
             continue;
         }
         if let Some((level, text)) = atx(t).filter(|_| opens) {
-            flush(&mut para, &mut out);
+            flush(&mut para, &mut out, i - 1, &mut inline);
+            inline(i - 1, i);
             out.push(MdBlock::Heading { level, text: text.to_string() });
             continue;
         }
         if let Some(level) = setext(t).filter(|_| opens && !para.is_empty()) {
+            inline(i - 1 - para.len(), i - 1);
             out.push(MdBlock::Heading { level, text: join_lines(&para) });
             para.clear();
             continue;
         }
         if let Some(first) = list_item(line) {
-            flush(&mut para, &mut out);
+            flush(&mut para, &mut out, i - 1, &mut inline);
             let (mut items, mut stack) = (Vec::new(), Vec::new());
+            let mut start = i - 1;
             push_item(&mut items, &mut stack, first);
             while let Some(&l) = lines.get(i) {
                 if l.trim().is_empty() {
@@ -165,6 +174,8 @@ pub fn md_blocks(src: &str) -> Vec<MdBlock> {
                     continue;
                 }
                 if let Some(item) = list_item(l) {
+                    inline(start, i);
+                    start = i;
                     push_item(&mut items, &mut stack, item);
                     i += 1;
                     continue;
@@ -182,18 +193,20 @@ pub fn md_blocks(src: &str) -> Vec<MdBlock> {
                 }
                 i += 1;
             }
+            inline(start, i);
             out.push(MdBlock::List(items));
             continue;
         }
         para.push(t);
     }
-    flush(&mut para, &mut out);
+    flush(&mut para, &mut out, i, &mut inline);
     out
 }
 
 /// The paragraph gathered so far, as a block.
-fn flush(para: &mut Vec<&str>, out: &mut Vec<MdBlock>) {
+fn flush(para: &mut Vec<&str>, out: &mut Vec<MdBlock>, end: usize, inline: &mut impl FnMut(usize, usize)) {
     if !para.is_empty() {
+        inline(end - para.len(), end);
         out.push(MdBlock::Paragraph(join_lines(para)));
         para.clear();
     }
@@ -323,10 +336,12 @@ pub fn md_inline(src: &str) -> MdInline {
 /// them. Fenced code, inline code and escaped marks keep their literal text.
 pub fn md_rewrite_links(source: &str, mut replace: impl FnMut(&str) -> Option<String>) -> Option<String> {
     let mut edits = Vec::new();
-    let mut offset = 0;
-    let mut start = 0;
-    let mut fenced = None;
-    let mut scan = |from: usize, to: usize| {
+    if !source.contains("](") {
+        return None;
+    }
+    let offsets: Vec<_> = std::iter::once(0).chain(source.match_indices('\n').map(|(i, _)| i + 1)).chain([source.len()]).collect();
+    parse_blocks(source, |first, end| {
+        let (Some(&from), Some(&to)) = (offsets.get(first), offsets.get(end)) else { return };
         let Some(block) = source.get(from..to).filter(|part| part.contains("](")) else { return };
         let chars: Vec<char> = block.chars().collect();
         let positions: Vec<_> = block.char_indices().map(|(i, _)| from + i).chain([to]).collect();
@@ -337,26 +352,7 @@ pub fn md_rewrite_links(source: &str, mut replace: impl FnMut(&str) -> Option<St
                 edits.push((left, right, updated));
             }
         });
-    };
-    for line in source.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if let Some((marker, width)) = fenced {
-            if trimmed.chars().count() >= width && trimmed.chars().all(|c| c == marker) {
-                fenced = None;
-                start = offset + line.len();
-            }
-        } else if let Some((marker, width, _)) = fence(line.trim_start()).filter(|_| indent(line) < 4) {
-            scan(start, offset);
-            fenced = Some((marker, width));
-        } else if trimmed.is_empty() {
-            scan(start, offset);
-            start = offset + line.len();
-        }
-        offset += line.len();
-    }
-    if fenced.is_none() {
-        scan(start, offset);
-    }
+    });
     if edits.is_empty() {
         return None;
     }
@@ -528,5 +524,15 @@ fn closes(c: &[char], j: usize, ch: char, run: usize) -> bool {
                 && (ch == '`'
                     || (prev.is_some_and(|p| !p.is_whitespace() && p != '\\') && (ch != '_' || !at(j + run).is_some_and(char::is_alphanumeric))))
         }
+    }
+}
+
+#[test]
+fn rewriting_links_observes_the_same_inline_boundaries_as_rendering() {
+    for source in ["`\n# [go](old)`", "- `\n- [go](old)`", "`\n===\n[go](old)`", "# `\r\n[go](old)`"] {
+        assert_eq!(md_rewrite_links(source, |_| Some("new".into())), Some(source.replace("old", "new")));
+    }
+    for source in ["`\n[go](old)`", "- `\n  [go](old)`", "```\n[go](old)\n```"] {
+        assert_eq!(md_rewrite_links(source, |_| Some("new".into())), None);
     }
 }

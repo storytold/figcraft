@@ -151,6 +151,15 @@ fn a_second_merge_cannot_bind_a_new_layer_to_an_unrelated_style() {
     theirs.styles.push(style(1, "Remote"));
     let merged = clean_merge(&base, &ours, &theirs, "first");
     assert_eq!(merged.styles.len(), 2);
+    let key = merged.plugin_data["figcraft.merge"].keys().next().unwrap();
+    let mut session = figcraft_engine::Session::with_document(merged.clone());
+    for value in [serde_json::Value::Null, serde_json::json!("replacement")] {
+        assert!(session.execute("document.setPluginData", &serde_json::json!({"plugin":"figcraft.merge","key":key,"value":value})).is_err());
+    }
+    let v = Version::new("v1", "v1", "", 1, Arc::new(ours.clone()));
+    let past = restored(&save_bytes_with_history(&merged, None, &[v], &[]).unwrap());
+    assert_eq!(past.plugin_data.get("figcraft.merge"), merged.plugin_data.get("figcraft.merge"));
+    assert!(past.next_id().0 >= merged.next_id().0);
     let mut next = theirs.clone();
     let page = next.first_page().unwrap();
     let node = next.create(page, NodeKind::Frame, "Card", 0., 0., 20., 20.).unwrap();
@@ -780,4 +789,103 @@ fn markdown_links_follow_variables_that_are_renumbered() {
     let variable = merged.variables.variables.iter().find(|v| v.name == "Remote").unwrap();
     let markdown = merged.node(named(&merged, "Document")).unwrap().markdown.as_ref().unwrap();
     assert_eq!(markdown.as_str(), format!("[value]({}{})", figcraft_doc::MD_VARIABLE_LINK, variable.id));
+}
+
+fn restored(data: &[u8]) -> Document {
+    let file = load_bytes_with_versions(data).unwrap();
+    let mut session = figcraft_engine::Session::with_document(file.doc);
+    *session.ds_mut().unwrap().versions_mut() = file.versions;
+    session.execute("version.restore", &serde_json::json!({"id":"v1"})).unwrap();
+    session.doc().unwrap().clone()
+}
+
+#[test]
+fn restoring_either_history_cannot_move_a_comment_to_an_unrelated_layer() {
+    let base = Document::new("Restore");
+    let mut past = base.clone();
+    let old = frame(&mut past, "Past");
+    let v = Version::new("v1", "v1", "", 1, Arc::new(past.clone()));
+    past.remove(old).unwrap();
+    let history = save_bytes_with_history(&past, None, &[v], &[]).unwrap();
+    let mut live = base.clone();
+    let id = frame(&mut live, "Live");
+    assert_eq!(id, old);
+    let pinned = bytes(&ran(&live, &[("comment.add", serde_json::json!({"x":1,"y":1,"anchor":id,"text":"Live"}))]));
+    for (left, right, case) in [(&history, &pinned, "restore-local"), (&pinned, &history, "restore-incoming")] {
+        let (output, data) = merge(&bytes(&base), left, right, case);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let doc = load_bytes_with_versions(&data).unwrap().doc;
+        assert_eq!(doc.comments[0].anchor, Some(named(&doc, "Live")));
+        let past = restored(&data);
+        assert_ne!(past.comments[0].anchor, Some(named(&past, "Past")));
+    }
+}
+
+#[test]
+fn reopening_reserves_deleted_published_ids_without_a_collision() {
+    let base = Document::new("Library");
+    let mut local = base.clone();
+    local.name = "Renamed".into();
+    let mut remote = base.clone();
+    let kind = NodeKind::Component { description: String::new(), props: Default::default(), prop_order: vec![] };
+    let id = remote.create(base.first_page().unwrap(), kind, "Published", 0., 0., 20., 20.).unwrap();
+    remote = ran(&remote, &[("library.publish", serde_json::json!({}))]);
+    remote.remove(id).unwrap();
+    let mut merged = clean_merge(&base, &local, &remote, "next-published");
+    assert!(merged.published.as_ref().unwrap().manifest.component(id).is_some());
+    assert_ne!(frame(&mut merged, "Next"), id);
+}
+
+#[test]
+fn newly_published_assets_can_have_unpublished_edits_on_their_own_side() {
+    let base = Document::new("Styles");
+    let mut local = base.clone();
+    local.name = "Renamed".into();
+    let mut remote = base.clone();
+    remote.styles.push(style(20, "Ink"));
+    remote = ran(
+        &remote,
+        &[
+            ("variable.createCollection", serde_json::json!({"name":"Tokens","modes":["Default"]})),
+            ("variable.create", serde_json::json!({"collection":"Tokens","name":"Size","type":"number","value":4})),
+            ("library.publish", serde_json::json!({})),
+        ],
+    );
+    remote.variables.variables[0].description = "Draft".into();
+    remote.variables.collections[0].name = "Draft tokens".into();
+    remote.styles[0].description = "Draft".into();
+    for (left, right, case) in [(&local, &remote, "draft-incoming"), (&remote, &local, "draft-local")] {
+        let merged = clean_merge(&base, left, right, case);
+        assert_eq!(merged.styles[0].description, "Draft");
+        assert_eq!(merged.variables.variables[0].description, "Draft");
+        assert_eq!(merged.variables.collections[0].name, "Draft tokens");
+        let snapshot = &merged.published.unwrap().doc;
+        assert_eq!(snapshot.styles[0].description, "");
+        assert_eq!(snapshot.variables.variables[0].description, "");
+        assert_eq!(snapshot.variables.collections[0].name, "Tokens");
+    }
+}
+
+#[test]
+fn restored_and_branch_markdown_runs_follow_the_renamed_layer() {
+    let base = Document::new("Links");
+    let mut local = base.clone();
+    frame(&mut local, "Local");
+    let mut remote = base.clone();
+    let id = frame(&mut remote, "Remote");
+    let remote = ran(&remote, &[("node.create", serde_json::json!({"type":"document","markdown":format!("[go]({})",id.link())}))]);
+    let v = Version::new("v1", "v1", "", 1, Arc::new(remote.clone()));
+    let mut work = branch(&remote, &remote);
+    work.versions.push(v.clone());
+    let incoming = save_bytes_with_history(&remote, None, &[v], &[work]).unwrap();
+    let (output, data) = merge(&bytes(&base), &bytes(&local), &incoming, "saved-links");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let file = load_bytes_with_versions(&data).unwrap();
+    let work = &file.branches[0];
+    let target = named(&file.doc, "Remote").link();
+    assert_ne!(target, id.link());
+    for doc in [&restored(&data), &*work.base, &*work.head, &*work.versions[0].document().unwrap()] {
+        let url = doc.nodes().filter_map(|n| n.kind.text()).flat_map(|t| &t.runs).find_map(|r| r.style.link.as_ref()).unwrap();
+        assert_eq!(url, &target);
+    }
 }
