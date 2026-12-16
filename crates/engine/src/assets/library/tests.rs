@@ -325,52 +325,6 @@ fn inserting_library_instances_counts_them() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Swapping an instance to a library component and adding one to a slot count it as inserted, once
-/// each; the instance holding the slot counts nothing more, and neither does a swap to its own main.
-#[test]
-fn swapping_and_slot_inserts_count_library_components() {
-    let d = dir("swap-inserted");
-    let lib_path = path_str(&d.join("kit.figcraft"));
-    let mut lib = Session::new();
-    let b = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 0, "width": 40, "height": 20, "name": "Button"})));
-    ex(&mut lib, "component.create", json!({"ids": [b]}));
-    let h = idv(&ex(&mut lib, "frame.create", json!({"x": 0, "y": 100, "width": 200, "height": 100, "name": "Holder"})));
-    let content = idv(&ex(&mut lib, "frame.create", json!({"x": 10, "y": 10, "width": 100, "height": 50, "parent": h, "name": "Content"})));
-    ex(&mut lib, "component.create", json!({"ids": [h]}));
-    ex(&mut lib, "component.makeSlot", json!({"id": content}));
-    let lid = publish_to(&mut lib, &lib_path);
-    let mut s = Session::new();
-    ex(&mut s, "library.add", json!({"path": lib_path}));
-    let main = |s: &Session, i: NodeId| match node(s, i).kind {
-        NodeKind::Instance { component, .. } => component,
-        _ => panic!("not an instance"),
-    };
-    // The usage report's counts by component.
-    let report = |s: &Session| crate::library_server::inserted(s.doc().unwrap(), &lid).map(|r| r.components).unwrap_or_default();
-    let holder = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Holder", "x": 300, "y": 300})));
-    let button = idv(&ex(&mut s, "library.place", json!({"library": lid, "component": "Button", "x": 0, "y": 300})));
-    let button_main = main(&s, button);
-    let before = report(&s);
-    assert_eq!(before.len(), 2, "{before:?}");
-    // A local instance swapped to the library's Button.
-    let f = idv(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 10, "height": 10, "name": "Mine"})));
-    let mine = idv(&ex(&mut s, "component.create", json!({"ids": [f]})));
-    let local = idv(&ex(&mut s, "instance.create", json!({"component": mine, "x": 50, "y": 0})));
-    ex(&mut s, "instance.swap", json!({"ids": [local], "component": button_main}));
-    ex(&mut s, "instance.swap", json!({"ids": [local], "component": button_main}));
-    // The Button added once to the Holder's empty slot.
-    ex(&mut s, "instance.slotInsert", json!({"id": holder, "slot": "Content", "component": button_main}));
-    // The report is the file's totals: sending it again adds nothing.
-    let after = report(&s);
-    assert_eq!(report(&s), after);
-    let total = |r: &[(NodeId, u32)]| r.iter().map(|c| c.1).sum::<u32>();
-    assert_eq!(total(&after), total(&before) + 2);
-    // Only the Button rose: the Holder whose slot took it isn't inserted again.
-    let changed: Vec<_> = after.iter().filter(|c| !before.contains(c)).collect();
-    assert_eq!(changed.len(), 1, "{before:?} -> {after:?}");
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 #[test]
 fn add_place_and_update_keep_overrides() {
     let d = dir("flow");

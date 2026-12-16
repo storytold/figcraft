@@ -371,7 +371,9 @@ which other files use without anyone copying the library file around.
   styles asks the server too, since you did that yourself.
 - **Usage.** Each time a file's app asks for the library it reports which of its components the
   file uses and how often, and then how many instances of each the file has detached and inserted
-  (counted in the file when you detach one, or place, paste or duplicate one), and how many of its
+  (counted in the file when you detach one, or place, paste or duplicate one, swap an instance to
+  it or add it to an instance's slot, which counts the added component, not the one holding the
+  slot), and how many of its
   layers use each of the library's styles and variables and set each of its variable modes.
   **Show usage** in the library file
   (`library.usage`) lists the files and the instances and detaches of each component, the

@@ -2151,7 +2151,8 @@ most when it can't be reached).
   `insertions` and `detachments` count the weeks that overlap the last `days` (1–365, default 30;
   `week` is the week's Monday, seconds since 1970 UTC, and a week is listed only when something
   happened in it); an insertion is an instance placed, pasted or duplicated, not one nested in
-  another instance. `actionsKnown` is false from a server that doesn't keep weeks. `library` is an
+  another instance, or an instance swapped to the component or added to an instance's slot (which
+  counts the added component, not the one holding the slot). `actionsKnown` is false from a server that doesn't keep weeks. `library` is an
   enabled team library; omit it for the active document's own library on its server.
 - `library.swap {from, to}` (any two enabled libraries, files or team) re-points every instance,
   style and variable copied from `from` to the published asset of the same name in `to` (variants
