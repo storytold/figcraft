@@ -243,7 +243,8 @@ fn wrong_codes_lock_an_address_out_but_not_the_others() {
     // An IPv6 guesser is counted by its /64.
     for n in 0..WRONG_CODES {
         let from: IpAddr = format!("2001:db8:1:2::{n:x}").parse().unwrap();
-        assert!(store.resolve_code(figcraft_collab_net::hub::ip_key(from), &code::online(1000 + u64::from(n))).is_err());
+        let guess = code::online(1000 + u64::from(n));
+        assert_eq!(store.resolve_code(figcraft_collab_net::hub::ip_key(from), &guess).unwrap_err(), NO_CODE, "guess {n}");
     }
     let neighbour = figcraft_collab_net::hub::ip_key(ip("2001:db8:1:2:ffff::1"));
     assert!(store.resolve_code(neighbour, &shown).unwrap_err().contains("Too many wrong codes"));
