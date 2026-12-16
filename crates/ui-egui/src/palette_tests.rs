@@ -388,7 +388,8 @@ fn a_modifier_confirm_swaps_the_selected_instance() {
         u.frame(vec![]);
         u.frame(vec![Event::Text("beta".into())]);
         let k = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers };
-        u.frame_with(vec![k(true), k(false)], modifiers);
+        // The modifier is let go later in the same frame: the press's own modifiers count.
+        u.frame_with(vec![k(true), k(false), Event::ModifiersChanged(Modifiers::NONE)], modifiers);
         u.frame(vec![]);
         assert!(u.app.ui.palette.is_none(), "confirming closes the palette");
     };

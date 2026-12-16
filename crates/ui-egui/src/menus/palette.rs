@@ -45,6 +45,8 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     let bar = crate::toolbar::bar_rect(app, ctx);
     let area = Rect::from_min_max(pos2(bar.min.x, bar.min.y - 8.0 - (PALETTE_H + 16.0)), pos2(bar.max.x, bar.min.y - 8.0));
     let mut run: Option<String> = None;
+    // The modifiers on the Enter press that confirmed `run`; a click reads the frame's.
+    let mut run_mods: Option<egui::Modifiers> = None;
     let mut close = false;
     // A row's context menu: it has the keys and the presses on it.
     let menu_open = egui::Popup::is_any_open(ctx);
@@ -160,8 +162,16 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                 if let Some(id) = pending.and_then(|row| row.key.strip_prefix("command:")) {
                     super::preview_matching(app, ui.ctx(), id);
                 }
-                if run.is_none() && !menu_open && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                // The modifiers held on Enter's press: they may be let go before the frame ends.
+                let enter = ui.input(|i| {
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } => Some(*modifiers),
+                        _ => None,
+                    })
+                });
+                if run.is_none() && !menu_open && enter.is_some() {
                     run = sections.iter().flat_map(|(_, rows)| rows).nth(hi).map(|row| row.key.clone());
+                    run_mods = enter;
                 }
             });
     });
@@ -177,8 +187,8 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     if let Some(key) = run {
         app.ui.palette = None;
         // Option (macOS) or Ctrl held while confirming a component swaps the selected instance.
-        let swap =
-            ctx.input(|i| if crate::shortcuts::platform() == figcraft_engine::keymap::Platform::Mac { i.modifiers.alt } else { i.modifiers.ctrl });
+        let m = run_mods.unwrap_or_else(|| ctx.input(|i| i.modifiers));
+        let swap = if crate::shortcuts::platform() == figcraft_engine::keymap::Platform::Mac { m.alt } else { m.ctrl };
         if !(swap && swap_selected(app, &key)) {
             run_action(app, &key);
         }
