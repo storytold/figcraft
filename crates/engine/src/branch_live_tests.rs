@@ -1175,3 +1175,28 @@ fn versions_too_large_for_a_lowered_limit_stay_with_everyone_after_a_restart() {
     let kept = room.server.state().unwrap();
     assert_eq!(kept.branch_versions[0].versions.len(), 3, "the server didn't lose it either");
 }
+
+/// A library publication on a shared branch that a later step of its batch takes back reaches no
+/// one's copy of the branch history, even when a step in between syncs; one that stands reaches
+/// everyone once.
+#[test]
+fn a_refused_publication_on_a_shared_branch_reaches_no_one() {
+    let mut room = Room::new(base(), 2, 53);
+    room.settle();
+    let (_, r) = frame_and_rect(room.server.document());
+    let id = ok(room.s(0), "branch.create", json!({"name": "Kit"}))["id"].as_str().unwrap().to_string();
+    ok(room.s(0), "component.create", json!({"ids": [r]}));
+    room.settle();
+    let note = json!({"description": "Kit note"});
+    let batch = json!({"commands": [
+        {"command": "library.publish", "params": note},
+        {"command": "collab.cursor", "params": {"x": 1, "y": 2}},
+        {"command": "node.set", "params": {"id": 999_999_999, "props": {"name": "Nope"}}},
+    ]});
+    assert!(room.s(0).execute("command.batch", &batch).is_err());
+    room.settle();
+    assert_eq!(branch_history(room.s(1), &id), ["Branch created"]);
+    ok(room.s(0), "library.publish", note);
+    room.settle();
+    assert_eq!(branch_history(room.s(1), &id), ["Branch created", "Published library"]);
+}

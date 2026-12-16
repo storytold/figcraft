@@ -155,6 +155,11 @@ impl Session {
     /// Send what changed in the history of the shared branches of live document `main_uid` since
     /// the server last heard (every frame, like the branches' edits).
     pub(super) fn live_branch_versions_sync(&mut self, main_uid: u64) {
+        // A publication a later step of the batch can still take back waits for the batch's end
+        // (its entry then goes out once): peers keep no history the author's file won't have.
+        if self.holds_pending_publication(main_uid) {
+            return;
+        }
         let Some(live) = self.live.doc_mut(main_uid) else { return };
         if !live.shared_versions || live.client.as_ref().is_none_or(|c| c.access() != Access::Edit) {
             return;
