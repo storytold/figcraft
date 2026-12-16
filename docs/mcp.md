@@ -2099,10 +2099,10 @@ name and sets them this way);
   and one inheriting variable per variable of it. `variable.set` on an inheriting variable
   overrides its value in that mode (the variable lists it in `overrides`);
   `variable.resetOverride {variable, mode?}` goes back to the inherited value (every mode when
-  `mode` is left out). Variables of its own come from `variable.create`. Modes, and the names of
-  inheriting variables, come from the library collection (renaming, adding or deleting them is
-  refused); accepting library updates brings new values (overrides stay), renames and new
-  variables. A variable the library adds to the extended collection is an update of its own
+  `mode` is left out). Variables of its own come from `variable.create`. Modes, and the names,
+  descriptions and scopes of inheriting variables, come from the library collection (editing,
+  adding or deleting them is refused); accepting library updates brings new values (overrides
+  stay), renames and new variables. A variable the library adds to the extended collection is an update of its own
   (`library.updates` lists it without an `id`, it has no copy yet). A library collection that is
   itself an extended collection can be extended again: the chain follows as each file accepts
   its library's updates. A collection of this file extends too:

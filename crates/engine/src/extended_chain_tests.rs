@@ -235,6 +235,34 @@ fn a_collection_of_this_file_extends_and_follows_its_edits() {
 }
 
 #[test]
+fn an_inherited_variable_takes_its_description_and_scopes_from_the_parent() {
+    let mut s = Session::new();
+    let ext = local_theme(&mut s);
+    let theme = theme_id(&s);
+    let primary = var(&s, &ext, "primary").id.clone();
+    ex(&mut s, "variable.set", json!({"variable": primary, "mode": "Light", "value": "#ff0000"}));
+    let parent = var(&s, &theme, "primary").id.clone();
+    ex(&mut s, "variable.update", json!({"variable": parent, "description": "Brand accent", "scopes": ["FRAME_FILL"]}));
+    let child = var(&s, &ext, "primary");
+    assert_eq!(child.description, "Brand accent");
+    assert!(child.in_scope("FRAME_FILL") && !child.in_scope("STROKE_COLOR"), "{:?}", child.scopes);
+    assert_eq!(value(&s, &ext, "primary", "Light"), "FF0000", "the override stays");
+    // They stay the parent's to edit.
+    assert!(s.execute("variable.update", &json!({"variable": primary, "description": "mine"})).is_err());
+    assert!(s.execute("variable.update", &json!({"variable": primary, "scopes": null})).is_err());
+    assert_eq!(var(&s, &ext, "primary").description, "Brand accent");
+
+    let d = dir("described");
+    let path = d.join("described.figcraft").to_string_lossy().into_owned();
+    ex(&mut s, "file.saveAs", json!({"path": path}));
+    let mut t = Session::empty();
+    ex(&mut t, "file.open", json!({"path": path}));
+    assert_eq!(t.doc().unwrap().variables, s.doc().unwrap().variables);
+    assert_eq!(value(&t, &ext, "primary", "Light"), "FF0000");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
 fn an_extended_collection_of_this_file_extends_again() {
     let mut s = Session::new();
     let brand = local_theme(&mut s);
