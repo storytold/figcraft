@@ -132,7 +132,7 @@ pub(super) fn export_dialog(app: &mut FigApp, ctx: &Context) {
     let board = figcraft_engine::board::is_board(&doc);
     let animated = !figcraft_doc::anim::motion::animated_nodes(&doc, page).is_empty();
     let ids = if sel.is_empty() { doc.node(page).map(|p| p.children.clone()).unwrap_or_default() } else { sel.clone() };
-    // With nothing selected, every layer on the page that has export settings.
+    // With nothing selected, the page's own export settings and every layer on it that has some.
     let with_settings = if sel.is_empty() { exportable_layers(&doc, page) } else { sel };
     let jobs = export_jobs(&doc, &with_settings);
     let print = app.ui.pdf_print;

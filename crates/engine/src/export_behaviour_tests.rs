@@ -716,3 +716,33 @@ fn inspect_reports_a_fill_hidden_from_exports_and_it_writes_back() {
     set(&mut s, &[b], json!({"fills": reported}));
     assert!(!s.doc().unwrap().node(b).unwrap().fills[0].show_in_export, "written back, it stays out of exports");
 }
+
+/// A page's own export settings (set with nothing selected) export the whole page: `file.export`
+/// and `file.exportLayers` draw a page as all of its top-level layers, and with nothing named or
+/// selected `file.exportLayers` writes the page's settings too (File > Export), each over every
+/// layer, with an Android Vector Drawable's warnings.
+#[test]
+fn a_pages_own_export_settings_export_all_of_its_layers() {
+    let mut s = Session::new();
+    let page = s.page().unwrap();
+    rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#FF0000", None);
+    // A faded frame of overlapping shapes 100 px away: a drawable warns about its opacity.
+    let f = frame(&mut s, 100.0, 0.0, 20.0, 10.0, false);
+    for _ in 0..2 {
+        rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#0000FF", Some(f));
+    }
+    set(&mut s, &[f], json!({"opacity": 0.5}));
+    ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "2x", "format": "png"}}));
+    ex(&mut s, "export.add", json!({"ids": [page], "setting": {"size": "1x", "suffix": "-android", "format": "xml"}}));
+    s.set_selection(Vec::new());
+    let r = ex(&mut s, "file.exportLayers", json!({}));
+    let files = r["files"].as_array().unwrap();
+    let names: Vec<&str> = files.iter().filter_map(|f| f["name"].as_str()).collect();
+    assert_eq!(names, ["Page 1@2x.png", "Page 1-android.xml"]);
+    let png = base64::engine::general_purpose::STANDARD.decode(files[0]["data"].as_str().unwrap()).unwrap();
+    assert!(png_size(&png).0 >= 2 * 120, "the 2x PNG spans every layer on the page");
+    assert!(files[1]["warnings"].as_array().is_some_and(|w| !w.is_empty()), "the drawable says what it changed: {r}");
+    // A one-off export of the page draws the same area.
+    let png = export(&mut s, json!({"ids": [page], "scale": 2}));
+    assert!(png_size(&png).0 >= 2 * 120);
+}

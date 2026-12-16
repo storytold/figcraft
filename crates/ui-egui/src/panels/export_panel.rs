@@ -9,7 +9,7 @@ use std::sync::Arc;
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_doc::color::ColorProfile;
 use figcraft_doc::{Document, ExportColorProfile, ExportFormat, ExportSetting, ExportSize, NodeId, NodeKind, PrintSettings, VdCompat};
-use figcraft_engine::cmd::file::{export_jobs, jobs_for, safe_file_name};
+use figcraft_engine::cmd::file::export_jobs;
 use serde_json::{Value, json};
 
 use crate::FigApp;
@@ -605,63 +605,9 @@ pub fn page_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId)
             save_one(app, &p.children, &setting, &format!("{}.{}", p.name, setting.format.ext()));
         }
     } else if wide_button(ui, &trf("Export {name}", &[("name", &p.name)])) {
-        export_page(app, page);
+        // The engine draws a page as all of its top-level layers.
+        export_layers(app, &ids, false);
     }
-}
-
-/// Export every top-level layer of `page` together, once per export setting of the page: files
-/// named after the page with each setting's suffix. One file through a save dialog, several into a
-/// folder (the browser: one zip).
-pub(crate) fn export_page(app: &mut FigApp, page: NodeId) {
-    let Ok(doc) = app.session.doc() else { return };
-    let Some(p) = doc.node(page) else { return };
-    let all = p.children.clone();
-    let zip_name = format!("{}.zip", safe_file_name(&p.name));
-    // Named as a layer called like the page; the file's own name only (a `/` in it makes no folder).
-    let files: Vec<(ExportSetting, String)> = jobs_for([(page, p.exports.clone())], doc)
-        .into_iter()
-        .map(|j| {
-            let file = j.file.rsplit('/').next().unwrap_or(&j.file).to_string();
-            (j.setting, file)
-        })
-        .collect();
-    if let [(setting, file)] = files.as_slice() {
-        save_one(app, &all, setting, file);
-        return;
-    }
-    if files.is_empty() {
-        return;
-    }
-    let params = move |setting: &ExportSetting| {
-        let mut params = setting_params(setting);
-        params["ids"] = json!(all);
-        params
-    };
-    if app.services.downloads() {
-        // One download at a time in the browser: the files go as one zip (#969).
-        use base64::Engine as _;
-        let b64 = base64::engine::general_purpose::STANDARD;
-        let mut members = Vec::with_capacity(files.len());
-        for (setting, file) in &files {
-            let Some(r) = app.run("file.export", params(setting)) else { return };
-            members.push((file.as_str(), r["data"].as_str().and_then(|d| b64.decode(d).ok()).unwrap_or_default()));
-        }
-        let zip = figcraft_format::zip_files(members.iter().map(|(n, b)| (*n, b.as_slice()))).ok().map(|z| b64.encode(z));
-        if app.download(&zip_name, &json!({ "data": zip })) {
-            app.toast(trn("Exported {n} files", files.len(), &[]));
-        }
-        return;
-    }
-    app.pick_folder(tr("Export"), move |app, dir| {
-        for (setting, file) in &files {
-            let mut params = params(setting);
-            params["path"] = json!(dir.join(file).to_string_lossy());
-            if app.run("file.export", params).is_none() {
-                return;
-            }
-        }
-        app.toast(trn("Exported {n} files", files.len(), &[]));
-    });
 }
 
 #[cfg(test)]
@@ -671,9 +617,10 @@ mod tests {
     use base64::Engine as _;
     use figcraft_doc::NodeId;
     use figcraft_engine::Session;
+    use figcraft_engine::cmd::file::exportable_layers;
     use serde_json::{Value, json};
 
-    use super::export_page;
+    use super::export_layers;
     use crate::variables_export_ui_tests::{Browser, Downloads};
     use crate::{DialogFuture, FigApp, Services};
 
@@ -727,14 +674,20 @@ mod tests {
         assert_eq!(suffixes(&app.session, a), ["@2x", "-vector"], "undo restores the previous value");
     }
 
+    /// File > Export with nothing selected offers the current page's own settings with the layers'
+    /// ("Export N layers" exports what `exportable_layers` lists), and writes them over the page.
     #[test]
-    fn exporting_a_page_writes_each_setting_over_all_of_its_layers() {
+    fn file_export_with_nothing_selected_writes_the_pages_settings_over_all_of_its_layers() {
         let dir = std::env::temp_dir().join(format!("figcraft-page-export-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let (s, a, _) = reopened();
+        let (s, a, b) = reopened();
+        assert!(s.selection().is_empty());
+        let doc = s.doc().unwrap();
+        assert_eq!(exportable_layers(doc, b), [b], "page B offers its own settings");
+        let with_settings = exportable_layers(doc, a);
         let mut app = FigApp::new(s, Box::new(Folder(dir.clone())));
-        export_page(&mut app, a);
+        export_layers(&mut app, &with_settings, false);
         app.poll_dialog(&egui::Context::default());
         let png = std::fs::read(dir.join("Page 1@2x.png")).unwrap();
         let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
@@ -750,10 +703,11 @@ mod tests {
         let (s, a, _) = reopened();
         let got = Downloads::default();
         let mut app = FigApp::new(s, Box::new(Browser { got: got.clone(), deliver: true }));
-        export_page(&mut app, a);
+        // What the page section's Export button runs.
+        export_layers(&mut app, &[a], false);
         let got = got.lock().unwrap();
         let [(name, bytes)] = got.as_slice() else { panic!("one download, got {}", got.len()) };
-        assert_eq!(name, "Page 1.zip");
+        assert!(name.ends_with(".zip"), "{name}");
         for file in ["Page 1@2x.png", "Page 1-vector.svg"] {
             assert!(bytes.windows(file.len()).any(|w| w == file.as_bytes()), "{file} is in the zip");
         }

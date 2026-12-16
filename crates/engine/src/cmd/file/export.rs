@@ -406,19 +406,26 @@ pub fn safe_file_name(name: &str) -> String {
     name.chars().take(200).map(|c| if c.is_control() || FORBIDDEN_FILE_NAME_CHARS.contains(c) { '_' } else { c }).collect()
 }
 
-/// Layers on `page` that have export settings (document order).
+/// `page` when it has export settings of its own, then the layers on it that have some (document
+/// order).
 pub fn exportable_layers(doc: &Document, page: NodeId) -> Vec<NodeId> {
-    doc.subtree(page).into_iter().skip(1).filter(|i| doc.node(*i).is_some_and(|n| !n.exports.is_empty())).collect()
+    doc.subtree(page).into_iter().filter(|i| doc.node(*i).is_some_and(|n| !n.exports.is_empty())).collect()
+}
+
+/// What exporting `ids` draws: a page stands for all of its top-level layers (a page's own export
+/// settings export the whole page).
+fn drawn_ids(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    ids.iter().flat_map(|i| doc.node(*i).filter(|n| n.is_page()).map_or_else(|| vec![*i], |p| p.children.clone())).collect()
 }
 
 /// Named layers (`ids` / `id`), checked like other commands; empty when none are named, so the
 /// caller can fall back to its default instead of silently dropping a bad id.
-/// The layers an export of `p` draws: its `ids`, else the selection, else the page's top-level
-/// layers (`file.export`, and the window's `ui.render`).
+/// The layers an export of `p` draws: its `ids` (a page's top-level layers for a page), else the
+/// selection, else the page's top-level layers (`file.export`, and the window's `ui.render`).
 pub fn export_ids(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let ids = export_targets("file.export", s, p)?;
     if !ids.is_empty() {
-        return Ok(ids);
+        return Ok(drawn_ids(s.doc()?, &ids));
     }
     Ok(s.doc()?.get(s.page()?)?.children.clone())
 }
@@ -489,8 +496,9 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
             color_profile: profile.unwrap_or(job.setting.color_profile),
             ..job.setting.clone()
         };
-        let scale = export_scale(doc, &[job.id], &setting);
-        let (bytes, warnings) = export_file(doc, &[job.id], &setting, scale)?;
+        let drawn = drawn_ids(doc, &[job.id]);
+        let scale = export_scale(doc, &drawn, &setting);
+        let (bytes, warnings) = export_file(doc, &drawn, &setting, scale)?;
         let mut f = json!({"name": job.file, "id": job.id, "bytes": bytes.len()});
         if setting.format == ExportFormat::VectorDrawable {
             f["warnings"] = json!(warnings);
