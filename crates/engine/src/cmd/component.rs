@@ -205,7 +205,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "component.goToMain",
             "Go to main component",
-            "{id?}  selects the instance's main component. Returns {id} and, for a library file on disk, `index` (the tab). For a team library, returns the collab.join session summary and opens the main in a new tab when the join succeeds (collab.peers reports failures)",
+            "{id?}  selects the instance's main component. Returns {id} and, for a library file on disk, `index` (the tab). For a team library, joins its file with the library's link (its access applies) and returns the collab.join session summary: the file opens in a new tab with the main selected and Return to instance offered, or says the main is no longer in it (collab.peers reports a failed join)",
             false,
             |s, p| {
                 let cmd = "component.goToMain";
@@ -357,7 +357,7 @@ pub(crate) struct ReturnPoint {
 impl Session {
     /// After Go to main component from `instance` in the tab with uid `from`: the main now
     /// selected in the active tab is the way back's starting point.
-    fn set_return_point(&mut self, from: u64, instance: NodeId) {
+    pub(crate) fn set_return_point(&mut self, from: u64, instance: NodeId) {
         self.return_point = self.ds().ok().and_then(|ds| match ds.selection.as_slice() {
             [main] => Some(ReturnPoint { tab: from, instance, main_tab: ds.uid, page: ds.page, main: *main }),
             _ => None,
@@ -465,7 +465,8 @@ fn go_to_library_main(s: &mut Session, instance: NodeId, library: &str, name: &s
         .ok_or_else(|| refuse(format!("the library \"{name}\" was removed from this file")))?;
     if crate::library_server::is_server_link(&path) {
         // Target the published main, not the imported copy in the consuming document.
-        return s.execute("collab.join", &json!({"link": format!("{path}&node={}", key.0)}));
+        let from = s.ds()?.uid;
+        return crate::live::join_library_main(s, &path, key, from, instance, name);
     }
     if crate::library_builtin::is_builtin_link(&path) {
         return Err(refuse(format!(
