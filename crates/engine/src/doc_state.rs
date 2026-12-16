@@ -646,6 +646,10 @@ impl DocState {
         if self.vector_edit.as_mut().is_some_and(|ve| doc.page_of(ve.id) != Some(page) || !ve.clamp_doc(&doc)) {
             self.vector_edit = None;
         }
+        // Focus view ends, and forgets where it began, once its frame is gone or another page shows.
+        if self.focus.is_some() && self.focused().is_none() {
+            (self.focus, self.focus_entry) = (None, None);
+        }
         // A moved rotation origin lasts as long as its selection.
         if self.rotation_origin.as_ref().is_some_and(|o| o.ids != self.selection) {
             self.rotation_origin = None;

@@ -111,18 +111,21 @@ fn switching_pages_by_hand_ends_focus_and_forgets_its_entry() {
     let second = idv(&ex(&mut s, "page.add", json!({"name": "Settings"})));
     let b = frame(&mut s, 300.0, "Profile");
     ex(&mut s, "node.set", json!({"ids": [a, b], "props": {"devStatus": "readyForDev"}}));
-    for by_selection in [false, true] {
+    let on_second = ex(&mut s, "comment.add", json!({"x": 900, "y": 900, "text": "Second"}))["id"].clone();
+    ex(&mut s, "page.select", json!({"id": first}));
+    let on_first = ex(&mut s, "comment.add", json!({"x": 900, "y": 900, "text": "First"}))["id"].clone();
+    for route in ["page.select", "select.set", "comment.open"] {
         ex(&mut s, "page.select", json!({"id": first}));
         ex(&mut s, "dev.focus", json!({"id": a}));
         ex(&mut s, "dev.focus", json!({"direction": "next"}));
-        if by_selection {
+        let (there, back) = match route {
+            "page.select" => (json!({"id": first}), json!({"id": second})),
             // The Ready for dev list selects a row, switching page.
-            ex(&mut s, "select.set", json!({"ids": [a]}));
-            ex(&mut s, "select.set", json!({"ids": [b]}));
-        } else {
-            ex(&mut s, "page.select", json!({"id": first}));
-            ex(&mut s, "page.select", json!({"id": second}));
-        }
+            "select.set" => (json!({"ids": [a]}), json!({"ids": [b]})),
+            _ => (json!({"id": on_first}), json!({"id": on_second})),
+        };
+        ex(&mut s, route, there);
+        ex(&mut s, route, back);
         assert_eq!(s.page().unwrap(), second);
         assert_eq!(focused(&s), None);
         let view = s.ds().unwrap().view.clone();

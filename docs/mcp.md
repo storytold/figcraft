@@ -3284,7 +3284,7 @@ ask for other permissions); `plugin.directory.publish {path | plugin, server}` a
   is selected), leaving the page or deleting the frame. `dev.unfocus`, Escape and the bar's exit
   control return to the page, centre and zoom where focus began, even after stepping to other pages
   (the current view stays when that page was deleted); going to another page by hand (the Pages
-  list, or selecting a layer on another page such as a Ready for dev row) ends focus where it is,
+  list, selecting a layer there such as a Ready for dev row, opening a comment, undo) ends focus where it is,
   and the next focus starts from the view then. The app shows a bar with the frame's name
   and status, Compare changes, previous / next and exit; `inspect_ui` reports `devFocus`.
 
