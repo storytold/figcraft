@@ -978,7 +978,9 @@ fn libraries_view(app: &mut FigApp, ui: &mut Ui) {
 /// background, reset the form on success, and report when the file is unsaved so other files
 /// cannot yet use it.
 fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
-    let form_id = Id::unique("asset_publish_form");
+    // Each open file keeps its own choices: asset ids repeat across files.
+    let file = app.session.ds().map_or(0, |d| d.uid);
+    let form_id = Id::unique(("asset_publish_form", file));
     let mut form: PublishForm = ui.data(|d| d.get_temp(form_id)).unwrap_or_default();
     title(ui, w, tr("This file"));
     let m = doc.published.as_ref().map(|p| &p.manifest);
@@ -1073,7 +1075,7 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
     let description = form.description.clone().unwrap_or_else(|| m.map(|m| m.description.clone()).unwrap_or_default());
     start_row(ui, |ui| {
         if let Some(d) =
-            crate::widgets::text_field(ui, Id::unique("asset_publish_description"), &description, w - PAD * 2.0, tr("Description (optional)"))
+            crate::widgets::text_field(ui, Id::unique(("asset_publish_description", file)), &description, w - PAD * 2.0, tr("Description (optional)"))
         {
             form.description = Some(d);
         }
