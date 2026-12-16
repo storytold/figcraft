@@ -2521,7 +2521,7 @@ the binding follows its stop when an earlier stop is removed and its paint when 
 reordered) and variant properties of instances (`componentProperties/<property>` with a string,
 number or boolean variable: the instance shows the variant its value names, a number or boolean
 as it reads, such as `2` or `true`; a value naming no variant changes nothing). The colour picker binds the selected stop; the Design panel's variant dropdowns take a
-string variable.
+string, number or boolean variable.
 
 ### Comments
 

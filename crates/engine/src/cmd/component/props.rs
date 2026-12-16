@@ -13,7 +13,7 @@ use crate::components::{instance_prop_list, prop_list};
 /// Whether instance `id` has a component property `name` that a `kind` variable can drive (a
 /// boolean property takes a boolean variable, a text property a string one, and a variant property
 /// a string, number or boolean one, whose value names the variant).
-pub(crate) fn check_prop_binding(doc: &Document, id: NodeId, name: &str, kind: VariableType) -> std::result::Result<(), String> {
+pub fn check_prop_binding(doc: &Document, id: NodeId, name: &str, kind: VariableType) -> std::result::Result<(), String> {
     let Some(NodeKind::Instance { component, .. }) = doc.node(id).map(|n| &n.kind) else {
         return Err(format!("{id} is not an instance (component properties are bound on instances)"));
     };
@@ -45,7 +45,10 @@ pub(crate) fn apply_prop_bindings(doc: &mut Document, id: NodeId, sets: &[(Strin
         let mut wanted = current.clone();
         for (name, val) in sets {
             let t = match val {
-                VariableValue::String(_) | VariableValue::Number(_) | VariableValue::Boolean(_) => val.display(),
+                VariableValue::String(t) => t.clone(),
+                // Unrounded, so `1.234` never picks `1.23`; whole numbers read `1`, `2`.
+                VariableValue::Number(x) => x.to_string(),
+                VariableValue::Boolean(b) => b.to_string(),
                 _ => continue,
             };
             if options.iter().any(|(o, vals)| o == name && vals.contains(&t)) {

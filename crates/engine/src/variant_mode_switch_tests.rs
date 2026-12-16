@@ -451,6 +451,36 @@ fn boolean_and_number_variables_select_variants_when_the_mode_switches() {
     assert_eq!(screen_shows(&reopened), want, "the reopened file shows the same variants and labels");
 }
 
+/// A number picks the variant spelled with all its digits: `1.234` is not `1.23`.
+#[test]
+fn a_number_variable_selects_the_variant_with_its_exact_value() {
+    let mut s = Session::new();
+    ex(&mut s, "file.new", json!({}));
+    ex(&mut s, "variable.createCollection", json!({"name": "Scheme", "modes": ["Light", "Dark"]}));
+    ex(&mut s, "variable.create", json!({"collection": "Scheme", "name": "Size", "type": "number", "values": {"Light": 1.23, "Dark": 1.234}}));
+    let comps: Vec<u64> = ["1.23", "1.234"]
+        .iter()
+        .enumerate()
+        .map(|(k, v)| {
+            let f = id_of(&ex(&mut s, "frame.create", json!({"x": k * 60, "y": 0, "width": 40, "height": 20, "name": format!("Size={v}")})));
+            id_of(&ex(&mut s, "component.create", json!({"ids": [f]})))
+        })
+        .collect();
+    ex(&mut s, "component.combineVariants", json!({"ids": comps}));
+    let screen = id_of(&ex(&mut s, "frame.create", json!({"x": 0, "y": 200, "width": 100, "height": 60, "name": "Screen"})));
+    let used = id_of(&ex(&mut s, "instance.create", json!({"component": comps[0], "x": 0, "y": 0, "parent": screen})));
+    ex(&mut s, "variable.bind", json!({"ids": [used], "field": "componentProperties/Size", "variable": "Size"}));
+    let shown = |s: &Session| match s.doc().unwrap().node(NodeId(used)).unwrap().kind {
+        NodeKind::Instance { component, .. } => component.0,
+        _ => panic!("not an instance"),
+    };
+    assert_eq!(shown(&s), comps[0]);
+    ex(&mut s, "variable.setMode", json!({"ids": [screen], "collection": "Scheme", "mode": "Dark"}));
+    assert_eq!(shown(&s), comps[1]);
+    ex(&mut s, "variable.setMode", json!({"ids": [screen], "collection": "Scheme", "mode": "Light"}));
+    assert_eq!(shown(&s), comps[0]);
+}
+
 /// A variant property takes string, number and boolean variables, never a colour.
 #[test]
 fn a_colour_variable_cannot_select_a_variant() {

@@ -618,8 +618,17 @@ pub fn picker(app: &mut FigApp, ctx: &egui::Context) {
         Target::Interaction { ids, index, field } => ids.first().and_then(|i| doc.node(*i)?.interactions.get(*index)?.bound.get(field).cloned()),
         _ => None,
     };
+    // A component property takes what the engine binds to it (a variant: strings, numbers, booleans).
+    let prop = match &p.target {
+        Target::Bind { ids, field } => field.strip_prefix(figcraft_engine::components::PROP_BINDING).map(|name| (ids, name)),
+        _ => None,
+    };
+    let fits = |have: VariableType| match prop {
+        Some((ids, name)) => ids.iter().all(|i| figcraft_engine::cmd::component::check_prop_binding(&doc, *i, name, have).is_ok()),
+        None => kind_fits(p.kind, field, have),
+    };
     let keep = |lib: Option<&PublishedLibrary>, v: &Variable| {
-        kind_fits(p.kind, field, v.kind)
+        fits(v.kind)
             && !(local_only && lib.is_some())
             && (q.is_empty() || v.name.to_lowercase().contains(&q))
             && scope.is_none_or(|s| v.in_scope(s))
