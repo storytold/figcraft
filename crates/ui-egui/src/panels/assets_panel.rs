@@ -148,9 +148,11 @@ struct Section {
     styles: Vec<StyleRow>,
 }
 
-/// What the panel lists; rebuilt only when the document, the search or a library changes.
+/// What the panel lists; rebuilt only when the file in front, its document, the search or a
+/// library changes.
 struct Listing {
-    key: (u64, String, u64),
+    /// The tab's uid, its revision, the search and the libraries' fingerprint.
+    key: (u64, u64, String, u64),
     local: Vec<Folder>,
     local_styles: Vec<StyleRow>,
     libraries: Vec<Section>,
@@ -165,6 +167,8 @@ struct Thumbs {
     map: HashMap<(Source, NodeId), Option<egui::TextureHandle>>,
     docs: HashMap<Source, Arc<Document>>,
     checked_at: f64,
+    /// The uid of the tab the local thumbnails were rendered for.
+    local_uid: u64,
 }
 
 /// A component being dragged out of the panel.
@@ -288,7 +292,7 @@ fn libraries_key(app: &FigApp, doc: &Document) -> u64 {
     h.finish()
 }
 
-fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64)) -> Listing {
+fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, u64, String, u64)) -> Listing {
     let local = library::local_components(doc)
         .into_iter()
         .filter_map(|id| doc.node(id).and_then(|n| Tile::found(doc, id, &n.name, matches!(n.kind, NodeKind::ComponentSet { .. }), q)))
@@ -687,7 +691,7 @@ fn render_thumbs(ui: &Ui, w: f32, thumbs: &mut Thumbs, wanted: &[(Source, NodeId
 
 /// Draw the Assets panel: repaint every `LIBRARY_REFRESH` while the file has libraries (so a
 /// library changed on disk shows; the app's tick reads it), switch to the libraries view when
-/// asked, otherwise cache a listing keyed by revision, query and library state, render local and
+/// asked, otherwise cache a listing keyed by tab, revision, query and library state, render local and
 /// enabled-library assets with reused thumbnails, and dispatch place, style, hide, toggle
 /// and drag actions.
 pub fn show(app: &mut FigApp, ui: &mut Ui) {
@@ -705,9 +709,10 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let w = ui.available_width();
     let Ok(ds) = app.session.ds() else { return };
     let doc = ds.doc.clone();
-    let revision = ds.revision;
+    let (uid, revision) = (ds.uid, ds.revision);
     let q = search_row(app, ui, w);
-    let key = (revision, q.clone(), libraries_key(app, &doc));
+    // Two open files can share a revision, a search and libraries: the tab's uid tells them apart.
+    let key = (uid, revision, q.clone(), libraries_key(app, &doc));
     let listing_id = Id::unique("asset_listing");
     let listing = match ui.data(|d| d.get_temp::<Arc<Listing>>(listing_id)) {
         Some(l) if l.key == key => l,
@@ -721,6 +726,12 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
         updates_banner(app, ui, w, listing.updates);
     }
     let mut thumbs: Thumbs = ui.data(|d| d.get_temp(Id::unique("asset_thumbs"))).unwrap_or_default();
+    if thumbs.local_uid != uid {
+        // Another file came to the front: its components may reuse the last one's node ids.
+        thumbs.local_uid = uid;
+        thumbs.map.retain(|(s, _), _| *s != Source::Local);
+        thumbs.docs.remove(&Source::Local);
+    }
     let mut sources: Vec<(Source, Arc<Document>)> = vec![(Source::Local, doc.clone())];
     sources.extend(listing.libraries.iter().filter_map(|l| l.doc.clone().map(|d| (Source::Library(l.id.clone()), d))));
     invalidate_thumbs(ui, &mut thumbs, &sources);
@@ -1502,7 +1513,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::build_listing;
+    use crate::component_swap_default_tests::click;
     use crate::layers_drag_tests::Ui;
+    use crate::live_tests::{flat, texts};
 
     fn ok(s: &mut Session, cmd: &str, p: Value) -> Value {
         s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
@@ -1519,7 +1532,7 @@ mod tests {
     /// The names of the local and library components search `q` lists.
     fn found(u: &Ui, q: &str) -> (Vec<String>, Vec<String>) {
         let doc = u.app.session.doc().unwrap();
-        let l = build_listing(&u.app, doc, q, (0, q.to_string(), 0));
+        let l = build_listing(&u.app, doc, q, (0, 0, q.to_string(), 0));
         let names = |f: &[super::Folder]| f.iter().flat_map(|f| f.tiles.iter().map(|t| t.name.clone())).collect();
         (names(&l.local), l.libraries.iter().flat_map(|s| names(&s.tiles)).collect())
     }
@@ -1548,5 +1561,45 @@ mod tests {
 
         ok(&mut u.app.session, "node.set", json!({"id": local, "props": {"description": "Primary action"}}));
         assert_eq!(found(&u, "zorblax"), (vec![], vec!["Kit button".to_string()]), "only the local result goes");
+    }
+
+    /// The texture the panel shows for the local component `id`.
+    fn local_thumb(u: &Ui, id: figcraft_doc::NodeId) -> Option<egui::TextureId> {
+        let thumbs: super::Thumbs = u.ctx.data(|d| d.get_temp(egui::Id::unique("asset_thumbs"))).unwrap_or_default();
+        thumbs.map.get(&(super::Source::Local, id)).cloned().flatten().map(|t| t.id())
+    }
+
+    /// Two open files with equal revisions, search and libraries whose components share a node id:
+    /// each file in front lists, draws and places its own component at once.
+    #[test]
+    fn switching_files_shows_and_places_the_front_files_components() {
+        let mut s = Session::new();
+        let first = component(&mut s, "First button", "");
+        ok(&mut s, "file.new", json!({}));
+        let second = component(&mut s, "Second button", "");
+        assert_eq!(first, second, "the files reuse a node id");
+        assert_eq!(s.docs[0].revision, s.docs[1].revision);
+        let id = figcraft_doc::NodeId(first.as_u64().unwrap());
+        let mut u = Ui::new(s);
+        u.app.ui.left_tab = crate::LeftTab::Assets;
+        let mut last_thumb = None;
+        for (index, shown, other) in [(1, "Second button", "First button"), (0, "First button", "Second button")] {
+            ok(&mut u.app.session, "doc.switch", json!({"index": index}));
+            ok(&mut u.app.session, "select.none", json!({}));
+            u.frame(vec![]);
+            let panel: Vec<_> = texts(&flat(&u.frame_output(vec![]).shapes)).into_iter().filter(|(_, p, _)| p.x < 320.0).collect();
+            assert!(!panel.iter().any(|(t, _, _)| t == other), "{other} is not in front: {panel:?}");
+            // The leftmost: the tile's name, not the component's label on the canvas.
+            let tile =
+                panel.iter().filter(|(t, _, _)| t == shown).min_by(|a, b| a.1.x.total_cmp(&b.1.x)).map(|(_, p, size)| *p + *size / 2.0).expect(shown);
+            let thumb = local_thumb(&u, id);
+            assert!(thumb.is_some() && thumb != last_thumb, "{shown} draws its own thumbnail");
+            last_thumb = thumb;
+            // The thumbnail, above the name.
+            click(&mut u, tile - egui::vec2(0.0, 30.0));
+            let ds = u.app.session.ds().unwrap();
+            let placed = ds.selection.first().and_then(|i| ds.doc.node(*i)).map(|n| n.name.clone());
+            assert_eq!(placed.as_deref(), Some(shown), "placing from the panel inserts the front file's component");
+        }
     }
 }
