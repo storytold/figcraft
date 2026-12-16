@@ -938,6 +938,10 @@ fn ghost(ui: &Ui, p: Pos2, set: bool, tex: Option<egui::TextureHandle>) {
 struct PublishForm {
     picked: HashMap<String, bool>,
     description: Option<String>,
+    /// The description being typed, and the frame the form was last drawn in: a form that left
+    /// the screen mid-edit (another file's tab clicked) keeps the typing as its description.
+    typing: Option<String>,
+    seen: u64,
 }
 
 /// A view's header: Back to assets (true when clicked) and the view's `name`, then a separator.
@@ -1072,14 +1076,21 @@ fn publish_form(app: &mut FigApp, ui: &mut Ui, w: f32, doc: &Document) {
         toggle_stickers = crate::widgets::checkbox(ui, sticker_library, tr("Offer every component as a board sticker"));
     });
     ui.add_space(8.0);
+    let now = ui.ctx().cumulative_frame_nr();
+    if form.seen + 1 < now
+        && let Some(t) = form.typing.take()
+    {
+        form.description = Some(t);
+    }
+    form.seen = now;
     let description = form.description.clone().unwrap_or_else(|| m.map(|m| m.description.clone()).unwrap_or_default());
+    let description_id = Id::unique(("asset_publish_description", file));
     start_row(ui, |ui| {
-        if let Some(d) =
-            crate::widgets::text_field(ui, Id::unique(("asset_publish_description", file)), &description, w - PAD * 2.0, tr("Description (optional)"))
-        {
+        if let Some(d) = crate::widgets::text_field(ui, description_id, &description, w - PAD * 2.0, tr("Description (optional)")) {
             form.description = Some(d);
         }
     });
+    form.typing = ui.data(|d| d.get_temp(description_id.with("editing")));
     if toggle_stickers && !crate::menus::dev_mode_refuses(app, "library.setStickers") {
         app.run("library.setStickers", json!({"library": !sticker_library}));
     }
