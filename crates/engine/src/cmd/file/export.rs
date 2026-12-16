@@ -504,9 +504,11 @@ pub(super) fn export_layers(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let drawn = drawn_ids(doc, &[job.id]);
         let scale = export_scale(doc, &drawn, &setting);
-        // A file that can't be drawn (too large, too deep) is listed; the others still export.
+        // A file that can't be drawn (too large, too deep) is listed; the others still export. An
+        // app layout's files belong together (an image set's Contents.json names each): it fails.
         let (bytes, warnings) = match export_file(doc, &drawn, &setting, scale) {
             Ok(out) => out,
+            Err(e) if layout.is_some() => return Err(e),
             Err(e) => {
                 failed.push(json!({"name": job.file, "id": job.id, "error": e.to_string()}));
                 first_error.get_or_insert(e);

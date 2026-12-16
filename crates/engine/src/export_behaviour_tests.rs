@@ -790,3 +790,19 @@ fn a_file_too_large_to_draw_leaves_the_others_to_export() {
     ex(&mut s, "export.remove", json!({"ids": [page], "index": 1}));
     assert!(s.execute("file.exportLayers", &json!({"ids": [page]})).is_err(), "only the failing file: an error");
 }
+
+/// An app layout's files belong together: when one density can't be drawn (a 6,000-unit layer's
+/// iOS 3x passes the 16,384-pixel side), the export is an error and writes no Contents.json naming
+/// the missing image.
+#[test]
+fn an_app_layout_density_too_large_to_draw_fails_the_export() {
+    let mut s = Session::new();
+    let wide = rect(&mut s, 0.0, 0.0, 6000.0, 10.0, "#FF0000", None);
+    name(&mut s, wide, "Banner");
+    let dir = std::env::temp_dir().join(format!("figcraft-layout-too-large-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let r = s.execute("file.exportLayers", &json!({"ids": [wide], "layout": "ios", "dir": dir.to_string_lossy()}));
+    assert!(r.is_err(), "{r:?}");
+    assert!(!dir.join("banner.imageset").join("Contents.json").exists(), "no image set names a missing image");
+    let _ = std::fs::remove_dir_all(&dir);
+}
