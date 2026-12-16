@@ -796,7 +796,7 @@ impl Pane {
     }
 
     /// The pane's state for `ui.inspect`: its player's, and whether it follows.
-    pub fn inspect(&self) -> Value {
+    pub fn inspect(&self) -> serde_json::Value {
         let mut state = self.player.inspect();
         state["follow"] = json!(self.follow);
         state

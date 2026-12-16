@@ -1,6 +1,7 @@
 //! Component, component-property and instance sections of the Design panel.
 //!
-//! - An instance: its main component (with a swap menu), variant dropdowns, property values,
+//! - An instance: its main component (swap to a local component or one from an enabled library
+//!   by searching its name, even before its first use), variant dropdowns, property values,
 //!   the selected layer's overrides, and Reset / Detach / Go to main / Push changes.
 //! - A component or component set: its properties (add, rename, default, delete), Add variant
 //!   (a lone main component becomes a set) and, for a set, a row per variant property whose Edit
@@ -19,6 +20,7 @@ use figcraft_engine::components::{
     PROP_BINDING, default_variant, inside_instance, instance_prop_list, owning_component, owning_instance, prop_list, slot_def, slot_edited,
     slots_of, variant_conflicts, variant_name, variant_options, variant_props, variant_set, variants_with,
 };
+use figcraft_engine::library;
 use serde_json::{Value, json};
 
 use crate::FigApp;
@@ -1086,9 +1088,27 @@ fn instance_ui(app: &mut FigApp, ui: &mut Ui, doc: &Document, n: &Node) {
     row(ui, 32.0, |ui| {
         let w = (ui.available_width() - 32.0).max(80.0);
         let resp = widgets::dropdown(ui, &comp_name, w, Some(Icon::Instance)).on_hover_text(tr("Swap instance"));
-        let current = |c: NodeId| Some(c) == set || c == *component;
-        if let Some(c) = component_menu(ui, &resp, w.max(200.0), || by_page(doc, &comps), current).filter(|c| !current(*c)) {
-            app.run("instance.swap", json!({"ids": [id], "component": c.0}));
+        let main = set.unwrap_or(*component);
+        let source = figcraft_engine::library::library_source(doc, main);
+        let groups = || swap_groups(app, doc, &comps);
+        let current = |target| match target {
+            SwapTarget::Local(c) => c == main,
+            SwapTarget::Library(lib, key) => source == Some((lib, key)),
+        };
+        if let Some(target) = component_menu(ui, &resp, w.max(200.0), groups, current).filter(|c| !current(*c)) {
+            match target {
+                SwapTarget::Local(c) => {
+                    app.run("instance.swap", json!({"ids": [id], "component": c.0}));
+                }
+                SwapTarget::Library(lib, key) => {
+                    // Import and swap in one undo step, with the same override rules as a local pick.
+                    let params = json!({"label": tr("Swap instance"), "commands": [
+                        {"command": "library.import", "params": {"library": lib, "component": key}},
+                        {"command": "instance.swap", "params": {"ids": [id], "component": {"$step": 0, "field": "component"}}}
+                    ]});
+                    app.run("command.batch", params);
+                }
+            }
         }
         if missing {
             if icons::button(ui, Icon::Component, 24.0, false, tr("Restore main component")).clicked() {
@@ -1325,11 +1345,18 @@ pub(crate) fn swap_dropdown(
 }
 
 /// A component menu's groups: a heading (or none) and its components (id, name).
-type CompGroups<'a> = Vec<(Option<&'a str>, Vec<(NodeId, &'a str)>)>;
+type CompGroups<'a, T> = Vec<(Option<&'a str>, Vec<(T, &'a str)>)>;
 
-/// `comps` under their pages' names (they come page by page).
-fn by_page<'a>(doc: &'a Document, comps: &'a [(NodeId, String)]) -> CompGroups<'a> {
-    let mut groups: CompGroups = Vec::new();
+#[derive(Clone, Copy)]
+enum SwapTarget<'a> {
+    Local(NodeId),
+    Library(&'a str, NodeId),
+}
+
+/// Local components by page, then published components by enabled library. Snapshot ids
+/// are only meaningful within their library, even when they coincide with a local id.
+fn swap_groups<'a>(app: &'a FigApp, doc: &'a Document, comps: &'a [(NodeId, String)]) -> CompGroups<'a, SwapTarget<'a>> {
+    let mut groups: CompGroups<SwapTarget> = Vec::new();
     let mut page = None;
     for (c, name) in comps {
         let pg = doc.page_of(*c);
@@ -1338,8 +1365,12 @@ fn by_page<'a>(doc: &'a Document, comps: &'a [(NodeId, String)]) -> CompGroups<'
             groups.push((pg.and_then(|p| doc.node(p)).map(|p| p.name.as_str()), Vec::new()));
         }
         if let Some((_, cs)) = groups.last_mut() {
-            cs.push((*c, name.as_str()));
+            cs.push((SwapTarget::Local(*c), name.as_str()));
         }
+    }
+    for (link, lib) in library::read_libraries(&app.session.libraries, doc) {
+        let rows = lib.manifest.components.iter().filter(|a| a.published).map(|a| (SwapTarget::Library(&link.id, a.id), a.name.as_str())).collect();
+        groups.push((Some(&lib.manifest.name), rows));
     }
     groups
 }
@@ -1353,14 +1384,14 @@ fn all_components(comps: &[(NodeId, String)]) -> Vec<(NodeId, &str)> {
 const COMP_MENU_HEIGHT: f32 = 360.0;
 
 /// What a component menu's search found this frame.
-struct CompSearch<'a> {
+struct CompSearch<'a, T> {
     /// The groups with the components whose names match (groups left empty dropped).
-    groups: CompGroups<'a>,
+    groups: CompGroups<'a, T>,
     /// The match Up and Down are on (counted across the groups), and whether they moved it now.
     hi: Option<usize>,
     moved: bool,
     /// The component Enter picked.
-    entered: Option<NodeId>,
+    entered: Option<T>,
     /// The search field, which takes the keyboard back after a click on a row of a menu that stays open.
     query: Id,
 }
@@ -1370,35 +1401,35 @@ struct CompSearch<'a> {
 /// name as you type. Up and Down step through the matches and Enter picks the one they are on (or
 /// the first); Escape clears the search, then closes the menu. `checked` components are ticked.
 /// The component picked.
-fn component_menu<'a>(
+fn component_menu<'a, T: Copy>(
     ui: &Ui,
     field: &egui::Response,
     width: f32,
-    groups: impl FnOnce() -> CompGroups<'a>,
-    checked: impl Fn(NodeId) -> bool,
-) -> Option<NodeId> {
+    groups: impl FnOnce() -> CompGroups<'a, T>,
+    checked: impl Fn(T) -> bool,
+) -> Option<T> {
     component_menu_with(ui, field, width, groups, checked, false, None::<fn(&mut Ui)>)
 }
 
 /// [`component_menu`], with `footer` (rows such as commands) under the list, in place while the
 /// list scrolls. With `keep_open` picking a component (by click or Enter) leaves the menu open, so
 /// that several can be ticked in a row.
-fn component_menu_with<'a>(
+fn component_menu_with<'a, T: Copy>(
     ui: &Ui,
     field: &egui::Response,
     width: f32,
-    groups: impl FnOnce() -> CompGroups<'a>,
-    checked: impl Fn(NodeId) -> bool,
+    groups: impl FnOnce() -> CompGroups<'a, T>,
+    checked: impl Fn(T) -> bool,
     keep_open: bool,
     footer: Option<impl FnOnce(&mut Ui)>,
-) -> Option<NodeId> {
+) -> Option<T> {
     let opened = field.clicked();
     let menu = crate::combo_menu::Menu::new(ui, field)
         .height(COMP_MENU_HEIGHT)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .style(crate::right::menu_style);
     let header = |ui: &mut Ui| comp_search(ui, field.id, width, opened, keep_open, groups());
-    let list = |ui: &mut Ui, found: CompSearch| match found.entered {
+    let list = |ui: &mut Ui, found: CompSearch<T>| match found.entered {
         // A menu that stays open keeps its rows (and so where its list is scrolled to) on that frame.
         Some(c) if keep_open => comp_rows(ui, &found, &checked, keep_open).or(Some(c)),
         Some(c) => Some(c),
@@ -1412,7 +1443,7 @@ fn component_menu_with<'a>(
 
 /// A component menu's search field over `groups`, and what it matches (Enter closes the menu
 /// unless `keep_open`).
-fn comp_search<'a>(ui: &mut Ui, field: Id, width: f32, opened: bool, keep_open: bool, groups: CompGroups<'a>) -> CompSearch<'a> {
+fn comp_search<'a, T: Copy>(ui: &mut Ui, field: Id, width: f32, opened: bool, keep_open: bool, groups: CompGroups<'a, T>) -> CompSearch<'a, T> {
     ui.set_min_width(width);
     let state = field.with("comp_search");
     let (mut q, mut hi): (String, Option<usize>) = if opened { Default::default() } else { ui.data(|d| d.get_temp(state)).unwrap_or_default() };
@@ -1446,7 +1477,7 @@ fn comp_search<'a>(ui: &mut Ui, field: Id, width: f32, opened: bool, keep_open: 
         r.request_focus();
     }
     let ql = q.trim().to_lowercase();
-    let groups: CompGroups<'a> = groups
+    let groups: CompGroups<'a, T> = groups
         .into_iter()
         .map(|(h, cs)| (h, cs.into_iter().filter(|(_, n)| n.to_lowercase().contains(&ql)).collect::<Vec<_>>()))
         .filter(|(_, cs)| !cs.is_empty())
@@ -1471,7 +1502,7 @@ fn comp_search<'a>(ui: &mut Ui, field: Id, width: f32, opened: bool, keep_open: 
 
 /// A component menu's rows for what its search `found` (the one Up and Down are on lit); the
 /// component clicked (which closes the menu unless `keep_open`).
-fn comp_rows(ui: &mut Ui, found: &CompSearch, checked: &impl Fn(NodeId) -> bool, keep_open: bool) -> Option<NodeId> {
+fn comp_rows<T: Copy>(ui: &mut Ui, found: &CompSearch<T>, checked: &impl Fn(T) -> bool, keep_open: bool) -> Option<T> {
     let t = Tokens::get(ui.ctx());
     if found.groups.is_empty() {
         widgets::label(ui, tr("No matching components"), t.text_tertiary);
@@ -1515,4 +1546,63 @@ fn prop_label(ui: &mut Ui, name: &str, icon: Icon) {
     if shown != name {
         resp.on_hover_text(name);
     }
+}
+
+#[test]
+fn swap_to_unused_library_component() {
+    use crate::component_swap_default_tests::{centre, click, id, tree};
+    use crate::component_swap_search_tests::{key, shown, typed};
+    use crate::layers_drag_tests::Ui;
+    use figcraft_engine::Session;
+
+    fn card(s: &mut Session, name: &str) -> NodeId {
+        let frame = id(s.execute("frame.create", &json!({"name": name, "x": 0, "y": 0, "width": 120, "height": 40})).unwrap());
+        s.execute("text.create", &json!({"parent": frame, "x": 4, "y": 4, "text": name, "props": {"name": "Label"}})).unwrap();
+        id(s.execute("component.create", &json!({"ids": [frame]})).unwrap())
+    }
+
+    let path = std::env::temp_dir().join(format!("figcraft-swap-{}-{:?}.figcraft", std::process::id(), std::thread::current().id()));
+    let file = path.with_extension("consumer.figcraft");
+    let mut kit = Session::new();
+    let remote = card(&mut kit, "Library card");
+    let library = kit.execute("library.publish", &json!({})).unwrap();
+    kit.execute("file.saveAs", &json!({"path": path})).unwrap();
+
+    let mut s = Session::new();
+    let local = card(&mut s, "Local card");
+    s.execute("library.add", &json!({"path": path})).unwrap();
+    let inst = id(s.execute("instance.create", &json!({"component": local, "x": 300, "y": 150})).unwrap());
+    let node = s.doc().unwrap().node(inst).unwrap();
+    let position = node.transform;
+    let label = node.children[0];
+    s.execute("node.set", &json!({"id": label, "props": {"characters": "Edited"}})).unwrap();
+    s.execute("select.set", &json!({"ids": [inst]})).unwrap();
+    let mut u = Ui::new(s);
+    u.ctx.enable_accesskit();
+    let combo = tree(&mut u).into_iter().find(|n| n.role() == egui::accesskit::Role::ComboBox && n.value() == Some("Local card")).unwrap();
+    click(&mut u, centre(&combo));
+    typed(&mut u, "library ca");
+    assert!(shown(&mut u, &[], "Library card"));
+    key(&mut u, egui::Key::Enter);
+
+    let check = |s: &Session| {
+        let doc = s.doc().unwrap();
+        let node = doc.node(inst).unwrap();
+        assert_eq!(node.transform, position);
+        assert_eq!(doc.node(node.children[0]).unwrap().kind.text().unwrap().characters, "Edited");
+        let NodeKind::Instance { component, .. } = node.kind else { panic!() };
+        component
+    };
+    let s = &mut u.app.session;
+    let main = check(s);
+    assert_eq!(figcraft_engine::library::library_source(s.doc().unwrap(), main), Some((library["id"].as_str().unwrap(), remote)));
+    s.execute("file.saveAs", &json!({"path": file})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(check(s), local);
+    assert!(!s.doc().unwrap().contains(main));
+    let mut reopened = Session::new();
+    reopened.execute("file.open", &json!({"path": file})).unwrap();
+    assert_eq!(figcraft_engine::library::library_source(reopened.doc().unwrap(), check(&reopened)), Some((library["id"].as_str().unwrap(), remote)));
+    let _ = std::fs::remove_file(file);
+    let _ = std::fs::remove_file(path);
 }

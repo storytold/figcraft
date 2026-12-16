@@ -200,6 +200,40 @@ impl ReorderLayout {
             rest.splice(at..at, block);
             order = rest;
         }
+        self.place(&order)
+    }
+
+    /// Where the layers left after removing `removed` go when they close up, with the gaps kept:
+    /// along a row or a column each takes the next slot from the start; in a grid the layers below
+    /// a deleted one move up in its column, and the rest stay as they are.
+    /// `None` when a removed layer is not one of the slots.
+    pub fn closed_positions(&self, removed: &[NodeId]) -> Option<Vec<(NodeId, Point)>> {
+        if !removed.iter().all(|r| self.slots.iter().any(|(id, _)| id == r)) {
+            return None;
+        }
+        if self.rows.len() == 1 || self.columns.len() == 1 {
+            let order: Vec<_> = self.slots.iter().filter(|(id, _)| !removed.contains(id)).copied().collect();
+            return self.place(&order);
+        }
+        let mut out = Vec::new();
+        for col in 0..self.columns.len() {
+            // Slots are in reading order, so a column's layers come top to bottom.
+            // Layers above the column's first deleted one stay; those below restack from its top.
+            let mut y: Option<f64> = None;
+            for ((id, b), _) in self.slots.iter().zip(&self.cells).filter(|(_, (_, c))| *c == col) {
+                if removed.contains(id) {
+                    y = y.or(Some(b.y0));
+                    continue;
+                }
+                out.push((*id, Point::new(b.x0, y.unwrap_or(b.y0))));
+                y = y.map(|y| y + b.height() + self.gap_y);
+            }
+        }
+        Some(out)
+    }
+
+    /// The positions of `order`, laid out in the first `order.len()` cells.
+    fn place(&self, order: &[(NodeId, Rect)]) -> Option<Vec<(NodeId, Point)>> {
         // Each layer fills the next occupied cell; a track is as long as its longest layer.
         let mut widths = vec![0.0_f64; self.columns.len()];
         let mut heights = vec![0.0_f64; self.rows.len()];
