@@ -2192,7 +2192,8 @@ most when it can't be reached).
   thumbnail) is the one in the set's top-left corner; `component.editProperty {name, default}`
   moves the chosen variant there, `{name, index}` reorders variant properties (the variants'
   names follow). `component.properties` on a set reports `conflicts`: variants sharing one
-  combination of values.
+  combination of values, and `malformed`: variants whose name isn't a list of `Property=Value`
+  pairs (such as `Busy`), whose values can't be chosen until they are renamed.
 - **Boolean properties**: on the main component, a boolean property's value is the visibility of
   the layers bound to it. `component.addProperty {type: "boolean", default, layer}`,
   `component.bindProperty {field: "visible"}` and `component.editProperty {name, default}` show or

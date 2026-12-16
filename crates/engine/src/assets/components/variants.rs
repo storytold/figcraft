@@ -26,6 +26,15 @@ pub fn variant_conflicts(doc: &Document, set: NodeId) -> Vec<Vec<NodeId>> {
     by.into_values().filter(|v| v.len() > 1).collect()
 }
 
+/// Variants of a set whose name isn't a list of `Property=Value` pairs (a part without `=`, or
+/// without a property name), in layer order: those parts are ignored, so a value only such a name
+/// gives can't be chosen on an instance.
+pub fn malformed_variants(doc: &Document, set: NodeId) -> Vec<NodeId> {
+    let kids = doc.node(set).map(|s| s.children.as_slice()).unwrap_or_default();
+    let malformed = |name: &str| name.split(',').any(|kv| kv.split_once('=').is_none_or(|(k, _)| k.trim().is_empty()));
+    kids.iter().copied().filter(|c| doc.node(*c).is_some_and(|n| matches!(n.kind, NodeKind::Component { .. }) && malformed(&n.name))).collect()
+}
+
 /// Parse a variant name "Size=Large, State=Hover" into pairs.
 pub fn variant_props(name: &str) -> BTreeMap<String, String> {
     name.split(',')
