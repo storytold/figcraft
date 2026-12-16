@@ -95,6 +95,9 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                         .hint_text(tr("Search actions, layers and tools"))
                         .desired_width(inner - 16.0)
                         .font(regular(14.0))
+                        // Tab and Shift+Tab stay with the field (focus traversal would take them):
+                        // they switch the palette's tabs.
+                        .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false })
                         .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8))),
                 );
                 if !menu_open {

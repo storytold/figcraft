@@ -383,16 +383,24 @@ fn a_modifier_confirm_swaps_the_selected_instance() {
     let (main0, count0, at0) = state(&u);
     assert_eq!(main0, alpha);
     let confirm = |u: &mut Ui, modifiers: Modifiers| {
-        // Keyboard only: the palette opens on All, Tab moves to Assets.
-        crate::menus::set_palette(&mut u.app.ui, true);
+        // Keyboard only: the Actions shortcut opens the palette on All, Tab moves to Assets.
+        let cmd = if crate::shortcuts::platform() == figcraft_engine::keymap::Platform::Mac {
+            Modifiers::MAC_CMD | Modifiers::COMMAND
+        } else {
+            Modifiers::CTRL | Modifiers::COMMAND
+        };
+        crate::shortcuts_tests::press(u, Key::K, cmd);
         u.frame(vec![]);
-        key(u, Key::Tab);
-        let shift_tab = |pressed| Event::Key { key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT };
-        u.frame_with(vec![shift_tab(true), shift_tab(false)], Modifiers::SHIFT);
+        assert!(u.app.ui.palette.is_some() && u.app.ui.palette_tab == crate::menus::PaletteTab::All, "the Actions shortcut opens the palette");
+        crate::shortcuts_tests::press(u, Key::Tab, Modifiers::NONE);
+        crate::shortcuts_tests::press(u, Key::Tab, Modifiers::SHIFT);
         assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::All, "Shift+Tab moves back");
-        key(u, Key::Tab);
+        // Typed straight after Tab, in the same frame: the search field still has the keys.
+        let tab = |pressed| Event::Key { key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        u.frame(vec![tab(true), tab(false), Event::Text("beta".into())]);
+        u.frame(vec![]);
         assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::Assets, "Tab moves to the Assets tab");
-        u.frame(vec![Event::Text("beta".into())]);
+        assert_eq!(u.app.ui.palette.as_deref(), Some("beta"), "the search field takes what is typed after Tab");
         let k = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers };
         // The modifier is let go later in the same frame: the press's own modifiers count.
         u.frame_with(vec![k(true), k(false), Event::ModifiersChanged(Modifiers::NONE)], modifiers);
