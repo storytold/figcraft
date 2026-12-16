@@ -81,11 +81,11 @@ fn runs(inline: &MdInline) -> Vec<Run> {
         .collect()
 }
 
-/// Flow `f`'s description as plain text, its lines (list markers kept) joined by `sep`: for a
-/// tooltip, or a one-line summary.
+/// Flow `f`'s description as plain text: a formatted one's lines (list markers kept) joined by
+/// `sep`, for a tooltip or a one-line summary; any other as written, line breaks and all.
 pub(crate) fn flow_description_plain(f: &Flow, sep: &str) -> String {
     if !f.formatted {
-        return f.description.trim().replace('\n', sep);
+        return f.description.trim().to_string();
     }
     let line = |l: &Line| if l.marker.is_empty() { l.inline.text.clone() } else { format!("{} {}", l.marker, l.inline.text) };
     lines(&f.description).iter().map(line).collect::<Vec<_>>().join("\n").replace('\n', sep)
@@ -153,7 +153,7 @@ mod tests {
     fn a_plain_description_reads_exactly_as_written() {
         let src = "# Checkout\n\nPay with *any* card: [x](https://e.org)";
         assert_eq!(flow_description_plain(&flow(src, false), "\n"), src);
-        assert_eq!(flow_description_plain(&flow("Start here.\nThen pay.", false), " "), "Start here. Then pay.");
+        assert_eq!(flow_description_plain(&flow(src, false), " "), src, "a one-line summary keeps its line breaks, as before");
     }
 
     #[test]

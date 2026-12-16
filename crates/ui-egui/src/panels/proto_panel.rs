@@ -558,7 +558,7 @@ fn flows_overview(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId) {
     }
     for f in &flows {
         flow_row(app, ui, f);
-        // Its description under it, on one line (without its marks when formatted; in full on hover).
+        // Its description under it (a formatted one on one line, without its marks; in full on hover).
         let d = crate::present::flow_description_plain(f, " ");
         let d = d.as_str();
         if !d.is_empty() {

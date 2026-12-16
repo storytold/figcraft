@@ -1,11 +1,12 @@
-//! The presenter's flow picker shows a formatted flow description after the file is reopened: its
-//! steps numbered, its text wrapped inside a narrow window, and its link opening through the link
-//! notice with its whole address.
+//! The presenter's flow picker after the file is reopened: a formatted flow description keeps its
+//! numbered steps, wraps inside a narrow window and opens its link through the link notice with
+//! its whole address; one saved without formatting shows exactly as written.
 
 use egui::accesskit::{Node, Role};
 use egui::{Pos2, pos2, vec2};
+use figcraft_doc::{NodeId, NodeKind};
 use figcraft_engine::Session;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::present_tests::{Ui, id};
 
@@ -13,6 +14,11 @@ fn nodes(u: &mut Ui) -> Vec<Node> {
     u.ctx.enable_accesskit();
     u.frame(vec![]);
     u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes.into_iter().map(|(_, n)| n).collect()
+}
+
+/// What a node reads as: a text label's text is its value; a button's or link's name its label.
+fn text(n: &Node) -> Option<&str> {
+    n.value().or(n.label())
 }
 
 fn centre(n: &Node) -> Pos2 {
@@ -26,15 +32,16 @@ fn click(u: &mut Ui, at: Pos2) {
     u.frame(vec![]);
 }
 
-#[test]
-fn a_formatted_description_reads_and_opens_from_the_picker_after_reopening() {
+/// A file with one flow whose description is set by `rename`, saved, reopened and presented in a
+/// narrow window with the flow picker open (`picker` starts the picker's name).
+fn reopened_with_picker_open(rename: Value, picker: &str) -> (Ui, NodeId) {
     let mut s = Session::new();
     let frame = json!({"type": "frame", "name": "A", "x": 0, "y": 0, "width": 393, "height": 852});
     let a = id(&s.execute("node.create", &frame).unwrap());
     s.execute("proto.flow.add", &json!({"start": a})).unwrap();
-    let long = "then follow every step below with care, reading each word, before you hand the device back to the person running the session";
-    let src = format!("1. Open **Settings** and {long}\n2. Read [the guide](https://example.com/Guide_(beta))");
-    s.execute("proto.flow.rename", &json!({"start": a, "description": src, "formatted": true})).unwrap();
+    let mut rename = rename;
+    rename["start"] = json!(a);
+    s.execute("proto.flow.rename", &rename).unwrap();
     let bytes = figcraft_format::save_bytes(s.doc().unwrap(), None).unwrap();
     let (doc, _) = figcraft_format::load_bytes(&bytes).unwrap();
 
@@ -42,17 +49,44 @@ fn a_formatted_description_reads_and_opens_from_the_picker_after_reopening() {
     u.size = vec2(480.0, 720.0);
     u.run("proto.present", json!({"start": a}));
     let all = nodes(&mut u);
-    let picker = all.iter().find(|n| n.label().is_some_and(|l| l.starts_with("1. Open Settings and"))).expect("the flow picker");
-    click(&mut u, centre(picker));
+    let button = all.iter().find(|n| n.label().is_some_and(|l| l.starts_with(picker))).expect("the flow picker");
+    click(&mut u, centre(button));
+    (u, a)
+}
+
+#[test]
+fn a_formatted_description_reads_and_opens_from_the_picker_after_reopening() {
+    let long = "then follow every step below with care, reading each word, before you hand the device back to the person running the session";
+    let src = format!("1. Open **Settings** and {long}\n2. Read [the guide](https://example.com/Guide_(beta) \"Participant guide\")");
+    let (mut u, _) = reopened_with_picker_open(json!({"description": src, "formatted": true}), "1. Open Settings and");
 
     let all = nodes(&mut u);
-    let has = |text: &str| all.iter().any(|n| n.label().is_some_and(|l| l.trim() == text));
+    let has = |want: &str| all.iter().any(|n| text(n).is_some_and(|l| l.trim() == want));
     assert!(has("1.") && has("2.") && has("Settings"), "the steps keep their numbers and the bold word");
-    let sentence = all.iter().find(|n| n.label().is_some_and(|l| l.contains("hand the device back"))).expect("the long step");
+    assert!(!all.iter().any(|n| text(n).is_some_and(|l| l.contains("Participant guide"))), "the link's title shows nowhere");
+    let sentence = all.iter().find(|n| text(n).is_some_and(|l| l.contains("hand the device back"))).expect("the long step");
     assert!(sentence.bounds().unwrap().x1 <= 480.0, "the step wraps inside the window: {:?}", sentence.bounds());
-    let link = all.iter().find(|n| n.role() == Role::Link && n.label().is_some_and(|l| l.trim() == "the guide")).expect("the link");
+    let link = all.iter().find(|n| n.role() == Role::Link && text(n).is_some_and(|l| l.trim() == "the guide")).expect("the link");
     assert!(link.bounds().unwrap().x1 <= 480.0);
 
     click(&mut u, centre(link));
     assert_eq!(u.app.inspect()["presenter"]["linkNotice"], "https://example.com/Guide_(beta)");
+}
+
+#[test]
+fn a_description_saved_without_formatting_shows_as_written_after_reopening() {
+    let src = "# Checkout\n\nPay with *any* card: [x](https://example.com)";
+    let (mut u, a) = reopened_with_picker_open(json!({"description": src}), "# Checkout");
+
+    let all = nodes(&mut u);
+    assert!(all.iter().any(|n| text(n) == Some(src)), "the picker shows the text as written, blank line and marks kept");
+    assert!(!all.iter().any(|n| n.role() == Role::Link && text(n).is_some_and(|l| l.trim() == "x")), "nothing in it is a link");
+
+    // The Prototype panel's summary and its hover read the same text.
+    let doc = u.app.session.doc().unwrap();
+    let page = u.app.session.page().unwrap();
+    let Some(NodeKind::Page { flows, .. }) = doc.node(page).map(|n| &n.kind) else { panic!("a page") };
+    let f = flows.iter().find(|f| f.start == a).unwrap();
+    assert!(!f.formatted);
+    assert_eq!(crate::present::flow_description_plain(f, " "), src);
 }

@@ -71,6 +71,10 @@ fn a_link_address_keeps_parentheses_that_pair_up() {
     let r = md_inline("[Guide](https://example.com/Guide_(beta)) and (more)");
     assert_eq!(r.text, "Guide and (more)");
     assert_eq!(r.spans, [(0, 5, MdStyle::Link("https://example.com/Guide_(beta)".into()))]);
+    // With a title after it, the address keeps its parentheses and the title shows nowhere.
+    let r = md_inline("[Guide](https://example.com/Guide_(beta) \"Participant (guide)\") next");
+    assert_eq!(r.text, "Guide next");
+    assert_eq!(r.spans, [(0, 5, MdStyle::Link("https://example.com/Guide_(beta)".into()))]);
     // One that doesn't pair up ends at the first `)`, as before.
     let r = md_inline("[a](https://e.org/x(y) z");
     assert_eq!(r.spans, [(0, 1, MdStyle::Link("https://e.org/x(y".into()))]);
