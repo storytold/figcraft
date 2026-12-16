@@ -20,6 +20,7 @@ use figcraft_engine::components::{
     PROP_BINDING, default_variant, inside_instance, instance_prop_list, owning_component, owning_instance, prop_list, slot_def, slot_edited,
     slots_of, variant_conflicts, variant_name, variant_options, variant_props, variant_set, variants_with,
 };
+use figcraft_engine::library;
 use serde_json::{Value, json};
 
 use crate::FigApp;
@@ -1367,11 +1368,7 @@ fn swap_groups<'a>(app: &'a FigApp, doc: &'a Document, comps: &'a [(NodeId, Stri
             cs.push((SwapTarget::Local(*c), name.as_str()));
         }
     }
-    for link in &doc.libraries.enabled {
-        let Some(Ok(lib)) = app.session.libraries.cached(&link.path) else { continue };
-        if lib.manifest.id != link.id {
-            continue;
-        }
+    for (link, lib) in library::read_libraries(&app.session.libraries, doc) {
         let rows = lib.manifest.components.iter().filter(|a| a.published).map(|a| (SwapTarget::Library(&link.id, a.id), a.name.as_str())).collect();
         groups.push((Some(&lib.manifest.name), rows));
     }
