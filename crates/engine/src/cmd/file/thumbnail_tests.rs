@@ -108,6 +108,30 @@ fn a_chosen_board_section_is_the_cover_until_it_is_deleted() {
 }
 
 #[test]
+fn a_copy_of_the_cover_section_is_not_the_cover() {
+    let mut doc = Document::new("Board");
+    doc.kind = FileKind::Board;
+    let page = doc.first_page().unwrap();
+    let section = NodeKind::Section { contents_hidden: false };
+    let first = doc.create(page, section.clone(), "First", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let second = doc.create(page, section, "Second", 300.0, 0.0, 200.0, 100.0).unwrap();
+    doc.get_mut(first).unwrap().fills = vec![Paint::solid(RED)];
+    doc.get_mut(second).unwrap().fills = vec![Paint::solid(BLUE)];
+    let mut s = Session::with_document(doc);
+    choose(&mut s, second);
+    let cover = picture(s.doc().unwrap());
+    let (reopened, _) = figcraft_format::load_bytes(&file_bytes(s.ds().unwrap()).unwrap()).unwrap();
+    assert_eq!(picture(&reopened), cover, "the choice survives saving and opening");
+    s.execute("edit.duplicate", &json!({"ids": [second]})).unwrap();
+    s.doc_mut().unwrap().remove(second).unwrap();
+    let native = file_bytes(s.ds().unwrap()).unwrap();
+    let embedded = figcraft_format::thumbnail::thumbnail_png(std::io::Cursor::new(native)).unwrap();
+    let saved = image::load_from_memory(&embedded).unwrap().to_rgba8();
+    assert_ne!(saved, cover);
+    assert!(saved.pixels().any(|p| p.0 == [255, 0, 0, 255]), "the overview shows the remaining sections");
+}
+
+#[test]
 fn a_design_file_refuses_a_section_cover_and_keeps_its_frame() {
     let (mut s, cover, _) = scene();
     choose(&mut s, cover);

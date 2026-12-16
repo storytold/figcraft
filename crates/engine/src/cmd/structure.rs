@@ -154,7 +154,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     doc.get_mut(n)?.plugin_data.remove("figcraft.thumbnail");
                 }
             }
-            doc.get_mut(id)?.plugin_data.insert("figcraft.thumbnail".into(), "true".into());
+            doc.get_mut(id)?.plugin_data.insert("figcraft.thumbnail".into(), id.0.to_string());
             ok()
         }),
         spec!("object.rasterize", "Rasterize selection", "{ids?, scale? (default 2)}", true, rasterize),

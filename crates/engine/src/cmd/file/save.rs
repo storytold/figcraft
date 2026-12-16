@@ -25,7 +25,11 @@ pub fn thumbnail(doc: &Document) -> Option<Vec<u8>> {
     doc.ids()
         .find_map(|id| {
             let n = doc.node(id)?;
-            if !can_be_cover(doc, id) || n.plugin_data.get("figcraft.thumbnail").map(String::as_str) != Some("true") {
+            // The marker names the chosen layer's own id, so a copy (a new id) is not the cover; frames
+            // also keep the plain "true" that files saved before carry.
+            let marker = n.plugin_data.get("figcraft.thumbnail").map(String::as_str);
+            let chosen = marker == Some(id.0.to_string().as_str()) || (marker == Some("true") && n.kind.is_frame_like());
+            if !can_be_cover(doc, id) || !chosen {
                 return None;
             }
             // Hidden library-store pages are not document pages.

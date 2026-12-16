@@ -572,7 +572,8 @@ fn the_home_screen_draws_no_frames_once_the_pictures_are_in() {
 fn a_resave_within_the_same_second_reads_the_new_picture() {
     let (_, paths) = files("resave");
     // Both saves fall in one whole second, so only the full time tells them apart.
-    let second = SystemTime::UNIX_EPOCH + Duration::from_secs((SystemTime::now() - Duration::from_secs(HOUR)).duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs());
+    let hour_ago = (SystemTime::now() - Duration::from_secs(HOUR)).duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    let second = SystemTime::UNIX_EPOCH + Duration::from_secs(hour_ago.as_secs());
     let save = |thumb: Option<&[u8]>, at: SystemTime| {
         std::fs::write(&paths[0], figcraft_format::save_bytes(&figcraft_doc::Document::new("File"), thumb).unwrap()).unwrap();
         std::fs::File::options().write(true).open(&paths[0]).unwrap().set_modified(at).unwrap();
