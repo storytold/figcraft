@@ -1636,7 +1636,7 @@ fn folder_rename_id() -> Id {
 /// The selected rows of the Local styles list of the file `uid` (style ids, which repeat across
 /// files) and the row a Shift+click extends from (temp data).
 fn local_selection_id(uid: u64) -> Id {
-    Id::new(("local_style_selection", uid))
+    Id::unique(("local_style_selection", uid))
 }
 
 /// A keyboard click on a Local styles row or its menu (Space or Enter, any modifier held) ends
