@@ -187,8 +187,7 @@ pub(crate) fn count_inserted(doc: &mut Document, roots: &[NodeId]) {
     let mut assets = Vec::new();
     for n in own_layers(doc, roots).into_iter().filter_map(|id| doc.node(id)) {
         if let NodeKind::Instance { component, .. } = n.kind {
-            let root = asset_root(doc, component);
-            found.extend(doc.libraries.components.iter().find(|r| Some(r.root) == root).map(|r| (r.library.clone(), r.key)));
+            found.extend(library_component(doc, component));
         }
         assets.extend(library_keys(doc, n));
     }
@@ -197,6 +196,21 @@ pub(crate) fn count_inserted(doc: &mut Document, roots: &[NodeId]) {
     }
     for (library, key) in assets {
         doc.libraries_mut().count_asset(&library, &key, false, 1);
+    }
+}
+
+/// The library and key of the library component that `component` (a library copy's main, or a
+/// component inside one) belongs to; `None` for a local component.
+fn library_component(doc: &Document, component: NodeId) -> Option<(String, NodeId)> {
+    let root = asset_root(doc, component);
+    doc.libraries.components.iter().find(|r| Some(r.root) == root).map(|r| (r.library.clone(), r.key))
+}
+
+/// Count one insert of main component `component` when it is a library component (an instance
+/// swapped to it, or a new one in a slot), for the libraries' analytics; nothing else is new.
+pub(crate) fn count_component_inserted(doc: &mut Document, component: NodeId) {
+    if let Some((library, key)) = library_component(doc, component) {
+        doc.libraries_mut().count_insert(&library, key);
     }
 }
 
