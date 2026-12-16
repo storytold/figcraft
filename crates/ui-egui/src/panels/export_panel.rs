@@ -17,7 +17,7 @@ use crate::i18n::{tr, tr_noop, trf, trn};
 use crate::icons::{self, Icon};
 use crate::right::{common, menu_popup, menu_row, row};
 use crate::theme::{Tokens, regular};
-use crate::widgets::{self, FIELD_H};
+use crate::widgets::{self, FIELD_H, FieldEdit, Lead};
 
 /// Re-render the preview at most this often (seconds) while the document changes.
 const PREVIEW_REFRESH: f64 = 0.3;
@@ -34,7 +34,8 @@ struct Exports {
     mixed: bool,
     /// Every selected layer is a text layer.
     text: bool,
-    /// The layers an export writes, the first one's preview, and the button's label.
+    /// The layers an export writes, the first one's preview (one selected layer only), and the
+    /// button's label.
     layers: BTreeSet<NodeId>,
     first: Option<NodeId>,
     name: Option<String>,
@@ -77,7 +78,10 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
         }
     }
     let Some(first) = first else { return };
-    preview(app, ui, doc, first, &list, &mut preview_idx);
+    // The preview is of one asset: a multi-selection still exports, without one.
+    if sel.len() == 1 {
+        preview(app, ui, doc, first, &list, &mut preview_idx);
+    }
     ui.data_mut(|d| d.insert_temp(preview_idx_id, preview_idx));
     let label = match (layers.len(), name) {
         (1, Some(name)) => trf("Export {name}", &[("name", &name)]),
@@ -89,7 +93,7 @@ pub fn section(app: &mut FigApp, ui: &mut Ui, doc: &Arc<Document>, sel: &[NodeId
 }
 
 /// One export setting: size (typed or picked; images only, SVG and PDF are vector), suffix,
-/// format, advanced options and remove; a PDF's print settings under it. `text`: every layer in
+/// format, advanced options and remove; a PDF's print settings or a JPG's quality under it. `text`: every layer in
 /// `ids` is a text layer; `file`: the document's color profile. Returns whether the user
 /// interacted with this row (to focus its preview).
 fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &ExportSetting, text: bool, file: ColorProfile) -> bool {
@@ -157,7 +161,36 @@ fn setting_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, e: &Expo
     if e.format == ExportFormat::Pdf {
         print_row(app, ui, ids, i, &e.print);
     }
+    if e.format == ExportFormat::Jpg && quality_row(app, ui, ids, i, e.quality()) {
+        active = true;
+    }
     active
+}
+
+/// A JPG setting's quality: a field from 1 to 100 (`quality`, the setting's own made safe). A typed
+/// value or a finished scrub sets it, rounded and clamped, as one step. Returns whether it changed.
+fn quality_row(app: &mut FigApp, ui: &mut Ui, ids: &[NodeId], i: usize, quality: u8) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let mut changed = false;
+    row(ui, 26.0, |ui| {
+        widgets::label(ui, tr("Quality"), t.text_secondary);
+        let w = (ui.available_width() - 4.0).max(48.0);
+        if let Some(FieldEdit::Set(v) | FieldEdit::Scrub(v, true)) =
+            widgets::number_field(ui, Id::unique(("export_quality", i)), Lead::Named(tr("Quality")), Some(f64::from(quality)), "", w, 1.0)
+            && let Some(q) = clamp_quality(v)
+            && q != quality
+        {
+            app.run("export.update", json!({"ids": ids, "index": i, "quality": q}));
+            changed = true;
+        }
+    });
+    changed
+}
+
+/// A typed or scrubbed quality as the setting takes it: a whole number from 1 to 100 (None for
+/// what isn't a number).
+fn clamp_quality(v: f64) -> Option<u8> {
+    v.is_finite().then(|| v.round().clamp(1.0, 100.0) as u8)
 }
 
 /// What a format's short label doesn't say ("XML" is an Android Vector Drawable), for its tooltip.
@@ -268,7 +301,11 @@ fn print_summary(p: &PrintSettings) -> String {
     if p.bleed_marks && p.bleed() > 0.0 {
         parts.push(tr("bleed marks").to_string());
     }
-    parts.push(if p.cmyk { "CMYK" } else { "RGB" }.to_string());
+    parts.push(match (p.cmyk, p.writes_output_intent()) {
+        (true, true) => tr("CMYK with its profile").to_string(),
+        (true, false) => "CMYK".to_string(),
+        _ => "RGB".to_string(),
+    });
     if p.bleed() <= 0.0 && !p.marks() {
         parts.push(tr("no bleed").to_string());
     }
@@ -278,7 +315,8 @@ fn print_summary(p: &PrintSettings) -> String {
 }
 
 /// PDF print options: bleed (typed with a unit: "3 mm", "0.125 in", "9 pt"; anything else keeps
-/// the bleed), crop and bleed marks, CMYK colour. Returns the options when one changed.
+/// the bleed), crop and bleed marks, CMYK colour and, with CMYK, its profile embedded as the
+/// output intent. Returns the options when one changed.
 pub(crate) fn print_options(ui: &mut Ui, id: Id, p: &PrintSettings) -> Option<PrintSettings> {
     let t = Tokens::get(ui.ctx());
     let mut next = *p;
@@ -297,15 +335,22 @@ pub(crate) fn print_options(ui: &mut Ui, id: Id, p: &PrintSettings) -> Option<Pr
             *on = !*on;
         }
     }
+    if next.cmyk && widgets::checkbox(ui, next.output_intent, tr("Embed CMYK profile")) {
+        next.output_intent = !next.output_intent;
+    }
+    // Turning CMYK off drops its profile too.
+    if p.cmyk && !next.cmyk {
+        next.output_intent = false;
+    }
     if p.bleed_marks && p.bleed() <= 0.0 {
         widgets::label(ui, tr("Bleed marks need a bleed"), t.text_secondary);
     }
     (next != *p).then_some(next)
 }
 
-/// Print options as command params (`bleed`, `cropMarks`, `bleedMarks`, `cmyk`).
+/// Print options as command params (`bleed`, `cropMarks`, `bleedMarks`, `cmyk`, `outputIntent`).
 pub(crate) fn print_params(p: &PrintSettings) -> Value {
-    json!({"bleed": p.bleed(), "cropMarks": p.crop_marks, "bleedMarks": p.bleed_marks, "cmyk": p.cmyk})
+    json!({"bleed": p.bleed(), "cropMarks": p.crop_marks, "bleedMarks": p.bleed_marks, "cmyk": p.cmyk, "outputIntent": p.writes_output_intent()})
 }
 
 /// `file.export` params for `setting`: its size, format and options (PDF: its print options).
@@ -327,6 +372,7 @@ pub(crate) fn setting_params(setting: &ExportSetting) -> Value {
 #[derive(Clone)]
 struct PreviewTex {
     id: NodeId,
+    format: ExportFormat,
     contents_only: bool,
     include_bounding_box: bool,
     revision: u64,
@@ -385,7 +431,9 @@ fn preview(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, settings: 
     let now = ui.input(|i| i.time);
     let cache_id = Id::unique("export_preview_tex");
     let cached: Option<PreviewTex> = ui.data(|d| d.get_temp(cache_id));
-    let same_opts = |c: &PreviewTex| c.id == id && c.contents_only == setting.contents_only && c.include_bounding_box == setting.include_bounding_box;
+    let same_opts = |c: &PreviewTex| {
+        c.id == id && c.format == setting.format && c.contents_only == setting.contents_only && c.include_bounding_box == setting.include_bounding_box
+    };
     let stale = cached.as_ref().is_none_or(|c| !same_opts(c) || c.revision != revision);
     let due = cached.as_ref().is_none_or(|c| !same_opts(c) || now - c.at >= PREVIEW_REFRESH);
     let tex = match cached {
@@ -397,12 +445,14 @@ fn preview(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: NodeId, settings: 
         }
         _ => {
             let px = ui.available_width() * ui.ctx().pixels_per_point();
-            let tex = crate::assets_panel::thumbnail_for_setting(ui.ctx(), doc, id, &setting, px);
+            // The preview leaves out what the export does (fills hidden from exports).
+            let tex = crate::assets_panel::thumbnail_for_setting(ui.ctx(), &doc.for_export(), id, &setting, px);
             ui.data_mut(|d| {
                 d.insert_temp(
                     cache_id,
                     PreviewTex {
                         id,
+                        format: setting.format,
                         contents_only: setting.contents_only,
                         include_bounding_box: setting.include_bounding_box,
                         revision,
@@ -469,9 +519,19 @@ pub(crate) fn export_layers(app: &mut FigApp, ids: &[NodeId], assets: bool) {
 
 /// Run `file.exportLayers` with `params` into a folder the user picks. No folders in the browser,
 /// and it lets a page start one download at a time: the files arrive together as one zip (#969).
-pub(crate) fn export_files(app: &mut FigApp, mut params: Value) {
+pub(crate) fn export_files(app: &mut FigApp, params: Value) {
+    export_files_if(app, params, |_, _| true);
+}
+
+/// [`export_files`], written only when `still` holds just before writing (after the folder is
+/// picked): what was confirmed may have changed while the picker was open. `still` may bring the
+/// parameters up to date with the file as it is then.
+pub(crate) fn export_files_if(app: &mut FigApp, mut params: Value, still: impl FnOnce(&mut FigApp, &mut Value) -> bool + 'static) {
     let layout = params.get("layout").is_some();
     if app.services.downloads() {
+        if !still(app, &mut params) {
+            return;
+        }
         let name = format!("{}.zip", app.session.doc().map_or("Export", |d| d.name.as_str()));
         params["zip"] = json!(true);
         if let Some(r) = app.run("file.exportLayers", params)
@@ -482,6 +542,9 @@ pub(crate) fn export_files(app: &mut FigApp, mut params: Value) {
         return;
     }
     app.pick_folder(tr("Export"), move |app, dir| {
+        if !still(app, &mut params) {
+            return;
+        }
         params["dir"] = json!(dir.to_string_lossy());
         if let Some(r) = app.run("file.exportLayers", params) {
             exported_toast(app, &r, layout);
@@ -506,10 +569,19 @@ fn exported_toast(app: &mut FigApp, r: &Value, layout: bool) {
 
 /// Export `ids` together as one file with `setting`, through a save dialog suggesting `file`.
 pub(crate) fn save_one(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting, file: &str) {
+    save_one_if(app, ids, setting, file, |_| true);
+}
+
+/// [`save_one`], written only when `still` holds just before writing (after the file is picked):
+/// what was confirmed may have changed while the save dialog was open.
+pub(crate) fn save_one_if(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting, file: &str, still: impl FnOnce(&mut FigApp) -> bool + 'static) {
     let ext = setting.format.ext();
     let mut params = setting_params(setting);
     params["ids"] = json!(ids);
     if app.services.downloads() {
+        if !still(app) {
+            return;
+        }
         if let Some(r) = app.run("file.export", params)
             && app.download(file, &r)
         {
@@ -518,6 +590,9 @@ pub(crate) fn save_one(app: &mut FigApp, ids: &[NodeId], setting: &ExportSetting
         return;
     }
     app.pick_save(tr("Export"), file, &[ext], move |app, p| {
+        if !still(app) {
+            return;
+        }
         params["path"] = json!(p.to_string_lossy());
         if let Some(r) = app.run("file.export", params) {
             let name = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();

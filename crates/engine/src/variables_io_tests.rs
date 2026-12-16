@@ -231,6 +231,21 @@ fn variables_export_and_import_round_trip() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Easing variables have no form outside FigCraft files: every export that leaves one out says so.
+#[test]
+fn exports_name_the_easing_variables_they_leave_out() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Motion"}));
+    ex(&mut s, "variable.create", json!({"collection": "Motion", "name": "curve", "type": "easing", "value": "linear"}));
+    ex(&mut s, "variable.create", json!({"collection": "Motion", "name": "speed", "type": "number", "value": 300}));
+    for format in ["json", "css", "tailwind", "dart", "uno", "dtcg"] {
+        let r = ex(&mut s, "variable.export", json!({"format": format}));
+        assert!(r["text"].as_str().unwrap().to_lowercase().contains("speed"), "{format}: the rest is written");
+        let warnings = r["warnings"].as_array().map(|w| w.iter().filter(|w| w.as_str().unwrap_or_default().contains("`curve`")).count());
+        assert_eq!(warnings, Some(1), "{format}: {r}");
+    }
+}
+
 #[test]
 fn stored_variable_ids_keep_remapped_import_aliases() {
     let mut s = Session::new();
@@ -953,4 +968,19 @@ fn plain_design_tokens_update_the_default_mode() {
     let radius = s.doc().unwrap().variables.get("radius").unwrap().clone();
     assert_eq!(radius.values.get(&coll.modes[0].id), Some(&VariableValue::Number(10.0)));
     assert_eq!(radius.values.get(&coll.modes[1].id), Some(&VariableValue::Number(6.5)), "the other mode keeps its value");
+}
+
+// A tokens file of only an empty collection (#3499) reads back: it has no `$value` anywhere, only
+// the modes our extension lists.
+#[test]
+fn design_tokens_of_an_empty_collection_round_trip() {
+    let mut s = Session::new();
+    ex(&mut s, "variable.createCollection", json!({"name": "Empty", "modes": ["Light", "Dark"]}));
+    let text = ex(&mut s, "variable.export", json!({"format": "dtcg"}))["text"].as_str().unwrap().to_string();
+
+    let mut t = Session::new();
+    ex(&mut t, "variable.import", json!({"variables": text}));
+    let coll = t.doc().unwrap().variables.collection("Empty").expect("the empty collection reads back").clone();
+    let modes: Vec<&str> = coll.modes.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(modes, ["Light", "Dark"]);
 }

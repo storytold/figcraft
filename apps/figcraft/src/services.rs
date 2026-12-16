@@ -9,12 +9,22 @@ use figcraft_engine::{Prefs, Session};
 use figcraft_ui_egui::{DialogFuture, FigApp, Services};
 use serde_json::{Value, json};
 
+#[cfg(target_os = "macos")]
+mod svg_clipboard;
+
 pub struct Desktop {
     clipboard: Option<arboard::Clipboard>,
     egui_ctx: Option<egui::Context>,
     /// Where the preferences live ([`config_dir`]).
     dir: Option<PathBuf>,
     pub prefs: Option<Prefs>,
+    /// The project library read at startup (`None`: none yet), what to tell about it, why it
+    /// must not be saved (its file is there but couldn't be read), and its file as last read or
+    /// written ([`crate::projects_store::Baseline`]).
+    pub projects: Option<figcraft_engine::projects::Projects>,
+    pub projects_notice: Option<figcraft_ui_egui::ProjectsNotice>,
+    projects_blocked: Option<String>,
+    projects_baseline: crate::projects_store::Baseline,
     /// The system's reduce-motion setting (read in the background at startup).
     reduce_motion: Arc<AtomicBool>,
     /// The system's colour scheme ([`watch_system_dark`]): 0 unknown, 1 dark, 2 light.
@@ -28,6 +38,10 @@ pub struct Desktop {
     /// Wayland can't bring a hidden pointer back ([`crate::cursor_theme::missing`]); an X11 window
     /// (XWayland included) can.
     no_cursor_theme: bool,
+    /// Why the last save didn't keep the preferences ([`Services::prefs_not_saved`]).
+    prefs_not_saved: Option<String>,
+    /// The board timer's music ([`Services::loop_play`]).
+    sound: crate::sound::Sound,
 }
 
 /// The settings folder's name in the platform folder, as it always was (the suite keeps existing
@@ -94,6 +108,8 @@ fn seed(to: &Path, from: &Path) {
 impl Desktop {
     /// `x11_window`: the window opens through X11 even on a Wayland session (the pen, #1180).
     pub fn load(recovery: crate::recovery::Shared, x11_window: bool) -> Self {
+        #[cfg(target_os = "macos")]
+        svg_clipboard::prune_old_copies();
         let mut svc = Self::load_from(config_dir(), recovery);
         svc.no_cursor_theme = !x11_window && crate::cursor_theme::missing();
         svc
@@ -112,6 +128,7 @@ impl Desktop {
             p.recent_files.truncate(figcraft_engine::cmd::file::MAX_RECENT);
             p
         });
+        let loaded = dir.as_deref().map(crate::projects_store::read).unwrap_or_default();
         let reduce_motion = Arc::new(AtomicBool::new(false));
         let flag = reduce_motion.clone();
         std::thread::spawn(move || flag.store(system_reduce_motion(), Ordering::Relaxed));
@@ -121,12 +138,18 @@ impl Desktop {
             egui_ctx: None,
             dir,
             prefs,
+            projects: loaded.projects,
+            projects_notice: loaded.notice,
+            projects_blocked: loaded.blocked,
+            projects_baseline: loaded.baseline,
             reduce_motion,
             dark,
             language: system_language(),
             recovery,
             last_folder: Arc::default(),
             no_cursor_theme: false,
+            prefs_not_saved: None,
+            sound: Default::default(),
         }
     }
 
@@ -287,7 +310,13 @@ fn watch_system_dark(dark: &AtomicU8, wake: &dyn Fn()) {
         for msg in zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(8))? {
             let msg = msg?;
             let body = msg.body();
-            let Ok((namespace, key, value)) = body.deserialize::<(String, String, Value<'_>)>() else { continue };
+            let (namespace, key, value) = match body.deserialize::<(String, String, Value<'_>)>() {
+                Ok(signal) => signal,
+                Err(e) => {
+                    log::debug!("colour scheme: ignoring a setting change that doesn't parse: {e}");
+                    continue;
+                }
+            };
             if namespace == APPEARANCE && key == "color-scheme" {
                 store(scheme(&value));
             }
@@ -413,12 +442,31 @@ const MAX_STATE: u64 = 64 << 20;
 /// wrote: nothing waits on it.
 fn read_state(dir: &Path) -> Value {
     let path = dir.join(STATE);
-    std::fs::metadata(&path)
-        .ok()
-        .filter(|m| m.len() <= MAX_STATE)
-        .and_then(|_| std::fs::read_to_string(path).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(json!({}))
+    let len = match std::fs::metadata(&path) {
+        Ok(m) => m.len(),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("preferences: can't stat the file: {:?}", e.kind());
+            }
+            return json!({});
+        }
+    };
+    if len > MAX_STATE {
+        return json!({});
+    }
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("preferences: can't read the file: {:?}", e.kind());
+            }
+            return json!({});
+        }
+    };
+    serde_json::from_str(&text).unwrap_or_else(|e| {
+        log::warn!("preferences: the file isn't valid JSON: {e}");
+        json!({})
+    })
 }
 
 /// This run's recent files, then the ones another app window kept in `on_disk` since this run read
@@ -497,44 +545,139 @@ pub fn shutdown(app: &mut FigApp, dir: Option<&Path>, recovery: Option<crate::re
     app.session.remember_open_files();
     app.session.remember_views();
     if let Some(dir) = dir {
-        write_prefs(dir, &app.session.prefs);
+        // Quitting: nobody is left to tell, the log has it.
+        let _ = write_prefs(dir, &app.session.prefs);
         // A normal quit: whatever was being restored, this run got through it.
         mark_restoring(dir, false);
     }
+    // The library is kept as it changes; whatever is left unsaved is kept now. Closing the last
+    // window asked first when it couldn't be (`FigApp::projects_kept_for_quit`).
+    if app.session.projects.unsaved {
+        match app.services.save_projects(&app.session.projects, false) {
+            Ok(()) => app.session.projects.unsaved = false,
+            Err(e) => log::warn!("projects: not kept when quitting: {e:?}"),
+        }
+    }
     // Before the sessions end: a recovered online file's copy waits for its session's outcome.
+    // A quit that didn't ask about unsaved changes because their copies were written
+    // (Preferences ▸ Keep unsaved files when quitting) keeps the copies for the next start.
     if let Some(r) = recovery {
-        r.quit(&app.session, app.ui.quit);
+        r.quit(&app.session, app.ui.quit && !app.ui.kept_unsaved);
     }
     drop(std::mem::take(&mut app.session.live));
 }
 
 /// Write `prefs` to `dir` atomically (a temporary file renamed over the old one: a crash leaves
 /// either version whole). They hold online owner tokens, so on Unix only the owner can read them.
-/// The recent files are merged with the ones on disk ([`merged_recents`]).
-pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) {
+/// The recent files are merged with the ones on disk ([`merged_recents`]), and the agent consent
+/// saved there stays unless `prefs` holds a newer change of it ([`Prefs::connect_agents_at`]):
+/// another app window's older copy never brings back consent the person took back, however often
+/// that window saves. Reading, merging and writing hold a lock on `state.json.lock`, so saves from
+/// several app processes at once take turns and none writes over a change it didn't read. A save
+/// that can't take the lock writes nothing. Either failure is logged and returned.
+pub(crate) fn write_prefs(dir: &Path, prefs: &Prefs) -> Result<(), String> {
+    let lock = lock_state(dir).map_err(|e| {
+        let why = format!("couldn't lock them in {} for saving: {e}", dir.display());
+        log::warn!("preferences: {why}");
+        why
+    })?;
     let tmp = dir.join("state.json.tmp");
+    let on_disk = read_state(dir);
     let mut kept = json!(prefs);
-    kept["recent_files"] = json!(merged_recents(prefs, &read_state(dir)));
+    kept["recent_files"] = json!(merged_recents(prefs, &on_disk));
+    // The installation's plugin rater id, once kept, stays: a window that read the preferences
+    // before it was made (or made its own meanwhile) never replaces or drops it ([`keep_rater`]).
+    if let Some(id) = kept_rater(&on_disk) {
+        kept["plugin_rater"] = json!(id);
+    }
+    let saved_at = on_disk.pointer("/prefs/connectAgentsAt").and_then(Value::as_u64);
+    if prefs.connect_agents_at <= saved_at
+        && let Some(kept) = kept.as_object_mut()
+    {
+        for key in ["connectAgents", "connectAgentsAt"] {
+            match on_disk.pointer(&format!("/prefs/{key}")) {
+                Some(saved) => kept.insert(key.into(), saved.clone()),
+                None => kept.remove(key),
+            };
+        }
+    }
     let written = std::fs::create_dir_all(dir)
         .and_then(|()| write_private(&tmp, json!({"prefs": kept}).to_string().as_bytes()))
         .and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
-    if let Err(e) = written {
-        log::warn!("preferences: couldn't save them in {}: {e}", dir.display());
+    drop(lock);
+    written.map_err(|e| {
+        let why = format!("couldn't write them in {}: {e}", dir.display());
+        log::warn!("preferences: {why}");
+        why
+    })
+}
+
+/// The plugin rater id kept in the preferences file `on_disk`, if a valid one is.
+fn kept_rater(on_disk: &Value) -> Option<String> {
+    on_disk.pointer("/prefs/plugin_rater").and_then(Value::as_str).filter(|r| figcraft_engine::plugin_directory::valid_rater(r)).map(str::to_string)
+}
+
+/// The installation's one plugin rater id, shared by every app window
+/// ([`figcraft_engine::plugin_directory::RaterStore`]): the one kept in `dir`'s preferences, or
+/// else `mine`, which is kept there now. Holds the same lock as [`write_prefs`], so two windows
+/// rating for the first time at once still end with one id. `None` when it can't be kept.
+pub(crate) fn keep_rater(dir: &Path, mine: &str) -> Option<String> {
+    let lock = lock_state(dir).map_err(|e| log::warn!("preferences: couldn't lock them in {} for the rater id: {e}", dir.display())).ok()?;
+    let mut state = read_state(dir);
+    if let Some(id) = kept_rater(&state) {
+        return Some(id);
+    }
+    if !state.get("prefs").is_some_and(Value::is_object) {
+        state = json!({"prefs": {}});
+    }
+    state["prefs"]["plugin_rater"] = json!(mine);
+    let tmp = dir.join("state.json.tmp");
+    let written = write_private(&tmp, state.to_string().as_bytes()).and_then(|()| std::fs::rename(&tmp, dir.join(STATE)));
+    drop(lock);
+    match written {
+        Ok(()) => Some(mine.to_string()),
+        Err(e) => {
+            log::warn!("preferences: couldn't keep the rater id in {}: {e}", dir.display());
+            None
+        }
     }
 }
 
-/// Write `bytes` to `path`, owner read/write only on Unix from before the first byte (a leftover
-/// file from a crash is narrowed too: the mode given at open only applies to new files).
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+/// The lock every preferences save holds while it reads, merges and writes `state.json`
+/// ([`write_prefs`]), across app processes; released when the file is dropped.
+fn lock_state(dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("state.json.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// `path` opened empty for writing, owner read/write only on Unix from before the first byte (a
+/// leftover file from a crash is narrowed too: the mode given at open only applies to new files).
+pub(crate) fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut f = o.open(path)?;
+    let f = o.open(path)?;
     #[cfg(unix)]
     f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    f.write_all(bytes)
+    Ok(f)
+}
+
+/// Owner read/write only on Unix (a copy keeps its source's mode); nothing elsewhere.
+pub(crate) fn narrow_to_owner(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Write `bytes` to `path` with [`open_private`].
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    open_private(path)?.write_all(bytes)
 }
 
 thread_local! {
@@ -573,7 +716,13 @@ const CLIPBOARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2)
 /// timeout of its own, so an app that hangs must not hang the window too.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn read_clipboard<T: Send + 'static>(_: &mut arboard::Clipboard, read: fn(&mut arboard::Clipboard) -> Option<T>) -> Option<T> {
-    read_on_helper(read, None).recv_timeout(CLIPBOARD_TIMEOUT).ok().flatten()
+    match read_on_helper(read, None).recv_timeout(CLIPBOARD_TIMEOUT) {
+        Ok(value) => value,
+        Err(e) => {
+            log::warn!("clipboard: no answer from the helper thread: {e}");
+            None
+        }
+    }
 }
 
 /// Read the clipboard on a helper thread with its own handle; `ctx` repaints once it's read.
@@ -653,6 +802,10 @@ pub(crate) fn remembering(last: Arc<Mutex<Option<PathBuf>>>, pick: DialogFuture,
 }
 
 impl Services for Desktop {
+    fn design_image_dir(&self) -> Option<PathBuf> {
+        self.dir.clone()
+    }
+
     fn agent_config_path(&self) -> Option<std::path::PathBuf> {
         crate::services::config_dir().map(|d| d.join("agents.json"))
     }
@@ -660,6 +813,17 @@ impl Services for Desktop {
     fn pick_open(&mut self, title: &str, exts: &[&str]) -> DialogFuture {
         let pick = picked(self.dialog_in_last_folder(title).add_filter("Supported files", exts).pick_file());
         remembering(self.last_folder.clone(), pick, false)
+    }
+    fn pick_open_many(&mut self, title: &str, exts: &[&str]) -> figcraft_ui_egui::ManyFuture {
+        let pick = self.dialog_in_last_folder(title).add_filter("Supported files", exts).pick_files();
+        let last = self.last_folder.clone();
+        Box::pin(async move {
+            let paths: Vec<PathBuf> = pick.await?.iter().map(|f| f.path().to_path_buf()).collect();
+            if let (Some(folder), Ok(mut last)) = (paths.first().and_then(|p| folder_to_remember(p, false)), last.lock()) {
+                *last = Some(folder);
+            }
+            (!paths.is_empty()).then_some(paths)
+        })
     }
     fn pick_save(&mut self, title: &str, name: &str, exts: &[&str]) -> DialogFuture {
         let mut dialog = self.dialog_in_last_folder(title).set_file_name(name);
@@ -676,6 +840,12 @@ impl Services for Desktop {
     fn clipboard_set_text(&mut self, s: &str) {
         if let Some(ctx) = &self.egui_ctx {
             ctx.copy_text(s.to_string());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn clipboard_set_svg(&mut self, svg: &str, name: &str) {
+        if !svg_clipboard::publish(svg, name) {
+            self.clipboard_set_text(svg);
         }
     }
     fn set_egui_context(&mut self, ctx: &egui::Context) {
@@ -707,6 +877,32 @@ impl Services for Desktop {
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     fn clipboard_read_text(&mut self) -> figcraft_ui_egui::TextFuture {
         Box::pin(std::future::ready(self.clipboard.as_mut().ok_or(()).and_then(|c| clipboard_text(c.get_text()))))
+    }
+    #[cfg(target_os = "macos")]
+    fn clipboard_get_svg(&mut self, prefix: Option<&str>) -> Option<String> {
+        let board = objc2_app_kit::NSPasteboard::generalPasteboard();
+        // The UTF-8 flavor can contain the full source even if the event carried a preview.
+        // egui-winit normalizes CRLF in the paste event; compare like with like.
+        let plain_text = prefix.map(|_| "public.utf8-plain-text");
+        std::iter::once("public.svg-image").chain(plain_text).find_map(|ty| {
+            let data = board.dataForType(&objc2_foundation::NSString::from_str(ty))?;
+            if data.len() > figcraft_engine::svg_input_byte_limit() {
+                return None;
+            }
+            let mut text = String::from_utf8(data.to_vec()).ok()?;
+            if !figcraft_engine::looks_like_svg(&text) {
+                return None;
+            }
+            if let Some(prefix) = prefix {
+                if !text.starts_with(prefix) && text.contains("\r\n") {
+                    text = text.replace("\r\n", "\n");
+                }
+                if text.len() <= prefix.len() || !text.starts_with(prefix) {
+                    return None;
+                }
+            }
+            Some(text)
+        })
     }
     fn clipboard_get_html(&mut self) -> Option<String> {
         read_clipboard(self.clipboard.as_mut()?, |c| c.get().html().ok())
@@ -767,12 +963,33 @@ impl Services for Desktop {
     }
     fn save_prefs(&mut self, prefs: &Prefs) {
         if let Some(dir) = &self.dir {
-            write_prefs(dir, prefs);
+            self.prefs_not_saved = write_prefs(dir, prefs).err();
         }
+    }
+    fn prefs_not_saved(&mut self) -> Option<String> {
+        self.prefs_not_saved.take()
     }
     fn restoring(&mut self, on: bool) {
         if let Some(dir) = &self.dir {
             mark_restoring(dir, on);
+        }
+    }
+    fn save_projects(&mut self, projects: &figcraft_engine::projects::Projects, overwrite: bool) -> Result<(), figcraft_ui_egui::ProjectsNotSaved> {
+        if let Some(why) = &self.projects_blocked {
+            return Err(figcraft_ui_egui::ProjectsNotSaved::Failed(why.clone()));
+        }
+        match &self.dir {
+            Some(dir) => crate::projects_store::write(dir, projects, &mut self.projects_baseline, overwrite),
+            None => Ok(()),
+        }
+    }
+    fn reload_projects(&mut self) -> Result<figcraft_engine::projects::Projects, String> {
+        if let Some(why) = &self.projects_blocked {
+            return Err(why.clone());
+        }
+        match &self.dir {
+            Some(dir) => crate::projects_store::reload(dir, &mut self.projects_baseline),
+            None => Err("no settings folder keeps the library".into()),
         }
     }
     fn emergency_save(&mut self, session: &Session) {
@@ -781,6 +998,12 @@ impl Services for Desktop {
             // Earlier runs' copies now covered go, so the next start doesn't open them twice.
             r.settle(session);
         }
+    }
+    fn keeps_unsaved(&self) -> bool {
+        crate::recovery::lock(&self.recovery).is_some()
+    }
+    fn copy_unsaved(&mut self, session: &Session) -> bool {
+        crate::recovery::lock(&self.recovery).as_mut().is_some_and(|r| r.keep_all(session))
     }
     fn reduce_motion(&self) -> bool {
         self.reduce_motion.load(Ordering::Relaxed)
@@ -800,6 +1023,28 @@ impl Services for Desktop {
     }
     fn system_language(&self) -> Option<String> {
         self.language.clone()
+    }
+    fn sound(&self) -> bool {
+        true
+    }
+    fn loop_play(&mut self, pcm: Arc<[f32]>, rate: u32, volume: f32) -> bool {
+        // An output that fails later wakes the window, so the music settings can say so.
+        let ctx = self.egui_ctx.clone();
+        let wake: crate::sound::Wake = Arc::new(move || {
+            if let Some(ctx) = &ctx {
+                ctx.request_repaint();
+            }
+        });
+        self.sound.play(pcm, rate, volume, wake)
+    }
+    fn loop_volume(&mut self, volume: f32) {
+        self.sound.set_volume(volume);
+    }
+    fn loop_failed(&mut self) -> bool {
+        self.sound.failed()
+    }
+    fn loop_stop(&mut self) {
+        self.sound.stop();
     }
 }
 

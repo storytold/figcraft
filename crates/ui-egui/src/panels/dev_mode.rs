@@ -6,6 +6,8 @@
 //! (links for developers), measurements kept on the canvas and the plugins that only read the
 //! document.
 
+use std::sync::{Arc, mpsc};
+
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_doc::{Annotation, AnnotationCategory, CodeLink, DevStatus, Document, NodeId};
 use figcraft_engine::annotations::{self, PINNABLE, Pinnable};
@@ -34,7 +36,7 @@ const CALLOUT_GAP: f32 = 24.0;
 /// The status filters of the ready-for-dev list.
 const FILTERS: [(Option<DevStatus>, bool, &str); 4] = [
     (Some(DevStatus::ReadyForDev), false, tr_noop("Ready for dev")),
-    (Some(DevStatus::ReadyForDev), true, tr_noop("Changed")),
+    (None, true, tr_noop("Changed")),
     (Some(DevStatus::Completed), false, tr_noop("Completed")),
     (None, false, tr_noop("Any status")),
 ];
@@ -103,12 +105,15 @@ pub struct DevUi {
     /// The measurements kept on the current page, with their lines.
     measured: Vec<Placed>,
     measured_key: Option<(u64, u64, NodeId)>,
-    ready: Vec<DevItem>,
+    pub(crate) ready: Vec<DevItem>,
     ready_key: Option<(u64, u64, usize)>,
     /// Every ready-for-dev frame (the focus view's previous / next).
     focus_list: Vec<NodeId>,
     focus_key: Option<(u64, u64)>,
     code: Option<((u64, u64, NodeId, CodeLang), String)>,
+    pub code_plugin: Option<String>,
+    plugin_snippet: Option<(SnippetKey, Snippet)>,
+    generating: Option<(SnippetKey, mpsc::Receiver<Snippet>)>,
     playground: Playground,
 }
 
@@ -256,7 +261,12 @@ impl Callout {
     fn paint(self, painter: &egui::Painter, t: &Tokens, rect: Rect, color: Color32, pinned: &[(&Pinnable, Option<Prop>)], selected: bool) {
         painter.add(egui::epaint::Shadow { offset: [0, 2], blur: 8, spread: 0, color: t.shadow }.as_shape(rect, CornerRadius::same(6)));
         painter.rect_filled(rect, CornerRadius::same(6), t.panel);
-        painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, if selected { ACCENT } else { t.border_strong }), StrokeKind::Inside);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, if selected { crate::theme::accent_over(t, t.panel) } else { t.border_strong }),
+            StrokeKind::Inside,
+        );
         painter.rect_filled(Rect::from_min_size(rect.min + vec2(0.0, 6.0), vec2(3.0, rect.height() - 12.0)), CornerRadius::same(2), color);
         let x = rect.min.x + 12.0;
         let mut y = rect.min.y + 8.0;
@@ -291,6 +301,101 @@ impl Callout {
 }
 
 // ------------------------------------------------------------------ Inspect panel
+
+type SnippetKey = (u64, u64, NodeId, u64, String);
+type Snippet = Result<Arc<String>, Arc<String>>;
+
+/// Keep at most one job in flight. When it finishes, discard obsolete work and
+/// generate only for the currently inspected layer. A completed job wakes the UI.
+pub fn plugin_code(app: &mut FigApp, ctx: &egui::Context, id: NodeId, plugin: &str) -> Option<Snippet> {
+    let ds = app.session.ds().ok()?;
+    let key = (ds.uid, ds.revision, id, app.session.plugins.installs, plugin.to_owned());
+    let dev = &mut app.ui.dev;
+    if let Some((cached, result)) = &dev.plugin_snippet
+        && cached == &key
+    {
+        return Some(result.clone());
+    }
+    if let Some((running, receiver)) = &dev.generating {
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Err(Arc::new(tr("Code generator stopped").to_owned())),
+        };
+        let current = running == &key;
+        dev.generating = None;
+        if current {
+            dev.plugin_snippet = Some((key, result.clone()));
+            return Some(result);
+        }
+    }
+
+    let start = || -> Result<_, String> {
+        if cfg!(target_arch = "wasm32") {
+            return Err(tr("Code generators run in the desktop app").to_owned());
+        }
+        let job = figcraft_engine::codegen::plugin_code_job(&app.session, id, plugin).map_err(|e| e.to_string())?;
+        spawn_codegen(ctx, job)
+    };
+    match start() {
+        Ok(rx) => {
+            dev.generating = Some((key, rx));
+            None
+        }
+        Err(message) => {
+            let result = Err(Arc::new(message));
+            dev.plugin_snippet = Some((key, result.clone()));
+            Some(result)
+        }
+    }
+}
+
+fn spawn_codegen(
+    ctx: &egui::Context,
+    job: impl FnOnce() -> figcraft_engine::Result<(String, String)> + Send + 'static,
+) -> Result<mpsc::Receiver<Snippet>, String> {
+    let (tx, rx) = mpsc::channel();
+    let repaint = ctx.clone();
+    let viewport = ctx.viewport_id();
+    let run = move || {
+        let result = figcraft_engine::guard::run("inspect.code", job).map(|(code, _)| Arc::new(code)).map_err(|e| Arc::new(e.to_string()));
+        let _ = tx.send(result);
+        repaint.request_repaint_of(viewport);
+    };
+    std::thread::Builder::new().name("figcraft-codegen".into()).stack_size(figcraft_render::RENDER_STACK).spawn(run).map_err(|e| e.to_string())?;
+    Ok(rx)
+}
+
+#[cfg(test)]
+#[test]
+fn codegen_wakes_the_inspect_viewport_after_its_pass() {
+    let ctx = crate::framework::headless_context();
+    let child = egui::ViewportId::from_hash_of("inspect window");
+    ctx.set_embed_viewports(false);
+    ctx.run_ui(Default::default(), |ui| {
+        ui.ctx().show_viewport_deferred(child, Default::default(), |_, _| {});
+    })
+    .drop_without_applying_deltas();
+    let mut input = egui::RawInput { viewport_id: child, ..Default::default() };
+    input.viewports.entry(child).or_default();
+    ctx.begin_pass(input);
+    let (release, gate) = mpsc::channel();
+    let done = spawn_codegen(&ctx, move || {
+        gate.recv().unwrap();
+        Ok(("code".into(), "txt".into()))
+    })
+    .unwrap();
+    ctx.end_pass().drop_without_applying_deltas();
+
+    assert_eq!(ctx.viewport_id(), egui::ViewportId::ROOT);
+    let (wake, woken) = mpsc::channel();
+    ctx.set_repaint_observer(move |info| {
+        let _ = wake.send(info.viewport_id);
+    });
+    release.send(()).unwrap();
+    assert_eq!(woken.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), child);
+    assert_eq!(done.try_recv().unwrap().unwrap().as_str(), "code");
+}
 
 /// Where the template being edited in Connect to code keeps its draft.
 fn template_id(owner: NodeId, lang: CodeLang) -> Id {
@@ -592,15 +697,8 @@ pub fn responsive_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, id: Nod
         draft = v;
     }
     // While the field has focus, what it holds is the rule. Without focus, text it kept when the
-    // section went away mid-edit was never shown: it isn't sent, and it's dropped so the next
-    // edit starts from the draft the field shows.
-    let focused = ui.memory(|m| m.has_focus(editor.with("te")));
-    let draft = if focused {
-        ui.data(|d| d.get_temp::<String>(editor)).unwrap_or(draft)
-    } else {
-        ui.data_mut(|d| d.remove_temp::<String>(editor));
-        draft
-    };
+    // section went away mid-edit was never shown: it isn't sent (the field drops it).
+    let draft = widgets::multiline_draft(ui, editor).unwrap_or(draft);
     row(ui, 32.0, |ui| {
         if widgets::button(ui, tr("Add rule"), false, !draft.trim().is_empty()).clicked() {
             add_rule(app, ui.ctx(), id, &draft);
@@ -632,10 +730,8 @@ pub(crate) fn add_rule(app: &mut FigApp, ctx: &egui::Context, id: NodeId, text: 
     let (field, editor) = (rule_draft(app, id), rule_editor(app, id));
     if app.run("responsive.rule", json!({"id": id, "text": text})).is_some() {
         // Both: a field that kept focus (an assistive Click doesn't move it) would bring the rule back.
-        ctx.data_mut(|d| {
-            d.remove_temp::<String>(field);
-            d.remove_temp::<String>(editor);
-        });
+        ctx.data_mut(|d| d.remove_temp::<String>(field));
+        widgets::forget_field_draft(ctx, editor);
     }
 }
 
@@ -691,7 +787,7 @@ pub fn status(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
     let w = ui.available_width() - PAD * 2.0;
     row(ui, 32.0, |ui| crate::section_panel::status_dropdown(app, ui, doc, sel, w));
     if let [id] = sel {
-        let changed = doc.node(*id).is_some_and(|n| n.dev_status == DevStatus::ReadyForDev && n.dev_changed);
+        let changed = doc.node(*id).is_some_and(|n| n.has_dev_change());
         let ds = app.session.ds().ok();
         let focused = ds.and_then(figcraft_engine::DocState::focused) == Some(*id);
         // Unchanged since it was marked (or not ready for dev): compared with the newest saved version.
@@ -701,7 +797,14 @@ pub fn status(app: &mut FigApp, ui: &mut Ui, doc: &Document, sel: &[NodeId]) {
             if !focused && widgets::button(ui, tr("Focus view"), false, true).on_hover_text(tr("Show only this on the canvas")).clicked() {
                 app.run("dev.focus", json!({"id": id}));
             }
-            let tip = if changed { tr("What changed since it was marked ready for dev") } else { tr("What changed since a saved version") };
+            let completed = doc.node(*id).is_some_and(|n| n.dev_status == DevStatus::Completed);
+            let tip = if changed && completed {
+                tr("What changed since it was marked completed")
+            } else if changed {
+                tr("What changed since it was marked ready for dev")
+            } else {
+                tr("What changed since a saved version")
+            };
             if (changed || newest.is_some()) && widgets::button(ui, tr("Compare changes"), changed, true).on_hover_text(tip).clicked() {
                 app.run("dev.compare", json!({"id": id, "version": newest, "show": true}));
             }
@@ -1047,7 +1150,10 @@ pub fn categories_section(app: &mut FigApp, ui: &mut Ui) {
                     let (cr, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
                     ui.painter().rect_filled(cr, CornerRadius::same(4), doc_c32(ui.ctx(), col));
                     if col.to_hex() == c.color.to_hex() {
-                        ui.painter().rect_stroke(cr.expand(2.0), CornerRadius::same(5), Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+                        // An accent shade that reads on the popup (the panel colour).
+                        let t = Tokens::get(ui.ctx());
+                        let ring = crate::theme::accent_over(&t, t.panel);
+                        ui.painter().rect_stroke(cr.expand(2.0), CornerRadius::same(5), Stroke::new(1.5, ring), StrokeKind::Inside);
                     }
                     if resp.clicked() {
                         action = Some(("annotation.editCategory", json!({"id": c.id, "color": col.to_css_hex()})));
@@ -1147,8 +1253,10 @@ pub fn ready_list(app: &mut FigApp, ui: &mut Ui) {
         let page_r = Rect::from_min_max(pos2(r.max.x - PAD - page_w, r.min.y), pos2(r.max.x - PAD, r.max.y));
         ui.painter().with_clip_rect(page_r).text(page_r.right_center(), Align2::RIGHT_CENTER, page, regular(10.0), t.text_secondary);
         let name_r = Rect::from_min_max(pos2(r.min.x + PAD + 14.0, r.min.y), pos2(page_r.min.x - 8.0, r.max.y));
-        // Room for the "Changed" badge (about 60 points) after the name.
-        let name = widgets::elide(ui, &item.name, name_r.width() - if item.changed { 64.0 } else { 0.0 });
+        // Room for the changed badge (its label, padding and gap) after the name.
+        let badge = n.filter(|_| item.changed).and_then(crate::canvas::status_label);
+        let badge_w = badge.map_or(0.0, |(label, _)| ui.painter().layout_no_wrap(label.to_string(), semibold(10.0), t.text).size().x + 16.0);
+        let name = widgets::elide(ui, &item.name, name_r.width() - badge_w);
         let name_end = ui.painter().text(name_r.left_center(), Align2::LEFT_CENTER, name, regular(11.0), t.text).max.x;
         if let Some(n) = n.filter(|_| item.changed) {
             crate::canvas::status_badge(&ui.painter().with_clip_rect(name_r), n, pos2(name_end + 6.0, r.center().y));
@@ -1216,7 +1324,7 @@ pub fn focus_bar(app: &mut FigApp, ctx: &egui::Context, canvas: Rect) {
         if let Some(b) = crate::canvas::status_badge(ui.painter(), n, ui.cursor().min + vec2(0.0, 12.0)) {
             ui.add_space(b.width());
         }
-        if n.dev_status == DevStatus::ReadyForDev && n.dev_changed && widgets::button(ui, tr("Compare changes"), true, true).clicked() {
+        if n.has_dev_change() && widgets::button(ui, tr("Compare changes"), true, true).clicked() {
             out = Some(FocusAction::Compare);
         }
         if can_step {

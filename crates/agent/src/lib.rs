@@ -15,10 +15,12 @@ pub mod bridge;
 pub mod brief;
 pub mod cli;
 pub mod config;
+pub mod documents;
 pub mod http;
 pub mod mcp_http;
 pub mod neutral;
 pub mod openai;
+pub mod readonly;
 pub mod session;
 pub mod skills;
 pub mod sse;
@@ -65,6 +67,9 @@ pub enum Command {
         context: Option<String>,
         /// Images the person attached (references, a render of the selection).
         images: Vec<neutral::Image>,
+        /// The turn reads only (sent in Developer Mode), whatever the live flag says when the
+        /// thread takes it up; `None` follows the live flag.
+        read_only: Option<bool>,
     },
     /// Switch the model (or endpoint) without losing the conversation.
     SetProvider(Provider),
@@ -87,6 +92,9 @@ pub struct Worker {
     pub permission: Arc<AtomicU8>,
     /// Whether a turn that changes the canvas ends with a look at it.
     pub review: Arc<AtomicBool>,
+    /// Developer Mode: the next turn gets the read-only tool set ([`readonly`]), and a call to
+    /// anything else is refused while it is set.
+    pub read_only: Arc<AtomicBool>,
     /// The skills the model can load; the panel keeps it current.
     pub skills: skills::SkillBook,
     /// False once the thread ended (a panic included), so the panel can say so.
@@ -111,18 +119,21 @@ impl Worker {
         let cancel = Arc::new(AtomicBool::new(false));
         let permission = Arc::new(AtomicU8::new(0));
         let review = Arc::new(AtomicBool::new(true));
+        let read_only = Arc::new(AtomicBool::new(false));
         let skills: skills::SkillBook = Arc::new(std::sync::RwLock::new(skills::builtins()));
         let thread_skills = skills.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let thread_cancel = cancel.clone();
         let thread_permission = permission.clone();
         let thread_review = review.clone();
+        let thread_read_only = read_only.clone();
         let thread_alive = alive.clone();
         let handle = std::thread::Builder::new().name("figcraft-agent".into()).spawn(move || {
             let _alive = Alive(thread_alive);
             let mut agent = Agent::new(provider, backend);
             agent.permission = thread_permission;
             agent.review = thread_review;
+            agent.read_only = thread_read_only;
             agent.skills = thread_skills;
             let mut history: Option<std::path::PathBuf> = None;
             // Every event wakes the window: it is idle between frames and would otherwise show
@@ -135,29 +146,36 @@ impl Worker {
             let sink = |event: ChatEvent| shared(event);
             while let Ok(command) = inbox.recv() {
                 match command {
-                    Command::Turn { text, context, images } => {
+                    Command::Turn { text, context, images, read_only } => {
                         thread_cancel.store(false, Ordering::Relaxed);
-                        match agent.run_turn_with(&text, context, images, &sink, &thread_cancel) {
+                        let read_only = read_only.unwrap_or_else(|| agent.read_only.load(Ordering::Relaxed));
+                        match agent.run_turn_as(&text, context, images, read_only, &sink, &thread_cancel) {
                             Ok(()) => {}
                             Err(e) => {
                                 sink(ChatEvent::Error(e));
                                 sink(ChatEvent::Done { stopped: false });
                             }
                         }
-                        if let Some(path) = &history {
-                            let _ = agent.save_history(path);
+                        if let Some(path) = &history
+                            && let Err(e) = agent.save_history(path)
+                        {
+                            log::warn!("{e}");
                         }
                     }
                     Command::Clear => {
                         agent.clear();
-                        if let Some(path) = &history {
-                            let _ = agent.save_history(path);
+                        if let Some(path) = &history
+                            && let Err(e) = agent.save_history(path)
+                        {
+                            log::warn!("{e}");
                         }
                     }
                     Command::SetProvider(p) => agent.set_provider(p),
                     Command::SetHistory(path) => {
-                        if let Some(old) = history.as_ref() {
-                            let _ = agent.save_history(old);
+                        if let Some(old) = history.as_ref()
+                            && let Err(e) = agent.save_history(old)
+                        {
+                            log::warn!("{e}");
                         }
                         history = path;
                         // The next conversation starts empty unless its own file holds one: the
@@ -167,15 +185,19 @@ impl Worker {
                         if let Some(dir) = history.as_deref().and_then(std::path::Path::parent) {
                             agent.workdir = Some(dir.join("cli"));
                         }
-                        if let Some(new) = history.as_ref() {
-                            let _ = agent.load_history(new);
+                        let present = history.as_deref().is_some_and(history_present);
+                        if present
+                            && let Some(new) = history.as_ref()
+                            && let Err(e) = agent.load_history(new)
+                        {
+                            log::warn!("{e}");
                         }
                     }
                     Command::Shutdown => break,
                 }
             }
         });
-        Self { commands, events, cancel, permission, review, skills, alive, handle: handle.ok() }
+        Self { commands, events, cancel, permission, review, read_only, skills, alive, handle: handle.ok() }
     }
 
     pub fn send_turn(&self, text: String, context: Option<String>) -> Result<(), String> {
@@ -184,7 +206,14 @@ impl Worker {
 
     /// [`send_turn`](Self::send_turn) with images attached to the request.
     pub fn send_turn_with(&self, text: String, context: Option<String>, images: Vec<neutral::Image>) -> Result<(), String> {
-        self.commands.send(Command::Turn { text, context, images }).map_err(|_| "the agent thread stopped".to_string())
+        self.commands.send(Command::Turn { text, context, images, read_only: None }).map_err(|_| "the agent thread stopped".to_string())
+    }
+
+    /// [`send_turn_with`](Self::send_turn_with) for a turn whose mode was decided when it was
+    /// sent: `read_only` (Developer Mode) holds for the whole turn, however the live flag changes
+    /// before the thread takes it up.
+    pub fn send_turn_as(&self, text: String, context: Option<String>, images: Vec<neutral::Image>, read_only: bool) -> Result<(), String> {
+        self.commands.send(Command::Turn { text, context, images, read_only: Some(read_only) }).map_err(|_| "the agent thread stopped".to_string())
     }
 
     pub fn clear(&self) -> Result<(), String> {
@@ -208,6 +237,11 @@ impl Worker {
         self.review.store(on, Ordering::Relaxed);
     }
 
+    /// Developer Mode on or off: the next turn reads only, or gets the full tool set back.
+    pub fn set_read_only(&self, on: bool) {
+        self.read_only.store(on, Ordering::Relaxed);
+    }
+
     /// False once the agent thread ended (a panic included).
     pub fn alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
@@ -228,21 +262,73 @@ impl Drop for Worker {
     }
 }
 
+/// Whether a connection of this kind can be sent a request with no tools at all ([`complete`]):
+/// only the HTTP endpoints, which are sent no tool definitions. A command-line agent can't be
+/// vouched for: each merges the person's own configuration into what FigCraft hands it (OpenCode's
+/// agents and MCP servers, Claude Code's hooks, Codex's shell and MCP servers), so what it may run
+/// is not FigCraft's to decide.
+pub fn answers_without_tools(kind: ApiKind) -> bool {
+    !kind.is_cli()
+}
+
+/// What [`complete`] answers when the model stopped at its answer length: the endpoint's own
+/// limit where none was asked for (an endpoint that reports no output limit isn't sent one).
+pub const CUT_SHORT: &str = "the model's answer was cut off at its length limit";
+
+/// One request on its own, outside any conversation and with no tools: the model's whole answer to
+/// `prompt`. A connection that can't be held to no tools ([`answers_without_tools`]) is refused
+/// before anything is sent; an answer the model stopped at its length limit is [`CUT_SHORT`], so
+/// the caller can ask for less at once. Setting `cancel` stops it.
+pub fn complete(provider: &Provider, system: &str, prompt: &str, cancel: &Arc<AtomicBool>) -> Result<String, String> {
+    match complete_partial(provider, system, prompt, cancel)? {
+        (_, true) => Err(CUT_SHORT.to_string()),
+        (text, false) => Ok(text),
+    }
+}
+
+/// [`complete`], keeping an answer the model stopped at its length limit: the text it gave, and
+/// whether it was cut off there, for a caller that can say what is wrong with the part it got.
+pub fn complete_partial(provider: &Provider, system: &str, prompt: &str, cancel: &Arc<AtomicBool>) -> Result<(String, bool), String> {
+    if !answers_without_tools(provider.kind) {
+        return Err(format!(
+            "{} runs with the tools of its own setup, so it isn't sent this request; connect a model with an API key in the Agent tab",
+            provider.kind.label()
+        ));
+    }
+    let http = http::Http::new();
+    let messages = [neutral::Message::user_text(prompt)];
+    let mut text = String::new();
+    let mut on_text = |t: &str| text.push_str(t);
+    let step = if provider.kind == ApiKind::OpenAiCompletions {
+        openai::stream(&http, provider, system, &messages, &[], "figcraft-one-request", &mut on_text, cancel)?
+    } else {
+        anthropic::stream(&http, provider, system, &messages, &[], "figcraft-one-request", &mut on_text, cancel)?
+    };
+    // OpenAI-compatible endpoints say "length", the Messages API "max_tokens".
+    let cut = matches!(step.stop.as_str(), "length" | "max_tokens");
+    Ok((if step.text.is_empty() { text } else { step.text }, cut))
+}
+
+/// `provider` sized for requests on their own ([`complete`]) with the instructions `system`, as
+/// the Agent tab sizes its own: the context window and output limit its endpoint reports for the
+/// model, else the connection's, the output limit kept to half of what the window leaves. The
+/// endpoint is asked once, within the Agent's deadline; one that doesn't answer leaves the
+/// connection's limits in use.
+pub fn sized_for_requests(provider: &Provider, system: &str) -> Provider {
+    let reported = if answers_without_tools(provider.kind) {
+        model_limits(&http::Http::with_deadline(session::LIMITS_DEADLINE), provider).unwrap_or_default()
+    } else {
+        ModelLimits::default()
+    };
+    session::sized(provider, reported, system.len())
+}
+
 /// The model ids an endpoint lists (`GET {base}/models`).
 pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
-    let http = http::Http::new();
-    let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
     if provider.kind.is_cli() {
         return cli::models(provider.kind).ok_or_else(|| format!("{} keeps its own model list", provider.kind.label()));
     }
-    let mut headers: Vec<(&str, String)> = match provider.kind {
-        ApiKind::AnthropicMessages => vec![("x-api-key", provider.api_key.trim().to_string()), ("anthropic-version", "2023-06-01".to_string())],
-        _ => vec![("authorization", format!("Bearer {}", provider.api_key.trim()))],
-    };
-    if provider.api_key.trim().is_empty() {
-        headers.retain(|(k, _)| *k == "anthropic-version");
-    }
-    let v = http.get_json(&url, &headers)?;
+    let v = fetch_models(&http::Http::new(), provider)?;
     let mut ids: Vec<String> = v
         .get("data")
         .and_then(Value::as_array)
@@ -254,4 +340,136 @@ pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
         return Err("the endpoint listed no models; type the model id instead".into());
     }
     Ok(ids)
+}
+
+/// The limits an endpoint reports for one model, in tokens; `None` where it reports none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModelLimits {
+    pub context_window: Option<u32>,
+    pub max_output: Option<u32>,
+}
+
+/// The selected model's limits from the endpoint's `/models` metadata, where it lists them.
+pub fn model_limits(http: &http::Http, provider: &Provider) -> Result<ModelLimits, String> {
+    if provider.kind.is_cli() || provider.model.trim().is_empty() {
+        return Ok(ModelLimits::default());
+    }
+    Ok(limits_in(&fetch_models(http, provider)?, provider.model.trim()))
+}
+
+/// Reads `model`'s limits out of a `/models` answer. Endpoints name them differently: DeepSeek
+/// `context_window` / `max_output_tokens`, OpenRouter `context_length` and
+/// `top_provider.max_completion_tokens`, Anthropic `max_input_tokens` / `max_tokens`, LM Studio
+/// `max_context_length`.
+fn limits_in(list: &Value, model: &str) -> ModelLimits {
+    let Some(entry) = list.get("data").and_then(Value::as_array).and_then(|a| a.iter().find(|m| m.get("id").and_then(Value::as_str) == Some(model)))
+    else {
+        return ModelLimits::default();
+    };
+    let first = |paths: &[&[&str]]| {
+        paths.iter().find_map(|path| {
+            let v = path.iter().try_fold(entry, |v, key| v.get(*key))?;
+            v.as_u64().filter(|n| *n > 0).map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+        })
+    };
+    ModelLimits {
+        context_window: first(&[&["context_window"], &["context_length"], &["max_input_tokens"], &["max_context_length"]]),
+        max_output: first(&[&["max_output_tokens"], &["max_completion_tokens"], &["top_provider", "max_completion_tokens"], &["max_tokens"]]),
+    }
+}
+
+/// `GET {base}/models`, with the key the endpoint's dialect expects.
+fn fetch_models(http: &http::Http, provider: &Provider) -> Result<Value, String> {
+    let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
+    let mut headers: Vec<(&str, String)> = match provider.kind {
+        ApiKind::AnthropicMessages => vec![("x-api-key", provider.api_key.trim().to_string()), ("anthropic-version", "2023-06-01".to_string())],
+        _ => vec![("authorization", format!("Bearer {}", provider.api_key.trim()))],
+    };
+    if provider.api_key.trim().is_empty() {
+        headers.retain(|(k, _)| *k == "anthropic-version");
+    }
+    http.get_json(&url, &headers)
+}
+
+/// Whether a saved conversation exists at `path`. A missing file is the normal first-chat case
+/// and stays silent; any other failure to look is logged by kind only, as the path is private.
+fn history_present(path: &std::path::Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            log::warn!("can't check the saved conversation: {}", e.kind());
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod complete_tests {
+    use super::{ApiKind, Provider, complete};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_command_line_agent_is_never_started_for_a_request_without_tools() {
+        // Each merges the person's own setup (MCP servers, agents, hooks, a shell) into its run:
+        // refused before the program is looked for, so it can't run even where it is installed.
+        for kind in [ApiKind::ClaudeCode, ApiKind::Codex, ApiKind::OpenCode] {
+            let provider = Provider::new("Agent", kind, "");
+            let err = complete(&provider, "rules", "name these", &Arc::new(AtomicBool::new(false))).unwrap_err();
+            assert!(err.contains("tools of its own setup"), "{kind:?}: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod history_present_tests {
+    use super::history_present;
+
+    #[test]
+    fn missing_and_unreachable_paths_are_absent_and_existing_is_present() {
+        let dir = std::env::temp_dir().join(format!("figcraft-agent-history-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file.txt");
+        std::fs::write(&file, b"x").unwrap();
+
+        assert!(history_present(&file));
+        assert!(!history_present(&dir.join("missing.json")));
+        // A parent that is a regular file fails with a non-NotFound error (the warn arm).
+        assert!(!history_present(&file.join("child")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod model_limits_tests {
+    use super::{ModelLimits, limits_in};
+    use serde_json::json;
+
+    #[test]
+    fn the_selected_models_window_and_output_limit_are_read() {
+        let list = json!({"data": [
+            {"id": "deepseek-chat", "context_window": 131072, "max_output_tokens": 8192},
+            {"id": "deepseek-flash", "context_window": 1048576, "max_output_tokens": 393216},
+        ]});
+        assert_eq!(limits_in(&list, "deepseek-flash"), ModelLimits { context_window: Some(1_048_576), max_output: Some(393_216) });
+    }
+
+    #[test]
+    fn other_endpoints_names_for_the_limits_are_read() {
+        let openrouter = json!({"data": [{"id": "a/b", "context_length": 200000, "top_provider": {"max_completion_tokens": 64000}}]});
+        assert_eq!(limits_in(&openrouter, "a/b"), ModelLimits { context_window: Some(200_000), max_output: Some(64_000) });
+        let anthropic = json!({"data": [{"id": "claude", "max_input_tokens": 200000, "max_tokens": 32000}]});
+        assert_eq!(limits_in(&anthropic, "claude"), ModelLimits { context_window: Some(200_000), max_output: Some(32_000) });
+    }
+
+    #[test]
+    fn a_list_without_the_model_or_its_limits_reports_none() {
+        let list = json!({"data": [{"id": "plain"}, {"id": "zero", "context_window": 0, "max_output_tokens": "lots"}]});
+        assert_eq!(limits_in(&list, "plain"), ModelLimits::default());
+        assert_eq!(limits_in(&list, "zero"), ModelLimits::default());
+        assert_eq!(limits_in(&list, "missing"), ModelLimits::default());
+        assert_eq!(limits_in(&json!({"error": "no"}), "plain"), ModelLimits::default());
+    }
 }

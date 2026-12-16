@@ -12,7 +12,8 @@
 //! whenever it changes the window flags (maximize, restore, ...), so the step runs every frame; it
 //! reads each style and writes only when it differs, so it costs next to nothing. Without the
 //! caption Windows maximizes a window over the whole monitor, taskbar included, so the step also
-//! moves a maximized window back into the monitor's work area (#2782). A window that goes full
+//! moves a maximized window back into the monitor's work area (#2782), its invisible sizing border
+//! past the area's edges so that what is seen of it fills the area (#3350). A window that goes full
 //! screen while maximized stays maximized, and winit then keeps its client area inside the work
 //! area, leaving a black band where the taskbar was; the step un-maximizes it (#2941).
 //!
@@ -50,15 +51,28 @@ pub fn borderless_style(style: u32) -> u32 {
     style & !(WS_CAPTION | WS_BORDER | if full_screen { WS_MAXIMIZE } else { 0 })
 }
 
-/// Where a maximized borderless window goes on a monitor, as `[left, top, right, bottom]`: its
-/// work area, so the taskbar stays visible. Windows maximizes a window without `WS_CAPTION` over
-/// the whole monitor instead, covering the taskbar (#2782). When the work area is the whole monitor
-/// (an auto-hidden taskbar), the bottom row is left out: the shell takes a window covering the
-/// whole monitor for a full-screen one and then won't bring the hidden taskbar up.
+/// The thickest invisible sizing border taken as real (pixels a side); a larger or negative
+/// reading is a window in mid-change, and none is used.
 #[cfg(any(windows, test))]
-pub fn maximized_rect(monitor: [i32; 4], work: [i32; 4]) -> [i32; 4] {
+const MAX_BORDER: i32 = 64;
+
+/// Where a maximized borderless window goes on a monitor, as `[left, top, right, bottom]`, so
+/// that what can be seen of it fills the work area and the taskbar stays visible. Windows
+/// maximizes a window without `WS_CAPTION` over the whole monitor instead, covering the taskbar
+/// (#2782). The window keeps its sizing border (`WS_THICKFRAME`), which the compositor leaves
+/// invisible: `border` is how thick it is on each side (`[left, top, right, bottom]`), and the
+/// window reaches that far past the work area, as a maximized window with the system's frame
+/// does, or its visible part would stop that far short of the screen's edges (#3350). When the
+/// work area is the whole monitor (an auto-hidden taskbar), the window's bottom stays a row above
+/// the monitor's: the shell takes a window without a caption whose rect covers the whole monitor
+/// for a full-screen one and then won't bring the hidden taskbar up. It compares the window's rect,
+/// invisible border included, so that border can't reach past the bottom there, and the visible
+/// part ends the border and a row above the screen's bottom edge, as it did before (#2782).
+#[cfg(any(windows, test))]
+pub fn maximized_rect(monitor: [i32; 4], work: [i32; 4], border: [i32; 4]) -> [i32; 4] {
+    let [bl, bt, br, bb] = border.map(|b| if (0..=MAX_BORDER).contains(&b) { b } else { 0 });
     let [l, t, r, b] = work;
-    if work == monitor { [l, t, r, b - 1] } else { work }
+    if work == monitor { [l - bl, t - bt, r + br, b - 1] } else { [l - bl, t - bt, r + br, b + bb] }
 }
 
 /// The per-frame step that keeps the windows borderless; a no-op where the OS draws the frame
@@ -143,12 +157,24 @@ mod platform {
             return;
         };
         let edges = |r: RECT| [r.left, r.top, r.right, r.bottom];
-        let fit = super::maximized_rect(edges(info.rcMonitor), edges(info.rcWork));
-        if hwnd.GetWindowRect().is_ok_and(|r| edges(r) == fit) {
+        let Ok(window) = hwnd.GetWindowRect().map(edges) else {
+            return;
+        };
+        let fit = super::maximized_rect(edges(info.rcMonitor), edges(info.rcWork), invisible_border(hwnd, window));
+        if window == fit {
             return;
         }
         let [l, t, r, b] = fit;
         let _ = hwnd.SetWindowPos(HwndPlace::None, POINT::with(l, t), SIZE::with(r - l, b - t), co::SWP::NOZORDER | co::SWP::NOACTIVATE);
+    }
+
+    /// How far the compositor draws the window inside its `window` rect on each side
+    /// (`[left, top, right, bottom]`): its invisible sizing border. None when it can't be read.
+    fn invisible_border(hwnd: &HWND, window: [i32; 4]) -> [i32; 4] {
+        match hwnd.DwmGetWindowAttribute(co::DWMWA::EXTENDED_FRAME_BOUNDS) {
+            Ok(winsafe::DwmAttr::ExtendedFrameBounds(v)) => [v.left - window[0], v.top - window[1], window[2] - v.right, window[3] - v.bottom],
+            _ => [0; 4],
+        }
     }
 }
 
@@ -213,11 +239,42 @@ mod window_frame_tests {
     fn a_maximized_window_leaves_the_taskbar_uncovered() {
         // A 1440-pixel-high monitor with a 48-pixel taskbar along the bottom.
         let (monitor, work) = ([0, 0, 2560, 1440], [0, 0, 2560, 1392]);
-        assert_eq!(maximized_rect(monitor, work), work, "fills the work area, not the monitor");
+        assert_eq!(maximized_rect(monitor, work, [0; 4]), work, "fills the work area, not the monitor");
         // An auto-hidden taskbar: the work area is the whole monitor, which must not be covered whole.
-        let [l, t, r, b] = maximized_rect(monitor, monitor);
+        let [l, t, r, b] = maximized_rect(monitor, monitor, [0; 4]);
         assert!(l >= 0 && t >= 0 && r <= 2560 && b <= 1440, "inside the monitor");
         assert!((r - l) * (b - t) < 2560 * 1440, "smaller than the monitor");
+    }
+
+    #[test]
+    fn a_maximized_window_shows_no_gap_at_the_screens_edges() {
+        // A 1920x1080 monitor with a 40-pixel taskbar, and a 7-pixel invisible sizing border.
+        let (monitor, work, border) = ([0, 0, 1920, 1080], [0, 0, 1920, 1040], [7; 4]);
+        let [l, t, r, b] = maximized_rect(monitor, work, border);
+        assert_eq!([l, t, r, b], [-7, -7, 1927, 1047], "the border reaches past the work area");
+        // What is seen of it (inside the border) is the work area exactly.
+        assert_eq!([l + 7, t + 7, r - 7, b - 7], work);
+        // On a second monitor to the left, the same.
+        let (monitor, work) = ([-1920, 183, 0, 1263], [-1920, 183, 0, 1215]);
+        assert_eq!(maximized_rect(monitor, work, [6, 6, 6, 6]), [-1926, 177, 6, 1221]);
+    }
+
+    #[test]
+    fn with_an_auto_hidden_taskbar_the_window_never_covers_the_monitor() {
+        let monitor = [0, 0, 1920, 1080];
+        let [l, t, r, b] = maximized_rect(monitor, monitor, [7; 4]);
+        assert_eq!([l, t, r], [-7, -7, 1927], "no gap at the left, top and right");
+        assert_eq!(b, 1079, "the window's rect leaves the bottom row uncovered, so the taskbar can come up");
+        // Its visible part: the work area but the border and that row at the bottom.
+        assert_eq!([l + 7, t + 7, r - 7, b - 7], [0, 0, 1920, 1072]);
+        // Without a border reading, only the row.
+        assert_eq!(maximized_rect(monitor, monitor, [0; 4]), [0, 0, 1920, 1079]);
+    }
+
+    #[test]
+    fn an_unlikely_border_reading_is_ignored() {
+        let (monitor, work) = ([0, 0, 2560, 1440], [0, 0, 2560, 1392]);
+        assert_eq!(maximized_rect(monitor, work, [-7, 500, 0, 7]), [0, 0, 2560, 1399]);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Dev Mode's compare view: a frame or section as it was when it was marked ready for dev, or in
+//! Dev Mode's compare view: a frame or section as it was when it was marked ready for dev or completed, or in
 //! a saved version picked at the bottom, next to how it is now (side by side, or one over the
 //! other with a slider), the changed layers outlined, and the list of what changed
 //! (`dev.compare`). Rendered once per document version. The branch review ([`crate::branch_ui`])
@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::FigApp;
 use crate::i18n::{tr, tr_noop, trf, trn};
 use crate::icons::Icon;
-use crate::theme::{ACCENT, DEV_CHANGED, Tokens, regular, semibold};
+use crate::theme::{DEV_CHANGED, Tokens, regular, semibold};
 use crate::widgets;
 
 /// Width of the list of changes.
@@ -40,7 +40,7 @@ pub struct CompareView {
     /// Where the overlay slider is (0 = all new, 1 = all old).
     pub split: f32,
     /// The saved version compared with (its id); `None`: the snapshot from when it was marked
-    /// ready for dev.
+    /// ready for dev or completed.
     pub version: Option<String>,
     /// The change row under the pointer (its layer is highlighted).
     hovered: Option<NodeId>,
@@ -147,9 +147,10 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     let Ok(ds) = app.session.ds() else { return };
     let doc = ds.doc.clone();
     let Some(node) = doc.node(view.id) else { return };
-    let ready = node.dev_status == DevStatus::ReadyForDev;
-    // Newest first; a version deleted meanwhile falls back to the ready-for-dev snapshot (or the
-    // newest version, for a layer that isn't ready for dev).
+    let status = node.dev_status;
+    let ready = !status.is_none();
+    // Newest first; a version deleted meanwhile falls back to the handoff snapshot (or the newest
+    // version, for a layer without a handoff status).
     let versions: Vec<VersionRow> = ds.versions.iter().rev().map(|v| (v.id.clone(), v.name.clone(), v.time)).collect();
     if view.version.as_ref().is_some_and(|v| !versions.iter().any(|(id, ..)| id == v)) || (!ready && view.version.is_none()) {
         view.version = if ready { None } else { versions.first().map(|(id, ..)| id.clone()) };
@@ -206,7 +207,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                     }
                 });
             });
-            if let Some(a) = footer(ui, &t, &cache.cmp, ready, &versions, view.version.as_deref()) {
+            if let Some(a) = footer(ui, &t, &cache.cmp, status, &versions, view.version.as_deref()) {
                 action = Some(a);
             }
         });
@@ -230,7 +231,7 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
 }
 
 /// The images area: before and after, or a note saying why there is nothing to show.
-/// `version_name`: the saved version compared with (`None`: the ready-for-dev snapshot).
+/// `version_name`: the saved version compared with (`None`: the handoff snapshot).
 fn compared(ui: &mut Ui, r: Rect, cache: &Cached, version_name: Option<&str>, mode: Mode, split: &mut f32, hovered: Option<NodeId>) {
     let t = &Tokens::get(ui.ctx());
     let against = version_name.is_some();
@@ -241,6 +242,8 @@ fn compared(ui: &mut Ui, r: Rect, cache: &Cached, version_name: Option<&str>, mo
             tr(
                 "What this changed from isn't known: it changed before FigCraft kept a copy of ready-for-dev frames. Resolve the change (or mark it ready again) to compare from now on.",
             )
+        } else if cache.doc.node(cache.cmp.id).is_some_and(|n| n.dev_status == DevStatus::Completed) {
+            tr("Nothing changed since this was marked completed.")
         } else {
             tr("Nothing changed since this was marked ready for dev.")
         };
@@ -315,9 +318,35 @@ pub(crate) fn message(ui: &Ui, t: &Tokens, r: Rect, msg: &str) {
 
 /// The two versions (`[(old, its label), (new, its label)]`) in `r`.
 pub(crate) fn images(ui: &mut Ui, t: &Tokens, r: Rect, shots: [(&Shot, &str); 2], mode: Mode, split: &mut f32, hovered: Option<NodeId>) {
+    let [(before, before_label), (after, after_label)] = shots;
+    images_or_missing(ui, t, r, [(Some(before), before_label), (Some(after), after_label)], mode, split, hovered);
+}
+
+/// [`images`] where one side may be missing (a layer only one version has): an empty pane the
+/// size of the other, saying it isn't in that version, stands in for it. Draws nothing without
+/// either side.
+pub(crate) fn images_or_missing(
+    ui: &mut Ui,
+    t: &Tokens,
+    r: Rect,
+    shots: [(Option<&Shot>, &str); 2],
+    mode: Mode,
+    split: &mut f32,
+    hovered: Option<NodeId>,
+) {
     let p = ui.painter_at(r);
     p.rect_filled(r, CornerRadius::ZERO, t.canvas);
     let [(before, before_label), (after, after_label)] = shots;
+    let size = match (before, after) {
+        (Some(b), Some(a)) => b.size().max(a.size()),
+        (Some(s), None) | (None, Some(s)) => s.size(),
+        (None, None) => return,
+    };
+    // One side drawn at `place`, or the stand-in for it over `img`.
+    let side = |p: &egui::Painter, place: Place, img: Rect, shot: Option<&Shot>, label: &str| match shot {
+        Some(shot) => pane(p, t, place, shot, hovered),
+        None => missing(p, t, img, label),
+    };
     // Room for the labels above the images.
     let inner = r.shrink2(vec2(24.0, 20.0));
     let label_y = inner.min.y + 8.0;
@@ -328,19 +357,18 @@ pub(crate) fn images(ui: &mut Ui, t: &Tokens, r: Rect, shots: [(&Shot, &str); 2]
             let left = Rect::from_min_size(area.min, vec2(w, area.height()));
             let right = Rect::from_min_size(pos2(left.max.x + 24.0, area.min.y), vec2(w, area.height()));
             for (shot, half, label) in [(before, left, before_label), (after, right, after_label)] {
-                let place = Place::fit(half, shot.size());
+                let place = Place::fit(half, shot.map_or(size, Shot::size));
                 p.text(pos2(place.min.x, label_y), Align2::LEFT_CENTER, label, semibold(11.0), t.text_secondary);
-                pane(&p, t, place, shot, hovered);
+                side(&p, place, Rect::from_min_size(place.min, size * place.scale), shot, label);
             }
         }
         Mode::Overlay => {
             // One placement for both, from their top-left corners, so layers that stayed put line up.
-            let size = before.size().max(after.size());
             let place = Place::fit(area, size);
             let img = Rect::from_min_size(place.min, size * place.scale);
             let split_x = img.min.x + img.width() * *split;
-            pane(&p, t, place, after, hovered);
-            pane(&p.with_clip_rect(Rect::from_min_max(r.min, pos2(split_x, r.max.y))), t, place, before, hovered);
+            side(&p, place, img, after, after_label);
+            side(&p.with_clip_rect(Rect::from_min_max(r.min, pos2(split_x, r.max.y))), place, img, before, before_label);
             p.text(pos2(img.min.x, label_y), Align2::LEFT_CENTER, before_label, semibold(11.0), t.text_secondary);
             p.text(pos2(img.max.x, label_y), Align2::RIGHT_CENTER, after_label, semibold(11.0), t.text_secondary);
             // The slider: a line with a knob, dragged (or clicked) anywhere over the images.
@@ -351,12 +379,24 @@ pub(crate) fn images(ui: &mut Ui, t: &Tokens, r: Rect, shots: [(&Shot, &str); 2]
             if resp.hovered() || resp.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
-            p.line_segment([pos2(split_x, img.min.y), pos2(split_x, img.max.y)], Stroke::new(2.0, ACCENT));
+            // A white glyph on the knob, which stands out from the panel around the pictures.
+            let handle = crate::theme::accent_fill(t, t.panel);
+            p.line_segment([pos2(split_x, img.min.y), pos2(split_x, img.max.y)], Stroke::new(2.0, handle));
             let knob = pos2(split_x, img.center().y);
-            p.circle_filled(knob, 10.0, ACCENT);
+            p.circle_filled(knob, 10.0, handle);
             crate::icons::paint(&p, Rect::from_center_size(knob, vec2(12.0, 12.0)), Icon::DistributeH, Color32::WHITE);
         }
     }
+}
+
+/// The stand-in over `img` for a side that doesn't have what is compared: the canvas, outlined,
+/// saying it isn't in `label` (the version's name).
+fn missing(p: &egui::Painter, t: &Tokens, img: Rect, label: &str) {
+    p.rect_filled(img, CornerRadius::ZERO, t.canvas);
+    p.rect_stroke(img, CornerRadius::ZERO, Stroke::new(1.0, t.border), StrokeKind::Outside);
+    let msg = trf("Not in “{name}”", &[("name", &label)]);
+    let g = p.layout(msg, regular(11.0), t.text_secondary, (img.width() - 16.0).max(80.0));
+    p.galley(img.center() - g.size() / 2.0, g, t.text_secondary);
 }
 
 /// One version drawn at `place`, its listed layers outlined (the hovered one filled).
@@ -476,8 +516,11 @@ pub(crate) fn property_lines<'a>(ui: &mut Ui, t: &Tokens, depth: usize, lines: i
 }
 
 /// Resolve and Close, and left of them what it compares with: the snapshot from when it was
-/// marked ready for dev (`ready`) or one of the saved `versions` (`version`, the one picked).
-fn footer(ui: &mut Ui, t: &Tokens, cmp: &Comparison, ready: bool, versions: &[VersionRow], version: Option<&str>) -> Option<Action> {
+/// given its handoff `status` (none: no snapshot) or one of the saved `versions` (`version`, the
+/// one picked).
+fn footer(ui: &mut Ui, t: &Tokens, cmp: &Comparison, status: DevStatus, versions: &[VersionRow], version: Option<&str>) -> Option<Action> {
+    let completed = status == DevStatus::Completed;
+    let marked = if completed { tr("When marked completed") } else { tr("When marked ready") };
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_H + 1.0), Sense::hover());
     ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width(), 1.0)), CornerRadius::ZERO, t.border);
     let mut out = None;
@@ -487,10 +530,10 @@ fn footer(ui: &mut Ui, t: &Tokens, cmp: &Comparison, ready: bool, versions: &[Ve
         if !versions.is_empty() {
             widgets::label(ui, tr("Compare with"), t.text_secondary);
             let picked = version.and_then(|v| versions.iter().find(|(id, ..)| id == v));
-            let label = picked.map_or_else(|| tr("When marked ready").to_string(), |(_, name, _)| name.clone());
+            let label = picked.map_or_else(|| marked.to_string(), |(_, name, _)| name.clone());
             let resp = widgets::dropdown(ui, &label, 220.0, Some(Icon::Clock));
             crate::right::menu_popup(&resp).show(|ui| {
-                if ready && crate::right::menu_check(ui, version.is_none(), tr("When marked ready"), "") {
+                if !status.is_none() && crate::right::menu_check(ui, version.is_none(), marked, "") {
                     out = Some(Action::Against(None));
                     ui.close();
                 }
@@ -506,8 +549,12 @@ fn footer(ui: &mut Ui, t: &Tokens, cmp: &Comparison, ready: bool, versions: &[Ve
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if version.is_none() {
-            let resolve = widgets::button(ui, tr("Resolve change"), true, cmp.changed)
-                .on_hover_text(tr("Back to Ready for dev: the next change compares with how it is now"));
+            let tip = if completed {
+                tr("Back to Completed: the next change compares with how it is now")
+            } else {
+                tr("Back to Ready for dev: the next change compares with how it is now")
+            };
+            let resolve = widgets::button(ui, tr("Resolve change"), true, cmp.changed).on_hover_text(tip);
             if resolve.clicked() {
                 out = Some(Action::Resolve);
             }

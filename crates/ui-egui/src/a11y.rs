@@ -255,6 +255,9 @@ pub fn scroll_focus(nav: &mut Nav, ui: &Ui) {
 #[derive(Clone, Default)]
 struct Shared {
     canvas: Option<Id>,
+    /// A control on the canvas that keeps the canvas's keys while it has the keyboard (the option
+    /// the arrows reach in the board text's @mention picker: typing goes on in the text).
+    canvas_part: Option<Id>,
     /// The root `Ui::scope_id` of the frame. A resizable panel's real `__resize` widget is
     /// `root_scope.with(<panel salt>).with("__resize")`; FigCraft's panels are fixed, so its own
     /// `panel_edge` and `pages_edge` IDs are the ones to exclude today.
@@ -283,8 +286,14 @@ pub fn canvas_id(ctx: &Context) -> Option<Id> {
 /// Whether a widget other than the canvas has the keyboard (a field, a focused button): the
 /// canvas shortcuts stay off then.
 pub fn field_focused(ctx: &Context) -> bool {
-    let canvas = shared(ctx, |s| s.canvas);
-    ctx.memory(|m| m.focused()).is_some_and(|f| Some(f) != canvas)
+    let (canvas, part) = shared(ctx, |s| (s.canvas, s.canvas_part));
+    ctx.memory(|m| m.focused()).is_some_and(|f| Some(f) != canvas && Some(f) != part)
+}
+
+/// Set (or with None, clear) the control on the canvas that keeps the canvas's keys while it has
+/// the keyboard ([`field_focused`] is false for it).
+pub fn set_canvas_part(ctx: &Context, id: Option<Id>) {
+    shared(ctx, |s| s.canvas_part = id);
 }
 
 /// The frame number a field last spent its Escape on.
@@ -412,7 +421,9 @@ fn keys(app: &mut FigApp, ctx: &Context) {
         focused.is_some_and(|f| widget.is_some_and(|w| app.ui.nav.region_at(w.rect.center()) == Some(region)) && Some(f) != app.ui.nav.last.canvas);
     match region {
         Region::Toolbar if in_region => {
-            for (k, step) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] {
+            // The arrows move on screen: a mirrored toolbar runs from right to left.
+            let ahead = if app.ui.mirrored { -1 } else { 1 };
+            for (k, step) in [(Key::ArrowLeft, -ahead), (Key::ArrowRight, ahead)] {
                 if pressed(k, Modifiers::NONE) {
                     ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
                     app.ui.nav.keyboard = true;
@@ -493,7 +504,7 @@ fn tabbed(nav: &mut Nav, ctx: &Context, at_end: Option<Option<Id>>, focused: Opt
 }
 
 /// The first of the commands `ids` a key pressed this frame is bound to (canvas keys), with the key.
-fn binding_pressed(ctx: &Context, ids: &[&str]) -> Option<(&'static str, Key, Modifiers)> {
+pub(crate) fn binding_pressed(ctx: &Context, ids: &[&str]) -> Option<(&'static str, Key, Modifiers)> {
     ctx.input(|i| {
         i.events.iter().find_map(|e| match e {
             Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
@@ -610,7 +621,7 @@ fn tab_mode(app: &FigApp) -> bool {
 
 /// A dialog, the palette, the presenter, a menu or a popup is open, or a closing menu is about to
 /// give the keyboard back to its button.
-fn overlay_open(app: &FigApp, ctx: &Context) -> bool {
+pub(crate) fn overlay_open(app: &FigApp, ctx: &Context) -> bool {
     blocked(app)
         || menus_open(app)
         || app.ui.nav.opener.is_some()
@@ -762,7 +773,7 @@ fn last_widget(ctx: &Context, id: Id) -> Option<egui::WidgetRect> {
 
 /// The first control of `layer` the last frame drew (not the area itself: egui's `Area` senses
 /// clicks on its background as `<area id>.with("move")`).
-fn first_in(ctx: &Context, layer: LayerId) -> Option<Id> {
+pub(crate) fn first_in(ctx: &Context, layer: LayerId) -> Option<Id> {
     let background = layer.id.with("move");
     ctx.viewport(|v| {
         v.prev_pass.widgets.get_layer(layer).find(|w| w.enabled && w.sense.is_focusable() && w.rect.is_positive() && w.id != background).map(|w| w.id)
@@ -968,6 +979,15 @@ pub fn status(resp: &Response, label: &str, description: &str) {
     });
 }
 
+/// A message screen readers speak when it appears or changes (a polite live region), without
+/// taking the keyboard: a toast.
+pub fn announce(resp: &Response, text: &str) {
+    node(resp, text, |n| {
+        n.set_role(Role::Status);
+        n.set_live(accesskit::Live::Polite);
+    });
+}
+
 /// A tab, selected when it's the one shown.
 pub fn tab(resp: &Response, label: &str, selected: bool) {
     node(resp, label, |n| {
@@ -1005,16 +1025,262 @@ pub fn number(resp: &Response, label: &str, value: Option<f64>, suffix: &str, em
         match value {
             Some(v) => {
                 n.set_numeric_value(v);
-                n.set_value(format!("{}{suffix}", crate::widgets::fmt_num(v)));
+                n.set_value(format!("{}{suffix}", crate::widgets::fmt_num_local(v)));
             }
             None => n.set_value(empty),
         }
     });
 }
 
+/// An area drawn in with the pointer (a sketch), named by `label`, `description` saying what's in it.
+pub fn drawing(resp: &Response, label: &str, description: &str) {
+    node(resp, label, |n| {
+        n.set_role(Role::Canvas);
+        n.set_description(description);
+    });
+}
+
 /// A picture described by `label`.
 pub fn image(resp: &Response, label: &str) {
     node(resp, label, |n| n.set_role(Role::Image));
+}
+
+/// A picture drawn without a widget of its own (an image in a presented prototype), node `id` at
+/// `rect`, described by `label`, in `ui`'s container.
+pub fn image_at(ui: &Ui, id: Id, rect: Rect, label: &str) {
+    ui.ctx().register_accesskit_parent(id, ui.unique_id());
+    ui.ctx().accesskit_node_builder(id, |n| {
+        n.set_role(Role::Image);
+        n.set_label(label);
+        n.set_bounds(bounds(rect));
+    });
+}
+
+/// Each image fill that shows in `root` (a presented screen, a board page) as an [`image_at`] node
+/// named by its alt text, where it shows: `to_screen` places a page rectangle, `clip` is what is in
+/// view. Images without alt text are decoration and left out. What doesn't show isn't read:
+/// hidden or fully transparent layers and what they hold, invisible or fully transparent fills,
+/// masks that only mask (and what they hold), and what clipping frames or `clip` cut away. A text's
+/// fills are what its characters show.
+pub fn image_alts(ui: &Ui, doc: &figcraft_doc::Document, root: figcraft_doc::NodeId, clip: Rect, to_screen: impl Fn(figcraft_geom::Rect) -> Rect) {
+    // Each shown layer's clip on the page (None: nothing clips it), as the prototype hotspots work it out.
+    let mut clips: std::collections::HashMap<figcraft_doc::NodeId, Option<figcraft_geom::Rect>> = std::collections::HashMap::new();
+    for id in doc.subtree(root) {
+        let Some(n) = doc.node(id) else { continue };
+        let parent_clip = match n.parent.filter(|_| id != root) {
+            Some(p) => match clips.get(&p) {
+                Some(c) => *c,
+                // The parent doesn't show.
+                None => continue,
+            },
+            None => None,
+        };
+        if !n.visible || n.opacity <= 0.0 || (n.is_mask && !n.show_mask) {
+            continue;
+        }
+        let shown = doc.world_bounds(id).map(|b| parent_clip.map_or(b, |c| c.intersect(b)));
+        clips.insert(id, if n.clip && n.kind.is_frame_like() { shown.or(parent_clip) } else { parent_clip });
+        let Some(rect) = shown.map(|b| to_screen(b).intersect(clip)).filter(|r| r.is_positive()) else { continue };
+        // A text's fills are what its characters show: each different list its runs show, once.
+        let mut lists = vec![];
+        if let figcraft_doc::NodeKind::Text(t) = &n.kind {
+            for (.., st) in t.spans() {
+                let f = st.fills.as_ref().unwrap_or(&n.fills);
+                if !lists.contains(&f) {
+                    lists.push(f);
+                }
+            }
+        }
+        if lists.is_empty() {
+            lists.push(&n.fills);
+        }
+        for (j, fills) in lists.into_iter().enumerate() {
+            for (k, f) in fills.iter().enumerate() {
+                if let figcraft_color::PaintKind::Image(img) = &f.kind
+                    && f.visible
+                    && f.opacity > 0.0
+                    && !img.alt.is_empty()
+                {
+                    image_at(ui, ui.scope_id().with(("image_alt", id, j, k)), rect, &img.alt);
+                }
+            }
+        }
+    }
+}
+
+/// A board's objects as nodes a screen reader reads in reading order: stickies, shapes, text,
+/// connectors (and what they join) and code blocks, each named by its text, said as what it is,
+/// selected or not, and "locked" when it is. Sections are regions named by their name, holding
+/// their objects (none while their contents are hidden). Hidden and fully transparent objects
+/// aren't read. `to_screen` places a page rectangle.
+pub fn board_objects(
+    ui: &Ui,
+    doc: &figcraft_doc::Document,
+    page: figcraft_doc::NodeId,
+    selection: &[figcraft_doc::NodeId],
+    to_screen: impl Fn(figcraft_geom::Rect) -> Rect,
+) {
+    board_level(ui, doc, page, ui.unique_id(), selection, &to_screen);
+}
+
+/// `parent`'s readable children, in reading order, as nodes in `container`.
+fn board_level(
+    ui: &Ui,
+    doc: &figcraft_doc::Document,
+    parent: figcraft_doc::NodeId,
+    container: Id,
+    selection: &[figcraft_doc::NodeId],
+    to_screen: &dyn Fn(figcraft_geom::Rect) -> Rect,
+) {
+    let mut shown = vec![];
+    readable(doc, parent, &mut shown);
+    for (id, (role, kind, name, description), b) in reading_order(shown) {
+        let node = ui.scope_id().with(("board_object", id));
+        // Locked itself or inside a locked layer, as the canvas treats it.
+        let (selected, locked) = (selection.contains(&id), figcraft_engine::tools::locked_in(doc, id));
+        // Platform adapters report selection only for list and tree items, so it's also said.
+        let description = [description.as_str(), if selected { tr("selected") } else { "" }, if locked { tr("locked") } else { "" }]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        ui.ctx().register_accesskit_parent(node, container);
+        ui.ctx().accesskit_node_builder(node, |n| {
+            n.set_role(role);
+            n.set_label(name);
+            n.set_bounds(bounds(to_screen(b)));
+            n.set_selected(selected);
+            if !kind.is_empty() {
+                n.set_role_description(kind);
+            }
+            if !description.is_empty() {
+                n.set_description(description);
+            }
+        });
+        if role == Role::Region && matches!(doc.node(id).map(|n| &n.kind), Some(figcraft_doc::NodeKind::Section { contents_hidden: false })) {
+            board_level(ui, doc, id, node, selection, to_screen);
+        }
+    }
+}
+
+/// A board object as it's read: its layer, how it reads, and where it is on the page.
+type Readable = (figcraft_doc::NodeId, (Role, &'static str, String, String), figcraft_geom::Rect);
+
+/// Adds `parent`'s shown board objects to `out`, with those in its shown groups and frames, which
+/// read as part of `parent`.
+fn readable(doc: &figcraft_doc::Document, parent: figcraft_doc::NodeId, out: &mut Vec<Readable>) {
+    use figcraft_doc::NodeKind;
+    let Some(p) = doc.node(parent) else { return };
+    for &c in &p.children {
+        let Some(n) = doc.node(c).filter(|n| n.visible && n.opacity > 0.0) else { continue };
+        if let Some(object) = board_object(doc, c, n) {
+            if let Some(b) = shown_bounds(doc, c) {
+                out.push((c, object, b));
+            }
+        } else if matches!(n.board, None | Some(figcraft_doc::BoardItem::Stack { .. })) && matches!(n.kind, NodeKind::Group | NodeKind::Frame) {
+            // A sticky stack's notes read one by one, as they do when it's fanned out.
+            readable(doc, c, out);
+        }
+    }
+}
+
+/// Where layer `id` shows on the page: its bounds within every frame around it that clips its
+/// content. None: it's clipped away entirely.
+fn shown_bounds(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId) -> Option<figcraft_geom::Rect> {
+    let mut b = doc.world_bounds(id)?;
+    for a in doc.ancestors(id) {
+        if !doc.node(a).is_some_and(|n| n.clip && !n.is_page()) {
+            continue;
+        }
+        let c = doc.world_bounds(a)?;
+        // Not by area: a straight connector has none, yet shows inside the frame.
+        if b.x0 >= c.x1 || b.x1 <= c.x0 || b.y0 >= c.y1 || b.y1 <= c.y0 {
+            return None;
+        }
+        b = figcraft_geom::Rect::new(b.x0.max(c.x0), b.y0.max(c.y0), b.x1.min(c.x1), b.y1.min(c.y1));
+    }
+    Some(b)
+}
+
+/// How a screen reader reads board layer `id`: its role, what it is (empty: the role says it), its
+/// name (its text, else what it is) and description. None: not a board object that is read.
+fn board_object(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId, n: &figcraft_doc::Node) -> Option<(Role, &'static str, String, String)> {
+    use figcraft_doc::{BoardItem, End, NodeKind};
+    let text = shown_text(doc, id);
+    let (role, kind, description) = match (&n.board, &n.kind) {
+        (Some(BoardItem::Sticky { author }), _) => {
+            (Role::Note, tr("Sticky note"), if author.is_empty() { String::new() } else { crate::i18n::trf("by {name}", &[("name", author)]) })
+        }
+        (Some(BoardItem::Shape { shape, .. }), _) => (Role::Group, tr("Shape"), tr(shape.label()).to_string()),
+        (Some(BoardItem::CodeBlock { language }), _) => (Role::Code, tr("Code block"), tr(language.label()).to_string()),
+        (Some(BoardItem::Connector(c)), _) => {
+            let end = |e: &End| match e {
+                End::Node { node, .. } if !is_shown(doc, *node) || shown_bounds(doc, *node).is_none() => tr("a hidden object").to_string(),
+                End::Node { node, .. } => {
+                    Some(shown_text(doc, *node)).filter(|t| !t.is_empty()).or_else(|| doc.node(*node).map(|n| n.name.clone())).unwrap_or_default()
+                }
+                End::Point { .. } => tr("a point").to_string(),
+            };
+            let (from, to) = (end(&c.from), end(&c.to));
+            let label = figcraft_engine::board::label_of(doc, id).map(|l| shown_text(doc, l)).unwrap_or_default();
+            let description = crate::i18n::trf("from {from} to {to}", &[("from", &from), ("to", &to)]);
+            return Some((Role::Group, tr("Connector"), if label.is_empty() { tr("Connector").to_string() } else { label }, description));
+        }
+        (None, NodeKind::Section { contents_hidden }) => {
+            let hidden = if *contents_hidden { tr("contents hidden").to_string() } else { String::new() };
+            return Some((Role::Region, "", n.name.clone(), hidden));
+        }
+        // An empty text shows nothing.
+        (None, NodeKind::Text(_)) if !text.is_empty() => (Role::Label, "", String::new()),
+        _ => return None,
+    };
+    let name = if text.is_empty() { kind.to_string() } else { text };
+    Some((role, kind, name, description))
+}
+
+/// The text board layer `id` shows: its own characters for a text, else its object's text (a
+/// sticky's note, a shape's or label's text); empty when it has none or it's hidden.
+fn shown_text(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId) -> String {
+    let t = figcraft_engine::board::text_of(doc, id).unwrap_or(id);
+    match doc.node(t).filter(|_| is_shown(doc, t)).map(|n| &n.kind) {
+        Some(figcraft_doc::NodeKind::Text(d)) => d.characters.trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Whether layer `id` shows: it and its parents are visible and not fully transparent, and no
+/// section it is in hides its contents.
+fn is_shown(doc: &figcraft_doc::Document, id: figcraft_doc::NodeId) -> bool {
+    let shows = |n: &figcraft_doc::Node| n.visible && n.opacity > 0.0;
+    doc.node(id).is_some_and(shows)
+        && doc
+            .ancestors(id)
+            .into_iter()
+            .all(|a| doc.node(a).is_some_and(|n| shows(n) && !matches!(n.kind, figcraft_doc::NodeKind::Section { contents_hidden: true })))
+}
+
+/// `items` in reading order: rows top to bottom, each left to right. An item whose top is above the
+/// middle of (or level with the top of) every item already in its row reads in that row, so a sticky a little lower than the
+/// one beside it still reads after it, while two stickies one above the other stay in separate rows
+/// even when a tall object beside them spans both.
+fn reading_order<T>(mut items: Vec<(figcraft_doc::NodeId, T, figcraft_geom::Rect)>) -> Vec<(figcraft_doc::NodeId, T, figcraft_geom::Rect)> {
+    items.sort_by(|a, b| a.2.y0.total_cmp(&b.2.y0));
+    let mut rows: Vec<Vec<_>> = vec![];
+    for item in items {
+        match rows.last_mut() {
+            // Same top: same row, even with no height (a straight connector).
+            Some(row) if row.iter().all(|f: &(_, _, figcraft_geom::Rect)| item.2.y0 < (f.2.y0 + f.2.y1) / 2.0 || item.2.y0 == f.2.y0) => {
+                row.push(item)
+            }
+            _ => rows.push(vec![item]),
+        }
+    }
+    rows.into_iter()
+        .flat_map(|mut row| {
+            row.sort_by(|a, b| a.2.x0.total_cmp(&b.2.x0));
+            row
+        })
+        .collect()
 }
 
 /// A slider over `min`..=`max` at `value` (None = mixed).
@@ -1025,7 +1291,7 @@ pub fn slider(resp: &Response, label: &str, value: Option<f64>, min: f64, max: f
         n.set_max_numeric_value(max);
         if let Some(v) = value {
             n.set_numeric_value(v);
-            n.set_value(crate::widgets::fmt_num(v));
+            n.set_value(crate::widgets::fmt_num_local(v));
         }
     });
 }

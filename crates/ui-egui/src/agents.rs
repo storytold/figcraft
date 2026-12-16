@@ -1,6 +1,8 @@
-//! Agents in the open window (#2963): while the ArtCraft Launcher's *Let AI agents use Craft apps*
-//! names FigCraft (with the suite's `AI-MCP` flag), agents reach this window through
-//! `figcraft-cli mcp`.
+//! Agents in the open window (#2963): agents reach this window through `figcraft-cli mcp` while the
+//! person lets them in. Without the suite's `AI-MCP` flag that is their own choice in Preferences ›
+//! AI agents (`connectAgents`, `figcraft_engine::agents_consent`, as in PhotoCraft); with the flag,
+//! the ArtCraft Launcher's *Let AI agents use Craft apps* naming FigCraft. Allow Agent Control off
+//! refuses agents either way.
 //!
 //! The switch, the control server, its token, the challenge handshake and the connection file the
 //! CLI finds the window by are the framework's (`craft_automation::agents::AgentSwitch` and
@@ -96,17 +98,17 @@ impl Agents {
         self.switch.mcp_flag()
     }
 
-    /// Whether the launcher's switch lets agents use FigCraft now.
-    pub fn allowed(&self) -> bool {
-        // FigCraft had no agent consent of its own before the switch.
-        self.switch.allows(false)
+    /// Whether agents may use FigCraft now: with the suite's `AI-MCP` flag the launcher's switch,
+    /// without it the person's own `consent` ([`figcraft_engine::agents_consent`]).
+    pub fn allowed(&self, consent: bool) -> bool {
+        self.switch.allows(consent)
     }
 
-    /// Brings the link in line with the switch, `settings` and the allowed `servers`: the control
+    /// Brings the link in line with the person's `consent` ([`Self::allowed`]), `settings` and the allowed `servers`: the control
     /// server starts, moves or stops, and the agent folders are opened again when they changed.
     /// Cheap while nothing changed (the link compares the settings), so it runs every frame.
-    pub fn sync(&mut self, settings: &AgentSettings, servers: &[String], host: &WindowHost) {
-        let allowed = self.allowed();
+    pub fn sync(&mut self, settings: &AgentSettings, consent: bool, servers: &[String], host: &WindowHost) {
+        let allowed = self.allowed(consent);
         let Some(link) = self.link.as_mut() else { return };
         let update = link.sync(allowed.then_some(settings), host);
         if update.stopped {

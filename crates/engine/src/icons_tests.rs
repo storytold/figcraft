@@ -41,8 +41,12 @@ fn archive_paths_map_to_variants_and_names_and_nothing_else_gets_out() {
     }
 }
 
+/// Held by the tests that install Phosphor into this crate's icons folder, one at a time.
+static PHOSPHOR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn a_downloaded_library_is_searched_and_its_icons_placed_at_any_size_colour_and_variant() {
+    let _one = PHOSPHOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let lib = &LIBRARIES[0];
     let archive = tgz(&[
         ("package/LICENSE", "MIT"),
@@ -109,4 +113,68 @@ fn an_archive_without_icons_installs_nothing() {
     let refused = unpack(&LIBRARIES[1], &tgz(&[("package/README.md", "hi")]), &into);
     assert!(refused.is_err());
     assert!(!fa::exists(into.join("bootstrap")));
+}
+
+#[test]
+fn a_drawing_finds_the_downloaded_icon_of_its_shape() {
+    let _one = PHOSPHOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let svg = |body: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="currentColor">{body}</svg>"#);
+    let (square, circle, minus) =
+        (svg(r#"<path d="M40,40H216V216H40Z"/>"#), svg(r#"<circle cx="128" cy="128" r="96"/>"#), svg(r#"<path d="M24,120H232V136H24Z"/>"#));
+    let archive = tgz(&[
+        ("package/assets/regular/square.svg", &square),
+        ("package/assets/regular/circle.svg", &circle),
+        ("package/assets/regular/minus.svg", &minus),
+    ]);
+    assert_eq!(unpack(&LIBRARIES[0], &archive, &dir().unwrap()), Ok(3));
+
+    // The interface never waits for the shapes: they build on a thread of their own.
+    let ready = || super::sketch::shapes_ready(&LIBRARIES[0], "regular");
+    let started = std::time::Instant::now();
+    let built = loop {
+        if let Some(built) = ready() {
+            break built;
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "the shapes never got built");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(built.len(), 3);
+    assert_eq!(super::sketch::shapes_ready(&LIBRARIES[0], "bold").map(|s| s.len()), Some(0), "a variant without icons has no shapes to wait for");
+
+    let mut s = Session::new();
+    let round: Vec<[f64; 2]> =
+        (0..=40).map(|k| f64::from(k) / 40.0 * std::f64::consts::TAU).map(|a| [300.0 + 50.0 * a.cos(), 80.0 + 50.0 * a.sin()]).collect();
+    let found = s.execute("icons.sketch", &json!({"library": "phosphor", "strokes": [round]})).unwrap();
+    assert_eq!(found["total"], 3, "{found}");
+    assert_eq!(found["icons"][0]["name"], "circle", "{found}");
+    let boxy = json!([[[0, 0], [20, 0], [20, 20], [0, 20], [0, 0]]]);
+    let found = s.execute("icons.sketch", &json!({"strokes": boxy, "limit": 1})).unwrap();
+    assert_eq!(found["icons"].as_array().map(Vec::len), Some(1), "a limit shortens the list: {found}");
+    assert_eq!(found["icons"][0]["name"], "square", "{found}");
+    assert!(found["icons"][0]["score"].as_f64().is_some_and(|v| v > 0.0 && v <= 1.0), "{found}");
+}
+
+/// A variant whose icons all fail to render is built once and comes back empty, rather than being
+/// built again every time the interface asks.
+#[test]
+fn icons_that_dont_render_are_shaped_once_not_forever() {
+    let _one = PHOSPHOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let blank = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"></svg>"#;
+    let archive = tgz(&[
+        ("package/assets/regular/star.svg", SQUARE),
+        ("package/assets/thin/blank-thin.svg", blank),
+        ("package/assets/thin/broken-thin.svg", "<svg"),
+    ]);
+    assert_eq!(unpack(&LIBRARIES[0], &archive, &dir().unwrap()), Ok(3));
+    let ready = || super::sketch::shapes_ready(&LIBRARIES[0], "thin");
+    let started = std::time::Instant::now();
+    let built = loop {
+        if let Some(built) = ready() {
+            break built;
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "the shapes kept being built");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(built.is_empty(), "no icon had a shape");
+    assert!(ready().is_some_and(|s| s.is_empty()), "the empty result is kept");
 }

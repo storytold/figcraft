@@ -13,7 +13,7 @@ use crate::a11y;
 use crate::i18n::tr;
 use crate::icons::Icon;
 use crate::motion::icon_button;
-use crate::motion::{ClipDrag, ClipEdge, LayerDrag, MotionUi, SelItem, SelectedKey, SelectedTrack};
+use crate::motion::{AudioDrag, ClipDrag, ClipEdge, LayerDrag, MotionUi, SelItem, SelectedKey, SelectedTrack};
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets;
 
@@ -45,13 +45,19 @@ const SCROLL_SPEED: f32 = 1200.0;
 enum RowKind {
     Layer,
     Property(AnimProperty),
+    /// The header the rows of a property group (Text) sit under.
+    Group,
     Clip,
+    /// One of the page's audio tracks.
+    Audio,
 }
 
 enum RowData {
     Layer { span: Option<(u32, u32)> },
+    Group,
     Property { keys: Vec<u32>, visible: bool },
     Clip { id: u32, start: u32, end: u32 },
+    Audio(motion::AudioTrack),
 }
 
 struct Row {
@@ -71,6 +77,7 @@ enum Act {
     AddKey(NodeId, AnimProperty, u32),
     MoveKey(SelectedKey, u32),
     SetLoop(bool),
+    Export,
     Play,
     AddKeyAtPlayhead,
     Seek(u32),
@@ -95,6 +102,15 @@ enum Act {
         orig: motion::NodeMotion,
         dx_ms: i64,
     },
+    /// Recompute an audio track (moved or trimmed) from its state at the drag start.
+    AudioDrag {
+        page: NodeId,
+        edge: ClipEdge,
+        orig: motion::AudioTrack,
+        dx_ms: i64,
+    },
+    /// An audio track's volume (0–1), typed in its row.
+    SetVolume(NodeId, u32, f32),
     /// A drag began: later edits go into this one undo step.
     BeginEdit(&'static str),
     /// The drag ended: commit the step (nothing changed records nothing).
@@ -138,11 +154,14 @@ fn value_at_prop(app: &FigApp, node: NodeId, prop: AnimProperty) -> Option<motio
 fn value_text(prop: AnimProperty, v: motion::AnimValue) -> String {
     match v {
         motion::AnimValue::Scalar(x) => format!("{:.2}{}", x * prop.display_factor(), prop.unit()),
-        motion::AnimValue::Vec2(p) => format!("{:.1}, {:.1}", p.x, p.y),
-        motion::AnimValue::Color(c) => {
-            let [r, g, b, _] = c.to_rgba8();
-            format!("#{r:02X}{g:02X}{b:02X}")
+        // A gradient handle reads as percentages of the box, like its inspector fields.
+        motion::AnimValue::Vec2(p) if prop.is_gradient() => {
+            let f = prop.display_factor();
+            format!("{:.1}{u}, {:.1}{u}", p.x * f, p.y * f, u = prop.unit())
         }
+        motion::AnimValue::Vec2(p) => format!("{:.1}, {:.1}", p.x, p.y),
+        // `#RRGGBBAA` when translucent, so an animated alpha reads as it changes.
+        motion::AnimValue::Color(c) => c.to_css_hex(),
     }
 }
 
@@ -171,16 +190,38 @@ fn build_rows(app: &FigApp, page: NodeId) -> Vec<Row> {
                 data: RowData::Clip { id: c.id, start: c.delay_ms, end: c.end_ms(dur) },
             });
         }
-        for track in n.motion.tracks.iter().filter(|t| !t.is_empty()) {
+        // The tracks in inspector order (a gradient's stops and handles under Fill), whatever order
+        // they were keyed in; a group's (Text) under its header.
+        let mut tracks: Vec<&motion::Track> = n.motion.tracks.iter().filter(|t| !t.is_empty()).collect();
+        tracks.sort_by_key(|t| t.property);
+        let mut header = None;
+        for track in tracks {
+            let group = track.property.group();
+            if let Some(name) = group
+                && header != group
+            {
+                rows.push(Row { node: id, kind: RowKind::Group, label: tr(name).to_string(), data: RowData::Group });
+            }
+            header = group;
             rows.push(Row {
                 node: id,
                 kind: RowKind::Property(track.property),
-                label: tr(track.property.name()).to_string(),
+                label: tr(&track.property.name()).to_string(),
                 data: RowData::Property { keys: track.keys.iter().map(|k| k.time_ms).collect(), visible: track.visible },
             });
         }
     }
+    // The page's audio tracks, under the layers: they play with the whole page.
+    for a in doc.node(page).map(motion::audio_of).unwrap_or_default() {
+        rows.push(Row { node: page, kind: RowKind::Audio, label: a.name.clone(), data: RowData::Audio(a.clone()) });
+    }
     rows
+}
+
+/// The labels of the rows the timeline lists on `page`, top to bottom.
+#[cfg(test)]
+pub(crate) fn row_labels(app: &FigApp, page: NodeId) -> Vec<String> {
+    build_rows(app, page).into_iter().map(|r| r.label).collect()
 }
 
 pub fn panel(app: &mut FigApp, ui: &mut Ui) {
@@ -188,8 +229,22 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     let Ok(page) = app.session.page() else { return };
     let settings = page_settings(app, page);
     advance(app, ui, &settings);
+    // Count the new canvas images playback puts on screen, on the app's frame clock; a stopped
+    // timeline forgets them, so the readout hides and nothing is measured (or asked for) while idle.
+    // Only a frame's first pass looks: it runs before the canvas, so it sees the image the last
+    // frame presented, and images a rerun pass took in between were never presented on their own.
+    if app.ui.motion.playing {
+        if ui.ctx().current_pass_index() == 0 {
+            let (seq, now) = (app.canvas.tex_seq(), app.clock.now());
+            app.ui.motion.fps.tick(seq, now);
+        }
+    } else {
+        app.ui.motion.fps.reset();
+    }
 
     let full = ui.max_rect();
+    app.ui.motion.area = Some(full);
+    take_dropped_audio(app, ui, page, &settings, full);
     app.ui.motion.scrubbing = false;
     a11y::container(ui, egui::accesskit::Role::Pane, tr("Animation"));
     ui.painter().rect_filled(full, CornerRadius::ZERO, t.panel);
@@ -210,6 +265,19 @@ pub fn panel(app: &mut FigApp, ui: &mut Ui) {
     acts.extend(header_row(app, ui, header, &t, &settings));
     acts.extend(ruler(app, ui, header, &t, &settings));
     apply(app, ui, page, full, acts);
+    if !ui.input(|i| i.pointer.any_down()) {
+        end_lost_audio_drag(app);
+    }
+    // The sound follows what the acts left: playing or not, and from where.
+    let settings = page_settings(app, page);
+    if let Ok(doc) = app.session.doc() {
+        app.ui.motion.sound.sync(doc, page, &settings, app.ui.motion.playing, app.ui.motion.playhead_ms);
+    }
+    if app.ui.motion.sound.waiting() {
+        // Decoding finishes on its own thread, and a file refused for want of memory may fit now
+        // that tracks went: look again soon to draw the waveform.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
     // Border on the top edge, like the other panels.
     ui.painter().line_segment([full.left_top(), full.right_top()], Stroke::new(1.0, t.border));
 }
@@ -220,7 +288,8 @@ fn advance(app: &mut FigApp, ui: &Ui, settings: &TimelineSettings) {
     }
     let dt = ui.ctx().input(|i| i.stable_dt) as f64 * 1000.0;
     let dur = app.ui.motion.drag_duration.unwrap_or(settings.duration_ms).max(1) as f64;
-    let mut ph = app.ui.motion.playhead_ms + dt;
+    // While audio plays, its clock moves the playhead, so the picture keeps with the sound.
+    let mut ph = app.ui.motion.sound.clock_ms().unwrap_or(app.ui.motion.playhead_ms + dt);
     if ph >= dur {
         if settings.looping {
             ph %= dur;
@@ -266,6 +335,25 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings:
     if icon_button(ui, at(163.0, 22.0, 24.0), Icon::ChevronUp, "fold", tr("Collapse layers"), false, t).clicked() {
         acts.push(Act::FoldAll);
     }
+    // Keyframes from the selected frame to another one, picked in a dialog.
+    let label = crate::i18n::command("motion.fromStates", "Keyframes from two states");
+    if icon_button(ui, at(186.0, 22.0, 24.0), Icon::Prototype, "from_states", &label, false, t).clicked() {
+        crate::menus::invoke(app, "motion.fromStates");
+    }
+    // Export the page's animation (`motion.export`).
+    if icon_button(ui, at(209.0, 22.0, 24.0), Icon::Export, "export", tr("Export as GIF"), false, t).clicked() {
+        acts.push(Act::Export);
+    }
+    // While it plays: the frames per second actually drawn, next to the page's target.
+    if playing {
+        let text = fps_text(app.ui.motion.fps.fps(), settings.fps);
+        let right = header.left() + LEFT_W - 10.0;
+        let galley = ui.painter().layout_no_wrap(text.clone(), regular(10.0), t.text_secondary);
+        let r = Rect::from_min_size(pos2(right - galley.size().x, cy - galley.size().y / 2.0), galley.size());
+        ui.painter().galley(r.min, galley, t.text_secondary);
+        let resp = ui.interact(r, ui.scope_id().with("motion_fps"), Sense::hover());
+        a11y::label(&resp, &text);
+    }
     // Collapse the whole panel.
     let cb = Rect::from_center_size(pos2(header.right() - 18.0, cy), vec2(24.0, 24.0));
     if icon_button(ui, cb, Icon::Close, "collapse", tr("Close"), false, t).clicked() {
@@ -277,6 +365,17 @@ fn header_row(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings:
     ui.painter()
         .line_segment([pos2(header.left() + LEFT_W, header.top()), pos2(header.left() + LEFT_W, header.bottom())], Stroke::new(1.0, t.border));
     acts
+}
+
+/// The frame-rate readout: the measured rate, rounded, over the page's target ("58 / 60 fps"), or a
+/// dash until two frames have been drawn. Under one frame a second it keeps two decimals
+/// ("0.25 / 60 fps"), so a crawl doesn't read as 0 or 1.
+fn fps_text(measured: Option<f64>, target: u32) -> String {
+    match measured {
+        Some(f) if f < 1.0 => format!("{f:.2} / {target} fps"),
+        Some(f) => format!("{:.0} / {target} fps", f.round()),
+        None => format!("– / {target} fps"),
+    }
 }
 
 /// A small editable time box (seconds). Returns the typed value on Enter or when it loses focus.
@@ -296,7 +395,7 @@ fn time_field(ui: &mut Ui, rect: Rect, key: &str, text: &str, t: &Tokens) -> Opt
     }
     ui.data_mut(|d| d.insert_temp(id, buf.clone()));
     let commit = lost || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-    commit.then(|| buf.trim().parse::<f64>().ok()).flatten()
+    commit.then(|| buf.trim().trim_end_matches('%').trim().parse::<f64>().ok()).flatten()
 }
 
 /// Milliseconds per point, the same in the ruler and the tracks. The small right pad leaves just
@@ -306,12 +405,18 @@ fn pxms(track_x: f32, right: f32, duration_ms: u32) -> f32 {
     ((right - track_x - TIME_PAD - 16.0).max(40.0)) / duration_ms.max(1) as f32
 }
 
+/// The length the ruler and lanes are scaled to: while an audio track is dragged, the length the
+/// drag began at, so the track stays under the pointer as the timeline grows to hold it.
+fn drawn_duration(app: &FigApp, settings: &TimelineSettings) -> u32 {
+    app.ui.motion.audio_drag.as_ref().map_or(settings.duration_ms, |d| d.duration_ms)
+}
+
 /// The time ruler: the top-right band beside the header controls (same height as the header).
 fn ruler(app: &mut FigApp, ui: &mut Ui, header: Rect, t: &Tokens, settings: &TimelineSettings) -> Vec<Act> {
     let track_x = header.left() + LEFT_W;
     let ruler = Rect::from_min_max(pos2(track_x, header.top()), pos2(header.right(), header.bottom()));
     let dur = settings.duration_ms.max(1) as f64;
-    let scale = pxms(track_x, header.right(), settings.duration_ms);
+    let scale = pxms(track_x, header.right(), drawn_duration(app, settings));
     let scroll = app.ui.motion.scroll_x;
     let x_of = |time: f64| track_x + TIME_PAD + (time as f32) * scale - scroll;
     let step = tick_step(dur).max(1.0);
@@ -370,6 +475,8 @@ struct RowGeom {
     track_right: f32,
     scale: f32,
     scroll: f32,
+    /// The row's painted background: the selection tint, else the panel.
+    ground: egui::Color32,
 }
 
 /// The body: the duration edge, the layer/property/clip rows, and the playhead.
@@ -394,7 +501,7 @@ fn duration_handle(app: &mut FigApp, ui: &mut Ui, body: Rect, settings: &Timelin
     if ui.interact(lane, ui.scope_id().with("motion_lane"), Sense::click()).clicked() {
         acts.push(Act::ClearSelection);
     }
-    let scale = pxms(track_x, track_right, settings.duration_ms);
+    let scale = pxms(track_x, track_right, drawn_duration(app, settings));
     // The duration edge sets a new length, so it may pass the current one (up to the model's cap):
     // clamping to `dur` here is what stopped the drag dead at the current length.
     let snap_dur = |time: f64| settings.snap_to_frame(time.clamp(0.0, TimelineSettings::MAX_DURATION_MS as f64) as f32) as f64;
@@ -466,7 +573,7 @@ fn draw_rows(
     let shift = ui.input(|i| i.modifiers.shift);
     let track_x = body.min.x + LEFT_W;
     let track_right = body.max.x;
-    let scale = pxms(track_x, track_right, settings.duration_ms);
+    let scale = pxms(track_x, track_right, drawn_duration(app, settings));
     // Read the scroll *after* the duration drag updated it, so the rows and the ruler (drawn next)
     // agree: one frame of lag between them is what made the ruler stutter while the edge was held out.
     let scroll = app.ui.motion.scroll_x;
@@ -515,6 +622,7 @@ fn draw_rows(
             };
             match &row.data {
                 RowData::Layer { .. } => layer_sel.then_some(main_bg),
+                RowData::Group => layer_sel.then_some(big_bg),
                 RowData::Property { .. } => {
                     if layer_sel {
                         Some(big_bg)
@@ -533,16 +641,22 @@ fn draw_rows(
                         None
                     }
                 }
+                RowData::Audio(a) => sel.contains(&SelItem::Audio(row.node, a.id)).then_some(t.selected_row),
             }
         };
         if let Some(bg) = bg {
             ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
         }
-        let g = RowGeom { i, y, rect, cy, eye, name_x, track_x, track_right, scale, scroll };
+        let g = RowGeom { i, y, rect, cy, eye, name_x, track_x, track_right, scale, scroll, ground: bg.unwrap_or(t.panel) };
         match &row.data {
             RowData::Layer { span } => draw_layer_row(app, ui, row, &g, &f, span, &mut acts),
+            RowData::Group => {
+                let name = widgets::elide(ui, &row.label, LEFT_W - NAME_X - 30.0);
+                ui.painter().text(pos2(name_x, cy), Align2::LEFT_CENTER, name, semibold(10.0), t.text_secondary);
+            }
             RowData::Property { keys, visible } => draw_property_row(app, ui, row, &g, &f, keys, *visible, &mut acts),
             RowData::Clip { id, start, end } => draw_clip_row(app, ui, row, &g, &f, *id, *start, *end, &mut acts),
+            RowData::Audio(track) => draw_audio_row(app, ui, row, &g, &f, track, &mut acts),
         }
     }
     // Vertical divider after the left column, and the playhead over everything.
@@ -551,8 +665,9 @@ fn draw_rows(
     // The head sits on the ruler's tick line (bottom of the header) so the axis reads against the
     // time scale instead of floating at the top of the band.
     let y0 = header_top + HEADER_H - 6.0;
-    ui.painter().line_segment([pos2(px, y0), pos2(px, body.max.y)], Stroke::new(1.0, t.accent));
-    ui.painter().circle_filled(pos2(px, y0 + 1.0), 5.5, t.accent);
+    let head = crate::theme::accent_mark(t, t.panel);
+    ui.painter().line_segment([pos2(px, y0), pos2(px, body.max.y)], Stroke::new(1.0, head));
+    ui.painter().circle_filled(pos2(px, y0 + 1.0), 5.5, head);
     acts
 }
 
@@ -585,7 +700,10 @@ fn draw_layer_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
         let x0 = x_of(*a as f64);
         let x1 = x_of(*b as f64).max(x0 + 3.0);
         let r = Rect::from_min_max(pos2(x0, cy - 11.0), pos2(x1, cy + 11.0));
-        ui.painter().rect_filled(r, CornerRadius::same(4), t.accent.gamma_multiply(0.45));
+        // A tint that shows on the panel, edged when the accent is the panel's own colour, so even a
+        // span too short for grips stays visible.
+        ui.painter().rect_filled(r, CornerRadius::same(4), crate::theme::accent_tint(t, t.panel, 0.45));
+        ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, t.accent_edge), egui::StrokeKind::Inside);
         // The grips: 4 pt in from each end, 2 wide, 14 tall, rounded.
         if x1 - x0 >= 20.0 {
             for gx in [x0 + 4.0, x1 - 6.0] {
@@ -597,16 +715,7 @@ fn draw_layer_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &Row
         // and every frame recomputes it from that original plus the pointer's total delta, so the span
         // keeps its width when it cannot move left.
         let sresp = ui.interact(r, ui.scope_id().with(("motion_summary", i)), Sense::click_and_drag());
-        let edge = EDGE_HIT.min((x1 - x0).max(1.0) / 2.0);
-        let hit = |x: f32| {
-            if x - x0 <= edge {
-                ClipEdge::TrimStart
-            } else if x1 - x <= edge {
-                ClipEdge::TrimEnd
-            } else {
-                ClipEdge::Move
-            }
-        };
+        let hit = |x: f32| bar_edge(x0, x1, x);
         if let Some(p) = sresp.hover_pos().or_else(|| sresp.interact_pointer_pos()) {
             let e = app.ui.motion.layer_drag.as_ref().map_or_else(|| hit(p.x), |d| d.edge);
             ui.ctx().set_cursor_icon(match e {
@@ -688,8 +797,9 @@ fn draw_property_keys(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: 
     // Lit whenever the track already has a keyframe (it is animated); the diamond is solid only while
     // the playhead is parked on one.
     let has_keys = !keys.is_empty();
+    let mark = crate::theme::accent_mark(t, t.panel);
     let dcol = if has_keys {
-        t.accent
+        mark
     } else if dresp.hovered() {
         t.icon
     } else {
@@ -697,7 +807,7 @@ fn draw_property_keys(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: 
     };
     ui.painter().add(Shape::convex_polygon(
         vec![dr.center() + vec2(0.0, -3.5), dr.center() + vec2(3.5, 0.0), dr.center() + vec2(0.0, 3.5), dr.center() + vec2(-3.5, 0.0)],
-        if on_key { t.accent } else { egui::Color32::TRANSPARENT },
+        if on_key { mark } else { egui::Color32::TRANSPARENT },
         Stroke::new(1.0, dcol),
     ));
     if dresp.clicked() {
@@ -775,7 +885,8 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
         let seg_sel = seg_starts.contains(&w[0]);
         // The link between two keys is always there — only its weight and the mid-point curve badge
         // change with the selection.
-        let line = if seg_sel { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, t.accent.gamma_multiply(0.35 * alpha)) };
+        let mark = crate::theme::accent_mark(t, t.panel);
+        let line = if seg_sel { Stroke::new(2.0, mark) } else { Stroke::new(1.0, crate::theme::accent_tint(t, t.panel, 0.35).gamma_multiply(alpha)) };
         // Run from the diamonds' left/right tips, not their centres, so a hollow key's interior is not
         // crossed by the line.
         let off = KF_R.min((xb - xa) / 2.0);
@@ -785,7 +896,7 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
             let c = pos2((xa + xb) / 2.0, cy);
             let gr = Rect::from_center_size(c, vec2(16.0, 16.0));
             ui.painter().rect_filled(gr, CornerRadius::same(3), t.panel);
-            ui.painter().rect_stroke(gr, CornerRadius::same(3), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(gr, CornerRadius::same(3), Stroke::new(1.0, mark), egui::StrokeKind::Inside);
             if let Some(ease) = seg_easing(app, row.node, prop, w[0]) {
                 mini_curve(ui.painter(), c, ease, t.text);
             }
@@ -804,8 +915,9 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
         let selected = lit.contains(&time);
         // Two states: selected is a solid accent diamond; every other key is a hollow one with the same
         // accent outline — green either way, never a dim grey.
-        let fill = if selected { t.accent.gamma_multiply(alpha) } else { egui::Color32::TRANSPARENT };
-        let edge = Stroke::new(1.0, t.accent.gamma_multiply(alpha));
+        let mark = crate::theme::accent_mark(t, t.panel);
+        let fill = if selected { mark.gamma_multiply(alpha) } else { egui::Color32::TRANSPARENT };
+        let edge = Stroke::new(1.0, mark.gamma_multiply(alpha));
         ui.painter().add(Shape::convex_polygon(
             vec![c + vec2(0.0, -KF_R), c + vec2(KF_R, 0.0), c + vec2(0.0, KF_R), c + vec2(-KF_R, 0.0)],
             fill,
@@ -834,15 +946,16 @@ fn draw_property_track(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f:
 
 fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowFrame, id: u32, start: u32, end: u32, acts: &mut Vec<Act>) {
     let RowFrame { shift, scale, scroll, t, .. } = *f;
-    let RowGeom { i, cy, name_x, track_x, .. } = *g;
+    let RowGeom { i, cy, name_x, track_x, ground, .. } = *g;
     let name = widgets::elide(ui, &row.label, (LEFT_W - NAME_X - 30.0).max(20.0));
     ui.painter().text(pos2(name_x, cy), Align2::LEFT_CENTER, name, regular(10.0), t.text_secondary);
     let x_of = |time: f64| track_x + TIME_PAD + (time as f32) * scale - scroll;
     let a = x_of(start as f64);
     let b = x_of(end as f64).max(a + 6.0);
     let r = Rect::from_min_max(pos2(a, cy - 11.0), pos2(b, cy + 11.0));
-    ui.painter().rect_filled(r, CornerRadius::same(4), t.accent.gamma_multiply(0.36));
-    ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+    let tint = crate::theme::accent_tint(t, ground, 0.36);
+    ui.painter().rect_filled(r, CornerRadius::same(4), tint);
+    ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, crate::theme::accent_mark(t, ground)), egui::StrokeKind::Inside);
     // The grips: 4 pt in from each end, 2 wide, the 22 pt bar less 8 (14) tall, rounded.
     if b - a >= 20.0 {
         for gx in [a + 4.0, b - 6.0] {
@@ -851,24 +964,15 @@ fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowF
     }
     let kind = row.label.split(" · ").next().unwrap_or(&row.label);
     let label = widgets::elide(ui, kind, (r.width() - 14.0).max(0.0));
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, regular(9.0), t.accent_on);
+    // The label sits on the tint over the row, not on the solid accent `accent_on` is made for.
+    let ink = crate::theme::text_ink(t.accent_on, crate::theme::over(tint, ground));
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, regular(9.0), ink);
     // One hit test on the whole bar: the outer 8 pt of each end trims that end, the middle slides the
     // clip. A press records the clip as it was, and every frame recomputes it from that original plus
     // the pointer's total delta, so frames never accumulate drift and a middle drag never changes the
     // length.
     let cresp = ui.interact(r, ui.scope_id().with(("motion_clip", i)), Sense::click_and_drag());
-    // 8 pt in from each end trims that end; the middle moves. Capped at half the width so a clip
-    // narrower than 16 pt still has two ends instead of one big zone.
-    let edge = EDGE_HIT.min((b - a).max(1.0) / 2.0);
-    let hit = |x: f32| {
-        if x - a <= edge {
-            ClipEdge::TrimStart
-        } else if b - x <= edge {
-            ClipEdge::TrimEnd
-        } else {
-            ClipEdge::Move
-        }
-    };
+    let hit = |x: f32| bar_edge(a, b, x);
     // `hover_pos` shows the cursor before the press; `interact_pointer_pos` only has a value once the
     // button is down.
     if let Some(p) = cresp.hover_pos().or_else(|| cresp.interact_pointer_pos()) {
@@ -908,6 +1012,183 @@ fn draw_clip_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowF
     }
     if cresp.clicked() {
         acts.push(Act::Click(SelItem::Clip(row.node, id), shift));
+    }
+}
+
+/// The part of a bar from `a` to `b` a press at `x` grabs: 8 pt in from each end trims that end,
+/// the middle moves. Capped at a third of the width, so a bar narrower than 24 pt still has two
+/// ends and a middle to move it by.
+fn bar_edge(a: f32, b: f32, x: f32) -> ClipEdge {
+    let edge = EDGE_HIT.min((b - a).max(1.0) / 3.0);
+    if x - a <= edge {
+        ClipEdge::TrimStart
+    } else if b - x <= edge {
+        ClipEdge::TrimEnd
+    } else {
+        ClipEdge::Move
+    }
+}
+
+/// An audio track: its speaker, name, why it is silent here when it is, and its volume on the
+/// left; on the lane, the waveform of the part of the file it plays, slid by the middle and
+/// trimmed by its ends.
+fn draw_audio_row(app: &mut FigApp, ui: &mut Ui, row: &Row, g: &RowGeom, f: &RowFrame, track: &motion::AudioTrack, acts: &mut Vec<Act>) {
+    let RowFrame { body, shift, scale, scroll, t, .. } = *f;
+    let RowGeom { i, y, cy, name_x, track_x, track_right, ground, .. } = *g;
+    let page = row.node;
+    let item = SelItem::Audio(page, track.id);
+    let left = Rect::from_min_max(pos2(body.min.x, y), pos2(body.min.x + LEFT_W, y + ROW_H));
+    if ui.interact(left, ui.scope_id().with(("motion_audio_row", i)), Sense::click()).clicked() {
+        acts.push(Act::Click(item, shift));
+    }
+    let kc = pos2(body.min.x + ROW_PAD + ROW_ICON + 8.0 + ROW_ICON / 2.0, cy);
+    crate::icons::paint(ui.painter(), Rect::from_center_size(kc, vec2(13.0, 13.0)), Icon::Sound, t.icon_secondary);
+    let name = widgets::elide(ui, &row.label, 110.0);
+    ui.painter().text(pos2(name_x, cy), Align2::LEFT_CENTER, name, regular(10.0), t.text_secondary);
+    // Why it is quiet here: the build or the system has no sound, or this file can't be played.
+    let clip = match app.session.doc() {
+        Ok(doc) => app.ui.motion.sound.clip(doc, &track.source),
+        Err(_) => Ok(None),
+    };
+    let silent = app.ui.motion.sound.silent_reason().map(|why| {
+        (
+            why.to_string(),
+            tr("The track keeps its place and timing here, and plays with the preview in the desktop app on Windows and macOS.").to_string(),
+        )
+    });
+    let status = silent.or_else(|| clip.as_ref().err().map(|why| (tr("Can't be played").to_string(), why.clone())));
+    if let Some((label, tip)) = status {
+        let at = pos2(name_x + 116.0, cy);
+        let shown = widgets::elide(ui, &label, (LEFT_W - 60.0 - (at.x - body.min.x)).max(20.0));
+        let r = ui.painter().text(at, Align2::LEFT_CENTER, shown, regular(9.5), t.text_tertiary);
+        let resp = ui.interact(r, ui.scope_id().with(("motion_audio_silent", i)), Sense::hover()).on_hover_text(&tip);
+        a11y::label(&resp, &label);
+    }
+    let vol = format!("{:.0}%", track.volume * 100.0);
+    let vr = Rect::from_center_size(pos2(body.min.x + LEFT_W - 30.0, cy), vec2(38.0, 18.0));
+    if let Some(v) = time_field(ui, vr, &format!("audio_volume_{}", track.id), &vol, t) {
+        acts.push(Act::SetVolume(page, track.id, (v / 100.0).clamp(0.0, 1.0) as f32));
+    }
+
+    // The bar over the part of the file that plays.
+    let x_of = |time: f64| track_x + TIME_PAD + (time as f32) * scale - scroll;
+    let a = x_of(f64::from(track.start_ms));
+    let b = x_of(f64::from(track.end_ms())).max(a + 6.0);
+    let r = Rect::from_min_max(pos2(a, cy - 11.0), pos2(b, cy + 11.0));
+    let selected = app.ui.motion.selection.contains(&item);
+    // Shades of the accent that show on the row as painted, as a clip's bar does: an accent in the
+    // timeline's own colour still leaves the bar, its waveform and its edge in sight.
+    let tint = crate::theme::accent_tint(t, ground, 0.18);
+    ui.painter().rect_filled(r, CornerRadius::same(4), tint);
+    let wave = crate::theme::accent_mark(t, crate::theme::over(tint, ground));
+    if let Ok(Some(c)) = &clip {
+        // One line every 2 pt across the part of the bar in view, as loud as the file is there.
+        let (x0, x1) = (r.left().max(track_x), r.right().min(track_right));
+        let half = r.height() / 2.0 - 3.0;
+        let mut x = x0;
+        while x < x1 {
+            let at = f64::from((x - track_x - TIME_PAD + scroll) / scale);
+            if let Some(ms) = track.source_ms(at) {
+                let h = (c.peak_at(ms) * half).max(0.5);
+                ui.painter().line_segment([pos2(x, cy - h), pos2(x, cy + h)], Stroke::new(1.0, wave));
+            }
+            x += 2.0;
+        }
+    }
+    // A selected track's edge is the heavier one (its row takes the selection tint too).
+    let edge = Stroke::new(if selected { 1.5 } else { 1.0 }, crate::theme::accent_mark(t, ground));
+    ui.painter().rect_stroke(r, CornerRadius::same(4), edge, egui::StrokeKind::Inside);
+    let resp = ui.interact(r, ui.scope_id().with(("motion_audio", i)), Sense::click_and_drag());
+    a11y::button(&resp, &row.label);
+    let hit = |x: f32| bar_edge(a, b, x);
+    if let Some(p) = resp.hover_pos().or_else(|| resp.interact_pointer_pos()) {
+        let edge = app.ui.motion.audio_drag.as_ref().map_or_else(|| hit(p.x), |d| d.edge);
+        ui.ctx().set_cursor_icon(if edge == ClipEdge::Move { egui::CursorIcon::Move } else { egui::CursorIcon::ResizeHorizontal });
+    }
+    if resp.drag_started()
+        && let Some(p) = ui.ctx().input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
+    {
+        app.ui.motion.audio_drag = Some(AudioDrag { page, edge: hit(p.x), origin_x: p.x, duration_ms: f.settings.duration_ms, orig: track.clone() });
+        if !selected {
+            acts.push(Act::Click(item, shift));
+        }
+        acts.push(Act::BeginEdit("Edit audio track"));
+    }
+    if resp.dragged()
+        && let (Some(drag), Some(p)) = (app.ui.motion.audio_drag.clone(), resp.interact_pointer_pos())
+    {
+        let dx_ms = ((p.x - drag.origin_x) / scale) as i64;
+        acts.push(Act::AudioDrag { page: drag.page, edge: drag.edge, orig: drag.orig, dx_ms });
+    }
+    if resp.drag_stopped() {
+        app.ui.motion.audio_drag = None;
+        acts.push(Act::EndEdit);
+    }
+    if resp.clicked() {
+        acts.push(Act::Click(item, shift));
+    }
+}
+
+/// The audio track as moved or trimmed by `dx_ms` from its state at the start of the drag:
+/// `Move` slides it, `TrimStart` cuts or brings back the file's start, `TrimEnd` its end.
+fn audio_dragged(orig: &motion::AudioTrack, edge: ClipEdge, dx_ms: i64) -> motion::AudioTrack {
+    let by = |t: u32| ms(i64::from(t).saturating_add(dx_ms));
+    match edge {
+        ClipEdge::Move => orig.moved_to(by(orig.start_ms)),
+        ClipEdge::TrimStart => orig.trimmed_start(by(orig.start_ms)),
+        ClipEdge::TrimEnd => orig.trimmed_end(by(orig.end_ms())),
+    }
+}
+
+/// Whether `path` names a sound file the timeline takes.
+pub(crate) fn is_audio(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| figcraft_format::audio::EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// The timeline, while sound files are dragged over it: the canvas shows its drop overlay there.
+pub fn audio_drop_target(app: &FigApp, ctx: &egui::Context) -> Option<Rect> {
+    let area = app.ui.motion.area?;
+    let over = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.hover_pos())).is_some_and(|p| area.contains(p));
+    let sound = ctx.input(|i| !i.raw.hovered_files.is_empty() && i.raw.hovered_files.iter().all(|f| f.path.as_deref().is_some_and(is_audio)));
+    (over && sound).then_some(area)
+}
+
+/// Sound files let go over the timeline become audio tracks of the page, starting where they were
+/// let go on the lane (at 0 over the rows' names), behind the card other dropped files wait behind.
+fn take_dropped_audio(app: &mut FigApp, ui: &Ui, page: NodeId, settings: &TimelineSettings, area: Rect) {
+    let pos = ui.input(|i| i.pointer.latest_pos().or(i.pointer.hover_pos())).filter(|p| area.contains(*p));
+    if pos.is_none() || ui.input(|i| i.raw.dropped_files.is_empty()) {
+        return;
+    }
+    let dropped = ui.ctx().input_mut(|i| {
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut i.raw.dropped_files).into_iter().partition(|f| is_audio(f.path()));
+        i.raw.dropped_files = rest;
+        mine
+    });
+    let track_x = area.left() + LEFT_W;
+    let scale = pxms(track_x, area.right(), settings.duration_ms);
+    let start =
+        pos.filter(|p| p.x > track_x).map_or(0.0, |p| settings.snap_to_frame(((p.x - track_x - TIME_PAD + app.ui.motion.scroll_x) / scale).max(0.0)));
+    let Some((uid, file)) = app.session.ds().ok().map(|d| (d.uid, d.doc.name.clone())) else { return };
+    for f in dropped {
+        let path = f.path().to_path_buf();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut params = json!({"page": page.0, "name": name, "start": start.round()});
+        let read = if path.exists() {
+            params["path"] = json!(path.to_string_lossy());
+            None
+        } else {
+            Some(crate::dropped_bytes(&f, &name))
+        };
+        let target = crate::pending_open::ImportTarget { uid, page, name: file.clone() };
+        app.ui.pending_opens.push(crate::pending_open::PendingOpen {
+            label: name,
+            params,
+            command: "motion.audio",
+            target: Some(target),
+            read,
+            opened: None,
+        });
     }
 }
 
@@ -985,7 +1266,7 @@ fn apply(app: &mut FigApp, ui: &Ui, page: NodeId, area: Rect, acts: Vec<Act>) {
     // Drop selections whose layer is no longer in the canvas/document selection, so rows that vanished
     // don't keep stale highlights.
     let live = app.session.selection();
-    app.ui.motion.selection.retain(|s| live.contains(&s.node()));
+    app.ui.motion.selection.retain(|s| matches!(s, SelItem::Audio(p, _) if *p == page) || live.contains(&s.node()));
     for act in acts {
         apply_one(app, page, act);
     }
@@ -1033,6 +1314,8 @@ fn apply_one(app: &mut FigApp, page: NodeId, act: Act) {
             app.ui.motion.selected = Some(SelectedKey { node: k.node, property: k.property, time_ms: time });
         }
         Act::SetLoop(on) => edit(app, "Loop animation", |a| set_loop(a, page, on)),
+        // The page stays the one the button was on, whichever is open when the dialog answers.
+        Act::Export => crate::menus::export_motion_gif(app, Some(page)),
         Act::Play => {
             if app.ui.motion.playing {
                 app.ui.motion.playing = false;
@@ -1082,6 +1365,16 @@ fn apply_one(app: &mut FigApp, page: NodeId, act: Act) {
             let c = clip_dragged(&orig, edge, dx_ms);
             app.run("motion.clipUpdate", json!({"node": node.0, "id": id, "clip": c}));
         }
+        Act::AudioDrag { page, edge, orig, dx_ms } => {
+            if app.ui.motion.edit_blocked {
+                return;
+            }
+            let a = audio_dragged(&orig, edge, dx_ms);
+            app.run("motion.audioUpdate", json!({"page": page.0, "id": a.id, "start": a.start_ms, "trimIn": a.trim_in_ms, "trimOut": a.trim_out_ms}));
+        }
+        Act::SetVolume(page, id, volume) => edit(app, "Audio volume", |a| {
+            a.run("motion.audioUpdate", json!({"page": page.0, "id": id, "volume": volume}));
+        }),
         Act::ToggleTrackVisible(n, prop) => {
             if app.session.begin_interaction("Toggle track visibility").is_ok() {
                 app.run("motion.track", json!({"node": n.0, "property": prop.name()}));
@@ -1104,10 +1397,20 @@ fn apply_one(app: &mut FigApp, page: NodeId, act: Act) {
             // frames then skip their command instead of failing one per frame.
             app.ui.motion.edit_blocked = app.session.begin_interaction(label).is_err();
         }
-        Act::EndEdit => {
-            let _ = app.session.commit_interaction();
-            app.ui.motion.edit_blocked = false;
-        }
+        Act::EndEdit => end_edit(app),
+    }
+}
+
+fn end_edit(app: &mut FigApp) {
+    let _ = app.session.commit_interaction();
+    app.ui.motion.edit_blocked = false;
+}
+
+/// Ends an audio track drag whose row never saw the release (scrolled away, or the timeline
+/// hidden or closed first), so the timeline doesn't stay drawn at the drag's scale.
+pub(crate) fn end_lost_audio_drag(app: &mut FigApp) {
+    if app.ui.motion.audio_drag.take().is_some() {
+        end_edit(app);
     }
 }
 
@@ -1170,8 +1473,10 @@ fn apply_click(app: &mut FigApp, page: NodeId, item: SelItem, shift: bool) {
 /// Keyboard shortcuts (Space/Comma/Period/Home/End) and Delete/Backspace, only when no text field
 /// holds the keyboard.
 fn apply_keys(app: &mut FigApp, ui: &Ui, page: NodeId, area: Rect) {
+    // The canvas holding the keyboard is no field: the timeline's keys still work then.
+    let typing = a11y::field_focused(ui.ctx());
     // Shortcuts, only when no text field has the keyboard: Space plays, , / . step one frame.
-    if ui.memory(|m| m.focused()).is_none() {
+    if !typing {
         let step = 1000.0 / settings_fps(app, page).max(1) as f64;
         // Only while the pointer is over the timeline: Space also pans the canvas when held.
         if ui.rect_contains_pointer(area) && ui.input(|i| i.key_pressed(Key::Space)) {
@@ -1193,7 +1498,6 @@ fn apply_keys(app: &mut FigApp, ui: &Ui, page: NodeId, area: Rect) {
     // Read the key before consuming it: consuming first made the check below see it as gone, so Delete
     // never removed the selected keyframe. A field that holds the keyboard keeps its own Delete and
     // Backspace, so the timeline leaves them alone then.
-    let typing = ui.memory(|m| m.focused()).is_some();
     let del = !typing && ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace));
     if del && !app.ui.motion.selection.is_empty() {
         // Swallow the key so the global shortcut does not delete the whole layer.
@@ -1216,13 +1520,23 @@ fn apply_keys(app: &mut FigApp, ui: &Ui, page: NodeId, area: Rect) {
             .collect();
         let clips: Vec<(NodeId, u32)> =
             app.ui.motion.selection.iter().filter_map(|s| if let SelItem::Clip(n, cid) = *s { Some((n, cid)) } else { None }).collect();
-        let label = if keys.is_empty() { "Delete animation clip" } else { "Delete keyframe" };
+        let audio: Vec<(NodeId, u32)> =
+            app.ui.motion.selection.iter().filter_map(|s| if let SelItem::Audio(p, id) = *s { Some((p, id)) } else { None }).collect();
+        let label = match (keys.is_empty(), clips.is_empty()) {
+            (false, _) => "Delete keyframe",
+            (true, false) => "Delete animation clip",
+            (true, true) => "Delete audio track",
+        };
         edit(app, label, |app| {
             for k in keys {
                 delete_key(app, k);
             }
             for &(n, cid) in &clips {
                 delete_clip(app, n, cid);
+            }
+            for (p, id) in audio {
+                app.run("motion.audioDelete", json!({"page": p.0, "id": id}));
+                app.ui.motion.selection.remove(&SelItem::Audio(p, id));
             }
         });
         for (n, cid) in clips {
@@ -1386,7 +1700,16 @@ pub type State = MotionUi;
 
 #[cfg(test)]
 mod tests {
-    use super::{clip_dragged, layer_dragged, settings_of, tick_step};
+    use super::{clip_dragged, fps_text, layer_dragged, settings_of, tick_step};
+
+    #[test]
+    fn a_frame_rate_under_one_keeps_its_fraction() {
+        let shown = |f: f64| -> f64 { fps_text(Some(f), 24).split(" / ").next().unwrap().parse().unwrap() };
+        for f in [0.5, 0.25, 0.04] {
+            assert!((shown(f) - f).abs() < 0.01, "{f} shows as {}", fps_text(Some(f), 24));
+        }
+        assert!((shown(58.4) - 58.0).abs() < f64::EPSILON, "{}", fps_text(Some(58.4), 24));
+    }
     use crate::motion::ClipEdge;
     use figcraft_doc::Document;
     use figcraft_doc::anim::motion;
@@ -1403,6 +1726,71 @@ mod tests {
             assert_eq!(layer_dragged(&m, 0, 0, edge, 40), m, "{edge:?}: nothing to stretch");
             assert_eq!(layer_dragged(&m, 0, 0, edge, -40), m, "{edge:?}: nor backwards");
         }
+    }
+
+    /// A text layer's text tracks sit under a Text row in inspector order, after its other tracks,
+    /// whatever order they were keyed in.
+    #[test]
+    fn text_tracks_list_under_a_text_group_in_inspector_order() {
+        let mut s = figcraft_engine::Session::new();
+        let created = s.execute("text.create", &serde_json::json!({"text": "Hello", "x": 0, "y": 0})).unwrap();
+        let layer = figcraft_doc::NodeId(created["id"].as_u64().unwrap());
+        s.execute("select.set", &serde_json::json!({"ids": [layer]})).unwrap();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        crate::motion::set_open(&mut u.app, true);
+        for (prop, v) in
+            [(AnimProperty::LineHeight, 150.0), (AnimProperty::Opacity, 0.5), (AnimProperty::FontSize, 20.0), (AnimProperty::LetterSpacing, 2.0)]
+        {
+            crate::motion::inspector::commit_anim_value(&mut u.app, layer, prop, AnimValue::Scalar(v));
+        }
+        let page = u.app.session.page().unwrap();
+        let rows: Vec<String> = super::build_rows(&u.app, page)
+            .iter()
+            .map(|r| match r.kind {
+                super::RowKind::Group => format!("[{}]", r.label),
+                _ => r.label.clone(),
+            })
+            .collect();
+        assert_eq!(rows[1..], ["Opacity", "[Text]", "Font size", "Line height", "Letter spacing"], "{rows:?}");
+    }
+
+    #[test]
+    fn property_rows_follow_the_inspector_with_the_gradient_under_fill() {
+        let mut s = figcraft_engine::Session::new();
+        let made = s.execute("node.create", &serde_json::json!({"type": "rectangle", "x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        let layer = figcraft_doc::NodeId(made["id"].as_u64().unwrap());
+        let page = s.page().unwrap();
+        {
+            let n = s.doc_mut().unwrap().node_mut(layer).unwrap();
+            // Keyed out of order: stroke, a stop's colour, the end handle, the solid fill, a stop's position.
+            let c = AnimValue::Color(figcraft_color::Color::BLACK);
+            let v = AnimValue::Vec2(figcraft_geom::Vec2::ZERO);
+            for (p, val) in [
+                (AnimProperty::StrokeColor, c),
+                (AnimProperty::GradientStopColor(1), c),
+                (AnimProperty::GradientEnd, v),
+                (AnimProperty::FillColor, c),
+                (AnimProperty::GradientStopPosition(1), AnimValue::Scalar(0.5)),
+                (AnimProperty::GradientStopColor(0), c),
+                (AnimProperty::Opacity, AnimValue::Scalar(1.0)),
+            ] {
+                n.motion.ensure_track(p).set_key(0, val, None);
+            }
+        }
+        s.execute("select.set", &serde_json::json!({"ids": [layer]})).unwrap();
+        let u = crate::layers_drag_tests::Ui::new(s);
+        let rows: Vec<String> =
+            super::build_rows(&u.app, page).into_iter().filter(|r| matches!(r.kind, super::RowKind::Property(_))).map(|r| r.label).collect();
+        assert_eq!(rows, ["Opacity", "Fill", "Stop 1 color", "Stop 2 position", "Stop 2 color", "Gradient end", "Stroke"]);
+    }
+
+    #[test]
+    fn a_colour_value_shows_its_alpha() {
+        let half = AnimValue::Color(figcraft_color::Color::new(1.0, 1.0, 1.0, 0.5));
+        let opaque = AnimValue::Color(figcraft_color::Color::new(1.0, 1.0, 1.0, 1.0));
+        let stop = AnimProperty::GradientStopColor(0);
+        assert_eq!(super::value_text(stop, opaque), "#FFFFFF");
+        assert_eq!(super::value_text(stop, half), "#FFFFFF80", "a fade in alpha alone still reads");
     }
 
     #[test]
@@ -1479,5 +1867,236 @@ mod tests {
         assert_eq!((t.delay_ms, t.duration_ms), (0, 300), "the start cannot go before 0");
         let t = clip_dragged(&orig, ClipEdge::TrimEnd, -1000);
         assert_eq!(t.duration_ms, 1, "a clip keeps at least 1 ms");
+    }
+
+    /// A save dialog that always answers `0`.
+    struct SaveTo(std::path::PathBuf);
+    impl crate::Services for SaveTo {
+        fn pick_save(&mut self, _title: &str, _name: &str, _exts: &[&str]) -> crate::DialogFuture {
+            Box::pin(std::future::ready(Some(self.0.clone())))
+        }
+    }
+
+    /// A frame named `name`, `width` wide at `x`, whose rectangle moves over the first second of
+    /// the page's timeline; its id.
+    fn animated_frame(s: &mut figcraft_engine::Session, x: f64, width: f64, name: &str) -> serde_json::Value {
+        use serde_json::json;
+        let frame = s.execute("frame.create", &json!({"x": x, "y": 0, "width": width, "height": 40})).unwrap()["id"].clone();
+        s.execute("node.set", &json!({"ids": [frame], "props": {"name": name}})).unwrap();
+        let rect = s.execute("shape.rectangle", &json!({"parent": frame, "x": x, "y": 15, "width": 10, "height": 10})).unwrap()["id"].clone();
+        for (t, to) in [(0, x), (1000, x + width - 10.0)] {
+            let key = json!({"ids": [rect], "property": "Position", "time": t, "value": {"Vec2": {"x": to, "y": 15.0}}});
+            s.execute("motion.keyframe", &key).unwrap();
+        }
+        frame
+    }
+
+    /// A page with one [`animated_frame`].
+    fn moving_rectangle() -> figcraft_engine::Session {
+        let mut s = figcraft_engine::Session::new();
+        animated_frame(&mut s, 0.0, 100.0, "Slide");
+        s
+    }
+
+    /// The GIF `motion.export` makes with `params`.
+    fn gif_of(s: &mut figcraft_engine::Session, params: serde_json::Value) -> Vec<u8> {
+        use base64::Engine as _;
+        let r = s.execute("motion.export", &params).unwrap();
+        base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap()).unwrap()
+    }
+
+    /// The dialog answers asynchronously and the GIF is drawn on a worker: later frames take the
+    /// answer, then the export ends.
+    fn finish_export(u: &mut crate::layers_drag_tests::Ui) {
+        for _ in 0..3 {
+            u.frame(vec![]);
+        }
+        crate::control_async::finish_video(&mut u.app);
+        assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+    }
+
+    /// The header's Export button on the timeline as the editor makes it (60 fps, faster than a
+    /// GIF plays) asks for a lower rate, then where to save, and writes the GIF `motion.export`
+    /// makes at that rate, drawn off the UI thread.
+    #[test]
+    fn the_export_button_saves_the_timelines_gif() {
+        use egui::{Event, Modifiers, PointerButton, pos2};
+        use serde_json::json;
+        let mut s = moving_rectangle();
+        let expected = gif_of(&mut s, json!({"fps": 30}));
+
+        let path = std::env::temp_dir().join(format!("figcraft-timeline-export-{}.gif", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.services = Box::new(SaveTo(path.clone()));
+        crate::motion::set_open(&mut u.app, true);
+        u.frame(vec![]);
+        // The button, in the header at the top of the 309 pt panel on the 900 pt test screen.
+        let at = pos2(209.0, 900.0 - super::HEIGHT + super::HEADER_H / 2.0);
+        u.frame(vec![Event::PointerMoved(at)]);
+        u.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        u.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        assert!(matches!(u.app.ui.menu_input, Some(crate::dialogs::MenuInput::GifExport { fps: 60, .. })), "asks for a rate first");
+        assert!(!path.exists(), "nothing written before the choice");
+        crate::missing_fonts_tests::click_button(&mut u, "Export at 30 fps");
+        finish_export(&mut u);
+        let written = std::fs::read(&path).expect("the button writes the GIF where the dialog said");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written, expected);
+    }
+
+    /// File ▸ Export animation as GIF… exports the page it started on even when another page (with
+    /// no animation) is open by the time the save dialog answers; a timeline a GIF plays at its
+    /// own rate asks for no rate.
+    #[test]
+    fn the_gif_menu_item_saves_the_starting_pages_gif() {
+        use serde_json::json;
+        let mut s = moving_rectangle();
+        s.execute("motion.timeline", &json!({"duration": 1000, "fps": 30})).unwrap();
+        let expected = gif_of(&mut s, json!({}));
+
+        let path = std::env::temp_dir().join(format!("figcraft-menu-gif-export-{}.gif", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.services = Box::new(SaveTo(path.clone()));
+        u.frame(vec![]);
+        assert!(crate::menus::available("motion.exportGif"));
+        crate::menus::invoke(&mut u.app, "motion.exportGif");
+        assert!(u.app.ui.menu_input.is_none(), "30 fps needs no other rate");
+        let other = u.app.session.execute("page.add", &json!({"name": "Still"})).unwrap()["id"].clone();
+        u.app.session.execute("page.select", &json!({"id": other})).unwrap();
+        finish_export(&mut u);
+        let written = std::fs::read(&path).expect("the export writes the GIF where the dialog said");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written, expected);
+    }
+
+    /// A page with two animated frames: the export asks which one, and writes that one's GIF.
+    #[test]
+    fn the_export_asks_which_animated_frame() {
+        use serde_json::json;
+        let mut s = figcraft_engine::Session::new();
+        animated_frame(&mut s, 0.0, 100.0, "Intro");
+        let outro = animated_frame(&mut s, 200.0, 140.0, "Outro");
+        s.execute("motion.timeline", &json!({"duration": 1000, "fps": 30})).unwrap();
+        let expected = gif_of(&mut s, json!({"node": outro}));
+        assert_ne!(expected, gif_of(&mut s, json!({})), "the frames' GIFs differ");
+
+        let path = std::env::temp_dir().join(format!("figcraft-gif-pick-frame-{}.gif", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.services = Box::new(SaveTo(path.clone()));
+        u.frame(vec![]);
+        crate::menus::invoke(&mut u.app, "motion.exportGif");
+        assert!(matches!(&u.app.ui.menu_input, Some(crate::dialogs::MenuInput::GifExport { frames, .. }) if frames.len() == 2), "asks which frame");
+        // Nothing to export until a frame is picked.
+        crate::missing_fonts_tests::click_button(&mut u, "Export GIF");
+        assert!(u.app.ui.menu_input.is_some() && !path.exists(), "no frame picked yet");
+        crate::missing_fonts_tests::click_button(&mut u, "Outro");
+        crate::missing_fonts_tests::click_button(&mut u, "Export GIF");
+        finish_export(&mut u);
+        let written = std::fs::read(&path).expect("the picked frame's GIF");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written, expected);
+    }
+
+    /// The rate is asked of the file the export began in: picked after another file came to the
+    /// front, it still exports the first file's timeline, and the file in front stays in front.
+    #[test]
+    fn the_rate_picked_after_switching_files_exports_the_first_file() {
+        use serde_json::json;
+        let mut s = moving_rectangle();
+        let expected = gif_of(&mut s, json!({"fps": 30}));
+        let first = s.ds().unwrap().uid;
+        let path = std::env::temp_dir().join(format!("figcraft-gif-other-tab-{}.gif", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.services = Box::new(SaveTo(path.clone()));
+        u.frame(vec![]);
+        crate::menus::invoke(&mut u.app, "motion.exportGif");
+        assert!(u.app.ui.menu_input.is_some(), "asks for a rate");
+        // Another file, with an animation of its own, in front before the rate is picked.
+        u.app.session.execute("file.new", &json!({})).unwrap();
+        let other = animated_frame(&mut u.app.session, 0.0, 300.0, "Other");
+        let second = u.app.session.ds().unwrap().uid;
+        assert_ne!(first, second);
+        assert!(other.is_number());
+        crate::missing_fonts_tests::click_button(&mut u, "Export at 30 fps");
+        finish_export(&mut u);
+        assert_eq!(u.app.session.ds().unwrap().uid, second, "the file in front stays in front");
+        let written = std::fs::read(&path).expect("the first file's GIF");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written, expected);
+    }
+
+    /// The file whose tab moves to a window of its own while the rate is asked is still the one
+    /// exported, though the save dialog opens in the window it left, with another file in front.
+    #[test]
+    fn the_rate_picked_after_its_tab_moved_away_exports_its_file() {
+        use serde_json::json;
+        let mut s = moving_rectangle();
+        let expected = gif_of(&mut s, json!({"fps": 30}));
+        let first = s.ds().unwrap().uid;
+        let path = std::env::temp_dir().join(format!("figcraft-gif-moved-tab-{}.gif", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.services = Box::new(SaveTo(path.clone()));
+        u.frame(vec![]);
+        crate::menus::invoke(&mut u.app, "motion.exportGif");
+        assert!(u.app.ui.menu_input.is_some(), "asks for a rate");
+        // Another animated file, then the first file's tab moves to a new window.
+        u.app.session.execute("file.new", &json!({})).unwrap();
+        animated_frame(&mut u.app.session, 0.0, 300.0, "Other");
+        let second = u.app.session.ds().unwrap().uid;
+        let w = crate::windows::push(&mut u.app, crate::UiState::default(), Default::default());
+        crate::windows::take_tabs(&mut u.app, w, &[first], Some(first));
+        assert!(!u.app.shows(first) && u.app.shows(second), "the first file left this window");
+        crate::missing_fonts_tests::click_button(&mut u, "Export at 30 fps");
+        finish_export(&mut u);
+        assert_eq!(u.app.session.ds().unwrap().uid, second, "the file in front stays in front");
+        let written = std::fs::read(&path).expect("the first file's GIF");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written, expected);
+    }
+
+    /// Where files are saved as downloads (the browser), the GIF is made a step a frame, so the
+    /// editor keeps drawing while it is made, and then downloaded.
+    #[test]
+    fn a_downloaded_gif_is_made_a_step_a_frame() {
+        use serde_json::json;
+        type Handed = std::rc::Rc<std::cell::RefCell<Vec<(String, Vec<u8>)>>>;
+        struct Downloads(Handed);
+        impl crate::Services for Downloads {
+            fn downloads(&self) -> bool {
+                true
+            }
+            fn download(&mut self, name: &str, bytes: &[u8]) -> bool {
+                self.0.borrow_mut().push((name.to_string(), bytes.to_vec()));
+                true
+            }
+        }
+        let mut s = moving_rectangle();
+        s.execute("motion.timeline", &json!({"duration": 500, "fps": 10})).unwrap();
+        let expected = gif_of(&mut s, json!({}));
+        let handed = Handed::default();
+        let mut u = crate::layers_drag_tests::Ui::new(s);
+        u.app.services = Box::new(Downloads(handed.clone()));
+        u.frame(vec![]);
+        crate::menus::invoke(&mut u.app, "motion.exportGif");
+        assert!(u.app.ui.gif_export.is_some(), "under way");
+        u.frame(vec![]);
+        assert!(u.app.ui.gif_export.is_some() && handed.borrow().is_empty(), "one step a frame: not done after one");
+        let mut frames = 1;
+        while u.app.ui.gif_export.is_some() {
+            u.frame(vec![]);
+            frames += 1;
+            assert!(frames < 100, "it ends");
+        }
+        assert!(frames >= 10, "a step a frame: {frames}");
+        assert!(u.app.ui.last_error.is_none(), "{:?}", u.app.ui.last_error);
+        let handed = handed.borrow();
+        assert_eq!(handed.len(), 1);
+        assert!(handed[0].0.ends_with(".gif"), "{}", handed[0].0);
+        assert_eq!(handed[0].1, expected);
     }
 }

@@ -103,6 +103,8 @@ pub struct Attached {
     token: Option<String>,
     /// The agents channel's token: each new connection proves it holds it without sending it.
     challenge: Option<String>,
+    /// The roots `figcraft-cli mcp` was given ([`Attached::within`]), sent with every request.
+    within: Option<Value>,
 }
 
 impl Attached {
@@ -114,7 +116,7 @@ impl Attached {
     }
 
     fn unconnected(addr: &str) -> Self {
-        Self { addr: addr.to_string(), conn: None, next_id: 1, max_reply: MAX_REPLY, timeout: None, token: None, challenge: None }
+        Self { addr: addr.to_string(), conn: None, next_id: 1, max_reply: MAX_REPLY, timeout: None, token: None, challenge: None, within: None }
     }
 
     /// Connect to the open window's agents channel at `addr` and sign in with `token` (from the
@@ -134,6 +136,14 @@ impl Attached {
         self.timeout = Some(timeout);
         self.reconnect()?;
         Ok(self)
+    }
+
+    /// Send `roots` with every request: the open window runs one only while the folders it confines
+    /// it to lie inside them, checked with the roots it then runs under
+    /// ([`figcraft_engine::file_access::lies_within`]).
+    pub fn within(mut self, roots: &figcraft_engine::file_access::Roots) -> Self {
+        self.within = Some(roots.to_json());
+        self
     }
 
     /// Send `token`, the app's control token from the file it wrote, with every request.
@@ -241,6 +251,10 @@ impl Backend for Attached {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
+        let params = match &self.within {
+            Some(within) => figcraft_engine::file_access::wrap_within(params, within),
+            None => params,
+        };
         let mut line = json!({"id": id, "method": method, "params": params});
         if let Some(fields) = line.as_object_mut() {
             if let Some(t) = self.timeout {

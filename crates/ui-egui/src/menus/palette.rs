@@ -1,3 +1,7 @@
+use figcraft_doc::NodeId;
+
+use crate::widgets::plugin_tile::{TILE, plugin_tile};
+
 use super::{
     Align2, Color32, CornerRadius, FigApp, Id, MENU, Rect, SEP, Sense, Stroke, StrokeKind, Tokens, Ui, available, i18n, invoke, json, pos2,
     pretty_shortcut, record_recent, regular, tr, vec2,
@@ -38,14 +42,17 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     // Same centre and width as the toolbar pill (it centres on the canvas, not the window),
     // floating 8 px above it. Fixed size: switching tabs never resizes the panel.
     let bar_w = crate::toolbar::bar_width(app);
-    let bar = crate::toolbar::pill_rect(app.canvas.rect, bar_w);
+    let bar = crate::toolbar::bar_rect(app, ctx);
     let area = Rect::from_min_max(pos2(bar.min.x, bar.min.y - 8.0 - (PALETTE_H + 16.0)), pos2(bar.max.x, bar.min.y - 8.0));
     let mut run: Option<String> = None;
     let mut close = false;
+    // A row's context menu: it has the keys and the presses on it.
+    let menu_open = egui::Popup::is_any_open(ctx);
+    let mut pick: Option<(String, ShortcutAction)> = None;
     // A press anywhere outside closes the panel. The opening press is spared once, and the
     // spare expires the first frame without a press (so the next outside press always closes).
     let pressed = ctx.input(|i| i.pointer.any_pressed());
-    if pressed && !std::mem::replace(&mut app.ui.palette_armed, false) {
+    if pressed && !std::mem::replace(&mut app.ui.palette_armed, false) && !menu_open {
         let on_toggle = app.ui.actions_rect.is_some_and(|b| ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| b.contains(p))));
         let outside = !on_toggle && ctx.input(|i| i.pointer.hover_pos().map(|p| !area.contains(p)).unwrap_or(false));
         if outside {
@@ -54,15 +61,21 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     } else if !pressed {
         app.ui.palette_armed = false;
     }
-    // Taken before the search field sees them (it would move its cursor).
-    let step = ctx.input_mut(|i| {
-        i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i64
-            - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i64
-    });
+    // Taken before the search field sees them (it would move its cursor). Shift+F10 opens the
+    // highlighted row's context menu.
+    let (step, open_menu) = if menu_open {
+        (0, false)
+    } else {
+        ctx.input_mut(|i| {
+            let step = i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i64
+                - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i64;
+            (step, i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10))
+        })
+    };
     egui::Area::new(Id::unique("palette")).fixed_pos(area.min).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::NONE
             .fill(t.panel)
-            .corner_radius(CornerRadius::same(13))
+            .corner_radius(CornerRadius::same(crate::theme::PANEL_RADIUS))
             .stroke(Stroke::new(1.0, t.border))
             .shadow(egui::Shadow { offset: [0, 8], blur: 32, spread: 0, color: t.shadow })
             .inner_margin(egui::Margin::same(8))
@@ -79,7 +92,9 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                         .font(regular(14.0))
                         .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8))),
                 );
-                r.request_focus();
+                if !menu_open {
+                    r.request_focus();
+                }
                 crate::widgets::select_all_on_focus(ui, &r, &q);
                 // A new search starts again at the first row.
                 if r.changed() {
@@ -119,7 +134,7 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                     for (name, rows) in &sections {
                         section(ui, &t, name, |ui| {
                             for row in rows {
-                                let resp = draw_row(ui, &t, row, i == hi);
+                                let resp = draw_row(ui, &t, &app.session, row, i == hi);
                                 if resp.clicked() {
                                     run = Some(row.key.clone());
                                 }
@@ -131,18 +146,33 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                                 if step != 0 && i == hi {
                                     resp.scroll_to_me(None);
                                 }
+                                if let Some(id) = row.key.strip_prefix("command:")
+                                    && let Some(action) = shortcut_menu(&resp, id, open_menu && i == hi)
+                                {
+                                    pick = Some((id.to_string(), action));
+                                }
                                 i += 1;
                             }
                         });
                     }
                 });
-                if run.is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let pending = sections.iter().flat_map(|(_, rows)| rows).nth(app.ui.palette_hi);
+                if let Some(id) = pending.and_then(|row| row.key.strip_prefix("command:")) {
+                    super::preview_matching(app, ui.ctx(), id);
+                }
+                if run.is_none() && !menu_open && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     run = sections.iter().flat_map(|(_, rows)| rows).nth(hi).map(|row| row.key.clone());
                 }
             });
     });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    // Escape with a row's menu open closes only the menu.
+    if !menu_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
+    }
+    if let Some((id, action)) = pick {
+        app.ui.palette = Some(q);
+        shortcut_action(app, &id, action);
+        return;
     }
     if let Some(key) = run {
         app.ui.palette = None;
@@ -153,13 +183,17 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
     let _ = StrokeKind::Inside;
 }
 
-/// The rows a palette tab shows for the query, by section: All has Recents, the commands by menu,
-/// then plugins and widgets; Assets this file's components and styles; Plugins & widgets those.
+/// The rows a palette tab shows for the query, by section: All has the layer the query names by
+/// its id or link ([`layer_row`]), Recents, the commands by menu,
+/// then plugins and widgets; Assets this file's components, its libraries' and its styles; Plugins
+/// & widgets those.
 pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(String, Vec<ActionRow>)> {
     let mut out = match tab {
         PaletteTab::All => {
             let recents = app.session.prefs.recent_actions.iter().filter_map(|key| recent_row(app, key, q)).collect();
-            let mut out = vec![(tr("Recents").to_string(), recents)];
+            // A layer's id or link leads, so Enter goes straight to it.
+            let mut out = vec![(tr("Layers").to_string(), layer_row(app, q).into_iter().collect())];
+            out.push((tr("Recents").to_string(), recents));
             out.extend(command_sections(q));
             out
         }
@@ -174,10 +208,52 @@ pub(crate) fn palette_sections(app: &FigApp, q: &str, tab: PaletteTab) -> Vec<(S
     out
 }
 
+/// The id a query is as a whole: `12`, `0:12`, or the link Copy link to selection copies,
+/// `figcraft://node/12`. Text that only ends in a number (`ratio 16:9`) is a search, not an id.
+fn id_query(q: &str) -> Option<NodeId> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let t = q.trim();
+    let bare = t.strip_prefix(NodeId::LINK_PREFIX).unwrap_or(t);
+    let whole = match bare.split_once(':') {
+        Some((a, b)) => bare.len() == t.len() && digits(a) && digits(b),
+        None => digits(bare),
+    };
+    if whole { t.parse().ok() } else { None }
+}
+
+/// The layer or page a query names by its id ([`id_query`]), when it is on one of this file's
+/// pages: a row that selects it.
+fn layer_row(app: &FigApp, q: &str) -> Option<ActionRow> {
+    let id = id_query(q)?;
+    let doc = app.session.doc().ok()?;
+    let node = doc.node(id)?;
+    // Library copies live outside the pages, the document's root is no layer, and a divider is
+    // no page to open.
+    doc.page_of(id).filter(|page| doc.pages.contains(page))?;
+    if doc.is_divider(id) {
+        return None;
+    }
+    let hint = if node.is_page() { tr("Page") } else { tr("Layer") };
+    Some(ActionRow { key: format!("layer:{}", id.0), label: node.name.clone(), hint: format!("{hint} {}", id.0), tile: None })
+}
+
 /// Run a palette row: `command:<id>`, `plugin:<plugin>/<command>`, `widget:<plugin>`,
-/// `component:<node>` or `style:<id>`.
+/// `component:<node>`, `library:<node>/<library>`, `style:<id>` or `layer:<node>`.
 pub(crate) fn run_action(app: &mut FigApp, key: &str) {
-    if let Some(id) = key.strip_prefix("command:") {
+    if let Some(node) = key.strip_prefix("layer:") {
+        // A page opens; a layer's page opens (as Go to page does, so the page left keeps its
+        // view), then the layer is selected and zoomed to.
+        let Ok(n) = node.parse::<u64>() else { return };
+        let Ok(doc) = app.session.doc() else { return };
+        let Some(page) = doc.page_of(NodeId(n)) else { return };
+        let is_page = page == NodeId(n);
+        if app.session.page().ok() != Some(page) && app.run("page.select", json!({ "id": page.0 })).is_none() {
+            return;
+        }
+        if !is_page && app.run("select.set", json!({ "ids": [n] })).is_some() {
+            app.run("view.zoomSelection", json!({}));
+        }
+    } else if let Some(id) = key.strip_prefix("command:") {
         record_recent(app, key);
         invoke(app, id);
     } else if let Some(rest) = key.strip_prefix("plugin:") {
@@ -188,10 +264,18 @@ pub(crate) fn run_action(app: &mut FigApp, key: &str) {
     } else if let Some(plugin) = key.strip_prefix("widget:") {
         record_recent(app, key);
         app.run("widget.insert", json!({ "plugin": plugin }));
-    } else if let Some(node) = key.strip_prefix("component:") {
+    } else if let Some((node, lib)) = key
+        .strip_prefix("component:")
+        .map(|n| (n, None))
+        .or_else(|| key.strip_prefix("library:").and_then(|rest| rest.split_once('/')).map(|(n, l)| (n, Some(l))))
+    {
+        // One instance at the view's centre; a library's component comes linked to its library.
         if let Ok(n) = node.parse::<u64>() {
             let (cx, cy) = app.session.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
-            app.run("instance.place", json!({ "component": n, "x": cx, "y": cy }));
+            match lib {
+                None => app.run("instance.place", json!({ "component": n, "x": cx, "y": cy })),
+                Some(lib) => app.run("library.place", json!({ "library": lib, "component": n, "x": cx, "y": cy })),
+            };
         }
     } else if let Some(style) = key.strip_prefix("style:") {
         if app.session.selection().is_empty() {
@@ -202,13 +286,71 @@ pub(crate) fn run_action(app: &mut FigApp, key: &str) {
     }
 }
 
+/// What a command row's context menu does to the command's shortcut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShortcutAction {
+    /// Record a new key for it in the Keyboard shortcuts panel, which asks before taking a key
+    /// another command has.
+    Assign,
+    /// Leave it without a key.
+    Remove,
+    /// Give it back its default keys.
+    Reset,
+}
+
+/// A command row's context menu (a secondary click, or Shift+F10 on the highlighted row): assign
+/// a shortcut, remove it when it has one, reset it when the user changed it; `open`: opened from
+/// the keyboard this frame. The item picked.
+fn shortcut_menu(resp: &egui::Response, id: &str, open: bool) -> Option<ShortcutAction> {
+    let bound = figcraft_engine::keymap::bindings(id, crate::shortcuts::platform()).next().is_some();
+    let custom = figcraft_engine::keymap::is_custom(id);
+    let mut pick = None;
+    crate::right::context_popup_or_keys(resp, open).show(|ui| {
+        let items = [
+            (ShortcutAction::Assign, tr("Assign shortcut…"), true),
+            (ShortcutAction::Remove, tr("Remove shortcut"), bound),
+            (ShortcutAction::Reset, tr("Reset shortcut"), custom),
+        ];
+        for (action, label, shown) in items {
+            if shown && crate::right::menu_item(ui, label, "") {
+                pick = Some(action);
+                ui.close();
+            }
+        }
+    });
+    pick
+}
+
+/// Do `action` to command `id`'s shortcut through `pref.shortcut` (kept in the preferences).
+/// Assigning closes the palette and records the new key in the Keyboard shortcuts panel; removing
+/// and resetting leave the palette open, its row showing the change.
+pub(crate) fn shortcut_action(app: &mut FigApp, id: &str, action: ShortcutAction) {
+    match action {
+        ShortcutAction::Assign => {
+            if crate::shortcuts_panel::record_new_key(app, id) {
+                app.ui.palette = None;
+            }
+        }
+        ShortcutAction::Remove => {
+            if app.run("pref.shortcut", json!({"id": id, "keys": []})).is_some() {
+                app.toast(tr("Shortcut removed"));
+            }
+        }
+        ShortcutAction::Reset => {
+            if app.run("pref.shortcut", json!({"id": id, "reset": true})).is_some() {
+                app.toast(tr("Shortcut reset to its default"));
+            }
+        }
+    }
+}
+
 /// One pickable palette row.
 pub(crate) struct ActionRow {
     pub(crate) key: String,
     pub(crate) label: String,
     hint: String,
-    /// A letter tile instead of an icon (plugins carry no artwork).
-    tile: Option<char>,
+    /// The plugin whose tile (its icon, else its first letter) leads the row.
+    tile: Option<String>,
 }
 
 /// A section header with its rows.
@@ -219,21 +361,24 @@ fn section(ui: &mut Ui, t: &Tokens, name: &str, rows: impl FnOnce(&mut Ui)) {
     rows(ui);
 }
 
-/// Draw one row (a letter tile for plugins, else just the label) with its right-side hint,
+/// Draw one row (a tile for plugins, else just the label) with its right-side hint,
 /// `highlighted` when Enter runs it.
-fn draw_row(ui: &mut Ui, t: &Tokens, row: &ActionRow, highlighted: bool) -> egui::Response {
+fn draw_row(ui: &mut Ui, t: &Tokens, s: &figcraft_engine::Session, row: &ActionRow, highlighted: bool) -> egui::Response {
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+    // Read out as drawn: the label, then the hint (a shortcut, or which layer an id names); the
+    // highlighted row, which Enter runs, is the selected option.
+    let name = if row.hint.is_empty() { row.label.clone() } else { format!("{}, {}", row.label, row.hint) };
+    crate::a11y::list_item(&resp, &name, highlighted);
     // The highlight pill stays inside the row: it never touches the panel's edges.
     let pill = r.shrink2(vec2(4.0, 1.0));
     if highlighted {
         ui.painter().rect_filled(pill, CornerRadius::same(6), t.hover);
     }
     let mut label_x = r.min.x + 10.0;
-    if let Some(letter) = row.tile {
-        let tile = Rect::from_center_size(pos2(r.min.x + 20.0, r.center().y), vec2(18.0, 18.0));
-        ui.painter().rect_filled(tile, CornerRadius::same(5), t.hover);
-        ui.painter().text(tile.center(), Align2::CENTER_CENTER, letter.to_string(), regular(11.0), t.text);
+    if let Some(p) = row.tile.as_ref().and_then(|id| s.prefs.plugins.iter().find(|p| &p.manifest.id == id)) {
+        let tile = Rect::from_center_size(pos2(r.min.x + 20.0, r.center().y), vec2(TILE, TILE));
+        plugin_tile(ui, t, s, &p.manifest, tile);
         label_x = r.min.x + 38.0;
     }
     ui.painter().text(pos2(label_x, r.center().y), Align2::LEFT_CENTER, &row.label, regular(13.0), t.text);
@@ -267,6 +412,10 @@ fn command_row(id: &str, label: String) -> ActionRow {
 /// Most rows a search shows (the best matches).
 const MAX_HITS: usize = 60;
 
+/// Commands that only return data, which a palette row would drop, for automation alone; each
+/// has a command that shows the same in the app (`component.map`: `designSystem.open`).
+const DATA_ONLY: &[&str] = &["component.map"];
+
 /// Commands grouped by top-level menu, filtered by the query. Without one, the menus' items in
 /// catalog order; a search covers every command (the engine's and the UI's own, "Other" for those
 /// no menu lists, except those that need parameters or read like a menu item), best matches first
@@ -281,8 +430,12 @@ pub(crate) fn command_sections(q: &str) -> Vec<(String, Vec<ActionRow>)> {
     }
     let menu_items = MENU.iter().filter(|m| m.label != SEP).map(|m| (m.id, m.label));
     // A row runs its command without parameters (as its menu item does, dialogs included): one
-    // that needs them is offered only through a menu item.
-    let engine = figcraft_engine::all_commands().iter().filter(|c| !figcraft_engine::cmd::needs_params(c.id)).map(|c| (c.id, c.label));
+    // that needs them is offered only through a menu item, or when a dialog asks for them.
+    let engine = figcraft_engine::all_commands()
+        .iter()
+        .filter(|c| !figcraft_engine::cmd::needs_params(c.id) || super::ASKED_IN_UI.contains(&c.id))
+        .filter(|c| !DATA_ONLY.contains(&c.id))
+        .map(|c| (c.id, c.label));
     let candidates: Box<dyn Iterator<Item = (&str, &str)>> = if ql.is_empty() { Box::new(menu_items) } else { Box::new(menu_items.chain(engine)) };
     let mut seen = std::collections::HashSet::new();
     // The labels menu items show: a command no menu lists that reads the same is left out.
@@ -347,7 +500,7 @@ fn plugin_rows(app: &FigApp, q: &str) -> Vec<ActionRow> {
                 key: format!("plugin:{}/{}", m.id, c.id),
                 label,
                 hint: if c.params.is_empty() { tr("Plugin").to_string() } else { c.label.clone() },
-                tile: m.name.chars().next(),
+                tile: Some(m.id.clone()),
             });
         }
     }
@@ -374,12 +527,12 @@ fn widget_rows(app: &FigApp, q: &str) -> Vec<ActionRow> {
             key: format!("widget:{}", p.manifest.id),
             label: p.manifest.name.clone(),
             hint: tr("Widget").to_string(),
-            tile: p.manifest.name.chars().next(),
+            tile: Some(p.manifest.id.clone()),
         })
         .collect()
 }
 
-/// This file's components and styles, filtered by the query.
+/// This file's components, its libraries' components and its styles, filtered by the query.
 fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
     let ql = q.to_lowercase();
     let Ok(doc) = app.session.doc() else { return Vec::new() };
@@ -396,6 +549,25 @@ fn asset_sections(app: &FigApp, q: &str) -> Vec<(String, Vec<ActionRow>)> {
     let mut out = Vec::new();
     if !components.is_empty() {
         out.push((tr("Components").to_string(), components));
+    }
+    // The published components of each library enabled for the file (a built-in one only once
+    // enabled), under the library's name; one not read yet, or that now holds another library,
+    // offers none.
+    for l in &doc.libraries.enabled {
+        let Some(Ok(lib)) = app.session.libraries.cached(&l.path) else { continue };
+        if lib.manifest.id != l.id {
+            continue;
+        }
+        let rows: Vec<ActionRow> = lib
+            .manifest
+            .components
+            .iter()
+            .filter(|a| a.published && matches(&ql, &a.name, ""))
+            .map(|a| ActionRow { key: format!("library:{}/{}", a.id.0, l.id), label: a.name.clone(), hint: tr("Component").to_string(), tile: None })
+            .collect();
+        if !rows.is_empty() {
+            out.push((lib.manifest.name.clone(), rows));
+        }
     }
     if !styles.is_empty() {
         out.push((tr("Styles").to_string(), styles));
@@ -428,19 +600,14 @@ pub(crate) fn recent_row(app: &FigApp, key: &str, q: &str) -> Option<ActionRow> 
         if !matches(&ql, &label, pid) {
             return None;
         }
-        return Some(ActionRow { key: key.to_string(), label, hint: tr("Plugin").to_string(), tile: p.manifest.name.chars().next() });
+        return Some(ActionRow { key: key.to_string(), label, hint: tr("Plugin").to_string(), tile: Some(pid.to_string()) });
     }
     if let Some(pid) = key.strip_prefix("widget:") {
         let p = app.session.prefs.plugins.iter().find(|p| p.manifest.id == pid && p.manifest.widget)?;
         if !matches(&ql, &p.manifest.name, pid) {
             return None;
         }
-        return Some(ActionRow {
-            key: key.to_string(),
-            label: p.manifest.name.clone(),
-            hint: tr("Widget").to_string(),
-            tile: p.manifest.name.chars().next(),
-        });
+        return Some(ActionRow { key: key.to_string(), label: p.manifest.name.clone(), hint: tr("Widget").to_string(), tile: Some(pid.to_string()) });
     }
     None
 }

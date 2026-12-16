@@ -1,15 +1,15 @@
-//! The control channel's tokens, and agents in the open window through the ArtCraft Launcher's
-//! switch (#2963).
+//! The control channel's tokens, and agents in the open window (#2963).
 //!
-//! While the launcher's *Let AI agents use Craft apps* names FigCraft (with the suite's `AI-MCP`
-//! flag), the framework's link (`figcraft_ui_egui::agents`, over `craft_automation::agents::AgentLink`)
-//! serves an agents channel on loopback with a token, the challenge handshake and
+//! While the person lets agents use FigCraft (without the suite's `AI-MCP` flag: *Let AI agents use
+//! this window* in Preferences › AI agents, `connectAgents` as in PhotoCraft; with the flag: the
+//! ArtCraft Launcher's *Let AI agents use Craft apps* naming FigCraft), the framework's link
+//! (`figcraft_ui_egui::agents`, over `craft_automation::agents::AgentLink`) serves an agents channel on loopback with a token, the challenge handshake and
 //! `agent-connection.json` in the settings folder, where `figcraft-cli mcp` finds it; it stops, and
-//! the file goes, when the switch turns off. FigCraft only forwards its requests to its own control
+//! the file goes, when that consent ends. FigCraft only forwards its requests to its own control
 //! methods ([`link`]), each confined to the agent folders (`Documents/ArtCraft/Agents/FigCraft`
 //! unless Preferences name others), or to the app's own automation roots when it was started with
-//! some. FigCraft has no agents switch of its own: the launcher's is the person's consent for every
-//! Craft app.
+//! some. With the flag FigCraft has no agents switch of its own: the launcher's is the person's
+//! consent for every Craft app.
 //!
 //! `--control PORT` still opens FigCraft's own channel on that port for scripts ([`serve_port`]),
 //! with a token too; such a window takes no agents through the switch.
@@ -100,12 +100,14 @@ pub struct Sink {
 
 /// The window's agents link: it keeps its token and connection file in `settings_dir`, follows
 /// `switch`, and hands the requests of each server it starts to [`control_server::forward_agents`].
-/// Each request runs confined to the agent folders, or with `own_roots` (the app was started with
-/// automation roots) to the app's own roots, as before.
-pub fn link(settings_dir: Option<PathBuf>, switch: AgentSwitch, own_roots: bool, sink: Sink) -> Agents {
+/// Each request runs confined to the agent folders, or to `own_roots`, the roots the app was
+/// started with, when it was started with any, as before; the forwarder knows which, so it checks
+/// them against the roots `figcraft-cli mcp` sends.
+pub fn link(settings_dir: Option<PathBuf>, switch: AgentSwitch, own_roots: Option<Arc<Roots>>, sink: Sink) -> Agents {
     let version = format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
     let forward = move |requests, folders: Folders| -> Option<Box<dyn std::any::Any>> {
-        let roots = move || (!own_roots).then(|| folders.lock().unwrap_or_else(PoisonError::into_inner).clone());
+        let own_roots = own_roots.clone();
+        let roots = move || Some(own_roots.clone().unwrap_or_else(|| folders.lock().unwrap_or_else(PoisonError::into_inner).clone()));
         match control_server::forward_agents(requests, roots, sink.queue.clone(), sink.ctx.clone(), sink.events.clone()) {
             Ok(forwarding) => Some(Box::new(forwarding)),
             Err(e) => {
@@ -117,7 +119,8 @@ pub fn link(settings_dir: Option<PathBuf>, switch: AgentSwitch, own_roots: bool,
     Agents::new(settings_dir, version, switch, Box::new(forward))
 }
 
-/// The launcher's switch for FigCraft; `wake` asks the window for a frame when it changes.
+/// The launcher's switch for FigCraft (it decides only with the suite's `AI-MCP` flag; without it the
+/// person's consent in Preferences does); `wake` asks the window for a frame when it changes.
 pub fn switch(wake: impl Fn() + Send + 'static) -> AgentSwitch {
     AgentSwitch::watch(LAUNCHER_APP_ID, wake)
 }

@@ -70,7 +70,10 @@ pub fn normalize(doc: &mut Document, before: &Document) {
         figcraft_layout::coherent_sizing(doc, id);
     }
     touched.extend(doc.take_dirty());
-    // 1. Text auto-size (a sticky's note first takes the size its length calls for).
+    // 1. Text auto-size (a document's layers first follow its source, and a sticky's note takes the
+    // size its length calls for).
+    crate::markdown_doc::settle(doc, before, &touched);
+    touched.extend(doc.take_dirty());
     board::settle_text(doc, before, &touched);
     touched.extend(doc.take_dirty());
     for id in live(doc, &touched) {
@@ -129,6 +132,9 @@ pub fn normalize(doc: &mut Document, before: &Document) {
         }
     }
     touched.extend(doc.take_dirty());
+    // Layers stop coming and going here: documents' links to them show whether they still lead.
+    crate::markdown_doc::refresh_links(doc, before, &touched, revalued);
+    touched.extend(doc.take_dirty());
     // 4. Auto layout for frames where something that sizes or places layers changed.
     let mut frames: BTreeSet<NodeId> = BTreeSet::new();
     let moved = live(doc, &touched).into_iter().filter(|id| affects_layout(before, doc, *id));
@@ -147,6 +153,8 @@ pub fn normalize(doc: &mut Document, before: &Document) {
     }
     let mut frames: Vec<NodeId> = frames.into_iter().collect();
     frames.sort_by_key(|id| std::cmp::Reverse(doc.ancestors(*id).len()));
+    // Board shapes fit their text again where the layout changes their width.
+    let shape_widths = if frames.is_empty() { Vec::new() } else { board::shape_widths(doc) };
     for f in frames {
         // Layers the layout leaves where they were stay untouched.
         let kept: Vec<(Arc<Node>, bool)> = doc
@@ -161,11 +169,15 @@ pub fn normalize(doc: &mut Document, before: &Document) {
             doc.keep_if_unchanged(a, was_dirty);
         }
     }
+    board::refit_after_layout(doc, &shape_widths, &m);
     touched.extend(doc.take_dirty());
     // 4b. Table cells are as tall as their rows. Mind maps re-flow from their first nodes; then
     // board connectors follow the layers they join and their labels sit at their middles.
     crate::board_table::settle_cells(doc, &touched, &m);
     board::settle_mind_maps(doc, before, &touched);
+    touched.extend(doc.take_dirty());
+    // Stickies dropped on one another stack up, and stacks keep their stickies in place.
+    board::settle_stacks(doc, before, &touched);
     touched.extend(doc.take_dirty());
     board::settle_routes(doc, before, &touched);
     board::settle_stamps(doc, before, &touched);
@@ -303,7 +315,7 @@ pub(crate) fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSe
         const SIZES: &[&str] = &["width", "height", "w", "h", "minWidth", "maxWidth", "minHeight", "maxHeight"];
         let mut resized = BTreeSet::new();
         for n in doc.nodes() {
-            if !n.bound.values().any(|v| revalued.contains(v)) && !style_vars::uses_any(n, &styles) {
+            if !n.bound_variables().any(|v| revalued.contains(v)) && !style_vars::uses_any(n, &styles) {
                 continue;
             }
             out.insert(n.id);
@@ -318,7 +330,9 @@ pub(crate) fn binding_scope(doc: &Document, before: &Document, touched: &BTreeSe
                 .any(|a| resized.contains(&a))
         };
         for &id in resized.iter().filter(|i| !inside(**i)) {
-            out.extend(doc.subtree(id).into_iter().filter(|i| doc.node(*i).is_some_and(|n| !n.bound.is_empty())));
+            out.extend(
+                doc.subtree(id).into_iter().filter(|i| doc.node(*i).is_some_and(|n| !n.bound.is_empty() || n.linked_regions().next().is_some())),
+            );
         }
     }
     Some(out)
@@ -354,14 +368,14 @@ pub(crate) fn revalued_variables(now: &figcraft_doc::Variables, was: &figcraft_d
     }
 }
 
-/// Flag the frames and sections marked ready for dev (before this edit) that contain a layer whose
-/// design `touched` changed (added, removed or edited; the handoff status itself and hiding a
-/// section's contents don't count).
+/// Flag the frames and sections marked ready for dev or completed (before this edit) that contain a
+/// layer whose design `touched` changed (added, removed or edited; the handoff status itself and
+/// hiding a section's contents don't count).
 fn mark_dev_changes(doc: &mut Document, before: &Document, touched: &BTreeSet<NodeId>) {
-    let ready = |d: &Document, id: NodeId| d.node(id).is_some_and(|n| n.dev_status == figcraft_doc::DevStatus::ReadyForDev);
+    let ready = |d: &Document, id: NodeId| d.node(id).is_some_and(|n| !n.dev_status.is_none());
     let mut changed: BTreeSet<NodeId> = BTreeSet::new();
     for &id in touched {
-        // Ready-for-dev frames around it first (the cheap test).
+        // Marked frames around it first (the cheap test).
         let mut chain = vec![id];
         chain.extend(if doc.contains(id) { doc.ancestors(id) } else { before.ancestors(id) });
         chain.retain(|m| ready(before, *m) && ready(doc, *m));
@@ -390,7 +404,7 @@ fn mark_dev_changes(doc: &mut Document, before: &Document, touched: &BTreeSet<No
     }
     // Snapshots last until the change is resolved, the layer is marked again or it's deleted.
     if !doc.dev_snapshots.is_empty() {
-        let keep = |d: &Document, id: NodeId| d.node(id).is_some_and(|n| n.dev_status == figcraft_doc::DevStatus::ReadyForDev && n.dev_changed);
+        let keep = |d: &Document, id: NodeId| d.node(id).is_some_and(|n| n.has_dev_change());
         let stale: Vec<NodeId> = doc.dev_snapshots.keys().copied().filter(|id| !keep(doc, *id)).collect();
         for id in stale {
             doc.dev_snapshots.remove(&id);

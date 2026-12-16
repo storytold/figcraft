@@ -1,7 +1,10 @@
 use super::{
     Arc, BatchScope, BatchStep, DocState, Document, EngineError, HistoryEntry, Interaction, NodeId, PREVIEW_READ_ONLY, Result, Session, UiRequest,
-    Value, cmd, figcraft_collab, json, normalize, textpreview,
+    Value, cmd, components, figcraft_collab, json, normalize, textpreview,
 };
+
+/// Why undo and redo of a live session's file are refused inside a batch.
+const LIVE_HISTORY_IN_GROUP: &str = "in a live session, undo and redo reach collaborators at once: run them on their own, not in a batch";
 
 struct GroupDocCheckpoint {
     uid: u64,
@@ -27,6 +30,20 @@ struct GroupCheckpoint {
     ui_requests: usize,
     document_selection_revision: u64,
     last_command: Option<(String, Value)>,
+    /// Widget timers pending at the start: a failed group brings back the ones it fired or
+    /// cancelled and drops the ones it asked for (an undo of the user's never does).
+    widget_timers: Vec<crate::widgets::PendingTimer>,
+    /// Which files' changes each open plugin panel, by its serial, may only read (an undo or a
+    /// remote change marks them): a failed group's history steps never happened.
+    read_only_files: Vec<(u64, std::collections::HashSet<u64>)>,
+    /// Closed tabs the group reopened (or closed) come back off (or on) the list on failure.
+    closed_tabs: Vec<String>,
+    /// The way back to an instance: a failed group, its selection and page undone, keeps it.
+    return_point: Option<cmd::component::ReturnPoint>,
+    /// Tab groups go back with the tab order.
+    tab_groups: crate::tab_groups::TabGroups,
+    /// And the groups online files still reconnecting go in (an ungroup clears theirs).
+    pending_groups: Vec<(u64, Option<crate::tab_groups::TabGroup>)>,
 }
 
 impl Session {
@@ -52,6 +69,8 @@ impl Session {
 
     /// Start a gesture: later [`preview`](Self::preview) calls re-apply edits to this snapshot.
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
+        // A waiting click's edit (vector edit mode) is kept, not joined.
+        self.settle_click()?;
         textpreview::end(self);
         if let Some(why) = self.active_read_only() {
             return Err(EngineError::Disabled(label.to_string(), why.into()));
@@ -61,13 +80,71 @@ impl Session {
             return Err(EngineError::Disabled(label.to_string(), PREVIEW_READ_ONLY.into()));
         }
         if ds.interaction.is_none() {
-            ds.interaction = Some(Interaction { label: label.to_string(), doc: ds.doc.clone(), selection: ds.selection.clone(), moved_by: None });
+            ds.interaction =
+                Some(Interaction { label: label.to_string(), doc: ds.doc.clone(), selection: ds.selection.clone(), moved_by: None, settles: false });
         }
         Ok(())
     }
 
+    /// [`begin_interaction`](Self::begin_interaction) for a gesture that steps aside for another
+    /// command's edit ([`Interaction::settles`]), and so makes its edits again each time it goes
+    /// on, with [`execute_in_gesture`](Self::execute_in_gesture).
+    pub fn begin_settling_interaction(&mut self, label: &str) -> Result<()> {
+        self.begin_interaction(label)?;
+        if let Some(it) = &mut self.ds_mut()?.interaction {
+            it.settles = true;
+        }
+        Ok(())
+    }
+
+    /// Step a settling gesture of the document shown aside for an edit of another's (a command or
+    /// a group, outside the gesture's own): the document goes back to where the gesture began, so
+    /// that edit is made there and recorded as a step of its own. What to [`resume`](Self::resume_gesture).
+    pub(crate) fn set_gesture_aside(&mut self) -> Option<(u64, String)> {
+        if self.in_gesture || self.group_depth > 0 {
+            return None;
+        }
+        let ds = self.ds_mut().ok()?;
+        let it = ds.interaction.take_if(|it| it.settles)?;
+        (ds.doc, ds.selection) = (it.doc, it.selection);
+        ds.revision += 1;
+        Some((ds.uid, it.label))
+    }
+
+    /// Start a gesture [set aside](Self::set_gesture_aside) again, from the document as the edit
+    /// left it, while its document is still the one shown.
+    pub(crate) fn resume_gesture(&mut self, aside: Option<(u64, String)>) {
+        if let Some((uid, label)) = aside
+            && self.ds().is_ok_and(|d| d.uid == uid)
+        {
+            let _ = self.begin_settling_interaction(&label);
+        }
+    }
+
+    /// Run a command as part of the open gesture: it does not end a settling one.
+    pub fn execute_in_gesture(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let outer = std::mem::replace(&mut self.in_gesture, true);
+        let r = self.execute(id, params);
+        self.in_gesture = outer;
+        r
+    }
+
     /// Replace the document with `f(snapshot)` for a live preview during a gesture.
     pub fn preview(&mut self, f: impl FnOnce(&mut Document, &mut Vec<NodeId>) -> Result<()>) -> Result<()> {
+        self.preview_with(f, None)
+    }
+
+    /// A [`preview`](Self::preview) that sets `node.set` properties `props` on layer `id` (a
+    /// handle drag): what they are tells the other variants which edit it is.
+    pub fn preview_props(&mut self, id: NodeId, props: &serde_json::Map<String, Value>) -> Result<()> {
+        self.preview_with(|doc, _| cmd::props::apply("node.set", doc, id, props), Some(props))
+    }
+
+    fn preview_with(
+        &mut self,
+        f: impl FnOnce(&mut Document, &mut Vec<NodeId>) -> Result<()>,
+        props: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<()> {
         let ds = self.ds_mut()?;
         let Some(it) = ds.interaction.clone() else { return Err(EngineError::NoGesture) };
         let mut doc = (*it.doc).clone();
@@ -77,6 +154,10 @@ impl Session {
         let res = f(&mut doc, &mut sel);
         if res.is_ok() {
             cmd::styles::detach_edited(&mut doc, &before);
+            if ds.view.variant_multi_edit {
+                let edit = components::VariantEdit { paths: ds.vector_edit.is_some(), props, ..Default::default() };
+                components::mirror_variant_edits(&mut doc, &it.doc, edit);
+            }
             normalize(&mut doc, &it.doc);
             // The same preview again (a handle held still) keeps the document: a new one would
             // re-render the canvas for nothing.
@@ -93,7 +174,13 @@ impl Session {
 
     /// Finish a gesture as one undo step (no step if nothing changed).
     pub fn commit_interaction(&mut self) -> Result<()> {
-        let ds = self.ds_mut()?;
+        let uid = self.ds()?.uid;
+        self.commit_interaction_in(uid)
+    }
+
+    /// Finish the gesture of document `uid` (open or not, shown or not) as one undo step.
+    pub(crate) fn commit_interaction_in(&mut self, uid: u64) -> Result<()> {
+        let Some(ds) = self.docs.iter_mut().find(|d| d.uid == uid) else { return Ok(()) };
         let Some(it) = ds.interaction.take() else { return Ok(()) };
         let (uid, page) = (ds.uid, ds.page);
         ds.revision += 1;
@@ -116,16 +203,61 @@ impl Session {
         Ok(())
     }
 
+    /// Undo the file's last step, on whichever page it was made (and go there).
     pub fn undo(&mut self) -> Result<bool> {
+        self.travel_file(true)
+    }
+
+    /// Redo the file's next step, on whichever page it was made (and go there).
+    pub fn redo(&mut self) -> Result<bool> {
+        self.travel_file(false)
+    }
+
+    fn travel_file(&mut self, back: bool) -> Result<bool> {
+        let changed = self.travel(back, false)?;
+        if changed {
+            crate::plugins::settle_panel_history(self);
+            if self.at_outermost() {
+                self.plugins.prune_panels(&self.docs);
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Undo; with `page_only` the newest step of the page shown, staying on that page (#3421).
+    pub(crate) fn undo_scoped(&mut self, page_only: bool) -> Result<bool> {
+        self.travel(true, page_only)
+    }
+
+    /// Redo; with `page_only` the next step of the page shown, staying on that page (#3421).
+    pub(crate) fn redo_scoped(&mut self, page_only: bool) -> Result<bool> {
+        self.travel(false, page_only)
+    }
+
+    /// Undo (`back`) or redo. With `page_only` the step is the newest one that belongs to the
+    /// page shown ([`Footprint::belongs_to`]), taken back on its own when steps of other pages
+    /// came after it, and the page stays shown; otherwise it is the file's next step and its page
+    /// is shown.
+    fn travel(&mut self, back: bool, page_only: bool) -> Result<bool> {
+        // A waiting click's point (vector edit mode) is the step to undo.
+        self.settle_click()?;
         textpreview::end(self);
+        // A strip of tape being dragged out ends first: its strip goes, edits made meanwhile are
+        // a step of their own, and undo goes back from there.
+        self.tape_before_history()?;
         // While the pen draws, undo works on the anchors of its path (#1745).
-        if self.ds().is_ok_and(|d| d.preview.is_none()) && self.pen_undo()? {
+        if self.ds().is_ok_and(|d| d.preview.is_none()) && if back { self.pen_undo()? } else { self.pen_redo()? } {
             return Ok(true);
         }
         let live = self.ds().is_ok_and(|d| self.live_doc(d.uid));
+        let id = if back { "edit.undo" } else { "edit.redo" };
+        // A live session's undo goes out to collaborators at once, which a failed group can't take back.
+        if live && self.group_depth > 0 {
+            return Err(EngineError::Disabled(id.into(), LIVE_HISTORY_IN_GROUP.into()));
+        }
         let ds = self.ds_mut()?;
         if ds.preview.is_some() {
-            return Err(EngineError::Disabled("edit.undo".into(), PREVIEW_READ_ONLY.into()));
+            return Err(EngineError::Disabled(id.into(), PREVIEW_READ_ONLY.into()));
         }
         if let Some(it) = ds.interaction.take()
             && live
@@ -135,21 +267,55 @@ impl Session {
         }
         ds.text_edit = None;
         if live {
-            return Ok(self.live_travel(true));
+            let changed = self.live_travel_page(back, page_only);
+            if changed && let Some(ve) = &mut self.ds_mut()?.vector_edit {
+                ve.box_angle = 0.0;
+            }
+            return Ok(changed);
         }
-        let Some(e) = ds.history.undo.pop() else { return Ok(false) };
-        let redo = HistoryEntry { label: e.label.clone(), doc: ds.doc.clone(), selection: ds.selection.clone(), page: ds.page };
-        ds.doc = e.doc;
-        cmd::facilitate::keep(&redo.doc, &mut ds.doc);
-        ds.history.redo.push(redo);
+        let stack = if back { &ds.history.undo } else { &ds.history.redo };
+        let at = if page_only {
+            match pick_local(stack, ds.page, &ds.doc) {
+                PagePick::Step(i) => i,
+                _ => return Ok(false),
+            }
+        } else {
+            match stack.len().checked_sub(1) {
+                Some(i) => i,
+                None => return Ok(false),
+            }
+        };
+        if let Some(ve) = &mut ds.vector_edit {
+            ve.box_angle = 0.0;
+        }
+        let stack = if back { &mut ds.history.undo } else { &mut ds.history.redo };
+        let e = stack.remove(at);
+        let before = ds.doc.clone();
+        if at == stack.len() {
+            ds.doc = e.doc;
+        } else {
+            // Steps of other pages came after it: only what it changed goes back, and the copies
+            // the later steps keep lose it too, so that taking them back keeps it as it is now.
+            let mut doc = (*ds.doc).clone();
+            e.footprint.take_from(&mut doc, &e.doc);
+            ds.doc = Arc::new(doc);
+            for later in &mut stack[at..] {
+                e.footprint.take_from(Arc::make_mut(&mut later.doc), &e.doc);
+            }
+        }
+        cmd::facilitate::keep(&before, &mut ds.doc);
+        let other = HistoryEntry { label: e.label, doc: before, selection: ds.selection.clone(), page: ds.page, footprint: e.footprint };
+        if back {
+            ds.history.redo.push(other);
+        } else {
+            ds.history.undo.push(other);
+        }
         ds.selection = e.selection;
-        if ds.doc.pages.contains(&e.page) {
-            ds.page = e.page;
-        }
+        ds.page = page_after_travel(&ds.doc, ds.page, e.page, page_only);
         ds.clean_selection();
         ds.revision += 1;
         let (uid, doc) = (ds.uid, ds.doc.clone());
-        if self.clipboard.source_doc == uid {
+        if back && self.clipboard.source_doc == uid {
             self.clipboard.copied_components.retain(|id| {
                 doc.node(*id)
                     .is_some_and(|n| matches!(n.kind, figcraft_doc::NodeKind::Component { .. } | figcraft_doc::NodeKind::ComponentSet { .. }))
@@ -158,38 +324,22 @@ impl Session {
         Ok(true)
     }
 
-    pub fn redo(&mut self) -> Result<bool> {
-        textpreview::end(self);
-        // While the pen draws, redo works on the anchors of its path (#1745).
-        if self.ds().is_ok_and(|d| d.preview.is_none()) && self.pen_redo()? {
-            return Ok(true);
+    /// Why undo (`redo`: redo) of the page shown has nothing to take back while the file has
+    /// steps: `(page, false)`, none belongs to it and the file's next one is on `page`;
+    /// `(page, true)`, its own step changed what a later step on `page` changed again, which
+    /// goes first.
+    pub fn page_history_refusal(&self, redo: bool) -> Option<(NodeId, bool)> {
+        let ds = self.ds().ok()?;
+        let pick = if self.live_doc(ds.uid) {
+            self.live_pick(!redo)?
+        } else {
+            pick_local(if redo { &ds.history.redo } else { &ds.history.undo }, ds.page, &ds.doc)
+        };
+        match pick {
+            PagePick::Elsewhere(p) => Some((p, false)),
+            PagePick::After(p) => Some((p, true)),
+            PagePick::Step(_) | PagePick::Nothing => None,
         }
-        let live = self.ds().is_ok_and(|d| self.live_doc(d.uid));
-        let ds = self.ds_mut()?;
-        if ds.preview.is_some() {
-            return Err(EngineError::Disabled("edit.redo".into(), PREVIEW_READ_ONLY.into()));
-        }
-        if let Some(it) = ds.interaction.take()
-            && live
-        {
-            ds.doc = it.doc;
-        }
-        ds.text_edit = None;
-        if live {
-            return Ok(self.live_travel(false));
-        }
-        let Some(e) = ds.history.redo.pop() else { return Ok(false) };
-        let undo = HistoryEntry { label: e.label.clone(), doc: ds.doc.clone(), selection: ds.selection.clone(), page: ds.page };
-        ds.doc = e.doc;
-        cmd::facilitate::keep(&undo.doc, &mut ds.doc);
-        ds.history.undo.push(undo);
-        ds.selection = e.selection;
-        if ds.doc.pages.contains(&e.page) {
-            ds.page = e.page;
-        }
-        ds.clean_selection();
-        ds.revision += 1;
-        Ok(true)
     }
 
     /// Queue a UI request (dialogs etc.).
@@ -205,23 +355,26 @@ impl Session {
     /// except inside a nested `command.batch` step: its references are to its own steps.
     pub fn batch(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
-        self.grouped(label, |s| {
+        let (reported, results) = self.grouped(label, |s| {
             for step in steps {
                 s.batch_step(&mut scope, &step.command, &step.params)?;
             }
-            Ok(scope.into_results())
-        })
+            Ok((scope.reported(), scope.into_results()))
+        })?;
+        self.plugins.reported = Some(crate::plugins::Reported::Steps(reported));
+        Ok(results)
     }
 
     /// Run every step, rolling back failed steps and returning each outcome, still as one undo step.
     pub(crate) fn batch_continue(&mut self, label: &str, steps: &[BatchStep]) -> Result<Vec<Value>> {
         let mut scope = BatchScope::new(steps)?;
-        self.grouped(label, |s| {
+        let (outcomes, reported) = self.grouped(label, |s| {
             let mut outcomes = Vec::with_capacity(steps.len());
             for (i, step) in steps.iter().enumerate() {
                 let outcome = match s.checkpointed(None, |s| s.execute_batch_step(&scope, &step.command, &step.params)) {
                     Ok(v) => {
-                        scope.push(v.clone());
+                        let reported = s.plugins.reported.take();
+                        scope.push_reporting(v.clone(), reported);
                         json!({"step": i, "command": step.command, "ok": true, "result": v})
                     }
                     Err(EngineError::Waiting) => return Err(EngineError::Waiting),
@@ -232,8 +385,10 @@ impl Session {
                 };
                 outcomes.push(outcome);
             }
-            Ok(outcomes)
-        })
+            Ok((outcomes, scope.reported()))
+        })?;
+        self.plugins.reported = Some(crate::plugins::Reported::Outcomes(reported));
+        Ok(outcomes)
     }
 
     /// The next step of a batch: the references in `params` resolve against `scope` (the steps
@@ -242,8 +397,24 @@ impl Session {
     /// so its steps resolve references the same way, inside its own [`Session::grouped`].
     pub fn batch_step(&mut self, scope: &mut BatchScope, cmd: &str, params: &Value) -> Result<()> {
         let v = self.execute_batch_step(scope, cmd, params)?;
-        scope.push(v);
+        let reported = self.plugins.reported.take();
+        scope.push_reporting(v, reported);
         Ok(())
+    }
+
+    /// The results of the steps a caller ran with [`Session::batch_step`] inside its own group,
+    /// once that group has ended: each plugin panel a step reports stays as the step left it,
+    /// unless the group's end closed that very panel (its widget is gone, say), which reports
+    /// `null`, as in `command.batch`'s results. Takes the scope, so the results are settled where
+    /// they are rather than copied.
+    pub fn batch_results(&self, scope: BatchScope) -> Vec<Value> {
+        let reported = crate::plugins::Reported::Steps(scope.reported());
+        let mut results = Value::Array(scope.into_results());
+        crate::plugins::settle_reported(&mut results, &reported, &self.plugins.pruned);
+        match results {
+            Value::Array(results) => results,
+            _ => Vec::new(),
+        }
     }
 
     fn execute_batch_step(&mut self, scope: &BatchScope, cmd: &str, params: &Value) -> Result<Value> {
@@ -259,6 +430,8 @@ impl Session {
         self.docs = keep;
         if self.group_depth > 0 {
             self.closed_in_group.extend(gone);
+        } else if self.at_outermost() && !gone.is_empty() {
+            self.plugins.prune_panels(&self.docs);
         }
     }
 
@@ -267,13 +440,19 @@ impl Session {
     /// then carries on unwinding).
     pub fn grouped<T>(&mut self, label: &str, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.ds()?;
-        self.checkpointed(Some(label), f)
+        // A group of another's (`command.batch`) is a step of its own, apart from a settling gesture.
+        let aside = self.set_gesture_aside();
+        let result = self.checkpointed(Some(label), f);
+        self.resume_gesture(aside);
+        result
     }
 
     /// Without a label, only roll back failures: leave successful steps' history to the outer group.
     /// A checkpoint also works between closing the last tab and opening another one.
     fn checkpointed<T>(&mut self, label: Option<&str>, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let before = self.group_checkpoint(label.is_some());
+        let stand_ins_mark = crate::fonts::stand_ins_mark(self);
+        let recents = crate::board::sticker_recents_mark(self);
         // A panic in `f` ends the group like a failure, then goes on to the caller's guard (#1085);
         // the stand-in error only drives the rollback and is never returned.
         let (result, panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
@@ -290,13 +469,18 @@ impl Session {
             self.restore_group_checkpoint(before, label.is_none());
         } else {
             let mut changed = Vec::new();
+            let stand_ins = crate::fonts::changed_stand_ins(self);
             for saved in &before.docs {
                 let Some(ds) = self.docs.iter_mut().find(|ds| ds.uid == saved.uid) else { continue };
                 ds.history.limit = saved.limit;
                 if label.is_some() {
                     ds.history.group_step = saved.group_step;
                     if !Arc::ptr_eq(&saved.doc, &ds.doc) && ds.interaction.is_none() {
-                        changed.push((saved.uid, saved.doc.clone(), saved.selection.clone(), saved.page));
+                        let doc = crate::fonts::fitted(&saved.doc, &stand_ins);
+                        // Text refit to a changed stand-in alone is no edit: no step of its own.
+                        if stand_ins.is_empty() || *doc != *ds.doc {
+                            changed.push((saved.uid, doc, saved.selection.clone(), saved.page));
+                        }
                     }
                     ds.history.undo.truncate(saved.undo_len);
                 }
@@ -312,9 +496,17 @@ impl Session {
             for ds in &mut self.docs {
                 ds.history.group_step = None;
             }
+            // A rollback can also drop tabs opened inside the group, so check every panel's owner.
+            if self.at_outermost() {
+                self.plugins.prune_panels(&self.docs);
+            }
             self.closed_in_group.clear();
             self.flush_pending_events();
         }
+        // Stand-ins its commands changed go back with its documents when it failed; the outermost
+        // one refits text in them once its step is recorded.
+        crate::fonts::settle_stand_ins(self, stand_ins_mark, result.is_ok());
+        crate::board::settle_sticker_recents(self, recents, result.is_ok());
         if let Some(payload) = panic {
             std::panic::resume_unwind(payload);
         }
@@ -349,6 +541,12 @@ impl Session {
             ui_requests: self.ui_requests.len(),
             document_selection_revision: self.document_selection_revision,
             last_command: self.last_command.clone(),
+            widget_timers: self.plugins.timers.clone(),
+            read_only_files: self.plugins.panels.iter().map(|p| (p.serial, p.read_only_files.clone())).collect(),
+            closed_tabs: self.closed_tabs.clone(),
+            return_point: self.return_point.clone(),
+            tab_groups: self.tab_groups.clone(),
+            pending_groups: self.restore.pending_groups(),
         };
         // The steps inside are dropped again below, so they mustn't push the oldest ones out.
         for ds in &mut self.docs {
@@ -393,8 +591,65 @@ impl Session {
         // UI requests are deferred group effects, just like collaboration events.
         self.ui_requests.truncate(before.ui_requests);
         self.document_selection_revision = before.document_selection_revision;
+        self.closed_tabs = before.closed_tabs;
+        self.return_point = before.return_point;
+        self.tab_groups = before.tab_groups;
+        self.restore.put_back_groups(before.pending_groups);
         if restore_last_command {
             self.last_command = before.last_command;
         }
+        crate::widgets::restore_timers(self, before.widget_timers);
+        // A panel the group opened (a plugin's panel opened again too) had seen none of its
+        // history steps either.
+        let mut saved = before.read_only_files;
+        for panel in &mut self.plugins.panels {
+            let at = saved.iter().position(|(serial, _)| *serial == panel.serial);
+            panel.read_only_files = at.map(|at| saved.swap_remove(at).1).unwrap_or_default();
+        }
     }
+}
+
+/// The step undo or redo of one page takes (see [`pick_for_page`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PagePick {
+    /// The step at this index, oldest first.
+    Step(usize),
+    /// No step at all.
+    Nothing,
+    /// None belongs to the page; the file's next one is on this page.
+    Elsewhere(NodeId),
+    /// The page's step changed what a later step, on this page, changed again.
+    After(NodeId),
+}
+
+/// Of `n` steps (oldest first), the newest that belongs to `page` (`owners(i)`: the pages step
+/// `i` belongs to, `None` for every page), when each later step is `independent(i, j)` of it.
+pub(crate) fn pick_for_page(
+    n: usize,
+    page: NodeId,
+    owners: impl Fn(usize) -> Option<Vec<NodeId>>,
+    independent: impl Fn(usize, usize) -> bool,
+) -> PagePick {
+    let first = |i: usize| owners(i).and_then(|o| o.first().copied());
+    let Some(i) = (0..n).rev().find(|&i| owners(i).is_none_or(|o| o.contains(&page))) else {
+        return n.checked_sub(1).and_then(first).map_or(PagePick::Nothing, PagePick::Elsewhere);
+    };
+    match (i + 1..n).rev().find(|&j| !independent(i, j)) {
+        Some(j) => first(j).map_or(PagePick::Nothing, PagePick::After),
+        None => PagePick::Step(i),
+    }
+}
+
+/// [`pick_for_page`] over a document's own undo or redo steps.
+fn pick_local(steps: &[HistoryEntry], page: NodeId, doc: &Document) -> PagePick {
+    pick_for_page(steps.len(), page, |i| steps[i].footprint.owners(doc), |i, j| steps[i].footprint.independent_of(&steps[j].footprint))
+}
+
+/// The page to show after undoing or redoing a step made on `step_page`: the file's history goes
+/// to the step's page, the page's own history stays on `shown`; when that page is gone or became
+/// a divider, the other one, else the first page that opens.
+fn page_after_travel(doc: &Document, shown: NodeId, step_page: NodeId, page_only: bool) -> NodeId {
+    let open = |p: &NodeId| doc.pages.contains(p) && !doc.is_divider(*p);
+    let order = if page_only { [shown, step_page] } else { [step_page, shown] };
+    order.into_iter().find(open).or_else(|| doc.first_open_page()).unwrap_or(shown)
 }

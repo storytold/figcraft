@@ -51,6 +51,12 @@ wat = { workspace = true }
 # Dependency dev-features do not propagate into app release builds.
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
 
+# Sound output for the Motion timeline's audio tracks (`src/motion/sound.rs`), through the system's
+# own audio API (WASAPI, Core Audio). Other builds show the tracks and say they are silent there:
+# on Linux and FreeBSD cpal needs the ALSA development headers at build time.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+cpal = "0.18"
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 craft-update = { workspace = true }
 # The in-app agent: HTTP providers and a worker thread, so desktop only (the browser build shows

@@ -70,6 +70,11 @@ fn placing_pasting_and_duplicating_count_as_insertions_this_week() {
     assert_eq!((weeks[0]["insertions"].clone(), weeks[0]["detachments"].clone()), (json!(3), json!(1)));
     let monday = weeks[0]["week"].as_u64().unwrap();
     assert_eq!((monday / 86_400 + 3) % 7, 0, "weeks start on a Monday");
+    // The component has the same week of its own, and the period's weeks end with it.
+    assert_eq!(c["weeks"], u["weeks"], "{u}");
+    let period: Vec<u64> = u["periodWeeks"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    assert_eq!(period.last(), Some(&monday), "{u}");
+    assert!(period.len() >= 5 && period.windows(2).all(|w| w[1] == w[0] + 7 * 86_400), "30 days overlap five or six weeks: {u}");
     // A shorter period still holds the current week; reporting again counts nothing twice.
     b.refresh_server_libraries();
     let u = usage_when(&mut a, json!({"days": 1}), |u| u["days"] == 1);

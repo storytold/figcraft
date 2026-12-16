@@ -36,7 +36,7 @@ pub(crate) fn board() -> Ui {
 
 /// The board toolbar pill on screen.
 fn pill(u: &Ui) -> Rect {
-    crate::toolbar::pill_rect(u.app.canvas.rect, crate::toolbar::bar_width(&u.app))
+    crate::toolbar::bar_rect(&u.app, &u.ctx)
 }
 
 /// The left edge of board toolbar group `i` (button 32 wide, a 16-wide caret 2 after it on the
@@ -64,8 +64,21 @@ fn bar_shown(ctx: &egui::Context) -> bool {
 }
 
 /// The bar over the selection, when it shows.
-fn bar(u: &Ui) -> Option<Rect> {
+pub(crate) fn bar(u: &Ui) -> Option<Rect> {
     bar_shown(&u.ctx).then(|| u.ctx.memory(|m| m.area_rect(egui::Id::unique("board_bar")))).flatten()
+}
+
+/// The control in the pill at the board's top right whose name starts with `name` (the toolbar
+/// at the bottom has a Design panel button too). AccessKit must be on.
+fn top_pill_control(u: &mut Ui, name: &str) -> Rect {
+    let top = f64::from(u.app.canvas.rect.min.y + 60.0);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    let (_, b) = nodes
+        .iter()
+        .filter_map(|(_, n)| Some((n.label()?, n.bounds()?)))
+        .find(|(label, b)| label.starts_with(name) && b.y1 < top)
+        .unwrap_or_else(|| panic!("no {name:?} in the top-right pill"));
+    Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
 }
 
 #[test]
@@ -80,7 +93,8 @@ fn the_board_toolbar_picks_tools_with_their_colours_shapes_and_stamps() {
     let star = BoardShape::ALL.iter().position(|b| *b == BoardShape::Star).unwrap();
     pick_option(&mut u, 3, star, BoardShape::ALL.len());
     assert_eq!(u.app.session.tool.board.shape, BoardShape::Star);
-    pick_option(&mut u, 7, 1, Stamp::ALL.len());
+    let stamps = Stamp::ALL.len() + figcraft_doc::Sticker::ALL.len();
+    pick_option(&mut u, 7, 1, stamps);
     assert_eq!((u.app.session.tool.tool, u.app.session.tool.board.stamp), (ToolId::Stamp, Stamp::Heart));
     // The connector's button picks it; the ink group's flyout lists the marker's siblings.
     let connector = pos2(group_x(&u, 4) + 16.0, pill(&u).center().y);
@@ -89,6 +103,249 @@ fn the_board_toolbar_picks_tools_with_their_colours_shapes_and_stamps() {
     let ink_caret = pos2(group_x(&u, 1) + 42.0, pill(&u).center().y);
     click(&mut u, ink_caret);
     assert_eq!(u.app.ui.tool_flyout, Some("ink"));
+}
+
+/// The Stamp flyout offers the stickers after the stamps, each named for screen readers; one
+/// picked, a click on the board places it there, stuck to the sticky under it.
+#[test]
+fn the_stamp_flyout_picks_a_sticker_that_a_click_places() {
+    use figcraft_doc::Sticker;
+    let mut u = board();
+    let sticky = id(&u.app.session.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap());
+    u.ctx.enable_accesskit();
+    let of = Stamp::ALL.len() + Sticker::ALL.len();
+    let rocket = Stamp::ALL.len() + Sticker::ALL.iter().position(|k| *k == Sticker::Rocket).unwrap();
+    pick_option(&mut u, 7, rocket, of);
+    assert_eq!((u.app.session.tool.tool, u.app.session.tool.board.sticker.clone()), (ToolId::Stamp, Some(Sticker::Rocket.into())));
+    // Opened again, it lists every sticker by name, the picked one on.
+    let caret = pos2(group_x(&u, 7) + 42.0, pill(&u).center().y);
+    click(&mut u, caret);
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.unwrap().nodes;
+    for k in Sticker::ALL {
+        assert!(nodes.iter().any(|(_, n)| n.label() == Some(k.label())), "{} in the flyout", k.label());
+    }
+    u.app.ui.tool_flyout = None;
+    u.frame(vec![]);
+    let at = u.app.to_screen(100.0, 100.0);
+    click(&mut u, at);
+    let doc = u.app.session.doc().unwrap();
+    let placed = doc.nodes().find(|n| matches!(n.board, Some(BoardItem::Sticker { .. }))).expect("a sticker placed");
+    assert!(matches!(placed.board, Some(BoardItem::Sticker { sticker: Some(Sticker::Rocket), on: Some(o), .. }) if o == sticky));
+    let c = doc.world_bounds(placed.id).unwrap().center();
+    assert!((c.x - 100.0).abs() < 1.0 && (c.y - 100.0).abs() < 1.0, "at the click: {c:?}");
+}
+
+/// The named controls on screen and where they are. AccessKit must be on.
+fn named(u: &mut Ui) -> Vec<(String, Rect)> {
+    let nodes = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update").nodes;
+    nodes
+        .iter()
+        .filter_map(|(_, n)| Some((n.label()?, n.bounds()?)))
+        .map(|(l, b)| (l.to_string(), Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))))
+        .collect()
+}
+
+/// A saved, published library file named `name` whose components `stickers` are on a page marked
+/// for stickers and `others` on another page; its path.
+fn sticker_library_file(name: &str, tag: &str, stickers: &[&str], others: &[&str]) -> std::path::PathBuf {
+    let mut lib = Session::new();
+    lib.execute("file.rename", &json!({"name": name})).unwrap();
+    let first = lib.page().unwrap();
+    for (i, c) in stickers.iter().chain(others).enumerate() {
+        if i == stickers.len() {
+            lib.execute("page.add", &json!({"name": "Parts"})).unwrap();
+        }
+        let f = id(&lib.execute("frame.create", &json!({"x": i as f64 * 200.0, "y": 0, "width": 60, "height": 60, "name": c})).unwrap());
+        lib.execute("component.create", &json!({"ids": [f.0]})).unwrap();
+    }
+    lib.execute("library.setStickers", &json!({"pages": [first]})).unwrap();
+    lib.execute("library.publish", &json!({})).unwrap();
+    let file = format!("figcraft-ui-stickers-{tag}-{name}-{}-{:?}.figcraft", std::process::id(), std::thread::current().id());
+    let path = std::env::temp_dir().join(file.replace(' ', "-"));
+    lib.execute("file.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    path
+}
+
+/// A board with library "Kit" enabled: its components "Heart badge" and "Star badge" on a page
+/// marked for stickers, "Button" on another page; and a sticky at the page's origin (its id).
+/// `before`: sticker libraries (a name and its stickers) enabled ahead of it.
+fn board_with_sticker_libraries(tag: &str, before: &[(&str, &[&str])]) -> (Ui, NodeId) {
+    let mut paths: Vec<_> = before.iter().map(|(name, stickers)| sticker_library_file(name, tag, stickers, &[])).collect();
+    paths.push(sticker_library_file("Kit", tag, &["Heart badge", "Star badge"], &["Button"]));
+    let mut u = board();
+    for path in paths {
+        u.app.session.execute("library.add", &json!({"path": path.to_string_lossy()})).unwrap();
+    }
+    let sticky = id(&u.app.session.execute("board.sticky", &json!({"x": 0, "y": 0})).unwrap());
+    u.frame(vec![]);
+    (u, sticky)
+}
+
+fn board_with_sticker_library(tag: &str) -> (Ui, NodeId) {
+    board_with_sticker_libraries(tag, &[])
+}
+
+/// The Stamp flyout's caret.
+fn stamp_caret(u: &Ui) -> Pos2 {
+    pos2(group_x(u, 7) + 42.0, pill(u).center().y)
+}
+
+/// The library stickers placed (instances), and what each sticks to.
+fn library_stickers_placed(u: &Ui) -> Vec<Option<NodeId>> {
+    let doc = u.app.session.doc().unwrap();
+    doc.nodes()
+        .filter_map(|n| match n.board {
+            Some(BoardItem::Sticker { sticker: None, on, .. }) if matches!(n.kind, figcraft_doc::NodeKind::Instance { .. }) => Some(on),
+            _ => None,
+        })
+        .collect()
+}
+
+/// With a sticker library enabled, the Stamp flyout lists the stickers from its page marked for
+/// them by name under the library's name; the search keeps those whose name holds what is typed,
+/// the built-in ones too; one picked, a click on the board places an instance of its component
+/// stuck to the sticky there, and the flyout's Recents then offer it.
+#[test]
+fn the_stamp_flyout_searches_and_picks_library_stickers() {
+    let (mut u, sticky) = board_with_sticker_library("pick");
+    u.ctx.enable_accesskit();
+    let caret = stamp_caret(&u);
+    click(&mut u, caret);
+    let shown = named(&mut u);
+    let has = |shown: &[(String, Rect)], name: &str| shown.iter().any(|(l, _)| l == name);
+    for name in ["Search stickers", "Kit", "Heart badge", "Star badge", "Sun sticker"] {
+        assert!(has(&shown, name), "{name} in the flyout");
+    }
+    assert!(!has(&shown, "Button"), "only the marked page's components");
+    // Typed into the search, only the matching stickers stay.
+    let field = shown.iter().find(|(l, _)| l == "Search stickers").unwrap().1;
+    click(&mut u, field.center());
+    u.frame(vec![Event::Text("HEA".into())]);
+    let shown = named(&mut u);
+    assert!(has(&shown, "Heart badge"));
+    assert!(!has(&shown, "Star badge") && !has(&shown, "Sun sticker"), "the others are filtered out");
+    let heart = shown.iter().find(|(l, _)| l == "Heart badge").unwrap().1;
+    click(&mut u, heart.center());
+    assert!(matches!(&u.app.session.tool.board.sticker, Some(figcraft_engine::board::StickerRef::Library { .. })));
+    assert_eq!(u.app.ui.tool_flyout, None, "a pick closes the flyout");
+    let at = u.app.to_screen(100.0, 100.0);
+    click(&mut u, at);
+    assert_eq!(library_stickers_placed(&u), [Some(sticky)], "an instance stuck to the sticky");
+    // Opened again with the search cleared, its Recents offer it.
+    u.ctx.data_mut(|d| d.remove::<String>(egui::Id::unique("sticker_query")));
+    click(&mut u, caret);
+    let shown = named(&mut u);
+    assert!(has(&shown, "Recents"));
+    assert!(shown.iter().filter(|(l, _)| l == "Heart badge").count() >= 2, "in Recents and in its library");
+}
+
+/// A library sticker dragged out of the Stamp flyout with the primary button and released over a
+/// sticky is placed where the button came up, as one instance stuck to the sticky. Released over
+/// the flyout, the toolbar or the bar over the selection, dragged with the secondary button or
+/// cancelled with Escape, nothing is placed.
+#[test]
+fn a_library_sticker_dragged_from_the_flyout_onto_a_sticky_sticks_to_it() {
+    let (mut u, sticky) = board_with_sticker_library("drag");
+    u.ctx.enable_accesskit();
+    let caret = stamp_caret(&u);
+    // Press `button` at `from`, move to `to`, then `end` (the release, and what follows it).
+    let drag = |u: &mut Ui, button: PointerButton, from: Pos2, to: Pos2, end: Vec<Event>| {
+        u.frame(vec![Event::PointerMoved(from), Event::PointerButton { pos: from, button, pressed: true, modifiers: Modifiers::NONE }]);
+        for k in 1..=4 {
+            u.frame(vec![Event::PointerMoved(from + (to - from) * k as f32 / 4.0)]);
+        }
+        u.frame(end);
+        u.frame(vec![]);
+    };
+    let release = |button, pos| Event::PointerButton { pos, button, pressed: false, modifiers: Modifiers::NONE };
+    let open = |u: &mut Ui| {
+        if u.app.ui.tool_flyout.is_none() {
+            click(u, caret);
+        }
+        named(u).into_iter().find(|(l, _)| l == "Star badge").expect("Star badge in the flyout").1.center()
+    };
+    let on_sticky = u.app.to_screen(20.0, 20.0);
+    let star = open(&mut u);
+    // Released over the flyout itself: nothing.
+    let near = star + egui::vec2(40.0, 0.0);
+    drag(&mut u, PointerButton::Primary, star, near, vec![release(PointerButton::Primary, near)]);
+    assert!(library_stickers_placed(&u).is_empty(), "nothing placed over the flyout");
+    // Dragged with the secondary button: nothing.
+    let star = open(&mut u);
+    drag(&mut u, PointerButton::Secondary, star, on_sticky, vec![release(PointerButton::Secondary, on_sticky)]);
+    assert!(library_stickers_placed(&u).is_empty(), "a secondary-button drag places nothing");
+    egui::Popup::close_all(&u.ctx);
+    // Escape cancels the drag: nothing, even released over the sticky after.
+    let star = open(&mut u);
+    let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    drag(&mut u, PointerButton::Primary, star, on_sticky, vec![escape.clone()]);
+    u.frame(vec![release(PointerButton::Primary, on_sticky)]);
+    assert!(library_stickers_placed(&u).is_empty(), "a cancelled drag places nothing");
+    // Escape and then the release in the same frame: nothing either.
+    let star = open(&mut u);
+    drag(&mut u, PointerButton::Primary, star, on_sticky, vec![escape, release(PointerButton::Primary, on_sticky)]);
+    assert!(library_stickers_placed(&u).is_empty(), "cancelled before the release in the same frame");
+    // Released over the floating toolbar, or over the bar above the selected sticky: nothing.
+    let on_toolbar = pill(&u).center();
+    let star = open(&mut u);
+    drag(&mut u, PointerButton::Primary, star, on_toolbar, vec![release(PointerButton::Primary, on_toolbar)]);
+    assert!(library_stickers_placed(&u).is_empty(), "nothing placed under the toolbar");
+    select(&mut u, &[sticky]);
+    let on_bar = bar(&u).expect("the bar over the selected sticky").center();
+    let star = open(&mut u);
+    drag(&mut u, PointerButton::Primary, star, on_bar, vec![release(PointerButton::Primary, on_bar)]);
+    assert!(library_stickers_placed(&u).is_empty(), "nothing placed under the selection bar");
+    select(&mut u, &[]);
+    // Released over the sticky, the pointer moving on in the same frame: placed where it came up.
+    let star = open(&mut u);
+    let away = u.app.to_screen(400.0, 400.0);
+    drag(&mut u, PointerButton::Primary, star, on_sticky, vec![release(PointerButton::Primary, on_sticky), Event::PointerMoved(away)]);
+    assert_eq!(library_stickers_placed(&u), [Some(sticky)], "one instance stuck to the sticky");
+    assert_eq!(u.app.ui.tool_flyout, None, "the drop closes the flyout");
+    let doc = u.app.session.doc().unwrap();
+    let placed = doc.nodes().find(|n| matches!(n.board, Some(BoardItem::Sticker { sticker: None, .. }))).unwrap();
+    assert_eq!(placed.name, "Star badge");
+    let c = doc.world_bounds(placed.id).unwrap().center();
+    assert!((c.x - 20.0).abs() < 1.0 && (c.y - 20.0).abs() < 1.0, "where it was let go: {c:?}");
+}
+
+/// A recent library sticker's menu scrolls the library groups to its library's (out of view below
+/// four others) and focuses its first sticker, which keeps the focus.
+#[test]
+fn a_recent_library_sticker_shows_its_library() {
+    let before: [(&str, &[&str]); 4] = [("Set A", &["A one", "A two"]), ("Set B", &["B one"]), ("Set C", &["C one"]), ("Set D", &["D one"])];
+    let (mut u, _) = board_with_sticker_libraries("reveal", &before);
+    u.app.session.execute("board.sticker", &json!({"component": "Star badge", "x": 300, "y": 300})).unwrap();
+    u.ctx.enable_accesskit();
+    let caret = stamp_caret(&u);
+    click(&mut u, caret);
+    // In the flyout (the layers list names the placed one too), the Recents' one is above the
+    // library's group: its menu.
+    let canvas = u.app.canvas.rect;
+    let recent = named(&mut u)
+        .into_iter()
+        .filter(|(l, r)| l == "Star badge" && canvas.contains(r.center()))
+        .map(|(_, r)| r)
+        .min_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    let recent = recent.expect("in Recents");
+    u.frame(vec![
+        Event::PointerMoved(recent.center()),
+        Event::PointerButton { pos: recent.center(), button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+    ]);
+    u.frame(vec![Event::PointerButton { pos: recent.center(), button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE }]);
+    let shown = named(&mut u);
+    assert!(!shown.iter().any(|(l, _)| l == "Heart badge"), "Kit's group starts out of view");
+    let item = shown.into_iter().find(|(l, _)| l == "Show in its library").expect("the recent sticker's menu").1;
+    click(&mut u, item.center());
+    // The scroll takes a few frames.
+    for _ in 0..30 {
+        u.frame(vec![]);
+    }
+    let focused = u.ctx.memory(|m| m.focused()).expect("a sticker focused");
+    let first = named(&mut u).into_iter().find(|(l, _)| l == "Heart badge").expect("Kit's first sticker in view").1;
+    let focused_rect = u.ctx.read_response(focused).map(|r| r.rect);
+    assert_eq!(focused_rect, Some(first), "the library's first sticker has the focus");
+    assert!(u.app.ui.tool_flyout.is_some(), "the flyout stays open");
 }
 
 #[test]
@@ -110,6 +367,69 @@ fn a_boards_design_panel_opens_when_asked_for_and_prototyping_is_not_offered() {
     u.app.run("view.design", json!({}));
     u.frame(vec![]);
     assert!(u.app.ui.board_panel, "view.design on a design file doesn't toggle the board's panel");
+}
+
+/// In a narrow window the top-right pill's Design panel button opens the panel the way a narrow
+/// window shows it, in place of the canvas.
+#[test]
+fn a_narrow_windows_board_opens_its_panel_from_the_top_right_pill() {
+    let mut u = board();
+    u.screen = egui::vec2(600.0, 900.0);
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    assert!(u.app.ui.narrow && u.app.ui.right_panel_rect.is_none(), "a narrow window, no panel");
+    let design = top_pill_control(&mut u, "Design panel").center();
+    click(&mut u, design);
+    assert!(u.app.ui.right_panel_rect.is_some(), "the Design panel opens");
+}
+
+/// With the interface minimized and nothing selected, the top-right pill's Design panel button
+/// opens the panel, whether it was asked for before or not.
+#[test]
+fn a_minimized_boards_top_right_pill_opens_its_panel() {
+    for asked in [false, true] {
+        let mut u = board();
+        u.ctx.enable_accesskit();
+        u.app.ui.board_panel = asked;
+        u.app.run("view.minimize", json!({"on": true}));
+        u.frame(vec![]);
+        assert!(u.app.ui.right_panel_rect.is_none(), "asked for {asked}: minimized, no panel");
+        let design = top_pill_control(&mut u, "Design panel").center();
+        click(&mut u, design);
+        assert!(u.app.ui.right_panel_rect.is_some(), "asked for {asked}: the Design panel opens");
+    }
+}
+
+#[test]
+fn a_board_offers_share_in_its_top_right_pill_while_its_panel_is_hidden() {
+    let mut u = board();
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    let shares = |shapes: &[egui::Shape]| crate::live_tests::texts(shapes).iter().filter(|(t, ..)| t == "Share").count();
+    assert_eq!(shares(&shapes), 1, "Share shows once, without the panel");
+    let at = text_center(&shapes, "Share");
+    assert!(at.y < 80.0 && at.x > u.app.canvas.rect.center().x, "it sits at the board's top right ({at:?})");
+    click(&mut u, at);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(has_text(&shapes, "Share this file"), "its popover opens");
+    // With the panel shown, Share is the panel's, once.
+    u.app.run("view.design", json!({}));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert_eq!(shares(&shapes), 1, "the panel's Share only");
+    assert!(text_center(&shapes, "Share").x > u.app.canvas.rect.max.x, "in the panel, beside the canvas");
+    // Minimized with nothing selected, the interface hides the panel again: Share is the pill's.
+    u.app.run("view.minimize", json!({"on": true}));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert!(u.app.ui.right_panel_rect.is_none(), "minimized: no panel");
+    assert_eq!(shares(&shapes), 1, "Share shows in the pill again");
+    assert!(text_center(&shapes, "Share").x < u.app.canvas.rect.max.x, "on the canvas");
+    // Hidden (the panel still asked for), the interface shows nothing of it, in the pill neither.
+    u.app.run("view.minimize", json!({"on": false}));
+    u.app.run("view.toggleUi", json!({"on": true}));
+    u.frame(vec![]);
+    let shapes = flat(&u.frame_output(vec![]).shapes);
+    assert_eq!(shares(&shapes), 0, "hidden: no Share");
 }
 
 #[test]
@@ -142,7 +462,7 @@ fn the_selection_bar_recolours_reshapes_and_restyles() {
     }
     let cell = nodes.iter().find(|(_, n)| n.label() == Some("Ellipse")).and_then(|(_, n)| n.bounds()).unwrap();
     click(&mut u, pos2(((cell.x0 + cell.x1) / 2.0) as f32, ((cell.y0 + cell.y1) / 2.0) as f32));
-    assert_eq!(u.app.session.doc().unwrap().node(shape).unwrap().board, Some(BoardItem::Shape { shape: BoardShape::Ellipse }));
+    assert_eq!(outline_of(&u.app.session.doc().unwrap().node(shape).unwrap().board), Some(BoardShape::Ellipse));
 }
 
 #[test]
@@ -185,6 +505,21 @@ fn a_board_you_only_view_offers_no_bar() {
     h.frames(2);
     assert!(h.app.session.active_read_only().is_some());
     assert!(!bar_shown(&h.ctx), "view only: nothing to edit");
+}
+
+/// With an agent at work and no one else in the session, the top-right pill makes room for the
+/// agent's avatar: the people menu's chevron ends before the Design panel's button.
+#[test]
+fn the_top_right_pill_makes_room_for_an_agent_at_work() {
+    let mut u = board();
+    u.app.session.execute_as(Some("Helper"), "board.sticky", &json!({"x": 0, "y": 0})).unwrap();
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let agent = top_pill_control(&mut u, "Helper (agent)");
+    let chevron = top_pill_control(&mut u, "People in this file");
+    let design = top_pill_control(&mut u, "Design panel");
+    assert!(agent.max.x <= chevron.min.x, "the agent's avatar, then the chevron ({agent:?}, {chevron:?})");
+    assert!(chevron.max.x <= design.min.x, "the chevron ends before the Design panel's button ({chevron:?}, {design:?})");
 }
 
 #[test]
@@ -233,7 +568,7 @@ fn the_next_shape_from_the_keyboard_comes_connected_and_goes_on_typing() {
     let doc = u.app.session.doc().unwrap();
     let te = u.app.session.ds().unwrap().text_edit.clone().expect("typing in the new shape");
     let b = figcraft_engine::board::owner_of_text(doc, te.id).unwrap();
-    assert!(matches!(doc.node(b).unwrap().board, Some(BoardItem::Shape { shape: BoardShape::Diamond })));
+    assert!(matches!(doc.node(b).unwrap().board, Some(BoardItem::Shape { shape: BoardShape::Diamond, .. })));
     let joined = doc.nodes().any(|n| {
         matches!(&n.board, Some(BoardItem::Connector(k)) if k.from == figcraft_doc::End::Node { node: a, side: figcraft_doc::Side::Right, at: None }
             && k.to == figcraft_doc::End::Node { node: b, side: figcraft_doc::Side::Left, at: None })
@@ -538,7 +873,7 @@ fn parent(u: &Ui, n: NodeId) -> Option<NodeId> {
 }
 
 fn mind_nodes(u: &Ui) -> usize {
-    u.app.session.doc().unwrap().nodes().filter(|n| n.board == Some(BoardItem::MindNode)).count()
+    u.app.session.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. }))).count()
 }
 
 fn middle(u: &Ui, n: NodeId) -> f64 {
@@ -557,10 +892,37 @@ pub(crate) fn select(u: &mut Ui, ids: &[NodeId]) {
 }
 
 #[test]
+fn the_shapes_flyout_ends_in_more_shapes_that_opens_its_panel() {
+    let mut u = board();
+    let cells = BoardShape::ALL.len() + 2;
+    pick_option(&mut u, 3, cells - 1, cells);
+    u.frame(vec![]);
+    assert_eq!(u.app.ui.left_tab, crate::LeftTab::Shapes);
+    assert!(!u.app.ui.left_collapsed, "the panel shows");
+    assert!(u.app.ui.tool_flyout.is_none(), "the flyout closed");
+    assert_eq!(u.app.session.tool.tool, ToolId::Move, "no tool was picked");
+}
+
+/// With the interface minimized, the toolbar's More shapes still opens a panel that shows.
+#[test]
+fn more_shapes_from_the_minimized_toolbar_shows_its_panel() {
+    let mut u = board();
+    u.ctx.enable_accesskit();
+    u.app.run("view.minimize", serde_json::json!({"on": true}));
+    u.frame(vec![]);
+    assert!(crate::more_shapes_panel_tests::find(&mut u, "Search shapes").is_none(), "minimized, no panel shows");
+    let cells = BoardShape::ALL.len() + 2;
+    pick_option(&mut u, 3, cells - 1, cells);
+    u.frame(vec![]);
+    assert!(!u.app.session.ds().unwrap().view.ui_minimized, "the sidebars show again");
+    assert!(crate::more_shapes_panel_tests::find(&mut u, "Search shapes").is_some(), "the panel shows");
+}
+
+#[test]
 fn the_shapes_flyout_ends_in_a_mind_map_that_a_click_places_and_types_in() {
     let mut u = board();
-    let cells = BoardShape::ALL.len() + 1;
-    pick_option(&mut u, 3, cells - 1, cells);
+    let cells = BoardShape::ALL.len() + 2;
+    pick_option(&mut u, 3, cells - 2, cells);
     assert_eq!(u.app.session.tool.tool, ToolId::MindMap);
     assert!(u.app.ui.tool_flyout.is_none(), "the flyout closed");
     let at = u.app.canvas.rect.center();
@@ -579,7 +941,7 @@ fn the_shapes_flyout_ends_in_a_mind_map_that_a_click_places_and_types_in() {
     u.frame(vec![Event::Text("Plan".into())]);
     assert_eq!(text_of_node(&u, root), "Plan");
     let x1 = u.app.session.doc().unwrap().world_bounds(root).unwrap().x1;
-    for n in u.app.session.doc().unwrap().nodes().filter(|n| n.board == Some(BoardItem::MindNode) && n.id != root) {
+    for n in u.app.session.doc().unwrap().nodes().filter(|n| matches!(n.board, Some(BoardItem::MindNode { .. })) && n.id != root) {
         let k = u.app.session.doc().unwrap().world_bounds(n.id).unwrap();
         assert!((k.x0 - (x1 + 88.0)).abs() < 1e-6, "the map followed the typing");
     }
@@ -809,4 +1171,12 @@ fn a_selected_code_block_has_a_language_menu() {
     // Undo puts the language back.
     u.app.run("edit.undo", json!({}));
     assert_eq!(code_language(&u, block), Some(figcraft_doc::CodeLanguage::Typescript));
+}
+
+/// The outline of a board shape item, whatever else it keeps (`fit`).
+fn outline_of(b: &Option<BoardItem>) -> Option<BoardShape> {
+    match b {
+        Some(BoardItem::Shape { shape, .. }) => Some(*shape),
+        _ => None,
+    }
 }

@@ -24,6 +24,9 @@ use crate::fonts::Download;
 use crate::params::{num, req_string, string};
 use crate::{EngineError, Result, Session, bad, spec};
 
+#[path = "icons_sketch.rs"]
+pub mod sketch;
+
 /// An icon set: where its archive comes from and how its files map to variants and names.
 pub struct Library {
     /// The id commands name it by.
@@ -242,6 +245,7 @@ fn unpack_into(lib: &Library, tgz: &[u8], into: &Path) -> std::result::Result<us
     if let Some(cache) = NAMES.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
         cache.retain(|(id, _), _| *id != lib.id);
     }
+    sketch::forget(lib.id);
     Ok(icons)
 }
 
@@ -405,6 +409,7 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             insert
         ),
+        sketch::spec(),
     ]
 }
 

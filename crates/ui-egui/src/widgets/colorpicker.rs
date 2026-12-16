@@ -1,12 +1,15 @@
 //! The colour picker popover: paint type, saturation/brightness square, hue and alpha sliders,
 //! hex and RGB fields, gradient stops, image and pattern fills and document colours.
 
+use std::sync::Arc;
+
 use egui::{Align2, Color32, CornerRadius, Id, Mesh, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use figcraft_color::{
     BlendMode, Color, ColorStop, Gradient, GradientKind, Hsb, ImageFilters, ImagePaint, ImageScaleMode, Paint, PaintKind, PatternAlign, PatternPaint,
     PatternTile,
 };
 use figcraft_doc::{NodeId, NodeKind};
+use figcraft_engine::contrast::Category;
 use serde_json::json;
 
 use crate::FigApp;
@@ -36,6 +39,19 @@ pub enum PickerTarget {
         /// A duo noise's second colour.
         secondary: bool,
     },
+    /// The colour of layout grid `index` of the layers, made with [`grid_target`].
+    Grid {
+        ids: Vec<NodeId>,
+        index: usize,
+        /// The list's other grids, in order, when it was opened: while the layers' list differs
+        /// from them (an undo reordered it), `index` may be another grid, and the picker closes.
+        others: Vec<figcraft_doc::LayoutGrid>,
+        /// Each layer's grid variable bindings (`layoutGrids/<i>/<field>`) when it was opened: a
+        /// reorder moves them too, so equal grids moved back show here.
+        bound: Vec<Vec<(String, figcraft_doc::VariableId)>>,
+        /// The document the layers are in (node ids repeat across open files).
+        document: u64,
+    },
     /// The fill of a character range of a text layer being edited.
     TextRange {
         id: NodeId,
@@ -56,6 +72,14 @@ pub enum PickerTarget {
     Ink {
         tool: figcraft_engine::ToolId,
     },
+    /// The background behind an Open overlay action's overlay: the action at `slot` of a layer's
+    /// interaction, written with `proto.action.set` as the panel's hex field does. It belongs to
+    /// `document` (its uid) and the interaction editor open on that interaction.
+    OverlayBackground {
+        slot: crate::proto_editor::Slot,
+        document: u64,
+        owner: OverlayOwner,
+    },
     /// A colour field of a plugin's panel or parameters form. A drag only shows `pending`; the
     /// plugin hears of the colour when the drag ends.
     PluginField {
@@ -65,12 +89,89 @@ pub enum PickerTarget {
     },
 }
 
+/// Snapshots of every layer an edit of an action slot writes to (the layers edited together), as
+/// the last accepted edit left them. Interactions have no persistent id, so a change to a list can
+/// put a different interaction or action in the same slot, even an equal one. Holding a snapshot
+/// makes any edit of its layer copy it, so the same snapshots mean no edit since; any other edit
+/// of those layers dismisses the picker.
+#[derive(Clone, Debug)]
+pub struct OverlayOwner(Vec<Arc<figcraft_doc::Node>>);
+
+impl OverlayOwner {
+    pub(crate) fn for_slot(app: &FigApp, slot: &crate::proto_editor::Slot) -> Option<Self> {
+        let doc = app.session.doc().ok()?;
+        crate::proto_panel::targets_for(app, slot.node).into_iter().map(|id| doc.node_arc(id).cloned()).collect::<Option<_>>().map(Self)
+    }
+}
+
+impl PartialEq for OverlayOwner {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+}
+
 /// The paints of colour style `id`.
 fn style_paints(doc: &figcraft_doc::Document, id: &str) -> Option<Vec<Paint>> {
     match &doc.style(id)?.kind {
         figcraft_doc::StyleKind::Paint { paints } => Some(paints.clone()),
         _ => None,
     }
+}
+
+/// The picker of grid `index` of `ids` in the active document, whose shared grid list is `list`.
+pub fn grid_target(app: &FigApp, ids: Vec<NodeId>, list: &[figcraft_doc::LayoutGrid], index: usize) -> PickerTarget {
+    let others = list.iter().enumerate().filter(|(k, _)| *k != index).map(|(_, g)| g.clone()).collect();
+    let (bound, document) = app.session.ds().map_or((Vec::new(), 0), |ds| (grid_bindings(&ds.doc, &ids), ds.uid));
+    PickerTarget::Grid { ids, index, others, bound, document }
+}
+
+/// Whether the open picker is grid `index` of `ids` in the active document (so its swatch
+/// refreshes the anchor without building a new target).
+pub(crate) fn is_grid_picker(app: &FigApp, ids: &[NodeId], index: usize) -> bool {
+    let uid = app.session.ds().map(|ds| ds.uid).ok();
+    matches!(&app.ui.picker, Some(PickerTarget::Grid { ids: i, index: k, document, .. }) if *k == index && i == ids && Some(*document) == uid)
+}
+
+/// Each of `ids`' layout grid variable bindings.
+fn grid_bindings(doc: &figcraft_doc::Document, ids: &[NodeId]) -> Vec<Vec<(String, figcraft_doc::VariableId)>> {
+    let prefix = format!("{}/", figcraft_engine::cmd::lists::BoundList::Grids.prefix());
+    ids.iter()
+        .map(|id| {
+            doc.node(*id)
+                .map_or_else(Vec::new, |n| n.bound.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| (k.clone(), v.clone())).collect())
+        })
+        .collect()
+}
+
+/// The grid list a [`PickerTarget::Grid`]'s layers share, while it, their grid bindings and the
+/// active document are still the ones it was opened on.
+fn grid_list(app: &FigApp, target: &PickerTarget) -> Option<Vec<figcraft_doc::LayoutGrid>> {
+    let PickerTarget::Grid { ids, index, others, bound, document } = target else { return None };
+    let ds = app.session.ds().ok().filter(|ds| ds.uid == *document)?;
+    let doc = &ds.doc;
+    let list = &doc.node(*ids.first()?)?.grids;
+    let same = ids.iter().all(|id| doc.node(*id).is_some_and(|n| n.grids == *list));
+    let unchanged =
+        *index < list.len() && list.len() == others.len() + 1 && list.iter().enumerate().filter(|(k, _)| k != index).map(|(_, g)| g).eq(others);
+    (same && unchanged && grid_bindings(doc, ids) == *bound).then(|| list.clone())
+}
+
+/// Keep an open grid picker on its grid after the panel moved or removed grids: `to` maps its old
+/// index to the new one (`None`: its grid went, and the picker closes, as it does in another file).
+pub(crate) fn follow_grid(app: &mut FigApp, to: impl FnOnce(usize) -> Option<usize>) {
+    let Some(PickerTarget::Grid { ids, index, document, .. }) = &app.ui.picker else { return };
+    let (ids, index, document) = (ids.clone(), *index, *document);
+    let list = app.session.ds().ok().filter(|ds| ds.uid == document).and_then(|ds| Some(ds.doc.node(*ids.first()?)?.grids.clone()));
+    let Some((new_index, list)) = to(index).zip(list) else {
+        close_picker(app);
+        return;
+    };
+    if new_index != index {
+        // The swatch's widget ID includes its grid index. Let the new row supply its anchor.
+        app.ui.picker_button_id = None;
+        app.ui.picker_button = None;
+    }
+    app.ui.picker = Some(grid_target(app, ids, &list, new_index));
 }
 
 /// The fills a text range paints with (its own, else the layer's).
@@ -97,10 +198,7 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
         PickerTarget::Paint { fills, index, ids } => {
             let n = doc.node(*ids.first()?)?;
             // Regions selected in vector edit mode: the picker edits their own fills (#1875).
-            if *fills
-                && ids.len() == 1
-                && let Some(Some(list)) = figcraft_engine::vectoredit::selected_region_fills(&app.session, n.id)
-            {
+            if *fills && let Some(Some(list)) = figcraft_engine::vectoredit::selected_regions_fills(&app.session, ids) {
                 return list.get(*index).cloned();
             }
             // A text's fills are its characters' (none to pick while they differ, #1856).
@@ -108,6 +206,7 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
             list.get(*index).cloned()
         }
         PickerTarget::Effect { ids, index, secondary } => doc.node(*ids.first()?)?.effects.get(*index)?.color(*secondary).map(Paint::solid),
+        PickerTarget::Grid { index, .. } => Some(Paint::solid(grid_list(app, target)?.get(*index)?.color)),
         PickerTarget::TextRange { id, start, .. } => range_fills(doc, *id, *start)?.into_iter().next(),
         PickerTarget::Variable { id, mode } => match doc.variables.get_by_id(id)?.values.get(mode)? {
             figcraft_doc::VariableValue::Color(c) => {
@@ -122,6 +221,10 @@ fn current_paint(app: &FigApp, target: &PickerTarget) -> Option<Paint> {
             let ink = app.session.tool.ink(*tool)?;
             Some(Paint::solid(ink.color.unwrap_or(figcraft_engine::tools::PENCIL_STROKE.0)))
         }
+        PickerTarget::OverlayBackground { slot, document, owner } => match owned_overlay(app, slot, *document, owner)? {
+            figcraft_doc::proto::Action::OpenOverlay { background, .. } => background.map(Paint::solid),
+            _ => None,
+        },
         PickerTarget::PluginField { plugin, control, pending } => {
             let hex = match pending {
                 Some(hex) => hex.clone(),
@@ -154,6 +257,13 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
             }
             ("effect.set", json!({"ids": ids, "index": index, "effect": e}))
         }
+        // The grid list the layers share, still the one the picker was opened on, with grid
+        // `index` in the new colour.
+        PickerTarget::Grid { ids, index, .. } => {
+            let mut grids = grid_list(app, target)?;
+            grids.get_mut(*index)?.color = paint.solid_color().unwrap_or(Color::BLACK);
+            ("node.set", json!({"ids": ids, "props": {"grids": grids}}))
+        }
         PickerTarget::TextRange { id, start, end } => ("text.style", json!({"id": id, "start": start, "end": end, "textFills": [paint]})),
         PickerTarget::Variable { id, mode } => {
             let c = paint.solid_color().unwrap_or(Color::BLACK);
@@ -170,7 +280,27 @@ fn paint_command(app: &FigApp, target: &PickerTarget, paint: &Paint) -> Option<(
             let c = paint.solid_color().unwrap_or(Color::BLACK);
             ("tool.ink", json!({"tool": tool.id(), "color": c.to_css_hex()}))
         }
+        PickerTarget::OverlayBackground { slot, document, owner } => {
+            let mut action = owned_overlay(app, slot, *document, owner)?.clone();
+            let figcraft_doc::proto::Action::OpenOverlay { background: Some(bg), .. } = &mut action else { return None };
+            *bg = paint.solid_color().unwrap_or(*bg);
+            crate::proto_editor::set_action_command(app, slot, &action)
+        }
     })
+}
+
+/// The action at the picker's slot while it still belongs to the same file and interaction.
+fn owned_overlay<'a>(
+    app: &FigApp,
+    slot: &crate::proto_editor::Slot,
+    document: u64,
+    owner: &'a OverlayOwner,
+) -> Option<&'a figcraft_doc::proto::Action> {
+    if app.session.ds().ok()?.uid != document || OverlayOwner::for_slot(app, slot)? != *owner {
+        return None;
+    }
+    let node = owner.0.iter().find(|n| n.id == slot.node)?;
+    figcraft_engine::cmd::proto_actions::action_at(&node.interactions.get(slot.k)?.actions, &slot.path)
 }
 
 /// Write `paint` to the target. `live` edits are part of an ongoing drag.
@@ -184,12 +314,28 @@ fn write(app: &mut FigApp, target: &PickerTarget, paint: &Paint, live: bool) {
         app.ui.picker = Some(PickerTarget::PluginField { plugin, control, pending: live.then_some(hex) });
         return;
     }
+    // Multiple picker controls can write in one frame. Read the owner from the open picker so
+    // each write is checked against the last successful one, including earlier writes this frame.
+    let write_target = if let PickerTarget::OverlayBackground { slot, document, .. } = target {
+        let Some(open @ PickerTarget::OverlayBackground { slot: own_slot, document: own_doc, .. }) = &app.ui.picker else { return };
+        if slot != own_slot || document != own_doc {
+            return;
+        }
+        open
+    } else {
+        target
+    };
+    let Some((cmd, params)) = paint_command(app, write_target, paint) else { return };
     if live {
         let _ = app.session.begin_interaction("Color");
     }
-    let Some((cmd, params)) = paint_command(app, target, paint) else { return };
     if let Err(e) = app.session.execute(cmd, &params) {
         app.toast(e.to_string());
+    } else if let PickerTarget::OverlayBackground { slot, .. } = target
+        && let Some(result) = OverlayOwner::for_slot(app, slot)
+        && let Some(PickerTarget::OverlayBackground { owner, .. }) = &mut app.ui.picker
+    {
+        *owner = result;
     }
     // Drag previews (`live`) are not choices: a drag records only the colour it ends on. Not "an
     // interaction is open": editing text holds one, and its colour clicks are choices.
@@ -222,6 +368,12 @@ fn finish(app: &mut FigApp) {
 /// Finish the picker's edit. `record`: the colour it ends on is a choice for the recent colours
 /// (not when the picker was only closed because its layers went away or changed).
 fn finish_with(app: &mut FigApp, record: bool) {
+    if let Some(PickerTarget::Grid { document, .. }) = app.ui.picker
+        && !app.session.ds().is_ok_and(|ds| ds.uid == document)
+    {
+        finish_document(app, document);
+        return;
+    }
     if let Some(PickerTarget::PluginField { plugin, control, pending: Some(hex) }) = app.ui.picker.clone() {
         crate::plugins_ui::set_field(app, &plugin, &control, &hex);
         app.ui.picker = Some(PickerTarget::PluginField { plugin, control, pending: None });
@@ -245,7 +397,7 @@ fn finish_with(app: &mut FigApp, record: bool) {
     }
 }
 
-/// Finish an image picker interaction in its owning document after the active tab changed.
+/// Finish a colour interaction in its owning document after the active tab changed.
 fn finish_document(app: &mut FigApp, uid: u64) {
     if let Some(PickerTarget::PluginField { plugin, control, pending: Some(hex) }) = app.ui.picker.clone() {
         crate::plugins_ui::set_field(app, &plugin, &control, &hex);
@@ -409,12 +561,11 @@ fn model_fields(ui: &mut Ui, c: Color) -> Option<(Color, bool)> {
     let model: usize = ui.data(|d| d.get_temp(model_id)).unwrap_or(0).min(MODELS.len() - 1);
     let mut out: Option<Color> = None;
     let mut done = true;
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
+    widgets::start_row(ui, 16.0, |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         // "LCH" and "OKLCH" need a wider dropdown; their fields and alpha give up the room.
         let wide = matches!(MODELS.get(model).copied(), Some("LCH" | "OKLCH"));
-        let resp = widgets::dropdown(ui, MODELS.get(model).copied().unwrap_or("Hex"), if wide { 66.0 } else { 52.0 }, None);
+        let resp = widgets::start_dropdown(ui, MODELS.get(model).copied().unwrap_or("Hex"), if wide { 66.0 } else { 52.0 }, None);
         crate::right::menu_popup(&resp).show(|ui| {
             for (i, m) in MODELS.iter().enumerate() {
                 if crate::right::menu_item(ui, m, "") {
@@ -599,9 +750,12 @@ fn hue_color(ctx: &egui::Context, h: f32) -> Color32 {
     doc_c32(ctx, Hsb { h, s: 1.0, b: 1.0 }.to_color())
 }
 
-/// Draw the saturation/value square and its knob, updating `hsb.s` and `hsb.b` on click or
-/// drag; returns `(changed, done)`.
-fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb) -> (bool, bool) {
+/// Side of the saturation/brightness square: the picker's width less 16 points on either side.
+const AREA: f32 = 208.0;
+
+/// Draw the saturation/value square, `lines` over it (saturation, brightness, both 0..=1) and its
+/// knob, updating `hsb.s` and `hsb.b` on click or drag; returns `(changed, done)`.
+fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb, lines: &[Vec<(f32, f32)>]) -> (bool, bool) {
     // White → hue horizontally, then transparent → black vertically.
     let mut m = Mesh::default();
     let hc = hue_color(ui.ctx(), hsb.h);
@@ -624,6 +778,12 @@ fn sv_square(ui: &mut Ui, rect: Rect, hsb: &mut Hsb) -> (bool, bool) {
     m2.add_triangle(0, 1, 2);
     m2.add_triangle(0, 2, 3);
     ui.painter().add(m2);
+    // A white line with a dark edge, seen on any hue and brightness.
+    for line in lines {
+        let points: Vec<_> = line.iter().map(|&(s, b)| pos2(rect.min.x + s * rect.width(), rect.min.y + (1.0 - b) * rect.height())).collect();
+        ui.painter().add(egui::Shape::line(points.clone(), Stroke::new(3.0, Color32::from_black_alpha(80))));
+        ui.painter().add(egui::Shape::line(points, Stroke::new(1.5, Color32::WHITE)));
+    }
     let resp = ui.interact(rect, Id::unique("cp_sv"), Sense::click_and_drag());
     let mut changed = false;
     if (resp.dragged() || resp.clicked() || resp.drag_started())
@@ -702,7 +862,7 @@ fn alpha_slider(ui: &mut Ui, rect: Rect, color: Color) -> Option<(f32, bool)> {
 }
 
 /// The image files the picker offers.
-const IMAGE_FILES: [&str; 10] = ["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "avif"];
+pub(crate) const IMAGE_FILES: [&str; 10] = ["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "heic", "heif", "avif"];
 
 fn image_pending_id() -> Id {
     Id::unique("cp_image_pending")
@@ -723,39 +883,47 @@ fn set_image_pending(ctx: &egui::Context, target: Option<&PickerTarget>) {
     });
 }
 
-/// `image.replace`'s parameters for layers' paint `index`.
 /// Whether `target` is a paint of the regions selected in vector edit mode (#1875): the picker
-/// shows the regions' own fills, which the image commands (layer paints only) don't reach, so
+/// shows the regions' own fills, which the image commands don't reach, so
 /// their image edits are written as paints like any other.
 fn region_backed(app: &FigApp, target: &PickerTarget) -> bool {
     match target {
-        PickerTarget::Paint { fills: true, ids, .. } => {
-            matches!(ids.as_slice(), [id] if figcraft_engine::vectoredit::selected_region_fills(&app.session, *id).is_some())
-        }
+        PickerTarget::Paint { fills: true, ids, .. } => figcraft_engine::vectoredit::selected_regions_fills(&app.session, ids).is_some(),
         _ => false,
     }
 }
 
-fn image_params(fills: bool, index: usize, ids: &[NodeId]) -> serde_json::Value {
-    json!({"ids": ids, "target": if fills { "fill" } else { "stroke" }, "index": index})
+/// `image.replace`'s parameters (without the file) for the paint `target` edits: layers' fills
+/// and strokes, a text range's fill, a colour style's paint or a Selection colors row's slots.
+/// `None` for a target the command doesn't reach (a region's own paint, a page background...).
+fn image_params(app: &FigApp, target: &PickerTarget) -> Option<serde_json::Value> {
+    Some(match target {
+        PickerTarget::Paint { .. } if region_backed(app, target) => return None,
+        PickerTarget::Paint { fills, index, ids } => json!({"ids": ids, "target": if *fills { "fill" } else { "stroke" }, "index": index}),
+        // The picker edits the range's first fill.
+        PickerTarget::TextRange { id, start, end } => {
+            let slot = figcraft_engine::selection_colors::PaintTarget { id: *id, fills: true, index: 0, range: Some((*start, *end)) };
+            json!({"slots": [slot]})
+        }
+        PickerTarget::Style { id, index } => json!({"style": id, "index": index}),
+        PickerTarget::SelectionColor { targets, .. } => json!({"slots": targets}),
+        _ => return None,
+    })
 }
 
 /// Where a file dragged over the window would become the open picker's image, and the parameters
-/// that does it: the picker, while it shows layers' image paint or the Image tab's placeholder. A
+/// that does it: the picker, while it shows an image paint or the Image tab's placeholder. A
 /// platform doesn't say where a dragged file is until it can: an unknown position is the picker's.
 pub(crate) fn image_drop_target(app: &FigApp, ctx: &egui::Context) -> Option<(Rect, serde_json::Value)> {
     let target = app.ui.picker.as_ref()?;
-    let PickerTarget::Paint { fills, index, ids } = target else { return None };
-    // A region's own paint takes no drop (`image.replace` edits layer paints); the file goes to
-    // the canvas as it would without the picker.
-    if region_backed(app, target) {
-        return None;
-    }
+    // A paint `image.replace` doesn't reach (a region's own) takes no drop; the file goes to the
+    // canvas as it would without the picker.
+    let params = image_params(app, target)?;
     if !image_pending(ctx, target) && !matches!(current_paint(app, target)?.kind, PaintKind::Image(_)) {
         return None;
     }
     let rect = ctx.memory(|m| m.area_rect(window_id()))?;
-    ctx.input(|i| i.pointer.hover_pos()).is_none_or(|p| rect.contains(p)).then(|| (rect, image_params(*fills, *index, ids)))
+    ctx.input(|i| i.pointer.hover_pos()).is_none_or(|p| rect.contains(p)).then_some((rect, params))
 }
 
 /// The bytes of a picked `file`: its `path`, or its base64 `data` where there are no paths.
@@ -767,32 +935,52 @@ fn picked_bytes(file: &serde_json::Value) -> Option<Vec<u8>> {
     }
 }
 
-/// Ask for an image file for `target`: layers' paints keep their fill mode, crop and position.
+/// Ask for an image file for `target`: an image paint keeps its fill mode, crop, position and
+/// adjustments.
 fn upload_image(app: &mut FigApp, target: &PickerTarget) {
     let target = target.clone();
     // Camera raw files fill as the image they develop to; a video fills as a video.
     let files: Vec<&str> =
         IMAGE_FILES.iter().chain(figcraft_format::raw::openable_extensions()).chain(&figcraft_format::video::EXTENSIONS).copied().collect();
-    app.pick_file(tr("Choose image"), &files, true, move |app, file| {
-        if let PickerTarget::Paint { fills, index, ids } = &target
-            && !region_backed(app, &target)
-        {
-            let mut params = image_params(*fills, *index, ids);
-            for key in ["path", "data"] {
-                if let Some(v) = file.get(key) {
-                    params[key] = v.clone();
-                }
+    app.pick_file(tr("Choose image"), &files, true, move |app, file| take_picked_file(app, &target, &file));
+}
+
+/// Make the picked `file` (its `path`, or its `data` where there are no paths) `target`'s image.
+pub(crate) fn take_picked_file(app: &mut FigApp, target: &PickerTarget, file: &serde_json::Value) {
+    if let Some(mut params) = image_params(app, target) {
+        for key in ["path", "data"] {
+            if let Some(v) = file.get(key) {
+                params[key] = v.clone();
             }
-            app.run("image.replace", params);
-            return;
         }
-        let Some(bytes) = picked_bytes(&file) else { return };
-        let Some(hash) = app.session.doc_mut().ok().and_then(|d| figcraft_format_add(d, bytes)) else { return };
-        if let Some(mut paint) = current_paint(app, &target) {
-            paint.kind = Paint::image(hash, ImageScaleMode::Fill).kind;
-            write(app, &target, &paint, false);
+        app.run("image.replace", params);
+        return;
+    }
+    let Some(bytes) = picked_bytes(file) else { return };
+    if let Some(hash) = add_picked_image(app, bytes) {
+        fill_with_image(app, target, hash);
+    }
+}
+
+/// Register a picked file's `bytes` as the image commands do (a video, a camera raw file, any
+/// image that decodes); `None`, with a toast saying why, for one that can't be used.
+fn add_picked_image(app: &mut FigApp, bytes: Vec<u8>) -> Option<String> {
+    let added = app.session.doc_mut().ok().map(|d| figcraft_engine::cmd::create::add_readable_image(d, bytes))?;
+    match added {
+        Ok((hash, _, _)) => Some(hash),
+        Err(why) => {
+            app.toast(why);
+            None
         }
-    });
+    }
+}
+
+/// Make `target`'s paint an image fill of `hash`, as a region's own fill takes a picked file.
+fn fill_with_image(app: &mut FigApp, target: &PickerTarget, hash: String) {
+    if let Some(mut paint) = current_paint(app, target) {
+        paint.kind = Paint::image(hash, ImageScaleMode::Fill).kind;
+        write(app, target, &paint, false);
+    }
 }
 
 /// The image `hash` as a texture at most `side` pixels across, kept while it stays the one shown.
@@ -825,8 +1013,7 @@ fn image_well(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &Pain
         ui.painter().image(tex.id(), shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     ui.painter().rect_stroke(frame, CornerRadius::same(4), Stroke::new(1.0, t.border), StrokeKind::Inside);
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
+    widgets::start_row(ui, 16.0, |ui| {
         if widgets::button(ui, tr("Upload from computer"), false, true).clicked() {
             upload_image(app, target);
         }
@@ -856,9 +1043,9 @@ fn paint_type_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &
         PaintKind::Image(_) => 5,
         PaintKind::Pattern(_) => 6,
     };
-    ui.horizontal(|ui| {
-        ui.add_space(12.0);
-        if let Some(i) = widgets::segmented(ui, &kinds, Some(active), 30.0) {
+    // Mirrored, the tabs read from the right: Solid at the right end, Pattern at the left.
+    widgets::start_row(ui, 12.0, |ui| {
+        if let Some(i) = widgets::start_segmented(ui, &kinds, Some(active), 30.0) {
             let base = paint.preview_color();
             let choosing = i == 5;
             set_image_pending(ui.ctx(), choosing.then_some(target).filter(|_| !matches!(paint.kind, PaintKind::Image(_))));
@@ -892,9 +1079,8 @@ fn paint_type_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &
 
 /// The paint's own blend mode dropdown.
 fn blend_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &mut Paint) {
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
-        let resp = widgets::dropdown(ui, tr(paint.blend.label()), 208.0, Some(Icon::Blend)).on_hover_text(tr("Blend mode"));
+    widgets::start_row(ui, 16.0, |ui| {
+        let resp = widgets::start_dropdown(ui, tr(paint.blend.label()), 208.0, Some(Icon::Blend)).on_hover_text(tr("Blend mode"));
         crate::right::menu_popup(&resp).width(200.0).show(|ui| {
             let ctx = ui.ctx().clone();
             if let Some(b) = crate::right::blend_menu(ui, false, |b| preview_blend(app, &ctx, target, paint, b)) {
@@ -905,11 +1091,12 @@ fn blend_row(ui: &mut Ui, app: &mut FigApp, target: &PickerTarget, paint: &mut P
     });
 }
 
-/// The image paint's scale mode, rotation, colour profile, presets and filter sliders.
+/// A video's play, scrub and time controls, then the image paint's scale mode, rotation, colour
+/// profile, presets and filter sliders.
 fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &mut Paint, mut img: ImagePaint, t: &Tokens) {
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
-        let resp = widgets::dropdown(ui, tr(&format!("{:?}", img.scale_mode)), 100.0, None);
+    super::video_fill::controls(app, ui, target, &img, t);
+    widgets::start_row(ui, 16.0, |ui| {
+        let resp = widgets::start_dropdown(ui, tr(&format!("{:?}", img.scale_mode)), 100.0, None);
         crate::right::menu_popup(&resp).show(|ui| {
             for (l, m) in [
                 (tr("Fill"), ImageScaleMode::Fill),
@@ -941,33 +1128,35 @@ fn image_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &
         Some("") => tr("Embedded profile"),
         Some(name) => name,
     };
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
+    widgets::start_row(ui, 16.0, |ui| {
         let text = trf("Color profile: {name}", &[("name", &source)]);
         ui.add(egui::Label::new(egui::RichText::new(text).font(regular(11.0)).color(t.text_secondary)).truncate());
     });
     image_presets(app, ui, target, paint, img.filters);
+    let adjustments = [tr("Exposure"), tr("Contrast"), tr("Saturation"), tr("Temperature"), tr("Tint"), tr("Highlights"), tr("Shadows")];
+    let column = adjustment_label_width(ui, &adjustments);
     for (label, val) in [
         (tr_noop("Exposure"), img.filters.exposure),
-        (tr_noop("Contrast"), img.filters.contrast),
+        (tr_noop("Contrast"), img.filters.panel_contrast()),
         (tr_noop("Saturation"), img.filters.saturation),
         (tr_noop("Temperature"), img.filters.temperature),
         (tr_noop("Tint"), img.filters.tint),
         (tr_noop("Highlights"), img.filters.highlights),
         (tr_noop("Shadows"), img.filters.shadows),
     ] {
-        ui.horizontal(|ui| {
-            ui.add_space(16.0);
+        widgets::start_row(ui, 16.0, |ui| {
             // Labels share a column so the sliders line up.
-            let (lr, _) = ui.allocate_exact_size(vec2(72.0, 18.0), Sense::hover());
-            ui.painter().text(lr.left_center(), Align2::LEFT_CENTER, tr(label), regular(11.0), t.text);
+            let (lr, _) = ui.allocate_exact_size(vec2(column, 18.0), Sense::hover());
+            let rtl = widgets::rtl(ui);
+            let at = if rtl { lr.right_center() } else { lr.left_center() };
+            ui.painter().text(at, widgets::start_align(rtl), tr(label), regular(11.0), t.text);
             let mut v = val;
             let r = ui.add(egui::Slider::new(&mut v, -1.0..=1.0).show_value(false));
             if r.changed() {
                 let f = &mut img.filters;
                 match label {
                     "Exposure" => f.exposure = v,
-                    "Contrast" => f.contrast = v,
+                    "Contrast" => f.contrast = f.model.from_panel_contrast(v),
                     "Saturation" => f.saturation = v,
                     "Temperature" => f.temperature = v,
                     "Tint" => f.tint = v,
@@ -1018,7 +1207,7 @@ fn gradient_controls(
         ui.painter().rect_stroke(
             r,
             CornerRadius::same(3),
-            Stroke::new(if i == sel { 2.0 } else { 1.0 }, if i == sel { crate::theme::ACCENT } else { Color32::WHITE }),
+            Stroke::new(if i == sel { 2.0 } else { 1.0 }, if i == sel { crate::theme::accent_over(t, t.panel) } else { Color32::WHITE }),
             StrokeKind::Outside,
         );
         if resp.clicked() || resp.drag_started() {
@@ -1054,8 +1243,9 @@ fn gradient_controls(
         finish(app);
     }
     let edit_color = g.stops.get(sel).map(|s| s.color);
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
+    let labels = [tr("Remove stop"), tr("Flip"), tr("Rotate 90°")];
+    let one_row = buttons_fit(ui, ui.available_width() - 16.0, &labels);
+    let actions = |ui: &mut Ui| {
         if ui.small_button(tr("Remove stop")).clicked() && g.stops.len() > 2 {
             g.stops.remove(sel);
             ui.data_mut(|d| d.insert_temp(sel_stop_id, 0usize));
@@ -1070,29 +1260,42 @@ fn gradient_controls(
             write(app, target, paint, false);
         }
         if ui.small_button(tr("Rotate 90°")).clicked() {
-            let (fx, fy) = g.from;
-            let rot = |(x, y): (f64, f64)| (fx - (y - fy), fy + (x - fx));
-            g.to = rot(g.to);
-            g.width = rot(g.width);
+            g.rotate_90();
             paint.kind = PaintKind::Gradient(g.clone());
             write(app, target, paint, false);
         }
-    });
+    };
+    // A translation too long for one row wraps, from the start edge.
+    if one_row {
+        widgets::start_row(ui, 16.0, actions);
+    } else {
+        inset(ui, actions);
+    }
     // The selected stop's colour can come from a colour variable.
     if let PickerTarget::Paint { fills, index, ids } = target {
         let field = format!("{}/{index}/stops/{sel}/color", if *fills { "fills" } else { "strokes" });
         let stop = g.stops.get(sel).map(|s| s.color);
-        ui.horizontal(|ui| {
-            ui.add_space(16.0);
-            crate::variable_ui::bindable(app, ui, ids, &field, figcraft_doc::VariableType::Color, 208.0, |_, ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(208.0, widgets::FIELD_H), Sense::hover());
-                ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
-                let sw = Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(14.0, 14.0));
-                if let Some(c) = stop {
-                    widgets::paint_swatch(ui.painter(), sw, &Paint::solid(c));
-                    let text = trf("Stop {n}  {hex}", &[("n", &(sel + 1)), ("hex", &c.to_hex())]);
-                    ui.painter().text(pos2(sw.max.x + 8.0, r.center().y), Align2::LEFT_CENTER, text, regular(11.0), t.text);
+        widgets::start_row(ui, 16.0, |ui| {
+            // A field: mirrored it starts the row from the right, its inside laid out as in the
+            // Design panel's paint fields (`bindable` places its variable button from its cursor).
+            let field_ui = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
+                if widgets::rtl(ui) {
+                    ui.allocate_ui_with_layout(vec2(208.0, widgets::FIELD_H), egui::Layout::left_to_right(egui::Align::Center), |ui| add(ui));
+                } else {
+                    add(ui);
                 }
+            };
+            field_ui(ui, &mut |ui| {
+                crate::variable_ui::bindable(app, ui, ids, &field, figcraft_doc::VariableType::Color, 208.0, |_, ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(208.0, widgets::FIELD_H), Sense::hover());
+                    ui.painter().rect_filled(r, CornerRadius::same(5), t.field);
+                    let sw = Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(14.0, 14.0));
+                    if let Some(c) = stop {
+                        widgets::paint_swatch(ui.painter(), sw, &Paint::solid(c));
+                        let text = trf("Stop {n}  {hex}", &[("n", &(sel + 1)), ("hex", &c.to_hex())]);
+                        ui.painter().text(pos2(sw.max.x + 8.0, r.center().y), Align2::LEFT_CENTER, text, regular(11.0), t.text);
+                    }
+                })
             });
         });
     }
@@ -1110,6 +1313,13 @@ pub fn window_id() -> Id {
 /// gradient-stop edits live, positioned beside a plugin field when applicable.
 /// An image-adjustment picker follows a single newly selected image layer instead of closing.
 pub fn show(app: &mut FigApp, ctx: &egui::Context) {
+    // A video preview lasts while the picker draws its controls.
+    super::video_fill::begin(app);
+    show_picker(app, ctx);
+    super::video_fill::end_unseen(app, ctx);
+}
+
+fn show_picker(app: &mut FigApp, ctx: &egui::Context) {
     if app.ui.picker.is_none() {
         // A colour sampled for a picker that has closed has no paint to go to.
         app.session.tool.picked = None;
@@ -1136,8 +1346,25 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     // rather than keep editing layers that are no longer selected. Image-adjustment paints are
     // retargeted first (`sync_picker_target`), and the same layers in another order stay open.
     let stale = match &target {
-        PickerTarget::Paint { ids, .. } | PickerTarget::Effect { ids, .. } => !same_layers(ids, &app.session.selection()),
+        PickerTarget::Paint { ids, .. } | PickerTarget::Effect { ids, .. } | PickerTarget::Grid { ids, .. } => {
+            !same_layers(ids, &app.session.selection())
+        }
         PickerTarget::TextRange { id, .. } => !app.session.selection().contains(id),
+        // An overlay background's picker belongs to its file and the interaction editor it was
+        // opened from: another tab, or that editor closed or out of view (the interface hidden),
+        // dismisses it. A colour drag held open in the file it came from is committed there.
+        // An edit of its layer made elsewhere: `current_paint` finds none.
+        PickerTarget::OverlayBackground { slot, document, .. } => {
+            let Some(ds) = app.session.ds().ok().filter(|d| d.uid == *document) else {
+                finish_document(app, *document);
+                clear_picker_ui(app);
+                return;
+            };
+            ds.view.ui_hidden
+                || app.ui.proto_editor_rect.is_none()
+                || !ds.selection.contains(&slot.node)
+                || crate::proto_panel::editor(ctx) != Some((slot.node, slot.k))
+        }
         PickerTarget::Ink { tool } => *tool != app.session.tool.tool,
         _ => false,
     };
@@ -1158,11 +1385,26 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         PickerTarget::PluginField { plugin, .. } => crate::plugins_ui::field_window(app, ctx, plugin).map(|r| pos2(r.min.x - 248.0, r.min.y)),
         _ => None,
     };
-    let open = beside.map(Open::At).unwrap_or_else(|| beside_design_panel(app, screen, app.ui.picker_button.map_or(140.0, |r| r.min.y)));
+    let top = app.ui.picker_button.map_or(140.0, |r| r.min.y);
+    // An overlay background is edited in the interaction editor, which sits beside the Design
+    // panel: the picker goes beside that editor rather than over it.
+    let editor = match &target {
+        PickerTarget::OverlayBackground { .. } => app.ui.proto_editor_rect,
+        _ => None,
+    };
+    let open = match (beside, editor) {
+        (Some(p), _) => Open::At(p),
+        (None, Some(r)) if app.ui.mirrored => Open::AnchorMirrored(pos2(r.max.x + 8.0, top)),
+        (None, Some(r)) => Open::Anchor(pos2(r.min.x - 8.0, top)),
+        (None, None) => beside_design_panel(app, screen, top),
+    };
     // The colour picker's own header — title 16 in, the X 8 in from the right — is the shared
     // popover's chrome now; the picker keeps its body. Its area id is [`window_id`], the one the
     // style picker looks up to tell a press in here from one outside.
     let mut pop = app.ui.picker_popover.take().unwrap_or_else(|| Popover::with_id(window_id(), tr("Custom")).pad(0.0));
+    // Beside the title, Libraries opens the style browser in the picker's place for the paints a
+    // style can go on.
+    pop.tab = libraries_tab(app, &target).then(|| tr("Libraries").to_string());
     // Sampling a colour from the canvas — the eyedropper this picker's own button started, or the
     // colour it just sampled — is the press, not a press outside: neither may close the picker.
     let picking = app.session.tool.pick_only || app.session.tool.picked.is_some();
@@ -1170,12 +1412,15 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     // controls, and the canvas took the press before the picker drew (#1852).
     // Nor may one on the crop of an image paint held in Crop mode (#2307), nor the press that
     // selected another image and moved the image popup onto it (#618).
-    let own = picking || retargeted || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(ctx);
+    let own = picking || retargeted || crate::handles::gradient_dragging(ctx) || crate::handles::crop_dragging(app, ctx);
     pop = pop.close_on_outside(!own);
     // Only the opening control is held out: any other sidebar or canvas press dismisses it.
     let mut held: Vec<Rect> = app.ui.picker_button.into_iter().collect();
     held.extend(crate::variable_ui::picker_rect(ctx));
-    let closed = pop.show(ctx, open, Hold { rects: &held, escape: false }, |ui| {
+    // A dropdown open as the picker draws takes this Escape: it closes itself in the body, which
+    // would otherwise leave the popover seeing none open and closing as well.
+    let escape = egui::Popup::is_any_open(ctx);
+    let closed = pop.show(ctx, open, Hold { rects: &held, escape }, |ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         // The eyedropper's colour goes to this picker's paint (a stroke, an effect, a gradient stop...).
         if let Some(c) = app.session.tool.picked.take() {
@@ -1185,10 +1430,12 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         if !matches!(
             target,
             PickerTarget::Effect { .. }
+                | PickerTarget::Grid { .. }
                 | PickerTarget::PageBackground
                 | PickerTarget::Variable { .. }
                 | PickerTarget::PluginField { .. }
                 | PickerTarget::Ink { .. }
+                | PickerTarget::OverlayBackground { .. }
         ) {
             paint_type_row(ui, app, &target, &mut paint);
         }
@@ -1196,10 +1443,12 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
         if !matches!(
             target,
             PickerTarget::Effect { .. }
+                | PickerTarget::Grid { .. }
                 | PickerTarget::PageBackground
                 | PickerTarget::Variable { .. }
                 | PickerTarget::PluginField { .. }
                 | PickerTarget::Ink { .. }
+                | PickerTarget::OverlayBackground { .. }
         ) {
             blend_row(ui, app, &target, &mut paint);
         }
@@ -1233,26 +1482,35 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
                 .filter(|(_, _, _, rgba)| *rgba == color.to_rgba8())
                 .map(|(h, s, b, _)| Hsb { h, s, b })
                 .unwrap_or_else(|| Hsb::from_color(color));
-            let (sq, _) = ui.allocate_exact_size(vec2(240.0, 240.0), Sense::hover());
-            let (c1, d1) = sv_square(ui, sq, &mut hsb);
-            let (hr, _) = ui.allocate_exact_size(vec2(240.0, 28.0), Sense::hover());
-            let hr = Rect::from_min_max(pos2(hr.min.x + 48.0, hr.min.y + 8.0), pos2(hr.max.x - 16.0, hr.max.y - 8.0));
-            if icons::button(
-                &mut ui
-                    .new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(hr.min.x - 36.0, hr.center().y - 12.0), vec2(24.0, 24.0)))),
-                Icon::Eyedropper,
-                24.0,
-                false,
-                tr("Pick color (I)"),
-            )
-            .clicked()
+            // The colour area, inset from the picker's sides as its other rows are.
+            let (area, _) = ui.allocate_exact_size(vec2(240.0, AREA), Sense::hover());
+            let sq = Rect::from_center_size(area.center(), vec2(AREA, AREA));
+            // With the contrast section open, lines on the area part the colours of this hue (at
+            // this alpha) that reach the level chosen from those that don't.
+            let lines = match (&paint.kind, app.session.prefs.contrast_open) {
+                (PaintKind::Solid { .. }, true) => contrast_probe(app, &target)
+                    .map(|p| p.level_lines(hsb.h, color.a, contrast_needed(app, &p.contrast(color)), 48))
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let (c1, d1) = sv_square(ui, sq, &mut hsb, &lines);
+            // The eyedropper at the start of the hue and alpha rows (their right end when
+            // mirrored); the sliders themselves keep running from left to right, as values do.
+            let rtl = widgets::rtl(ui);
+            let (row, _) = ui.allocate_exact_size(vec2(240.0, 28.0), Sense::hover());
+            let hr =
+                widgets::flip_rect(rtl, row, Rect::from_min_max(pos2(row.min.x + 48.0, row.min.y + 8.0), pos2(row.max.x - 16.0, row.max.y - 8.0)));
+            let dropper = widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(row.min.x + 12.0, row.center().y - 12.0), vec2(24.0, 24.0)));
+            if icons::button(&mut ui.new_child(egui::UiBuilder::new().max_rect(dropper)), Icon::Eyedropper, 24.0, false, tr("Pick color (I)"))
+                .clicked()
             {
                 app.run("edit.pickColor", json!({"apply": false}));
                 return;
             }
             let (c2, d2) = hue_slider(ui, hr, &mut hsb);
-            let (ar, _) = ui.allocate_exact_size(vec2(240.0, 20.0), Sense::hover());
-            let ar = Rect::from_min_max(pos2(ar.min.x + 48.0, ar.min.y + 2.0), pos2(ar.max.x - 16.0, ar.max.y - 6.0));
+            let (row, _) = ui.allocate_exact_size(vec2(240.0, 20.0), Sense::hover());
+            let ar =
+                widgets::flip_rect(rtl, row, Rect::from_min_max(pos2(row.min.x + 48.0, row.min.y + 2.0), pos2(row.max.x - 16.0, row.max.y - 6.0)));
             let mut new_alpha = None;
             if let Some((a, d)) = alpha_slider(ui, ar, color) {
                 new_alpha = Some((a, d));
@@ -1298,36 +1556,32 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
             }
             if matches!(paint.kind, PaintKind::Solid { .. })
                 && let Some((id, at)) = contrast_layer(app, &target)
+                && contrast_row(app, ui, id, at, &t)
             {
-                contrast_row(app, ui, id, at, &t);
+                // The failing result was clicked: the nearest colour of this hue that passes.
+                let fix = contrast_probe(app, &target).and_then(|p| p.nearest_passing(hsb, nc.a, contrast_needed(app, &p.contrast(nc))));
+                match (fix, &mut paint.kind) {
+                    (Some(c), PaintKind::Solid { color }) => {
+                        // Opaque colour, the alpha it was searched at as the paint's opacity, as
+                        // an edit in the picker writes it.
+                        *color = c;
+                        paint.opacity = nc.a;
+                        let fixed = Hsb::from_color(c);
+                        ui.data_mut(|d| d.insert_temp(Id::unique("cp_hsb"), (hsb.h, fixed.s, fixed.b, c.with_alpha(nc.a).to_rgba8())));
+                        write(app, &target, &paint, false);
+                        finish(app);
+                    }
+                    _ => app.toast(tr("No color of this hue and opacity reaches the contrast needed").to_string()),
+                }
             }
         }
-        // Colours used on this page.
-        let doc_colors = page_colors(app, ui);
-        if !doc_colors.is_empty() {
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                widgets::label(ui, tr("On this page"), t.text_secondary);
-            });
+        // The colours used on this page or the recent ones, as the dropdown over them chooses.
+        let sources = [page_colors(app, ui), app.session.recent_colors.iter().take(14).copied().collect()];
+        if let Some(chosen) = swatch_source(ui, &sources) {
             // Inset on both sides: `add_space` would only indent the first row of a wrap.
             inset(ui, |ui| {
-                for c in &doc_colors {
+                for c in sources.get(chosen).into_iter().flatten() {
                     if widgets::swatch(ui, &Paint::solid(*c), 14.0).on_hover_text(c.to_hex()).clicked() {
-                        set_color(app, &target, &mut paint, *c, sel_stop_id, ui);
-                    }
-                }
-            });
-        }
-        // Recent colours.
-        let recent = app.session.recent_colors.clone();
-        if !recent.is_empty() {
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                widgets::label(ui, tr("Recent"), t.text_secondary);
-            });
-            inset(ui, |ui| {
-                for c in recent.iter().take(14) {
-                    if widgets::swatch(ui, &Paint::solid(*c), 14.0).clicked() {
                         set_color(app, &target, &mut paint, *c, sel_stop_id, ui);
                     }
                 }
@@ -1338,6 +1592,8 @@ pub fn show(app: &mut FigApp, ctx: &egui::Context) {
     if closed {
         set_image_pending(ctx, None);
         close(app);
+    } else if pop.tab_clicked && crate::style_picker::open_for_paint(app, &target, pop.rect.min.y) {
+        set_image_pending(ctx, None);
     } else if app.ui.picker.is_some() {
         // Kept only while the picker is open: a body that closed it (the eyedropper) doesn't leave
         // a stale place for the next picker to inherit.
@@ -1378,16 +1634,49 @@ pub fn close(app: &mut FigApp) {
     clear_picker_ui(app);
 }
 
-/// Swatches wrapped in rows inset 16 points from both sides of the picker.
+/// The colours the swatches under the dropdown can show, in its order: the page's, the recent ones.
+const SWATCH_SOURCES: [&str; 2] = [tr_noop("On this page"), tr_noop("Recent colors")];
+
+/// The dropdown over the picker's swatches: which of `sources` (as [`SWATCH_SOURCES`] names them)
+/// they show, kept while the app runs. A source without colours isn't offered, and the one chosen
+/// gives way to the first that has some; None, drawing nothing, when none has.
+fn swatch_source(ui: &mut Ui, sources: &[Vec<Color>; 2]) -> Option<usize> {
+    let id = Id::unique("cp_swatch_source");
+    let offered: Vec<usize> = (0..sources.len()).filter(|i| sources.get(*i).is_some_and(|s| !s.is_empty())).collect();
+    let kept: usize = ui.data(|d| d.get_temp(id)).unwrap_or(0);
+    let chosen = if offered.contains(&kept) { kept } else { *offered.first()? };
+    widgets::start_row(ui, 16.0, |ui| {
+        let resp = widgets::start_dropdown(ui, tr(SWATCH_SOURCES.get(chosen).copied().unwrap_or_default()), 112.0, None)
+            .on_hover_text(tr("Colors to pick from"));
+        crate::right::menu_popup(&resp).show(|ui| {
+            for i in &offered {
+                if crate::right::menu_check(ui, *i == chosen, tr(SWATCH_SOURCES.get(*i).copied().unwrap_or_default()), "") {
+                    ui.data_mut(|d| d.insert_temp(id, *i));
+                    ui.close();
+                }
+            }
+        });
+    });
+    Some(ui.data(|d| d.get_temp(id)).filter(|i| offered.contains(i)).unwrap_or(chosen))
+}
+
+/// Swatches wrapped in rows inset 16 points from both sides of the picker, from its start edge
+/// (the right when mirrored).
 fn inset(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 0)).show(ui, |ui| ui.horizontal_wrapped(add));
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 0)).show(ui, |ui| {
+        if widgets::rtl(ui) {
+            let size = vec2(ui.available_size_before_wrap().x, ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), add);
+        } else {
+            ui.horizontal_wrapped(add);
+        }
+    });
 }
 
 /// The colour picker's note under the fields for a colour outside sRGB.
 fn gamut_warning(ui: &mut Ui, t: &Tokens) {
     use crate::a11y::Tip;
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
+    widgets::start_row(ui, 16.0, |ui| {
         let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
         icons::paint(ui.painter(), r, Icon::GamutWarning, t.icon_secondary);
         widgets::label(ui, "Outside sRGB", t.text_secondary);
@@ -1409,58 +1698,189 @@ fn contrast_layer(app: &FigApp, target: &PickerTarget) -> Option<(NodeId, Option
     }
 }
 
+/// What the contrast lines try colours with: the edited fill of [`contrast_layer`]'s layer (all of
+/// a text range's fills, which the picker replaces with its one).
+fn contrast_probe(app: &FigApp, target: &PickerTarget) -> Option<figcraft_engine::contrast::FillProbe> {
+    let (id, at) = contrast_layer(app, target)?;
+    let index = match target {
+        PickerTarget::Paint { index, .. } => Some(*index),
+        _ => None,
+    };
+    figcraft_engine::contrast::probe(app.session.doc().ok()?, id, at, index)
+}
+
+/// Whether the picker's header has Libraries: for the paints a style can go on, a layer's fills or
+/// strokes (not a region's of a vector being edited) and a Selection colors row's.
+fn libraries_tab(app: &FigApp, target: &PickerTarget) -> bool {
+    match target {
+        PickerTarget::Paint { .. } => !region_backed(app, target),
+        PickerTarget::SelectionColor { .. } => true,
+        _ => false,
+    }
+}
+
 /// A ratio as the contrast row shows it: one decimal, rounded down ("4.4" for 4.48), no ".0".
 fn ratio_text(ratio: f32) -> String {
     figcraft_engine::contrast::floor_to(ratio, 1).to_string()
 }
 
-/// The WCAG contrast of the edited fill against what is behind its layer, with a pass or fail mark
-/// (a check or a cross, not colour alone) for the level chosen beside it, kept in the preferences.
-fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t: &Tokens) {
+/// The ratio the contrast row asks of `c`: at the level chosen, for the category picked by hand
+/// or, without one, the layer's own.
+fn contrast_needed(app: &FigApp, c: &figcraft_engine::contrast::Contrast) -> f32 {
+    app.session.prefs.contrast_category.unwrap_or(c.category()).needed(app.session.prefs.contrast_aaa)
+}
+
+/// A contrast category as the contrast section names it.
+fn category_name(c: Category) -> &'static str {
+    match c {
+        Category::LargeText => tr("Large text"),
+        Category::NormalText => tr("Normal text"),
+        Category::Graphics => tr("Graphics"),
+    }
+}
+
+/// The contrast section: a header that opens and closes it, with the WCAG contrast of the edited
+/// fill against what is behind its layer at its other end and a pass or fail mark (a check or a
+/// cross, not colour alone) for the level chosen; a failing result is a button that asks for the
+/// nearest colour that passes (true when clicked). Open, it shows the category judged by, what
+/// it needs and the AA or AAA choice, and the colour area draws its lines. The choices are kept
+/// in the preferences.
+fn contrast_row(app: &mut FigApp, ui: &mut Ui, id: NodeId, at: Option<usize>, t: &Tokens) -> bool {
     let contrast = app.session.doc().ok().and_then(|d| figcraft_engine::contrast::of_layer(d, id, at));
     let aaa = app.session.prefs.contrast_aaa;
+    let open = app.session.prefs.contrast_open;
     let level = if aaa { "AAA" } else { "AA" };
-    // What the row shows, its accessible name and description, and the pass or fail mark.
-    let (shown, name, why, mark) = match contrast {
+    let mut fails = false;
+    // What the header's end shows, its accessible name and description, the pass or fail mark,
+    // and what the level needs.
+    let (shown, name, why, mark, needs) = match contrast {
         Some(c) => {
             let ratio = ratio_text(c.ratio);
-            let pass = c.passes(aaa);
+            let needed = contrast_needed(app, &c);
+            let pass = c.ratio >= needed;
+            fails = !pass;
             let args: [(&str, &dyn std::fmt::Display); 2] = [("ratio", &ratio), ("level", &level)];
             let name = if pass { trf("Contrast {ratio}:1, passes {level}", &args) } else { trf("Contrast {ratio}:1, fails {level}", &args) };
-            let needed = ratio_text(c.needed(aaa));
+            let needed = ratio_text(needed);
             let why =
                 trf("{level} needs {needed}:1 against {backdrop}", &[("level", &level), ("needed", &needed), ("backdrop", &c.backdrop.to_css_hex())]);
+            let needs = trf("{level} needs {needed}:1", &[("level", &level), ("needed", &needed)]);
             let mark = if pass { (Icon::Check, t.icon) } else { (Icon::Close, t.danger) };
-            (trf("Contrast {ratio}:1", &[("ratio", &ratio)]), name, why, Some(mark))
+            (format!("{ratio}:1"), name, why, Some(mark), Some(needs))
         }
         None => {
-            let shown = tr("Contrast: no solid color behind").to_string();
+            let name = tr("Contrast: no solid color behind").to_string();
             let why = tr("The contrast can't be told when a gradient, image or blend mode is in this fill or behind the layer").to_string();
-            (shown.clone(), shown, why, None)
+            (tr("No solid color behind").to_string(), name, why, None, None)
         }
     };
+    let rtl = widgets::rtl(ui);
+    // 1. The header, inset 16 from the picker's sides: the chevron and "Contrast" at its start.
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), widgets::FIELD_H), Sense::hover());
+    let inner = Rect::from_min_max(pos2(row.min.x + 16.0, row.min.y), pos2(row.max.x - 16.0, row.max.y));
+    let label = tr("Contrast");
+    let title = ui.painter().layout_no_wrap(label.to_string(), regular(11.0), t.text_secondary);
+    // The chevron's box starts 6 before the inset, so the chevron itself lines up with the rows'.
+    let toggle_r = widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(inner.min.x - 6.0, row.min.y), vec2(title.size().x + 26.0, row.height())));
+    let toggle = ui.interact(toggle_r, Id::unique("cp_contrast_open"), Sense::click());
+    // A disclosure, not the button a tip would name it as.
+    let toggle = toggle.on_hover_text(tr("Show the level's choice and where colors pass on the color area"));
+    crate::a11y::disclosure(&toggle, label, open);
+    if toggle.hovered() {
+        ui.painter().rect_filled(toggle_r, CornerRadius::same(4), t.hover);
+    }
+    let chevron = Rect::from_center_size(pos2(widgets::flip_x(rtl, toggle_r, toggle_r.min.x + 11.0), row.center().y), vec2(10.0, 10.0));
+    icons::paint(ui.painter(), chevron, widgets::disclosure_icon(open, rtl), t.icon_secondary);
+    let title_x = if rtl { toggle_r.max.x - 22.0 - title.size().x } else { toggle_r.min.x + 22.0 };
+    ui.painter().galley(pos2(title_x, row.center().y - title.size().y / 2.0), title, t.text_secondary);
+    // 2. At its end, the ratio with the mark and the level, or why there is none.
+    let color = if mark.is_some() { t.text } else { t.text_secondary };
+    let ratio = ui.painter().layout_no_wrap(shown, regular(11.0), color);
+    let level_g = mark.map(|_| ui.painter().layout_no_wrap(level.to_string(), regular(11.0), color));
+    let badge_w = level_g.as_ref().map_or(0.0, |g| 6.0 + 14.0 + 2.0 + g.size().x);
+    let status_r =
+        widgets::flip_rect(rtl, row, Rect::from_min_max(pos2(inner.max.x - ratio.size().x - badge_w, row.min.y), pos2(inner.max.x, row.max.y)));
+    let status = ui.interact(status_r, Id::unique("cp_contrast_ratio"), if fails { Sense::click() } else { Sense::hover() });
+    let fix_clicked = status.clicked();
+    if fails {
+        let fix = tr("Click to use the nearest color that passes");
+        crate::a11y::named_button(&status, &name);
+        crate::a11y::describe(&status, &format!("{why}. {fix}"));
+        if status.hovered() {
+            ui.painter().rect_filled(status_r.expand2(vec2(4.0, 0.0)), CornerRadius::same(4), t.hover);
+        }
+        // Named by its ratio, not the tip a clickable's `tip` would name it by.
+        status.on_hover_text(format!("{name}\n{why}\n{fix}"));
+    } else {
+        crate::a11y::status(&status, &name, &why);
+        status.tip(format!("{name}\n{why}"));
+    }
+    // Laid out from the left, then mirrored: the ratio, the mark, the level.
+    let mut x = inner.max.x - ratio.size().x - badge_w;
+    let place = |x: f32, w: f32| widgets::flip_rect(rtl, row, Rect::from_min_size(pos2(x, row.center().y - 7.0), vec2(w, 14.0)));
+    let ratio_r = place(x, ratio.size().x);
+    ui.painter().galley(pos2(ratio_r.min.x, row.center().y - ratio.size().y / 2.0), ratio, color);
+    x += ratio_r.width() + 6.0;
+    if let (Some((icon, tint)), Some(g)) = (mark, level_g) {
+        icons::paint(ui.painter(), place(x, 14.0), icon, tint);
+        x += 16.0;
+        let r = place(x, g.size().x);
+        ui.painter().galley(pos2(r.min.x, row.center().y - g.size().y / 2.0), g, color);
+    }
+    if toggle.clicked() {
+        app.session.prefs.contrast_open = !open;
+        app.save_prefs();
+    }
+    if !open {
+        return fix_clicked;
+    }
+    // 3. Open: the category judged by, the layer's own unless one is picked by hand.
+    let picked = app.session.prefs.contrast_category;
+    let automatic = match contrast.map(|c| c.category()) {
+        Some(c) => trf("{category} (automatic)", &[("category", &category_name(c))]),
+        None => tr("Automatic").to_string(),
+    };
+    let mut category = None;
+    widgets::start_row(ui, 16.0, |ui| {
+        let label = match picked {
+            Some(c) => category_name(c),
+            None => &automatic,
+        };
+        let resp = widgets::start_dropdown(ui, label, 208.0, None);
+        crate::a11y::combo(&resp, tr("Contrast category"), label, crate::a11y::menu_open(&resp));
+        crate::right::menu_popup(&resp).show(|ui| {
+            for (c, l) in std::iter::once((None, automatic.as_str())).chain(Category::ALL.map(|c| (Some(c), category_name(c)))) {
+                if crate::right::menu_check(ui, picked == c, l, "") {
+                    category = Some(c);
+                    ui.close();
+                }
+            }
+        });
+    });
+    if let Some(c) = category {
+        app.session.prefs.contrast_category = c;
+        app.save_prefs();
+    }
+    // 4. What the level needs at the start, the level's choice at the end.
     let mut chosen = None;
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
-        let color = if mark.is_some() { t.text } else { t.text_secondary };
-        let galley = ui.painter().layout_no_wrap(shown, regular(11.0), color);
-        let (r, resp) = ui.allocate_exact_size(vec2(galley.size().x + if mark.is_some() { 20.0 } else { 0.0 }, widgets::FIELD_H), Sense::hover());
-        ui.painter().galley(pos2(r.min.x, r.center().y - galley.size().y / 2.0), galley, color);
-        crate::a11y::status(&resp, &name, &why);
-        resp.tip(format!("{name}\n{why}"));
-        let Some((icon, tint)) = mark else { return };
-        icons::paint(ui.painter(), Rect::from_min_size(pos2(r.max.x - 14.0, r.center().y - 7.0), vec2(14.0, 14.0)), icon, tint);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    widgets::start_row(ui, 16.0, |ui| {
+        if let Some(needs) = &needs {
+            widgets::label(ui, needs, t.text_secondary);
+        }
+        let end = if rtl { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
+        ui.with_layout(end, |ui| {
             ui.add_space(16.0);
             ui.allocate_ui(vec2(72.0, widgets::FIELD_H), |ui| {
-                chosen = widgets::segmented_text(ui, &["AA", "AAA"], usize::from(aaa)).map(|i| i == 1);
+                // Mirrored, the levels are too (AA at the right).
+                chosen = widgets::start_segmented_text(ui, &["AA", "AAA"], usize::from(aaa)).map(|i| i == 1);
             });
         });
     });
     if let Some(aaa) = chosen {
         app.session.prefs.contrast_aaa = aaa;
-        app.services.save_prefs(&app.session.prefs);
+        app.save_prefs();
     }
+    fix_clicked
 }
 
 /// Layers a pattern can tile: the file's components and the current page's top-level layers, but
@@ -1498,9 +1918,8 @@ fn pattern_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint:
     let mut changed: Option<bool> = None;
     let name = app.session.doc().ok().and_then(|d| d.node(NodeId(pt.source)).map(|n| n.name.clone())).unwrap_or_else(|| tr("Missing layer").into());
     let sources = pattern_sources(app, target);
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
-        let resp = widgets::dropdown(ui, &name, 208.0, None);
+    widgets::start_row(ui, 16.0, |ui| {
+        let resp = widgets::start_dropdown(ui, &name, 208.0, None);
         crate::a11y::combo(&resp, tr("Pattern source"), &name, crate::a11y::menu_open(&resp));
         crate::right::menu_popup(&resp).show(|ui| {
             for (id, label) in &sources {
@@ -1512,12 +1931,11 @@ fn pattern_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint:
             }
         });
     });
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
+    widgets::start_row(ui, 16.0, |ui| {
         let tiles =
             [(tr("Grid"), PatternTile::Grid), (tr("Horizontal hex"), PatternTile::HorizontalHex), (tr("Vertical hex"), PatternTile::VerticalHex)];
         let label = tiles.iter().find(|t| t.1 == pt.tile).map_or(tr("Grid"), |t| t.0);
-        let resp = widgets::dropdown(ui, label, 120.0, Some(Icon::ViewGrid));
+        let resp = widgets::start_dropdown(ui, label, 120.0, Some(Icon::ViewGrid));
         crate::a11y::combo(&resp, tr("Tile type"), label, crate::a11y::menu_open(&resp));
         crate::right::menu_popup(&resp).show(|ui| {
             for (l, v) in tiles {
@@ -1530,7 +1948,7 @@ fn pattern_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint:
         });
         let aligns = [(tr("Start"), PatternAlign::Start), (tr("Center"), PatternAlign::Center), (tr("End"), PatternAlign::End)];
         let label = aligns.iter().find(|a| a.1 == pt.align).map_or(tr("Start"), |a| a.0);
-        let resp = widgets::dropdown(ui, label, 80.0, None);
+        let resp = widgets::start_dropdown(ui, label, 80.0, None);
         crate::a11y::combo(&resp, tr("Pattern alignment"), label, crate::a11y::menu_open(&resp));
         crate::right::menu_popup(&resp).show(|ui| {
             for (l, v) in aligns {
@@ -1542,8 +1960,7 @@ fn pattern_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint:
             }
         });
     });
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
+    widgets::start_row(ui, 16.0, |ui| {
         let field = |ui: &mut Ui, key: &str, lead: Lead, value: f64, suffix: &str| match widgets::number_field(
             ui,
             Id::unique(key),
@@ -1580,6 +1997,30 @@ fn pattern_controls(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint:
     }
 }
 
+/// The column the image adjustments' `labels` share: 72 points, wider when a translation needs it
+/// (the labels are painted, not elided, so a long one would run under its slider; the row's gap
+/// keeps them apart).
+pub(crate) fn adjustment_label_width(ui: &Ui, labels: &[&str]) -> f32 {
+    labels.iter().map(|l| ui.painter().layout_no_wrap((*l).to_string(), regular(11.0), Color32::WHITE).size().x.ceil()).fold(72.0, f32::max)
+}
+
+/// Whether small buttons labelled `labels` fit one picker row `avail` wide, within its 8-point end
+/// margin (a long translation of the gradient stop's buttons wraps them onto a second row).
+pub(crate) fn buttons_fit(ui: &Ui, avail: f32, labels: &[&str]) -> bool {
+    let pad = 2.0 * ui.spacing().button_padding.x;
+    let gaps = ui.spacing().item_spacing.x * labels.len().saturating_sub(1) as f32;
+    let total: f32 = labels.iter().map(|l| ui.painter().layout_no_wrap((*l).to_string(), regular(11.0), Color32::WHITE).size().x + pad).sum();
+    total + gaps <= avail - widgets::PAD_RIGHT
+}
+
+/// The adjustment presets dropdown's width in a row `avail` wide that ends with the Reset button
+/// labelled `reset`: 152 points, narrower when a long translation of Reset would otherwise come
+/// closer than 8 points to the picker's edge (the dropdown elides its label instead).
+pub(crate) fn presets_width(ui: &Ui, avail: f32, reset: &str) -> f32 {
+    let reset_w = ui.painter().layout_no_wrap(reset.to_string(), regular(11.0), Color32::WHITE).size().x + 24.0;
+    152.0_f32.min(avail - widgets::PAD_RIGHT - ui.spacing().item_spacing.x - reset_w).max(80.0)
+}
+
 /// What the image preset row was asked to do.
 enum PresetAction {
     Apply(String),
@@ -1591,14 +2032,17 @@ fn saved_preset_row(ui: &mut Ui, name: &str) -> Option<PresetAction> {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width().max(180.0);
     let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
-    let del = Rect::from_center_size(pos2(r.max.x - 14.0, r.center().y), vec2(20.0, 20.0));
+    // Mirrored, the name starts at the right and the Delete button is at the row's left end.
+    let rtl = widgets::rtl(ui);
+    let del = Rect::from_center_size(pos2(widgets::flip_x(rtl, r, r.max.x - 14.0), r.center().y), vec2(20.0, 20.0));
     let del_resp = ui.interact(del, ui.scope_id().with(("cp_preset_del", name)), Sense::click()).tip(tr("Delete preset"));
     let hot = resp.hovered() || del_resp.hovered();
     if hot {
         ui.painter().rect_filled(r, CornerRadius::same(5), t.menu_hover);
     }
     let col = if hot { Color32::WHITE } else { t.text };
-    ui.painter().text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, name, regular(11.5), col);
+    let at = pos2(widgets::flip_x(rtl, r, r.min.x + 8.0), r.center().y);
+    crate::bidi::paint_name_from(ui.painter(), at, rtl, name, regular(11.5), col, r.width() - 44.0);
     if hot {
         icons::paint(ui.painter(), del.shrink(4.0), Icon::Close, col);
     }
@@ -1621,15 +2065,15 @@ fn image_presets(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &m
         .clone()
         .map(|(_, label, f)| (tr(label).to_string(), *f))
         .chain(saved.iter().cloned())
-        .find(|(_, f)| *f == filters)
+        .find(|(_, f)| f.in_model(filters.model) == filters)
         .map(|(name, _)| name)
         .unwrap_or_else(|| if filters.is_identity() { tr("No preset").into() } else { tr("Custom").into() });
     let name_id = Id::unique("cp_preset_name");
     let mut naming: Option<String> = ui.data(|d| d.get_temp(name_id));
     let mut action = None;
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
-        let resp = widgets::dropdown(ui, &current, 152.0, None).on_hover_text(tr("Adjustment presets"));
+    widgets::start_row(ui, 16.0, |ui| {
+        let width = presets_width(ui, ui.available_width(), tr("Reset"));
+        let resp = widgets::start_dropdown(ui, &current, width, None).on_hover_text(tr("Adjustment presets"));
         crate::right::menu_popup(&resp).show(|ui| {
             for (id, label, _) in built_in {
                 if crate::right::menu_item(ui, tr(label), "") {
@@ -1658,8 +2102,7 @@ fn image_presets(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &m
     });
     if let Some(name) = naming.as_mut() {
         let mut save = false;
-        ui.horizontal(|ui| {
-            ui.add_space(16.0);
+        widgets::start_row(ui, 16.0, |ui| {
             let r = ui.add(egui::TextEdit::singleline(name).font(regular(11.0)).desired_width(136.0));
             crate::widgets::select_all_on_focus(ui, &r, name);
             if !r.has_focus() && !crate::a11y::field_focused(ui.ctx()) {
@@ -1692,26 +2135,13 @@ fn image_presets(app: &mut FigApp, ui: &mut Ui, target: &PickerTarget, paint: &m
             _ => {
                 let preset = app.session.doc().ok().and_then(|d| figcraft_engine::cmd::image::find_preset(d, &name));
                 if let (Some(f), PaintKind::Image(img)) = (preset, &mut paint.kind) {
-                    img.filters = f;
+                    img.filters = f.in_model(img.filters.model);
                     write(app, target, paint, false);
                 }
             }
         },
         None => {}
     }
-}
-
-fn figcraft_format_add(doc: &mut figcraft_doc::Document, bytes: Vec<u8>) -> Option<String> {
-    // Images are keyed by content hash; the engine's image.place uses the same scheme.
-    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
-    let hash = {
-        use std::hash::{Hash, Hasher};
-        let mut s = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut s);
-        format!("img{:016x}{:08x}", s.finish(), bytes.len())
-    };
-    doc.images.insert(hash.clone(), figcraft_doc::ImageData::new(std::sync::Arc::new(bytes), w, h));
-    Some(hash)
 }
 
 trait WithStops {
@@ -1843,3 +2273,7 @@ mod image_tests;
 #[cfg(test)]
 #[path = "colorpicker_retarget_tests.rs"]
 mod retarget_tests;
+
+#[cfg(test)]
+#[path = "colorpicker_grid_tests.rs"]
+mod grid_tests;

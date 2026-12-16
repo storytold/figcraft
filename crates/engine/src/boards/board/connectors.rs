@@ -125,8 +125,10 @@ pub(super) fn reattach(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "connect two different layers"));
     }
     *(if from { &mut c.from } else { &mut c.to }) = end;
-    // A path shaped by hand was for where the end was.
-    c.path = None;
+    // A path shaped by hand was for where the end was; a straight line's own bends stay.
+    if !matches!(c.path, Some(figcraft_doc::ConnectorPath::Bends { .. })) {
+        c.path = None;
+    }
     let doc = s.doc_mut()?;
     let pts = route(doc, &c).ok_or_else(|| bad(cmd, "the ends can't be placed"))?;
     if pts.windows(2).all(|w| w.first() == w.get(1)) {

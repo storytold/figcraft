@@ -151,6 +151,20 @@ fn grid_lines_columns_stretch() {
 }
 
 #[test]
+fn opaque_columns_and_rows_draw_as_outlines() {
+    // A 1080 × 1080 frame with a stretched row and column grid, 68 margins, in solid red: both
+    // bands cover nearly the whole frame, so they must draw as outlines, not fills.
+    let red = figcraft_doc::color::Color::new(1.0, 0.0, 0.0, 1.0);
+    let row = LayoutGrid { kind: GridKind::Rows, count: 1, offset: 68.0, color: red, ..LayoutGrid::rows() };
+    let col = LayoutGrid { kind: GridKind::Columns, count: 1, offset: 68.0, color: red, ..LayoutGrid::columns() };
+    assert!(grid_outlined(&row) && grid_outlined(&col));
+    assert_eq!(grid_lines(&row, 1080.0, 1080.0), vec![Rect::new(0.0, 68.0, 1080.0, 1012.0)]);
+    // Translucent ones (the defaults) stay filled; a square grid is lines either way.
+    assert!(!grid_outlined(&LayoutGrid::rows()) && !grid_outlined(&LayoutGrid::columns()));
+    assert!(!grid_outlined(&LayoutGrid { color: red, ..LayoutGrid::default() }));
+}
+
+#[test]
 fn hostile_values() {
     let (mut d, f, _) = setup(LayoutMode::Horizontal);
     let n = d.get_mut(f).unwrap();

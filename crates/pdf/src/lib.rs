@@ -26,7 +26,11 @@
 //! - background blur and glass: the renderer draws them from a render of everything under the node
 //!   on the page (its ancestors' fills included), placed under the node's content;
 //! - layer blur, noise and texture: the whole node is rendered by `figcraft_render` and placed as
-//!   one image.
+//!   one image;
+//! - plus darker (a layer's, a paint's or a shadow's blend; PDF has no such mode): the renderer
+//!   draws the layer over what lies under it within its bounds, and an image of what that changes
+//!   goes over the PDF's own drawing there, so it matches the PNG export (patterns whose source
+//!   has it are drawn by the renderer). Other blend modes stay PDF blend modes.
 //!
 //! Pages are sized in points, one point per pixel of the document. For print ([`PdfOptions::print`],
 //! see [`print`]): a bleed around each page, crop and bleed marks, MediaBox / BleedBox / TrimBox,
@@ -34,6 +38,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod draw;
+mod plus_darker;
 pub mod print;
 mod raster;
 mod text;
@@ -50,7 +55,7 @@ pub struct PdfOptions {
     pub raster_scale: f64,
     /// Document title (metadata).
     pub title: Option<String>,
-    /// Bleed, printer's marks and CMYK colour.
+    /// Bleed, printer's marks, CMYK colour and its output intent.
     pub print: PrintSettings,
     /// A one-page export's page area (page coordinates) instead of its layers' bounds.
     pub area: Option<Rect>,
@@ -76,6 +81,9 @@ pub enum PdfError {
     TooLarge(f64, f64),
     #[error("PDF writer: {0}")]
     Write(String),
+    /// The file's repeats would make too many layers to write.
+    #[error("{0}")]
+    Repeats(String),
 }
 
 impl From<craft_pdf::write::WriteError> for PdfError {
@@ -101,6 +109,9 @@ pub fn export_nodes_pdf(doc: &Document, ids: &[NodeId]) -> Result<Vec<u8>, PdfEr
 /// One page per group of ids. For print, a page of one frame is trimmed to the frame's box (its
 /// shadows and outside strokes go into the bleed).
 pub fn export_groups(doc: &Document, groups: &[Vec<NodeId>], opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
+    // Repeats are written as the layers Apply repeat makes, so every copy draws as on the canvas.
+    let applied = doc.with_repeats_applied(&groups.concat()).map_err(|e| PdfError::Repeats(e.to_string()))?;
+    let doc = &*applied;
     // All pages are checked before bounds, raster fallbacks or PDF writing start.
     for group in groups {
         figcraft_render::check_export_depth(doc, group)?;
@@ -172,14 +183,19 @@ fn write(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions) -> Re
 }
 
 fn write_inner(doc: &Document, pages: &[(Vec<NodeId>, Rect)], opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
-    let mut pdf = krilla::Document::new();
+    let print = &opts.print;
+    let mut pdf = if print.writes_output_intent() {
+        let output_intent = Some(print::output_intent().ok_or_else(|| PdfError::Write("the CMYK output intent profile".into()))?);
+        krilla::Document::new_with(krilla::SerializeSettings { output_intent, ..Default::default() })
+    } else {
+        krilla::Document::new()
+    };
     let mut meta = krilla::metadata::Metadata::new().creator("FigCraft".into()).producer("FigCraft".into());
     if let Some(t) = opts.title.as_ref().filter(|t| !t.trim().is_empty()) {
         meta = meta.title(t.clone());
     }
     pdf.set_metadata(meta);
     let mut ex = draw::Exporter::new(doc, opts);
-    let print = &opts.print;
     for (ids, b) in pages {
         // Zero-area nodes (a line, an empty group) still get a (tiny) page.
         let (w, h) = (b.width().max(1.0), b.height().max(1.0));
@@ -234,6 +250,10 @@ mod group_effects_tests;
 #[cfg(test)]
 mod pattern_depth_tests;
 #[cfg(test)]
+mod plus_darker_tests;
+#[cfg(test)]
 mod print_tests;
+#[cfg(test)]
+mod repeat_tests;
 #[cfg(test)]
 mod tests;

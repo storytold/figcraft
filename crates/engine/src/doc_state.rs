@@ -10,6 +10,151 @@ pub struct HistoryEntry {
     pub doc: Arc<Document>,
     pub selection: Vec<NodeId>,
     pub page: NodeId,
+    /// What the step changed, so that undo and redo of one page can take it back (or again) on
+    /// its own (#3421).
+    pub footprint: Arc<Footprint>,
+}
+
+/// What one undo step changed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Footprint {
+    /// The nodes it added, removed or changed, ascending.
+    pub nodes: Vec<NodeId>,
+    /// The pages those nodes are on (before or after the step), ascending.
+    pub pages: Vec<NodeId>,
+    /// It changed the order or the list of pages.
+    pub order: bool,
+    /// It changed the file beyond its nodes and images: styles, variables, comments, settings…
+    pub file: bool,
+    /// Every node it changed is a page itself (no layer): with `file` and the page list as it
+    /// was, a setting of the file kept on its pages, as the page it opens on.
+    pub only_pages: bool,
+    /// It changed the image store (placing an image adds to it).
+    pub images: bool,
+    /// The pages whose own settings (motion timeline) it changed, ascending: those settings are
+    /// the page's, not the file's.
+    pub timelines: Vec<NodeId>,
+    /// The main components the instances among its nodes use, on either side, ascending: a step
+    /// that changed one of them can't be taken back without this one.
+    pub mains: Vec<NodeId>,
+    /// The page shown when it was made: the step's page when none of the pages it changed is
+    /// left (deleting a page from the pages list).
+    pub made_on: NodeId,
+    /// The page shown right after it: the step's page when the one it was made on is gone too
+    /// (deleting the page shown moves to a neighbour).
+    pub landed_on: NodeId,
+}
+
+impl Footprint {
+    /// What turned `before` into `after`, made with `made_on` shown and leaving `landed_on`
+    /// shown.
+    pub fn of(before: &Document, after: &Document, made_on: NodeId, landed_on: NodeId) -> Footprint {
+        let nodes = after.changed_ids(before, usize::MAX).unwrap_or_default();
+        let timelines: BTreeSet<NodeId> =
+            before.timelines.keys().chain(after.timelines.keys()).filter(|p| before.timelines.get(*p) != after.timelines.get(*p)).copied().collect();
+        let mut pages: BTreeSet<NodeId> = nodes.iter().filter_map(|id| after.page_of(*id).or_else(|| before.page_of(*id))).collect();
+        pages.extend(&timelines);
+        let is_page = |id: &NodeId| after.node(*id).or_else(|| before.node(*id)).is_some_and(|n| n.is_page());
+        let mains: BTreeSet<NodeId> = nodes
+            .iter()
+            .flat_map(|id| [before.node(*id), after.node(*id)])
+            .flatten()
+            .filter_map(|n| match n.kind {
+                figcraft_doc::NodeKind::Instance { component, .. } => Some(component),
+                _ => None,
+            })
+            .collect();
+        Footprint {
+            mains: mains.into_iter().collect(),
+            only_pages: nodes.iter().all(is_page),
+            nodes,
+            pages: pages.into_iter().collect(),
+            timelines: timelines.into_iter().collect(),
+            order: before.pages != after.pages,
+            file: !before.same_file_data(after),
+            // Images are stored by content hash: the keys say what is there.
+            images: !before.images.keys().eq(after.images.keys()),
+            made_on,
+            landed_on,
+        }
+    }
+
+    /// The pages in `doc` the step belongs to: those it changed layers on that open there (what
+    /// it changed in the file besides is part of that edit, as an image placed on a page);
+    /// with none of those left, the page it was made on, else the page shown right after it.
+    /// `None`, every page: it only changed the file (a style, a variable, a setting, the page it
+    /// opens on), or none of those pages is left.
+    pub fn owners(&self, doc: &Document) -> Option<Vec<NodeId>> {
+        // Adding or deleting a page (the opening one too, which moves the opening page) isn't
+        // such a setting: the page list changed.
+        if self.file && self.only_pages && !self.order {
+            return None;
+        }
+        let open = |p: &NodeId| doc.pages.contains(p) && !doc.is_divider(*p);
+        let on: Vec<NodeId> = self.pages.iter().copied().filter(open).collect();
+        if !on.is_empty() {
+            return Some(on);
+        }
+        let page_edit = !self.nodes.is_empty() || self.order || self.images || !self.timelines.is_empty();
+        let fallback = [self.made_on, self.landed_on].into_iter().find(open);
+        fallback.filter(|_| page_edit).map(|p| vec![p])
+    }
+
+    /// Whether the step belongs to `page` in `doc` (see [`owners`](Self::owners)).
+    pub fn belongs_to(&self, page: NodeId, doc: &Document) -> bool {
+        self.owners(doc).is_none_or(|o| o.contains(&page))
+    }
+
+    /// Whether this step can be taken back (or again) without `other`, one the history takes
+    /// before it (a later step for undo, an earlier one for redo): they changed no layer and no
+    /// page's setting in common, not both the page list, neither changed a main component the
+    /// other's instances use, and neither changed anything in the file beyond layers, images and
+    /// pages' settings (a layer may use a style or variable the other step made).
+    pub fn independent_of(&self, other: &Footprint) -> bool {
+        let uses = |a: &Footprint, b: &Footprint| a.mains.iter().any(|m| b.nodes.binary_search(m).is_ok());
+        if self.file || other.file || self.timelines.iter().any(|p| other.timelines.contains(p)) || uses(self, other) || uses(other, self) {
+            return false;
+        }
+        let (mut a, mut b) = (self.nodes.iter().peekable(), other.nodes.iter().peekable());
+        while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+            match x.cmp(y) {
+                std::cmp::Ordering::Less => _ = a.next(),
+                std::cmp::Ordering::Greater => _ = b.next(),
+                std::cmp::Ordering::Equal => return false,
+            }
+        }
+        !(self.order && other.order)
+    }
+
+    /// Make in `doc` what the step changed as it is in `from` (the other side of the step). Every
+    /// image a layer in the result uses is in its store, from either side (a step that placed an
+    /// image already in the file didn't change the store, but its layer needs that image); when
+    /// the step changed the store, the images nothing uses any more go.
+    pub fn take_from(&self, doc: &mut Document, from: &Document) {
+        doc.take_nodes_from(from, &self.nodes);
+        if self.order {
+            doc.pages.clone_from(&from.pages);
+        }
+        if self.file {
+            doc.take_file_data_from(from);
+        }
+        for page in &self.timelines {
+            match from.timelines.get(page) {
+                Some(t) => doc.timelines.insert(*page, *t),
+                None => doc.timelines.remove(page),
+            };
+        }
+        let used = figcraft_doc::used_images(doc);
+        let mut images = if self.images { from.images.clone() } else { doc.images.clone() };
+        for key in &used {
+            if !images.contains_key(key)
+                && let Some(image) = doc.images.get(key).or_else(|| from.images.get(key))
+            {
+                images.insert(key.clone(), image.clone());
+            }
+        }
+        doc.images = images;
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -32,6 +177,10 @@ pub struct Interaction {
     /// their outlines, box and everything else that doesn't depend on where they are can follow
     /// by shifting what was worked out from `doc` (#1571). `None` for any other change.
     pub moved_by: Option<(f64, f64)>,
+    /// Another command that edits while the gesture is open is made on `doc`, as an undo step of
+    /// its own, and the gesture starts again after it: the gesture's edits so far are dropped for
+    /// it to make again ([`Session::begin_settling_interaction`](crate::Session::begin_settling_interaction)).
+    pub settles: bool,
 }
 
 /// The text being edited on the canvas.
@@ -118,6 +267,9 @@ pub struct DocState {
     pub(crate) on_disk: Option<library::Stamp>,
     /// A failed external refresh and its next automatic retry (transient, never saved).
     pub refresh_failure: Option<cmd::file::RefreshFailure>,
+    /// Another app's save of the file that this tab's unsaved edits kept from loading, once the
+    /// user was told (transient, never saved).
+    pub(crate) disk_conflict: Option<library::Stamp>,
     /// Image fills being edited in another app (`image.editInPhotoCraft`; not saved).
     pub(crate) image_edits: Vec<cmd::image::ImageEdit>,
     /// The stamp each edited image file had when FigCraft last wrote it (not saved).
@@ -126,8 +278,14 @@ pub struct DocState {
     /// [`Self::open_page`]; not saved).
     pub(crate) page_views: BTreeMap<NodeId, (f64, f64, f64)>,
     /// The canvas fits the page's content when it first gets its size. Off when the view was
-    /// restored from where the file was left ([`Session::restore_view`]).
+    /// restored from where the file was left ([`Session::restore_view`]), and once a canvas has
+    /// sized it (in any window: it goes with the file).
     pub fit_when_sized: bool,
+    /// When it does, the canvas fits the selection rather than the page: a join link named a layer
+    /// to open on (`&node=`), selected before the canvas had its size.
+    pub fit_selection_when_sized: bool,
+    /// Emotes showing on the board or file, yours and others' in its live session (not saved).
+    pub emotes: Vec<crate::board::EmoteBurst>,
 }
 
 /// A version shown on the canvas in place of the document: read-only until it's restored or the
@@ -193,10 +351,13 @@ impl DocState {
             images_left_in_file: None,
             on_disk: None,
             refresh_failure: None,
+            disk_conflict: None,
             image_edits: Vec::new(),
             image_writes: BTreeMap::new(),
             page_views: BTreeMap::new(),
             fit_when_sized: true,
+            fit_selection_when_sized: false,
+            emotes: Vec::new(),
         };
         st.zoom_to_fit();
         st
@@ -207,10 +368,12 @@ impl DocState {
         self
     }
 
-    /// The tab's file now holds what this tab read or wrote; any failed refresh is obsolete.
+    /// The tab's file now holds what this tab read or wrote; any failed refresh or conflict with
+    /// another app's save is obsolete.
     pub(crate) fn note_on_disk(&mut self) {
         self.on_disk = self.path.as_deref().and_then(|p| library::stat(p).ok());
         self.refresh_failure = None;
+        self.disk_conflict = None;
     }
 
     pub fn images_lost_saving_to(&self, path: &str) -> Option<usize> {
@@ -285,10 +448,11 @@ impl DocState {
         Ok(stores)
     }
 
-    /// The selected ruler guide (its owner and index): it counts while no layer is selected and it
-    /// is still there on this page.
+    /// The selected ruler guide (its owner and index): it counts while no layer is selected, it is
+    /// still there on this page and the interface shows (hidden with the rulers, it can't be seen to
+    /// be deleted or nudged; it counts again once the interface is back).
     pub fn selected_guide(&self) -> Option<(NodeId, usize)> {
-        let (owner, i) = self.guide.filter(|_| self.selection.is_empty())?;
+        let (owner, i) = self.guide.filter(|_| self.selection.is_empty() && !self.view.ui_hidden)?;
         let on_page = owner == self.page || self.doc.top_level_frame(owner).is_some_and(|f| self.doc.ancestors(f).contains(&self.page));
         (on_page && guides::keeps_guides(&self.doc, owner) && self.doc.node(owner).is_some_and(|n| i < n.guides().len())).then_some((owner, i))
     }
@@ -336,7 +500,8 @@ impl DocState {
 
     /// Push a snapshot undo step: the document was `before` (shown with `selection` on `page`).
     pub(crate) fn push_undo(&mut self, label: &str, before: Arc<Document>, selection: Vec<NodeId>, page: NodeId) {
-        self.history.undo.push(HistoryEntry { label: label.to_string(), doc: before, selection, page });
+        let footprint = Arc::new(Footprint::of(&before, &self.doc, page, self.page));
+        self.history.undo.push(HistoryEntry { label: label.to_string(), doc: before, selection, page, footprint });
         if self.history.undo.len() > self.history.limit.max(1) {
             self.history.undo.remove(0);
         }
@@ -435,6 +600,14 @@ impl DocState {
             }
             None => self.zoom_to_fit(),
         }
+    }
+
+    /// Zoom to selection: fit the selected layers (at most 25 600%). Whether anything was selected
+    /// to fit; nothing selected leaves the view as it is.
+    pub fn zoom_to_selection(&mut self) -> bool {
+        let Some(b) = self.doc.bounds_of(&self.selection) else { return false };
+        self.view.fit_selection(b, 256.0);
+        true
     }
 
     pub fn zoom_to_fit(&mut self) {

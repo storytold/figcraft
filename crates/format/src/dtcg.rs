@@ -51,6 +51,10 @@ pub fn export(
         let mut group = Map::new();
         group.insert("$extensions".into(), json!({ EXTENSION: { "modes": c.modes.iter().map(|m| m.name.as_str()).collect::<Vec<_>>() } }));
         for v in vars.variables.iter().filter(|v| v.collection == c.id) {
+            if v.kind == VariableType::Easing {
+                warnings.push(format!("`{}` was left out: design tokens have no easing type", v.name));
+                continue;
+            }
             let value_in = |m: &Mode| -> Option<Value> {
                 let flat = flattener.value(v, &m.id, v.value_or_first(&m.id)?)?;
                 // A reference out of the file's tokens would dangle: it is written as what it shows.
@@ -71,7 +75,7 @@ pub fn export(
                 VariableType::Color => Some("color"),
                 VariableType::Number if unitless(v) => Some("number"),
                 VariableType::Number => Some("dimension"),
-                VariableType::String | VariableType::Boolean => None,
+                VariableType::String | VariableType::Boolean | VariableType::Easing => None,
             };
             if let Some(ty) = ty {
                 token.insert("$type".into(), json!(ty));
@@ -91,7 +95,7 @@ pub fn export(
             match v.kind {
                 VariableType::String => _ = ext.insert("type".into(), json!("string")),
                 VariableType::Boolean => _ = ext.insert("type".into(), json!("boolean")),
-                VariableType::Color | VariableType::Number => {}
+                VariableType::Color | VariableType::Number | VariableType::Easing => {}
             }
             if !ext.is_empty() {
                 token.insert("$extensions".into(), json!({ EXTENSION: ext }));
@@ -153,7 +157,7 @@ fn token_value(vars: &Variables, val: &VariableValue, unitless: bool, profile: C
             let path: Vec<String> = std::iter::once(segment(&c.name)).chain(token_path(&t.name)).collect();
             json!(format!("{{{}}}", path.join(".")))
         }
-        VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => return None,
+        VariableValue::Easing(_) | VariableValue::ColorAlpha { .. } | VariableValue::ColorMix { .. } => return None,
     })
 }
 
@@ -174,13 +178,15 @@ fn color_value(c: Color, profile: ColorProfile) -> Value {
     o
 }
 
-/// Whether `v` holds design tokens (an object with a `$value` somewhere) rather than the variables
-/// JSON.
+/// Whether `v` holds design tokens (an object with a `$value` somewhere, or a top-level group that
+/// lists its modes under our extension, as an exported empty collection does) rather than the
+/// variables JSON.
 pub fn is_tokens(v: &Value) -> bool {
     fn has(v: &Value, depth: usize) -> bool {
         depth <= MAX_DEPTH && v.as_object().is_some_and(|o| o.contains_key("$value") || o.values().any(|c| has(c, depth + 1)))
     }
-    has(v, 0)
+    let declares = |g: &Value| g.as_object().and_then(extension).and_then(|e| e.get("modes")).is_some_and(Value::is_array);
+    has(v, 0) || v.as_object().is_some_and(|o| o.iter().any(|(k, g)| !k.starts_with('$') && declares(g)))
 }
 
 /// One token read: where it is and what it holds.
@@ -233,11 +239,17 @@ pub fn import(v: &Value, profile: ColorProfile, default_mode: &dyn Fn(&str) -> O
     let mut vars = Variables::default();
     let mut read = Reader::default();
     let mut w = Warnings::default();
-    let add_collection = |vars: &mut Variables, name: &str, group: Option<&Map<String, Value>>| {
+    // The collections a file declares through our extension (its modes listed), which are kept
+    // even with no variables: an empty collection exported reads back.
+    let mut declared = HashSet::new();
+    let mut add_collection = |vars: &mut Variables, name: &str, group: Option<&Map<String, Value>>| {
         let listed: Vec<&str> = group
             .and_then(|g| extension(g)?.get("modes")?.as_array())
             .map(|m| m.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).collect())
             .unwrap_or_default();
+        if !listed.is_empty() {
+            declared.insert(format!("c{}", vars.collections.len()));
+        }
         let mut seen = BTreeSet::new();
         let mut names: Vec<String> = listed.into_iter().filter(|n| seen.insert(*n)).map(str::to_string).collect();
         if names.is_empty() {
@@ -306,6 +318,8 @@ pub fn import(v: &Value, profile: ColorProfile, default_mode: &dyn Fn(&str) -> O
                     VariableType::Number => number(raw, &mut rems).map(VariableValue::Number),
                     VariableType::String => text(raw).map(VariableValue::String),
                     VariableType::Boolean => raw.as_bool().map(VariableValue::Boolean),
+                    // No token type reads as an easing.
+                    VariableType::Easing => None,
                 },
             };
             match parsed {
@@ -333,6 +347,9 @@ pub fn import(v: &Value, profile: ColorProfile, default_mode: &dyn Fn(&str) -> O
             code_syntax: BTreeMap::new(),
         });
     }
+    // A group whose tokens were all skipped (a file of shadows) adds no collection.
+    let used: HashSet<&str> = vars.variables.iter().map(|v| v.collection.as_str()).collect();
+    vars.collections.retain(|c| declared.contains(&c.id) || used.contains(c.id.as_str()));
     if rems {
         w.push(format!("rem dimensions were read at {REM_PX} px to the rem"));
     }

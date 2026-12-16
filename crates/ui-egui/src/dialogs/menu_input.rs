@@ -5,7 +5,79 @@ use super::{Context, FigApp, Tokens, i18n, json, tr, window};
 pub enum MenuInput {
     Link(String),
     Offset(f64),
+    /// How much Simplify vector simplifies, 0 (least) to 100 (most); see [`simplify_tolerance`].
+    Simplify(f64),
     MoveToPage,
+    /// The frame Motion keys the selected frame's layers towards (`motion.fromStates`).
+    MotionFromStates,
+    /// What to export `page`'s timeline (at `fps`) in the file `doc` (a document uid) as a GIF
+    /// of (`motion.export {format: "gif", node, fps}`): `node`, one of its animated `frames` when
+    /// there are several, and a lower rate when `fps` is faster than a GIF plays.
+    GifExport {
+        doc: u64,
+        page: figcraft_doc::NodeId,
+        fps: u32,
+        frames: Vec<figcraft_doc::NodeId>,
+        node: Option<figcraft_doc::NodeId>,
+    },
+    /// The frame rate to export `page`'s timeline in the file `doc` (a document uid) at as a
+    /// `format` (`mp4`, `webm`) video (`motion.export {format, page, fps}`): the timeline's own to
+    /// start with, which the export leaves as it is; of `node` alone, a top-level frame at its own
+    /// size, when there is one. The browser version has no video encoder.
+    #[cfg(not(target_arch = "wasm32"))]
+    VideoExport {
+        doc: u64,
+        page: figcraft_doc::NodeId,
+        format: &'static str,
+        fps: u32,
+        node: Option<figcraft_doc::NodeId>,
+    },
+}
+
+/// The rates [`MenuInput::GifExport`] offers for a timeline at `fps`: the fastest that keeps whole
+/// frames of it, then the fastest a GIF plays, when that is another.
+pub fn gif_rates(fps: u32) -> Vec<u32> {
+    use figcraft_engine::cmd::animation::{MAX_GIF_FPS, gif_fps_for};
+    let whole = gif_fps_for(fps);
+    if whole == MAX_GIF_FPS { vec![whole] } else { vec![whole, MAX_GIF_FPS] }
+}
+
+/// The selected frame `motion.fromStates` keys from: the one selected layer, when it is a top-level
+/// frame.
+fn state_frame(app: &FigApp) -> Option<figcraft_doc::NodeId> {
+    let doc = app.session.doc().ok()?;
+    match app.session.selection()[..] {
+        [id] if doc.top_level_frame(id) == Some(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// The amount Simplify vector opens with: the tolerance the command uses when given none.
+pub const SIMPLIFY_DEFAULT: f64 = 50.0;
+
+/// The `vector.simplify` tolerance for a Simplify amount from 0 to 100: 0.05 at the least, 0.5 at
+/// the default 50 and 5 at the most, each step scaling it by the same factor so the low end stays
+/// fine-grained. An amount out of range is clamped; one that isn't a number reads as the default.
+pub fn simplify_tolerance(amount: f64) -> f64 {
+    let amount = if amount.is_finite() { amount.clamp(0.0, 100.0) } else { SIMPLIFY_DEFAULT };
+    0.05 * 10f64.powf(amount / 50.0)
+}
+
+/// After `motion.fromStates`: the keyed layers are selected, so the timeline (which lists the
+/// selection) opens on their new tracks, and a toast says what was keyed and how many layers had
+/// no match.
+fn states_keyed(app: &mut FigApp, out: &serde_json::Value) {
+    let count = |k: &str| out[k].as_u64().unwrap_or(0);
+    if out["keyedLayers"].as_array().is_some_and(|ids| !ids.is_empty()) {
+        app.run("select.set", json!({"ids": out["keyedLayers"]}));
+    }
+    crate::motion::set_open(app, true);
+    let keyed = i18n::trf("Layers keyed: {count}", &[("count", &count("layers"))]);
+    let toast = match count("unmatched") {
+        0 => keyed,
+        n => format!("{keyed} · {}", i18n::trf("Without a match: {count}", &[("count", &n)])),
+    };
+    app.toast(toast);
 }
 
 /// Menus and Actions cannot pass a value themselves. Gather it here, then run the regular
@@ -16,10 +88,23 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
     let title = match &input {
         MenuInput::Link(_) => i18n::command("text.link", "Create link"),
         MenuInput::Offset(_) => i18n::command("vector.offset", "Offset path"),
+        MenuInput::Simplify(_) => i18n::command("vector.simplify", "Simplify vector"),
         MenuInput::MoveToPage => i18n::command("object.moveToPage", "Move to page"),
+        MenuInput::MotionFromStates => i18n::command("motion.fromStates", "Keyframes from two states"),
+        MenuInput::GifExport { .. } => tr("Export as GIF").into(),
+        #[cfg(not(target_arch = "wasm32"))]
+        MenuInput::VideoExport { format: "webm", .. } => tr("Export as WebM video").into(),
+        #[cfg(not(target_arch = "wasm32"))]
+        MenuInput::VideoExport { .. } => tr("Export as MP4 video").into(),
     };
     let mut open = true;
     let mut action: Option<(&str, serde_json::Value)> = None;
+    type GifAt = (u64, figcraft_doc::NodeId, Option<figcraft_doc::NodeId>, Option<u32>);
+    let mut gif_at: Option<GifAt> = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    type VideoAt = (u64, figcraft_doc::NodeId, &'static str, u32, Option<figcraft_doc::NodeId>);
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut video_at: Option<VideoAt> = None;
     window(&title, ctx).open(&mut open).show(ctx, |ui| {
         ui.set_width(320.0);
         match &mut input {
@@ -46,6 +131,23 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                     }
                 });
             }
+            MenuInput::Simplify(amount) => {
+                ui.horizontal(|ui| {
+                    let id = egui::Id::unique("menu_input_simplify");
+                    // A double-click on the slider takes it back to the default.
+                    if let Some((v, _)) = crate::widgets::slider(ui, id, 0.0..=100.0, None, Some(*amount), 150.0, tr("Simplify")) {
+                        *amount = v.unwrap_or(SIMPLIFY_DEFAULT);
+                    }
+                    if let Some(crate::widgets::FieldEdit::Set(v) | crate::widgets::FieldEdit::Scrub(v, _)) =
+                        crate::widgets::number_field(ui, id.with("field"), crate::widgets::Lead::None, Some(amount.round()), "", 56.0, 1.0)
+                    {
+                        *amount = if v.is_finite() { v.clamp(0.0, 100.0) } else { SIMPLIFY_DEFAULT };
+                    }
+                    if crate::widgets::button(ui, tr("Simplify"), true, true).clicked() {
+                        action = Some(("vector.simplify", json!({"tolerance": simplify_tolerance(*amount)})));
+                    }
+                });
+            }
             MenuInput::MoveToPage => {
                 let mut choices = 0;
                 if let Ok(ds) = app.session.ds() {
@@ -65,10 +167,104 @@ pub(super) fn menu_input_dialog(app: &mut FigApp, ctx: &Context) {
                     crate::widgets::label(ui, tr("No other pages"), t.text_secondary);
                 }
             }
+            MenuInput::MotionFromStates => match (state_frame(app), app.session.ds()) {
+                (Some(from), Ok(ds)) => {
+                    crate::widgets::label(ui, tr("Animate the selected frame's layers to the frame:"), t.text_secondary);
+                    let frames: Vec<_> = ds.doc.top_frames(ds.page).into_iter().filter(|f| *f != from).collect();
+                    // A page of many frames scrolls instead of growing the dialog past the window.
+                    egui::ScrollArea::vertical().id_salt("motion_from_states").max_height(320.0).show(ui, |ui| {
+                        for to in &frames {
+                            if let Some(node) = ds.doc.node(*to)
+                                && crate::widgets::button(ui, &node.name, false, true).clicked()
+                            {
+                                action = Some(("motion.fromStates", json!({"from": from, "to": to})));
+                            }
+                        }
+                    });
+                    if frames.is_empty() {
+                        crate::widgets::label(ui, tr("No other frames on this page"), t.text_secondary);
+                    }
+                }
+                _ => crate::widgets::label(ui, tr("Select the frame to animate from"), t.text_secondary),
+            },
+            MenuInput::GifExport { doc, page, fps, frames, node } => {
+                // Named from the file the export started in, whichever is in front now.
+                let file = app.session.docs.iter().find(|d| d.uid == *doc).map(|d| &d.doc);
+                let name = |f: figcraft_doc::NodeId| file.and_then(|d| d.node(f)).map_or_else(|| f.0.to_string(), |n| n.name.clone());
+                if frames.len() > 1 {
+                    crate::widgets::label(ui, tr("Frames with animation on this page:"), t.text_secondary);
+                    egui::ScrollArea::vertical().id_salt("gif_export_frames").max_height(240.0).show(ui, |ui| {
+                        for f in frames.iter() {
+                            if crate::widgets::button(ui, &name(*f), *node == Some(*f), true).clicked() {
+                                *node = Some(*f);
+                            }
+                        }
+                    });
+                    // The frame picked, in words as well as the highlight.
+                    let picked = match node {
+                        Some(f) => i18n::trf("Frame to export: {name}", &[("name", &name(*f))]),
+                        None => tr("Pick the frame to export").to_string(),
+                    };
+                    crate::widgets::label(ui, &picked, t.text_secondary);
+                }
+                let chosen = frames.len() <= 1 || node.is_some();
+                let max = figcraft_engine::cmd::animation::MAX_GIF_FPS;
+                let rates = if *fps > max {
+                    let why = i18n::trf(
+                        "A GIF plays at most {max} frames a second, so it can't keep every frame of this {fps} fps timeline. Export it at a lower rate; the frames in between are left out.",
+                        &[("max", &max), ("fps", &*fps)],
+                    );
+                    ui.label(egui::RichText::new(why).color(t.text_secondary));
+                    gif_rates(*fps).into_iter().map(Some).collect()
+                } else {
+                    vec![None]
+                };
+                ui.horizontal(|ui| {
+                    for rate in rates {
+                        let label = match rate {
+                            Some(r) => i18n::trf("Export at {fps} fps", &[("fps", &r)]),
+                            None => tr("Export GIF").to_string(),
+                        };
+                        if crate::widgets::button(ui, &label, true, chosen).clicked() && chosen {
+                            gif_at = Some((*doc, *page, *node, rate));
+                        }
+                    }
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            MenuInput::VideoExport { doc, page, format, fps, node } => {
+                ui.horizontal(|ui| {
+                    let name = tr("Frames per second");
+                    crate::widgets::label(ui, name, t.text_secondary);
+                    let id = egui::Id::unique("menu_input_video_fps");
+                    if let Some(crate::widgets::FieldEdit::Set(v) | crate::widgets::FieldEdit::Scrub(v, _)) =
+                        crate::widgets::number_field(ui, id, crate::widgets::Lead::Named(name), Some(f64::from(*fps)), "", 56.0, 1.0)
+                        && v.is_finite()
+                    {
+                        // The rates `motion.export` takes: whole frames, up to a timeline's fastest.
+                        *fps = v.round().clamp(1.0, f64::from(figcraft_doc::anim::motion::TimelineSettings::MAX_FPS)) as u32;
+                    }
+                    if crate::widgets::button(ui, tr("Export video"), true, true).clicked() {
+                        video_at = Some((*doc, *page, *format, *fps, *node));
+                    }
+                });
+            }
         }
     });
-    if let Some((id, params)) = action {
-        app.run(id, params);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((doc, page, format, fps, node)) = video_at {
+        crate::menus::export_video_at(app, doc, page, format, fps, node);
+        return;
+    }
+    if let Some((doc, page, node, rate)) = gif_at {
+        crate::menus::export_motion_gif_at(app, doc, page, node, rate);
+    } else if let Some((id, params)) = action {
+        let from_states = id == "motion.fromStates";
+        if let Some(out) = app.run(id, params)
+            && from_states
+        {
+            states_keyed(app, &out);
+        }
     } else if open {
         app.ui.menu_input = Some(input);
     }

@@ -1,14 +1,16 @@
 //! Prototype commands: interactions, flows, settings, presenting.
 
+use std::collections::BTreeSet;
+
 use figcraft_doc::proto::{
-    Action, DeviceRotation, Easing, Expr, Flow, Interaction, MAX_DELAY_MS, MAX_EXPR_DEPTH, OverlayPosition, PrototypeSettings, Transition, Trigger,
-    walk_mut,
+    Action, DeviceRotation, Easing, Expr, Flow, Interaction, MAX_DELAY_MS, MAX_DURATION_MS, MAX_EXPR_DEPTH, OverlayPosition, PrototypeSettings,
+    Transition, Trigger, noun, walk_mut,
 };
 use figcraft_doc::{Document, NodeId, NodeKind, VariableValue, Variables};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, ok};
-use crate::params::{boolean, color, f64_of, get, id, num, parse, req_id, req_num, req_targets, string};
+use crate::params::{boolean, color, f64_of, get, id, num, opt_id, parse, req_id, req_num, req_targets, string};
 use crate::{Result, Session, bad, spec};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -16,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.interaction.add",
             "Add interaction",
-            "{id?, trigger? {type: onClick|onHover|onPress|onDrag|mouseEnter|mouseLeave|mouseDown|mouseUp|afterDelay {ms}|keyPress {key (a key or a combination: Shift+K, Ctrl+Alt+Delete; or a controller button: Gamepad A|B|X|Y|LB|RB|LT|RT|View|Menu|LS|RS|Up|Down|Left|Right|Home)}}, action {type: navigate {preserveScroll?}|back|scrollTo {offset? [x, y] (where the layer ends up from the top-left)}|openOverlay {position?, anchor? screen|triggerInside|triggerOutside (default screen; the trigger ones measure the position preset on the layer that opens the overlay: outside puts top presets above it and bottom presets below it, edges lined up), offset? [x, y] (position manual: the overlay's top-left from the top-left of the layer that opens it; without it, right below that layer), close_on_outside? (default true), background?}|swapOverlay|closeOverlay|openUrl {url, openInNewTab? (default true; false opens it in place of the prototype where the viewer's tab can go there: the web build)}|changeTo|setVariable {variable, value | expression (text, e.g. \"count + 1\")}|setVariableMode {collection, mode}|conditional {blocks [{condition? | expression? (text, e.g. \"count >= 3\"), actions}]}, dest?}, actions? [..], dest? (without action: a click-navigate to it), transition? {type: instant|dissolve|smartAnimate|moveIn|moveOut|push|slideIn|slideOut, direction?: left|right|top|bottom}, durationMs? | duration_ms?, easing? linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}, delayMs? | delay_ms? (mouse enter, leave, down and up: how long after the gesture the actions run, up to 600000)} — or {id, dest} for a click-navigate. Returns {index}",
+            "{id?, trigger? {type: onClick|onHover|onPress|onDrag|mouseEnter|mouseLeave|mouseDown|mouseUp|afterDelay {ms}|keyPress {key (a key or a combination: Shift+K, Ctrl+Alt+Delete; or a controller button: Gamepad A|B|X|Y|LB|RB|LT|RT|View|Menu|LS|RS|Up|Down|Left|Right|Home)}|keyRelease {key (as keyPress; fires as it comes back up)}|afterVideoEnds|videoTime {secs} (both on a layer with a video fill; each time round when it loops)}, action {type: navigate {preserveScroll?}|back|scrollTo {offset? [x, y] (where the layer ends up from the top-left)}|openOverlay {position?, anchor? screen|triggerInside|triggerOutside (default screen; the trigger ones measure the position preset on the layer that opens the overlay: outside puts top presets above it and bottom presets below it, edges lined up), offset? [x, y] (position manual: the overlay's top-left from the top-left of the layer that opens it; without it, right below that layer), close_on_outside? (default true), background?}|swapOverlay|closeOverlay|openUrl {url, openInNewTab? (default true; false opens it in place of the prototype where the viewer's tab can go there: the web build)}|changeTo|setVariable {variable, value | expression (text, e.g. \"count + 1\")}|setVariableMode {collection, mode}|conditional {blocks [{condition? | expression? (text, e.g. \"count >= 3\"), actions}]}|video {dest (a layer with a video fill), op playPause|play|pause|muteUnmute|mute|unmute|skipForward|skipBackward|skipTo, secs? (how far a skip goes, or where skipTo goes; 0–86400)} (mute is state only: FigCraft plays videos without sound), dest?}, actions? [..], dest? (without action: a click-navigate to it), transition? {type: instant|dissolve|smartAnimate|moveIn|moveOut|push|slideIn|slideOut, direction?: left|right|top|bottom}, durationMs? | duration_ms?, easing? linear|easeIn|easeOut|easeInOut|easeInBack|easeOutBack|easeInOutBack|gentle|quick|bouncy|slow|{customBezier {x1, y1, x2, y2}}|{customSpring {mass, stiffness, damping}}, delayMs? | delay_ms? (mouse enter, leave, down and up: how long after the gesture the actions run; keyPress: how long the key must be held before it fires, a release sooner cancels it; keyRelease: fires only when the key was held at least this long; up to 600000)} — or {id, dest} for a click-navigate. The first wire between two screens not yet in a prototype (no flow starts at them, no wire leads from or to them) starts a flow at the screen it leads from. Returns {index, flow? {name, start} (the flow it started)}",
             true,
             add
         ),
@@ -30,11 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         spec!("proto.interaction.remove", "Remove interaction", "{id?, index}", true, |s, p| {
             let cmd = "proto.interaction.remove";
-            let k = req_num(cmd, p, "index")?;
-            if !(0.0..1e9).contains(&k) || k.fract() != 0.0 {
-                return Err(bad(cmd, "`index` must be a whole number in 0..1e9"));
-            }
-            let k = k as usize;
+            let k = index(cmd, p)?;
             let mut hit = false;
             for i in req_targets(cmd, s, p)? {
                 let n = s.doc_mut()?.get_mut(i)?;
@@ -51,9 +49,16 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.interaction.set",
             "Edit interaction",
-            "{id?, index, interaction? {..} (replaces it whole), trigger?, action? (first action), actions?, transition?, durationMs? | duration_ms?, easing?, delayMs? | delay_ms?}  patch fields on top of the current interaction (or of interaction)",
+            "{id?, index, interaction? {..} (replaces it whole), trigger?, action? (first action), actions?, transition?, durationMs? | duration_ms?, easing?, delayMs? | delay_ms?}  patch fields on top of the current interaction (or of interaction); a duration, easing or delay given here replaces the variable bound to it",
             true,
             set
+        ),
+        spec!(
+            "proto.interaction.bind",
+            "Bind variable to interaction timing",
+            "{id?, index, field duration|delay|easing, variable (name or id; null unbinds)}  duration and delay take a number variable (milliseconds), easing an easing variable; the interaction takes the variable's value in its layer's modes, so a mode change (in the file or by a prototype action) re-times it",
+            true,
+            bind
         ),
         spec!("proto.flow.add", "Add flow starting point", "{start? (top-level frame id; default selection), name?}", true, |s, p| {
             let cmd = "proto.flow.add";
@@ -63,26 +68,10 @@ pub fn specs() -> Vec<CommandSpec> {
             if doc.top_level_frame(start) != Some(start) {
                 return Err(bad(cmd, "a flow starts at a top-level frame"));
             }
-            let flows = match &doc.get(page)?.kind {
-                NodeKind::Page { flows, .. } => flows.clone(),
-                _ => vec![],
-            };
-            if let Some(f) = flows.iter().find(|f| f.start == start) {
-                return Ok(json!({"name": f.name, "start": start}));
-            }
-            let name = string(p, "name").filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
-                let mut k = flows.len() + 1;
-                while flows.iter().any(|f| f.name == format!("Flow {k}")) {
-                    k += 1;
-                }
-                format!("Flow {k}")
-            });
-            if let NodeKind::Page { flows, .. } = &mut doc.get_mut(page)?.kind {
-                flows.push(Flow { name: name.clone(), start, description: String::new() });
-            }
+            let name = start_flow(doc, page, start, string(p, "name"))?;
             Ok(json!({"name": name, "start": start}))
         }),
-        spec!("proto.flow.rename", "Rename flow", "{start, name?, description?}", true, |s, p| {
+        spec!("proto.flow.rename", "Rename flow", "{start, name?, description?, formatted?: the description is Markdown}", true, |s, p| {
             let cmd = "proto.flow.rename";
             let start = req_id(cmd, p, "start")?;
             let name = string(p, "name").map(|n| n.trim().to_string());
@@ -99,6 +88,9 @@ pub fn specs() -> Vec<CommandSpec> {
             if let Some(d) = desc {
                 f.description = d;
             }
+            if let Some(on) = boolean(p, "formatted") {
+                f.formatted = on;
+            }
             ok()
         }),
         spec!("proto.flow.remove", "Remove flow", "{start}", true, |s, p| {
@@ -112,16 +104,20 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "proto.settings",
             "Prototype settings",
-            "{device? (a device name, \"Custom size\" or \"None\"; any case; another name is refused with the list), background?, rotation? portrait|landscape (or 0|90; phones and tablets turn), color? (one of the device's colours by name), width?, height? (the custom size's screen, 1–10000 points; picks \"Custom size\"), responsive? bool (frames resize to the screen and their constraints and auto layout respond)} → the page's settings after the call (none given: reads them)",
+            "{page? (page id; default: the page on screen), device? (a device name, \"Custom size\" or \"None\"; any case; another name is refused with the list), background?, rotation? portrait|landscape (or 0|90; phones and tablets turn), color? (one of the device's colours by name), width?, height? (the custom size's screen, 1–10000 points; picks \"Custom size\"), responsive? bool (frames resize to the screen and their constraints and auto layout respond)} → the page's settings after the call (none given: reads them)",
             true,
             settings
         ),
         spec!(
             "proto.present",
             "Present",
-            "{start? (frame id; default: the selected frame, else the first flow, else the first frame), link? (a prototype link, `figcraft://present/<frame id>` as proto.link gives it: starts at its frame)}",
+            "{start? (frame id; default: the selected frame, else the first flow, else the first frame), link? (a prototype link, `figcraft://present/<frame id>` as proto.link gives it: starts at its frame), window? (true: in an OS window of its own beside the editor, which stays usable and the prototype follows its edits; closing the window ends it; where the app can't open another window it presents in a tab, and says so; default false)}",
             false,
-            |s, p| { open_player(s, p, "proto.present", "present") }
+            |s, p| {
+                let start = start_frame(s, p, "proto.present")?;
+                s.request_ui("present", json!({"start": start, "window": boolean(p, "window").unwrap_or(false)}));
+                Ok(json!({"start": start}))
+            }
         ),
         spec!(
             "proto.link",
@@ -218,7 +214,12 @@ fn settings_json(ps: &PrototypeSettings) -> Value {
 /// the call, so a call without parameters reads them.
 fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "proto.settings";
-    let page = s.page()?;
+    // Another page of the file than the one on screen (a presentation in a window of its own plays
+    // one) changes without the editor's page or selection moving.
+    let page = match opt_id(cmd, p, "page")? {
+        Some(page) => page,
+        None => s.page()?,
+    };
     let bg = color(p, "background");
     let dev = match p.get("device") {
         None | Some(Value::Null) => None,
@@ -340,12 +341,6 @@ pub fn parse_present_link(s: &str) -> Option<NodeId> {
 }
 
 /// Ask the UI to present (full screen or in the preview pane) from [`start_frame`].
-fn open_player(s: &mut Session, p: &Value, cmd: &str, ui: &str) -> Result<Value> {
-    let start = start_frame(s, p, cmd)?;
-    s.request_ui(ui, json!({"start": start}));
-    Ok(json!({"start": start}))
-}
-
 /// The frame a presentation starts at: `link`'s or `start`'s top-level frame, else the selected
 /// frame, else the page's first flow, else its first frame.
 fn start_frame(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
@@ -370,6 +365,79 @@ fn start_frame(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
     })
 }
 
+/// Start a flow at top-level frame `start` of `page`, named `name` (blank or none: the first unused
+/// "Flow N"); a flow already starting there stays as it is. Returns the flow's name. A new flow's
+/// description is formatted (it has nothing written before formatting to keep as it is).
+pub(super) fn start_flow(doc: &mut Document, page: NodeId, start: NodeId, name: Option<String>) -> Result<String> {
+    let NodeKind::Page { flows, .. } = &mut doc.get_mut(page)?.kind else { return Ok(String::new()) };
+    if let Some(f) = flows.iter().find(|f| f.start == start) {
+        return Ok(f.name.clone());
+    }
+    let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+        let mut k = flows.len() + 1;
+        while flows.iter().any(|f| f.name == format!("Flow {k}")) {
+            k += 1;
+        }
+        format!("Flow {k}")
+    });
+    flows.push(Flow { name: name.clone(), start, description: String::new(), formatted: true });
+    Ok(name)
+}
+
+/// The top-level frames `actions` lead to: where they navigate or open or swap an overlay; a
+/// section leads to the frame the player opens in it.
+fn screen_dests<'a>(doc: &'a Document, actions: &'a [Action]) -> impl Iterator<Item = NodeId> + 'a {
+    figcraft_doc::proto::walk(actions)
+        .filter_map(|a| match a {
+            Action::Navigate { dest, .. } | Action::OpenOverlay { dest, .. } | Action::SwapOverlay { dest } => Some(*dest),
+            _ => None,
+        })
+        .filter_map(|d| crate::proto_run::navigate_target(doc, d, &Default::default()))
+        .filter(|f| doc.top_level_frame(*f) == Some(*f))
+}
+
+/// The top-level frames of `page` already in a prototype: a flow starts at them, or a wire leads
+/// from a layer in one to another screen, or into one.
+fn connected_frames(doc: &Document, page: NodeId) -> BTreeSet<NodeId> {
+    let mut out = BTreeSet::new();
+    let Some(pn) = doc.node(page) else { return out };
+    if let NodeKind::Page { flows, .. } = &pn.kind {
+        out.extend(flows.iter().map(|f| f.start));
+    }
+    for i in doc.subtree(page) {
+        let Some(n) = doc.node(i) else { continue };
+        if n.interactions.is_empty() {
+            continue;
+        }
+        let Some(src) = doc.top_level_frame(i) else { continue };
+        for dst in n.interactions.iter().flat_map(|it| screen_dests(doc, &it.actions)).filter(|d| *d != src) {
+            out.extend([src, dst]);
+        }
+    }
+    out
+}
+
+/// When `actions` given to layer `from` make the first wire between two screens that weren't in a
+/// prototype yet, a flow starts at the screen it leads from: the page and that frame. Asked before
+/// the document changes, so an edit that re-points an existing wire starts nothing.
+pub(super) fn new_flow_start(doc: &Document, from: NodeId, actions: &[Action]) -> Option<(NodeId, NodeId)> {
+    let src = doc.top_level_frame(from)?;
+    let to: Vec<NodeId> = screen_dests(doc, actions).filter(|d| *d != src).collect();
+    if to.is_empty() {
+        return None;
+    }
+    let page = doc.page_of(src)?;
+    let linked = connected_frames(doc, page);
+    (!linked.contains(&src) && to.iter().all(|d| !linked.contains(d) && doc.page_of(*d) == Some(page))).then_some((page, src))
+}
+
+/// Start the flow [`new_flow_start`] found, in the command that made the wire so one undo takes
+/// both. Returns `{name, start}` of the flow it started.
+pub(super) fn start_first_flow(doc: &mut Document, start: Option<(NodeId, NodeId)>) -> Result<Option<Value>> {
+    let Some((page, start)) = start else { return Ok(None) };
+    Ok(Some(json!({"name": start_flow(doc, page, start, None)?, "start": start})))
+}
+
 /// Every node an action points at must exist.
 fn check_dests(cmd: &str, s: &Session, it: &Interaction) -> Result<()> {
     check_action_dests(cmd, s.doc()?, &it.actions)
@@ -383,6 +451,7 @@ pub(crate) fn check_action_dests(cmd: &str, doc: &Document, actions: &[Action]) 
         {
             return Err(bad(cmd, format!("destination {d} doesn't exist")));
         }
+        super::proto_video::check_action(cmd, doc, a)?;
     }
     Ok(())
 }
@@ -414,10 +483,56 @@ pub(crate) fn canonical_expr(vars: &Variables, e: &mut Expr, depth: usize) {
 }
 
 fn duration(p: &Value) -> Option<u32> {
-    num(p, "durationMs").or_else(|| num(p, "duration_ms")).map(|d| d.clamp(0.0, 60_000.0) as u32)
+    num(p, "durationMs").or_else(|| num(p, "duration_ms")).map(|d| d.clamp(0.0, f64::from(MAX_DURATION_MS)) as u32)
 }
 
-/// The delay of a mouse enter, leave, down or up trigger (`delayMs`), capped.
+/// The interaction a command names by its place in the layer's list (`index`).
+fn index(cmd: &str, p: &Value) -> Result<usize> {
+    let k = req_num(cmd, p, "index")?;
+    if !(0.0..1e9).contains(&k) || k.fract() != 0.0 {
+        return Err(bad(cmd, "`index` must be a whole number in 0..1e9"));
+    }
+    Ok(k as usize)
+}
+
+/// `proto.interaction.bind`: the variable is checked (it exists and has the type the field takes)
+/// before any layer changes; the field takes its value at once.
+fn bind(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "proto.interaction.bind";
+    let k = index(cmd, p)?;
+    let field = string(p, "field").unwrap_or_default();
+    let kind = Interaction::bindable(&field).ok_or_else(|| bad(cmd, "field: duration|delay|easing"))?;
+    let var = match get(p, "variable") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let doc = s.doc()?;
+            let id = super::variables::resolve_strict(cmd, doc, v.as_str().ok_or_else(|| bad(cmd, "variable: a name or id"))?)?;
+            if doc.variables.get_by_id(&id).is_none_or(|v| v.kind != kind) {
+                return Err(bad(cmd, format!("{field} takes {} variable", noun(kind))));
+            }
+            Some(id)
+        }
+    };
+    let ids = req_targets(cmd, s, p)?;
+    let doc = s.doc_mut()?;
+    let mut hit = BTreeSet::new();
+    for i in ids {
+        let Some(it) = doc.get_mut(i)?.interactions.get_mut(k) else { continue };
+        match &var {
+            Some(v) => it.bound.insert(field.clone(), v.clone()),
+            None => it.bound.remove(&field),
+        };
+        hit.insert(i);
+    }
+    if hit.is_empty() {
+        return Err(bad(cmd, format!("no interaction {k}")));
+    }
+    super::styles::apply_bindings_to(doc, Some(&hit));
+    ok()
+}
+
+/// The delay of a mouse enter, leave, down or up trigger, or the hold time of a key/gamepad press
+/// or release (`delayMs`), capped.
 fn delay(cmd: &str, p: &Value) -> Result<Option<u32>> {
     match get(p, "delayMs").or_else(|| get(p, "delay_ms")) {
         None | Some(Value::Null) => Ok(None),
@@ -428,10 +543,10 @@ fn delay(cmd: &str, p: &Value) -> Result<Option<u32>> {
     }
 }
 
-/// A delay only where it applies (mouse enter, leave, down and up), and a manual offset only on a
-/// manual overlay, within what the player places.
+/// A delay only where it applies (mouse enter, leave, down and up; a hold on key/gamepad press and
+/// release), and a manual offset only on a manual overlay, within what the player places.
 fn settle(it: &mut Interaction) {
-    if it.delay_secs() == 0.0 {
+    if it.delay_secs() == 0.0 && it.hold_secs() == 0.0 {
         it.delay_ms = 0;
     }
     it.delay_ms = it.delay_ms.min(MAX_DELAY_MS);
@@ -456,6 +571,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             duration_ms: duration(p).unwrap_or(300),
             easing: parse(cmd, p, "easing")?.unwrap_or_default(),
             delay_ms: 0,
+            bound: Default::default(),
         }
     } else {
         let trigger: Trigger = parse(cmd, p, "trigger")?.unwrap_or_default();
@@ -465,29 +581,36 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let transition: Transition = parse(cmd, p, "transition")?.unwrap_or_default();
         let easing: Easing = parse(cmd, p, "easing")?.unwrap_or_default();
-        Interaction { trigger, actions, transition, duration_ms: duration(p).unwrap_or(300), easing, delay_ms: 0 }
+        Interaction { trigger, actions, transition, duration_ms: duration(p).unwrap_or(300), easing, delay_ms: 0, bound: Default::default() }
     };
     let mut it = it;
     it.delay_ms = delay(cmd, p)?.unwrap_or(0);
     settle(&mut it);
     check_dests(cmd, s, &it)?;
     let mut index = 0;
+    let mut flow = None;
     for i in req_targets(cmd, s, p)? {
-        let n = s.doc_mut()?.get_mut(i)?;
+        super::proto_video::check_trigger(cmd, s.doc()?, i, &it.trigger)?;
+        let start = new_flow_start(s.doc()?, i, &it.actions);
+        let doc = s.doc_mut()?;
+        let n = doc.get_mut(i)?;
         n.interactions.push(it.clone());
         index = n.interactions.len() - 1;
+        if let Some(f) = start_first_flow(doc, start)? {
+            flow = Some(f);
+        }
     }
-    Ok(json!({"index": index}))
+    let mut out = json!({"index": index});
+    if let Some(f) = flow {
+        out["flow"] = f;
+    }
+    Ok(out)
 }
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "proto.interaction.set";
     let p = &super::proto_actions::with_expressions(cmd, &s.doc()?.variables, p)?;
-    let k = req_num(cmd, p, "index")?;
-    if !(0.0..1e9).contains(&k) || k.fract() != 0.0 {
-        return Err(bad(cmd, "`index` must be a whole number in 0..1e9"));
-    }
-    let k = k as usize;
+    let k = index(cmd, p)?;
     let whole: Option<Interaction> = parse(cmd, p, "interaction")?;
     let trigger: Option<Trigger> = parse(cmd, p, "trigger")?;
     let action: Option<Action> = parse(cmd, p, "action")?;
@@ -515,23 +638,31 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(t) = transition {
             it.transition = t;
         }
+        // A value set here sticks: the variable bound to the field would write its own back.
         if let Some(e) = easing {
             it.easing = e;
+            it.bound.remove("easing");
         }
         if let Some(d) = dur {
             it.duration_ms = d;
+            it.bound.remove("duration");
         }
         if let Some(d) = wait {
             it.delay_ms = d;
+            it.bound.remove("delay");
         }
         settle(&mut it);
         if it.actions.is_empty() {
             return Err(bad(cmd, "an interaction needs an action"));
         }
         check_dests(cmd, s, &it)?;
-        if let Some(slot) = s.doc_mut()?.get_mut(i)?.interactions.get_mut(k) {
+        super::proto_video::check_trigger(cmd, s.doc()?, i, &it.trigger)?;
+        let start = new_flow_start(s.doc()?, i, &it.actions);
+        let doc = s.doc_mut()?;
+        if let Some(slot) = doc.get_mut(i)?.interactions.get_mut(k) {
             *slot = it;
             hit = true;
+            start_first_flow(doc, start)?;
         }
     }
     if !hit {
@@ -615,6 +746,147 @@ mod tests {
     }
 
     #[test]
+    fn key_triggers_keep_a_hold_time_and_reject_a_bad_one() {
+        let mut s = Session::new();
+        let a = frame(&mut s, 0.0);
+        let b = frame(&mut s, 200.0);
+        let release = json!({"type": "keyRelease", "key": "Gamepad A"});
+        s.execute("proto.interaction.add", &json!({"id": a, "trigger": release, "dest": b, "delayMs": 500})).unwrap();
+        let it = s.doc().unwrap().node(a).unwrap().interactions[0].clone();
+        assert_eq!(it.trigger, Trigger::KeyRelease { key: "Gamepad A".into() });
+        assert!(it.hold_secs() > 0.0, "a release keeps its hold time: {it:?}");
+        assert!(figcraft_doc::proto::uses_gamepad(s.doc().unwrap()), "a controller button's release polls controllers too");
+        // Turned into a press, it keeps it; past the cap it is capped.
+        s.execute("proto.interaction.set", &json!({"id": a, "index": 0, "trigger": {"type": "keyPress", "key": "A"}, "delayMs": 1e12})).unwrap();
+        let it = s.doc().unwrap().node(a).unwrap().interactions[0].clone();
+        assert_eq!(it.delay_ms, MAX_DELAY_MS);
+        // Negative, not a number or not finite: refused, and the interaction stays as it was.
+        for bad in [json!(-1), json!("soon"), json!(-0.5)] {
+            assert!(s.execute("proto.interaction.set", &json!({"id": a, "index": 0, "delayMs": bad})).is_err(), "{bad}");
+        }
+        assert_eq!(s.doc().unwrap().node(a).unwrap().interactions[0], it);
+        // A click has no hold: the time goes with the key trigger.
+        s.execute("proto.interaction.set", &json!({"id": a, "index": 0, "trigger": {"type": "onClick"}})).unwrap();
+        assert_eq!(s.doc().unwrap().node(a).unwrap().interactions[0].delay_ms, 0);
+    }
+
+    #[test]
+    fn timing_follows_bound_variables_through_modes_edits_and_reopening() {
+        let mut s = Session::new();
+        let a = frame(&mut s, 0.0);
+        let b = frame(&mut s, 200.0);
+        s.execute("variable.createCollection", &json!({"name": "Motion", "modes": ["Calm", "Lively"]})).unwrap();
+        s.execute("variable.create", &json!({"collection": "Motion", "name": "speed", "type": "number", "values": {"Calm": 800, "Lively": 150}}))
+            .unwrap();
+        s.execute("variable.create", &json!({"collection": "Motion", "name": "curve", "type": "easing", "values": {"Calm": "linear", "Lively": {"customBezier": {"x1": 0.2, "y1": 0.0, "x2": 0.1, "y2": 1.0}}}}))
+            .unwrap();
+        s.execute("proto.interaction.add", &json!({"id": a, "dest": b, "trigger": {"type": "mouseEnter"}, "durationMs": 300})).unwrap();
+        let bind = |s: &mut Session, field: &str, var: Value| {
+            s.execute("proto.interaction.bind", &json!({"id": a, "index": 0, "field": field, "variable": var}))
+        };
+        // The variable must exist and have the type the field takes; the field must be one that binds.
+        assert!(bind(&mut s, "duration", json!("curve")).is_err());
+        assert!(bind(&mut s, "easing", json!("speed")).is_err());
+        assert!(bind(&mut s, "transition", json!("speed")).is_err());
+        assert!(bind(&mut s, "duration", json!("nothing")).is_err());
+        assert!(s.execute("proto.interaction.bind", &json!({"id": a, "index": 3, "field": "duration", "variable": "speed"})).is_err());
+        bind(&mut s, "duration", json!("speed")).unwrap();
+        bind(&mut s, "delay", json!("speed")).unwrap();
+        bind(&mut s, "easing", json!("curve")).unwrap();
+        let it = |s: &Session| s.doc().unwrap().node(a).unwrap().interactions[0].clone();
+        let calm = it(&s);
+        assert_eq!((calm.duration_ms, calm.delay_ms, calm.easing), (800, 800, Easing::Linear), "bound fields take the default mode's values at once");
+        // The frame switches to the other mode: the timing follows.
+        s.execute("variable.setMode", &json!({"collection": "Motion", "mode": "Lively", "ids": [a]})).unwrap();
+        let lively = it(&s);
+        assert!(lively.duration_ms < calm.duration_ms && lively.delay_ms < calm.delay_ms);
+        assert!(matches!(lively.easing, Easing::CustomBezier { .. }));
+        // Editing the variable's value in that mode re-times it too.
+        s.execute("variable.set", &json!({"variable": "speed", "mode": "Lively", "value": 400})).unwrap();
+        assert_eq!(it(&s).duration_ms, 400);
+        // Saved and reopened, the bindings are there and still resolve.
+        let path = std::env::temp_dir().join(format!("figcraft-interaction-bind-{}.figcraft", std::process::id()));
+        s.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+        let mut back = Session::empty();
+        back.execute("file.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let reopened = back.doc().unwrap().node(a).unwrap().interactions[0].clone();
+        assert_eq!(reopened, it(&s));
+        back.execute("variable.setMode", &json!({"collection": "Motion", "mode": "Calm", "ids": [a]})).unwrap();
+        assert_eq!(back.doc().unwrap().node(a).unwrap().interactions[0].duration_ms, 800);
+        // A duration typed in replaces its variable; the others stay bound.
+        s.execute("proto.interaction.set", &json!({"id": a, "index": 0, "durationMs": 120})).unwrap();
+        assert_eq!(it(&s).duration_ms, 120);
+        assert!(!it(&s).bound.contains_key("duration") && it(&s).bound.contains_key("easing"));
+        s.execute("variable.set", &json!({"variable": "speed", "mode": "Lively", "value": 600})).unwrap();
+        assert_eq!(it(&s).duration_ms, 120, "an unbound field keeps its own value");
+        // Deleting a variable keeps the value it gave; unbinding keeps the value too.
+        let shown = it(&s).delay_ms;
+        s.execute("variable.delete", &json!({"variable": "speed"})).unwrap();
+        assert_eq!((it(&s).delay_ms, it(&s).bound.contains_key("delay")), (shown, false));
+        bind(&mut s, "easing", Value::Null).unwrap();
+        assert!(it(&s).bound.is_empty());
+        assert!(matches!(it(&s).easing, Easing::CustomBezier { .. }));
+    }
+
+    /// Two tempos for one number variable: Calm 800, Lively 150.
+    fn speed(s: &mut Session) {
+        s.execute("variable.createCollection", &json!({"name": "Motion", "modes": ["Calm", "Lively"]})).unwrap();
+        s.execute("variable.create", &json!({"collection": "Motion", "name": "speed", "type": "number", "values": {"Calm": 800, "Lively": 150}}))
+            .unwrap();
+    }
+
+    fn timed(s: &mut Session, id: NodeId, trigger: Value) {
+        s.execute("proto.interaction.add", &json!({"id": id, "trigger": trigger, "action": {"type": "back"}})).unwrap();
+        s.execute("proto.interaction.bind", &json!({"id": id, "index": 0, "field": "duration", "variable": "speed"})).unwrap();
+    }
+
+    #[test]
+    fn instances_time_their_interactions_in_their_own_modes_without_overriding() {
+        let mut s = Session::new();
+        speed(&mut s);
+        let card = frame(&mut s, 0.0);
+        let r = s.execute("node.create", &json!({"type": "rectangle", "x": 10, "y": 10, "width": 20, "height": 20, "parent": card})).unwrap();
+        let button = id_of(&r["id"]).unwrap();
+        timed(&mut s, card, json!({"type": "mouseEnter"}));
+        timed(&mut s, button, json!({"type": "onClick"}));
+        let main = id_of(&s.execute("component.create", &json!({"ids": [card]})).unwrap()["id"]).unwrap();
+        let holder = frame(&mut s, 400.0);
+        let inst = id_of(&s.execute("instance.create", &json!({"component": main, "parent": holder})).unwrap()["id"]).unwrap();
+        s.execute("variable.setMode", &json!({"collection": "Motion", "mode": "Lively", "ids": [holder]})).unwrap();
+        let doc = s.doc().unwrap();
+        let copy = doc.node(doc.node(inst).unwrap().children[0]).unwrap();
+        let (calm, lively) = (doc.node(button).unwrap().interactions[0].duration_ms, copy.interactions[0].duration_ms);
+        assert!(lively < calm, "the copy in the instance follows the instance's mode");
+        assert!(!copy.overrides.contains("interactions"), "a mode is no edit of the instance: {:?}", copy.overrides);
+        // An edit of the main's interaction still reaches the instance.
+        s.execute("proto.interaction.set", &json!({"id": button, "index": 0, "easing": "linear"})).unwrap();
+        let doc = s.doc().unwrap();
+        let copy = doc.node(doc.node(inst).unwrap().children[0]).unwrap();
+        assert_eq!((copy.interactions[0].easing, copy.interactions[0].duration_ms), (Easing::Linear, lively));
+        // In the presenter, the instance plays the main's own interaction in the instance's mode.
+        let mut played = doc.clone();
+        crate::proto_run::play_interactions(&mut played);
+        let inherited = &played.node(inst).unwrap().interactions;
+        assert_eq!(inherited.len(), 1, "{inherited:?}");
+        assert_eq!((inherited[0].duration_ms, played.node(main).unwrap().interactions[0].duration_ms), (lively, calm));
+    }
+
+    #[test]
+    fn a_pasted_interaction_whose_variable_is_gone_keeps_its_timing_unbound() {
+        let mut s = Session::new();
+        speed(&mut s);
+        let a = frame(&mut s, 0.0);
+        timed(&mut s, a, json!({"type": "onClick"}));
+        s.execute("edit.copy", &json!({"ids": [a]})).unwrap();
+        s.execute("variable.deleteCollection", &json!({"collection": "Motion"})).unwrap();
+        let r = s.execute("edit.paste", &json!({})).unwrap();
+        let pasted = &s.doc().unwrap().node(id_of(&r["ids"][0]).unwrap()).unwrap().interactions[0];
+        assert!(pasted.bound.is_empty(), "{:?}", pasted.bound);
+        assert_eq!(pasted.duration_ms, 800);
+    }
+
+    #[test]
     fn fractional_index_is_rejected() {
         let mut s = Session::new();
         let a = frame(&mut s, 0.0);
@@ -626,6 +898,69 @@ mod tests {
         let before = s.doc().unwrap().node(a).unwrap().interactions[0].clone();
         assert!(s.execute("proto.interaction.set", &json!({"id": a, "index": 0.5, "easing": "linear"})).is_err());
         assert_eq!(s.doc().unwrap().node(a).unwrap().interactions[0], before);
+    }
+
+    #[test]
+    fn wiring_two_unconnected_screens_starts_a_flow_undone_with_it() {
+        let mut s = Session::new();
+        let [a, b, c, d, e] = [0.0, 200.0, 400.0, 600.0, 800.0].map(|x| frame(&mut s, x));
+        let starts = |s: &Session| page_flows(s).iter().map(|f| f.start).collect::<Vec<_>>();
+        let r = s.execute("proto.interaction.add", &json!({"id": a, "dest": b})).unwrap();
+        assert_eq!(r["flow"]["start"], json!(a));
+        // Extending the prototype from a connected screen starts nothing.
+        let r = s.execute("proto.interaction.add", &json!({"id": b, "dest": c})).unwrap();
+        assert!(r.get("flow").is_none());
+        // A wire from a layer inside a screen counts for that screen.
+        let r = s.execute("node.create", &json!({"type": "rectangle", "parent": d, "x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
+        let button = id_of(&r["id"]).unwrap();
+        s.execute("proto.interaction.add", &json!({"id": button, "dest": e})).unwrap();
+        assert_eq!(starts(&s), [a, d]);
+        assert_ne!(page_flows(&s)[0].name, page_flows(&s)[1].name);
+        // One undo takes the wire and its flow start.
+        assert!(s.undo().unwrap());
+        assert_eq!(starts(&s), [a]);
+        assert!(s.doc().unwrap().node(button).unwrap().interactions.is_empty());
+        // A wire within one screen, or to a screen already in a flow, starts nothing.
+        s.execute("proto.interaction.add", &json!({"id": button, "action": {"type": "scrollTo", "dest": d}})).unwrap();
+        s.execute("proto.interaction.add", &json!({"id": e, "dest": a})).unwrap();
+        assert_eq!(starts(&s), [a]);
+    }
+
+    #[test]
+    fn an_edit_that_makes_the_first_wire_starts_a_flow_undone_with_it() {
+        let mut s = Session::new();
+        let [a, b, c] = [0.0, 200.0, 400.0].map(|x| frame(&mut s, x));
+        let back = json!({"type": "back"});
+        let to = |dest: NodeId| json!({"type": "navigate", "dest": dest});
+        s.execute("proto.interaction.add", &json!({"id": a, "action": back})).unwrap();
+        assert!(page_flows(&s).is_empty(), "Back leads to no screen");
+        s.execute("proto.action.set", &json!({"id": a, "index": 0, "path": [0], "action": to(b)})).unwrap();
+        assert_eq!(page_flows(&s).iter().map(|f| f.start).collect::<Vec<_>>(), [a]);
+        assert!(s.undo().unwrap());
+        assert!(page_flows(&s).is_empty());
+        assert_eq!(s.doc().unwrap().node(a).unwrap().interactions[0].actions, [Action::Back]);
+        // Editing the whole interaction does the same; re-pointing that wire starts nothing more.
+        s.execute("proto.interaction.set", &json!({"id": a, "index": 0, "action": to(b)})).unwrap();
+        s.execute("proto.flow.remove", &json!({"start": a})).unwrap();
+        s.execute("proto.interaction.set", &json!({"id": a, "index": 0, "action": to(c)})).unwrap();
+        assert!(page_flows(&s).is_empty());
+        assert!(s.undo().unwrap() && s.undo().unwrap());
+        assert_eq!(page_flows(&s).iter().map(|f| f.start).collect::<Vec<_>>(), [a]);
+    }
+
+    #[test]
+    fn a_wire_to_a_section_connects_its_screen() {
+        let mut s = Session::new();
+        let [a, b, inner] = [0.0, 200.0, 1000.0].map(|x| frame(&mut s, x));
+        let r = s.execute("node.create", &json!({"type": "section", "x": 900, "y": -100, "width": 400, "height": 400})).unwrap();
+        let section = id_of(&r["id"]).unwrap();
+        s.execute("node.reparent", &json!({"ids": [inner], "parent": section})).unwrap();
+        let r = s.execute("proto.interaction.add", &json!({"id": a, "dest": section})).unwrap();
+        assert_eq!(r["flow"]["start"], json!(a), "a section leads to the screen in it");
+        // Without its flow, A is still wired: a second wire from it starts nothing.
+        s.execute("proto.flow.remove", &json!({"start": a})).unwrap();
+        let r = s.execute("proto.interaction.add", &json!({"id": a, "dest": b})).unwrap();
+        assert!(r.get("flow").is_none() && page_flows(&s).is_empty(), "{r}");
     }
 
     #[test]
@@ -643,6 +978,12 @@ mod tests {
         let flows = page_flows(&s);
         assert_eq!(flows.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Flow 1", "Checkout"]);
         assert_eq!(flows[1].description, "Pay");
+        assert!(flows[1].formatted, "a new flow's description is formatted");
+        s.execute("proto.flow.rename", &json!({"start": b, "formatted": false})).unwrap();
+        assert!(!page_flows(&s)[1].formatted);
+        // Changing the name or the description alone keeps the description's mode.
+        s.execute("proto.flow.rename", &json!({"start": b, "name": "Pay", "description": "**Pay**"})).unwrap();
+        assert!(!page_flows(&s)[1].formatted);
         assert!(s.execute("proto.flow.rename", &json!({"start": b, "name": "  "})).is_err());
         assert!(s.execute("proto.flow.rename", &json!({"start": 4242, "name": "x"})).is_err());
         // Only top-level frames start flows.
@@ -678,6 +1019,34 @@ mod tests {
         assert!(s.execute("proto.preview", &json!({"start": 987_654})).is_err());
         s.execute("proto.closePreview", &json!({})).unwrap();
         assert_eq!(last(&mut s).0, "preview.close");
+    }
+
+    #[test]
+    fn settings_for_another_page_leave_the_page_on_screen_and_its_selection() {
+        let mut s = Session::new();
+        let first = s.page().unwrap();
+        let r = s.execute("page.add", &json!({"name": "Second"})).unwrap();
+        let second = id_of(&r["id"]).unwrap();
+        s.execute("page.select", &json!({"id": second})).unwrap();
+        let a = frame(&mut s, 0.0);
+        s.execute("select.set", &json!({"ids": [a]})).unwrap();
+        let device = |s: &Session, page| match &s.doc().unwrap().node(page).unwrap().kind {
+            NodeKind::Page { prototype, .. } => prototype.device.clone(),
+            _ => String::new(),
+        };
+        let shown = device(&s, second);
+        let r = s.execute("proto.settings", &json!({"page": first, "device": "iPhone 17"})).unwrap();
+        assert_eq!(r["device"], "iPhone 17");
+        assert_eq!(device(&s, first), "iPhone 17");
+        assert_eq!(device(&s, second), shown);
+        let editor = |s: &Session| (s.ds().unwrap().page, s.ds().unwrap().selection.clone());
+        assert_eq!(editor(&s), (second, vec![a]));
+        assert!(s.undo().unwrap());
+        assert_ne!(device(&s, first), "iPhone 17");
+        assert_eq!(editor(&s), (second, vec![a]), "undo leaves the editor where it is");
+        // Only a page takes them.
+        assert!(s.execute("proto.settings", &json!({"page": a, "device": "iPhone 17"})).is_err());
+        assert!(s.execute("proto.settings", &json!({"page": "x"})).is_err());
     }
 
     #[test]

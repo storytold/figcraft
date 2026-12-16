@@ -101,6 +101,44 @@ pub struct StrokeProps {
     /// A brush the stroke is drawn with instead of a plain band (`None`: plain).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brush: Option<Brush>,
+    /// A hand-drawn wobble the stroke follows instead of its path (`None`: the path itself).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic: Option<Box<DynamicStroke>>,
+}
+
+/// A dynamic stroke: the stroke drawn along its path moved from side to side like a hand-drawn
+/// line, by a repeatable (seeded) sequence, so every redraw and export draws the same wobble.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DynamicStroke {
+    /// How often the line changes direction: turns per 100 units of path length, 0.1..100.
+    pub frequency: f64,
+    /// How far the line strays from its path at most, in local units, 0..100.
+    pub wiggle: f64,
+    /// How smoothly it turns, 0..1 (0: sharp zigzags, 1: round curves).
+    pub smoothing: f64,
+}
+
+impl Default for DynamicStroke {
+    fn default() -> Self {
+        Self { frequency: 10.0, wiggle: 2.0, smoothing: 0.5 }
+    }
+}
+
+impl DynamicStroke {
+    pub const MAX_FREQUENCY: f64 = 100.0;
+    pub const MAX_WIGGLE: f64 = 100.0;
+
+    /// Every value in range (NaN: the default).
+    pub fn sanitized(&self) -> Self {
+        let d = Self::default();
+        let c = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        Self {
+            frequency: c(self.frequency, 0.1, Self::MAX_FREQUENCY, d.frequency),
+            wiggle: c(self.wiggle, 0.0, Self::MAX_WIGGLE, d.wiggle),
+            smoothing: c(self.smoothing, 0.0, 1.0, d.smoothing),
+        }
+    }
 }
 
 /// A brush stroke: the stroke drawn with a built-in brush shape (`preset`, an id of
@@ -119,11 +157,15 @@ pub struct Brush {
     /// Scatter: how far copies stray from the path, in stroke weights, 0..4.
     pub scatter: f64,
     pub seed: u32,
+    /// Drawn from the path's end to its start: a stretch shape turned end for end, scatter copies
+    /// laid from the end and pointing back along the path.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reversed: bool,
 }
 
 impl Default for Brush {
     fn default() -> Self {
-        Self { preset: String::new(), spacing: 1.5, size_jitter: 0.0, rotation_jitter: 0.0, scatter: 0.0, seed: 0 }
+        Self { preset: String::new(), spacing: 1.5, size_jitter: 0.0, rotation_jitter: 0.0, scatter: 0.0, seed: 0, reversed: false }
     }
 }
 
@@ -143,6 +185,7 @@ impl Brush {
             rotation_jitter: c(self.rotation_jitter, 0.0, 1.0, 0.0),
             scatter: c(self.scatter, 0.0, 4.0, 0.0),
             seed: self.seed,
+            reversed: self.reversed,
         }
     }
 
@@ -173,6 +216,7 @@ impl Default for StrokeProps {
             dash_cap: None,
             width_profile: None,
             brush: None,
+            dynamic: None,
         }
     }
 }
@@ -192,10 +236,16 @@ impl StrokeProps {
     }
 
     /// The widest the stroke gets anywhere along the path (the weight, scaled by a width profile
-    /// and widened by a brush's reach).
+    /// and widened by a brush's reach and, on both sides, a dynamic stroke's wiggle).
     pub fn max_weight(&self) -> f64 {
+        self.max_weight_at(self.weight)
+    }
+
+    /// [`Self::max_weight`] of a band `weight` wide (one of a rectangle's individual side weights).
+    pub fn max_weight_at(&self, weight: f64) -> f64 {
         let scale = self.profile().map_or(1.0, WidthProfile::max_scale);
-        self.weight * self.brush.as_ref().map_or(scale, |b| b.reach_factor(scale))
+        let wiggle = self.dynamic.as_ref().map_or(0.0, |d| d.sanitized().wiggle);
+        weight * self.brush.as_ref().map_or(scale, |b| b.reach_factor(scale)) + 2.0 * wiggle
     }
 
     /// The miter limit as the angle (degrees) below which joins bevel: limit = 1 / sin(angle / 2),
@@ -606,6 +656,9 @@ pub struct Noise {
     /// Multi: the grains' opacity (0–1).
     pub opacity: f32,
     pub blend: BlendMode,
+    /// Where the grains fall ([`GrainAnchor`]): by the layer's id and box when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<GrainAnchor>,
 }
 
 impl Default for Noise {
@@ -619,6 +672,7 @@ impl Default for Noise {
             secondary: Color::new(1.0, 1.0, 1.0, 0.25),
             opacity: 0.25,
             blend: BlendMode::Normal,
+            anchor: None,
         }
     }
 }
@@ -643,11 +697,14 @@ pub struct Texture {
     /// Keep the texture inside the layer's own pixels.
     #[serde(alias = "clipToShape")]
     pub clip_to_shape: bool,
+    /// Where the grains fall: as [`Noise::anchor`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<GrainAnchor>,
 }
 
 impl Default for Texture {
     fn default() -> Self {
-        Self { size: 0.5, size_y: None, radius: 4.0, clip_to_shape: false }
+        Self { size: 0.5, size_y: None, radius: 4.0, clip_to_shape: false, anchor: None }
     }
 }
 
@@ -655,6 +712,153 @@ impl Texture {
     /// Grain size across and down (document units, sanitised).
     pub fn grain(&self) -> (f64, f64) {
         grain_of(self.size, self.size_y)
+    }
+}
+
+/// Where a noise's or texture's grains fall, kept when applying a repeat copies a layer or moves
+/// its box, so the grain stays as the repeat drew it: the seed (otherwise the layer's id) and the
+/// point of the layer's own space the grain grid counts from (otherwise its top left).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GrainAnchor {
+    pub seed: u32,
+    pub origin: (f64, f64),
+}
+
+impl GrainAnchor {
+    /// The seed of layer `layer`'s grain with `anchor`, and the map to put after the layer's
+    /// transform to place the grain grid.
+    pub fn resolve(anchor: Option<GrainAnchor>, layer: crate::NodeId) -> (u32, figcraft_geom::Affine) {
+        match anchor {
+            Some(a) => {
+                let ok = |v: f64| if v.is_finite() { v } else { 0.0 };
+                (a.seed, figcraft_geom::Affine::translate((-ok(a.origin.0), -ok(a.origin.1))))
+            }
+            None => (layer.0 as u32, figcraft_geom::Affine::IDENTITY),
+        }
+    }
+}
+
+/// The pattern a shader effect draws: a smooth value between its two colours at every point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ShaderPattern {
+    /// Parallel bands, across the layer at the shader's angle.
+    #[default]
+    Waves,
+    /// Rings around the layer's centre.
+    Rings,
+    /// Arms turning round the layer's centre.
+    Swirl,
+    /// Overlapping waves in several directions.
+    Plasma,
+    /// The value the shader's own [`Shader::source`] works out (see [`crate::shader_code`]).
+    Code,
+}
+
+impl ShaderPattern {
+    pub const ALL: [ShaderPattern; 4] = [ShaderPattern::Waves, ShaderPattern::Rings, ShaderPattern::Swirl, ShaderPattern::Plasma];
+    pub fn label(self) -> &'static str {
+        match self {
+            ShaderPattern::Waves => "Waves",
+            ShaderPattern::Rings => "Rings",
+            ShaderPattern::Swirl => "Swirl",
+            ShaderPattern::Plasma => "Plasma",
+            ShaderPattern::Code => "Code",
+        }
+    }
+}
+
+/// A generated pattern over the layer's pixels, from `color` to `secondary`, in the layer's own
+/// coordinates: it moves, turns and scales with the layer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shader {
+    pub pattern: ShaderPattern,
+    /// One period of the pattern (document units).
+    pub scale: f64,
+    /// The pattern's turn about the layer's centre, in degrees clockwise.
+    pub angle: f64,
+    /// Where the pattern is lowest, with its opacity.
+    pub color: Color,
+    /// Where the pattern is highest, with its opacity.
+    pub secondary: Color,
+    pub blend: BlendMode,
+    /// The code a [`ShaderPattern::Code`] shader runs for every pixel.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// Named numbers the code reads.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ShaderParam>,
+}
+
+/// A named number a shader's code reads by name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ShaderParam {
+    pub name: String,
+    pub value: f64,
+}
+
+impl Default for Shader {
+    fn default() -> Self {
+        Self {
+            pattern: ShaderPattern::Waves,
+            scale: 32.0,
+            angle: 0.0,
+            color: Color::new(0.2, 0.3, 1.0, 0.5),
+            secondary: Color::new(1.0, 0.35, 0.6, 0.5),
+            blend: BlendMode::Normal,
+            source: String::new(),
+            params: Vec::new(),
+        }
+    }
+}
+
+impl Shader {
+    /// The smallest and largest period drawn (document units).
+    pub const SCALE_RANGE: (f64, f64) = (0.5, 10_000.0);
+
+    /// The values made safe to draw: the scale within [`Self::SCALE_RANGE`], the angle turned
+    /// into -180–180 and colours sanitised (non-finite numbers at their defaults).
+    pub fn sanitized(&self) -> Shader {
+        let d = Shader::default();
+        let (lo, hi) = Self::SCALE_RANGE;
+        Shader {
+            pattern: self.pattern,
+            scale: if self.scale.is_finite() { self.scale.clamp(lo, hi) } else { d.scale },
+            angle: if self.angle.is_finite() { wrap_degrees(self.angle) } else { d.angle },
+            color: self.color.sanitized(),
+            secondary: self.secondary.sanitized(),
+            blend: self.blend,
+            source: self.source.clone(),
+            params: self
+                .params
+                .iter()
+                .map(|p| ShaderParam { name: p.name.clone(), value: if p.value.is_finite() { p.value } else { 0.0 } })
+                .collect(),
+        }
+    }
+
+    /// A code shader's checked code, or why it can't be drawn (a code shader that can't draws
+    /// nothing); `None` for a built-in pattern.
+    pub fn code(&self) -> Option<Result<crate::ShaderProgram, crate::proto::ExprError>> {
+        (self.pattern == ShaderPattern::Code).then(|| crate::ShaderProgram::compile(&self.source, &self.params))
+    }
+
+    /// The shader with new code whose parameters are the names it reads
+    /// ([`crate::shader_param_names`], at most [`crate::MAX_SHADER_PARAMS`]): a kept name keeps its
+    /// value, a new one starts at 1.
+    pub fn with_source(&self, source: String) -> Shader {
+        let params = crate::shader_param_names(&source)
+            .into_iter()
+            .take(crate::MAX_SHADER_PARAMS)
+            .map(|name| {
+                let value = self.params.iter().find(|p| p.name == name).map_or(1.0, |p| p.value);
+                ShaderParam { name, value }
+            })
+            .collect();
+        Shader { source, params, ..self.clone() }
     }
 }
 
@@ -863,6 +1067,8 @@ pub enum EffectKind {
     Texture(Texture),
     /// The backdrop through curved glass.
     Glass(Glass),
+    /// A generated pattern over the layer.
+    Shader(Shader),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -878,8 +1084,21 @@ fn yes() -> bool {
 }
 
 impl Effect {
+    /// Whether the effect draws anything: it is visible, and a code shader's code can be drawn.
+    pub fn shows(&self) -> bool {
+        self.visible && !matches!(&self.kind, EffectKind::Shader(s) if matches!(s.code(), Some(Err(_))))
+    }
+
+    /// Why a code shader's code can't be drawn, and where, for people (it is kept, and draws
+    /// nothing); `None` for every other effect.
+    pub fn code_problem(&self) -> Option<String> {
+        let EffectKind::Shader(s) = &self.kind else { return None };
+        let err = s.code()?.err()?;
+        Some(format!("Shader code, at character {}: {}. The shader draws nothing until it is fixed", err.at, err.message))
+    }
+
     /// Effect types in the order the Design panel lists them: (label, type name).
-    pub const TYPES: [(&str, &str); 7] = [
+    pub const TYPES: [(&str, &str); 8] = [
         ("Drop shadow", "dropShadow"),
         ("Inner shadow", "innerShadow"),
         ("Layer blur", "layerBlur"),
@@ -887,6 +1106,7 @@ impl Effect {
         ("Noise", "noise"),
         ("Texture", "texture"),
         ("Glass", "glass"),
+        ("Shader", "shader"),
     ];
 
     fn of(kind: EffectKind) -> Self {
@@ -913,6 +1133,9 @@ impl Effect {
     pub fn glass() -> Self {
         Self::of(EffectKind::Glass(Glass::default()))
     }
+    pub fn shader() -> Self {
+        Self::of(EffectKind::Shader(Shader::default()))
+    }
 
     /// A new effect of a type named like `dropShadow`, `drop shadow` or `DROP_SHADOW` (`blur` is
     /// a layer blur), with its defaults.
@@ -925,6 +1148,7 @@ impl Effect {
             "noise" => Self::noise(),
             "texture" => Self::texture(),
             "glass" => Self::glass(),
+            "shader" => Self::shader(),
             _ => return None,
         })
     }
@@ -938,6 +1162,7 @@ impl Effect {
             EffectKind::Noise(_) => "Noise",
             EffectKind::Texture(_) => "Texture",
             EffectKind::Glass(_) => "Glass",
+            EffectKind::Shader(_) => "Shader",
         }
     }
     /// How far outside the node's bounds this effect can paint (a shadow's spread at a sharp
@@ -972,12 +1197,14 @@ impl Effect {
             _ => None,
         }
     }
-    /// The effect's colour (`secondary`: a duo noise's second colour), if it has one.
+    /// The effect's colour (`secondary`: a duo noise's or a shader's second colour), if it has one.
     pub fn color(&self, secondary: bool) -> Option<Color> {
         match (&self.kind, secondary) {
             (EffectKind::DropShadow(s) | EffectKind::InnerShadow(s), false) => Some(s.color),
             (EffectKind::Noise(n), false) => Some(n.color),
             (EffectKind::Noise(n), true) => Some(n.secondary),
+            (EffectKind::Shader(s), false) => Some(s.color),
+            (EffectKind::Shader(s), true) => Some(s.secondary),
             _ => None,
         }
     }
@@ -987,6 +1214,8 @@ impl Effect {
             (EffectKind::DropShadow(s) | EffectKind::InnerShadow(s), false) => Some(&mut s.color),
             (EffectKind::Noise(n), false) => Some(&mut n.color),
             (EffectKind::Noise(n), true) => Some(&mut n.secondary),
+            (EffectKind::Shader(s), false) => Some(&mut s.color),
+            (EffectKind::Shader(s), true) => Some(&mut s.secondary),
             _ => None,
         }
     }
@@ -1455,7 +1684,7 @@ impl ExportSize {
     }
 }
 
-/// Print settings of a PDF export: bleed, printer's marks and CMYK colour.
+/// Print settings of a PDF export: bleed, printer's marks, CMYK colour and its output intent.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PrintSettings {
@@ -1470,6 +1699,9 @@ pub struct PrintSettings {
     pub bleed_marks: bool,
     /// CMYK colour (converted from RGB) instead of RGB.
     pub cmyk: bool,
+    /// With `cmyk`: name the profile of the CMYK conversion as the file's output intent.
+    #[serde(alias = "output_intent")]
+    pub output_intent: bool,
 }
 
 impl PrintSettings {
@@ -1483,6 +1715,11 @@ impl PrintSettings {
     /// The bleed made safe: finite, within `0..=MAX_BLEED`.
     pub fn bleed(&self) -> f64 {
         if self.bleed.is_finite() { self.bleed.clamp(0.0, Self::MAX_BLEED) } else { 0.0 }
+    }
+
+    /// Whether the file gets an output intent: CMYK colour with the option on.
+    pub fn writes_output_intent(&self) -> bool {
+        self.cmyk && self.output_intent
     }
 
     pub fn marks(&self) -> bool {

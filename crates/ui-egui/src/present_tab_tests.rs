@@ -202,3 +202,139 @@ fn cmd_w_closes_the_presentation_tab_and_leaves_its_file_open() {
     assert_eq!(u.app.session.docs.len(), 1, "the file stays open");
     assert!(!u.app.ui.home, "back to its file");
 }
+
+/// The middle of the Design panel's field named `name`.
+fn field(u: &mut Ui, name: &str) -> Pos2 {
+    let all = nodes(u);
+    let n = all.iter().find(|n| n.role() == Role::SpinButton && n.label() == Some(name)).unwrap_or_else(|| panic!("no field {name:?}"));
+    centre(n)
+}
+
+fn arrow_up(u: &mut Ui) {
+    let k = |pressed| egui::Event::Key { key: Key::ArrowUp, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    u.frame(vec![k(true), k(false)]);
+    u.frame(vec![]);
+}
+
+#[test]
+fn a_field_keeps_the_keyboard_over_a_look_at_the_presentation() {
+    let (mut u, a, _, card) = setup();
+    let width = |u: &Ui| u.app.session.doc().unwrap().world_bounds(card).unwrap().width();
+    u.run("proto.present", json!({"start": a}));
+    click(&mut u, FILE_TAB);
+    let p = field(&mut u, "Width");
+    click(&mut u, p);
+    arrow_up(&mut u);
+    let stepped = width(&u);
+    let (tab, _) = present_tab(&u, 1, 0);
+    click(&mut u, tab);
+    assert!(presenting(&u));
+    click(&mut u, FILE_TAB);
+    assert!(!presenting(&u));
+    u.frames(3, Vec::new);
+    assert!(u.ctx.text_edit_focused(), "the field has the keyboard again");
+    arrow_up(&mut u);
+    assert!(width(&u) > stepped, "the arrows go on stepping the field");
+
+    // A click on the canvas still ends the edit, and the presentation does not bring the field back.
+    click(&mut u, pos2(700.0, 600.0));
+    assert!(!u.ctx.text_edit_focused());
+    click(&mut u, tab);
+    click(&mut u, FILE_TAB);
+    u.frames(3, Vec::new);
+    assert!(!u.ctx.text_edit_focused(), "nothing had the keyboard when the presentation came to the front");
+}
+
+#[test]
+fn the_padding_field_steps_on_after_a_look_at_the_presentation() {
+    // #3108: padding adjusted with the arrows, a look at the presentation, then more arrows.
+    let (mut u, a, ..) = setup();
+    u.run("node.set", json!({"id": a, "props": {"layout": "horizontal", "padding": 10}}));
+    u.run("select.set", json!({"ids": [a]}));
+    let left = |u: &Ui| u.app.session.doc().unwrap().node(a).unwrap().layout.clone().unwrap().padding[3];
+    u.run("proto.present", json!({"start": a}));
+    click(&mut u, FILE_TAB);
+    let p = field(&mut u, "Horizontal padding");
+    click(&mut u, p);
+    arrow_up(&mut u);
+    let stepped = left(&u);
+    assert!(stepped > 10.0);
+    let (tab, _) = present_tab(&u, 1, 0);
+    click(&mut u, tab);
+    assert!(presenting(&u));
+    click(&mut u, FILE_TAB);
+    u.frames(3, Vec::new);
+    arrow_up(&mut u);
+    assert!(left(&u) > stepped, "the arrows go on stepping the padding");
+}
+
+#[test]
+fn a_field_keeps_the_keyboard_over_a_presentation_picked_from_the_overflow_menu() {
+    let (mut u, a, ..) = setup();
+    u.run("proto.present", json!({"start": a}));
+    click(&mut u, FILE_TAB);
+    let mut last = None;
+    for k in 0..8 {
+        let page = id(&u.run("page.add", json!({"name": format!("P{k}")})));
+        u.run("page.select", json!({"id": page}));
+        let f = id(&u.run("node.create", json!({"type": "frame", "x": 0, "y": 0, "width": 200, "height": 200})));
+        u.run("proto.present", json!({"start": f}));
+        click(&mut u, FILE_TAB);
+        last = Some(f);
+    }
+    let f = last.unwrap();
+    u.run("select.set", json!({"ids": [f]}));
+    let width = |u: &Ui| u.app.session.doc().unwrap().world_bounds(f).unwrap().width();
+    let p = field(&mut u, "Width");
+    click(&mut u, p);
+    arrow_up(&mut u);
+    let stepped = width(&u);
+    // The first presentation's tab is on the strip too; its entry is the one in the menu below it.
+    click_label(&mut u, "Open presentations");
+    let all = nodes(&mut u);
+    let entry = all
+        .iter()
+        .filter(|n| n.label().is_some_and(|l| l.trim() == "Untitled - Page 1"))
+        .find(|n| n.bounds().is_some_and(|b| b.y0 > 40.0))
+        .expect("the presentation in the menu");
+    click(&mut u, centre(entry));
+    assert!(presenting(&u));
+    click(&mut u, FILE_TAB);
+    u.frames(3, Vec::new);
+    assert!(u.ctx.text_edit_focused(), "the field has the keyboard again");
+    arrow_up(&mut u);
+    assert!(width(&u) > stepped, "the arrows go on stepping the field");
+}
+
+#[test]
+fn a_field_hidden_on_the_way_back_or_for_another_selection_stays_closed() {
+    let (mut u, a, b, _) = setup();
+    u.run("proto.present", json!({"start": a}));
+    click(&mut u, FILE_TAB);
+    let (tab, _) = present_tab(&u, 1, 0);
+    let p = field(&mut u, "Width");
+    click(&mut u, p);
+    arrow_up(&mut u);
+    // The panels are hidden as the design comes back: the field isn't there to take the keyboard,
+    // and when the panels show again it stays closed.
+    click(&mut u, tab);
+    u.run("view.toggleUi", json!({"on": true}));
+    click(&mut u, FILE_TAB);
+    u.frames(3, Vec::new);
+    u.run("view.toggleUi", json!({"on": false}));
+    let editing = |u: &Ui| u.ctx.data(|d| d.get_temp::<String>(egui::Id::unique("lay_w").with("editing")));
+    assert_eq!(editing(&u), None, "the Width field shown again does not open");
+    u.frames(3, Vec::new);
+    assert!(!u.ctx.text_edit_focused(), "the field shown again later does not take the keyboard");
+
+    // Another selection on the way back: its Width field doesn't open either.
+    let p = field(&mut u, "Width");
+    click(&mut u, p);
+    arrow_up(&mut u);
+    click(&mut u, tab);
+    u.run("select.set", json!({"ids": [b]}));
+    click(&mut u, FILE_TAB);
+    u.frames(3, Vec::new);
+    assert!(!u.ctx.text_edit_focused(), "the field edited the card, not this selection");
+    assert_eq!(u.app.session.selection(), vec![b]);
+}

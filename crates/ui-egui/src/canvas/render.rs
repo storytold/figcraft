@@ -18,6 +18,7 @@ pub(super) struct JobKey {
     dots: Option<figcraft_render::Dots>,
     dark_sections: bool,
     pub(super) highlighter_generation: Option<u64>,
+    live: figcraft_render::Live,
 }
 
 /// Whether a finished render goes on screen: an image of the file and page shown (`shown`), and
@@ -40,9 +41,19 @@ pub(crate) fn shows(c: &CanvasState, done: &Done, shown: Option<(u64, NodeId)>) 
     if done.coarse && refined && done.seq <= seq {
         return false;
     }
-    let refined_here =
-        refined && view.zip(c.want_view.as_ref()).is_some_and(|(have, want)| have.scale.to_bits() == want.scale.to_bits() && covers(have, want));
-    !(done.coarse && refined_here)
+    if let Some((have, want)) = view.zip(c.want_view.as_ref())
+        && covers(have, want)
+    {
+        // Zooming back out can overtake a close-up. Keep the whole view on screen
+        // until a render arrives that won't leave holes around its edges.
+        if !covers(&done.view, want) {
+            return false;
+        }
+        if done.coarse && refined && have.scale.to_bits() == want.scale.to_bits() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `outer` shows all of the page that `inner` does.
@@ -71,12 +82,16 @@ pub(super) fn request_render(
     };
     // A dragged layer drawn as a sprite: the render is of the document the drag started from, without it.
     // Motion's preview draws every layer at the playhead, the dragged ones too, so it takes no sprite.
-    let sprite = if preview.is_some() || held.is_some() {
+    // Children of an auto layout frame still gliding ([`super::reflow`]) are drawn from the live
+    // document, which the sprite's start document doesn't show: no sprite until they settle.
+    let gliding = app.session.ds().is_ok_and(|ds| app.canvas.reflow.shown(&ds.doc).is_some());
+    let sprite = if preview.is_some() || held.is_some() || gliding {
         app.canvas.sprite = None;
         None
     } else {
         super::drag_sprite::sync(app, ctx, ppp, max_texture_side)
     };
+    let live = app.motion_live(ctx);
     let Ok(ds) = app.session.ds() else { return };
     let rect = app.canvas.rect;
     let (mut ox, mut oy) = ds.view.origin();
@@ -97,14 +112,27 @@ pub(super) fn request_render(
         // Text being composed with Motion open is evaluated too, or the letters follow the
         // keyboard while the animation stands still until they are committed.
         (None, Some(motion)) => match app.preedit_view() {
-            Some(text) => (Arc::new(figcraft_doc::anim::motion::evaluate(&text.doc, ds.page, app.ui.motion.playhead_ms)), vec![], None),
+            Some(text) => (
+                Arc::new(figcraft_doc::anim::motion::evaluate_measured(
+                    &text.doc,
+                    ds.page,
+                    app.ui.motion.playhead_ms,
+                    &figcraft_engine::cmd::animation::LaidOutText,
+                )),
+                vec![],
+                None,
+            ),
             None => (motion, vec![], None),
         },
         (None, None) => match held {
             Some(base) => (base, vec![], None),
             None => {
                 let (doc, generation) = app.canvas_document(ds);
-                (doc, vec![], generation)
+                // Children of an auto layout frame a drag rearranged glide to their new places.
+                match app.canvas.reflow.shown(&doc) {
+                    Some(glided) => (glided, vec![], generation),
+                    None => (doc, vec![], generation),
+                }
             }
         },
     };
@@ -136,6 +164,7 @@ pub(super) fn request_render(
         dots,
         dark_sections,
         highlighter_generation,
+        live,
     };
     if let Some(previous) = &app.canvas.submitted {
         let previous_origin = (previous.origin.0 as f64 / 1000.0, previous.origin.1 as f64 / 1000.0);
@@ -162,6 +191,7 @@ pub(super) fn request_render(
         dark_sections,
         uid: ds.uid,
         highlighter_generation,
+        live,
         zoom_preview: ds.view.pixel_preview_scale().is_none(),
         at: web_time::Instant::now(),
     };

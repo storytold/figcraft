@@ -228,7 +228,7 @@ pub struct DevItem {
 pub fn dev_mode_allows(id: &str) -> bool {
     const OWN: [&str; 7] = ["annotation.", "dev.", "devMode.", "devResource.", "codeConnect.", "responsive.", "comment."];
     // Edits recorded as one grouped undo step, so their spec says no history of its own.
-    const GROUPED: [&str; 1] = ["data.fill"];
+    const GROUPED: [&str; 3] = ["data.fill", "object.renameFromContent", "vector.generate"];
     match id.strip_prefix("tool.") {
         Some(t) => crate::tools::ToolId::from_id(t).is_some_and(crate::tools::ToolId::works_in_dev_mode),
         None if id == "file.revert" || GROUPED.contains(&id) => false,
@@ -264,7 +264,7 @@ pub fn dev_items(doc: &Document, status: Option<DevStatus>, page: Option<NodeId>
             }
             let Some(n) = doc.node(id) else { continue };
             if !n.dev_status.is_none() && status.is_none_or(|s| s == n.dev_status) && has_status(doc, id) {
-                let changed = n.dev_status == DevStatus::ReadyForDev && n.dev_changed;
+                let changed = n.has_dev_change();
                 out.push(DevItem { id, name: n.name.clone(), page: pg, status: n.dev_status, changed });
             }
             stack.extend(n.children.iter().rev().copied());
@@ -278,7 +278,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "inspect.readyForDev",
             "Ready for dev",
-            "{status?: readyForDev|changed|completed|any (default readyForDev; changed: ready for dev and changed since marked), page? (page id; default every page)} → {items: [{id, name, page, status, changed}]}  frames and sections by handoff status (set it with `node.set {devStatus}`)",
+            "{status?: readyForDev|changed|completed|any (default readyForDev; changed: ready for dev or completed and changed since marked), page? (page id; default every page)} → {items: [{id, name, page, status, changed}]}  frames and sections by handoff status (set it with `node.set {devStatus}`)",
             false,
             |s, p| {
                 let cmd = "inspect.readyForDev";
@@ -286,7 +286,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let changed_only = wanted.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("changed"));
                 let status = match wanted.as_deref() {
                     None => Some(DevStatus::ReadyForDev),
-                    _ if changed_only => Some(DevStatus::ReadyForDev),
+                    _ if changed_only => None,
                     Some(v) if v.eq_ignore_ascii_case("any") || v.eq_ignore_ascii_case("all") => None,
                     Some(v) => Some(
                         DevStatus::ALL
@@ -479,6 +479,11 @@ pub fn properties_with(doc: &Document, id: NodeId, fmt: ColorFormat) -> Vec<Sect
                     pct(g.splay)
                 ),
             ),
+            EffectKind::Shader(s) => prop(
+                "Shader",
+                format!("{} {} {}° {} {}", s.pattern.label(), num(s.scale), num(s.angle), color_text(s.color), color_text(s.secondary)),
+            )
+            .color(s.color),
         })
         .collect();
     if !effects.is_empty() {

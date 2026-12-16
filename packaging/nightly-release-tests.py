@@ -425,7 +425,7 @@ class NightlyInstalledPolicy(unittest.TestCase):
         self.assertIs(type(self.policy["max_artifact_bytes"]), int)
         self.assertTrue(0 < self.policy["max_artifact_bytes"] <= 16 * 1024 ** 3)
 
-    def test_candidate_workflows_can_run_on_main(self):
+    def test_candidate_workflows_run_on_every_main_push(self):
         candidate = self.policy["candidate_policy"]
         self.assertEqual(set(candidate), {"schema", "epoch", "repository", "branch", "required_workflows", "sonar"})
         self.assertEqual(candidate["schema"], "craft-nightly-candidate-policy/v3")
@@ -439,11 +439,10 @@ class NightlyInstalledPolicy(unittest.TestCase):
                 self.assertIs(type(row["workflow_id"]), int)
                 self.assertNotEqual(row["workflow_path"], self.policy["producer_workflow_path"])
                 source = (ROOT / row["workflow_path"]).read_text()
-                # The signer admits a push, schedule or manual run on main, and CI starts by hand.
-                self.assertRegex(source, r"(?m)^  workflow_dispatch:", "a required workflow must be startable on main")
                 push = re.search(r"(?m)^  push:\n((?:    .*\n)+)", source)
-                if push:
-                    self.assertNotRegex(push[1], r"paths", "a path filter would leave candidates without a run")
+                self.assertIsNotNone(push, "a required workflow must run on main pushes")
+                self.assertIn("    branches: [main]\n", push[1])
+                self.assertNotRegex(push[1], r"paths", "a path filter would leave candidates without a run")
                 names = [job["name"] for job in row["jobs"]]
                 self.assertEqual(len(names), len(set(names)))
                 for job in row["jobs"]:

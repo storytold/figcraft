@@ -91,6 +91,7 @@ fn the_dev_mode_canvas_selects_and_pans_but_never_edits() {
     assert_ne!(s.ds().unwrap().view.cx, cx, "panned");
     s.set_tool(ToolId::Comment);
     s.pointer(&ev(PointerKind::Down, 500.0, 500.0)).unwrap();
+    s.pointer(&ev(PointerKind::Up, 500.0, 500.0)).unwrap();
     assert!(s.ui_requests.iter().any(|u| u.kind == "comment.new"));
     // Back in the design: the same drag moves.
     s.tool.dev_mode = false;
@@ -294,9 +295,9 @@ fn ready_frames_edited_after_marking_show_as_changed_until_resolved_or_completed
     assert!(changed(&mut s).is_empty());
     let all = ex(&mut s, "inspect.readyForDev", json!({"status": "any"}));
     assert_eq!(all["items"][0]["changed"], false, "a completed frame isn't changed: {all}");
-    // Completed frames don't turn changed when edited.
+    // Completed frames turn changed when edited too.
     ex(&mut s, "node.set", json!({"id": r, "props": {"width": 80}}));
-    assert!(!s.doc().unwrap().node(a).unwrap().dev_changed);
+    assert_eq!(changed(&mut s), vec!["Login"]);
 }
 
 #[test]

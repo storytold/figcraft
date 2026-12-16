@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::a11y::{self, Region, RowInfo, Tip};
 use crate::i18n::{tr, trf, trn};
 use crate::icons::{self, Icon};
-use crate::theme::{ACCENT, Tokens, regular, semibold};
+use crate::theme::{Tokens, regular, semibold};
 use crate::{FigApp, LeftTab};
 
 pub const ROW: f32 = 32.0;
@@ -49,6 +49,7 @@ pub fn node_icon(doc: &Document, id: NodeId) -> Icon {
     match &n.kind {
         NodeKind::Page { .. } => Icon::Page,
         NodeKind::Frame if figcraft_engine::components::is_slot(doc, id) => Icon::Slot,
+        NodeKind::Frame if n.markdown.is_some() => Icon::Page,
         NodeKind::Frame => {
             if let Some(l) = &n.layout {
                 match l.mode {
@@ -123,6 +124,10 @@ pub fn rail(app: &mut FigApp, ui: &mut Ui) -> bool {
     // Icon libraries are downloaded, so the browser build has none.
     #[cfg(not(target_arch = "wasm32"))]
     items.insert(2, (Icon::Star, tr("Icons"), Some(LeftTab::Icons)));
+    // More shapes, on boards: their shape sets.
+    if app.session.doc().is_ok_and(figcraft_engine::board::is_board) {
+        items.push((Icon::Polygon, tr("Shapes"), Some(LeftTab::Shapes)));
+    }
     if crate::dialogs::plugins_ui::any_docked(app) {
         items.push((Icon::Actions, tr("Plugins"), Some(LeftTab::Plugins)));
     }
@@ -195,6 +200,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
         // Reached only in the browser build, where the tab has no conversation.
         LeftTab::Agent => Some(tr("Agent")),
         LeftTab::Icons => Some(tr("Icons")),
+        LeftTab::Shapes => Some(tr("More shapes")),
         LeftTab::File => None,
     } {
         ui.painter().text(pos2(fx(head.min.x + 16.0), head.min.y + 24.0), align, title, semibold(13.0), t.text);
@@ -248,6 +254,7 @@ pub fn left_panel(app: &mut FigApp, ui: &mut Ui) {
         LeftTab::Icons => {}
         LeftTab::Assets => crate::assets_panel::show(app, ui),
         LeftTab::Plugins => crate::dialogs::plugins_ui::docked(app, ui),
+        LeftTab::Shapes => crate::shapes_panel::show(app, ui),
     }
 }
 
@@ -529,7 +536,12 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 // The gap between rows counts too.
                 && pointer.is_some_and(|p| resp.interact_rect.expand2(vec2(0.0, 3.0)).contains(p))
             {
-                ui.painter().rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(
+                    r,
+                    CornerRadius::same(5),
+                    Stroke::new(2.0, crate::theme::accent_over(&t, t.panel)),
+                    egui::StrokeKind::Inside,
+                );
                 if ui.input(|i| i.pointer.any_released()) {
                     move_to = Some((id, name.clone()));
                 }
@@ -586,6 +598,15 @@ fn pages(app: &mut FigApp, ui: &mut Ui) {
                 if !divider && ui.button(tr("Set as opening page")).clicked() {
                     if !crate::menus::dev_mode_refuses(app, "page.setOpening") {
                         app.run("page.setOpening", json!({"id": id}));
+                    }
+                    ui.close();
+                }
+                // Its components are offered as stickers on boards that use this file as a
+                // library.
+                let stickers = app.session.doc().is_ok_and(|d| d.libraries.stickers.pages.contains(&id));
+                if !divider && crate::right::menu_check(ui, stickers, tr("Offer as board stickers"), "") {
+                    if !crate::menus::dev_mode_refuses(app, "library.setStickers") {
+                        app.run("library.setStickers", json!({"pages": [id], "stickers": !stickers}));
                     }
                     ui.close();
                 }
@@ -671,7 +692,7 @@ fn pages_edge(app: &mut FigApp, ui: &mut Ui, shown: f32) {
     if active {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
-    let (width, colour) = if active { (2.0, ACCENT) } else { (1.0, t.border) };
+    let (width, colour) = if active { (2.0, crate::theme::accent_over(&t, t.panel)) } else { (1.0, t.border) };
     ui.painter().line_segment([line.left_center(), line.right_center()], Stroke::new(width, colour));
     let asked = if resp.double_clicked() {
         Some(None)
@@ -1069,7 +1090,7 @@ fn search_field(ui: &mut Ui, w: f32, id: Id, hint: &str, text: &mut String, open
 }
 
 /// Dragging near the list's top or bottom edge scrolls it, faster closer to the edge.
-fn drag_autoscroll(ui: &mut Ui, dragging: bool) {
+pub(crate) fn drag_autoscroll(ui: &mut Ui, dragging: bool) {
     if dragging && let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
         const EDGE: f32 = 28.0;
         let view = ui.clip_rect();
@@ -1106,8 +1127,9 @@ fn row_color(t: &Tokens, component: bool, shown: bool, normal: Color32, faded: C
     }
 }
 
-/// The pointer `p` over row `rects` = [row, padded row]: the drop zone it shows (-1 above, 0 into,
-/// 1 below), whether holding there should open the collapsed row, and whether the button was released.
+/// The pointer `p` over row `rects` = [row's slot, padded row]: the drop zone it shows (-1 above,
+/// 0 into, 1 below), whether holding there should open the collapsed row, and whether the button
+/// was released.
 fn drop_zone(ui: &mut Ui, p: egui::Pos2, rects: [Rect; 2], x0: f32, id: NodeId, collapsed: bool, n: &figcraft_doc::Node) -> (i8, bool, bool) {
     let [r, rr] = rects;
     let mut open = false;
@@ -1120,13 +1142,24 @@ fn drop_zone(ui: &mut Ui, p: egui::Pos2, rects: [Rect; 2], x0: f32, id: NodeId, 
     } else {
         1
     };
+    // Mid-gap, where the rows' slots meet; the first and last rows' line stays in the list's view.
+    let clip = ui.clip_rect();
     let y = match zone {
         -1 => r.min.y,
         1 => r.max.y,
         _ => r.center().y,
-    };
+    }
+    .clamp(clip.min.y + 1.0, (clip.max.y - 1.0).max(clip.min.y + 1.0));
     if zone == 0 {
-        ui.painter().rect_stroke(rr, CornerRadius::same(5), Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rr,
+            CornerRadius::same(5),
+            Stroke::new(2.0, {
+                let t = Tokens::get(ui.ctx());
+                crate::theme::accent_over(&t, t.panel)
+            }),
+            egui::StrokeKind::Inside,
+        );
         // Holding over a collapsed group or frame opens it, to drop deeper inside.
         if collapsed {
             open = hold_opens(ui, id);
@@ -1398,7 +1431,12 @@ fn paint_row_bg(ui: &Ui, t: &Tokens, rr: Rect, state: [bool; 3], hovered: bool) 
     if selected {
         ui.painter().rect_filled(rr, CornerRadius::same(5), if is_comp { t.component_row } else { t.selected_row });
     } else if !in_selected && hovered {
-        ui.painter().rect_stroke(rr, CornerRadius::same(5), Stroke::new(1.0, if is_comp { t.component } else { ACCENT }), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rr,
+            CornerRadius::same(5),
+            Stroke::new(1.0, if is_comp { t.component } else { crate::theme::accent_over(t, t.panel) }),
+            egui::StrokeKind::Inside,
+        );
     }
 }
 
@@ -1630,10 +1668,18 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
             if resp.drag_started() && !crate::menus::dev_mode_refuses(app, "node.reparent") {
                 ui.data_mut(|d| d.insert_temp(drag_id, row.id));
             }
-            // In the row and in the list's view: a wide row runs on under the canvas (#1904), and a
-            // drag released there lands nowhere.
+            // A row takes drops over its slot: the row and half the gap on each side, so the rows
+            // meet and the gap just above a row drops above it, as in the reference app; the gaps
+            // took no drop at all (#3069). In the list's view: a wide row runs on under the canvas
+            // (#1904), and a drag released there lands nowhere; the first and last slots reach half
+            // a gap past it.
+            let half_gap = (pitch - ROW) / 2.0;
+            let slot = r.expand2(vec2(0.0, half_gap));
             let clip = ui.clip_rect();
-            let over = dragging.is_some() && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p) && clip.contains(p));
+            let in_slot = |p: egui::Pos2| {
+                slot.x_range().contains(p.x) && (slot.min.y..slot.max.y).contains(&p.y) && clip.expand2(vec2(0.0, half_gap)).contains(p)
+            };
+            let over = dragging.is_some() && ui.input(|i| i.pointer.hover_pos()).is_some_and(in_slot);
             // What is inside the dragged layers, and inside an instance, takes no drop.
             refused |= over
                 && (doc.ancestors(row.id).iter().any(|a| moving.contains(a))
@@ -1641,11 +1687,10 @@ fn layers(app: &mut FigApp, ui: &mut Ui) {
             if dragging.is_some()
                 && !blocked(row.id)
                 && let Some(p) = ui.input(|i| i.pointer.hover_pos())
-                && r.contains(p)
-                && clip.contains(p)
+                && in_slot(p)
             {
                 let collapsed = row.has_kids && !app.ui.expanded.contains(&row.id);
-                let (zone, open, released) = drop_zone(ui, p, [r, rr], x0, row.id, collapsed, n);
+                let (zone, open, released) = drop_zone(ui, p, [slot, rr], x0, row.id, collapsed, n);
                 if open {
                     toggle = Some(row.id);
                 }
