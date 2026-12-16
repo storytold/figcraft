@@ -2111,7 +2111,8 @@ name and sets them this way);
   variables and modes, renames). The Variables editor offers Extend collection on a collection's
   row (this file's or a library's) and marks overridden values, with a reset button.
 - **Update**: `library.updates` lists the components, styles, variable collections and variables
-  with a newer published version; `library.acceptUpdates {ids? (library ids)}` pulls them in,
+  with a newer published version, under each library's name, version and the publisher's
+  `description` of that release, and accepts nothing; `library.acceptUpdates {ids? (library ids)}` pulls them in,
   keeping instance overrides; bound layers, aliases and explicit modes follow the updated values.
 - **Paste between files**: instances copied from another open file (`edit.copy` there, `edit.paste`
   here) follow their mains: library components join (or bring along) this file's copies of the

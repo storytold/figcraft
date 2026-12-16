@@ -237,6 +237,37 @@ fn library_updates_flow(s: &mut Session, lib: &mut Session, k: &Kit, lid: &str, 
     card_inst
 }
 
+/// Reviewing updates shows each library's release note beside its name and version, and leaves
+/// every update pending.
+#[test]
+fn update_review_shows_each_publishers_note() {
+    let d = dir("notes");
+    let mut s = Session::new();
+    let mut libs = Vec::new();
+    for (file, note) in [("alpha.figcraft", "Rounder buttons"), ("beta.figcraft", "New brand blue")] {
+        let path = path_str(&d.join(file));
+        let mut lib = Session::new();
+        let k = kit(&mut lib);
+        let lid = publish_to(&mut lib, &path);
+        ex(&mut s, "library.add", json!({"path": path}));
+        ex(&mut s, "library.place", json!({"library": lid, "component": "Button", "x": 0, "y": 0}));
+        ex(&mut lib, "text.set", json!({"id": k.label, "characters": "Go"}));
+        ex(&mut lib, "library.publish", json!({"description": note}));
+        ex(&mut lib, "file.save", json!({}));
+        libs.push((lid, note));
+    }
+    let review = |s: &mut Session| ex(s, "library.updates", json!({}));
+    let first = review(&mut s);
+    for (lid, note) in &libs {
+        let row = first["libraries"].as_array().unwrap().iter().find(|l| l["id"] == *lid).unwrap_or_else(|| panic!("{lid} listed: {first}"));
+        assert_eq!((row["description"].as_str(), row["version"].as_u64()), (Some(*note), Some(2)), "{row}");
+        assert!(row["name"].as_str().is_some_and(|n| !n.is_empty()), "{row}");
+    }
+    assert_eq!(review(&mut s), first, "reviewing accepts nothing");
+    let doc = s.doc().unwrap();
+    assert!(libs.iter().all(|(lid, _)| doc.libraries.link(lid).map(|l| l.version) == Some(1)), "both revisions stay pending");
+}
+
 /// Detaching an instance of a library component counts it, for the library's analytics: kept with
 /// the file and reported to the library's server with its usage.
 fn detaching_a_library_instance_counts_it(s: &mut Session, d: &std::path::Path, lid: &str, inst: NodeId) {

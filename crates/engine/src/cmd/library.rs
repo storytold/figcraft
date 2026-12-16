@@ -90,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.updates",
             "Library updates",
-            "{}  → the components, styles, variable collections and variables with a newer published version, and variables new to a library collection this file extends (listed without an `id`: no copy yet)",
+            "{}  → per library with updates, its name, version and the publisher's description of the release, and the components, styles, variable collections and variables with a newer published version, and variables new to a library collection this file extends (listed without an `id`: no copy yet)",
             false,
             updates
         ),
@@ -948,6 +948,7 @@ fn updates(s: &mut Session, _p: &Value) -> Result<Value> {
             "id": l.id,
             "name": m.name,
             "version": m.version,
+            "description": m.description,
             "components": p.components.iter().map(|r| json!({"id": r.root, "key": r.key, "name": name(r)})).collect::<Vec<_>>(),
             "styles": rows(&p.styles, &|k| m.style(k).map(|x| x.name.clone())),
             "collections": rows(&p.collections, &|k| m.collection(k).map(|x| x.name.clone())),
