@@ -1569,8 +1569,14 @@ mod tests {
         thumbs.map.get(&(super::Source::Local, id)).cloned().flatten().map(|t| t.id())
     }
 
+    /// The revision the panel's cached listing was built for.
+    fn listed_revision(u: &Ui) -> u64 {
+        u.ctx.data(|d| d.get_temp::<std::sync::Arc<super::Listing>>(egui::Id::unique("asset_listing"))).expect("a cached listing").key.1
+    }
+
     /// Two open files with equal revisions, search and libraries whose components share a node id:
-    /// each file in front lists, draws and places its own component at once.
+    /// each file in front lists, draws and places its own component in the first frame after the
+    /// switch.
     #[test]
     fn switching_files_shows_and_places_the_front_files_components() {
         let mut s = Session::new();
@@ -1578,16 +1584,20 @@ mod tests {
         ok(&mut s, "file.new", json!({}));
         let second = component(&mut s, "Second button", "");
         assert_eq!(first, second, "the files reuse a node id");
-        assert_eq!(s.docs[0].revision, s.docs[1].revision);
         let id = figcraft_doc::NodeId(first.as_u64().unwrap());
         let mut u = Ui::new(s);
         u.app.ui.left_tab = crate::LeftTab::Assets;
-        let mut last_thumb = None;
-        for (index, shown, other) in [(1, "Second button", "First button"), (0, "First button", "Second button")] {
+        u.frame(vec![]);
+        let mut last_thumb = local_thumb(&u, id);
+        for (index, shown, other) in [(0, "First button", "Second button"), (1, "Second button", "First button")] {
+            // Opening and editing bump revisions differently: give the incoming file the revision
+            // the outgoing listing was built for, so only the file tells the two apart.
+            let revision = listed_revision(&u);
             ok(&mut u.app.session, "doc.switch", json!({"index": index}));
-            ok(&mut u.app.session, "select.none", json!({}));
-            u.frame(vec![]);
-            let panel: Vec<_> = texts(&flat(&u.frame_output(vec![]).shapes)).into_iter().filter(|(_, p, _)| p.x < 320.0).collect();
+            u.app.session.docs[index].revision = revision;
+            let shapes = u.frame_output(vec![]).shapes;
+            assert_eq!(listed_revision(&u), revision, "the switch keeps the revision");
+            let panel: Vec<_> = texts(&flat(&shapes)).into_iter().filter(|(_, p, _)| p.x < 320.0).collect();
             assert!(!panel.iter().any(|(t, _, _)| t == other), "{other} is not in front: {panel:?}");
             // The leftmost: the tile's name, not the component's label on the canvas.
             let tile =
@@ -1600,6 +1610,8 @@ mod tests {
             let ds = u.app.session.ds().unwrap();
             let placed = ds.selection.first().and_then(|i| ds.doc.node(*i)).map(|n| n.name.clone());
             assert_eq!(placed.as_deref(), Some(shown), "placing from the panel inserts the front file's component");
+            // The listing catches up with the placement before the next switch.
+            u.frame(vec![]);
         }
     }
 }
