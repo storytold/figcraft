@@ -724,13 +724,24 @@ fn a_refused_publication_changes_neither_library_nor_history() {
     crate::derived::PANIC.with(|p| p.set(false));
     assert!(matches!(r, Err(EngineError::Internal { .. })), "{r:?}");
     assert_eq!(state(&s), before);
-    // A file isn't written while a later step can still refuse the publication.
+    // No file is written, a copy of it neither, while a later step can still refuse the publication.
     let d = dir("publish-batch-save");
     let path = d.join("kit.figcraft");
     let save = json!({"command": "file.saveAs", "params": {"path": path_str(&path)}});
     assert!(s.execute("command.batch", &json!({"commands": [step, save, invalid]})).is_err());
     assert_eq!(state(&s), before);
+    let duplicate = json!({"command": "file.duplicate", "params": {}});
+    assert!(s.execute("command.batch", &json!({"commands": [step, duplicate, save, invalid]})).is_err());
+    assert_eq!(s.docs.len(), 1);
+    assert_eq!(state(&s), before);
     assert!(!path.exists());
+    // An export carries no publication: it goes through.
+    let fig = d.join("kit.fig");
+    let export = json!({"command": "file.saveAs", "params": {"path": path_str(&fig)}});
+    let mut t = Session::new();
+    kit(&mut t);
+    ex(&mut t, "command.batch", json!({"commands": [step, export]}));
+    assert!(fig.exists() && t.ds().unwrap().versions.len() == 1);
     let _ = std::fs::remove_dir_all(&d);
     s.redo().unwrap();
     assert_eq!(node(&s, k.card).name, "Edited");
@@ -746,8 +757,8 @@ fn a_refused_publication_changes_neither_library_nor_history() {
     assert_eq!(state(&s), before);
 }
 
-/// On a branch, a refused batch of publications leaves the branch's history in the main file
-/// as it was too (the next step copies the branch tab's history there): saved, it has none.
+/// On a branch, a refused batch of publications leaves the branch's history and design in the
+/// main file as they were too (the next step copies the branch tab's there): saved, it has none.
 #[test]
 fn a_refused_publication_on_a_branch_leaves_the_branch_history() {
     let d = dir("publish-branch");
@@ -766,6 +777,15 @@ fn a_refused_publication_on_a_branch_leaves_the_branch_history() {
     ex(&mut back, "file.open", json!({"path": path}));
     ex(&mut back, "branch.open", json!({"id": id}));
     assert_eq!(names(&mut back), before);
+    // A refused batch that opened the branch leaves its design without the publication too: the
+    // branch publishes for the first time afterwards.
+    ex(&mut s, "file.close", json!({"index": 1}));
+    let open = json!({"command": "branch.open", "params": {"id": id}});
+    let invalid = json!({"command": "node.set", "params": {"id": 999_999_999, "props": {"name": "Nope"}}});
+    assert!(s.execute("command.batch", &json!({"commands": [open, step, invalid]})).is_err());
+    ex(&mut s, "branch.open", json!({"id": id}));
+    assert_eq!(names(&mut s), before);
+    assert_eq!(ex(&mut s, "library.publish", json!({"description": "Branch note"}))["version"], 1);
     let _ = std::fs::remove_dir_all(&d);
 }
 

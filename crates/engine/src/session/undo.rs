@@ -33,9 +33,18 @@ struct GroupDocCheckpoint {
 pub(crate) struct VersionRollback {
     uid: u64,
     state: crate::doc_state::VersionState,
-    /// On a branch tab: the main file's tab, the branch, its versions there and the main file's
-    /// unsaved-history flag (the next command's branch sync copies the tab's versions in).
-    branch: Option<(u64, String, Vec<figcraft_format::Version>, bool)>,
+    /// On a branch tab: the branch as the main file holds it (the next command's branch sync
+    /// copies the tab's design and versions in).
+    branch: Option<BranchKept>,
+}
+
+/// A branch in its main file's tab `main`, with that file's unsaved-history flag.
+struct BranchKept {
+    main: u64,
+    id: String,
+    head: Arc<Document>,
+    versions: Vec<figcraft_format::Version>,
+    changed: bool,
 }
 
 struct GroupCheckpoint {
@@ -548,18 +557,18 @@ impl Session {
         let ds = self.ds()?;
         let branch = ds.branch_of.clone().and_then(|(main, id)| {
             let m = self.docs.iter().find(|d| d.uid == main)?;
-            let versions = m.branches.iter().find(|b| b.id == id)?.versions.clone();
-            Some((main, id, versions, m.versions_changed))
+            let b = m.branches.iter().find(|b| b.id == id)?;
+            Some(BranchKept { main, head: b.head.clone(), versions: b.versions.clone(), id, changed: m.versions_changed })
         });
         let kept = VersionRollback { uid: ds.uid, state: ds.version_state(), branch };
         self.version_rollback.push(kept);
         Ok(())
     }
 
-    /// A command of the current call added a version to tab `uid`'s file (to its own history or a
-    /// branch's) that a refusal around it can still take back: not one to write to disk yet.
-    pub(crate) fn versions_pending(&self, uid: u64) -> bool {
-        self.version_rollback.iter().any(|k| k.uid == uid || k.branch.as_ref().is_some_and(|b| b.0 == uid))
+    /// A command of the current call published a library that a refusal around it can still take
+    /// back: no file is written yet (any tab may hold it, a copy of the file too).
+    pub(crate) fn versions_pending(&self) -> bool {
+        !self.version_rollback.is_empty()
     }
 
     /// Put back the version histories kept since `mark`, newest first (a command or group failed).
@@ -569,13 +578,13 @@ impl Session {
             if let Some(ds) = self.docs.iter_mut().find(|d| d.uid == kept.uid) {
                 ds.restore_version_state(kept.state);
             }
-            if let Some((main, id, versions, changed)) = kept.branch
-                && let Some(m) = self.docs.iter_mut().find(|d| d.uid == main)
+            if let Some(k) = kept.branch
+                && let Some(m) = self.docs.iter_mut().find(|d| d.uid == k.main)
             {
-                if let Some(b) = m.branches_mut().iter_mut().find(|b| b.id == id) {
-                    b.versions = versions;
+                if let Some(b) = m.branches_mut().iter_mut().find(|b| b.id == k.id) {
+                    (b.head, b.versions) = (k.head, k.versions);
                 }
-                m.versions_changed = changed;
+                m.versions_changed = k.changed;
             }
         }
     }
