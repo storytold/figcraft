@@ -178,6 +178,51 @@ fn add_variant_on_a_lone_component_in_auto_layout_keeps_its_place() {
     healthy(&s);
 }
 
+/// Combining slash-named components keeps their names' choices: the shared leading segment names
+/// the set and the rest become its properties, and one undo gives back the four mains as named.
+#[test]
+fn combining_slash_named_components_keeps_their_choices() {
+    let mut s = Session::new();
+    let names = ["Chip/Small/Quiet", "Chip/Small/Bold", "Chip/Large/Quiet", "Chip/Large/Bold"];
+    let ids: Vec<NodeId> = names.iter().enumerate().map(|(k, n)| component(&mut s, n, k as f64 * 200.0)).collect();
+    let before = s.doc().unwrap().clone();
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": ids})));
+    assert_eq!(sets(&s), 1);
+    assert_eq!(node(&s, set).name, "Chip");
+    let options = crate::components::variant_options(s.doc().unwrap(), set);
+    let values = |p: &str| options.iter().find(|(k, _)| k == p).map(|(_, v)| v.len());
+    assert_eq!((options.len(), values("Property 1"), values("Property 2")), (2, Some(2), Some(2)), "{options:?}");
+    // An instance offers both sizes and both treatments.
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 200})));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Property 1": "Large", "Property 2": "Bold"}}));
+    assert!(matches!(node(&s, i).kind, NodeKind::Instance { component, .. } if component == ids[3]));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Property 1": "Small", "Property 2": "Quiet"}}));
+    assert!(matches!(node(&s, i).kind, NodeKind::Instance { component, .. } if component == ids[0]));
+    healthy(&s);
+    ex(&mut s, "edit.undo", json!({}));
+    ex(&mut s, "edit.undo", json!({}));
+    ex(&mut s, "edit.undo", json!({}));
+    ex(&mut s, "edit.undo", json!({}));
+    assert_eq!(*s.doc().unwrap(), before, "undo gives back the four mains and their names");
+}
+
+/// Slash names that share no leading segment still keep every segment as a value; a name without
+/// a slash leaves the numbered defaults.
+#[test]
+fn slash_names_without_a_shared_segment_or_a_slash() {
+    let mut s = Session::new();
+    let a = component(&mut s, "Small/Quiet", 0.0);
+    let b = component(&mut s, "Large/Bold", 200.0);
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [a, b]})));
+    assert!(!node(&s, set).name.contains('/'), "{}", node(&s, set).name);
+    assert_eq!((node(&s, a).name.as_str(), node(&s, b).name.as_str()), ("Property 1=Small, Property 2=Quiet", "Property 1=Large, Property 2=Bold"));
+    let c = component(&mut s, "Chip/Small", 400.0);
+    let d = component(&mut s, "Plain", 600.0);
+    ex(&mut s, "component.combineVariants", json!({"ids": [c, d]}));
+    assert!(node(&s, d).name.starts_with("Property 1="), "{}", node(&s, d).name);
+    assert!(!node(&s, c).name.contains('/'), "{}", node(&s, c).name);
+}
+
 /// #2182: a set without auto layout keeps its size when a variant grows past it (it is sized only
 /// when variants are combined or added) and clips it. `node.set` says so in `warnings`; with auto
 /// layout on the set, it grows and there is nothing to say.

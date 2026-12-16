@@ -67,15 +67,48 @@ pub fn can_add_variant(doc: &Document, id: NodeId) -> bool {
     }
 }
 
-/// Wrap `ids` (z-sorted main components) in a new component set, naming them "Property 1=Default",
-/// "Property 1=VariantN" unless already in prop=value form, each with the component properties
-/// any of them has. Returns the set.
+/// Split two or more slash-named components ("Chip/Small/Quiet", "Chip/Large/Bold") into the set
+/// name their leading segments share ("Chip", or `None` when they share none) and each one's
+/// variant name from the rest ("Property 1=Small, Property 2=Quiet"). `None` unless every name has
+/// a `/` and none holds `=` or `,`.
+fn slash_variants(names: &[String]) -> Option<(Option<String>, Vec<String>)> {
+    if names.len() < 2 || names.iter().any(|n| !n.contains('/') || n.contains('=') || n.contains(',')) {
+        return None;
+    }
+    let parts: Vec<Vec<&str>> = names.iter().map(|n| n.split('/').map(str::trim).collect()).collect();
+    let first = parts.first()?;
+    // Leave every name at least one segment to be its value.
+    let shortest = parts.iter().map(Vec::len).min()?;
+    let common =
+        first.iter().take(shortest.saturating_sub(1)).enumerate().take_while(|(k, seg)| parts.iter().all(|p| p.get(*k) == Some(*seg))).count();
+    let set_name = (common > 0).then(|| first.iter().take(common).copied().collect::<Vec<_>>().join("/"));
+    let variants = parts
+        .iter()
+        .map(|p| p.iter().skip(common).enumerate().map(|(k, v)| format!("Property {}={v}", k + 1)).collect::<Vec<_>>().join(", "))
+        .collect();
+    Some((set_name, variants))
+}
+
+/// Wrap `ids` (z-sorted main components) in a new component set, each with the component
+/// properties any of them has. Slash-named components become the variants of a set named after
+/// their shared leading segments ([`slash_variants`]); otherwise names not already in prop=value
+/// form become "Property 1=Default", "Property 1=VariantN". Returns the set.
 fn make_variant_set(cmd: &str, doc: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
+    let names: Vec<String> = ids.iter().map(|i| doc.node(*i).map(|n| n.name.clone()).unwrap_or_default()).collect();
+    let slashed = slash_variants(&names);
     let set = wrap_in_set(cmd, doc, ids)?;
-    for (k, i) in ids.iter().enumerate() {
-        let node = doc.get_mut(*i)?;
-        if !node.name.contains('=') {
-            node.name = format!("Property 1={}", if k == 0 { "Default".to_string() } else { format!("Variant{}", k + 1) });
+    if let Some((set_name, variants)) = slashed {
+        let set_name = set_name.unwrap_or_else(|| doc.next_name("Component"));
+        doc.get_mut(set)?.name = set_name;
+        for (i, name) in ids.iter().zip(variants) {
+            doc.get_mut(*i)?.name = name;
+        }
+    } else {
+        for (k, i) in ids.iter().enumerate() {
+            let node = doc.get_mut(*i)?;
+            if !node.name.contains('=') {
+                node.name = format!("Property 1={}", if k == 0 { "Default".to_string() } else { format!("Variant{}", k + 1) });
+            }
         }
     }
     super::props::share_props(doc, ids)?;
