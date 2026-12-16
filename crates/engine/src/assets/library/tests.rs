@@ -965,25 +965,39 @@ fn a_cached_team_library_gives_its_guidelines_when_confined() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// `library.place` given the version that was looked at places nothing once the library was
-/// published again, and places while that version is current.
+/// `library.place` given the content that was looked at (`snapshot`) or its `version` places
+/// nothing once other content was published, even under the same version number (publish, undo,
+/// edit, publish again), nor with a malformed check; it places from the content it was given.
 #[test]
-fn place_refuses_a_version_published_over() {
-    let d = dir("place-version");
+fn place_refuses_content_it_was_not_given() {
+    let d = dir("place-snapshot");
     let lib_path = path_str(&d.join("kit.figcraft"));
     let mut lib = Session::new();
     let k = kit(&mut lib);
     let lid = publish_to(&mut lib, &lib_path);
+    ex(&mut lib, "node.set", json!({"id": k.card.0, "props": {"name": "Panel"}}));
+    let v2 = ex(&mut lib, "library.publish", json!({}))["version"].clone();
+    ex(&mut lib, "file.save", json!({}));
     let mut s = Session::new();
     ex(&mut s, "library.add", json!({"path": lib_path}));
-    let seen = s.load_library(&lib_path).unwrap().manifest.version;
-    ex(&mut lib, "node.set", json!({"id": k.card.0, "props": {"name": "Panel"}}));
-    let now = ex(&mut lib, "library.publish", json!({}))["version"].as_u64().unwrap();
+    let seen = crate::cmd::library::snapshot_tag(&s.load_library(&lib_path).unwrap().doc);
+    lib.undo().unwrap();
+    ex(&mut lib, "node.set", json!({"id": k.card.0, "props": {"name": "Tile"}}));
+    assert_eq!(ex(&mut lib, "library.publish", json!({}))["version"], v2, "the same version number again");
     ex(&mut lib, "file.save", json!({}));
-    let before = s.doc().unwrap().nodes().count();
-    assert!(s.execute("library.place", &json!({"library": lid, "component": k.button.0, "version": seen})).is_err());
-    assert_eq!(s.doc().unwrap().nodes().count(), before, "nothing is placed from a version not looked at");
-    ex(&mut s, "library.place", json!({"library": lid, "component": k.button.0, "version": now}));
-    assert!(s.doc().unwrap().nodes().count() > before);
+    let count = |s: &Session| s.doc().unwrap().nodes().count();
+    let before = count(&s);
+    for check in [json!({"snapshot": seen}), json!({"version": 1}), json!({"version": "2"}), json!({"version": -1}), json!({"snapshot": 7})] {
+        let mut p = json!({"library": lid, "component": k.button.0});
+        p.as_object_mut().unwrap().extend(check.as_object().unwrap().clone());
+        assert!(s.execute("library.place", &p).is_err(), "{p}");
+        assert_eq!(count(&s), before, "{p} placed nothing");
+    }
+    let now = crate::cmd::library::snapshot_tag(&s.load_library(&lib_path).unwrap().doc);
+    ex(&mut s, "library.place", json!({"library": lid, "component": k.button.0, "snapshot": now, "version": v2}));
+    let placed = count(&s);
+    assert!(placed > before);
+    ex(&mut s, "library.place", json!({"library": lid, "component": k.button.0}));
+    assert!(count(&s) > placed, "without a check it places as before");
     let _ = std::fs::remove_dir_all(&d);
 }

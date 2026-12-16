@@ -118,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.place",
             "Place library component",
-            "{library (id, name or path), component (id or name of a published component, set or variant), x?, y? (page point; default the view's centre), version? (place only from this library version: refused, placing nothing, when the library was published again)}",
+            "{library (id, name or path), component (id or name of a published component, set or variant), x?, y? (page point; default the view's centre), version? (place only from this library version), snapshot? (place only from the exact library content this tag names, `cmd::library::snapshot_tag`): either refused, placing nothing, when the library was published again}",
             true,
             place
         ),
@@ -1029,15 +1029,21 @@ fn relink_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"linked": linked, "unlinked": unlinked(s.doc()?), "skipped": skipped}))
 }
 
+/// What exactly library snapshot `doc` holds, as `library.place {snapshot}` takes it: a version
+/// number alone can be published twice (publish, undo, edit, publish again).
+pub fn snapshot_tag(doc: &Document) -> String {
+    figcraft_format::image_hash(&serde_json::to_vec(doc).unwrap_or_default())
+}
+
 fn place(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.place";
+    let version = get(p, "version").map(|v| v.as_u64().ok_or_else(|| bad(cmd, "`version` must be a whole number of 0 or more"))).transpose()?;
+    let snapshot = get(p, "snapshot").map(|v| v.as_str().ok_or_else(|| bad(cmd, "`snapshot` must be a string"))).transpose()?;
     let (link, lib, key) = component_arg(s, cmd, p)?;
     // Checked against the snapshot that is placed from, so nothing published since can slip in.
-    if let Some(v) = get(p, "version").and_then(Value::as_u64)
-        && v != lib.manifest.version
-    {
+    if version.is_some_and(|v| v != lib.manifest.version) || snapshot.is_some_and(|t| t != snapshot_tag(&lib.doc)) {
         return Err(EngineError::Other(format!(
-            "\"{}\" was published again (version {}) since version {v}: look at it again before placing",
+            "\"{}\" was published again (now version {}): look at it again before placing",
             link.name, lib.manifest.version
         )));
     }

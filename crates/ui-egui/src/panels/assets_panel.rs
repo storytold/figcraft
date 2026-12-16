@@ -144,8 +144,6 @@ struct Section {
     name: String,
     builtin: bool,
     doc: Option<Arc<Document>>,
-    /// The published version `doc` is.
-    version: u64,
     error: Option<String>,
     tiles: Vec<Folder>,
     styles: Vec<StyleRow>,
@@ -302,8 +300,7 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64))
     let mut libraries = Vec::new();
     for l in library::listed_links(doc) {
         let builtin = is_builtin_link(&l.path);
-        let mut sec =
-            Section { id: l.id.clone(), name: l.name.clone(), builtin, doc: None, version: 0, error: None, tiles: Vec::new(), styles: Vec::new() };
+        let mut sec = Section { id: l.id.clone(), name: l.name.clone(), builtin, doc: None, error: None, tiles: Vec::new(), styles: Vec::new() };
         match app.session.libraries.cached(&l.path) {
             Some(Ok(lib)) if lib.manifest.id == l.id => {
                 updates += library::pending(doc, lib).count();
@@ -316,7 +313,6 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64))
                 sec.styles =
                     lib.doc.styles.iter().filter(|s| m.style(&s.id).is_some_and(|x| x.published) && matches(&s.name, q)).map(StyleRow::of).collect();
                 sec.doc = Some(lib.doc.clone());
-                sec.version = m.version;
             }
             Some(Ok(lib)) => sec.error = Some(trf("The file now holds another library (\"{name}\")", &[("name", &lib.manifest.name)])),
             Some(Err(e)) => sec.error = Some(e.to_string()),
@@ -733,9 +729,9 @@ fn upright(doc: &Document, id: NodeId) -> Document {
     out
 }
 
-/// Show the variant preview; on Insert, `act` places the chosen variant, which this frame's
-/// `sources` show, and it answers `Some`.
-fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) -> Option<()> {
+/// Show the variant preview; on Insert, `act` places the chosen variant and the snapshot it was
+/// chosen from is returned.
+fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) -> Option<Arc<Document>> {
     let id = Id::unique("asset_preview");
     let opening = matches!(act, Some(Act::Preview(..)));
     let mut p = if let Some(Act::Preview(src, set)) = act {
@@ -807,11 +803,17 @@ fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) 
     let (cancel, insert) = response.inner;
     if cancel || insert || response.should_close() {
         ui.data_mut(|d| d.remove::<Preview>(id));
-        ui.memory_mut(|m| m.request_focus(Id::unique(("asset", &p.tile.0, p.tile.1.0))));
         if insert {
+            // The keyboard goes on to the canvas (`show`), where Undo takes the insertion back.
+            ui.memory_mut(|m| {
+                if let Some(f) = m.focused() {
+                    m.surrender_focus(f);
+                }
+            });
             *act = Some(Act::Place(p.src, p.variant));
-            return Some(());
+            return Some(p.doc);
         }
+        ui.memory_mut(|m| m.request_focus(Id::unique(("asset", &p.tile.0, p.tile.1.0))));
     } else {
         ui.data_mut(|d| d.insert_temp(id, p));
     }
@@ -911,19 +913,19 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let drag = ui.data(|d| d.get_temp::<AssetDrag>(drag_id()));
     let tex = drag.as_ref().and_then(|d| thumbs.map.get(&(d.src.clone(), d.component)).cloned().flatten());
     ui.data_mut(|d| d.insert_temp(Id::unique("asset_thumbs"), thumbs));
-    let previewed = preview(ui, &sources, &mut act).is_some();
+    let shown = preview(ui, &sources, &mut act);
     match act {
         Some(Act::Drag(d)) => ui.data_mut(|m| {
             m.insert_temp(drag_id(), d);
         }),
         Some(Act::Place(src, id)) => {
             let (cx, cy) = app.session.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
-            // From the preview, a library places only the version it showed.
-            let version = match &src {
-                Source::Library(lib) if previewed => listing.libraries.iter().find(|l| l.id == *lib).map(|l| l.version),
-                _ => None,
-            };
-            place(app, &src, id, cx, cy, version);
+            // From the preview, a library places only the content it showed.
+            let snapshot = shown.as_ref().filter(|_| matches!(src, Source::Library(_))).map(|d| figcraft_engine::cmd::library::snapshot_tag(d));
+            place(app, &src, id, cx, cy, snapshot);
+            if shown.is_some() {
+                app.ui.nav.go(crate::a11y::Region::Canvas);
+            }
         }
         Some(Act::Style(src, style)) => apply_style(app, &src, &style),
         Some(Act::Hide(id, on)) => {
@@ -945,13 +947,16 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     drag_feedback(app, ui, &doc, &libs, tex);
 }
 
-/// Place component `id` of `src` centred on page point (`x`, `y`); from a library, only from
-/// `version` when one is given.
-fn place(app: &mut FigApp, src: &Source, id: NodeId, x: f64, y: f64, version: Option<u64>) {
-    let (cmd, params) = match src {
+/// Place component `id` of `src` centred on page point (`x`, `y`); from a library, only from the
+/// content `snapshot` tags when one is given.
+fn place(app: &mut FigApp, src: &Source, id: NodeId, x: f64, y: f64, snapshot: Option<String>) {
+    let (cmd, mut params) = match src {
         Source::Local => ("instance.place", json!({"component": id, "x": x, "y": y})),
-        Source::Library(lib) => ("library.place", json!({"library": lib, "component": id, "x": x, "y": y, "version": version})),
+        Source::Library(lib) => ("library.place", json!({"library": lib, "component": id, "x": x, "y": y})),
     };
+    if let Some(t) = snapshot {
+        params["snapshot"] = json!(t);
+    }
     if !crate::menus::dev_mode_refuses(app, cmd) {
         app.run(cmd, params);
     }
@@ -1721,7 +1726,9 @@ mod tests {
             }
         }
         assert_eq!(links(&u), [second]);
-        assert!(u.app.session.undo().unwrap());
+        // Straight after Insert, without a click elsewhere, the Undo shortcut takes it back.
+        let undo = |pressed| egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        u.frame(vec![undo(true), undo(false)]);
         assert_eq!(u.app.session.doc().unwrap().nodes().count(), before.nodes().count());
     }
 
