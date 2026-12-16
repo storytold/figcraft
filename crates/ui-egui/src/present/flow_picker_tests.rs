@@ -1,9 +1,11 @@
 //! The presenter's flow picker after the file is reopened: a formatted flow description keeps its
 //! numbered steps, wraps inside a narrow window and opens its link through the link notice with
-//! its whole address; one saved without formatting shows exactly as written.
+//! its whole address; one saved without formatting shows exactly as written, and stays plain when
+//! the Prototype panel edits it until the author turns formatting on.
 
 use egui::accesskit::{Node, Role};
-use egui::{Pos2, pos2, vec2};
+use egui::{Event, Pos2, pos2, vec2};
+use figcraft_doc::proto::Flow;
 use figcraft_doc::{NodeId, NodeKind};
 use figcraft_engine::Session;
 use serde_json::{Value, json};
@@ -76,17 +78,54 @@ fn a_formatted_description_reads_and_opens_from_the_picker_after_reopening() {
 #[test]
 fn a_description_saved_without_formatting_shows_as_written_after_reopening() {
     let src = "# Checkout\n\nPay with *any* card: [x](https://example.com)";
-    let (mut u, a) = reopened_with_picker_open(json!({"description": src}), "# Checkout");
+    // As a file from before descriptions could be formatted holds it.
+    let (mut u, a) = reopened_with_picker_open(json!({"description": src, "formatted": false}), "# Checkout");
 
     let all = nodes(&mut u);
     assert!(all.iter().any(|n| text(n) == Some(src)), "the picker shows the text as written, blank line and marks kept");
     assert!(!all.iter().any(|n| n.role() == Role::Link && text(n).is_some_and(|l| l.trim() == "x")), "nothing in it is a link");
 
     // The Prototype panel's summary and its hover read the same text.
+    let f = flow(&u, a);
+    assert!(!f.formatted);
+    assert_eq!(crate::present::flow_description_plain(&f, " "), src);
+}
+
+/// The flow starting at `start`, as the open file holds it.
+fn flow(u: &Ui, start: NodeId) -> Flow {
     let doc = u.app.session.doc().unwrap();
     let page = u.app.session.page().unwrap();
     let Some(NodeKind::Page { flows, .. }) = doc.node(page).map(|n| &n.kind) else { panic!("a page") };
-    let f = flows.iter().find(|f| f.start == a).unwrap();
-    assert!(!f.formatted);
-    assert_eq!(crate::present::flow_description_plain(f, " "), src);
+    flows.iter().find(|f| f.start == start).unwrap().clone()
+}
+
+#[test]
+fn editing_a_plain_description_in_the_panel_keeps_it_plain_until_formatting_is_turned_on() {
+    let src = "# Checkout\n\nPay with *any* card";
+    let mut s = Session::new();
+    let frame = json!({"type": "frame", "name": "A", "x": 0, "y": 0, "width": 393, "height": 852});
+    let a = id(&s.execute("node.create", &frame).unwrap());
+    s.execute("proto.flow.add", &json!({"start": a})).unwrap();
+    s.execute("proto.flow.rename", &json!({"start": a, "description": src, "formatted": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    let mut u = Ui::new(s);
+    u.app.ui.right_tab = crate::RightTab::Prototype;
+    u.frames(3, Vec::new);
+
+    // A routine edit in the description field: type a word, then leave the field.
+    let field = egui::Id::unique(("flow_desc", a)).with("te");
+    u.ctx.memory_mut(|m| m.request_focus(field));
+    u.frame(vec![]);
+    u.frame(vec![Event::Text(" now ".into())]);
+    u.ctx.memory_mut(|m| m.surrender_focus(field));
+    u.frames(2, Vec::new);
+    let f = flow(&u, a);
+    assert!(f.description != src && f.description.contains(src), "the edit was saved: {:?}", f.description);
+    assert!(!f.formatted, "the edit keeps the description plain");
+
+    // The author turns formatting on in the panel.
+    let all = nodes(&mut u);
+    let check = all.iter().find(|n| n.role() == Role::CheckBox && n.label() == Some("Format description")).expect("the Format description box");
+    click(&mut u, centre(check));
+    assert!(flow(&u, a).formatted);
 }

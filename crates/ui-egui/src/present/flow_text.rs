@@ -60,14 +60,26 @@ fn https(url: &str) -> bool {
 /// `inline` cut where its styles start and end.
 fn runs(inline: &MdInline) -> Vec<Run> {
     let chars: Vec<char> = inline.text.chars().collect();
-    let mut cuts: Vec<usize> = inline.spans.iter().flat_map(|s| [s.0, s.1]).chain([0, chars.len()]).filter(|c| *c <= chars.len()).collect();
-    cuts.sort_unstable();
-    cuts.dedup();
-    cuts.windows(2)
-        .filter_map(|w| {
-            let (&a, &b) = (w.first()?, w.get(1)?);
-            let mut run = Run { text: chars.get(a..b)?.iter().collect(), ..Run::default() };
-            for (_, _, style) in inline.spans.iter().filter(|s| s.0 <= a && b <= s.1) {
+    let n = chars.len();
+    // Each span's start and end in order (an end before a start at the same place): one pass
+    // keeps the spans open at each point, which nest, so only a few are open at a time.
+    let mut edges: Vec<(usize, bool, usize)> =
+        inline.spans.iter().enumerate().filter(|(_, s)| s.0 < s.1 && s.1 <= n).flat_map(|(k, s)| [(s.0, true, k), (s.1, false, k)]).collect();
+    edges.sort_unstable();
+    let mut edges = edges.into_iter().peekable();
+    let (mut open, mut out, mut at) = (Vec::new(), Vec::new(), 0);
+    loop {
+        while let Some((_, starts, k)) = edges.next_if(|e| e.0 == at) {
+            if starts {
+                open.push(k);
+            } else {
+                open.retain(|o| *o != k);
+            }
+        }
+        let next = edges.peek().map_or(n, |e| e.0);
+        if next > at {
+            let mut run = Run { text: chars.get(at..next).unwrap_or_default().iter().collect(), ..Run::default() };
+            for style in open.iter().filter_map(|k| inline.spans.get(*k)).map(|s| &s.2) {
                 match style {
                     MdStyle::Strong => run.strong = true,
                     MdStyle::Emphasis => run.emphasis = true,
@@ -76,9 +88,13 @@ fn runs(inline: &MdInline) -> Vec<Run> {
                     MdStyle::Link(_) => {}
                 }
             }
-            Some(run)
-        })
-        .collect()
+            out.push(run);
+        }
+        if next >= n {
+            return out;
+        }
+        at = next;
+    }
 }
 
 /// Flow `f`'s description as plain text: a formatted one's lines (list markers kept) joined by
@@ -189,6 +205,15 @@ mod tests {
         let ls = lines("[x](HTTPS://example.com) [y](https://example.com/Guide_(beta))");
         let links: Vec<_> = runs(&ls[0].inline).into_iter().filter_map(|r| r.link).collect();
         assert_eq!(links, ["HTTPS://example.com", "https://example.com/Guide_(beta)"]);
+    }
+
+    /// Many styled phrases in one paragraph: each becomes its own run, styled alone.
+    #[test]
+    fn many_styled_phrases_each_get_a_run() {
+        let ls = lines(&"**b** i ".repeat(20_000));
+        let rs = runs(&ls[0].inline);
+        assert_eq!(rs.iter().filter(|r| r.strong).count(), 20_000);
+        assert!(rs.iter().all(|r| r.strong == (r.text == "b")));
     }
 
     #[test]

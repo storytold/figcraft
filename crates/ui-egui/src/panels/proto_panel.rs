@@ -721,12 +721,19 @@ fn flow_section(app: &mut FigApp, ui: &mut Ui, doc: &Document, page: NodeId, fra
     }
     if let Some(f) = mine {
         flow_row(app, ui, &f);
-        // Several lines, for step-by-step instructions; one written here is Markdown, formatted
-        // where the flow is presented (one from an older file shows as written until edited).
+        // Several lines, for step-by-step instructions. Editing keeps the description's mode: a
+        // plain one (from an older file) stays as written until the author turns formatting on.
         if let Some(d) = widgets::multiline_field(ui, Id::unique(("flow_desc", frame)), &f.description, tr("Add a description"), 2) {
-            app.run("proto.flow.rename", json!({"start": frame, "description": d, "formatted": true}));
+            app.run("proto.flow.rename", json!({"start": frame, "description": d}));
         }
-        widgets::note(ui, tr("Use **bold**, *italics*, 1. numbered lists and [links](https://…)"), Tokens::get(ui.ctx()).text_secondary);
+        row(ui, 32.0, |ui| {
+            if widgets::checkbox(ui, f.formatted, tr("Format description")) {
+                app.run("proto.flow.rename", json!({"start": frame, "formatted": !f.formatted}));
+            }
+        });
+        if f.formatted {
+            widgets::note(ui, tr("Use **bold**, *italics*, 1. numbered lists and [links](https://…)"), Tokens::get(ui.ctx()).text_secondary);
+        }
     }
 }
 
