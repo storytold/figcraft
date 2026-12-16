@@ -456,15 +456,17 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     let primary_down = ctx.input(|i| i.pointer.primary_down());
     let primary_released = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
     // The press and the release carry their own positions: both in one frame (a quick click or a
-    // slow frame) would otherwise send the press from the hover position the pointer ended at.
-    let (press_pos, release_pos) = ctx.input(|i| {
+    // slow frame) would otherwise send the press from the hover position the pointer ended at. The
+    // release also carries the keys held as the button went up: a key let go later in the same
+    // frame (Alt after an Alt-drag) must not change what the drop does.
+    let (press_pos, release) = ctx.input(|i| {
         let (mut press, mut release) = (None, None);
         for e in &i.events {
-            if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } = e {
+            if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers } = e {
                 if *pressed {
                     press = Some(*pos);
                 } else {
-                    release = Some(*pos);
+                    release = Some((*pos, *modifiers));
                 }
             }
         }
@@ -498,13 +500,14 @@ pub(super) fn input(app: &mut FigApp, ui: &mut Ui, resp: &egui::Response) -> boo
     }
     if let Some(k) = kind {
         let at = if matches!(k, PointerKind::Down) { press_pos.unwrap_or(pos) } else { pos };
-        send(app, k, at, &mods);
+        let release_mods = release.map_or(mods, |(_, m)| m);
+        send(app, k, at, if k == PointerKind::Up { &release_mods } else { &mods });
         // The pointer also let go within this frame (a quick click, or a slow frame): the tools get
         // the release too, so the press's gesture ends — a quick click with a shape tool still
         // draws and returns to Move, and a double-click right after drawing finds the Move tool.
         if matches!(k, PointerKind::Down) && primary_released {
             app.canvas.dragging = false;
-            send(app, PointerKind::Up, release_pos.unwrap_or(pos), &mods);
+            send(app, PointerKind::Up, release.map_or(pos, |(p, _)| p), &release_mods);
         }
     }
     frame_for_ink_hold(app, &ctx);
