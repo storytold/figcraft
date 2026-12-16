@@ -144,6 +144,8 @@ struct Section {
     name: String,
     builtin: bool,
     doc: Option<Arc<Document>>,
+    /// The published version `doc` is.
+    version: u64,
     error: Option<String>,
     tiles: Vec<Folder>,
     styles: Vec<StyleRow>,
@@ -300,7 +302,8 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64))
     let mut libraries = Vec::new();
     for l in library::listed_links(doc) {
         let builtin = is_builtin_link(&l.path);
-        let mut sec = Section { id: l.id.clone(), name: l.name.clone(), builtin, doc: None, error: None, tiles: Vec::new(), styles: Vec::new() };
+        let mut sec =
+            Section { id: l.id.clone(), name: l.name.clone(), builtin, doc: None, version: 0, error: None, tiles: Vec::new(), styles: Vec::new() };
         match app.session.libraries.cached(&l.path) {
             Some(Ok(lib)) if lib.manifest.id == l.id => {
                 updates += library::pending(doc, lib).count();
@@ -313,6 +316,7 @@ fn build_listing(app: &FigApp, doc: &Document, q: &str, key: (u64, String, u64))
                 sec.styles =
                     lib.doc.styles.iter().filter(|s| m.style(&s.id).is_some_and(|x| x.published) && matches(&s.name, q)).map(StyleRow::of).collect();
                 sec.doc = Some(lib.doc.clone());
+                sec.version = m.version;
             }
             Some(Ok(lib)) => sec.error = Some(trf("The file now holds another library (\"{name}\")", &[("name", &lib.manifest.name)])),
             Some(Err(e)) => sec.error = Some(e.to_string()),
@@ -729,20 +733,9 @@ fn upright(doc: &Document, id: NodeId) -> Document {
     out
 }
 
-/// Whether `src` still holds the snapshot `shown` was previewed from: `library.place` reads the
-/// library file again, so a publication saved since the last refresh would place something unseen.
-fn still_shown(app: &mut FigApp, src: &Source, shown: &Arc<Document>) -> bool {
-    let Source::Library(lib) = src else { return true };
-    let Some(path) = app.session.doc().ok().and_then(|d| library::listed_links(d).find(|l| l.id == *lib).map(|l| l.path.clone())) else {
-        return false;
-    };
-    // A file saved moments ago is read again on every load, so the same content can come back anew.
-    app.session.load_library(&path).is_ok_and(|l| Arc::ptr_eq(&l.doc, shown) || *l.doc == **shown)
-}
-
-/// Show the variant preview; on Insert, `act` places the chosen variant and the snapshot it was
-/// chosen from is returned.
-fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) -> Option<Arc<Document>> {
+/// Show the variant preview; on Insert, `act` places the chosen variant, which this frame's
+/// `sources` show, and it answers `Some`.
+fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) -> Option<()> {
     let id = Id::unique("asset_preview");
     let opening = matches!(act, Some(Act::Preview(..)));
     let mut p = if let Some(Act::Preview(src, set)) = act {
@@ -756,10 +749,15 @@ fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) 
         let variant = figcraft_engine::components::default_variant(doc, set)?;
         Preview { tile, src, doc: doc.clone(), set, variant, image: None }
     } else {
-        let p = ui.data(|d| d.get_temp::<Preview>(id))?;
-        if !sources.iter().any(|(s, doc)| *s == p.src && Arc::ptr_eq(doc, &p.doc)) {
-            ui.data_mut(|d| d.remove::<Preview>(id));
-            return None;
+        let mut p = ui.data(|d| d.get_temp::<Preview>(id))?;
+        match sources.iter().find(|(s, _)| *s == p.src) {
+            Some((_, now)) if Arc::ptr_eq(now, &p.doc) => {}
+            // A file saved moments ago is read again on a refresh: the same content, kept on.
+            Some((_, now)) if **now == *p.doc => p.doc = now.clone(),
+            _ => {
+                ui.data_mut(|d| d.remove::<Preview>(id));
+                return None;
+            }
         }
         p
     };
@@ -812,7 +810,7 @@ fn preview(ui: &Ui, sources: &[(Source, Arc<Document>)], act: &mut Option<Act>) 
         ui.memory_mut(|m| m.request_focus(Id::unique(("asset", &p.tile.0, p.tile.1.0))));
         if insert {
             *act = Some(Act::Place(p.src, p.variant));
-            return Some(p.doc);
+            return Some(());
         }
     } else {
         ui.data_mut(|d| d.insert_temp(id, p));
@@ -913,17 +911,19 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     let drag = ui.data(|d| d.get_temp::<AssetDrag>(drag_id()));
     let tex = drag.as_ref().and_then(|d| thumbs.map.get(&(d.src.clone(), d.component)).cloned().flatten());
     ui.data_mut(|d| d.insert_temp(Id::unique("asset_thumbs"), thumbs));
-    let shown = preview(ui, &sources, &mut act);
+    let previewed = preview(ui, &sources, &mut act).is_some();
     match act {
         Some(Act::Drag(d)) => ui.data_mut(|m| {
             m.insert_temp(drag_id(), d);
         }),
-        Some(Act::Place(src, _)) if shown.as_ref().is_some_and(|d| !still_shown(app, &src, d)) => {
-            app.toast(tr("The library changed since the preview opened. Open it again to see the latest version."));
-        }
         Some(Act::Place(src, id)) => {
             let (cx, cy) = app.session.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
-            place(app, &src, id, cx, cy);
+            // From the preview, a library places only the version it showed.
+            let version = match &src {
+                Source::Library(lib) if previewed => listing.libraries.iter().find(|l| l.id == *lib).map(|l| l.version),
+                _ => None,
+            };
+            place(app, &src, id, cx, cy, version);
         }
         Some(Act::Style(src, style)) => apply_style(app, &src, &style),
         Some(Act::Hide(id, on)) => {
@@ -945,11 +945,12 @@ pub fn show(app: &mut FigApp, ui: &mut Ui) {
     drag_feedback(app, ui, &doc, &libs, tex);
 }
 
-/// Place component `id` of `src` centred on page point (`x`, `y`).
-fn place(app: &mut FigApp, src: &Source, id: NodeId, x: f64, y: f64) {
+/// Place component `id` of `src` centred on page point (`x`, `y`); from a library, only from
+/// `version` when one is given.
+fn place(app: &mut FigApp, src: &Source, id: NodeId, x: f64, y: f64, version: Option<u64>) {
     let (cmd, params) = match src {
         Source::Local => ("instance.place", json!({"component": id, "x": x, "y": y})),
-        Source::Library(lib) => ("library.place", json!({"library": lib, "component": id, "x": x, "y": y})),
+        Source::Library(lib) => ("library.place", json!({"library": lib, "component": id, "x": x, "y": y, "version": version})),
     };
     if !crate::menus::dev_mode_refuses(app, cmd) {
         app.run(cmd, params);
@@ -1026,7 +1027,7 @@ fn drag_feedback(app: &mut FigApp, ui: &mut Ui, doc: &Document, libs: &HashMap<S
         ov.swap_target = None;
         match (swap, at, slot) {
             (Some(_), Some((pt, _)), _) => swap_at(app, &drag.src, drag.component, pt.x, pt.y),
-            (None, _, Some((pt, _))) => place(app, &drag.src, drag.component, pt.x, pt.y),
+            (None, _, Some((pt, _))) => place(app, &drag.src, drag.component, pt.x, pt.y, None),
             _ => {}
         }
     }
@@ -1750,6 +1751,31 @@ mod tests {
         press(&mut u, "Insert instance");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(links(&u).iter().filter(|c| **c == large).count(), 1, "one instance of the file's copy of the shown variant");
+    }
+
+    /// A refresh that reads the same publication again keeps the preview and its choice.
+    #[test]
+    fn rereading_an_unchanged_library_keeps_the_preview_open() {
+        let dir = std::env::temp_dir().join(format!("figcraft-asset-preview-reread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kit.figcraft").to_string_lossy().into_owned();
+        let mut kit = Session::new();
+        size_set(&mut kit);
+        let (s, _) = using(&mut kit, &path);
+        let mut u = assets(s);
+        press(&mut u, "Size options");
+        press(&mut u, "Size=Large");
+        let before = u.app.session.libraries.load(&path).unwrap();
+        std::fs::write(&path, std::fs::read(&path).unwrap()).unwrap();
+        let after = u.app.session.libraries.load(&path).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&before, &after), "the same file is read again");
+        u.frame(vec![]);
+        assert!(tree(&mut u).iter().any(|n| n.role() == Role::Image && n.label() == Some("Size=Large")), "still showing the chosen variant");
+        press(&mut u, "Insert instance");
+        let _ = std::fs::remove_dir_all(&dir);
+        let doc = u.app.session.doc().unwrap();
+        let names: Vec<&str> = links(&u).iter().filter_map(|c| doc.node(*c)).map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["Size=Large"]);
     }
 
     /// A library published again while its preview is open places nothing the user didn't see:

@@ -964,3 +964,26 @@ fn a_cached_team_library_gives_its_guidelines_when_confined() {
     assert_eq!(entry["documents"], json!([{"name": "Voice", "markdown": "Short sentences."}]), "{l}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `library.place` given the version that was looked at places nothing once the library was
+/// published again, and places while that version is current.
+#[test]
+fn place_refuses_a_version_published_over() {
+    let d = dir("place-version");
+    let lib_path = path_str(&d.join("kit.figcraft"));
+    let mut lib = Session::new();
+    let k = kit(&mut lib);
+    let lid = publish_to(&mut lib, &lib_path);
+    let mut s = Session::new();
+    ex(&mut s, "library.add", json!({"path": lib_path}));
+    let seen = s.load_library(&lib_path).unwrap().manifest.version;
+    ex(&mut lib, "node.set", json!({"id": k.card.0, "props": {"name": "Panel"}}));
+    let now = ex(&mut lib, "library.publish", json!({}))["version"].as_u64().unwrap();
+    ex(&mut lib, "file.save", json!({}));
+    let before = s.doc().unwrap().nodes().count();
+    assert!(s.execute("library.place", &json!({"library": lid, "component": k.button.0, "version": seen})).is_err());
+    assert_eq!(s.doc().unwrap().nodes().count(), before, "nothing is placed from a version not looked at");
+    ex(&mut s, "library.place", json!({"library": lid, "component": k.button.0, "version": now}));
+    assert!(s.doc().unwrap().nodes().count() > before);
+    let _ = std::fs::remove_dir_all(&d);
+}

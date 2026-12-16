@@ -118,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "library.place",
             "Place library component",
-            "{library (id, name or path), component (id or name of a published component, set or variant), x?, y? (page point; default the view's centre)}",
+            "{library (id, name or path), component (id or name of a published component, set or variant), x?, y? (page point; default the view's centre), version? (place only from this library version: refused, placing nothing, when the library was published again)}",
             true,
             place
         ),
@@ -1031,7 +1031,16 @@ fn relink_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn place(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.place";
-    let (_, lib, key) = component_arg(s, cmd, p)?;
+    let (link, lib, key) = component_arg(s, cmd, p)?;
+    // Checked against the snapshot that is placed from, so nothing published since can slip in.
+    if let Some(v) = get(p, "version").and_then(Value::as_u64)
+        && v != lib.manifest.version
+    {
+        return Err(EngineError::Other(format!(
+            "\"{}\" was published again (version {}) since version {v}: look at it again before placing",
+            link.name, lib.manifest.version
+        )));
+    }
     let (cx, cy) = s.ds().map(|d| (d.view.cx, d.view.cy))?;
     let (x, y) = (num(p, "x").unwrap_or(cx), num(p, "y").unwrap_or(cy));
     let map = import(s.doc_mut()?, &lib, &[key], false)?;
