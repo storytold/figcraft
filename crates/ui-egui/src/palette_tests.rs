@@ -383,9 +383,15 @@ fn a_modifier_confirm_swaps_the_selected_instance() {
     let (main0, count0, at0) = state(&u);
     assert_eq!(main0, alpha);
     let confirm = |u: &mut Ui, modifiers: Modifiers| {
+        // Keyboard only: the palette opens on All, Tab moves to Assets.
         crate::menus::set_palette(&mut u.app.ui, true);
-        u.app.ui.palette_tab = crate::menus::PaletteTab::Assets;
         u.frame(vec![]);
+        key(u, Key::Tab);
+        let shift_tab = |pressed| Event::Key { key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT };
+        u.frame_with(vec![shift_tab(true), shift_tab(false)], Modifiers::SHIFT);
+        assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::All, "Shift+Tab moves back");
+        key(u, Key::Tab);
+        assert!(u.app.ui.palette_tab == crate::menus::PaletteTab::Assets, "Tab moves to the Assets tab");
         u.frame(vec![Event::Text("beta".into())]);
         let k = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers };
         // The modifier is let go later in the same frame: the press's own modifiers count.

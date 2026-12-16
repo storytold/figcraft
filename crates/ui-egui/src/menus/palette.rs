@@ -64,14 +64,17 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
         app.ui.palette_armed = false;
     }
     // Taken before the search field sees them (it would move its cursor). Shift+F10 opens the
-    // highlighted row's context menu.
-    let (step, open_menu) = if menu_open {
-        (0, false)
+    // highlighted row's context menu; Tab and Shift+Tab move to the next or previous tab.
+    let (step, open_menu, tab_step) = if menu_open {
+        (0, false, 0)
     } else {
         ctx.input_mut(|i| {
             let step = i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i64
                 - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i64;
-            (step, i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10))
+            // Shift+Tab first: the plain pattern would also take it.
+            let back = i.count_and_consume_key(egui::Modifiers::SHIFT, egui::Key::Tab) as i64;
+            let tab_step = i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::Tab) as i64 - back;
+            (step, i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10), tab_step)
         })
     };
     egui::Area::new(Id::unique("palette")).fixed_pos(area.min).order(egui::Order::Foreground).show(ctx, |ui| {
@@ -105,6 +108,11 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                 ui.add_space(4.0);
                 // Tabs: All, Assets, Plugins & widgets.
                 let tabs = [(PaletteTab::All, tr("All")), (PaletteTab::Assets, tr("Assets")), (PaletteTab::Plugins, tr("Plugins & widgets"))];
+                if tab_step != 0 {
+                    let at = tabs.iter().position(|(tab, _)| *tab == app.ui.palette_tab).unwrap_or(0) as i64;
+                    app.ui.palette_tab = tabs[(at + tab_step).rem_euclid(tabs.len() as i64) as usize].0;
+                    app.ui.palette_hi = 0;
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
                     for (tab, label) in tabs {
@@ -117,6 +125,8 @@ pub(super) fn palette(app: &mut FigApp, ctx: &egui::Context) {
                                 .fill(if active { t.hover } else { Color32::TRANSPARENT })
                                 .corner_radius(CornerRadius::same(6)),
                         );
+                        // Read out as a tab, the one shown selected (Tab moves between them).
+                        crate::a11y::tab(&resp, label, active);
                         if resp.clicked() {
                             app.ui.palette_tab = tab;
                             app.ui.palette_hi = 0;
