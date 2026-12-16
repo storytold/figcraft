@@ -112,6 +112,16 @@ fn used_plugin_resolves_to_a_recent_row() {
     let row = crate::menus::recent_row(&u.app, "plugin:dev.local.solar-icons/panel", "").expect("a used plugin stays in Recents");
     assert_eq!(row.label, "Solar icons — Panel");
     assert!(crate::menus::recent_row(&u.app, "plugin:dev.local.solar-icons/panel", "zzz").is_none(), "the query filters recents");
+
+    crate::menus::set_palette(&mut u.app.ui, true);
+    u.app.ui.palette = Some("Solar icons — Panel".into());
+    u.ctx.enable_accesskit();
+    u.frame(vec![]);
+    let update = u.frame_output(vec![]).platform_output.accesskit_update.expect("an AccessKit update");
+    let labels: Vec<_> = update.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+    let rows: Vec<_> = labels.iter().filter(|label| label.starts_with("Solar icons — Panel,")).collect();
+    assert!(rows.len() >= 2, "the plugin search and recent rows are both exposed: {labels:?}");
+    assert!(rows.iter().all(|label| label.contains("Plugins ▸ Solar icons")), "both rows name their plugin submenu: {rows:?}");
 }
 
 /// A press outside the panel closes it; the opening press is spared once.
