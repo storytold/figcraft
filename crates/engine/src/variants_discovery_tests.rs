@@ -223,6 +223,49 @@ fn slash_names_without_a_shared_segment_or_a_slash() {
     assert!(!node(&s, c).name.contains('/'), "{}", node(&s, c).name);
 }
 
+/// A value every component shares is still a choice: the set is named after the first segment only.
+/// A comma in that first segment doesn't stop the rest becoming values.
+#[test]
+fn shared_values_and_a_comma_in_the_set_name_stay_choices() {
+    let mut s = Session::new();
+    let a = component(&mut s, "Chip/Small/Quiet", 0.0);
+    let b = component(&mut s, "Chip/Small/Bold", 200.0);
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [a, b]})));
+    assert_eq!(node(&s, set).name, "Chip");
+    let options = crate::components::variant_options(s.doc().unwrap(), set);
+    assert_eq!(options.iter().map(|(_, v)| v.len()).collect::<Vec<_>>(), vec![1, 2], "{options:?}");
+
+    let c = component(&mut s, "Chip, Compact/Small", 400.0);
+    let d = component(&mut s, "Chip, Compact/Large", 600.0);
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": [c, d]})));
+    assert_eq!(node(&s, set).name, "Chip, Compact");
+    let options = crate::components::variant_options(s.doc().unwrap(), set);
+    assert_eq!(options.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(), vec![vec!["Small".to_string(), "Large".to_string()]]);
+}
+
+/// A component property already named like a generated variant property keeps working: the
+/// variant property takes a free name, and both can be set on an instance.
+#[test]
+fn slash_variants_leave_existing_property_names_alone() {
+    let mut s = Session::new();
+    let names = ["Chip/Small/Quiet", "Chip/Small/Bold", "Chip/Large/Quiet", "Chip/Large/Bold"];
+    let ids: Vec<NodeId> = names.iter().enumerate().map(|(k, n)| component(&mut s, n, k as f64 * 200.0)).collect();
+    let label = idv(&ex(&mut s, "text.create", json!({"text": "Chip", "x": 10, "y": 10, "parent": ids[0], "props": {"name": "Label"}})));
+    ex(&mut s, "component.addProperty", json!({"id": ids[0], "name": "Property 2", "type": "text", "layer": label}));
+    let set = idv(&ex(&mut s, "component.combineVariants", json!({"ids": ids})));
+    let options = crate::components::variant_options(s.doc().unwrap(), set);
+    assert!(options.iter().all(|(p, _)| p != "Property 2"), "{options:?}");
+    let treatment = options.iter().find(|(_, v)| v.iter().any(|v| v == "Bold")).map(|(p, _)| p.clone()).unwrap();
+    let i = idv(&ex(&mut s, "instance.create", json!({"component": set, "x": 0, "y": 200})));
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": {"Property 2": "Buy"}}));
+    assert_eq!(crate::components::tests::chars(&s, kids(&s, i)[1]), "Buy", "the text property is set");
+    let mut props = json!({});
+    props[&treatment] = json!("Bold");
+    ex(&mut s, "instance.setProperties", json!({"ids": [i], "properties": props}));
+    assert!(matches!(node(&s, i).kind, NodeKind::Instance { component, .. } if component == ids[1]));
+    healthy(&s);
+}
+
 /// #2182: a set without auto layout keeps its size when a variant grows past it (it is sized only
 /// when variants are combined or added) and clips it. `node.set` says so in `warnings`; with auto
 /// layout on the set, it grows and there is nothing to say.

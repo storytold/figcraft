@@ -68,34 +68,43 @@ pub fn can_add_variant(doc: &Document, id: NodeId) -> bool {
 }
 
 /// Split two or more slash-named components ("Chip/Small/Quiet", "Chip/Large/Bold") into the set
-/// name their leading segments share ("Chip", or `None` when they share none) and each one's
-/// variant name from the rest ("Property 1=Small, Property 2=Quiet"). `None` unless every name has
-/// a `/` and none holds `=` or `,`.
-fn slash_variants(names: &[String]) -> Option<(Option<String>, Vec<String>)> {
-    if names.len() < 2 || names.iter().any(|n| !n.contains('/') || n.contains('=') || n.contains(',')) {
+/// name their first segment shares ("Chip", or `None` when they don't share one) and each one's
+/// variant name from the segments after it ("Property 1=Small, Property 2=Quiet"), its property
+/// names skipping those in `taken`. `None` unless every name has a `/` and none holds `=`, or when
+/// a value would hold `,`.
+fn slash_variants(names: &[String], taken: &BTreeSet<String>) -> Option<(Option<String>, Vec<String>)> {
+    if names.len() < 2 || names.iter().any(|n| !n.contains('/') || n.contains('=')) {
         return None;
     }
     let parts: Vec<Vec<&str>> = names.iter().map(|n| n.split('/').map(str::trim).collect()).collect();
-    let first = parts.first()?;
-    // Leave every name at least one segment to be its value.
-    let shortest = parts.iter().map(Vec::len).min()?;
-    let common =
-        first.iter().take(shortest.saturating_sub(1)).enumerate().take_while(|(k, seg)| parts.iter().all(|p| p.get(*k) == Some(*seg))).count();
-    let set_name = (common > 0).then(|| first.iter().take(common).copied().collect::<Vec<_>>().join("/"));
-    let variants = parts
-        .iter()
-        .map(|p| p.iter().skip(common).enumerate().map(|(k, v)| format!("Property {}={v}", k + 1)).collect::<Vec<_>>().join(", "))
-        .collect();
-    Some((set_name, variants))
+    let lead = parts.first()?.first().copied()?;
+    let shared = parts.iter().all(|p| p.first() == Some(&lead));
+    let values: Vec<&[&str]> = parts.iter().map(|p| if shared { p.get(1..).unwrap_or_default() } else { p.as_slice() }).collect();
+    if values.iter().flat_map(|v| v.iter()).any(|v| v.contains(',')) {
+        return None;
+    }
+    let axes = values.iter().map(|v| v.len()).max()?;
+    let props: Vec<String> = (1..).map(|k| format!("Property {k}")).filter(|p| !taken.contains(p)).take(axes).collect();
+    let variants = values.iter().map(|v| props.iter().zip(v.iter()).map(|(p, v)| format!("{p}={v}")).collect::<Vec<_>>().join(", ")).collect();
+    Some(((shared && !lead.is_empty()).then(|| lead.to_string()), variants))
 }
 
 /// Wrap `ids` (z-sorted main components) in a new component set, each with the component
 /// properties any of them has. Slash-named components become the variants of a set named after
-/// their shared leading segments ([`slash_variants`]); otherwise names not already in prop=value
+/// their shared first segment ([`slash_variants`]); otherwise names not already in prop=value
 /// form become "Property 1=Default", "Property 1=VariantN". Returns the set.
 fn make_variant_set(cmd: &str, doc: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
     let names: Vec<String> = ids.iter().map(|i| doc.node(*i).map(|n| n.name.clone()).unwrap_or_default()).collect();
-    let slashed = slash_variants(&names);
+    // Component properties the variants will share: a variant property can't take their names.
+    let taken: BTreeSet<String> = ids
+        .iter()
+        .filter_map(|i| match doc.node(*i).map(|n| &n.kind) {
+            Some(NodeKind::Component { props, .. }) => Some(props.keys().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let slashed = slash_variants(&names, &taken);
     let set = wrap_in_set(cmd, doc, ids)?;
     if let Some((set_name, variants)) = slashed {
         let set_name = set_name.unwrap_or_else(|| doc.next_name("Component"));

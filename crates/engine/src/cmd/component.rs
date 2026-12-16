@@ -82,7 +82,7 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!(
             "component.combineVariants",
             "Combine as variants",
-            "{ids? (main components; none already a variant, a library copy or inside an instance)}  (wraps them in a new component set; names without `=` become \"Property 1=Default\", \"Property 1=VariantN\")",
+            "{ids? (main components; none already a variant, a library copy or inside an instance)}  (wraps them in a new component set; two or more names that all hold `/` and no `=` give a set named after their shared first segment, each later segment a variant value: \"Chip/Small/Quiet\" becomes \"Property 1=Small, Property 2=Quiet\"; other names without `=` become \"Property 1=Default\", \"Property 1=VariantN\")",
             true,
             combine
         ),
