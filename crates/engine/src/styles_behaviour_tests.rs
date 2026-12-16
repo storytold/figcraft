@@ -234,6 +234,36 @@ fn deleting_several_styles_is_one_undo_step() {
 }
 
 #[test]
+fn deleting_styles_keeps_an_instance_showing_its_own_modes() {
+    // Docs: deleted styles leave layers looking the same. Pinned: an instance in another mode than
+    // its main keeps the colour it showed, and one undo brings back every link.
+    let mut s = Session::new();
+    run(&mut s, "variable.createCollection", json!({"name": "Tokens", "modes": ["Light", "Dark"]}));
+    run(&mut s, "variable.create", json!({"collection": "Tokens", "name": "surface", "type": "color", "value": "#FFFFFF"}));
+    run(&mut s, "variable.set", json!({"variable": "surface", "mode": "Dark", "value": "#000000"}));
+    let surface = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Surface", "value": ["#FFFFFF"]})));
+    run(&mut s, "style.bind", json!({"style": surface, "field": "fill", "variable": "surface"}));
+    let shape = rect(&mut s, 0.0);
+    let main = id(run(&mut s, "component.create", json!({"ids": [shape]})));
+    run(&mut s, "style.apply", json!({"ids": [main], "style": surface}));
+    let inst = id(run(&mut s, "instance.create", json!({"component": main, "x": 200, "y": 0})));
+    run(&mut s, "variable.setMode", json!({"ids": [inst], "collection": "Tokens", "mode": "Dark"}));
+    let other_layer = rect(&mut s, 400.0);
+    let other = sid(run(&mut s, "style.create", json!({"type": "paint", "name": "Other", "from": other_layer})));
+    let before = (hex(&s, main), hex(&s, inst), hex(&s, other_layer));
+    assert_ne!(before.0, before.1, "the instance shows the dark mode");
+    run(&mut s, "style.delete", json!({"styles": [surface, other]}));
+    assert!(s.doc().unwrap().styles.is_empty());
+    assert_eq!((hex(&s, main), hex(&s, inst), hex(&s, other_layer)), before, "every layer looks the same");
+    assert!([main, inst, other_layer].iter().all(|n| link(&s, *n, "paint").is_none()), "and lost its link");
+    s.undo().unwrap();
+    assert_eq!(s.doc().unwrap().styles.len(), 2);
+    for (n, st) in [(main, &surface), (inst, &surface), (other_layer, &other)] {
+        assert_eq!(link(&s, n, "paint").as_deref(), Some(st.as_str()), "{n:?}: link back");
+    }
+}
+
+#[test]
 fn deleting_by_id_list_never_matches_a_style_named_like_an_id() {
     // Docs silent; pinned: the listed ids are exact, so a style renamed to another's id stays.
     let mut s = Session::new();

@@ -815,7 +815,25 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
                 || n.linked_regions().any(|(_, r)| r.fill_style.as_deref().is_some_and(links))
                 || n.motion.clip_styles().any(|x| links(x)))
         {
+            // A layer in an instance that shows other values than its main's (the style resolved
+            // in other modes) keeps them as overrides: unlinking alone isn't seen as an edit, and
+            // the instance would be rebuilt from its main.
+            let differs = n.source.and_then(|s| doc.node(s)).map(|src| crate::components::diff_groups(src, n)).unwrap_or_default();
+            let text_linked =
+                n.styles.text.as_deref().is_some_and(links) || n.kind.text().is_some_and(|t| gone.iter().any(|g| t.links_text_style(g)));
+            let kept: Vec<&'static str> = [
+                (n.styles.fill.as_deref().is_some_and(links), "fills"),
+                (n.styles.stroke.as_deref().is_some_and(links), "strokes"),
+                (n.styles.effect.as_deref().is_some_and(links), "effects"),
+                (n.styles.grid.as_deref().is_some_and(links), "grids"),
+                (text_linked, "textStyle"),
+            ]
+            .into_iter()
+            .filter(|(unlinked, g)| *unlinked && differs.contains(g))
+            .map(|(_, g)| g)
+            .collect();
             let n = doc.get_mut(nid)?;
+            n.overrides.extend(kept.into_iter().map(str::to_string));
             n.map_region_links(|x| (!links(x)).then(|| x.to_string()), |v| Some(v.to_string()));
             n.motion.map_clip_styles(|x| (!links(x)).then(|| x.to_string()));
             for r in [&mut n.styles.fill, &mut n.styles.stroke, &mut n.styles.effect, &mut n.styles.grid, &mut n.styles.text] {
