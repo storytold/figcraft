@@ -1,61 +1,65 @@
-//! An Alt-drag of a main component drops a linked instance when Alt is still held as the button
-//! goes up, even when Alt is let go later in the same frame: the release's own keys decide.
+//! An Alt-drag of a main component ends as the mouse-up event says: Alt held as the button goes up
+//! drops a linked instance, Alt let go first moves the main, and keys let go or pointer moves later
+//! in the same frame change neither (#330).
 
-use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
 use figcraft_doc::{NodeId, NodeKind};
 use figcraft_engine::Session;
 use serde_json::{Value, json};
 
-use crate::{FigApp, NoServices};
+use crate::layers_drag_tests::Ui;
 
 fn id(v: Value) -> NodeId {
     NodeId(v["id"].as_u64().unwrap())
 }
 
-struct Canvas {
-    ctx: egui::Context,
-    app: FigApp,
-    time: f64,
+fn button(pos: Pos2, pressed: bool, modifiers: Modifiers) -> Event {
+    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }
 }
 
-impl Canvas {
-    fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers) {
-        self.time += 1.0 / 60.0;
-        let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))),
-            time: Some(self.time),
-            modifiers,
-            events,
-            ..Default::default()
-        };
-        let app = &mut self.app;
-        app.before_input(&self.ctx);
-        let mut out = self.ctx.run_ui(input, |ui| app.ui(ui));
-        out.textures_delta.clear();
-    }
-}
-
-#[test]
-fn alt_released_in_the_same_frame_as_the_button_still_drops_an_instance() {
+/// A main component at (0, 0, 100, 100), Alt-dragged from its middle to 200 points right of it
+/// (the button still down); the drop point on screen.
+fn alt_drag() -> (Ui, NodeId, Pos2) {
     let mut s = Session::new();
     let f = id(s.execute("frame.create", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
     let main = id(s.execute("component.create", &json!({"ids": [f]})).unwrap());
-    let mut c = Canvas { ctx: crate::framework::headless_context(), app: FigApp::new(s, Box::new(NoServices)), time: 0.0 };
-    for _ in 0..3 {
-        c.frame(vec![], Modifiers::NONE);
+    let mut u = Ui::new(s);
+    let (from, to) = (u.app.to_screen(50.0, 50.0), u.app.to_screen(250.0, 50.0));
+    u.frame_with(vec![Event::PointerMoved(from), button(from, true, Modifiers::ALT)], Modifiers::ALT);
+    for k in 1..=10 {
+        u.frame_with(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 10.0))], Modifiers::ALT);
     }
-    let (from, to) = (c.app.to_screen(50.0, 50.0), c.app.to_screen(250.0, 50.0));
-    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::ALT };
-    c.frame(vec![Event::PointerMoved(from), button(from, true)], Modifiers::ALT);
-    for i in 1..=10 {
-        c.frame(vec![Event::PointerMoved(from + (to - from) * i as f32 / 10.0)], Modifiers::ALT);
-    }
-    // The button goes up with Alt held, and Alt goes up before the frame is read.
-    c.frame(vec![button(to, false), Event::ModifiersChanged(Modifiers::NONE)], Modifiers::NONE);
+    let [preview] = u.app.session.selection()[..] else { panic!("one layer dragged") };
+    let doc = u.app.session.doc().unwrap();
+    assert!(matches!(doc.node(preview).unwrap().kind, NodeKind::Instance { component, .. } if component == main), "the drag previews an instance");
+    (u, main, to)
+}
 
-    let doc = c.app.session.doc().unwrap();
+#[test]
+fn alt_let_go_after_the_button_drops_an_instance_even_with_the_pointer_off_the_canvas() {
+    let (mut u, main, to) = alt_drag();
+    // The button goes up over the canvas with Alt held; then, before the frame is read, Alt goes up
+    // and the pointer moves over the layers panel.
+    let off = Pos2::new(150.0, to.y);
+    assert!(!u.app.canvas.rect.contains(off));
+    u.frame_with(vec![button(to, false, Modifiers::ALT), Event::ModifiersChanged(Modifiers::NONE), Event::PointerMoved(off)], Modifiers::ALT);
+
+    let doc = u.app.session.doc().unwrap();
     assert_eq!(doc.world_bounds(main).unwrap().x0, 0.0, "the main stays where it was");
-    let [copy] = c.app.session.selection()[..] else { panic!("one layer dropped") };
+    let [copy] = u.app.session.selection()[..] else { panic!("one layer dropped") };
     assert!(matches!(doc.node(copy).unwrap().kind, NodeKind::Instance { component, .. } if component == main));
-    assert!(doc.world_bounds(copy).unwrap().x0 > 100.0, "the instance is at the drop");
+    assert!((doc.world_bounds(copy).unwrap().x0 - 200.0).abs() < 1.0, "the instance is at the button's drop");
+}
+
+#[test]
+fn alt_let_go_before_the_button_moves_the_main_to_where_the_button_went_up() {
+    let (mut u, main, to) = alt_drag();
+    u.frame_with(vec![], Modifiers::NONE);
+    // The pointer moves on over the canvas after the button went up, in the same frame.
+    u.frame_with(vec![button(to, false, Modifiers::NONE), Event::PointerMoved(to + vec2(100.0, 0.0))], Modifiers::NONE);
+
+    let doc = u.app.session.doc().unwrap();
+    let page = u.app.session.page().unwrap();
+    assert_eq!(doc.node(page).unwrap().children, [main], "no instance is left");
+    assert!((doc.world_bounds(main).unwrap().x0 - 200.0).abs() < 1.0, "the main is at the button's drop");
 }
