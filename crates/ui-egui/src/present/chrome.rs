@@ -1113,17 +1113,21 @@ pub fn show_pane(app: &mut FigApp, ctx: &egui::Context) {
     finish(app, ctx, &mut pane.player);
     link_notice(app, &mut pane.player, ctx, pane_id().with("link_notice"));
     // Turning following on shows the screen on now; then each screen the prototype moves to that
-    // the editor hasn't got. Not while text is entered (a timed navigation doesn't take the
-    // selection away): the screen reached is shown once that ends.
+    // the editor hasn't got. Not while text is entered or a canvas gesture (a layer drag) is under
+    // way: a timed navigation doesn't take the selection or move the view from under them; the
+    // screen reached is shown once they end.
     if action == Some(BarAction::Follow) {
         pane.set_follow(!pane.follow);
     }
-    if pane.follow && !entering_text && (Some(pane.player.current) != pane.selected || pane.reveal_pending) {
+    let held = entering_text || app.session.tool.busy();
+    if pane.follow && !held && (Some(pane.player.current) != pane.selected || pane.reveal_pending) {
         pane.reveal_pending = false;
         pane.reveal(app);
     }
-    let covered = if windowed { None } else { ctx.memory(|m| m.area_rect(pane_id())) };
-    pane.fit(app, covered);
+    if !app.session.tool.busy() {
+        let covered = if windowed { None } else { ctx.memory(|m| m.area_rect(pane_id())) };
+        pane.fit(app, covered);
+    }
     // The editor drew before this changed its selection or view: once more, and until the fit
     // holds still (a timed navigation brings no input to wake it).
     if pane.fitting.is_some() {

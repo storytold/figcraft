@@ -1470,3 +1470,36 @@ fn preview_pane_follow_across_pages_keeps_the_page_left_at_its_view() {
     let back = &u.app.session.ds().unwrap().view;
     assert_eq!((back.cx, back.cy, back.zoom), (left.cx, left.cy, left.zoom));
 }
+
+/// A timed step taken while a layer is being dragged on the canvas waits for the drag to end: the
+/// layer moves by the drag alone, then the screen reached is selected and shown, the way back kept.
+#[test]
+fn preview_pane_follow_waits_for_a_layer_drag_to_end() {
+    let (mut u, a, b, card) = crate::present_tests::setup();
+    u.run("node.set", json!({"id": b, "props": {"x": 9000, "y": 7000}}));
+    let delay = json!({"id": a, "trigger": {"type": "afterDelay", "ms": 100}, "action": {"type": "navigate", "dest": b}, "transition": {"type": "instant"}, "durationMs": 0});
+    u.run("proto.interaction.add", delay);
+    u.run("proto.preview", json!({"start": a}));
+    // Following, with the card (in A, the screen on now) still the selection to drag.
+    u.app.ui.preview.as_mut().unwrap().follow = true;
+    u.run("view.set", json!({"cx": 120, "cy": 150, "zoom": 1}));
+    u.frames(2, Vec::new);
+    let before = u.app.session.doc().unwrap().world_bounds(card).unwrap();
+    let (sx, sy) = u.app.session.ds().unwrap().view.page_to_screen(before.center().x, before.center().y);
+    let from = u.app.canvas.rect.min + vec2(sx as f32, sy as f32);
+    let to = from + vec2(30.0, 0.0);
+    u.button(from, true);
+    u.frame(vec![egui::Event::PointerMoved(from + vec2(15.0, 0.0))]);
+    // Held still on `to` while the prototype steps to B.
+    for _ in 0..20 {
+        u.frame(vec![egui::Event::PointerMoved(to)]);
+    }
+    assert_eq!(u.preview()["current"], json!(b), "the timed step ran");
+    assert_eq!(u.app.session.selection(), vec![card], "not during the drag");
+    u.button(to, false);
+    u.frames(3, Vec::new);
+    let after = u.app.session.doc().unwrap().world_bounds(card).unwrap();
+    assert!((after.x0 - before.x0 - 30.0).abs() < 1.0 && (after.y0 - before.y0).abs() < 1.0, "{before:?} → {after:?}");
+    assert_eq!(u.app.session.selection(), vec![b], "shown once the drag ended");
+    assert_eq!(u.preview()["history"], json!([a]));
+}
