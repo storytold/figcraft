@@ -1607,7 +1607,6 @@ mod tests {
             s.libraries.load(&path).unwrap();
         }
         let mut u = Ui::new(s);
-        let _ = std::fs::remove_dir_all(&dir);
         assert_ne!(ids[0], ids[1]);
 
         let second = Source::Library(ids[1].clone());
@@ -1617,7 +1616,9 @@ mod tests {
         assert!(ids.iter().all(|i| all.iter().any(|(l, _)| l == i)) && local == 1, "all libraries again: {all:?}");
         assert_eq!(u.app.session.doc().unwrap().libraries.enabled.len(), 2, "both stay enabled");
 
+        // Placing reads the library file again, so it is removed only afterwards.
         place(&mut u.app, &second, hits[0].1, 0.0, 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
         let imported = &u.app.session.doc().unwrap().libraries.components;
         assert!(!imported.is_empty() && imported.iter().all(|c| c.library == ids[1]), "inserted from the second library");
     }
