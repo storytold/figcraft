@@ -132,6 +132,39 @@ fn a_copy_of_the_cover_section_is_not_the_cover() {
 }
 
 #[test]
+fn a_cover_section_pasted_into_another_board_under_the_same_id_is_not_its_cover() {
+    let board = || {
+        let mut doc = Document::new("Board");
+        doc.kind = FileKind::Board;
+        doc
+    };
+    let section = NodeKind::Section { contents_hidden: false };
+    let mut source = board();
+    let page = source.first_page().unwrap();
+    source.create(page, section.clone(), "First", 0.0, 0.0, 100.0, 100.0).unwrap();
+    let second = source.create(page, section.clone(), "Second", 300.0, 0.0, 200.0, 100.0).unwrap();
+    source.get_mut(second).unwrap().fills = vec![Paint::solid(BLUE)];
+    let mut s = Session::with_document(source);
+    choose(&mut s, second);
+    let copied = s.doc().unwrap().node(second).unwrap().clone();
+    let mut dest = board();
+    let page = dest.first_page().unwrap();
+    let own = dest.create(page, section, "Own", 0.0, 0.0, 100.0, 100.0).unwrap();
+    dest.get_mut(own).unwrap().fills = vec![Paint::solid(GREEN)];
+    assert!(dest.node(second).is_none(), "the pasted copy can take the source's id");
+    let pasted = dest.paste_nodes(&[copied], &[(second, second)].into(), second, page, None).unwrap();
+    assert_eq!(pasted, second);
+    let mut s = Session::with_document(dest);
+    let native = file_bytes(s.ds().unwrap()).unwrap();
+    let embedded = figcraft_format::thumbnail::thumbnail_png(std::io::Cursor::new(native)).unwrap();
+    let saved = image::load_from_memory(&embedded).unwrap().to_rgba8();
+    assert!(saved.pixels().any(|p| p.0 == [0, 255, 0, 255]), "the destination's own section is in the overview");
+    assert!(saved.pixels().any(|p| p.0 == [0, 0, 255, 255]), "and so is the pasted one");
+    choose(&mut s, second);
+    assert!(!picture(s.doc().unwrap()).pixels().any(|p| p.0 == [0, 255, 0, 255]), "choosing it there makes it the cover");
+}
+
+#[test]
 fn a_design_file_refuses_a_section_cover_and_keeps_its_frame() {
     let (mut s, cover, _) = scene();
     choose(&mut s, cover);
