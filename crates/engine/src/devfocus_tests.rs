@@ -141,6 +141,24 @@ fn switching_pages_by_hand_ends_focus_and_forgets_its_entry() {
 }
 
 #[test]
+fn a_version_preview_keeps_focus_and_its_entry_view() {
+    let mut s = Session::new();
+    ex(&mut s, "file.saveVersion", json!({"name": "Before the frame"}));
+    let a = frame(&mut s, 0.0, "Login");
+    ex(&mut s, "node.set", json!({"ids": [a], "props": {"devStatus": "readyForDev"}}));
+    let view = &mut s.ds_mut().unwrap().view;
+    let entry = (-120.5, 480.0, 3.0);
+    (view.cx, view.cy, view.zoom) = entry;
+    ex(&mut s, "dev.focus", json!({"id": a}));
+    ex(&mut s, "version.preview", json!({"index": 0}));
+    ex(&mut s, "version.exitPreview", json!({}));
+    assert_eq!(focused(&s), Some(a));
+    ex(&mut s, "dev.unfocus", json!({}));
+    let view = &s.ds().unwrap().view;
+    assert_eq!((view.cx, view.cy, view.zoom), entry);
+}
+
+#[test]
 fn leaving_focus_skips_a_deleted_entry_page() {
     let mut s = Session::new();
     let first = s.page().unwrap();

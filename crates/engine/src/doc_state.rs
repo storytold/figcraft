@@ -647,7 +647,9 @@ impl DocState {
             self.vector_edit = None;
         }
         // Focus view ends, and forgets where it began, once its frame is gone or another page shows.
-        if self.focus.is_some() && self.focused().is_none() {
+        // A version preview is checked against the live document it puts back.
+        let (live, shown) = self.preview.as_ref().map_or((&self.doc, self.page), |p| (&p.doc, p.page));
+        if self.focus.is_some_and(|f| live.page_of(f) != Some(shown)) {
             (self.focus, self.focus_entry) = (None, None);
         }
         // A moved rotation origin lasts as long as its selection.
